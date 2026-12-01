@@ -16,6 +16,7 @@ source, and which were not adopted.
 | `03-licensing-ecosystem-precedents.md` | Licences, forks in use, precedents, finality thresholds |
 | `04-architecture-roadmap-agents.md` | Architecture, roadmap, delivery with agents, risks |
 | `05-verification-and-factcheck.md` | Line and test counts, internal contradictions in the draft, cross-checks of the other reports |
+| `06-v2-delta-check.md` | A second pass on the revised plan. Its line numbers refer to `PLAN.md` at commit `439621e`; its requested fixes are applied in the commit that added it |
 
 Paths such as `spring/...`, `hyperion-tools` and `rs-abieos` in these files refer
 to local checkouts of those repositories at the commits named in each report.

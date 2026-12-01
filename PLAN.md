@@ -17,7 +17,7 @@ The goal is a second, independent Antelope node in Rust that follows a live chai
 **Goals**
 
 - Consensus-equivalent with nodeos from a snapshot forward, proven by replay against recorded chain data.
-- Chain parameters as data: block interval, epoch, blocks per round, key types and limits come from a chain spec, not from compile-time constants.
+- Chain parameters as data: block interval, epoch, blocks per round, limits and the set of enabled key types come from a chain spec, not from compile-time constants.
 - Protocol rules grouped by protocol feature, so old and new rules coexist as explicit versions.
 - Few native dependencies: no pinned LLVM, no Boost, one toolchain. Builds on Linux x86-64 and aarch64 at least.
 - A conformance suite that both clients can run, which becomes the working specification.
@@ -50,7 +50,7 @@ The C++ node is over 100,000 lines in the components listed below, without its s
 
 | Code | Lines | What it covers |
 | --- | --- | --- |
-| `rs_abieos` | 4,900 | ABI codec in pure Rust; the C++ library is kept as an opt-in oracle, with differential tests and fuzz targets |
+| `rs_abieos` | 4,900 | ABI codec in pure Rust (the count is the Rust backend alone; about 6,200 lines across the crate's source); the C++ library is kept as an opt-in oracle, with differential tests and fuzz targets |
 | `hyperion-tools` `core` | 12,200 | Block-log and state-history log readers, block and header decoding, state-history protocol codec, nodeos-compatible block API output |
 | `hyperion-tools` `ship-archive` | 7,300 | Serves state history over WebSocket as a Spring node does |
 | `hyperion-tools` `log-repair` | 8,500 | Block and state-history log formats with integrity checks |
@@ -147,7 +147,7 @@ No current engine meets Antelope's rules out of the box, but the pieces exist: a
 - **NEAR's move is the most relevant evidence.** It replaced a forked engine with Wasmtime and Winch for the same reasons this plan exists: maintenance cost and missed upstream fixes. Shadow execution against mainnet was how it proved the change.
 - **Optimizing compilers can be attacked at compile time.** NEAR found a crafted 128 KB module that took Cranelift 7.6 seconds to compile and Winch 36 ms. Antelope is better placed than NEAR here: its optimizing tier already compiles in the background, out of process, and a failed compile falls back to the baseline tier. Compile time is not on the consensus path. NEAR also hit a deadlock from nested thread pools during parallel compilation and moved compilation to dedicated threads; this design does the same from the start.
 - **Custom limits are added by rewriting the module.** Polkadot, NEAR and the Internet Computer all inject their own counters. Antelope's own optimizing tier does the same for floats: it replaces every float operator with a call to a soft-float function before compiling.
-- **Engine bugs are a consensus risk even inside the sandbox.** Wasmtime had two batches of critical code-generation advisories in 2026, and its security policy does not treat a wrong result that stays in the sandbox as a vulnerability. An interpreter is not exempt: wasmi's releases 2.0.1 to 2.0.3 fixed miscompilations and memory-safety bugs in its new core.
+- **Engine bugs are a consensus risk even inside the sandbox.** Wasmtime had two batches of critical code-generation advisories in 2026, and its security policy does not treat a wrong result that stays in the sandbox as a vulnerability. An interpreter is not exempt: wasmi's releases 2.0.1 to 2.0.4 fixed miscompilations, memory-safety bugs and a memory blow-up in its new core.
 - **Deadline interruption has a ready answer.** Wasmtime's epoch mechanism costs a compare and branch at loops and function entries, and incrementing the epoch is safe from a timer signal. That matches Antelope's timer. One caveat: the documentation still says epochs are not compatible with Winch, while the 51.0.0 source emits epoch checks in Winch at function entries and loops. The review found no upstream test for the combination, so Phase 0 tests it on both architectures.
 
 **Soft floats in Rust.** No maintained pure-Rust port of SoftFloat 3e with Antelope's configuration was found. Antelope builds SoftFloat with the 8086-SSE specialization: the default NaN is negative, and NaN propagation returns the first NaN operand with its payload. Existing crates either bind the C library or follow different NaN rules.
@@ -206,7 +206,7 @@ Put everything Antelope-specific in our own front end and treat the execution en
 
 The front end, the rewriter and the soft-float library are needed whatever these show, so they can start first. The choice of compiler is made after the experiments.
 
-**eos-vm is not linked into the Rust build.** The first draft proposed calling eos-vm through FFI as an interim runtime. The review argued against it and the plan follows. Clause 3 of the EOS VM licence requires anyone who conveys a work incorporating eos-vm, for use with blockchain software that is not an EOSIO distribution, to publish that work under the same licence. Whether a Rust Antelope node falls under that clause is a legal question this plan has not had answered; keeping eos-vm out of the build avoids it. Wrapping 255 host functions, C++ exceptions and guard pages would also be work that is later thrown away. So the first validating node runs on the reference interpreter. nodeos and eos-vm remain oracles, run as a separate program that the test harness talks to.
+**eos-vm is not linked into the Rust build.** The first draft proposed calling eos-vm through FFI as an interim runtime. The review argued against it and the plan follows. Clause 3 of the EOS VM licence requires anyone who conveys a work incorporating eos-vm, for use with blockchain software that is not an EOSIO distribution, to publish that work under the same licence. Whether a Rust Antelope node falls under that clause is a legal question this plan has not had answered; keeping eos-vm out of the build avoids it. Wrapping 197 host functions, C++ exceptions and guard pages would also be work that is later thrown away. So the first validating node runs on the reference interpreter. nodeos and eos-vm remain oracles, run as a separate program that the test harness talks to.
 
 **Pluggable in two places, kept apart.** If the node is being rewritten, the runtime should be as pluggable as it can be made. That takes two separate plug points, because one of them is consensus and the other is not:
 
@@ -284,7 +284,7 @@ The same layers in words, top to bottom, with the kind of concurrency each one r
 
 Four structural choices serve protocol evolution and safe operation:
 
-- **Chain spec as data.** Block interval, epoch, blocks per round, key types, limits and the genesis feature set are loaded, not compiled in. Time-based limits are derived from it. The spec has three parts: timing, identity (names that are hard-coded today, such as the eosio. account prefix) and genesis. Forks also add host functions, key types and features of their own, which plug in through the spec and the feature rules. A fork such as Alcor's is a different spec file, not a different build.
+- **Chain spec as data.** Block interval, epoch, blocks per round, enabled key types, limits and the genesis feature set are loaded, not compiled in. Time-based limits are derived from it. The spec has three parts: timing, identity (names that are hard-coded today, such as the eosio. account prefix) and genesis. The spec selects among key types and host functions that are compiled in. A fork's own additions, such as Alcor's key types or WAX's RSA host function, are code modules that the spec enables. A fork that changes only constants is a different spec file, not a different build; one that adds a curve or a host function also needs its module.
 - **Feature rules as modules.** Each protocol feature is an explicit, ordered entry with its activation condition, as in the C++ feature enum. Code asks the rule set for behaviour instead of testing flags in place. Build flags never activate chain rules.
 - **Reversible state apart from final state.** Blocks above the last irreversible block are kept with undo; only final state goes to the main store. Savanna keeps that window to a few blocks in normal operation, but a finality stall lets it grow without limit. The reversible window therefore has a memory bound and spills to disk beyond it, and the fork database is persisted. Zebra and Reth use the same split.
 - **A durable finalizer record.** A finalizer's voting record must survive a crash, or the node can vote twice. The Rust node writes it to a temporary file, syncs it to disk and renames it into place. Spring's finalizer code flushes the file buffer and does not sync.
@@ -332,7 +332,7 @@ Phases are ordered so that the oracle exists before the code it checks, and so t
 | Phase | Delivers | Gate |
 | --- | --- | --- |
 | 0 Oracle and experiments | Replay harness from existing readers; the eight packages listed below; the chain-spec format; core interfaces written and frozen by people | Every package's pass criterion is met; the harness reproduces nodeos on a recorded block range; engine, soft-float placement, memory handling and storage engine are decided from measurements |
-| 1 Finality light client | Types, serialization, crypto, merkle, finality rules, snapshot read and write. Follows a chain over P2P and verifies every block and quorum certificate | Weeks at the tip of two chains with no valid block rejected; snapshots round-trip to identical content |
+| 1 Finality light client | Types, serialization, crypto, merkle, finality rules, snapshot read and write. Follows a chain over P2P and verifies every block header, producer signature, quorum certificate and policy transition. It executes no transactions, so it relies on the finalizers for what each block did | Weeks at the tip of two chains with no valid block rejected; the snapshot codecs round-trip every section of a current-format snapshot to identical bytes |
 | 2 Validating node | State store, host functions, transactions, authorization, resource limits; module front end, soft floats, reference interpreter | The corpus replays with no difference in finality roots, traces, deltas or periodic full-state comparisons |
 | 3 Compiled tiers | Winch baseline, Cranelift background tier, lockstep mode, memory-shrink handling. Simulation of finality and network faults: partitions, finalizers that vote twice, crashes while the voting record is written, long finality stalls | The same corpus with all tiers agreeing; block execution fits the 500 ms and 200 ms budgets; no simulation run ends in conflicting finalization |
 | 4 Full node | P2P serving, chain API, state-history output, snapshots out. Shadows live chains beside nodeos | Months at the tip of several chains with no divergence in blocks, state history or daily snapshots; API and state-history output match nodeos |
@@ -360,7 +360,7 @@ The review proposes numbers for these gates: 10 million replayed blocks for phas
 
 For scale only: comparable projects with funded teams took about two years to a first production release and longer to be trusted. Agents shorten the writing; this plan assumes they do not shorten the gates in phases 4 and 5.
 
-## Working with hundreds of agents
+## Working with many agents
 
 With many agents, writing code stops being the constraint. Throughput is set by how fast work can be verified and integrated, so the plan organises around the oracle.
 
@@ -456,7 +456,7 @@ The largest risks are licensing, false confidence from passing tests, and the ab
 | Crypto libraries differ | Rust crypto crates may accept or reject inputs that the C++ libraries treat the other way | Differential tests on every primitive, invalid inputs included |
 | API and state-history output differ | Indexers and wallets depend on details of both | Output compared with nodeos in phase 4 |
 | nodeos is wrong somewhere | A second client finds places where the original deviates from intent, as Zebra did with zcashd | A rule for such cases: match nodeos first, then raise it with the network |
-| Forks differ | Alcor's fork changes block time, epoch and key types; WAX adds a host function; Wire renames the node | The chain spec must express these from day one, with one fork in the test corpus |
+| Forks differ | Alcor's fork changes block time, epoch and key types; WAX adds a host function; Wire renames the node | The chain spec must express the constants from day one and enable fork modules for added key types and host functions, with one fork in the test corpus |
 | No one owns the spec | The conformance suite has value only if other implementers accept it | Publish it early in a neutral format and invite the C++ maintainers to run it |
 | Maintenance after the port | Code written by agents still needs people who understand it | Provenance records, a small permanent human group, the conformance suite as documentation |
 | Uncoordinated rollout | Finalizers switching on their own could put too much weight on one new client | Published share limits for each stage (see below) |
@@ -484,6 +484,8 @@ The review was done on 2026-12-01 by several agents against a checkout of Spring
 | Engine facts | wasmi audited; CPython cited for copy-and-patch | wasmi 2.0 is a new core; CPython's proposal for a supported JIT was withdrawn | Yes: upstream pages. The review says the JIT is scheduled for removal; the sources say removal is under discussion |
 
 Not adopted from the review: its phase numbering (this plan keeps the finality light client as phase 1 and folds the interface freeze into phase 0), and its gate numbers, which are quoted as proposals.
+
+A second pass on the same day checked this revision against the review and the source. It found no blockers and asked for small precision fixes, which are applied: what the phase 1 light client does and does not verify, how far the chain spec reaches over key types and host functions, and a few counts and links.
 
 ## Questions for reviewers
 
@@ -541,4 +543,4 @@ Web sources, opened on 2026-12-01:
 
 Added with the runtime strategy feedback: [Copy-and-patch compilation](https://arxiv.org/abs/2011.13127), [CPython JIT, PEP 744](https://peps.python.org/pep-0744/), and `libraries/chain/eosio_contract.cpp` for the VM type and version checks on `setcode`.
 
-Added with the first review. In Spring main: unittests/wasm\_tests.cpp (negative\_memory\_grow), unittests/wasm\_config\_tests.cpp (call depth), libraries/chain/wasm\_interface.cpp, libraries/state\_history/create\_deltas.cpp, block\_header.hpp, finalizer.cpp, and the eos-vm licence file. On the web: [PEP 836](https://peps.python.org/pep-0836/), [wasmi releases](https://github.com/wasmi-labs/wasmi/releases), the [Singlepass licence](https://raw.githubusercontent.com/wasmerio/wasmer/main/lib/compiler-singlepass/LICENSE), [N-version programming with coding agents](https://arxiv.org/abs/2606.20158), [teloszero-core](https://github.com/telosnetwork/teloszero-core). Public chain APIs were read for head-to-irreversible distance. The review itself is a set of files kept with the project.
+Added with the first review. In Spring main: unittests/wasm\_tests.cpp (negative\_memory\_grow), unittests/wasm\_config\_tests.cpp (call depth), libraries/chain/wasm\_interface.cpp, libraries/state\_history/create\_deltas.cpp, block\_header.hpp, finalizer.cpp, and the eos-vm licence file. On the web: [PEP 836](https://peps.python.org/pep-0836/), [wasmi releases](https://github.com/wasmi-labs/wasmi/releases), the [Singlepass licence](https://raw.githubusercontent.com/wasmerio/wasmer/main/lib/compiler-singlepass/LICENSE), [Wasmtime security advisories](https://github.com/bytecodealliance/wasmtime/security/advisories) (both 2026 batches), [N-version programming with coding agents](https://arxiv.org/abs/2606.20158), [teloszero-core](https://github.com/telosnetwork/teloszero-core). Public chain APIs were read for head-to-irreversible distance. The review itself is a set of files kept with the project.
