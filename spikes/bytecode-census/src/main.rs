@@ -1,9 +1,9 @@
 //! Phase 0 Spike 1: Deployed WASM Bytecode Census CLI.
 //!
 //! Streams deployed `code_object` entries from a Spring v8 portable snapshot
-//! (`.bin`, `.gz`, `.zst`, passed strictly via `--snapshot <PATH>`) or standalone
-//! `.wasm` file(s) (`--wasm` / `--wasm-dir`) and emits a structured JSON
-//! [`CensusReport`] covering:
+//! (`.bin`, `.gz`, `.zst`, `.tar.gz`, `.tar.zst`, or `-` for stdin streaming)
+//! or standalone `.wasm` file(s) (`--wasm` / `--wasm-dir`) and emits a structured
+//! JSON [`CensusReport`] covering:
 //! - Execution-time parser relaxations & strict MVP vs. `mutable-global` validation (Q8)
 //! - Floating-point opcode density across all 4 categories + 128-bit SoftFloat builtins (Q5)
 //! - `memory.grow` static non-negative / static negative / dynamic operand analysis
@@ -15,15 +15,23 @@ mod relaxations;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::{self, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use antelope_snapshot::{SnapshotSection as ExpectedSection, SnapshotVersion as ExpectedVersion};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use hyperion_snapshot::reader::decode_section_payload;
-use hyperion_snapshot::{SectionData, SnapshotError, SnapshotSection, SnapshotStream, WasmConfig};
+use flate2::read::GzDecoder;
+use hyperion_snapshot::types::{
+    BlockStateDataV8, ChainSnapshotHeader, GlobalPropertyRow, ProtocolStateRow,
+};
+use hyperion_snapshot::{
+    BinReader, FILE_FORMAT_VERSION, MAGIC, MAX_SIZE_OF_BYTE_ARRAYS, SnapshotSection,
+    SnapshotVersion, WasmConfig,
+};
+use ruzstd::decoding::StreamingDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -34,6 +42,11 @@ pub use analyzer::{
 };
 use intrinsics::is_spring_standard_intrinsic;
 
+const IO_BUF_LEN: usize = 256 * 1024;
+const SKIP_BUF_LEN: usize = 64 * 1024;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
 /// Phase 0 Spike 1: Audit deployed Antelope WASM contracts from a Spring v8 portable snapshot.
 #[derive(Debug, Parser)]
 #[command(
@@ -41,9 +54,13 @@ use intrinsics::is_spring_standard_intrinsic;
     about = "Phase 0 Spike 1: Antelope WASM bytecode census"
 )]
 pub struct Cli {
-    /// Path to a Spring v8 portable snapshot file (`.bin`, `.gz`, `.zst`).
+    /// Path to a Spring v8 portable snapshot (`.bin`, `.gz`, `.zst`, `.tar.gz`, `.tar.zst`, or `-` for stdin).
     #[arg(long, value_name = "PATH")]
     pub snapshot: Option<PathBuf>,
+
+    /// Optional display label recorded in `snapshot_metadata.filename` when streaming from stdin (`--snapshot -`).
+    #[arg(long, value_name = "LABEL")]
+    pub source_label: Option<String>,
 
     /// Path to a single standalone `.wasm` module to analyze.
     #[arg(long, value_name = "WASM_PATH")]
@@ -71,9 +88,9 @@ pub struct Cli {
 pub struct SnapshotMetadata {
     /// Base filename of the snapshot (no directory path).
     pub filename: String,
-    /// Compressed or raw file size in bytes.
+    /// Compressed or raw file size in bytes (or compressed bytes read when streaming stdin).
     pub file_bytes: u64,
-    /// Lowercase hex SHA-256 of the input snapshot file.
+    /// Lowercase hex SHA-256 of the input snapshot file (or streamed prefix when reading stdin).
     pub file_sha256: String,
     /// Verified snapshot header version (`8` for Spring v8).
     pub snapshot_version: u32,
@@ -246,45 +263,339 @@ fn hash_file_sha256(path: &Path) -> Result<(u64, String)> {
     Ok((total, hex::encode(hasher.finalize())))
 }
 
-/// Scans a Spring v8 portable snapshot file (`.bin`, `.gz`, or `.zst`) using `hyperion-snapshot`.
-pub fn scan_snapshot(path: &Path, stop_after_code: bool) -> Result<CensusReport> {
-    let started = Instant::now();
-    let (file_bytes, file_sha256) = hash_file_sha256(path)?;
-    let filename = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("snapshot")
-        .to_owned();
+/// Transparently tracks compressed bytes and SHA-256 while streaming stdin.
+struct StreamMeter {
+    bytes: u64,
+    hasher: Sha256,
+}
 
-    let mut stream = match SnapshotStream::open_path(path) {
-        Ok(s) => s,
-        Err(SnapshotError::UnsupportedVersion { found, reason }) => {
-            bail!(
-                "snapshot '{filename}' (bytes={file_bytes}, sha256={file_sha256}) has unsupported snapshot header version {found} ({reason}); Spring v8 is required"
-            );
+struct MeteredReader<R> {
+    inner: R,
+    meter: Arc<Mutex<StreamMeter>>,
+}
+
+impl<R: Read> Read for MeteredReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0
+            && let Ok(mut m) = self.meter.lock()
+        {
+            m.bytes += n as u64;
+            m.hasher.update(&buf[..n]);
         }
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!(
-                    "failed to open Spring v8 snapshot '{filename}' (bytes={file_bytes}, sha256={file_sha256})"
-                )
-            });
+        Ok(n)
+    }
+}
+
+fn read_prefix(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
+    }
+    Ok(total)
+}
+
+fn parse_tar_octal(field: &[u8]) -> Result<u64> {
+    let trimmed = field
+        .iter()
+        .copied()
+        .take_while(|&b| b != 0 && b != b' ')
+        .collect::<Vec<u8>>();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let s = std::str::from_utf8(&trimmed).context("non-UTF-8 tar octal size")?;
+    u64::from_str_radix(s.trim(), 8).with_context(|| format!("invalid tar octal size '{s}'"))
+}
+
+/// Auto-detects compression (`.bin`, `.gz`, `.zst`) and transparently unwraps a
+/// POSIX `ustar` tar archive (`.tar.gz`, `.tgz`, `.tar.zst`) to its inner `snapshot*.bin`
+/// stream without writing any unpacked file to disk.
+fn open_decompressed_snapshot_reader<'a, R: Read + 'a>(mut raw: R) -> Result<Box<dyn Read + 'a>> {
+    let mut magic = [0u8; 4];
+    let n = read_prefix(&mut raw, &mut magic).context("failed peeking snapshot magic bytes")?;
+    let chained = Cursor::new(magic[..n].to_vec()).chain(raw);
+    let buffered = BufReader::with_capacity(IO_BUF_LEN, chained);
+
+    let mut decomp: Box<dyn Read + 'a> = if n >= 4 && magic[..4] == ZSTD_MAGIC {
+        let dec = StreamingDecoder::new(buffered)
+            .map_err(|e| anyhow::anyhow!("zstd decoder init failed: {e}"))?;
+        Box::new(BufReader::with_capacity(IO_BUF_LEN, dec))
+    } else if n >= 2 && magic[..2] == GZIP_MAGIC {
+        Box::new(BufReader::with_capacity(
+            IO_BUF_LEN,
+            GzDecoder::new(buffered),
+        ))
+    } else {
+        Box::new(buffered)
     };
 
+    // Sniff decompressed stream: raw Antelope snapshot magic vs. POSIX tar archive.
+    let mut inner_magic = [0u8; 4];
+    let m = read_prefix(&mut decomp, &mut inner_magic)
+        .context("failed peeking decompressed snapshot magic")?;
+    if m == 4 && u32::from_le_bytes(inner_magic) == MAGIC {
+        return Ok(Box::new(Cursor::new(inner_magic.to_vec()).chain(decomp)));
+    }
+
+    // Check if the decompressed payload is a POSIX `ustar` tar archive wrapping a `.bin`.
+    let mut hdr = [0u8; 512];
+    hdr[..m].copy_from_slice(&inner_magic[..m]);
+    let rest =
+        read_prefix(&mut decomp, &mut hdr[m..]).context("failed reading candidate tar header")?;
+    if m + rest < 512 || &hdr[257..262] != b"ustar" {
+        return Ok(Box::new(
+            Cursor::new(hdr[..m + rest].to_vec()).chain(decomp),
+        ));
+    }
+
+    // Walk tar headers until we reach the first regular file entry (typeflag '0' or '\0').
+    let mut current_hdr = hdr;
+    loop {
+        if current_hdr.iter().all(|&b| b == 0) {
+            bail!("tar archive ended before finding an inner snapshot .bin file");
+        }
+        let size = parse_tar_octal(&current_hdr[124..136])?;
+        let typeflag = current_hdr[156];
+        if typeflag == b'0' || typeflag == 0 {
+            return Ok(Box::new(decomp.take(size)));
+        }
+        // Skip non-regular entries (directories, PAX 'x'/'g', GNU longname 'L') padded to 512B.
+        let padded = size.div_ceil(512) * 512;
+        let mut to_skip = padded;
+        let mut scratch = [0u8; SKIP_BUF_LEN];
+        while to_skip > 0 {
+            let chunk = usize::try_from(to_skip.min(SKIP_BUF_LEN as u64)).unwrap_or(SKIP_BUF_LEN);
+            decomp
+                .read_exact(&mut scratch[..chunk])
+                .context("failed skipping tar metadata entry")?;
+            to_skip -= chunk as u64;
+        }
+        decomp
+            .read_exact(&mut current_hdr)
+            .context("failed reading next tar header")?;
+    }
+}
+
+struct StreamingSectionHeader {
+    name: String,
+    kind: Option<SnapshotSection>,
+    rows: u64,
+    payload_len: u64,
+}
+
+/// Zero-section-buffer row-streaming Spring v8 snapshot reader so multi-million-account
+/// mainnet snapshots (`account_metadata_object`, `code_object`) scan in bounded RAM.
+struct StreamingV8Reader<'a> {
+    reader: Box<dyn Read + 'a>,
+    eof: bool,
+    skip_buf: Vec<u8>,
+}
+
+impl<'a> StreamingV8Reader<'a> {
+    fn open(reader: Box<dyn Read + 'a>, filename: &str) -> Result<Self> {
+        let mut this = Self {
+            reader,
+            eof: false,
+            skip_buf: vec![0u8; SKIP_BUF_LEN],
+        };
+
+        let magic = this.read_u32_exact("snapshot magic")?;
+        if magic != MAGIC {
+            bail!("invalid snapshot magic 0x{magic:08x} in '{filename}' (expected 0x{MAGIC:08x})");
+        }
+        let file_fmt = this.read_u32_exact("file format version")?;
+        if file_fmt != FILE_FORMAT_VERSION {
+            bail!(
+                "unsupported snapshot file format version {file_fmt} in '{filename}' (expected {FILE_FORMAT_VERSION})"
+            );
+        }
+
+        let header = this
+            .next_section()?
+            .ok_or_else(|| anyhow::anyhow!("missing chain_snapshot_header in '{filename}'"))?;
+        if header.kind != Some(SnapshotSection::ChainSnapshotHeader) {
+            bail!(
+                "expected first section chain_snapshot_header in '{filename}', found '{}'",
+                header.name
+            );
+        }
+        let payload = this.read_bounded_bytes(header.payload_len, 64, &header.name)?;
+        let mut br = BinReader::new(&payload);
+        let snap_hdr = ChainSnapshotHeader::decode(&mut br)
+            .map_err(|e| anyhow::anyhow!("failed decoding chain_snapshot_header: {e}"))?;
+        if let Err(err) = SnapshotVersion::from_u32(snap_hdr.version) {
+            bail!(
+                "snapshot '{filename}' has unsupported snapshot header version {} ({err}); Spring v8 is required",
+                snap_hdr.version
+            );
+        }
+        Ok(this)
+    }
+
+    fn next_section(&mut self) -> Result<Option<StreamingSectionHeader>> {
+        if self.eof {
+            return Ok(None);
+        }
+        let size = self.read_u64_exact("section size")?;
+        if size == u64::MAX {
+            self.eof = true;
+            return Ok(None);
+        }
+        if size < 8 {
+            bail!("malformed snapshot section size {size} < 8");
+        }
+        let rows = self.read_u64_exact("section rows")?;
+        let name = self.read_cstr(size - 8)?;
+        let header_bytes = 8u64 + name.len() as u64 + 1;
+        if size < header_bytes {
+            bail!("section '{name}' size {size} < header {header_bytes}");
+        }
+        let payload_len = size - header_bytes;
+        let kind = SnapshotSection::from_section_name(&name);
+        Ok(Some(StreamingSectionHeader {
+            name,
+            kind,
+            rows,
+            payload_len,
+        }))
+    }
+
+    fn skip_bytes(&mut self, mut len: u64, ctx: &str) -> Result<()> {
+        while len > 0 {
+            let chunk =
+                usize::try_from(len.min(self.skip_buf.len() as u64)).unwrap_or(SKIP_BUF_LEN);
+            self.reader
+                .read_exact(&mut self.skip_buf[..chunk])
+                .with_context(|| format!("failed skipping {ctx}"))?;
+            len -= chunk as u64;
+        }
+        Ok(())
+    }
+
+    fn read_bounded_bytes(&mut self, len: u64, max: usize, ctx: &str) -> Result<Vec<u8>> {
+        let len_usize = usize::try_from(len)
+            .with_context(|| format!("section '{ctx}' length {len} overflows usize"))?;
+        if len_usize > max {
+            bail!("section '{ctx}' length {len_usize} exceeds bound {max}");
+        }
+        let mut buf = vec![0u8; len_usize];
+        self.reader
+            .read_exact(&mut buf)
+            .with_context(|| format!("failed reading section '{ctx}'"))?;
+        Ok(buf)
+    }
+
+    fn read_u8_exact(&mut self, ctx: &str) -> Result<u8> {
+        let mut b = [0u8; 1];
+        self.reader
+            .read_exact(&mut b)
+            .with_context(|| format!("failed reading {ctx}"))?;
+        Ok(b[0])
+    }
+
+    fn read_u32_exact(&mut self, ctx: &str) -> Result<u32> {
+        let mut b = [0u8; 4];
+        self.reader
+            .read_exact(&mut b)
+            .with_context(|| format!("failed reading {ctx}"))?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn read_u64_exact(&mut self, ctx: &str) -> Result<u64> {
+        let mut b = [0u8; 8];
+        self.reader
+            .read_exact(&mut b)
+            .with_context(|| format!("failed reading {ctx}"))?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn read_array<const N: usize>(&mut self, ctx: &str) -> Result<[u8; N]> {
+        let mut b = [0u8; N];
+        self.reader
+            .read_exact(&mut b)
+            .with_context(|| format!("failed reading {ctx}"))?;
+        Ok(b)
+    }
+
+    fn read_varuint32(&mut self, ctx: &str) -> Result<(u32, u64)> {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        let mut consumed = 0u64;
+        loop {
+            let byte = self.read_u8_exact(ctx)?;
+            consumed += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                let v = u32::try_from(value)
+                    .map_err(|_| anyhow::anyhow!("varuint32 overflow in {ctx}"))?;
+                return Ok((v, consumed));
+            }
+            shift += 7;
+            if shift >= 35 {
+                bail!("varuint32 exceeded 5 bytes in {ctx}");
+            }
+        }
+    }
+
+    fn read_cstr(&mut self, max_bytes: u64) -> Result<String> {
+        let mut bytes = Vec::with_capacity(64);
+        let mut read = 0u64;
+        loop {
+            if read >= max_bytes {
+                bail!("unterminated section name exceeded section size");
+            }
+            let b = self.read_u8_exact("section name")?;
+            read += 1;
+            if b == 0 {
+                break;
+            }
+            bytes.push(b);
+        }
+        String::from_utf8(bytes).context("section name is not valid UTF-8")
+    }
+}
+
+/// Scans a Spring v8 portable snapshot from any `Read` stream (`.bin`, `.gz`, `.zst`, `.tar.gz`, `.tar.zst`).
+fn scan_snapshot_reader<'a, R: Read + 'a>(
+    raw_reader: R,
+    filename: String,
+    initial_file_bytes: Option<(u64, String)>,
+    stop_after_code: bool,
+) -> Result<CensusReport> {
+    let started = Instant::now();
+    let meter = Arc::new(Mutex::new(StreamMeter {
+        bytes: 0,
+        hasher: Sha256::new(),
+    }));
+    let metered = MeteredReader {
+        inner: raw_reader,
+        meter: Arc::clone(&meter),
+    };
+    let decomp = open_decompressed_snapshot_reader(metered)?;
+    let mut stream = StreamingV8Reader::open(decomp, &filename)?;
+
     let mut meta = SnapshotMetadata {
-        filename,
-        file_bytes,
-        file_sha256,
+        filename: filename.clone(),
+        file_bytes: initial_file_bytes.as_ref().map_or(0, |(b, _)| *b),
+        file_sha256: initial_file_bytes
+            .as_ref()
+            .map_or_else(String::new, |(_, h)| h.clone()),
         snapshot_version: ExpectedVersion::V8.as_u32(),
         ..SnapshotMetadata::default()
     };
 
     let mut code_accounts: HashMap<([u8; 32], u8, u8), Vec<String>> = HashMap::new();
     let mut acc = CensusAccumulator::default();
+    let mut wasm_scratch: Vec<u8> = Vec::with_capacity(256 * 1024);
 
     while let Some(header) = stream
-        .next_section_header()
+        .next_section()
         .context("failed reading next snapshot section header")?
     {
         meta.sections_seen.push(SectionInventoryRow {
@@ -296,9 +607,14 @@ pub fn scan_snapshot(path: &Path, stop_after_code: bool) -> Result<CensusReport>
 
         match header.kind {
             Some(SnapshotSection::BlockState) => {
-                let raw = stream.read_section_bytes(&header)?;
-                match decode_section_payload(&header, &raw) {
-                    Ok(SectionData::BlockState(bs)) => {
+                let raw = stream.read_bounded_bytes(
+                    header.payload_len,
+                    MAX_SIZE_OF_BYTE_ARRAYS,
+                    &header.name,
+                )?;
+                let mut br = BinReader::new(&raw);
+                match BlockStateDataV8::decode(&mut br) {
+                    Ok(bs) => {
                         meta.block_num = bs.block_num();
                         meta.consensus_mode = Some(match (&bs.savanna, &bs.legacy) {
                             (Some(_), Some(_)) => "transition".to_owned(),
@@ -306,8 +622,13 @@ pub fn scan_snapshot(path: &Path, stop_after_code: bool) -> Result<CensusReport>
                             (None, Some(_)) => "legacy".to_owned(),
                             (None, None) => "empty".to_owned(),
                         });
+                        if !br.is_empty() {
+                            meta.warnings.push(format!(
+                                "block_state had {} trailing fork bytes (non-fatal)",
+                                br.remaining()
+                            ));
+                        }
                     }
-                    Ok(_) => {}
                     Err(err) => {
                         meta.warnings
                             .push(format!("block_state decode warning (non-fatal): {err}"));
@@ -315,37 +636,58 @@ pub fn scan_snapshot(path: &Path, stop_after_code: bool) -> Result<CensusReport>
                 }
             }
             Some(SnapshotSection::AccountMetadata) => {
-                let raw = stream.read_section_bytes(&header)?;
-                match decode_section_payload(&header, &raw) {
-                    Ok(SectionData::AccountMetadata(rows)) => {
-                        for row in rows {
-                            if row.code_hash != [0u8; 32] {
-                                let acct = decode_antelope_name(row.name);
-                                let entry = code_accounts
-                                    .entry((row.code_hash, row.vm_type, row.vm_version))
-                                    .or_default();
-                                if entry.len() < 10 {
-                                    entry.push(acct);
-                                }
+                // Stream fixed 86-byte rows without buffering hundreds of MiB into RAM!
+                let expected = header.rows.saturating_mul(86);
+                if expected <= header.payload_len {
+                    for _ in 0..header.rows {
+                        let row = stream.read_array::<86>("account_metadata")?;
+                        let code_hash: [u8; 32] = row[40..72].try_into().expect("32 bytes");
+                        if code_hash != [0u8; 32] {
+                            let name_raw = u64::from_le_bytes(row[0..8].try_into().expect("8B"));
+                            let vm_type = row[84];
+                            let vm_version = row[85];
+                            let acct = decode_antelope_name(name_raw);
+                            let entry = code_accounts
+                                .entry((code_hash, vm_type, vm_version))
+                                .or_default();
+                            if entry.len() < 10 {
+                                entry.push(acct);
                             }
                         }
                     }
-                    Ok(_) => {}
-                    Err(err) => {
+                    let rem = header.payload_len - expected;
+                    if rem > 0 {
                         meta.warnings.push(format!(
-                            "account_metadata_object decode warning (non-fatal): {err}"
+                            "account_metadata_object had {rem} trailing bytes (non-fatal)"
                         ));
+                        stream.skip_bytes(rem, "account_metadata trailing")?;
                     }
+                } else {
+                    meta.warnings.push(format!(
+                        "account_metadata_object size {} < {}*86 (skipped)",
+                        header.payload_len, header.rows
+                    ));
+                    stream.skip_bytes(header.payload_len, &header.name)?;
                 }
             }
             Some(SnapshotSection::GlobalProperty) => {
-                let raw = stream.read_section_bytes(&header)?;
-                match decode_section_payload(&header, &raw) {
-                    Ok(SectionData::GlobalProperty(gp)) => {
+                let raw = stream.read_bounded_bytes(
+                    header.payload_len,
+                    MAX_SIZE_OF_BYTE_ARRAYS,
+                    &header.name,
+                )?;
+                let mut br = BinReader::new(&raw);
+                match GlobalPropertyRow::decode(&mut br) {
+                    Ok(gp) => {
                         meta.chain_id = Some(hex::encode(gp.chain_id));
                         meta.onchain_wasm_config = Some(gp.wasm_configuration);
+                        if !br.is_empty() {
+                            meta.warnings.push(format!(
+                                "global_property_object had {} trailing fork bytes (non-fatal)",
+                                br.remaining()
+                            ));
+                        }
                     }
-                    Ok(_) => {}
                     Err(err) => {
                         meta.warnings.push(format!(
                             "global_property_object decode warning (non-fatal): {err}"
@@ -354,9 +696,14 @@ pub fn scan_snapshot(path: &Path, stop_after_code: bool) -> Result<CensusReport>
                 }
             }
             Some(SnapshotSection::ProtocolState) => {
-                let raw = stream.read_section_bytes(&header)?;
-                match decode_section_payload(&header, &raw) {
-                    Ok(SectionData::ProtocolState(ps)) => {
+                let raw = stream.read_bounded_bytes(
+                    header.payload_len,
+                    MAX_SIZE_OF_BYTE_ARRAYS,
+                    &header.name,
+                )?;
+                let mut br = BinReader::new(&raw);
+                match ProtocolStateRow::decode(&mut br) {
+                    Ok(ps) => {
                         meta.onchain_whitelisted_intrinsics_count =
                             Some(ps.whitelisted_intrinsics.len() as u64);
                         let mut non_std: Vec<String> = ps
@@ -366,8 +713,13 @@ pub fn scan_snapshot(path: &Path, stop_after_code: bool) -> Result<CensusReport>
                             .collect();
                         non_std.sort();
                         meta.onchain_non_standard_whitelisted_intrinsics = non_std;
+                        if !br.is_empty() {
+                            meta.warnings.push(format!(
+                                "protocol_state_object had {} trailing fork bytes (non-fatal)",
+                                br.remaining()
+                            ));
+                        }
                     }
-                    Ok(_) => {}
                     Err(err) => {
                         meta.warnings.push(format!(
                             "protocol_state_object decode warning (non-fatal): {err}"
@@ -376,29 +728,55 @@ pub fn scan_snapshot(path: &Path, stop_after_code: bool) -> Result<CensusReport>
                 }
             }
             Some(SnapshotSection::Code) => {
-                let raw = stream.read_section_bytes(&header)?;
-                match decode_section_payload(&header, &raw) {
-                    Ok(SectionData::Code(rows)) => {
-                        for row in rows {
-                            let accounts = code_accounts
-                                .get(&(row.code_hash, row.vm_type, row.vm_version))
-                                .cloned()
-                                .unwrap_or_default();
-                            acc.analyze_module(&ModuleInput {
-                                code_hash: hex::encode(row.code_hash),
-                                accounts,
-                                code_ref_count: row.code_ref_count,
-                                first_block_used: row.first_block_used,
-                                vm_type: row.vm_type,
-                                vm_version: row.vm_version,
-                                wasm: &row.code,
-                            });
-                        }
+                // Stream code_object rows one by one (reusing wasm_scratch) so multi-thousand-contract
+                // mainnet snapshots never buffer a 1+ GiB Vec<CodeRow> in memory!
+                let mut consumed = 0u64;
+                for idx in 0..header.rows {
+                    let code_hash = stream.read_array::<32>("code_object.code_hash")?;
+                    consumed += 32;
+                    let (code_len_u32, vu_len) = stream.read_varuint32("code_object.code.len")?;
+                    consumed += vu_len;
+                    let code_len = code_len_u32 as usize;
+                    if code_len > MAX_SIZE_OF_BYTE_ARRAYS {
+                        bail!(
+                            "code_object[{idx}] code length {code_len} exceeds MAX_SIZE_OF_BYTE_ARRAYS"
+                        );
                     }
-                    Ok(_) => {}
-                    Err(err) => {
-                        return Err(err).context("failed to decode eosio::chain::code_object");
-                    }
+                    wasm_scratch.clear();
+                    wasm_scratch.resize(code_len, 0);
+                    stream
+                        .reader
+                        .read_exact(&mut wasm_scratch)
+                        .with_context(|| format!("failed reading code_object[{idx}] wasm bytes"))?;
+                    consumed += code_len as u64;
+
+                    let code_ref_count = stream.read_u64_exact("code_object.code_ref_count")?;
+                    let first_block_used = stream.read_u32_exact("code_object.first_block_used")?;
+                    let vm_type = stream.read_u8_exact("code_object.vm_type")?;
+                    let vm_version = stream.read_u8_exact("code_object.vm_version")?;
+                    consumed += 14;
+
+                    let accounts = code_accounts
+                        .get(&(code_hash, vm_type, vm_version))
+                        .cloned()
+                        .unwrap_or_default();
+                    acc.analyze_module(&ModuleInput {
+                        code_hash: hex::encode(code_hash),
+                        accounts,
+                        code_ref_count,
+                        first_block_used,
+                        vm_type,
+                        vm_version,
+                        wasm: &wasm_scratch,
+                    });
+                }
+                if consumed < header.payload_len {
+                    let rem = header.payload_len - consumed;
+                    meta.warnings.push(format!(
+                        "code_object had {rem} trailing bytes after {} rows",
+                        header.rows
+                    ));
+                    stream.skip_bytes(rem, "code_object trailing")?;
                 }
                 if stop_after_code {
                     break;
@@ -406,10 +784,17 @@ pub fn scan_snapshot(path: &Path, stop_after_code: bool) -> Result<CensusReport>
             }
             _ => {
                 stream
-                    .skip_section(&header)
+                    .skip_bytes(header.payload_len, &header.name)
                     .with_context(|| format!("failed skipping section '{}'", header.name))?;
             }
         }
+    }
+
+    if initial_file_bytes.is_none()
+        && let Ok(m) = meter.lock()
+    {
+        meta.file_bytes = m.bytes;
+        meta.file_sha256 = hex::encode(m.hasher.clone().finalize());
     }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -417,8 +802,30 @@ pub fn scan_snapshot(path: &Path, stop_after_code: bool) -> Result<CensusReport>
         acc,
         Some(meta),
         elapsed_ms,
-        "completed",
+        if stop_after_code {
+            "completed_stop_after_code"
+        } else {
+            "completed"
+        },
     ))
+}
+
+/// Scans a Spring v8 portable snapshot file (`.bin`, `.gz`, `.zst`, `.tar.gz`, `.tar.zst`).
+pub fn scan_snapshot(path: &Path, stop_after_code: bool) -> Result<CensusReport> {
+    let (file_bytes, file_sha256) = hash_file_sha256(path)?;
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("snapshot")
+        .to_owned();
+    let file = File::open(path)
+        .with_context(|| format!("failed to open snapshot '{}'", path.display()))?;
+    scan_snapshot_reader(
+        file,
+        filename,
+        Some((file_bytes, file_sha256)),
+        stop_after_code,
+    )
 }
 
 /// Scans one or more standalone `.wasm` files from disk (used for targeted tests and local corpora).
@@ -495,10 +902,19 @@ fn main() -> Result<()> {
     }
 
     if let Some(snapshot_path) = cli.snapshot {
-        if !snapshot_path.exists() {
-            bail!("snapshot file does not exist: {}", snapshot_path.display());
-        }
-        let report = scan_snapshot(&snapshot_path, cli.stop_after_code)?;
+        let report = if snapshot_path.as_os_str() == "-" {
+            let label = cli
+                .source_label
+                .unwrap_or_else(|| "stdin-snapshot".to_owned());
+            let stdin = io::stdin();
+            let lock = stdin.lock();
+            scan_snapshot_reader(lock, label, None, cli.stop_after_code)?
+        } else {
+            if !snapshot_path.exists() {
+                bail!("snapshot file does not exist: {}", snapshot_path.display());
+            }
+            scan_snapshot(&snapshot_path, cli.stop_after_code)?
+        };
         return emit_report(&report, cli.output.as_ref());
     }
 
@@ -520,16 +936,20 @@ fn main() -> Result<()> {
     }
 
     bail!(
-        "missing input: supply --snapshot <PATH>, --wasm <WASM_PATH>, --wasm-dir <DIR>, or --print-schema"
+        "missing input: supply --snapshot <PATH|->, --wasm <WASM_PATH>, --wasm-dir <DIR>, or --print-schema"
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
     use hyperion_snapshot::{
-        AccountMetadataRow, CodeRow, GlobalPropertyRow, ProtocolStateRow, SnapshotBuilder,
+        AccountMetadataRow, CodeRow, GlobalPropertyRow, ProtocolStateRow, SectionData,
+        SnapshotBuilder,
     };
+    use std::io::Write;
 
     #[test]
     fn cli_parses_snapshot_and_output_flags() {
@@ -572,8 +992,31 @@ mod tests {
         assert_eq!(parsed.target_section, "eosio::chain::code_object");
     }
 
+    fn build_posix_tar_entry(name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut hdr = [0u8; 512];
+        hdr[..name.len()].copy_from_slice(name.as_bytes());
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        let size_octal = format!("{:011o}\0", payload.len());
+        hdr[124..136].copy_from_slice(size_octal.as_bytes());
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        hdr[148..156].copy_from_slice(b"        ");
+        let csum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        let csum_octal = format!("{csum:06o}\0 ");
+        hdr[148..156].copy_from_slice(csum_octal.as_bytes());
+
+        let mut tar = Vec::with_capacity(512 + payload.len() + 1024);
+        tar.extend_from_slice(&hdr);
+        tar.extend_from_slice(payload);
+        let pad = (512 - (payload.len() % 512)) % 512;
+        tar.resize(tar.len() + pad, 0);
+        tar.resize(tar.len() + 1024, 0); // EOF blocks
+        tar
+    }
+
     #[test]
-    fn scans_synthetic_v8_snapshot_and_rejects_v7() {
+    fn scans_synthetic_v8_snapshot_raw_zst_and_targz_and_rejects_v7() {
         // Spring's verbatim `varuint_memory_flags` WASM fixture
         let relax_wasm: Vec<u8> = vec![
             0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x03, 0x7e,
@@ -619,6 +1062,7 @@ mod tests {
         }]));
         let bytes = builder.finish();
 
+        // 1. Raw .bin file
         let tmp = std::env::temp_dir().join("bytecode_census_synthetic_v8.bin");
         fs::write(&tmp, &bytes).expect("write v8 snapshot");
         let report = scan_snapshot(&tmp, false).expect("scan v8 snapshot");
@@ -633,6 +1077,14 @@ mod tests {
             report.parser_relaxations.fixed_by_relaxation_normalization,
             1
         );
+        assert_eq!(
+            report
+                .parser_relaxations
+                .relaxation_samples
+                .get("allow_u32_limit_flags")
+                .map(Vec::len),
+            Some(1)
+        );
         let meta = report.snapshot_metadata.expect("snapshot metadata present");
         assert_eq!(meta.snapshot_version, 8);
         assert_eq!(meta.chain_id.as_deref(), Some("11".repeat(32).as_str()));
@@ -641,7 +1093,29 @@ mod tests {
             vec!["custom_op".to_owned()]
         );
 
-        // Verify v7 snapshot is rejected cleanly.
+        // 2. Streaming .bin.zst from reader (stdin-equivalent)
+        let zst = ruzstd::encoding::compress_to_vec(
+            bytes.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        let zst_report =
+            scan_snapshot_reader(Cursor::new(zst), "sample.bin.zst".to_owned(), None, true)
+                .expect("scan zst stream");
+        assert_eq!(zst_report.total_contracts, 1);
+        assert_eq!(zst_report.parser_relaxations.allow_u32_limit_flags, 1);
+
+        // 3. Streaming .tar.gz wrapping snapshot-sample.bin (zero disk unpack!)
+        let tar = build_posix_tar_entry("snapshot-sample.bin", &bytes);
+        let mut gz_enc = GzEncoder::new(Vec::new(), Compression::fast());
+        gz_enc.write_all(&tar).unwrap();
+        let targz = gz_enc.finish().unwrap();
+        let targz_report =
+            scan_snapshot_reader(Cursor::new(targz), "sample.tar.gz".to_owned(), None, true)
+                .expect("scan tar.gz stream");
+        assert_eq!(targz_report.total_contracts, 1);
+        assert_eq!(targz_report.parser_relaxations.allow_u32_limit_flags, 1);
+
+        // 4. Verify v7 snapshot is rejected cleanly.
         let v7_bytes = SnapshotBuilder::with_version(7).finish();
         let tmp_v7 = std::env::temp_dir().join("bytecode_census_synthetic_v7.bin");
         fs::write(&tmp_v7, &v7_bytes).expect("write v7 snapshot");

@@ -42,6 +42,9 @@ pub struct ParserRelaxationCounts {
     pub post_mvp_opcode_histogram: BTreeMap<String, u64>,
     /// Sample of modules failing strict MVP+mutable-global validation (up to 25).
     pub validation_failure_samples: Vec<ValidationFailureSample>,
+    /// Up to 25 sample `code_hash (accounts)` entries per triggered relaxation kind.
+    #[serde(default)]
+    pub relaxation_samples: BTreeMap<String, Vec<String>>,
 }
 
 /// Detail record for a module that failed `wasmparser` MVP+`mutable-global` validation.
@@ -288,17 +291,57 @@ impl CensusAccumulator {
 
         // 1. Raw byte-level relaxation scan + optional MVP normalization.
         let relax = scan_raw_relaxations(input.wasm);
+        let sample_tag = || {
+            let accts = if sample_accounts.is_empty() {
+                "-".to_owned()
+            } else {
+                sample_accounts.join(",")
+            };
+            format!("{} ({accts})", input.code_hash)
+        };
         if relax.allow_u32_limits_flags {
             self.parser_relaxations.allow_u32_limit_flags += 1;
+            let entry = self
+                .parser_relaxations
+                .relaxation_samples
+                .entry("allow_u32_limit_flags".to_owned())
+                .or_default();
+            if entry.len() < 25 {
+                entry.push(sample_tag());
+            }
         }
         if relax.allow_invalid_empty_local_set {
             self.parser_relaxations.allow_empty_local_set += 1;
+            let entry = self
+                .parser_relaxations
+                .relaxation_samples
+                .entry("allow_empty_local_set".to_owned())
+                .or_default();
+            if entry.len() < 25 {
+                entry.push(sample_tag());
+            }
         }
         if relax.allow_zero_blocktype {
             self.parser_relaxations.allow_zero_block_type += 1;
+            let entry = self
+                .parser_relaxations
+                .relaxation_samples
+                .entry("allow_zero_block_type".to_owned())
+                .or_default();
+            if entry.len() < 25 {
+                entry.push(sample_tag());
+            }
         }
         if relax.allow_code_after_function_end {
             self.parser_relaxations.allow_code_after_function_end += 1;
+            let entry = self
+                .parser_relaxations
+                .relaxation_samples
+                .entry("allow_code_after_function_end".to_owned())
+                .or_default();
+            if entry.len() < 25 {
+                entry.push(sample_tag());
+            }
         }
 
         // 2. Strict MVP (`WasmFeatures::MVP`, mutable-global OFF) vs.

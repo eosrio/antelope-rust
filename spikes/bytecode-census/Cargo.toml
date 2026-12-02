@@ -13,8 +13,10 @@ description = "Phase 0 Spike 1: Antelope mainnet/testnet deployed WASM bytecode 
 antelope-snapshot.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+flate2 = "1"
 hex.workspace = true
 hyperion-snapshot = { git = "https://github.com/eosrio/hyperion-tools", rev = "e414b60b42e29a874373672b313e77a744424644" }
+ruzstd = "0.9.1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
