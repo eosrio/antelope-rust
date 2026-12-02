@@ -14,7 +14,7 @@ antelope-snapshot.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 hex.workspace = true
-hyperion-snapshot = { git = "https://github.com/eosrio/hyperion-tools", rev = "48d46bfbc59e8044bfa516e5fa17984df760cf29" }
+hyperion-snapshot = { git = "https://github.com/eosrio/hyperion-tools", rev = "e414b60b42e29a874373672b313e77a744424644" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

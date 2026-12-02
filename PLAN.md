@@ -67,9 +67,9 @@ The C++ node is over 100,000 lines in the components listed below, without its s
 | Workspace of 14 crates | 11,700 | The five layers and the harness as crates: interfaces, chain-spec files for four chains, a provenance file, a dependency licence check. Mostly stubs. The soft-float library (3,600 lines) and the host function registry are the parts with substance |
 | Four experiment programs | 12,200 | Bytecode census, Winch probe, soft-float benchmark, storage benchmark |
 | rs-abieos, commit `ae1249cc` |  | An MIT licence file. Block interval and epoch, key prefixes and strict decoding become options instead of constants |
-| hyperion-tools, commit `48d46bfb` |  | A standalone snapshot crate that reads all 25 sections of the current snapshot format and rejects older formats. State history in its current version, with finality data and all 19 delta tables. Savanna block extensions decoded |
+| hyperion-tools, commits `48d46bfb`, `e414b60b` |  | A standalone snapshot crate that reads all 25 sections of the current snapshot format and rejects older formats, with `ruzstd` raised to 0.9.1. State history in its current version, with finality data and all 19 delta tables. Savanna block extensions decoded |
 
-The workspace's 108 tests pass, and its format, lint and licence checks are clean. The licence check carries one recorded exception: the snapshot crate still pins a zstd decoder with an open advisory (RUSTSEC-2026-0344, a decompression bomb). The decoder is to be raised to 0.9.1 or later upstream before any snapshot from an untrusted source is read.
+The workspace's 108 tests pass, and its format, lint, licence and advisory checks are clean with zero recorded exceptions (hyperion-tools commit `e414b60b` raised the zstd decoder to 0.9.1, clearing RUSTSEC-2026-0344).
 
 ## What must match exactly
 
@@ -387,7 +387,7 @@ The review proposes numbers for these gates: 10 million replayed blocks for phas
 
 | Package | Work | Pass criterion | Status |
 | --- | --- | --- | --- |
-| Licence and upstream hygiene | Pin the reference tree to Spring main at a named commit. List the fixes that actively maintained forks carry and main lacks. Ask the licensor to confirm MIT in writing. Add a licence file to rs-abieos. Put the C++ runner in its own repository. Mirror the corpus | The dependency licence check is clean; the C++ runner works as a separate process; corpus checksums verify | Partly. The licence check is clean with one recorded exception, and rs-abieos has its licence file. No written confirmation, no C++ runner and no mirrored corpus yet |
+| Licence and upstream hygiene | Pin the reference tree to Spring main at a named commit. List the fixes that actively maintained forks carry and main lacks. Ask the licensor to confirm MIT in writing. Add a licence file to rs-abieos. Put the C++ runner in its own repository. Mirror the corpus | The dependency licence check is clean; the C++ runner works as a separate process; corpus checksums verify | Partly. The dependency licence and advisory checks are clean with zero exceptions, and rs-abieos has its licence file. No written confirmation, no C++ runner and no mirrored corpus yet |
 | Bytecode census | Scan every contract in current snapshots of several chains | Report published: use of the parser relaxations, float density, memory.grow | Done for three testnets. Mainnets open |
 | Winch epochs and native stack | The two engine tests from the runtime experiments, on x86-64 and aarch64 | Interrupts arrive on time on both; no stack overflow at the legal maximum | Met on x86-64 (Linux, Windows) and aarch64 (macOS). Linux on aarch64 not run |
 | Soft floats | The Rust port, and the measurement of soft floats inside the module against host calls | No bit differences over TestFloat and differential fuzzing; the placement is chosen from the measurement | Placement chosen. Bit-exactness against the C library not yet tested |
@@ -440,7 +440,6 @@ The census read snapshots of the Telos, XPR and Ultra testnets taken that day. I
 - Storage on a replayed workload at mainnet size, on server hardware.
 - The interpreter fallback for shrinking memory.
 - The licensor's written confirmation, and a corpus recorded with finality data and mirrored.
-- The zstd decoder upgrade upstream.
 - Sign-off of the interfaces by people.
 
 ## Working with many agents
@@ -643,4 +642,4 @@ Added with the runtime strategy feedback: [Copy-and-patch compilation](https://a
 
 Added with the first review. In Spring main: unittests/wasm\_tests.cpp (negative\_memory\_grow), unittests/wasm\_config\_tests.cpp (call depth), libraries/chain/wasm\_interface.cpp, libraries/state\_history/create\_deltas.cpp, block\_header.hpp, finalizer.cpp, and the eos-vm licence file. On the web: [PEP 836](https://peps.python.org/pep-0836/), [wasmi releases](https://github.com/wasmi-labs/wasmi/releases), the [Singlepass licence](https://raw.githubusercontent.com/wasmerio/wasmer/main/lib/compiler-singlepass/LICENSE), [Wasmtime security advisories](https://github.com/bytecodealliance/wasmtime/security/advisories) (both 2026 batches), [N-version programming with coding agents](https://arxiv.org/abs/2606.20158), [teloszero-core](https://github.com/telosnetwork/teloszero-core). Public chain APIs were read for head-to-irreversible distance. The review itself is a set of files kept with the project.
 
-Added with Phase 0. In the project repository, under docs/research: the reports of the four experiments, a briefing that summarises them, and the threshold-signing study. Upstream commits: rs-abieos `ae1249cc`, hyperion-tools `48d46bfb`. On the web: [near/mpc](https://github.com/near/mpc), [redb](https://crates.io/crates/redb), [libmdbx](https://crates.io/crates/libmdbx).
+Added with Phase 0. In the project repository, under docs/research: the reports of the four experiments, a briefing that summarises them, and the threshold-signing study. Upstream commits: rs-abieos `ae1249cc`, hyperion-tools `48d46bfb` and `e414b60b`. On the web: [near/mpc](https://github.com/near/mpc), [redb](https://crates.io/crates/redb), [libmdbx](https://crates.io/crates/libmdbx).

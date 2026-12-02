@@ -8,9 +8,7 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-    { id = "RUSTSEC-2026-0344", reason = "Temporary Phase 0 ignore: hyperion-snapshot (eosrio/hyperion-tools@48d46bfb) pins ruzstd 0.7.x; DoS/OOM decompression bomb only (no memory corruption) and Phase 0 spikes only read trusted local snapshots. Tracked in docs/UPSTREAM-BACKLOG.md to bump ruzstd >= 0.9.1 upstream." },
-]
+ignore = []
 
 [licenses]
 version = 2
