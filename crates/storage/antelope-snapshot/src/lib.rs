@@ -15,6 +15,7 @@
 pub mod comparator;
 pub mod digest;
 pub mod stream;
+pub mod writer;
 
 use antelope_state::ChainbaseTable;
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,11 @@ pub use comparator::{
     V8SnapshotComparator, compare_snapshots, summarize_snapshot,
 };
 pub use stream::{OwnedSnapshotSource, SnapshotSource};
+pub use writer::{
+    RoundTripOptions, RoundTripReport, SectionRoundTripResult, SeekableSectionWriter,
+    SeekableSnapshotWriter, SnapshotWriteSummary, SnapshotWriter, StreamingSectionWriter,
+    roundtrip_snapshot, roundtrip_snapshot_to_writer,
+};
 
 /// Error returned when parsing, validating, or comparing portable snapshots.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

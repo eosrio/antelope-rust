@@ -10,7 +10,13 @@ use std::io::{self, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
-use hyperion_snapshot::types::ChainSnapshotHeader;
+use hyperion_snapshot::types::{
+    AccountMetadataRow, AccountRamCorrectionRow, AccountRow, Authority, BlockSummaryRow,
+    ChainSnapshotHeader, CodeRow, GeneratedTransactionRow, Index64Row, Index128Row, Index256Row,
+    IndexDoubleRow, IndexLongDoubleRow, KeyValueRow, KeyWeight, PermissionLevel,
+    PermissionLevelWeight, PermissionLinkRow, PermissionRow, PublicKey, ResourceLimitsRow,
+    ResourceUsageRow, TableIdRow, TransactionRow, UsageAccumulator, WaitWeight,
+};
 use hyperion_snapshot::{BinReader, FILE_FORMAT_VERSION, MAGIC, MAX_SIZE_OF_BYTE_ARRAYS};
 use ruzstd::decoding::StreamingDecoder;
 use sha2::{Digest, Sha256};
@@ -349,6 +355,21 @@ impl<'a> SnapshotFrameReader<'a> {
             reader: &mut self.reader,
             section_name: &frame.name,
             remaining: frame.payload_len,
+            section_hasher: None,
+        }
+    }
+
+    /// Returns a strictly bounded [`SectionStream`] that also computes a streaming
+    /// `SHA-256` digest of all input payload bytes read from this section.
+    pub fn section_stream_hashed<'b>(
+        &'b mut self,
+        frame: &'b SectionFrame,
+    ) -> SectionStream<'b, 'a> {
+        SectionStream {
+            reader: &mut self.reader,
+            section_name: &frame.name,
+            remaining: frame.payload_len,
+            section_hasher: Some(Sha256::new()),
         }
     }
 
@@ -405,6 +426,7 @@ pub struct SectionStream<'b, 'a> {
     reader: &'b mut StreamReader<'a>,
     section_name: &'b str,
     remaining: u64,
+    section_hasher: Option<Sha256>,
 }
 
 impl SectionStream<'_, '_> {
@@ -412,6 +434,13 @@ impl SectionStream<'_, '_> {
     #[must_use]
     pub const fn remaining(&self) -> u64 {
         self.remaining
+    }
+
+    /// Consumes this stream and returns its per-section input `SHA-256` digest when opened
+    /// via [`SnapshotFrameReader::section_stream_hashed`].
+    #[must_use]
+    pub fn finish_section_hash(self) -> Option<[u8; 32]> {
+        self.section_hasher.map(|h| h.finalize().into())
     }
 
     /// Reads exactly `buf.len()` bytes from this section.
@@ -430,6 +459,9 @@ impl SectionStream<'_, '_> {
             .read_exact(buf)
             .map_err(|e| SnapshotError::Io(format!("{}:{ctx}: {e}", self.section_name)))?;
         self.remaining -= need;
+        if let Some(h) = self.section_hasher.as_mut() {
+            h.update(buf);
+        }
         Ok(())
     }
 
@@ -626,5 +658,307 @@ impl SectionStream<'_, '_> {
             self.read_exact(&mut scratch[..n], "skip section")?;
         }
         Ok(())
+    }
+
+    /// Streams all remaining bytes into `sink` in fixed 64 KiB chunks (used strictly for
+    /// fork-specific unknown sections and trailing fork extension bytes).
+    pub fn copy_remaining_to(
+        &mut self,
+        mut on_chunk: impl FnMut(&[u8]) -> Result<(), SnapshotError>,
+    ) -> Result<u64, SnapshotError> {
+        let total = self.remaining;
+        let mut scratch = [0u8; CHUNK_SCRATCH_LEN];
+        while self.remaining > 0 {
+            let n = usize::try_from(self.remaining.min(CHUNK_SCRATCH_LEN as u64))
+                .unwrap_or(CHUNK_SCRATCH_LEN);
+            self.read_exact(&mut scratch[..n], "copy remaining section")?;
+            on_chunk(&scratch[..n])?;
+        }
+        Ok(total)
+    }
+
+    /// Reads a little-endian `u128`.
+    pub fn read_u128(&mut self, ctx: &'static str) -> Result<u128, SnapshotError> {
+        Ok(u128::from_le_bytes(self.read_array::<16>(ctx)?))
+    }
+
+    /// Reads a length-prefixed byte vector bounded by `MAX_SIZE_OF_BYTE_ARRAYS`.
+    pub fn read_bytes(&mut self, ctx: &'static str) -> Result<Vec<u8>, SnapshotError> {
+        let mut buf = Vec::new();
+        self.read_bytes_into(&mut buf, ctx)?;
+        Ok(buf)
+    }
+
+    /// Reads a length-prefixed UTF-8 string bounded by `MAX_SIZE_OF_BYTE_ARRAYS`.
+    pub fn read_string(&mut self, ctx: &'static str) -> Result<String, SnapshotError> {
+        let bytes = self.read_bytes(ctx)?;
+        String::from_utf8(bytes).map_err(|_| SnapshotError::MalformedSection {
+            section: self.section_name.to_owned(),
+            detail: format!("invalid UTF-8 in {ctx}"),
+        })
+    }
+
+    /// Decodes one typed [`AccountRow`] directly from the stream.
+    pub fn read_account_row(&mut self) -> Result<AccountRow, SnapshotError> {
+        Ok(AccountRow {
+            name: self.read_u64("account.name")?,
+            creation_date: self.read_u32("account.creation_date")?,
+            abi: self.read_bytes("account.abi")?,
+        })
+    }
+
+    /// Decodes one typed [`AccountMetadataRow`] directly from the stream.
+    pub fn read_account_metadata_row(&mut self) -> Result<AccountMetadataRow, SnapshotError> {
+        Ok(AccountMetadataRow {
+            name: self.read_u64("account_metadata.name")?,
+            recv_sequence: self.read_u64("account_metadata.recv_sequence")?,
+            auth_sequence: self.read_u64("account_metadata.auth_sequence")?,
+            code_sequence: self.read_u64("account_metadata.code_sequence")?,
+            abi_sequence: self.read_u64("account_metadata.abi_sequence")?,
+            code_hash: self.read_array::<32>("account_metadata.code_hash")?,
+            last_code_update: self.read_i64("account_metadata.last_code_update")?,
+            flags: self.read_u32("account_metadata.flags")?,
+            vm_type: self.read_u8("account_metadata.vm_type")?,
+            vm_version: self.read_u8("account_metadata.vm_version")?,
+        })
+    }
+
+    /// Decodes one typed [`AccountRamCorrectionRow`] directly from the stream.
+    pub fn read_account_ram_correction_row(
+        &mut self,
+    ) -> Result<AccountRamCorrectionRow, SnapshotError> {
+        Ok(AccountRamCorrectionRow {
+            name: self.read_u64("account_ram_correction.name")?,
+            ram_correction: self.read_u64("account_ram_correction.ram_correction")?,
+        })
+    }
+
+    /// Decodes one typed [`BlockSummaryRow`] directly from the stream.
+    pub fn read_block_summary_row(&mut self) -> Result<BlockSummaryRow, SnapshotError> {
+        Ok(BlockSummaryRow {
+            block_id: self.read_array::<32>("block_summary.block_id")?,
+        })
+    }
+
+    /// Decodes one typed [`TransactionRow`] directly from the stream.
+    pub fn read_transaction_row(&mut self) -> Result<TransactionRow, SnapshotError> {
+        Ok(TransactionRow {
+            expiration: self.read_u32("transaction_object.expiration")?,
+            trx_id: self.read_array::<32>("transaction_object.trx_id")?,
+        })
+    }
+
+    /// Decodes one typed [`GeneratedTransactionRow`] directly from the stream.
+    pub fn read_generated_transaction_row(
+        &mut self,
+    ) -> Result<GeneratedTransactionRow, SnapshotError> {
+        Ok(GeneratedTransactionRow {
+            trx_id: self.read_array::<32>("generated_transaction.trx_id")?,
+            sender: self.read_u64("generated_transaction.sender")?,
+            sender_id: self.read_u128("generated_transaction.sender_id")?,
+            payer: self.read_u64("generated_transaction.payer")?,
+            delay_until: self.read_i64("generated_transaction.delay_until")?,
+            expiration: self.read_i64("generated_transaction.expiration")?,
+            published: self.read_i64("generated_transaction.published")?,
+            packed_trx: self.read_bytes("generated_transaction.packed_trx")?,
+        })
+    }
+
+    /// Decodes one typed [`TableIdRow`] directly from the stream.
+    pub fn read_table_id_row(&mut self) -> Result<TableIdRow, SnapshotError> {
+        Ok(TableIdRow {
+            code: self.read_u64("table_id.code")?,
+            scope: self.read_u64("table_id.scope")?,
+            table: self.read_u64("table_id.table")?,
+            payer: self.read_u64("table_id.payer")?,
+            count: self.read_u32("table_id.count")?,
+        })
+    }
+
+    /// Decodes one typed [`CodeRow`] directly from the stream.
+    pub fn read_code_row(&mut self) -> Result<CodeRow, SnapshotError> {
+        Ok(CodeRow {
+            code_hash: self.read_array::<32>("code_object.code_hash")?,
+            code: self.read_bytes("code_object.code")?,
+            code_ref_count: self.read_u64("code_object.code_ref_count")?,
+            first_block_used: self.read_u32("code_object.first_block_used")?,
+            vm_type: self.read_u8("code_object.vm_type")?,
+            vm_version: self.read_u8("code_object.vm_version")?,
+        })
+    }
+
+    /// Decodes one typed [`KeyValueRow`] inside a contract table chunk for `table_id`.
+    pub fn read_key_value_row(&mut self, table_id: i64) -> Result<KeyValueRow, SnapshotError> {
+        Ok(KeyValueRow {
+            table_id,
+            primary_key: self.read_u64("key_value.primary_key")?,
+            payer: self.read_u64("key_value.payer")?,
+            value: self.read_bytes("key_value.value")?,
+        })
+    }
+
+    /// Decodes one typed [`Index64Row`] inside a contract table chunk for `table_id`.
+    pub fn read_index64_row(&mut self, table_id: i64) -> Result<Index64Row, SnapshotError> {
+        Ok(Index64Row {
+            table_id,
+            primary_key: self.read_u64("index64.primary_key")?,
+            payer: self.read_u64("index64.payer")?,
+            secondary_key: self.read_u64("index64.secondary_key")?,
+        })
+    }
+
+    /// Decodes one typed [`Index128Row`] inside a contract table chunk for `table_id`.
+    pub fn read_index128_row(&mut self, table_id: i64) -> Result<Index128Row, SnapshotError> {
+        Ok(Index128Row {
+            table_id,
+            primary_key: self.read_u64("index128.primary_key")?,
+            payer: self.read_u64("index128.payer")?,
+            secondary_key: self.read_u128("index128.secondary_key")?,
+        })
+    }
+
+    /// Decodes one typed [`Index256Row`] inside a contract table chunk for `table_id`.
+    pub fn read_index256_row(&mut self, table_id: i64) -> Result<Index256Row, SnapshotError> {
+        let primary_key = self.read_u64("index256.primary_key")?;
+        let payer = self.read_u64("index256.payer")?;
+        let lo = self.read_u128("index256.secondary_key[0]")?;
+        let hi = self.read_u128("index256.secondary_key[1]")?;
+        Ok(Index256Row {
+            table_id,
+            primary_key,
+            payer,
+            secondary_key: [lo, hi],
+        })
+    }
+
+    /// Decodes one typed [`IndexDoubleRow`] inside a contract table chunk for `table_id`.
+    pub fn read_index_double_row(
+        &mut self,
+        table_id: i64,
+    ) -> Result<IndexDoubleRow, SnapshotError> {
+        Ok(IndexDoubleRow {
+            table_id,
+            primary_key: self.read_u64("index_double.primary_key")?,
+            payer: self.read_u64("index_double.payer")?,
+            secondary_key_bits: self.read_u64("index_double.secondary_key")?,
+        })
+    }
+
+    /// Decodes one typed [`IndexLongDoubleRow`] inside a contract table chunk for `table_id`.
+    pub fn read_index_long_double_row(
+        &mut self,
+        table_id: i64,
+    ) -> Result<IndexLongDoubleRow, SnapshotError> {
+        Ok(IndexLongDoubleRow {
+            table_id,
+            primary_key: self.read_u64("index_long_double.primary_key")?,
+            payer: self.read_u64("index_long_double.payer")?,
+            secondary_key_bits: self.read_array::<16>("index_long_double.secondary_key")?,
+        })
+    }
+
+    /// Decodes one typed [`PublicKey`] directly from the stream.
+    pub fn read_public_key(&mut self) -> Result<PublicKey, SnapshotError> {
+        match self.read_varuint32("public_key.variant")? {
+            0 => Ok(PublicKey::K1(self.read_array::<33>("public_key.k1")?)),
+            1 => Ok(PublicKey::R1(self.read_array::<33>("public_key.r1")?)),
+            2 => Ok(PublicKey::WebAuthn {
+                point: self.read_array::<33>("public_key.wa.point")?,
+                user_presence: self.read_u8("public_key.wa.user_presence")?,
+                rpid: self.read_string("public_key.wa.rpid")?,
+            }),
+            other => Err(SnapshotError::MalformedSection {
+                section: self.section_name.to_owned(),
+                detail: format!("unknown public_key variant {other}"),
+            }),
+        }
+    }
+
+    /// Decodes one typed [`Authority`] directly from the stream.
+    pub fn read_authority(&mut self) -> Result<Authority, SnapshotError> {
+        let threshold = self.read_u32("authority.threshold")?;
+        let keys_len = self.read_varuint32("authority.keys.len")? as usize;
+        let mut keys = Vec::with_capacity(keys_len.min(64));
+        for _ in 0..keys_len {
+            keys.push(KeyWeight {
+                key: self.read_public_key()?,
+                weight: self.read_u16("key_weight.weight")?,
+            });
+        }
+        let accounts_len = self.read_varuint32("authority.accounts.len")? as usize;
+        let mut accounts = Vec::with_capacity(accounts_len.min(64));
+        for _ in 0..accounts_len {
+            accounts.push(PermissionLevelWeight {
+                permission: PermissionLevel {
+                    actor: self.read_u64("permission_level.actor")?,
+                    permission: self.read_u64("permission_level.permission")?,
+                },
+                weight: self.read_u16("permission_level_weight.weight")?,
+            });
+        }
+        let waits_len = self.read_varuint32("authority.waits.len")? as usize;
+        let mut waits = Vec::with_capacity(waits_len.min(64));
+        for _ in 0..waits_len {
+            waits.push(WaitWeight {
+                wait_sec: self.read_u32("wait_weight.wait_sec")?,
+                weight: self.read_u16("wait_weight.weight")?,
+            });
+        }
+        Ok(Authority {
+            threshold,
+            keys,
+            accounts,
+            waits,
+        })
+    }
+
+    /// Decodes one typed [`PermissionRow`] (including inlined `last_used` and typed [`Authority`]).
+    pub fn read_permission_row(&mut self) -> Result<PermissionRow, SnapshotError> {
+        Ok(PermissionRow {
+            parent: self.read_u64("permission.parent")?,
+            owner: self.read_u64("permission.owner")?,
+            name: self.read_u64("permission.name")?,
+            last_updated: self.read_i64("permission.last_updated")?,
+            last_used: self.read_i64("permission.last_used")?,
+            auth: self.read_authority()?,
+        })
+    }
+
+    /// Decodes one typed [`PermissionLinkRow`] directly from the stream.
+    pub fn read_permission_link_row(&mut self) -> Result<PermissionLinkRow, SnapshotError> {
+        Ok(PermissionLinkRow {
+            account: self.read_u64("permission_link.account")?,
+            code: self.read_u64("permission_link.code")?,
+            message_type: self.read_u64("permission_link.message_type")?,
+            required_permission: self.read_u64("permission_link.required_permission")?,
+        })
+    }
+
+    /// Decodes one typed [`ResourceLimitsRow`] directly from the stream.
+    pub fn read_resource_limits_row(&mut self) -> Result<ResourceLimitsRow, SnapshotError> {
+        Ok(ResourceLimitsRow {
+            owner: self.read_u64("resource_limits.owner")?,
+            net_weight: self.read_i64("resource_limits.net_weight")?,
+            cpu_weight: self.read_i64("resource_limits.cpu_weight")?,
+            ram_bytes: self.read_i64("resource_limits.ram_bytes")?,
+        })
+    }
+
+    fn read_usage_accumulator(&mut self) -> Result<UsageAccumulator, SnapshotError> {
+        Ok(UsageAccumulator {
+            last_ordinal: self.read_u32("usage_accumulator.last_ordinal")?,
+            value_ex: self.read_u64("usage_accumulator.value_ex")?,
+            consumed: self.read_u64("usage_accumulator.consumed")?,
+        })
+    }
+
+    /// Decodes one typed [`ResourceUsageRow`] directly from the stream.
+    pub fn read_resource_usage_row(&mut self) -> Result<ResourceUsageRow, SnapshotError> {
+        Ok(ResourceUsageRow {
+            owner: self.read_u64("resource_usage.owner")?,
+            net_usage: self.read_usage_accumulator()?,
+            cpu_usage: self.read_usage_accumulator()?,
+            ram_usage: self.read_u64("resource_usage.ram_usage")?,
+        })
     }
 }
