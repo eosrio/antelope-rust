@@ -10,6 +10,21 @@
 //! `codec_v1`, `softfloat_v1`, `wasm_validate_v1`, `host_fn_v1`, `trx_v1`, and
 //! `block_finality_v1`.
 
+pub mod protocol;
+pub mod runner;
+pub mod softfloat_codec;
+pub mod subprocess;
+
+pub use protocol::{
+    FRAME_HEADER_LEN, PROTOCOL_MAGIC, PROTOCOL_VERSION, WireCodec, WireEnvelope, WireErrorCode,
+};
+pub use runner::{
+    DifferentialRunner, DivergenceReport, FixtureExecutionError, HarnessStats, OracleClient,
+    SuiteReport,
+};
+pub use softfloat_codec::{RustSoftFloatOracle, SoftFloatOpcode, execute_softfloat_v1};
+pub use subprocess::SubprocessOracle;
+
 use antelope_primitives::Checksum256;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

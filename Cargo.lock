@@ -99,7 +99,11 @@ name = "antelope-conformance"
 version = "0.1.0"
 dependencies = [
  "antelope-primitives",
+ "antelope-softfloat",
+ "hex",
  "serde",
+ "serde_json",
+ "sha2",
  "thiserror",
 ]
 
@@ -163,7 +167,14 @@ version = "0.1.0"
 dependencies = [
  "antelope-primitives",
  "antelope-state",
+ "clap",
+ "flate2",
+ "hex",
+ "hyperion-snapshot",
+ "ruzstd",
  "serde",
+ "serde_json",
+ "sha2",
  "thiserror",
 ]
 
