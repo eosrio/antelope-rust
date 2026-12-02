@@ -2,13 +2,14 @@
 
 Draft for peer review, 2026-12-01
 
-Recommendation: build a second Antelope node in Rust in stages, starting with a replay harness and a small set of WASM runtime experiments, and port the C++ with nodeos as the oracle at every step. This is a draft for peer review; nothing in it has been started. A first review on 2026-12-01 checked the draft against the Spring source. Its corrections are folded in and summarised near the end.
+Recommendation: build a second Antelope node in Rust in stages, starting with a replay harness and a small set of WASM runtime experiments, and port the C++ with nodeos as the oracle at every step. This is a draft for peer review. The first Phase 0 experiments have now been run in a repository scaffold, and this revision folds in what they measured; no part of the node itself is written. A first review on 2026-12-01 checked the draft against the Spring source. Its corrections are folded in and summarised near the end.
 
 - **Scope.** Consensus-equivalent from a snapshot forward, on chains that have activated Savanna. Contracts and the contract toolchain are untouched.
 - **WASM runtime.** Our own front end holds the consensus rules: validator, module rewriter, soft floats. Engines are replaceable behind it: an interpreter first, then a baseline compiler, then a background optimizing tier. Execution rules are a named profile per contract; the first release ships the legacy profile only.
 - **Verification.** Recorded chain data is the oracle: finality roots, state-history traces and deltas, and full snapshot comparison. State history alone does not cover all of state. Part of the reader code exists.
 - **Agents.** Work is cut into packages that each carry a machine-run check, with porting and testing kept in separate lanes. People freeze the core interfaces before the work fans out.
 - **Settled by the first review, subject to confirmation.** Port from Spring's MIT main branch, and never link eos-vm into the Rust build. The decisions still open are under Questions for reviewers.
+- **Measured in Phase 0.** Winch honours deadlines on x86-64 and aarch64 and compiles hostile modules in milliseconds where Cranelift takes seconds. No contract on three testnets shrinks memory or needs the parser relaxations. Soft floats go inside the module on the compiled tiers and stay host calls on the interpreter. The state store is a bounded reversible layer over a pluggable store: redb first, MDBX for large chains. Still open: mainnet contract code, the comparison with C SoftFloat, the nodeos runner, and the sign-off of the interfaces.
 
 ## Goals and non-goals
 
@@ -32,7 +33,7 @@ The goal is a second, independent Antelope node in Rust that follows a live chai
 
 ## Starting point
 
-The C++ node is over 100,000 lines in the components listed below, without its submodules. About 38,000 lines of Rust in the crates listed below already cover its periphery (46,000 across all thirteen hyperion-tools crates). The part that computes chain state does not exist in Rust yet.
+The C++ node is over 100,000 lines in the components listed below, without its submodules. About 38,000 lines of Rust in the crates listed below already cover its periphery (46,000 across all thirteen hyperion-tools crates). Phase 0 added a workspace of interfaces and four experiment programs, described at the end of this section. The part that computes chain state does not exist in Rust yet.
 
 **The C++ node.** Line counts from a tree based on Spring v1.2.2 (.cpp, .hpp, .h). Submodules are excluded (eos-vm, BLS, SoftFloat, Boost). chainbase is in the tree as libraries/chaindb, about 4,900 lines, and was also left out. The test count is from a downstream fork; the first review counted 1,251 test cases on upstream main.
 
@@ -46,7 +47,7 @@ The C++ node is over 100,000 lines in the components listed below, without its s
 | State history (library and plugin) | 3,600 |  |
 | `unittests` | 94,300 | 1,266 test cases |
 
-**Rust that exists.** hyperion-tools is MIT licensed. rs-abieos declares MIT in its package file but has no licence file at its root; one should be added.
+**Rust that existed before Phase 0.** Both repositories are MIT licensed; rs-abieos gained its licence file during Phase 0. The line counts were taken before the Phase 0 changes.
 
 | Code | Lines | What it covers |
 | --- | --- | --- |
@@ -57,7 +58,18 @@ The C++ node is over 100,000 lines in the components listed below, without its s
 | `hyperion-tools` `snapshot-load` | 5,100 | Reads portable snapshots: accounts, permissions, contract tables |
 | P2P client (in-house tool) | not counted | Handshake, verified block-range fetch |
 
-**Gaps in the existing Rust.** These crates were written as read paths for an indexer. The snapshot reader handles 7 of the 25 state sections. The state-history delta decoder handles the first format version and one table. Block extensions are carried as raw bytes, so finality data is not decoded yet. Nothing writes consensus bytes: byte-exact serialization for hashing and signing is new work. The section and table counts are the first review's.
+**Gaps in the existing Rust.** These crates were written as read paths for an indexer. At the first review the snapshot reader handled 7 of the 25 state sections, the state-history delta decoder handled one table in the first format version, and block extensions were carried as raw bytes. Phase 0 closed those three gaps upstream (below). Two remain: byte-exact serialization of blocks and transactions for hashing and signing is new work, and no tool yet compares two snapshots section by section.
+
+**What Phase 0 added.** The experiments ran on 2026-12-01 and their code is in the project repository. None of it executes or verifies a block.
+
+| Code | Lines | What it is |
+| --- | --- | --- |
+| Workspace of 14 crates | 11,700 | The five layers and the harness as crates: interfaces, chain-spec files for four chains, a provenance file, a dependency licence check. Mostly stubs. The soft-float library (3,600 lines) and the host function registry are the parts with substance |
+| Four experiment programs | 12,200 | Bytecode census, Winch probe, soft-float benchmark, storage benchmark |
+| rs-abieos, commit `ae1249cc` |  | An MIT licence file. Block interval and epoch, key prefixes and strict decoding become options instead of constants |
+| hyperion-tools, commit `48d46bfb` |  | A standalone snapshot crate that reads all 25 sections of the current snapshot format and rejects older formats. State history in its current version, with finality data and all 19 delta tables. Savanna block extensions decoded |
+
+The workspace's 108 tests pass, and its format, lint and licence checks are clean. The licence check carries one recorded exception: the snapshot crate still pins a zstd decoder with an open advisory (RUSTSEC-2026-0344, a decompression bomb). The decoder is to be raised to 0.9.1 or later upstream before any snapshot from an untrusted source is read.
 
 ## What must match exactly
 
@@ -89,9 +101,9 @@ Free to differ: measured CPU time (the producer bills it and validators do not r
 
 Antelope's runtime rules differ from the WebAssembly specification in ways that rule out using any stock engine unmodified. These are read from the Spring source (`libraries/chain/webassembly/`), not from documentation.
 
-**Floats are software floats.** Every float opcode is lowered to a call into Berkeley SoftFloat: 58 internal functions (\_eosio\_f32\_add, \_eosio\_f64\_trunc\_i64u and so on). Results follow SoftFloat's rules, including NaN payloads, not the host CPU and not the canonical NaN most engines offer. Antelope's own wrappers add a quirk: min and max return a NaN operand unchanged, signalling NaNs included, where SoftFloat itself would quiet it. The review found the same in ceil, floor, trunc and nearest. It also found that the rounding mode is never changed and the exception flags are never read, so each operation is a pure function of its inputs. Contracts also import compiler builtins for 128-bit integers and for 128-bit floats (\_\_addtf3, \_\_floatsitf), again in SoftFloat.
+**Floats are software floats.** Every float opcode is lowered to a call into Berkeley SoftFloat: 58 internal functions (\_eosio\_f32\_add, \_eosio\_f64\_trunc\_i64u and so on). Results follow SoftFloat's rules, including NaN payloads, not the host CPU and not the canonical NaN most engines offer. Antelope's own wrappers add a quirk: min and max return a NaN operand unchanged, signalling NaNs included, where SoftFloat itself would quiet it. The review found the same in ceil, floor, trunc and nearest. It also found that the rounding mode is never changed and the exception flags are never read, so each operation is a pure function of its inputs. Contracts also import compiler builtins for 128-bit integers and for 128-bit floats (\_\_addtf3, \_\_floatsitf), again in SoftFloat. These are not a corner case: the Phase 0 census found the 128-bit float builtins imported by 54% of deployed modules, and by 77% on the Telos testnet.
 
-**The parser accepts some modules the specification rejects, and the rules differ between deployment and execution.** eos-vm has four relaxations: code after a function's end, u32 limit flags, an invalid empty local set, and a zero block type. On a chain where configurable WASM limits are active, which the review says covers every Savanna chain, setcode validates with none of them. Execution still allows three of them (all but code after a function's end), so that contracts deployed before that upgrade keep running. Exported mutable globals are allowed in both. An earlier version of this draft described only the older rule, where setcode allowed all four. A stock validator is wrong in both directions: it rejects modules nodeos accepts, and it accepts post-MVP features nodeos rejects.
+**The parser accepts some modules the specification rejects, and the rules differ between deployment and execution.** eos-vm has four relaxations: code after a function's end, u32 limit flags, an invalid empty local set, and a zero block type. On a chain where configurable WASM limits are active, which the review says covers every Savanna chain, setcode validates with none of them. Execution still allows three of them (all but code after a function's end), so that contracts deployed before that upgrade keep running. Exported mutable globals are allowed in both. An earlier version of this draft described only the older rule, where setcode allowed all four. A stock validator is wrong in both directions: it rejects modules nodeos accepts, and it accepts post-MVP features nodeos rejects. The Phase 0 census found no deployed module on three testnets that needs a relaxation or exports a mutable global. Mainnets, which hold older contracts, have not been scanned.
 
 **Limits are consensus parameters**, held in chain state (`wasm_config`) and changeable by governance:
 
@@ -108,9 +120,11 @@ Antelope's runtime rules differ from the WebAssembly specification in ways that 
 | Nested structures | 1,024 |
 | Symbol bytes | 8,192 |
 
+Deployed contracts sit at or near some of these limits. The Phase 0 census found a module with exactly 1,024 table elements, one with 1,017 nested structures and one with 65,484 bytes of initial memory data. An off-by-one in a limit check would reject live code.
+
 **Call depth is counted in frames.** Each WebAssembly function entry counts one frame, and so does each call to a host function. The internal soft-float calls do not count. The limit is read from chain state at each execution, so it cannot be compiled into cached code. Spring's tests pin all three rules. Engines normally limit the native stack in bytes, which varies with compiler and version, so it cannot stand in for this limit.
 
-**memory.grow can shrink memory.** Antelope treats the operand as signed: a negative value releases pages, pages grown again read as zero, and access to a released page traps. Spring has a test for it (negative\_memory\_grow). No stock engine lets linear memory shrink, so this needs its own handling (see the recommended design). Whether any deployed contract does it is not known yet.
+**memory.grow can shrink memory.** Antelope treats the operand as signed: a negative value releases pages, pages grown again read as zero, and access to a released page traps. Spring has a test for it (negative\_memory\_grow). No stock engine lets linear memory shrink, so this needs its own handling (see the recommended design). The Phase 0 census found no deployed contract that does it: none of the 4,958 memory.grow sites in 1,712 modules on three testnets has a negative constant operand, and the others follow the patterns of allocators that only grow. The rule still has to hold, because a contract deployed tomorrow can rely on it.
 
 **Two limits mean something other than their names.** By the review's reading of eos-vm, the code size limit applies to each function body, not to the module's total code, and function local bytes counts locals plus the deepest operand stack, without parameters.
 
@@ -145,12 +159,12 @@ No current engine meets Antelope's rules out of the box, but the pieces exist: a
 **What this tells us**
 
 - **NEAR's move is the most relevant evidence.** It replaced a forked engine with Wasmtime and Winch for the same reasons this plan exists: maintenance cost and missed upstream fixes. Shadow execution against mainnet was how it proved the change.
-- **Optimizing compilers can be attacked at compile time.** NEAR found a crafted 128 KB module that took Cranelift 7.6 seconds to compile and Winch 36 ms. Antelope is better placed than NEAR here: its optimizing tier already compiles in the background, out of process, and a failed compile falls back to the baseline tier. Compile time is not on the consensus path. NEAR also hit a deadlock from nested thread pools during parallel compilation and moved compilation to dedicated threads; this design does the same from the start.
+- **Optimizing compilers can be attacked at compile time.** NEAR found a crafted 128 KB module that took Cranelift 7.6 seconds to compile and Winch 36 ms. Antelope is better placed than NEAR here: its optimizing tier already compiles in the background, out of process, and a failed compile falls back to the baseline tier. Compile time is not on the consensus path. NEAR also hit a deadlock from nested thread pools during parallel compilation and moved compilation to dedicated threads; this design does the same from the start. Phase 0 reproduced the gap with modules that are legal under Antelope's limits: a 173 KiB function of nested blocks compiled in 11 to 20 ms on Winch and in 4.6 to 6.9 s on Cranelift.
 - **Custom limits are added by rewriting the module.** Polkadot, NEAR and the Internet Computer all inject their own counters. Antelope's own optimizing tier does the same for floats: it replaces every float operator with a call to a soft-float function before compiling.
 - **Engine bugs are a consensus risk even inside the sandbox.** Wasmtime had two batches of critical code-generation advisories in 2026, and its security policy does not treat a wrong result that stays in the sandbox as a vulnerability. An interpreter is not exempt: wasmi's releases 2.0.1 to 2.0.4 fixed miscompilations, memory-safety bugs and a memory blow-up in its new core.
-- **Deadline interruption has a ready answer.** Wasmtime's epoch mechanism costs a compare and branch at loops and function entries, and incrementing the epoch is safe from a timer signal. That matches Antelope's timer. One caveat: the documentation still says epochs are not compatible with Winch, while the 51.0.0 source emits epoch checks in Winch at function entries and loops. The review found no upstream test for the combination, so Phase 0 tests it on both architectures.
+- **Deadline interruption has a ready answer.** Wasmtime's epoch mechanism costs a compare and branch at loops and function entries, and incrementing the epoch is safe from a timer signal. That matches Antelope's timer. The documentation still says epochs are not compatible with Winch. Phase 0 tested the combination on Wasmtime 51.0.0: all 1,200 timed runs were interrupted, on x86-64 and on aarch64, in tight loops and in recursion without loops. Upstream has no test for it, so ours stays in CI.
 
-**Soft floats in Rust.** No maintained pure-Rust port of SoftFloat 3e with Antelope's configuration was found. Antelope builds SoftFloat with the 8086-SSE specialization: the default NaN is negative, and NaN propagation returns the first NaN operand with its payload. Existing crates either bind the C library or follow different NaN rules.
+**Soft floats in Rust.** No maintained pure-Rust port of SoftFloat 3e with Antelope's configuration was found. Antelope builds SoftFloat with the 8086-SSE specialization: the default NaN is negative, and NaN propagation returns the first NaN operand with its payload. Existing crates either bind the C library or follow different NaN rules. Phase 0 therefore wrote one (see the recommended design).
 
 **Baseline compilers beyond Winch.** The survey above did not cover copy-and-patch compilation, which was raised in first feedback. Its paper (Xu and Kjolstad, 2021) builds a WebAssembly 1.0 compiler from a library of pre-built code stencils. It reports 6.5 times lower start-up delay than V8's Liftoff baseline compiler and code that runs 39% faster on CoreMark and 63% faster on PolyBenchC. The stencil library is generated with Clang and LLVM when the software is built. CPython's experimental JIT uses the same technique, and its history is a caution: the proposal to make it a supported feature (PEP 836) was withdrawn in October 2026, and removing the JIT from CPython's main branch is under discussion, though not decided. We know of no production WebAssembly engine in Rust that uses copy-and-patch (not verified). The plan does not adopt it for the first release: it means owning a compiler on two architectures and brings LLVM back into the build. The engine interface leaves room to add one later.
 
@@ -162,23 +176,35 @@ Put everything Antelope-specific in our own front end and treat the execution en
 
 **The pipeline**
 
-1. **Parser and validator, our code.** It reproduces eos-vm's acceptance rules exactly, as two rule sets: the strict one used at setcode and the more permissive one used at execution. It enforces the limits from chain state, the import whitelist and the apply signature. No stock validator decides what is a valid contract.
-2. **Rewriter, our code.** It removes every float instruction. Sign operations (abs, neg, copysign) become inline bit operations. Every other float operator becomes a call to a soft-float function that the rewriter adds to the module itself, compiled to WebAssembly from our Rust library. It also adds depth accounting: function entries and host calls count, the added soft-float functions do not, and the limit is a value supplied at each execution. The output is an MVP module with no float instructions.
-3. **Soft-float library.** A pure-Rust port of SoftFloat 3e in the 8086-SSE configuration, plus eos-vm's own min, max and rounding operations and the 128-bit builtins. It keeps no state, so the same source builds for the host and for WebAssembly. Until it is proven bit-exact, tests link the C library as the oracle; its BSD 3-clause licence allows that.
+1. **Parser and validator, our code.** It reproduces eos-vm's acceptance rules exactly, as two rule sets: the strict one used at setcode and the more permissive one used at execution. It enforces the limits from chain state, the import whitelist and the apply signature. No stock validator decides what is a valid contract. Phase 0 checked for the three execution-time relaxations; no module in the census needed them.
+2. **Rewriter, our code.** It removes every float instruction. Sign operations (abs, neg, copysign) become inline bit operations on every engine. Every other float operator becomes a call to a soft-float function, and where that function lives depends on the engine: inside the module on Winch and Cranelift, a host call on the interpreter (measured in Phase 0, below). It also adds depth accounting: function entries and host calls count, the soft-float functions do not, and the limit is a value supplied at each execution. The rewrite is local to a node: the chain stores and hashes the original module. The output is an MVP module with no float instructions.
+3. **Soft-float library.** A pure-Rust port of SoftFloat 3e in the 8086-SSE configuration, plus eos-vm's own min, max and rounding operations and the 128-bit builtins. It keeps no state and uses no float instructions itself, so the same source builds for the host and for WebAssembly. Phase 0 wrote the 58 operations and the first 128-bit builtins. Compiled to WebAssembly they are 18,640 bytes, with no imports, no memory and no globals. The port has not yet been compared with the C library, which stays the oracle in tests; its BSD 3-clause licence allows that.
 4. **Engines behind one interface.** Three tiers, as today:
 
 | Tier | Candidate | Role |
 | --- | --- | --- |
-| Reference interpreter | wasmi 2.0.4 or later with only MVP features enabled, to start. A small interpreter of our own if contracts shrink memory in practice, or if wasmi's new core keeps producing wrong results | The correctness tier. Runs the first validating node, replay verification and safe mode. First to be built |
-| Baseline compiler | Wasmtime with Winch | Default for execution on x86-64 and aarch64. Near-linear compile time |
-| Optimizing compiler | Wasmtime with Cranelift | Background tier, compiled out of process, falling back to baseline on failure, as eos-vm-oc does |
+| Reference interpreter | wasmi 2.0.5 or later with only MVP features enabled, to start. A small interpreter of our own if wasmi's new core keeps producing wrong results, or if it cannot be made to shrink memory (see below) | The correctness tier. Runs the first validating node, replay verification, safe mode, and any action that shrinks memory. First to be built |
+| Baseline compiler | Wasmtime with Winch | Default for execution on x86-64 and aarch64. Compiles on the block path: its compile time stayed near-linear on hostile modules in Phase 0 |
+| Optimizing compiler | Wasmtime with Cranelift | Background tier only: compiled out of process with a time limit, falling back to baseline on failure, as eos-vm-oc does. Never on the block path |
 
 5. **Deadline.** The existing timer increments the engine epoch. wasmi has no epochs, so the interpreter runs in fuel slices and checks the clock between them.
 6. **Code cache.** Keyed by code hash, engine version and configuration. An engine upgrade discards it.
 
-**Why soft floats go inside the module.** The first draft made each float operator a host call. The review pointed out the cost: a host call crosses the engine's boundary on every operation and cannot be inlined, while eos-vm-oc reaches its soft-float code with a plain native call. The review's rough figures are 20 to 50 ns for a Wasmtime host call against 5 to 15 ns in eos-vm-oc; they are estimates, not measurements. Functions inside the module are ordinary WebAssembly calls on every engine, and an optimizing compiler can inline them. Phase 0 measures both variants before the choice is final.
+**Where the soft floats go: measured.** The first draft made each float operator a host call. The review argued for functions inside the module, which cross no engine boundary and which an optimizing compiler can inline. Phase 0 built both variants from the same library and ran them on three engines, on Linux and on Windows. A synthetic swap contract of 2,000 steps and a set of 14 NaN and signed-zero cases gave identical results in all six combinations, and the depth rules held in each. On hardware floats the NaN cases came out differently, and wasmi and Wasmtime did not agree with each other on them.
 
-**Shrinking memory.** There are two candidate ways to support it. One gives the compiled engines a linear memory of our own that makes released pages inaccessible. The other runs any contract that shrinks memory on the interpreter. A census of deployed code shows how much it matters, and a prototype decides between them.
+| Engine | Functions in the module | Host calls | Choice |
+| --- | --- | --- | --- |
+| Cranelift | 431 to 504 ns per step | 657 to 665 | In the module: 1.3 to 1.5 times faster |
+| Winch | 626 to 706 | 741 to 758 | In the module: 1.05 to 1.2 times faster |
+| wasmi 2.0.5 | 4,131 to 4,368 | 1,205 to 1,214 | Host calls: 3.4 to 3.6 times faster |
+
+Across the 20 most float-heavy contracts of two testnets, functions in the module added a median of about 6,800 bytes per contract over the host-call variant, and 10 to 12% to Winch's compile time. The 128-bit builtins stay host calls, because they are imports already; one call costs 45 to 66 ns.
+
+This result has three limits. The six combinations were compared with our own library, not yet with C SoftFloat. The real contracts were rewritten and compiled, not executed. Nothing was measured against eos-vm-jit or eos-vm-oc. Division and square root still use a bit-by-bit loop and are the slowest operations; SoftFloat's reciprocal-estimate method is to be ported.
+
+**Shrinking memory: interpreter fallback by default.** Phase 0 prototyped a linear memory of our own for Wasmtime that makes released pages inaccessible. It works under Winch and Cranelift on Linux, Windows and macOS: access to a released page traps, and pages grown again read as zero. It has costs. Wasmtime's own memory.size keeps reporting the high-water mark, so the rewriter must replace memory.size as well. Every host function must clamp the memory it is handed to the logical size. And the memory implementation is unsafe code tied to Wasmtime's internals.
+
+The census found no contract that shrinks memory, so the default is the other route. The rewriter guards memory.grow: a non-negative operand runs natively, and a negative one abandons the compiled run and executes the action again on the interpreter. The custom memory stays in reserve in case a real contract makes the fallback a bottleneck. The fallback is not built yet. It needs an interpreter in which memory can shrink, which wasmi does not offer as it stands, and a clean restart of the action from its undo point.
 
 **Why this shape**
 
@@ -191,20 +217,20 @@ Put everything Antelope-specific in our own front end and treat the execution en
 
 **Experiments before committing**, each a small package with a pass criterion:
 
-| Question | Experiment |
-| --- | --- |
-| Does our validator accept exactly what eos-vm accepts, at setcode and at execution? | Run both over every contract in current snapshots of several chains, then over generated and deliberately malformed modules |
-| What do deployed contracts actually use? | A census of deployed code: the three execution-time relaxations, exported mutable globals, how dense float code is, and any memory.grow that can go negative |
-| Is the soft-float port bit-exact? | TestFloat plus differential fuzzing of all 58 operations and the 128-bit builtins against the C library |
-| Soft floats inside the module, or as host calls? | Measure both on Winch and Cranelift against eos-vm-jit and eos-vm-oc, on real float-heavy contracts |
-| Are the depth rules reproduced? | Vectors for direct, indirect and host calls, soft-float calls, the start function, and a limit changed between two runs, checked against nodeos |
-| Do epochs work under Winch? | A timer-driven interrupt test on x86-64 and aarch64, with tight loops, deep recursion and read-only threads running at the same time |
-| Does the native stack hold the deepest legal call chain? | The largest call depth with the largest frames that governance could set, against the engine's stack size |
-| How should shrinking memory be handled? | Prototype a custom linear memory for Wasmtime and compare it with falling back to the interpreter |
+| Question | Experiment | After the first Phase 0 run |
+| --- | --- | --- |
+| Does our validator accept exactly what eos-vm accepts, at setcode and at execution? | Run both over every contract in current snapshots of several chains, then over generated and deliberately malformed modules | Open. All 1,712 modules in the census pass a stock strict validator, but nothing has been compared with eos-vm; that needs the nodeos runner |
+| What do deployed contracts actually use? | A census of deployed code: the three execution-time relaxations, exported mutable globals, how dense float code is, and any memory.grow that can go negative | Done for three testnets. No relaxation used, no exported mutable global, no negative memory.grow constant. Floats in 48% of modules, 128-bit builtins in 54%. Mainnets still to scan |
+| Is the soft-float port bit-exact? | TestFloat plus differential fuzzing of all 58 operations and the 128-bit builtins against the C library | Open. The port passes its own tests, which compare with hardware results on random inputs and with hand-written NaN cases. Some 128-bit builtins are missing |
+| Soft floats inside the module, or as host calls? | Measure both on Winch and Cranelift against eos-vm-jit and eos-vm-oc, on real float-heavy contracts | Decided per engine (above). Not compared with eos-vm |
+| Are the depth rules reproduced? | Vectors for direct, indirect and host calls, soft-float calls, the start function, and a limit changed between two runs, checked against nodeos | Partly. The rewriter's counter follows the rules on all three engines in a four-case test. Vectors from nodeos are still to record |
+| Do epochs work under Winch? | A timer-driven interrupt test on x86-64 and aarch64, with tight loops, deep recursion and read-only threads running at the same time | Yes. 1,200 of 1,200 timed runs were interrupted, and no wrong thread in 120 concurrent pairs. aarch64 was tested on macOS only |
+| Does the native stack hold the deepest legal call chain? | The largest call depth with the largest frames that governance could set, against the engine's stack size | Yes, when sized. Winch needs 2,032 KiB at depth 251 with 8 KiB frames and about 8.3 MiB at depth 1,024. Wasmtime's default of 512 KiB overflows |
+| How should shrinking memory be handled? | Prototype a custom linear memory for Wasmtime and compare it with falling back to the interpreter | Custom memory prototyped and working. Interpreter fallback chosen as the default, not yet built |
 
-**One more experiment: where the time goes.** Before choosing between engine speed and state-store work, profile real blocks and split each contract's time into WebAssembly code, host functions and database access. Hardware tracing viewed in a flame-graph tool was suggested for this. The result decides how much a faster engine is worth, and how much of the gain lies in replacing chainbase instead.
+**One more experiment: where the time goes.** Before choosing between engine speed and state-store work, profile real blocks and split each contract's time into WebAssembly code, host functions and database access. Hardware tracing viewed in a flame-graph tool was suggested for this. The result decides how much a faster engine is worth, and how much of the gain lies in replacing chainbase instead. This was not part of the first Phase 0 run and is still open.
 
-The front end, the rewriter and the soft-float library are needed whatever these show, so they can start first. The choice of compiler is made after the experiments.
+The front end, the rewriter and the soft-float library are needed whatever these show, so they can start first. The choice of compiler now rests on measurements: Winch on the block path, Cranelift in the background.
 
 **eos-vm is not linked into the Rust build.** The first draft proposed calling eos-vm through FFI as an interim runtime. The review argued against it and the plan follows. Clause 3 of the EOS VM licence requires anyone who conveys a work incorporating eos-vm, for use with blockchain software that is not an EOSIO distribution, to publish that work under the same licence. Whether a Rust Antelope node falls under that clause is a legal question this plan has not had answered; keeping eos-vm out of the build avoids it. Wrapping 197 host functions, C++ exceptions and guard pages would also be work that is later thrown away. So the first validating node runs on the reference interpreter. nodeos and eos-vm remain oracles, run as a separate program that the test harness talks to.
 
@@ -284,16 +310,28 @@ The same layers in words, top to bottom, with the kind of concurrency each one r
 
 Four structural choices serve protocol evolution and safe operation:
 
-- **Chain spec as data.** Block interval, epoch, blocks per round, enabled key types, limits and the genesis feature set are loaded, not compiled in. Time-based limits are derived from it. The spec has three parts: timing, identity (names that are hard-coded today, such as the eosio. account prefix) and genesis. The spec selects among key types and host functions that are compiled in. A fork's own additions, such as Alcor's key types or WAX's RSA host function, are code modules that the spec enables. A fork that changes only constants is a different spec file, not a different build; one that adds a curve or a host function also needs its module.
+- **Chain spec as data.** Block interval, epoch, blocks per round, enabled key types, limits and the genesis feature set are loaded, not compiled in. Time-based limits are derived from it. The spec has three parts: timing, identity (names that are hard-coded today, such as the eosio. account prefix) and genesis. The spec selects among key types and host functions that are compiled in. A fork's own additions, such as Alcor's key types or WAX's RSA host function, are code modules that the spec enables. A fork that changes only constants is a different spec file, not a different build; one that adds a curve or a host function also needs its module. The census met this in practice: an Ultra testnet snapshot carries a state section, one more byte in the global properties and five host functions that Spring does not have. A fork module may therefore bring its own state tables as well.
 - **Feature rules as modules.** Each protocol feature is an explicit, ordered entry with its activation condition, as in the C++ feature enum. Code asks the rule set for behaviour instead of testing flags in place. Build flags never activate chain rules.
-- **Reversible state apart from final state.** Blocks above the last irreversible block are kept with undo; only final state goes to the main store. Savanna keeps that window to a few blocks in normal operation, but a finality stall lets it grow without limit. The reversible window therefore has a memory bound and spills to disk beyond it, and the fork database is persisted. Zebra and Reth use the same split.
+- **Reversible state apart from final state.** Blocks above the last irreversible block are kept with undo; only final state goes to the main store. Savanna keeps that window to a few blocks in normal operation, but a finality stall lets it grow without limit. The reversible window therefore has a memory bound and spills to disk beyond it, and the fork database is persisted. A Phase 0 prototype held 1,000 stalled synthetic blocks in 10.5 MiB of memory by spilling 936 of them to disk, and replayed them into the store in 10 to 23 seconds once finality resumed. Zebra and Reth use the same split.
 - **A durable finalizer record.** A finalizer's voting record must survive a crash, or the node can vote twice. The Rust node writes it to a temporary file, syncs it to disk and renames it into place. Spring's finalizer code flushes the file buffer and does not sync.
 
-**State store.** The first release reproduces chainbase's observable behaviour and nothing more: a flat ordered store with no state commitment, meaning no merkle or Verkle tree. A tree updated inside each block costs time that 500 ms and 200 ms blocks do not have, and no Antelope header has a field for a state root. The store reports each block's write set through a hook, so a commitment can be added later by a protocol feature. Phase 0 benchmarks candidate storage engines (MDBX and redb) under a replayed workload. Reviewers are asked below whether this is the right cut.
+**State store.** The first release reproduces chainbase's observable behaviour and nothing more: a flat ordered store with no state commitment, meaning no merkle or Verkle tree. A tree updated inside each block costs time that 500 ms and 200 ms blocks do not have, and no Antelope header has a field for a state root. The store reports each block's write set through a hook, so a commitment can be added later by a protocol feature. Reviewers are asked below whether this is the right cut.
+
+**Storage engine: two tiers, chosen from a Phase 0 benchmark.** Blocks execute in an in-memory session with three nested undo levels: block, scheduled transaction, transaction. Blocks that are not yet final wait in the bounded reversible layer described above. Final blocks are written to a persistent ordered store behind one interface, one atomic batch per block. Two engines sit behind that interface:
+
+|  | redb 5.0 | MDBX (libmdbx 0.9) |
+| --- | --- | --- |
+| Role | Default while the node is built, in phases 1 and 2, on every platform | Linux backend for large chains, added in phase 3 |
+| Why | Pure Rust, no C toolchain. Readers do not block the writer: 515,000 to 563,000 fifty-row scans per second from 8 threads during continuous writes | Tighter reads once the data outgrows the cache: 2.4 µs at the 99th percentile for a point read, against 7.3 µs. A synced commit of 5,000 row operations took 177 ms at the 99th percentile, against 256 ms, with no file growth |
+| Watch for | Deferred syncing doubled the file size and paused 190 to 290 ms at checkpoints | A new read transaction per request cut scans to about 25,000 per second (see the constraints under Phase 0 results) |
+
+All three implementations, an in-memory map included, ended every test with the same state hash. That covers the ordering of float keys, where −0.0 and +0.0 compare equal.
+
+The benchmark has limits that matter. Its workload was synthetic, not replayed blocks. It held 100,000 to 500,000 rows, about 260 MiB, where a mainnet's state runs to tens of gigabytes. Its Linux figures come from a virtual machine on a workstation. The choice is therefore confirmed on a replayed workload on server hardware before phase 2 depends on it. In one respect the 200 ms comparison is conservative: final state is written behind the reversible layer, so a synced commit does not have to finish inside a block interval.
 
 **Node shell.** P2P, the chain API, block production and state-history output are about 24,000 lines of C++ (see Starting point). They are not consensus, but operators and indexers depend on their exact behaviour. They arrive in phases 4 and 5 and are checked by comparing their output with nodeos.
 
-Dependencies stay few: a soft-float port, BLS and elliptic-curve crates, a WASM engine, an async runtime, a storage engine. Native C or C++ is allowed only in tests: the C SoftFloat library may be linked there, while nodeos and eos-vm run only as a separate program.
+Dependencies stay few: a soft-float port, BLS and elliptic-curve crates, a WASM engine, an async runtime, a storage engine. Apart from the optional MDBX backend, a C library that the default build leaves out, native C or C++ is allowed only in tests: the C SoftFloat library may be linked there, while nodeos and eos-vm run only as a separate program.
 
 ## Verification
 
@@ -331,34 +369,79 @@ Phases are ordered so that the oracle exists before the code it checks, and so t
 
 | Phase | Delivers | Gate |
 | --- | --- | --- |
-| 0 Oracle and experiments | Replay harness from existing readers; the eight packages listed below; the chain-spec format; core interfaces written and frozen by people | Every package's pass criterion is met; the harness reproduces nodeos on a recorded block range; engine, soft-float placement, memory handling and storage engine are decided from measurements |
+| 0 Oracle and experiments | Replay harness from existing readers; the eight packages listed below; the chain-spec format; core interfaces signed off and frozen by people | Every package's pass criterion is met; the harness reproduces nodeos on a recorded block range; engine, soft-float placement, memory handling and storage engine are decided from measurements |
 | 1 Finality light client | Types, serialization, crypto, merkle, finality rules, snapshot read and write. Follows a chain over P2P and verifies every block header, producer signature, quorum certificate and policy transition. It executes no transactions, so it relies on the finalizers for what each block did | Weeks at the tip of two chains with no valid block rejected; the snapshot codecs round-trip every section of a current-format snapshot to identical bytes |
 | 2 Validating node | State store, host functions, transactions, authorization, resource limits; module front end, soft floats, reference interpreter | The corpus replays with no difference in finality roots, traces, deltas or periodic full-state comparisons |
-| 3 Compiled tiers | Winch baseline, Cranelift background tier, lockstep mode, memory-shrink handling. Simulation of finality and network faults: partitions, finalizers that vote twice, crashes while the voting record is written, long finality stalls | The same corpus with all tiers agreeing; block execution fits the 500 ms and 200 ms budgets; no simulation run ends in conflicting finalization |
+| 3 Compiled tiers | Winch baseline, Cranelift background tier, lockstep mode, the interpreter fallback for memory shrink, the MDBX backend. Simulation of finality and network faults: partitions, finalizers that vote twice, crashes while the voting record is written, long finality stalls | The same corpus with all tiers agreeing; block execution fits the 500 ms and 200 ms budgets; no simulation run ends in conflicting finalization |
 | 4 Full node | P2P serving, chain API, state-history output, snapshots out. Shadows live chains beside nodeos | Months at the tip of several chains with no divergence in blocks, state history or daily snapshots; API and state-history output match nodeos |
 | 5 Production | Block production and the finalizer on testnets, an independent audit, a staged rollout by finalizer share, then the first new protocol feature | Audit closed, and operator sign-off at each step of the rollout |
 
 The review proposes numbers for these gates: 10 million replayed blocks for phase 2, 10,000 simulation runs for phase 3, and 30 days at a testnet tip plus 60 to 90 days at a mainnet tip for phase 4. They are proposals, and reviewers are asked for theirs under Questions.
 
-- **Phase 0 is the only one that should start on approval.** It is small, uses code that exists, and answers the open runtime questions. Its results may change phases 2 and 3.
-- **Interfaces are frozen before the work fans out.** Phase 0 ends with the crate layout and the core interfaces written by people and enforced in CI: chain spec, state store and undo, execution profile, engine, host context, finality, the finalizer's voting record, and network transport.
+- **Phase 0 has had its first run.** Four experiments are done and none of them changed a phase. What is still open is listed under Phase 0 results. Phase 1 starts only after peer review and the interface sign-off.
+- **Interfaces are frozen before the work fans out.** Phase 0 ends with the crate layout and the core interfaces signed off by people and enforced in CI: chain spec, state store and undo, execution profile, engine, host context, finality, the finalizer's voting record, and network transport. A first version exists in the workspace, written by agents. The sign-off, which the repository's documents call Phase 0.5, has not been given.
 - **Phases 1 and 2 can overlap once interfaces are fixed.** The soft-float port and the module front end do not depend on the engine choice and can start early.
 - **Calendar time is set by the gates.** Replay of recorded history can run in parallel and finish fast. Time at the chain tip cannot be compressed.
 
-**Phase 0 in eight packages**, each with a pass criterion:
+**Phase 0 in eight packages**, each with a pass criterion and its status after the first run:
 
-| Package | Work | Pass criterion |
-| --- | --- | --- |
-| Licence and upstream hygiene | Pin the reference tree to Spring main at a named commit. List the fixes that actively maintained forks carry and main lacks. Ask the licensor to confirm MIT in writing. Add a licence file to rs-abieos. Put the C++ runner in its own repository. Mirror the corpus | The dependency licence check is clean; the C++ runner works as a separate process; corpus checksums verify |
-| Bytecode census | Scan every contract in current snapshots of several chains | Report published: use of the parser relaxations, float density, memory.grow |
-| Winch epochs and native stack | The two engine tests from the runtime experiments, on x86-64 and aarch64 | Interrupts arrive on time on both; no stack overflow at the legal maximum |
-| Soft floats | The Rust port, and the measurement of soft floats inside the module against host calls | No bit differences over TestFloat and differential fuzzing; the placement is chosen from the measurement |
-| Where the time goes, and storage | Profile real blocks. Benchmark MDBX and redb on a replayed workload with undo and concurrent readers | CPU split published; storage engine chosen |
-| Oracle | A comparator for all 25 snapshot sections. The state-history reader extended to the current format, all tables and finality data | No false differences between two nodeos runs; a one-bit change injected into any consensus table is found |
-| Memory shrink and depth vectors | Prototype both ways of handling a negative memory.grow. Record the depth rules as fixtures | All vectors agree with nodeos |
-| Interface freeze | Crate layout, core interfaces, provenance format, merge queue | The workspace builds with stub implementations; CI rejects unreviewed interface changes |
+| Package | Work | Pass criterion | Status |
+| --- | --- | --- | --- |
+| Licence and upstream hygiene | Pin the reference tree to Spring main at a named commit. List the fixes that actively maintained forks carry and main lacks. Ask the licensor to confirm MIT in writing. Add a licence file to rs-abieos. Put the C++ runner in its own repository. Mirror the corpus | The dependency licence check is clean; the C++ runner works as a separate process; corpus checksums verify | Partly. The licence check is clean with one recorded exception, and rs-abieos has its licence file. No written confirmation, no C++ runner and no mirrored corpus yet |
+| Bytecode census | Scan every contract in current snapshots of several chains | Report published: use of the parser relaxations, float density, memory.grow | Done for three testnets. Mainnets open |
+| Winch epochs and native stack | The two engine tests from the runtime experiments, on x86-64 and aarch64 | Interrupts arrive on time on both; no stack overflow at the legal maximum | Met on x86-64 (Linux, Windows) and aarch64 (macOS). Linux on aarch64 not run |
+| Soft floats | The Rust port, and the measurement of soft floats inside the module against host calls | No bit differences over TestFloat and differential fuzzing; the placement is chosen from the measurement | Placement chosen. Bit-exactness against the C library not yet tested |
+| Where the time goes, and storage | Profile real blocks. Benchmark MDBX and redb on a replayed workload with undo and concurrent readers | CPU split published; storage engine chosen | Storage chosen from a synthetic benchmark, to be confirmed on replay. Profiling not done |
+| Oracle | A comparator for all 25 snapshot sections. The state-history reader extended to the current format, all tables and finality data | No false differences between two nodeos runs; a one-bit change injected into any consensus table is found | Readers extended upstream to all 25 sections, the 19 delta tables and finality data. Comparator not built |
+| Memory shrink and depth vectors | Prototype both ways of handling a negative memory.grow. Record the depth rules as fixtures | All vectors agree with nodeos | Custom memory prototyped; the depth rules pass a rewriter test. The interpreter fallback is not prototyped, and there are no vectors from nodeos |
+| Interface freeze | Crate layout, core interfaces, provenance format, merge queue | The workspace builds with stub implementations; CI rejects unreviewed interface changes | The workspace builds and its 108 tests pass. Sign-off by people is open |
 
 For scale only: comparable projects with funded teams took about two years to a first production release and longer to be trusted. Agents shorten the writing; this plan assumes they do not shorten the gates in phases 4 and 5.
+
+## Phase 0 results
+
+The first run of Phase 0 took place on 2026-12-01: four experiments, changes to the two existing Rust libraries, and a workspace of interfaces. Every experiment came out in favour of the design as drafted, so no layer and no phase changed. The results fixed four choices that were open and added constraints the implementation has to respect. The numbers are from Wasmtime 51.0.0, wasmi 2.0.5, redb 5.0 and libmdbx 0.9, on Linux x86-64 (in a virtual machine), on Windows x86-64 and, for the Winch probe, on macOS aarch64.
+
+**What was measured**
+
+| Question | Result | Decision |
+| --- | --- | --- |
+| Do epochs work under Winch? | 1,200 of 1,200 timed runs were interrupted, in tight loops and in recursion without loops. In 120 concurrent pairs no healthy thread was interrupted. Three platforms | Winch is the baseline tier on both architectures. The test stays in CI |
+| Can a module make compilation slow? | A legal 173 KiB module of nested blocks: 11 to 20 ms on Winch, 4.6 to 6.9 s on Cranelift, 240 to 500 times longer. A 152 KiB branch table: 11 to 23 ms against 1.4 to 2.5 s | Winch compiles on the block path. Cranelift runs only out of process, with a time limit and a fallback |
+| How much native stack does the deepest legal call chain need? | Winch: 2,032 KiB at depth 251 with 8 KiB frames, and about 8.3 MiB at depth 1,024. Wasmtime's default of 512 KiB overflows | The stack is sized from the limits in chain state, with margin |
+| Does any contract shrink memory? | None of 4,958 memory.grow sites in 1,712 modules has a negative constant. The others match allocators that only grow | Interpreter fallback by default. The custom memory works and is kept in reserve |
+| Does any contract need the parser relaxations? | None of 1,712. All pass a strict MVP validator, and none exports a mutable global | Keep the small pre-pass for older mainnet code, and scan mainnets |
+| How much float code is there? | 0.12% of 54 million instructions, but in 48% of modules. 779 sites use the operations with Antelope's NaN quirk. 54% of modules import the 128-bit builtins | Full soft-float coverage from the first day, 128-bit builtins included |
+| Soft floats in the module or as host calls? | In the module is 1.05 to 1.5 times faster on Winch and Cranelift. Host calls are 3.4 to 3.6 times faster on wasmi. Results are identical in all six combinations | One library, placed per engine |
+| Which storage engine? | See State store under Architecture | Two tiers: redb first, MDBX for large chains on Linux |
+| Can the reversible window be bounded? | 1,000 stalled synthetic blocks were held in 10.5 MiB of memory, with 936 spilled to disk, and replayed into the store in 10 to 23 s | A bounded window with spill, as designed |
+
+The census read snapshots of the Telos, XPR and Ultra testnets taken that day. It analyses module bytes and does not run them.
+
+**Constraints for the implementation**, each found by running into it:
+
+| Area | Constraint |
+| --- | --- |
+| Wasmtime stack | Wasmtime 51 refuses a `max_wasm_stack` above 2 MiB unless `async_stack_size` is raised with it, even with async support compiled out. Set both, give the execution thread a larger stack than that, and recompute when governance changes the WASM limits |
+| Wasmtime with Winch | Lazy table initialization and signal-based traps must be on. Upstream has no test for epochs under Winch, so ours runs on every version bump |
+| Custom linear memory, if it is ever enabled | After a shrink, Wasmtime's memory.size and the slice it hands to host functions still cover the high-water mark. The rewriter must replace memory.size, and every host function must clamp to the logical size. Otherwise a host read lands on a protected page and crashes the process |
+| 128-bit floats | Used by more than half of deployed modules. The full set of builtins ships with the first interpreter, as host calls |
+| Soft-float placement | In the module for Winch and Cranelift, host calls for wasmi, sign operations inline everywhere. One library backs all three |
+| wasmi | Keep its auto-dispatch feature on. Without it, the interpreter's dispatch overflows the native stack in debug builds |
+| MDBX | Cache table handles and reuse one read transaction per thread (reset and renew): a new read transaction per request cut throughput about twenty-fold. Use durable or no-meta-sync mode: safe-no-sync produced commit spikes of about 100 ms |
+| Forks | A real fork adds state sections, fields and host functions, as the Ultra testnet snapshot showed. The chain spec and the snapshot reader must name and tolerate them, not fail |
+
+**Still open in Phase 0**
+
+- The census on mainnets. Vaulta, WAX and Telos hold contracts from 2018 to 2020 that the testnets may not.
+- Soft floats against C SoftFloat: TestFloat and differential fuzzing, the remaining 128-bit builtins, and the faster division and square root.
+- The nodeos runner as a separate program. Validator agreement, the depth vectors and the snapshot comparator all wait for it.
+- Where the time goes: profiling of real blocks, and the comparison with eos-vm-jit and eos-vm-oc.
+- Storage on a replayed workload at mainnet size, on server hardware.
+- The interpreter fallback for shrinking memory.
+- The licensor's written confirmation, and a corpus recorded with finality data and mirrored.
+- The zstd decoder upgrade upstream.
+- Sign-off of the interfaces by people.
 
 ## Working with many agents
 
@@ -434,6 +517,16 @@ The last row qualifies the "port twice" rule above: two agent ports can share a 
 
 **No protocol specification exists.** The survey found no formal or semi-formal description of Savanna finality: only code comments, a proof-of-concept light-client contract, and operator pages. The C++ node is the specification, which is why the conformance suite is a deliverable in its own right.
 
+## After equivalence: threshold signing as a companion project
+
+A study during Phase 0 looked at NEAR's chain-signature network (the near/mpc repository, release 3.19.1) as a model for threshold signing on Antelope. It changes nothing in this plan. It is recorded here because it would be one of the first uses of what the plan builds.
+
+- **A separate project with no consensus change.** The recommended form is a companion repository with its own opt-in committee of signers, which uses this project's primitives, crypto and finality crates as libraries. It keeps to the second non-goal: no consensus rule changes before equivalence. By the study's reading, host functions that exist today are enough to verify its ECDSA signatures and key derivations on chain. Host functions for schemes Antelope lacks, such as Ed25519 verification, would come after equivalence as part of a new execution profile.
+- **Reuse.** NEAR's threshold-signatures crate is MIT licensed and has no NEAR dependencies. It provides threshold ECDSA derived from Cait-Sith, in which signing takes three rounds and stores no presignatures (an offline phase still prepares triples), FROST for Ed25519, and confidential key derivation on BLS12-381.
+- **What Savanna adds.** NEAR's signers each run a full node inside a confidential virtual machine to observe the chain. On a Savanna chain the phase 1 light client could do that job: it verifies quorum certificates and could check that an action was included in a block. The study estimates a footprint of tens of megabytes in place of a full node. Nothing has been built or measured.
+- **Not coupled to the finalizers.** If every finalizer had to run the signing hardware, a common fault in 7 of 21 would halt finality. The committee stays independent of block production.
+- **No interface changes.** The study found nothing in the core interfaces that has to change. It asks for two small additions after the freeze: a merkle inclusion-proof check in the crypto crate, and signature verification without key recovery for one key type.
+
 ## Risks
 
 The largest risks are licensing, false confidence from passing tests, and the absence of anyone who owns a specification. None is a reason not to start; each needs a decision before code is ported.
@@ -445,18 +538,20 @@ The largest risks are licensing, false confidence from passing tests, and the ab
 | Reference code is stale | Spring main has not moved since 2025-11-12, and chains run forks. The review found Telos on teloszero-core 1.4.1 and a community edition at 1.3.1, both MIT, with fixes main lacks | Track the forks operators run and list their consensus-relevant fixes in phase 0 |
 | Chains still on legacy consensus | WAX, XPR, Libre and FIO had not activated Savanna on 2026-12-01 | Out of scope until they do; their contract code still feeds the census |
 | Tests pass, node is wrong | Bun's port had 19 regressions with a green suite. Block headers do not commit to state | Finality roots, state-history data and full-state comparison on a broad corpus, then live shadowing |
+| Phase 0 measurements do not transfer | The census covered testnets only. The storage workload was synthetic and small, on a workstation. Soft floats were not yet compared with C SoftFloat | Each open Phase 0 item is repeated on mainnet code, replayed blocks or server hardware before a phase depends on it |
 | State history is an incomplete oracle | It omits six state tables and some fields, and finality data is off by default | Full snapshot comparison at intervals is a required gate; the corpus is recorded with finality data on |
 | Agents weaken the oracle | Reported in practice: stubs, self-generated fixtures, tests made optional | Separate lanes, protected tests, vectors recorded from nodeos only |
 | Shared mistakes in independent ports | Agent-written implementations showed common-mode failures | The oracle arbitrates; double porting is a supplement |
-| WASM engine bugs | Two batches of critical Wasmtime advisories in 2026; wrong results inside the sandbox are not treated as vulnerabilities upstream | Three tiers that must agree, replay before every engine upgrade, interpreter as safe mode |
+| WASM engine bugs | Two batches of critical Wasmtime advisories in 2026; wrong results inside the sandbox are not treated as vulnerabilities upstream | Three tiers that must agree, replay before every engine upgrade, interpreter as safe mode, our own regression tests for epochs and stack size |
+| The interpreter fallback is slow | A contract can shrink memory on purpose, so that Rust nodes run its actions on the slow tier while nodeos does not | Measure the worst case in phase 3. The custom linear memory is the remedy if it matters |
 | State store semantics | Iteration and undo order are consensus; Bitcoin forked on a database limit. A storage engine can also behave differently after a crash | Design the store against chainbase's observable behaviour, proven with frozen outputs and crash tests |
 | A finalizer votes twice after a crash | The voting record is the only thing that prevents it | Synced, atomic writes; crash simulation in phase 3 |
-| Memory during a finality stall | Reversible blocks pile up while finality is stalled | A memory bound with spill to disk, tested with long stalls |
+| Memory during a finality stall | Reversible blocks pile up while finality is stalled | A memory bound with spill to disk, prototyped in Phase 0 and tested with long stalls in phase 3 |
 | Abuse of the network and of speculative execution | A new P2P and API implementation is a new attack surface | Quotas and deadlines from the start, the adversarial lane, a load test before the phase 4 gate |
 | Crypto libraries differ | Rust crypto crates may accept or reject inputs that the C++ libraries treat the other way | Differential tests on every primitive, invalid inputs included |
 | API and state-history output differ | Indexers and wallets depend on details of both | Output compared with nodeos in phase 4 |
 | nodeos is wrong somewhere | A second client finds places where the original deviates from intent, as Zebra did with zcashd | A rule for such cases: match nodeos first, then raise it with the network |
-| Forks differ | Alcor's fork changes block time, epoch and key types; WAX adds a host function; Wire renames the node | The chain spec must express the constants from day one and enable fork modules for added key types and host functions, with one fork in the test corpus |
+| Forks differ | Alcor's fork changes block time, epoch and key types; WAX adds a host function; Ultra adds a state section and host functions; Wire renames the node | The chain spec must express the constants from day one and enable fork modules for added key types, host functions and state sections, with one fork in the test corpus |
 | No one owns the spec | The conformance suite has value only if other implementers accept it | Publish it early in a neutral format and invite the C++ maintainers to run it |
 | Maintenance after the port | Code written by agents still needs people who understand it | Provenance records, a small permanent human group, the conformance suite as documentation |
 | Uncoordinated rollout | Finalizers switching on their own could put too much weight on one new client | Published share limits for each stage (see below) |
@@ -485,11 +580,11 @@ The review was done on 2026-12-01 by several agents against a checkout of Spring
 
 Not adopted from the review: its phase numbering (this plan keeps the finality light client as phase 1 and folds the interface freeze into phase 0), and its gate numbers, which are quoted as proposals.
 
-A second pass on the same day checked this revision against the review and the source. It found no blockers and asked for small precision fixes, which are applied: what the phase 1 light client does and does not verify, how far the chain spec reaches over key types and host functions, and a few counts and links.
+A second pass on the same day checked this revision against the review and the source. It found no blockers and asked for small precision fixes, which are applied: what the phase 1 light client does and does not verify, how far the chain spec reaches over key types and host functions, and a few counts and links. The table above is left as it stood at that revision. Phase 0 has since measured the soft-float placement and extended the existing Rust (see Phase 0 results).
 
 ## Questions for reviewers
 
-These are the points where the plan still rests on a judgment. Questions that the first review answered from source have moved into the body.
+These are the points where the plan still rests on a judgment. Questions that the first review answered from source have moved into the body, and so have those that Phase 0 answered by measurement.
 
 **Scope and strategy**
 
@@ -499,8 +594,8 @@ These are the points where the plan still rests on a judgment. Questions that th
 
 **WASM runtime**
 
-4. Reference interpreter: start on wasmi and switch only if forced, or write a small interpreter of our own from the beginning?
-5. If the census finds contracts that shrink memory, is an interpreter fallback acceptable for them, or must the compiled tiers support it?
+4. Reference interpreter: start on wasmi and switch only if forced, or write a small interpreter of our own from the beginning? The memory-shrink fallback sharpens the question, because it needs an interpreter in which memory can shrink, and wasmi does not provide that as it stands.
+5. Is the interpreter fallback acceptable as the only handling of memory shrink in the first release, given that a contract could trigger it on purpose?
 6. For a new chain, which semantics should a modern profile have: hardware floats, which WebAssembly features, which limits? The review proposes deterministic hardware floats and a fixed feature list on a single engine.
 7. Should Spring fix its handling of the VM type and version now, so that both clients can activate a second profile later?
 
@@ -517,10 +612,13 @@ These are the points where the plan still rests on a judgment. Questions that th
 
 **Not verified in this draft**
 
-- Line counts come from one tree based on Spring 1.2.2 and exclude submodules and chainbase.
+- Line counts of the C++ come from one tree based on Spring 1.2.2 and exclude submodules and chainbase. Line counts of the existing Rust predate the Phase 0 changes.
 - Statements attributed to the review in the text were not re-read in source for this revision. The table under What the first review changed says which of its main claims were checked.
 - The web survey's figures were read through a summarising tool.
-- No code was written or run for this plan. The experiments listed above have not been done.
+- The Phase 0 experiments were run by agents, and their reports are in the repository. For this revision the workspace's tests and checks were run again (108 tests pass), the Winch probe was run again on Windows x86-64 with the same outcome, the census totals and the storage pass and fail results were recounted from the raw result files, and the two upstream merges were confirmed. The Linux and macOS runs and the soft-float and storage timings are taken from the reports.
+- The limits of Phase 0 itself: testnets only; analysis of module bytes, not execution; a synthetic storage workload of at most 500,000 rows; Linux figures from a virtual machine; soft floats checked against hardware results and our own library, not against C SoftFloat.
+- For the threshold-signing study, the near/mpc release, licence, crate dependencies and protocol descriptions were checked upstream. Its account of NEAR's live deployment was not, and its size estimate for the light client is not a measurement.
+- No node code exists. The Rust workspace has not executed or verified a block.
 
 ## Sources
 
@@ -544,3 +642,5 @@ Web sources, opened on 2026-12-01:
 Added with the runtime strategy feedback: [Copy-and-patch compilation](https://arxiv.org/abs/2011.13127), [CPython JIT, PEP 744](https://peps.python.org/pep-0744/), and `libraries/chain/eosio_contract.cpp` for the VM type and version checks on `setcode`.
 
 Added with the first review. In Spring main: unittests/wasm\_tests.cpp (negative\_memory\_grow), unittests/wasm\_config\_tests.cpp (call depth), libraries/chain/wasm\_interface.cpp, libraries/state\_history/create\_deltas.cpp, block\_header.hpp, finalizer.cpp, and the eos-vm licence file. On the web: [PEP 836](https://peps.python.org/pep-0836/), [wasmi releases](https://github.com/wasmi-labs/wasmi/releases), the [Singlepass licence](https://raw.githubusercontent.com/wasmerio/wasmer/main/lib/compiler-singlepass/LICENSE), [Wasmtime security advisories](https://github.com/bytecodealliance/wasmtime/security/advisories) (both 2026 batches), [N-version programming with coding agents](https://arxiv.org/abs/2606.20158), [teloszero-core](https://github.com/telosnetwork/teloszero-core). Public chain APIs were read for head-to-irreversible distance. The review itself is a set of files kept with the project.
+
+Added with Phase 0. In the project repository, under docs/research: the reports of the four experiments, a briefing that summarises them, and the threshold-signing study. Upstream commits: rs-abieos `ae1249cc`, hyperion-tools `48d46bfb`. On the web: [near/mpc](https://github.com/near/mpc), [redb](https://crates.io/crates/redb), [libmdbx](https://crates.io/crates/libmdbx).
