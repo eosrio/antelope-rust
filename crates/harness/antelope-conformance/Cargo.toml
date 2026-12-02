@@ -1,0 +1,17 @@
+[package]
+name = "antelope-conformance"
+description = "Out-of-process IPC conformance oracle boundary for the 6 cross-client test harnesses (zero eos-vm linkage)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+antelope-primitives.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

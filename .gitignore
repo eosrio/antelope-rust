@@ -1,0 +1,28 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local chain data, snapshots, and corpora (always passed via CLI/env, never committed)
+data/
+snapshots/
+corpora/
+*.bin
+*.zst
+*.tar.gz
+*.snap
+
+# Local environment & private overrides
+.env
+.env.*
+*.local.toml
+safety.dat
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

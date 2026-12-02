@@ -1,0 +1,17 @@
+[package]
+name = "antelope-wasm-wasmtime"
+description = "Wasmtime Winch baseline and out-of-process Cranelift optimizing backend scaffold for Antelope"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+antelope-wasm-engine.workspace = true
+antelope-wasm-frontend.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

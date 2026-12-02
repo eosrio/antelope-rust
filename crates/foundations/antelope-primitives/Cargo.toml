@@ -1,0 +1,18 @@
+[package]
+name = "antelope-primitives"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Core Antelope consensus primitives: Name, Checksum256, parameterized BlockSlot/TimingSpec, ChainSpec, and fc::raw codec traits."
+
+[dependencies]
+hex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,24 @@
+[package]
+name = "bytecode-census"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Phase 0 Spike 1: Antelope mainnet/testnet deployed WASM bytecode census CLI."
+
+[dependencies]
+antelope-snapshot.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+hyperion-snapshot = { git = "https://github.com/eosrio/hyperion-tools", rev = "48d46bfbc59e8044bfa516e5fa17984df760cf29" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features", "hash-collections"] }
+
+[lints]
+workspace = true

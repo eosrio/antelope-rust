@@ -1,0 +1,1611 @@
+//! Complete registry of all 197 contract-callable `env.*` Antelope host intrinsics:
+//! **168** genesis intrinsics + **29** protocol-feature-gated intrinsics across **11**
+//! builtin protocol features.
+//!
+//! Verified 1:1 against `AntelopeIO/spring` (`libraries/chain/genesis_intrinsics.cpp:5-174`,
+//! `libraries/chain/controller.cpp:6304-6435`, and
+//! `libraries/chain/webassembly/runtimes/eos-vm.cpp:351-652`).
+
+/// Number of `env.*` host functions whitelisted at genesis (`genesis_intrinsics.cpp`).
+pub const GENESIS_INTRINSIC_COUNT: usize = 168;
+
+/// Number of `env.*` host functions activated across 11 builtin protocol features (`controller.cpp`).
+pub const FEATURE_INTRINSIC_COUNT: usize = 29;
+
+/// Total contract-callable `env.*` host functions registered in Spring (`168 + 29 = 197`).
+pub const TOTAL_INTRINSIC_COUNT: usize = GENESIS_INTRINSIC_COUNT + FEATURE_INTRINSIC_COUNT;
+
+/// Protocol feature gate controlling when an `env.*` intrinsic enters
+/// `protocol_state_object.whitelisted_intrinsics`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum ActivationGate {
+    /// Available from chain genesis (`genesis_intrinsics.cpp`).
+    Genesis,
+    /// `PREACTIVATE_FEATURE` (+2: `preactivate_feature`, `is_feature_activated`).
+    PreactivateFeature,
+    /// `GET_SENDER` (+1: `get_sender`).
+    GetSender,
+    /// `WTMSIG_BLOCK_SIGNATURES` (+1: `set_proposed_producers_ex`).
+    WtmsigBlockSignatures,
+    /// `ACTION_RETURN_VALUE` (+1: `set_action_return_value`).
+    ActionReturnValue,
+    /// `CONFIGURABLE_WASM_LIMITS2` (+2: `set_wasm_parameters_packed`, `get_wasm_parameters_packed`).
+    ConfigurableWasmLimits,
+    /// `BLOCKCHAIN_PARAMETERS` (+2: `get_parameters_packed`, `set_parameters_packed`).
+    BlockchainParameters,
+    /// `GET_CODE_HASH` (+1: `get_code_hash`).
+    GetCodeHash,
+    /// `GET_BLOCK_NUM` (+1: `get_block_num`).
+    GetBlockNum,
+    /// `CRYPTO_PRIMITIVES` (+7: `alt_bn128_*`, `mod_exp`, `blake2_f`, `sha3`, `k1_recover`).
+    CryptoPrimitives,
+    /// `BLS_PRIMITIVES2` (+10: `bls_*`).
+    BlsPrimitives,
+    /// `SAVANNA` (+1: `set_finalizers`).
+    Savanna,
+}
+
+impl ActivationGate {
+    /// All 11 non-genesis protocol features that add intrinsics to the whitelist.
+    pub const ALL_FEATURE_GATES: [Self; 11] = [
+        Self::PreactivateFeature,
+        Self::GetSender,
+        Self::WtmsigBlockSignatures,
+        Self::ActionReturnValue,
+        Self::ConfigurableWasmLimits,
+        Self::BlockchainParameters,
+        Self::GetCodeHash,
+        Self::GetBlockNum,
+        Self::CryptoPrimitives,
+        Self::BlsPrimitives,
+        Self::Savanna,
+    ];
+}
+
+/// Functional API group matching the section layout of `eos-vm.cpp`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum IntrinsicCategory {
+    ContextFreeData,
+    Privileged,
+    Producer,
+    Crypto,
+    Permission,
+    Authorization,
+    System,
+    ContextFreeSystem,
+    Action,
+    Console,
+    Database,
+    Memory,
+    Transaction,
+    ContextFreeTransaction,
+    CompilerBuiltin,
+    BlockNum,
+    CryptoPrimitives,
+    BlsPrimitives,
+}
+
+/// Metadata entry for a single contract-callable `env.*` host function.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct HostIntrinsic {
+    /// Exact exported symbol name in module `"env"`.
+    pub name: &'static str,
+    /// Genesis or protocol feature gate that whitelists this intrinsic.
+    pub gate: ActivationGate,
+    /// Functional API category.
+    pub category: IntrinsicCategory,
+    /// `true` if callable inside context-free actions (`REGISTER_CF_*` / `REGISTER_LEGACY_CF_*`).
+    pub context_free_allowed: bool,
+    /// `true` if guarded by `privileged_check`.
+    pub privileged_only: bool,
+}
+
+const fn entry(
+    name: &'static str,
+    gate: ActivationGate,
+    category: IntrinsicCategory,
+    context_free_allowed: bool,
+    privileged_only: bool,
+) -> HostIntrinsic {
+    HostIntrinsic {
+        name,
+        gate,
+        category,
+        context_free_allowed,
+        privileged_only,
+    }
+}
+
+/// Complete static registry of all **197** Spring `env.*` host functions
+/// (168 genesis + 29 across 11 protocol features).
+pub const HOST_INTRINSICS: [HostIntrinsic; TOTAL_INTRINSIC_COUNT] = [
+    // =========================================================================
+    // GENESIS INTRINSICS (168 entries — genesis_intrinsics.cpp:5-174)
+    // =========================================================================
+
+    // 43 compiler builtins (9 i128 integer + 34 float/f128/i128-float)
+    entry(
+        "__ashrti3",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__lshlti3",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__lshrti3",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__ashlti3",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__divti3",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__udivti3",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__modti3",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__umodti3",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__multi3",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__addtf3",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__subtf3",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__multf3",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__divtf3",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__eqtf2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__netf2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__getf2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__gttf2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__lttf2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__letf2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__cmptf2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__unordtf2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__negtf2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__floatsitf",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__floatunsitf",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__floatditf",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__floatunditf",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__floattidf",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__floatuntidf",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__floatsidf",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__extendsftf2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__extenddftf2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__fixtfti",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__fixtfdi",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__fixtfsi",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__fixunstfti",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__fixunstfdi",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__fixunstfsi",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__fixsfti",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__fixdfti",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__fixunssfti",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__fixunsdfti",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__trunctfdf2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    entry(
+        "__trunctfsf2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::CompilerBuiltin,
+        true,
+        false,
+    ),
+    // 9 genesis privileged functions
+    entry(
+        "is_feature_active",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    entry(
+        "activate_feature",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    entry(
+        "get_resource_limits",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    entry(
+        "set_resource_limits",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    entry(
+        "set_proposed_producers",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    entry(
+        "get_blockchain_parameters_packed",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    entry(
+        "set_blockchain_parameters_packed",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    entry(
+        "is_privileged",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    entry(
+        "set_privileged",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    // 1 producer function
+    entry(
+        "get_active_producers",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Producer,
+        false,
+        false,
+    ),
+    // 60 database functions (50 secondary + 10 primary)
+    entry(
+        "db_idx64_store",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx64_remove",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx64_update",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx64_find_primary",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx64_find_secondary",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx64_lowerbound",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx64_upperbound",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx64_end",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx64_next",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx64_previous",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx128_store",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx128_remove",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx128_update",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx128_find_primary",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx128_find_secondary",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx128_lowerbound",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx128_upperbound",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx128_end",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx128_next",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx128_previous",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx256_store",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx256_remove",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx256_update",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx256_find_primary",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx256_find_secondary",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx256_lowerbound",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx256_upperbound",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx256_end",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx256_next",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx256_previous",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_double_store",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_double_remove",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_double_update",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_double_find_primary",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_double_find_secondary",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_double_lowerbound",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_double_upperbound",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_double_end",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_double_next",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_double_previous",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_long_double_store",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_long_double_remove",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_long_double_update",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_long_double_find_primary",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_long_double_find_secondary",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_long_double_lowerbound",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_long_double_upperbound",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_long_double_end",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_long_double_next",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_idx_long_double_previous",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_store_i64",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_update_i64",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_remove_i64",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_get_i64",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_next_i64",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_previous_i64",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_find_i64",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_lowerbound_i64",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_upperbound_i64",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    entry(
+        "db_end_i64",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Database,
+        false,
+        false,
+    ),
+    // 10 genesis crypto functions
+    entry(
+        "assert_recover_key",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Crypto,
+        true,
+        false,
+    ),
+    entry(
+        "recover_key",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Crypto,
+        true,
+        false,
+    ),
+    entry(
+        "assert_sha256",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Crypto,
+        true,
+        false,
+    ),
+    entry(
+        "assert_sha1",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Crypto,
+        true,
+        false,
+    ),
+    entry(
+        "assert_sha512",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Crypto,
+        true,
+        false,
+    ),
+    entry(
+        "assert_ripemd160",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Crypto,
+        true,
+        false,
+    ),
+    entry(
+        "sha1",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Crypto,
+        true,
+        false,
+    ),
+    entry(
+        "sha256",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Crypto,
+        true,
+        false,
+    ),
+    entry(
+        "sha512",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Crypto,
+        true,
+        false,
+    ),
+    entry(
+        "ripemd160",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Crypto,
+        true,
+        false,
+    ),
+    // 4 permission functions
+    entry(
+        "check_transaction_authorization",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Permission,
+        false,
+        false,
+    ),
+    entry(
+        "check_permission_authorization",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Permission,
+        false,
+        false,
+    ),
+    entry(
+        "get_permission_last_used",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Permission,
+        false,
+        false,
+    ),
+    entry(
+        "get_account_creation_time",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Permission,
+        false,
+        false,
+    ),
+    // 2 genesis system functions
+    entry(
+        "current_time",
+        ActivationGate::Genesis,
+        IntrinsicCategory::System,
+        false,
+        false,
+    ),
+    entry(
+        "publication_time",
+        ActivationGate::Genesis,
+        IntrinsicCategory::System,
+        false,
+        false,
+    ),
+    // 5 context-free system functions
+    entry(
+        "abort",
+        ActivationGate::Genesis,
+        IntrinsicCategory::ContextFreeSystem,
+        true,
+        false,
+    ),
+    entry(
+        "eosio_assert",
+        ActivationGate::Genesis,
+        IntrinsicCategory::ContextFreeSystem,
+        true,
+        false,
+    ),
+    entry(
+        "eosio_assert_message",
+        ActivationGate::Genesis,
+        IntrinsicCategory::ContextFreeSystem,
+        true,
+        false,
+    ),
+    entry(
+        "eosio_assert_code",
+        ActivationGate::Genesis,
+        IntrinsicCategory::ContextFreeSystem,
+        true,
+        false,
+    ),
+    entry(
+        "eosio_exit",
+        ActivationGate::Genesis,
+        IntrinsicCategory::ContextFreeSystem,
+        true,
+        false,
+    ),
+    // 3 genesis action functions
+    entry(
+        "read_action_data",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Action,
+        true,
+        false,
+    ),
+    entry(
+        "action_data_size",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Action,
+        true,
+        false,
+    ),
+    entry(
+        "current_receiver",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Action,
+        true,
+        false,
+    ),
+    // 5 genesis authorization functions
+    entry(
+        "require_recipient",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Authorization,
+        false,
+        false,
+    ),
+    entry(
+        "require_auth",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Authorization,
+        false,
+        false,
+    ),
+    entry(
+        "require_auth2",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Authorization,
+        false,
+        false,
+    ),
+    entry(
+        "has_auth",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Authorization,
+        false,
+        false,
+    ),
+    entry(
+        "is_account",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Authorization,
+        false,
+        false,
+    ),
+    // 11 console functions
+    entry(
+        "prints",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Console,
+        true,
+        false,
+    ),
+    entry(
+        "prints_l",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Console,
+        true,
+        false,
+    ),
+    entry(
+        "printi",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Console,
+        true,
+        false,
+    ),
+    entry(
+        "printui",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Console,
+        true,
+        false,
+    ),
+    entry(
+        "printi128",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Console,
+        true,
+        false,
+    ),
+    entry(
+        "printui128",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Console,
+        true,
+        false,
+    ),
+    entry(
+        "printsf",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Console,
+        true,
+        false,
+    ),
+    entry(
+        "printdf",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Console,
+        true,
+        false,
+    ),
+    entry(
+        "printqf",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Console,
+        true,
+        false,
+    ),
+    entry(
+        "printn",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Console,
+        true,
+        false,
+    ),
+    entry(
+        "printhex",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Console,
+        true,
+        false,
+    ),
+    // 6 context-free transaction functions
+    entry(
+        "read_transaction",
+        ActivationGate::Genesis,
+        IntrinsicCategory::ContextFreeTransaction,
+        true,
+        false,
+    ),
+    entry(
+        "transaction_size",
+        ActivationGate::Genesis,
+        IntrinsicCategory::ContextFreeTransaction,
+        true,
+        false,
+    ),
+    entry(
+        "expiration",
+        ActivationGate::Genesis,
+        IntrinsicCategory::ContextFreeTransaction,
+        true,
+        false,
+    ),
+    entry(
+        "tapos_block_prefix",
+        ActivationGate::Genesis,
+        IntrinsicCategory::ContextFreeTransaction,
+        true,
+        false,
+    ),
+    entry(
+        "tapos_block_num",
+        ActivationGate::Genesis,
+        IntrinsicCategory::ContextFreeTransaction,
+        true,
+        false,
+    ),
+    entry(
+        "get_action",
+        ActivationGate::Genesis,
+        IntrinsicCategory::ContextFreeTransaction,
+        true,
+        false,
+    ),
+    // 4 transaction functions
+    entry(
+        "send_inline",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Transaction,
+        false,
+        false,
+    ),
+    entry(
+        "send_context_free_inline",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Transaction,
+        false,
+        false,
+    ),
+    entry(
+        "send_deferred",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Transaction,
+        false,
+        false,
+    ),
+    entry(
+        "cancel_deferred",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Transaction,
+        false,
+        false,
+    ),
+    // 1 context-free data function
+    entry(
+        "get_context_free_data",
+        ActivationGate::Genesis,
+        IntrinsicCategory::ContextFreeData,
+        true,
+        false,
+    ),
+    // 4 memory functions
+    entry(
+        "memcpy",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Memory,
+        true,
+        false,
+    ),
+    entry(
+        "memmove",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Memory,
+        true,
+        false,
+    ),
+    entry(
+        "memcmp",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Memory,
+        true,
+        false,
+    ),
+    entry(
+        "memset",
+        ActivationGate::Genesis,
+        IntrinsicCategory::Memory,
+        true,
+        false,
+    ),
+    // =========================================================================
+    // PROTOCOL-FEATURE-GATED INTRINSICS (29 entries across 11 features — controller.cpp:6304-6435)
+    // =========================================================================
+
+    // 1. PREACTIVATE_FEATURE (+2)
+    entry(
+        "preactivate_feature",
+        ActivationGate::PreactivateFeature,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    entry(
+        "is_feature_activated",
+        ActivationGate::PreactivateFeature,
+        IntrinsicCategory::System,
+        false,
+        false,
+    ),
+    // 2. GET_SENDER (+1)
+    entry(
+        "get_sender",
+        ActivationGate::GetSender,
+        IntrinsicCategory::System,
+        false,
+        false,
+    ),
+    // 3. WTMSIG_BLOCK_SIGNATURES (+1)
+    entry(
+        "set_proposed_producers_ex",
+        ActivationGate::WtmsigBlockSignatures,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    // 4. ACTION_RETURN_VALUE (+1)
+    entry(
+        "set_action_return_value",
+        ActivationGate::ActionReturnValue,
+        IntrinsicCategory::Action,
+        false,
+        false,
+    ),
+    // 5. CONFIGURABLE_WASM_LIMITS2 (+2)
+    entry(
+        "set_wasm_parameters_packed",
+        ActivationGate::ConfigurableWasmLimits,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    entry(
+        "get_wasm_parameters_packed",
+        ActivationGate::ConfigurableWasmLimits,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    // 6. BLOCKCHAIN_PARAMETERS (+2)
+    entry(
+        "get_parameters_packed",
+        ActivationGate::BlockchainParameters,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    entry(
+        "set_parameters_packed",
+        ActivationGate::BlockchainParameters,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+    // 7. GET_CODE_HASH (+1)
+    entry(
+        "get_code_hash",
+        ActivationGate::GetCodeHash,
+        IntrinsicCategory::Authorization,
+        false,
+        false,
+    ),
+    // 8. GET_BLOCK_NUM (+1)
+    entry(
+        "get_block_num",
+        ActivationGate::GetBlockNum,
+        IntrinsicCategory::BlockNum,
+        true,
+        false,
+    ),
+    // 9. CRYPTO_PRIMITIVES (+7)
+    entry(
+        "alt_bn128_add",
+        ActivationGate::CryptoPrimitives,
+        IntrinsicCategory::CryptoPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "alt_bn128_mul",
+        ActivationGate::CryptoPrimitives,
+        IntrinsicCategory::CryptoPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "alt_bn128_pair",
+        ActivationGate::CryptoPrimitives,
+        IntrinsicCategory::CryptoPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "mod_exp",
+        ActivationGate::CryptoPrimitives,
+        IntrinsicCategory::CryptoPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "blake2_f",
+        ActivationGate::CryptoPrimitives,
+        IntrinsicCategory::CryptoPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "sha3",
+        ActivationGate::CryptoPrimitives,
+        IntrinsicCategory::CryptoPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "k1_recover",
+        ActivationGate::CryptoPrimitives,
+        IntrinsicCategory::CryptoPrimitives,
+        true,
+        false,
+    ),
+    // 10. BLS_PRIMITIVES2 (+10)
+    entry(
+        "bls_g1_add",
+        ActivationGate::BlsPrimitives,
+        IntrinsicCategory::BlsPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "bls_g2_add",
+        ActivationGate::BlsPrimitives,
+        IntrinsicCategory::BlsPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "bls_g1_weighted_sum",
+        ActivationGate::BlsPrimitives,
+        IntrinsicCategory::BlsPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "bls_g2_weighted_sum",
+        ActivationGate::BlsPrimitives,
+        IntrinsicCategory::BlsPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "bls_pairing",
+        ActivationGate::BlsPrimitives,
+        IntrinsicCategory::BlsPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "bls_g1_map",
+        ActivationGate::BlsPrimitives,
+        IntrinsicCategory::BlsPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "bls_g2_map",
+        ActivationGate::BlsPrimitives,
+        IntrinsicCategory::BlsPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "bls_fp_mod",
+        ActivationGate::BlsPrimitives,
+        IntrinsicCategory::BlsPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "bls_fp_mul",
+        ActivationGate::BlsPrimitives,
+        IntrinsicCategory::BlsPrimitives,
+        true,
+        false,
+    ),
+    entry(
+        "bls_fp_exp",
+        ActivationGate::BlsPrimitives,
+        IntrinsicCategory::BlsPrimitives,
+        true,
+        false,
+    ),
+    // 11. SAVANNA (+1)
+    entry(
+        "set_finalizers",
+        ActivationGate::Savanna,
+        IntrinsicCategory::Privileged,
+        false,
+        true,
+    ),
+];
+
+/// Looks up an `env.*` host intrinsic by exact symbol name.
+pub fn lookup_intrinsic(name: &str) -> Option<&'static HostIntrinsic> {
+    HOST_INTRINSICS.iter().find(|item| item.name == name)
+}
+
+/// Iterates over all `env.*` intrinsics activated by `gate`.
+pub fn intrinsics_for_gate(gate: ActivationGate) -> impl Iterator<Item = &'static HostIntrinsic> {
+    HOST_INTRINSICS.iter().filter(move |item| item.gate == gate)
+}
+
+/// Iterates over all 168 genesis `env.*` intrinsics.
+pub fn genesis_intrinsics() -> impl Iterator<Item = &'static HostIntrinsic> {
+    intrinsics_for_gate(ActivationGate::Genesis)
+}
+
+/// Iterates over all 29 protocol-feature-gated `env.*` intrinsics.
+pub fn feature_gated_intrinsics() -> impl Iterator<Item = &'static HostIntrinsic> {
+    HOST_INTRINSICS
+        .iter()
+        .filter(|item| item.gate != ActivationGate::Genesis)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn host_intrinsic_counts_match_spring_exact_197() {
+        assert_eq!(HOST_INTRINSICS.len(), 197);
+        assert_eq!(genesis_intrinsics().count(), 168);
+        assert_eq!(feature_gated_intrinsics().count(), 29);
+
+        let expected_per_feature = [
+            (ActivationGate::PreactivateFeature, 2),
+            (ActivationGate::GetSender, 1),
+            (ActivationGate::WtmsigBlockSignatures, 1),
+            (ActivationGate::ActionReturnValue, 1),
+            (ActivationGate::ConfigurableWasmLimits, 2),
+            (ActivationGate::BlockchainParameters, 2),
+            (ActivationGate::GetCodeHash, 1),
+            (ActivationGate::GetBlockNum, 1),
+            (ActivationGate::CryptoPrimitives, 7),
+            (ActivationGate::BlsPrimitives, 10),
+            (ActivationGate::Savanna, 1),
+        ];
+
+        assert_eq!(expected_per_feature.len(), 11);
+        assert_eq!(ActivationGate::ALL_FEATURE_GATES.len(), 11);
+
+        let mut feature_total = 0;
+        for (gate, expected_count) in expected_per_feature {
+            let actual = intrinsics_for_gate(gate).count();
+            assert_eq!(actual, expected_count, "mismatch for gate {gate:?}");
+            feature_total += actual;
+        }
+        assert_eq!(feature_total, 29);
+    }
+
+    #[test]
+    fn all_197_intrinsic_names_are_unique_and_lookup_works() {
+        let mut seen = HashSet::with_capacity(TOTAL_INTRINSIC_COUNT);
+        for item in &HOST_INTRINSICS {
+            assert!(
+                seen.insert(item.name),
+                "duplicate host intrinsic registered: {}",
+                item.name
+            );
+            assert_eq!(lookup_intrinsic(item.name), Some(item));
+        }
+        assert_eq!(seen.len(), 197);
+        assert_eq!(lookup_intrinsic("nonexistent_host_fn"), None);
+    }
+}

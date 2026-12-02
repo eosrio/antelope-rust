@@ -1,0 +1,211 @@
+# Machine-readable C++ provenance manifest for antelope-rust
+# Maps each Rust crate to its MIT-licensed AntelopeIO/spring reference files
+# and tracks MIT-licensed community fork security backports.
+
+[upstream]
+repository = "https://github.com/AntelopeIO/spring"
+branch = "main"
+commit = "e6a99f68b67abc4d89fe716755b2e1394a4991f7"
+short_commit = "e6a99f68b"
+version_line = "1.3.0-dev (includes v1.2.2 as direct Git ancestor)"
+license = "MIT"
+license_commit_date = "2025-11-12"
+
+[[tracked_forks]]
+name = "teloszero-core"
+repository = "https://github.com/telosnetwork/teloszero-core"
+reference_tag = "v1.4.1"
+license = "MIT"
+notes = "Hardening fixes including qc.cpp pending-policy validation order, finalizer_policy.hpp uint64 weight sum, crypto.cpp 64-bit BLS bounds, and P2P/SHiP bounds"
+
+[[tracked_forks]]
+name = "antelope_spring_ce"
+repository = "https://github.com/eos-amsterdam-rnd/antelope_spring_ce"
+reference_tag = "ce-v1.3.1"
+license = "MIT"
+notes = "Community edition backports and maintenance fixes"
+
+[[tracked_forks]]
+name = "alcor-chain"
+repository = "https://github.com/alcorexchange/alcor-chain"
+reference_tag = "v1.2.2-alcor-testnet.5"
+license = "MIT"
+notes = "200 ms / 30-block-round Savanna fork, EM/ED key types, priority actions, qc.cpp pending-policy fix"
+
+# ---------------------------------------------------------------------------
+# Layer 1: Foundations
+# ---------------------------------------------------------------------------
+
+[crates.antelope-primitives]
+layer = 1
+spring_paths = [
+    "libraries/chain/include/eosio/chain/name.hpp",
+    "libraries/chain/include/eosio/chain/types.hpp",
+    "libraries/chain/include/eosio/chain/config.hpp",
+    "libraries/chain/include/eosio/chain/block_timestamp.hpp",
+    "libraries/chain/include/eosio/chain/genesis_state.hpp",
+    "libraries/libfc/include/fc/io/raw.hpp",
+    "libraries/libfc/include/fc/io/varint.hpp",
+]
+
+[crates.antelope-crypto]
+layer = 1
+spring_paths = [
+    "libraries/libfc/include/fc/crypto/public_key.hpp",
+    "libraries/libfc/include/fc/crypto/private_key.hpp",
+    "libraries/libfc/include/fc/crypto/signature.hpp",
+    "libraries/libfc/include/fc/crypto/bls_public_key.hpp",
+    "libraries/libfc/include/fc/crypto/bls_private_key.hpp",
+    "libraries/libfc/include/fc/crypto/bls_signature.hpp",
+    "libraries/chain/include/eosio/chain/merkle.hpp",
+    "libraries/chain/merkle.cpp",
+]
+
+[crates.antelope-softfloat]
+layer = 1
+spring_paths = [
+    "libraries/chain/webassembly/softfloat.cpp",
+    "libraries/chain/webassembly/runtimes/eos-vm.cpp",
+]
+notes = "Clean-room Rust implementation matching Berkeley SoftFloat 3e (8086-SSE, BSD-3-Clause) and Spring's unquieted sNaN min/max/rounding rules. No eos-vm code is ported or linked."
+
+# ---------------------------------------------------------------------------
+# Layer 2: State & Storage
+# ---------------------------------------------------------------------------
+
+[crates.antelope-state]
+layer = 2
+spring_paths = [
+    "libraries/chaindb/include/chainbase/chainbase.hpp",
+    "libraries/chaindb/include/chainbase/undo_index.hpp",
+    "libraries/chain/include/eosio/chain/contract_table_objects.hpp",
+    "libraries/chain/include/eosio/chain/account_object.hpp",
+    "libraries/chain/include/eosio/chain/permission_object.hpp",
+    "libraries/chain/include/eosio/chain/resource_limits_private.hpp",
+    "libraries/chain/include/eosio/chain/protocol_state_object.hpp",
+    "libraries/state_history/create_deltas.cpp",
+]
+
+[crates.antelope-snapshot]
+layer = 2
+spring_paths = [
+    "libraries/chain/include/eosio/chain/chain_snapshot.hpp",
+    "libraries/chain/include/eosio/chain/snapshot.hpp",
+    "libraries/chain/include/eosio/chain/snapshot_detail.hpp",
+    "libraries/chain/controller.cpp",
+]
+
+# ---------------------------------------------------------------------------
+# Layer 3: Contract Execution
+# ---------------------------------------------------------------------------
+
+[crates.antelope-wasm-frontend]
+layer = 3
+spring_paths = [
+    "libraries/chain/include/eosio/chain/wasm_config.hpp",
+    "libraries/chain/include/eosio/chain/wasm_interface.hpp",
+    "libraries/chain/wasm_interface.cpp",
+    "libraries/chain/webassembly/runtimes/eos-vm.cpp",
+    "libraries/chain/eosio_contract.cpp",
+]
+notes = "Specifications derived from MIT Spring headers/glue and WebAssembly 1.0 MVP spec; never ports or links eos-vm."
+
+[crates.antelope-wasm-engine]
+layer = 3
+spring_paths = [
+    "libraries/chain/include/eosio/chain/wasm_interface_private.hpp",
+    "libraries/chain/wasm_interface.cpp",
+]
+
+[crates.antelope-wasm-wasmi]
+layer = 3
+spring_paths = [
+    "libraries/chain/wasm_interface.cpp",
+]
+
+[crates.antelope-wasm-wasmtime]
+layer = 3
+spring_paths = [
+    "libraries/chain/wasm_interface.cpp",
+]
+
+[crates.antelope-host]
+layer = 3
+spring_paths = [
+    "libraries/chain/webassembly/action.cpp",
+    "libraries/chain/webassembly/authorization.cpp",
+    "libraries/chain/webassembly/cf_system.cpp",
+    "libraries/chain/webassembly/cf_transaction.cpp",
+    "libraries/chain/webassembly/compiler_builtins.cpp",
+    "libraries/chain/webassembly/console.cpp",
+    "libraries/chain/webassembly/context_free.cpp",
+    "libraries/chain/webassembly/crypto.cpp",
+    "libraries/chain/webassembly/database.cpp",
+    "libraries/chain/webassembly/memory.cpp",
+    "libraries/chain/webassembly/permission.cpp",
+    "libraries/chain/webassembly/privileged.cpp",
+    "libraries/chain/webassembly/producer.cpp",
+    "libraries/chain/webassembly/system.cpp",
+    "libraries/chain/webassembly/transaction.cpp",
+    "libraries/chain/webassembly/runtimes/eos-vm.cpp",
+]
+
+# ---------------------------------------------------------------------------
+# Layer 4: Chain Core
+# ---------------------------------------------------------------------------
+
+[crates.antelope-finality]
+layer = 4
+spring_paths = [
+    "libraries/chain/include/eosio/chain/finality_core.hpp",
+    "libraries/chain/finality_core.cpp",
+    "libraries/chain/include/eosio/chain/finalizer.hpp",
+    "libraries/chain/finalizer.cpp",
+    "libraries/chain/include/eosio/chain/finalizer_policy.hpp",
+    "libraries/chain/include/eosio/chain/qc.hpp",
+    "libraries/chain/qc.cpp",
+    "libraries/chain/include/eosio/chain/vote_message.hpp",
+    "libraries/chain/include/eosio/chain/vote_processor.hpp",
+]
+
+[crates.antelope-chain]
+layer = 4
+spring_paths = [
+    "libraries/chain/controller.cpp",
+    "libraries/chain/apply_context.cpp",
+    "libraries/chain/transaction_context.cpp",
+    "libraries/chain/authorization_manager.cpp",
+    "libraries/chain/resource_limits.cpp",
+    "libraries/chain/eosio_contract.cpp",
+    "libraries/chain/fork_database.cpp",
+    "libraries/chain/block_header_state.cpp",
+    "libraries/chain/block_state.cpp",
+    "libraries/chain/protocol_feature_manager.cpp",
+    "libraries/chain/chain_config.cpp",
+    "libraries/chain/include/eosio/chain/subjective_billing.hpp",
+]
+
+# ---------------------------------------------------------------------------
+# Layer 5: Node Shell & Harness
+# ---------------------------------------------------------------------------
+
+[crates.antelope-node]
+layer = 5
+spring_paths = [
+    "plugins/net_plugin/net_plugin.cpp",
+    "plugins/net_plugin/include/eosio/net_plugin/protocol.hpp",
+    "plugins/net_plugin/include/eosio/net_plugin/auto_bp_peering.hpp",
+    "plugins/chain_plugin/chain_plugin.cpp",
+    "plugins/chain_api_plugin/chain_api_plugin.cpp",
+    "plugins/producer_plugin/producer_plugin.cpp",
+    "plugins/producer_plugin/include/eosio/producer_plugin/production_pause_vote_tracker.hpp",
+    "plugins/state_history_plugin/state_history_plugin.cpp",
+]
+
+[crates.antelope-conformance]
+layer = 0
+spring_paths = [
+    "libraries/testing/tester.cpp",
+    "unittests/",
+]
+notes = "Out-of-process IPC conformance contract; C++ worker binary lives in a separate repository to maintain strict EOS VM License v1.0 isolation."

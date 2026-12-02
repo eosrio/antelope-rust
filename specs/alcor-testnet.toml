@@ -1,0 +1,20 @@
+# Alcor Testnet (200 ms Savanna fork) — public consensus chain specification
+
+[network]
+name = "alcor-testnet"
+chain_id = "a23b0ec475262075fa3b99a38614e243c00275f777fce93e2d70a4f8d367e3fb"
+
+[timing]
+block_interval_ms = 200
+epoch_ms = 1735689600000
+blocks_per_round = 30
+
+[identity]
+system_account = "eosio"
+system_account_prefix = "eosio."
+default_key_prefix = "EOS"
+
+[extensions]
+key_types = ["K1", "R1", "WA", "BLS", "EM", "ED"]
+custom_intrinsics = []
+custom_features = ["em_ed_keys", "priority_actions"]

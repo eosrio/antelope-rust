@@ -1,0 +1,20 @@
+# Telos Mainnet — public consensus chain specification
+
+[network]
+name = "telos"
+chain_id = "4667b205c6838ef70ff7988f6e8257e8be0e1284a2f59699054a018f743b1d11"
+
+[timing]
+block_interval_ms = 500
+epoch_ms = 946684800000
+blocks_per_round = 12
+
+[identity]
+system_account = "eosio"
+system_account_prefix = "eosio."
+default_key_prefix = "EOS"
+
+[extensions]
+key_types = ["K1", "R1", "WA", "BLS"]
+custom_intrinsics = []
+custom_features = []

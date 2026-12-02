@@ -1,0 +1,18 @@
+[package]
+name = "antelope-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Antelope cryptographic primitives, key/signature types (K1/R1/WA/BLS + fork extensions), CryptoBackend trait, and Legacy/Savanna Merkle trees."
+
+[dependencies]
+antelope-primitives.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

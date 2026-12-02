@@ -1,0 +1,206 @@
+//! Engine-agnostic frozen traits and runtime types for Antelope WebAssembly execution.
+//!
+//! Concrete execution tiers (`antelope-wasm-wasmi`, `antelope-wasm-wasmtime`, or
+//! future backends) implement [`WasmEngine`] and [`PreparedModule`] against the
+//! rewritten, float-free modules emitted by `antelope-wasm-frontend`.
+
+pub use antelope_primitives::{Checksum256, Name};
+use antelope_wasm_frontend::{ProfileId, RewrittenModule};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Execution tier classification of a [`WasmEngine`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum EngineKind {
+    /// Reference interpreter (correctness tier / safe mode / fallback).
+    Interpreter,
+    /// Single-pass baseline compiler (default production execution tier).
+    BaselineCompiler,
+    /// Out-of-process background optimizing compiler (best-effort acceleration tier).
+    OptimizingCompiler,
+}
+
+/// Strategy used by an engine to handle Antelope's signed-negative `memory.grow`
+/// linear memory shrinking rule (`unittests/wasm_tests.cpp:2250`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum MemoryShrinkStrategy {
+    /// Supply a custom linear memory implementation to the compiled engine that
+    /// removes read/write page protections (`mprotect`) on shrunk pages and zeros
+    /// them upon subsequent re-growth.
+    CustomMprotectMemory,
+    /// Route contracts containing `memory.grow` (or attempting a negative grow)
+    /// to the reference interpreter tier.
+    InterpreterFallback,
+}
+
+/// Consensus-relevant WebAssembly execution traps mapped uniformly across all engines.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum TrapKind {
+    /// Executed an `unreachable` instruction.
+    Unreachable,
+    /// Exceeded dynamic `wasm_config.max_call_depth` (WASM frames + `env.*` host calls).
+    CallDepthExceeded { limit: u32 },
+    /// Exceeded wall-clock transaction execution deadline (epoch or fuel-slice timeout).
+    DeadlineExceeded,
+    /// Out-of-bounds linear memory access or host-pointer validation violation.
+    MemoryOutOfBounds { offset: u64, len: u64 },
+    /// Load or store targeting a linear memory page previously released via negative `memory.grow`.
+    ShrunkPageAccess { page: u32 },
+    /// Integer division or remainder by zero.
+    IntegerDivisionByZero,
+    /// Signed integer division overflow (`MIN / -1`).
+    IntegerOverflow,
+    /// Float-to-integer truncation overflow or NaN input.
+    InvalidFloatToIntConversion,
+    /// Indirect call (`call_indirect`) signature mismatch.
+    IndirectCallTypeMismatch,
+    /// Indirect call targeting an uninitialized or out-of-bounds table slot.
+    UndefinedTableElement,
+    /// Host function aborted execution (`eosio_assert`, `abort`, invalid precondition, etc.).
+    HostAbort { message: String },
+    /// Any other engine trap normalized for diagnostic logging.
+    Other { detail: String },
+}
+
+/// Terminal outcome of invoking a contract's `apply(receiver, code, action)` entry point.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum ExecutionOutcome {
+    /// Normal return from `apply`.
+    Completed,
+    /// Early successful termination via `env.eosio_exit(code)`.
+    Exited { code: i32 },
+    /// Deterministic or deadline-driven trap during contract execution.
+    Trapped(TrapKind),
+}
+
+/// Per-action dynamic execution parameters supplied to [`WasmEngine::execute`].
+///
+/// `max_pages` and `max_call_depth` are read from live chain state on every `apply()`
+/// and must never be cached inside compiled artifacts.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct ApplyInvocation {
+    /// Contract account currently executing (`receiver`).
+    pub receiver: Name,
+    /// Account that owns the dispatched action (`code`).
+    pub code: Name,
+    /// Action name (`action`).
+    pub action: Name,
+    /// Active consensus `wasm_config.max_pages` limit for this `apply()`.
+    pub max_pages: u32,
+    /// Active consensus `wasm_config.max_call_depth` limit for this `apply()`.
+    pub max_call_depth: u32,
+    /// Wall-clock transaction execution budget in microseconds.
+    pub deadline_us: u64,
+}
+
+/// Errors returned by engine preparation or runtime infrastructure (distinct from
+/// deterministic contract [`TrapKind`] outcomes).
+#[derive(Debug, Clone, Eq, PartialEq, Error)]
+pub enum EngineError {
+    /// Engine configuration violated a required safety or consensus invariant.
+    #[error("invalid engine configuration: {reason}")]
+    InvalidConfig { reason: String },
+    /// Engine failed to compile or prepare a rewritten module.
+    #[error("module preparation failed: {reason}")]
+    CompilationFailed { reason: String },
+    /// Engine could not allocate runtime resources or instance state.
+    #[error("module instantiation failed: {reason}")]
+    InstantiationFailed { reason: String },
+    /// Engine backend is a Phase 0 scaffold whose execution hook is not yet wired.
+    #[error("engine `{engine}` execution is not yet implemented in this Phase 0 scaffold")]
+    NotYetImplemented { engine: &'static str },
+}
+
+/// Host callback bridge invoked by an executing [`WasmEngine`].
+pub trait HostContext {
+    /// Returns the account currently receiving the action.
+    fn receiver(&self) -> Name;
+
+    /// Checks whether the transaction wall-clock deadline has been exceeded.
+    fn check_deadline(&self) -> Result<(), TrapKind>;
+
+    /// Dispatches a contract call to an `env.*` host intrinsic.
+    ///
+    /// Note: per Antelope consensus (Q7), invoking an `env.*` host function counts
+    /// as one frame against `max_call_depth`.
+    fn call_host(
+        &mut self,
+        symbol: &str,
+        args: &[u64],
+        linear_memory: &mut [u8],
+    ) -> Result<Option<u64>, TrapKind>;
+}
+
+/// Engine-prepared (parsed or compiled) contract module ready for repeated execution.
+pub trait PreparedModule: Send + Sync {
+    /// SHA-256 digest of the original contract WASM bytecode.
+    fn code_hash(&self) -> Checksum256;
+
+    /// Execution profile under which this module was prepared.
+    fn profile_id(&self) -> ProfileId;
+
+    /// Stable engine identifier used to partition on-disk AOT code caches.
+    fn engine_id(&self) -> &'static str;
+
+    /// Whether this module may invoke signed-negative `memory.grow`.
+    fn may_shrink_memory(&self) -> bool;
+}
+
+/// Frozen engine-agnostic WebAssembly runtime interface.
+pub trait WasmEngine: Send + Sync {
+    /// Prepared/compiled module representation owned by this engine.
+    type Module: PreparedModule;
+
+    /// Stable engine name and version identifier (included in AOT cache keys).
+    fn engine_id(&self) -> &'static str;
+
+    /// Execution tier classification of this engine.
+    fn kind(&self) -> EngineKind;
+
+    /// Strategy this engine uses for Antelope's negative `memory.grow` shrinking semantics.
+    fn memory_shrink_strategy(&self) -> MemoryShrinkStrategy;
+
+    /// Compiles or prepares an already-validated and rewritten module.
+    fn prepare(&self, module: &RewrittenModule) -> Result<Self::Module, EngineError>;
+
+    /// Executes `apply(receiver, code, action)` against `host` using dynamic limits
+    /// supplied in `invocation`.
+    fn execute(
+        &self,
+        module: &Self::Module,
+        invocation: &ApplyInvocation,
+        host: &mut dyn HostContext,
+    ) -> Result<ExecutionOutcome, EngineError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trap_kind_and_outcome_roundtrip_json() {
+        let outcomes = [
+            ExecutionOutcome::Completed,
+            ExecutionOutcome::Exited { code: 0 },
+            ExecutionOutcome::Trapped(TrapKind::CallDepthExceeded { limit: 251 }),
+            ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded),
+            ExecutionOutcome::Trapped(TrapKind::MemoryOutOfBounds {
+                offset: 65_536,
+                len: 1,
+            }),
+            ExecutionOutcome::Trapped(TrapKind::ShrunkPageAccess { page: 2 }),
+        ];
+
+        for outcome in outcomes {
+            assert_eq!(outcome.clone(), outcome);
+        }
+    }
+
+    #[test]
+    fn memory_shrink_strategies_are_distinct() {
+        assert_ne!(
+            MemoryShrinkStrategy::CustomMprotectMemory,
+            MemoryShrinkStrategy::InterpreterFallback
+        );
+    }
+}

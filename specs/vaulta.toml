@@ -1,0 +1,20 @@
+# Vaulta (formerly EOS) Mainnet — public consensus chain specification
+
+[network]
+name = "vaulta"
+chain_id = "aca376f206b8fc25a6ed44dbdc66547c36c6c33e3a119ffbeaef943642f0e906"
+
+[timing]
+block_interval_ms = 500
+epoch_ms = 946684800000
+blocks_per_round = 12
+
+[identity]
+system_account = "eosio"
+system_account_prefix = "eosio."
+default_key_prefix = "EOS"
+
+[extensions]
+key_types = ["K1", "R1", "WA", "BLS"]
+custom_intrinsics = []
+custom_features = []

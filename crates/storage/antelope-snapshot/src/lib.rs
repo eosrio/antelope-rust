@@ -1,0 +1,392 @@
+//! Spring v8 portable snapshot schema, version gating, and Layer 5 canonical
+//! logical comparison traits.
+//!
+//! Key invariants mirrored from Spring `libraries/chain/controller.cpp`:
+//! - **Snapshot v7 (Spring 1.0.0) is unconditionally rejected** (`controller.cpp:2398-2402`)
+//!   because it omitted `latest_qc_claim_block_active_finalizer_policy` and `block_ref`
+//!   policy generations (Spring issue #694).
+//! - A Spring v8 portable snapshot contains exactly **25 sections** (`controller.cpp:2314-2341`).
+//! - Raw `integrity_hash` depends on internal chainbase `by_id` insertion order and
+//!   non-consensus `code_object::first_block_used`, so Layer 5 pairs it with a
+//!   [`LogicalSnapshotComparator`] normalizing both.
+
+use antelope_primitives::Checksum256;
+use antelope_state::ChainbaseTable;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Error returned when parsing, validating, or comparing portable snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SnapshotError {
+    /// Snapshot version is rejected or unsupported (including Spring 1.0.0 v7).
+    #[error("unsupported snapshot version {found}: {reason}")]
+    UnsupportedVersion {
+        /// Version number found in `chain_snapshot_header`.
+        found: u32,
+        /// Exact reason for rejection.
+        reason: &'static str,
+    },
+    /// Required v8 section was missing from the snapshot stream.
+    #[error("missing required snapshot section: {0}")]
+    MissingSection(&'static str),
+    /// Section payload could not be decoded.
+    #[error("malformed snapshot section '{section}': {detail}")]
+    MalformedSection {
+        /// Section name.
+        section: String,
+        /// Diagnostic error detail.
+        detail: String,
+    },
+    /// Snapshot captured mid-Savanna-transition dual-state (`bs_l` + `bs`), which is
+    /// out of scope for post-Savanna v1 replay unless explicitly enabled.
+    #[error("Savanna transition dual-state snapshot variant is not supported in v1")]
+    TransitionDualStateUnsupported,
+    /// Underlying I/O error message.
+    #[error("snapshot I/O error: {0}")]
+    Io(String),
+}
+
+/// Supported portable snapshot format version for snapshot-forward Savanna replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum SnapshotVersion {
+    /// Spring 1.0.1+ / 1.2.x / 1.3.0-dev portable snapshot format (`version = 8`).
+    V8 = 8,
+}
+
+impl SnapshotVersion {
+    /// Raw numeric version constant (`8`).
+    pub const CURRENT: u32 = 8;
+
+    /// Validates a `chain_snapshot_header::version` integer.
+    ///
+    /// Explicitly rejects **version 7** (Spring 1.0.0 bug #694, `controller.cpp:2398-2402`),
+    /// pre-Savanna legacy versions (`1..=6`), `0`, and unknown future versions (`> 8`).
+    pub const fn from_u32(version: u32) -> Result<Self, SnapshotError> {
+        match version {
+            8 => Ok(Self::V8),
+            7 => Err(SnapshotError::UnsupportedVersion {
+                found: 7,
+                reason: "Spring 1.0.0 snapshot v7 is rejected (missing latest_qc_claim_block_active_finalizer_policy & block_ref generations; controller.cpp:2398-2402)",
+            }),
+            1..=6 => Err(SnapshotError::UnsupportedVersion {
+                found: version,
+                reason: "pre-Savanna legacy snapshot format (v1-v6) is out of scope for v8 snapshot-forward",
+            }),
+            _ => Err(SnapshotError::UnsupportedVersion {
+                found: version,
+                reason: "unknown or future snapshot version",
+            }),
+        }
+    }
+
+    /// Returns the numeric snapshot version (`8`).
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Exhaustive enumeration of all 25 sections written by Spring v8
+/// `controller_impl::add_to_snapshot()` (`controller.cpp:2314-2341`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SnapshotSection {
+    /// `eosio::chain::chain_snapshot_header`
+    ChainSnapshotHeader,
+    /// `eosio::chain::block_state` (`snapshot_block_state_data_v8`, non-chainbase Savanna state)
+    BlockState,
+
+    // --- controller_index_set minus database_header_object (11) ---
+    /// `eosio::chain::account_object`
+    Account,
+    /// `eosio::chain::account_metadata_object`
+    AccountMetadata,
+    /// `eosio::chain::account_ram_correction_object`
+    AccountRamCorrection,
+    /// `eosio::chain::global_property_object`
+    GlobalProperty,
+    /// `eosio::chain::protocol_state_object`
+    ProtocolState,
+    /// `eosio::chain::dynamic_global_property_object`
+    DynamicGlobalProperty,
+    /// `eosio::chain::block_summary_object`
+    BlockSummary,
+    /// `eosio::chain::transaction_object`
+    Transaction,
+    /// `eosio::chain::generated_transaction_object`
+    GeneratedTransaction,
+    /// `eosio::chain::table_id_object`
+    TableId,
+    /// `eosio::chain::code_object`
+    Code,
+
+    // --- contract_database_index_set (6) ---
+    /// `eosio::chain::key_value_object`
+    KeyValue,
+    /// `eosio::chain::index64_object`
+    Index64,
+    /// `eosio::chain::index128_object`
+    Index128,
+    /// `eosio::chain::index256_object`
+    Index256,
+    /// `eosio::chain::index_double_object`
+    IndexDouble,
+    /// `eosio::chain::index_long_double_object`
+    IndexLongDouble,
+
+    // --- authorization_index_set minus permission_usage_object (inlined) (2) ---
+    /// `eosio::chain::permission_object` (inlines `permission_usage_object::last_used`)
+    Permission,
+    /// `eosio::chain::permission_link_object`
+    PermissionLink,
+
+    // --- resource_index_set (4) ---
+    /// `eosio::chain::resource_limits::resource_limits_object`
+    ResourceLimits,
+    /// `eosio::chain::resource_limits::resource_usage_object`
+    ResourceUsage,
+    /// `eosio::chain::resource_limits::resource_limits_state_object`
+    ResourceLimitsState,
+    /// `eosio::chain::resource_limits::resource_limits_config_object`
+    ResourceLimitsConfig,
+}
+
+impl SnapshotSection {
+    /// All 25 Spring v8 portable snapshot sections in canonical write order.
+    pub const ALL: [Self; 25] = [
+        Self::ChainSnapshotHeader,
+        Self::BlockState,
+        Self::Account,
+        Self::AccountMetadata,
+        Self::AccountRamCorrection,
+        Self::GlobalProperty,
+        Self::ProtocolState,
+        Self::DynamicGlobalProperty,
+        Self::BlockSummary,
+        Self::Transaction,
+        Self::GeneratedTransaction,
+        Self::TableId,
+        Self::Code,
+        Self::KeyValue,
+        Self::Index64,
+        Self::Index128,
+        Self::Index256,
+        Self::IndexDouble,
+        Self::IndexLongDouble,
+        Self::Permission,
+        Self::PermissionLink,
+        Self::ResourceLimits,
+        Self::ResourceUsage,
+        Self::ResourceLimitsState,
+        Self::ResourceLimitsConfig,
+    ];
+
+    /// Returns the exact section name string written into a Spring v8 snapshot.
+    #[must_use]
+    pub const fn section_name(self) -> &'static str {
+        match self {
+            Self::ChainSnapshotHeader => "eosio::chain::chain_snapshot_header",
+            Self::BlockState => "eosio::chain::block_state",
+            Self::Account => "eosio::chain::account_object",
+            Self::AccountMetadata => "eosio::chain::account_metadata_object",
+            Self::AccountRamCorrection => "eosio::chain::account_ram_correction_object",
+            Self::GlobalProperty => "eosio::chain::global_property_object",
+            Self::ProtocolState => "eosio::chain::protocol_state_object",
+            Self::DynamicGlobalProperty => "eosio::chain::dynamic_global_property_object",
+            Self::BlockSummary => "eosio::chain::block_summary_object",
+            Self::Transaction => "eosio::chain::transaction_object",
+            Self::GeneratedTransaction => "eosio::chain::generated_transaction_object",
+            Self::TableId => "eosio::chain::table_id_object",
+            Self::Code => "eosio::chain::code_object",
+            Self::KeyValue => "eosio::chain::key_value_object",
+            Self::Index64 => "eosio::chain::index64_object",
+            Self::Index128 => "eosio::chain::index128_object",
+            Self::Index256 => "eosio::chain::index256_object",
+            Self::IndexDouble => "eosio::chain::index_double_object",
+            Self::IndexLongDouble => "eosio::chain::index_long_double_object",
+            Self::Permission => "eosio::chain::permission_object",
+            Self::PermissionLink => "eosio::chain::permission_link_object",
+            Self::ResourceLimits => "eosio::chain::resource_limits::resource_limits_object",
+            Self::ResourceUsage => "eosio::chain::resource_limits::resource_usage_object",
+            Self::ResourceLimitsState => {
+                "eosio::chain::resource_limits::resource_limits_state_object"
+            }
+            Self::ResourceLimitsConfig => {
+                "eosio::chain::resource_limits::resource_limits_config_object"
+            }
+        }
+    }
+
+    /// Parses a Spring v8 section name into a [`SnapshotSection`].
+    #[must_use]
+    pub fn from_section_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|section| section.section_name() == name)
+    }
+
+    /// Returns the primary [`ChainbaseTable`] backed by this section, or `None` for
+    /// `ChainSnapshotHeader` and non-chainbase `BlockState`.
+    #[must_use]
+    pub const fn chainbase_table(self) -> Option<ChainbaseTable> {
+        match self {
+            Self::ChainSnapshotHeader | Self::BlockState => None,
+            Self::Account => Some(ChainbaseTable::Account),
+            Self::AccountMetadata => Some(ChainbaseTable::AccountMetadata),
+            Self::AccountRamCorrection => Some(ChainbaseTable::AccountRamCorrection),
+            Self::GlobalProperty => Some(ChainbaseTable::GlobalProperty),
+            Self::ProtocolState => Some(ChainbaseTable::ProtocolState),
+            Self::DynamicGlobalProperty => Some(ChainbaseTable::DynamicGlobalProperty),
+            Self::BlockSummary => Some(ChainbaseTable::BlockSummary),
+            Self::Transaction => Some(ChainbaseTable::Transaction),
+            Self::GeneratedTransaction => Some(ChainbaseTable::GeneratedTransaction),
+            Self::TableId => Some(ChainbaseTable::TableId),
+            Self::Code => Some(ChainbaseTable::Code),
+            Self::KeyValue => Some(ChainbaseTable::KeyValue),
+            Self::Index64 => Some(ChainbaseTable::Index64),
+            Self::Index128 => Some(ChainbaseTable::Index128),
+            Self::Index256 => Some(ChainbaseTable::Index256),
+            Self::IndexDouble => Some(ChainbaseTable::IndexDouble),
+            Self::IndexLongDouble => Some(ChainbaseTable::IndexLongDouble),
+            Self::Permission => Some(ChainbaseTable::Permission),
+            Self::PermissionLink => Some(ChainbaseTable::PermissionLink),
+            Self::ResourceLimits => Some(ChainbaseTable::ResourceLimits),
+            Self::ResourceUsage => Some(ChainbaseTable::ResourceUsage),
+            Self::ResourceLimitsState => Some(ChainbaseTable::ResourceLimitsState),
+            Self::ResourceLimitsConfig => Some(ChainbaseTable::ResourceLimitsConfig),
+        }
+    }
+}
+
+/// Normalization controls for Layer 5 logical snapshot equivalence checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalNormalizationOptions {
+    /// Sort rows by canonical domain keys rather than internal chainbase `by_id`
+    /// insertion order (eliminates false failures from non-chainbase persistent layouts).
+    pub normalize_by_id_order: bool,
+    /// Ignore non-consensus `code_object::first_block_used` (EOS-VM-OC cache metadata).
+    pub ignore_code_first_block_used: bool,
+    /// Require expired `transaction_object` rows to be flushed before comparison
+    /// (mirroring `clear_expired_input_transactions(time_point::maximum())`, `controller.cpp:2310`).
+    pub flush_expired_transactions: bool,
+}
+
+impl Default for LogicalNormalizationOptions {
+    fn default() -> Self {
+        Self {
+            normalize_by_id_order: true,
+            ignore_code_first_block_used: true,
+            flush_expired_transactions: true,
+        }
+    }
+}
+
+/// Per-section mismatch diagnostic produced by [`LogicalSnapshotComparator`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionDiff {
+    /// Section where a discrepancy occurred.
+    pub section: SnapshotSection,
+    /// Row count in the reference (Spring) snapshot.
+    pub expected_rows: u64,
+    /// Row count in the candidate (Rust) snapshot.
+    pub actual_rows: u64,
+    /// First domain-level mismatch detail.
+    pub first_mismatch: String,
+}
+
+/// Summary report returned by a Layer 5 canonical snapshot comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SnapshotDiffReport {
+    /// Snapshot block number compared.
+    pub block_num: u32,
+    /// Raw SHA-256 integrity hash of the reference snapshot (if computed).
+    pub reference_integrity_hash: Option<Checksum256>,
+    /// Raw SHA-256 integrity hash of the candidate snapshot (if computed).
+    pub candidate_integrity_hash: Option<Checksum256>,
+    /// Number of v8 sections verified identical after normalization.
+    pub sections_matched: usize,
+    /// Detailed mismatches across all 25 sections (empty means logically equivalent).
+    pub diffs: Vec<SectionDiff>,
+}
+
+impl SnapshotDiffReport {
+    /// Returns `true` if all compared sections matched with zero logical differences.
+    #[must_use]
+    pub fn is_equivalent(&self) -> bool {
+        self.diffs.is_empty()
+    }
+}
+
+/// Layer 5 canonical logical snapshot comparator normalizing chainbase `by_id` order
+/// and non-consensus `code_object::first_block_used` across all 25 v8 sections.
+pub trait LogicalSnapshotComparator {
+    /// Snapshot source descriptor (file path, in-memory buffer, or streaming handle).
+    type Source;
+
+    /// Compares `reference` (Spring v8 snapshot) against `candidate` (Rust v8 snapshot)
+    /// under `options`.
+    fn compare(
+        &self,
+        reference: &Self::Source,
+        candidate: &Self::Source,
+        options: LogicalNormalizationOptions,
+    ) -> Result<SnapshotDiffReport, SnapshotError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_version_accepts_v8_and_rejects_v7_and_older() {
+        assert_eq!(SnapshotVersion::from_u32(8), Ok(SnapshotVersion::V8));
+        assert_eq!(SnapshotVersion::V8.as_u32(), 8);
+
+        // Spring 1.0.0 v7 MUST be rejected per controller.cpp:2398-2402.
+        let v7_err = SnapshotVersion::from_u32(7).expect_err("v7 must be rejected");
+        assert!(matches!(
+            v7_err,
+            SnapshotError::UnsupportedVersion { found: 7, .. }
+        ));
+        assert!(v7_err.to_string().contains("v7"));
+
+        for legacy in 0..=6u32 {
+            assert!(
+                matches!(
+                    SnapshotVersion::from_u32(legacy),
+                    Err(SnapshotError::UnsupportedVersion { found, .. }) if found == legacy
+                ),
+                "version {legacy} must be rejected"
+            );
+        }
+
+        assert!(matches!(
+            SnapshotVersion::from_u32(9),
+            Err(SnapshotError::UnsupportedVersion { found: 9, .. })
+        ));
+    }
+
+    #[test]
+    fn all_25_v8_sections_round_trip_names() {
+        assert_eq!(SnapshotSection::ALL.len(), 25);
+        for section in SnapshotSection::ALL {
+            let name = section.section_name();
+            assert_eq!(
+                SnapshotSection::from_section_name(name),
+                Some(section),
+                "round-trip failed for {name}"
+            );
+        }
+        assert!(
+            SnapshotSection::ChainSnapshotHeader
+                .chainbase_table()
+                .is_none()
+        );
+        assert!(SnapshotSection::BlockState.chainbase_table().is_none());
+        assert_eq!(
+            SnapshotSection::Permission.chainbase_table(),
+            Some(ChainbaseTable::Permission)
+        );
+    }
+}

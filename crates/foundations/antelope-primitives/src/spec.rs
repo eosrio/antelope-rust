@@ -1,0 +1,160 @@
+//! Data-driven chain specification loaded from `specs/*.toml`.
+
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::{Checksum256, Name, TimeError, TimingSpec};
+
+/// Error returned when loading or validating a [`ChainSpec`].
+#[derive(Debug, Error)]
+pub enum SpecError {
+    /// Failed to read the spec file from disk.
+    #[error("failed to read chain spec: {0}")]
+    Io(#[from] std::io::Error),
+    /// Failed to deserialize TOML into [`ChainSpec`].
+    #[error("failed to parse chain spec TOML: {0}")]
+    Toml(#[from] toml::de::Error),
+    /// Timing specification failed validation.
+    #[error("invalid timing spec: {0}")]
+    Timing(#[from] TimeError),
+    /// Required string field was empty.
+    #[error("chain spec field '{field}' must not be empty")]
+    EmptyField {
+        /// Name of the empty field.
+        field: &'static str,
+    },
+    /// Chain ID was all zeros.
+    #[error("chain spec network.chain_id must not be all zeros")]
+    ZeroChainId,
+    /// System account was empty.
+    #[error("chain spec identity.system_account must not be empty")]
+    EmptySystemAccount,
+}
+
+/// Public network identity metadata (`[network]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkSpec {
+    /// Human-readable public network identifier (e.g. `"vaulta"`, `"telos"`, `"alcor-testnet"`).
+    pub name: String,
+    /// 256-bit consensus chain ID.
+    pub chain_id: Checksum256,
+}
+
+/// Chain account and key prefix conventions (`[identity]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentitySpec {
+    /// Privileged system account name (e.g. `"eosio"`).
+    pub system_account: Name,
+    /// Privileged account name prefix (e.g. `"eosio."`).
+    pub system_account_prefix: String,
+    /// Default legacy/public key display prefix (e.g. `"EOS"`, `"PUB_"`).
+    pub default_key_prefix: String,
+}
+
+/// Fork-specific protocol extensions (`[extensions]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ForkExtensions {
+    /// Supported key types in variant order (e.g. `["K1", "R1", "WA", "BLS"]` or with `"EM"`, `"ED"`).
+    #[serde(default)]
+    pub key_types: Vec<String>,
+    /// Optional non-standard genesis/fork host intrinsics (e.g. `verify_rsa_sha256_sig`).
+    #[serde(default)]
+    pub custom_intrinsics: Vec<String>,
+    /// Optional non-standard protocol features (e.g. `priority_actions`, `em_ed_keys`).
+    #[serde(default)]
+    pub custom_features: Vec<String>,
+}
+
+/// Complete public consensus chain specification (`specs/*.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainSpec {
+    /// Network name and consensus chain ID.
+    pub network: NetworkSpec,
+    /// Slot interval, epoch, and round length.
+    pub timing: TimingSpec,
+    /// System account and prefix conventions.
+    pub identity: IdentitySpec,
+    /// Fork-specific key types, custom intrinsics, and protocol features.
+    #[serde(default)]
+    pub extensions: ForkExtensions,
+}
+
+impl ChainSpec {
+    /// Parses a [`ChainSpec`] from a TOML string and validates its invariants.
+    pub fn from_toml_str(input: &str) -> Result<Self, SpecError> {
+        let spec: Self = toml::from_str(input)?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Loads and validates a [`ChainSpec`] from a TOML file on disk.
+    pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self, SpecError> {
+        let raw = fs::read_to_string(path)?;
+        Self::from_toml_str(&raw)
+    }
+
+    /// Validates consensus-critical spec invariants.
+    pub fn validate(&self) -> Result<(), SpecError> {
+        if self.network.name.trim().is_empty() {
+            return Err(SpecError::EmptyField {
+                field: "network.name",
+            });
+        }
+        if self.network.chain_id.is_zero() {
+            return Err(SpecError::ZeroChainId);
+        }
+        self.timing.validate()?;
+        if self.identity.system_account.is_empty() {
+            return Err(SpecError::EmptySystemAccount);
+        }
+        if self.identity.system_account_prefix.trim().is_empty() {
+            return Err(SpecError::EmptyField {
+                field: "identity.system_account_prefix",
+            });
+        }
+        if self.identity.default_key_prefix.trim().is_empty() {
+            return Err(SpecError::EmptyField {
+                field: "identity.default_key_prefix",
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_inline_chain_spec() {
+        let toml_src = r#"
+            [network]
+            name = "alcor-testnet"
+            chain_id = "a23b0ec475262075fa3b99a38614e243c00275f777fce93e2d70a4f8d367e3fb"
+
+            [timing]
+            block_interval_ms = 200
+            epoch_ms = 1735689600000
+            blocks_per_round = 30
+
+            [identity]
+            system_account = "eosio"
+            system_account_prefix = "eosio."
+            default_key_prefix = "EOS"
+
+            [extensions]
+            key_types = ["K1", "R1", "WA", "EM", "ED"]
+            custom_intrinsics = []
+            custom_features = ["em_ed_keys", "priority_actions"]
+        "#;
+        let spec = ChainSpec::from_toml_str(toml_src).expect("valid spec");
+        assert_eq!(spec.network.name, "alcor-testnet");
+        assert_eq!(spec.timing.block_interval_ms, 200);
+        assert_eq!(spec.timing.blocks_per_round, 30);
+        assert_eq!(spec.identity.system_account.to_string(), "eosio");
+        assert_eq!(spec.extensions.key_types.len(), 5);
+    }
+}

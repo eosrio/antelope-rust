@@ -1,0 +1,25 @@
+[package]
+name = "antelope-node"
+description = "Antelope in Rust node shell CLI skeleton (Layer 5)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "antelope-node"
+path = "src/main.rs"
+
+[dependencies]
+antelope-primitives.workspace = true
+antelope-chain.workspace = true
+antelope-finality.workspace = true
+antelope-snapshot.workspace = true
+anyhow.workspace = true
+clap = { workspace = true, features = ["env"] }
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "antelope-finality"
+description = "Savanna instant-finality BFT quorum math, finality core traits, and atomic-fsync safety storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+antelope-primitives.workspace = true
+antelope-crypto.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

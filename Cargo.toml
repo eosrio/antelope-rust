@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/foundations/antelope-primitives",
+    "crates/foundations/antelope-crypto",
+    "crates/foundations/antelope-softfloat",
+    "crates/storage/antelope-state",
+    "crates/storage/antelope-snapshot",
+    "crates/execution/antelope-wasm-frontend",
+    "crates/execution/antelope-wasm-engine",
+    "crates/execution/antelope-wasm-wasmi",
+    "crates/execution/antelope-wasm-wasmtime",
+    "crates/execution/antelope-host",
+    "crates/core/antelope-finality",
+    "crates/core/antelope-chain",
+    "crates/node/antelope-node",
+    "crates/harness/antelope-conformance",
+    "spikes/bytecode-census",
+    "spikes/winch-probe",
+    "spikes/softfloat-bench",
+    "spikes/storage-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+authors = ["EOS Rio"]
+repository = "https://github.com/eosrio/antelope-rust"
+
+[workspace.dependencies]
+# External dependencies (MIT / Apache-2.0 / BSD permissive only)
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+toml = "0.8"
+tracing = "0.1"
+
+# Internal workspace crates (5 layers + harness)
+antelope-primitives = { version = "0.1.0", path = "crates/foundations/antelope-primitives" }
+antelope-crypto = { version = "0.1.0", path = "crates/foundations/antelope-crypto" }
+antelope-softfloat = { version = "0.1.0", path = "crates/foundations/antelope-softfloat" }
+antelope-state = { version = "0.1.0", path = "crates/storage/antelope-state" }
+antelope-snapshot = { version = "0.1.0", path = "crates/storage/antelope-snapshot" }
+antelope-wasm-frontend = { version = "0.1.0", path = "crates/execution/antelope-wasm-frontend" }
+antelope-wasm-engine = { version = "0.1.0", path = "crates/execution/antelope-wasm-engine" }
+antelope-wasm-wasmi = { version = "0.1.0", path = "crates/execution/antelope-wasm-wasmi" }
+antelope-wasm-wasmtime = { version = "0.1.0", path = "crates/execution/antelope-wasm-wasmtime" }
+antelope-host = { version = "0.1.0", path = "crates/execution/antelope-host" }
+antelope-finality = { version = "0.1.0", path = "crates/core/antelope-finality" }
+antelope-chain = { version = "0.1.0", path = "crates/core/antelope-chain" }
+antelope-conformance = { version = "0.1.0", path = "crates/harness/antelope-conformance" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unreachable_pub = "allow"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+dbg_macro = "warn"

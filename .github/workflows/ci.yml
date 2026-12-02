@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Test Workspace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+
+  wasm32-softfloat:
+    name: SoftFloat wasm32-unknown-unknown
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: cargo check -p antelope-softfloat --target wasm32-unknown-unknown
+
+  deny:
+    name: License & Dependency Policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  privacy-scan:
+    name: Privacy & Secret Leak Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject private IPs, Tailscale ranges, and local server paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Character-class prefixes prevent this workflow file from self-matching.
+          PATTERN='([1]00\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|[1]92\.168\.[0-9]+\.[0-9]+|[1]0\.[0-9]+\.[0-9]+\.[0-9]+|[1]72\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+|\.ts\.net|[/]mnt/|[/]hyper/|[/]home/eosrio|PVT_K1_|PVT_R1_|PVT_BLS_)'
+          if git grep -nE "$PATTERN" -- ':!.github/workflows/ci.yml' ':!review/'; then
+            echo "ERROR: Potential private infrastructure reference or secret detected!"
+            exit 1
+          fi
+          echo "Privacy scan passed cleanly."

@@ -1,0 +1,17 @@
+[package]
+name = "antelope-state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Antelope chainbase-compatible state catalog (all 25 tables + SHiP coverage), secondary key comparators, and frozen storage/undo/commitment traits."
+
+[dependencies]
+antelope-primitives.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

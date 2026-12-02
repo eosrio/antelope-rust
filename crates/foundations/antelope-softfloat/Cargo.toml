@@ -1,0 +1,19 @@
+[package]
+name = "antelope-softfloat"
+description = "Pure-Rust no_std Berkeley SoftFloat 3e (8086-SSE) and Antelope soft-float semantics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Exports extern "C" _eosio_* symbols for standalone wasm32-unknown-unknown Approach B linking.
+wasm-exports = []
+
+[dependencies]
+
+[lints]
+workspace = true

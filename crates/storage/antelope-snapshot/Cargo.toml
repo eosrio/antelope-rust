@@ -1,0 +1,18 @@
+[package]
+name = "antelope-snapshot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Spring v8 portable snapshot schema (all 25 sections, explicit v7 rejection) and canonical Layer 5 LogicalSnapshotComparator traits."
+
+[dependencies]
+antelope-primitives.workspace = true
+antelope-state.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

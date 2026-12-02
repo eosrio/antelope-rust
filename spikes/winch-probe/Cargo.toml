@@ -1,0 +1,35 @@
+[package]
+name = "winch-probe"
+description = "Phase 0 Spike 2 empirical CLI probe for Wasmtime Winch epochs, stack sizing, compile DoS, and memory shrinking"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.97"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+antelope-wasm-frontend.workspace = true
+antelope-wasm-wasmtime.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-encoder = "0.263.0"
+wasmtime = { version = "51.0.0", default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+    "winch",
+    "wat",
+    "anyhow",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
+
+[lints]
+workspace = true

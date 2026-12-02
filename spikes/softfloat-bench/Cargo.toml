@@ -1,0 +1,35 @@
+[package]
+name = "softfloat-bench"
+publish = false
+description = "Phase 0 Spike 3 empirical benchmark comparing SoftFloat Approach A (host calls) vs Approach B (in-module pure-WASM) across wasmi, Winch, and Cranelift"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.97"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+antelope-softfloat.workspace = true
+antelope-wasm-frontend.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+hyperion-snapshot = { git = "https://github.com/eosrio/hyperion-tools", rev = "48d46bfbc59e8044bfa516e5fa17984df760cf29" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+wasm-encoder = { version = "0.263.0", default-features = false, features = ["std", "wasmparser"] }
+wasmi = { version = "2.0.5", default-features = false, features = ["stable", "std", "wat", "validate", "auto-dispatch"] }
+wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features"] }
+wasmtime = { version = "51.0.0", default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+    "winch",
+    "wat",
+    "anyhow",
+] }
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "antelope-wasm-engine"
+description = "Engine-agnostic WebAssembly execution traits, trap taxonomy, and memory-shrink strategy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+antelope-primitives.workspace = true
+antelope-wasm-frontend.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

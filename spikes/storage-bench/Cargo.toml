@@ -1,0 +1,24 @@
+[package]
+name = "storage-bench"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Phase 0 Spike 4: State store benchmark harness (mem vs. redb vs. MDBX, 3-level nested undo, MVCC, WAL spillover)."
+
+[dependencies]
+antelope-state.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+libmdbx = "0.9"
+redb = "5.0"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

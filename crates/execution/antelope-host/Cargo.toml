@@ -1,0 +1,19 @@
+[package]
+name = "antelope-host"
+description = "Antelope env.* host intrinsic registry (197 functions) and eos-vm guard-page memory bounds semantics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+antelope-crypto.workspace = true
+antelope-primitives.workspace = true
+antelope-state.workspace = true
+antelope-wasm-engine.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

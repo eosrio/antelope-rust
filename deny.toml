@@ -1,0 +1,56 @@
+# cargo-deny policy for antelope-rust
+# Enforces permissive MIT-compatible licensing and rejects BUSL-1.1 / BSL / proprietary licenses,
+# eos-vm in-process linkage, and Wasmer crates.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0344", reason = "Temporary Phase 0 ignore: hyperion-snapshot (eosrio/hyperion-tools@48d46bfb) pins ruzstd 0.7.x; DoS/OOM decompression bomb only (no memory corruption) and Phase 0 spikes only read trusted local snapshots. Tracked in docs/UPSTREAM-BACKLOG.md to bump ruzstd >= 0.9.1 upstream." },
+]
+
+[licenses]
+version = 2
+# cargo-deny v2 treats `allow` as a strict allowlist: any unlisted license
+# (including BUSL-1.1, BSL, EOS VM License v1.0, PulseVM Business License, AGPL, GPL)
+# is automatically denied.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    { name = "wasmer", reason = "Excluded by PLAN.md: BUSL-1.1 licensing and 2026 Singlepass security advisories" },
+    { name = "wasmer-compiler-singlepass", reason = "Excluded by PLAN.md: BUSL-1.1 licensing and Singlepass miscompile advisories" },
+    { name = "wasmer-compiler-cranelift", reason = "Excluded by PLAN.md: standardize on Wasmtime + wasmi" },
+    { name = "wasmer-compiler-llvm", reason = "Excluded by PLAN.md: avoids pinned LLVM runtime dependency" },
+    { name = "wasmer-vm", reason = "Excluded by PLAN.md: Wasmer crate family banned" },
+    { name = "wasmer-wasix", reason = "Excluded by PLAN.md: Wasmer crate family banned" },
+    { name = "eos-vm", reason = "EOS VM License v1.0 Clause 3 copyleft risk: never link in-process" },
+    { name = "eos-vm-sys", reason = "EOS VM License v1.0 Clause 3 copyleft risk: never link in-process" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/eosrio/hyperion-tools",
+    "https://github.com/eosrio/rs-abieos",
+]
