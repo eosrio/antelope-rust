@@ -6,7 +6,12 @@
 //! (`77.1%` on `telos-testnet`) import 128-bit `env.__*tf*` SoftFloat builtins,
 //! led by `__multf3` and `__addtf3`.
 
-use crate::{F128Bits, shift_right_even_sticky_u128, shift_right_jam_u128};
+use crate::f32_ops::round_pack_f32;
+use crate::f64_ops::{approx_recip32_1, round_pack_f64};
+use crate::{
+    F32Bits, F64Bits, F128Bits, shift_right_even_sticky_u128, shift_right_jam_u64,
+    shift_right_jam_u128,
+};
 
 const F128_EXP_BIAS: i32 = 16_383;
 const F128_EXP_MAX: i32 = 0x7FFF;
@@ -301,6 +306,613 @@ pub const fn f128_mul(a: F128Bits, b: F128Bits) -> F128Bits {
     round_pack_f128(sign, exp, sig127)
 }
 
+/// Software-only `f128_div` (`__divtf3`) matching Berkeley SoftFloat 3e `8086-SSE` (`f128_div.c`).
+///
+/// Uses the four-limb 29-bit reciprocal-estimate division algorithm (`approx_recip32_1`)
+/// with zero linear-memory loads and zero host floating-point instructions.
+#[inline]
+pub const fn f128_div(a: F128Bits, b: F128Bits) -> F128Bits {
+    if a.is_nan() || b.is_nan() {
+        return propagate_nan_f128(a, b);
+    }
+    let sign = a.sign_bit() ^ b.sign_bit();
+    let sign_mask = if sign { F128_SIGN_MASK } else { 0 };
+    if a.is_infinite() {
+        if b.is_infinite() {
+            return F128Bits::DEFAULT_NAN;
+        }
+        return F128Bits::from_u128(sign_mask | ((F128_EXP_MAX as u128) << 112));
+    }
+    if b.is_infinite() {
+        return F128Bits::from_u128(sign_mask);
+    }
+    if b.is_zero() {
+        if a.is_zero() {
+            return F128Bits::DEFAULT_NAN;
+        }
+        return F128Bits::from_u128(sign_mask | ((F128_EXP_MAX as u128) << 112));
+    }
+    if a.is_zero() {
+        return F128Bits::from_u128(sign_mask);
+    }
+
+    let (exp_a, sig_a127) = unpack_norm_f128(a);
+    let (exp_b, sig_b127) = unpack_norm_f128(b);
+    let sig_a = sig_a127 >> 14; // 113-bit [1<<112, 1<<113)
+    let sig_b = sig_b127 >> 14;
+    let mut exp = exp_a - exp_b;
+
+    let mut rem = sig_a;
+    if sig_a < sig_b {
+        exp -= 1;
+        rem = sig_a << 1;
+    }
+
+    let recip32 = approx_recip32_1((sig_b >> 81) as u32) as u64;
+    let mut qs = [0u32; 3];
+    let mut ix: i32 = 3;
+    let mut q: u32;
+    loop {
+        let q64 = (((rem >> 83) as u32) as u64).wrapping_mul(recip32);
+        q = (q64.wrapping_add(0x8000_0000) >> 32) as u32;
+        ix -= 1;
+        if ix < 0 {
+            break;
+        }
+        rem = rem.wrapping_shl(29);
+        let term = sig_b.wrapping_mul(q as u128);
+        rem = rem.wrapping_sub(term);
+        if (rem as i128) < 0 {
+            q = q.wrapping_sub(1);
+            rem = rem.wrapping_add(sig_b);
+        }
+        qs[ix as usize] = q;
+    }
+
+    if (q.wrapping_add(1) & 7) < 2 {
+        rem = rem.wrapping_shl(29);
+        let term = sig_b.wrapping_mul(q as u128);
+        rem = rem.wrapping_sub(term);
+        if (rem as i128) < 0 {
+            q = q.wrapping_sub(1);
+            rem = rem.wrapping_add(sig_b);
+        } else if sig_b <= rem {
+            q = q.wrapping_add(1);
+            rem = rem.wrapping_sub(sig_b);
+        }
+        if rem != 0 {
+            q |= 1;
+        }
+    }
+
+    // Reconstruct 113-bit significand + 4 extra bits shifted left by 14 into sig127 format:
+    //   qs[2] at bit 83 + 14 = 97
+    //   qs[1] at bit 54 + 14 = 68
+    //   qs[0] at bit 25 + 14 = 39
+    //   q     at bit (25 - 29) + 14 = 10  (bits 28..4 at 38..14, bits 3..0 at 13..10)
+    let sig127 = ((qs[2] as u128) << 97)
+        .wrapping_add((qs[1] as u128) << 68)
+        .wrapping_add((qs[0] as u128) << 39)
+        .wrapping_add((q as u128) << 10);
+    round_pack_f128(sign, exp, sig127)
+}
+
+/// Bitwise `f128_neg` (`__negtf2`): flips the sign bit without quieting signaling NaNs.
+#[inline]
+pub const fn f128_neg(a: F128Bits) -> F128Bits {
+    a.neg()
+}
+
+/// Software-only `f32_to_f128` (`__extendsftf2`) matching SoftFloat 3e `8086-SSE`.
+#[inline]
+pub const fn f32_to_f128(a: F32Bits) -> F128Bits {
+    let sign = (a.sign_bit() as u64) << 63;
+    let exp = a.exponent();
+    let frac = a.fraction();
+    if exp == 0xFF {
+        if frac != 0 {
+            // 8086-SSE commonNaN: sign | 0x7FFF_8000_0000_0000 | (frac << 25)
+            return F128Bits::from_lo_hi(0, sign | 0x7FFF_8000_0000_0000 | ((frac as u64) << 25));
+        }
+        return F128Bits::from_lo_hi(0, sign | 0x7FFF_0000_0000_0000);
+    }
+    if exp == 0 {
+        if frac == 0 {
+            return F128Bits::from_lo_hi(0, sign);
+        }
+        let shift = frac.leading_zeros() - 8;
+        let norm_frac = ((frac << shift) & 0x007F_FFFF) as u64;
+        let f128_exp = (0x3F81i32 - (shift as i32)) as u64;
+        return F128Bits::from_lo_hi(0, sign | (f128_exp << 48) | (norm_frac << 25));
+    }
+    let f128_exp = (exp as u64) + 0x3F80;
+    F128Bits::from_lo_hi(0, sign | (f128_exp << 48) | ((frac as u64) << 25))
+}
+
+/// Software-only `f64_to_f128` (`__extenddftf2`) matching SoftFloat 3e `8086-SSE`.
+#[inline]
+pub const fn f64_to_f128(a: F64Bits) -> F128Bits {
+    let sign = (a.sign_bit() as u64) << 63;
+    let exp = a.exponent();
+    let frac = a.fraction();
+    if exp == 0x7FF {
+        if frac != 0 {
+            // 8086-SSE commonNaN: v64 = frac >> 4 | sign | 0x7FFF_8000..., v0 = frac << 60
+            return F128Bits::from_lo_hi(frac << 60, sign | 0x7FFF_8000_0000_0000 | (frac >> 4));
+        }
+        return F128Bits::from_lo_hi(0, sign | 0x7FFF_0000_0000_0000);
+    }
+    if exp == 0 {
+        if frac == 0 {
+            return F128Bits::from_lo_hi(0, sign);
+        }
+        let shift = frac.leading_zeros() - 11;
+        let norm_frac = (frac << shift) & 0x000F_FFFF_FFFF_FFFF;
+        let f128_exp = (0x3C01i32 - (shift as i32)) as u64;
+        return F128Bits::from_lo_hi(norm_frac << 60, sign | (f128_exp << 48) | (norm_frac >> 4));
+    }
+    let f128_exp = exp + 0x3C00;
+    F128Bits::from_lo_hi(frac << 60, sign | (f128_exp << 48) | (frac >> 4))
+}
+
+/// Software-only `f128_to_f64` (`__trunctfdf2`) matching SoftFloat 3e `8086-SSE`.
+#[inline]
+pub const fn f128_to_f64(a: F128Bits) -> F64Bits {
+    let sign = a.sign_bit();
+    let sign_u64 = (sign as u64) << 63;
+    let exp = a.exponent() as i32;
+    let frac64 = a.hi() & 0x0000_FFFF_FFFF_FFFF;
+    let frac0 = a.lo();
+    if exp == F128_EXP_MAX {
+        if (frac64 | frac0) != 0 {
+            return F64Bits(sign_u64 | 0x7FF8_0000_0000_0000 | (frac64 << 4) | (frac0 >> 60));
+        }
+        return F64Bits(sign_u64 | 0x7FF0_0000_0000_0000);
+    }
+    if exp == 0 && (frac64 | frac0) == 0 {
+        return F64Bits(sign_u64);
+    }
+    let top = (frac64 << 14) | (frac0 >> 50);
+    let sticky = ((frac0 << 14) != 0) as u64;
+    let sig63 = (1u64 << 62) | top | sticky;
+    round_pack_f64(sign, exp - F128_EXP_BIAS, sig63)
+}
+
+/// Software-only `f128_to_f32` (`__trunctfsf2`) matching SoftFloat 3e `8086-SSE`.
+#[inline]
+pub const fn f128_to_f32(a: F128Bits) -> F32Bits {
+    let sign = a.sign_bit();
+    let sign_u32 = (sign as u32) << 31;
+    let exp = a.exponent() as i32;
+    let frac64 = a.hi() & 0x0000_FFFF_FFFF_FFFF;
+    let frac0 = a.lo();
+    if exp == F128_EXP_MAX {
+        if (frac64 | frac0) != 0 {
+            return F32Bits(sign_u32 | 0x7FC0_0000 | ((frac64 >> 25) as u32));
+        }
+        return F32Bits(sign_u32 | 0x7F80_0000);
+    }
+    if exp == 0 && (frac64 | frac0) == 0 {
+        return F32Bits(sign_u32);
+    }
+    let frac64_jam = frac64 | ((frac0 != 0) as u64);
+    let frac32 = shift_right_jam_u64(frac64_jam, 18) as u32;
+    let sig31 = (1u32 << 30) | frac32;
+    round_pack_f32(sign, exp - F128_EXP_BIAS, sig31)
+}
+
+/// Helper matching SoftFloat 3e `softfloat_shiftRightJam64Extra`.
+#[inline]
+const fn shift_right_jam_u64_extra(a: u64, extra: u64, dist: u32) -> (u64, u64) {
+    let (v, mut out_extra) = if dist < 64 {
+        (a >> dist, a << (64 - dist))
+    } else {
+        (0, if dist == 64 { a } else { (a != 0) as u64 })
+    };
+    out_extra |= (extra != 0) as u64;
+    (v, out_extra)
+}
+
+/// Software-only `f128_to_i32` (`__fixtfsi`) matching Spring `compiler_builtins.cpp:167-170`.
+///
+/// NOTE: Spring calls SoftFloat's `f128_to_i32(f, 0, false)` with rounding mode `0`
+/// (`softfloat_round_near_even`, NOT truncation) and returns the `8086-SSE` invalid
+/// sentinel (`i32::MIN`) on overflow or NaN without trapping.
+#[inline]
+pub const fn f128_to_i32(a: F128Bits) -> i32 {
+    let sign = a.sign_bit();
+    let exp = a.exponent() as i32;
+    let mut sig64 = a.hi() & 0x0000_FFFF_FFFF_FFFF;
+    let sig0 = a.lo();
+    if exp == F128_EXP_MAX && (sig64 | sig0) != 0 {
+        return i32::MIN;
+    }
+    if exp != 0 {
+        sig64 |= 1u64 << 48;
+    }
+    sig64 |= (sig0 != 0) as u64;
+    let shift_dist = 0x4023 - exp;
+    if shift_dist > 0 {
+        sig64 = shift_right_jam_u64(sig64, shift_dist as u32);
+    }
+    let round_bits = sig64 & 0xFFF;
+    sig64 = sig64.wrapping_add(0x800);
+    if (sig64 & 0xFFFF_F000_0000_0000) != 0 {
+        return i32::MIN;
+    }
+    let mut sig32 = (sig64 >> 12) as u32;
+    if round_bits == 0x800 {
+        sig32 &= !1u32;
+    }
+    let z = if sign {
+        sig32.wrapping_neg() as i32
+    } else {
+        sig32 as i32
+    };
+    if z != 0 && ((z < 0) ^ sign) {
+        return i32::MIN;
+    }
+    z
+}
+
+/// Software-only `f128_to_ui32` (`__fixunstfsi`) matching Spring `compiler_builtins.cpp:179-182`.
+///
+/// NOTE: Spring calls `f128_to_ui32(f, 0, false)` (`softfloat_round_near_even`) and returns
+/// the `8086-SSE` invalid sentinel (`u32::MAX`) on overflow, negative non-zero rounded values,
+/// or NaN without trapping.
+#[inline]
+pub const fn f128_to_ui32(a: F128Bits) -> u32 {
+    let sign = a.sign_bit();
+    let exp = a.exponent() as i32;
+    let mut sig64 = (a.hi() & 0x0000_FFFF_FFFF_FFFF) | ((a.lo() != 0) as u64);
+    if exp == F128_EXP_MAX && sig64 != 0 {
+        return u32::MAX;
+    }
+    if exp != 0 {
+        sig64 |= 1u64 << 48;
+    }
+    let shift_dist = 0x4023 - exp;
+    if shift_dist > 0 {
+        sig64 = shift_right_jam_u64(sig64, shift_dist as u32);
+    }
+    let round_bits = sig64 & 0xFFF;
+    sig64 = sig64.wrapping_add(0x800);
+    if (sig64 & 0xFFFF_F000_0000_0000) != 0 {
+        return u32::MAX;
+    }
+    let mut z = (sig64 >> 12) as u32;
+    if round_bits == 0x800 {
+        z &= !1u32;
+    }
+    if sign && z != 0 {
+        return u32::MAX;
+    }
+    z
+}
+
+/// Software-only `f128_to_i64` (`__fixtfdi`) matching Spring `compiler_builtins.cpp:171-174`.
+///
+/// NOTE: Spring calls `f128_to_i64(f, 0, false)` (`softfloat_round_near_even`) and returns
+/// the `8086-SSE` invalid sentinel (`i64::MIN`) on overflow or NaN without trapping.
+#[inline]
+pub const fn f128_to_i64(a: F128Bits) -> i64 {
+    let sign = a.sign_bit();
+    let exp = a.exponent() as i32;
+    let mut sig64 = a.hi() & 0x0000_FFFF_FFFF_FFFF;
+    let mut sig0 = a.lo();
+    let shift_dist = 0x402F - exp;
+    if shift_dist <= 0 {
+        if shift_dist < -15 {
+            return i64::MIN;
+        }
+        sig64 |= 1u64 << 48;
+        if shift_dist < 0 {
+            let lshift = (-shift_dist) as u32;
+            sig64 = (sig64 << lshift) | (sig0 >> (64 - lshift));
+            sig0 <<= lshift;
+        }
+    } else {
+        if exp != 0 {
+            sig64 |= 1u64 << 48;
+        }
+        let (v, extra) = shift_right_jam_u64_extra(sig64, sig0, shift_dist as u32);
+        sig64 = v;
+        sig0 = extra;
+    }
+    if sig0 >= 0x8000_0000_0000_0000 {
+        sig64 = sig64.wrapping_add(1);
+        if sig64 == 0 {
+            return i64::MIN;
+        }
+        if sig0 == 0x8000_0000_0000_0000 {
+            sig64 &= !1u64;
+        }
+    }
+    let z = if sign {
+        sig64.wrapping_neg() as i64
+    } else {
+        sig64 as i64
+    };
+    if z != 0 && ((z < 0) ^ sign) {
+        return i64::MIN;
+    }
+    z
+}
+
+/// Software-only `f128_to_ui64` (`__fixunstfdi`) matching Spring `compiler_builtins.cpp:183-186`.
+///
+/// NOTE: Spring calls `f128_to_ui64(f, 0, false)` (`softfloat_round_near_even`) and returns
+/// the `8086-SSE` invalid sentinel (`u64::MAX`) on overflow, negative non-zero rounded values,
+/// or NaN without trapping.
+#[inline]
+pub const fn f128_to_ui64(a: F128Bits) -> u64 {
+    let sign = a.sign_bit();
+    let exp = a.exponent() as i32;
+    let mut sig64 = a.hi() & 0x0000_FFFF_FFFF_FFFF;
+    let mut sig0 = a.lo();
+    let shift_dist = 0x402F - exp;
+    if shift_dist <= 0 {
+        if shift_dist < -15 {
+            return u64::MAX;
+        }
+        sig64 |= 1u64 << 48;
+        if shift_dist < 0 {
+            let lshift = (-shift_dist) as u32;
+            sig64 = (sig64 << lshift) | (sig0 >> (64 - lshift));
+            sig0 <<= lshift;
+        }
+    } else {
+        if exp != 0 {
+            sig64 |= 1u64 << 48;
+        }
+        let (v, extra) = shift_right_jam_u64_extra(sig64, sig0, shift_dist as u32);
+        sig64 = v;
+        sig0 = extra;
+    }
+    if sig0 >= 0x8000_0000_0000_0000 {
+        sig64 = sig64.wrapping_add(1);
+        if sig64 == 0 {
+            return u64::MAX;
+        }
+        if sig0 == 0x8000_0000_0000_0000 {
+            sig64 &= !1u64;
+        }
+    }
+    if sign && sig64 != 0 {
+        return u64::MAX;
+    }
+    sig64
+}
+
+/// Shared bit-exact implementation matching Spring's `libraries/builtins/fix{s,d,t}fti.c`.
+///
+/// Preserves Spring's exact vendored `compiler-rt` boundary condition `(unsigned)exponent >= 128`
+/// (including two's-complement wrapping at `exponent == 127` and sign-dependent saturation on NaN).
+#[inline]
+const fn fix_fp_to_i128(
+    is_neg: bool,
+    biased_exp: u32,
+    frac: u128,
+    exp_bias: i32,
+    sig_bits: u32,
+) -> i128 {
+    let sign: i128 = if is_neg { -1 } else { 1 };
+    let exponent = (biased_exp as i32) - exp_bias;
+    if exponent < 0 {
+        return 0;
+    }
+    if (exponent as u32) >= 128 {
+        return if sign == 1 { i128::MAX } else { i128::MIN };
+    }
+    let significand = frac | (1u128 << sig_bits);
+    let exp_u = exponent as u32;
+    let mag = if exp_u < sig_bits {
+        significand >> (sig_bits - exp_u)
+    } else {
+        significand << (exp_u - sig_bits)
+    };
+    sign.wrapping_mul(mag as i128)
+}
+
+/// Shared bit-exact implementation matching Spring's `libraries/builtins/fixuns{s,d,t}fti.c`.
+#[inline]
+const fn fixuns_fp_to_u128(
+    is_neg: bool,
+    biased_exp: u32,
+    frac: u128,
+    exp_bias: i32,
+    sig_bits: u32,
+) -> u128 {
+    let exponent = (biased_exp as i32) - exp_bias;
+    if is_neg || exponent < 0 {
+        return 0;
+    }
+    if (exponent as u32) >= 128 {
+        return u128::MAX;
+    }
+    let significand = frac | (1u128 << sig_bits);
+    let exp_u = exponent as u32;
+    if exp_u < sig_bits {
+        significand >> (sig_bits - exp_u)
+    } else {
+        significand << (exp_u - sig_bits)
+    }
+}
+
+/// Software-only `f128_to_i128` (`__fixtfti`) matching Spring `libraries/builtins/fixtfti.c`.
+#[inline]
+pub const fn f128_to_i128(a: F128Bits) -> i128 {
+    fix_fp_to_i128(a.sign_bit(), a.exponent(), a.fraction(), F128_EXP_BIAS, 112)
+}
+
+/// Software-only `f128_to_ui128` (`__fixunstfti`) matching Spring `libraries/builtins/fixunstfti.c`.
+#[inline]
+pub const fn f128_to_ui128(a: F128Bits) -> u128 {
+    fixuns_fp_to_u128(a.sign_bit(), a.exponent(), a.fraction(), F128_EXP_BIAS, 112)
+}
+
+/// Software-only `f32_to_i128` (`__fixsfti`) matching Spring `libraries/builtins/fixsfti.c`.
+#[inline]
+pub const fn f32_to_i128(a: F32Bits) -> i128 {
+    fix_fp_to_i128(a.sign_bit(), a.exponent(), a.fraction() as u128, 127, 23)
+}
+
+/// Software-only `f64_to_i128` (`__fixdfti`) matching Spring `libraries/builtins/fixdfti.c`.
+#[inline]
+pub const fn f64_to_i128(a: F64Bits) -> i128 {
+    fix_fp_to_i128(
+        a.sign_bit(),
+        a.exponent() as u32,
+        a.fraction() as u128,
+        1023,
+        52,
+    )
+}
+
+/// Software-only `f32_to_ui128` (`__fixunssfti`) matching Spring `libraries/builtins/fixunssfti.c`.
+#[inline]
+pub const fn f32_to_ui128(a: F32Bits) -> u128 {
+    fixuns_fp_to_u128(a.sign_bit(), a.exponent(), a.fraction() as u128, 127, 23)
+}
+
+/// Software-only `f64_to_ui128` (`__fixunsdfti`) matching Spring `libraries/builtins/fixunsdfti.c`.
+#[inline]
+pub const fn f64_to_ui128(a: F64Bits) -> u128 {
+    fixuns_fp_to_u128(
+        a.sign_bit(),
+        a.exponent() as u32,
+        a.fraction() as u128,
+        1023,
+        52,
+    )
+}
+
+#[inline]
+const fn u64_to_f128_signed(sign: bool, mag: u64) -> F128Bits {
+    if mag == 0 {
+        return F128Bits::POS_ZERO;
+    }
+    let lz = mag.leading_zeros();
+    let unbiased_exp = 63 - (lz as i32);
+    let biased_exp = (unbiased_exp + F128_EXP_BIAS) as u128;
+    let frac = ((mag as u128) << (49 + lz)) & F128_FRAC_MASK;
+    let sign_mask = if sign { F128_SIGN_MASK } else { 0 };
+    F128Bits::from_u128(sign_mask | (biased_exp << 112) | frac)
+}
+
+/// Software-only `i32_to_f128` (`__floatsitf`) matching SoftFloat 3e `i32_to_f128.c`.
+#[inline]
+pub const fn i32_to_f128(a: i32) -> F128Bits {
+    u64_to_f128_signed(a < 0, a.unsigned_abs() as u64)
+}
+
+/// Software-only `i64_to_f128` (`__floatditf`) matching SoftFloat 3e `i64_to_f128.c`.
+#[inline]
+pub const fn i64_to_f128(a: i64) -> F128Bits {
+    u64_to_f128_signed(a < 0, a.unsigned_abs())
+}
+
+/// Software-only `ui32_to_f128` (`__floatunsitf`) matching SoftFloat 3e `ui32_to_f128.c`.
+#[inline]
+pub const fn ui32_to_f128(a: u32) -> F128Bits {
+    u64_to_f128_signed(false, a as u64)
+}
+
+/// Software-only `ui64_to_f128` (`__floatunditf`) matching SoftFloat 3e `ui64_to_f128.c`.
+#[inline]
+pub const fn ui64_to_f128(a: u64) -> F128Bits {
+    u64_to_f128_signed(false, a)
+}
+
+#[inline]
+const fn u128_to_f64_signed(sign: bool, mag: u128) -> F64Bits {
+    if mag == 0 {
+        return F64Bits::POS_ZERO;
+    }
+    let lz = mag.leading_zeros();
+    let unbiased_exp = 127 - (lz as i32);
+    let sig63 = if lz <= 65 {
+        shift_right_jam_u128(mag, 65 - lz) as u64
+    } else {
+        (mag as u64) << (lz - 65)
+    };
+    round_pack_f64(sign, unbiased_exp, sig63)
+}
+
+/// Software-only `i128_to_f64` (`__floattidf`) matching Spring `libraries/builtins/floattidf.c`.
+#[inline]
+pub const fn i128_to_f64(a: i128) -> F64Bits {
+    u128_to_f64_signed(a < 0, a.unsigned_abs())
+}
+
+/// Software-only `ui128_to_f64` (`__floatuntidf`) matching Spring `libraries/builtins/floatuntidf.c`.
+#[inline]
+pub const fn ui128_to_f64(a: u128) -> F64Bits {
+    u128_to_f64_signed(false, a)
+}
+
+/// Software-only `f128_unordtf2` (`__unordtf2`) matching `compiler_builtins.cpp:260-266`.
+#[inline]
+pub const fn f128_unordtf2(a: F128Bits, b: F128Bits) -> i32 {
+    if a.is_nan() || b.is_nan() { 1 } else { 0 }
+}
+
+#[inline]
+const fn cmptf2_impl(a: F128Bits, b: F128Bits, nan_ret: i32) -> i32 {
+    if a.is_nan() || b.is_nan() {
+        return nan_ret;
+    }
+    if f128_lt(a, b) {
+        -1
+    } else if f128_eq(a, b) {
+        0
+    } else {
+        1
+    }
+}
+
+/// Software-only `__eqtf2` matching `compiler_builtins.cpp:239-241` (`nan => 1`).
+#[inline]
+pub const fn f128_eqtf2(a: F128Bits, b: F128Bits) -> i32 {
+    cmptf2_impl(a, b, 1)
+}
+
+/// Software-only `__netf2` matching `compiler_builtins.cpp:242-244` (`nan => 1`).
+#[inline]
+pub const fn f128_netf2(a: F128Bits, b: F128Bits) -> i32 {
+    cmptf2_impl(a, b, 1)
+}
+
+/// Software-only `__getf2` matching `compiler_builtins.cpp:245-247` (`nan => -1`).
+#[inline]
+pub const fn f128_getf2(a: F128Bits, b: F128Bits) -> i32 {
+    cmptf2_impl(a, b, -1)
+}
+
+/// Software-only `__gttf2` matching `compiler_builtins.cpp:248-250` (`nan => 0`).
+#[inline]
+pub const fn f128_gttf2(a: F128Bits, b: F128Bits) -> i32 {
+    cmptf2_impl(a, b, 0)
+}
+
+/// Software-only `__letf2` matching `compiler_builtins.cpp:251-253` (`nan => 1`).
+#[inline]
+pub const fn f128_letf2(a: F128Bits, b: F128Bits) -> i32 {
+    cmptf2_impl(a, b, 1)
+}
+
+/// Software-only `__lttf2` matching `compiler_builtins.cpp:254-256` (`nan => 0`).
+#[inline]
+pub const fn f128_lttf2(a: F128Bits, b: F128Bits) -> i32 {
+    cmptf2_impl(a, b, 0)
+}
+
+/// Software-only `__cmptf2` matching `compiler_builtins.cpp:257-259` (`nan => 1`).
+#[inline]
+pub const fn f128_cmptf2(a: F128Bits, b: F128Bits) -> i32 {
+    cmptf2_impl(a, b, 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,5 +1065,146 @@ mod tests {
             );
             assert_eq!(add_f128, promote_f64_to_f128(add_f64));
         }
+    }
+
+    #[test]
+    fn f128_div_and_neg_identities_and_specials() {
+        assert_eq!(f128_div(F128_SIX, F128_TWO), F128_THREE);
+        assert_eq!(f128_div(F128_SIX, F128_THREE), F128_TWO);
+        assert_eq!(f128_div(F128_ONE, F128_ONE), F128_ONE);
+        assert_eq!(f128_div(F128_ONE, F128Bits::POS_ZERO), F128Bits::POS_INF);
+        assert_eq!(f128_div(F128_ONE, F128Bits::NEG_ZERO), F128Bits::NEG_INF);
+        assert_eq!(
+            f128_div(F128Bits::POS_ZERO, F128Bits::POS_ZERO),
+            F128Bits::DEFAULT_NAN
+        );
+        assert_eq!(
+            f128_div(F128Bits::POS_INF, F128Bits::NEG_INF),
+            F128Bits::DEFAULT_NAN
+        );
+        assert_eq!(f128_div(F128_ONE, F128Bits::POS_INF), F128Bits::POS_ZERO);
+        assert_eq!(f128_div(F128_ONE, F128Bits::NEG_INF), F128Bits::NEG_ZERO);
+
+        // Bitwise negation preserves signaling NaN without quieting
+        let snan = F128Bits::from_lo_hi(0xDEAD, 0x7FFF_0000_0000_0000);
+        assert_eq!(
+            f128_neg(snan),
+            F128Bits::from_lo_hi(0xDEAD, 0xFFFF_0000_0000_0000)
+        );
+        assert!(f128_neg(snan).is_signaling_nan());
+        assert_eq!(f128_neg(F128Bits::POS_ZERO), F128Bits::NEG_ZERO);
+    }
+
+    #[test]
+    fn f128_float_conversions_and_nan_payloads() {
+        // Exact round-trips for finite f32 and f64 values including subnormals
+        for &bits in &[
+            0x0000_0000u32,
+            0x8000_0000,
+            0x0000_0001,
+            0x007F_FFFF,
+            0x0080_0000,
+            0x3F80_0000,
+            0xBF80_0000,
+            0x7F7F_FFFF,
+            0x7F80_0000,
+            0xFF80_0000,
+        ] {
+            let f = F32Bits(bits);
+            assert_eq!(f128_to_f32(f32_to_f128(f)), f);
+        }
+        for &bits in &[
+            0x0000_0000_0000_0000u64,
+            0x8000_0000_0000_0000,
+            0x0000_0000_0000_0001,
+            0x000F_FFFF_FFFF_FFFF,
+            0x0010_0000_0000_0000,
+            0x3FF0_0000_0000_0000,
+            0x7FEF_FFFF_FFFF_FFFF,
+            0x7FF0_0000_0000_0000,
+            0xFFF0_0000_0000_0000,
+        ] {
+            let d = F64Bits(bits);
+            assert_eq!(f128_to_f64(f64_to_f128(d)), d);
+        }
+
+        // 8086-SSE NaN payload shifting across f32 <-> f128 and f64 <-> f128
+        let f32_snan = F32Bits(0x7F81_2345);
+        let f128_from_f32 = f32_to_f128(f32_snan);
+        assert_eq!(
+            f128_from_f32,
+            F128Bits::from_lo_hi(0, 0x7FFF_8000_0000_0000 | (0x01_2345u64 << 25))
+        );
+        assert_eq!(f128_to_f32(f128_from_f32), f32_snan.quieted());
+
+        let f64_snan = F64Bits(0xFFF0_1234_5678_9ABC);
+        let f128_from_f64 = f64_to_f128(f64_snan);
+        assert_eq!(
+            f128_from_f64,
+            F128Bits::from_lo_hi(0xC000_0000_0000_0000, 0xFFFF_8123_4567_89AB)
+        );
+        assert_eq!(f128_to_f64(f128_from_f64), f64_snan.quieted());
+    }
+
+    #[test]
+    fn f128_integer_conversions_and_compiler_builtin_comparisons() {
+        // i32/ui32/i64/ui64 -> f128 exact round-trips
+        for &v in &[0i32, 1, -1, 42, -42, i32::MAX, i32::MIN] {
+            assert_eq!(f128_to_i32(i32_to_f128(v)), v);
+        }
+        for &v in &[0u32, 1, 42, u32::MAX] {
+            assert_eq!(f128_to_ui32(ui32_to_f128(v)), v);
+        }
+        for &v in &[0i64, 1, -1, i64::MAX, i64::MIN] {
+            assert_eq!(f128_to_i64(i64_to_f128(v)), v);
+        }
+        for &v in &[0u64, 1, u64::MAX] {
+            assert_eq!(f128_to_ui64(ui64_to_f128(v)), v);
+        }
+
+        // Spring __fixtfsi/__fixunstfsi/__fixtfdi/__fixunstfdi use round_near_even!
+        let one_half = f64_to_f128(F64Bits(1.5f64.to_bits()));
+        let two_half = f64_to_f128(F64Bits(2.5f64.to_bits()));
+        let neg_half = f64_to_f128(F64Bits((-0.5f64).to_bits()));
+        assert_eq!(f128_to_i32(one_half), 2);
+        assert_eq!(f128_to_i32(two_half), 2);
+        assert_eq!(f128_to_ui32(neg_half), 0); // -0.5 rounds to even 0 -> valid 0!
+        assert_eq!(f128_to_ui64(neg_half), 0);
+        assert_eq!(f128_to_i32(F128Bits::DEFAULT_NAN), i32::MIN);
+        assert_eq!(f128_to_ui32(F128Bits::DEFAULT_NAN), u32::MAX);
+        assert_eq!(f128_to_i64(F128Bits::DEFAULT_NAN), i64::MIN);
+        assert_eq!(f128_to_ui64(F128Bits::DEFAULT_NAN), u64::MAX);
+
+        // 128-bit conversions
+        assert_eq!(
+            f128_to_i128(f64_to_f128(F64Bits((-42.9f64).to_bits()))),
+            -42
+        );
+        assert_eq!(f128_to_ui128(f64_to_f128(F64Bits((-1.0f64).to_bits()))), 0);
+        assert_eq!(f32_to_i128(F32Bits(123.75f32.to_bits())), 123);
+        assert_eq!(f64_to_i128(F64Bits((-987.25f64).to_bits())), -987);
+        assert_eq!(f32_to_ui128(F32Bits(123.75f32.to_bits())), 123);
+        assert_eq!(f64_to_ui128(F64Bits(987.25f64.to_bits())), 987);
+        assert_eq!(i128_to_f64(0), F64Bits::POS_ZERO);
+        assert_eq!(
+            i128_to_f64(i128::MIN),
+            F64Bits((-2.0f64.powi(127)).to_bits())
+        );
+        assert_eq!(ui128_to_f64(u128::MAX), F64Bits(2.0f64.powi(128).to_bits()));
+
+        // All 8 compiler-builtin comparisons on ordered and NaN inputs
+        let nan = F128Bits::DEFAULT_NAN;
+        assert_eq!(f128_unordtf2(F128_ONE, F128_TWO), 0);
+        assert_eq!(f128_unordtf2(nan, F128_ONE), 1);
+        assert_eq!(f128_eqtf2(F128_ONE, F128_ONE), 0);
+        assert_eq!(f128_eqtf2(F128_ONE, F128_TWO), -1);
+        assert_eq!(f128_eqtf2(F128_TWO, F128_ONE), 1);
+        assert_eq!(f128_eqtf2(nan, F128_ONE), 1);
+        assert_eq!(f128_netf2(nan, F128_ONE), 1);
+        assert_eq!(f128_getf2(nan, F128_ONE), -1);
+        assert_eq!(f128_gttf2(nan, F128_ONE), 0);
+        assert_eq!(f128_letf2(nan, F128_ONE), 1);
+        assert_eq!(f128_lttf2(nan, F128_ONE), 0);
+        assert_eq!(f128_cmptf2(nan, F128_ONE), 1);
     }
 }

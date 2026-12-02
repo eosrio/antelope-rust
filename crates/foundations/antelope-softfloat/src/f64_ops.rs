@@ -61,7 +61,7 @@ const fn unpack_norm_f64(a: F64Bits) -> (i32, u64) {
 /// Invariant: exact magnitude is `sig63 * 2^(unbiased_exp - 62)` with sticky bit in bit 0,
 /// and `sig63` is normalized to `[1 << 62, 1 << 63)` (or `0`).
 #[inline]
-const fn round_pack_f64(sign: bool, unbiased_exp: i32, mut sig63: u64) -> F64Bits {
+pub(crate) const fn round_pack_f64(sign: bool, unbiased_exp: i32, mut sig63: u64) -> F64Bits {
     let sign_mask = (sign as u64) << 63;
     if sig63 == 0 {
         return F64Bits(sign_mask);
@@ -242,7 +242,88 @@ pub const fn f64_mul(a: F64Bits, b: F64Bits) -> F64Bits {
     round_pack_f64(sign, exp, sig63)
 }
 
-/// Software-only `_eosio_f64_div` matching SoftFloat 3e `8086-SSE`.
+/// Branchless, zero-memory lookup of a 16-entry `u16` table bit-packed into four `u64` words.
+///
+/// Avoids linear-memory `.rodata` loads when compiled to `wasm32-unknown-unknown`, keeping
+/// `antelope_softfloat.wasm` strictly pure-register and zero-memory.
+#[inline(always)]
+const fn lut16_u16(index: u32, w0: u64, w1: u64, w2: u64, w3: u64) -> u32 {
+    let lo = if (index & 4) == 0 { w0 } else { w1 };
+    let hi = if (index & 4) == 0 { w2 } else { w3 };
+    let word = if (index & 8) == 0 { lo } else { hi };
+    ((word >> ((index & 3) * 16)) & 0xFFFF) as u32
+}
+
+/// Berkeley SoftFloat 3e `softfloat_approxRecip32_1`: computes a 32-bit reciprocal estimate
+/// of a normalized 32-bit unsigned integer `a` (`0x8000_0000 <= a`) with zero memory loads.
+#[inline]
+pub(crate) const fn approx_recip32_1(a: u32) -> u32 {
+    let index = (a >> 27) & 0xF;
+    let eps = (a >> 11) & 0xFFFF;
+    let k0 = lut16_u16(
+        index,
+        0xD76F_E363_F0BE_FFC4,
+        0xB201_BA16_C2F0_CCAD,
+        0x97A6_9D7A_A3C6_AA97,
+        0x8417_887E_8D32_923C,
+    );
+    let k1 = lut16_u16(
+        index,
+        0xAC77_BFA1_D62C_F0F1,
+        0x76BA_8185_8DDB_9C0A,
+        0x56B1_5D5C_64D4_6D3B,
+        0x4211_4679_4B55_50B6,
+    );
+    let r0 = k0.wrapping_sub((k1.wrapping_mul(eps)) >> 20) & 0xFFFF;
+    let sigma0 = !(((r0 as u64).wrapping_mul(a as u64) >> 7) as u32);
+    let mut r = ((r0 as u64) << 16).wrapping_add(((r0 as u64).wrapping_mul(sigma0 as u64)) >> 24);
+    let sqr_sigma0 = ((sigma0 as u64).wrapping_mul(sigma0 as u64) >> 32) as u32;
+    r = r.wrapping_add((((r as u32) as u64).wrapping_mul(sqr_sigma0 as u64)) >> 48);
+    r as u32
+}
+
+/// Berkeley SoftFloat 3e `softfloat_approxRecipSqrt32_1`: computes a 32-bit reciprocal
+/// square-root estimate of `(odd_exp_a, a)` with zero memory loads.
+#[inline]
+const fn approx_recip_sqrt32_1(odd_exp_a: u32, a: u32) -> u32 {
+    let index = ((a >> 27) & 0xE) + odd_exp_a;
+    let eps = (a >> 12) & 0xFFFF;
+    let k0 = lut16_u16(
+        index,
+        0xF11C_AA7D_FFAB_B4C9,
+        0xDA29_9A43_E4C7_A1C5,
+        0xC8B7_8DED_D0E5_93B5,
+        0xBAE1_8424_C16D_88C6,
+    );
+    let k1 = lut16_u16(
+        index,
+        0xC62D_8C21_EA42_A5A5,
+        0x94B6_6928_AA7F_788F,
+        0x74E2_52A6_8335_5CC7,
+        0x5EFD_432B_68FE_4A3E,
+    );
+    let r0 = k0.wrapping_sub((k1.wrapping_mul(eps)) >> 20) & 0xFFFF;
+    let mut e_sqr_r0 = (r0 as u64).wrapping_mul(r0 as u64);
+    if odd_exp_a == 0 {
+        e_sqr_r0 <<= 1;
+    }
+    let sigma0 = !((((e_sqr_r0 as u32) as u64).wrapping_mul(a as u64) >> 23) as u32);
+    let mut r = ((r0 as u64) << 16).wrapping_add(((r0 as u64).wrapping_mul(sigma0 as u64)) >> 25);
+    let sqr_sigma0 = ((sigma0 as u64).wrapping_mul(sigma0 as u64) >> 32) as u32;
+    let term = (r >> 1)
+        .wrapping_add(r >> 3)
+        .wrapping_sub((r0 as u64) << 14) as u32;
+    r = r.wrapping_add(((term as u64).wrapping_mul(sqr_sigma0 as u64)) >> 48);
+    if (r & 0x8000_0000) == 0 {
+        r = 0x8000_0000;
+    }
+    r as u32
+}
+
+/// Software-only `_eosio_f64_div` matching SoftFloat 3e `8086-SSE` (`f64_div.c`).
+///
+/// Uses Berkeley SoftFloat 3e's loop-free `approxRecip32_1` estimate + 2-stage
+/// 64-bit refinement (zero loops, zero `u128`, zero linear-memory loads).
 #[inline]
 pub const fn f64_div(a: F64Bits, b: F64Bits) -> F64Bits {
     if a.is_nan() || b.is_nan() {
@@ -270,32 +351,46 @@ pub const fn f64_div(a: F64Bits, b: F64Bits) -> F64Bits {
 
     let (exp_a, sig_a63) = unpack_norm_f64(a);
     let (exp_b, sig_b63) = unpack_norm_f64(b);
-    let mut sig_a = sig_a63 >> 10;
-    let sig_b = sig_b63 >> 10;
+    let mut sig_a = sig_a63 >> 10; // [1<<52, 1<<53)
+    let mut sig_b = sig_b63 >> 10;
     let mut exp = exp_a - exp_b;
     if sig_a < sig_b {
-        sig_a <<= 1;
         exp -= 1;
+        sig_a <<= 11;
+    } else {
+        sig_a <<= 10;
     }
+    sig_b <<= 11;
 
-    // Pure-u64 restoring binary division computing exact 63-bit quotient in [1<<62, 1<<63).
-    let mut rem = sig_a;
-    let mut q = 0u64;
-    let mut i = 0u32;
-    while i < 63 {
-        q <<= 1;
-        if rem >= sig_b {
-            rem -= sig_b;
-            q |= 1;
+    let recip32 = approx_recip32_1((sig_b >> 32) as u32).wrapping_sub(2);
+    let sig32_z = ((((sig_a >> 32) as u32) as u64).wrapping_mul(recip32 as u64) >> 32) as u32;
+    let mut double_term = sig32_z << 1;
+    let sig_b_hi = (sig_b >> 32) as u32 as u64;
+    let sig_b_lo = ((sig_b as u32) >> 4) as u64;
+    let mut rem = (sig_a.wrapping_sub((double_term as u64).wrapping_mul(sig_b_hi)) << 28)
+        .wrapping_sub((double_term as u64).wrapping_mul(sig_b_lo));
+    let mut q = ((((rem >> 32) as u32) as u64).wrapping_mul(recip32 as u64) >> 32) as u32 + 4;
+    let mut sig_z = ((sig32_z as u64) << 32).wrapping_add((q as u64) << 4);
+
+    if (sig_z & 0x1FF) < (4 << 4) {
+        q &= !7;
+        sig_z &= !0x7F;
+        double_term = q << 1;
+        rem = (rem.wrapping_sub((double_term as u64).wrapping_mul(sig_b_hi)) << 28)
+            .wrapping_sub((double_term as u64).wrapping_mul(sig_b_lo));
+        if (rem & 0x8000_0000_0000_0000) != 0 {
+            sig_z = sig_z.wrapping_sub(1 << 7);
+        } else if rem != 0 {
+            sig_z |= 1;
         }
-        rem <<= 1;
-        i += 1;
     }
-    let sig63 = q | ((rem != 0) as u64);
-    round_pack_f64(sign, exp, sig63)
+    round_pack_f64(sign, exp, sig_z)
 }
 
-/// Software-only `_eosio_f64_sqrt` matching SoftFloat 3e `8086-SSE`.
+/// Software-only `_eosio_f64_sqrt` matching SoftFloat 3e `8086-SSE` (`f64_sqrt.c`).
+///
+/// Uses Berkeley SoftFloat 3e's loop-free `approxRecipSqrt32_1` estimate + 64-bit
+/// residual check (zero loops, zero `u128`, zero linear-memory loads).
 #[inline]
 pub const fn f64_sqrt(a: F64Bits) -> F64Bits {
     if a.is_nan() {
@@ -312,42 +407,36 @@ pub const fn f64_sqrt(a: F64Bits) -> F64Bits {
         return F64Bits::POS_INF;
     }
 
-    let (mut exp, sig_a63) = unpack_norm_f64(a);
+    let (unbiased_exp, sig_a63) = unpack_norm_f64(a);
     let mut sig_a = sig_a63 >> 10; // [1<<52, 1<<53)
-    if (exp & 1) != 0 {
-        sig_a <<= 1;
-        exp -= 1;
-    }
-    let res_exp = exp >> 1;
+    // In biased IEEE-754 coordinates (expA = unbiased_exp + 0x3FF), 1.0 has expA = 0x3FF (odd).
+    let odd_exp_a = ((unbiased_exp + 0x3FF) & 1) as u32;
+    let res_exp = unbiased_exp >> 1;
 
-    // Pure-u64 digit-by-digit restoring square root of (sig_a << 72) yielding exact
-    // 63-bit root in [1<<62, 1<<63) + exact non-zero remainder sticky bit.
-    let mut rem_hi = 0u64;
-    let mut rem_lo = 0u64;
-    let mut r = 0u64;
-    let mut i = 0u32;
-    while i < 63 {
-        let pair = if i < 27 {
-            (sig_a >> (52 - 2 * i)) & 3
-        } else {
-            0
-        };
-        rem_hi = (rem_hi << 2) | (rem_lo >> 62);
-        rem_lo = (rem_lo << 2) | pair;
-        let trial_hi = r >> 62;
-        let trial_lo = (r << 2) | 1;
-        if rem_hi > trial_hi || (rem_hi == trial_hi && rem_lo >= trial_lo) {
-            let (new_lo, borrow) = rem_lo.overflowing_sub(trial_lo);
-            rem_lo = new_lo;
-            rem_hi = rem_hi - trial_hi - (borrow as u64);
-            r = (r << 1) | 1;
-        } else {
-            r <<= 1;
-        }
-        i += 1;
+    let sig32_a = (sig_a >> 21) as u32;
+    let recip_sqrt32 = approx_recip_sqrt32_1(odd_exp_a, sig32_a);
+    let mut sig32_z = (((sig32_a as u64).wrapping_mul(recip_sqrt32 as u64)) >> 32) as u32;
+    if odd_exp_a != 0 {
+        sig_a <<= 8;
+        sig32_z >>= 1;
+    } else {
+        sig_a <<= 9;
     }
-    let sig63 = r | (((rem_hi | rem_lo) != 0) as u64);
-    round_pack_f64(false, res_exp, sig63)
+    let mut rem = sig_a.wrapping_sub((sig32_z as u64).wrapping_mul(sig32_z as u64));
+    let q = ((((rem >> 2) as u32) as u64).wrapping_mul(recip_sqrt32 as u64) >> 32) as u32;
+    let mut sig_z = (((sig32_z as u64) << 32) | (1 << 5)).wrapping_add((q as u64) << 3);
+
+    if (sig_z & 0x1FF) < 0x22 {
+        sig_z &= !0x3F;
+        let shifted_sig_z = sig_z >> 6;
+        rem = (sig_a << 52).wrapping_sub(shifted_sig_z.wrapping_mul(shifted_sig_z));
+        if (rem & 0x8000_0000_0000_0000) != 0 {
+            sig_z = sig_z.wrapping_sub(1);
+        } else if rem != 0 {
+            sig_z |= 1;
+        }
+    }
+    round_pack_f64(false, res_exp, sig_z)
 }
 
 /// Software-only `_eosio_f64_trunc_i64s` matching `softfloat.cpp:402-410`.

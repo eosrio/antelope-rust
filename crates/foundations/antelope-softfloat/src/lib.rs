@@ -34,7 +34,12 @@ pub use f64_ops::{
     ui32_to_f64, ui64_to_f64,
 };
 pub use f128_ops::{
-    f128_add, f128_eq, f128_le, f128_lt, f128_mul, f128_ne, f128_sub, propagate_nan_f128,
+    f32_to_f128, f32_to_i128, f32_to_ui128, f64_to_f128, f64_to_i128, f64_to_ui128, f128_add,
+    f128_cmptf2, f128_div, f128_eq, f128_eqtf2, f128_getf2, f128_gttf2, f128_le, f128_letf2,
+    f128_lt, f128_lttf2, f128_mul, f128_ne, f128_neg, f128_netf2, f128_sub, f128_to_f32,
+    f128_to_f64, f128_to_i32, f128_to_i64, f128_to_i128, f128_to_ui32, f128_to_ui64, f128_to_ui128,
+    f128_unordtf2, i32_to_f128, i64_to_f128, i128_to_f64, propagate_nan_f128, ui32_to_f128,
+    ui64_to_f128, ui128_to_f64,
 };
 pub use ops::{INJECTED_MODULE_NAME, SoftFloatOp};
 
