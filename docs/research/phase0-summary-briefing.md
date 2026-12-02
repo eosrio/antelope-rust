@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-01  
 **Audience:** Architecture & Plan Maintainers (ready-to-paste empirical input for updating `PLAN.md` prior to Phase 1 kickoff)  
-**Scope:** Complete synthesis of **all 4 Phase 0 empirical spikes** (`spike-01` through `spike-04`), the **NEAR MPC integration study** (`near-mpc-integration.md`), **merged upstream PRs**, and **monorepo QA verification** (`108/108` tests passing, `clippy -D warnings`, `wasm32-unknown-unknown`, `cargo deny check`, zero privacy leaks).
+**Scope:** Complete synthesis of **all 4 Phase 0 empirical spikes** (`spike-01` through `spike-04`), the **NEAR MPC integration study** (`near-mpc-integration.md`), **merged upstream commits**, and **monorepo QA verification** (`108/108` tests passing, `clippy -D warnings`, `wasm32-unknown-unknown`, `cargo deny check`, zero privacy leaks).
 
 ---
 
@@ -78,13 +78,13 @@ Every foundational technical unknown flagged for Phase 0 in `PLAN.md` v2 has now
 
 ---
 
-## 4. Merged Upstream PRs & Verified Monorepo Baseline
+## 4. Merged Upstream Commits & Verified Monorepo Baseline
 
-### 4.1 Merged Upstream EOS Rio PRs ([`docs/UPSTREAM-BACKLOG.md`](../UPSTREAM-BACKLOG.md))
-1. **`eosrio/rs-abieos#9`** — merged to `master` @ **`ae1249cc77c7f2750d66b8cfb3049eb3ab0a71d9`**:
+### 4.1 Merged Upstream EOS Rio Commits ([`docs/UPSTREAM-BACKLOG.md`](../UPSTREAM-BACKLOG.md))
+1. **`eosrio/rs-abieos`** — merged to `master` @ **`ae1249cc77c7f2750d66b8cfb3049eb3ab0a71d9`**:
    - Added canonical root MIT `LICENSE`.
    - Added parameterized `BlockTimestampConfig` (`ANTELOPE_DEFAULT` 500 ms, `ALCOR_200MS` 200 ms, `WIRE_2025_500MS` 500 ms), configurable `KeyFormatConfig` (`EOS`/`SYS`/custom/`ED`/`EM`), and consensus-strict vs. lenient `CodecOptions` (`148/148` tests passing, 100% `0.7.0` backward compatible).
-2. **`eosrio/hyperion-tools#109`** — merged to `main` @ **`48d46bfbc59e8044bfa516e5fa17984df760cf29`**:
+2. **`eosrio/hyperion-tools`** — merged to `main` @ **`48d46bfbc59e8044bfa516e5fa17984df760cf29`**:
    - Extracted zero-MongoDB **`hyperion-snapshot`** crate (`flate2`, `ruzstd`, `serde` only) covering all **25 Spring v8 snapshot sections**, cleanly rejecting `<= v7`, and exposing zero-alloc streaming `for_each_code_object` (already battle-tested across 3 live chains in Spike 1).
    - Extended `hyperion-ship` (`crates/core`) with SHiP v1 + `finality_data_history` (`FinalityData`, `compute_finality_digest`, `ShipLog::read_finality_data`, zero-copy `parse_blocks_result` v0/v1/v2), all 19 SHiP delta tables + `index256` per-half 16B byte-order normalization, and Savanna header/block extensions (`198 + 29` tests passing).
 

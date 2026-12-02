@@ -1,3 +1,9 @@
+// Algorithms and reciprocal approximation tables derived from Berkeley SoftFloat Release 3e (8086-SSE):
+// Copyright 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018 The Regents of the
+// University of California. All rights reserved.
+// Licensed under the BSD-3-Clause License (see crate root `src/lib.rs` and
+// `THIRD_PARTY_NOTICES.md` for full license text and disclaimer).
+
 //! Bit-exact software-only `f64` operations matching Berkeley SoftFloat 3e (`8086-SSE`)
 //! and Antelope's `libraries/chain/webassembly/softfloat.cpp`.
 //!

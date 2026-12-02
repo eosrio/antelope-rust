@@ -1,3 +1,6 @@
+// Antelope injected SoftFloat operation catalog (`AntelopeIO/spring`, MIT) backed by
+// Berkeley SoftFloat Release 3e (`8086-SSE`, BSD-3-Clause; see `src/lib.rs`).
+
 //! Enumeration of all 58 Antelope injected SoftFloat operations (`eosio_injection.*`).
 //!
 //! Verified 1:1 against `AntelopeIO/spring` (`libraries/chain/webassembly/runtimes/eos-vm.cpp:372-429`).

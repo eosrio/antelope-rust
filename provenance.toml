@@ -43,6 +43,20 @@ spring_paths = [
     "libraries/chain/include/eosio/chain/types.hpp",
     "libraries/chain/include/eosio/chain/config.hpp",
     "libraries/chain/include/eosio/chain/block_timestamp.hpp",
+    "libraries/chain/include/eosio/chain/block_header.hpp",
+    "libraries/chain/block_header.cpp",
+    "libraries/chain/include/eosio/chain/block.hpp",
+    "libraries/chain/block.cpp",
+    "libraries/chain/include/eosio/chain/qc.hpp",
+    "libraries/chain/include/eosio/chain/finality_extension.hpp",
+    "libraries/chain/include/eosio/chain/finalizer_authority.hpp",
+    "libraries/chain/include/eosio/chain/finalizer_policy.hpp",
+    "libraries/chain/include/eosio/chain/proposer_policy.hpp",
+    "libraries/chain/include/eosio/chain/producer_schedule.hpp",
+    "libraries/chain/include/eosio/chain/protocol_feature_activation.hpp",
+    "libraries/chain/protocol_feature_activation.cpp",
+    "libraries/chain/include/eosio/chain/transaction.hpp",
+    "libraries/chain/include/eosio/chain/ordered_diff.hpp",
     "libraries/chain/include/eosio/chain/genesis_state.hpp",
     "libraries/libfc/include/fc/io/raw.hpp",
     "libraries/libfc/include/fc/io/varint.hpp",
@@ -57,6 +71,15 @@ spring_paths = [
     "libraries/libfc/include/fc/crypto/bls_public_key.hpp",
     "libraries/libfc/include/fc/crypto/bls_private_key.hpp",
     "libraries/libfc/include/fc/crypto/bls_signature.hpp",
+    "libraries/libfc/src/crypto/elliptic_common.cpp",
+    "libraries/libfc/src/crypto/elliptic_r1.cpp",
+    "libraries/libfc/src/crypto/elliptic_secp256k1.cpp",
+    "libraries/libfc/src/crypto/elliptic_webauthn.cpp",
+    "libraries/libfc/libraries/bls12-381/src/fp.cpp",
+    "libraries/libfc/libraries/bls12-381/src/fp2.cpp",
+    "libraries/libfc/libraries/bls12-381/src/g.cpp",
+    "libraries/libfc/libraries/bls12-381/src/pairing.cpp",
+    "libraries/libfc/libraries/bls12-381/src/signatures.cpp",
     "libraries/chain/include/eosio/chain/merkle.hpp",
     "libraries/chain/merkle.cpp",
 ]
@@ -65,9 +88,18 @@ spring_paths = [
 layer = 1
 spring_paths = [
     "libraries/chain/webassembly/softfloat.cpp",
-    "libraries/chain/webassembly/runtimes/eos-vm.cpp",
+    "libraries/chain/webassembly/compiler_builtins.cpp",
+    "libraries/builtins/fixsfti.c",
+    "libraries/builtins/fixdfti.c",
+    "libraries/builtins/fixtfti.c",
+    "libraries/builtins/fixunssfti.c",
+    "libraries/builtins/fixunsdfti.c",
+    "libraries/builtins/fixunstfti.c",
+    "libraries/builtins/floattidf.c",
+    "libraries/builtins/floatuntidf.c",
+    "libraries/softfloat/source/",
 ]
-notes = "Clean-room Rust implementation matching Berkeley SoftFloat 3e (8086-SSE, BSD-3-Clause) and Spring's unquieted sNaN min/max/rounding rules. No eos-vm code is ported or linked."
+notes = "Pure-Rust #![no_std] translation of Berkeley SoftFloat Release 3e (8086-SSE, BSD-3-Clause) and LLVM compiler-rt 128-bit float/int conversions (MIT/UIUC & Apache-2.0 WITH LLVM-exception), plus MIT Spring softfloat.cpp unquieted-sNaN wrappers. Required third-party copyright notices are preserved in THIRD_PARTY_NOTICES.md. No eos-vm code is ported, translated, or linked."
 
 # ---------------------------------------------------------------------------
 # Layer 2: State & Storage
@@ -105,10 +137,9 @@ spring_paths = [
     "libraries/chain/include/eosio/chain/wasm_config.hpp",
     "libraries/chain/include/eosio/chain/wasm_interface.hpp",
     "libraries/chain/wasm_interface.cpp",
-    "libraries/chain/webassembly/runtimes/eos-vm.cpp",
     "libraries/chain/eosio_contract.cpp",
 ]
-notes = "Specifications derived from MIT Spring headers/glue and WebAssembly 1.0 MVP spec; never ports or links eos-vm."
+notes = "Clean-room WebAssembly 1.0 MVP binary validator and IR rewriter authored directly against the W3C WebAssembly 1.0 MVP specification and MIT Spring wasm_config.hpp/wasm_interface.cpp (zero eos-vm code translated or linked; zero wasmparser/wasm-encoder dependencies)."
 
 [crates.antelope-wasm-engine]
 layer = 3

@@ -27,6 +27,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
@@ -35,6 +36,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - run: cargo test --workspace
 
   wasm32-softfloat:
@@ -45,7 +48,35 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - run: cargo check -p antelope-softfloat --target wasm32-unknown-unknown
+      - run: cargo check -p antelope-softfloat --target wasm32-unknown-unknown --features wasm-exports
+
+  softfloat-c-oracle:
+    name: SoftFloat C Oracle & Berkeley TestFloat
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build pinned BSD-3 berkeley-softfloat-3 (8086-SSE) and Berkeley TestFloat
+        shell: bash
+        run: |
+          set -euo pipefail
+          ORACLE_WORK="${RUNNER_TEMP}/softfloat-oracle"
+          mkdir -p "${ORACLE_WORK}"
+          git clone https://github.com/AntelopeIO/berkeley-softfloat-3.git "${ORACLE_WORK}/berkeley-softfloat-3"
+          git -C "${ORACLE_WORK}/berkeley-softfloat-3" checkout 19cbea6c254cdbb5d539584e5696675de997721d
+          make -C "${ORACLE_WORK}/berkeley-softfloat-3/build/Linux-x86_64-GCC" SPECIALIZE_TYPE=8086-SSE -j"$(nproc)"
+
+          git clone https://github.com/ucb-bar/berkeley-testfloat-3.git "${ORACLE_WORK}/berkeley-testfloat-3"
+          git -C "${ORACLE_WORK}/berkeley-testfloat-3" checkout a9c849f1b0eb0264b626d9686ffae167d996e3be
+          make -C "${ORACLE_WORK}/berkeley-testfloat-3/build/Linux-x86_64-GCC" \
+            TESTFLOAT_OPTS="-DFLOAT16 -DFLOAT64 -DEXTFLOAT80 -DFLOAT128 -DFLOAT_ROUND_ODD -DLONG_DOUBLE_IS_EXTFLOAT80" \
+            testfloat_gen -j"$(nproc)"
+      - name: Run 92-op C SoftFloat & 45-suite Berkeley TestFloat differential check
+        shell: bash
+        env:
+          SOFTFLOAT_C_DIR: ${{ runner.temp }}/softfloat-oracle/berkeley-softfloat-3
+          TESTFLOAT_GEN_BIN: ${{ runner.temp }}/softfloat-oracle/berkeley-testfloat-3/build/Linux-x86_64-GCC/testfloat_gen
+        run: cargo run --release --manifest-path tools/softfloat-c-oracle/Cargo.toml
 
   deny:
     name: License & Dependency Policy
@@ -64,8 +95,10 @@ jobs:
         run: |
           set -euo pipefail
           # Character-class prefixes prevent this workflow file from self-matching.
-          PATTERN='([1]00\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|[1]92\.168\.[0-9]+\.[0-9]+|[1]0\.[0-9]+\.[0-9]+\.[0-9]+|[1]72\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+|\.ts\.net|[/]mnt/|[/]hyper/|[/]home/eosrio|PVT_K1_|PVT_R1_|PVT_BLS_)'
-          if git grep -nE "$PATTERN" -- ':!.github/workflows/ci.yml' ':!review/'; then
+          # Require a realistic key payload after PVT_(K1|R1|BLS)_ so prefix constants/docs do not false-positive.
+          # Exclude spring_vectors.rs, which carries verbatim public MIT AntelopeIO/spring test_bls.cpp vectors.
+          PATTERN='([1]00\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|[1]92\.168\.[0-9]+\.[0-9]+|[1]0\.[0-9]+\.[0-9]+\.[0-9]+|[1]72\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+|\.ts\.net|[/]mnt/|[/]hyper/|[/]home/eosrio|PVT_(K1|R1|BLS)_[A-Za-z0-9_-]{30,})'
+          if git grep -nE "$PATTERN" -- ':!.github/workflows/ci.yml' ':!review/' ':!crates/foundations/antelope-crypto/tests/spring_vectors.rs'; then
             echo "ERROR: Potential private infrastructure reference or secret detected!"
             exit 1
           fi

@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "softfloat-c-oracle"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Standalone test-only differential oracle comparing pure-Rust antelope-softfloat against BSD-3 AntelopeIO/berkeley-softfloat-3 (8086-SSE) and Berkeley TestFloat (testfloat_gen)"
+
+[dependencies]
+antelope-softfloat = { path = "../../crates/foundations/antelope-softfloat" }

@@ -1,3 +1,6 @@
+// Exported WASM wrappers for Berkeley SoftFloat Release 3e (`8086-SSE`, BSD-3-Clause)
+// and Antelope Spring `softfloat.cpp` (MIT) semantics; see `src/lib.rs` for full notices.
+
 //! `extern "C"` WASM symbol exports for standalone `wasm32-unknown-unknown`
 //! Approach B in-module SoftFloat injection (`--features wasm-exports`).
 //!

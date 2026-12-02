@@ -1,3 +1,15 @@
+// Algorithms derived from Berkeley SoftFloat Release 3e (8086-SSE) and LLVM compiler-rt:
+//
+// Berkeley SoftFloat Release 3e (BSD-3-Clause):
+// Copyright 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018 The Regents of the
+// University of California. All rights reserved.
+// (See crate root `src/lib.rs` and `THIRD_PARTY_NOTICES.md` for full BSD-3-Clause text.)
+//
+// LLVM compiler-rt (Apache-2.0 WITH LLVM-exception):
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
 //! Bit-exact software-only IEEE-754 binary128 (`f128`) operations matching
 //! Berkeley SoftFloat 3e (`8086-SSE`: `DEFAULT_NAN_F128 = [0, 0xFFFF_8000_0000_0000]`,
 //! `round_near_even`, first-NaN payload propagation, `afterRounding` tininess).

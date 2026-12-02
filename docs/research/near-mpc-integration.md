@@ -12,8 +12,8 @@
 1. **What NEAR MPC actually runs in late 2026 (`near/mpc` `v3.19.1`, MIT license):**
    - Live mainnet `v1.signer` (`epoch_id = 16`, queried 2026-12-01) operates an **11-of-16** independent operator committee (completely decoupled from NEAR's validator set) inside **Intel TDX** Confidential VMs orchestrated by **Phala `dstack`**, running **8 active domains** across three curves (`Secp256k1`, `Edwards25519`, `Bls12381`) and three purposes: **`Sign`** (`CaitSith` ECDSA & `Frost` Ed25519), **`CKD`** (BLS12-381 Confidential Key Derivation for TEE apps), and **`ForeignTx`** (Read RPC oracle verifying transactions across 15+ external chains).
    - **Two major 2026 protocol pivots verified directly from `near/mpc` source:**
-     - **Stored presignatures were removed from OT-based ECDSA (`CaitSith`)** in late 2026 (PRs #5026, #5071, #5072). Nonce generation (2 rounds) is now folded directly into a **3-round online `sign`** protocol consuming two precomputed Beaver triples on demand (`300.31 ms` virtual latency at $n=15, t=8$, 100 ms RTT), trading +2 RTTs (~200 ms) to eliminate distributed presignature store consistency, migration purges, and Groth–Shoup presignature-AKD forgery risk.
-     - **Robust ECDSA (`robust_ecdsa`) is NOT deployed.** After Trail of Bits' February 2026 audit uncovered two High-severity split-view key-extraction attacks ($3t+2$ and $2t+3$ signers), NEAR removed the implementation and left an explicitly insecure compile-plumbing stub (`TODO(#4383)`) while designing a Pedersen-committed ZK replacement.
+     - **Stored presignatures were removed from OT-based ECDSA (`CaitSith`)** in late 2026. Nonce generation (2 rounds) is now folded directly into a **3-round online `sign`** protocol consuming two precomputed Beaver triples on demand (`300.31 ms` virtual latency at $n=15, t=8$, 100 ms RTT), trading +2 RTTs (~200 ms) to eliminate distributed presignature store consistency, migration purges, and Groth–Shoup presignature-AKD forgery risk.
+     - **Robust ECDSA (`robust_ecdsa`) is NOT deployed.** After Trail of Bits' February 2026 audit uncovered two High-severity split-view key-extraction attacks ($3t+2$ and $2t+3$ signers), NEAR removed the implementation and left an explicitly insecure compile-plumbing stub while designing a Pedersen-committed ZK replacement.
    - **High-leverage reuse opportunity:** `near/mpc` is **MIT-licensed, Rust edition 2024**, and its `crates/threshold-signatures` crate has **zero NEAR dependencies** — making it a directly auditable, license-clean foundation (`deny.toml`-compatible) for an Antelope MPC companion network.
 
 2. **Why Antelope Savanna has a structural advantage over NEAR:**
@@ -55,8 +55,8 @@ A live `state` view query against `v1.signer` on NEAR mainnet reports:
 
 | Protocol (`Protocol` enum) | Curve (`Curve` enum) | Status in `v3.19.1` | Signers Required | Communication Rounds & Offline Precomputation | Audit Status |
 | --- | --- | --- | --- | --- | --- |
-| **`CaitSith`** (`ot_based_ecdsa`) | `Secp256k1` | **Production (Mainnet)** | $N \ge t$ (`ReconstructionThreshold`) | **Offline:** 2 Beaver triples via OT (9+ rounds). **Online:** 3-round `sign` (nonce gen folded into online phase; **no stored presignatures** as of late 2026 PRs #5026/#5071/#5072). | Audited by Trail of Bits (2025-03-06) |
-| **`RobustEcdsa`** (`robust_ecdsa`) | `Secp256k1` | **Removed / Insecure Stub** (`TODO(#4383)`) | $N = 2t + 1$ (`MaxMalicious`, or $2t-1$ active signers for `ReconstructionThreshold`) | Previously [DJNPO21]-based honest-majority ECDSA. Removed after audit; current stub intentionally leaks key to keep node plumbing compiling. | Trail of Bits (2026-02-10): **2 High-severity split-view key-extraction attacks** ($3t+2$ and $2t+3$ signers) |
+| **`CaitSith`** (`ot_based_ecdsa`) | `Secp256k1` | **Production (Mainnet)** | $N \ge t$ (`ReconstructionThreshold`) | **Offline:** 2 Beaver triples via OT (9+ rounds). **Online:** 3-round `sign` (nonce gen folded into online phase; **no stored presignatures** as of late-2026 upstream releases). | Audited by Trail of Bits (2025-03-06) |
+| **`RobustEcdsa`** (`robust_ecdsa`) | `Secp256k1` | **Removed / Insecure Stub** | $N = 2t + 1$ (`MaxMalicious`, or $2t-1$ active signers for `ReconstructionThreshold`) | Previously [DJNPO21]-based honest-majority ECDSA. Removed after audit; current stub intentionally leaks key to keep node plumbing compiling. | Trail of Bits (2026-02-10): **2 High-severity split-view key-extraction attacks** ($3t+2$ and $2t+3$ signers) |
 | **`Frost`** (`frost/eddsa`) | `Edwards25519` | **Production (Mainnet)** | $N \ge t$ | RFC 9591 FROST over Ed25519. Supports 3-round coordinator-mediated or 2-round symmetric presign + sign. Omits identifiable-abort blame round (relying on TEE integrity). | Audited by Trail of Bits (2025-03-06) |
 | **`ConfidentialKeyDerivation`** (`confidential_key_derivation`) | `Bls12381` | **Production (Mainnet)** | $N \ge t$ | **1-round online**, zero precomputation. Threshold BLS signature over $H(\text{pk} \parallel \text{app\_id}) \in \mathbb{G}_1$, blinded with EC-ElGamal using caller's ephemeral key $A = a \cdot G_1$ (`s = C - a * Y`). Supports privately & publicly verifiable (`protocol_pv.rs`) variants. | Audited by Trail of Bits (2025-12-23) |
 | **`ForeignTx`** (Read RPC, uses `CaitSith` domain) | `Secp256k1` | **Production (Mainnet)** | $N \ge t$ supporting target chain | Nodes independently query whitelisted external RPCs (`ethereum`, `arbitrum`, `base`, `avalanche`, `bnb`, `polygon`, `hyperevm`, `abstract_chain`, `adi`, `bitcoin`, `svm`/Solana, `sui`, `aptos`, `starknet`), agree on `verified`/`negative` outcome, and threshold-sign it back on-chain. | NEAR One Security Review (2026-06-01) |
@@ -66,11 +66,11 @@ A live `state` view query against `v1.signer` on NEAR mainnet reports:
 #### Critical Cryptographic Lesson from Late 2026: Why NEAR Dropped Stored Presignatures
 
 In 2024–2025, Cait-Sith ran a 3-stage pipeline: `Triple Gen (offline) -> Presignature Gen (offline) -> 1-round Online Sign`. Maintaining a distributed presignature store across 16 nodes proved to be a chronic operational and security burden:
-- Every participant migration required purging all stored triples and presignatures referencing the departed node (`#1032`).
+- Every participant migration required purging all stored triples and presignatures referencing the departed node.
 - Combining precomputed presignatures with additive key derivation (AKD) triggers the **Groth–Shoup cube-root forgery attack** ([ePrint 2021/1330](https://eprint.iacr.org/2021/1330)), requiring careful presignature rerandomization and strict domain separation.
 - Trail of Bits' February 2026 audit of `robust_ecdsa` flagged missing presignature memory zeroization and noted rerandomization still did not provably prevent Wagner's attack.
 
-In late 2026 (PRs `#5026`, `#5071`, `#5072`), NEAR simplified OT-based ECDSA to **offline Beaver triples + 3-round online `sign`** (computing nonce rounds on-demand after the message hash arrives). Per `crates/threshold-signatures/docs/benches/results.md`, this adds only **~200 ms** at 100 ms RTT (`300.31 ms` total virtual time at 15 parties) while deleting the entire distributed presignature state machine. **Antelope should adopt this presignature-free 3-round pattern from day one.**
+In late 2026, NEAR simplified OT-based ECDSA to **offline Beaver triples + 3-round online `sign`** (computing nonce rounds on-demand after the message hash arrives). Per `crates/threshold-signatures/docs/benches/results.md`, this adds only **~200 ms** at 100 ms RTT (`300.31 ms` total virtual time at 15 parties) while deleting the entire distributed presignature state machine. **Antelope should adopt this presignature-free 3-round pattern from day one.**
 
 #### Key Derivation (KDF) and Proactive Resharing (`PedPop+`)
 
@@ -98,7 +98,7 @@ In late 2026 (PRs `#5026`, `#5071`, `#5072`), NEAR simplified OT-based ECDSA to 
 
 1. **NEP-519 Yield/Resume (`promise_yield_create` / `promise_yield_resume`):**
    - When a contract calls `v1.signer::sign(request)`, the contract checks domain purpose, prepaid gas ($\ge 15\text{ TGas}$; $7\text{ TGas}$ callback; $2\text{ TGas}$ timeout handler), and **`SIGN_DEPOSIT_YOCTONEAR = 1`** (not a service fee — a NEAR-specific security guard forcing full-access-key signatures because restricted function-call access keys cannot attach deposits; excess deposit is refunded).
-   - The contract invokes `env::promise_yield_create` targeting `return_signature_and_clean_state_on_success`, stores the returned `CryptoHash` (`data_id` / `YieldIndex`) in `LookupMap<SignatureRequest, Vec<YieldIndex>>` (supporting duplicate-request fan-out since PR #3187), and returns the suspended promise.
+   - The contract invokes `env::promise_yield_create` targeting `return_signature_and_clean_state_on_success`, stores the returned `CryptoHash` (`data_id` / `YieldIndex`) in `LookupMap<SignatureRequest, Vec<YieldIndex>>` (supporting duplicate-request fan-out in `v3.19.1`), and returns the suspended promise.
    - If MPC nodes fail to answer within **200 blocks** (~2–4 minutes on NEAR), the protocol automatically fires a timeout receipt, popping the oldest `YieldIndex` and panicking via `fail_on_timeout`.
 2. **Chain Observation & Response Path:**
    - Every `mpc-node` runs an **embedded full `near_indexer` (`neard`)** inside its Intel TDX CVM (`crates/node/src/indexer/real.rs`). It verifies the chain's **`genesis_hash`** against the contract's `genesis_hash` (`chain_binding.rs`) so a compromised host cannot feed a spoofed fork to the enclave.
@@ -332,8 +332,8 @@ flowchart LR
 ### Verified (Primary Sources Checked Directly on 2026-12-01)
 - `near/mpc` latest release (`v3.19.1`, 2026-11-26), MIT license, Rust edition 2024, and zero-NEAR-dependency `crates/threshold-signatures`.
 - Live NEAR mainnet `v1.signer` state (`epoch_id = 16`, 16 participants, `t = 11`, 8 active domains across `CaitSith`/`Sign`, `Frost`/`Sign`, `ConfidentialKeyDerivation`/`CKD`, and `CaitSith`/`ForeignTx`; zero `RobustEcdsa` domains).
-- Removal of stored Cait-Sith presignatures in favor of 3-round online `sign` (`crates/threshold-signatures/src/ecdsa/ot_based_ecdsa/README.md`, `docs/benches/results.md`, `CHANGELOG.md` PRs #5026/#5071/#5072).
-- Removal and insecure-stub status of `robust_ecdsa` following Trail of Bits' 2026-02-10 audit (`src/ecdsa/robust_ecdsa/README.md`, issue `#4383`).
+- Removal of stored Cait-Sith presignatures in favor of 3-round online `sign` (`crates/threshold-signatures/src/ecdsa/ot_based_ecdsa/README.md`, `docs/benches/results.md`, `CHANGELOG.md`).
+- Removal and insecure-stub status of `robust_ecdsa` following Trail of Bits' 2026-02-10 audit (`src/ecdsa/robust_ecdsa/README.md`).
 - Exact `derive_tweak` / `derive_app_id` SHA3-256 KDF formulas (`crates/near-mpc-crypto-types/src/kdf.rs`), NEP-519 `promise_yield_create`/`resume` 200-block timeout (`nep-0519.md`), `SIGN_DEPOSIT_YOCTONEAR = 1` full-access-key rationale (`crates/contract/src/api/common.rs`, `deposits.rs`), and embedded `neard` hardware footprint (`docs/guide/node-requirements.md`: 64 GB RAM / 8 vCores / 1 TB NVMe).
 - Intel TDX + `dstack` + Gramine sealing key provider + Launcher RTMR3 pattern + standalone `tee-verifier` DCAP contract breakout (`docs/design/securing-mpc-with-tee/`, `docs/design/attestation-verifier-contract.md`).
 - All Phase 0.5 frozen traits, 197 host intrinsics (`CRYPTO_PRIMITIVES` + `BLS_PRIMITIVES2`), Savanna `W=21, T=15` quorum math (`halt=7`, `equivocate=9`, `finalize=15`), and `AllowNonCanonicalK1` rules in `antelope-rust`.
@@ -343,7 +343,7 @@ flowchart LR
    - Pure-WASM `ed25519-dalek` verification inside `mpc.signer::respond` (until Stage 4 native `ed25519_verify`).
    - Standalone `tee.verifier` Intel TDX DCAP X.509/ASN.1 + P-256 quote verification (testing `recover_key(R1)` hint acceleration vs. pure-WASM `p256` against Antelope's per-transaction CPU deadline).
 2. **Exact Savanna `action_mroot` -> `finality_mroot_claim` inclusion-proof byte format:** Needs a concrete conformance vector generated against Spring `finality_data_history.log` during Phase 1 (`hyperion-tools` SHiP v1 extension).
-3. **Replacement Robust ECDSA scheme (`near/mpc#4383`):** Still open/unimplemented upstream; evaluate only after an independent cryptography audit passes.
+3. **Replacement Robust ECDSA scheme (`robust_ecdsa`):** Still open/unimplemented upstream; evaluate only after an independent cryptography audit passes.
 4. **FROST RedJubjub (`frost/redjubjub`) & BIP-340 Taproot:** `redjubjub` is library-only and unaudited in `near/mpc/audits/`; BIP-340 Taproot Schnorr is not yet in `near/mpc` (would require adding `frost-secp256k1-tr` and auditing it separately, or adopting an audited BIP-340 FROST crate).
 5. **Proactive refresh automation & economic slashing design:** Defining automated refresh cadence (e.g., weekly/monthly) and Antelope-native operator bonding/slashing mechanics for the opt-in committee remains an open governance/product design question.
 
@@ -357,7 +357,7 @@ flowchart LR
   - [crates/threshold-signatures/Cargo.toml](https://github.com/near/mpc/blob/main/crates/threshold-signatures/Cargo.toml)
   - [crates/threshold-signatures/src/ecdsa/README.md](https://github.com/near/mpc/blob/main/crates/threshold-signatures/src/ecdsa/README.md)
   - [crates/threshold-signatures/src/ecdsa/ot_based_ecdsa/README.md](https://github.com/near/mpc/blob/main/crates/threshold-signatures/src/ecdsa/ot_based_ecdsa/README.md)
-  - [crates/threshold-signatures/src/ecdsa/robust_ecdsa/README.md](https://github.com/near/mpc/blob/main/crates/threshold-signatures/src/ecdsa/robust_ecdsa/README.md) | [Issue #4383](https://github.com/near/mpc/issues/4383)
+  - [crates/threshold-signatures/src/ecdsa/robust_ecdsa/README.md](https://github.com/near/mpc/blob/main/crates/threshold-signatures/src/ecdsa/robust_ecdsa/README.md)
   - [crates/threshold-signatures/docs/eddsa/signing.md](https://github.com/near/mpc/blob/main/crates/threshold-signatures/docs/eddsa/signing.md)
   - [crates/threshold-signatures/docs/confidential_key_derivation/confidential-key-derivation.md](https://github.com/near/mpc/blob/main/crates/threshold-signatures/docs/confidential_key_derivation/confidential-key-derivation.md)
   - [crates/threshold-signatures/docs/dkg.md](https://github.com/near/mpc/blob/main/crates/threshold-signatures/docs/dkg.md) | [proactive-security.md](https://github.com/near/mpc/blob/main/crates/threshold-signatures/docs/proactive-security.md)

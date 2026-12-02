@@ -120,25 +120,73 @@ Worker flushes pending writes and exits with status `0`. If a worker hangs beyon
 | Harness Enum | Wire Name | Input Payload (`input_hex`) | Canonical Output (`output_hex`) |
 |---|---|---|---|
 | `CodecV1` | `codec_v1` | `[u8 type_tag][fc::raw or JSON bytes]` | Canonical re-encoded `fc::raw` bytes + SHA-256 |
-| `SoftFloatV1` | `softfloat_v1` | `[u8 opcode][LE raw IEEE-754 operand bits]` (see §3.1) | LE raw IEEE-754 result bits (`4`, `8`, or `16` bytes) |
-| `WasmValidateV1` | `wasm_validate_v1` | `[fc::raw wasm_config][varuint32 wasm_len][wasm bytes]` | `Ok` (empty) on accept; `Rejected` on reject |
+| `SoftFloatV1` | `softfloat_v1` | `[u8 opcode][LE raw IEEE-754 / integer operand bits]` (all 95 ops, see §3.1) | LE raw result bits (`4`, `8`, or `16` bytes), or `Trapped` for trapping truncations |
+| `WasmValidateV1` | `wasm_validate_v1` | `[mode: u8 (0=Setcode, 1=Apply)][11 x u32 LE wasm_config][feature_mask: u32 LE][raw wasm bytes]` (49-byte fixed header + raw WASM module bytes, see §3.2) | `Ok` (empty) on accept; `Rejected` on reject |
 | `HostFnV1` | `host_fn_v1` | `[u16 intrinsic_id][fc::raw mock context + args]` | `[i32 LE return_code][fc::raw mutated buffers/deltas]` |
 | `TrxV1` | `trx_v1` | `[fc::raw pre-state slice + packed_transaction]` | Canonical `fc::raw` `transaction_receipt` + state delta digest |
 | `BlockFinalityV1` | `block_finality_v1` | `[fc::raw finality_core + qc_t / signed_block]` | Canonical `fc::raw` updated `finality_data_t` / `finality_digest` |
 
-### 3.1 `softfloat_v1` Opcode Table (Frozen in Phase 0)
+### 3.1 `softfloat_v1` Opcode Table (All 95 Operations)
 
-| Opcode | Operation | Input Layout (LE) | Output Layout (LE) |
+All 17 original Phase 0 tags (`0x01..=0x07`, `0x11..=0x17`, `0x21..=0x23`) remain unchanged. Every boolean comparison returns `[u32 LE]` (`0` or `1`, matching WebAssembly `i32`); every `f128_*tf2` / `f128_unordtf2` builtin returns `[i32 LE]`.
+
+| Opcode(s) | Operation(s) | Input Layout (LE) | Output Layout (LE) |
 |---|---|---|---|
 | `0x01`–`0x04` | `f32_{add,sub,mul,div}` | `[op:u8][a:u32][b:u32]` (9 B) | `[res:u32]` (4 B) |
 | `0x05` | `f32_sqrt` | `[op:u8][a:u32]` (5 B) | `[res:u32]` (4 B) |
-| `0x06`–`0x07` | `f32_{min,max}` (Antelope sNaN rules) | `[op:u8][a:u32][b:u32]` (9 B) | `[res:u32]` (4 B) |
+| `0x06`–`0x07` | `f32_{min,max}` (Antelope unquieted sNaN) | `[op:u8][a:u32][b:u32]` (9 B) | `[res:u32]` (4 B) |
+| `0x08`–`0x09` | `f32_{abs,neg}` | `[op:u8][a:u32]` (5 B) | `[res:u32]` (4 B) |
+| `0x0A` | `f32_copysign` | `[op:u8][a:u32][b:u32]` (9 B) | `[res:u32]` (4 B) |
+| `0x0B`–`0x0E` | `f32_{ceil,floor,trunc,nearest}` (Antelope unquieted sNaN) | `[op:u8][a:u32]` (5 B) | `[res:u32]` (4 B) |
+| `0x0F`–`0x10`, `0x30`–`0x33` | `f32_{eq,ne,lt,le,gt,ge}` | `[op:u8][a:u32][b:u32]` (9 B) | `[0\|1:u32]` (4 B) |
 | `0x11`–`0x14` | `f64_{add,sub,mul,div}` | `[op:u8][a:u64][b:u64]` (17 B) | `[res:u64]` (8 B) |
 | `0x15` | `f64_sqrt` | `[op:u8][a:u64]` (9 B) | `[res:u64]` (8 B) |
-| `0x16`–`0x17` | `f64_{min,max}` (Antelope sNaN rules) | `[op:u8][a:u64][b:u64]` (17 B) | `[res:u64]` (8 B) |
-| `0x21`–`0x23` | `f128_{add,sub,mul}` | `[op:u8][a_lo:u64][a_hi:u64][b_lo:u64][b_hi:u64]` (33 B) | `[lo:u64][hi:u64]` (16 B) |
+| `0x16`–`0x17` | `f64_{min,max}` (Antelope unquieted sNaN) | `[op:u8][a:u64][b:u64]` (17 B) | `[res:u64]` (8 B) |
+| `0x18`–`0x19` | `f64_{abs,neg}` | `[op:u8][a:u64]` (9 B) | `[res:u64]` (8 B) |
+| `0x1A` | `f64_copysign` | `[op:u8][a:u64][b:u64]` (17 B) | `[res:u64]` (8 B) |
+| `0x1B`–`0x1E` | `f64_{ceil,floor,trunc,nearest}` (Antelope unquieted sNaN) | `[op:u8][a:u64]` (9 B) | `[res:u64]` (8 B) |
+| `0x1F`–`0x20`, `0x34`–`0x37` | `f64_{eq,ne,lt,le,gt,ge}` | `[op:u8][a:u64][b:u64]` (17 B) | `[0\|1:u32]` (4 B) |
+| `0x40` | `f32_promote` (`f32 -> f64`) | `[op:u8][a:u32]` (5 B) | `[res:u64]` (8 B) |
+| `0x41` | `f64_demote` (`f64 -> f32`) | `[op:u8][a:u64]` (9 B) | `[res:u32]` (4 B) |
+| `0x42`, `0x44` | `f32_trunc_i32{s,u}` (may trap) | `[op:u8][a:u32]` (5 B) | `[res:i32\|u32]` (4 B) or `Trapped` |
+| `0x43`, `0x45` | `f64_trunc_i32{s,u}` (may trap) | `[op:u8][a:u64]` (9 B) | `[res:i32\|u32]` (4 B) or `Trapped` |
+| `0x46`, `0x48` | `f32_trunc_i64{s,u}` (may trap) | `[op:u8][a:u32]` (5 B) | `[res:i64\|u64]` (8 B) or `Trapped` |
+| `0x47`, `0x49` | `f64_trunc_i64{s,u}` (may trap) | `[op:u8][a:u64]` (9 B) | `[res:i64\|u64]` (8 B) or `Trapped` |
+| `0x4A`, `0x4C` | `{i32,ui32}_to_f32` | `[op:u8][a:i32\|u32]` (5 B) | `[res:u32]` (4 B) |
+| `0x4B`, `0x4D` | `{i64,ui64}_to_f32` | `[op:u8][a:i64\|u64]` (9 B) | `[res:u32]` (4 B) |
+| `0x4E`, `0x50` | `{i32,ui32}_to_f64` | `[op:u8][a:i32\|u32]` (5 B) | `[res:u64]` (8 B) |
+| `0x4F`, `0x51` | `{i64,ui64}_to_f64` | `[op:u8][a:i64\|u64]` (9 B) | `[res:u64]` (8 B) |
+| `0x21`–`0x24` | `f128_{add,sub,mul,div}` (`__{add,sub,mul,div}tf3`) | `[op:u8][a:f128][b:f128]` (33 B) | `[lo:u64][hi:u64]` (16 B) |
+| `0x25` | `f128_neg` (`__negtf2`) | `[op:u8][a:f128]` (17 B) | `[lo:u64][hi:u64]` (16 B) |
+| `0x26`–`0x29` | `f128_{eq,ne,lt,le}` | `[op:u8][a:f128][b:f128]` (33 B) | `[0\|1:u32]` (4 B) |
+| `0x2A`–`0x2F`, `0x60`–`0x61` | `f128_{eq,ne,ge,gt,le,lt,cmp,unord}tf2` | `[op:u8][a:f128][b:f128]` (33 B) | `[res:i32]` (4 B) |
+| `0x62` | `f32_to_f128` (`__extendsftf2`) | `[op:u8][a:u32]` (5 B) | `[lo:u64][hi:u64]` (16 B) |
+| `0x63` | `f64_to_f128` (`__extenddftf2`) | `[op:u8][a:u64]` (9 B) | `[lo:u64][hi:u64]` (16 B) |
+| `0x64` | `f128_to_f32` (`__trunctfsf2`) | `[op:u8][a:f128]` (17 B) | `[res:u32]` (4 B) |
+| `0x65` | `f128_to_f64` (`__trunctfdf2`) | `[op:u8][a:f128]` (17 B) | `[res:u64]` (8 B) |
+| `0x66`–`0x67` | `{i32,ui32}_to_f128` (`__float{,un}sitf`) | `[op:u8][a:i32\|u32]` (5 B) | `[lo:u64][hi:u64]` (16 B) |
+| `0x68`–`0x69` | `{i64,ui64}_to_f128` (`__float{,un}ditf`) | `[op:u8][a:i64\|u64]` (9 B) | `[lo:u64][hi:u64]` (16 B) |
+| `0x6A`–`0x6B` | `f128_to_{i32,ui32}` (`__fix{,uns}tfsi`) | `[op:u8][a:f128]` (17 B) | `[res:i32\|u32]` (4 B) |
+| `0x6C`–`0x6D` | `f128_to_{i64,ui64}` (`__fix{,uns}tfdi`) | `[op:u8][a:f128]` (17 B) | `[res:i64\|u64]` (8 B) |
+| `0x6E`–`0x6F` | `f128_to_{i128,ui128}` (`__fix{,uns}tfti`) | `[op:u8][a:f128]` (17 B) | `[res:i128\|u128]` (16 B) |
+| `0x70`–`0x71` | `f32_to_{i128,ui128}` (`__fix{,uns}sfti`) | `[op:u8][a:u32]` (5 B) | `[res:i128\|u128]` (16 B) |
+| `0x72`–`0x73` | `f64_to_{i128,ui128}` (`__fix{,uns}dfti`) | `[op:u8][a:u64]` (9 B) | `[res:i128\|u128]` (16 B) |
+| `0x74`–`0x75` | `{i128,ui128}_to_f64` (`__float{,un}tidf`) | `[op:u8][a:i128\|u128]` (17 B) | `[res:u64]` (8 B) |
 
 Malformed operand lengths or unknown opcodes MUST return `status = "Rejected"` with empty `output_hex`.
+
+### 3.2 `wasm_validate_v1` Binary Wire Payload
+
+Every `WasmValidateV1` `input_hex` decodes to a **49-byte fixed header** immediately followed by raw WebAssembly module bytes (no `varuint32` length prefix):
+
+| Offset | Size | Type | Field |
+|---|---|---|---|
+| `0` | 1 | `u8` | `mode`: `0` = `Setcode` (strict deployment check), `1` = `Apply` (legacy replay check) |
+| `1` | 44 | `11 × u32 LE` | `wasm_config` fields in exact Spring order: `max_mutable_global_bytes`, `max_table_elements`, `max_section_elements`, `max_linear_memory_init`, `max_func_local_bytes`, `max_nested_structures`, `max_symbol_bytes`, `max_module_bytes`, `max_code_bytes`, `max_pages`, `max_call_depth` |
+| `45` | 4 | `u32 LE` | `feature_mask` (`FEAT_*` bitmask controlling active host-intrinsic whitelist) |
+| `49` | `M` | bytes | Raw WebAssembly module binary (`M >= 0`) |
+
+Workers reply `status = "Ok"` with empty `output_hex` when validation accepts the module, or `status = "Rejected"` with empty `output_hex` (optional `diagnostic`) when rejected.
 
 ---
 

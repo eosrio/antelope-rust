@@ -3,7 +3,7 @@
 **Phase 0 Deliverable (Package #1 — Licence & Upstream Hygiene)**  
 **Reference baseline:** `AntelopeIO/spring` `main` at **`e6a99f68b67abc4d89fe716755b2e1394a4991f7`** (`1.3.0-dev`, MIT; last code commit `17ed17f682`, 2025-09-04)  
 **Audit date:** 2026-12-02  
-**Scope:** Verified security, safety, liveness, and operational fixes carried by actively maintained MIT Spring forks (plus latent upstream hazards verified in `e6a99f68b` and open unmerged upstream PRs) that `e6a99f68b` lacks.
+**Scope:** Verified security, safety, liveness, and operational fixes carried by actively maintained MIT Spring forks (plus latent upstream hazards verified in `e6a99f68b` and unmerged upstream maintenance patches) that `e6a99f68b` lacks.
 
 ---
 
@@ -12,17 +12,17 @@
 1. **Reference Anchor (`AntelopeIO/spring` `main` @ `e6a99f68b`, MIT):**
    - `AntelopeIO/spring` `main` was relicensed from BSL 1.1 to **The MIT License** on 2025-11-12 in commit `e6a99f68b67abc4d89fe716755b2e1394a4991f7` (`Update LICENSE / Move to MIT License`, copyright Vaulta Foundation, EOS Network Foundation, and Block.one).
    - `v1.2.2` (`04bdb089ed`) is a strict Git ancestor of `e6a99f68b` with **zero consensus or protocol-feature differences** in `libraries/chain/`. Anchoring `antelope-rust` to `e6a99f68b` gives 100% `v1.2.2` mainnet consensus equivalence under MIT without relying on BSL 1.1 branches (`release/1.2`, `release/2.0`).
-   - Upstream `AntelopeIO/spring` has received **zero code commits since 2025-09-04** (`17ed17f682`), while active maintenance shifted to downstream MIT forks and 15+ open upstream PRs (`#1873`–`#1895`).
+   - Upstream `AntelopeIO/spring` has received **zero code commits since 2025-09-04** (`17ed17f682`), while active maintenance shifted to downstream MIT forks and unmerged community patches.
 
 2. **Active Fork Provenance Matrix (Verified 2026-12-02):**
 
 | Fork Repository | Latest Audited Ref / Date | Root License | Git Lineage vs. `e6a99f68b` | Provenance Caveat for Clean-Room Rust |
 |---|---|---|---|---|
-| **`eos-amsterdam-rnd/antelope_spring_ce`** | `ce-v1.3.1` (`8f93fe1634`, 2026-01-24) | **MIT** | Branched **directly off `e6a99f68b`** (MIT) | Cleanest MIT lineage; merges upstream PRs `#1841`, `#1845`, `#1873`, `#1875`, `#1876`, `#1877`, `#1879`, `#1881`. |
+| **`eos-amsterdam-rnd/antelope_spring_ce`** | `ce-v1.3.1` (`8f93fe1634`, 2026-01-24) | **MIT** | Branched **directly off `e6a99f68b`** (MIT) | Cleanest MIT lineage; merges community maintenance, UB, replay, and P2P sync fixes (`a14681822c`, `b7a734cdee`, `1a63ffeee2`, `8f93fe1634`). |
 | **`worldwide-asset-exchange/wax-blockchain`** | `ce-v1.3.1wax01` (`8cb90beb3d`, 2026-01-24; release 2026-09-15) | **MIT** | Merges `antelope_spring_ce` (`e6a99f68b` MIT lineage) | Clean MIT lineage; carries WAX-specific extensions (`verify_rsa_sha256_sig`, Legacy DPoS). |
 | **`telosnetwork/teloszero-core`** | `teloszero-v1.4.1` (`d101d65fd5`, 2026-11-24); `main` (`a16ef6eb88`, 2026-05-18) | **MIT** (`Copyright (c) 2026 Telos Foundation` + VF/ENF/Block.one) | `main` branches off `e6a99f68b`; `teloszero-v1.4.1` branches off `v1.2.2` + cherry-picked MIT `LICENSE` (`935aa4e6f5`) | **Important:** Commits `cc933e52c7`, `6e0201c742`, `8431dae63e`, `6b911723d9`, and `148b842365` note *"Adapted from Wire ..."* (`wire-network/wire-sysio` uses **FSL-1.1-Apache-2.0**). `antelope-rust` **MUST NEVER copy Wire C++ code**—re-implement strictly clean-room in idiomatic Rust directly from the verified bug mechanics in MIT `e6a99f68b`. |
 | **`alcorexchange/alcor-chain`** | `v1.2.2-alcor-testnet.5` (`f8e68f69e8`, 2026-12-01) | **MIT** | Branched off `v1.2.2` + MIT `LICENSE` | Carries MIT `qc.cpp` fix (`1ea7fb4629`), P2P TCP autotuning (`09d2e4208a`), batch reserve (`ae52c4002f`), plus Alcor-only protocol extensions (`EM`/`ED` keys, `ed25519_verify`, 200 ms / 2025-01-01 epoch). |
-| **`VaultaFoundation/*`** | No active Spring fork repository | N/A | Only legacy `mandel-*` repos (2022–2023) | Vaulta operators run `AntelopeIO/spring` `v1.2.2` (plus ad-hoc operator builds) while PRs `#1873`–`#1895` remain unmerged upstream. |
+| **`VaultaFoundation/*`** | No active Spring fork repository | N/A | Only legacy `mandel-*` repos (2022–2023) | Vaulta operators run `AntelopeIO/spring` `v1.2.2` (plus ad-hoc operator builds) while community maintenance patches remain unmerged upstream. |
 
 3. **Match-`nodeos`-First Rule vs. Hardening:**
    - **Rule:** Never silently tighten a consensus validity rule that could reject a block accepted by mainnet `nodeos` (`v1.2.2` / `e6a99f68b`), or accept a block rejected by mainnet `nodeos` (the April 2026 Zcash `zcashd`/Zebra lesson).
@@ -35,17 +35,17 @@
 
 | ID | Category | Upstream `e6a99f68b` Location | Verified Fork Commit(s) | Consensus Impact (Match-`nodeos`-First) | Target `antelope-rust` Crate(s) | Priority |
 |---|---|---|---|---|---|---|
-| **SB-01** | Savanna QC Security (OOB Crash) | `libraries/chain/qc.cpp:74-78, 86-98` | `teloszero-core@dee4c6e5a9` (PR #7), `alcor-chain@1ea7fb4629` | **Non-consensus-changing on valid blocks** (invalid QCs are already invalid; prevents OOB read / `assert()` abort on crafted `pending_policy_sig`) | `antelope-finality` | **P0 (Critical)** |
+| **SB-01** | Savanna QC Security (OOB Crash) | `libraries/chain/qc.cpp:74-78, 86-98` | `teloszero-core@dee4c6e5a9`, `alcor-chain@1ea7fb4629` | **Non-consensus-changing on valid blocks** (invalid QCs are already invalid; prevents OOB read / `assert()` abort on crafted `pending_policy_sig`) | `antelope-finality` | **P0 (Critical)** |
 | **SB-02** | Savanna Aggregator Liveness & Weight Overflow | `libraries/chain/include/eosio/chain/finalizer_policy.hpp:45`, `libraries/chain/qc.cpp:314` | `teloszero-core@cc933e52c7` *(clean-room Rust only; do not copy Wire C++)* | **Local aggregator only** (`verify_qc` unchanged; fixes 32-bit `int` weight truncation & premature `weak_final` lock-out at `weak_sum == W - T`) | `antelope-finality` | **P0 (Critical)** |
 | **SB-03** | BLS Host Function 32-bit Length Wraparound (OOM/OOB DoS) | `libraries/chain/webassembly/crypto.cpp:288, 323, 358` | `teloszero-core@6e0201c742` *(clean-room Rust `checked_mul`)* | **Non-consensus-changing on valid blocks** (triggers only when `n >= 2^32 / 192`, where `e6a99f68b` attempts multi-GB `reserve(n)` OOM / heap OOB read) | `antelope-host`, `antelope-crypto` | **P0 (Critical)** |
 | **SB-04** | Finalizer `safety.dat` Crash-Durability Gap (Equivocation Risk) | `libraries/chain/finalizer.cpp:230-271` | **Latent in `e6a99f68b` AND all forks** (audited directly in `AntelopeIO/spring@e6a99f68b`) | **Node-local persistence only** (no wire/consensus change; prevents post-crash Savanna double-voting / torn CRC) | `antelope-finality` | **P0 (Critical)** |
-| **SB-05** | Mid-Slot Fork Switch on Strong-QC Branch Lockout | `libraries/chain/include/eosio/chain/block_handle.hpp`, `plugins/producer_plugin/producer_plugin.cpp:919-935` | `teloszero-core@f36f91f389`, upstream PR `#1887` / `#1888` | **Producer scheduling / liveness only** (stops signing doomed orphan blocks when competing head carries a Strong QC outside head's ancestry) | `antelope-finality`, `antelope-node` | **P1 (High)** |
+| **SB-05** | Mid-Slot Fork Switch on Strong-QC Branch Lockout | `libraries/chain/include/eosio/chain/block_handle.hpp`, `plugins/producer_plugin/producer_plugin.cpp:919-935` | `teloszero-core@f36f91f389` | **Producer scheduling / liveness only** (stops signing doomed orphan blocks when competing head carries a Strong QC outside head's ancestry) | `antelope-finality`, `antelope-node` | **P1 (High)** |
 | **SB-06** | Unbounded P2P Frame Decoding & Buffer Pointer Underflow | `libraries/libfc/include/fc/io/datastream.hpp`, `message_buffer.hpp:156`, `plugins/net_plugin/net_plugin.cpp:2988-3075` | `teloszero-core@148b842365` *(clean-room Rust slice framing)* | **P2P transport security only** (prevents malformed frames reading past `message_length` into subsequent frames) | `antelope-node` | **P1 (High)** |
 | **SB-07** | Unbounded SHiP Status Request Queue & Empty Blob Write UB | `plugins/state_history_plugin/include/eosio/state_history_plugin/session.hpp:152, 240`, `libraries/state_history/include/eosio/state_history/serialization.hpp:148` | `teloszero-core@6b911723d9` *(clean-room Rust bounded queue)* | **SHiP RPC DoS hardening only** (caps pending status FIFO at `1,024` and closes abusive WebSocket clients) | `antelope-node` (`ship`), `hyperion-ship` | **P1 (High)** |
 | **SB-08** | Subjective Failure Billing Griefing Without Verified Auth | `libraries/chain/controller.cpp:3038, 3104`, `transaction_metadata.hpp:37`, `plugins/producer_plugin/producer_plugin.cpp:2628` | `telosnetwork/teloszero-core@8431dae63e` *(clean-room Rust flag)* | **Local producer policy only** (prevents unauthenticated attackers from exhausting a victim account's subjective CPU quota) | `antelope-chain`, `antelope-node` | **P1 (High)** |
-| **SB-09** | Background Tier-Up Interrupt During Replay & P2P Sync Stall | `libraries/chain/include/eosio/chain/wasm_interface_private.hpp:171`, `plugins/net_plugin/net_plugin.cpp:2124` | `antelope_spring_ce@1a63ffeee2` (PR `#1881`), `antelope_spring_ce@b7a734cdee` (PR `#1879`), `teloszero-core@4ba1ff1de7`, `85d6f0f5f3`, `wax-blockchain@8cb90beb3d` | **Replay determinism & sync liveness only** (never interrupt deterministic replay for Cranelift tier-up; re-kick block application after sync interrupt) | `antelope-wasm-wasmtime`, `antelope-node` | **P1 (High)** |
+| **SB-09** | Background Tier-Up Interrupt During Replay & P2P Sync Stall | `libraries/chain/include/eosio/chain/wasm_interface_private.hpp:171`, `plugins/net_plugin/net_plugin.cpp:2124` | `antelope_spring_ce@1a63ffeee2`, `antelope_spring_ce@b7a734cdee`, `teloszero-core@4ba1ff1de7`, `85d6f0f5f3`, `wax-blockchain@8cb90beb3d` | **Replay determinism & sync liveness only** (never interrupt deterministic replay for Cranelift tier-up; re-kick block application after sync interrupt) | `antelope-wasm-wasmtime`, `antelope-node` | **P1 (High)** |
 | **SB-10** | P2P TCP Socket Buffer Autotuning on High-RTT Links | `plugins/net_plugin/net_plugin.cpp` (`start_session`) | `alcor-chain@09d2e4208a` | **P2P transport performance only** (avoids disabling Linux kernel TCP window autotuning post-connect; prevents ~64 KiB cap / late blocks on WAN peers) | `antelope-node` | **P2 (Medium)** |
-| **SB-11** | SHA-3 Uninitialized Loop / Big-Endian Stack Overflow, Base58 Null Guard, WASM Injector Strict-Aliasing UB | `libraries/libfc/src/crypto/sha3.cpp:15-24, 74, 126`, `base58.cpp:616`, `libraries/chain/include/eosio/chain/wasm_eosio_injection.hpp:154` | `teloszero-core@6e0201c742`, `a4bf221ade`, `5d2e87fcf2`; `antelope_spring_ce@a14681822c` (PR `#1875`); `wax-blockchain@8cb90beb3d` | **C++ memory-safety / UB only** (eliminated automatically by safe Rust crates, explicit endian conversions, and `#![forbid(unsafe_code)]`) | `antelope-crypto`, `antelope-wasm-frontend` | **P2 (Prevented by Rust)** |
+| **SB-11** | SHA-3 Uninitialized Loop / Big-Endian Stack Overflow, Base58 Null Guard, WASM Injector Strict-Aliasing UB | `libraries/libfc/src/crypto/sha3.cpp:15-24, 74, 126`, `base58.cpp:616`, `libraries/chain/include/eosio/chain/wasm_eosio_injection.hpp:154` | `teloszero-core@6e0201c742`, `a4bf221ade`, `5d2e87fcf2`; `antelope_spring_ce@a14681822c`; `wax-blockchain@8cb90beb3d` | **C++ memory-safety / UB only** (eliminated automatically by safe Rust crates, explicit endian conversions, and `#![forbid(unsafe_code)]`) | `antelope-crypto`, `antelope-wasm-frontend` | **P2 (Prevented by Rust)** |
 
 ---
 
@@ -95,7 +95,7 @@
   - Test with simulated crash-before-rename and torn-temp-file recovery unit tests.
 
 ### SB-05: Mid-Slot Fork Switch on Strong-QC Branch Lockout
-- **Verified behavior (`teloszero-core@f36f91f389`, upstream PR `#1887` / `#1888`):**
+- **Verified behavior (`teloszero-core@f36f91f389`):**
   - While `in_producing_mode()`, `producer_plugin::on_incoming_block` previously deferred `apply_blocks` until the end of the slot. If a competing fork already carried a Strong QC on a block outside our applied head's ancestry, Savanna's strong-vote locking rule permanently prevented our branch from ever forming a winning QC—yet the producer wasted the entire slot signing doomed blocks.
 - **`antelope-rust` requirement (`antelope-finality`, `antelope-node`):**
   - Expose `FinalityCore::locks_out_branch_of(&self, other_head: &FinalityCore) -> bool` in `antelope-finality` (returns `true` iff `self.latest_qc_claim().is_strong_qc` and the QC target block is not in `other_head`'s ancestry).
@@ -117,20 +117,20 @@ The following commits exist in active MIT forks but **alter chain consensus or h
 
 | Fork | Verified Commit(s) | Consensus Divergence | `antelope-rust` Integration Mechanism |
 |---|---|---|---|
-| **Alcor Testnet** (`alcorexchange/alcor-chain`) | `dfbe6ebec2`, `1c863b1e0e`, `33adb45095`, `bf5746a8b1`, `ae52c4002f` | 200 ms slots, 30 blocks/round, epoch `2025-01-01`; `EM` (MetaMask secp256k1 EIP-191) & `ED` (Solana Ed25519) key/sig types (variant indices 3 & 4, tx-only); `ed25519_verify` host fn (64 KiB max msg); `eosio::prioacts` priority-action batch scheduling (`ae52c4002f`). | `specs/alcor-testnet.toml` + `antelope-crypto` extended key registry + `antelope-host` `ChainExtension` + `rs_abieos::CodecOptions::alcor_testnet()` (`eosrio/rs-abieos#9`). |
+| **Alcor Testnet** (`alcorexchange/alcor-chain`) | `dfbe6ebec2`, `1c863b1e0e`, `33adb45095`, `bf5746a8b1`, `ae52c4002f` | 200 ms slots, 30 blocks/round, epoch `2025-01-01`; `EM` (MetaMask secp256k1 EIP-191) & `ED` (Solana Ed25519) key/sig types (variant indices 3 & 4, tx-only); `ed25519_verify` host fn (64 KiB max msg); `eosio::prioacts` priority-action batch scheduling (`ae52c4002f`). | `specs/alcor-testnet.toml` + `antelope-crypto` extended key registry + `antelope-host` `ChainExtension` + `rs_abieos::CodecOptions::alcor_testnet()` (`eosrio/rs-abieos@ae1249cc`). |
 | **WAX** (`worldwide-asset-exchange/wax-blockchain`) | `ce-v1.3.1wax01` (`8cb90beb3d`) | Legacy DPoS (7 active producers, Savanna not yet activated); custom genesis host function `verify_rsa_sha256_sig`; `WAX` core symbol. | `specs/wax-mainnet.toml` + `antelope-host` `ChainExtension` (WAX following activates once WAX upgrades to Savanna). |
 | **Ultra** (closed `v6.2.2-3.0.4`) | Observed live on `ultra-testnet` (Spike 1) | 3 custom protocol features (`ASSERT_CODE_NAME_WHAT_MESSAGE`, `BILL_FAILED_TRANSACTIONS`, `DISABLE_DEFERRED`), custom snapshot sections/fields, custom host functions. | `antelope-snapshot` tolerant fork section handling + chain-specific feature table (if Ultra support is prioritized later). |
 
 ---
 
-## 5. Open Upstream `AntelopeIO/spring` PR Watch Queue
+## 5. Open Upstream `AntelopeIO/spring` Maintenance Watch Queue
 
-Active unmerged PRs on `AntelopeIO/spring` (`main` @ `e6a99f68b`) to track during Phases 1–4:
+Unmerged operational/networking enhancements proposed upstream on `AntelopeIO/spring` (`main` @ `e6a99f68b`) to track during Phases 1–4:
 
-| Upstream PR | Date / Author | Summary | Relevance to `antelope-rust` |
+| Topic | Date / Author | Summary | Relevance to `antelope-rust` |
 |---|---|---|---|
-| `#1883` | 2026-01-05 (`heifner`) | P2P: Do not attempt to establish a connection if a duplicate is already connected | Implement duplicate-peer connection deduplication in `antelope-node` P2P manager. |
-| `#1884` | 2026-01-12 (`heifner`) | P2P: BP peer gossip disconnect | Review BP peer isolation policy in Phase 4 networking. |
-| `#1886` | 2026-02-02 (`heifner`) | Separate transaction queue | Design inspiration for separating incoming P2P trx queues from block/vote paths in `antelope-node`. |
-| `#1894` | 2026-07-21 (`pur3miish`) | Limit and paginate `get_accounts_by_authorizers` results | Apply pagination bounds on `chain_api` RPC queries to prevent memory spikes. |
-| `#1895` | 2026-08-26 (`heifner`) | `spring-util`: SHiP log inspection/repair/split/merge + `state-history-force-write` | Useful cross-reference for `hyperion-tools` SHiP log repair interoperability. |
+| Duplicate-peer connection guard | 2026-01-05 (`heifner`) | P2P: Do not attempt to establish a connection if a duplicate is already connected | Implement duplicate-peer connection deduplication in `antelope-node` P2P manager. |
+| BP peer gossip disconnect | 2026-01-12 (`heifner`) | P2P: BP peer gossip disconnect | Review BP peer isolation policy in Phase 4 networking. |
+| Separate transaction queue | 2026-02-02 (`heifner`) | Separate transaction queue | Design inspiration for separating incoming P2P trx queues from block/vote paths in `antelope-node`. |
+| Paginated authorizer queries | 2026-07-21 (`pur3miish`) | Limit and paginate `get_accounts_by_authorizers` results | Apply pagination bounds on `chain_api` RPC queries to prevent memory spikes. |
+| SHiP log repair tooling | 2026-08-26 (`heifner`) | `spring-util`: SHiP log inspection/repair/split/merge + `state-history-force-write` | Useful cross-reference for `hyperion-tools` SHiP log repair interoperability. |

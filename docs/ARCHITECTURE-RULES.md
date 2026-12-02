@@ -39,7 +39,7 @@ Each layer runs under a clearly bounded concurrency contract (matching `PLAN.md`
 ## 3. Licensing & No-`eos-vm`-Linkage Rule
 
 - **Workspace license:** MIT only. `deny.toml` enforces a strict permissive allowlist (`MIT`, `Apache-2.0`, `BSD-2/3-Clause`, `ISC`, `Unicode-3.0`, `Zlib`, `CC0-1.0`) and bans `wasmer*`, `eos-vm`, `eos-vm-sys`, BUSL-1.1, and BSL crates.
-- **Out-of-process C++ oracle only:** Because linking or `dlopen`-ing `eos-vm` in-process risks triggering `EOS VM License v1.0` Clause 3's viral source-disclosure obligations on non-EOSIO distributions, **no crate or test in this repository may link `eos-vm` or Spring C++ in-process**. The C++ conformance worker (`antelope-compat-cpp`) lives in a separate repository and communicates strictly across an OS process boundary (length-prefixed Protobuf frames over pipes/UDS).
+- **Out-of-process C++ oracle only:** Because linking or `dlopen`-ing `eos-vm` in-process risks triggering `EOS VM License v1.0` Clause 3's viral source-disclosure obligations on non-EOSIO distributions, **no crate or test in this repository may link `eos-vm` or Spring C++ in-process**. The C++ conformance worker (`antelope-compat-cpp`) lives in a separate repository and communicates strictly across an OS process boundary using the `ANCR` v1 length-prefixed framing over stdin/stdout pipes (`codec = 1` canonical UTF-8 JSON with lowercase-hex raw bytes; `codec = 2` reserved for Protobuf/binary — see `crates/harness/antelope-conformance/PROTOCOL.md`).
 - **C SoftFloat exception (tests only):** BSD-3-Clause Berkeley SoftFloat 3e may be linked strictly as an opt-in test oracle in differential test suites, never in production node binaries.
 
 ## 4. Safety & Consensus Invariants
