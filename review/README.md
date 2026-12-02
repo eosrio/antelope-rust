@@ -17,6 +17,7 @@ source, and which were not adopted.
 | `04-architecture-roadmap-agents.md` | Architecture, roadmap, delivery with agents, risks |
 | `05-verification-and-factcheck.md` | Line and test counts, internal contradictions in the draft, cross-checks of the other reports |
 | `06-v2-delta-check.md` | A second pass on the revised plan. Its line numbers refer to `PLAN.md` at commit `439621e`; its requested fixes are applied in the commit that added it |
+| `07-progress-review.md` | A review of the code, not the plan: the commits from `571cad6` to `5f74573` and the execution work in progress on 2026-12-02, read against Spring `main` |
 
 Paths such as `spring/...`, `hyperion-tools` and `rs-abieos` in these files refer
 to local checkouts of those repositories at the commits named in each report.
