@@ -1,17 +1,29 @@
 [package]
 name = "antelope-snapshot"
+publish = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Spring v8 portable snapshot schema (all 25 sections, explicit v7 rejection) and canonical Layer 5 LogicalSnapshotComparator traits."
+description = "Spring v8 portable snapshot schema (all 25 sections, explicit v7 rejection) and streaming Layer 5 canonical logical snapshot comparator."
+
+[[bin]]
+name = "antelope-snapshot-diff"
+path = "src/bin/antelope-snapshot-diff.rs"
 
 [dependencies]
 antelope-primitives.workspace = true
 antelope-state.workspace = true
+clap.workspace = true
+flate2 = "1"
+hex.workspace = true
+hyperion-snapshot = { git = "https://github.com/eosrio/hyperion-tools", rev = "e414b60b42e29a874373672b313e77a744424644" }
+ruzstd = "0.9.1"
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [lints]

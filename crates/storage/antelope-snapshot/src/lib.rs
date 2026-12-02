@@ -1,19 +1,31 @@
-//! Spring v8 portable snapshot schema, version gating, and Layer 5 canonical
-//! logical comparison traits.
+//! Spring v8 portable snapshot schema, version gating, and streaming Layer 5
+//! canonical logical snapshot comparator.
 //!
 //! Key invariants mirrored from Spring `libraries/chain/controller.cpp`:
 //! - **Snapshot v7 (Spring 1.0.0) is unconditionally rejected** (`controller.cpp:2398-2402`)
 //!   because it omitted `latest_qc_claim_block_active_finalizer_policy` and `block_ref`
 //!   policy generations (Spring issue #694).
-//! - A Spring v8 portable snapshot contains exactly **25 sections** (`controller.cpp:2314-2341`).
-//! - Raw `integrity_hash` depends on internal chainbase `by_id` insertion order and
-//!   non-consensus `code_object::first_block_used`, so Layer 5 pairs it with a
-//!   [`LogicalSnapshotComparator`] normalizing both.
+//! - A Spring v8 portable snapshot contains **25 standard sections** (`controller.cpp:2314-2341`),
+//!   and fork deployments (such as Ultra) may append unknown sections or trailing extension bytes.
+//! - Raw `integrity_hash` depends on internal chainbase `by_id` insertion order,
+//!   flattened `table_id` numbering, and non-consensus `code_object::first_block_used`,
+//!   so Layer 5 uses [`compare_snapshots`] / [`V8SnapshotComparator`] to verify canonical
+//!   logical equivalence across all 25 sections in bounded RAM.
 
-use antelope_primitives::Checksum256;
+pub mod comparator;
+pub mod digest;
+pub mod stream;
+
 use antelope_state::ChainbaseTable;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use comparator::{
+    CanonicalSnapshotSummary, CompareOptions, RowDiff, RowDiffKind, SectionDiff, SectionSummary,
+    SnapshotDiffReport, TrailingBytesNotice, UnknownSectionDiff, UnknownSectionSummary,
+    V8SnapshotComparator, compare_snapshots, summarize_snapshot,
+};
+pub use stream::{OwnedSnapshotSource, SnapshotSource};
 
 /// Error returned when parsing, validating, or comparing portable snapshots.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -279,42 +291,6 @@ impl Default for LogicalNormalizationOptions {
             ignore_code_first_block_used: true,
             flush_expired_transactions: true,
         }
-    }
-}
-
-/// Per-section mismatch diagnostic produced by [`LogicalSnapshotComparator`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SectionDiff {
-    /// Section where a discrepancy occurred.
-    pub section: SnapshotSection,
-    /// Row count in the reference (Spring) snapshot.
-    pub expected_rows: u64,
-    /// Row count in the candidate (Rust) snapshot.
-    pub actual_rows: u64,
-    /// First domain-level mismatch detail.
-    pub first_mismatch: String,
-}
-
-/// Summary report returned by a Layer 5 canonical snapshot comparison.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct SnapshotDiffReport {
-    /// Snapshot block number compared.
-    pub block_num: u32,
-    /// Raw SHA-256 integrity hash of the reference snapshot (if computed).
-    pub reference_integrity_hash: Option<Checksum256>,
-    /// Raw SHA-256 integrity hash of the candidate snapshot (if computed).
-    pub candidate_integrity_hash: Option<Checksum256>,
-    /// Number of v8 sections verified identical after normalization.
-    pub sections_matched: usize,
-    /// Detailed mismatches across all 25 sections (empty means logically equivalent).
-    pub diffs: Vec<SectionDiff>,
-}
-
-impl SnapshotDiffReport {
-    /// Returns `true` if all compared sections matched with zero logical differences.
-    #[must_use]
-    pub fn is_equivalent(&self) -> bool {
-        self.diffs.is_empty()
     }
 }
 
