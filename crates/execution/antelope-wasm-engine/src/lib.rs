@@ -129,6 +129,26 @@ pub trait HostContext {
         args: &[u64],
         linear_memory: &mut [u8],
     ) -> Result<Option<u64>, TrapKind>;
+
+    /// Dispatches a contract call to an `env.*` host intrinsic while preserving whether
+    /// the WASM module declared a linear memory section (`None` = no memory section at all,
+    /// where even `(0, 0)` traps in `eos-vm`; `Some(&mut [])` = 0-page declared memory).
+    fn call_host_with_memory(
+        &mut self,
+        symbol: &str,
+        args: &[u64],
+        linear_memory: Option<&mut [u8]>,
+    ) -> Result<Option<u64>, TrapKind> {
+        match linear_memory {
+            Some(mem) => self.call_host(symbol, args, mem),
+            None => self.call_host(symbol, args, &mut []),
+        }
+    }
+
+    /// Returns `Some(code)` if the contract terminated cleanly via `env.eosio_exit(code)`.
+    fn exit_code(&self) -> Option<i32> {
+        None
+    }
 }
 
 /// Engine-prepared (parsed or compiled) contract module ready for repeated execution.

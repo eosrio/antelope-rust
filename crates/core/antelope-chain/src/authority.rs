@@ -1,0 +1,1540 @@
+//! Exact Spring `authority_checker` and `authorization_manager` implementation
+//! (`libraries/chain/include/eosio/chain/authority_checker.hpp`,
+//! `permission_object.hpp`, and `authorization_manager.cpp`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use antelope_crypto::{
+    CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, PublicKey, Signature,
+};
+use antelope_primitives::{
+    Action, Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter, KeyWeight, Name,
+    PermissionLevel, Transaction, WirePublicKey, WireSignature, WireWebAuthnPublicKey,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::controller::ChainError;
+
+/// Weighted delegated account permission (`eosio::chain::permission_level_weight`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub struct PermissionLevelWeight {
+    /// Delegated `(actor, permission)` pair.
+    pub permission: PermissionLevel,
+    /// Weight contributed when satisfied.
+    pub weight: u16,
+}
+
+impl FcEncode for PermissionLevelWeight {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.permission.fc_encode(writer)?;
+        self.weight.fc_encode(writer)
+    }
+}
+
+impl FcDecode for PermissionLevelWeight {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            permission: PermissionLevel::fc_decode(reader)?,
+            weight: u16::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Time-delay authorization factor (`eosio::chain::wait_weight`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub struct WaitWeight {
+    /// Required delay in seconds.
+    pub wait_sec: u32,
+    /// Weight contributed when `provided_delay >= wait_sec`.
+    pub weight: u16,
+}
+
+impl FcEncode for WaitWeight {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.wait_sec.fc_encode(writer)?;
+        self.weight.fc_encode(writer)
+    }
+}
+
+impl FcDecode for WaitWeight {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            wait_sec: u32::fc_decode(reader)?,
+            weight: u16::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Weighted threshold authority (`eosio::chain::authority`, `authority.hpp:132-160`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Authority {
+    /// Minimum cumulative weight required to satisfy this authority.
+    pub threshold: u32,
+    /// Weighted cryptographic public keys.
+    pub keys: Vec<KeyWeight>,
+    /// Weighted delegated account permissions.
+    pub accounts: Vec<PermissionLevelWeight>,
+    /// Weighted time-delay factors.
+    pub waits: Vec<WaitWeight>,
+}
+
+impl FcEncode for Authority {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.threshold.fc_encode(writer)?;
+        self.keys.fc_encode(writer)?;
+        self.accounts.fc_encode(writer)?;
+        self.waits.fc_encode(writer)
+    }
+}
+
+impl FcDecode for Authority {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            threshold: u32::fc_decode(reader)?,
+            keys: Vec::<KeyWeight>::fc_decode(reader)?,
+            accounts: Vec::<PermissionLevelWeight>::fc_decode(reader)?,
+            waits: Vec::<WaitWeight>::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Resolved permission node from `permission_object`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionRecord {
+    /// Account owning this permission.
+    pub owner: Name,
+    /// Permission name (`owner`, `active`, or custom).
+    pub name: Name,
+    /// Parent permission name on the same account (`None` for root `owner`).
+    pub parent: Option<Name>,
+    /// Required [`Authority`].
+    pub auth: Authority,
+}
+
+/// Read-only permission and permission-link lookup contract decoupled from concrete state backends.
+pub trait PermissionLookup {
+    /// Resolves `(level.actor, level.permission)` from `permission_object`.
+    fn find_permission(&self, level: PermissionLevel) -> Option<PermissionRecord>;
+
+    /// Looks up a linked minimum permission in `permission_link_object` for `(authorizer, code, action)`.
+    fn find_linked_permission(&self, authorizer: Name, code: Name, action: Name) -> Option<Name>;
+}
+
+/// Well-known `eosio` system account name (`0x5530_EA00_0000_0000`).
+pub const EOSIO_ACCOUNT: Name = Name::from_raw(0x5530_EA00_0000_0000);
+
+/// Resolves a well-known ASCII Antelope name at runtime.
+#[must_use]
+pub fn well_known_name(s: &str) -> Name {
+    s.parse().expect("valid static Antelope name")
+}
+
+/// Looks up a linked permission matching `authorization_manager::lookup_linked_permission`
+/// (`authorization_manager.cpp:278-299`): exact `(authorizer, code, action)` first, then
+/// contract-wide default `(authorizer, code, Name::EMPTY)`.
+#[must_use]
+pub fn lookup_linked_permission(
+    lookup: &dyn PermissionLookup,
+    authorizer: Name,
+    code: Name,
+    action: Name,
+) -> Option<Name> {
+    if let Some(exact) = lookup.find_linked_permission(authorizer, code, action) {
+        return Some(exact);
+    }
+    lookup.find_linked_permission(authorizer, code, Name::EMPTY)
+}
+
+/// Resolves the minimum required permission for `(authorizer, code, action)` matching
+/// `authorization_manager::lookup_minimum_permission` (`authorization_manager.cpp:301-327`).
+///
+/// Returns `Ok(None)` when the action is linked to `eosio.any`.
+pub fn lookup_minimum_permission(
+    lookup: &dyn PermissionLookup,
+    authorizer: Name,
+    code: Name,
+    action: Name,
+) -> Result<Option<Name>, ChainError> {
+    let eosio = well_known_name("eosio");
+    if code == eosio
+        && (action == well_known_name("updateauth")
+            || action == well_known_name("deleteauth")
+            || action == well_known_name("linkauth")
+            || action == well_known_name("unlinkauth")
+            || action == well_known_name("canceldelay"))
+    {
+        return Err(ChainError::ValidationFailed {
+            block_num: 0,
+            reason: format!(
+                "cannot call lookup_minimum_permission on unlinkable native action {code}::{action}"
+            ),
+        });
+    }
+
+    match lookup_linked_permission(lookup, authorizer, code, action) {
+        None => Ok(Some(well_known_name("active"))),
+        Some(perm) if perm == well_known_name("eosio.any") => Ok(None),
+        Some(perm) => Ok(Some(perm)),
+    }
+}
+
+/// Checks whether `declared` is equal to or a strict ancestor of `minimum` on the same account
+/// (`permission_object::satisfies`, `permission_object.hpp:47-67`).
+#[must_use]
+pub fn permission_satisfies(
+    lookup: &dyn PermissionLookup,
+    declared: PermissionLevel,
+    minimum: PermissionLevel,
+) -> bool {
+    if declared.actor != minimum.actor {
+        return false;
+    }
+    if declared.permission == minimum.permission {
+        return true;
+    }
+
+    let Some(mut current) = lookup.find_permission(minimum) else {
+        return false;
+    };
+
+    // Guard against corrupted cyclic parent chains with a bounded walk.
+    for _ in 0..128 {
+        match current.parent {
+            Some(parent_name) if parent_name == declared.permission => return true,
+            Some(parent_name) if !parent_name.is_empty() => {
+                match lookup.find_permission(PermissionLevel {
+                    actor: minimum.actor,
+                    permission: parent_name,
+                }) {
+                    Some(parent_rec) => current = parent_rec,
+                    None => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermCacheStatus {
+    BeingEvaluated,
+    Unsatisfied,
+    Satisfied,
+}
+
+#[derive(Debug, Clone)]
+enum MetaFactor<'a> {
+    Wait(&'a WaitWeight),
+    Key(&'a KeyWeight),
+    Account(&'a PermissionLevelWeight),
+}
+
+/// Pure-Rust port of Spring `eosio::chain::authority_checker` (`authority_checker.hpp:34-255`).
+pub struct AuthorityChecker<'a> {
+    lookup: &'a dyn PermissionLookup,
+    recursion_depth_limit: u16,
+    provided_keys: Vec<WirePublicKey>,
+    used_keys: Vec<bool>,
+    provided_permissions: BTreeSet<PermissionLevel>,
+    provided_delay_us: i64,
+}
+
+impl<'a> AuthorityChecker<'a> {
+    /// Creates an [`AuthorityChecker`] matching Spring `make_auth_checker`.
+    #[must_use]
+    pub fn new(
+        lookup: &'a dyn PermissionLookup,
+        recursion_depth_limit: u16,
+        provided_keys: &BTreeSet<WirePublicKey>,
+        provided_permissions: &BTreeSet<PermissionLevel>,
+        provided_delay_us: i64,
+    ) -> Self {
+        let keys_vec: Vec<WirePublicKey> = provided_keys.iter().cloned().collect();
+        let used_keys = vec![false; keys_vec.len()];
+        Self {
+            lookup,
+            recursion_depth_limit,
+            provided_keys: keys_vec,
+            used_keys,
+            provided_permissions: provided_permissions.clone(),
+            provided_delay_us,
+        }
+    }
+
+    /// Evaluates whether `permission` is satisfied under `override_delay_us`.
+    pub fn satisfied_permission_with_delay(
+        &mut self,
+        permission: PermissionLevel,
+        override_delay_us: i64,
+    ) -> bool {
+        let saved = self.provided_delay_us;
+        self.provided_delay_us = override_delay_us;
+        let ok = self.satisfied_permission(permission);
+        self.provided_delay_us = saved;
+        ok
+    }
+
+    /// Evaluates whether `permission` is satisfied under the configured delay.
+    pub fn satisfied_permission(&mut self, permission: PermissionLevel) -> bool {
+        let mut cache = self.init_cache();
+        let plw = PermissionLevelWeight {
+            permission,
+            weight: 1,
+        };
+        let mut total_weight = 0u32;
+        self.tally_account(&plw, &mut cache, 0, &mut total_weight) > 0
+    }
+
+    /// Evaluates whether `authority` is satisfied under the configured delay.
+    pub fn satisfied_authority(&mut self, authority: &Authority) -> bool {
+        let mut cache = self.init_cache();
+        self.satisfied_authority_inner(authority, &mut cache, 0)
+    }
+
+    /// Returns `true` iff every provided signing key was actually required by at least one check.
+    #[must_use]
+    pub fn all_keys_used(&self) -> bool {
+        self.used_keys.iter().all(|&u| u)
+    }
+
+    /// Returns the set of provided keys that were used to satisfy authorities.
+    #[must_use]
+    pub fn used_keys(&self) -> BTreeSet<WirePublicKey> {
+        self.provided_keys
+            .iter()
+            .zip(self.used_keys.iter())
+            .filter(|&(_, &used)| used)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Returns the set of provided keys that were NOT used by any authority check.
+    #[must_use]
+    pub fn unused_keys(&self) -> BTreeSet<WirePublicKey> {
+        self.provided_keys
+            .iter()
+            .zip(self.used_keys.iter())
+            .filter(|&(_, &used)| !used)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    fn init_cache(&self) -> BTreeMap<PermissionLevel, PermCacheStatus> {
+        self.provided_permissions
+            .iter()
+            .map(|&p| (p, PermCacheStatus::Satisfied))
+            .collect()
+    }
+
+    fn permission_status_in_cache(
+        cache: &BTreeMap<PermissionLevel, PermCacheStatus>,
+        level: PermissionLevel,
+    ) -> Option<PermCacheStatus> {
+        if let Some(&status) = cache.get(&level) {
+            return Some(status);
+        }
+        cache
+            .get(&PermissionLevel {
+                actor: level.actor,
+                permission: Name::EMPTY,
+            })
+            .copied()
+    }
+
+    fn satisfied_authority_inner(
+        &mut self,
+        authority: &Authority,
+        cache: &mut BTreeMap<PermissionLevel, PermCacheStatus>,
+        depth: u16,
+    ) -> bool {
+        // Save used_keys; revert if this authority is not satisfied (`authority_checker.hpp:158`).
+        let saved_used = self.used_keys.clone();
+
+        // Exact Spring sort key `(weight DESC, priority DESC)` with waits=3, keys=2, accounts=1
+        // (`authority_checker.hpp:163-179`).
+        let mut factors: Vec<(u32, u8, MetaFactor<'_>)> = Vec::with_capacity(
+            authority.waits.len() + authority.keys.len() + authority.accounts.len(),
+        );
+        for a in &authority.accounts {
+            factors.push((u32::from(a.weight), 1, MetaFactor::Account(a)));
+        }
+        for k in &authority.keys {
+            factors.push((u32::from(k.weight), 2, MetaFactor::Key(k)));
+        }
+        for w in &authority.waits {
+            factors.push((u32::from(w.weight), 3, MetaFactor::Wait(w)));
+        }
+        // Stable descending sort on `(weight, priority)` preserves original relative order on ties,
+        // matching `boost::container::flat_multimap<tuple<uint32_t, int>, ..., std::greater<>>`.
+        factors.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+
+        let mut total_weight = 0u32;
+        for (_, _, factor) in factors {
+            let w = match factor {
+                MetaFactor::Wait(wait) => {
+                    let required_us = i64::from(wait.wait_sec).saturating_mul(1_000_000);
+                    if self.provided_delay_us >= required_us {
+                        total_weight = total_weight.saturating_add(u32::from(wait.weight));
+                    }
+                    total_weight
+                }
+                MetaFactor::Key(kw) => {
+                    if let Some(pos) = self.provided_keys.iter().position(|pk| pk == &kw.key) {
+                        self.used_keys[pos] = true;
+                        total_weight = total_weight.saturating_add(u32::from(kw.weight));
+                    }
+                    total_weight
+                }
+                MetaFactor::Account(plw) => {
+                    self.tally_account(plw, cache, depth, &mut total_weight)
+                }
+            };
+            if w >= authority.threshold {
+                return true;
+            }
+        }
+
+        self.used_keys = saved_used;
+        false
+    }
+
+    fn tally_account(
+        &mut self,
+        plw: &PermissionLevelWeight,
+        cache: &mut BTreeMap<PermissionLevel, PermCacheStatus>,
+        depth: u16,
+        total_weight: &mut u32,
+    ) -> u32 {
+        match Self::permission_status_in_cache(cache, plw.permission) {
+            None => {
+                if depth < self.recursion_depth_limit {
+                    let Some(record) = self.lookup.find_permission(plw.permission) else {
+                        return *total_weight;
+                    };
+                    cache.insert(plw.permission, PermCacheStatus::BeingEvaluated);
+                    let ok = self.satisfied_authority_inner(&record.auth, cache, depth + 1);
+                    if ok {
+                        *total_weight = total_weight.saturating_add(u32::from(plw.weight));
+                        cache.insert(plw.permission, PermCacheStatus::Satisfied);
+                    } else {
+                        cache.insert(plw.permission, PermCacheStatus::Unsatisfied);
+                    }
+                }
+            }
+            Some(PermCacheStatus::Satisfied) => {
+                *total_weight = total_weight.saturating_add(u32::from(plw.weight));
+            }
+            Some(PermCacheStatus::BeingEvaluated | PermCacheStatus::Unsatisfied) => {}
+        }
+        *total_weight
+    }
+}
+
+/// Configuration parameters for [`check_actions_authorization`].
+#[derive(Debug, Clone, Copy)]
+pub struct AuthCheckConfig {
+    /// Maximum permission delegation recursion depth (`chain_config::max_authority_depth`).
+    pub max_authority_depth: u16,
+    /// Maximum transaction delay in seconds (`chain_config::max_transaction_delay`).
+    pub max_transaction_delay_sec: u32,
+    /// Provided transaction delay in microseconds.
+    pub provided_delay_us: i64,
+    /// Whether unused signing keys are permitted (`false` for normal input transactions).
+    pub allow_unused_keys: bool,
+    /// Block number used for error diagnostics.
+    pub block_num: u32,
+}
+
+fn assert_permission_satisfies(
+    lookup: &dyn PermissionLookup,
+    declared: PermissionLevel,
+    minimum: PermissionLevel,
+    block_num: u32,
+    context: &str,
+) -> Result<(), ChainError> {
+    if lookup.find_permission(declared).is_none() {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "{context}: declared permission {}@{} does not exist",
+                declared.actor, declared.permission
+            ),
+        });
+    }
+    if lookup.find_permission(minimum).is_none() {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "{context}: minimum permission {}@{} does not exist",
+                minimum.actor, minimum.permission
+            ),
+        });
+    }
+    if !permission_satisfies(lookup, declared, minimum) {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "{context} declares irrelevant authority {}@{}; minimum authority is {}@{}",
+                declared.actor, declared.permission, minimum.actor, minimum.permission
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Checks `eosio::updateauth` authorization (`authorization_manager.cpp:329-349`).
+fn check_updateauth_authorization(
+    lookup: &dyn PermissionLookup,
+    act: &Action,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let mut r = FcReader::new(&act.data);
+    let err = |e: CodecError| ChainError::ValidationFailed {
+        block_num,
+        reason: format!("failed decoding eosio::updateauth payload during auth check: {e}"),
+    };
+    let account = Name::fc_decode(&mut r).map_err(err)?;
+    let permission = Name::fc_decode(&mut r).map_err(err)?;
+    let parent = Name::fc_decode(&mut r).map_err(err)?;
+    let _auth = Authority::fc_decode(&mut r).map_err(err)?;
+
+    if act.authorization.len() != 1 {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "updateauth action should only have one declared authorization".into(),
+        });
+    }
+    let declared = act.authorization[0];
+    if declared.actor != account {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "the owner of the affected permission needs to be the actor of the declared authorization".into(),
+        });
+    }
+    let target = PermissionLevel {
+        actor: account,
+        permission,
+    };
+    let min_level = if lookup.find_permission(target).is_some() {
+        target
+    } else {
+        PermissionLevel {
+            actor: account,
+            permission: parent,
+        }
+    };
+    assert_permission_satisfies(lookup, declared, min_level, block_num, "updateauth action")
+}
+
+/// Checks `eosio::deleteauth` authorization (`authorization_manager.cpp:351-368`).
+fn check_deleteauth_authorization(
+    lookup: &dyn PermissionLookup,
+    act: &Action,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let mut r = FcReader::new(&act.data);
+    let err = |e: CodecError| ChainError::ValidationFailed {
+        block_num,
+        reason: format!("failed decoding eosio::deleteauth payload during auth check: {e}"),
+    };
+    let account = Name::fc_decode(&mut r).map_err(err)?;
+    let permission = Name::fc_decode(&mut r).map_err(err)?;
+
+    if act.authorization.len() != 1 {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "deleteauth action should only have one declared authorization".into(),
+        });
+    }
+    let declared = act.authorization[0];
+    if declared.actor != account {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "the owner of the permission to delete needs to be the actor of the declared authorization".into(),
+        });
+    }
+    let min_level = PermissionLevel {
+        actor: account,
+        permission,
+    };
+    assert_permission_satisfies(lookup, declared, min_level, block_num, "deleteauth action")
+}
+
+/// Checks `eosio::linkauth` authorization (`authorization_manager.cpp:370-405`).
+fn check_linkauth_authorization(
+    lookup: &dyn PermissionLookup,
+    act: &Action,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let mut r = FcReader::new(&act.data);
+    let err = |e: CodecError| ChainError::ValidationFailed {
+        block_num,
+        reason: format!("failed decoding eosio::linkauth payload during auth check: {e}"),
+    };
+    let account = Name::fc_decode(&mut r).map_err(err)?;
+    let code = Name::fc_decode(&mut r).map_err(err)?;
+    let msg_type = Name::fc_decode(&mut r).map_err(err)?;
+    let _requirement = Name::fc_decode(&mut r).map_err(err)?;
+
+    if act.authorization.len() != 1 {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "linkauth action should only have one declared authorization".into(),
+        });
+    }
+    let declared = act.authorization[0];
+    if declared.actor != account {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "the owner of the linked permission needs to be the actor of the declared authorization".into(),
+        });
+    }
+    let eosio = well_known_name("eosio");
+    if code == eosio
+        && (msg_type == well_known_name("updateauth")
+            || msg_type == well_known_name("deleteauth")
+            || msg_type == well_known_name("linkauth")
+            || msg_type == well_known_name("unlinkauth")
+            || msg_type == well_known_name("canceldelay"))
+    {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!("cannot link eosio::{msg_type} to a minimum permission"),
+        });
+    }
+
+    let linked_perm =
+        lookup_minimum_permission(lookup, account, code, msg_type).map_err(|e| match e {
+            ChainError::ValidationFailed { reason, .. } => {
+                ChainError::ValidationFailed { block_num, reason }
+            }
+            other => other,
+        })?;
+    let Some(min_perm_name) = linked_perm else {
+        return Ok(());
+    };
+    let min_level = PermissionLevel {
+        actor: account,
+        permission: min_perm_name,
+    };
+    assert_permission_satisfies(lookup, declared, min_level, block_num, "linkauth action")
+}
+
+/// Checks `eosio::unlinkauth` authorization (`authorization_manager.cpp:407-430`).
+fn check_unlinkauth_authorization(
+    lookup: &dyn PermissionLookup,
+    act: &Action,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let mut r = FcReader::new(&act.data);
+    let err = |e: CodecError| ChainError::ValidationFailed {
+        block_num,
+        reason: format!("failed decoding eosio::unlinkauth payload during auth check: {e}"),
+    };
+    let account = Name::fc_decode(&mut r).map_err(err)?;
+    let code = Name::fc_decode(&mut r).map_err(err)?;
+    let msg_type = Name::fc_decode(&mut r).map_err(err)?;
+
+    if act.authorization.len() != 1 {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "unlinkauth action should only have one declared authorization".into(),
+        });
+    }
+    let declared = act.authorization[0];
+    if declared.actor != account {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "the owner of the linked permission needs to be the actor of the declared authorization".into(),
+        });
+    }
+    let Some(unlinked_perm_name) = lookup_linked_permission(lookup, account, code, msg_type) else {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "cannot unlink non-existent permission link of account '{account}' for actions matching '{code}::{msg_type}'"
+            ),
+        });
+    };
+    if unlinked_perm_name == well_known_name("eosio.any") {
+        return Ok(());
+    }
+    let min_level = PermissionLevel {
+        actor: account,
+        permission: unlinked_perm_name,
+    };
+    assert_permission_satisfies(lookup, declared, min_level, block_num, "unlinkauth action")
+}
+
+/// Checks `eosio::canceldelay` authorization (`authorization_manager.cpp:432-445`).
+fn check_canceldelay_authorization(
+    lookup: &dyn PermissionLookup,
+    act: &Action,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let mut r = FcReader::new(&act.data);
+    let err = |e: CodecError| ChainError::ValidationFailed {
+        block_num,
+        reason: format!("failed decoding eosio::canceldelay payload during auth check: {e}"),
+    };
+    let canceling_auth = PermissionLevel::fc_decode(&mut r).map_err(err)?;
+    let _trx_id = Checksum256::fc_decode(&mut r).map_err(err)?;
+
+    if act.authorization.len() != 1 {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "canceldelay action should only have one declared authorization".into(),
+        });
+    }
+    let declared = act.authorization[0];
+    assert_permission_satisfies(
+        lookup,
+        declared,
+        canceling_auth,
+        block_num,
+        "canceldelay action",
+    )
+}
+
+/// Verifies that all declared authorizations on `actions` are relevant (equal or superior
+/// to the linked minimum permission, including all 5 special `eosio` auth actions) and
+/// satisfied by `(provided_keys, provided_permissions, provided_delay_us)`, matching
+/// `authorization_manager::check_authorization` (`authorization_manager.cpp:479-585`).
+pub fn check_actions_authorization(
+    lookup: &dyn PermissionLookup,
+    actions: &[Action],
+    provided_keys: &BTreeSet<WirePublicKey>,
+    provided_permissions: &BTreeSet<PermissionLevel>,
+    satisfied_authorizations: &BTreeSet<PermissionLevel>,
+    cfg: &AuthCheckConfig,
+) -> Result<(), ChainError> {
+    let delay_max_us = i64::from(cfg.max_transaction_delay_sec).saturating_mul(1_000_000);
+    let effective_delay_us = if cfg.provided_delay_us >= delay_max_us {
+        i64::MAX
+    } else {
+        cfg.provided_delay_us
+    };
+
+    let mut checker = AuthorityChecker::new(
+        lookup,
+        cfg.max_authority_depth,
+        provided_keys,
+        provided_permissions,
+        effective_delay_us,
+    );
+
+    let mut permissions_to_satisfy: BTreeMap<PermissionLevel, i64> = BTreeMap::new();
+    let eosio = well_known_name("eosio");
+
+    for act in actions {
+        let mut special_case = false;
+        if act.account == eosio {
+            special_case = true;
+            if act.name == well_known_name("updateauth") {
+                check_updateauth_authorization(lookup, act, cfg.block_num)?;
+            } else if act.name == well_known_name("deleteauth") {
+                check_deleteauth_authorization(lookup, act, cfg.block_num)?;
+            } else if act.name == well_known_name("linkauth") {
+                check_linkauth_authorization(lookup, act, cfg.block_num)?;
+            } else if act.name == well_known_name("unlinkauth") {
+                check_unlinkauth_authorization(lookup, act, cfg.block_num)?;
+            } else if act.name == well_known_name("canceldelay") {
+                check_canceldelay_authorization(lookup, act, cfg.block_num)?;
+            } else {
+                special_case = false;
+            }
+        }
+
+        for &declared in &act.authorization {
+            if !special_case
+                && let Some(min_perm_name) =
+                    lookup_minimum_permission(lookup, declared.actor, act.account, act.name)
+                        .map_err(|e| match e {
+                            ChainError::ValidationFailed { reason, .. } => {
+                                ChainError::ValidationFailed {
+                                    block_num: cfg.block_num,
+                                    reason,
+                                }
+                            }
+                            other => other,
+                        })?
+            {
+                let min_level = PermissionLevel {
+                    actor: declared.actor,
+                    permission: min_perm_name,
+                };
+                assert_permission_satisfies(
+                    lookup,
+                    declared,
+                    min_level,
+                    cfg.block_num,
+                    &format!("action {}::{}", act.account, act.name),
+                )?;
+            }
+
+            if !satisfied_authorizations.contains(&declared) {
+                permissions_to_satisfy
+                    .entry(declared)
+                    .and_modify(|existing| {
+                        if *existing > effective_delay_us {
+                            *existing = effective_delay_us;
+                        }
+                    })
+                    .or_insert(effective_delay_us);
+            }
+        }
+    }
+
+    for (perm, delay_us) in permissions_to_satisfy {
+        if !checker.satisfied_permission_with_delay(perm, delay_us) {
+            return Err(ChainError::ValidationFailed {
+                block_num: cfg.block_num,
+                reason: format!(
+                    "unsatisfied authorization {}@{}",
+                    perm.actor, perm.permission
+                ),
+            });
+        }
+    }
+
+    if !cfg.allow_unused_keys && !checker.all_keys_used() {
+        return Err(ChainError::ValidationFailed {
+            block_num: cfg.block_num,
+            reason: format!(
+                "transaction bears {} irrelevant unused signature(s)",
+                checker.unused_keys().len()
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+/// Checks single-permission satisfaction matching `authorization_manager::check_authorization(account, permission, ...)`
+/// (`authorization_manager.cpp:588-630`), used by `check_permission_authorization` host intrinsic.
+pub fn check_permission_authorization(
+    lookup: &dyn PermissionLookup,
+    account: Name,
+    permission: Name,
+    provided_keys: &BTreeSet<WirePublicKey>,
+    provided_permissions: &BTreeSet<PermissionLevel>,
+    cfg: &AuthCheckConfig,
+) -> Result<bool, ChainError> {
+    let delay_max_us = i64::from(cfg.max_transaction_delay_sec).saturating_mul(1_000_000);
+    let effective_delay_us = if cfg.provided_delay_us >= delay_max_us {
+        i64::MAX
+    } else {
+        cfg.provided_delay_us
+    };
+
+    let mut checker = AuthorityChecker::new(
+        lookup,
+        cfg.max_authority_depth,
+        provided_keys,
+        provided_permissions,
+        effective_delay_us,
+    );
+
+    if !checker.satisfied_permission(PermissionLevel {
+        actor: account,
+        permission,
+    }) {
+        return Ok(false);
+    }
+
+    if !cfg.allow_unused_keys && !checker.all_keys_used() {
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+/// Recovers canonical signing keys from `signatures` over `trx.sig_digest(chain_id, cfd)`
+/// matching Spring `transaction::get_signature_keys` (`transaction.cpp:59-81`).
+pub fn recover_transaction_keys(
+    trx: &Transaction,
+    signatures: &[WireSignature],
+    chain_id: &Checksum256,
+    context_free_data: &[Vec<u8>],
+    allow_duplicate_keys: bool,
+    block_num: u32,
+) -> Result<BTreeSet<WirePublicKey>, ChainError> {
+    let mut recovered = BTreeSet::new();
+    if signatures.is_empty() {
+        return Ok(recovered);
+    }
+
+    let digest =
+        trx.sig_digest(chain_id, context_free_data)
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("failed computing transaction sig_digest: {e}"),
+            })?;
+
+    let crypto = DefaultCryptoBackend;
+    for (idx, wire_sig) in signatures.iter().enumerate() {
+        let sig = Signature::try_from(wire_sig).map_err(|e| ChainError::ValidationFailed {
+            block_num,
+            reason: format!("invalid transaction wire signature #{idx}: {e}"),
+        })?;
+        let pk = crypto
+            .recover_key(&digest, &sig, CanonicalCheckMode::EnforceCanonical)
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("failed recovering transaction signature #{idx}: {e}"),
+            })?;
+        let wire_pk = public_key_to_wire(&pk).map_err(|e| ChainError::ValidationFailed {
+            block_num,
+            reason: format!("recovered unsupported public key #{idx}: {e}"),
+        })?;
+        if !recovered.insert(wire_pk) && !allow_duplicate_keys {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!("duplicate transaction signature key at index {idx}"),
+            });
+        }
+    }
+
+    Ok(recovered)
+}
+
+fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, CodecError> {
+    match pk {
+        PublicKey::K1(bytes) => {
+            let arr: [u8; 33] =
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| CodecError::InvalidFixedLength {
+                        kind: "WirePublicKey::K1",
+                        expected: 33,
+                        actual: bytes.len(),
+                    })?;
+            Ok(WirePublicKey::K1(arr))
+        }
+        PublicKey::R1(bytes) => {
+            let arr: [u8; 33] =
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| CodecError::InvalidFixedLength {
+                        kind: "WirePublicKey::R1",
+                        expected: 33,
+                        actual: bytes.len(),
+                    })?;
+            Ok(WirePublicKey::R1(arr))
+        }
+        PublicKey::WebAuthn(bytes) => {
+            let wa = WireWebAuthnPublicKey::from_fc_bytes_exact(bytes, "WireWebAuthnPublicKey")?;
+            Ok(WirePublicKey::WebAuthn(wa))
+        }
+        _ => Err(CodecError::InvalidValue {
+            reason: "unsupported key type for wire authority conversion",
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use antelope_crypto::{recover_k1, sign_k1_compact};
+    use antelope_primitives::{TransactionHeader, VarUint32};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MapLookup {
+        perms: BTreeMap<PermissionLevel, PermissionRecord>,
+        links: BTreeMap<(Name, Name, Name), Name>,
+    }
+
+    impl PermissionLookup for MapLookup {
+        fn find_permission(&self, level: PermissionLevel) -> Option<PermissionRecord> {
+            self.perms.get(&level).cloned()
+        }
+
+        fn find_linked_permission(
+            &self,
+            authorizer: Name,
+            code: Name,
+            action: Name,
+        ) -> Option<Name> {
+            self.links.get(&(authorizer, code, action)).copied()
+        }
+    }
+
+    fn test_k1(seed: u8) -> ([u8; 32], WirePublicKey) {
+        let mut sk = [0u8; 32];
+        sk[0] = seed;
+        sk[31] = seed.wrapping_add(11);
+        let probe = Checksum256([0x33u8; 32]);
+        let sig = sign_k1_compact(&sk, &probe).expect("sign probe");
+        let pk = recover_k1(&probe, &sig, CanonicalCheckMode::EnforceCanonical).expect("recover");
+        (sk, WirePublicKey::K1(pk))
+    }
+
+    #[test]
+    fn linked_custom_permission_delegation_and_eosio_code_inline_auth() {
+        let mut db = MapLookup::default();
+        let (sk_bp, pk_bp) = test_k1(1);
+        let (_, pk_unused) = test_k1(2);
+
+        let bp = Name::from_str("bp.alcor").expect("bp");
+        let eosio = Name::from_str("eosio").expect("eosio");
+        let owner = Name::from_str("owner").expect("owner");
+        let active = Name::from_str("active").expect("active");
+        let bprewards = Name::from_str("bprewards").expect("bprewards");
+        let claimrewards = Name::from_str("claimrewards").expect("claimrewards");
+        let eosio_code = Name::from_str("eosio.code").expect("eosio.code");
+
+        db.perms.insert(
+            PermissionLevel {
+                actor: bp,
+                permission: owner,
+            },
+            PermissionRecord {
+                owner: bp,
+                name: owner,
+                parent: None,
+                auth: Authority {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: pk_unused.clone(),
+                        weight: 1,
+                    }],
+                    accounts: Vec::new(),
+                    waits: Vec::new(),
+                },
+            },
+        );
+        db.perms.insert(
+            PermissionLevel {
+                actor: bp,
+                permission: active,
+            },
+            PermissionRecord {
+                owner: bp,
+                name: active,
+                parent: Some(owner),
+                auth: Authority {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: pk_unused.clone(),
+                        weight: 1,
+                    }],
+                    accounts: Vec::new(),
+                    waits: Vec::new(),
+                },
+            },
+        );
+        db.perms.insert(
+            PermissionLevel {
+                actor: bp,
+                permission: bprewards,
+            },
+            PermissionRecord {
+                owner: bp,
+                name: bprewards,
+                parent: Some(active),
+                auth: Authority {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: pk_bp.clone(),
+                        weight: 1,
+                    }],
+                    accounts: Vec::new(),
+                    waits: Vec::new(),
+                },
+            },
+        );
+        // Link bp.alcor::eosio::claimrewards -> bprewards.
+        db.links.insert((bp, eosio, claimrewards), bprewards);
+
+        // Also create eosio.bpay@active trusting eosio@eosio.code (inline transfer pattern).
+        let bpay = Name::from_str("eosio.bpay").expect("bpay");
+        db.perms.insert(
+            PermissionLevel {
+                actor: bpay,
+                permission: active,
+            },
+            PermissionRecord {
+                owner: bpay,
+                name: active,
+                parent: Some(owner),
+                auth: Authority {
+                    threshold: 1,
+                    keys: Vec::new(),
+                    accounts: vec![PermissionLevelWeight {
+                        permission: PermissionLevel {
+                            actor: eosio,
+                            permission: eosio_code,
+                        },
+                        weight: 1,
+                    }],
+                    waits: Vec::new(),
+                },
+            },
+        );
+
+        // Parent hierarchy: owner satisfies active and bprewards; active satisfies bprewards; bprewards does NOT satisfy active.
+        assert!(permission_satisfies(
+            &db,
+            PermissionLevel {
+                actor: bp,
+                permission: owner
+            },
+            PermissionLevel {
+                actor: bp,
+                permission: bprewards
+            }
+        ));
+        assert!(!permission_satisfies(
+            &db,
+            PermissionLevel {
+                actor: bp,
+                permission: bprewards
+            },
+            PermissionLevel {
+                actor: bp,
+                permission: active
+            }
+        ));
+
+        let chain_id = Checksum256([0xABu8; 32]);
+        let act = Action {
+            account: eosio,
+            name: claimrewards,
+            authorization: vec![PermissionLevel {
+                actor: bp,
+                permission: bprewards,
+            }],
+            data: vec![1, 2, 3],
+        };
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: 1_800_000_000,
+                ref_block_num: 1,
+                ref_block_prefix: 2,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![act.clone()],
+            transaction_extensions: Vec::new(),
+        };
+        let digest = trx.sig_digest(&chain_id, &[]).expect("sig digest");
+        let sig = WireSignature::K1(sign_k1_compact(&sk_bp, &digest).expect("sign"));
+
+        let recovered = recover_transaction_keys(&trx, &[sig], &chain_id, &[], false, 100)
+            .expect("recover keys");
+        assert!(recovered.contains(&pk_bp));
+
+        let cfg = AuthCheckConfig {
+            max_authority_depth: 6,
+            max_transaction_delay_sec: 3_888_000,
+            provided_delay_us: 0,
+            allow_unused_keys: false,
+            block_num: 100,
+        };
+        check_actions_authorization(
+            &db,
+            &trx.actions,
+            &recovered,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &cfg,
+        )
+        .expect("linked bprewards authorization must pass");
+
+        // Adding an unused signature key must be rejected when allow_unused_keys == false.
+        let mut with_extra = recovered.clone();
+        with_extra.insert(pk_unused);
+        assert!(
+            check_actions_authorization(
+                &db,
+                &trx.actions,
+                &with_extra,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &cfg,
+            )
+            .is_err()
+        );
+
+        // Inline action authorized via provided_permissions = { eosio@eosio.code }.
+        let inline_transfer = Action {
+            account: Name::from_str("eosio.token").expect("token"),
+            name: Name::from_str("transfer").expect("transfer"),
+            authorization: vec![PermissionLevel {
+                actor: bpay,
+                permission: active,
+            }],
+            data: vec![],
+        };
+        let mut provided_perms = BTreeSet::new();
+        provided_perms.insert(PermissionLevel {
+            actor: eosio,
+            permission: eosio_code,
+        });
+        check_actions_authorization(
+            &db,
+            &[inline_transfer],
+            &BTreeSet::new(),
+            &provided_perms,
+            &BTreeSet::new(),
+            &cfg,
+        )
+        .expect("inline eosio.code auth must pass");
+    }
+
+    #[test]
+    fn authority_checker_detects_delegation_cycles_and_wait_priority() {
+        let mut db = MapLookup::default();
+        let a = Name::from_str("alice").expect("a");
+        let b = Name::from_str("bob").expect("b");
+        let active = Name::from_str("active").expect("active");
+        let (_, pk_a) = test_k1(9);
+
+        // Mutual delegation cycle: alice@active -> bob@active -> alice@active (must terminate cleanly!).
+        db.perms.insert(
+            PermissionLevel {
+                actor: a,
+                permission: active,
+            },
+            PermissionRecord {
+                owner: a,
+                name: active,
+                parent: None,
+                auth: Authority {
+                    threshold: 1,
+                    keys: vec![],
+                    accounts: vec![PermissionLevelWeight {
+                        permission: PermissionLevel {
+                            actor: b,
+                            permission: active,
+                        },
+                        weight: 1,
+                    }],
+                    waits: vec![],
+                },
+            },
+        );
+        db.perms.insert(
+            PermissionLevel {
+                actor: b,
+                permission: active,
+            },
+            PermissionRecord {
+                owner: b,
+                name: active,
+                parent: None,
+                auth: Authority {
+                    threshold: 1,
+                    keys: vec![],
+                    accounts: vec![PermissionLevelWeight {
+                        permission: PermissionLevel {
+                            actor: a,
+                            permission: active,
+                        },
+                        weight: 1,
+                    }],
+                    waits: vec![],
+                },
+            },
+        );
+
+        let mut checker = AuthorityChecker::new(&db, 6, &BTreeSet::new(), &BTreeSet::new(), 0);
+        assert!(!checker.satisfied_permission(PermissionLevel {
+            actor: a,
+            permission: active
+        }));
+
+        // Wait priority (3) > Key priority (2): when delay satisfies wait of equal weight,
+        // the key is NOT consumed (so `all_keys_used()` is false!).
+        let c = Name::from_str("carol").expect("c");
+        db.perms.insert(
+            PermissionLevel {
+                actor: c,
+                permission: active,
+            },
+            PermissionRecord {
+                owner: c,
+                name: active,
+                parent: None,
+                auth: Authority {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: pk_a.clone(),
+                        weight: 1,
+                    }],
+                    accounts: vec![],
+                    waits: vec![WaitWeight {
+                        wait_sec: 10,
+                        weight: 1,
+                    }],
+                },
+            },
+        );
+        let mut keys = BTreeSet::new();
+        keys.insert(pk_a);
+        let mut checker_delay = AuthorityChecker::new(&db, 6, &keys, &BTreeSet::new(), 10_000_000);
+        assert!(checker_delay.satisfied_permission(PermissionLevel {
+            actor: c,
+            permission: active
+        }));
+        assert!(!checker_delay.all_keys_used());
+    }
+
+    #[test]
+    fn fork8_special_native_actions_enforce_spring_minimum_permissions() {
+        let mut db = MapLookup::default();
+        let (_, pk_owner) = test_k1(21);
+        let (_, pk_active) = test_k1(22);
+        let (_, pk_child) = test_k1(23);
+
+        let eosio = well_known_name("eosio");
+        let alice = well_known_name("alice");
+        let bob = well_known_name("bob");
+        let owner = well_known_name("owner");
+        let active = well_known_name("active");
+        let child = well_known_name("child");
+
+        let make_auth = |k: WirePublicKey| Authority {
+            threshold: 1,
+            keys: vec![KeyWeight { key: k, weight: 1 }],
+            accounts: vec![],
+            waits: vec![],
+        };
+        for (perm, parent, pk) in [
+            (owner, None, pk_owner.clone()),
+            (active, Some(owner), pk_active.clone()),
+            (child, Some(active), pk_child.clone()),
+        ] {
+            db.perms.insert(
+                PermissionLevel {
+                    actor: alice,
+                    permission: perm,
+                },
+                PermissionRecord {
+                    owner: alice,
+                    name: perm,
+                    parent,
+                    auth: make_auth(pk),
+                },
+            );
+        }
+        db.perms.insert(
+            PermissionLevel {
+                actor: bob,
+                permission: active,
+            },
+            PermissionRecord {
+                owner: bob,
+                name: active,
+                parent: None,
+                auth: make_auth(pk_active.clone()),
+            },
+        );
+        db.links.insert(
+            (
+                alice,
+                well_known_name("eosio.token"),
+                well_known_name("transfer"),
+            ),
+            child,
+        );
+
+        let cfg = AuthCheckConfig {
+            max_authority_depth: 6,
+            max_transaction_delay_sec: 3_888_000,
+            provided_delay_us: 0,
+            allow_unused_keys: false,
+            block_num: 100,
+        };
+
+        let keys_child: BTreeSet<_> = [pk_child.clone()].into_iter().collect();
+        let keys_active: BTreeSet<_> = [pk_active.clone()].into_iter().collect();
+        let keys_owner: BTreeSet<_> = [pk_owner.clone()].into_iter().collect();
+
+        // 1. Child permission CANNOT updateauth parent `active` or `owner`!
+        let mut w = FcWriter::new();
+        alice.fc_encode(&mut w).unwrap();
+        active.fc_encode(&mut w).unwrap();
+        owner.fc_encode(&mut w).unwrap();
+        make_auth(pk_child.clone()).fc_encode(&mut w).unwrap();
+        let escalate_updateauth = Action {
+            account: eosio,
+            name: well_known_name("updateauth"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: child,
+            }],
+            data: w.into_bytes(),
+        };
+        assert!(
+            check_actions_authorization(
+                &db,
+                std::slice::from_ref(&escalate_updateauth),
+                &keys_child,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &cfg,
+            )
+            .is_err()
+        );
+
+        // `owner` CAN updateauth `active`.
+        let mut ok_updateauth = escalate_updateauth;
+        ok_updateauth.authorization = vec![PermissionLevel {
+            actor: alice,
+            permission: owner,
+        }];
+        check_actions_authorization(
+            &db,
+            &[ok_updateauth],
+            &keys_owner,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &cfg,
+        )
+        .expect("owner must be allowed to updateauth active");
+
+        // 2. Child CANNOT deleteauth `active`; `active` CAN deleteauth `child`.
+        let mut w = FcWriter::new();
+        alice.fc_encode(&mut w).unwrap();
+        active.fc_encode(&mut w).unwrap();
+        let bad_del = Action {
+            account: eosio,
+            name: well_known_name("deleteauth"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: child,
+            }],
+            data: w.into_bytes(),
+        };
+        assert!(
+            check_actions_authorization(
+                &db,
+                &[bad_del],
+                &keys_child,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &cfg,
+            )
+            .is_err()
+        );
+
+        // 3. Cannot linkauth `eosio::updateauth`.
+        let mut w = FcWriter::new();
+        alice.fc_encode(&mut w).unwrap();
+        eosio.fc_encode(&mut w).unwrap();
+        well_known_name("updateauth").fc_encode(&mut w).unwrap();
+        child.fc_encode(&mut w).unwrap();
+        let bad_link = Action {
+            account: eosio,
+            name: well_known_name("linkauth"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: active,
+            }],
+            data: w.into_bytes(),
+        };
+        assert!(
+            check_actions_authorization(
+                &db,
+                &[bad_link],
+                &keys_active,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &cfg,
+            )
+            .is_err()
+        );
+
+        // 4. `unlinkauth` on non-existent link fails; on linked `eosio.token::transfer` succeeds with `child`.
+        let mut w = FcWriter::new();
+        alice.fc_encode(&mut w).unwrap();
+        well_known_name("eosio.token").fc_encode(&mut w).unwrap();
+        well_known_name("issue").fc_encode(&mut w).unwrap();
+        let missing_unlink = Action {
+            account: eosio,
+            name: well_known_name("unlinkauth"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: active,
+            }],
+            data: w.into_bytes(),
+        };
+        assert!(
+            check_actions_authorization(
+                &db,
+                &[missing_unlink],
+                &keys_active,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &cfg,
+            )
+            .is_err()
+        );
+
+        let mut w = FcWriter::new();
+        alice.fc_encode(&mut w).unwrap();
+        well_known_name("eosio.token").fc_encode(&mut w).unwrap();
+        well_known_name("transfer").fc_encode(&mut w).unwrap();
+        let ok_unlink = Action {
+            account: eosio,
+            name: well_known_name("unlinkauth"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: child,
+            }],
+            data: w.into_bytes(),
+        };
+        check_actions_authorization(
+            &db,
+            &[ok_unlink],
+            &keys_child,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &cfg,
+        )
+        .expect("child must be allowed to unlink action linked to child");
+
+        // 5. `canceldelay` rejects unrelated actor/permission and accepts satisfying permission.
+        let mut w = FcWriter::new();
+        PermissionLevel {
+            actor: alice,
+            permission: active,
+        }
+        .fc_encode(&mut w)
+        .unwrap();
+        Checksum256::ZERO.fc_encode(&mut w).unwrap();
+        let bad_cancel = Action {
+            account: eosio,
+            name: well_known_name("canceldelay"),
+            authorization: vec![PermissionLevel {
+                actor: bob,
+                permission: active,
+            }],
+            data: w.into_bytes(),
+        };
+        assert!(
+            check_actions_authorization(
+                &db,
+                &[bad_cancel],
+                &keys_active,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &cfg,
+            )
+            .is_err()
+        );
+    }
+}

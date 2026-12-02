@@ -1,4 +1,5 @@
-//! Execution profile identifiers (`vm_type`, `vm_version`) and validation trait.
+//! Execution profile identifiers (`vm_type`, `vm_version`), validation trait,
+//! and unified [`WasmFrontend`] entry point.
 
 use core::fmt;
 
@@ -8,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::{ParserRelaxations, ValidationMode, WasmConfig, WasmConfigError};
-use crate::rewriter::CallDepthPolicy;
+use crate::rewriter::{
+    AntelopeModuleRewriter, CallDepthPolicy, ModuleRewriter, RewrittenModule, SoftFloatPlacement,
+};
+use crate::validator::validate_legacy_module;
 
 /// Consensus execution profile identifier carried on `setcode` and `code_object`.
 ///
@@ -88,7 +92,8 @@ pub struct ValidatedModule {
     pub code_hash: Checksum256,
     /// Validation mode (`Setcode` vs. `Apply`) applied.
     pub mode: ValidationMode,
-    /// Raw WebAssembly binary bytes.
+    /// Canonical MVP WebAssembly binary bytes (with any `Apply`-mode legacy relaxations
+    /// normalized into standard MVP encodings).
     pub raw_wasm: Vec<u8>,
     /// Whether the module contains any `memory.grow` instruction (relevant to shrink handling).
     pub uses_memory_grow: bool,
@@ -123,9 +128,6 @@ pub trait ExecutionProfile: Send + Sync {
     ) -> Result<ValidatedModule, FrontendError>;
 }
 
-/// Standard WebAssembly 1.0 binary preamble (`\0asm` + version `1`).
-const WASM_PREAMBLE: [u8; 8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
-
 /// Legacy Antelope execution profile (`ProfileId::LEGACY = (0, 0)`).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct LegacyProfile;
@@ -149,28 +151,85 @@ impl ExecutionProfile for LegacyProfile {
         wasm: &[u8],
         mode: ValidationMode,
         config: &WasmConfig,
-        _whitelisted_intrinsics: &[&str],
+        whitelisted_intrinsics: &[&str],
     ) -> Result<ValidatedModule, FrontendError> {
-        config.validate()?;
-        if wasm.len() > config.max_module_bytes as usize {
-            return Err(FrontendError::ModuleTooLarge {
-                actual: wasm.len(),
-                limit: config.max_module_bytes,
-            });
-        }
-        if wasm.len() < WASM_PREAMBLE.len() || wasm[..WASM_PREAMBLE.len()] != WASM_PREAMBLE {
-            return Err(FrontendError::InvalidWasmHeader);
-        }
+        validate_legacy_module(code_hash, wasm, mode, config, whitelisted_intrinsics)
+    }
+}
 
-        // Phase 0 scaffold: full custom MVP section/opcode/import validator lands in Phase 1.
-        Ok(ValidatedModule {
-            profile: ProfileId::LEGACY,
-            code_hash,
-            mode,
-            raw_wasm: wasm.to_vec(),
-            uses_memory_grow: false,
-            used_softfloat_ops: Vec::new(),
-        })
+/// Ergonomic façade combining [`LegacyProfile`] validation with [`AntelopeModuleRewriter`].
+#[derive(Copy, Clone, Debug)]
+pub struct WasmFrontend {
+    profile: LegacyProfile,
+    rewriter: AntelopeModuleRewriter,
+}
+
+impl WasmFrontend {
+    /// Constructs a [`WasmFrontend`] using the chosen [`SoftFloatPlacement`].
+    pub const fn new(placement: SoftFloatPlacement) -> Self {
+        Self {
+            profile: LegacyProfile,
+            rewriter: AntelopeModuleRewriter::new(placement),
+        }
+    }
+
+    /// Constructs the recommended frontend configuration for `wasmi` (Approach A: host calls +
+    /// inline 6 bitwise sign ops, Q7 call-depth, and `memory.grow` shrink support).
+    pub const fn for_wasmi() -> Self {
+        Self::new(SoftFloatPlacement::HostCalls)
+    }
+
+    /// Constructs the recommended frontend configuration for compiled engines (Approach B:
+    /// in-module pure-WASM SoftFloat + inline 6 bitwise sign ops, Q7 call-depth).
+    pub const fn for_in_module_softfloat() -> Self {
+        Self::new(SoftFloatPlacement::InModulePureWasm)
+    }
+
+    /// Returns the active [`LegacyProfile`].
+    pub const fn profile(&self) -> &LegacyProfile {
+        &self.profile
+    }
+
+    /// Returns the active [`AntelopeModuleRewriter`].
+    pub const fn rewriter(&self) -> &AntelopeModuleRewriter {
+        &self.rewriter
+    }
+
+    /// Validates raw contract WASM under `mode`, `config`, and `whitelisted_intrinsics`.
+    pub fn validate(
+        &self,
+        code_hash: Checksum256,
+        wasm: &[u8],
+        mode: ValidationMode,
+        config: &WasmConfig,
+        whitelisted_intrinsics: &[&str],
+    ) -> Result<ValidatedModule, FrontendError> {
+        self.profile
+            .validate(code_hash, wasm, mode, config, whitelisted_intrinsics)
+    }
+
+    /// Rewrites an already-validated module into engine-ready MVP WebAssembly.
+    pub fn rewrite(&self, validated: &ValidatedModule) -> Result<RewrittenModule, FrontendError> {
+        self.rewriter.rewrite(validated)
+    }
+
+    /// Validates and rewrites a raw contract WASM binary in one call.
+    pub fn validate_and_rewrite(
+        &self,
+        code_hash: Checksum256,
+        wasm: &[u8],
+        mode: ValidationMode,
+        config: &WasmConfig,
+        whitelisted_intrinsics: &[&str],
+    ) -> Result<RewrittenModule, FrontendError> {
+        let validated = self.validate(code_hash, wasm, mode, config, whitelisted_intrinsics)?;
+        self.rewrite(&validated)
+    }
+}
+
+impl Default for WasmFrontend {
+    fn default() -> Self {
+        Self::for_wasmi()
     }
 }
 
@@ -229,7 +288,7 @@ mod tests {
                 &cfg,
                 &[],
             )
-            .expect("minimal empty WASM preamble passes scaffold pre-flight");
+            .expect("minimal empty WASM preamble passes Apply validation");
         assert_eq!(validated.profile, ProfileId::LEGACY);
         assert_eq!(validated.mode, ValidationMode::Apply);
     }

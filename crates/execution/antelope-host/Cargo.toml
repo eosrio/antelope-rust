@@ -1,6 +1,6 @@
 [package]
 name = "antelope-host"
-description = "Antelope env.* host intrinsic registry (197 functions) and eos-vm guard-page memory bounds semantics"
+description = "Antelope env.* host intrinsic registry (197 functions), HostBackend trait, Golden Slice dispatch, and eos-vm guard-page memory bounds semantics"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,13 @@ repository.workspace = true
 [dependencies]
 antelope-crypto.workspace = true
 antelope-primitives.workspace = true
+antelope-softfloat.workspace = true
 antelope-state.workspace = true
 antelope-wasm-engine.workspace = true
+hex.workspace = true
+num-bigint = "0.4"
+ripemd = "0.2"
+sha2.workspace = true
 thiserror.workspace = true
 
 [lints]

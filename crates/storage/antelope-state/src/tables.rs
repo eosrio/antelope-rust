@@ -1,6 +1,6 @@
 //! Complete inventory of all 25 Spring chainbase multi-index tables, their
-//! SHiP delta coverage (`create_deltas.cpp` / `serialization.hpp`), and
-//! 16-byte-aligned `billable_size_v` RAM constants.
+//! SHiP delta coverage (`create_deltas.cpp` / `serialization.hpp`),
+//! 16-byte-aligned `billable_size_v` RAM constants, and physical [`StorageSlot`] layout.
 
 use serde::{Deserialize, Serialize};
 
@@ -258,6 +258,231 @@ impl ChainbaseTable {
     }
 }
 
+/// Physical B+tree storage slots backing all 25 [`ChainbaseTable`]s, non-chainbase
+/// `block_state`, fork snapshot metadata, and all 7 consensus secondary/auxiliary indexes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum StorageSlot {
+    // --- 25 Chainbase tables (0..=24, exact 1:1 with ChainbaseTable::ALL) ---
+    Account = 0,
+    AccountMetadata = 1,
+    AccountRamCorrection = 2,
+    GlobalProperty = 3,
+    ProtocolState = 4,
+    DynamicGlobalProperty = 5,
+    BlockSummary = 6,
+    Transaction = 7,
+    GeneratedTransaction = 8,
+    TableId = 9,
+    Code = 10,
+    DatabaseHeader = 11,
+    KeyValue = 12,
+    Index64 = 13,
+    Index128 = 14,
+    Index256 = 15,
+    IndexDouble = 16,
+    IndexLongDouble = 17,
+    Permission = 18,
+    PermissionUsage = 19,
+    PermissionLink = 20,
+    ResourceLimits = 21,
+    ResourceUsage = 22,
+    ResourceLimitsState = 23,
+    ResourceLimitsConfig = 24,
+
+    // --- Non-chainbase snapshot state & fork extension preservation (25..=26) ---
+    /// Non-chainbase Savanna/legacy `eosio::chain::block_state` (`BlockStateDataV8`).
+    BlockState = 25,
+    /// Preserved fork trailing extension bytes & unknown fork sections for lossless export.
+    SnapshotMeta = 26,
+
+    // --- Auxiliary secondary / expiration lookup indexes (27..=33) ---
+    /// `(code, scope, table, secondary: u64 BE, primary_key: u64 BE)` -> `[]`.
+    Index64BySecondary = 27,
+    /// `(code, scope, table, secondary: u128 BE, primary_key: u64 BE)` -> `[]`.
+    Index128BySecondary = 28,
+    /// `(code, scope, table, Key256 BE, primary_key: u64 BE)` -> `[]`.
+    Index256BySecondary = 29,
+    /// `(code, scope, table, Float64Key sortable, primary_key: u64 BE)` -> raw `u64` LE bits.
+    IndexDoubleBySecondary = 30,
+    /// `(code, scope, table, Float128Key sortable, primary_key: u64 BE)` -> raw `[u8; 16]` LE bits.
+    IndexLongDoubleBySecondary = 31,
+    /// `(expiration: u32 BE, trx_id: [u8; 32])` -> `[]` for O(k) expired tx pruning.
+    TransactionByExpiration = 32,
+    /// `(sender: u64 BE, sender_id: u128 BE)` -> `trx_id: [u8; 32]`.
+    GeneratedTransactionBySenderId = 33,
+}
+
+/// Total number of physical [`StorageSlot`]s.
+pub const NUM_STORAGE_SLOTS: usize = 34;
+
+impl StorageSlot {
+    /// All 34 physical storage slots in index order.
+    pub const ALL: [Self; NUM_STORAGE_SLOTS] = [
+        Self::Account,
+        Self::AccountMetadata,
+        Self::AccountRamCorrection,
+        Self::GlobalProperty,
+        Self::ProtocolState,
+        Self::DynamicGlobalProperty,
+        Self::BlockSummary,
+        Self::Transaction,
+        Self::GeneratedTransaction,
+        Self::TableId,
+        Self::Code,
+        Self::DatabaseHeader,
+        Self::KeyValue,
+        Self::Index64,
+        Self::Index128,
+        Self::Index256,
+        Self::IndexDouble,
+        Self::IndexLongDouble,
+        Self::Permission,
+        Self::PermissionUsage,
+        Self::PermissionLink,
+        Self::ResourceLimits,
+        Self::ResourceUsage,
+        Self::ResourceLimitsState,
+        Self::ResourceLimitsConfig,
+        Self::BlockState,
+        Self::SnapshotMeta,
+        Self::Index64BySecondary,
+        Self::Index128BySecondary,
+        Self::Index256BySecondary,
+        Self::IndexDoubleBySecondary,
+        Self::IndexLongDoubleBySecondary,
+        Self::TransactionByExpiration,
+        Self::GeneratedTransactionBySenderId,
+    ];
+
+    /// Maps a [`ChainbaseTable`] to its corresponding [`StorageSlot`].
+    #[inline]
+    #[must_use]
+    pub const fn from_chainbase_table(table: ChainbaseTable) -> Self {
+        match table {
+            ChainbaseTable::Account => Self::Account,
+            ChainbaseTable::AccountMetadata => Self::AccountMetadata,
+            ChainbaseTable::AccountRamCorrection => Self::AccountRamCorrection,
+            ChainbaseTable::GlobalProperty => Self::GlobalProperty,
+            ChainbaseTable::ProtocolState => Self::ProtocolState,
+            ChainbaseTable::DynamicGlobalProperty => Self::DynamicGlobalProperty,
+            ChainbaseTable::BlockSummary => Self::BlockSummary,
+            ChainbaseTable::Transaction => Self::Transaction,
+            ChainbaseTable::GeneratedTransaction => Self::GeneratedTransaction,
+            ChainbaseTable::TableId => Self::TableId,
+            ChainbaseTable::Code => Self::Code,
+            ChainbaseTable::DatabaseHeader => Self::DatabaseHeader,
+            ChainbaseTable::KeyValue => Self::KeyValue,
+            ChainbaseTable::Index64 => Self::Index64,
+            ChainbaseTable::Index128 => Self::Index128,
+            ChainbaseTable::Index256 => Self::Index256,
+            ChainbaseTable::IndexDouble => Self::IndexDouble,
+            ChainbaseTable::IndexLongDouble => Self::IndexLongDouble,
+            ChainbaseTable::Permission => Self::Permission,
+            ChainbaseTable::PermissionUsage => Self::PermissionUsage,
+            ChainbaseTable::PermissionLink => Self::PermissionLink,
+            ChainbaseTable::ResourceLimits => Self::ResourceLimits,
+            ChainbaseTable::ResourceUsage => Self::ResourceUsage,
+            ChainbaseTable::ResourceLimitsState => Self::ResourceLimitsState,
+            ChainbaseTable::ResourceLimitsConfig => Self::ResourceLimitsConfig,
+        }
+    }
+
+    /// Maps this slot back to a [`ChainbaseTable`] if it represents one of the 25 primary tables.
+    #[inline]
+    #[must_use]
+    pub const fn as_chainbase_table(self) -> Option<ChainbaseTable> {
+        match self {
+            Self::Account => Some(ChainbaseTable::Account),
+            Self::AccountMetadata => Some(ChainbaseTable::AccountMetadata),
+            Self::AccountRamCorrection => Some(ChainbaseTable::AccountRamCorrection),
+            Self::GlobalProperty => Some(ChainbaseTable::GlobalProperty),
+            Self::ProtocolState => Some(ChainbaseTable::ProtocolState),
+            Self::DynamicGlobalProperty => Some(ChainbaseTable::DynamicGlobalProperty),
+            Self::BlockSummary => Some(ChainbaseTable::BlockSummary),
+            Self::Transaction => Some(ChainbaseTable::Transaction),
+            Self::GeneratedTransaction => Some(ChainbaseTable::GeneratedTransaction),
+            Self::TableId => Some(ChainbaseTable::TableId),
+            Self::Code => Some(ChainbaseTable::Code),
+            Self::DatabaseHeader => Some(ChainbaseTable::DatabaseHeader),
+            Self::KeyValue => Some(ChainbaseTable::KeyValue),
+            Self::Index64 => Some(ChainbaseTable::Index64),
+            Self::Index128 => Some(ChainbaseTable::Index128),
+            Self::Index256 => Some(ChainbaseTable::Index256),
+            Self::IndexDouble => Some(ChainbaseTable::IndexDouble),
+            Self::IndexLongDouble => Some(ChainbaseTable::IndexLongDouble),
+            Self::Permission => Some(ChainbaseTable::Permission),
+            Self::PermissionUsage => Some(ChainbaseTable::PermissionUsage),
+            Self::PermissionLink => Some(ChainbaseTable::PermissionLink),
+            Self::ResourceLimits => Some(ChainbaseTable::ResourceLimits),
+            Self::ResourceUsage => Some(ChainbaseTable::ResourceUsage),
+            Self::ResourceLimitsState => Some(ChainbaseTable::ResourceLimitsState),
+            Self::ResourceLimitsConfig => Some(ChainbaseTable::ResourceLimitsConfig),
+            Self::BlockState
+            | Self::SnapshotMeta
+            | Self::Index64BySecondary
+            | Self::Index128BySecondary
+            | Self::Index256BySecondary
+            | Self::IndexDoubleBySecondary
+            | Self::IndexLongDoubleBySecondary
+            | Self::TransactionByExpiration
+            | Self::GeneratedTransactionBySenderId => None,
+        }
+    }
+
+    /// Decodes a raw `u8` tag into a [`StorageSlot`].
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        if (raw as usize) < NUM_STORAGE_SLOTS {
+            Some(Self::ALL[raw as usize])
+        } else {
+            None
+        }
+    }
+
+    /// Stable persistent table name used by embedded backends (`redb`).
+    #[must_use]
+    pub const fn table_name(self) -> &'static str {
+        match self {
+            Self::Account => "account",
+            Self::AccountMetadata => "account_metadata",
+            Self::AccountRamCorrection => "account_ram_correction",
+            Self::GlobalProperty => "global_property",
+            Self::ProtocolState => "protocol_state",
+            Self::DynamicGlobalProperty => "dynamic_global_property",
+            Self::BlockSummary => "block_summary",
+            Self::Transaction => "transaction",
+            Self::GeneratedTransaction => "generated_transaction",
+            Self::TableId => "table_id",
+            Self::Code => "code",
+            Self::DatabaseHeader => "database_header",
+            Self::KeyValue => "key_value",
+            Self::Index64 => "index64",
+            Self::Index128 => "index128",
+            Self::Index256 => "index256",
+            Self::IndexDouble => "index_double",
+            Self::IndexLongDouble => "index_long_double",
+            Self::Permission => "permission",
+            Self::PermissionUsage => "permission_usage",
+            Self::PermissionLink => "permission_link",
+            Self::ResourceLimits => "resource_limits",
+            Self::ResourceUsage => "resource_usage",
+            Self::ResourceLimitsState => "resource_limits_state",
+            Self::ResourceLimitsConfig => "resource_limits_config",
+            Self::BlockState => "block_state",
+            Self::SnapshotMeta => "snapshot_meta",
+            Self::Index64BySecondary => "idx64_by_secondary",
+            Self::Index128BySecondary => "idx128_by_secondary",
+            Self::Index256BySecondary => "idx256_by_secondary",
+            Self::IndexDoubleBySecondary => "idx_double_by_secondary",
+            Self::IndexLongDoubleBySecondary => "idx_long_double_by_secondary",
+            Self::TransactionByExpiration => "tx_by_expiration",
+            Self::GeneratedTransactionBySenderId => "gen_tx_by_sender_id",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,5 +606,19 @@ mod tests {
             ChainbaseTable::Permission.base_billable_size_bytes(),
             Some(288)
         );
+    }
+
+    #[test]
+    fn storage_slots_round_trip_and_names_are_unique() {
+        let mut names = std::collections::BTreeSet::new();
+        for (idx, slot) in StorageSlot::ALL.iter().enumerate() {
+            assert_eq!(*slot as usize, idx);
+            assert_eq!(StorageSlot::from_u8(idx as u8), Some(*slot));
+            assert!(names.insert(slot.table_name()));
+        }
+        for table in ChainbaseTable::ALL {
+            let slot = StorageSlot::from_chainbase_table(table);
+            assert_eq!(slot.as_chainbase_table(), Some(table));
+        }
     }
 }

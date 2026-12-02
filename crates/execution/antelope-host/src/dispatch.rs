@@ -1,0 +1,1599 @@
+//! Concrete [`HostRuntime`] dispatching contract `env.*` host intrinsics against
+//! any [`HostBackend`] with verbatim Spring (`e6a99f68b`) guard-page pointer validation,
+//! precondition enforcement, and explicit [`HostError::UnimplementedIntrinsic`] reporting.
+
+use antelope_primitives::{
+    Checksum256, FcDecode, FcEncode, FcReader, FcWriter, Name, Transaction, VarUint32,
+};
+use antelope_softfloat::{F32Bits, F64Bits, F128Bits, f128_to_f64};
+use antelope_wasm_engine::{HostContext, TrapKind};
+
+use crate::backend::{
+    DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST, DbSecondaryKey, DbSecondaryKind, HostBackend, HostError,
+};
+use crate::builtins::{check_no_aliasing, try_dispatch_compiler_builtin, try_dispatch_crypto};
+use crate::memory::{GuardPageSemantics, LinearMemoryView};
+use crate::registry::lookup_intrinsic;
+
+/// Maximum message length extracted by `eosio_assert` / `eosio_assert_message` (`cf_system.cpp:5`).
+const MAX_ASSERT_MESSAGE: usize = 1024;
+
+/// Production `env.*` host dispatcher implementing [`HostContext`] over any [`HostBackend`].
+pub struct HostRuntime<B: HostBackend> {
+    backend: B,
+    exit_code: Option<i32>,
+}
+
+impl<B: HostBackend> HostRuntime<B> {
+    /// Wraps `backend` in a fresh [`HostRuntime`] for one `apply()` invocation.
+    pub const fn new(backend: B) -> Self {
+        Self {
+            backend,
+            exit_code: None,
+        }
+    }
+
+    /// Returns a shared reference to the underlying [`HostBackend`].
+    pub const fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Returns a mutable reference to the underlying [`HostBackend`].
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    /// Consumes the runtime and returns the underlying [`HostBackend`].
+    pub fn into_backend(self) -> B {
+        self.backend
+    }
+
+    /// Dispatches a single `env.*` host call, returning structured [`HostError`] on failure.
+    pub fn dispatch(
+        &mut self,
+        symbol: &str,
+        args: &[u64],
+        linear_memory: Option<&mut [u8]>,
+    ) -> Result<Option<u64>, HostError> {
+        let Some(meta) = lookup_intrinsic(symbol) else {
+            return Err(HostError::UnknownIntrinsic {
+                symbol: symbol.to_owned(),
+            });
+        };
+
+        // Precondition 1: check wall-clock transaction deadline
+        self.backend
+            .check_deadline()
+            .map_err(|_| HostError::DeadlineExceeded)?;
+
+        // Precondition 2: context-free action restriction
+        if self.backend.is_context_free() && !meta.context_free_allowed {
+            return Err(HostError::ContextFreeViolation { name: meta.name });
+        }
+
+        // Precondition 3: privileged account restriction (`privileged_check`)
+        if meta.privileged_only && !self.backend.is_privileged_receiver() {
+            return Err(HostError::PrivilegedRequired {
+                receiver: self.backend.receiver(),
+                name: meta.name,
+            });
+        }
+
+        let mut empty = [];
+        let (view, mem): (LinearMemoryView, &mut [u8]) = match linear_memory {
+            Some(slice) => (
+                LinearMemoryView::with_bytes(u32::try_from(slice.len()).unwrap_or(u32::MAX)),
+                slice,
+            ),
+            None => (LinearMemoryView::no_memory(), &mut empty),
+        };
+
+        // Fast-path: 43 compiler builtins (9 i128 + 34 float/f128)
+        if let Some(res) = try_dispatch_compiler_builtin(symbol, args, mem, view)? {
+            return Ok(res);
+        }
+
+        // Fast-path: 11 crypto intrinsics
+        if let Some(res) = try_dispatch_crypto(symbol, args, mem, view, &self.backend)? {
+            return Ok(res);
+        }
+
+        match symbol {
+            // =================================================================
+            // 1. Action / Context API
+            // =================================================================
+            "read_action_data" => {
+                let dst_r =
+                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                let data = self.backend.action_data();
+                let copy_size = dst_r.len().min(data.len());
+                if copy_size == 0 {
+                    return Ok(Some(u64::from(data.len() as u32)));
+                }
+                mem[dst_r.start..dst_r.start + copy_size].copy_from_slice(&data[..copy_size]);
+                Ok(Some(u64::from(copy_size as u32)))
+            }
+            "action_data_size" => Ok(Some(u64::from(self.backend.action_data().len() as u32))),
+            "current_receiver" => Ok(Some(self.backend.receiver().as_u64())),
+            "set_action_return_value" => {
+                let src_r =
+                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                self.backend.set_action_return_value(&mem[src_r])?;
+                Ok(None)
+            }
+            "current_time" => Ok(Some(self.backend.current_time_us())),
+            "publication_time" => Ok(Some(self.backend.publication_time_us())),
+            "get_block_num" => Ok(Some(u64::from(self.backend.block_num()))),
+            "get_sender" => Ok(Some(self.backend.sender().as_u64())),
+            "is_feature_activated" => {
+                let dig_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 32)?;
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&mem[dig_r]);
+                Ok(Some(u64::from(
+                    self.backend.is_feature_activated(&Checksum256(arr)),
+                )))
+            }
+            "get_code_hash" => {
+                let account = Name::from_raw(args[0]);
+                let _requested_ver = args[1] as u32;
+                let struct_ver = 0u32;
+                let out_r =
+                    GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+                let info = self.backend.get_code_hash(account)?;
+                let mut w = FcWriter::new();
+                VarUint32(struct_ver)
+                    .fc_encode(&mut w)
+                    .map_err(|e| HostError::Execution {
+                        reason: e.to_string(),
+                    })?;
+                info.code_sequence
+                    .fc_encode(&mut w)
+                    .map_err(|e| HostError::Execution {
+                        reason: e.to_string(),
+                    })?;
+                info.code_hash
+                    .fc_encode(&mut w)
+                    .map_err(|e| HostError::Execution {
+                        reason: e.to_string(),
+                    })?;
+                w.write_u8(info.vm_type);
+                w.write_u8(info.vm_version);
+                let packed = w.into_bytes();
+                if packed.len() <= out_r.len() {
+                    mem[out_r.start..out_r.start + packed.len()].copy_from_slice(&packed);
+                }
+                Ok(Some(u64::from(packed.len() as u32)))
+            }
+
+            // =================================================================
+            // 2. Authorization & Permission API
+            // =================================================================
+            "require_auth" => {
+                self.backend.require_auth(Name::from_raw(args[0]))?;
+                Ok(None)
+            }
+            "require_auth2" => {
+                self.backend
+                    .require_auth2(Name::from_raw(args[0]), Name::from_raw(args[1]))?;
+                Ok(None)
+            }
+            "has_auth" => Ok(Some(u64::from(
+                self.backend.has_auth(Name::from_raw(args[0])),
+            ))),
+            "require_recipient" => {
+                self.backend.require_recipient(Name::from_raw(args[0]))?;
+                Ok(None)
+            }
+            "is_account" => Ok(Some(u64::from(
+                self.backend.is_account(Name::from_raw(args[0])),
+            ))),
+            "check_transaction_authorization" => {
+                let trx_r =
+                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                let pub_r =
+                    GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+                let perm_r =
+                    GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+                let ok = self.backend.check_transaction_authorization(
+                    &mem[trx_r],
+                    &mem[pub_r],
+                    &mem[perm_r],
+                )?;
+                Ok(Some(u64::from(ok)))
+            }
+            "check_permission_authorization" => {
+                let account = Name::from_raw(args[0]);
+                let perm = Name::from_raw(args[1]);
+                let pub_r =
+                    GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+                let perm_r =
+                    GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+                let delay_us = args[6];
+                if delay_us > i64::MAX as u64 {
+                    return Err(HostError::Execution {
+                        reason: "provided delay is too large".to_owned(),
+                    });
+                }
+                let ok = self.backend.check_permission_authorization(
+                    account,
+                    perm,
+                    &mem[pub_r],
+                    &mem[perm_r],
+                    delay_us,
+                )?;
+                Ok(Some(u64::from(ok)))
+            }
+            "get_permission_last_used" => {
+                let ts = self
+                    .backend
+                    .get_permission_last_used(Name::from_raw(args[0]), Name::from_raw(args[1]))?;
+                Ok(Some(ts as u64))
+            }
+            "get_account_creation_time" => {
+                let ts = self
+                    .backend
+                    .get_account_creation_time(Name::from_raw(args[0]))?;
+                Ok(Some(ts as u64))
+            }
+
+            // =================================================================
+            // 3. Inline & Context-Free Transaction API
+            // =================================================================
+            "send_inline" => {
+                let act_r =
+                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                self.backend.send_inline(&mem[act_r])?;
+                Ok(None)
+            }
+            "send_context_free_inline" => {
+                let act_r =
+                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                self.backend.send_context_free_inline(&mem[act_r])?;
+                Ok(None)
+            }
+            "send_deferred" => {
+                // Spring transaction.cpp:26-30 & apply_context.cpp:419-423:
+                // 1) Validate legacy_ptr<uint128_t> sender_id & legacy_span<const char> data.
+                // 2) Unpack Transaction via fc::raw BEFORE checking DISABLE_DEFERRED_TRXS_STAGE_1.
+                // 3) If DISABLE_DEFERRED_TRXS_STAGE_1 is active, return cleanly as a no-op
+                //    (even inside a read-only transaction, matching Spring exact order).
+                let sid_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
+                let payer = Name::from_raw(args[1]);
+                let data_r =
+                    GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+                let replace_existing = (args[4] as u32) != 0;
+                let sender_id = u128::from_le_bytes(mem[sid_r].try_into().expect("16 bytes"));
+                let mut reader = FcReader::new(&mem[data_r.clone()]);
+                let _trx =
+                    Transaction::fc_decode(&mut reader).map_err(|e| HostError::Execution {
+                        reason: format!("send_deferred failed to unpack transaction: {e}"),
+                    })?;
+                if self
+                    .backend
+                    .is_feature_activated(&DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST)
+                {
+                    return Ok(None);
+                }
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "send_deferred",
+                    });
+                }
+                self.backend
+                    .send_deferred(sender_id, payer, &mem[data_r], replace_existing)?;
+                Ok(None)
+            }
+            "cancel_deferred" => {
+                // Spring transaction.cpp:32-34 & apply_context.cpp:625-629:
+                // Validate legacy_ptr<uint128_t>, return 0 (false) as no-op when
+                // DISABLE_DEFERRED_TRXS_STAGE_1 is activated.
+                let sid_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
+                let sender_id = u128::from_le_bytes(mem[sid_r].try_into().expect("16 bytes"));
+                if self
+                    .backend
+                    .is_feature_activated(&DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST)
+                {
+                    return Ok(Some(0));
+                }
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "cancel_deferred",
+                    });
+                }
+                let cancelled = self.backend.cancel_deferred(sender_id)?;
+                Ok(Some(u64::from(cancelled)))
+            }
+            "read_transaction" => {
+                let dst_r =
+                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                let packed = self.backend.packed_transaction_bytes()?;
+                if dst_r.is_empty() {
+                    return Ok(Some(u64::from(packed.len() as u32)));
+                }
+                let copy_len = dst_r.len().min(packed.len());
+                mem[dst_r.start..dst_r.start + copy_len].copy_from_slice(&packed[..copy_len]);
+                Ok(Some(u64::from(copy_len as u32)))
+            }
+            "transaction_size" => {
+                let packed = self.backend.packed_transaction_bytes()?;
+                Ok(Some(u64::from(packed.len() as u32)))
+            }
+            "expiration" => Ok(Some(u64::from(self.backend.transaction_expiration_sec()?))),
+            "tapos_block_num" => Ok(Some(u64::from(self.backend.tapos_block_num()?))),
+            "tapos_block_prefix" => Ok(Some(u64::from(self.backend.tapos_block_prefix()?))),
+            "get_action" => {
+                let action_type = args[0] as u32;
+                let index = args[1] as u32;
+                let dst_r =
+                    GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+                match self.backend.get_action_bytes(action_type, index)? {
+                    None => Ok(Some(u64::from((-1i32) as u32))),
+                    Some(packed) => {
+                        if packed.len() <= dst_r.len() {
+                            mem[dst_r.start..dst_r.start + packed.len()].copy_from_slice(&packed);
+                        }
+                        Ok(Some(u64::from(packed.len() as u32)))
+                    }
+                }
+            }
+            "get_context_free_data" => {
+                let index = args[0] as u32;
+                let dst_r =
+                    GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
+                match self.backend.get_context_free_data(index)? {
+                    None => Ok(Some(u64::from((-1i32) as u32))),
+                    Some(blob) => {
+                        if dst_r.is_empty() {
+                            return Ok(Some(u64::from(blob.len() as u32)));
+                        }
+                        let copy_len = dst_r.len().min(blob.len());
+                        mem[dst_r.start..dst_r.start + copy_len].copy_from_slice(&blob[..copy_len]);
+                        Ok(Some(u64::from(copy_len as u32)))
+                    }
+                }
+            }
+
+            // =================================================================
+            // 4. Context-Free System API (`cf_system.cpp`)
+            // =================================================================
+            "abort" => Err(HostError::AbortCalled),
+            "eosio_assert" => {
+                let cond = (args[0] as u32) != 0;
+                // Argument marshaling validates the C-string BEFORE checking `cond` (`common.hpp:106`).
+                let cstr = GuardPageSemantics::validate_cstr(
+                    mem,
+                    view.has_memory_section,
+                    args[1] as u32,
+                )?;
+                if !cond {
+                    let truncated = &cstr[..cstr.len().min(MAX_ASSERT_MESSAGE)];
+                    return Err(HostError::AssertionFailed {
+                        message: String::from_utf8_lossy(truncated).into_owned(),
+                    });
+                }
+                Ok(None)
+            }
+            "eosio_assert_message" => {
+                let cond = (args[0] as u32) != 0;
+                let msg_r =
+                    GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
+                if !cond {
+                    let raw = &mem[msg_r];
+                    let truncated = &raw[..raw.len().min(MAX_ASSERT_MESSAGE)];
+                    return Err(HostError::AssertionFailed {
+                        message: String::from_utf8_lossy(truncated).into_owned(),
+                    });
+                }
+                Ok(None)
+            }
+            "eosio_assert_code" => {
+                let cond = (args[0] as u32) != 0;
+                if !cond {
+                    return Err(HostError::AssertionCode { code: args[1] });
+                }
+                Ok(None)
+            }
+            "eosio_exit" => {
+                let code = args[0] as i32;
+                self.exit_code = Some(code);
+                Err(HostError::Execution {
+                    reason: format!("eosio_exit({code})"),
+                })
+            }
+
+            // =================================================================
+            // 5. Console API (11/11 — `console.cpp`)
+            // =================================================================
+            "prints" => {
+                let cstr = GuardPageSemantics::validate_cstr(
+                    mem,
+                    view.has_memory_section,
+                    args[0] as u32,
+                )?;
+                if self.backend.contracts_console() {
+                    let s = String::from_utf8_lossy(cstr).into_owned();
+                    self.backend.console_append(&s);
+                }
+                Ok(None)
+            }
+            "prints_l" => {
+                let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                if self.backend.contracts_console() {
+                    let s = String::from_utf8_lossy(&mem[r]).into_owned();
+                    self.backend.console_append(&s);
+                }
+                Ok(None)
+            }
+            "printi" => {
+                if self.backend.contracts_console() {
+                    self.backend.console_append(&(args[0] as i64).to_string());
+                }
+                Ok(None)
+            }
+            "printui" => {
+                if self.backend.contracts_console() {
+                    self.backend.console_append(&args[0].to_string());
+                }
+                Ok(None)
+            }
+            "printi128" => {
+                let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
+                if self.backend.contracts_console() {
+                    let v = i128::from_le_bytes(mem[r].try_into().expect("16 bytes"));
+                    self.backend.console_append(&v.to_string());
+                }
+                Ok(None)
+            }
+            "printui128" => {
+                let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
+                if self.backend.contracts_console() {
+                    let v = u128::from_le_bytes(mem[r].try_into().expect("16 bytes"));
+                    self.backend.console_append(&v.to_string());
+                }
+                Ok(None)
+            }
+            "printsf" => {
+                if self.backend.contracts_console() {
+                    let v = f32::from_bits(F32Bits(args[0] as u32).0);
+                    self.backend.console_append(&format!("{v:.6e}"));
+                }
+                Ok(None)
+            }
+            "printdf" => {
+                if self.backend.contracts_console() {
+                    let v = f64::from_bits(F64Bits(args[0]).0);
+                    self.backend.console_append(&format!("{v:.15e}"));
+                }
+                Ok(None)
+            }
+            "printqf" => {
+                let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
+                if self.backend.contracts_console() {
+                    let lo = u64::from_le_bytes(mem[r.start..r.start + 8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(mem[r.start + 8..r.end].try_into().unwrap());
+                    let approx = f64::from_bits(f128_to_f64(F128Bits([lo, hi])).0);
+                    self.backend.console_append(&format!("{approx:.15e}"));
+                }
+                Ok(None)
+            }
+            "printn" => {
+                if self.backend.contracts_console() {
+                    self.backend
+                        .console_append(&Name::from_raw(args[0]).to_string());
+                }
+                Ok(None)
+            }
+            "printhex" => {
+                let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                if self.backend.contracts_console() {
+                    self.backend.console_append(&hex::encode(&mem[r]));
+                }
+                Ok(None)
+            }
+
+            // =================================================================
+            // 6. Memory API (4/4 — `memory.cpp` + `common.hpp`)
+            // =================================================================
+            "memcpy" => {
+                let dst = args[0] as u32;
+                let src = args[1] as u32;
+                let len = args[2] as u32;
+                let (dst_r, src_r) = GuardPageSemantics::validate_memcpy(view, dst, src, len)?;
+                if !src_r.is_empty() {
+                    mem.copy_within(src_r, dst_r.start);
+                }
+                Ok(Some(u64::from(dst)))
+            }
+            "memmove" => {
+                let dst = args[0] as u32;
+                let src = args[1] as u32;
+                let len = args[2] as u32;
+                let (dst_r, src_r) = GuardPageSemantics::validate_memmove(view, dst, src, len)?;
+                if !src_r.is_empty() {
+                    mem.copy_within(src_r, dst_r.start);
+                }
+                Ok(Some(u64::from(dst)))
+            }
+            "memcmp" => {
+                let lhs = args[0] as u32;
+                let rhs = args[1] as u32;
+                let len = args[2] as u32;
+                let (lhs_r, rhs_r) = GuardPageSemantics::validate_memcmp(view, lhs, rhs, len)?;
+                let cmp: i32 = match mem[lhs_r].cmp(&mem[rhs_r]) {
+                    core::cmp::Ordering::Less => -1,
+                    core::cmp::Ordering::Equal => 0,
+                    core::cmp::Ordering::Greater => 1,
+                };
+                Ok(Some(u64::from(cmp as u32)))
+            }
+            "memset" => {
+                let dst = args[0] as u32;
+                let val = args[1] as u8;
+                let len = args[2] as u32;
+                let dst_r = GuardPageSemantics::validate_memset(view, dst, len)?;
+                mem[dst_r].fill(val);
+                Ok(Some(u64::from(dst)))
+            }
+
+            // =================================================================
+            // 7. Privileged & Producer APIs (`privileged.cpp` & `producer.cpp`)
+            // =================================================================
+            "is_feature_active" => Ok(Some(0)),
+            "activate_feature" => Err(HostError::Execution {
+                reason: "Unsupported Hardfork Detected".to_owned(),
+            }),
+            "preactivate_feature" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "preactivate_feature",
+                    });
+                }
+                let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 32)?;
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&mem[r]);
+                self.backend.preactivate_feature(&Checksum256(arr))?;
+                Ok(None)
+            }
+            "is_privileged" => Ok(Some(u64::from(
+                self.backend.is_privileged(Name::from_raw(args[0]))?,
+            ))),
+            "set_privileged" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "set_privileged",
+                    });
+                }
+                self.backend
+                    .set_privileged(Name::from_raw(args[0]), (args[1] as u32) != 0)?;
+                Ok(None)
+            }
+            "set_resource_limits" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "set_resource_limits",
+                    });
+                }
+                let ram = args[1] as i64;
+                let net = args[2] as i64;
+                let cpu = args[3] as i64;
+                if ram < -1 || net < -1 || cpu < -1 {
+                    return Err(HostError::Execution {
+                        reason: "invalid value for resource limit expected [-1, INT64_MAX]"
+                            .to_owned(),
+                    });
+                }
+                self.backend
+                    .set_resource_limits(Name::from_raw(args[0]), ram, net, cpu)?;
+                Ok(None)
+            }
+            "get_resource_limits" => {
+                let ram_r = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
+                let net_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 8)?;
+                let cpu_r = GuardPageSemantics::validate_legacy_ptr(view, args[3] as u32, 8)?;
+                let (ram, net, cpu) = self.backend.get_resource_limits(Name::from_raw(args[0]))?;
+                mem[ram_r].copy_from_slice(&ram.to_le_bytes());
+                mem[net_r].copy_from_slice(&net.to_le_bytes());
+                mem[cpu_r].copy_from_slice(&cpu.to_le_bytes());
+                Ok(None)
+            }
+            "get_active_producers" => {
+                let dst_r =
+                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                let prods = self.backend.get_active_producers()?;
+                let total_bytes = prods.len() * 8;
+                if dst_r.is_empty() {
+                    return Ok(Some(u64::from(total_bytes as u32)));
+                }
+                let mut raw = Vec::with_capacity(total_bytes);
+                for p in prods {
+                    raw.extend_from_slice(&p.as_u64().to_le_bytes());
+                }
+                let copy_len = dst_r.len().min(raw.len());
+                mem[dst_r.start..dst_r.start + copy_len].copy_from_slice(&raw[..copy_len]);
+                Ok(Some(u64::from(copy_len as u32)))
+            }
+            "set_proposed_producers" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "set_proposed_producers",
+                    });
+                }
+                let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                let ver = self.backend.set_proposed_producers(&mem[r])?;
+                Ok(Some(ver as u64))
+            }
+            "set_proposed_producers_ex" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "set_proposed_producers_ex",
+                    });
+                }
+                let fmt = args[0];
+                let r = GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
+                let ver = self.backend.set_proposed_producers_ex(fmt, &mem[r])?;
+                Ok(Some(ver as u64))
+            }
+            "set_finalizers" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "set_finalizers",
+                    });
+                }
+                let fmt = args[0];
+                let r = GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
+                self.backend.set_finalizers(fmt, &mem[r])?;
+                Ok(None)
+            }
+            "get_blockchain_parameters_packed" => {
+                let dst_r =
+                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                let packed = self.backend.get_blockchain_parameters_packed()?;
+                if dst_r.is_empty() {
+                    return Ok(Some(u64::from(packed.len() as u32)));
+                }
+                if packed.len() <= dst_r.len() {
+                    mem[dst_r.start..dst_r.start + packed.len()].copy_from_slice(&packed);
+                    return Ok(Some(u64::from(packed.len() as u32)));
+                }
+                Ok(Some(0))
+            }
+            "set_blockchain_parameters_packed" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "set_blockchain_parameters_packed",
+                    });
+                }
+                let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                self.backend.set_blockchain_parameters_packed(&mem[r])?;
+                Ok(None)
+            }
+            "get_parameters_packed" => {
+                // Spring privileged.cpp:237-255 (BLOCKCHAIN_PARAMETERS)
+                let ids_r =
+                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                let out_r =
+                    GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+                check_no_aliasing(&[&ids_r, &out_r])?;
+                let packed = self.backend.get_parameters_packed(&mem[ids_r])?;
+                if out_r.is_empty() {
+                    return Ok(Some(u64::from(packed.len() as u32)));
+                }
+                if packed.len() > out_r.len() {
+                    return Err(HostError::Execution {
+                        reason: format!(
+                            "get_parameters_packed: buffer size is smaller than {}",
+                            packed.len()
+                        ),
+                    });
+                }
+                mem[out_r.start..out_r.start + packed.len()].copy_from_slice(&packed);
+                Ok(Some(u64::from(packed.len() as u32)))
+            }
+            "set_parameters_packed" => {
+                // Spring privileged.cpp:257-271 (BLOCKCHAIN_PARAMETERS)
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "set_parameters_packed",
+                    });
+                }
+                let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                self.backend.set_parameters_packed(&mem[r])?;
+                Ok(None)
+            }
+            "get_wasm_parameters_packed" => {
+                let dst_r =
+                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                let max_ver = args[2] as u32;
+                let packed = self.backend.get_wasm_parameters_packed(max_ver)?;
+                if !dst_r.is_empty() && packed.len() <= dst_r.len() {
+                    mem[dst_r.start..dst_r.start + packed.len()].copy_from_slice(&packed);
+                }
+                Ok(Some(u64::from(packed.len() as u32)))
+            }
+            "set_wasm_parameters_packed" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "set_wasm_parameters_packed",
+                    });
+                }
+                let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                self.backend.set_wasm_parameters_packed(&mem[r])?;
+                Ok(None)
+            }
+
+            // =================================================================
+            // 8. Database Primary i64 API (10/10 — `database.cpp:8-37`)
+            // =================================================================
+            "db_store_i64" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation { op: "db_store_i64" });
+                }
+                let scope = Name::from_raw(args[0]);
+                let table = Name::from_raw(args[1]);
+                let payer = Name::from_raw(args[2]);
+                let id = args[3];
+                let buf_r =
+                    GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+                if payer == Name::EMPTY {
+                    return Err(HostError::Database {
+                        reason: "must specify a valid account to pay for new record".to_owned(),
+                    });
+                }
+                let itr = self
+                    .backend
+                    .db_store_i64(scope, table, payer, id, &mem[buf_r])?;
+                Ok(Some(u64::from(itr as u32)))
+            }
+            "db_update_i64" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "db_update_i64",
+                    });
+                }
+                let itr = args[0] as i32;
+                let payer = Name::from_raw(args[1]);
+                let buf_r =
+                    GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+                self.backend.db_update_i64(itr, payer, &mem[buf_r])?;
+                Ok(None)
+            }
+            "db_remove_i64" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "db_remove_i64",
+                    });
+                }
+                self.backend.db_remove_i64(args[0] as i32)?;
+                Ok(None)
+            }
+            "db_get_i64" => {
+                let itr = args[0] as i32;
+                let buf_r =
+                    GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
+                let data = self.backend.db_get_i64(itr)?;
+                if buf_r.is_empty() {
+                    return Ok(Some(u64::from(data.len() as u32)));
+                }
+                let copy_len = buf_r.len().min(data.len());
+                mem[buf_r.start..buf_r.start + copy_len].copy_from_slice(&data[..copy_len]);
+                Ok(Some(u64::from(copy_len as u32)))
+            }
+            "db_next_i64" => {
+                let itr = args[0] as i32;
+                let pk_r = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
+                let (next_itr, pk) = self.backend.db_next_i64(itr)?;
+                if let Some(primary) = pk {
+                    mem[pk_r].copy_from_slice(&primary.to_le_bytes());
+                }
+                Ok(Some(u64::from(next_itr as u32)))
+            }
+            "db_previous_i64" => {
+                let itr = args[0] as i32;
+                let pk_r = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
+                let (prev_itr, pk) = self.backend.db_previous_i64(itr)?;
+                if let Some(primary) = pk {
+                    mem[pk_r].copy_from_slice(&primary.to_le_bytes());
+                }
+                Ok(Some(u64::from(prev_itr as u32)))
+            }
+            "db_find_i64" => {
+                let itr = self.backend.db_find_i64(
+                    Name::from_raw(args[0]),
+                    Name::from_raw(args[1]),
+                    Name::from_raw(args[2]),
+                    args[3],
+                )?;
+                Ok(Some(u64::from(itr as u32)))
+            }
+            "db_lowerbound_i64" => {
+                let itr = self.backend.db_lowerbound_i64(
+                    Name::from_raw(args[0]),
+                    Name::from_raw(args[1]),
+                    Name::from_raw(args[2]),
+                    args[3],
+                )?;
+                Ok(Some(u64::from(itr as u32)))
+            }
+            "db_upperbound_i64" => {
+                let itr = self.backend.db_upperbound_i64(
+                    Name::from_raw(args[0]),
+                    Name::from_raw(args[1]),
+                    Name::from_raw(args[2]),
+                    args[3],
+                )?;
+                Ok(Some(u64::from(itr as u32)))
+            }
+            "db_end_i64" => {
+                let itr = self.backend.db_end_i64(
+                    Name::from_raw(args[0]),
+                    Name::from_raw(args[1]),
+                    Name::from_raw(args[2]),
+                )?;
+                Ok(Some(u64::from(itr as u32)))
+            }
+
+            // =================================================================
+            // 9. Database Secondary Indexes (50/50 — `database.cpp:42-263`)
+            // =================================================================
+            s if s.starts_with("db_idx") => self.dispatch_secondary_db(s, args, mem, view),
+
+            // =================================================================
+            // 10. Explicit rejection for all unimplemented intrinsics
+            // =================================================================
+            _ => Err(HostError::UnimplementedIntrinsic { name: meta.name }),
+        }
+    }
+
+    fn dispatch_secondary_db(
+        &mut self,
+        symbol: &str,
+        args: &[u64],
+        mem: &mut [u8],
+        view: LinearMemoryView,
+    ) -> Result<Option<u64>, HostError> {
+        let (kind, op) = if let Some(op) = symbol.strip_prefix("db_idx64_") {
+            (DbSecondaryKind::Idx64, op)
+        } else if let Some(op) = symbol.strip_prefix("db_idx128_") {
+            (DbSecondaryKind::Idx128, op)
+        } else if let Some(op) = symbol.strip_prefix("db_idx256_") {
+            (DbSecondaryKind::Idx256, op)
+        } else if let Some(op) = symbol.strip_prefix("db_idx_double_") {
+            (DbSecondaryKind::IdxDouble, op)
+        } else if let Some(op) = symbol.strip_prefix("db_idx_long_double_") {
+            (DbSecondaryKind::IdxLongDouble, op)
+        } else {
+            return Err(HostError::UnknownIntrinsic {
+                symbol: symbol.to_owned(),
+            });
+        };
+
+        let is_span256 = kind == DbSecondaryKind::Idx256;
+
+        match op {
+            "store" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation { op: "db_idx_store" });
+                }
+                let scope = Name::from_raw(args[0]);
+                let table = Name::from_raw(args[1]);
+                let payer = Name::from_raw(args[2]);
+                let id = args[3];
+                let key = if is_span256 {
+                    read_idx256_span(mem, view, args[4] as u32, args[5] as u32)?
+                } else {
+                    read_sec_ptr(kind, mem, view, args[4] as u32)?
+                };
+                check_sec_not_nan(key)?;
+                if payer == Name::EMPTY {
+                    return Err(HostError::Database {
+                        reason: "must specify a valid account to pay for new record".to_owned(),
+                    });
+                }
+                let itr = self.backend.db_sec_store(scope, table, payer, id, key)?;
+                Ok(Some(u64::from(itr as u32)))
+            }
+            "update" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "db_idx_update",
+                    });
+                }
+                let itr = args[0] as i32;
+                let payer = Name::from_raw(args[1]);
+                let key = if is_span256 {
+                    read_idx256_span(mem, view, args[2] as u32, args[3] as u32)?
+                } else {
+                    read_sec_ptr(kind, mem, view, args[2] as u32)?
+                };
+                check_sec_not_nan(key)?;
+                self.backend.db_sec_update(kind, itr, payer, key)?;
+                Ok(None)
+            }
+            "remove" => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "db_idx_remove",
+                    });
+                }
+                self.backend.db_sec_remove(kind, args[0] as i32)?;
+                Ok(None)
+            }
+            "find_secondary" => {
+                let code = Name::from_raw(args[0]);
+                let scope = Name::from_raw(args[1]);
+                let table = Name::from_raw(args[2]);
+                let (key, pk_ptr) = if is_span256 {
+                    (
+                        read_idx256_span(mem, view, args[3] as u32, args[4] as u32)?,
+                        args[5] as u32,
+                    )
+                } else {
+                    (
+                        read_sec_ptr(kind, mem, view, args[3] as u32)?,
+                        args[4] as u32,
+                    )
+                };
+                let pk_r = GuardPageSemantics::validate_legacy_ptr(view, pk_ptr, 8)?;
+                check_sec_not_nan(key)?;
+                let (itr, primary) = self
+                    .backend
+                    .db_sec_find_secondary(code, scope, table, key)?;
+                if let Some(pk) = primary {
+                    mem[pk_r].copy_from_slice(&pk.to_le_bytes());
+                }
+                Ok(Some(u64::from(itr as u32)))
+            }
+            "find_primary" => {
+                let code = Name::from_raw(args[0]);
+                let scope = Name::from_raw(args[1]);
+                let table = Name::from_raw(args[2]);
+                let (sec_r, primary) = if is_span256 {
+                    (
+                        validate_idx256_span(view, args[3] as u32, args[4] as u32)?,
+                        args[5],
+                    )
+                } else {
+                    (validate_sec_ptr(kind, view, args[3] as u32)?, args[4])
+                };
+                let (itr, found_sec) = self
+                    .backend
+                    .db_sec_find_primary(kind, code, scope, table, primary)?;
+                if let Some(sk) = found_sec {
+                    write_sec_bytes(&mut mem[sec_r], sk);
+                }
+                Ok(Some(u64::from(itr as u32)))
+            }
+            "lowerbound" | "upperbound" => {
+                let code = Name::from_raw(args[0]);
+                let scope = Name::from_raw(args[1]);
+                let table = Name::from_raw(args[2]);
+                let (sec_r, key, pk_ptr) = if is_span256 {
+                    let r = validate_idx256_span(view, args[3] as u32, args[4] as u32)?;
+                    let k = decode_sec_bytes(kind, &mem[r.clone()]);
+                    (r, k, args[5] as u32)
+                } else {
+                    let r = validate_sec_ptr(kind, view, args[3] as u32)?;
+                    let k = decode_sec_bytes(kind, &mem[r.clone()]);
+                    (r, k, args[4] as u32)
+                };
+                let pk_r = GuardPageSemantics::validate_legacy_ptr(view, pk_ptr, 8)?;
+                check_sec_not_nan(key)?;
+                let (itr, found) = if op == "lowerbound" {
+                    self.backend.db_sec_lowerbound(code, scope, table, key)?
+                } else {
+                    self.backend.db_sec_upperbound(code, scope, table, key)?
+                };
+                if let Some((pk, found_sec)) = found {
+                    mem[pk_r].copy_from_slice(&pk.to_le_bytes());
+                    write_sec_bytes(&mut mem[sec_r], found_sec);
+                }
+                Ok(Some(u64::from(itr as u32)))
+            }
+            "end" => {
+                let itr = self.backend.db_sec_end(
+                    kind,
+                    Name::from_raw(args[0]),
+                    Name::from_raw(args[1]),
+                    Name::from_raw(args[2]),
+                )?;
+                Ok(Some(u64::from(itr as u32)))
+            }
+            "next" => {
+                let itr = args[0] as i32;
+                let pk_r = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
+                let (next_itr, pk) = self.backend.db_sec_next(kind, itr)?;
+                if let Some(primary) = pk {
+                    mem[pk_r].copy_from_slice(&primary.to_le_bytes());
+                }
+                Ok(Some(u64::from(next_itr as u32)))
+            }
+            "previous" => {
+                let itr = args[0] as i32;
+                let pk_r = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
+                let (prev_itr, pk) = self.backend.db_sec_previous(kind, itr)?;
+                if let Some(primary) = pk {
+                    mem[pk_r].copy_from_slice(&primary.to_le_bytes());
+                }
+                Ok(Some(u64::from(prev_itr as u32)))
+            }
+            _ => Err(HostError::UnknownIntrinsic {
+                symbol: symbol.to_owned(),
+            }),
+        }
+    }
+}
+
+impl<B: HostBackend> HostContext for HostRuntime<B> {
+    fn receiver(&self) -> Name {
+        self.backend.receiver()
+    }
+
+    fn check_deadline(&self) -> Result<(), TrapKind> {
+        self.backend.check_deadline()
+    }
+
+    fn call_host(
+        &mut self,
+        symbol: &str,
+        args: &[u64],
+        linear_memory: &mut [u8],
+    ) -> Result<Option<u64>, TrapKind> {
+        self.dispatch(symbol, args, Some(linear_memory))
+            .map_err(TrapKind::from)
+    }
+
+    fn call_host_with_memory(
+        &mut self,
+        symbol: &str,
+        args: &[u64],
+        linear_memory: Option<&mut [u8]>,
+    ) -> Result<Option<u64>, TrapKind> {
+        self.dispatch(symbol, args, linear_memory)
+            .map_err(TrapKind::from)
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        self.exit_code
+    }
+}
+
+fn sec_byte_len(kind: DbSecondaryKind) -> u32 {
+    match kind {
+        DbSecondaryKind::Idx64 | DbSecondaryKind::IdxDouble => 8,
+        DbSecondaryKind::Idx128 | DbSecondaryKind::IdxLongDouble => 16,
+        DbSecondaryKind::Idx256 => 32,
+    }
+}
+
+fn validate_sec_ptr(
+    kind: DbSecondaryKind,
+    view: LinearMemoryView,
+    ptr: u32,
+) -> Result<core::ops::Range<usize>, HostError> {
+    Ok(GuardPageSemantics::validate_legacy_ptr(
+        view,
+        ptr,
+        sec_byte_len(kind),
+    )?)
+}
+
+fn validate_idx256_span(
+    view: LinearMemoryView,
+    ptr: u32,
+    data_len: u32,
+) -> Result<core::ops::Range<usize>, HostError> {
+    // Spring database.cpp:123-128: `legacy_span<uint128_t>` validated first, then assert `size == 2`.
+    let range = GuardPageSemantics::validate_span(view, ptr, data_len, 16)?;
+    if data_len != 2 {
+        return Err(HostError::Database {
+            reason: format!(
+                "invalid size of secondary key array for idx256: given {data_len} expected 2"
+            ),
+        });
+    }
+    Ok(range)
+}
+
+fn decode_sec_bytes(kind: DbSecondaryKind, bytes: &[u8]) -> DbSecondaryKey {
+    match kind {
+        DbSecondaryKind::Idx64 => {
+            DbSecondaryKey::Idx64(u64::from_le_bytes(bytes[0..8].try_into().expect("8 bytes")))
+        }
+        DbSecondaryKind::Idx128 => DbSecondaryKey::Idx128(u128::from_le_bytes(
+            bytes[0..16].try_into().expect("16 bytes"),
+        )),
+        DbSecondaryKind::Idx256 => DbSecondaryKey::Idx256([
+            u128::from_le_bytes(bytes[0..16].try_into().expect("16 bytes")),
+            u128::from_le_bytes(bytes[16..32].try_into().expect("16 bytes")),
+        ]),
+        DbSecondaryKind::IdxDouble => {
+            DbSecondaryKey::IdxDouble(u64::from_le_bytes(bytes[0..8].try_into().expect("8 bytes")))
+        }
+        DbSecondaryKind::IdxLongDouble => DbSecondaryKey::IdxLongDouble([
+            u64::from_le_bytes(bytes[0..8].try_into().expect("8 bytes")),
+            u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes")),
+        ]),
+    }
+}
+
+fn write_sec_bytes(dst: &mut [u8], key: DbSecondaryKey) {
+    match key {
+        DbSecondaryKey::Idx64(v) => dst[0..8].copy_from_slice(&v.to_le_bytes()),
+        DbSecondaryKey::Idx128(v) => dst[0..16].copy_from_slice(&v.to_le_bytes()),
+        DbSecondaryKey::Idx256([lo, hi]) => {
+            dst[0..16].copy_from_slice(&lo.to_le_bytes());
+            dst[16..32].copy_from_slice(&hi.to_le_bytes());
+        }
+        DbSecondaryKey::IdxDouble(bits) => dst[0..8].copy_from_slice(&bits.to_le_bytes()),
+        DbSecondaryKey::IdxLongDouble([lo, hi]) => {
+            dst[0..8].copy_from_slice(&lo.to_le_bytes());
+            dst[8..16].copy_from_slice(&hi.to_le_bytes());
+        }
+    }
+}
+
+fn read_sec_ptr(
+    kind: DbSecondaryKind,
+    mem: &[u8],
+    view: LinearMemoryView,
+    ptr: u32,
+) -> Result<DbSecondaryKey, HostError> {
+    let r = validate_sec_ptr(kind, view, ptr)?;
+    Ok(decode_sec_bytes(kind, &mem[r]))
+}
+
+fn read_idx256_span(
+    mem: &[u8],
+    view: LinearMemoryView,
+    ptr: u32,
+    data_len: u32,
+) -> Result<DbSecondaryKey, HostError> {
+    let r = validate_idx256_span(view, ptr, data_len)?;
+    Ok(decode_sec_bytes(DbSecondaryKind::Idx256, &mem[r]))
+}
+
+fn check_sec_not_nan(key: DbSecondaryKey) -> Result<(), HostError> {
+    if key.is_nan() {
+        return Err(HostError::Database {
+            reason: "NaN is not permitted as a floating-point secondary index key".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use core::str::FromStr;
+
+    use antelope_crypto::sign_k1_compact;
+    use antelope_primitives::WireSignature;
+
+    use super::*;
+    use crate::backend::InMemoryHostBackend;
+
+    #[test]
+    fn memory_ops_and_guard_page_edge_cases() {
+        let mut rt = HostRuntime::new(InMemoryHostBackend::new(Name::from_str("alice").unwrap()));
+        let mut mem = vec![0u8; 65_536];
+        mem[10..15].copy_from_slice(b"hello");
+
+        // memcpy non-overlapping succeeds and returns dst
+        let ret = rt.dispatch("memcpy", &[20, 10, 5], Some(&mut mem)).unwrap();
+        assert_eq!(ret, Some(20));
+        assert_eq!(&mem[20..25], b"hello");
+
+        // memcpy overlapping rejects
+        let err = rt
+            .dispatch("memcpy", &[12, 10, 5], Some(&mut mem))
+            .unwrap_err();
+        assert!(matches!(err, HostError::Pointer(_)));
+
+        // memmove overlapping succeeds
+        rt.dispatch("memmove", &[12, 10, 5], Some(&mut mem))
+            .unwrap();
+        assert_eq!(&mem[12..17], b"hello");
+
+        // memcmp at end with len=0 succeeds; memcpy/memset at end with len=0 trap!
+        assert_eq!(
+            rt.dispatch("memcmp", &[65_536, 65_536, 0], Some(&mut mem))
+                .unwrap(),
+            Some(0)
+        );
+        assert!(
+            rt.dispatch("memcpy", &[65_536, 0, 0], Some(&mut mem))
+                .is_err()
+        );
+        assert!(
+            rt.dispatch("memset", &[65_536, 0, 0], Some(&mut mem))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn compiler_builtins_i128_and_f128_match_spring() {
+        let mut rt = HostRuntime::new(InMemoryHostBackend::new(Name::from_str("alice").unwrap()));
+        let mut mem = vec![0u8; 4096];
+
+        // __divti3(i128::MIN, -1) returns i128::MIN without trapping (compiler_builtins.cpp:49-52)
+        let min_u = i128::MIN as u128;
+        let neg1_u = (-1i128) as u128;
+        rt.dispatch(
+            "__divti3",
+            &[
+                64,
+                min_u as u64,
+                (min_u >> 64) as u64,
+                neg1_u as u64,
+                (neg1_u >> 64) as u64,
+            ],
+            Some(&mut mem),
+        )
+        .unwrap();
+        assert_eq!(
+            i128::from_le_bytes(mem[64..80].try_into().unwrap()),
+            i128::MIN
+        );
+
+        // __modti3(i128::MIN, -1) returns 0
+        rt.dispatch(
+            "__modti3",
+            &[
+                64,
+                min_u as u64,
+                (min_u >> 64) as u64,
+                neg1_u as u64,
+                (neg1_u >> 64) as u64,
+            ],
+            Some(&mut mem),
+        )
+        .unwrap();
+        assert_eq!(i128::from_le_bytes(mem[64..80].try_into().unwrap()), 0);
+
+        // __addtf3(1.0, 2.0) == 3.0 -> __fixtfsi == 3
+        let one = F128Bits([0, 0x3FFF_0000_0000_0000]);
+        let two = F128Bits([0, 0x4000_0000_0000_0000]);
+        rt.dispatch(
+            "__addtf3",
+            &[128, one.lo(), one.hi(), two.lo(), two.hi()],
+            Some(&mut mem),
+        )
+        .unwrap();
+        let lo = u64::from_le_bytes(mem[128..136].try_into().unwrap());
+        let hi = u64::from_le_bytes(mem[136..144].try_into().unwrap());
+        let as_i32 = rt.dispatch("__fixtfsi", &[lo, hi], Some(&mut mem)).unwrap();
+        assert_eq!(as_i32, Some(3));
+    }
+
+    #[test]
+    fn crypto_hashes_and_recover_key_work_end_to_end() {
+        let mut rt = HostRuntime::new(InMemoryHostBackend::new(Name::from_str("alice").unwrap()));
+        let mut mem = vec![0u8; 4096];
+        mem[0..3].copy_from_slice(b"abc");
+
+        // SHA-1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
+        rt.dispatch("sha1", &[0, 3, 64], Some(&mut mem)).unwrap();
+        assert_eq!(
+            hex::encode(&mem[64..84]),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        rt.dispatch("assert_sha1", &[0, 3, 64], Some(&mut mem))
+            .unwrap();
+
+        // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+        rt.dispatch("sha256", &[0, 3, 128], Some(&mut mem)).unwrap();
+        assert_eq!(
+            hex::encode(&mem[128..160]),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        rt.dispatch("assert_sha256", &[0, 3, 128], Some(&mut mem))
+            .unwrap();
+
+        // RIPEMD-160("abc") = 8eb208f7e05d987a9b044a8e98c6b087f15a0bfc
+        rt.dispatch("ripemd160", &[0, 3, 200], Some(&mut mem))
+            .unwrap();
+        assert_eq!(
+            hex::encode(&mem[200..220]),
+            "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
+        );
+        rt.dispatch("assert_ripemd160", &[0, 3, 200], Some(&mut mem))
+            .unwrap();
+
+        // recover_key + assert_recover_key
+        let priv_key = [0x11u8; 32];
+        let digest = Checksum256(mem[128..160].try_into().unwrap());
+        let compact_sig = sign_k1_compact(&priv_key, &digest).unwrap();
+        let mut w = FcWriter::new();
+        WireSignature::K1(compact_sig).fc_encode(&mut w).unwrap();
+        let packed_sig = w.into_bytes();
+        mem[300..300 + packed_sig.len()].copy_from_slice(&packed_sig);
+
+        let pub_len = rt
+            .dispatch(
+                "recover_key",
+                &[128, 300, packed_sig.len() as u64, 400, 64],
+                Some(&mut mem),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(pub_len, 34); // 1-byte K1 tag + 33-byte compressed key
+        rt.dispatch(
+            "assert_recover_key",
+            &[128, 300, packed_sig.len() as u64, 400, pub_len],
+            Some(&mut mem),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn db_primary_and_secondary_plus_nan_rejection_and_unimplemented_error() {
+        let alice = Name::from_str("alice").unwrap();
+        let mut rt = HostRuntime::new(InMemoryHostBackend::new(alice));
+        let mut mem = vec![0u8; 4096];
+
+        // Nonexistent table returns -1
+        let end = rt
+            .dispatch(
+                "db_end_i64",
+                &[alice.as_u64(), alice.as_u64(), 1],
+                Some(&mut mem),
+            )
+            .unwrap()
+            .unwrap() as i32;
+        assert_eq!(end, -1);
+
+        // Store + get + next + previous
+        mem[100..104].copy_from_slice(b"val1");
+        let itr = rt
+            .dispatch(
+                "db_store_i64",
+                &[alice.as_u64(), 1, alice.as_u64(), 10, 100, 4],
+                Some(&mut mem),
+            )
+            .unwrap()
+            .unwrap() as i32;
+        assert_eq!(itr, 0);
+        let sz = rt
+            .dispatch("db_get_i64", &[itr as u32 as u64, 200, 0], Some(&mut mem))
+            .unwrap()
+            .unwrap();
+        assert_eq!(sz, 4);
+        let copied = rt
+            .dispatch("db_get_i64", &[itr as u32 as u64, 200, 16], Some(&mut mem))
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied, 4);
+        assert_eq!(&mem[200..204], b"val1");
+
+        // db_idx_double_store rejects NaN before hitting backend!
+        mem[300..308].copy_from_slice(&0x7FF8_0000_0000_0001u64.to_le_bytes());
+        let nan_err = rt
+            .dispatch(
+                "db_idx_double_store",
+                &[alice.as_u64(), 1, alice.as_u64(), 10, 300],
+                Some(&mut mem),
+            )
+            .unwrap_err();
+        assert!(matches!(nan_err, HostError::Database { .. }));
+
+        // Unimplemented defaulted backend method still returns UnimplementedIntrinsic (never silently succeeds)
+        let unimpl = rt.dispatch("expiration", &[], Some(&mut mem)).unwrap_err();
+        assert_eq!(
+            unimpl,
+            HostError::UnimplementedIntrinsic { name: "expiration" }
+        );
+
+        // eosio_exit sets exit_code
+        let _ = rt
+            .dispatch("eosio_exit", &[42], Some(&mut mem))
+            .unwrap_err();
+        assert_eq!(rt.exit_code(), Some(42));
+    }
+
+    #[test]
+    fn deferred_stage1_noop_and_crypto_bls_params_dispatch() {
+        let alice = Name::from_str("alice").unwrap();
+        let mut backend = InMemoryHostBackend::new(alice);
+        backend.privileged_receiver = true;
+        let mut rt = HostRuntime::new(backend);
+        let mut mem = vec![0u8; 8192];
+
+        // Pack a valid minimal Transaction
+        let mut tw = FcWriter::new();
+        Transaction::default().fc_encode(&mut tw).unwrap();
+        let valid_trx = tw.into_bytes();
+        mem[16..32].copy_from_slice(&42u128.to_le_bytes());
+        mem[64..64 + valid_trx.len()].copy_from_slice(&valid_trx);
+
+        // Before DISABLE_DEFERRED_TRXS_STAGE_1: send_deferred schedules and cancel_deferred returns 1
+        rt.dispatch(
+            "send_deferred",
+            &[16, alice.as_u64(), 64, valid_trx.len() as u64, 0],
+            Some(&mut mem),
+        )
+        .unwrap();
+        assert!(rt.backend().deferred_transactions.contains_key(&42));
+        let cancelled = rt
+            .dispatch("cancel_deferred", &[16], Some(&mut mem))
+            .unwrap();
+        assert_eq!(cancelled, Some(1));
+        assert!(rt.backend().deferred_transactions.is_empty());
+
+        // Activate DISABLE_DEFERRED_TRXS_STAGE_1: send_deferred becomes exact Spring no-op
+        // (even in read_only mode!) and cancel_deferred returns 0 without mutating state.
+        rt.backend_mut()
+            .activated_features
+            .insert(DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST);
+        rt.backend_mut().read_only = true;
+        rt.dispatch(
+            "send_deferred",
+            &[16, alice.as_u64(), 64, valid_trx.len() as u64, 0],
+            Some(&mut mem),
+        )
+        .unwrap();
+        assert!(rt.backend().deferred_transactions.is_empty());
+        assert_eq!(
+            rt.dispatch("cancel_deferred", &[16], Some(&mut mem))
+                .unwrap(),
+            Some(0)
+        );
+        // Malformed transaction STILL fails unpacking even when stage 1 is active!
+        mem[200..202].copy_from_slice(&[0xFF, 0xFF]);
+        assert!(
+            rt.dispatch(
+                "send_deferred",
+                &[16, alice.as_u64(), 200, 2, 0],
+                Some(&mut mem)
+            )
+            .is_err()
+        );
+        rt.backend_mut().read_only = false;
+
+        // sha3: NIST SHA3-256("abc") vs Keccak-256("abc") (keccak == 1 strictly!)
+        mem[300..303].copy_from_slice(b"abc");
+        rt.dispatch("sha3", &[300, 3, 400, 32, 0], Some(&mut mem))
+            .unwrap();
+        assert_eq!(
+            hex::encode(&mem[400..432]),
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+        rt.dispatch("sha3", &[300, 3, 400, 32, 1], Some(&mut mem))
+            .unwrap();
+        assert_eq!(
+            hex::encode(&mem[400..432]),
+            "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"
+        );
+        // keccak == 2 MUST behave as NIST SHA3-256 (Spring: `bool _keccak = keccak == 1`)!
+        rt.dispatch("sha3", &[300, 3, 400, 32, 2], Some(&mut mem))
+            .unwrap();
+        assert_eq!(
+            hex::encode(&mem[400..432]),
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+        // Aliasing spans rejected per core_precondition
+        assert!(
+            rt.dispatch("sha3", &[300, 3, 301, 32, 0], Some(&mut mem))
+                .is_err()
+        );
+
+        // blake2_f: Spring crypto_primitives_tests.cpp test2 (12 rounds, "abc", final=1)
+        let state = hex::decode("48c9bdf267e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d182e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b").unwrap();
+        let mut msg = [0u8; 128];
+        msg[0..3].copy_from_slice(b"abc");
+        let t0 = 3u64.to_le_bytes();
+        let t1 = 0u64.to_le_bytes();
+        mem[500..564].copy_from_slice(&state);
+        mem[600..728].copy_from_slice(&msg);
+        mem[800..808].copy_from_slice(&t0);
+        mem[816..824].copy_from_slice(&t1);
+        let rc = rt
+            .dispatch(
+                "blake2_f",
+                &[12, 500, 64, 600, 128, 800, 8, 816, 8, 1, 900, 64],
+                Some(&mut mem),
+            )
+            .unwrap();
+        assert_eq!(rc, Some(0));
+        assert_eq!(
+            hex::encode(&mem[900..964]),
+            "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+        );
+
+        // mod_exp: 3^(p-1) mod p == 1 (Spring crypto_primitives_tests.cpp test1)
+        let base = [3u8];
+        let exp = hex::decode("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2e")
+            .unwrap();
+        let modulus =
+            hex::decode("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f")
+                .unwrap();
+        mem[1000..1001].copy_from_slice(&base);
+        mem[1020..1052].copy_from_slice(&exp);
+        mem[1100..1132].copy_from_slice(&modulus);
+        let rc = rt
+            .dispatch(
+                "mod_exp",
+                &[1000, 1, 1020, 32, 1100, 32, 1200, 32],
+                Some(&mut mem),
+            )
+            .unwrap();
+        assert_eq!(rc, Some(0));
+        assert_eq!(
+            hex::encode(&mem[1200..1232]),
+            "0000000000000000000000000000000000000000000000000000000000000001"
+        );
+
+        // get_parameters_packed / set_parameters_packed / preactivate_feature
+        mem[1300..1304].copy_from_slice(&[1, 2, 3, 4]);
+        rt.dispatch("set_parameters_packed", &[1300, 4], Some(&mut mem))
+            .unwrap();
+        assert_eq!(
+            rt.dispatch("get_parameters_packed", &[1310, 0, 1320, 0], Some(&mut mem))
+                .unwrap(),
+            Some(4)
+        );
+        assert_eq!(
+            rt.dispatch("get_parameters_packed", &[1310, 0, 1320, 4], Some(&mut mem))
+                .unwrap(),
+            Some(4)
+        );
+        assert_eq!(&mem[1320..1324], &[1, 2, 3, 4]);
+        // Undersized non-zero buffer errors
+        assert!(
+            rt.dispatch("get_parameters_packed", &[1310, 0, 1320, 3], Some(&mut mem))
+                .is_err()
+        );
+
+        // preactivate_feature records feature and rejects duplicate
+        mem[1400..1432].fill(0xAB);
+        rt.dispatch("preactivate_feature", &[1400], Some(&mut mem))
+            .unwrap();
+        assert_eq!(rt.backend().preactivated_features.len(), 1);
+        assert!(
+            rt.dispatch("preactivate_feature", &[1400], Some(&mut mem))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn all_197_host_intrinsics_are_wired_with_zero_dispatch_fallbacks() {
+        use crate::registry::HOST_INTRINSICS;
+
+        let alice = Name::from_str("alice").unwrap();
+        let mut backend = InMemoryHostBackend::new(alice);
+        backend.privileged_receiver = true;
+        let mut rt = HostRuntime::new(backend);
+        let mut mem = vec![0u8; 4096];
+
+        // Distinct non-aliasing offsets for multi-span intrinsics
+        let args = [64u64, 0, 128, 0, 192, 0, 256, 0, 320, 0, 384, 0];
+        let mut missing_in_dispatch = Vec::new();
+        for item in &HOST_INTRINSICS {
+            let res = rt.dispatch(item.name, &args, Some(&mut mem));
+            // Only defaulted backend methods (auth/trx/secondary-non-idx64) may return
+            // UnimplementedIntrinsic — NEVER the 20 newly-wired crypto/BLS/deferred/params ops!
+            if let Err(HostError::UnimplementedIntrinsic { name }) = res {
+                let expected_backend_default = matches!(
+                    name,
+                    "check_transaction_authorization"
+                        | "check_permission_authorization"
+                        | "get_permission_last_used"
+                        | "get_account_creation_time"
+                        | "read_transaction"
+                        | "transaction_size"
+                        | "expiration"
+                        | "tapos_block_num"
+                        | "tapos_block_prefix"
+                        | "get_action"
+                        | "get_context_free_data"
+                        | "set_finalizers"
+                ) || name.starts_with("in_memory_sec_");
+                if !expected_backend_default {
+                    missing_in_dispatch.push(item.name);
+                }
+            }
+        }
+        assert!(
+            missing_in_dispatch.is_empty(),
+            "intrinsics still hitting dispatch fallback: {missing_in_dispatch:?}"
+        );
+    }
+}

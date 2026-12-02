@@ -4,8 +4,46 @@
 //! Layer 4 crate sitting above Layer 1 (`antelope-primitives`, `antelope-crypto`),
 //! Layer 2 (`antelope-state`, `antelope-snapshot`), and Layer 4 peer (`antelope-finality`).
 
+pub mod authority;
 pub mod controller;
+pub mod exec;
 pub mod features;
+pub mod host_adapter;
+pub mod native;
+pub mod state_adapter;
+pub mod trx;
 
+pub use authority::{
+    AuthCheckConfig, Authority, AuthorityChecker, EOSIO_ACCOUNT, PermissionLevelWeight,
+    PermissionLookup, PermissionRecord, WaitWeight, check_actions_authorization,
+    check_permission_authorization, lookup_linked_permission, lookup_minimum_permission,
+    permission_satisfies, recover_transaction_keys, well_known_name,
+};
 pub use controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
+pub use exec::{DetailedBlockOutcome, SavannaChainController};
 pub use features::{FeatureError, FeatureSet, ProtocolFeature, RESERVED_PRIVATE_FORK_FEATURE_ID};
+pub use host_adapter::{
+    ApplyActionParams, ApplyHostBackend, ApplyHostOutputs, MAX_FINALIZER_DESCRIPTION_SIZE,
+    MAX_FINALIZERS, state_wasm_config_to_frontend,
+};
+pub use native::{
+    NativeActionCtx, NativeDispatchOutcome, WasmValidatorFn, dispatch_native_action,
+    validate_authority,
+};
+pub use state_adapter::{
+    ACCOUNT_FLAG_PRIVILEGED, RATE_LIMITING_PRECISION, StatePermissionLookup, add_pending_ram_usage,
+    add_transaction_resource_usage, apply_blockchain_parameters_v0,
+    apply_protocol_feature_activations, chain_authority_to_state, compute_account_cpu_limit,
+    compute_account_net_limit, encode_blockchain_parameters_v0, is_account_privileged,
+    process_block_resource_usage, record_input_transaction, state_authority_to_chain,
+    state_pubkey_to_wire, update_elastic_limit, update_producers_authority, usage_accumulator_add,
+    usage_accumulator_average, validate_referenced_accounts, validate_transaction_cpu_net_limits,
+    validate_transaction_expiration, validate_transaction_tapos, verify_account_ram_usage,
+    wire_pubkey_to_state,
+};
+pub use trx::{
+    ActionTrace, NetBillingConfig, TRANSACTION_ID_NET_USAGE, TransactionTrace,
+    build_onblock_transaction, bytes_to_net_usage_words, calculate_initial_net_usage,
+    compute_block_action_mroot, decode_snapshot_v8_valid_state, verify_block_transaction_mroot,
+    verify_savanna_finality_mroot_claim,
+};

@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use antelope_primitives::Checksum256;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -210,6 +211,7 @@ impl ProtocolFeature {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FeatureSet {
     activated: BTreeMap<ProtocolFeature, u32>,
+    activated_digests: BTreeSet<Checksum256>,
     custom_features: BTreeSet<String>,
 }
 
@@ -276,6 +278,18 @@ impl FeatureSet {
     #[must_use]
     pub fn has_custom_feature(&self, name: &str) -> bool {
         self.custom_features.contains(name)
+    }
+
+    /// Records an activated raw 32-byte protocol feature digest (from `block_state` /
+    /// `protocol_state_object`).
+    pub fn activate_digest(&mut self, digest: Checksum256) {
+        self.activated_digests.insert(digest);
+    }
+
+    /// Returns `true` if `digest` is present in the activated protocol feature digest set.
+    #[must_use]
+    pub fn is_digest_activated(&self, digest: &Checksum256) -> bool {
+        self.activated_digests.contains(digest)
     }
 
     /// Returns the number of activated builtin protocol features.

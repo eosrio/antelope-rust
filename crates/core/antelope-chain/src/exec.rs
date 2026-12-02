@@ -1,0 +1,1317 @@
+//! Concrete [`SavannaChainController`] implementing the frozen [`ChainController`] trait
+//! across all 5 Antelope layers:
+//! - Layer 1: `antelope-primitives`, `antelope-crypto`
+//! - Layer 2: `antelope-state` (25-table state store + 3-level nested RAII undo + reversible overlay)
+//! - Layer 3: `antelope-wasm-frontend`, `antelope-wasm-wasmi`, `antelope-host`
+//! - Layer 4: `antelope-finality` (`SavannaBlockHeaderState` + BLS12-381 QC) + `antelope-chain`
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use antelope_finality::{
+    LIGHT_HEADER_PROTOCOL_VERSION_MAJOR, LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+    SavannaBlockHeaderState, SavannaBootstrapState,
+};
+use antelope_host::HostRuntime;
+use antelope_primitives::{
+    Action, ActionReceipt, BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode, FcWriter,
+    FinalityLeafNode, HeaderExtension, Name, PackedTransaction, ProducerAuthority,
+    SavannaValidState, SignedBlock, Transaction, TransactionReceiptHeader, TransactionReceiptTrx,
+    TransactionStatus, VarUint32,
+};
+use antelope_state::backend::FinalizedBackend;
+use antelope_state::iterators::ActionIteratorCaches;
+use antelope_state::state::ChainState;
+use antelope_state::types::ChainConfig;
+use antelope_state::{StateStore, UndoSession};
+use antelope_wasm_engine::{ApplyInvocation, ExecutionOutcome, WasmEngine};
+use antelope_wasm_frontend::{
+    FEAT_ALL, ValidationMode, WasmConfig, WasmFrontend, whitelisted_intrinsics_for_mask,
+};
+use antelope_wasm_wasmi::{WasmiEngine, WasmiEngineConfig, WasmiPreparedModule};
+
+use crate::authority::{AuthCheckConfig, check_actions_authorization, recover_transaction_keys};
+use crate::controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
+use crate::features::{FeatureSet, ProtocolFeature};
+use crate::host_adapter::{ApplyActionParams, ApplyHostBackend, state_wasm_config_to_frontend};
+use crate::native::{NativeActionCtx, dispatch_native_action};
+use crate::state_adapter::{
+    ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
+    add_transaction_resource_usage, apply_protocol_feature_activations,
+    process_block_resource_usage, record_input_transaction, update_producers_authority,
+    validate_referenced_accounts, validate_transaction_cpu_net_limits,
+    validate_transaction_expiration, validate_transaction_tapos, verify_account_ram_usage,
+};
+use crate::trx::{
+    ActionTrace, NetBillingConfig, TransactionTrace, build_onblock_transaction,
+    bytes_to_net_usage_words, calculate_initial_net_usage, compute_block_action_mroot,
+    decode_snapshot_v8_valid_state, verify_block_transaction_mroot,
+    verify_savanna_finality_mroot_claim,
+};
+
+/// Default per-action wall-clock execution budget for deterministic block validation (30 seconds).
+const DEFAULT_VALIDATION_DEADLINE_US: u64 = 30_000_000;
+
+/// Full per-block execution report returned by [`SavannaChainController::apply_block_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedBlockOutcome {
+    /// Frozen trait consensus outcome.
+    pub outcome: BlockApplyOutcome,
+    /// Strong Savanna finality digest computed for this block.
+    pub strong_digest: Checksum256,
+    /// `true` iff a BLS12-381 Quorum Certificate was present and verified on this block.
+    pub qc_verified: bool,
+    /// Implicit `eosio::onblock` execution trace (if `onblock` succeeded).
+    pub onblock_trace: Option<TransactionTrace>,
+    /// Ordered traces for all transactions included in the block.
+    pub transaction_traces: Vec<TransactionTrace>,
+    /// Ordered Savanna action-receipt leaf digests committed to `outcome.action_mroot`.
+    pub action_receipt_digests: Vec<Checksum256>,
+    /// New Savanna validation Merkle tree root after appending this block's `FinalityLeafNode`.
+    pub validation_mroot: Checksum256,
+}
+
+struct PreparedCache {
+    frontend: WasmFrontend,
+    engine: WasmiEngine,
+    modules: HashMap<(Checksum256, u8, u8), WasmiPreparedModule>,
+}
+
+impl PreparedCache {
+    fn new(wasm_cfg: &WasmConfig) -> Result<Self, ChainError> {
+        let engine = WasmiEngine::new(WasmiEngineConfig::default(), wasm_cfg)
+            .map_err(|e| ChainError::Spec(format!("failed initializing wasmi engine: {e}")))?;
+        Ok(Self {
+            frontend: WasmFrontend::for_wasmi(),
+            engine,
+            modules: HashMap::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_prepare(
+        &mut self,
+        code_hash: Checksum256,
+        vm_type: u8,
+        vm_version: u8,
+        raw_wasm: &[u8],
+        wasm_cfg: &WasmConfig,
+        whitelisted: &[&str],
+        block_num: u32,
+    ) -> Result<WasmiPreparedModule, ChainError> {
+        let key = (code_hash, vm_type, vm_version);
+        if let Some(existing) = self.modules.get(&key) {
+            return Ok(existing.clone());
+        }
+        if vm_type != 0 || vm_version != 0 {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!("unsupported contract VM profile ({vm_type}, {vm_version})"),
+            });
+        }
+        let rewritten = self
+            .frontend
+            .validate_and_rewrite(
+                code_hash,
+                raw_wasm,
+                ValidationMode::Apply,
+                wasm_cfg,
+                whitelisted,
+            )
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("WASM frontend validation/rewrite failed for {code_hash}: {e}"),
+            })?;
+        let prepared =
+            self.engine
+                .prepare(&rewritten)
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("wasmi module preparation failed for {code_hash}: {e}"),
+                })?;
+        self.modules.insert(key, prepared.clone());
+        Ok(prepared)
+    }
+}
+
+/// Concrete single-threaded Savanna Antelope chain controller wiring all 5 layers:
+/// `antelope-primitives` + `antelope-crypto` + `antelope-state` +
+/// `antelope-wasm-{frontend,wasmi}` + `antelope-host` + `antelope-finality`.
+pub struct SavannaChainController<B: FinalizedBackend> {
+    spec: ChainSpec,
+    chain_id: Checksum256,
+    features: FeatureSet,
+    state: ChainState<B>,
+    header_state: SavannaBlockHeaderState,
+    valid_state: SavannaValidState,
+    wasm_cache: PreparedCache,
+    contracts_console: bool,
+    validation_deadline_us: u64,
+}
+
+impl<B: FinalizedBackend> SavannaChainController<B> {
+    /// Bootstraps a [`SavannaChainController`] directly from a [`ChainState`] loaded from a
+    /// Spring v8 portable Savanna snapshot (`.bin`, `.bin.gz`, `.bin.zst`, or in-memory bytes).
+    pub fn from_chain_state(spec: ChainSpec, state: ChainState<B>) -> Result<Self, ChainError> {
+        spec.validate()?;
+
+        let raw_bs = state.get_block_state_raw()?.ok_or_else(|| {
+            ChainError::Spec("chain state is missing v8 block_state section".into())
+        })?;
+        let bootstrap = SavannaBootstrapState::from_snapshot_v8_section_bytes(&raw_bs)?;
+        let header_state = SavannaBlockHeaderState::from_bootstrap(bootstrap)?;
+        let valid_state = decode_snapshot_v8_valid_state(&raw_bs)?.ok_or_else(|| {
+            ChainError::Spec("v8 snapshot block_state is missing Savanna valid_t section".into())
+        })?;
+
+        let gp = state.get_global_property()?;
+        let chain_id = gp
+            .as_ref()
+            .map(|g| Checksum256::from_bytes(g.chain_id))
+            .filter(|id| *id != Checksum256::ZERO)
+            .unwrap_or(spec.network.chain_id);
+
+        let wasm_cfg = gp
+            .as_ref()
+            .map(|g| state_wasm_config_to_frontend(&g.wasm_configuration))
+            .unwrap_or(WasmConfig::SPRING_DEFAULT);
+
+        let mut features = FeatureSet::all_savanna_active(header_state.block_num());
+        for &digest in header_state.activated_protocol_features() {
+            features.activate_digest(digest);
+        }
+        if let Some(ps) = state.get_protocol_state()? {
+            for f in &ps.activated_protocol_features {
+                features.activate_digest(Checksum256::from_bytes(f.feature_digest));
+            }
+        }
+        for custom in &spec.extensions.custom_features {
+            features.enable_custom_feature(custom.clone());
+        }
+
+        let wasm_cache = PreparedCache::new(&wasm_cfg)?;
+
+        Ok(Self {
+            spec,
+            chain_id,
+            features,
+            state,
+            header_state,
+            valid_state,
+            wasm_cache,
+            contracts_console: false,
+            validation_deadline_us: DEFAULT_VALIDATION_DEADLINE_US,
+        })
+    }
+
+    /// Enables or disables contract console output capture (`prints*`).
+    pub fn set_contracts_console(&mut self, enabled: bool) {
+        self.contracts_console = enabled;
+    }
+
+    /// Returns the active 32-byte chain ID used for transaction signature verification.
+    #[must_use]
+    pub const fn chain_id(&self) -> Checksum256 {
+        self.chain_id
+    }
+
+    /// Returns a shared reference to the underlying 25-table [`ChainState`].
+    #[must_use]
+    pub const fn state(&self) -> &ChainState<B> {
+        &self.state
+    }
+
+    /// Returns a mutable reference to the underlying 25-table [`ChainState`].
+    pub fn state_mut(&mut self) -> &mut ChainState<B> {
+        &mut self.state
+    }
+
+    /// Returns the current verified [`SavannaBlockHeaderState`].
+    #[must_use]
+    pub const fn header_state(&self) -> &SavannaBlockHeaderState {
+        &self.header_state
+    }
+
+    /// Returns the current [`SavannaValidState`] (incremental validation Merkle tree + window).
+    #[must_use]
+    pub const fn valid_state(&self) -> &SavannaValidState {
+        &self.valid_state
+    }
+
+    /// Encodes the current head `(SavannaBlockHeaderState, SavannaValidState)` into exact
+    /// Spring v8 `eosio::chain::block_state` (`snapshot_block_state_data_v8`) wire bytes.
+    pub fn encode_v8_block_state_bytes(&self) -> Result<Vec<u8>, ChainError> {
+        let bs = self.header_state.to_bootstrap();
+        let mut w = FcWriter::new();
+        let err = |e: antelope_primitives::CodecError| {
+            ChainError::Spec(format!("encode v8 block_state: {e}"))
+        };
+        false.fc_encode(&mut w).map_err(err)?; // no legacy bs_l
+        true.fc_encode(&mut w).map_err(err)?; // has savanna bs
+        bs.block_id.fc_encode(&mut w).map_err(err)?;
+        bs.header.fc_encode(&mut w).map_err(err)?;
+        let feats: Vec<Checksum256> = bs.activated_protocol_features.into_iter().collect();
+        Some(feats).fc_encode(&mut w).map_err(err)?;
+        bs.core.fc_encode(&mut w).map_err(err)?;
+        Some(bs.active_finalizer_policy)
+            .fc_encode(&mut w)
+            .map_err(err)?;
+        Some(bs.active_proposer_policy)
+            .fc_encode(&mut w)
+            .map_err(err)?;
+        bs.latest_proposed_proposer_policy
+            .fc_encode(&mut w)
+            .map_err(err)?;
+        bs.latest_pending_proposer_policy
+            .fc_encode(&mut w)
+            .map_err(err)?;
+        let proposed_wrapped: Vec<(u32, Option<antelope_finality::FinalizerPolicy>)> = bs
+            .proposed_finalizer_policies
+            .into_iter()
+            .map(|(bn, pol)| (bn, Some(pol)))
+            .collect();
+        proposed_wrapped.fc_encode(&mut w).map_err(err)?;
+        let pending_wrapped = bs.pending_finalizer_policy.map(|(bn, pol)| (bn, Some(pol)));
+        pending_wrapped.fc_encode(&mut w).map_err(err)?;
+        bs.latest_qc_claim_block_active_finalizer_policy
+            .fc_encode(&mut w)
+            .map_err(err)?;
+        bs.finalizer_policy_generation
+            .fc_encode(&mut w)
+            .map_err(err)?;
+        bs.last_pending_finalizer_policy_digest
+            .fc_encode(&mut w)
+            .map_err(err)?;
+        bs.last_pending_finalizer_policy_start_timestamp
+            .fc_encode(&mut w)
+            .map_err(err)?;
+        true.fc_encode(&mut w).map_err(err)?; // has valid_t
+        self.valid_state
+            .validation_tree
+            .mask
+            .fc_encode(&mut w)
+            .map_err(err)?;
+        self.valid_state
+            .validation_tree
+            .trees
+            .fc_encode(&mut w)
+            .map_err(err)?;
+        self.valid_state
+            .validation_mroots
+            .fc_encode(&mut w)
+            .map_err(err)?;
+        Ok(w.into_bytes())
+    }
+
+    /// Validates and applies one raw `fc::raw`-encoded `signed_block` through the full
+    /// 5-layer Antelope consensus pipeline, returning all execution traces, action receipts,
+    /// and Merkle commitments.
+    pub fn apply_block_detailed(
+        &mut self,
+        raw_signed_block: &[u8],
+    ) -> Result<DetailedBlockOutcome, ChainError> {
+        // 1. Decode wire `SignedBlock` and verify `transaction_mroot` (`controller.cpp:4289`).
+        let block = SignedBlock::from_fc_bytes(raw_signed_block).map_err(|e| {
+            ChainError::ValidationFailed {
+                block_num: self.header_state.block_num().saturating_add(1),
+                reason: format!("failed decoding SignedBlock: {e}"),
+            }
+        })?;
+        let block_num = block.block_num();
+        let _tx_mroot = verify_block_transaction_mroot(&block)?;
+
+        // 2. Verify Savanna block header, producer ECDSA sigs, BLS12-381 QC, & policy transitions.
+        let applied = self.header_state.apply_block_header(
+            &block.signed_header,
+            &block.block_extensions,
+            &self.spec.timing,
+        )?;
+        let prev_lib = self.header_state.last_final_block_num();
+        let prev_block_id = self.header_state.block_id();
+        let prev_header = self.header_state.header().clone();
+        let prev_timestamp = self.header_state.timestamp();
+
+        // 3. Verify Savanna `finality_mroot_claim` (`block.header.action_mroot`) against our
+        //    validation tree root at `applied.state.latest_qc_claim().block_num` (`controller.cpp:3924-3930`).
+        let claim_bn = applied.state.latest_qc_claim().block_num;
+        let claim_is_genesis = applied.state.core().is_genesis_block_num(claim_bn);
+        let header_finality_mroot = verify_savanna_finality_mroot_claim(
+            &block,
+            &self.valid_state,
+            prev_lib,
+            claim_is_genesis,
+            claim_bn,
+        )?;
+
+        let pending_slot = block.signed_header.header.timestamp;
+        let pending_block_time_us = self
+            .spec
+            .timing
+            .slot_to_timestamp_us(pending_slot)
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("slot_to_timestamp_us conversion failed: {e}"),
+            })?;
+
+        let header_exts = block
+            .signed_header
+            .header
+            .validate_and_extract_header_extensions()
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("extract header extensions: {e}"),
+            })?;
+        let mut new_feature_activations = Vec::new();
+        for ext in header_exts {
+            if let HeaderExtension::ProtocolFeatureActivation(pfa) = ext {
+                new_feature_activations.extend(pfa.protocol_features);
+            }
+        }
+
+        let mut next_features = self.features.clone();
+        for &digest in &new_feature_activations {
+            next_features.activate_digest(digest);
+        }
+
+        let active_producers = applied
+            .state
+            .active_proposer_policy()
+            .proposer_schedule
+            .producers
+            .clone();
+        let last_proposed_producers = applied
+            .state
+            .last_proposed_proposer_policy()
+            .proposer_schedule
+            .producers
+            .clone();
+        let next_proposer_version = applied
+            .state
+            .last_proposed_proposer_policy()
+            .proposer_schedule
+            .version
+            .saturating_add(1);
+
+        // 4. Open Level 1 RAII `BlockSession` (auto-rolls back on any error!).
+        let mut blk = self.state.open_block_session()?;
+        apply_protocol_feature_activations(&mut blk, &new_feature_activations, block_num)?;
+
+        let mut block_action_receipt_digests: Vec<Checksum256> = Vec::new();
+        let mut total_actions_executed = 0u32;
+
+        let exec_env = BlockExecEnv {
+            timing: self.spec.timing,
+            features: &next_features,
+            active_producers: &active_producers,
+            last_proposed_producers: &last_proposed_producers,
+            next_proposer_version,
+            block_num,
+            pending_slot,
+            pending_block_time_us,
+            contracts_console: self.contracts_console,
+            deadline_us: self.validation_deadline_us,
+        };
+
+        // 5. Execute implicit `eosio::onblock` (`controller.cpp:3365-3402`).
+        let onblock_trx = build_onblock_transaction(
+            &prev_header,
+            next_features.is_activated(ProtocolFeature::NoDuplicateDeferredId),
+            pending_block_time_us,
+            &prev_block_id,
+        )?;
+        let onblock_trace = {
+            let mut tx_session = blk.begin_transaction()?;
+            match execute_transaction_body(
+                &mut tx_session,
+                &mut self.wasm_cache,
+                &exec_env,
+                &onblock_trx,
+                &[],
+                true,  // implicit
+                false, // scheduled
+                false, // read_only
+                0,     // initial_net_usage
+                None,  // explicit receipt header
+            ) {
+                Ok((trace, digests)) => {
+                    tx_session.squash()?;
+                    total_actions_executed =
+                        total_actions_executed.saturating_add(trace.action_traces.len() as u32);
+                    block_action_receipt_digests.extend(digests);
+                    Some(trace)
+                }
+                Err(_) => {
+                    // Spring rolls back failed `onblock` without failing the block (`controller.cpp:3380`).
+                    tx_session.undo()?;
+                    None
+                }
+            }
+        };
+
+        // 6. Prune expired dedup entries & sync `eosio.prods` authority (`controller.cpp:3404-3405`).
+        blk.clear_expired_transactions(pending_block_time_us)?;
+        update_producers_authority(&mut blk, &active_producers)?;
+
+        // 7. Execute every transaction in `block.transactions` inside nested Level 2/3 undo sessions.
+        let mut transaction_traces = Vec::with_capacity(block.transactions.len());
+        for receipt in &block.transactions {
+            match &receipt.trx {
+                TransactionReceiptTrx::Packed(packed) => {
+                    let mut tx_session = blk.begin_transaction()?;
+                    let (trace, digests) = execute_packed_input_transaction(
+                        &mut tx_session,
+                        &mut self.wasm_cache,
+                        &exec_env,
+                        &self.chain_id,
+                        packed,
+                        &receipt.header,
+                    )?;
+                    tx_session.squash()?;
+                    total_actions_executed =
+                        total_actions_executed.saturating_add(trace.action_traces.len() as u32);
+                    block_action_receipt_digests.extend(digests);
+                    transaction_traces.push(trace);
+                }
+                TransactionReceiptTrx::Id(trx_id) => {
+                    // Level 2 `ScheduledTx` session removes GTO; Level 3 `Transaction` executes it.
+                    let mut sched = blk.begin_scheduled_tx()?;
+                    let gto = sched
+                        .get_generated_transaction(trx_id.as_bytes())?
+                        .ok_or_else(|| ChainError::ValidationFailed {
+                            block_num,
+                            reason: format!("scheduled transaction {trx_id} missing from state"),
+                        })?;
+                    sched.delete_generated_transaction(trx_id.as_bytes())?;
+                    let mut tx_r = antelope_primitives::FcReader::new(&gto.packed_trx);
+                    let trx = Transaction::fc_decode(&mut tx_r).map_err(|e| {
+                        ChainError::ValidationFailed {
+                            block_num,
+                            reason: format!("decode deferred trx {trx_id}: {e}"),
+                        }
+                    })?;
+                    let mut inner =
+                        sched.begin_undo_session(antelope_state::UndoLevel::Transaction)?;
+                    match execute_transaction_body(
+                        &mut inner,
+                        &mut self.wasm_cache,
+                        &exec_env,
+                        &trx,
+                        &[],
+                        false,
+                        true,
+                        false,
+                        0,
+                        Some(&receipt.header),
+                    ) {
+                        Ok((trace, digests)) => {
+                            inner.squash()?;
+                            sched.squash()?;
+                            total_actions_executed = total_actions_executed
+                                .saturating_add(trace.action_traces.len() as u32);
+                            block_action_receipt_digests.extend(digests);
+                            transaction_traces.push(trace);
+                        }
+                        Err(err) => {
+                            inner.undo()?;
+                            if receipt.header.status == TransactionStatus::HardFail {
+                                // Hard-failed deferred tx keeps GTO removal from outer `sched`!
+                                sched.squash()?;
+                                transaction_traces.push(TransactionTrace {
+                                    id: *trx_id,
+                                    block_num,
+                                    block_time: pending_slot,
+                                    receipt: Some(receipt.header),
+                                    net_usage: 0,
+                                    scheduled: true,
+                                    action_traces: Vec::new(),
+                                });
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 8. Finalize elastic block resource limits (`controller.cpp:3450`).
+        process_block_resource_usage(&mut blk, block_num)?;
+
+        // 9. Compute per-block Savanna `action_mroot` & advance `SavannaValidState` (`block_state.cpp:292-326`).
+        let action_mroot = compute_block_action_mroot(&block_action_receipt_digests, true);
+        let leaf = FinalityLeafNode {
+            major_version: LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+            minor_version: LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+            block_num,
+            timestamp: pending_slot,
+            parent_timestamp: prev_timestamp,
+            finality_digest: applied.strong_digest,
+            action_mroot,
+        };
+        let next_valid = self
+            .valid_state
+            .advance(prev_lib, applied.new_lib, &leaf)
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("failed advancing Savanna validation tree: {e}"),
+            })?;
+        let validation_mroot = next_valid.validation_tree.root();
+
+        // 10. Record TaPoS `block_summary_object` (`controller.cpp:3491`) and commit block!
+        blk.record_block_summary(block_num, *applied.block_id.as_bytes())?;
+        let _write_set = blk.commit_block(block_num, applied.block_id)?;
+
+        // 11. Persist irreversible blocks into finalized backend up to `applied.new_lib`.
+        if applied.new_lib > self.state.committed_lib_block_num() {
+            self.state.commit_irreversible(applied.new_lib)?;
+        }
+
+        // 12. Atomically advance controller head state.
+        let transactions_applied = block.transactions.len() as u32;
+        let reversible_depth = self.state.reversible_block_count() as u32;
+        self.header_state = applied.state;
+        self.valid_state = next_valid;
+        self.features = next_features;
+
+        let outcome = BlockApplyOutcome {
+            block_num,
+            block_id: applied.block_id,
+            slot: pending_slot,
+            action_mroot,
+            finality_mroot_claim: Some(header_finality_mroot),
+            last_irreversible_block_num: applied.new_lib,
+            transactions_applied,
+            actions_executed: total_actions_executed,
+            reversible_depth,
+        };
+
+        Ok(DetailedBlockOutcome {
+            outcome,
+            strong_digest: applied.strong_digest,
+            qc_verified: applied.qc_verified,
+            onblock_trace,
+            transaction_traces,
+            action_receipt_digests: block_action_receipt_digests,
+            validation_mroot,
+        })
+    }
+}
+
+impl<B: FinalizedBackend + Send> ChainController for SavannaChainController<B> {
+    fn chain_spec(&self) -> &ChainSpec {
+        &self.spec
+    }
+
+    fn features(&self) -> &FeatureSet {
+        &self.features
+    }
+
+    fn head(&self) -> HeadState {
+        HeadState {
+            block_num: self.header_state.block_num(),
+            block_id: self.header_state.block_id(),
+            slot: self.header_state.timestamp(),
+            last_irreversible_block_num: self.header_state.last_final_block_num(),
+        }
+    }
+
+    fn apply_block(&mut self, raw_signed_block: &[u8]) -> Result<BlockApplyOutcome, ChainError> {
+        Ok(self.apply_block_detailed(raw_signed_block)?.outcome)
+    }
+}
+
+struct BlockExecEnv<'a> {
+    timing: antelope_primitives::TimingSpec,
+    features: &'a FeatureSet,
+    active_producers: &'a [ProducerAuthority],
+    last_proposed_producers: &'a [ProducerAuthority],
+    next_proposer_version: u32,
+    block_num: u32,
+    pending_slot: BlockSlot,
+    pending_block_time_us: i64,
+    contracts_console: bool,
+    deadline_us: u64,
+}
+
+fn load_chain_config<B: FinalizedBackend>(
+    state: &ChainState<B>,
+) -> Result<ChainConfig, ChainError> {
+    Ok(state
+        .get_global_property()?
+        .map(|g| g.configuration)
+        .unwrap_or_else(|| ChainConfig {
+            max_block_net_usage: 1_048_576,
+            target_block_net_usage_pct: 1_000,
+            max_transaction_net_usage: 524_288,
+            base_per_transaction_net_usage: 12,
+            net_usage_leeway: 500,
+            context_free_discount_net_usage_num: 20,
+            context_free_discount_net_usage_den: 100,
+            max_block_cpu_usage: 200_000,
+            target_block_cpu_usage_pct: 1_000,
+            max_transaction_cpu_usage: 150_000,
+            min_transaction_cpu_usage: 100,
+            max_transaction_lifetime: 3_600,
+            deferred_trx_expiration_window: 600,
+            max_transaction_delay: 3_888_000,
+            max_inline_action_size: 524_288,
+            max_inline_action_depth: 6,
+            max_authority_depth: 6,
+            max_action_return_value_size: 256,
+        }))
+}
+
+fn load_wasm_config<B: FinalizedBackend>(state: &ChainState<B>) -> Result<WasmConfig, ChainError> {
+    Ok(state
+        .get_global_property()?
+        .map(|g| state_wasm_config_to_frontend(&g.wasm_configuration))
+        .unwrap_or(WasmConfig::SPRING_DEFAULT))
+}
+
+fn load_whitelisted_intrinsics<B: FinalizedBackend>(
+    state: &ChainState<B>,
+) -> Result<Vec<String>, ChainError> {
+    if let Some(ps) = state.get_protocol_state()?
+        && !ps.whitelisted_intrinsics.is_empty()
+    {
+        return Ok(ps.whitelisted_intrinsics);
+    }
+    Ok(whitelisted_intrinsics_for_mask(FEAT_ALL)
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
+}
+
+fn execute_packed_input_transaction<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    wasm_cache: &mut PreparedCache,
+    env: &BlockExecEnv<'_>,
+    chain_id: &Checksum256,
+    packed: &PackedTransaction,
+    expected_receipt: &TransactionReceiptHeader,
+) -> Result<(TransactionTrace, Vec<Checksum256>), ChainError> {
+    let trx = packed
+        .unpack_transaction()
+        .map_err(|e| ChainError::ValidationFailed {
+            block_num: env.block_num,
+            reason: format!("failed unpacking packed_transaction: {e}"),
+        })?;
+    let context_free_data =
+        packed
+            .unpack_context_free_data()
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num: env.block_num,
+                reason: format!("failed unpacking packed_context_free_data: {e}"),
+            })?;
+    let trx_id = trx.id().map_err(|e| ChainError::ValidationFailed {
+        block_num: env.block_num,
+        reason: format!("failed computing transaction id: {e}"),
+    })?;
+
+    if env
+        .features
+        .is_activated(ProtocolFeature::DisableDeferredTrxsStage1)
+        && trx.header.delay_sec.0 != 0
+    {
+        return Err(ChainError::ValidationFailed {
+            block_num: env.block_num,
+            reason: format!(
+                "delayed transaction {trx_id} disallowed after DISABLE_DEFERRED_TRXS_STAGE_1"
+            ),
+        });
+    }
+    if !trx.transaction_extensions.is_empty() {
+        return Err(ChainError::ValidationFailed {
+            block_num: env.block_num,
+            reason: format!("disallowed transaction extensions on {trx_id}"),
+        });
+    }
+
+    let cfg = load_chain_config(state)?;
+    validate_transaction_expiration(
+        &trx,
+        env.pending_block_time_us,
+        cfg.max_transaction_lifetime,
+        env.block_num,
+    )?;
+    validate_transaction_tapos(state, &trx, env.block_num)?;
+    record_input_transaction(state, &trx_id, trx.header.expiration, env.block_num)?;
+    validate_referenced_accounts(state, &trx, false, env.block_num)?;
+
+    // Recover ECDSA keys and verify all action authorizations (`SB-08`: explicit gate!).
+    let recovered_keys = recover_transaction_keys(
+        &trx,
+        &packed.signatures,
+        chain_id,
+        &context_free_data,
+        false,
+        env.block_num,
+    )?;
+    let auth_cfg = AuthCheckConfig {
+        max_authority_depth: cfg.max_authority_depth,
+        max_transaction_delay_sec: cfg.max_transaction_delay,
+        provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
+        allow_unused_keys: false,
+        block_num: env.block_num,
+    };
+    let lookup = StatePermissionLookup(state);
+    check_actions_authorization(
+        &lookup,
+        &trx.actions,
+        &recovered_keys,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &auth_cfg,
+    )?;
+    let authorization_verified = true;
+    debug_assert!(authorization_verified);
+
+    let net_cfg = NetBillingConfig {
+        base_per_transaction_net_usage: cfg.base_per_transaction_net_usage,
+        context_free_discount_net_usage_num: cfg.context_free_discount_net_usage_num,
+        context_free_discount_net_usage_den: cfg.context_free_discount_net_usage_den,
+    };
+    let initial_net_usage = calculate_initial_net_usage(packed, &trx, &net_cfg, env.block_num)?;
+
+    execute_transaction_body(
+        state,
+        wasm_cache,
+        env,
+        &trx,
+        &context_free_data,
+        false, // not implicit
+        false, // not scheduled
+        false, // not read-only
+        initial_net_usage,
+        Some(expected_receipt),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_transaction_body<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    wasm_cache: &mut PreparedCache,
+    env: &BlockExecEnv<'_>,
+    trx: &Transaction,
+    context_free_data: &[Vec<u8>],
+    is_implicit: bool,
+    is_scheduled: bool,
+    read_only: bool,
+    initial_net_usage: u64,
+    expected_receipt: Option<&TransactionReceiptHeader>,
+) -> Result<(TransactionTrace, Vec<Checksum256>), ChainError> {
+    let trx_id = trx.id().map_err(|e| ChainError::ValidationFailed {
+        block_num: env.block_num,
+        reason: format!("compute trx id: {e}"),
+    })?;
+
+    let mut action_traces = Vec::new();
+    let mut receipt_digests = Vec::new();
+    let mut validate_ram_usage = BTreeSet::new();
+    let mut next_ordinal = 1u32;
+
+    // 1. Execute context-free actions first (`transaction_context.cpp:353-369`).
+    for act in &trx.context_free_actions {
+        execute_action_tree(
+            state,
+            wasm_cache,
+            env,
+            trx,
+            context_free_data,
+            &trx_id,
+            act,
+            act.account,
+            Name::EMPTY,
+            true,
+            read_only,
+            0,
+            0,
+            &mut next_ordinal,
+            &mut action_traces,
+            &mut receipt_digests,
+            &mut validate_ram_usage,
+        )?;
+    }
+
+    // 2. Execute top-level actions.
+    for act in &trx.actions {
+        execute_action_tree(
+            state,
+            wasm_cache,
+            env,
+            trx,
+            context_free_data,
+            &trx_id,
+            act,
+            act.account,
+            Name::EMPTY,
+            false,
+            read_only,
+            0,
+            0,
+            &mut next_ordinal,
+            &mut action_traces,
+            &mut receipt_digests,
+            &mut validate_ram_usage,
+        )?;
+    }
+
+    // 3. Transaction finalization (`transaction_context.cpp:396-448`).
+    if !is_implicit && !is_scheduled && !read_only {
+        for act in &trx.actions {
+            for auth in &act.authorization {
+                state.put_permission_usage(
+                    auth.actor.as_u64(),
+                    auth.permission.as_u64(),
+                    env.pending_block_time_us,
+                )?;
+            }
+        }
+    }
+
+    for acct in &validate_ram_usage {
+        verify_account_ram_usage(state, *acct, env.block_num)?;
+    }
+
+    let rounded_net_usage = initial_net_usage.div_ceil(8) * 8;
+    let computed_words = bytes_to_net_usage_words(rounded_net_usage);
+
+    let receipt = if let Some(exp) = expected_receipt {
+        if exp.status != TransactionStatus::Executed {
+            return Err(ChainError::ValidationFailed {
+                block_num: env.block_num,
+                reason: format!(
+                    "transaction {trx_id} executed cleanly but block receipt status is {:?}",
+                    exp.status
+                ),
+            });
+        }
+        if exp.net_usage_words != computed_words {
+            return Err(ChainError::ValidationFailed {
+                block_num: env.block_num,
+                reason: format!(
+                    "transaction {trx_id} net_usage_words mismatch: expected {} != computed {}",
+                    exp.net_usage_words.0, computed_words.0
+                ),
+            });
+        }
+        *exp
+    } else {
+        TransactionReceiptHeader {
+            status: TransactionStatus::Executed,
+            cpu_usage_us: 0,
+            net_usage_words: computed_words,
+        }
+    };
+
+    if !is_implicit && !read_only {
+        let mut billed: Vec<Name> = Vec::new();
+        if env
+            .features
+            .is_activated(ProtocolFeature::OnlyBillFirstAuthorizer)
+        {
+            if let Some(first) = trx.first_authorizer() {
+                billed.push(first);
+            }
+        } else {
+            let mut set = BTreeSet::new();
+            for act in &trx.actions {
+                for auth in &act.authorization {
+                    set.insert(auth.actor);
+                }
+            }
+            billed.extend(set);
+        }
+        let cfg = load_chain_config(state)?;
+        validate_transaction_cpu_net_limits(
+            state,
+            &cfg,
+            trx,
+            &billed,
+            u64::from(receipt.cpu_usage_us),
+            expected_receipt.is_some(),
+            rounded_net_usage,
+            env.pending_slot.as_u32(),
+            env.block_num,
+        )?;
+        add_transaction_resource_usage(
+            state,
+            &billed,
+            u64::from(receipt.cpu_usage_us),
+            rounded_net_usage,
+            env.pending_slot.as_u32(),
+            env.block_num,
+        )?;
+    }
+
+    Ok((
+        TransactionTrace {
+            id: trx_id,
+            block_num: env.block_num,
+            block_time: env.pending_slot,
+            receipt: Some(receipt),
+            net_usage: rounded_net_usage,
+            scheduled: is_scheduled,
+            action_traces,
+        },
+        receipt_digests,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_action_tree<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    wasm_cache: &mut PreparedCache,
+    env: &BlockExecEnv<'_>,
+    trx: &Transaction,
+    context_free_data: &[Vec<u8>],
+    trx_id: &Checksum256,
+    act: &Action,
+    initial_receiver: Name,
+    sender: Name,
+    context_free: bool,
+    read_only: bool,
+    creator_ordinal: u32,
+    recurse_depth: u16,
+    next_ordinal: &mut u32,
+    action_traces: &mut Vec<ActionTrace>,
+    receipt_digests: &mut Vec<Checksum256>,
+    validate_ram_usage: &mut BTreeSet<Name>,
+) -> Result<(), ChainError> {
+    let first_ordinal = *next_ordinal;
+    *next_ordinal += 1;
+
+    let mut notified_queue: Vec<(Name, u32, u32, Name)> =
+        vec![(initial_receiver, first_ordinal, creator_ordinal, sender)];
+    let mut notified_set: BTreeSet<Name> = BTreeSet::new();
+    notified_set.insert(initial_receiver);
+
+    // One shared iterator cache per `apply_context`, reused across the primary receiver
+    // and every `require_recipient` notification (`apply_context.cpp:44-61, 206-214`).
+    let mut iterator_caches = ActionIteratorCaches::new();
+
+    let mut cfa_inline_queue: Vec<(Action, Name, u32)> = Vec::new();
+    let mut inline_queue: Vec<(Action, Name, u32)> = Vec::new();
+
+    // Exact Spring `apply_context::exec` FIFO notification loop (`apply_context.cpp:208-213`).
+    let mut idx = 0usize;
+    while idx < notified_queue.len() {
+        let (cur_receiver, cur_ordinal, cur_creator, cur_sender) = notified_queue[idx];
+        idx += 1;
+
+        let receiver_meta = state
+            .get_account_metadata(cur_receiver.as_u64())?
+            .ok_or_else(|| ChainError::ValidationFailed {
+                block_num: env.block_num,
+                reason: format!("receiver account {cur_receiver} metadata missing"),
+            })?;
+        let privileged = (receiver_meta.flags & ACCOUNT_FLAG_PRIVILEGED) != 0;
+
+        let mut action_ram_deltas: BTreeMap<Name, i64> = BTreeMap::new();
+        let mut return_value: Vec<u8> = Vec::new();
+        let mut console = String::new();
+
+        // 1. Native `eosio` handler runs BEFORE WASM, including on context-free actions
+        //    (`apply_context.cpp:84-93`).
+        let wasm_cfg_for_setcode = load_wasm_config(state)?;
+        let wl_owned = load_whitelisted_intrinsics(state)?;
+        let wl_refs: Vec<&str> = wl_owned.iter().map(String::as_str).collect();
+        let validator = |code: &[u8]| -> Result<(), ChainError> {
+            let hash = antelope_crypto::sha256(code);
+            WasmFrontend::for_wasmi()
+                .validate(
+                    hash,
+                    code,
+                    ValidationMode::Setcode,
+                    &wasm_cfg_for_setcode,
+                    &wl_refs,
+                )
+                .map(|_| ())
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num: env.block_num,
+                    reason: format!("setcode WASM validation failed: {e}"),
+                })
+        };
+        let mut native_ctx = NativeActionCtx {
+            state,
+            features: env.features,
+            block_num: env.block_num,
+            pending_block_time_us: env.pending_block_time_us,
+            pending_block_slot: env.pending_slot.as_u32(),
+            wasm_validator: Some(&validator),
+        };
+        let native_out = dispatch_native_action(&mut native_ctx, cur_receiver, act)?;
+        let skip_wasm = native_out.skip_wasm;
+        for (acct, delta) in native_out.ram_deltas {
+            add_pending_ram_usage(state, acct, delta, env.block_num)?;
+            *action_ram_deltas.entry(acct).or_insert(0) += delta;
+            if delta > 0 {
+                validate_ram_usage.insert(acct);
+            }
+        }
+
+        // 2. Contract WASM execution (`apply_context.cpp:95-109`).
+        // Re-fetch receiver metadata in case `eosio::setcode` just updated it.
+        let receiver_meta_post_native = state
+            .get_account_metadata(cur_receiver.as_u64())?
+            .ok_or_else(|| ChainError::ValidationFailed {
+                block_num: env.block_num,
+                reason: format!("receiver account {cur_receiver} metadata missing"),
+            })?;
+        if !skip_wasm && receiver_meta_post_native.code_hash != [0u8; 32] {
+            let code_hash = Checksum256::from_bytes(receiver_meta_post_native.code_hash);
+            let code_row = state
+                .get_code(
+                    &receiver_meta_post_native.code_hash,
+                    receiver_meta_post_native.vm_type,
+                    receiver_meta_post_native.vm_version,
+                )?
+                .ok_or_else(|| ChainError::ValidationFailed {
+                    block_num: env.block_num,
+                    reason: format!("missing code_object for {cur_receiver} hash={code_hash}"),
+                })?;
+
+            let cfg = load_chain_config(state)?;
+            let wasm_cfg = load_wasm_config(state)?;
+            let wl_owned = load_whitelisted_intrinsics(state)?;
+            let wl_refs: Vec<&str> = wl_owned.iter().map(String::as_str).collect();
+
+            let prepared = wasm_cache.get_or_prepare(
+                code_hash,
+                receiver_meta_post_native.vm_type,
+                receiver_meta_post_native.vm_version,
+                &code_row.code,
+                &wasm_cfg,
+                &wl_refs,
+                env.block_num,
+            )?;
+
+            let invocation = ApplyInvocation {
+                receiver: cur_receiver,
+                code: act.account,
+                action: act.name,
+                max_pages: wasm_cfg.max_pages,
+                max_call_depth: wasm_cfg.max_call_depth,
+                deadline_us: env.deadline_us,
+            };
+
+            let backend = ApplyHostBackend::with_caches(
+                state,
+                &mut iterator_caches,
+                ApplyActionParams {
+                    features: env.features,
+                    timing: env.timing,
+                    active_producers: env.active_producers,
+                    last_proposed_producers: env.last_proposed_producers,
+                    next_proposer_version: env.next_proposer_version,
+                    receiver: cur_receiver,
+                    act,
+                    sender: cur_sender,
+                    context_free,
+                    privileged,
+                    read_only,
+                    block_num: env.block_num,
+                    pending_block_time_us: env.pending_block_time_us,
+                    publication_time_us: env.pending_block_time_us,
+                    trx,
+                    context_free_data,
+                    max_action_return_value_size: cfg.max_action_return_value_size,
+                    max_inline_action_size: cfg.max_inline_action_size,
+                    max_authority_depth: cfg.max_authority_depth,
+                    max_transaction_delay_sec: cfg.max_transaction_delay,
+                    contracts_console: env.contracts_console,
+                    already_notified: notified_set.clone(),
+                },
+            );
+            let mut runtime = HostRuntime::new(backend);
+            let exec_res = wasm_cache
+                .engine
+                .execute(&prepared, &invocation, &mut runtime)
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num: env.block_num,
+                    reason: format!(
+                        "WASM engine error on {cur_receiver} <= {}::{}: {e}",
+                        act.account, act.name
+                    ),
+                })?;
+
+            let outputs = runtime.into_backend().into_outputs();
+
+            match exec_res {
+                ExecutionOutcome::Completed | ExecutionOutcome::Exited { .. } => {}
+                ExecutionOutcome::Trapped(trap) => {
+                    return Err(ChainError::ValidationFailed {
+                        block_num: env.block_num,
+                        reason: format!(
+                            "WASM trap on {cur_receiver} <= {}::{}: {trap:?}",
+                            act.account, act.name
+                        ),
+                    });
+                }
+            }
+
+            return_value = outputs.return_value;
+            console = outputs.console;
+            for entry in outputs.ram_deltas.as_slice() {
+                *action_ram_deltas
+                    .entry(Name::from_raw(entry.account))
+                    .or_insert(0) += entry.delta;
+            }
+            validate_ram_usage.extend(outputs.validate_ram_usage);
+
+            for rec in outputs.new_notified {
+                if notified_set.insert(rec) {
+                    let ord = *next_ordinal;
+                    *next_ordinal += 1;
+                    notified_queue.push((rec, ord, cur_ordinal, cur_receiver));
+                }
+            }
+            for cfa in outputs.cfa_inline_actions {
+                cfa_inline_queue.push((cfa, cur_receiver, cur_ordinal));
+            }
+            for inl in outputs.inline_actions {
+                inline_queue.push((inl, cur_receiver, cur_ordinal));
+            }
+        }
+
+        // 3. Enforce `RAM_RESTRICTIONS` (`apply_context.cpp:111-132`).
+        if !privileged && env.features.is_activated(ProtocolFeature::RamRestrictions) {
+            let not_in_notify = cur_receiver == act.account;
+            for (&acct, &delta) in &action_ram_deltas {
+                if delta > 0 && acct != cur_receiver {
+                    if !not_in_notify {
+                        return Err(ChainError::ValidationFailed {
+                            block_num: env.block_num,
+                            reason: format!(
+                                "unprivileged contract {cur_receiver} cannot increase RAM of {acct} in notify context"
+                            ),
+                        });
+                    }
+                    if !act.authorization.iter().any(|a| a.actor == acct) {
+                        return Err(ChainError::ValidationFailed {
+                            block_num: env.block_num,
+                            reason: format!(
+                                "unprivileged contract {cur_receiver} cannot increase RAM of unauthorized account {acct}"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Compute exact `act_digest` (`apply_context.cpp:136-140`).
+        let act_digest = if env
+            .features
+            .is_activated(ProtocolFeature::ActionReturnValue)
+        {
+            act.digest(&return_value)
+        } else {
+            act.digest_legacy()
+        }
+        .map_err(|e| ChainError::ValidationFailed {
+            block_num: env.block_num,
+            reason: format!("compute act_digest: {e}"),
+        })?;
+
+        // 5. Emit exact `ActionReceipt` (`apply_context.cpp:161-181`).
+        // CRITICAL: `code_sequence` & `abi_sequence` always come from `act.account` (first_receiver)!
+        let global_sequence = state.next_global_action_sequence()?;
+        let recv_sequence = state.next_recv_sequence(cur_receiver.as_u64())?;
+        let first_receiver_meta = state
+            .get_account_metadata(act.account.as_u64())?
+            .ok_or_else(|| ChainError::ValidationFailed {
+                block_num: env.block_num,
+                reason: format!("first receiver {} metadata missing", act.account),
+            })?;
+        let mut auth_sequence = BTreeMap::new();
+        for auth in &act.authorization {
+            let seq = state.next_auth_sequence(auth.actor.as_u64())?;
+            auth_sequence.insert(auth.actor, seq);
+        }
+
+        let receipt = ActionReceipt {
+            receiver: cur_receiver,
+            act_digest,
+            global_sequence,
+            recv_sequence,
+            auth_sequence,
+            code_sequence: VarUint32(first_receiver_meta.code_sequence as u32),
+            abi_sequence: VarUint32(first_receiver_meta.abi_sequence as u32),
+        };
+        let trace = ActionTrace {
+            action_ordinal: cur_ordinal,
+            creator_action_ordinal: cur_creator,
+            closest_unnotified_ancestor_action_ordinal: if cur_receiver == initial_receiver {
+                creator_ordinal
+            } else {
+                first_ordinal
+            },
+            receipt: Some(receipt),
+            receiver: cur_receiver,
+            act: act.clone(),
+            context_free,
+            console,
+            trx_id: *trx_id,
+            block_num: env.block_num,
+            block_time: env.pending_slot,
+            account_ram_deltas: action_ram_deltas,
+            return_value,
+        };
+        receipt_digests.push(trace.digest_savanna()?);
+        action_traces.push(trace);
+    }
+
+    // 6. Execute queued CFA inline actions, then regular inline actions DFS (`apply_context.cpp:215-226`).
+    if !cfa_inline_queue.is_empty() || !inline_queue.is_empty() {
+        let max_depth = load_chain_config(state)?.max_inline_action_depth;
+        if recurse_depth >= max_depth {
+            return Err(ChainError::ValidationFailed {
+                block_num: env.block_num,
+                reason: format!("max inline action depth ({max_depth}) exceeded"),
+            });
+        }
+        for (cfa_act, cfa_sender, cfa_creator) in cfa_inline_queue {
+            execute_action_tree(
+                state,
+                wasm_cache,
+                env,
+                trx,
+                context_free_data,
+                trx_id,
+                &cfa_act,
+                cfa_act.account,
+                cfa_sender,
+                true,
+                read_only,
+                cfa_creator,
+                recurse_depth + 1,
+                next_ordinal,
+                action_traces,
+                receipt_digests,
+                validate_ram_usage,
+            )?;
+        }
+        for (inl_act, inl_sender, inl_creator) in inline_queue {
+            execute_action_tree(
+                state,
+                wasm_cache,
+                env,
+                trx,
+                context_free_data,
+                trx_id,
+                &inl_act,
+                inl_act.account,
+                inl_sender,
+                false,
+                read_only,
+                inl_creator,
+                recurse_depth + 1,
+                next_ordinal,
+                action_traces,
+                receipt_digests,
+                validate_ram_usage,
+            )?;
+        }
+    }
+
+    Ok(())
+}

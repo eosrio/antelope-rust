@@ -42,6 +42,8 @@ deny = [
     { name = "wasmer-wasix", reason = "Excluded by PLAN.md: Wasmer crate family banned" },
     { name = "eos-vm", reason = "EOS VM License v1.0 Clause 3 copyleft risk: never link in-process" },
     { name = "eos-vm-sys", reason = "EOS VM License v1.0 Clause 3 copyleft risk: never link in-process" },
+    { name = "openssl-sys", reason = "No native C TLS in production binaries; use pure-Rust rustls-tls" },
+    { name = "native-tls", reason = "No native OS/OpenSSL TLS wrapper in production binaries; use pure-Rust rustls-tls" },
 ]
 
 [sources]

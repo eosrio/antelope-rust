@@ -1,13 +1,73 @@
-//! Chainbase-compatible Antelope state store traits, secondary key ordering,
-//! nested undo semantics, and complete 25-table Spring inventory.
+//! Chainbase-compatible 25-table Antelope state store, 3-level nested RAII undo sessions,
+//! bounded-RAM reversible overlay with WAL spillover, exact Spring RAM billing, secondary
+//! key ordering (`u64`, `u128`, `Key256`, `Float64Key`, `Float128Key`), embedded `redb 5.0`
+//! and in-memory backends, and streaming Spring v8 portable snapshot load & export.
 
+pub mod backend;
+pub mod iterators;
 pub mod keys;
+pub mod ram;
+pub mod reversible;
+pub mod snapshot_io;
+pub mod state;
 pub mod store;
 pub mod tables;
 
-pub use keys::{Float64Key, Key256, SecondaryKeyError};
+/// Typed Spring v8 chainbase row structs (re-exported from `hyperion-snapshot` so downstream
+/// crates such as `antelope-chain` and `antelope-host` consume one unified state schema).
+pub mod types {
+    pub use hyperion_snapshot::types::{
+        AccountMetadataRow, AccountRamCorrectionRow, AccountRow, ActivatedProtocolFeature,
+        Authority, BlockHeader, BlockHeaderStateLegacyV3, BlockRef, BlockSigningAuthority,
+        BlockStateDataV8, BlockStateV8, BlockSummaryRow, ChainConfig, ChainSnapshotHeader, CodeRow,
+        DynamicGlobalPropertyRow, ElasticLimitParameters, Extension, FinalityCore,
+        FinalizerAuthority, FinalizerPolicy, GeneratedTransactionRow, GlobalPropertyRow,
+        IncrementalMerkleTree, Index64Row, Index128Row, Index256Row, IndexDoubleRow,
+        IndexLongDoubleRow, KeyValueRow, KeyWeight, PermissionLevel, PermissionLevelWeight,
+        PermissionLinkRow, PermissionRow, PermissionUsageRow, ProducerAuthority,
+        ProducerAuthoritySchedule, ProducerKey, ProducerSchedule, ProposerPolicy, ProtocolStateRow,
+        PublicKey, QcLink, Ratio, ResourceLimitsConfigRow, ResourceLimitsRow,
+        ResourceLimitsStateRow, ResourceUsageRow, Signature, TableIdRow, TransactionRow,
+        UsageAccumulator, ValidState, WaitWeight, WasmConfig,
+    };
+}
+
+pub use backend::{
+    DurabilityMode, FinalizedBackend, MemBackend, RedbBackend, SlotVisitor, StorageWriteOp,
+};
+pub use iterators::{
+    ActionDbContext, ActionIteratorCaches, SecondaryBoundResult, TableIteratorCache,
+};
+pub use keys::{
+    Float64Key, Float128Key, Key256, SINGLETON_KEY, SecondaryKeyError, decode_primary_row_key,
+    decode_table_key, decode_u64_key, encode_block_summary_key, encode_code_key,
+    encode_gen_tx_sender_key, encode_idx_double_secondary_key,
+    encode_idx_long_double_secondary_key, encode_idx64_secondary_key, encode_idx128_secondary_key,
+    encode_idx256_secondary_key, encode_permission_key, encode_permission_link_key,
+    encode_primary_row_key, encode_table_key, encode_tx_expiration_key, encode_u64_key,
+};
+pub use ram::{
+    BILLABLE_ALIGNMENT, BILLABLE_SIZE_GENERATED_TRANSACTION, BILLABLE_SIZE_INDEX_DOUBLE,
+    BILLABLE_SIZE_INDEX_LONG_DOUBLE, BILLABLE_SIZE_INDEX64, BILLABLE_SIZE_INDEX128,
+    BILLABLE_SIZE_INDEX256, BILLABLE_SIZE_KEY_VALUE, BILLABLE_SIZE_KEY_WEIGHT,
+    BILLABLE_SIZE_PERMISSION, BILLABLE_SIZE_PERMISSION_LEVEL_WEIGHT, BILLABLE_SIZE_PERMISSION_LINK,
+    BILLABLE_SIZE_SHARED_AUTHORITY, BILLABLE_SIZE_TABLE_ID, BILLABLE_SIZE_WAIT_WEIGHT,
+    FIXED_OVERHEAD_SHARED_VECTOR_RAM_BYTES, OVERHEAD_PER_ACCOUNT_RAM_BYTES,
+    OVERHEAD_PER_ROW_PER_INDEX_RAM_BYTES, RamDelta, RamDeltaList, SETCODE_RAM_BYTES_MULTIPLIER,
+    SecondaryIndexKind, align_billable_size, authority_billable_size, generated_trx_billable_size,
+    kv_remove_deltas, kv_store_deltas, kv_update_deltas, newaccount_ram_delta,
+    permission_billable_size, public_key_pack_size, secondary_remove_deltas,
+    secondary_store_deltas, secondary_update_deltas, setabi_ram_delta, setcode_ram_delta,
+};
+pub use reversible::{
+    BlockReverseOp, OverlayEntry, ReversibleBlock, ReversibleOverlay, SpilloverStats,
+};
+pub use snapshot_io::{SnapshotExportSummary, SnapshotInput, SnapshotLoadSummary};
+pub use state::{
+    BlockSession, ChainState, ContractKvRecord, SecondaryIndexRecord, StateUndoSession,
+};
 pub use store::{
     BlockWriteSet, DeltaSink, KeyValuePair, NoopCommitmentHook, ReversibleLimits,
     StateCommitmentHook, StateError, StateStore, TableMutation, UndoLevel, UndoSession,
 };
-pub use tables::{ChainbaseTable, IndexSet, ShipCoverage};
+pub use tables::{ChainbaseTable, IndexSet, NUM_STORAGE_SLOTS, ShipCoverage, StorageSlot};

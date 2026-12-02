@@ -1,17 +1,28 @@
 [package]
 name = "antelope-state"
+publish = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Antelope chainbase-compatible state catalog (all 25 tables + SHiP coverage), secondary key comparators, and frozen storage/undo/commitment traits."
+description = "Antelope 25-table chainbase-compatible state store, 3-level nested undo, bounded-RAM reversible overlay, Spring RAM billing, redb 5.0 backend, and v8 snapshot I/O."
 
 [dependencies]
 antelope-primitives.workspace = true
+antelope-softfloat.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hyperion-snapshot = { git = "https://github.com/eosrio/hyperion-tools", rev = "e414b60b42e29a874373672b313e77a744424644" }
+redb = "5.0"
+ruzstd = "0.9.1"
 serde.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+antelope-snapshot.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true

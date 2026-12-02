@@ -10,11 +10,20 @@ repository.workspace = true
 
 [dependencies]
 antelope-primitives.workspace = true
+antelope-crypto.workspace = true
 antelope-state.workspace = true
 antelope-snapshot.workspace = true
 antelope-finality.workspace = true
+antelope-wasm-engine.workspace = true
+antelope-wasm-frontend.workspace = true
+antelope-wasm-wasmi.workspace = true
+antelope-host.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

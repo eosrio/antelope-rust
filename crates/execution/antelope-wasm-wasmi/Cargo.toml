@@ -1,6 +1,6 @@
 [package]
 name = "antelope-wasm-wasmi"
-description = "Reference MVP-only interpreter backend scaffold for Antelope WebAssembly execution (wasmi >= 2.0.4)"
+description = "Reference MVP-only interpreter backend for Antelope WebAssembly execution (wasmi 2.0.5)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,9 +9,19 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+antelope-softfloat.workspace = true
 antelope-wasm-engine.workspace = true
 antelope-wasm-frontend.workspace = true
 thiserror.workspace = true
+wasmi = { version = "2.0.5", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
+
+[dev-dependencies]
+antelope-host.workspace = true
+antelope-primitives.workspace = true
+antelope-snapshot.workspace = true
+hex.workspace = true
+sha2.workspace = true
+wasm-encoder = { version = "0.263.0", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

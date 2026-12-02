@@ -1,0 +1,1473 @@
+//! Bridges between `antelope-state`'s 25-table [`ChainState`] and `antelope-chain`'s
+//! authority, TaPoS, transaction deduplication, producer-authority, and RAM-verification logic.
+
+use antelope_primitives::{
+    Checksum256, FcDecode, FcEncode, FcReader, FcWriter, KeyWeight, Name, PermissionLevel,
+    ProducerAuthority, Transaction, WirePublicKey, WireWebAuthnPublicKey,
+};
+use antelope_state::backend::FinalizedBackend;
+use antelope_state::state::ChainState;
+use antelope_state::types::{
+    ActivatedProtocolFeature, Authority as StateAuthority, ChainConfig, ElasticLimitParameters,
+    KeyWeight as StateKeyWeight, PermissionLevel as StatePermissionLevel,
+    PermissionLevelWeight as StatePermissionLevelWeight, PublicKey as StatePublicKey,
+    TransactionRow, UsageAccumulator, WaitWeight as StateWaitWeight,
+};
+
+use crate::authority::{
+    Authority, PermissionLevelWeight, PermissionLookup, PermissionRecord, WaitWeight,
+    well_known_name,
+};
+use crate::controller::ChainError;
+
+/// Exact Spring `config::rate_limiting_precision = 1_000_000` (`config.hpp:57`).
+pub const RATE_LIMITING_PRECISION: u64 = 1_000_000;
+
+/// Bit `0` of `account_metadata_object::flags` (`account_object.hpp:61`).
+pub const ACCOUNT_FLAG_PRIVILEGED: u32 = 1;
+
+/// Converts an `antelope-state` [`StatePublicKey`] to a wire [`WirePublicKey`].
+#[must_use]
+pub fn state_pubkey_to_wire(pk: &StatePublicKey) -> WirePublicKey {
+    match pk {
+        StatePublicKey::K1(bytes) => WirePublicKey::K1(*bytes),
+        StatePublicKey::R1(bytes) => WirePublicKey::R1(*bytes),
+        StatePublicKey::WebAuthn {
+            point,
+            user_presence,
+            rpid,
+        } => WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+            key_data: *point,
+            user_verification_type: *user_presence,
+            rpid: rpid.clone(),
+        }),
+    }
+}
+
+/// Converts a wire [`WirePublicKey`] to an `antelope-state` [`StatePublicKey`].
+#[must_use]
+pub fn wire_pubkey_to_state(pk: &WirePublicKey) -> StatePublicKey {
+    match pk {
+        WirePublicKey::K1(bytes) => StatePublicKey::K1(*bytes),
+        WirePublicKey::R1(bytes) => StatePublicKey::R1(*bytes),
+        WirePublicKey::WebAuthn(wa) => StatePublicKey::WebAuthn {
+            point: wa.key_data,
+            user_presence: wa.user_verification_type,
+            rpid: wa.rpid.clone(),
+        },
+    }
+}
+
+/// Converts an `antelope-state` [`StateAuthority`] into an `antelope-chain` [`Authority`].
+#[must_use]
+pub fn state_authority_to_chain(auth: &StateAuthority) -> Authority {
+    Authority {
+        threshold: auth.threshold,
+        keys: auth
+            .keys
+            .iter()
+            .map(|kw| KeyWeight {
+                key: state_pubkey_to_wire(&kw.key),
+                weight: kw.weight,
+            })
+            .collect(),
+        accounts: auth
+            .accounts
+            .iter()
+            .map(|a| PermissionLevelWeight {
+                permission: PermissionLevel {
+                    actor: Name::from_raw(a.permission.actor),
+                    permission: Name::from_raw(a.permission.permission),
+                },
+                weight: a.weight,
+            })
+            .collect(),
+        waits: auth
+            .waits
+            .iter()
+            .map(|w| WaitWeight {
+                wait_sec: w.wait_sec,
+                weight: w.weight,
+            })
+            .collect(),
+    }
+}
+
+/// Converts an `antelope-chain` [`Authority`] into an `antelope-state` [`StateAuthority`].
+#[must_use]
+pub fn chain_authority_to_state(auth: &Authority) -> StateAuthority {
+    StateAuthority {
+        threshold: auth.threshold,
+        keys: auth
+            .keys
+            .iter()
+            .map(|kw| StateKeyWeight {
+                key: wire_pubkey_to_state(&kw.key),
+                weight: kw.weight,
+            })
+            .collect(),
+        accounts: auth
+            .accounts
+            .iter()
+            .map(|a| StatePermissionLevelWeight {
+                permission: StatePermissionLevel {
+                    actor: a.permission.actor.as_u64(),
+                    permission: a.permission.permission.as_u64(),
+                },
+                weight: a.weight,
+            })
+            .collect(),
+        waits: auth
+            .waits
+            .iter()
+            .map(|w| StateWaitWeight {
+                wait_sec: w.wait_sec,
+                weight: w.weight,
+            })
+            .collect(),
+    }
+}
+
+/// Read-only [`PermissionLookup`] adapter backed by a live [`ChainState`].
+pub struct StatePermissionLookup<'a, B: FinalizedBackend>(pub &'a ChainState<B>);
+
+impl<B: FinalizedBackend> PermissionLookup for StatePermissionLookup<'_, B> {
+    fn find_permission(&self, level: PermissionLevel) -> Option<PermissionRecord> {
+        let row = self
+            .0
+            .get_permission(level.actor.as_u64(), level.permission.as_u64())
+            .ok()??;
+        let parent = if row.parent == 0 {
+            None
+        } else {
+            Some(Name::from_raw(row.parent))
+        };
+        Some(PermissionRecord {
+            owner: Name::from_raw(row.owner),
+            name: Name::from_raw(row.name),
+            parent,
+            auth: state_authority_to_chain(&row.auth),
+        })
+    }
+
+    fn find_linked_permission(&self, authorizer: Name, code: Name, action: Name) -> Option<Name> {
+        let row = self
+            .0
+            .get_permission_link(authorizer.as_u64(), code.as_u64(), action.as_u64())
+            .ok()??;
+        Some(Name::from_raw(row.required_permission))
+    }
+}
+
+/// Updates `eosio.prods@active`, `eosio.prods@prod.major`, and `eosio.prods@prod.minor`
+/// to reflect the current active producer schedule (`controller.cpp:4687-4720`).
+pub fn update_producers_authority<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    producers: &[ProducerAuthority],
+) -> Result<(), ChainError> {
+    let prods_acct = well_known_name("eosio.prods").as_u64();
+    let active_perm = well_known_name("active").as_u64();
+    let major_perm = well_known_name("prod.major").as_u64();
+    let minor_perm = well_known_name("prod.minor").as_u64();
+
+    let n = producers.len() as u32;
+    let calc_threshold = |num: u32, den: u32| -> u32 { (n * num) / den + 1 };
+
+    let accounts: Vec<StatePermissionLevelWeight> = producers
+        .iter()
+        .map(|p| StatePermissionLevelWeight {
+            permission: StatePermissionLevel {
+                actor: p.producer_name.as_u64(),
+                permission: active_perm,
+            },
+            weight: 1,
+        })
+        .collect();
+
+    for (perm_name, threshold) in [
+        (active_perm, calc_threshold(2, 3)),
+        (major_perm, calc_threshold(1, 2)),
+        (minor_perm, calc_threshold(1, 3)),
+    ] {
+        if let Some(mut row) = state.get_permission(prods_acct, perm_name)? {
+            let desired = StateAuthority {
+                threshold,
+                keys: Vec::new(),
+                accounts: accounts.clone(),
+                waits: Vec::new(),
+            };
+            if row.auth != desired {
+                row.auth = desired;
+                state.put_permission(&row)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates transaction expiration against `pending_block_time_us` and `max_transaction_lifetime_sec`
+/// (`controller.cpp:5989-6003`).
+pub fn validate_transaction_expiration(
+    trx: &Transaction,
+    pending_block_time_us: i64,
+    max_transaction_lifetime_sec: u32,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let exp_us = i64::from(trx.header.expiration) * 1_000_000;
+    if exp_us < pending_block_time_us {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "transaction expired: expiration_us={exp_us} < pending_block_time_us={pending_block_time_us}"
+            ),
+        });
+    }
+    let max_exp_us =
+        pending_block_time_us.saturating_add(i64::from(max_transaction_lifetime_sec) * 1_000_000);
+    if exp_us > max_exp_us {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "transaction expiration too far in future: expiration_us={exp_us} > max={max_exp_us}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validates TaPoS (`ref_block_num`, `ref_block_prefix`) against `block_summary_object`
+/// (`controller.cpp:6005-6012`).
+pub fn validate_transaction_tapos<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    trx: &Transaction,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let summary = state
+        .get_block_summary(trx.header.ref_block_num)?
+        .ok_or_else(|| ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "missing block_summary_object for ref_block_num={}",
+                trx.header.ref_block_num
+            ),
+        })?;
+    let ref_id = Checksum256(summary.block_id);
+    if !trx.header.verify_reference_block(&ref_id) {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "TaPoS mismatch for ref_block_num={} prefix={} against summary block_id={ref_id}",
+                trx.header.ref_block_num, trx.header.ref_block_prefix
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Enforces transaction deduplication and records `trx_id` into `transaction_object`
+/// (`transaction_context.cpp:587-605`).
+pub fn record_input_transaction<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    trx_id: &Checksum256,
+    expiration_sec: u32,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    if state.get_transaction(trx_id.as_bytes())?.is_some() {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!("duplicate transaction {trx_id}"),
+        });
+    }
+    state.put_transaction(&TransactionRow {
+        expiration: expiration_sec,
+        trx_id: *trx_id.as_bytes(),
+    })?;
+    Ok(())
+}
+
+/// Verifies `account`'s current RAM usage does not exceed its `ram_bytes` quota
+/// (`resource_limits.cpp:150-185`: `ram_bytes < 0` denotes unlimited RAM).
+pub fn verify_account_ram_usage<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    account: Name,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let Some(limits) = state.get_resource_limits(account.as_u64())? else {
+        return Ok(());
+    };
+    if limits.ram_bytes < 0 {
+        return Ok(());
+    }
+    let usage = state
+        .get_resource_usage(account.as_u64())?
+        .map_or(0u64, |u| u.ram_usage);
+    if usage > limits.ram_bytes as u64 {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "account {account} has insufficient RAM: usage={usage} > limit={}",
+                limits.ram_bytes
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Applies a signed RAM delta directly to `resource_usage_object::ram_usage` ONLY,
+/// mirroring Spring `resource_limits_manager::add_pending_ram_usage` (`resource_limits.cpp:221-240`).
+///
+/// Crucially, this does NOT mutate `resource_limits_state_object::total_ram_bytes`, which in
+/// Spring tracks the sum of accounts' allocated `ram_bytes` *quotas* (updated only by
+/// `set_account_limits` / `process_account_limit_updates`).
+pub fn add_pending_ram_usage<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    account: Name,
+    ram_delta: i64,
+    block_num: u32,
+) -> Result<u64, ChainError> {
+    if ram_delta == 0 {
+        return Ok(state
+            .get_resource_usage(account.as_u64())?
+            .map_or(0, |u| u.ram_usage));
+    }
+    let mut usage = state.get_resource_usage(account.as_u64())?.ok_or_else(|| {
+        ChainError::ValidationFailed {
+            block_num,
+            reason: format!("missing resource_usage_object for account {account}"),
+        }
+    })?;
+    let next = if ram_delta > 0 {
+        usage
+            .ram_usage
+            .checked_add(ram_delta as u64)
+            .ok_or_else(|| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("RAM usage overflow for account {account}"),
+            })?
+    } else {
+        let dec = ram_delta.unsigned_abs();
+        usage
+            .ram_usage
+            .checked_sub(dec)
+            .ok_or_else(|| ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "RAM usage underflow for account {account}: usage={} < dec={dec}",
+                    usage.ram_usage
+                ),
+            })?
+    };
+    usage.ram_usage = next;
+    state.put_resource_usage(&usage)?;
+    Ok(next)
+}
+
+/// Exact Spring `exponential_moving_average_accumulator::average()` (`resource_limits_private.hpp:88-90`).
+#[must_use]
+pub const fn usage_accumulator_average(acc: &UsageAccumulator) -> u64 {
+    acc.value_ex.div_ceil(RATE_LIMITING_PRECISION)
+}
+
+/// Exact Spring `exponential_moving_average_accumulator::add()` (`resource_limits_private.hpp:92-121`).
+pub fn usage_accumulator_add(
+    acc: &mut UsageAccumulator,
+    units: u64,
+    ordinal: u32,
+    window_size: u32,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    if window_size == 0 {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "usage accumulator window_size cannot be 0".into(),
+        });
+    }
+    let max_raw = u64::MAX / RATE_LIMITING_PRECISION;
+    if units > max_raw {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "usage exceeds maximum representable value".into(),
+        });
+    }
+    if u64::MAX - acc.consumed < units {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "overflow in tracked usage accumulator consumed".into(),
+        });
+    }
+
+    let num = u128::from(units) * u128::from(RATE_LIMITING_PRECISION);
+    let den = u128::from(window_size);
+    let contrib_128 = num.div_ceil(den);
+    let value_ex_contrib =
+        u64::try_from(contrib_128).map_err(|_| ChainError::ValidationFailed {
+            block_num,
+            reason: "overflow in usage accumulator value_ex_contrib".into(),
+        })?;
+    if u64::MAX - acc.value_ex < value_ex_contrib {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "overflow in usage accumulator value_ex".into(),
+        });
+    }
+
+    if acc.last_ordinal != ordinal {
+        if ordinal < acc.last_ordinal {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "usage accumulator ordinal {ordinal} < last_ordinal {}",
+                    acc.last_ordinal
+                ),
+            });
+        }
+        if u64::from(acc.last_ordinal) + u64::from(window_size) > u64::from(ordinal) {
+            let delta = u64::from(ordinal - acc.last_ordinal);
+            let decay_num = u64::from(window_size) - delta;
+            let decay_den = u64::from(window_size);
+            if decay_num != 0 && u64::MAX / decay_num < acc.value_ex {
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: "overflow applying decay ratio in usage accumulator".into(),
+                });
+            }
+            acc.value_ex = (acc.value_ex * decay_num) / decay_den;
+        } else {
+            acc.value_ex = 0;
+        }
+        acc.last_ordinal = ordinal;
+        acc.consumed = usage_accumulator_average(acc);
+    }
+
+    acc.consumed += units;
+    acc.value_ex += value_ex_contrib;
+    Ok(())
+}
+
+/// Exact Spring `update_elastic_limit` (`resource_limits.cpp:22-30`).
+#[must_use]
+pub fn update_elastic_limit(
+    current_limit: u64,
+    average_usage: u64,
+    params: &ElasticLimitParameters,
+) -> u64 {
+    let ratio = if average_usage > params.target {
+        &params.contract_rate
+    } else {
+        &params.expand_rate
+    };
+    let scaled = if ratio.denominator == 0 {
+        current_limit
+    } else {
+        let prod = u128::from(current_limit).saturating_mul(u128::from(ratio.numerator));
+        u64::try_from(prod / u128::from(ratio.denominator)).unwrap_or(u64::MAX)
+    };
+    let floor = scaled.max(params.max);
+    let ceil = params.max.saturating_mul(u64::from(params.max_multiplier));
+    floor.min(ceil)
+}
+
+fn account_exists<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    account: Name,
+) -> Result<bool, ChainError> {
+    let raw = account.as_u64();
+    Ok(state.get_account(raw)?.is_some() || state.get_account_metadata(raw)?.is_some())
+}
+
+/// Validates referenced accounts and authorizations on `trx` matching Spring
+/// `transaction_context::validate_referenced_accounts` (`transaction_context.cpp:839-881`).
+///
+/// Enforces:
+/// - Every context-free action references an existing account and declares zero authorizations.
+/// - Every regular action references an existing account; if `read_only`, declares zero auths.
+/// - Every declared authorization references an existing actor account and existing permission.
+/// - Non-read-only transactions declare at least one authorization (`tx_no_auths`).
+pub fn validate_referenced_accounts<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    trx: &Transaction,
+    read_only: bool,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    for a in &trx.context_free_actions {
+        if !account_exists(state, a.account)? {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!("action's code account '{}' does not exist", a.account),
+            });
+        }
+        if !a.authorization.is_empty() {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: "context-free actions cannot have authorizations".into(),
+            });
+        }
+    }
+
+    let mut one_auth = false;
+    for a in &trx.actions {
+        if !account_exists(state, a.account)? {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!("action's code account '{}' does not exist", a.account),
+            });
+        }
+        if read_only && !a.authorization.is_empty() {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!("read-only action '{}' cannot have authorizations", a.name),
+            });
+        }
+        for auth in &a.authorization {
+            one_auth = true;
+            if !account_exists(state, auth.actor)? {
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("action's authorizing actor '{}' does not exist", auth.actor),
+                });
+            }
+            if state
+                .get_permission(auth.actor.as_u64(), auth.permission.as_u64())?
+                .is_none()
+            {
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "action's authorizations include a non-existent permission: {}@{}",
+                        auth.actor, auth.permission
+                    ),
+                });
+            }
+        }
+    }
+
+    if !one_auth && !read_only {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "transaction must have at least one authorization".into(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Computes an account's objective available CPU budget (microseconds) at `pending_slot`
+/// matching Spring `resource_limits_manager::get_account_cpu_limit_ex`
+/// (`resource_limits.cpp:440-495`, without subjective greylisting).
+///
+/// Returns `Ok(None)` when the account has unlimited CPU (`cpu_weight < 0`), when
+/// `total_cpu_weight == 0`, or when resource limit state/config singletons are absent.
+pub fn compute_account_cpu_limit<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    account: Name,
+    pending_slot: u32,
+    block_num: u32,
+) -> Result<Option<u64>, ChainError> {
+    let (Some(rls), Some(rl_cfg)) = (
+        state.get_resource_limits_state()?,
+        state.get_resource_limits_config()?,
+    ) else {
+        return Ok(None);
+    };
+    let cpu_weight = state
+        .get_resource_limits(account.as_u64())?
+        .map_or(-1, |l| l.cpu_weight);
+    if cpu_weight < 0 || rls.total_cpu_weight == 0 {
+        return Ok(None);
+    }
+    let window_u32 = rl_cfg.account_cpu_usage_average_window;
+    if window_u32 == 0 {
+        return Ok(None);
+    }
+    let window_size = u128::from(window_u32);
+    let mut acc = state
+        .get_resource_usage(account.as_u64())?
+        .map_or_else(UsageAccumulator::default, |u| u.cpu_usage);
+    if pending_slot > acc.last_ordinal {
+        usage_accumulator_add(&mut acc, 0, pending_slot, window_u32, block_num)?;
+    }
+
+    let virtual_capacity = window_size * u128::from(rls.virtual_cpu_limit);
+    let max_user_use =
+        (virtual_capacity * u128::from(cpu_weight as u64)) / u128::from(rls.total_cpu_weight);
+    let used_in_window =
+        (u128::from(acc.value_ex) * window_size).div_ceil(u128::from(RATE_LIMITING_PRECISION));
+    let avail = max_user_use.saturating_sub(used_in_window);
+    Ok(Some(avail.min(i64::MAX as u128) as u64))
+}
+
+/// Computes an account's objective available NET budget (bytes) at `pending_slot`
+/// matching Spring `resource_limits_manager::get_account_net_limit_ex`
+/// (`resource_limits.cpp:502-556`, without subjective greylisting).
+///
+/// Returns `Ok(None)` when the account has unlimited NET (`net_weight < 0`), when
+/// `total_net_weight == 0`, or when resource limit state/config singletons are absent.
+pub fn compute_account_net_limit<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    account: Name,
+    pending_slot: u32,
+    block_num: u32,
+) -> Result<Option<u64>, ChainError> {
+    let (Some(rls), Some(rl_cfg)) = (
+        state.get_resource_limits_state()?,
+        state.get_resource_limits_config()?,
+    ) else {
+        return Ok(None);
+    };
+    let net_weight = state
+        .get_resource_limits(account.as_u64())?
+        .map_or(-1, |l| l.net_weight);
+    if net_weight < 0 || rls.total_net_weight == 0 {
+        return Ok(None);
+    }
+    let window_u32 = rl_cfg.account_net_usage_average_window;
+    if window_u32 == 0 {
+        return Ok(None);
+    }
+    let window_size = u128::from(window_u32);
+    let mut acc = state
+        .get_resource_usage(account.as_u64())?
+        .map_or_else(UsageAccumulator::default, |u| u.net_usage);
+    if pending_slot > acc.last_ordinal {
+        usage_accumulator_add(&mut acc, 0, pending_slot, window_u32, block_num)?;
+    }
+
+    let virtual_capacity = window_size * u128::from(rls.virtual_net_limit);
+    let max_user_use =
+        (virtual_capacity * u128::from(net_weight as u64)) / u128::from(rls.total_net_weight);
+    let used_in_window =
+        (u128::from(acc.value_ex) * window_size).div_ceil(u128::from(RATE_LIMITING_PRECISION));
+    let avail = max_user_use.saturating_sub(used_in_window);
+    Ok(Some(avail.min(i64::MAX as u128) as u64))
+}
+
+/// Validates objective per-block, per-transaction, transaction-header, and per-account
+/// CPU and NET limits matching Spring `transaction_context::init` + `finalize` +
+/// `validate_cpu_usage_to_bill` (`transaction_context.cpp:121-163, 411-447, 569-618`).
+#[allow(clippy::too_many_arguments)]
+pub fn validate_transaction_cpu_net_limits<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    cfg: &ChainConfig,
+    trx: &Transaction,
+    billed_accounts: &[Name],
+    billed_cpu_us: u64,
+    check_min_cpu: bool,
+    rounded_net_usage: u64,
+    pending_slot: u32,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let (block_net_limit, block_cpu_limit) = match (
+        state.get_resource_limits_state()?,
+        state.get_resource_limits_config()?,
+    ) {
+        (Some(rls), Some(rl_cfg)) => (
+            rl_cfg
+                .net_limit_parameters
+                .max
+                .saturating_sub(rls.pending_net_usage),
+            rl_cfg
+                .cpu_limit_parameters
+                .max
+                .saturating_sub(rls.pending_cpu_usage),
+        ),
+        _ => (cfg.max_block_net_usage, u64::from(cfg.max_block_cpu_usage)),
+    };
+
+    // Objective NET limit: min(block remaining, chain max_tx_net, trx.max_net_usage_words * 8, billed accounts).
+    let mut net_limit = block_net_limit.min(u64::from(cfg.max_transaction_net_usage));
+    if trx.header.max_net_usage_words.0 > 0 {
+        let trx_net_limit = u64::from(trx.header.max_net_usage_words.0).saturating_mul(8);
+        net_limit = net_limit.min(trx_net_limit);
+    }
+    for &acct in billed_accounts {
+        if let Some(acct_net) = compute_account_net_limit(state, acct, pending_slot, block_num)? {
+            net_limit = net_limit.min(acct_net);
+        }
+    }
+    if rounded_net_usage > net_limit {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "transaction net usage ({rounded_net_usage} bytes) exceeds objective limit ({net_limit} bytes)"
+            ),
+        });
+    }
+
+    // Objective CPU minimum (`validate_cpu_usage_to_bill`, `transaction_context.cpp:571-577`).
+    if check_min_cpu && billed_cpu_us < u64::from(cfg.min_transaction_cpu_usage) {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "cannot bill CPU time ({billed_cpu_us} us) less than minimum ({} us)",
+                cfg.min_transaction_cpu_usage
+            ),
+        });
+    }
+
+    // Objective CPU limit (`transaction_context.cpp:127-162, 427-432, 583-618`).
+    if billed_cpu_us > 0 {
+        let mut cpu_limit = block_cpu_limit.min(u64::from(cfg.max_transaction_cpu_usage));
+        if trx.header.max_cpu_usage_ms > 0 {
+            let trx_cpu_limit = u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000);
+            cpu_limit = cpu_limit.min(trx_cpu_limit);
+        }
+        for &acct in billed_accounts {
+            if let Some(acct_cpu) = compute_account_cpu_limit(state, acct, pending_slot, block_num)?
+            {
+                cpu_limit = cpu_limit.min(acct_cpu);
+            }
+        }
+        if billed_cpu_us > cpu_limit {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "billed CPU time ({billed_cpu_us} us) exceeds objective limit ({cpu_limit} us)"
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Decays and bills CPU/NET usage for `billed_accounts` and accumulates block pending usage
+/// (`resource_limits.cpp:138-219`).
+pub fn add_transaction_resource_usage<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    billed_accounts: &[Name],
+    cpu_usage_us: u64,
+    net_usage_bytes: u64,
+    time_slot: u32,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let Some(cfg) = state.get_resource_limits_config()? else {
+        return Ok(());
+    };
+    for &acct in billed_accounts {
+        let Some(mut usage) = state.get_resource_usage(acct.as_u64())? else {
+            continue;
+        };
+        usage_accumulator_add(
+            &mut usage.net_usage,
+            net_usage_bytes,
+            time_slot,
+            cfg.account_net_usage_average_window,
+            block_num,
+        )?;
+        usage_accumulator_add(
+            &mut usage.cpu_usage,
+            cpu_usage_us,
+            time_slot,
+            cfg.account_cpu_usage_average_window,
+            block_num,
+        )?;
+        state.put_resource_usage(&usage)?;
+    }
+
+    if let Some(mut rls) = state.get_resource_limits_state()? {
+        rls.pending_cpu_usage = rls.pending_cpu_usage.saturating_add(cpu_usage_us);
+        rls.pending_net_usage = rls.pending_net_usage.saturating_add(net_usage_bytes);
+        state.put_resource_limits_state(&rls)?;
+    }
+    Ok(())
+}
+
+/// Finalizes per-block elastic CPU/NET usage accumulators (`resource_limits.cpp:380-401`).
+pub fn process_block_resource_usage<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let (Some(mut rls), Some(cfg)) = (
+        state.get_resource_limits_state()?,
+        state.get_resource_limits_config()?,
+    ) else {
+        return Ok(());
+    };
+    usage_accumulator_add(
+        &mut rls.average_block_cpu_usage,
+        rls.pending_cpu_usage,
+        block_num,
+        cfg.cpu_limit_parameters.periods,
+        block_num,
+    )?;
+    rls.virtual_cpu_limit = update_elastic_limit(
+        rls.virtual_cpu_limit,
+        usage_accumulator_average(&rls.average_block_cpu_usage),
+        &cfg.cpu_limit_parameters,
+    );
+    rls.pending_cpu_usage = 0;
+
+    usage_accumulator_add(
+        &mut rls.average_block_net_usage,
+        rls.pending_net_usage,
+        block_num,
+        cfg.net_limit_parameters.periods,
+        block_num,
+    )?;
+    rls.virtual_net_limit = update_elastic_limit(
+        rls.virtual_net_limit,
+        usage_accumulator_average(&rls.average_block_net_usage),
+        &cfg.net_limit_parameters,
+    );
+    rls.pending_net_usage = 0;
+
+    state.put_resource_limits_state(&rls)?;
+    Ok(())
+}
+
+/// Returns `true` iff `account` has the privileged flag set in `account_metadata_object`.
+pub fn is_account_privileged<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    account: Name,
+) -> Result<bool, ChainError> {
+    Ok(state
+        .get_account_metadata(account.as_u64())?
+        .is_some_and(|m| (m.flags & ACCOUNT_FLAG_PRIVILEGED) != 0))
+}
+
+/// Records newly activated protocol features into `protocol_state_object` (and removes them
+/// from `preactivated_protocol_features` if present).
+pub fn apply_protocol_feature_activations<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    activations: &[Checksum256],
+    block_num: u32,
+) -> Result<(), ChainError> {
+    if activations.is_empty() {
+        return Ok(());
+    }
+    let Some(mut ps) = state.get_protocol_state()? else {
+        return Ok(());
+    };
+    for digest in activations {
+        let raw = *digest.as_bytes();
+        ps.preactivated_protocol_features.retain(|d| d != &raw);
+        if !ps
+            .activated_protocol_features
+            .iter()
+            .any(|f| f.feature_digest == raw)
+        {
+            ps.activated_protocol_features
+                .push(ActivatedProtocolFeature {
+                    feature_digest: raw,
+                    activation_block_num: block_num,
+                });
+        }
+    }
+    state.put_protocol_state(&ps)?;
+    Ok(())
+}
+
+/// Encodes `ChainConfig`'s v0 17-field prefix (`chain_config_v0`, `chain_config.hpp:16-59`)
+/// in canonical `fc::raw` format for `get_blockchain_parameters_packed`.
+pub fn encode_blockchain_parameters_v0(cfg: &ChainConfig) -> Result<Vec<u8>, ChainError> {
+    let mut w = FcWriter::new();
+    cfg.max_block_net_usage
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.target_block_net_usage_pct
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.max_transaction_net_usage
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.base_per_transaction_net_usage
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.net_usage_leeway
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.context_free_discount_net_usage_num
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.context_free_discount_net_usage_den
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.max_block_cpu_usage
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.target_block_cpu_usage_pct
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.max_transaction_cpu_usage
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.min_transaction_cpu_usage
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.max_transaction_lifetime
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.deferred_trx_expiration_window
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.max_transaction_delay
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.max_inline_action_size
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.max_inline_action_depth
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    cfg.max_authority_depth
+        .fc_encode(&mut w)
+        .map_err(|e| ChainError::Spec(e.to_string()))?;
+    Ok(w.into_bytes())
+}
+
+/// Decodes a `chain_config_v0` buffer (`set_blockchain_parameters_packed`) into `cfg`,
+/// preserving `max_action_return_value_size`.
+pub fn apply_blockchain_parameters_v0(
+    cfg: &mut ChainConfig,
+    packed: &[u8],
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let mut r = FcReader::new(packed);
+    let err = |e: antelope_primitives::CodecError| ChainError::ValidationFailed {
+        block_num,
+        reason: format!("invalid packed blockchain_parameters_v0: {e}"),
+    };
+    cfg.max_block_net_usage = u64::fc_decode(&mut r).map_err(err)?;
+    cfg.target_block_net_usage_pct = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.max_transaction_net_usage = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.base_per_transaction_net_usage = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.net_usage_leeway = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.context_free_discount_net_usage_num = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.context_free_discount_net_usage_den = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.max_block_cpu_usage = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.target_block_cpu_usage_pct = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.max_transaction_cpu_usage = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.min_transaction_cpu_usage = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.max_transaction_lifetime = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.deferred_trx_expiration_window = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.max_transaction_delay = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.max_inline_action_size = u32::fc_decode(&mut r).map_err(err)?;
+    cfg.max_inline_action_depth = u16::fc_decode(&mut r).map_err(err)?;
+    cfg.max_authority_depth = u16::fc_decode(&mut r).map_err(err)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use antelope_primitives::{
+        Action, BlockSigningAuthority, BlockSigningAuthorityV0, KeyWeight, TransactionHeader,
+    };
+    use antelope_state::ReversibleLimits;
+    use antelope_state::types::{
+        BlockSummaryRow, PermissionLinkRow, PermissionRow, Ratio, ResourceLimitsConfigRow,
+        ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow,
+    };
+
+    use super::*;
+    use crate::authority::{AuthCheckConfig, check_actions_authorization};
+
+    #[test]
+    fn state_permission_lookup_and_producers_authority_update() {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let alice = well_known_name("alice");
+        let eosio = well_known_name("eosio");
+        let prods = well_known_name("eosio.prods");
+        let active = well_known_name("active");
+        let claim = well_known_name("bprewards");
+        let claim_act = well_known_name("claimrewards");
+        let key = WirePublicKey::K1([0x02; 33]);
+
+        // Seed alice@active + alice@bprewards + link(alice, eosio, claimrewards -> bprewards)
+        state
+            .put_permission(&PermissionRow {
+                parent: 0,
+                owner: alice.as_u64(),
+                name: active.as_u64(),
+                last_updated: 0,
+                last_used: 0,
+                auth: chain_authority_to_state(&Authority {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: WirePublicKey::K1([0x03; 33]),
+                        weight: 1,
+                    }],
+                    accounts: vec![],
+                    waits: vec![],
+                }),
+            })
+            .unwrap();
+        state
+            .put_permission(&PermissionRow {
+                parent: active.as_u64(),
+                owner: alice.as_u64(),
+                name: claim.as_u64(),
+                last_updated: 0,
+                last_used: 0,
+                auth: chain_authority_to_state(&Authority {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: key.clone(),
+                        weight: 1,
+                    }],
+                    accounts: vec![],
+                    waits: vec![],
+                }),
+            })
+            .unwrap();
+        state
+            .put_permission_link(&PermissionLinkRow {
+                account: alice.as_u64(),
+                code: eosio.as_u64(),
+                message_type: claim_act.as_u64(),
+                required_permission: claim.as_u64(),
+            })
+            .unwrap();
+
+        let lookup = StatePermissionLookup(&state);
+        let actions = vec![Action {
+            account: eosio,
+            name: claim_act,
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: claim,
+            }],
+            data: vec![],
+        }];
+        let mut provided = BTreeSet::new();
+        provided.insert(key);
+        let empty_perms = BTreeSet::new();
+        let cfg = AuthCheckConfig {
+            max_authority_depth: 6,
+            max_transaction_delay_sec: 3_888_000,
+            provided_delay_us: 0,
+            allow_unused_keys: false,
+            block_num: 10,
+        };
+        check_actions_authorization(
+            &lookup,
+            &actions,
+            &provided,
+            &empty_perms,
+            &empty_perms,
+            &cfg,
+        )
+        .unwrap();
+
+        // Seed eosio.prods permissions and verify 21-producer threshold updates (15, 11, 8)
+        for perm in ["active", "prod.major", "prod.minor"] {
+            state
+                .put_permission(&PermissionRow {
+                    parent: 0,
+                    owner: prods.as_u64(),
+                    name: well_known_name(perm).as_u64(),
+                    last_updated: 0,
+                    last_used: 0,
+                    auth: StateAuthority::default(),
+                })
+                .unwrap();
+        }
+        let producers: Vec<ProducerAuthority> = (1..=21u64)
+            .map(|i| ProducerAuthority {
+                producer_name: Name::from_raw(i),
+                authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                    threshold: 1,
+                    keys: vec![],
+                }),
+            })
+            .collect();
+        update_producers_authority(&mut state, &producers).unwrap();
+        assert_eq!(
+            state
+                .get_permission(prods.as_u64(), active.as_u64())
+                .unwrap()
+                .unwrap()
+                .auth
+                .threshold,
+            15
+        );
+        assert_eq!(
+            state
+                .get_permission(prods.as_u64(), well_known_name("prod.major").as_u64())
+                .unwrap()
+                .unwrap()
+                .auth
+                .threshold,
+            11
+        );
+        assert_eq!(
+            state
+                .get_permission(prods.as_u64(), well_known_name("prod.minor").as_u64())
+                .unwrap()
+                .unwrap()
+                .auth
+                .threshold,
+            8
+        );
+    }
+
+    #[test]
+    fn tapos_expiration_dedup_ram_and_elastic_resource_limits() {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let alice = well_known_name("alice");
+
+        // TaPoS + expiration + dedup
+        let mut ref_id_bytes = [0u8; 32];
+        ref_id_bytes[..4].copy_from_slice(&42u32.to_be_bytes());
+        ref_id_bytes[8..12].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        let ref_id = Checksum256::from_bytes(ref_id_bytes);
+        state
+            .put_block_summary(
+                42,
+                &BlockSummaryRow {
+                    block_id: ref_id_bytes,
+                },
+            )
+            .unwrap();
+
+        let mut header = TransactionHeader {
+            expiration: 1_000,
+            ..Default::default()
+        };
+        header.set_reference_block(&ref_id);
+        let trx = Transaction {
+            header,
+            context_free_actions: vec![],
+            actions: vec![],
+            transaction_extensions: vec![],
+        };
+        validate_transaction_expiration(&trx, 950_000_000, 3600, 43).unwrap();
+        assert!(validate_transaction_expiration(&trx, 1_000_500_000, 3600, 43).is_err());
+        validate_transaction_tapos(&state, &trx, 43).unwrap();
+
+        let trx_id = trx.id().unwrap();
+        record_input_transaction(&mut state, &trx_id, 1_000, 43).unwrap();
+        assert!(record_input_transaction(&mut state, &trx_id, 1_000, 43).is_err());
+
+        // Pending RAM usage MUST NOT mutate total_ram_bytes!
+        state
+            .put_resource_limits_state(&ResourceLimitsStateRow {
+                total_ram_bytes: 99_999,
+                virtual_cpu_limit: 200_000,
+                virtual_net_limit: 1_048_576,
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .put_resource_limits_config(&ResourceLimitsConfigRow {
+                cpu_limit_parameters: ElasticLimitParameters {
+                    target: 20_000,
+                    max: 200_000,
+                    periods: 120,
+                    max_multiplier: 1000,
+                    contract_rate: Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: Ratio {
+                        numerator: 1000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: ElasticLimitParameters {
+                    target: 104_857,
+                    max: 1_048_576,
+                    periods: 120,
+                    max_multiplier: 1000,
+                    contract_rate: Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: Ratio {
+                        numerator: 1000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 172_800,
+                account_net_usage_average_window: 172_800,
+            })
+            .unwrap();
+        state
+            .put_resource_limits(&ResourceLimitsRow {
+                owner: alice.as_u64(),
+                net_weight: 100,
+                cpu_weight: 100,
+                ram_bytes: 2_048,
+            })
+            .unwrap();
+        state
+            .put_resource_usage(&ResourceUsageRow {
+                owner: alice.as_u64(),
+                net_usage: UsageAccumulator::default(),
+                cpu_usage: UsageAccumulator::default(),
+                ram_usage: 1_000,
+            })
+            .unwrap();
+
+        assert_eq!(
+            add_pending_ram_usage(&mut state, alice, 500, 43).unwrap(),
+            1_500
+        );
+        verify_account_ram_usage(&state, alice, 43).unwrap();
+        assert_eq!(
+            state
+                .get_resource_limits_state()
+                .unwrap()
+                .unwrap()
+                .total_ram_bytes,
+            99_999
+        );
+        assert_eq!(
+            add_pending_ram_usage(&mut state, alice, 600, 43).unwrap(),
+            2_100
+        );
+        assert!(verify_account_ram_usage(&state, alice, 43).is_err());
+
+        // Elastic block usage update expands virtual limits when block is uncongested
+        add_transaction_resource_usage(&mut state, &[alice], 500, 104, 10, 43).unwrap();
+        process_block_resource_usage(&mut state, 43).unwrap();
+        let rls = state.get_resource_limits_state().unwrap().unwrap();
+        assert_eq!(rls.pending_cpu_usage, 0);
+        assert_eq!(rls.pending_net_usage, 0);
+        assert!(rls.virtual_cpu_limit > 200_000);
+        assert!(rls.virtual_net_limit > 1_048_576);
+    }
+
+    #[test]
+    fn blockchain_parameters_v0_roundtrip() {
+        let mut cfg = ChainConfig {
+            max_block_net_usage: 1_048_576,
+            target_block_net_usage_pct: 1_000,
+            max_transaction_net_usage: 524_288,
+            base_per_transaction_net_usage: 12,
+            net_usage_leeway: 500,
+            context_free_discount_net_usage_num: 20,
+            context_free_discount_net_usage_den: 100,
+            max_block_cpu_usage: 200_000,
+            target_block_cpu_usage_pct: 1_000,
+            max_transaction_cpu_usage: 150_000,
+            min_transaction_cpu_usage: 100,
+            max_transaction_lifetime: 3_600,
+            deferred_trx_expiration_window: 600,
+            max_transaction_delay: 3_888_000,
+            max_inline_action_size: 524_288,
+            max_inline_action_depth: 6,
+            max_authority_depth: 6,
+            max_action_return_value_size: 256,
+        };
+        let bytes = encode_blockchain_parameters_v0(&cfg).unwrap();
+        assert_eq!(bytes.len(), 68);
+        let mut decoded = ChainConfig {
+            max_action_return_value_size: 999,
+            ..Default::default()
+        };
+        apply_blockchain_parameters_v0(&mut decoded, &bytes, 1).unwrap();
+        cfg.max_action_return_value_size = 999;
+        assert_eq!(decoded, cfg);
+    }
+
+    #[test]
+    fn fork12_referenced_accounts_and_objective_cpu_net_limits() {
+        use antelope_primitives::VarUint32;
+        use antelope_state::types::AccountRow;
+
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let alice = well_known_name("alice");
+        let active = well_known_name("active");
+
+        state
+            .put_account(&AccountRow {
+                name: alice.as_u64(),
+                creation_date: 0,
+                abi: vec![],
+            })
+            .unwrap();
+        state
+            .put_permission(&PermissionRow {
+                parent: 0,
+                owner: alice.as_u64(),
+                name: active.as_u64(),
+                last_updated: 0,
+                last_used: 0,
+                auth: chain_authority_to_state(&Authority {
+                    threshold: 1,
+                    keys: vec![],
+                    accounts: vec![],
+                    waits: vec![],
+                }),
+            })
+            .unwrap();
+
+        // Zero-auth non-read-only tx MUST be rejected (`tx_no_auths`).
+        let no_auth_trx = Transaction {
+            header: TransactionHeader {
+                expiration: 1000,
+                ref_block_num: 0,
+                ref_block_prefix: 0,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: vec![],
+            actions: vec![Action {
+                account: alice,
+                name: well_known_name("ping"),
+                authorization: vec![],
+                data: vec![],
+            }],
+            transaction_extensions: vec![],
+        };
+        assert!(validate_referenced_accounts(&state, &no_auth_trx, false, 1).is_err());
+        validate_referenced_accounts(&state, &no_auth_trx, true, 1)
+            .expect("read-only zero-auth tx is valid");
+
+        // Objective CPU & NET limits enforcement.
+        state
+            .put_resource_limits_config(&ResourceLimitsConfigRow {
+                cpu_limit_parameters: ElasticLimitParameters {
+                    target: 20_000,
+                    max: 200_000,
+                    periods: 60,
+                    max_multiplier: 1000,
+                    contract_rate: Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: Ratio {
+                        numerator: 1000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: ElasticLimitParameters {
+                    target: 104_857,
+                    max: 1_048_576,
+                    periods: 60,
+                    max_multiplier: 1000,
+                    contract_rate: Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: Ratio {
+                        numerator: 1000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 100,
+                account_net_usage_average_window: 100,
+            })
+            .unwrap();
+        state
+            .put_resource_limits_state(&ResourceLimitsStateRow {
+                average_block_net_usage: UsageAccumulator::default(),
+                average_block_cpu_usage: UsageAccumulator::default(),
+                pending_net_usage: 0,
+                pending_cpu_usage: 0,
+                total_net_weight: 1_000_000,
+                total_cpu_weight: 1_000_000,
+                total_ram_bytes: 0,
+                virtual_net_limit: 1_000_000,
+                virtual_cpu_limit: 200_000,
+            })
+            .unwrap();
+        // Alice has tiny share (weight=1 out of 1_000_000):
+        // max_net = (100 * 1_000_000 * 1) / 1_000_000 = 100 bytes;
+        // max_cpu = (100 * 200_000 * 1) / 1_000_000 = 20 us.
+        state
+            .put_resource_limits(&ResourceLimitsRow {
+                owner: alice.as_u64(),
+                net_weight: 1,
+                cpu_weight: 1,
+                ram_bytes: -1,
+            })
+            .unwrap();
+        state
+            .put_resource_usage(&ResourceUsageRow {
+                owner: alice.as_u64(),
+                net_usage: UsageAccumulator::default(),
+                cpu_usage: UsageAccumulator::default(),
+                ram_usage: 0,
+            })
+            .unwrap();
+
+        assert_eq!(
+            compute_account_net_limit(&state, alice, 10, 1).unwrap(),
+            Some(100)
+        );
+        assert_eq!(
+            compute_account_cpu_limit(&state, alice, 10, 1).unwrap(),
+            Some(20)
+        );
+
+        let cfg = ChainConfig {
+            max_block_net_usage: 1_048_576,
+            max_transaction_net_usage: 524_288,
+            max_block_cpu_usage: 200_000,
+            max_transaction_cpu_usage: 150_000,
+            min_transaction_cpu_usage: 100,
+            ..Default::default()
+        };
+        // Exceeds account NET limit (104 > 100) -> rejected.
+        assert!(
+            validate_transaction_cpu_net_limits(
+                &state,
+                &cfg,
+                &no_auth_trx,
+                &[alice],
+                0,
+                false,
+                104,
+                10,
+                1
+            )
+            .is_err()
+        );
+        // Below min_transaction_cpu_usage (50 < 100) -> rejected when check_min_cpu=true.
+        assert!(
+            validate_transaction_cpu_net_limits(
+                &state,
+                &cfg,
+                &no_auth_trx,
+                &[alice],
+                50,
+                true,
+                64,
+                10,
+                1
+            )
+            .is_err()
+        );
+        // Exceeds account CPU limit (100 > 20) -> rejected.
+        assert!(
+            validate_transaction_cpu_net_limits(
+                &state,
+                &cfg,
+                &no_auth_trx,
+                &[alice],
+                100,
+                true,
+                64,
+                10,
+                1
+            )
+            .is_err()
+        );
+        // Raise alice's CPU weight to 10 -> max_cpu = 200 us -> 100 us passes, trx header cap still enforced.
+        state
+            .put_resource_limits(&ResourceLimitsRow {
+                owner: alice.as_u64(),
+                net_weight: 1,
+                cpu_weight: 10,
+                ram_bytes: -1,
+            })
+            .unwrap();
+        validate_transaction_cpu_net_limits(
+            &state,
+            &cfg,
+            &no_auth_trx,
+            &[alice],
+            100,
+            true,
+            96,
+            10,
+            1,
+        )
+        .expect("within objective CPU/NET limits must pass");
+    }
+}

@@ -7,9 +7,10 @@ use antelope_primitives::Checksum256;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::keys::SecondaryKeyError;
 use crate::tables::ChainbaseTable;
 
-/// Error returned by storage, undo-session, or commitment operations.
+/// Error returned by storage, undo-session, table, snapshot, or commitment operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum StateError {
     /// Attempted to undo or squash when no undo session is open.
@@ -30,6 +31,35 @@ pub enum StateError {
     /// Backend persistence or I/O failure.
     #[error("storage backend error: {0}")]
     Backend(String),
+    /// Attempted to insert a duplicate primary key into a contract or chainbase table.
+    #[error("duplicate key in table {table:?}")]
+    DuplicateKey {
+        /// Target table.
+        table: ChainbaseTable,
+    },
+    /// Contract attempted to mutate a table belonging to another code account.
+    #[error("db access violation: table code {table_code} != receiver {receiver}")]
+    TableAccessViolation {
+        /// Owner code account of the table.
+        table_code: u64,
+        /// Executing contract receiver account.
+        receiver: u64,
+    },
+    /// Attempted to store a new contract row with empty (`0`) payer.
+    #[error("must specify a valid account to pay for new record")]
+    InvalidPayer,
+    /// Invalid, out-of-range, end, or deleted contract table iterator.
+    #[error("invalid table iterator: {0}")]
+    InvalidIterator(String),
+    /// Invalid secondary index key (e.g., NaN float64 or float128).
+    #[error(transparent)]
+    SecondaryKey(#[from] SecondaryKeyError),
+    /// Portable snapshot load/export validation or framing error.
+    #[error("snapshot error: {0}")]
+    Snapshot(String),
+    /// Invalid state machine operation (e.g. committing with open undo sessions or decoding corrupt bytes).
+    #[error("invalid state operation: {0}")]
+    InvalidOperation(String),
 }
 
 /// Identifies the 3 consensus undo nesting levels in Spring:

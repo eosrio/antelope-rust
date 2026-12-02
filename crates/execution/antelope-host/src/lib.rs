@@ -1,12 +1,18 @@
-//! Antelope WebAssembly host interface (`env.*` intrinsic registry and consensus
-//! linear-memory pointer validation).
+//! Antelope WebAssembly host interface (`env.*` 197-intrinsic registry, decoupled
+//! [`HostBackend`] trait, Golden Slice [`HostRuntime`] dispatcher, and `eos-vm`
+//! guard-page linear-memory pointer validation).
 //!
 //! Reference provenance: `AntelopeIO/spring` (`libraries/chain/genesis_intrinsics.cpp`,
 //! `libraries/chain/controller.cpp:6304-6435`,
 //! `libraries/chain/webassembly/runtimes/eos-vm.cpp:351-652`,
 //! `libraries/chain/include/eosio/chain/webassembly/common.hpp:68-109`,
-//! `libraries/chain/webassembly/memory.cpp`).
+//! `libraries/chain/webassembly/*.cpp`).
 
+pub mod backend;
+pub mod bls12_381_ops;
+pub mod bn254_ops;
+pub mod builtins;
+pub mod dispatch;
 pub mod memory;
 pub mod registry;
 
@@ -15,6 +21,11 @@ use antelope_primitives::Name;
 use antelope_state::StateStore;
 use antelope_wasm_engine::{HostContext, TrapKind};
 
+pub use backend::{
+    CodeHashInfo, DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST, DbSecondaryKey, DbSecondaryKind,
+    HostBackend, HostError, InMemoryHostBackend,
+};
+pub use dispatch::HostRuntime;
 pub use memory::{GuardPageSemantics, LinearMemoryView, PointerError};
 pub use registry::{
     ActivationGate, FEATURE_INTRINSIC_COUNT, GENESIS_INTRINSIC_COUNT, HOST_INTRINSICS,
@@ -22,7 +33,10 @@ pub use registry::{
     genesis_intrinsics, intrinsics_for_gate, lookup_intrinsic,
 };
 
-/// Frozen bridge exposing chain state and cryptography services to `env.*` host functions.
+/// Legacy Phase 0 bridge exposing chain state and cryptography services to `env.*` host functions.
+///
+/// For Phase 2+ contract execution, prefer implementing [`HostBackend`] and wrapping it in
+/// [`HostRuntime`].
 pub trait HostServices {
     /// Concrete state store backend backing contract table intrinsics.
     type State: StateStore;
@@ -76,15 +90,13 @@ impl<S: HostServices> HostContext for HostDispatcher<S> {
         _args: &[u64],
         _linear_memory: &mut [u8],
     ) -> Result<Option<u64>, TrapKind> {
-        if lookup_intrinsic(symbol).is_none() {
-            return Err(TrapKind::HostAbort {
-                message: format!("unknown env host intrinsic: {symbol}"),
-            });
-        }
-        Err(TrapKind::HostAbort {
-            message: format!(
-                "host intrinsic `{symbol}` is not yet implemented in Phase 0 scaffold"
-            ),
-        })
+        let Some(meta) = lookup_intrinsic(symbol) else {
+            return Err(TrapKind::from(HostError::UnknownIntrinsic {
+                symbol: symbol.to_owned(),
+            }));
+        };
+        Err(TrapKind::from(HostError::UnimplementedIntrinsic {
+            name: meta.name,
+        }))
     }
 }

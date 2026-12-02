@@ -1,6 +1,6 @@
 [package]
 name = "antelope-wasm-frontend"
-description = "Antelope WASM execution profiles, consensus limits, validation modes, and module rewriter interfaces"
+description = "Antelope WASM execution profiles, consensus limits, validation modes, and clean-room module rewriter"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,12 @@ antelope-primitives.workspace = true
 antelope-softfloat.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+antelope-conformance.workspace = true
+antelope-snapshot.workspace = true
+hex.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

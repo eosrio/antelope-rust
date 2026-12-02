@@ -1,0 +1,1236 @@
+//! Verbatim Spring compiler builtins (all 43: 9 `i128` integer + 34 float/`f128`)
+//! and pure-Rust cryptographic host intrinsics (`sha256`, `sha1`, `sha512`, `ripemd160`,
+//! `recover_key`, `assert_recover_key`, `k1_recover`).
+//!
+//! Reference provenance: `AntelopeIO/spring` (`e6a99f68b`):
+//! - `libraries/chain/webassembly/compiler_builtins.cpp:10-267`
+//! - `libraries/chain/webassembly/crypto.cpp:33-127, 245-261`
+
+use core::ops::Range;
+
+use antelope_crypto::{
+    CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, PublicKey, Signature,
+    recover_k1_uncompressed,
+};
+use antelope_primitives::{
+    Checksum256, FcDecode, FcEncode, FcReader, FcWriter, WirePublicKey, WireSignature,
+};
+use antelope_softfloat::{
+    F32Bits, F64Bits, F128Bits, f32_to_f128, f32_to_i128, f32_to_ui128, f64_to_f128, f64_to_i128,
+    f64_to_ui128, f128_add, f128_cmptf2, f128_div, f128_eqtf2, f128_getf2, f128_gttf2, f128_letf2,
+    f128_lttf2, f128_mul, f128_neg, f128_netf2, f128_sub, f128_to_f32, f128_to_f64, f128_to_i32,
+    f128_to_i64, f128_to_i128, f128_to_ui32, f128_to_ui64, f128_to_ui128, f128_unordtf2,
+    i32_to_f64, i32_to_f128, i64_to_f128, i128_to_f64, ui32_to_f128, ui64_to_f128, ui128_to_f64,
+};
+use num_bigint::BigUint;
+use ripemd::Ripemd160;
+use sha2::{Digest as Sha2Digest, Sha256, Sha512};
+
+use crate::backend::{HostBackend, HostError};
+use crate::bls12_381_ops::{
+    bls_fp_exp, bls_fp_mod, bls_fp_mul, bls_g1_add, bls_g1_map, bls_g1_weighted_sum, bls_g2_add,
+    bls_g2_map, bls_g2_weighted_sum, bls_pairing,
+};
+use crate::bn254_ops::{alt_bn128_add, alt_bn128_mul, alt_bn128_pair};
+use crate::memory::{GuardPageSemantics, LinearMemoryView};
+
+/// Spring `core_precondition` (`preconditions.hpp:131-143`): rejects any pair of
+/// non-empty linear-memory spans that overlap.
+pub(crate) fn check_no_aliasing(ranges: &[&Range<usize>]) -> Result<(), HostError> {
+    for i in 0..ranges.len() {
+        for j in (i + 1)..ranges.len() {
+            if GuardPageSemantics::ranges_alias(ranges[i], ranges[j]) {
+                return Err(HostError::Execution {
+                    reason: "pointers not allowed to alias".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Chunk size used by Spring's `hash_with_checktime` (`config::hashing_checktime_block_size`).
+const HASH_CHECKTIME_CHUNK: usize = 1024;
+
+#[inline]
+fn write_u128_le(
+    mem: &mut [u8],
+    view: LinearMemoryView,
+    ptr: u32,
+    val: u128,
+) -> Result<(), HostError> {
+    let range = GuardPageSemantics::validate_legacy_ptr(view, ptr, 16)?;
+    mem[range].copy_from_slice(&val.to_le_bytes());
+    Ok(())
+}
+
+#[inline]
+fn write_f128_le(
+    mem: &mut [u8],
+    view: LinearMemoryView,
+    ptr: u32,
+    val: F128Bits,
+) -> Result<(), HostError> {
+    let range = GuardPageSemantics::validate_legacy_ptr(view, ptr, 16)?;
+    mem[range.start..range.start + 8].copy_from_slice(&val.lo().to_le_bytes());
+    mem[range.start + 8..range.end].copy_from_slice(&val.hi().to_le_bytes());
+    Ok(())
+}
+
+#[inline]
+const fn u128_from_halves(lo: u64, hi: u64) -> u128 {
+    (lo as u128) | ((hi as u128) << 64)
+}
+
+/// Dispatches any of the 43 Spring compiler builtins (`compiler_builtins.cpp`).
+///
+/// Returns `Ok(Some(ret))` if `symbol` matched a compiler builtin, or `Ok(None)` if not.
+pub fn try_dispatch_compiler_builtin(
+    symbol: &str,
+    args: &[u64],
+    mem: &mut [u8],
+    view: LinearMemoryView,
+) -> Result<Option<Option<u64>>, HostError> {
+    let res: Option<u64> = match symbol {
+        // ---- 9 integer 128-bit builtins (compiler_builtins.cpp:10-125) ----
+        "__ashlti3" | "__lshlti3" => {
+            let v = u128_from_halves(args[1], args[2]);
+            let shift = args[3] as u32;
+            let shifted = if shift >= 128 { 0 } else { v << shift };
+            write_u128_le(mem, view, args[0] as u32, shifted)?;
+            None
+        }
+        "__ashrti3" => {
+            let v = u128_from_halves(args[1], args[2]) as i128;
+            let shift = args[3] as u32;
+            let shifted = if shift >= 128 {
+                if v < 0 { -1i128 } else { 0i128 }
+            } else {
+                v >> shift
+            };
+            write_u128_le(mem, view, args[0] as u32, shifted as u128)?;
+            None
+        }
+        "__lshrti3" => {
+            let v = u128_from_halves(args[1], args[2]);
+            let shift = args[3] as u32;
+            let shifted = if shift >= 128 { 0 } else { v >> shift };
+            write_u128_le(mem, view, args[0] as u32, shifted)?;
+            None
+        }
+        "__divti3" => {
+            let lhs = u128_from_halves(args[1], args[2]) as i128;
+            let rhs = u128_from_halves(args[3], args[4]) as i128;
+            if rhs == 0 {
+                return Err(HostError::Arithmetic {
+                    reason: "divide by zero",
+                });
+            }
+            let out = if lhs == i128::MIN && rhs == -1 {
+                lhs
+            } else {
+                lhs / rhs
+            };
+            write_u128_le(mem, view, args[0] as u32, out as u128)?;
+            None
+        }
+        "__udivti3" => {
+            let lhs = u128_from_halves(args[1], args[2]);
+            let rhs = u128_from_halves(args[3], args[4]);
+            if rhs == 0 {
+                return Err(HostError::Arithmetic {
+                    reason: "divide by zero",
+                });
+            }
+            write_u128_le(mem, view, args[0] as u32, lhs / rhs)?;
+            None
+        }
+        "__multi3" => {
+            let lhs = u128_from_halves(args[1], args[2]);
+            let rhs = u128_from_halves(args[3], args[4]);
+            write_u128_le(mem, view, args[0] as u32, lhs.wrapping_mul(rhs))?;
+            None
+        }
+        "__modti3" => {
+            let lhs = u128_from_halves(args[1], args[2]) as i128;
+            let rhs = u128_from_halves(args[3], args[4]) as i128;
+            if rhs == 0 {
+                return Err(HostError::Arithmetic {
+                    reason: "divide by zero",
+                });
+            }
+            let out = if lhs == i128::MIN && rhs == -1 {
+                0
+            } else {
+                lhs % rhs
+            };
+            write_u128_le(mem, view, args[0] as u32, out as u128)?;
+            None
+        }
+        "__umodti3" => {
+            let lhs = u128_from_halves(args[1], args[2]);
+            let rhs = u128_from_halves(args[3], args[4]);
+            if rhs == 0 {
+                return Err(HostError::Arithmetic {
+                    reason: "divide by zero",
+                });
+            }
+            write_u128_le(mem, view, args[0] as u32, lhs % rhs)?;
+            None
+        }
+
+        // ---- 34 float / f128 compiler builtins (compiler_builtins.cpp:128-266) ----
+        "__addtf3" => {
+            let out = f128_add(F128Bits([args[1], args[2]]), F128Bits([args[3], args[4]]));
+            write_f128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__subtf3" => {
+            let out = f128_sub(F128Bits([args[1], args[2]]), F128Bits([args[3], args[4]]));
+            write_f128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__multf3" => {
+            let out = f128_mul(F128Bits([args[1], args[2]]), F128Bits([args[3], args[4]]));
+            write_f128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__divtf3" => {
+            let out = f128_div(F128Bits([args[1], args[2]]), F128Bits([args[3], args[4]]));
+            write_f128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__negtf2" => {
+            let out = f128_neg(F128Bits([args[1], args[2]]));
+            write_f128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__extendsftf2" => {
+            let out = f32_to_f128(F32Bits(args[1] as u32));
+            write_f128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__extenddftf2" => {
+            let out = f64_to_f128(F64Bits(args[1]));
+            write_f128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__trunctfdf2" => Some(f128_to_f64(F128Bits([args[0], args[1]])).0),
+        "__trunctfsf2" => Some(u64::from(f128_to_f32(F128Bits([args[0], args[1]])).0)),
+        "__fixtfsi" => Some(u64::from(f128_to_i32(F128Bits([args[0], args[1]])) as u32)),
+        "__fixtfdi" => Some(f128_to_i64(F128Bits([args[0], args[1]])) as u64),
+        "__fixtfti" => {
+            let out = f128_to_i128(F128Bits([args[1], args[2]]));
+            write_u128_le(mem, view, args[0] as u32, out as u128)?;
+            None
+        }
+        "__fixunstfsi" => Some(u64::from(f128_to_ui32(F128Bits([args[0], args[1]])))),
+        "__fixunstfdi" => Some(f128_to_ui64(F128Bits([args[0], args[1]]))),
+        "__fixunstfti" => {
+            let out = f128_to_ui128(F128Bits([args[1], args[2]]));
+            write_u128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__fixsfti" => {
+            let out = f32_to_i128(F32Bits(args[1] as u32));
+            write_u128_le(mem, view, args[0] as u32, out as u128)?;
+            None
+        }
+        "__fixdfti" => {
+            let out = f64_to_i128(F64Bits(args[1]));
+            write_u128_le(mem, view, args[0] as u32, out as u128)?;
+            None
+        }
+        "__fixunssfti" => {
+            let out = f32_to_ui128(F32Bits(args[1] as u32));
+            write_u128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__fixunsdfti" => {
+            let out = f64_to_ui128(F64Bits(args[1]));
+            write_u128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__floatsidf" => Some(i32_to_f64(args[0] as i32).0),
+        "__floatsitf" => {
+            let out = i32_to_f128(args[1] as i32);
+            write_f128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__floatditf" => {
+            let out = i64_to_f128(args[1] as i64);
+            write_f128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__floatunsitf" => {
+            let out = ui32_to_f128(args[1] as u32);
+            write_f128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__floatunditf" => {
+            let out = ui64_to_f128(args[1]);
+            write_f128_le(mem, view, args[0] as u32, out)?;
+            None
+        }
+        "__floattidf" => Some(i128_to_f64(u128_from_halves(args[0], args[1]) as i128).0),
+        "__floatuntidf" => Some(ui128_to_f64(u128_from_halves(args[0], args[1])).0),
+        "__cmptf2" => Some(u64::from(f128_cmptf2(
+            F128Bits([args[0], args[1]]),
+            F128Bits([args[2], args[3]]),
+        ) as u32)),
+        "__eqtf2" => Some(u64::from(f128_eqtf2(
+            F128Bits([args[0], args[1]]),
+            F128Bits([args[2], args[3]]),
+        ) as u32)),
+        "__netf2" => Some(u64::from(f128_netf2(
+            F128Bits([args[0], args[1]]),
+            F128Bits([args[2], args[3]]),
+        ) as u32)),
+        "__getf2" => Some(u64::from(f128_getf2(
+            F128Bits([args[0], args[1]]),
+            F128Bits([args[2], args[3]]),
+        ) as u32)),
+        "__gttf2" => Some(u64::from(f128_gttf2(
+            F128Bits([args[0], args[1]]),
+            F128Bits([args[2], args[3]]),
+        ) as u32)),
+        "__letf2" => Some(u64::from(f128_letf2(
+            F128Bits([args[0], args[1]]),
+            F128Bits([args[2], args[3]]),
+        ) as u32)),
+        "__lttf2" => Some(u64::from(f128_lttf2(
+            F128Bits([args[0], args[1]]),
+            F128Bits([args[2], args[3]]),
+        ) as u32)),
+        "__unordtf2" => Some(u64::from(f128_unordtf2(
+            F128Bits([args[0], args[1]]),
+            F128Bits([args[2], args[3]]),
+        ) as u32)),
+        _ => return Ok(None),
+    };
+    Ok(Some(res))
+}
+
+// =============================================================================
+// Cryptographic Host Intrinsics (crypto.cpp:33-127, 245-261)
+// =============================================================================
+
+/// Pure-Rust zero-dependency RFC 3174 SHA-1 implementation with periodic checktime hooks.
+pub fn sha1_bytes<B: HostBackend>(data: &[u8], backend: &B) -> Result<[u8; 20], HostError> {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut blocks_done = 0usize;
+
+    let process_block = |block: &[u8], h: &mut [u32; 5]| {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    };
+
+    let (blocks, rem) = data.as_chunks::<64>();
+    for blk in blocks {
+        process_block(blk, &mut h);
+        blocks_done += 1;
+        if blocks_done.is_multiple_of(16) {
+            backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+        }
+    }
+
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_tail = if rem.len() < 56 { 64 } else { 128 };
+    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+    process_block(&tail[..64], &mut h);
+    if total_tail == 128 {
+        process_block(&tail[64..128], &mut h);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    Ok(out)
+}
+
+fn sha256_checked<B: HostBackend>(data: &[u8], backend: &B) -> Result<[u8; 32], HostError> {
+    let mut hasher = Sha256::new();
+    for chunk in data.chunks(HASH_CHECKTIME_CHUNK) {
+        hasher.update(chunk);
+        if data.len() > HASH_CHECKTIME_CHUNK {
+            backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+        }
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn sha512_checked<B: HostBackend>(data: &[u8], backend: &B) -> Result<[u8; 64], HostError> {
+    let mut hasher = Sha512::new();
+    for chunk in data.chunks(HASH_CHECKTIME_CHUNK) {
+        hasher.update(chunk);
+        if data.len() > HASH_CHECKTIME_CHUNK {
+            backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+        }
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn ripemd160_checked<B: HostBackend>(data: &[u8], backend: &B) -> Result<[u8; 20], HostError> {
+    use ripemd::Digest as _;
+    let mut hasher = Ripemd160::new();
+    for chunk in data.chunks(HASH_CHECKTIME_CHUNK) {
+        hasher.update(chunk);
+        if data.len() > HASH_CHECKTIME_CHUNK {
+            backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+        }
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn wire_key_type_index(sig: &WireSignature) -> u32 {
+    match sig {
+        WireSignature::K1(_) => 0,
+        WireSignature::R1(_) => 1,
+        WireSignature::WebAuthn(_) => 2,
+    }
+}
+
+fn wire_pubkey_type_index(pk: &WirePublicKey) -> u32 {
+    match pk {
+        WirePublicKey::K1(_) => 0,
+        WirePublicKey::R1(_) => 1,
+        WirePublicKey::WebAuthn(_) => 2,
+    }
+}
+
+fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, HostError> {
+    match pk {
+        PublicKey::K1(bytes) => {
+            let arr: [u8; 33] = bytes.as_slice().try_into().map_err(|_| HostError::Crypto {
+                reason: "invalid K1 key length".to_owned(),
+            })?;
+            Ok(WirePublicKey::K1(arr))
+        }
+        PublicKey::R1(bytes) => {
+            let arr: [u8; 33] = bytes.as_slice().try_into().map_err(|_| HostError::Crypto {
+                reason: "invalid R1 key length".to_owned(),
+            })?;
+            Ok(WirePublicKey::R1(arr))
+        }
+        PublicKey::WebAuthn(bytes) => {
+            let mut r = FcReader::new(bytes);
+            let wa =
+                antelope_primitives::WireWebAuthnPublicKey::fc_decode(&mut r).map_err(|e| {
+                    HostError::Crypto {
+                        reason: format!("decode recovered WebAuthn key: {e}"),
+                    }
+                })?;
+            Ok(WirePublicKey::WebAuthn(wa))
+        }
+        _ => Err(HostError::Crypto {
+            reason: "unsupported recovered key type".to_owned(),
+        }),
+    }
+}
+
+/// Dispatches core cryptographic intrinsics (`sha256`, `assert_sha256`, `sha1`, `assert_sha1`,
+/// `sha512`, `assert_sha512`, `ripemd160`, `assert_ripemd160`, `recover_key`,
+/// `assert_recover_key`, `k1_recover`).
+pub fn try_dispatch_crypto<B: HostBackend>(
+    symbol: &str,
+    args: &[u64],
+    mem: &mut [u8],
+    view: LinearMemoryView,
+    backend: &B,
+) -> Result<Option<Option<u64>>, HostError> {
+    let res: Option<u64> = match symbol {
+        "sha256" => {
+            let data_r =
+                GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 32)?;
+            let digest = sha256_checked(&mem[data_r], backend)?;
+            mem[out_r].copy_from_slice(&digest);
+            None
+        }
+        "assert_sha256" => {
+            let data_r =
+                GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let exp_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 32)?;
+            let digest = sha256_checked(&mem[data_r], backend)?;
+            if digest.as_slice() != &mem[exp_r] {
+                return Err(HostError::Crypto {
+                    reason: "hash mismatch".to_owned(),
+                });
+            }
+            None
+        }
+        "sha1" => {
+            let data_r =
+                GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 20)?;
+            let digest = sha1_bytes(&mem[data_r], backend)?;
+            mem[out_r].copy_from_slice(&digest);
+            None
+        }
+        "assert_sha1" => {
+            let data_r =
+                GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let exp_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 20)?;
+            let digest = sha1_bytes(&mem[data_r], backend)?;
+            if digest.as_slice() != &mem[exp_r] {
+                return Err(HostError::Crypto {
+                    reason: "hash mismatch".to_owned(),
+                });
+            }
+            None
+        }
+        "sha512" => {
+            let data_r =
+                GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 64)?;
+            let digest = sha512_checked(&mem[data_r], backend)?;
+            mem[out_r].copy_from_slice(&digest);
+            None
+        }
+        "assert_sha512" => {
+            let data_r =
+                GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let exp_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 64)?;
+            let digest = sha512_checked(&mem[data_r], backend)?;
+            if digest.as_slice() != &mem[exp_r] {
+                return Err(HostError::Crypto {
+                    reason: "hash mismatch".to_owned(),
+                });
+            }
+            None
+        }
+        "ripemd160" => {
+            let data_r =
+                GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 20)?;
+            let digest = ripemd160_checked(&mem[data_r], backend)?;
+            mem[out_r].copy_from_slice(&digest);
+            None
+        }
+        "assert_ripemd160" => {
+            let data_r =
+                GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let exp_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 20)?;
+            let digest = ripemd160_checked(&mem[data_r], backend)?;
+            if digest.as_slice() != &mem[exp_r] {
+                return Err(HostError::Crypto {
+                    reason: "hash mismatch".to_owned(),
+                });
+            }
+            None
+        }
+        "recover_key" => {
+            let dig_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 32)?;
+            let sig_r = GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
+            let pub_r = GuardPageSemantics::validate_span(view, args[3] as u32, args[4] as u32, 1)?;
+
+            let mut dig_arr = [0u8; 32];
+            dig_arr.copy_from_slice(&mem[dig_r]);
+            let digest = Checksum256(dig_arr);
+
+            let mut sig_reader = FcReader::new(&mem[sig_r]);
+            let wire_sig =
+                WireSignature::fc_decode(&mut sig_reader).map_err(|e| HostError::Crypto {
+                    reason: format!("invalid packed signature: {e}"),
+                })?;
+            let sig_which = wire_key_type_index(&wire_sig);
+            if sig_which >= backend.num_supported_key_types() {
+                return Err(HostError::Crypto {
+                    reason: "Unactivated signature type used during recover_key".to_owned(),
+                });
+            }
+            let sig = Signature::try_from(&wire_sig).map_err(|e| HostError::Crypto {
+                reason: format!("convert signature: {e}"),
+            })?;
+            // Spring crypto.cpp:72 passes check_canonical = false (AllowNonCanonicalK1)!
+            let recovered = DefaultCryptoBackend
+                .recover_key(&digest, &sig, CanonicalCheckMode::AllowNonCanonicalK1)
+                .map_err(|e| HostError::Crypto {
+                    reason: format!("recover_key failed: {e}"),
+                })?;
+            let wire_pk = public_key_to_wire(&recovered)?;
+            let mut w = FcWriter::new();
+            wire_pk.fc_encode(&mut w).map_err(|e| HostError::Crypto {
+                reason: format!("pack recovered key: {e}"),
+            })?;
+            let packed = w.into_bytes();
+
+            // Exact Spring crypto.cpp:75-90 destination buffer sizing rules:
+            // - Key types >= 2 (WebAuthn): require pub_len >= 33, copy min(pub_len, packed.len()), return packed.len()
+            // - Key types 0, 1 (K1/R1): packed is 34 bytes (1-byte variant tag + 33-byte key); must fit in pub_len!
+            if sig_which >= 2 {
+                if pub_r.len() < 33 {
+                    return Err(HostError::Crypto {
+                        reason:
+                            "destination buffer must at least be able to hold an ECC public key"
+                                .to_owned(),
+                    });
+                }
+                let copy_len = pub_r.len().min(packed.len());
+                mem[pub_r.start..pub_r.start + copy_len].copy_from_slice(&packed[..copy_len]);
+                Some(u64::from(packed.len() as u32))
+            } else {
+                if pub_r.len() < packed.len() {
+                    return Err(HostError::Crypto {
+                        reason: "destination buffer too small for recovered public key".to_owned(),
+                    });
+                }
+                mem[pub_r.start..pub_r.start + packed.len()].copy_from_slice(&packed);
+                Some(u64::from(packed.len() as u32))
+            }
+        }
+        "assert_recover_key" => {
+            let dig_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 32)?;
+            let sig_r = GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
+            let pub_r = GuardPageSemantics::validate_span(view, args[3] as u32, args[4] as u32, 1)?;
+
+            let mut dig_arr = [0u8; 32];
+            dig_arr.copy_from_slice(&mem[dig_r]);
+            let digest = Checksum256(dig_arr);
+
+            let mut sig_reader = FcReader::new(&mem[sig_r]);
+            let wire_sig =
+                WireSignature::fc_decode(&mut sig_reader).map_err(|e| HostError::Crypto {
+                    reason: format!("invalid packed signature: {e}"),
+                })?;
+            let mut pub_reader = FcReader::new(&mem[pub_r]);
+            let wire_pub =
+                WirePublicKey::fc_decode(&mut pub_reader).map_err(|e| HostError::Crypto {
+                    reason: format!("invalid packed public key: {e}"),
+                })?;
+            if wire_key_type_index(&wire_sig) >= backend.num_supported_key_types() {
+                return Err(HostError::Crypto {
+                    reason: "Unactivated signature type used during assert_recover_key".to_owned(),
+                });
+            }
+            if wire_pubkey_type_index(&wire_pub) >= backend.num_supported_key_types() {
+                return Err(HostError::Crypto {
+                    reason: "Unactivated key type used when creating assert_recover_key".to_owned(),
+                });
+            }
+            let sig = Signature::try_from(&wire_sig).map_err(|e| HostError::Crypto {
+                reason: e.to_string(),
+            })?;
+            let expected_pk = PublicKey::try_from(&wire_pub).map_err(|e| HostError::Crypto {
+                reason: e.to_string(),
+            })?;
+            let recovered = DefaultCryptoBackend
+                .recover_key(&digest, &sig, CanonicalCheckMode::AllowNonCanonicalK1)
+                .map_err(|e| HostError::Crypto {
+                    reason: format!("assert_recover_key failed: {e}"),
+                })?;
+            if recovered != expected_pk {
+                return Err(HostError::Crypto {
+                    reason: "Error expected key different than recovered key".to_owned(),
+                });
+            }
+            None
+        }
+        "k1_recover" => {
+            // crypto.cpp:245-261: span<const char> sig, span<const char> digest, span<char> pub -> i32 (0=ok, -1=fail)
+            let sig_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let dig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let pub_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+            check_no_aliasing(&[&sig_r, &dig_r, &pub_r])?;
+            if sig_r.len() != 65 || dig_r.len() != 32 || pub_r.len() < 65 {
+                return Ok(Some(Some(u64::from((-1i32) as u32))));
+            }
+            let mut dig_arr = [0u8; 32];
+            dig_arr.copy_from_slice(&mem[dig_r]);
+            match recover_k1_uncompressed(&Checksum256(dig_arr), &mem[sig_r]) {
+                Ok(uncompressed) => {
+                    mem[pub_r.start..pub_r.start + 65].copy_from_slice(&uncompressed);
+                    Some(0)
+                }
+                Err(_) => Some(u64::from((-1i32) as u32)),
+            }
+        }
+        "sha3" => {
+            // crypto.cpp:226-243: span<const char> input, span<char> output, int32_t keccak
+            let in_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            check_no_aliasing(&[&in_r, &out_r])?;
+            let is_keccak = (args[4] as i32) == 1;
+            let digest = sha3_256_checked(&mem[in_r], is_keccak, backend)?;
+            let copy_len = out_r.len().min(digest.len());
+            mem[out_r.start..out_r.start + copy_len].copy_from_slice(&digest[..copy_len]);
+            None
+        }
+        "blake2_f" => {
+            // crypto.cpp:196-224: rounds, state, message, t0, t1, final, out -> i32 (0=ok, -1=fail)
+            let rounds = args[0] as u32;
+            let state_r =
+                GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
+            let msg_r = GuardPageSemantics::validate_span(view, args[3] as u32, args[4] as u32, 1)?;
+            let t0_r = GuardPageSemantics::validate_span(view, args[5] as u32, args[6] as u32, 1)?;
+            let t1_r = GuardPageSemantics::validate_span(view, args[7] as u32, args[8] as u32, 1)?;
+            let is_final = (args[9] as i32) == 1;
+            let out_r =
+                GuardPageSemantics::validate_span(view, args[10] as u32, args[11] as u32, 1)?;
+            check_no_aliasing(&[&state_r, &msg_r, &t0_r, &t1_r, &out_r])?;
+            match blake2_f_checked(
+                rounds,
+                &mem[state_r],
+                &mem[msg_r],
+                &mem[t0_r],
+                &mem[t1_r],
+                is_final,
+                backend,
+            )? {
+                Some(res) if out_r.len() >= 64 => {
+                    mem[out_r.start..out_r.start + 64].copy_from_slice(&res);
+                    Some(0)
+                }
+                _ => Some(u64::from((-1i32) as u32)),
+            }
+        }
+        "mod_exp" => {
+            // crypto.cpp:156-194: base, exp, modulus, out -> i32 (0=ok, -1=fail)
+            let base_r =
+                GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let exp_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let mod_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_span(view, args[6] as u32, args[7] as u32, 1)?;
+            check_no_aliasing(&[&base_r, &exp_r, &mod_r, &out_r])?;
+            match mod_exp_checked(&mem[base_r], &mem[exp_r], &mem[mod_r], backend)? {
+                Some(res) if out_r.len() >= res.len() => {
+                    mem[out_r.start..out_r.start + res.len()].copy_from_slice(&res);
+                    Some(0)
+                }
+                _ => Some(u64::from((-1i32) as u32)),
+            }
+        }
+        "alt_bn128_add" => {
+            let op1_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let op2_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+            check_no_aliasing(&[&op1_r, &op2_r, &out_r])?;
+            let mut tmp = [0u8; 64];
+            let rc = if out_r.len() < 64 {
+                -1
+            } else {
+                alt_bn128_add(&mem[op1_r], &mem[op2_r], &mut tmp)
+            };
+            if rc == 0 {
+                mem[out_r.start..out_r.start + 64].copy_from_slice(&tmp);
+            }
+            Some(u64::from(rc as u32))
+        }
+        "alt_bn128_mul" => {
+            let pt_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let sc_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+            check_no_aliasing(&[&pt_r, &sc_r, &out_r])?;
+            let mut tmp = [0u8; 64];
+            let rc = if out_r.len() < 64 {
+                -1
+            } else {
+                alt_bn128_mul(&mem[pt_r], &mem[sc_r], &mut tmp)
+            };
+            if rc == 0 {
+                mem[out_r.start..out_r.start + 64].copy_from_slice(&tmp);
+            }
+            Some(u64::from(rc as u32))
+        }
+        "alt_bn128_pair" => {
+            let pairs_r =
+                GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let rc = alt_bn128_pair(&mem[pairs_r], || {
+                backend
+                    .check_deadline()
+                    .map_err(|_| HostError::DeadlineExceeded)
+            })?;
+            Some(u64::from(rc as u32))
+        }
+        "bls_g1_add" => {
+            let op1_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let op2_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+            check_no_aliasing(&[&op1_r, &op2_r, &out_r])?;
+            let mut tmp = [0u8; 96];
+            let rc = if out_r.len() != 96 {
+                -1
+            } else {
+                bls_g1_add(&mem[op1_r], &mem[op2_r], &mut tmp)
+            };
+            if rc == 0 {
+                mem[out_r].copy_from_slice(&tmp);
+            }
+            Some(u64::from(rc as u32))
+        }
+        "bls_g2_add" => {
+            let op1_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let op2_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+            check_no_aliasing(&[&op1_r, &op2_r, &out_r])?;
+            let mut tmp = [0u8; 192];
+            let rc = if out_r.len() != 192 {
+                -1
+            } else {
+                bls_g2_add(&mem[op1_r], &mem[op2_r], &mut tmp)
+            };
+            if rc == 0 {
+                mem[out_r].copy_from_slice(&tmp);
+            }
+            Some(u64::from(rc as u32))
+        }
+        "bls_g1_weighted_sum" => {
+            let pts_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let scs_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let n = args[4] as u32;
+            let out_r = GuardPageSemantics::validate_span(view, args[5] as u32, args[6] as u32, 1)?;
+            check_no_aliasing(&[&pts_r, &scs_r, &out_r])?;
+            let mut tmp = [0u8; 96];
+            let rc = if out_r.len() != 96 {
+                -1
+            } else {
+                bls_g1_weighted_sum(&mem[pts_r], &mem[scs_r], n, &mut tmp, || {
+                    backend
+                        .check_deadline()
+                        .map_err(|_| HostError::DeadlineExceeded)
+                })?
+            };
+            if rc == 0 {
+                mem[out_r].copy_from_slice(&tmp);
+            }
+            Some(u64::from(rc as u32))
+        }
+        "bls_g2_weighted_sum" => {
+            let pts_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let scs_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let n = args[4] as u32;
+            let out_r = GuardPageSemantics::validate_span(view, args[5] as u32, args[6] as u32, 1)?;
+            check_no_aliasing(&[&pts_r, &scs_r, &out_r])?;
+            let mut tmp = [0u8; 192];
+            let rc = if out_r.len() != 192 {
+                -1
+            } else {
+                bls_g2_weighted_sum(&mem[pts_r], &mem[scs_r], n, &mut tmp, || {
+                    backend
+                        .check_deadline()
+                        .map_err(|_| HostError::DeadlineExceeded)
+                })?
+            };
+            if rc == 0 {
+                mem[out_r].copy_from_slice(&tmp);
+            }
+            Some(u64::from(rc as u32))
+        }
+        "bls_pairing" => {
+            let g1_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let g2_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let n = args[4] as u32;
+            let out_r = GuardPageSemantics::validate_span(view, args[5] as u32, args[6] as u32, 1)?;
+            check_no_aliasing(&[&g1_r, &g2_r, &out_r])?;
+            let mut tmp = [0u8; 576];
+            let rc = if out_r.len() != 576 {
+                -1
+            } else {
+                bls_pairing(&mem[g1_r], &mem[g2_r], n, &mut tmp, || {
+                    backend
+                        .check_deadline()
+                        .map_err(|_| HostError::DeadlineExceeded)
+                })?
+            };
+            if rc == 0 {
+                mem[out_r].copy_from_slice(&tmp);
+            }
+            Some(u64::from(rc as u32))
+        }
+        "bls_g1_map" => {
+            let e_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            check_no_aliasing(&[&e_r, &out_r])?;
+            let mut tmp = [0u8; 96];
+            let rc = if out_r.len() != 96 {
+                -1
+            } else {
+                bls_g1_map(&mem[e_r], &mut tmp)
+            };
+            if rc == 0 {
+                mem[out_r].copy_from_slice(&tmp);
+            }
+            Some(u64::from(rc as u32))
+        }
+        "bls_g2_map" => {
+            let e_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            check_no_aliasing(&[&e_r, &out_r])?;
+            let mut tmp = [0u8; 192];
+            let rc = if out_r.len() != 192 {
+                -1
+            } else {
+                bls_g2_map(&mem[e_r], &mut tmp)
+            };
+            if rc == 0 {
+                mem[out_r].copy_from_slice(&tmp);
+            }
+            Some(u64::from(rc as u32))
+        }
+        "bls_fp_mod" => {
+            let s_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            check_no_aliasing(&[&s_r, &out_r])?;
+            let mut tmp = [0u8; 48];
+            let rc = if out_r.len() != 48 {
+                -1
+            } else {
+                bls_fp_mod(&mem[s_r], &mut tmp)
+            };
+            if rc == 0 {
+                mem[out_r].copy_from_slice(&tmp);
+            }
+            Some(u64::from(rc as u32))
+        }
+        "bls_fp_mul" => {
+            let op1_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let op2_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+            check_no_aliasing(&[&op1_r, &op2_r, &out_r])?;
+            let mut tmp = [0u8; 48];
+            let rc = if out_r.len() != 48 {
+                -1
+            } else {
+                bls_fp_mul(&mem[op1_r], &mem[op2_r], &mut tmp)
+            };
+            if rc == 0 {
+                mem[out_r].copy_from_slice(&tmp);
+            }
+            Some(u64::from(rc as u32))
+        }
+        "bls_fp_exp" => {
+            let base_r =
+                GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let exp_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let out_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+            check_no_aliasing(&[&base_r, &exp_r, &out_r])?;
+            let mut tmp = [0u8; 48];
+            let rc = if out_r.len() != 48 {
+                -1
+            } else {
+                bls_fp_exp(&mem[base_r], &mem[exp_r], &mut tmp)
+            };
+            if rc == 0 {
+                mem[out_r].copy_from_slice(&tmp);
+            }
+            Some(u64::from(rc as u32))
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(res))
+}
+
+// =============================================================================
+// Pure-Rust FIPS-202 SHA3-256 / Keccak-256 (`sha3`)
+// =============================================================================
+
+const KECCAK_RC: [u64; 24] = [
+    0x0000_0000_0000_0001,
+    0x0000_0000_0000_8082,
+    0x8000_0000_0000_808a,
+    0x8000_0000_8000_8000,
+    0x0000_0000_0000_808b,
+    0x0000_0000_8000_0001,
+    0x8000_0000_8000_8081,
+    0x8000_0000_0000_8009,
+    0x0000_0000_0000_008a,
+    0x0000_0000_0000_0088,
+    0x0000_0000_8000_8009,
+    0x0000_0000_8000_000a,
+    0x0000_0000_8000_808b,
+    0x8000_0000_0000_008b,
+    0x8000_0000_0000_8089,
+    0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002,
+    0x8000_0000_0000_0080,
+    0x0000_0000_0000_800a,
+    0x8000_0000_8000_000a,
+    0x8000_0000_8000_8081,
+    0x8000_0000_0000_8080,
+    0x0000_0000_8000_0001,
+    0x8000_0000_8000_8008,
+];
+
+const KECCAK_RHO: [u32; 24] = [
+    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
+];
+
+const KECCAK_PI: [usize; 24] = [
+    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
+];
+
+fn keccak_f1600(st: &mut [u64; 25]) {
+    for &rc in &KECCAK_RC {
+        // Theta
+        let mut bc = [0u64; 5];
+        for i in 0..5 {
+            bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
+        }
+        for i in 0..5 {
+            let t = bc[(i + 4) % 5] ^ bc[(i + 1) % 5].rotate_left(1);
+            for j in (0..25).step_by(5) {
+                st[j + i] ^= t;
+            }
+        }
+        // Rho and Pi
+        let mut t = st[1];
+        for i in 0..24 {
+            let j = KECCAK_PI[i];
+            let tmp = st[j];
+            st[j] = t.rotate_left(KECCAK_RHO[i]);
+            t = tmp;
+        }
+        // Chi
+        for j in (0..25).step_by(5) {
+            let b0 = st[j];
+            let b1 = st[j + 1];
+            let b2 = st[j + 2];
+            let b3 = st[j + 3];
+            let b4 = st[j + 4];
+            st[j] = b0 ^ ((!b1) & b2);
+            st[j + 1] = b1 ^ ((!b2) & b3);
+            st[j + 2] = b2 ^ ((!b3) & b4);
+            st[j + 3] = b3 ^ ((!b4) & b0);
+            st[j + 4] = b4 ^ ((!b0) & b1);
+        }
+        // Iota
+        st[0] ^= rc;
+    }
+}
+
+/// Pure-Rust SHA3-256 (`is_keccak == false`, pad `0x06`) / Keccak-256 (`is_keccak == true`,
+/// pad `0x01`) with periodic `check_deadline` matching Spring `crypto.cpp:226-243`.
+pub fn sha3_256_checked<B: HostBackend>(
+    data: &[u8],
+    is_keccak: bool,
+    backend: &B,
+) -> Result<[u8; 32], HostError> {
+    const RATE: usize = 136; // (1600 - 2*256) / 8
+    let mut st = [0u64; 25];
+    let mut buf = [0u8; RATE];
+    let mut pos = 0usize;
+    let mut since_check = 0usize;
+
+    for &b in data {
+        buf[pos] = b;
+        pos += 1;
+        if pos == RATE {
+            for (i, chunk) in buf.as_chunks::<8>().0.iter().enumerate() {
+                st[i] ^= u64::from_le_bytes(*chunk);
+            }
+            keccak_f1600(&mut st);
+            pos = 0;
+        }
+        since_check += 1;
+        if since_check >= HASH_CHECKTIME_CHUNK {
+            since_check = 0;
+            backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+        }
+    }
+
+    // Domain separation padding: 0x01 for Keccak-256, 0x06 for NIST SHA3-256.
+    buf[pos..].fill(0);
+    buf[pos] = if is_keccak { 0x01 } else { 0x06 };
+    buf[RATE - 1] |= 0x80;
+    for (i, chunk) in buf.as_chunks::<8>().0.iter().enumerate() {
+        st[i] ^= u64::from_le_bytes(*chunk);
+    }
+    keccak_f1600(&mut st);
+
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&st[i].to_le_bytes());
+    }
+    Ok(out)
+}
+
+// =============================================================================
+// Pure-Rust EIP-152 BLAKE2b Compression Function (`blake2_f`)
+// =============================================================================
+
+const BLAKE2B_IV: [u64; 8] = [
+    0x6a09_e667_f3bc_c908,
+    0xbb67_ae85_84ca_a73b,
+    0x3c6e_f372_fe94_f82b,
+    0xa54f_f53a_5f1d_36f1,
+    0x510e_527f_ade6_82d1,
+    0x9b05_688c_2b3e_6c1f,
+    0x1f83_d9ab_fb41_bd6b,
+    0x5be0_cd19_137e_2179,
+];
+
+const BLAKE2B_SIGMA: [[usize; 16]; 10] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
+
+#[inline]
+fn blake2_g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+    v[d] = (v[d] ^ v[a]).rotate_right(32);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(24);
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+    v[d] = (v[d] ^ v[a]).rotate_right(16);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(63);
+}
+
+/// Pure-Rust EIP-152 `blake2_f` compression matching Spring `libfc/src/crypto/blake2.cpp`.
+pub fn blake2_f_checked<B: HostBackend>(
+    rounds: u32,
+    state: &[u8],
+    message: &[u8],
+    t0_offset: &[u8],
+    t1_offset: &[u8],
+    is_final: bool,
+    backend: &B,
+) -> Result<Option<[u8; 64]>, HostError> {
+    if state.len() != 64 || message.len() != 128 || t0_offset.len() != 8 || t1_offset.len() != 8 {
+        return Ok(None);
+    }
+    let mut h = [0u64; 8];
+    for i in 0..8 {
+        h[i] = u64::from_le_bytes(state[i * 8..i * 8 + 8].try_into().expect("8B"));
+    }
+    let mut m = [0u64; 16];
+    for i in 0..16 {
+        m[i] = u64::from_le_bytes(message[i * 8..i * 8 + 8].try_into().expect("8B"));
+    }
+    let t0 = u64::from_le_bytes(t0_offset.try_into().expect("8B"));
+    let t1 = u64::from_le_bytes(t1_offset.try_into().expect("8B"));
+
+    let mut v = [0u64; 16];
+    v[..8].copy_from_slice(&h);
+    v[8..16].copy_from_slice(&BLAKE2B_IV);
+    v[12] ^= t0;
+    v[13] ^= t1;
+    if is_final {
+        v[14] = !v[14];
+    }
+
+    for r in 0..rounds {
+        let s = &BLAKE2B_SIGMA[(r % 10) as usize];
+        blake2_g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+        blake2_g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+        blake2_g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+        blake2_g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+        blake2_g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+        blake2_g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+        blake2_g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+        blake2_g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+        if r % 100 == 99 {
+            backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+        }
+    }
+
+    let mut out = [0u8; 64];
+    for i in 0..8 {
+        let word = h[i] ^ v[i] ^ v[i + 8];
+        out[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    Ok(Some(out))
+}
+
+// =============================================================================
+// Pure-Rust EIP-198 Modular Exponentiation (`mod_exp`)
+// =============================================================================
+
+/// Pure-Rust big-endian arbitrary-precision modular exponentiation (`base^exp mod modulus`)
+/// matching Spring `libfc/src/crypto/modular_arithmetic.cpp:7-45`:
+/// - Empty `modulus` -> `None` (`-1`).
+/// - All-zero `modulus` -> `modulus.len()` zero bytes (`0`).
+/// - Result is right-aligned big-endian in `modulus.len()` bytes with leading zero padding.
+pub fn mod_exp_checked<B: HostBackend>(
+    base: &[u8],
+    exp: &[u8],
+    modulus: &[u8],
+    backend: &B,
+) -> Result<Option<Vec<u8>>, HostError> {
+    if modulus.is_empty() {
+        return Ok(None);
+    }
+    backend
+        .check_deadline()
+        .map_err(|_| HostError::DeadlineExceeded)?;
+
+    let m = BigUint::from_bytes_be(modulus);
+    if m == BigUint::ZERO {
+        return Ok(Some(vec![0u8; modulus.len()]));
+    }
+    let b = BigUint::from_bytes_be(base);
+    let e = BigUint::from_bytes_be(exp);
+    let r = b.modpow(&e, &m);
+    let raw = r.to_bytes_be();
+    let mut out = vec![0u8; modulus.len()];
+    if r != BigUint::ZERO {
+        let start = modulus.len().saturating_sub(raw.len());
+        out[start..].copy_from_slice(&raw);
+    }
+    Ok(Some(out))
+}

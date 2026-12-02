@@ -43,8 +43,8 @@ pub struct WasmConfig {
     pub max_symbol_bytes: u32,
     /// Maximum total raw WASM module size in bytes (`default_max_wasm_module_bytes = 20 MiB`).
     pub max_module_bytes: u32,
-    /// Maximum byte length of **each individual function body** (`eos-vm:parser.hpp:575`;
-    /// `default_max_wasm_code_bytes = 20 MiB`).
+    /// Maximum byte length of **each individual function body**
+    /// (`default_max_wasm_code_bytes = 20 MiB`).
     pub max_code_bytes: u32,
     /// Maximum linear memory pages (64 KiB each; `default_max_wasm_pages = 528` = 33 MiB).
     pub max_pages: u32,
