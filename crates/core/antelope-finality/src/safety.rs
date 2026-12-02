@@ -1,20 +1,47 @@
-//! Durable finalizer safety storage (`safety.dat`) contract.
+//! Durable finalizer safety storage (`safety.dat`) contract and atomic-`fsync` implementation.
 //!
-//! # Mandatory Crash-Safety Invariant
+//! # Mandatory Crash-Safety Invariant (`SB-04`)
 //! Every vote decision MUST persist the updated [`FinalizerSafetyInfo`] via
-//! **write-temp -> `fsync` -> atomic rename -> parent-dir `fsync`** strictly *before*
-//! broadcasting the BLS vote signature over P2P. Flushing stdio buffers alone
+//! **write-temp -> `fsync` (`File::sync_all`) -> atomic `rename` -> parent-dir `fsync`**
+//! strictly *before* broadcasting the BLS vote signature over P2P. Flushing stdio buffers alone
 //! (as in Spring `finalizer.cpp:267`) is explicitly forbidden.
+//!
+//! Binary layout matches Spring `safety.dat` v1 (`finalizer.hpp:40,87-89`,
+//! `finalizer.cpp:198-378`):
+//! - `magic: u64 LE` (`0x5AFE_1111_5AFE_1111`)
+//! - `version: u64 LE` (`1`)
+//! - `count: u64 LE`
+//! - `count` records of `(BlsPublicKey, last_vote_v0, lock_v0, other_branch_latest_time: BlockSlot)`
+//! - trailing IEEE 802.3 CRC-32 (`u32 LE`) computed over all preceding bytes.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use antelope_crypto::BlsPublicKey;
-use antelope_primitives::{BlockSlot, Checksum256};
+use antelope_primitives::{
+    BlockHeader, BlockSlot, Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Spring `finalizer_safety_information::magic` (`finalizer.hpp:40`).
+pub const SAFETY_FILE_MAGIC: u64 = 0x5AFE_1111_5AFE_1111;
+
+/// Spring `my_finalizers_t::safety_file_version_0` (legacy read compatibility).
+pub const SAFETY_FILE_VERSION_0: u64 = 0;
+
+/// Spring `my_finalizers_t::safety_file_version_1` (current format with IEEE CRC-32).
+pub const SAFETY_FILE_VERSION_1: u64 = 1;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Compact ancestor reference stored inside `finality_core.refs` and [`FinalizerSafetyInfo`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct BlockRef {
     /// Canonical 32-byte block ID.
     pub block_id: Checksum256,
@@ -28,6 +55,79 @@ pub struct BlockRef {
     pub active_policy_generation: u32,
     /// Pending finalizer policy generation at this block (0 if none).
     pub pending_policy_generation: u32,
+}
+
+impl BlockRef {
+    /// Constructs a [`BlockRef`], deriving `block_num` directly from `block_id`
+    /// (`block_header::num_from_id`).
+    #[must_use]
+    pub const fn new(
+        block_id: Checksum256,
+        timestamp: BlockSlot,
+        finality_digest: Checksum256,
+        active_policy_generation: u32,
+        pending_policy_generation: u32,
+    ) -> Self {
+        Self {
+            block_id,
+            block_num: BlockHeader::num_from_id(&block_id),
+            timestamp,
+            finality_digest,
+            active_policy_generation,
+            pending_policy_generation,
+        }
+    }
+
+    /// Returns `true` if this reference represents Spring's default empty `block_ref{}`.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.block_id.is_zero()
+    }
+
+    /// Packs `(block_id, timestamp, finality_digest)` **omitting** policy generation numbers,
+    /// matching Spring `finality_core::pack_for_digest` (`finality_core.hpp:205-209`)
+    /// and `safety.dat` `pack_v0` (`finalizer.cpp:200-205`).
+    pub fn pack_for_digest(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.block_id.fc_encode(writer)?;
+        self.timestamp.fc_encode(writer)?;
+        self.finality_digest.fc_encode(writer)
+    }
+
+    /// Unpacks `(block_id, timestamp, finality_digest)` from `pack_v0` format, deriving
+    /// `block_num` from `block_id` and setting policy generations to `0`.
+    pub fn unpack_v0(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        let block_id = Checksum256::fc_decode(reader)?;
+        let timestamp = BlockSlot::fc_decode(reader)?;
+        let finality_digest = Checksum256::fc_decode(reader)?;
+        Ok(Self::new(block_id, timestamp, finality_digest, 0, 0))
+    }
+}
+
+impl FcEncode for BlockRef {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.block_id.fc_encode(writer)?;
+        self.timestamp.fc_encode(writer)?;
+        self.finality_digest.fc_encode(writer)?;
+        self.active_policy_generation.fc_encode(writer)?;
+        self.pending_policy_generation.fc_encode(writer)
+    }
+}
+
+impl FcDecode for BlockRef {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        let block_id = Checksum256::fc_decode(reader)?;
+        let timestamp = BlockSlot::fc_decode(reader)?;
+        let finality_digest = Checksum256::fc_decode(reader)?;
+        let active_policy_generation = u32::fc_decode(reader)?;
+        let pending_policy_generation = u32::fc_decode(reader)?;
+        Ok(Self::new(
+            block_id,
+            timestamp,
+            finality_digest,
+            active_policy_generation,
+            pending_policy_generation,
+        ))
+    }
 }
 
 /// Persistent per-key Savanna voting safety state (`eosio::chain::finalizer_safety_information`).
@@ -84,6 +184,55 @@ pub trait SafetyStore: Send + Sync {
     ) -> Result<(), SafetyStoreError>;
 }
 
+fn validate_monotonicity(
+    prev: &FinalizerSafetyInfo,
+    next: &FinalizerSafetyInfo,
+) -> Result<(), SafetyStoreError> {
+    match (&prev.last_vote, &next.last_vote) {
+        (Some(prev_vote), Some(next_vote)) if next_vote.timestamp < prev_vote.timestamp => {
+            return Err(SafetyStoreError::MonotonicityViolation {
+                detail: format!(
+                    "last_vote timestamp regressed from {} to {}",
+                    prev_vote.timestamp.as_u32(),
+                    next_vote.timestamp.as_u32()
+                ),
+            });
+        }
+        (Some(prev_vote), None) => {
+            return Err(SafetyStoreError::MonotonicityViolation {
+                detail: format!(
+                    "last_vote cannot be cleared once set at slot {}",
+                    prev_vote.timestamp.as_u32()
+                ),
+            });
+        }
+        _ => {}
+    }
+
+    match (&prev.lock, &next.lock) {
+        (Some(prev_lock), Some(next_lock)) if next_lock.timestamp < prev_lock.timestamp => {
+            return Err(SafetyStoreError::MonotonicityViolation {
+                detail: format!(
+                    "lock timestamp regressed from {} to {}",
+                    prev_lock.timestamp.as_u32(),
+                    next_lock.timestamp.as_u32()
+                ),
+            });
+        }
+        (Some(prev_lock), None) => {
+            return Err(SafetyStoreError::MonotonicityViolation {
+                detail: format!(
+                    "lock cannot be cleared once set at slot {}",
+                    prev_lock.timestamp.as_u32()
+                ),
+            });
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
 /// Deterministic in-memory [`SafetyStore`] for unit tests and simulation harnesses.
 ///
 /// Enforces the same monotonicity invariants as the on-disk atomic-fsync store.
@@ -121,28 +270,7 @@ impl SafetyStore for InMemorySafetyStore {
         info: &FinalizerSafetyInfo,
     ) -> Result<(), SafetyStoreError> {
         if let Some(prev) = self.records.get(public_key) {
-            if let (Some(prev_vote), Some(next_vote)) = (&prev.last_vote, &info.last_vote)
-                && next_vote.timestamp < prev_vote.timestamp
-            {
-                return Err(SafetyStoreError::MonotonicityViolation {
-                    detail: format!(
-                        "last_vote timestamp regressed from {} to {}",
-                        prev_vote.timestamp.as_u32(),
-                        next_vote.timestamp.as_u32()
-                    ),
-                });
-            }
-            if let (Some(prev_lock), Some(next_lock)) = (&prev.lock, &info.lock)
-                && next_lock.timestamp < prev_lock.timestamp
-            {
-                return Err(SafetyStoreError::MonotonicityViolation {
-                    detail: format!(
-                        "lock timestamp regressed from {} to {}",
-                        prev_lock.timestamp.as_u32(),
-                        next_lock.timestamp.as_u32()
-                    ),
-                });
-            }
+            validate_monotonicity(prev, info)?;
         }
         self.records.insert(*public_key, info.clone());
         self.persist_count += 1;
@@ -150,19 +278,363 @@ impl SafetyStore for InMemorySafetyStore {
     }
 }
 
+/// Production crash-safe on-disk [`SafetyStore`] implementing Spring `safety.dat` v1 format
+/// with atomic temp-file + `fsync` + `rename` + parent-directory `fsync` durability (`SB-04`).
+#[derive(Debug)]
+pub struct FileSafetyStore {
+    path: PathBuf,
+    records: BTreeMap<BlsPublicKey, FinalizerSafetyInfo>,
+    persist_count: u64,
+}
+
+impl FileSafetyStore {
+    /// Opens an existing `safety.dat` file (validating magic, version, and IEEE CRC-32)
+    /// or initializes an empty store bound to `path` if the file does not yet exist.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, SafetyStoreError> {
+        let path = path.into();
+        if path.as_os_str().is_empty() {
+            return Err(SafetyStoreError::Io(
+                "safety file path cannot be empty".into(),
+            ));
+        }
+
+        if !path.exists() {
+            return Ok(Self {
+                path,
+                records: BTreeMap::new(),
+                persist_count: 0,
+            });
+        }
+
+        let bytes = fs::read(&path)
+            .map_err(|e| SafetyStoreError::Io(format!("failed to read safety file: {e}")))?;
+        let records = decode_safety_file(&bytes)?;
+
+        Ok(Self {
+            path,
+            records,
+            persist_count: 0,
+        })
+    }
+
+    /// Returns the filesystem path managed by this store.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns the number of successful durable `persist_before_vote` operations in this session.
+    #[must_use]
+    pub const fn persist_count(&self) -> u64 {
+        self.persist_count
+    }
+
+    /// Returns all persisted safety records currently tracked by this store.
+    #[must_use]
+    pub fn records(&self) -> &BTreeMap<BlsPublicKey, FinalizerSafetyInfo> {
+        &self.records
+    }
+
+    fn write_atomic(&self, payload: &[u8]) -> Result<(), SafetyStoreError> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        fs::create_dir_all(parent)
+            .map_err(|e| SafetyStoreError::Io(format!("failed to create safety directory: {e}")))?;
+
+        let base_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("safety.dat");
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
+
+        let write_result = (|| -> Result<(), SafetyStoreError> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    SafetyStoreError::Io(format!("failed to create temporary safety file: {e}"))
+                })?;
+
+            file.write_all(payload).map_err(|e| {
+                SafetyStoreError::Io(format!("failed to write temporary safety file: {e}"))
+            })?;
+
+            file.sync_all().map_err(|e| {
+                SafetyStoreError::Io(format!("failed to fsync temporary safety file: {e}"))
+            })?;
+
+            drop(file);
+
+            fs::rename(&tmp_path, &self.path).map_err(|e| {
+                SafetyStoreError::Io(format!("failed to atomically rename safety file: {e}"))
+            })?;
+
+            sync_parent_dir(parent)?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+
+        write_result
+    }
+}
+
+impl SafetyStore for FileSafetyStore {
+    fn load(
+        &self,
+        public_key: &BlsPublicKey,
+    ) -> Result<Option<FinalizerSafetyInfo>, SafetyStoreError> {
+        Ok(self.records.get(public_key).cloned())
+    }
+
+    fn persist_before_vote(
+        &mut self,
+        public_key: &BlsPublicKey,
+        info: &FinalizerSafetyInfo,
+    ) -> Result<(), SafetyStoreError> {
+        if let Some(prev) = self.records.get(public_key) {
+            validate_monotonicity(prev, info)?;
+        }
+
+        let mut candidate = self.records.clone();
+        candidate.insert(*public_key, info.clone());
+        let encoded = encode_safety_file_v1(&candidate)?;
+
+        self.write_atomic(&encoded)?;
+        self.records = candidate;
+        self.persist_count += 1;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(dir: &Path) -> Result<(), SafetyStoreError> {
+    let handle = File::open(dir)
+        .map_err(|e| SafetyStoreError::Io(format!("failed to open parent directory: {e}")))?;
+    handle
+        .sync_all()
+        .map_err(|e| SafetyStoreError::Io(format!("failed to fsync parent directory: {e}")))
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_dir: &Path) -> Result<(), SafetyStoreError> {
+    // Windows NTFS does not allow opening a directory handle with standard File::open
+    // for FlushFileBuffers; File::sync_all() on the temp file prior to MoveFileExW
+    // ensures data durability on Windows hosts.
+    Ok(())
+}
+
+/// Computes standard IEEE 802.3 CRC-32 (polynomial `0xEDB8_8320`), matching Boost `crc_32_type`
+/// used by Spring `fc::datastream_crc` (`libraries/libfc/include/fc/io/datastream_crc.hpp`).
+#[must_use]
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn encode_opt_block_ref_v0(
+    writer: &mut FcWriter,
+    opt: Option<&BlockRef>,
+) -> Result<(), CodecError> {
+    match opt {
+        Some(r) => r.pack_for_digest(writer),
+        None => BlockRef::default().pack_for_digest(writer),
+    }
+}
+
+fn decode_opt_block_ref_v0(reader: &mut FcReader<'_>) -> Result<Option<BlockRef>, CodecError> {
+    let r = BlockRef::unpack_v0(reader)?;
+    if r.is_empty() { Ok(None) } else { Ok(Some(r)) }
+}
+
+/// Encodes `records` in exact Spring `safety.dat` v1 binary format with trailing IEEE CRC-32.
+pub fn encode_safety_file_v1(
+    records: &BTreeMap<BlsPublicKey, FinalizerSafetyInfo>,
+) -> Result<Vec<u8>, SafetyStoreError> {
+    let mut writer = FcWriter::new();
+    let map_codec = |e: CodecError| SafetyStoreError::Io(format!("encode failed: {e}"));
+
+    SAFETY_FILE_MAGIC
+        .fc_encode(&mut writer)
+        .map_err(map_codec)?;
+    SAFETY_FILE_VERSION_1
+        .fc_encode(&mut writer)
+        .map_err(map_codec)?;
+    (records.len() as u64)
+        .fc_encode(&mut writer)
+        .map_err(map_codec)?;
+
+    for (pubkey, fsi) in records {
+        pubkey.fc_encode(&mut writer).map_err(map_codec)?;
+        encode_opt_block_ref_v0(&mut writer, fsi.last_vote.as_ref()).map_err(map_codec)?;
+        encode_opt_block_ref_v0(&mut writer, fsi.lock.as_ref()).map_err(map_codec)?;
+        fsi.other_branch_latest_time
+            .fc_encode(&mut writer)
+            .map_err(map_codec)?;
+    }
+
+    let mut payload = writer.into_bytes();
+    let checksum = crc32_ieee(&payload);
+    payload.extend_from_slice(&checksum.to_le_bytes());
+    Ok(payload)
+}
+
+/// Decodes a Spring `safety.dat` file (v0 or v1), verifying magic, version bounds,
+/// IEEE CRC-32 checksum (for v1), and exact byte consumption.
+pub fn decode_safety_file(
+    bytes: &[u8],
+) -> Result<BTreeMap<BlsPublicKey, FinalizerSafetyInfo>, SafetyStoreError> {
+    if bytes.len() < 24 {
+        return Err(SafetyStoreError::Io(format!(
+            "truncated safety file: expected at least 24 header bytes, got {}",
+            bytes.len()
+        )));
+    }
+
+    let mut header_reader = FcReader::new(bytes);
+    let magic = u64::fc_decode(&mut header_reader)
+        .map_err(|e| SafetyStoreError::Io(format!("failed reading safety magic: {e}")))?;
+    if magic != SAFETY_FILE_MAGIC {
+        return Err(SafetyStoreError::Io(format!(
+            "bad safety file magic: expected {SAFETY_FILE_MAGIC:#018x}, got {magic:#018x}"
+        )));
+    }
+
+    let version = u64::fc_decode(&mut header_reader)
+        .map_err(|e| SafetyStoreError::Io(format!("failed reading safety version: {e}")))?;
+    if version > SAFETY_FILE_VERSION_1 {
+        return Err(SafetyStoreError::UnsupportedVersion(version));
+    }
+
+    let body_slice = if version == SAFETY_FILE_VERSION_1 {
+        if bytes.len() < 28 {
+            return Err(SafetyStoreError::Io(format!(
+                "truncated v1 safety file: expected at least 28 bytes, got {}",
+                bytes.len()
+            )));
+        }
+        let split = bytes.len() - 4;
+        let expected_crc = u32::from_le_bytes([
+            bytes[split],
+            bytes[split + 1],
+            bytes[split + 2],
+            bytes[split + 3],
+        ]);
+        let computed_crc = crc32_ieee(&bytes[..split]);
+        if computed_crc != expected_crc {
+            return Err(SafetyStoreError::CorruptedChecksum);
+        }
+        &bytes[..split]
+    } else {
+        bytes
+    };
+
+    let mut reader = FcReader::new(body_slice);
+    let _magic = u64::fc_decode(&mut reader)
+        .map_err(|e| SafetyStoreError::Io(format!("safety decode error: {e}")))?;
+    let _version = u64::fc_decode(&mut reader)
+        .map_err(|e| SafetyStoreError::Io(format!("safety decode error: {e}")))?;
+    let num_finalizers = u64::fc_decode(&mut reader)
+        .map_err(|e| SafetyStoreError::Io(format!("failed reading finalizer count: {e}")))?;
+
+    // Guard against absurd count values before looping.
+    let count = usize::try_from(num_finalizers)
+        .map_err(|_| SafetyStoreError::Io("finalizer count overflow".into()))?;
+    if count > 65_536 {
+        return Err(SafetyStoreError::Io(format!(
+            "finalizer count {count} exceeds safety file limit"
+        )));
+    }
+
+    let mut records = BTreeMap::new();
+    for _ in 0..count {
+        let pubkey = BlsPublicKey::fc_decode(&mut reader)
+            .map_err(|e| SafetyStoreError::Io(format!("failed reading BLS public key: {e}")))?;
+        let last_vote = decode_opt_block_ref_v0(&mut reader)
+            .map_err(|e| SafetyStoreError::Io(format!("failed reading last_vote: {e}")))?;
+        let lock = decode_opt_block_ref_v0(&mut reader)
+            .map_err(|e| SafetyStoreError::Io(format!("failed reading lock: {e}")))?;
+        let other_branch_latest_time = if version == SAFETY_FILE_VERSION_0 {
+            let forked = bool::fc_decode(&mut reader)
+                .map_err(|e| SafetyStoreError::Io(format!("failed reading v0 forked flag: {e}")))?;
+            if forked {
+                last_vote.as_ref().map_or(BlockSlot::ZERO, |v| v.timestamp)
+            } else {
+                BlockSlot::ZERO
+            }
+        } else {
+            BlockSlot::fc_decode(&mut reader).map_err(|e| {
+                SafetyStoreError::Io(format!("failed reading other_branch_latest_time: {e}"))
+            })?
+        };
+
+        records.insert(
+            pubkey,
+            FinalizerSafetyInfo {
+                last_vote,
+                lock,
+                other_branch_latest_time,
+            },
+        );
+    }
+
+    if reader.remaining() != 0 {
+        return Err(SafetyStoreError::Io(format!(
+            "unexpected {} trailing bytes in safety file",
+            reader.remaining()
+        )));
+    }
+
+    Ok(records)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sample_ref(block_num: u32, slot: u32) -> BlockRef {
-        BlockRef {
-            block_id: Checksum256([block_num as u8; 32]),
-            block_num,
-            timestamp: BlockSlot::new(slot),
-            finality_digest: Checksum256([0xAAu8; 32]),
-            active_policy_generation: 1,
-            pending_policy_generation: 0,
-        }
+        let mut id = [0x11u8; 32];
+        id[0..4].copy_from_slice(&block_num.to_be_bytes());
+        BlockRef::new(
+            Checksum256(id),
+            BlockSlot::new(slot),
+            Checksum256([0xAAu8; 32]),
+            0,
+            0,
+        )
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "antelope-finality-safety-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn crc32_ieee_matches_standard_check_vector() {
+        // Standard IEEE 802.3 CRC-32 check value for ASCII "123456789".
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
     }
 
     #[test]
@@ -191,5 +663,149 @@ mod tests {
             Err(SafetyStoreError::MonotonicityViolation { .. })
         ));
         assert_eq!(store.persist_count(), 1);
+    }
+
+    #[test]
+    fn file_safety_store_round_trip_and_reload() {
+        let dir = temp_test_dir("roundtrip");
+        let path = dir.join("safety.dat");
+        let key_a = BlsPublicKey([0x21u8; 96]);
+        let key_b = BlsPublicKey([0x42u8; 96]);
+
+        let info_a1 = FinalizerSafetyInfo {
+            last_vote: Some(sample_ref(100, 500)),
+            lock: Some(sample_ref(98, 498)),
+            other_branch_latest_time: BlockSlot::new(495),
+        };
+        let info_b = FinalizerSafetyInfo {
+            last_vote: None,
+            lock: Some(sample_ref(90, 490)),
+            other_branch_latest_time: BlockSlot::ZERO,
+        };
+        let info_a2 = FinalizerSafetyInfo {
+            last_vote: Some(sample_ref(101, 501)),
+            lock: Some(sample_ref(99, 499)),
+            other_branch_latest_time: BlockSlot::ZERO,
+        };
+
+        {
+            let mut store = FileSafetyStore::open(&path).expect("open fresh store");
+            assert_eq!(store.load(&key_a).expect("empty load"), None);
+            store
+                .persist_before_vote(&key_a, &info_a1)
+                .expect("persist a1");
+            store
+                .persist_before_vote(&key_b, &info_b)
+                .expect("persist b");
+            store
+                .persist_before_vote(&key_a, &info_a2)
+                .expect("persist a2");
+            assert_eq!(store.persist_count(), 3);
+        }
+
+        // Verify no leftover temporary files remain after atomic rename.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], "safety.dat");
+
+        // Reopen from disk and verify exact state persisted.
+        let reopened = FileSafetyStore::open(&path).expect("reopen");
+        assert_eq!(reopened.load(&key_a).expect("load a"), Some(info_a2));
+        assert_eq!(reopened.load(&key_b).expect("load b"), Some(info_b));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_safety_store_rejects_regression_without_mutating_disk() {
+        let dir = temp_test_dir("monotonic");
+        let path = dir.join("safety.dat");
+        let key = BlsPublicKey([0x55u8; 96]);
+
+        let good = FinalizerSafetyInfo {
+            last_vote: Some(sample_ref(20, 200)),
+            lock: Some(sample_ref(18, 198)),
+            other_branch_latest_time: BlockSlot::ZERO,
+        };
+        let mut store = FileSafetyStore::open(&path).expect("open");
+        store.persist_before_vote(&key, &good).expect("persist");
+        let disk_before = fs::read(&path).expect("read before");
+
+        let bad_lock = FinalizerSafetyInfo {
+            last_vote: Some(sample_ref(21, 201)),
+            lock: Some(sample_ref(17, 197)),
+            other_branch_latest_time: BlockSlot::ZERO,
+        };
+        assert!(matches!(
+            store.persist_before_vote(&key, &bad_lock),
+            Err(SafetyStoreError::MonotonicityViolation { .. })
+        ));
+
+        let cleared_vote = FinalizerSafetyInfo {
+            last_vote: None,
+            lock: Some(sample_ref(18, 198)),
+            other_branch_latest_time: BlockSlot::ZERO,
+        };
+        assert!(matches!(
+            store.persist_before_vote(&key, &cleared_vote),
+            Err(SafetyStoreError::MonotonicityViolation { .. })
+        ));
+
+        assert_eq!(fs::read(&path).expect("read after"), disk_before);
+        assert_eq!(store.load(&key).expect("load"), Some(good));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_safety_store_detects_corrupted_checksum_truncation_and_future_version() {
+        let dir = temp_test_dir("corrupt");
+        let path = dir.join("safety.dat");
+        let key = BlsPublicKey([0x77u8; 96]);
+
+        let info = FinalizerSafetyInfo {
+            last_vote: Some(sample_ref(50, 1000)),
+            lock: Some(sample_ref(49, 999)),
+            other_branch_latest_time: BlockSlot::ZERO,
+        };
+        let mut store = FileSafetyStore::open(&path).expect("open");
+        store.persist_before_vote(&key, &info).expect("persist");
+        let valid_bytes = fs::read(&path).expect("read valid");
+
+        // 1. Single bit-flip triggers CorruptedChecksum.
+        let mut flipped = valid_bytes.clone();
+        flipped[30] ^= 0x01;
+        fs::write(&path, &flipped).expect("write flipped");
+        assert_eq!(
+            FileSafetyStore::open(&path).unwrap_err(),
+            SafetyStoreError::CorruptedChecksum
+        );
+
+        // 2. Truncated file fails cleanly.
+        fs::write(&path, &valid_bytes[..20]).expect("write truncated");
+        assert!(matches!(
+            FileSafetyStore::open(&path),
+            Err(SafetyStoreError::Io(_))
+        ));
+
+        // 3. Future version (v2) triggers UnsupportedVersion(2).
+        let mut future = valid_bytes.clone();
+        future[8..16].copy_from_slice(&2u64.to_le_bytes());
+        fs::write(&path, &future).expect("write v2");
+        assert_eq!(
+            FileSafetyStore::open(&path).unwrap_err(),
+            SafetyStoreError::UnsupportedVersion(2)
+        );
+
+        // 4. Leftover sibling `.tmp` file from a simulated pre-rename crash does not affect reload.
+        fs::write(&path, &valid_bytes).expect("restore valid");
+        fs::write(dir.join("safety.dat.tmp.99999.0"), b"torn-partial-write")
+            .expect("write leftover tmp");
+        let recovered = FileSafetyStore::open(&path).expect("reopen ignores torn tmp");
+        assert_eq!(recovered.load(&key).expect("load"), Some(info));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

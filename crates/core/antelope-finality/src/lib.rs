@@ -1,17 +1,33 @@
-//! Savanna instant-finality BFT quorum math, finality engine traits, and durable
-//! atomic-fsync safety storage contracts.
+//! Savanna instant-finality BFT light-client verifier, structurally shared $O(N)$
+//! [`FinalityCore`], dual-policy BLS12-381 QC verifier & aggregator, and atomic-`fsync`
+//! finalizer safety storage (`safety.dat`).
 //!
 //! Layer 4 crate sitting directly above Layer 1 foundations (`antelope-primitives`,
-//! `antelope-crypto`).
+//! `antelope-crypto`), incorporating clean-room fixes `SB-01`, `SB-02`, `SB-04`, and `SB-05`.
 
+pub mod core;
 pub mod engine;
+pub mod header_state;
+pub mod qc;
 pub mod quorum;
 pub mod safety;
 
+pub use core::{CoreMetadata, FinalityCore, PersistentChain};
 pub use engine::{
     FinalityAdvance, FinalityEngine, FinalityError, QcClaim, QcLink, VoteDecision, VoteStrength,
 };
+pub use header_state::{
+    AppliedHeader, LIGHT_HEADER_PROTOCOL_VERSION_MAJOR, LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+    SavannaBlockHeaderState, SavannaBootstrapState,
+};
+pub use qc::{
+    QcAggregatorState, QcSigAggregator, ResolvedFinalizerPolicies, VoteAggregateOutcome,
+    verify_dual_finalizers_votes, verify_qc, verify_qc_basic, verify_qc_sig_crypto,
+    verify_qc_sig_format, verify_qc_sig_weights,
+};
 pub use quorum::{FinalizerAuthority, FinalizerPolicy, QuorumError, QuorumThresholds};
 pub use safety::{
-    BlockRef, FinalizerSafetyInfo, InMemorySafetyStore, SafetyStore, SafetyStoreError,
+    BlockRef, FileSafetyStore, FinalizerSafetyInfo, InMemorySafetyStore, SAFETY_FILE_MAGIC,
+    SAFETY_FILE_VERSION_0, SAFETY_FILE_VERSION_1, SafetyStore, SafetyStoreError, crc32_ieee,
+    decode_safety_file, encode_safety_file_v1,
 };

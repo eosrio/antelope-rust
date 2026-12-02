@@ -7,7 +7,11 @@
 
 use std::collections::BTreeSet;
 
-use antelope_crypto::BlsPublicKey;
+use antelope_crypto::{BlsPublicKey, sha256};
+use antelope_primitives::{
+    Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter, FinalizerPolicyDiff,
+    WireBlsPublicKey,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -126,8 +130,58 @@ pub struct FinalizerAuthority {
     pub public_key: BlsPublicKey,
 }
 
+impl FinalizerAuthority {
+    /// Converts this authority to the wire [`antelope_primitives::FinalizerAuthority`].
+    #[must_use]
+    pub fn to_wire(&self) -> antelope_primitives::FinalizerAuthority {
+        antelope_primitives::FinalizerAuthority {
+            description: self.description.clone(),
+            weight: self.weight,
+            public_key: WireBlsPublicKey::from(self.public_key),
+        }
+    }
+}
+
+impl From<antelope_primitives::FinalizerAuthority> for FinalizerAuthority {
+    fn from(wire: antelope_primitives::FinalizerAuthority) -> Self {
+        Self {
+            description: wire.description,
+            weight: wire.weight,
+            public_key: BlsPublicKey::from(wire.public_key),
+        }
+    }
+}
+
+impl From<FinalizerAuthority> for antelope_primitives::FinalizerAuthority {
+    fn from(auth: FinalizerAuthority) -> Self {
+        Self {
+            description: auth.description,
+            weight: auth.weight,
+            public_key: WireBlsPublicKey::from(auth.public_key),
+        }
+    }
+}
+
+impl FcEncode for FinalizerAuthority {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.description.fc_encode(writer)?;
+        self.weight.fc_encode(writer)?;
+        self.public_key.fc_encode(writer)
+    }
+}
+
+impl FcDecode for FinalizerAuthority {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            description: String::fc_decode(reader)?,
+            weight: u64::fc_decode(reader)?,
+            public_key: BlsPublicKey::fc_decode(reader)?,
+        })
+    }
+}
+
 /// Versioned Savanna finalizer set (`eosio::chain::finalizer_policy`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FinalizerPolicy {
     /// Monotonically incrementing generation number.
     pub generation: u32,
@@ -154,6 +208,88 @@ impl FinalizerPolicy {
                 .ok_or(QuorumError::WeightOverflow)?;
         }
         QuorumThresholds::from_weights(weight_sum, self.threshold)
+    }
+
+    /// Computes total weight across all finalizers using checked 64-bit arithmetic
+    /// (preventing Spring `finalizer_policy.hpp:45`'s 32-bit `std::accumulate(..., 0)` truncation).
+    pub fn total_weight(&self) -> Result<u64, QuorumError> {
+        let mut sum: u64 = 0;
+        for auth in &self.finalizers {
+            sum = sum
+                .checked_add(auth.weight)
+                .ok_or(QuorumError::WeightOverflow)?;
+        }
+        Ok(sum)
+    }
+
+    /// Computes `W - T`, the maximum weak vote weight before a strong QC becomes impossible.
+    pub fn max_weak_sum_before_weak_final(&self) -> Result<u64, QuorumError> {
+        Ok(self.validate()?.max_weak_sum_before_weak_final)
+    }
+
+    /// Computes `SHA-256(fc::raw::pack(self))`, matching Spring `fc::sha256::hash(finalizer_policy)`.
+    pub fn digest(&self) -> Result<Checksum256, CodecError> {
+        Ok(sha256(&self.to_fc_bytes()?))
+    }
+
+    /// Applies a [`FinalizerPolicyDiff`] against `self`, matching Spring `finalizer_policy::apply_diff`.
+    pub fn apply_diff(&self, diff: &FinalizerPolicyDiff) -> Result<Self, CodecError> {
+        let wire: antelope_primitives::FinalizerPolicy = self.clone().into();
+        let next_wire = wire.apply_diff(diff)?;
+        Ok(Self::from(next_wire))
+    }
+
+    /// Creates a [`FinalizerPolicyDiff`] transitioning from `self` to `target`.
+    pub fn create_diff(&self, target: &Self) -> Result<FinalizerPolicyDiff, CodecError> {
+        let src: antelope_primitives::FinalizerPolicy = self.clone().into();
+        let dst: antelope_primitives::FinalizerPolicy = target.clone().into();
+        src.create_diff(&dst)
+    }
+}
+
+impl From<antelope_primitives::FinalizerPolicy> for FinalizerPolicy {
+    fn from(wire: antelope_primitives::FinalizerPolicy) -> Self {
+        Self {
+            generation: wire.generation,
+            threshold: wire.threshold,
+            finalizers: wire
+                .finalizers
+                .into_iter()
+                .map(FinalizerAuthority::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<FinalizerPolicy> for antelope_primitives::FinalizerPolicy {
+    fn from(policy: FinalizerPolicy) -> Self {
+        Self {
+            generation: policy.generation,
+            threshold: policy.threshold,
+            finalizers: policy
+                .finalizers
+                .into_iter()
+                .map(antelope_primitives::FinalizerAuthority::from)
+                .collect(),
+        }
+    }
+}
+
+impl FcEncode for FinalizerPolicy {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.generation.fc_encode(writer)?;
+        self.threshold.fc_encode(writer)?;
+        self.finalizers.fc_encode(writer)
+    }
+}
+
+impl FcDecode for FinalizerPolicy {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            generation: u32::fc_decode(reader)?,
+            threshold: u64::fc_decode(reader)?,
+            finalizers: Vec::<FinalizerAuthority>::fc_decode(reader)?,
+        })
     }
 }
 

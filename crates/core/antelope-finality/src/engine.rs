@@ -5,7 +5,9 @@
 //! Alcor testnet.4 fix: pending-policy QC vote bitsets MUST pass format/length validation
 //! strictly *before* dual-finalizer cross-policy vote comparison.
 
-use antelope_primitives::BlockSlot;
+use antelope_primitives::{
+    BlockSlot, Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter, Name, TimeError,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -33,7 +35,9 @@ pub enum VoteDecision {
 }
 
 /// Quorum-certificate claim carried by a block header (`eosio::chain::qc_claim_t`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct QcClaim {
     /// Target ancestor block number covered by this QC claim.
     pub block_num: u32,
@@ -41,8 +45,42 @@ pub struct QcClaim {
     pub is_strong: bool,
 }
 
+impl From<antelope_primitives::QcClaim> for QcClaim {
+    fn from(wire: antelope_primitives::QcClaim) -> Self {
+        Self {
+            block_num: wire.block_num,
+            is_strong: wire.is_strong_qc,
+        }
+    }
+}
+
+impl From<QcClaim> for antelope_primitives::QcClaim {
+    fn from(claim: QcClaim) -> Self {
+        Self {
+            block_num: claim.block_num,
+            is_strong_qc: claim.is_strong,
+        }
+    }
+}
+
+impl FcEncode for QcClaim {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.block_num.fc_encode(writer)?;
+        self.is_strong.fc_encode(writer)
+    }
+}
+
+impl FcDecode for QcClaim {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            block_num: u32::fc_decode(reader)?,
+            is_strong: bool::fc_decode(reader)?,
+        })
+    }
+}
+
 /// Directed QC link inside `finality_core.links` (`eosio::chain::qc_link`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct QcLink {
     /// Block height carrying the QC claim.
     pub source_block_num: u32,
@@ -50,6 +88,24 @@ pub struct QcLink {
     pub target_block_num: u32,
     /// Whether the QC justifying `target_block_num` was strong.
     pub is_strong: bool,
+}
+
+impl FcEncode for QcLink {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.source_block_num.fc_encode(writer)?;
+        self.target_block_num.fc_encode(writer)?;
+        self.is_strong.fc_encode(writer)
+    }
+}
+
+impl FcDecode for QcLink {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            source_block_num: u32::fc_decode(reader)?,
+            target_block_num: u32::fc_decode(reader)?,
+            is_strong: bool::fc_decode(reader)?,
+        })
+    }
 }
 
 /// Result of advancing the Savanna finality core by one block.
@@ -96,6 +152,88 @@ pub enum FinalityError {
         /// Precondition violation detail.
         reason: &'static str,
     },
+    /// Incoming block header did not link onto the expected parent block ID or height.
+    #[error("invalid block linkage: expected previous {expected_previous}, got {actual_previous}")]
+    InvalidLinkage {
+        /// Expected parent block ID.
+        expected_previous: Checksum256,
+        /// Actual `header.previous` value.
+        actual_previous: Checksum256,
+    },
+    /// Incoming block timestamp did not strictly advance beyond parent timestamp.
+    #[error(
+        "invalid block timestamp slot {}: must be strictly greater than parent slot {}",
+        block_slot.as_u32(),
+        prev_slot.as_u32()
+    )]
+    InvalidTimestamp {
+        /// Parent block slot.
+        prev_slot: BlockSlot,
+        /// Incoming block slot.
+        block_slot: BlockSlot,
+    },
+    /// Incoming block header was not marked as a Proper Savanna Block (`schedule_version != 1 << 31`).
+    #[error(
+        "block {block_num} is not a Proper Savanna Block (schedule_version={schedule_version:#x})"
+    )]
+    NotProperSavannaBlock {
+        /// Incoming block number.
+        block_num: u32,
+        /// Observed schedule version field.
+        schedule_version: u32,
+    },
+    /// Block producer account did not match the scheduled proposer for its slot.
+    #[error("wrong producer: expected {expected}, got {actual}")]
+    WrongProducer {
+        /// Scheduled proposer account name.
+        expected: Name,
+        /// Producer account name declared in the header.
+        actual: Name,
+    },
+    /// Producer signature(s) failed recovery, canonicality, uniqueness, or authority threshold checks.
+    #[error("invalid producer signature at block {block_num}: {reason}")]
+    InvalidProducerSignature {
+        /// Block height whose producer signature failed.
+        block_num: u32,
+        /// Exact verification failure reason.
+        reason: String,
+    },
+    /// Block header or signed-block extension failed decoding or Savanna invariant checks.
+    #[error("invalid extension at block {block_num}: {reason}")]
+    InvalidExtension {
+        /// Block height containing the invalid extension.
+        block_num: u32,
+        /// Exact validation failure reason.
+        reason: String,
+    },
+    /// Header `qc_claim` failed monotonicity, range, or QC-presence consistency checks.
+    #[error("invalid qc_claim at block {block_num}: {reason}")]
+    InvalidQcClaim {
+        /// Block height declaring the invalid claim.
+        block_num: u32,
+        /// Exact validation failure reason.
+        reason: String,
+    },
+    /// Finalizer or proposer policy lookup or transition failed.
+    #[error("invalid policy state at block {block_num}: {reason}")]
+    InvalidPolicy {
+        /// Block height where policy lookup or transition failed.
+        block_num: u32,
+        /// Exact diagnostic detail.
+        reason: String,
+    },
+    /// Bootstrap header state or v8 snapshot section failed validation.
+    #[error("invalid Savanna bootstrap state: {reason}")]
+    InvalidBootstrap {
+        /// Exact diagnostic detail.
+        reason: String,
+    },
+    /// `fc::raw` binary encoding or decoding failed.
+    #[error("codec error: {0}")]
+    Codec(#[from] CodecError),
+    /// Chain timing specification validation failed.
+    #[error("timing error: {0}")]
+    Timing(#[from] TimeError),
 }
 
 /// Phase 0.5 frozen trait for Savanna finality core transitions and vote evaluation.

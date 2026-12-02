@@ -14,5 +14,9 @@ antelope-crypto.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+hex.workspace = true
+serde_json.workspace = true
+
 [lints]
 workspace = true
