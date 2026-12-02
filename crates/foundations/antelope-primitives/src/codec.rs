@@ -1,12 +1,18 @@
 //! Consensus `fc::raw` binary serialization traits: canonical write (`FcEncode`)
 //! and Spring-compatible lenient read (`FcDecode`).
+//!
+//! Mirrors Spring `libraries/libfc/include/fc/io/raw.hpp` and `fc/utility.hpp`.
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{BlockSlot, Checksum256, Name};
 
-/// Consensus byte-array size limit from Spring `libraries/chain/include/eosio/chain/config.hpp:93`.
+/// Consensus byte-array size limit from Spring `libraries/libfc/include/fc/utility.hpp:20`.
 pub const MAX_SIZE_OF_BYTE_ARRAYS: usize = 20 * 1024 * 1024;
+
+/// Consensus array element limit from Spring `libraries/libfc/include/fc/utility.hpp:19`.
+pub const MAX_NUM_ARRAY_ELEMENTS: usize = 1024 * 1024;
 
 /// Error returned during `fc::raw` binary encoding or decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -22,19 +28,92 @@ pub enum CodecError {
     /// `varuint32` exceeded the 5-byte `fc::raw::unpack` cutoff or overflowed `u32`.
     #[error("invalid varuint32 encoding")]
     InvalidVarUint32,
+    /// `varint32` exceeded the 5-byte cutoff or overflowed `u32`.
+    #[error("invalid varint32 encoding")]
+    InvalidVarInt32,
     /// `bool` byte was neither `0` nor `1`.
     #[error("invalid bool byte: expected 0 or 1, got {0}")]
     InvalidBool(u8),
-    /// Byte array or vector exceeded [`MAX_SIZE_OF_BYTE_ARRAYS`].
+    /// Byte array or string exceeded [`MAX_SIZE_OF_BYTE_ARRAYS`].
     #[error("byte array length {len} exceeds MAX_SIZE_OF_BYTE_ARRAYS ({MAX_SIZE_OF_BYTE_ARRAYS})")]
     ByteArrayTooLarge {
         /// Decoded or encoded byte length.
         len: usize,
     },
+    /// Container element count exceeded [`MAX_NUM_ARRAY_ELEMENTS`].
+    #[error("array length {len} exceeds MAX_NUM_ARRAY_ELEMENTS ({MAX_NUM_ARRAY_ELEMENTS})")]
+    ArrayTooLarge {
+        /// Decoded or encoded element count.
+        len: usize,
+    },
     /// Invalid UTF-8 encountered while decoding a string.
     #[error("invalid UTF-8 string: {0}")]
     InvalidUtf8(#[from] core::str::Utf8Error),
+    /// Encountered an unknown `std::variant` / `fc::static_variant` discriminant.
+    #[error("invalid variant tag {tag} for {kind}")]
+    InvalidVariantTag {
+        /// Type name of the variant.
+        kind: &'static str,
+        /// Decoded discriminant.
+        tag: u32,
+    },
+    /// Fixed-length payload encoded with a mismatched length prefix.
+    #[error("invalid fixed length for {kind}: expected {expected}, got {actual}")]
+    InvalidFixedLength {
+        /// Type name.
+        kind: &'static str,
+        /// Expected byte length.
+        expected: usize,
+        /// Actual byte length.
+        actual: usize,
+    },
+    /// Trailing unread bytes remained when decoding an exact-size container/extension.
+    #[error("unexpected trailing {remaining} bytes when decoding {kind}")]
+    TrailingBytes {
+        /// Type name.
+        kind: &'static str,
+        /// Remaining unread byte count.
+        remaining: usize,
+    },
+    /// Header or block extension failed Spring validation rules.
+    #[error("invalid extension: {reason}")]
+    InvalidExtension {
+        /// Diagnostic reason.
+        reason: &'static str,
+    },
+    /// `OrderedDiff` failed monotonic index or bounds checks.
+    #[error("invalid ordered diff: {reason}")]
+    InvalidDiff {
+        /// Diagnostic reason.
+        reason: &'static str,
+    },
+    /// Semantic constraint rejected during wire decoding (e.g. empty WebAuthn `rpid`).
+    #[error("invalid wire value: {reason}")]
+    InvalidValue {
+        /// Diagnostic reason.
+        reason: &'static str,
+    },
 }
+
+/// Variable-length unsigned 32-bit integer matching Spring `fc::unsigned_int`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct VarUint32(pub u32);
+
+/// Variable-length ZigZag-encoded signed 32-bit integer matching Spring `fc::signed_int`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct VarInt32(pub i32);
+
+/// Byte vector wrapper enforcing [`MAX_SIZE_OF_BYTE_ARRAYS`] (20 MiB), matching
+/// Spring `fc::raw` serialization of `std::vector<char>` / `eosio::chain::bytes`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FcBytes(pub Vec<u8>);
 
 /// Canonical `fc::raw::pack` byte sink.
 #[derive(Debug, Default, Clone)]
@@ -94,6 +173,12 @@ impl FcWriter {
         }
     }
 
+    /// Appends a canonical ZigZag-encoded `fc::signed_int` (`varint32`).
+    pub fn write_varint32(&mut self, v: i32) {
+        let zigzag = ((v as u32) << 1) ^ ((v >> 31) as u32);
+        self.write_varuint32(zigzag);
+    }
+
     /// Appends a length-prefixed byte slice, enforcing [`MAX_SIZE_OF_BYTE_ARRAYS`].
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
         if bytes.len() > MAX_SIZE_OF_BYTE_ARRAYS {
@@ -105,13 +190,19 @@ impl FcWriter {
         self.write_raw(bytes);
         Ok(())
     }
+
+    /// Appends a length-prefixed UTF-8 string, enforcing [`MAX_SIZE_OF_BYTE_ARRAYS`].
+    pub fn write_str(&mut self, s: &str) -> Result<(), CodecError> {
+        self.write_bytes(s.as_bytes())
+    }
 }
 
 /// Lenient `fc::raw::unpack` byte cursor matching Spring consensus deserialization.
 ///
 /// Specifically mirrors `fc::raw::unpack(unsigned_int)` by accepting non-canonical
 /// multi-byte `varuint32` encodings up to the 5-byte shift boundary (`shift < 35`),
-/// while enforcing strict `0`/`1` booleans and [`MAX_SIZE_OF_BYTE_ARRAYS`].
+/// while enforcing strict `0`/`1` booleans (`raw.hpp:327`), [`MAX_SIZE_OF_BYTE_ARRAYS`],
+/// and [`MAX_NUM_ARRAY_ELEMENTS`].
 #[derive(Debug, Clone)]
 pub struct FcReader<'a> {
     input: &'a [u8],
@@ -150,18 +241,31 @@ impl<'a> FcReader<'a> {
         Ok(slice)
     }
 
+    /// Reads a fixed-size byte array.
+    pub fn read_exact_array<const N: usize>(&mut self) -> Result<[u8; N], CodecError> {
+        let slice = self.read_exact(N)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        Ok(out)
+    }
+
     /// Reads a single byte.
     pub fn read_u8(&mut self) -> Result<u8, CodecError> {
         Ok(self.read_exact(1)?[0])
     }
 
-    /// Reads a strict boolean (`0` or `1`).
+    /// Reads a strict boolean (`0` or `1`), matching Spring `fc::raw::unpack(bool)` (`raw.hpp:327`).
     pub fn read_bool(&mut self) -> Result<bool, CodecError> {
         match self.read_u8()? {
             0 => Ok(false),
             1 => Ok(true),
             other => Err(CodecError::InvalidBool(other)),
         }
+    }
+
+    /// Reads a lenient boolean (`0 => false`, any non-zero byte `=> true`).
+    pub fn read_bool_lenient(&mut self) -> Result<bool, CodecError> {
+        Ok(self.read_u8()? != 0)
     }
 
     /// Reads an `fc::unsigned_int` (`varuint32`) using Spring's lenient 5-byte cutoff.
@@ -182,6 +286,15 @@ impl<'a> FcReader<'a> {
         u32::try_from(value).map_err(|_| CodecError::InvalidVarUint32)
     }
 
+    /// Reads a ZigZag-encoded `fc::signed_int` (`varint32`) matching `raw.hpp:235-243`.
+    pub fn read_varint32(&mut self) -> Result<i32, CodecError> {
+        let zigzag = self
+            .read_varuint32()
+            .map_err(|_| CodecError::InvalidVarInt32)?;
+        let value = ((zigzag >> 1) as i32) ^ -((zigzag & 1) as i32);
+        Ok(value)
+    }
+
     /// Reads a length-prefixed byte slice, enforcing [`MAX_SIZE_OF_BYTE_ARRAYS`].
     pub fn read_bytes(&mut self) -> Result<&'a [u8], CodecError> {
         let len = self.read_varuint32()? as usize;
@@ -189,6 +302,13 @@ impl<'a> FcReader<'a> {
             return Err(CodecError::ByteArrayTooLarge { len });
         }
         self.read_exact(len)
+    }
+
+    /// Reads a length-prefixed UTF-8 string, enforcing [`MAX_SIZE_OF_BYTE_ARRAYS`].
+    pub fn read_string(&mut self) -> Result<String, CodecError> {
+        let bytes = self.read_bytes()?;
+        let s = core::str::from_utf8(bytes)?;
+        Ok(s.to_owned())
     }
 }
 
@@ -210,10 +330,24 @@ pub trait FcDecode: Sized {
     /// Decodes an instance of `Self` from `reader`.
     fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError>;
 
-    /// Convenience helper decoding from a byte slice.
+    /// Convenience helper decoding from a byte slice (allows trailing bytes unless
+    /// checked with [`FcDecode::from_fc_bytes_exact`]).
     fn from_fc_bytes(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut reader = FcReader::new(bytes);
         Self::fc_decode(&mut reader)
+    }
+
+    /// Convenience helper decoding from a byte slice and rejecting trailing unread bytes.
+    fn from_fc_bytes_exact(bytes: &[u8], kind: &'static str) -> Result<Self, CodecError> {
+        let mut reader = FcReader::new(bytes);
+        let value = Self::fc_decode(&mut reader)?;
+        if reader.remaining() != 0 {
+            return Err(CodecError::TrailingBytes {
+                kind,
+                remaining: reader.remaining(),
+            });
+        }
+        Ok(value)
     }
 }
 
@@ -230,35 +364,195 @@ impl FcDecode for bool {
     }
 }
 
-impl FcEncode for u32 {
+impl FcEncode for u8 {
     fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
-        writer.write_raw(&self.to_le_bytes());
+        writer.write_u8(*self);
         Ok(())
     }
 }
 
-impl FcDecode for u32 {
+impl FcDecode for u8 {
     fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
-        let bytes = reader.read_exact(4)?;
-        Ok(Self::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        ]))
+        reader.read_u8()
     }
 }
 
-impl FcEncode for u64 {
+impl FcEncode for i8 {
     fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
-        writer.write_raw(&self.to_le_bytes());
+        writer.write_u8(*self as u8);
         Ok(())
     }
 }
 
-impl FcDecode for u64 {
+impl FcDecode for i8 {
     fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
-        let bytes = reader.read_exact(8)?;
-        let mut arr = [0u8; 8];
-        arr.copy_from_slice(bytes);
-        Ok(Self::from_le_bytes(arr))
+        Ok(reader.read_u8()? as Self)
+    }
+}
+
+macro_rules! impl_le_int_codec {
+    ($($ty:ty => $len:expr),* $(,)?) => {
+        $(
+            impl FcEncode for $ty {
+                fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+                    writer.write_raw(&self.to_le_bytes());
+                    Ok(())
+                }
+            }
+
+            impl FcDecode for $ty {
+                fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+                    Ok(Self::from_le_bytes(reader.read_exact_array::<$len>()?))
+                }
+            }
+        )*
+    };
+}
+
+impl_le_int_codec!(
+    u16 => 2,
+    i16 => 2,
+    u32 => 4,
+    i32 => 4,
+    u64 => 8,
+    i64 => 8,
+    u128 => 16,
+    i128 => 16,
+);
+
+impl FcEncode for VarUint32 {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        writer.write_varuint32(self.0);
+        Ok(())
+    }
+}
+
+impl FcDecode for VarUint32 {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self(reader.read_varuint32()?))
+    }
+}
+
+impl FcEncode for VarInt32 {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        writer.write_varint32(self.0);
+        Ok(())
+    }
+}
+
+impl FcDecode for VarInt32 {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self(reader.read_varint32()?))
+    }
+}
+
+impl FcEncode for FcBytes {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        writer.write_bytes(&self.0)
+    }
+}
+
+impl FcDecode for FcBytes {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self(reader.read_bytes()?.to_vec()))
+    }
+}
+
+impl FcEncode for str {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        writer.write_str(self)
+    }
+}
+
+impl FcEncode for String {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        writer.write_str(self)
+    }
+}
+
+impl FcDecode for String {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        reader.read_string()
+    }
+}
+
+impl<const N: usize> FcEncode for [u8; N] {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        writer.write_raw(self);
+        Ok(())
+    }
+}
+
+impl<const N: usize> FcDecode for [u8; N] {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        reader.read_exact_array::<N>()
+    }
+}
+
+impl<T: FcEncode> FcEncode for Option<T> {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        match self {
+            None => false.fc_encode(writer),
+            Some(v) => {
+                true.fc_encode(writer)?;
+                v.fc_encode(writer)
+            }
+        }
+    }
+}
+
+impl<T: FcDecode> FcDecode for Option<T> {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        if reader.read_bool()? {
+            Ok(Some(T::fc_decode(reader)?))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl<T: FcEncode> FcEncode for Vec<T> {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        if self.len() > MAX_NUM_ARRAY_ELEMENTS {
+            return Err(CodecError::ArrayTooLarge { len: self.len() });
+        }
+        let len =
+            u32::try_from(self.len()).map_err(|_| CodecError::ArrayTooLarge { len: self.len() })?;
+        writer.write_varuint32(len);
+        for item in self {
+            item.fc_encode(writer)?;
+        }
+        Ok(())
+    }
+}
+
+impl<T: FcDecode> FcDecode for Vec<T> {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        let len = reader.read_varuint32()? as usize;
+        if len > MAX_NUM_ARRAY_ELEMENTS {
+            return Err(CodecError::ArrayTooLarge { len });
+        }
+        // Cap preallocation to prevent OOM on adversarial huge counts with tiny buffers.
+        let mut out = Self::with_capacity(len.min(1024));
+        for _ in 0..len {
+            out.push(T::fc_decode(reader)?);
+        }
+        Ok(out)
+    }
+}
+
+impl<A: FcEncode, B: FcEncode> FcEncode for (A, B) {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.0.fc_encode(writer)?;
+        self.1.fc_encode(writer)
+    }
+}
+
+impl<A: FcDecode, B: FcDecode> FcDecode for (A, B) {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        let a = A::fc_decode(reader)?;
+        let b = B::fc_decode(reader)?;
+        Ok((a, b))
     }
 }
 
@@ -295,10 +589,7 @@ impl FcEncode for Checksum256 {
 
 impl FcDecode for Checksum256 {
     fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
-        let bytes = reader.read_exact(32)?;
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(bytes);
-        Ok(Self(arr))
+        Ok(Self(reader.read_exact_array::<32>()?))
     }
 }
 
@@ -328,10 +619,35 @@ mod tests {
     }
 
     #[test]
+    fn zigzag_varint32_matches_spring() {
+        // Spring ZigZag mapping: 0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, 2 -> 4, i32::MAX -> u32::MAX - 1, i32::MIN -> u32::MAX.
+        let known_pairs = [
+            (0i32, vec![0x00]),
+            (-1, vec![0x01]),
+            (1, vec![0x02]),
+            (-2, vec![0x03]),
+            (2, vec![0x04]),
+            (63, vec![0x7e]),
+            (-64, vec![0x7f]),
+            (64, vec![0x80, 0x01]),
+            (i32::MAX, vec![0xfe, 0xff, 0xff, 0xff, 0x0f]),
+            (i32::MIN, vec![0xff, 0xff, 0xff, 0xff, 0x0f]),
+        ];
+        for (val, expected) in known_pairs {
+            let encoded = VarInt32(val).to_fc_bytes().expect("encode varint32");
+            assert_eq!(encoded, expected, "varint32 encoding mismatch for {val}");
+            let decoded =
+                VarInt32::from_fc_bytes_exact(&encoded, "VarInt32").expect("decode varint32");
+            assert_eq!(decoded.0, val);
+        }
+    }
+
+    #[test]
     fn strict_bool_and_primitives_round_trip() {
         assert_eq!(bool::from_fc_bytes(&[0]), Ok(false));
         assert_eq!(bool::from_fc_bytes(&[1]), Ok(true));
         assert_eq!(bool::from_fc_bytes(&[2]), Err(CodecError::InvalidBool(2)));
+        assert_eq!(FcReader::new(&[2]).read_bool_lenient(), Ok(true));
 
         let name = Name::from_str("eosio.token").expect("valid");
         let encoded = name.to_fc_bytes().expect("encode");
@@ -340,5 +656,58 @@ mod tests {
         let slot = BlockSlot(42_000);
         let slot_bytes = slot.to_fc_bytes().expect("encode slot");
         assert_eq!(BlockSlot::from_fc_bytes(&slot_bytes).expect("decode"), slot);
+
+        // Signed/unsigned integer widths + containers.
+        assert_eq!(
+            i16::from_fc_bytes(&(-1234i16).to_fc_bytes().expect("enc")).expect("dec"),
+            -1234
+        );
+        assert_eq!(
+            i128::from_fc_bytes(&i128::MIN.to_fc_bytes().expect("enc")).expect("dec"),
+            i128::MIN
+        );
+        assert_eq!(
+            u128::from_fc_bytes(&u128::MAX.to_fc_bytes().expect("enc")).expect("dec"),
+            u128::MAX
+        );
+
+        let opt_some: Option<String> = Some("savanna".to_owned());
+        let opt_none: Option<String> = None;
+        assert_eq!(
+            Option::<String>::from_fc_bytes_exact(
+                &opt_some.to_fc_bytes().expect("enc"),
+                "Option<String>"
+            )
+            .expect("dec"),
+            opt_some
+        );
+        assert_eq!(
+            Option::<String>::from_fc_bytes_exact(
+                &opt_none.to_fc_bytes().expect("enc"),
+                "Option<String>"
+            )
+            .expect("dec"),
+            opt_none
+        );
+
+        let pairs: Vec<(u16, String)> = vec![(0, "a".into()), (2, "bc".into())];
+        let packed = pairs.to_fc_bytes().expect("encode vec");
+        assert_eq!(
+            Vec::<(u16, String)>::from_fc_bytes_exact(&packed, "Vec").expect("decode vec"),
+            pairs
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_array_count() {
+        let mut w = FcWriter::new();
+        w.write_varuint32((MAX_NUM_ARRAY_ELEMENTS + 1) as u32);
+        let err = Vec::<u32>::from_fc_bytes(w.as_slice()).expect_err("must reject > 1M elements");
+        assert_eq!(
+            err,
+            CodecError::ArrayTooLarge {
+                len: MAX_NUM_ARRAY_ELEMENTS + 1
+            }
+        );
     }
 }

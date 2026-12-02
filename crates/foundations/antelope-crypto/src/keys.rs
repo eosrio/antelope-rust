@@ -1,9 +1,17 @@
-//! Antelope public key, signature, and `CryptoBackend` abstractions.
+//! Antelope public key, signature, `CryptoBackend` trait, and [`DefaultCryptoBackend`].
 
-use antelope_primitives::Checksum256;
+use antelope_primitives::{
+    Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter, WireBlsPublicKey,
+    WireBlsSignature, WirePublicKey, WireSignature,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use crate::bls::{bls_validate_public_key, bls_verify, bls_verify_aggregate};
+use crate::ecdsa::{
+    recover_k1, recover_r1, recover_webauthn, verify_ed25519, verify_k1, verify_r1, verify_webauthn,
+};
 
 /// Uncompressed little-endian non-Montgomery affine G1 byte length in Spring (`bls_public_key.cpp:15-20`).
 pub const BLS_PUBLIC_KEY_LEN: usize = 96;
@@ -116,6 +124,30 @@ impl BlsPublicKey {
     }
 }
 
+impl From<WireBlsPublicKey> for BlsPublicKey {
+    fn from(wire: WireBlsPublicKey) -> Self {
+        Self(wire.0)
+    }
+}
+
+impl From<BlsPublicKey> for WireBlsPublicKey {
+    fn from(key: BlsPublicKey) -> Self {
+        Self(key.0)
+    }
+}
+
+impl FcEncode for BlsPublicKey {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        WireBlsPublicKey(self.0).fc_encode(writer)
+    }
+}
+
+impl FcDecode for BlsPublicKey {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self(WireBlsPublicKey::fc_decode(reader)?.0))
+    }
+}
+
 impl core::fmt::Debug for BlsPublicKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "BlsPublicKey([96 bytes; head={:02x?})]", &self.0[..4])
@@ -167,6 +199,30 @@ impl BlsSignature {
     }
 }
 
+impl From<WireBlsSignature> for BlsSignature {
+    fn from(wire: WireBlsSignature) -> Self {
+        Self(wire.0)
+    }
+}
+
+impl From<BlsSignature> for WireBlsSignature {
+    fn from(sig: BlsSignature) -> Self {
+        Self(sig.0)
+    }
+}
+
+impl FcEncode for BlsSignature {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        WireBlsSignature(self.0).fc_encode(writer)
+    }
+}
+
+impl FcDecode for BlsSignature {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self(WireBlsSignature::fc_decode(reader)?.0))
+    }
+}
+
 impl core::fmt::Debug for BlsSignature {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "BlsSignature([192 bytes; head={:02x?})]", &self.0[..4])
@@ -205,7 +261,7 @@ pub enum PublicKey {
     Bls(BlsPublicKey),
     /// Fork-extension Ethereum-style secp256k1 key payload.
     Em(Vec<u8>),
-    /// Fork-extension Ed25519 key payload.
+    /// Fork-extension Ed25519 key payload (32 bytes).
     Ed(Vec<u8>),
 }
 
@@ -224,6 +280,18 @@ impl PublicKey {
     }
 }
 
+impl TryFrom<&WirePublicKey> for PublicKey {
+    type Error = CodecError;
+
+    fn try_from(wire: &WirePublicKey) -> Result<Self, Self::Error> {
+        match wire {
+            WirePublicKey::K1(bytes) => Ok(Self::K1(bytes.to_vec())),
+            WirePublicKey::R1(bytes) => Ok(Self::R1(bytes.to_vec())),
+            WirePublicKey::WebAuthn(wa) => Ok(Self::WebAuthn(wa.to_fc_bytes()?)),
+        }
+    }
+}
+
 /// Typed Antelope signature across core and fork-extension algorithms.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Signature {
@@ -237,7 +305,7 @@ pub enum Signature {
     Bls(BlsSignature),
     /// Fork-extension Ethereum-style signature payload.
     Em(Vec<u8>),
-    /// Fork-extension Ed25519 signature payload.
+    /// Fork-extension Ed25519 signature payload (64 bytes).
     Ed(Vec<u8>),
 }
 
@@ -252,6 +320,18 @@ impl Signature {
             Self::Bls(_) => KeyType::Bls,
             Self::Em(_) => KeyType::Em,
             Self::Ed(_) => KeyType::Ed,
+        }
+    }
+}
+
+impl TryFrom<&WireSignature> for Signature {
+    type Error = CodecError;
+
+    fn try_from(wire: &WireSignature) -> Result<Self, Self::Error> {
+        match wire {
+            WireSignature::K1(bytes) => Ok(Self::K1(bytes.to_vec())),
+            WireSignature::R1(bytes) => Ok(Self::R1(bytes.to_vec())),
+            WireSignature::WebAuthn(wa) => Ok(Self::WebAuthn(wa.to_fc_bytes()?)),
         }
     }
 }
@@ -279,9 +359,9 @@ pub fn sha256_pair(left: &Checksum256, right: &Checksum256) -> Checksum256 {
 
 /// Pluggable consensus cryptographic backend.
 ///
-/// Separates trait contracts from concrete curve libraries so Phase 1/2
-/// implementations can be verified bit-for-bit against Spring's `libfc`
-/// and `AntelopeIO/bls12-381` test vectors.
+/// Separates trait contracts from concrete curve libraries so implementations can be
+/// swapped or benchmarked while matching Spring `libfc` and `AntelopeIO/bls12-381`
+/// consensus semantics bit-for-bit.
 pub trait CryptoBackend: Send + Sync {
     /// Computes SHA-256 over an arbitrary byte slice.
     fn sha256(&self, data: &[u8]) -> Checksum256 {
@@ -297,8 +377,23 @@ pub trait CryptoBackend: Send + Sync {
         mode: CanonicalCheckMode,
     ) -> Result<PublicKey, CryptoError>;
 
+    /// Non-recoverable signature verification supporting K1, R1, WebAuthn, BLS, and
+    /// Ed25519 (which does not support public-key recovery).
+    ///
+    /// For K1/R1/WebAuthn, `message` must be the 32-byte digest being signed; for Ed25519
+    /// and BLS, `message` is the raw message byte slice.
+    fn verify_signature(
+        &self,
+        public_key: &PublicKey,
+        message: &[u8],
+        signature: &Signature,
+    ) -> Result<bool, CryptoError> {
+        let _ = (public_key, message, signature);
+        Err(CryptoError::Unimplemented("verify_signature"))
+    }
+
     /// Validates that a 96-byte uncompressed LE affine G1 point lies on BLS12-381
-    /// and in the prime-order subgroup (matching `bls_public_key::from_affine_bytes_le`).
+    /// and in the prime-order subgroup (rejecting infinity).
     fn validate_bls_public_key(&self, key: &BlsPublicKey) -> Result<(), CryptoError>;
 
     /// Verifies an aggregated Savanna BLS12-381 quorum-certificate signature over `digest`.
@@ -308,6 +403,85 @@ pub trait CryptoBackend: Send + Sync {
         digest: &Checksum256,
         signature: &BlsSignature,
     ) -> Result<bool, CryptoError>;
+}
+
+/// Pure-Rust consensus [`CryptoBackend`] powered by `k256`, `p256`, `ed25519-dalek`,
+/// and `bls12_381` matching Spring `libfc` & `AntelopeIO/bls12-381` semantics.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultCryptoBackend;
+
+impl CryptoBackend for DefaultCryptoBackend {
+    fn recover_key(
+        &self,
+        digest: &Checksum256,
+        signature: &Signature,
+        mode: CanonicalCheckMode,
+    ) -> Result<PublicKey, CryptoError> {
+        match signature {
+            Signature::K1(bytes) => Ok(PublicKey::K1(recover_k1(digest, bytes, mode)?.to_vec())),
+            Signature::R1(bytes) => Ok(PublicKey::R1(recover_r1(digest, bytes)?.to_vec())),
+            Signature::WebAuthn(bytes) => Ok(PublicKey::WebAuthn(recover_webauthn(digest, bytes)?)),
+            Signature::Bls(_) => Err(CryptoError::UnsupportedKeyType(KeyType::Bls)),
+            Signature::Ed(_) => Err(CryptoError::UnsupportedKeyType(KeyType::Ed)),
+            Signature::Em(_) => Err(CryptoError::UnsupportedKeyType(KeyType::Em)),
+        }
+    }
+
+    fn verify_signature(
+        &self,
+        public_key: &PublicKey,
+        message: &[u8],
+        signature: &Signature,
+    ) -> Result<bool, CryptoError> {
+        match (public_key, signature) {
+            (PublicKey::K1(pk), Signature::K1(sig)) => {
+                let digest = digest_from_slice(message)?;
+                verify_k1(pk, &digest, sig, CanonicalCheckMode::EnforceCanonical)
+            }
+            (PublicKey::R1(pk), Signature::R1(sig)) => {
+                let digest = digest_from_slice(message)?;
+                verify_r1(pk, &digest, sig)
+            }
+            (PublicKey::WebAuthn(pk), Signature::WebAuthn(sig)) => {
+                let digest = digest_from_slice(message)?;
+                verify_webauthn(pk, &digest, sig)
+            }
+            (PublicKey::Ed(pk), Signature::Ed(sig)) => verify_ed25519(pk, message, sig),
+            (PublicKey::Bls(pk), Signature::Bls(sig)) => bls_verify(pk, message, sig),
+            (PublicKey::Em(_), _) | (_, Signature::Em(_)) => {
+                Err(CryptoError::UnsupportedKeyType(KeyType::Em))
+            }
+            _ => Err(CryptoError::InvalidSignature {
+                reason: "public key and signature algorithm mismatch",
+            }),
+        }
+    }
+
+    fn validate_bls_public_key(&self, key: &BlsPublicKey) -> Result<(), CryptoError> {
+        bls_validate_public_key(key)
+    }
+
+    fn verify_bls_aggregate(
+        &self,
+        keys: &[BlsPublicKey],
+        digest: &Checksum256,
+        signature: &BlsSignature,
+    ) -> Result<bool, CryptoError> {
+        bls_verify_aggregate(keys, digest.as_bytes(), signature)
+    }
+}
+
+fn digest_from_slice(slice: &[u8]) -> Result<Checksum256, CryptoError> {
+    if slice.len() != 32 {
+        return Err(CryptoError::InvalidLength {
+            kind: "digest",
+            expected: 32,
+            actual: slice.len(),
+        });
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(slice);
+    Ok(Checksum256(arr))
 }
 
 #[cfg(test)]

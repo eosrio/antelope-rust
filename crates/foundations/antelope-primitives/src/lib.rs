@@ -1,19 +1,34 @@
 //! Core Antelope consensus primitive types, parameterized chain specifications,
-//! and `fc::raw` binary serialization traits.
+//! Savanna block/policy wire types, and `fc::raw` binary serialization traits.
 //!
 //! All timing and chain-identity parameters are data-driven via [`ChainSpec`]
 //! and [`TimingSpec`] rather than compiled-in constants, allowing the same
 //! binaries to serve 500ms Savanna chains (Vaulta, Telos, Jungle4) and
 //! custom-interval forks (such as Alcor's 200ms / 30-block-round spec).
 
+pub mod bitset;
+pub mod block;
 pub mod checksum;
 pub mod codec;
 pub mod name;
 pub mod spec;
 pub mod time;
 
+pub use bitset::DynamicBitset;
+pub use block::{
+    AdditionalBlockSignaturesExtension, BlockExtension, BlockHeader, BlockSigningAuthority,
+    BlockSigningAuthorityV0, Extension, FinalityExtension, FinalizerAuthority, FinalizerPolicy,
+    FinalizerPolicyDiff, HeaderExtension, KeyWeight, LegacyProducerKey, LegacyProducerSchedule,
+    OrderedDiff, ProducerAuthority, ProducerAuthoritySchedule, ProducerScheduleChangeExtension,
+    ProposerPolicy, ProposerPolicyDiff, ProtocolFeatureActivation, Qc, QcClaim, QcSig,
+    QuorumCertificateExtension, SignedBlockHeader, WireBlsPublicKey, WireBlsSignature,
+    WirePublicKey, WireSignature, WireWebAuthnPublicKey, WireWebAuthnSignature,
+};
 pub use checksum::{Checksum256, ChecksumError};
-pub use codec::{CodecError, FcDecode, FcEncode, FcReader, FcWriter, MAX_SIZE_OF_BYTE_ARRAYS};
+pub use codec::{
+    CodecError, FcBytes, FcDecode, FcEncode, FcReader, FcWriter, MAX_NUM_ARRAY_ELEMENTS,
+    MAX_SIZE_OF_BYTE_ARRAYS, VarInt32, VarUint32,
+};
 pub use name::{Name, NameError};
 pub use spec::{ChainSpec, ForkExtensions, IdentitySpec, NetworkSpec, SpecError};
 pub use time::{BlockSlot, TimeError, TimingSpec};

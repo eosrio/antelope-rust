@@ -10,9 +10,18 @@ description = "Antelope cryptographic primitives, key/signature types (K1/R1/WA/
 
 [dependencies]
 antelope-primitives.workspace = true
+bls12_381 = { version = "0.9", features = ["experimental", "pairings", "alloc"] }
+ed25519-dalek = "3"
+k256 = { version = "0.14", features = ["ecdsa"] }
+p256 = { version = "0.14", features = ["ecdsa"] }
+ripemd = "0.2"
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
 
 [lints]
 workspace = true
