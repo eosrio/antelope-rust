@@ -255,11 +255,13 @@ pub struct SnapshotDiffReport {
 }
 
 impl SnapshotDiffReport {
-    /// Returns `true` if all standard and fork-specific sections matched with zero
-    /// logical differences.
+    /// Returns `true` if all 25 required standard Spring v8 sections and any fork-specific
+    /// sections matched with zero logical differences.
     #[must_use]
     pub fn is_equivalent(&self) -> bool {
-        self.diffs.is_empty() && self.unknown_section_diffs.is_empty()
+        self.diffs.is_empty()
+            && self.unknown_section_diffs.is_empty()
+            && self.sections_matched == SnapshotSection::ALL.len()
     }
 }
 
@@ -344,7 +346,23 @@ pub fn compare_snapshots<'a, 'b>(
 
         match (l_acc, r_acc) {
             (None, None) => {
-                // Both omitted this section (allowed only when require_all_25_sections == false).
+                // Two snapshots both missing a required consensus section MUST NEVER report equal.
+                diffs.push(SectionDiff {
+                    section,
+                    expected_rows: 0,
+                    actual_rows: 0,
+                    first_mismatch: format!(
+                        "required consensus section '{}' missing in both reference (LHS) and candidate (RHS)",
+                        section.section_name()
+                    ),
+                    row_diffs: vec![RowDiff {
+                        kind: RowDiffKind::MissingSection,
+                        logical_key: section.section_name().to_owned(),
+                        detail: "required consensus section absent in both LHS and RHS".to_owned(),
+                        first_diff_byte_offset: None,
+                    }],
+                    trailing_bytes_mismatch: false,
+                });
             }
             (Some(la), None) => {
                 diffs.push(SectionDiff {
@@ -566,6 +584,7 @@ fn run_pass1(
     let mut singletons = SingletonPayloads::default();
     let mut section_meta: BTreeMap<SnapshotSection, (u64, u64)> = BTreeMap::new();
     let mut unknown_sections: Vec<UnknownSectionSummary> = Vec::new();
+    let mut seen_unknown_names: BTreeSet<String> = BTreeSet::new();
     let mut trailing_byte_sections: Vec<TrailingBytesNotice> = Vec::new();
     let mut table_id_map: Vec<(u64, u64, u64)> = Vec::new();
 
@@ -592,6 +611,12 @@ fn run_pass1(
                             .to_owned(),
                     });
                 }
+                if !seen_unknown_names.insert(frame.name.clone()) {
+                    return Err(SnapshotError::MalformedSection {
+                        section: frame.name,
+                        detail: "duplicate unknown snapshot section".to_owned(),
+                    });
+                }
                 let mut stream = reader.section_stream(&frame);
                 let (len, digest) = stream.hash_remaining()?;
                 unknown_sections.push(UnknownSectionSummary {
@@ -608,6 +633,12 @@ fn run_pass1(
                 });
             }
             Some(section) if is_singleton_section(section) => {
+                if accumulators.contains_key(&section) {
+                    return Err(SnapshotError::MalformedSection {
+                        section: frame.name,
+                        detail: "duplicate snapshot section".to_owned(),
+                    });
+                }
                 if frame.rows != 1 {
                     return Err(SnapshotError::MalformedSection {
                         section: frame.name,
@@ -640,6 +671,12 @@ fn run_pass1(
                 accumulators.insert(section, acc);
             }
             Some(section) => {
+                if accumulators.contains_key(&section) {
+                    return Err(SnapshotError::MalformedSection {
+                        section: frame.name,
+                        detail: "duplicate snapshot section".to_owned(),
+                    });
+                }
                 let mut stream = reader.section_stream(&frame);
                 let mut acc = SectionAccumulator::default();
                 let trailing_opt = stream_multi_row_section(
@@ -651,7 +688,6 @@ fn run_pass1(
                     |ev| match ev {
                         RowEvent::Row { key, value } => acc.record_row(section, key, value),
                         RowEvent::CodeRow { key, digest, .. } => acc.record_digest(key, digest),
-                        RowEvent::ZeroBlockSummary => acc.record_zero_row(),
                     },
                 )?;
                 if let Some((t_len, t_hash)) = trailing_opt {
@@ -876,7 +912,24 @@ enum RowEvent<'a> {
         first_block_used: u32,
         code_bytes: &'a [u8],
     },
-    ZeroBlockSummary,
+}
+
+fn check_fixed_row_capacity(
+    section: SnapshotSection,
+    declared_rows: u64,
+    remaining_bytes: u64,
+    row_bytes: u64,
+) -> Result<(), SnapshotError> {
+    let max_rows = remaining_bytes / row_bytes;
+    if declared_rows > max_rows {
+        return Err(SnapshotError::MalformedSection {
+            section: section.section_name().to_owned(),
+            detail: format!(
+                "declared {declared_rows} rows ({row_bytes}B each) exceeds section payload size {remaining_bytes}B"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Single-source-of-truth streaming row decoder shared identically by Pass 1
@@ -926,6 +979,7 @@ where
             }
         }
         SnapshotSection::AccountMetadata => {
+            check_fixed_row_capacity(section, declared_rows, stream.remaining(), 86)?;
             for ord in 0..declared_rows {
                 let raw = stream.read_array::<86>("account_metadata")?;
                 prefix_ord(&mut key_buf, ord);
@@ -937,6 +991,7 @@ where
             }
         }
         SnapshotSection::AccountRamCorrection => {
+            check_fixed_row_capacity(section, declared_rows, stream.remaining(), 16)?;
             for ord in 0..declared_rows {
                 let raw = stream.read_array::<16>("account_ram_correction")?;
                 prefix_ord(&mut key_buf, ord);
@@ -948,38 +1003,30 @@ where
             }
         }
         SnapshotSection::BlockSummary => {
+            if declared_rows > 65_536 {
+                return Err(SnapshotError::MalformedSection {
+                    section: section.section_name().to_owned(),
+                    detail: format!(
+                        "block_summary_object declared {declared_rows} rows (maximum TaPoS ring size is 65536)"
+                    ),
+                });
+            }
+            check_fixed_row_capacity(section, declared_rows, stream.remaining(), 32)?;
             for ord in 0..declared_rows {
                 let block_id = stream.read_array::<32>("block_summary.block_id")?;
-                if options.normalize_by_id_order {
-                    if block_id == [0u8; 32] {
-                        on_row(RowEvent::ZeroBlockSummary);
-                    } else {
-                        let block_num = u32::from_be_bytes([
-                            block_id[0],
-                            block_id[1],
-                            block_id[2],
-                            block_id[3],
-                        ]);
-                        let slot = (block_num & 0xffff) as u16;
-                        key_buf.clear();
-                        key_buf.extend_from_slice(&slot.to_be_bytes());
-                        on_row(RowEvent::Row {
-                            key: &key_buf,
-                            value: &block_id,
-                        });
-                    }
-                } else {
-                    key_buf.clear();
-                    key_buf.extend_from_slice(&ord.to_be_bytes());
-                    key_buf.extend_from_slice(&ord.to_be_bytes());
-                    on_row(RowEvent::Row {
-                        key: &key_buf,
-                        value: &block_id,
-                    });
-                }
+                // Spring indexes `block_summary_object` by chainbase id = row position
+                // (`block_num & 0xffff`, controller.cpp:4725, 6006). Row position IS the
+                // TaPoS consensus key — never discard position or collapse zero slots.
+                prefix_ord(&mut key_buf, ord);
+                key_buf.extend_from_slice(&(ord as u16).to_be_bytes());
+                on_row(RowEvent::Row {
+                    key: &key_buf,
+                    value: &block_id,
+                });
             }
         }
         SnapshotSection::Transaction => {
+            check_fixed_row_capacity(section, declared_rows, stream.remaining(), 36)?;
             for ord in 0..declared_rows {
                 let expiration = stream.read_array::<4>("transaction_object.expiration")?;
                 let trx_id = stream.read_array::<32>("transaction_object.trx_id")?;
@@ -1013,8 +1060,9 @@ where
             }
         }
         SnapshotSection::TableId => {
+            check_fixed_row_capacity(section, declared_rows, stream.remaining(), 36)?;
             table_id_map.clear();
-            let cap = usize::try_from(declared_rows).unwrap_or(0).min(1_000_000);
+            let cap = usize::try_from(declared_rows).unwrap_or(0).min(4_096);
             table_id_map.reserve(cap);
             for ord in 0..declared_rows {
                 let raw = stream.read_array::<36>("table_id")?;
@@ -1073,9 +1121,32 @@ where
         }
         SnapshotSection::KeyValue => {
             let mut ord = 0u64;
+            let mut declared_consumed = 0u64;
             while stream.remaining() > 0 {
                 let tid = stream.read_i64("key_value.table_id")?;
                 let count = stream.read_varuint32("key_value.chunk_count")?;
+                if count == 0 {
+                    return Err(SnapshotError::MalformedSection {
+                        section: section.section_name().to_owned(),
+                        detail: format!(
+                            "empty contract chunk (count == 0) for table_id {tid} is invalid"
+                        ),
+                    });
+                }
+                declared_consumed = declared_consumed
+                    .checked_add(2 + u64::from(count))
+                    .ok_or_else(|| SnapshotError::MalformedSection {
+                        section: section.section_name().to_owned(),
+                        detail: "contract chunk row count overflow".to_owned(),
+                    })?;
+                if declared_consumed > declared_rows {
+                    return Err(SnapshotError::MalformedSection {
+                        section: section.section_name().to_owned(),
+                        detail: format!(
+                            "contract section framing+rows ({declared_consumed}) exceeds declared row_count ({declared_rows})"
+                        ),
+                    });
+                }
                 let (code, scope, table) = lookup_table_id(section, table_id_map, tid)?;
                 for _ in 0..count {
                     let pk = stream.read_u64("key_value.primary_key")?;
@@ -1100,10 +1171,19 @@ where
                     ord += 1;
                 }
             }
+            if declared_consumed != declared_rows {
+                return Err(SnapshotError::MalformedSection {
+                    section: section.section_name().to_owned(),
+                    detail: format!(
+                        "contract section declared {declared_rows} framing+data rows, but payload contained {declared_consumed}"
+                    ),
+                });
+            }
         }
         SnapshotSection::Index64 => {
             stream_chunked_fixed_secondary::<16, _>(
                 section,
+                declared_rows,
                 stream,
                 table_id_map,
                 options.normalize_by_id_order,
@@ -1114,6 +1194,7 @@ where
         SnapshotSection::Index128 => {
             stream_chunked_fixed_secondary::<24, _>(
                 section,
+                declared_rows,
                 stream,
                 table_id_map,
                 options.normalize_by_id_order,
@@ -1124,6 +1205,7 @@ where
         SnapshotSection::Index256 => {
             stream_chunked_fixed_secondary::<40, _>(
                 section,
+                declared_rows,
                 stream,
                 table_id_map,
                 options.normalize_by_id_order,
@@ -1135,6 +1217,7 @@ where
             // payer(8) + raw IEEE-754 f64 bits(8) = 16 bytes (sign bit & NaN payload preserved verbatim!)
             stream_chunked_fixed_secondary::<16, _>(
                 section,
+                declared_rows,
                 stream,
                 table_id_map,
                 options.normalize_by_id_order,
@@ -1146,6 +1229,7 @@ where
             // payer(8) + raw IEEE-754 f128 bits(16) = 24 bytes (sign bit & NaN payload preserved verbatim!)
             stream_chunked_fixed_secondary::<24, _>(
                 section,
+                declared_rows,
                 stream,
                 table_id_map,
                 options.normalize_by_id_order,
@@ -1179,6 +1263,7 @@ where
             }
         }
         SnapshotSection::PermissionLink => {
+            check_fixed_row_capacity(section, declared_rows, stream.remaining(), 32)?;
             for ord in 0..declared_rows {
                 let raw = stream.read_array::<32>("permission_link")?;
                 prefix_ord(&mut key_buf, ord);
@@ -1190,6 +1275,7 @@ where
             }
         }
         SnapshotSection::ResourceLimits => {
+            check_fixed_row_capacity(section, declared_rows, stream.remaining(), 32)?;
             for ord in 0..declared_rows {
                 let raw = stream.read_array::<32>("resource_limits")?;
                 prefix_ord(&mut key_buf, ord);
@@ -1201,6 +1287,7 @@ where
             }
         }
         SnapshotSection::ResourceUsage => {
+            check_fixed_row_capacity(section, declared_rows, stream.remaining(), 56)?;
             for ord in 0..declared_rows {
                 let raw = stream.read_array::<56>("resource_usage")?;
                 prefix_ord(&mut key_buf, ord);
@@ -1215,25 +1302,21 @@ where
     }
 
     if stream.remaining() > 0 {
-        if !options.allow_trailing_bytes {
-            return Err(SnapshotError::MalformedSection {
-                section: section.section_name().to_owned(),
-                detail: format!(
-                    "unexpected {} trailing bytes after decoding {} rows",
-                    stream.remaining(),
-                    declared_rows
-                ),
-            });
-        }
-        let (len, digest) = stream.hash_remaining()?;
-        Ok(Some((len, digest)))
-    } else {
-        Ok(None)
+        return Err(SnapshotError::MalformedSection {
+            section: section.section_name().to_owned(),
+            detail: format!(
+                "unexpected {} unparsed bytes remaining after decoding {} declared rows",
+                stream.remaining(),
+                declared_rows
+            ),
+        });
     }
+    Ok(None)
 }
 
 fn stream_chunked_fixed_secondary<const VAL_BYTES: usize, F>(
     section: SnapshotSection,
+    declared_rows: u64,
     stream: &mut SectionStream<'_, '_>,
     table_id_map: &[(u64, u64, u64)],
     normalize_by_id_order: bool,
@@ -1244,9 +1327,30 @@ where
     F: FnMut(RowEvent<'_>),
 {
     let mut ord = 0u64;
+    let mut declared_consumed = 0u64;
     while stream.remaining() > 0 {
         let tid = stream.read_i64("secondary_index.table_id")?;
         let count = stream.read_varuint32("secondary_index.chunk_count")?;
+        if count == 0 {
+            return Err(SnapshotError::MalformedSection {
+                section: section.section_name().to_owned(),
+                detail: format!("empty contract chunk (count == 0) for table_id {tid} is invalid"),
+            });
+        }
+        declared_consumed = declared_consumed
+            .checked_add(2 + u64::from(count))
+            .ok_or_else(|| SnapshotError::MalformedSection {
+                section: section.section_name().to_owned(),
+                detail: "contract chunk row count overflow".to_owned(),
+            })?;
+        if declared_consumed > declared_rows {
+            return Err(SnapshotError::MalformedSection {
+                section: section.section_name().to_owned(),
+                detail: format!(
+                    "contract section framing+rows ({declared_consumed}) exceeds declared row_count ({declared_rows})"
+                ),
+            });
+        }
         let (code, scope, table) = lookup_table_id(section, table_id_map, tid)?;
         for _ in 0..count {
             let pk = stream.read_u64("secondary_index.primary_key")?;
@@ -1266,6 +1370,14 @@ where
             });
             ord += 1;
         }
+    }
+    if declared_consumed != declared_rows {
+        return Err(SnapshotError::MalformedSection {
+            section: section.section_name().to_owned(),
+            detail: format!(
+                "contract section declared {declared_rows} framing+data rows, but payload contained {declared_consumed}"
+            ),
+        });
     }
     Ok(())
 }
@@ -1319,12 +1431,21 @@ fn run_pass2_collect(
         out.insert(sec, BTreeMap::new());
     }
 
+    let mut seen_standard: BTreeSet<SnapshotSection> = BTreeSet::new();
+    seen_standard.insert(SnapshotSection::ChainSnapshotHeader);
+
     while let Some(frame) = reader.next_section()? {
         let mut stream = reader.section_stream(&frame);
         let Some(section) = frame.kind else {
             stream.skip_remaining()?;
             continue;
         };
+        if !seen_standard.insert(section) {
+            return Err(SnapshotError::MalformedSection {
+                section: frame.name,
+                detail: "duplicate snapshot section".to_owned(),
+            });
+        }
 
         let bucket_mask = targets.get(&section);
         let must_read_table_ids = section == SnapshotSection::TableId && need_table_id_map;
@@ -1378,7 +1499,6 @@ fn run_pass2_collect(
                         map.entry(key.to_vec()).or_default().push(encoded);
                     }
                 }
-                RowEvent::ZeroBlockSummary => {}
             },
         )?;
     }

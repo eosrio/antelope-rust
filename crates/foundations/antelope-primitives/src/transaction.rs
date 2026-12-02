@@ -1,0 +1,1252 @@
+//! Phase 2 consensus transaction, action, receipt, signed-block, and Savanna
+//! incremental Merkle wire types (`action.hpp`, `action_receipt.hpp`,
+//! `transaction.{hpp,cpp}`, `block.hpp`, `trace.hpp`, `incremental_merkle.hpp`).
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::block::{BlockHeader, Extension, SignedBlockHeader, WireSignature};
+use crate::codec::{CodecError, FcBytes, FcDecode, FcEncode, FcReader, FcWriter, VarUint32};
+use crate::{BlockSlot, Checksum256, Name};
+
+/// Maximum decompressed byte length for zlib `packed_transaction` payloads
+/// (`libraries/chain/transaction.cpp:210`: 1 MiB zip-bomb guard).
+pub const MAX_DECOMPRESSED_TRX_BYTES: usize = 1024 * 1024;
+
+/// Fixed unprunable network overhead billed per `packed_transaction`
+/// (`libraries/chain/include/eosio/chain/config.hpp:111`).
+pub const FIXED_NET_OVERHEAD_OF_PACKED_TRX: u32 = 16;
+
+/// Light-header protocol major version used in [`FinalityLeafNode`] (`block_header_state.hpp:13`).
+pub const FINALITY_LEAF_VERSION_MAJOR: u32 = 1;
+
+/// Light-header protocol minor version used in [`FinalityLeafNode`] (`block_header_state.hpp:14`).
+pub const FINALITY_LEAF_VERSION_MINOR: u32 = 0;
+
+/// Account + permission pair (`eosio::chain::permission_level`, `action.hpp:8-11`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub struct PermissionLevel {
+    /// Authorizing account name.
+    pub actor: Name,
+    /// Permission name (e.g. `active`, `owner`, `eosio.code`).
+    pub permission: Name,
+}
+
+impl FcEncode for PermissionLevel {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.actor.fc_encode(writer)?;
+        self.permission.fc_encode(writer)
+    }
+}
+
+impl FcDecode for PermissionLevel {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            actor: Name::fc_decode(reader)?,
+            permission: Name::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Consensus action (`eosio::chain::action`, `action.hpp:56-101`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Action {
+    /// Contract account implementing the action.
+    pub account: Name,
+    /// Action name.
+    pub name: Name,
+    /// Declared authorizations.
+    pub authorization: Vec<PermissionLevel>,
+    /// Binary action payload (`fc::raw`-encoded parameters).
+    pub data: Vec<u8>,
+}
+
+impl Action {
+    /// Computes the pre-`ACTION_RETURN_VALUE` legacy action digest `SHA-256(fc::raw::pack(self))`
+    /// (`apply_context.cpp:139`).
+    pub fn digest_legacy(&self) -> Result<Checksum256, CodecError> {
+        Ok(sha256_bytes(&self.to_fc_bytes()?))
+    }
+
+    /// Computes the post-`ACTION_RETURN_VALUE` action digest matching Spring
+    /// `generate_action_digest(act, action_output)` (`action.hpp:98-101`):
+    ///
+    /// `SHA-256(SHA-256(fc::raw::pack(account, name, authorization)) || SHA-256(fc::raw::pack(data) || fc::raw::pack(return_value)))`.
+    pub fn digest(&self, return_value: &[u8]) -> Result<Checksum256, CodecError> {
+        let mut base_w = FcWriter::new();
+        self.account.fc_encode(&mut base_w)?;
+        self.name.fc_encode(&mut base_w)?;
+        self.authorization.fc_encode(&mut base_w)?;
+        let base_hash = sha256_bytes(&base_w.into_bytes());
+
+        let mut payload_w = FcWriter::new();
+        payload_w.write_bytes(&self.data)?;
+        payload_w.write_bytes(return_value)?;
+        let payload_hash = sha256_bytes(&payload_w.into_bytes());
+
+        Ok(sha256_concat(&base_hash, &payload_hash))
+    }
+}
+
+impl FcEncode for Action {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.account.fc_encode(writer)?;
+        self.name.fc_encode(writer)?;
+        self.authorization.fc_encode(writer)?;
+        writer.write_bytes(&self.data)
+    }
+}
+
+impl FcDecode for Action {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            account: Name::fc_decode(reader)?,
+            name: Name::fc_decode(reader)?,
+            authorization: Vec::<PermissionLevel>::fc_decode(reader)?,
+            data: reader.read_bytes()?.to_vec(),
+        })
+    }
+}
+
+/// Receipt emitted for every executed action/notification (`eosio::chain::action_receipt`,
+/// `action_receipt.hpp:11-23` and `trace.hpp:49-91`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ActionReceipt {
+    /// Account whose handler executed (differs from `action.account` on notifications).
+    pub receiver: Name,
+    /// Action digest (`Action::digest(return_value)` when `ACTION_RETURN_VALUE` is active).
+    pub act_digest: Checksum256,
+    /// Monotonic chain-wide executed action sequence number.
+    pub global_sequence: u64,
+    /// Monotonic per-receiver executed action sequence number.
+    pub recv_sequence: u64,
+    /// Per-authorizing-account sequence numbers sorted by `Name` (`flat_map<account_name, uint64_t>`).
+    pub auth_sequence: BTreeMap<Name, u64>,
+    /// `code_sequence` of `action.account` after executing this action.
+    pub code_sequence: VarUint32,
+    /// `abi_sequence` of `action.account` after executing this action.
+    pub abi_sequence: VarUint32,
+}
+
+impl ActionReceipt {
+    /// Computes the Savanna IBC witness hash (`action_trace::savanna_witness_hash`, `trace.hpp:50-61`):
+    /// `SHA-256(fc::raw::pack(global_sequence, auth_sequence, code_sequence, abi_sequence))`.
+    pub fn savanna_witness_hash(&self) -> Result<Checksum256, CodecError> {
+        let mut w = FcWriter::new();
+        self.global_sequence.fc_encode(&mut w)?;
+        encode_auth_sequence(&self.auth_sequence, &mut w)?;
+        self.code_sequence.fc_encode(&mut w)?;
+        self.abi_sequence.fc_encode(&mut w)?;
+        Ok(sha256_bytes(&w.into_bytes()))
+    }
+
+    /// Computes the Savanna action-receipt leaf digest (`action_trace::digest_savanna`, `trace.hpp:63-76`)
+    /// hashed into Savanna's per-block `action_mroot`:
+    /// `SHA-256(fc::raw::pack(receiver, recv_sequence, act_account, act_name, act_digest, savanna_witness_hash()))`.
+    pub fn digest_savanna(
+        &self,
+        act_account: Name,
+        act_name: Name,
+    ) -> Result<Checksum256, CodecError> {
+        let witness = self.savanna_witness_hash()?;
+        let mut w = FcWriter::new();
+        self.receiver.fc_encode(&mut w)?;
+        self.recv_sequence.fc_encode(&mut w)?;
+        act_account.fc_encode(&mut w)?;
+        act_name.fc_encode(&mut w)?;
+        self.act_digest.fc_encode(&mut w)?;
+        witness.fc_encode(&mut w)?;
+        Ok(sha256_bytes(&w.into_bytes()))
+    }
+
+    /// Computes the Legacy DPoS action-receipt leaf digest (`action_trace::digest_legacy`, `trace.hpp:78-91`):
+    /// `SHA-256(fc::raw::pack(self))`.
+    pub fn digest_legacy(&self) -> Result<Checksum256, CodecError> {
+        Ok(sha256_bytes(&self.to_fc_bytes()?))
+    }
+}
+
+fn encode_auth_sequence(
+    map: &BTreeMap<Name, u64>,
+    writer: &mut FcWriter,
+) -> Result<(), CodecError> {
+    let len = u32::try_from(map.len()).map_err(|_| CodecError::ArrayTooLarge { len: map.len() })?;
+    writer.write_varuint32(len);
+    for (account, seq) in map {
+        account.fc_encode(writer)?;
+        seq.fc_encode(writer)?;
+    }
+    Ok(())
+}
+
+fn decode_auth_sequence(reader: &mut FcReader<'_>) -> Result<BTreeMap<Name, u64>, CodecError> {
+    let entries = Vec::<(Name, u64)>::fc_decode(reader)?;
+    Ok(entries.into_iter().collect())
+}
+
+impl FcEncode for ActionReceipt {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.receiver.fc_encode(writer)?;
+        self.act_digest.fc_encode(writer)?;
+        self.global_sequence.fc_encode(writer)?;
+        self.recv_sequence.fc_encode(writer)?;
+        encode_auth_sequence(&self.auth_sequence, writer)?;
+        self.code_sequence.fc_encode(writer)?;
+        self.abi_sequence.fc_encode(writer)
+    }
+}
+
+impl FcDecode for ActionReceipt {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            receiver: Name::fc_decode(reader)?,
+            act_digest: Checksum256::fc_decode(reader)?,
+            global_sequence: u64::fc_decode(reader)?,
+            recv_sequence: u64::fc_decode(reader)?,
+            auth_sequence: decode_auth_sequence(reader)?,
+            code_sequence: VarUint32::fc_decode(reader)?,
+            abi_sequence: VarUint32::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Fixed-size transaction header (`eosio::chain::transaction_header`, `transaction.hpp:53-70`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct TransactionHeader {
+    /// Unix timestamp in seconds (`fc::time_point_sec`) when this transaction expires.
+    pub expiration: u32,
+    /// Low 16 bits of the TaPoS reference block number (`block_num & 0xFFFF`).
+    pub ref_block_num: u16,
+    /// Little-endian `u32` extracted from bytes `8..12` of the TaPoS reference `block_id`
+    /// (`static_cast<uint32_t>(reference_block._hash[1])`, `transaction.cpp:28`).
+    pub ref_block_prefix: u32,
+    /// Upper bound on billed NET usage in 8-byte words (`0` = unlimited by tx header).
+    pub max_net_usage_words: VarUint32,
+    /// Upper bound on billed CPU usage in milliseconds (`0` = unlimited by tx header).
+    pub max_cpu_usage_ms: u8,
+    /// Optional delay in seconds (`0` required after `DISABLE_DEFERRED_TRXS_STAGE_1`).
+    pub delay_sec: VarUint32,
+}
+
+impl TransactionHeader {
+    /// Populates `ref_block_num` and `ref_block_prefix` from `reference_block_id`
+    /// matching Spring `transaction_header::set_reference_block` (`transaction.cpp:26-29`).
+    pub fn set_reference_block(&mut self, reference_block_id: &Checksum256) {
+        self.ref_block_num = (BlockHeader::num_from_id(reference_block_id) & 0xFFFF) as u16;
+        self.ref_block_prefix = u32::from_le_bytes([
+            reference_block_id.0[8],
+            reference_block_id.0[9],
+            reference_block_id.0[10],
+            reference_block_id.0[11],
+        ]);
+    }
+
+    /// Returns `true` iff `self` matches `reference_block_id` per Spring
+    /// `transaction_header::verify_reference_block` (`transaction.cpp:31-34`).
+    #[must_use]
+    pub fn verify_reference_block(&self, reference_block_id: &Checksum256) -> bool {
+        let expected_num = (BlockHeader::num_from_id(reference_block_id) & 0xFFFF) as u16;
+        let expected_prefix = u32::from_le_bytes([
+            reference_block_id.0[8],
+            reference_block_id.0[9],
+            reference_block_id.0[10],
+            reference_block_id.0[11],
+        ]);
+        self.ref_block_num == expected_num && self.ref_block_prefix == expected_prefix
+    }
+
+    /// Enforces `transaction_header::validate()` (`transaction.cpp:36-39`).
+    pub fn validate(&self) -> Result<(), CodecError> {
+        if self.max_net_usage_words.0 >= u32::MAX / 8 {
+            return Err(CodecError::InvalidValue {
+                reason: "max_net_usage_words overflows when expanded to max net usage",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl FcEncode for TransactionHeader {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.expiration.fc_encode(writer)?;
+        self.ref_block_num.fc_encode(writer)?;
+        self.ref_block_prefix.fc_encode(writer)?;
+        self.max_net_usage_words.fc_encode(writer)?;
+        self.max_cpu_usage_ms.fc_encode(writer)?;
+        self.delay_sec.fc_encode(writer)
+    }
+}
+
+impl FcDecode for TransactionHeader {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            expiration: u32::fc_decode(reader)?,
+            ref_block_num: u16::fc_decode(reader)?,
+            ref_block_prefix: u32::fc_decode(reader)?,
+            max_net_usage_words: VarUint32::fc_decode(reader)?,
+            max_cpu_usage_ms: u8::fc_decode(reader)?,
+            delay_sec: VarUint32::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Unsigned consensus transaction (`eosio::chain::transaction`, `transaction.hpp:77-102`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Transaction {
+    /// Fixed-size transaction header.
+    pub header: TransactionHeader,
+    /// Context-free actions executed prior to stateful actions.
+    pub context_free_actions: Vec<Action>,
+    /// Stateful actions executed in order.
+    pub actions: Vec<Action>,
+    /// Transaction extensions (must be empty for normal input/implicit transactions).
+    pub transaction_extensions: Vec<Extension>,
+}
+
+impl Transaction {
+    /// Computes canonical `transaction_id_type = SHA-256(fc::raw::pack(self))` (`transaction.cpp:41-45`).
+    pub fn id(&self) -> Result<Checksum256, CodecError> {
+        Ok(sha256_bytes(&self.to_fc_bytes()?))
+    }
+
+    /// Computes exact Spring `transaction::sig_digest(chain_id, cfd)` (`transaction.cpp:47-57`):
+    /// `SHA-256(chain_id || fc::raw::pack(self) || (cfd.is_empty() ? ZERO : SHA-256(fc::raw::pack(cfd))))`.
+    pub fn sig_digest(
+        &self,
+        chain_id: &Checksum256,
+        context_free_data: &[Vec<u8>],
+    ) -> Result<Checksum256, CodecError> {
+        let mut w = FcWriter::new();
+        chain_id.fc_encode(&mut w)?;
+        self.fc_encode(&mut w)?;
+        let cfd_hash = if context_free_data.is_empty() {
+            Checksum256::ZERO
+        } else {
+            let mut cfd_w = FcWriter::new();
+            let len =
+                u32::try_from(context_free_data.len()).map_err(|_| CodecError::ArrayTooLarge {
+                    len: context_free_data.len(),
+                })?;
+            cfd_w.write_varuint32(len);
+            for item in context_free_data {
+                cfd_w.write_bytes(item)?;
+            }
+            sha256_bytes(&cfd_w.into_bytes())
+        };
+        cfd_hash.fc_encode(&mut w)?;
+        Ok(sha256_bytes(&w.into_bytes()))
+    }
+
+    /// Returns the first authorizing actor declared across `self.actions` (`transaction.hpp:93-99`).
+    #[must_use]
+    pub fn first_authorizer(&self) -> Option<Name> {
+        for act in &self.actions {
+            if let Some(auth) = act.authorization.first() {
+                return Some(auth.actor);
+            }
+        }
+        None
+    }
+
+    /// Total count of `context_free_actions` + `actions`.
+    #[must_use]
+    pub fn total_actions(&self) -> usize {
+        self.context_free_actions.len() + self.actions.len()
+    }
+}
+
+impl FcEncode for Transaction {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.header.fc_encode(writer)?;
+        self.context_free_actions.fc_encode(writer)?;
+        self.actions.fc_encode(writer)?;
+        self.transaction_extensions.fc_encode(writer)
+    }
+}
+
+impl FcDecode for Transaction {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            header: TransactionHeader::fc_decode(reader)?,
+            context_free_actions: Vec::<Action>::fc_decode(reader)?,
+            actions: Vec::<Action>::fc_decode(reader)?,
+            transaction_extensions: Vec::<Extension>::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Signed transaction (`eosio::chain::signed_transaction`, `transaction.hpp:104-128`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SignedTransaction {
+    /// Underlying unsigned transaction.
+    pub transaction: Transaction,
+    /// Transaction signatures over `transaction.sig_digest(chain_id, context_free_data)`.
+    pub signatures: Vec<WireSignature>,
+    /// Optional context-free data blobs paired with `context_free_actions`.
+    pub context_free_data: Vec<Vec<u8>>,
+}
+
+impl FcEncode for SignedTransaction {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.transaction.fc_encode(writer)?;
+        self.signatures.fc_encode(writer)?;
+        let len =
+            u32::try_from(self.context_free_data.len()).map_err(|_| CodecError::ArrayTooLarge {
+                len: self.context_free_data.len(),
+            })?;
+        writer.write_varuint32(len);
+        for item in &self.context_free_data {
+            writer.write_bytes(item)?;
+        }
+        Ok(())
+    }
+}
+
+impl FcDecode for SignedTransaction {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        let transaction = Transaction::fc_decode(reader)?;
+        let signatures = Vec::<WireSignature>::fc_decode(reader)?;
+        let cfd_wrapped = Vec::<FcBytes>::fc_decode(reader)?;
+        let context_free_data = cfd_wrapped.into_iter().map(|b| b.0).collect();
+        Ok(Self {
+            transaction,
+            signatures,
+            context_free_data,
+        })
+    }
+}
+
+/// Compression algorithm tag for [`PackedTransaction`] (`packed_transaction::compression_type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CompressionType {
+    /// Uncompressed raw `fc::raw` bytes (`0`).
+    #[default]
+    None = 0,
+    /// RFC 1950 zlib-compressed `fc::raw` bytes (`1`, pure-Rust `flate2` `rust_backend`).
+    Zlib = 1,
+}
+
+impl FcEncode for CompressionType {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        writer.write_u8(*self as u8);
+        Ok(())
+    }
+}
+
+impl FcDecode for CompressionType {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        match reader.read_u8()? {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Zlib),
+            tag => Err(CodecError::InvalidVariantTag {
+                kind: "CompressionType",
+                tag: u32::from(tag),
+            }),
+        }
+    }
+}
+
+/// Wire-packed (and optionally zlib-compressed) transaction (`eosio::chain::packed_transaction`,
+/// `transaction.hpp:130-206`, `transaction.cpp:139-260`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PackedTransaction {
+    /// Transaction signatures.
+    pub signatures: Vec<WireSignature>,
+    /// Compression mode applied to `packed_trx` and `packed_context_free_data`.
+    pub compression: CompressionType,
+    /// Packed (and possibly zlib-compressed) `Vec<FcBytes>` context-free data.
+    pub packed_context_free_data: Vec<u8>,
+    /// Packed (and possibly zlib-compressed) [`Transaction`].
+    pub packed_trx: Vec<u8>,
+}
+
+impl PackedTransaction {
+    /// Packs a [`SignedTransaction`] with the requested [`CompressionType`].
+    pub fn from_signed_transaction(
+        stx: &SignedTransaction,
+        compression: CompressionType,
+    ) -> Result<Self, CodecError> {
+        let raw_trx = stx.transaction.to_fc_bytes()?;
+        let raw_cfd = if stx.context_free_data.is_empty() {
+            Vec::new()
+        } else {
+            let mut w = FcWriter::new();
+            let len = u32::try_from(stx.context_free_data.len()).map_err(|_| {
+                CodecError::ArrayTooLarge {
+                    len: stx.context_free_data.len(),
+                }
+            })?;
+            w.write_varuint32(len);
+            for item in &stx.context_free_data {
+                w.write_bytes(item)?;
+            }
+            w.into_bytes()
+        };
+
+        let (packed_trx, packed_context_free_data) = match compression {
+            CompressionType::None => (raw_trx, raw_cfd),
+            CompressionType::Zlib => {
+                let comp_trx = zlib_compress_bytes(&raw_trx)?;
+                let comp_cfd = if raw_cfd.is_empty() {
+                    Vec::new()
+                } else {
+                    zlib_compress_bytes(&raw_cfd)?
+                };
+                (comp_trx, comp_cfd)
+            }
+        };
+
+        Ok(Self {
+            signatures: stx.signatures.clone(),
+            compression,
+            packed_context_free_data,
+            packed_trx,
+        })
+    }
+
+    /// Returns the uncompressed `fc::raw` bytes of the inner [`Transaction`], enforcing
+    /// Spring's 1 MiB decompression bomb guard (`MAX_DECOMPRESSED_TRX_BYTES`).
+    pub fn raw_transaction_bytes(&self) -> Result<Vec<u8>, CodecError> {
+        match self.compression {
+            CompressionType::None => Ok(self.packed_trx.clone()),
+            CompressionType::Zlib => zlib_decompress_bounded(&self.packed_trx),
+        }
+    }
+
+    /// Unpacks the inner [`Transaction`] (`transaction.cpp:201-234`).
+    pub fn unpack_transaction(&self) -> Result<Transaction, CodecError> {
+        let raw = self.raw_transaction_bytes()?;
+        Transaction::from_fc_bytes_exact(&raw, "Transaction")
+    }
+
+    /// Unpacks `packed_context_free_data` (`transaction.cpp:194-229`).
+    pub fn unpack_context_free_data(&self) -> Result<Vec<Vec<u8>>, CodecError> {
+        if self.packed_context_free_data.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw = match self.compression {
+            CompressionType::None => self.packed_context_free_data.clone(),
+            CompressionType::Zlib => zlib_decompress_bounded(&self.packed_context_free_data)?,
+        };
+        let wrapped = Vec::<FcBytes>::from_fc_bytes_exact(&raw, "context_free_data")?;
+        Ok(wrapped.into_iter().map(|b| b.0).collect())
+    }
+
+    /// Computes canonical transaction ID `SHA-256(raw_transaction_bytes)`.
+    pub fn id(&self) -> Result<Checksum256, CodecError> {
+        let raw = self.raw_transaction_bytes()?;
+        // Validate well-formed transaction decoding, matching Spring `reflector_init()`.
+        let _trx = Transaction::from_fc_bytes_exact(&raw, "Transaction")?;
+        Ok(sha256_bytes(&raw))
+    }
+
+    /// Computes exact Spring `packed_transaction::packed_digest()` (`transaction.cpp:163-174`):
+    /// - `prunable = SHA-256(fc::raw::pack(signatures, packed_context_free_data))`
+    /// - `result = SHA-256(fc::raw::pack(compression, packed_trx, prunable))`.
+    pub fn packed_digest(&self) -> Result<Checksum256, CodecError> {
+        let mut prunable = FcWriter::new();
+        self.signatures.fc_encode(&mut prunable)?;
+        prunable.write_bytes(&self.packed_context_free_data)?;
+        let prunable_hash = sha256_bytes(&prunable.into_bytes());
+
+        let mut enc = FcWriter::new();
+        self.compression.fc_encode(&mut enc)?;
+        enc.write_bytes(&self.packed_trx)?;
+        prunable_hash.fc_encode(&mut enc)?;
+        Ok(sha256_bytes(&enc.into_bytes()))
+    }
+
+    /// Returns unprunable byte size for NET billing (`transaction.cpp:139-144`).
+    pub fn unprunable_size(&self) -> Result<u32, CodecError> {
+        let total = u64::from(FIXED_NET_OVERHEAD_OF_PACKED_TRX) + (self.packed_trx.len() as u64);
+        u32::try_from(total).map_err(|_| CodecError::InvalidValue {
+            reason: "packed_transaction unprunable size overflow",
+        })
+    }
+
+    /// Returns prunable byte size for NET billing (`transaction.cpp:146-151`).
+    pub fn prunable_size(&self) -> Result<u32, CodecError> {
+        let sig_bytes = self.signatures.to_fc_bytes()?.len() as u64;
+        let total = sig_bytes + (self.packed_context_free_data.len() as u64);
+        u32::try_from(total).map_err(|_| CodecError::InvalidValue {
+            reason: "packed_transaction prunable size overflow",
+        })
+    }
+}
+
+impl FcEncode for PackedTransaction {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.signatures.fc_encode(writer)?;
+        self.compression.fc_encode(writer)?;
+        writer.write_bytes(&self.packed_context_free_data)?;
+        writer.write_bytes(&self.packed_trx)
+    }
+}
+
+impl FcDecode for PackedTransaction {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            signatures: Vec::<WireSignature>::fc_decode(reader)?,
+            compression: CompressionType::fc_decode(reader)?,
+            packed_context_free_data: reader.read_bytes()?.to_vec(),
+            packed_trx: reader.read_bytes()?.to_vec(),
+        })
+    }
+}
+
+/// Execution outcome status carried in [`TransactionReceiptHeader`] (`block.hpp:14-20`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum TransactionStatus {
+    /// Succeeded normally (`0`).
+    #[default]
+    Executed = 0,
+    /// Objectively failed, error handler executed (`1`).
+    SoftFail = 1,
+    /// Objectively failed and error handler failed (`2`).
+    HardFail = 2,
+    /// Delayed/deferred for future execution (`3`).
+    Delayed = 3,
+    /// Expired and refunded (`4`).
+    Expired = 4,
+}
+
+impl FcEncode for TransactionStatus {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        writer.write_u8(*self as u8);
+        Ok(())
+    }
+}
+
+impl FcDecode for TransactionStatus {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        match reader.read_u8()? {
+            0 => Ok(Self::Executed),
+            1 => Ok(Self::SoftFail),
+            2 => Ok(Self::HardFail),
+            3 => Ok(Self::Delayed),
+            4 => Ok(Self::Expired),
+            tag => Err(CodecError::InvalidVariantTag {
+                kind: "TransactionStatus",
+                tag: u32::from(tag),
+            }),
+        }
+    }
+}
+
+/// Billed resource header on each block transaction receipt (`block.hpp:13-32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct TransactionReceiptHeader {
+    /// Transaction execution status.
+    pub status: TransactionStatus,
+    /// Billed CPU usage in microseconds.
+    pub cpu_usage_us: u32,
+    /// Billed NET usage in 8-byte words.
+    pub net_usage_words: VarUint32,
+}
+
+impl FcEncode for TransactionReceiptHeader {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.status.fc_encode(writer)?;
+        self.cpu_usage_us.fc_encode(writer)?;
+        self.net_usage_words.fc_encode(writer)
+    }
+}
+
+impl FcDecode for TransactionReceiptHeader {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            status: TransactionStatus::fc_decode(reader)?,
+            cpu_usage_us: u32::fc_decode(reader)?,
+            net_usage_words: VarUint32::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Variant payload of a [`TransactionReceipt`] (`std::variant<transaction_id_type, packed_transaction>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransactionReceiptTrx {
+    /// Variant index `0`: deferred/scheduled transaction ID.
+    Id(Checksum256),
+    /// Variant index `1`: inline packed input transaction.
+    Packed(Box<PackedTransaction>),
+}
+
+impl FcEncode for TransactionReceiptTrx {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        match self {
+            Self::Id(id) => {
+                writer.write_varuint32(0);
+                id.fc_encode(writer)
+            }
+            Self::Packed(pt) => {
+                writer.write_varuint32(1);
+                pt.fc_encode(writer)
+            }
+        }
+    }
+}
+
+impl FcDecode for TransactionReceiptTrx {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        match reader.read_varuint32()? {
+            0 => Ok(Self::Id(Checksum256::fc_decode(reader)?)),
+            1 => Ok(Self::Packed(Box::new(PackedTransaction::fc_decode(
+                reader,
+            )?))),
+            tag => Err(CodecError::InvalidVariantTag {
+                kind: "TransactionReceiptTrx",
+                tag,
+            }),
+        }
+    }
+}
+
+/// Transaction receipt included in a [`SignedBlock`] (`block.hpp:34-53`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransactionReceipt {
+    /// Status and billed CPU/NET usage.
+    pub header: TransactionReceiptHeader,
+    /// Either a transaction ID (scheduled/deferred) or a full [`PackedTransaction`].
+    pub trx: TransactionReceiptTrx,
+}
+
+impl TransactionReceipt {
+    /// Computes exact Spring `transaction_receipt::digest()` (`block.hpp:42-52`).
+    ///
+    /// Notice the variant tag is intentionally NOT hashed — only `status`, `cpu_usage_us`,
+    /// `net_usage_words`, and the 32-byte `transaction_id` or `packed_digest()`.
+    pub fn digest(&self) -> Result<Checksum256, CodecError> {
+        let mut w = FcWriter::new();
+        self.header.fc_encode(&mut w)?;
+        match &self.trx {
+            TransactionReceiptTrx::Id(id) => id.fc_encode(&mut w)?,
+            TransactionReceiptTrx::Packed(pt) => pt.packed_digest()?.fc_encode(&mut w)?,
+        }
+        Ok(sha256_bytes(&w.into_bytes()))
+    }
+}
+
+impl FcEncode for TransactionReceipt {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.header.fc_encode(writer)?;
+        self.trx.fc_encode(writer)
+    }
+}
+
+impl FcDecode for TransactionReceipt {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            header: TransactionReceiptHeader::fc_decode(reader)?,
+            trx: TransactionReceiptTrx::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Complete Antelope signed block (`eosio::chain::signed_block`, `block.hpp:95-146`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedBlock {
+    /// Signed block header.
+    pub signed_header: SignedBlockHeader,
+    /// Ordered transaction receipts included in this block.
+    pub transactions: Vec<TransactionReceipt>,
+    /// Strictly ascending typed block extensions (`AdditionalBlockSignatures`, `QuorumCertificate`).
+    pub block_extensions: Vec<Extension>,
+}
+
+impl SignedBlock {
+    /// Returns this block's height.
+    #[must_use]
+    pub const fn block_num(&self) -> u32 {
+        self.signed_header.block_num()
+    }
+
+    /// Computes canonical `block_id`.
+    pub fn block_id(&self) -> Result<Checksum256, CodecError> {
+        self.signed_header.block_id()
+    }
+
+    /// Returns `true` iff this block is a Proper Savanna Block (`schedule_version == 1 << 31`).
+    #[must_use]
+    pub const fn is_proper_svnn_block(&self) -> bool {
+        self.signed_header.header.is_proper_svnn_block()
+    }
+
+    /// Computes `transaction_mroot` over `self.transactions` using Savanna `bit_floor` Merkle
+    /// for Proper Savanna Blocks and Legacy Merkle otherwise (`controller.cpp:4289, 4679-4685`).
+    pub fn compute_transaction_mroot(&self) -> Result<Checksum256, CodecError> {
+        let mut digests = Vec::with_capacity(self.transactions.len());
+        for receipt in &self.transactions {
+            digests.push(receipt.digest()?);
+        }
+        if self.is_proper_svnn_block() {
+            Ok(savanna_merkle_root(&digests))
+        } else {
+            Ok(legacy_merkle_root(&digests))
+        }
+    }
+}
+
+impl FcEncode for SignedBlock {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.signed_header.fc_encode(writer)?;
+        self.transactions.fc_encode(writer)?;
+        self.block_extensions.fc_encode(writer)
+    }
+}
+
+impl FcDecode for SignedBlock {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            signed_header: SignedBlockHeader::fc_decode(reader)?,
+            transactions: Vec::<TransactionReceipt>::fc_decode(reader)?,
+            block_extensions: Vec::<Extension>::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Savanna Finality Merkle Tree leaf (`valid_t::finality_leaf_node_t`, `block_state.hpp:32-40, 205`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FinalityLeafNode {
+    /// Light-header protocol major version (`1`).
+    pub major_version: u32,
+    /// Light-header protocol minor version (`0`).
+    pub minor_version: u32,
+    /// Block number.
+    pub block_num: u32,
+    /// Block timestamp slot.
+    pub timestamp: BlockSlot,
+    /// Parent block timestamp slot (`BlockSlot::ZERO` for Savanna genesis).
+    pub parent_timestamp: BlockSlot,
+    /// Strong Savanna finality digest for this block.
+    pub finality_digest: Checksum256,
+    /// Root of the Savanna action-receipt Merkle tree executed in this block.
+    pub action_mroot: Checksum256,
+}
+
+impl FinalityLeafNode {
+    /// Creates a v1.0 [`FinalityLeafNode`] matching Spring `block_state::new_valid`.
+    #[must_use]
+    pub const fn new(
+        block_num: u32,
+        timestamp: BlockSlot,
+        parent_timestamp: BlockSlot,
+        finality_digest: Checksum256,
+        action_mroot: Checksum256,
+    ) -> Self {
+        Self {
+            major_version: FINALITY_LEAF_VERSION_MAJOR,
+            minor_version: FINALITY_LEAF_VERSION_MINOR,
+            block_num,
+            timestamp,
+            parent_timestamp,
+            finality_digest,
+            action_mroot,
+        }
+    }
+
+    /// Computes `SHA-256(fc::raw::pack(self))` appended to `valid_t::validation_tree`.
+    pub fn digest(&self) -> Result<Checksum256, CodecError> {
+        Ok(sha256_bytes(&self.to_fc_bytes()?))
+    }
+}
+
+impl FcEncode for FinalityLeafNode {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.major_version.fc_encode(writer)?;
+        self.minor_version.fc_encode(writer)?;
+        self.block_num.fc_encode(writer)?;
+        self.timestamp.fc_encode(writer)?;
+        self.parent_timestamp.fc_encode(writer)?;
+        self.finality_digest.fc_encode(writer)?;
+        self.action_mroot.fc_encode(writer)
+    }
+}
+
+impl FcDecode for FinalityLeafNode {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            major_version: u32::fc_decode(reader)?,
+            minor_version: u32::fc_decode(reader)?,
+            block_num: u32::fc_decode(reader)?,
+            timestamp: BlockSlot::fc_decode(reader)?,
+            parent_timestamp: BlockSlot::fc_decode(reader)?,
+            finality_digest: Checksum256::fc_decode(reader)?,
+            action_mroot: Checksum256::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Savanna balanced power-of-two incremental Merkle tree (`eosio::chain::incremental_merkle_tree`,
+/// `libraries/chain/include/eosio/chain/incremental_merkle.hpp:31-97`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct IncrementalMerkleTree {
+    /// Bitmask of present power-of-two subtrees (`trees.len() == mask.count_ones()`).
+    pub mask: u64,
+    /// Subtree roots from largest rank (`trees[0]`) to smallest rank (`trees.last()`).
+    pub trees: Vec<Checksum256>,
+}
+
+impl IncrementalMerkleTree {
+    /// Appends one leaf digest matching Spring `incremental_merkle_tree::append`
+    /// (`incremental_merkle.hpp:33-86`) bit-for-bit.
+    pub fn append(&mut self, digest: Checksum256) {
+        let slot = self.trees.len();
+        self.append_at(digest, slot, 0);
+    }
+
+    fn append_at(&mut self, digest: Checksum256, slot: usize, idx: u32) {
+        if self.is_bit_set(idx) {
+            if !self.is_bit_set(idx + 1) {
+                self.trees[slot - 1] = sha256_concat(&self.trees[slot - 1], &digest);
+                self.clear_bit(idx);
+                self.set_bit(idx + 1);
+            } else {
+                let right = sha256_concat(&self.trees[slot - 1], &digest);
+                let combined = sha256_concat(&self.trees[slot - 2], &right);
+                self.clear_bit(idx);
+                self.clear_bit(idx + 1);
+                self.trees.drain((slot - 2)..slot);
+                self.append_at(combined, slot - 2, idx + 2);
+            }
+        } else {
+            self.trees.insert(slot, digest);
+            self.set_bit(idx);
+        }
+    }
+
+    /// Computes the current Merkle root (`incremental_merkle.hpp:39-62`).
+    #[must_use]
+    pub fn root(&self) -> Checksum256 {
+        if self.mask == 0 || self.trees.is_empty() {
+            return Checksum256::ZERO;
+        }
+        let mut iter = self.trees.iter().rev();
+        let mut acc = *iter.next().expect("non-empty trees");
+        for left in iter {
+            acc = sha256_concat(left, &acc);
+        }
+        acc
+    }
+
+    /// Number of leaf digests appended (`self.mask`).
+    #[must_use]
+    pub const fn num_digests_appended(&self) -> u64 {
+        self.mask
+    }
+
+    const fn is_bit_set(&self, idx: u32) -> bool {
+        (self.mask & (1u64 << idx)) != 0
+    }
+
+    fn set_bit(&mut self, idx: u32) {
+        self.mask |= 1u64 << idx;
+    }
+
+    fn clear_bit(&mut self, idx: u32) {
+        self.mask &= !(1u64 << idx);
+    }
+}
+
+impl FcEncode for IncrementalMerkleTree {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.mask.fc_encode(writer)?;
+        self.trees.fc_encode(writer)
+    }
+}
+
+impl FcDecode for IncrementalMerkleTree {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        let mask = u64::fc_decode(reader)?;
+        let trees = Vec::<Checksum256>::fc_decode(reader)?;
+        if trees.len() != mask.count_ones() as usize {
+            return Err(CodecError::InvalidValue {
+                reason: "incremental_merkle_tree trees.len() != popcount(mask)",
+            });
+        }
+        Ok(Self { mask, trees })
+    }
+}
+
+/// Savanna `valid_t` validation-tree tracking state (`block_state.hpp:31-50`, `block_state.cpp:292-352`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SavannaValidState {
+    /// Cumulative Savanna Finality Merkle Tree across all blocks since IF genesis.
+    pub validation_tree: IncrementalMerkleTree,
+    /// Roots of `validation_tree` for `[last_final_block_num ..= current_block_num]`.
+    pub validation_mroots: Vec<Checksum256>,
+}
+
+impl SavannaValidState {
+    /// Advances `valid_t` from `prev_lib` to `next_lib` by trimming finalized roots and
+    /// appending `leaf_node`, matching `block_state::new_valid` (`block_state.cpp:292-326`).
+    pub fn advance(
+        &self,
+        prev_lib: u32,
+        next_lib: u32,
+        leaf_node: &FinalityLeafNode,
+    ) -> Result<Self, CodecError> {
+        if next_lib < prev_lib {
+            return Err(CodecError::InvalidValue {
+                reason: "next_lib cannot regress below prev_lib in SavannaValidState::advance",
+            });
+        }
+        let start = (next_lib - prev_lib) as usize;
+        if start > self.validation_mroots.len() {
+            return Err(CodecError::InvalidValue {
+                reason: "LIB advancement exceeds validation_mroots length",
+            });
+        }
+        let mut next_tree = self.validation_tree.clone();
+        next_tree.append(leaf_node.digest()?);
+        let mut next_mroots = self.validation_mroots[start..].to_vec();
+        next_mroots.push(next_tree.root());
+        Ok(Self {
+            validation_tree: next_tree,
+            validation_mroots: next_mroots,
+        })
+    }
+
+    /// Retrieves the validation tree root for `target_block_num` in `[lib, lib + len)`
+    /// (`block_state::get_validation_mroot`, `block_state.cpp:328-341`).
+    #[must_use]
+    pub fn get_validation_mroot(&self, lib: u32, target_block_num: u32) -> Option<Checksum256> {
+        let offset = target_block_num.checked_sub(lib)? as usize;
+        self.validation_mroots.get(offset).copied()
+    }
+}
+
+impl FcEncode for SavannaValidState {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.validation_tree.fc_encode(writer)?;
+        self.validation_mroots.fc_encode(writer)
+    }
+}
+
+impl FcDecode for SavannaValidState {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            validation_tree: IncrementalMerkleTree::fc_decode(reader)?,
+            validation_mroots: Vec::<Checksum256>::fc_decode(reader)?,
+        })
+    }
+}
+
+fn zlib_compress_bytes(input: &[u8]) -> Result<Vec<u8>, CodecError> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(input)
+        .map_err(|_| CodecError::InvalidValue {
+            reason: "zlib compression failed",
+        })?;
+    encoder.finish().map_err(|_| CodecError::InvalidValue {
+        reason: "zlib compression finish failed",
+    })
+}
+
+fn zlib_decompress_bounded(input: &[u8]) -> Result<Vec<u8>, CodecError> {
+    let decoder = ZlibDecoder::new(input);
+    let mut limited = decoder.take((MAX_DECOMPRESSED_TRX_BYTES + 1) as u64);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|_| CodecError::InvalidValue {
+            reason: "zlib decompression failed",
+        })?;
+    if out.len() > MAX_DECOMPRESSED_TRX_BYTES {
+        return Err(CodecError::ByteArrayTooLarge { len: out.len() });
+    }
+    Ok(out)
+}
+
+fn sha256_bytes(bytes: &[u8]) -> Checksum256 {
+    let d = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&d);
+    Checksum256(out)
+}
+
+fn sha256_concat(left: &Checksum256, right: &Checksum256) -> Checksum256 {
+    let mut hasher = Sha256::new();
+    hasher.update(left.as_bytes());
+    hasher.update(right.as_bytes());
+    let d = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&d);
+    Checksum256(out)
+}
+
+/// Computes Savanna `bit_floor` Merkle root (`libraries/chain/include/eosio/chain/merkle.hpp`).
+#[must_use]
+pub fn savanna_merkle_root(leaves: &[Checksum256]) -> Checksum256 {
+    match leaves.len() {
+        0 => Checksum256::ZERO,
+        1 => leaves[0],
+        n => {
+            let left_len = 1usize << (usize::BITS - 1 - (n - 1).leading_zeros());
+            let left = savanna_merkle_root(&leaves[..left_len]);
+            let right = savanna_merkle_root(&leaves[left_len..]);
+            sha256_concat(&left, &right)
+        }
+    }
+}
+
+fn legacy_merkle_root(leaves: &[Checksum256]) -> Checksum256 {
+    if leaves.is_empty() {
+        return Checksum256::ZERO;
+    }
+    let mut ids = leaves.to_vec();
+    while ids.len() > 1 {
+        if !ids.len().is_multiple_of(2)
+            && let Some(&last) = ids.last()
+        {
+            ids.push(last);
+        }
+        let mut next = Vec::with_capacity(ids.len() / 2);
+        for pair in ids.as_chunks::<2>().0 {
+            let mut left = pair[0];
+            left.0[0] &= 0x7f;
+            let mut right = pair[1];
+            right.0[0] |= 0x80;
+            next.push(sha256_concat(&left, &right));
+        }
+        ids = next;
+    }
+    ids[0]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::*;
+
+    #[test]
+    fn tapos_reference_block_extracts_low_u16_num_and_bytes_8_to_12_le() {
+        let block_id: Checksum256 =
+            "1b540e6b84e6ae49aba8bea00114156069ffb25725c02dcdd97eb3d958cbb750"
+                .parse()
+                .expect("block id");
+        let mut hdr = TransactionHeader::default();
+        hdr.set_reference_block(&block_id);
+        assert_eq!(hdr.ref_block_num, 0x0e6b);
+        assert_eq!(
+            hdr.ref_block_prefix,
+            u32::from_le_bytes([0xab, 0xa8, 0xbe, 0xa0])
+        );
+        assert!(hdr.verify_reference_block(&block_id));
+    }
+
+    #[test]
+    fn packed_transaction_none_and_zlib_round_trip_and_preserve_id() {
+        let act = Action {
+            account: Name::from_str("eosio.token").expect("name"),
+            name: Name::from_str("transfer").expect("name"),
+            authorization: vec![PermissionLevel {
+                actor: Name::from_str("alice").expect("name"),
+                permission: Name::from_str("active").expect("name"),
+            }],
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: 1_764_617_413,
+                ref_block_num: 0x0e6b,
+                ref_block_prefix: 0xa0be_a8ab,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![act],
+            transaction_extensions: Vec::new(),
+        };
+        let stx = SignedTransaction {
+            transaction: trx.clone(),
+            signatures: vec![WireSignature::K1([0x11u8; 65])],
+            context_free_data: vec![b"cfd-blob".to_vec()],
+        };
+
+        let plain = PackedTransaction::from_signed_transaction(&stx, CompressionType::None)
+            .expect("pack plain");
+        let zipped = PackedTransaction::from_signed_transaction(&stx, CompressionType::Zlib)
+            .expect("pack zlib");
+
+        assert_eq!(plain.id().expect("plain id"), trx.id().expect("trx id"));
+        assert_eq!(zipped.id().expect("zlib id"), trx.id().expect("trx id"));
+        assert_eq!(zipped.unpack_transaction().expect("unpack zlib"), trx);
+        assert_eq!(
+            zipped.unpack_context_free_data().expect("unpack cfd"),
+            vec![b"cfd-blob".to_vec()]
+        );
+
+        let wire = zipped.to_fc_bytes().expect("wire encode");
+        let decoded = PackedTransaction::from_fc_bytes_exact(&wire, "PackedTransaction")
+            .expect("wire decode");
+        assert_eq!(decoded, zipped);
+    }
+
+    #[test]
+    fn incremental_merkle_tree_matches_batch_savanna_merkle_for_all_sizes_1_to_33() {
+        let mut leaves = Vec::new();
+        let mut inc = IncrementalMerkleTree::default();
+        assert_eq!(inc.root(), Checksum256::ZERO);
+
+        for i in 1u32..=33 {
+            let leaf = sha256_bytes(&i.to_le_bytes());
+            leaves.push(leaf);
+            inc.append(leaf);
+            assert_eq!(inc.num_digests_appended(), u64::from(i));
+            assert_eq!(inc.trees.len(), inc.mask.count_ones() as usize);
+            assert_eq!(
+                inc.root(),
+                savanna_merkle_root(&leaves),
+                "incremental_merkle_tree diverged from calculate_merkle at n={i}"
+            );
+        }
+    }
+
+    #[test]
+    fn action_digest_and_savanna_receipt_digest_are_deterministic() {
+        let act = Action {
+            account: Name::from_str("eosio.token").expect("acct"),
+            name: Name::from_str("transfer").expect("act"),
+            authorization: vec![PermissionLevel {
+                actor: Name::from_str("alice").expect("actor"),
+                permission: Name::from_str("active").expect("perm"),
+            }],
+            data: vec![0xaa, 0xbb, 0xcc],
+        };
+        let d_empty = act.digest(&[]).expect("empty rv");
+        let d_rv = act.digest(&[0x01, 0x02]).expect("with rv");
+        let d_legacy = act.digest_legacy().expect("legacy");
+        assert_ne!(d_empty, d_rv);
+        assert_ne!(d_empty, d_legacy);
+
+        let mut auth_seq = BTreeMap::new();
+        auth_seq.insert(Name::from_str("alice").expect("actor"), 42);
+        let receipt = ActionReceipt {
+            receiver: act.account,
+            act_digest: d_empty,
+            global_sequence: 1000,
+            recv_sequence: 7,
+            auth_sequence: auth_seq,
+            code_sequence: VarUint32(1),
+            abi_sequence: VarUint32(1),
+        };
+        let svnn = receipt
+            .digest_savanna(act.account, act.name)
+            .expect("savanna receipt digest");
+        let legacy = receipt.digest_legacy().expect("legacy receipt digest");
+        assert_ne!(svnn, legacy);
+    }
+}

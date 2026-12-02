@@ -352,6 +352,16 @@ impl FinalityCore {
             });
         }
 
+        // Every link must certify a block at or before its own source (`target <= source`),
+        // preventing out-of-range `refs` lookups and panics on crafted snapshots.
+        for link in &links {
+            if link.target_block_num > link.source_block_num {
+                return Err(FinalityError::InvalidTransition {
+                    reason: "finality_core.links entry has target_block_num > source_block_num",
+                });
+            }
+        }
+
         for pair in links.windows(2) {
             if pair[0].source_block_num.checked_add(1) != Some(pair[1].source_block_num)
                 || pair[0].target_block_num > pair[1].target_block_num
@@ -372,6 +382,21 @@ impl FinalityCore {
                 });
             }
         } else {
+            // For any non-genesis core, every non-initial link and the latest QC claim MUST
+            // strictly precede `current_block_num` so `latest_qc_claim` always resolves in `refs`
+            // covering `[last_final_block_num, current_block_num)`.
+            if last_link.target_block_num >= current_bn {
+                return Err(FinalityError::InvalidTransition {
+                    reason: "non-genesis finality_core latest_qc_claim.block_num must be < current_block_num",
+                });
+            }
+            for link in &links[1..] {
+                if link.target_block_num >= link.source_block_num {
+                    return Err(FinalityError::InvalidTransition {
+                        reason: "non-genesis finality_core link target_block_num must be < source_block_num",
+                    });
+                }
+            }
             if refs[0].block_num != last_final_bn {
                 return Err(FinalityError::InvalidTransition {
                     reason: "finality_core.refs.front().block_num must equal last_final_block_num",
@@ -381,6 +406,24 @@ impl FinalityCore {
                 return Err(FinalityError::InvalidTransition {
                     reason: "finality_core.refs.back().block_num + 1 must equal current_block_num",
                 });
+            }
+            let expected_refs_len =
+                current_bn
+                    .checked_sub(last_final_bn)
+                    .ok_or(FinalityError::InvalidTransition {
+                        reason: "finality_core current_block_num < last_final_block_num",
+                    })? as usize;
+            if refs.len() != expected_refs_len {
+                return Err(FinalityError::InvalidTransition {
+                    reason: "finality_core.refs length must equal current_block_num - last_final_block_num",
+                });
+            }
+            for r in &refs {
+                if BlockHeader::num_from_id(&r.block_id) != r.block_num {
+                    return Err(FinalityError::InvalidTransition {
+                        reason: "finality_core.refs entry block_num does not match block_id prefix",
+                    });
+                }
             }
             for pair in refs.windows(2) {
                 if pair[0].block_num.checked_add(1) != Some(pair[1].block_num)

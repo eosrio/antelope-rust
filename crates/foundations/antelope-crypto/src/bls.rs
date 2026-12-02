@@ -47,18 +47,18 @@ fn reverse_48(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Decodes a 96-byte Spring uncompressed LE affine G1 public key, enforcing:
-/// - non-infinity (rejects all-zero identity key),
-/// - canonical field elements `< p`,
-/// - on-curve (`y^2 = x^3 + 4`), and
-/// - prime-order subgroup (`is_torsion_free()`).
+/// Decodes a 96-byte Spring uncompressed LE affine G1 public key matching
+/// `AntelopeIO/bls12-381::g1::fromAffineBytesLE(in, {.check_valid = true, .to_mont = true})`:
+/// - accepts all-zero point at infinity (`G1Affine::identity()`),
+/// - rejects non-canonical field elements (`>= p`),
+/// - rejects off-curve points (`y^2 != x^3 + 4`), and
+/// - does **NOT** check prime-order subgroup membership at wire unpack (subgroup
+///   membership is checked during signature/PoP verification, returning `Ok(false)`).
 pub fn bls_public_key_from_spring_le(
     bytes: &[u8; BLS_PUBLIC_KEY_LEN],
 ) -> Result<G1Affine, CryptoError> {
     if bytes.iter().all(|&b| b == 0) {
-        return Err(CryptoError::InvalidPublicKey {
-            reason: "BLS public key is point at infinity",
-        });
+        return Ok(G1Affine::identity());
     }
     // BLS12-381 field modulus `p` is 381 bits, so the top 3 bits of byte 47 (LE MSB) must be 0;
     // enforcing this prevents non-canonical inputs from accidentally triggering Zcash flag bits.
@@ -72,18 +72,18 @@ pub fn bls_public_key_from_spring_le(
     reverse_48(&bytes[0..48], &mut be[0..48]);
     reverse_48(&bytes[48..96], &mut be[48..96]);
 
-    let point = Option::<G1Affine>::from(G1Affine::from_uncompressed(&be)).ok_or(
+    // `from_uncompressed_unchecked` verifies canonical `< p` without subgroup check;
+    // explicitly enforce `is_on_curve()` (`y^2 = x^3 + 4`) to match `g1::fromAffineBytesLE`.
+    let point = Option::<G1Affine>::from(G1Affine::from_uncompressed_unchecked(&be)).ok_or(
         CryptoError::InvalidPublicKey {
-            reason: "BLS G1 point is not on curve or not in prime-order subgroup",
+            reason: "BLS G1 point has non-canonical coordinate",
         },
     )?;
-
-    if bool::from(point.is_identity()) {
+    if !bool::from(point.is_on_curve()) {
         return Err(CryptoError::InvalidPublicKey {
-            reason: "BLS public key is point at infinity",
+            reason: "BLS G1 point is not on curve",
         });
     }
-
     Ok(point)
 }
 
@@ -101,11 +101,12 @@ pub fn bls_public_key_to_spring_le(point: &G1Affine) -> [u8; BLS_PUBLIC_KEY_LEN]
 }
 
 /// Decodes a 192-byte Spring uncompressed LE affine G2 signature
-/// (`x.c0_le || x.c1_le || y.c0_le || y.c1_le`), enforcing canonical field elements `< p`,
-/// on-curve (`y^2 = x^3 + 4(1 + u)`), and prime-order subgroup (`is_torsion_free()`).
-///
-/// An all-zero 192-byte array represents the G2 identity (`G2Affine::identity()`),
-/// matching Spring `g2::fromAffineBytesLE` (`AntelopeIO/bls12-381/src/g.cpp`).
+/// (`x.c0_le || x.c1_le || y.c0_le || y.c1_le`) matching
+/// `AntelopeIO/bls12-381::g2::fromAffineBytesLE(in, {.check_valid = true, .to_mont = true})`:
+/// - accepts all-zero point at infinity (`G2Affine::identity()`),
+/// - rejects non-canonical field elements (`>= p`),
+/// - rejects off-curve points (`y^2 != x^3 + 4(1 + u)`), and
+/// - does **NOT** check prime-order subgroup membership at wire unpack (checked at verify).
 pub fn bls_signature_from_spring_le(
     bytes: &[u8; BLS_SIGNATURE_LEN],
 ) -> Result<G2Affine, CryptoError> {
@@ -130,11 +131,17 @@ pub fn bls_signature_from_spring_le(
     reverse_48(&bytes[144..192], &mut be[96..144]);
     reverse_48(&bytes[96..144], &mut be[144..192]);
 
-    Option::<G2Affine>::from(G2Affine::from_uncompressed(&be)).ok_or(
+    let point = Option::<G2Affine>::from(G2Affine::from_uncompressed_unchecked(&be)).ok_or(
         CryptoError::InvalidSignature {
-            reason: "BLS G2 point is not on curve or not in prime-order subgroup",
+            reason: "BLS G2 point has non-canonical coordinate",
         },
-    )
+    )?;
+    if !bool::from(point.is_on_curve()) {
+        return Err(CryptoError::InvalidSignature {
+            reason: "BLS G2 point is not on curve",
+        });
+    }
+    Ok(point)
 }
 
 /// Encodes a [`G2Affine`] point into Spring's 192-byte uncompressed LE affine format.
@@ -152,13 +159,14 @@ pub fn bls_signature_to_spring_le(point: &G2Affine) -> [u8; BLS_SIGNATURE_LEN] {
     le
 }
 
-/// Validates that `key` is a valid non-identity BLS12-381 G1 point on the curve and in the
-/// prime-order subgroup.
+/// Validates that `key` is a valid Spring wire BLS12-381 G1 point (canonical `< p` and on-curve,
+/// accepting all-zero infinity without subgroup check — matching `bls_public_key::from_affine_bytes_le`).
 pub fn bls_validate_public_key(key: &BlsPublicKey) -> Result<(), CryptoError> {
     bls_public_key_from_spring_le(key.as_bytes()).map(|_| ())
 }
 
-/// Validates that `sig` is a valid BLS12-381 G2 point on the curve and in the prime-order subgroup.
+/// Validates that `sig` is a valid Spring wire BLS12-381 G2 point (canonical `< p` and on-curve,
+/// accepting all-zero infinity without subgroup check — matching `bls_signature::to_jacobian_montgomery_le`).
 pub fn bls_validate_signature(sig: &BlsSignature) -> Result<(), CryptoError> {
     bls_signature_from_spring_le(sig.as_bytes()).map(|_| ())
 }
@@ -169,24 +177,30 @@ fn hash_to_g2(message: &[u8], dst: &[u8]) -> G2Affine {
     G2Affine::from(proj)
 }
 
-/// Aggregates a non-empty slice of BLS12-381 public keys (`G1` point addition).
-pub fn bls_aggregate_public_keys(keys: &[BlsPublicKey]) -> Result<BlsPublicKey, CryptoError> {
-    if keys.is_empty() {
-        return Err(CryptoError::InvalidPublicKey {
-            reason: "cannot aggregate empty BLS public key slice",
-        });
+/// Evaluates `prod_i e(p_i, q_i) == 1` matching `AntelopeIO/bls12-381::pairing::{add_pair,calculate}`:
+/// skips any pair where either point is at infinity, returning `true` when no non-zero pairs remain.
+fn pairing_check(pairs: &[(G1Affine, G2Affine)]) -> bool {
+    let filtered: Vec<(G1Affine, G2Prepared)> = pairs
+        .iter()
+        .filter(|(p, q)| !bool::from(p.is_identity()) && !bool::from(q.is_identity()))
+        .map(|(p, q)| (*p, G2Prepared::from(*q)))
+        .collect();
+    if filtered.is_empty() {
+        return true;
     }
+    let refs: Vec<(&G1Affine, &G2Prepared)> = filtered.iter().map(|(p, q)| (p, q)).collect();
+    multi_miller_loop(&refs).final_exponentiation() == Gt::identity()
+}
+
+/// Aggregates a slice of BLS12-381 public keys (`G1` point addition), matching
+/// `AntelopeIO/bls12-381::aggregate_public_keys` (accepts empty slices and infinity results).
+pub fn bls_aggregate_public_keys(keys: &[BlsPublicKey]) -> Result<BlsPublicKey, CryptoError> {
     let mut acc = G1Projective::identity();
     for key in keys {
         let p = bls_public_key_from_spring_le(key.as_bytes())?;
         acc += G1Projective::from(p);
     }
     let affine = G1Affine::from(acc);
-    if bool::from(affine.is_identity()) {
-        return Err(CryptoError::InvalidPublicKey {
-            reason: "aggregated BLS public key is point at infinity",
-        });
-    }
     Ok(BlsPublicKey(bls_public_key_to_spring_le(&affine)))
 }
 
@@ -202,7 +216,10 @@ pub fn bls_aggregate_signatures(sigs: &[BlsSignature]) -> Result<BlsSignature, C
     ))))
 }
 
-/// Verifies a single BLS12-381 signature using Spring's `SPRING_BLS_SIG_DST` (`_NUL_`).
+/// Verifies a single BLS12-381 signature using Spring's `SPRING_BLS_SIG_DST` (`_NUL_`),
+/// matching `AntelopeIO/bls12-381::verify` (`signatures.cpp:544-563`):
+/// returns `Ok(false)` if either point fails prime-order subgroup check, and skips zero pairs
+/// in the pairing product (`pairing::add_pair`).
 pub fn bls_verify(
     key: &BlsPublicKey,
     message: &[u8],
@@ -210,14 +227,12 @@ pub fn bls_verify(
 ) -> Result<bool, CryptoError> {
     let pk = bls_public_key_from_spring_le(key.as_bytes())?;
     let sig_pt = bls_signature_from_spring_le(sig.as_bytes())?;
+    if !bool::from(pk.is_torsion_free()) || !bool::from(sig_pt.is_torsion_free()) {
+        return Ok(false);
+    }
     let hashed = hash_to_g2(message, SPRING_BLS_SIG_DST);
-
     let neg_g1 = -G1Affine::generator();
-    let sig_prepared = G2Prepared::from(sig_pt);
-    let hash_prepared = G2Prepared::from(hashed);
-    let pairing_res = multi_miller_loop(&[(&neg_g1, &sig_prepared), (&pk, &hash_prepared)])
-        .final_exponentiation();
-    Ok(pairing_res == Gt::identity())
+    Ok(pairing_check(&[(neg_g1, sig_pt), (pk, hashed)]))
 }
 
 /// Verifies an aggregated BLS12-381 signature from multiple finalizers over a single `message`
@@ -241,10 +256,10 @@ pub fn bls_verify_aggregate_messages(
     sig: &BlsSignature,
     check_distinct_messages: bool,
 ) -> Result<bool, CryptoError> {
-    if pairs.is_empty() {
+    let sig_pt = bls_signature_from_spring_le(sig.as_bytes())?;
+    if !bool::from(sig_pt.is_torsion_free()) {
         return Ok(false);
     }
-    let sig_pt = bls_signature_from_spring_le(sig.as_bytes())?;
 
     if check_distinct_messages {
         let mut unique = BTreeSet::new();
@@ -255,23 +270,17 @@ pub fn bls_verify_aggregate_messages(
         }
     }
 
-    let neg_g1 = -G1Affine::generator();
-    let sig_prepared = G2Prepared::from(sig_pt);
-
-    let mut decoded_pks = Vec::with_capacity(pairs.len());
-    let mut prepared_hashes = Vec::with_capacity(pairs.len());
+    let mut pairing_terms = Vec::with_capacity(pairs.len() + 1);
+    pairing_terms.push((-G1Affine::generator(), sig_pt));
     for &(pk, msg) in pairs {
-        decoded_pks.push(bls_public_key_from_spring_le(pk.as_bytes())?);
-        prepared_hashes.push(G2Prepared::from(hash_to_g2(msg, SPRING_BLS_SIG_DST)));
+        let pk_pt = bls_public_key_from_spring_le(pk.as_bytes())?;
+        if !bool::from(pk_pt.is_torsion_free()) {
+            return Ok(false);
+        }
+        pairing_terms.push((pk_pt, hash_to_g2(msg, SPRING_BLS_SIG_DST)));
     }
 
-    let mut terms: Vec<(&G1Affine, &G2Prepared)> = Vec::with_capacity(pairs.len() + 1);
-    terms.push((&neg_g1, &sig_prepared));
-    for (pk, hash_prep) in decoded_pks.iter().zip(prepared_hashes.iter()) {
-        terms.push((pk, hash_prep));
-    }
-
-    Ok(multi_miller_loop(&terms).final_exponentiation() == Gt::identity())
+    Ok(pairing_check(&pairing_terms))
 }
 
 /// Verifies a Savanna quorum certificate signature (`qc.cpp:168-209`) with optional strong
@@ -312,14 +321,12 @@ pub fn bls_verify_qc_sig(
 pub fn bls_verify_pop(key: &BlsPublicKey, proof: &BlsSignature) -> Result<bool, CryptoError> {
     let pk = bls_public_key_from_spring_le(key.as_bytes())?;
     let proof_pt = bls_signature_from_spring_le(proof.as_bytes())?;
+    if !bool::from(pk.is_torsion_free()) || !bool::from(proof_pt.is_torsion_free()) {
+        return Ok(false);
+    }
     let hashed_pk = hash_to_g2(key.as_bytes(), SPRING_BLS_POP_DST);
-
     let neg_g1 = -G1Affine::generator();
-    let proof_prepared = G2Prepared::from(proof_pt);
-    let hash_prepared = G2Prepared::from(hashed_pk);
-    let pairing_res = multi_miller_loop(&[(&neg_g1, &proof_prepared), (&pk, &hash_prepared)])
-        .final_exponentiation();
-    Ok(pairing_res == Gt::identity())
+    Ok(pairing_check(&[(neg_g1, proof_pt), (pk, hashed_pk)]))
 }
 
 // --- Secret key derivation, signing, PoP proving, and Spring PUB_BLS_/SIG_BLS_/PVT_BLS_ codecs ---

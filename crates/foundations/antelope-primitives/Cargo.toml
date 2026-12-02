@@ -9,6 +9,7 @@ repository.workspace = true
 description = "Core Antelope consensus primitives: Name, Checksum256, parameterized BlockSlot/TimingSpec, ChainSpec, and fc::raw codec traits."
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex.workspace = true
 serde.workspace = true
 sha2.workspace = true

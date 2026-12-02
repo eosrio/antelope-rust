@@ -17,6 +17,7 @@ pub mod digest;
 pub mod stream;
 pub mod writer;
 
+use antelope_primitives::Checksum256;
 use antelope_state::ChainbaseTable;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -298,6 +299,19 @@ impl Default for LogicalNormalizationOptions {
             flush_expired_transactions: true,
         }
     }
+}
+
+/// Decodes the consensus `chain_id` from a Spring v8 `eosio::chain::global_property_object`
+/// section payload.
+pub fn decode_global_property_chain_id(payload: &[u8]) -> Result<Checksum256, SnapshotError> {
+    let mut r = hyperion_snapshot::BinReader::new(payload);
+    let gp = hyperion_snapshot::types::GlobalPropertyRow::decode(&mut r).map_err(|e| {
+        SnapshotError::MalformedSection {
+            section: SnapshotSection::GlobalProperty.section_name().to_owned(),
+            detail: e.to_string(),
+        }
+    })?;
+    Ok(Checksum256::from_bytes(gp.chain_id))
 }
 
 /// Layer 5 canonical logical snapshot comparator normalizing chainbase `by_id` order

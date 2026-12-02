@@ -127,22 +127,45 @@ fn real_live_blocks_reject_tampered_bls_qc_producer_sig_and_wrong_timing() {
     let first = &fixture.blocks[0];
     let (sbh, block_exts, _expected_id) = decode_hex_block(first);
 
-    // 1. Flip 1 bit in the real 192-byte BLS12-381 aggregate QC signature -> InvalidQcSignature.
+    // 1a. Flip 1 bit in the real 192-byte BLS12-381 aggregate QC signature -> off-curve point
+    //     rejected at wire extension unpack per Spring Fork #11 (`bls_signature.cpp`).
     let mut tampered_exts = block_exts.clone();
-    let qc_ext = tampered_exts
-        .iter_mut()
-        .find(|e| e.kind == QuorumCertificateExtension::EXTENSION_ID)
+    let qc_idx = tampered_exts
+        .iter()
+        .position(|e| e.kind == QuorumCertificateExtension::EXTENSION_ID)
         .expect("real block carries QC extension");
     let BlockExtension::QuorumCertificate(mut qc_box) =
-        BlockExtension::from_extension(qc_ext).expect("decode qc ext")
+        BlockExtension::from_extension(&tampered_exts[qc_idx]).expect("decode qc ext")
     else {
         unreachable!();
     };
     let qc_target_bn = qc_box.qc.block_num;
-    qc_box.qc.active_policy_sig.sig.0[10] ^= 0x01;
-    *qc_ext = BlockExtension::QuorumCertificate(qc_box)
+    let mut off_curve_qc = qc_box.clone();
+    off_curve_qc.qc.active_policy_sig.sig.0[10] ^= 0x01;
+    tampered_exts[qc_idx] = BlockExtension::QuorumCertificate(off_curve_qc)
         .to_extension()
         .expect("re-encode qc ext");
+    assert!(matches!(
+        state.apply_block_header(&sbh, &tampered_exts, &TimingSpec::ANTELOPE_500MS),
+        Err(FinalityError::InvalidExtension { block_num, .. }) if block_num == first.block_num
+    ));
+
+    // 1b. Substitute a valid on-curve BLS12-381 G2 signature from a different block ->
+    //     passes wire unpack and fails pairing verification with InvalidQcSignature.
+    let (_sbh2, block2_exts, _) = decode_hex_block(&fixture.blocks[1]);
+    let qc2_ext = block2_exts
+        .iter()
+        .find(|e| e.kind == QuorumCertificateExtension::EXTENSION_ID)
+        .expect("second block carries QC extension");
+    let BlockExtension::QuorumCertificate(qc2_box) =
+        BlockExtension::from_extension(qc2_ext).expect("decode second qc ext")
+    else {
+        unreachable!();
+    };
+    qc_box.qc.active_policy_sig.sig = qc2_box.qc.active_policy_sig.sig;
+    tampered_exts[qc_idx] = BlockExtension::QuorumCertificate(qc_box)
+        .to_extension()
+        .expect("re-encode swapped qc ext");
     assert_eq!(
         state.apply_block_header(&sbh, &tampered_exts, &TimingSpec::ANTELOPE_500MS),
         Err(FinalityError::InvalidQcSignature {

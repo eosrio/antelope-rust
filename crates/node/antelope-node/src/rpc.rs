@@ -12,15 +12,25 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use antelope_primitives::{
-    BlockHeader, BlockSlot, Checksum256, Extension, FcDecode, FcReader, Name, SignedBlockHeader,
-    TimingSpec, WireSignature, WireWebAuthnSignature,
+    BlockHeader, BlockSlot, Checksum256, CompressionType, Extension, FcDecode, FcReader, Name,
+    PackedTransaction, SignedBlockHeader, TimingSpec, TransactionReceipt, TransactionReceiptHeader,
+    TransactionReceiptTrx, TransactionStatus, VarUint32, WireSignature, WireWebAuthnSignature,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::p2p::SignedBlock;
+
+/// Hard default ceiling on any HTTP RPC response body (`16 MiB`) to prevent OOM DoS.
+pub const DEFAULT_MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum error-body bytes read from non-2xx HTTP RPC responses (`64 KiB`).
+const MAX_RPC_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum accepted Base58 input length (`64 KiB`) to bound decode CPU work.
+const MAX_BASE58_INPUT_LEN: usize = 64 * 1024;
 
 /// Summary returned by `GET /v1/chain/get_info`.
 #[derive(Debug, Clone, Deserialize)]
@@ -39,20 +49,34 @@ pub struct ChainInfoResponse {
     pub head_block_id: String,
 }
 
-/// Public HTTP/HTTPS client for Antelope `chain_api_plugin`.
+/// Public HTTP/HTTPS client for Antelope `chain_api_plugin` with strict response size bounds.
 pub struct RpcBlockClient {
     client: Client,
     base_url: String,
+    max_response_bytes: usize,
 }
 
 impl RpcBlockClient {
-    /// Creates a new bounded HTTP/HTTPS RPC client for `base_url`.
+    /// Creates a new bounded HTTP/HTTPS RPC client for `base_url` with the default
+    /// `16 MiB` response body limit ([`DEFAULT_MAX_RPC_RESPONSE_BYTES`]).
     pub fn new(base_url: &str, timeout: Duration) -> Result<Self> {
+        Self::with_max_response_bytes(base_url, timeout, DEFAULT_MAX_RPC_RESPONSE_BYTES)
+    }
+
+    /// Creates a new bounded HTTP/HTTPS RPC client for `base_url` with an explicit
+    /// hard byte cap on every response body.
+    pub fn with_max_response_bytes(
+        base_url: &str,
+        timeout: Duration,
+        max_response_bytes: usize,
+    ) -> Result<Self> {
         let trimmed = base_url.trim_end_matches('/').to_owned();
+        let lower = trimmed.to_ascii_lowercase();
         anyhow::ensure!(
-            trimmed.starts_with("https://") || trimmed.starts_with("http://"),
+            lower.starts_with("https://") || lower.starts_with("http://"),
             "rpc-url must start with http:// or https://"
         );
+        anyhow::ensure!(max_response_bytes > 0, "max_response_bytes must be > 0");
         let client = Client::builder()
             .timeout(timeout)
             .user_agent("antelope-rust-light-client/0.1")
@@ -61,6 +85,7 @@ impl RpcBlockClient {
         Ok(Self {
             client,
             base_url: trimmed,
+            max_response_bytes,
         })
     }
 
@@ -70,7 +95,13 @@ impl RpcBlockClient {
         &self.base_url
     }
 
-    /// Calls `GET /v1/chain/get_info`.
+    /// Returns the hard per-response byte limit enforced by this client.
+    #[must_use]
+    pub const fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
+    }
+
+    /// Calls `GET /v1/chain/get_info` with strict response body size bounding.
     pub async fn get_info(&self) -> Result<ChainInfoResponse> {
         let url = format!("{}/v1/chain/get_info", self.base_url);
         let resp = self
@@ -81,24 +112,67 @@ impl RpcBlockClient {
             .with_context(|| format!("GET {url} failed"))?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_bounded_error_text(resp, self.max_response_bytes).await;
             bail!("GET {url} returned HTTP {status}: {body}");
         }
-        resp.json::<ChainInfoResponse>()
-            .await
+        let body = read_bounded_body(resp, self.max_response_bytes, &url).await?;
+        serde_json::from_slice::<ChainInfoResponse>(&body)
             .with_context(|| format!("failed to parse get_info JSON from {url}"))
     }
 
-    /// Fetches block `block_num` as a light-client [`SignedBlock`] (`SignedBlockHeader` +
-    /// `block_extensions`), preferring Spring's compact `/v1/chain/get_block_header`
-    /// (`include_extensions: true`) and falling back to `/v1/chain/get_raw_block`.
+    /// Fetches block `block_num` as a [`SignedBlock`], preferring `/v1/chain/get_raw_block`
+    /// (which includes full transaction receipts for `transaction_mroot` verification) and
+    /// falling back to `/v1/chain/get_block_header` (`include_extensions: true`).
     pub async fn fetch_signed_block(
         &self,
         block_num: u32,
         timing: &TimingSpec,
     ) -> Result<SignedBlock> {
+        // Prefer `/v1/chain/get_raw_block` so full transaction receipts are available for
+        // `transaction_mroot` verification on every block.
+        let raw_url = format!("{}/v1/chain/get_raw_block", self.base_url);
+        let raw_resp = self
+            .client
+            .post(&raw_url)
+            .json(&json!({ "block_num_or_id": block_num.to_string() }))
+            .send()
+            .await;
+
+        match raw_resp {
+            Ok(resp) if resp.status().is_success() => {
+                let body = read_bounded_body(resp, self.max_response_bytes, &raw_url).await?;
+                let val: Value = serde_json::from_slice(&body)
+                    .with_context(|| format!("parse get_raw_block({block_num}) JSON"))?;
+                let header = parse_signed_block_header_json(&val, timing)?;
+                let transactions = parse_raw_block_transactions_json(
+                    val.get("transactions").unwrap_or(&Value::Null),
+                )?;
+                let tx_count = u32::try_from(transactions.len()).unwrap_or(u32::MAX);
+                let block_extensions =
+                    parse_extensions_json(val.get("block_extensions").unwrap_or(&Value::Null))?;
+                return Ok(SignedBlock {
+                    header,
+                    transaction_count: tx_count,
+                    transactions: Some(transactions),
+                    block_extensions,
+                });
+            }
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                // Endpoint absent on older/header-only server: fall through to get_block_header.
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let body = read_bounded_error_text(resp, self.max_response_bytes).await;
+                bail!("POST {raw_url} ({block_num}) returned HTTP {status}: {body}");
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("POST {raw_url} ({block_num}) failed"));
+            }
+        }
+
+        // Fallback to `/v1/chain/get_block_header` (`include_extensions: true`).
         let hdr_url = format!("{}/v1/chain/get_block_header", self.base_url);
-        let hdr_resp = self
+        let resp = self
             .client
             .post(&hdr_url)
             .json(&json!({
@@ -106,58 +180,191 @@ impl RpcBlockClient {
                 "include_extensions": true,
             }))
             .send()
-            .await;
-
-        if let Ok(resp) = hdr_resp
-            && resp.status().is_success()
-        {
-            let val: Value = resp
-                .json()
-                .await
-                .with_context(|| format!("parse get_block_header({block_num}) JSON"))?;
-            if let Some(sbh) = val.get("signed_block_header") {
-                let header = parse_signed_block_header_json(sbh, timing)?;
-                let block_extensions =
-                    parse_extensions_json(val.get("block_extensions").unwrap_or(&Value::Null))?;
-                return Ok(SignedBlock {
-                    header,
-                    transaction_count: 0,
-                    block_extensions,
-                });
-            }
-        }
-
-        // Fallback to `/v1/chain/get_raw_block` (available on all Spring / Leap nodes).
-        let raw_url = format!("{}/v1/chain/get_raw_block", self.base_url);
-        let resp = self
-            .client
-            .post(&raw_url)
-            .json(&json!({ "block_num_or_id": block_num.to_string() }))
-            .send()
             .await
-            .with_context(|| format!("POST {raw_url} ({block_num}) failed"))?;
+            .with_context(|| format!("POST {hdr_url} ({block_num}) failed"))?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            bail!("POST {raw_url} ({block_num}) returned HTTP {status}: {body}");
+            let body = read_bounded_error_text(resp, self.max_response_bytes).await;
+            bail!("POST {hdr_url} ({block_num}) returned HTTP {status}: {body}");
         }
-        let val: Value = resp
-            .json()
-            .await
-            .with_context(|| format!("parse get_raw_block({block_num}) JSON"))?;
-        let header = parse_signed_block_header_json(&val, timing)?;
-        let tx_count = val
-            .get("transactions")
-            .and_then(Value::as_array)
-            .map_or(0, |a| u32::try_from(a.len()).unwrap_or(u32::MAX));
+        let body = read_bounded_body(resp, self.max_response_bytes, &hdr_url).await?;
+        let val: Value = serde_json::from_slice(&body)
+            .with_context(|| format!("parse get_block_header({block_num}) JSON"))?;
+        let sbh = val
+            .get("signed_block_header")
+            .ok_or_else(|| anyhow!("missing 'signed_block_header' in get_block_header JSON"))?;
+        let header = parse_signed_block_header_json(sbh, timing)?;
         let block_extensions =
             parse_extensions_json(val.get("block_extensions").unwrap_or(&Value::Null))?;
         Ok(SignedBlock {
             header,
-            transaction_count: tx_count,
+            transaction_count: 0,
+            transactions: None,
             block_extensions,
         })
     }
+}
+
+/// Streams an HTTP response body into memory while strictly enforcing `max_bytes`.
+async fn read_bounded_body(mut resp: Response, max_bytes: usize, context: &str) -> Result<Vec<u8>> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        bail!(
+            "RPC response from {context} declared Content-Length {cl} bytes, exceeded limit of {max_bytes} bytes"
+        );
+    }
+    let prealloc = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(4096, |n| n.min(64 * 1024))
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(prealloc);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .with_context(|| format!("reading response chunk from {context}"))?
+    {
+        let next_len = buf.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            bail!("RPC response body from {context} exceeded limit of {max_bytes} bytes");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_bounded_error_text(resp: Response, max_bytes: usize) -> String {
+    let cap = max_bytes.min(MAX_RPC_ERROR_BODY_BYTES);
+    match read_bounded_body(resp, cap, "error response").await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => format!("<error body truncated/unavailable: {e}>"),
+    }
+}
+
+fn parse_raw_block_transactions_json(val: &Value) -> Result<Vec<TransactionReceipt>> {
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| anyhow!("expected array for 'transactions' in get_raw_block JSON"))?;
+    let mut out = Vec::with_capacity(arr.len().min(4096));
+    for item in arr {
+        let status = parse_tx_status_json(
+            item.get("status")
+                .ok_or_else(|| anyhow!("transaction receipt missing 'status'"))?,
+        )?;
+        let cpu_usage_us = u32::try_from(
+            item.get("cpu_usage_us")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("transaction receipt missing u32 'cpu_usage_us'"))?,
+        )
+        .context("cpu_usage_us overflows u32")?;
+        let net_usage_words = u32::try_from(
+            item.get("net_usage_words")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("transaction receipt missing u32 'net_usage_words'"))?,
+        )
+        .context("net_usage_words overflows u32")?;
+
+        let trx_val = item
+            .get("trx")
+            .ok_or_else(|| anyhow!("transaction receipt missing 'trx'"))?;
+        let trx = if let Some(id_hex) = trx_val.as_str() {
+            TransactionReceiptTrx::Id(
+                Checksum256::from_str(id_hex)
+                    .with_context(|| format!("invalid hex tx id '{id_hex}'"))?,
+            )
+        } else if let Some(obj) = trx_val.as_object() {
+            let sig_arr = obj
+                .get("signatures")
+                .and_then(Value::as_array)
+                .ok_or_else(|| anyhow!("packed_transaction missing 'signatures' array"))?;
+            let mut signatures = Vec::with_capacity(sig_arr.len().min(64));
+            for s in sig_arr {
+                let s_str = s
+                    .as_str()
+                    .ok_or_else(|| anyhow!("packed_transaction signature is not a string"))?;
+                signatures.push(parse_antelope_signature_str(s_str)?);
+            }
+            let compression = parse_compression_json(
+                obj.get("compression")
+                    .ok_or_else(|| anyhow!("packed_transaction missing 'compression'"))?,
+            )?;
+            let packed_cfd_hex = obj
+                .get("packed_context_free_data")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let packed_trx_hex = obj
+                .get("packed_trx")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("packed_transaction missing 'packed_trx' hex"))?;
+            let packed_context_free_data =
+                hex::decode(packed_cfd_hex).context("invalid hex in packed_context_free_data")?;
+            let packed_trx = hex::decode(packed_trx_hex).context("invalid hex in packed_trx")?;
+            TransactionReceiptTrx::Packed(Box::new(PackedTransaction {
+                signatures,
+                compression,
+                packed_context_free_data,
+                packed_trx,
+            }))
+        } else {
+            bail!("unsupported 'trx' JSON value in get_raw_block");
+        };
+
+        out.push(TransactionReceipt {
+            header: TransactionReceiptHeader {
+                status,
+                cpu_usage_us,
+                net_usage_words: VarUint32(net_usage_words),
+            },
+            trx,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_tx_status_json(val: &Value) -> Result<TransactionStatus> {
+    if let Some(s) = val.as_str() {
+        return match s {
+            "executed" => Ok(TransactionStatus::Executed),
+            "soft_fail" => Ok(TransactionStatus::SoftFail),
+            "hard_fail" => Ok(TransactionStatus::HardFail),
+            "delayed" => Ok(TransactionStatus::Delayed),
+            "expired" => Ok(TransactionStatus::Expired),
+            other => bail!("unknown transaction receipt status '{other}'"),
+        };
+    }
+    if let Some(n) = val.as_u64() {
+        return match n {
+            0 => Ok(TransactionStatus::Executed),
+            1 => Ok(TransactionStatus::SoftFail),
+            2 => Ok(TransactionStatus::HardFail),
+            3 => Ok(TransactionStatus::Delayed),
+            4 => Ok(TransactionStatus::Expired),
+            other => bail!("unknown numeric transaction receipt status {other}"),
+        };
+    }
+    bail!("transaction receipt status must be string or integer")
+}
+
+fn parse_compression_json(val: &Value) -> Result<CompressionType> {
+    if let Some(s) = val.as_str() {
+        return match s {
+            "none" => Ok(CompressionType::None),
+            "zlib" => Ok(CompressionType::Zlib),
+            other => bail!("unknown packed_transaction compression '{other}'"),
+        };
+    }
+    if let Some(n) = val.as_u64() {
+        return match n {
+            0 => Ok(CompressionType::None),
+            1 => Ok(CompressionType::Zlib),
+            other => bail!("unknown numeric packed_transaction compression {other}"),
+        };
+    }
+    bail!("packed_transaction compression must be string or integer")
 }
 
 /// Parses a Spring JSON `signed_block_header` object into [`SignedBlockHeader`].
@@ -242,7 +449,7 @@ fn parse_extensions_json(val: &Value) -> Result<Vec<Extension>> {
     let arr = val
         .as_array()
         .ok_or_else(|| anyhow!("expected array for extensions"))?;
-    let mut out = Vec::with_capacity(arr.len());
+    let mut out = Vec::with_capacity(arr.len().min(1024));
     for item in arr {
         // Spring serializes `extensions_type` either as `[id, hex_data]` tuples or
         // `{ "type": id, "data": hex_data }` objects depending on endpoint.
@@ -389,6 +596,12 @@ pub fn parse_antelope_signature_str(s: &str) -> Result<WireSignature> {
 
 /// Pure-Rust Bitcoin/Antelope Base58 decoder (zero external crates, zero `unsafe`).
 fn decode_base58(input: &str) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        input.len() <= MAX_BASE58_INPUT_LEN,
+        "base58 input length {} exceeds limit {}",
+        input.len(),
+        MAX_BASE58_INPUT_LEN
+    );
     const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     let mut table = [0xFFu8; 128];
     for (i, &c) in ALPHABET.iter().enumerate() {

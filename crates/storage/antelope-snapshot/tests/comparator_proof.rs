@@ -751,11 +751,13 @@ fn zero_false_positives_under_full_scrambling_raw_and_zstd() {
     let lhs_fx = FullV8Fixture::sample();
     let mut rhs_fx = lhs_fx.clone();
 
-    // 1. Scramble by_id row order across EVERY multi-row section.
+    // 1. Scramble by_id row order across EVERY non-positional multi-row section.
+    //    (Note: `block_summary_object` is a positional TaPoS ring indexed by row position
+    //     `block_num & 0xffff` per Spring `controller.cpp:4724,6006`, so reversing it is a
+    //     real consensus divergence and MUST NOT be scrambled.)
     rhs_fx.accounts.reverse();
     rhs_fx.account_metadata.reverse();
     rhs_fx.account_ram_correction.reverse();
-    rhs_fx.block_summary.reverse();
     rhs_fx.transactions.reverse();
     rhs_fx.generated_transactions.reverse();
     rhs_fx.codes.reverse();
@@ -989,11 +991,11 @@ fn detects_single_bit_flip_across_all_24_post_header_sections() {
             "singleton",
             Box::new(|f| f.dynamic_global_property.global_action_sequence ^= 1),
         ),
-        // 8. BlockSummary (SHiP-omitted #3 — non-zero slot + zero-slot flip)
+        // 8. BlockSummary (SHiP-omitted #3 — positional TaPoS slot 3 + slot 0 flip)
         (
             "block_summary.block_id_hash_bit",
             SnapshotSection::BlockSummary,
-            "slot=42",
+            "slot=3",
             Box::new(|f| f.block_summary[3].block_id[31] ^= 1),
         ),
         (

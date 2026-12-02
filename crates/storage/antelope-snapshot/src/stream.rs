@@ -524,7 +524,8 @@ impl SectionStream<'_, '_> {
     }
 
     /// Reads a length-prefixed byte vector into a reusable `buf` (cleared first),
-    /// enforcing Spring's `MAX_SIZE_OF_BYTE_ARRAYS` bound.
+    /// enforcing Spring's `MAX_SIZE_OF_BYTE_ARRAYS` bound and reading incrementally
+    /// so forged length prefixes on short/truncated inputs never trigger huge upfront allocations.
     pub fn read_bytes_into(
         &mut self,
         buf: &mut Vec<u8>,
@@ -537,9 +538,29 @@ impl SectionStream<'_, '_> {
                 detail: format!("{ctx} length {len} exceeds MAX_SIZE_OF_BYTE_ARRAYS"),
             });
         }
+        if (len as u64) > self.remaining {
+            return Err(SnapshotError::MalformedSection {
+                section: self.section_name.to_owned(),
+                detail: format!(
+                    "unexpected end of section while reading {ctx} (need {len} bytes, remaining {})",
+                    self.remaining
+                ),
+            });
+        }
         buf.clear();
-        buf.resize(len, 0);
-        self.read_exact(buf, ctx)
+        if len <= CHUNK_SCRATCH_LEN {
+            buf.resize(len, 0);
+            return self.read_exact(buf, ctx);
+        }
+        let mut scratch = [0u8; CHUNK_SCRATCH_LEN];
+        let mut left = len;
+        while left > 0 {
+            let chunk = left.min(CHUNK_SCRATCH_LEN);
+            self.read_exact(&mut scratch[..chunk], ctx)?;
+            buf.extend_from_slice(&scratch[..chunk]);
+            left -= chunk;
+        }
+        Ok(())
     }
 
     /// Streams an `eosio::chain::authority` directly into a canonical byte buffer
@@ -611,7 +632,8 @@ impl SectionStream<'_, '_> {
         Ok(())
     }
 
-    /// Reads all remaining bytes in this section, capped at `max_len` (for singletons).
+    /// Reads all remaining bytes in this section, capped at `max_len` (for singletons),
+    /// growing incrementally in bounded chunks so truncated streams cannot trigger upfront OOM.
     pub fn read_all_bounded(&mut self, max_len: usize) -> Result<Vec<u8>, SnapshotError> {
         let len = usize::try_from(self.remaining).map_err(|_| SnapshotError::MalformedSection {
             section: self.section_name.to_owned(),
@@ -623,8 +645,15 @@ impl SectionStream<'_, '_> {
                 detail: format!("section payload {len} exceeds singleton bound {max_len}"),
             });
         }
-        let mut buf = vec![0u8; len];
-        self.read_exact(&mut buf, "singleton payload")?;
+        let mut buf = Vec::with_capacity(len.min(CHUNK_SCRATCH_LEN));
+        let mut scratch = [0u8; CHUNK_SCRATCH_LEN];
+        let mut left = len;
+        while left > 0 {
+            let chunk = left.min(CHUNK_SCRATCH_LEN);
+            self.read_exact(&mut scratch[..chunk], "singleton payload")?;
+            buf.extend_from_slice(&scratch[..chunk]);
+            left -= chunk;
+        }
         Ok(buf)
     }
 

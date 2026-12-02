@@ -13,12 +13,175 @@
 //! - `libraries/libfc/include/fc/container/ordered_diff.hpp`
 //! - `libraries/libfc/include/fc/crypto/{bls_public_key,bls_signature,public_key,signature,elliptic_webauthn}.hpp`
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
 
 use crate::bitset::DynamicBitset;
 use crate::codec::{CodecError, FcDecode, FcEncode, FcReader, FcWriter};
 use crate::{BlockSlot, Checksum256, Name};
+
+/// Pure-Rust BLS12-381 wire point validation (`Fp` canonical `< p` and affine curve equations
+/// `y^2 = x^3 + 4` for G1, `y^2 = x^3 + 4(1+u)` for G2) mirroring `AntelopeIO/bls12-381`
+/// `g1::fromAffineBytesLE` and `g2::fromAffineBytesLE` with `{.check_valid = true}`:
+/// - rejects non-canonical field elements (`>= p`),
+/// - accepts all-zero point at infinity,
+/// - rejects off-curve points,
+/// - intentionally performs NO prime-order subgroup check at wire unpack (checked at verify).
+mod bls_wire {
+    /// BLS12-381 base field prime `p` in 6 little-endian 64-bit limbs:
+    /// `0x1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab`.
+    const P: [u64; 6] = [
+        0xb9fe_ffff_ffff_aaab,
+        0x1eab_fffe_b153_ffff,
+        0x6730_d2a0_f6b0_f624,
+        0x6477_4b84_f385_12bf,
+        0x4b1b_a7b6_434b_acd7,
+        0x1a01_11ea_397f_e69a,
+    ];
+
+    const ZERO: [u64; 6] = [0; 6];
+    const FOUR: [u64; 6] = [4, 0, 0, 0, 0, 0];
+
+    fn fp_lt(a: &[u64; 6], b: &[u64; 6]) -> bool {
+        let mut i = 6;
+        while i > 0 {
+            i -= 1;
+            if a[i] != b[i] {
+                return a[i] < b[i];
+            }
+        }
+        false
+    }
+
+    fn fp_from_le(bytes: &[u8]) -> Option<[u64; 6]> {
+        let mut limbs = [0u64; 6];
+        for (i, limb) in limbs.iter_mut().enumerate() {
+            let start = i * 8;
+            *limb = u64::from_le_bytes([
+                bytes[start],
+                bytes[start + 1],
+                bytes[start + 2],
+                bytes[start + 3],
+                bytes[start + 4],
+                bytes[start + 5],
+                bytes[start + 6],
+                bytes[start + 7],
+            ]);
+        }
+        if fp_lt(&limbs, &P) { Some(limbs) } else { None }
+    }
+
+    fn raw_add(a: &[u64; 6], b: &[u64; 6]) -> [u64; 6] {
+        let mut out = [0u64; 6];
+        let mut carry = 0u128;
+        for i in 0..6 {
+            let sum = u128::from(a[i]) + u128::from(b[i]) + carry;
+            out[i] = sum as u64;
+            carry = sum >> 64;
+        }
+        out
+    }
+
+    fn raw_sub(a: &[u64; 6], b: &[u64; 6]) -> [u64; 6] {
+        let mut out = [0u64; 6];
+        let mut borrow = 0u64;
+        for i in 0..6 {
+            let (d1, b1) = a[i].overflowing_sub(b[i]);
+            let (d2, b2) = d1.overflowing_sub(borrow);
+            out[i] = d2;
+            borrow = u64::from(b1) + u64::from(b2);
+        }
+        out
+    }
+
+    /// Modular addition in `Fp`. Safe without overflow because `P < 2^381`, so `a + b < 2^382 < 2^384`.
+    fn fp_add(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+        let sum = raw_add(&a, &b);
+        if !fp_lt(&sum, &P) {
+            raw_sub(&sum, &P)
+        } else {
+            sum
+        }
+    }
+
+    fn fp_sub(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+        if fp_lt(&a, &b) {
+            raw_sub(&raw_add(&a, &P), &b)
+        } else {
+            raw_sub(&a, &b)
+        }
+    }
+
+    fn fp_mul(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+        let mut acc = ZERO;
+        for limb_idx in (0..6).rev() {
+            let limb = b[limb_idx];
+            for bit in (0..64).rev() {
+                acc = fp_add(acc, acc);
+                if ((limb >> bit) & 1) != 0 {
+                    acc = fp_add(acc, a);
+                }
+            }
+        }
+        acc
+    }
+
+    type Fp2 = ([u64; 6], [u64; 6]);
+
+    fn fp2_add(a: Fp2, b: Fp2) -> Fp2 {
+        (fp_add(a.0, b.0), fp_add(a.1, b.1))
+    }
+
+    fn fp2_mul(a: Fp2, b: Fp2) -> Fp2 {
+        let a0b0 = fp_mul(a.0, b.0);
+        let a1b1 = fp_mul(a.1, b.1);
+        let a0b1 = fp_mul(a.0, b.1);
+        let a1b0 = fp_mul(a.1, b.0);
+        (fp_sub(a0b0, a1b1), fp_add(a0b1, a1b0))
+    }
+
+    pub(super) fn validate_g1_le(bytes: &[u8; 96]) -> bool {
+        let Some(x) = fp_from_le(&bytes[0..48]) else {
+            return false;
+        };
+        let Some(y) = fp_from_le(&bytes[48..96]) else {
+            return false;
+        };
+        if x == ZERO && y == ZERO {
+            return true;
+        }
+        let y2 = fp_mul(y, y);
+        let x2 = fp_mul(x, x);
+        let x3 = fp_mul(x2, x);
+        y2 == fp_add(x3, FOUR)
+    }
+
+    pub(super) fn validate_g2_le(bytes: &[u8; 192]) -> bool {
+        let Some(x0) = fp_from_le(&bytes[0..48]) else {
+            return false;
+        };
+        let Some(x1) = fp_from_le(&bytes[48..96]) else {
+            return false;
+        };
+        let Some(y0) = fp_from_le(&bytes[96..144]) else {
+            return false;
+        };
+        let Some(y1) = fp_from_le(&bytes[144..192]) else {
+            return false;
+        };
+        if x0 == ZERO && x1 == ZERO && y0 == ZERO && y1 == ZERO {
+            return true;
+        }
+        let x = (x0, x1);
+        let y = (y0, y1);
+        let y2 = fp2_mul(y, y);
+        let x2 = fp2_mul(x, x);
+        let x3 = fp2_mul(x2, x);
+        y2 == fp2_add(x3, (FOUR, FOUR))
+    }
+}
 
 /// Raw wire encoding of a Spring `fc::crypto::blslib::bls_public_key` (96-byte LE affine G1).
 ///
@@ -35,6 +198,19 @@ impl WireBlsPublicKey {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 96] {
         &self.0
+    }
+
+    /// Validates that the 96-byte LE affine encoding has canonical `< p` coordinates
+    /// and lies on BLS12-381 G1 (`y^2 = x^3 + 4`, accepting all-zero infinity; no
+    /// subgroup check), matching Spring `bls_public_key::from_affine_bytes_le`.
+    pub fn validate_wire_encoding(&self) -> Result<(), CodecError> {
+        if bls_wire::validate_g1_le(&self.0) {
+            Ok(())
+        } else {
+            Err(CodecError::InvalidValue {
+                reason: "BLS G1 public key has non-canonical coordinate or is not on curve",
+            })
+        }
     }
 }
 
@@ -84,7 +260,9 @@ impl FcDecode for WireBlsPublicKey {
                 actual: len,
             });
         }
-        Ok(Self(reader.read_exact_array::<96>()?))
+        let key = Self(reader.read_exact_array::<96>()?);
+        key.validate_wire_encoding()?;
+        Ok(key)
     }
 }
 
@@ -103,6 +281,19 @@ impl WireBlsSignature {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 192] {
         &self.0
+    }
+
+    /// Validates that the 192-byte LE affine encoding has canonical `< p` coordinates
+    /// and lies on BLS12-381 G2 (`y^2 = x^3 + 4(1+u)`, accepting all-zero infinity; no
+    /// subgroup check), matching Spring `bls_signature::to_jacobian_montgomery_le`.
+    pub fn validate_wire_encoding(&self) -> Result<(), CodecError> {
+        if bls_wire::validate_g2_le(&self.0) {
+            Ok(())
+        } else {
+            Err(CodecError::InvalidValue {
+                reason: "BLS G2 signature has non-canonical coordinate or is not on curve",
+            })
+        }
     }
 }
 
@@ -152,7 +343,9 @@ impl FcDecode for WireBlsSignature {
                 actual: len,
             });
         }
-        Ok(Self(reader.read_exact_array::<192>()?))
+        let sig = Self(reader.read_exact_array::<192>()?);
+        sig.validate_wire_encoding()?;
+        Ok(sig)
     }
 }
 
@@ -248,15 +441,15 @@ pub struct WireWebAuthnSignature {
     pub compact_signature: [u8; 65],
     /// Authenticator data bytes (length-prefixed).
     pub auth_data: Vec<u8>,
-    /// Client data JSON UTF-8 string (length-prefixed).
-    pub client_json: String,
+    /// Client data JSON raw bytes (length-prefixed; matches C++ `std::string` without UTF-8 check).
+    pub client_json: Vec<u8>,
 }
 
 impl FcEncode for WireWebAuthnSignature {
     fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
         writer.write_raw(&self.compact_signature);
         writer.write_bytes(&self.auth_data)?;
-        writer.write_str(&self.client_json)
+        writer.write_raw_string(&self.client_json)
     }
 }
 
@@ -264,7 +457,7 @@ impl FcDecode for WireWebAuthnSignature {
     fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
         let compact_signature = reader.read_exact_array::<65>()?;
         let auth_data = reader.read_bytes()?.to_vec();
-        let client_json = reader.read_string()?;
+        let client_json = reader.read_raw_string()?;
         Ok(Self {
             compact_signature,
             auth_data,
@@ -985,9 +1178,23 @@ impl FcEncode for ProtocolFeatureActivation {
 
 impl FcDecode for ProtocolFeatureActivation {
     fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
-        Ok(Self {
-            protocol_features: Vec::<Checksum256>::fc_decode(reader)?,
-        })
+        let protocol_features = Vec::<Checksum256>::fc_decode(reader)?;
+        // Mirrors Spring `protocol_feature_activation::reflector_init()`
+        // (`libraries/chain/protocol_feature_activation.cpp:8-26`).
+        if protocol_features.is_empty() {
+            return Err(CodecError::InvalidExtension {
+                reason: "protocol_feature_activation cannot have empty protocol_features",
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for &digest in &protocol_features {
+            if !seen.insert(digest) {
+                return Err(CodecError::InvalidExtension {
+                    reason: "protocol_feature_activation contains duplicate digest",
+                });
+            }
+        }
+        Ok(Self { protocol_features })
     }
 }
 
@@ -1082,24 +1289,19 @@ impl HeaderExtension {
     }
 
     /// Decodes a raw wire [`Extension`] into a typed [`HeaderExtension`], rejecting
-    /// unsupported IDs and trailing unread bytes.
+    /// unsupported IDs while ignoring trailing unread bytes (matching Spring
+    /// `block_header.cpp:28-66` `fc::raw::unpack`).
     pub fn from_extension(ext: &Extension) -> Result<Self, CodecError> {
         match ext.kind {
             ProtocolFeatureActivation::EXTENSION_ID => Ok(Self::ProtocolFeatureActivation(
-                ProtocolFeatureActivation::from_fc_bytes_exact(
-                    &ext.data,
-                    "ProtocolFeatureActivation",
-                )?,
+                ProtocolFeatureActivation::from_fc_bytes(&ext.data)?,
             )),
             ProducerScheduleChangeExtension::EXTENSION_ID => Ok(Self::ProducerScheduleChange(
-                ProducerScheduleChangeExtension::from_fc_bytes_exact(
-                    &ext.data,
-                    "ProducerScheduleChangeExtension",
-                )?,
+                ProducerScheduleChangeExtension::from_fc_bytes(&ext.data)?,
             )),
-            FinalityExtension::EXTENSION_ID => Ok(Self::Finality(
-                FinalityExtension::from_fc_bytes_exact(&ext.data, "FinalityExtension")?,
-            )),
+            FinalityExtension::EXTENSION_ID => {
+                Ok(Self::Finality(FinalityExtension::from_fc_bytes(&ext.data)?))
+            }
             _ => Err(CodecError::InvalidExtension {
                 reason: "unsupported block header extension id",
             }),
@@ -1127,9 +1329,23 @@ impl FcEncode for AdditionalBlockSignaturesExtension {
 
 impl FcDecode for AdditionalBlockSignaturesExtension {
     fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
-        Ok(Self {
-            signatures: Vec::<WireSignature>::fc_decode(reader)?,
-        })
+        let signatures = Vec::<WireSignature>::fc_decode(reader)?;
+        // Mirrors Spring `additional_block_signatures_extension::reflector_init()`
+        // (`libraries/chain/block.cpp:4-21`).
+        if signatures.is_empty() {
+            return Err(CodecError::InvalidExtension {
+                reason: "additional_block_signatures_extension must contain at least one signature",
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for sig in &signatures {
+            if !seen.insert(sig) {
+                return Err(CodecError::InvalidExtension {
+                    reason: "additional_block_signatures_extension contains duplicate signature",
+                });
+            }
+        }
+        Ok(Self { signatures })
     }
 }
 
@@ -1190,22 +1406,17 @@ impl BlockExtension {
         })
     }
 
-    /// Decodes a raw wire [`Extension`] into a typed [`BlockExtension`].
+    /// Decodes a raw wire [`Extension`] into a typed [`BlockExtension`], ignoring
+    /// trailing unread bytes (matching Spring `block.cpp` `fc::raw::unpack`).
     pub fn from_extension(ext: &Extension) -> Result<Self, CodecError> {
         match ext.kind {
             AdditionalBlockSignaturesExtension::EXTENSION_ID => {
                 Ok(Self::AdditionalBlockSignatures(
-                    AdditionalBlockSignaturesExtension::from_fc_bytes_exact(
-                        &ext.data,
-                        "AdditionalBlockSignaturesExtension",
-                    )?,
+                    AdditionalBlockSignaturesExtension::from_fc_bytes(&ext.data)?,
                 ))
             }
             QuorumCertificateExtension::EXTENSION_ID => Ok(Self::QuorumCertificate(Box::new(
-                QuorumCertificateExtension::from_fc_bytes_exact(
-                    &ext.data,
-                    "QuorumCertificateExtension",
-                )?,
+                QuorumCertificateExtension::from_fc_bytes(&ext.data)?,
             ))),
             _ => Err(CodecError::InvalidExtension {
                 reason: "unsupported signed block extension id",
@@ -1337,17 +1548,15 @@ impl BlockHeader {
         Ok(out)
     }
 
-    /// Extracts and decodes the Savanna [`FinalityExtension`] (ID 2), if present.
+    /// Extracts and decodes the Savanna [`FinalityExtension`] (ID 2), if present,
+    /// ignoring trailing bytes per Spring `fc::raw::unpack`.
     pub fn extract_finality_extension(&self) -> Result<Option<FinalityExtension>, CodecError> {
         for ext in &self.header_extensions {
             if ext.kind > FinalityExtension::EXTENSION_ID {
                 break;
             }
             if ext.kind == FinalityExtension::EXTENSION_ID {
-                return Ok(Some(FinalityExtension::from_fc_bytes_exact(
-                    &ext.data,
-                    "FinalityExtension",
-                )?));
+                return Ok(Some(FinalityExtension::from_fc_bytes(&ext.data)?));
             }
         }
         Ok(None)
@@ -1547,6 +1756,9 @@ mod tests {
     fn savanna_finality_extension_and_qc_wire_round_trip() {
         // Mirrors Spring `unittests/block_header_tests.cpp:68-104`
         // (`finality_extension_with_values_test`).
+        // Valid on-curve BLS12-381 G1 point (x = 0, y = 2: 2^2 == 0^3 + 4).
+        let mut valid_g1 = [0u8; 96];
+        valid_g1[48] = 2;
         let base_fin = FinalizerPolicy::default();
         let target_fin = FinalizerPolicy {
             generation: 1,
@@ -1554,7 +1766,7 @@ mod tests {
             finalizers: vec![FinalizerAuthority {
                 description: "test description".to_owned(),
                 weight: 50,
-                public_key: WireBlsPublicKey([0x42; 96]),
+                public_key: WireBlsPublicKey(valid_g1),
             }],
         };
         let fin_diff = base_fin.create_diff(&target_fin).expect("fin diff");
@@ -1585,7 +1797,7 @@ mod tests {
         assert_eq!(fin_bytes[bls_len_offset], 96);
         assert_eq!(
             &fin_bytes[bls_len_offset + 1..bls_len_offset + 97],
-            &[0x42; 96]
+            &valid_g1
         );
 
         let raw_ext = HeaderExtension::Finality(finality_ext.clone())
@@ -1624,12 +1836,14 @@ mod tests {
         for i in 0..15 {
             strong.set(i, true);
         }
+        // Valid on-curve BLS12-381 G2 identity (all zeros accepted at wire unpack).
+        let valid_g2 = [0u8; 192];
         let qc = Qc {
             block_num: 10,
             active_policy_sig: QcSig {
                 strong_votes: Some(strong),
                 weak_votes: None,
-                sig: WireBlsSignature([0x77; 192]),
+                sig: WireBlsSignature(valid_g2),
             },
             pending_policy_sig: None,
         };
@@ -1648,8 +1862,89 @@ mod tests {
         // Confirm varuint32(192) = [0xc0, 0x01] appears immediately before the 192 sig bytes:
         // block_num(4) + strong_some(1) + bitset(1 + 3) + weak_none(1) = 10
         assert_eq!(&qc_ext.data[10..12], &[0xc0, 0x01]);
-        assert_eq!(&qc_ext.data[12..204], &[0x77; 192]);
+        assert_eq!(&qc_ext.data[12..204], &valid_g2);
         let decoded_qc_ext = BlockExtension::from_extension(&qc_ext).expect("decode qc ext");
         assert_eq!(decoded_qc_ext.extension_id(), 3);
+    }
+
+    #[test]
+    fn wire_bls_validates_canonical_and_curve_without_subgroup() {
+        // Standard BLS12-381 G1 generator (LE affine) must pass wire decode.
+        let g1_x_be: [u8; 48] = [
+            0x17, 0xf1, 0xd3, 0xa7, 0x31, 0x97, 0xd7, 0x94, 0x26, 0x95, 0x63, 0x8c, 0x4f, 0xa9,
+            0xac, 0x0f, 0xc3, 0x68, 0x8c, 0x4f, 0x97, 0x74, 0xb9, 0x05, 0xa1, 0x4e, 0x3a, 0x3f,
+            0x17, 0x1b, 0xac, 0x58, 0x6c, 0x55, 0xe8, 0x3f, 0xf9, 0x7a, 0x1a, 0xef, 0xfb, 0x3a,
+            0xf0, 0x0a, 0xdb, 0x22, 0xc6, 0xbb,
+        ];
+        let g1_y_be: [u8; 48] = [
+            0x08, 0xb3, 0xf4, 0x81, 0xe3, 0xaa, 0xa0, 0xf1, 0xa0, 0x9e, 0x30, 0xed, 0x74, 0x1d,
+            0x8a, 0xe4, 0xfc, 0xf5, 0xe0, 0x95, 0xd5, 0xd0, 0x0a, 0xf6, 0x00, 0xdb, 0x18, 0xcb,
+            0x2c, 0x04, 0xb3, 0xed, 0xd0, 0x3c, 0xc7, 0x44, 0xa2, 0x88, 0x8a, 0xe4, 0x0c, 0xaa,
+            0x23, 0x29, 0x46, 0xc5, 0xe7, 0xe1,
+        ];
+        let mut g1_le = [0u8; 96];
+        for i in 0..48 {
+            g1_le[i] = g1_x_be[47 - i];
+            g1_le[48 + i] = g1_y_be[47 - i];
+        }
+        assert!(WireBlsPublicKey(g1_le).validate_wire_encoding().is_ok());
+
+        // Infinity and on-curve non-subgroup (0, 2) must pass wire decode.
+        assert!(WireBlsPublicKey([0u8; 96]).validate_wire_encoding().is_ok());
+        let mut torsion = [0u8; 96];
+        torsion[48] = 2;
+        assert!(WireBlsPublicKey(torsion).validate_wire_encoding().is_ok());
+
+        // Off-curve (0, 3) and non-canonical must fail wire decode.
+        let mut off_curve = [0u8; 96];
+        off_curve[48] = 3;
+        assert!(
+            WireBlsPublicKey(off_curve)
+                .validate_wire_encoding()
+                .is_err()
+        );
+        assert!(
+            WireBlsPublicKey([0x42; 96])
+                .validate_wire_encoding()
+                .is_err()
+        );
+
+        // Standard BLS12-381 G2 generator (LE affine) must pass wire decode.
+        let g2_be: [[u8; 48]; 4] = [
+            [
+                0x02, 0x4a, 0xa2, 0xb2, 0xf0, 0x8f, 0x0a, 0x91, 0x26, 0x08, 0x05, 0x27, 0x2d, 0xc5,
+                0x10, 0x51, 0xc6, 0xe4, 0x7a, 0xd4, 0xfa, 0x40, 0x3b, 0x02, 0xb4, 0x51, 0x0b, 0x64,
+                0x7a, 0xe3, 0xd1, 0x77, 0x0b, 0xac, 0x03, 0x26, 0xa8, 0x05, 0xbb, 0xef, 0xd4, 0x80,
+                0x56, 0xc8, 0xc1, 0x21, 0xbd, 0xb8,
+            ],
+            [
+                0x13, 0xe0, 0x2b, 0x60, 0x52, 0x71, 0x9f, 0x60, 0x7d, 0xac, 0xd3, 0xa0, 0x88, 0x27,
+                0x4f, 0x65, 0x59, 0x6b, 0xd0, 0xd0, 0x99, 0x20, 0xb6, 0x1a, 0xb5, 0xda, 0x61, 0xbb,
+                0xdc, 0x7f, 0x50, 0x49, 0x33, 0x4c, 0xf1, 0x12, 0x13, 0x94, 0x5d, 0x57, 0xe5, 0xac,
+                0x7d, 0x05, 0x5d, 0x04, 0x2b, 0x7e,
+            ],
+            [
+                0x0c, 0xe5, 0xd5, 0x27, 0x72, 0x7d, 0x6e, 0x11, 0x8c, 0xc9, 0xcd, 0xc6, 0xda, 0x2e,
+                0x35, 0x1a, 0xad, 0xfd, 0x9b, 0xaa, 0x8c, 0xbd, 0xd3, 0xa7, 0x6d, 0x42, 0x9a, 0x69,
+                0x51, 0x60, 0xd1, 0x2c, 0x92, 0x3a, 0xc9, 0xcc, 0x3b, 0xac, 0xa2, 0x89, 0xe1, 0x93,
+                0x54, 0x86, 0x08, 0xb8, 0x28, 0x01,
+            ],
+            [
+                0x06, 0x06, 0xc4, 0xa0, 0x2e, 0xa7, 0x34, 0xcc, 0x32, 0xac, 0xd2, 0xb0, 0x2b, 0xc2,
+                0x8b, 0x99, 0xcb, 0x3e, 0x28, 0x7e, 0x85, 0xa7, 0x63, 0xaf, 0x26, 0x74, 0x92, 0xab,
+                0x57, 0x2e, 0x99, 0xab, 0x3f, 0x37, 0x0d, 0x27, 0x5c, 0xec, 0x1d, 0xa1, 0xaa, 0xa9,
+                0x07, 0x5f, 0xf0, 0x5f, 0x79, 0xbe,
+            ],
+        ];
+        let mut g2_le = [0u8; 192];
+        for (chunk_idx, be) in g2_be.iter().enumerate() {
+            for i in 0..48 {
+                g2_le[chunk_idx * 48 + i] = be[47 - i];
+            }
+        }
+        assert!(WireBlsSignature(g2_le).validate_wire_encoding().is_ok());
+        let mut bad_g2 = g2_le;
+        bad_g2[0] ^= 1;
+        assert!(WireBlsSignature(bad_g2).validate_wire_encoding().is_err());
     }
 }

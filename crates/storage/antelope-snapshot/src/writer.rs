@@ -1181,7 +1181,12 @@ pub fn roundtrip_snapshot_to_writer<'a, W: Write>(
                 });
             }
             Some(section) => {
-                standard_seen.insert(section);
+                if !standard_seen.insert(section) {
+                    return Err(SnapshotError::MalformedSection {
+                        section: frame.name,
+                        detail: "duplicate snapshot section".to_owned(),
+                    });
+                }
                 let mut stream = reader.section_stream_hashed(&frame);
 
                 let (logical_rows, trailing_bytes, out_hash) = match section {
@@ -1424,6 +1429,12 @@ fn roundtrip_multi_row_section<W: Write>(
             while stream.remaining() > 0 {
                 let tid = stream.read_i64("key_value.table_id")?;
                 let count = stream.read_varuint32("key_value.chunk_count")?;
+                if count == 0 {
+                    return Err(SnapshotError::MalformedSection {
+                        section: section.section_name().to_owned(),
+                        detail: format!("empty contract chunk (count == 0) for table_id {tid}"),
+                    });
+                }
                 sec_w.begin_contract_chunk(tid, count)?;
                 for _ in 0..count {
                     let row = stream.read_key_value_row(tid)?;
@@ -1436,6 +1447,12 @@ fn roundtrip_multi_row_section<W: Write>(
             while stream.remaining() > 0 {
                 let tid = stream.read_i64("index64.table_id")?;
                 let count = stream.read_varuint32("index64.chunk_count")?;
+                if count == 0 {
+                    return Err(SnapshotError::MalformedSection {
+                        section: section.section_name().to_owned(),
+                        detail: format!("empty contract chunk (count == 0) for table_id {tid}"),
+                    });
+                }
                 sec_w.begin_contract_chunk(tid, count)?;
                 for _ in 0..count {
                     let row = stream.read_index64_row(tid)?;
@@ -1448,6 +1465,12 @@ fn roundtrip_multi_row_section<W: Write>(
             while stream.remaining() > 0 {
                 let tid = stream.read_i64("index128.table_id")?;
                 let count = stream.read_varuint32("index128.chunk_count")?;
+                if count == 0 {
+                    return Err(SnapshotError::MalformedSection {
+                        section: section.section_name().to_owned(),
+                        detail: format!("empty contract chunk (count == 0) for table_id {tid}"),
+                    });
+                }
                 sec_w.begin_contract_chunk(tid, count)?;
                 for _ in 0..count {
                     let row = stream.read_index128_row(tid)?;
@@ -1460,6 +1483,12 @@ fn roundtrip_multi_row_section<W: Write>(
             while stream.remaining() > 0 {
                 let tid = stream.read_i64("index256.table_id")?;
                 let count = stream.read_varuint32("index256.chunk_count")?;
+                if count == 0 {
+                    return Err(SnapshotError::MalformedSection {
+                        section: section.section_name().to_owned(),
+                        detail: format!("empty contract chunk (count == 0) for table_id {tid}"),
+                    });
+                }
                 sec_w.begin_contract_chunk(tid, count)?;
                 for _ in 0..count {
                     let row = stream.read_index256_row(tid)?;
@@ -1472,6 +1501,12 @@ fn roundtrip_multi_row_section<W: Write>(
             while stream.remaining() > 0 {
                 let tid = stream.read_i64("index_double.table_id")?;
                 let count = stream.read_varuint32("index_double.chunk_count")?;
+                if count == 0 {
+                    return Err(SnapshotError::MalformedSection {
+                        section: section.section_name().to_owned(),
+                        detail: format!("empty contract chunk (count == 0) for table_id {tid}"),
+                    });
+                }
                 sec_w.begin_contract_chunk(tid, count)?;
                 for _ in 0..count {
                     let row = stream.read_index_double_row(tid)?;
@@ -1484,6 +1519,12 @@ fn roundtrip_multi_row_section<W: Write>(
             while stream.remaining() > 0 {
                 let tid = stream.read_i64("index_long_double.table_id")?;
                 let count = stream.read_varuint32("index_long_double.chunk_count")?;
+                if count == 0 {
+                    return Err(SnapshotError::MalformedSection {
+                        section: section.section_name().to_owned(),
+                        detail: format!("empty contract chunk (count == 0) for table_id {tid}"),
+                    });
+                }
                 sec_w.begin_contract_chunk(tid, count)?;
                 for _ in 0..count {
                     let row = stream.read_index_long_double_row(tid)?;

@@ -115,6 +115,63 @@ pub struct VarInt32(pub i32);
 #[serde(transparent)]
 pub struct FcBytes(pub Vec<u8>);
 
+/// Raw byte-string wrapper matching Spring `fc::raw::unpack(std::string)`
+/// (`libraries/libfc/include/fc/io/raw.hpp:309-320`), which enforces
+/// [`MAX_SIZE_OF_BYTE_ARRAYS`] without performing UTF-8 validation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FcRawString(pub Vec<u8>);
+
+impl FcRawString {
+    /// Returns the underlying raw bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the inner `Vec<u8>`.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+
+    /// Returns `true` if the byte string is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns the length in bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl From<Vec<u8>> for FcRawString {
+    fn from(v: Vec<u8>) -> Self {
+        Self(v)
+    }
+}
+
+impl From<String> for FcRawString {
+    fn from(s: String) -> Self {
+        Self(s.into_bytes())
+    }
+}
+
+impl From<&str> for FcRawString {
+    fn from(s: &str) -> Self {
+        Self(s.as_bytes().to_vec())
+    }
+}
+
+impl AsRef<[u8]> for FcRawString {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Canonical `fc::raw::pack` byte sink.
 #[derive(Debug, Default, Clone)]
 pub struct FcWriter {
@@ -195,14 +252,21 @@ impl FcWriter {
     pub fn write_str(&mut self, s: &str) -> Result<(), CodecError> {
         self.write_bytes(s.as_bytes())
     }
+
+    /// Appends a length-prefixed raw byte string (`std::string`), enforcing [`MAX_SIZE_OF_BYTE_ARRAYS`]
+    /// without requiring valid UTF-8 (`libraries/libfc/include/fc/io/raw.hpp:309-313`).
+    pub fn write_raw_string(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
+        self.write_bytes(bytes)
+    }
 }
 
 /// Lenient `fc::raw::unpack` byte cursor matching Spring consensus deserialization.
 ///
-/// Specifically mirrors `fc::raw::unpack(unsigned_int)` by accepting non-canonical
-/// multi-byte `varuint32` encodings up to the 5-byte shift boundary (`shift < 35`),
-/// while enforcing strict `0`/`1` booleans (`raw.hpp:327`), [`MAX_SIZE_OF_BYTE_ARRAYS`],
-/// and [`MAX_NUM_ARRAY_ELEMENTS`].
+/// Specifically mirrors `fc::raw::unpack(unsigned_int)` (stops after 5 bytes and
+/// truncates, never errors except on EOF), `fc::raw::unpack(signed_int)` (unbounded
+/// continuation loop with x86-64 mod-32 shift wrapping), `fc::raw::unpack(std::string)`
+/// via [`FcReader::read_raw_string`] (no UTF-8 check), strict `0`/`1` booleans
+/// (`raw.hpp:327`), [`MAX_SIZE_OF_BYTE_ARRAYS`], and [`MAX_NUM_ARRAY_ELEMENTS`].
 #[derive(Debug, Clone)]
 pub struct FcReader<'a> {
     input: &'a [u8],
@@ -268,29 +332,39 @@ impl<'a> FcReader<'a> {
         Ok(self.read_u8()? != 0)
     }
 
-    /// Reads an `fc::unsigned_int` (`varuint32`) using Spring's lenient 5-byte cutoff.
+    /// Reads an `fc::unsigned_int` (`varuint32`) matching Spring `fc::raw::unpack`
+    /// (`libraries/libfc/include/fc/io/raw.hpp:245-253`):
+    /// stops after at most 5 bytes (`by < 32`), truncating bits beyond bit 31 and
+    /// never returning an error except on EOF.
     pub fn read_varuint32(&mut self) -> Result<u32, CodecError> {
-        let mut value: u64 = 0;
-        let mut shift: u32 = 0;
+        let mut value: u32 = 0;
+        let mut by: u32 = 0;
         loop {
             let byte = self.read_u8()?;
-            value |= u64::from(byte & 0x7f) << shift;
+            value |= u32::from(byte & 0x7f).wrapping_shl(by);
+            by += 7;
+            if (byte & 0x80) == 0 || by >= 32 {
+                break;
+            }
+        }
+        Ok(value)
+    }
+
+    /// Reads a ZigZag-encoded `fc::signed_int` (`varint32`) matching Spring
+    /// `fc::raw::unpack` (`libraries/libfc/include/fc/io/raw.hpp:235-243`):
+    /// loops without a byte-count cutoff until a byte with MSB `0` is read (or EOF),
+    /// matching x86-64 shift-by-`by & 31` wrapping semantics.
+    pub fn read_varint32(&mut self) -> Result<i32, CodecError> {
+        let mut zigzag: u32 = 0;
+        let mut by: u32 = 0;
+        loop {
+            let byte = self.read_u8()?;
+            zigzag |= u32::from(byte & 0x7f).wrapping_shl(by);
+            by = by.wrapping_add(7);
             if (byte & 0x80) == 0 {
                 break;
             }
-            shift += 7;
-            if shift >= 35 {
-                return Err(CodecError::InvalidVarUint32);
-            }
         }
-        u32::try_from(value).map_err(|_| CodecError::InvalidVarUint32)
-    }
-
-    /// Reads a ZigZag-encoded `fc::signed_int` (`varint32`) matching `raw.hpp:235-243`.
-    pub fn read_varint32(&mut self) -> Result<i32, CodecError> {
-        let zigzag = self
-            .read_varuint32()
-            .map_err(|_| CodecError::InvalidVarInt32)?;
         let value = ((zigzag >> 1) as i32) ^ -((zigzag & 1) as i32);
         Ok(value)
     }
@@ -302,6 +376,12 @@ impl<'a> FcReader<'a> {
             return Err(CodecError::ByteArrayTooLarge { len });
         }
         self.read_exact(len)
+    }
+
+    /// Reads a length-prefixed raw byte string (`std::string`) without UTF-8 validation,
+    /// matching Spring `fc::raw::unpack(std::string)` (`raw.hpp:315-320`).
+    pub fn read_raw_string(&mut self) -> Result<Vec<u8>, CodecError> {
+        Ok(self.read_bytes()?.to_vec())
     }
 
     /// Reads a length-prefixed UTF-8 string, enforcing [`MAX_SIZE_OF_BYTE_ARRAYS`].
@@ -455,6 +535,18 @@ impl FcEncode for FcBytes {
 impl FcDecode for FcBytes {
     fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
         Ok(Self(reader.read_bytes()?.to_vec()))
+    }
+}
+
+impl FcEncode for FcRawString {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        writer.write_raw_string(&self.0)
+    }
+}
+
+impl FcDecode for FcRawString {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self(reader.read_raw_string()?))
     }
 }
 
@@ -613,9 +705,30 @@ mod tests {
         let mut lenient = FcReader::new(&[0x80, 0x00]);
         assert_eq!(lenient.read_varuint32().expect("lenient zero"), 0);
 
-        // 6-byte continuation sequence exceeds the 5-byte cutoff and must fail.
-        let mut too_long = FcReader::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00]);
-        assert_eq!(too_long.read_varuint32(), Err(CodecError::InvalidVarUint32));
+        // Spring `fc::raw::unpack(unsigned_int)` stops after 5 bytes (`by < 32`), truncating
+        // upper bits of byte 5 and ignoring byte 5's continuation bit without erroring.
+        let mut five_plus = FcReader::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x42]);
+        assert_eq!(five_plus.read_varuint32(), Ok(0));
+        assert_eq!(five_plus.remaining(), 1);
+        assert_eq!(five_plus.read_u8(), Ok(0x42));
+
+        let mut trunc_hi = FcReader::new(&[0xff, 0xff, 0xff, 0xff, 0x7f]);
+        assert_eq!(trunc_hi.read_varuint32(), Ok(u32::MAX));
+
+        // Spring `fc::raw::unpack(signed_int)` has no 5-byte length cutoff and consumes
+        // continuation bytes until MSB == 0.
+        let mut long_varint = FcReader::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00]);
+        assert_eq!(long_varint.read_varint32(), Ok(0));
+        assert_eq!(long_varint.remaining(), 0);
+
+        // Spring `fc::raw::unpack(std::string)` allows arbitrary non-UTF-8 bytes.
+        let raw_bytes = vec![0xff, 0xfe, 0x00, b'a'];
+        let packed_raw = FcRawString(raw_bytes.clone())
+            .to_fc_bytes()
+            .expect("pack raw str");
+        let unpacked_raw =
+            FcRawString::from_fc_bytes_exact(&packed_raw, "FcRawString").expect("unpack raw str");
+        assert_eq!(unpacked_raw.0, raw_bytes);
     }
 
     #[test]

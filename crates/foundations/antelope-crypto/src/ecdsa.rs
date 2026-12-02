@@ -8,7 +8,7 @@
 //! - RFC 8032 strict Ed25519 verification (`ed25519-dalek` v3, fork extension `KeyType::Ed`)
 
 use antelope_primitives::{
-    Checksum256, FcDecode, FcEncode, WireWebAuthnPublicKey, WireWebAuthnSignature,
+    Checksum256, FcDecode, FcWriter, WireWebAuthnPublicKey, WireWebAuthnSignature,
 };
 use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
 use k256::ecdsa::{
@@ -16,10 +16,13 @@ use k256::ecdsa::{
     VerifyingKey as K1VerifyingKey,
 };
 use p256::ecdsa::{
-    RecoveryId as R1RecoveryId, Signature as R1Signature, SigningKey as R1SigningKey,
-    VerifyingKey as R1VerifyingKey,
+    RecoveryId as R1RecoveryId, SigningKey as R1SigningKey, VerifyingKey as R1VerifyingKey,
 };
-use serde_json::Value;
+use p256::elliptic_curve::bigint::{CheckedAdd, U256};
+use p256::elliptic_curve::group::Group;
+use p256::elliptic_curve::ops::Reduce;
+use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
+use p256::{AffinePoint, ProjectivePoint, Scalar, Sec1Point};
 
 use crate::base64url;
 use crate::keys::{CanonicalCheckMode, CryptoError, sha256};
@@ -45,6 +48,14 @@ const P256_HALF_ORDER: [u8; 32] = [
     0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
 ];
+
+/// NIST P-256 prime field modulus `p`.
+const P256_FIELD_MODULUS: U256 =
+    U256::from_be_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
+
+/// NIST P-256 subgroup order `n`.
+const P256_CURVE_ORDER: U256 =
+    U256::from_be_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
 
 /// Exact Spring K1 `is_canonical(compact_signature)` check (`elliptic_common.cpp:120-125`).
 ///
@@ -206,6 +217,12 @@ pub fn sign_k1_compact(
     }
 }
 
+/// Exact pure-Rust port of Spring's OpenSSL `ECDSA_SIG_recover_key_GFp`
+/// (`libraries/libfc/src/crypto/elliptic_r1.cpp:61-133, 491-522` and
+/// `elliptic_webauthn.cpp:254-273`):
+/// - Does NOT reject `r >= n` (only requires `x = (recid / 2) * n + r < p` and `r mod n != 0`).
+/// - Does NOT reject `s == 0` (nor `s >= n` when `enforce_low_s == false` for WebAuthn).
+/// - Computes `Q = (-e * r^-1 mod n) * G + (s * r^-1 mod n) * R` and rejects identity `Q`.
 fn recover_r1_inner(
     digest: &Checksum256,
     compact: &[u8; COMPACT_SIGNATURE_LEN],
@@ -229,23 +246,65 @@ fn recover_r1_inner(
         }
     }
 
-    let recid_byte = if nv >= 31 { nv - 31 } else { nv - 27 };
-    let recid = R1RecoveryId::from_byte(recid_byte).ok_or(CryptoError::InvalidSignature {
-        reason: "invalid R1 recovery id",
-    })?;
-    let rs =
-        R1Signature::from_slice(&compact[1..65]).map_err(|_| CryptoError::InvalidSignature {
-            reason: "invalid R1 (r, s) scalars",
-        })?;
+    let recid = if nv >= 31 { nv - 31 } else { nv - 27 };
+    let i = recid / 2;
+    let y_odd = (recid & 1) != 0;
 
-    let vk = R1VerifyingKey::recover_from_prehash(digest.as_bytes(), &rs, recid).map_err(|_| {
+    let r_u256 = U256::from_be_slice(&compact[1..33]);
+    let s_u256 = U256::from_be_slice(&compact[33..65]);
+
+    // x = i * n + r; must satisfy x < p (`elliptic_r1.cpp:91-96`).
+    let x = if i == 0 {
+        r_u256
+    } else {
+        Option::<U256>::from(r_u256.checked_add(&P256_CURVE_ORDER)).ok_or(
+            CryptoError::InvalidSignature {
+                reason: "R1 recovered x coordinate overflowed 256 bits",
+            },
+        )?
+    };
+    if x >= P256_FIELD_MODULUS {
+        return Err(CryptoError::InvalidSignature {
+            reason: "R1 recovered x coordinate >= field modulus p",
+        });
+    }
+
+    // Decompress R = (x, y) with parity `recid % 2` (`elliptic_r1.cpp:98`).
+    let mut sec1_r = [0u8; 33];
+    sec1_r[0] = if y_odd { 0x03 } else { 0x02 };
+    sec1_r[1..33].copy_from_slice(&x.to_be_bytes());
+    let encoded_r = Sec1Point::from_bytes(sec1_r).map_err(|_| CryptoError::InvalidSignature {
+        reason: "unable to encode R1 candidate R point",
+    })?;
+    let r_point = Option::<AffinePoint>::from(AffinePoint::from_sec1_point(&encoded_r)).ok_or(
         CryptoError::InvalidSignature {
-            reason: "unable to reconstruct R1 public key from signature",
-        }
+            reason: "unable to decompress R1 candidate R point on P-256",
+        },
+    )?;
+
+    // r_s = r mod n; BN_mod_inverse fails iff r == 0 mod n (`elliptic_r1.cpp:114`).
+    let r_scalar = <Scalar as Reduce<U256>>::reduce(&r_u256);
+    let rr = Option::<Scalar>::from(r_scalar.invert()).ok_or(CryptoError::InvalidSignature {
+        reason: "R1 r scalar is zero modulo curve order n",
     })?;
 
-    let encoded = vk.to_sec1_point(true);
-    let bytes = encoded.as_bytes();
+    // s_s = s mod n (allows s == 0 and s >= n) and e_s = digest mod n (`elliptic_r1.cpp:108-118`).
+    let s_scalar = <Scalar as Reduce<U256>>::reduce(&s_u256);
+    let e_scalar = <Scalar as Reduce<U256>>::reduce(&U256::from_be_slice(digest.as_bytes()));
+
+    let eor = (-e_scalar) * rr;
+    let sor = s_scalar * rr;
+
+    // Q = eor * G + sor * R (`elliptic_r1.cpp:119`).
+    let q_proj = ProjectivePoint::GENERATOR * eor + ProjectivePoint::from(r_point) * sor;
+    if bool::from(q_proj.is_identity()) {
+        return Err(CryptoError::InvalidSignature {
+            reason: "unable to reconstruct R1 public key from signature (point at infinity)",
+        });
+    }
+
+    let encoded_q = q_proj.to_affine().to_sec1_point(true);
+    let bytes = encoded_q.as_bytes();
     if bytes.len() != COMPACT_PUBLIC_KEY_LEN {
         return Err(CryptoError::InvalidPublicKey {
             reason: "unexpected compressed R1 key length",
@@ -313,65 +372,535 @@ pub fn sign_r1_compact(
     Ok(out)
 }
 
+/// Iterative Spring RapidJSON-compatible `client_json` parser mirroring
+/// `libraries/libfc/src/crypto/elliptic_webauthn.cpp:20-224`:
+/// - Truncates input at the first NUL (`0x00`) byte (`StringStream(c.client_json.c_str())`).
+/// - Uses an explicit heap stack (`kParseIterativeFlag`) with no 128-depth recursion limit.
+/// - Does NOT validate UTF-8 on raw bytes outside JSON syntax (passes raw bytes `>= 0x80` through).
+/// - Implements the exact `webauthn_json_handler` state machine where first failure wins on
+///   duplicate keys (e.g. `"type": 123, "type": "webauthn.get"` fails immediately on `123`) and
+///   top-level keys are matched as C-strings up to any embedded NUL (`"type"s == str`).
+mod webauthn_json {
+    #[derive(Debug, Default)]
+    pub(super) struct ParsedClientJson {
+        pub(super) found_challenge: Vec<u8>,
+        pub(super) found_origin: Vec<u8>,
+        pub(super) found_type: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum HandlerState {
+        ExpectFirstObjectStart,
+        ExpectFirstObjectKey,
+        ExpectFirstObjectDontCareValue,
+        ExpectChallengeValue,
+        ExpectOriginValue,
+        ExpectTypeValue,
+        InNestedContainer,
+    }
+
+    struct Handler {
+        out: ParsedClientJson,
+        state: HandlerState,
+        nested_depth: usize,
+    }
+
+    impl Handler {
+        fn new() -> Self {
+            Self {
+                out: ParsedClientJson::default(),
+                state: HandlerState::ExpectFirstObjectStart,
+                nested_depth: 0,
+            }
+        }
+
+        fn basic_stuff(&mut self) -> bool {
+            match self.state {
+                HandlerState::InNestedContainer => true,
+                HandlerState::ExpectFirstObjectDontCareValue => {
+                    self.state = HandlerState::ExpectFirstObjectKey;
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn on_string(&mut self, bytes: Vec<u8>) -> bool {
+            match self.state {
+                HandlerState::ExpectFirstObjectStart | HandlerState::ExpectFirstObjectKey => false,
+                HandlerState::ExpectChallengeValue => {
+                    self.out.found_challenge = bytes;
+                    self.state = HandlerState::ExpectFirstObjectKey;
+                    true
+                }
+                HandlerState::ExpectOriginValue => {
+                    self.out.found_origin = bytes;
+                    self.state = HandlerState::ExpectFirstObjectKey;
+                    true
+                }
+                HandlerState::ExpectTypeValue => {
+                    self.out.found_type = bytes;
+                    self.state = HandlerState::ExpectFirstObjectKey;
+                    true
+                }
+                HandlerState::ExpectFirstObjectDontCareValue => {
+                    self.state = HandlerState::ExpectFirstObjectKey;
+                    true
+                }
+                HandlerState::InNestedContainer => true,
+            }
+        }
+
+        fn on_start_object(&mut self) -> bool {
+            match self.state {
+                HandlerState::ExpectFirstObjectStart => {
+                    self.state = HandlerState::ExpectFirstObjectKey;
+                    true
+                }
+                HandlerState::ExpectFirstObjectDontCareValue => {
+                    self.state = HandlerState::InNestedContainer;
+                    self.nested_depth += 1;
+                    true
+                }
+                HandlerState::InNestedContainer => {
+                    self.nested_depth += 1;
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn on_key(&mut self, bytes: &[u8]) -> bool {
+            match self.state {
+                HandlerState::ExpectFirstObjectKey => {
+                    // Spring compares `"challenge"s == str` as a C-string (stops at first NUL).
+                    let cstr = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+                    if cstr == b"challenge" {
+                        self.state = HandlerState::ExpectChallengeValue;
+                    } else if cstr == b"origin" {
+                        self.state = HandlerState::ExpectOriginValue;
+                    } else if cstr == b"type" {
+                        self.state = HandlerState::ExpectTypeValue;
+                    } else {
+                        self.state = HandlerState::ExpectFirstObjectDontCareValue;
+                    }
+                    true
+                }
+                HandlerState::InNestedContainer => true,
+                _ => false,
+            }
+        }
+
+        fn on_end_object(&mut self) -> bool {
+            match self.state {
+                HandlerState::InNestedContainer => {
+                    self.nested_depth -= 1;
+                    if self.nested_depth == 0 {
+                        self.state = HandlerState::ExpectFirstObjectKey;
+                    }
+                    true
+                }
+                HandlerState::ExpectFirstObjectKey => true,
+                _ => false,
+            }
+        }
+
+        fn on_start_array(&mut self) -> bool {
+            match self.state {
+                HandlerState::ExpectFirstObjectDontCareValue => {
+                    self.state = HandlerState::InNestedContainer;
+                    self.nested_depth += 1;
+                    true
+                }
+                HandlerState::InNestedContainer => {
+                    self.nested_depth += 1;
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn on_end_array(&mut self) -> bool {
+            match self.state {
+                HandlerState::InNestedContainer => {
+                    self.nested_depth -= 1;
+                    if self.nested_depth == 0 {
+                        self.state = HandlerState::ExpectFirstObjectKey;
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Frame {
+        ObjectStart,
+        ObjectComma,
+        ArrayStart,
+        ArrayComma,
+    }
+
+    fn is_ws(b: u8) -> bool {
+        matches!(b, b' ' | b'\n' | b'\r' | b'\t')
+    }
+
+    fn skip_ws(src: &[u8], pos: &mut usize) {
+        while *pos < src.len() && is_ws(src[*pos]) {
+            *pos += 1;
+        }
+    }
+
+    fn parse_hex4(src: &[u8], pos: &mut usize) -> Option<u16> {
+        if *pos + 4 > src.len() {
+            return None;
+        }
+        let mut v = 0u16;
+        for _ in 0..4 {
+            let b = src[*pos];
+            *pos += 1;
+            let d = match b {
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b'A'..=b'F' => u16::from(b - b'A' + 10),
+                _ => return None,
+            };
+            v = (v << 4) | d;
+        }
+        Some(v)
+    }
+
+    fn parse_string(src: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+        if *pos >= src.len() || src[*pos] != b'"' {
+            return None;
+        }
+        *pos += 1;
+        let mut out = Vec::new();
+        while *pos < src.len() {
+            let b = src[*pos];
+            *pos += 1;
+            match b {
+                b'"' => return Some(out),
+                b'\\' => {
+                    if *pos >= src.len() {
+                        return None;
+                    }
+                    let esc = src[*pos];
+                    *pos += 1;
+                    match esc {
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0c),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'u' => {
+                            let code = parse_hex4(src, pos)?;
+                            let ch = if (0xD800..=0xDBFF).contains(&code) {
+                                // High surrogate must be followed by \uXXXX low surrogate.
+                                if *pos + 2 > src.len()
+                                    || src[*pos] != b'\\'
+                                    || src[*pos + 1] != b'u'
+                                {
+                                    return None;
+                                }
+                                *pos += 2;
+                                let low = parse_hex4(src, pos)?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let cp = 0x10000
+                                    + ((u32::from(code) - 0xD800) << 10)
+                                    + (u32::from(low) - 0xDC00);
+                                char::from_u32(cp)?
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return None;
+                            } else {
+                                char::from_u32(u32::from(code))?
+                            };
+                            let mut utf8 = [0u8; 4];
+                            let s = ch.encode_utf8(&mut utf8);
+                            out.extend_from_slice(s.as_bytes());
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1f => return None,
+                // Pass all other bytes (including raw non-UTF-8 bytes >= 0x80) verbatim,
+                // matching RapidJSON's default non-validating UTF8<> reader.
+                other => out.push(other),
+            }
+        }
+        None
+    }
+
+    fn parse_number(src: &[u8], pos: &mut usize) -> bool {
+        let start = *pos;
+        if *pos < src.len() && src[*pos] == b'-' {
+            *pos += 1;
+        }
+        if *pos >= src.len() {
+            return false;
+        }
+        if src[*pos] == b'0' {
+            *pos += 1;
+        } else if src[*pos].is_ascii_digit() {
+            while *pos < src.len() && src[*pos].is_ascii_digit() {
+                *pos += 1;
+            }
+        } else {
+            return false;
+        }
+        let mut is_float = false;
+        if *pos < src.len() && src[*pos] == b'.' {
+            is_float = true;
+            *pos += 1;
+            let frac_start = *pos;
+            while *pos < src.len() && src[*pos].is_ascii_digit() {
+                *pos += 1;
+            }
+            if *pos == frac_start {
+                return false;
+            }
+        }
+        if *pos < src.len() && matches!(src[*pos], b'e' | b'E') {
+            is_float = true;
+            *pos += 1;
+            if *pos < src.len() && matches!(src[*pos], b'+' | b'-') {
+                *pos += 1;
+            }
+            let exp_start = *pos;
+            while *pos < src.len() && src[*pos].is_ascii_digit() {
+                *pos += 1;
+            }
+            if *pos == exp_start {
+                return false;
+            }
+        }
+        if is_float {
+            let Ok(s) = core::str::from_utf8(&src[start..*pos]) else {
+                return false;
+            };
+            s.parse::<f64>().is_ok_and(f64::is_finite)
+        } else {
+            // Integers within double range are valid in RapidJSON (falls back to double if > u64).
+            let Ok(s) = core::str::from_utf8(&src[start..*pos]) else {
+                return false;
+            };
+            s.parse::<i64>().is_ok()
+                || s.parse::<u64>().is_ok()
+                || s.parse::<f64>().is_ok_and(f64::is_finite)
+        }
+    }
+
+    pub(super) fn parse(raw_client_json: &[u8]) -> Option<ParsedClientJson> {
+        // Spring constructs `rapidjson::StringStream(c.client_json.c_str())`, stopping at first NUL.
+        let src = raw_client_json.split(|&b| b == 0).next().unwrap_or(&[]);
+        let mut pos = 0usize;
+        let mut handler = Handler::new();
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut expect_value = true;
+
+        loop {
+            skip_ws(src, &mut pos);
+            if expect_value {
+                if pos >= src.len() {
+                    return None;
+                }
+                match src[pos] {
+                    b'{' => {
+                        pos += 1;
+                        if !handler.on_start_object() {
+                            return None;
+                        }
+                        stack.push(Frame::ObjectStart);
+                        expect_value = false;
+                    }
+                    b'[' => {
+                        pos += 1;
+                        if !handler.on_start_array() {
+                            return None;
+                        }
+                        stack.push(Frame::ArrayStart);
+                        expect_value = false;
+                    }
+                    b'"' => {
+                        let s = parse_string(src, &mut pos)?;
+                        if !handler.on_string(s) {
+                            return None;
+                        }
+                        expect_value = false;
+                    }
+                    b't' => {
+                        if src.get(pos..pos + 4) != Some(b"true") || !handler.basic_stuff() {
+                            return None;
+                        }
+                        pos += 4;
+                        expect_value = false;
+                    }
+                    b'f' => {
+                        if src.get(pos..pos + 5) != Some(b"false") || !handler.basic_stuff() {
+                            return None;
+                        }
+                        pos += 5;
+                        expect_value = false;
+                    }
+                    b'n' => {
+                        if src.get(pos..pos + 4) != Some(b"null") || !handler.basic_stuff() {
+                            return None;
+                        }
+                        pos += 4;
+                        expect_value = false;
+                    }
+                    b'-' | b'0'..=b'9' => {
+                        if !parse_number(src, &mut pos) || !handler.basic_stuff() {
+                            return None;
+                        }
+                        expect_value = false;
+                    }
+                    _ => return None,
+                }
+            } else {
+                let Some(top) = stack.last_mut() else {
+                    // Finished root value; reject any trailing non-whitespace before NUL.
+                    return if pos == src.len() {
+                        Some(handler.out)
+                    } else {
+                        None
+                    };
+                };
+                match *top {
+                    Frame::ObjectStart => {
+                        if pos >= src.len() {
+                            return None;
+                        }
+                        if src[pos] == b'}' {
+                            pos += 1;
+                            stack.pop();
+                            if !handler.on_end_object() {
+                                return None;
+                            }
+                        } else if src[pos] == b'"' {
+                            let key = parse_string(src, &mut pos)?;
+                            if !handler.on_key(&key) {
+                                return None;
+                            }
+                            skip_ws(src, &mut pos);
+                            if pos >= src.len() || src[pos] != b':' {
+                                return None;
+                            }
+                            pos += 1;
+                            *top = Frame::ObjectComma;
+                            expect_value = true;
+                        } else {
+                            return None;
+                        }
+                    }
+                    Frame::ObjectComma => {
+                        if pos >= src.len() {
+                            return None;
+                        }
+                        if src[pos] == b'}' {
+                            pos += 1;
+                            stack.pop();
+                            if !handler.on_end_object() {
+                                return None;
+                            }
+                        } else if src[pos] == b',' {
+                            pos += 1;
+                            skip_ws(src, &mut pos);
+                            if pos >= src.len() || src[pos] != b'"' {
+                                return None;
+                            }
+                            let key = parse_string(src, &mut pos)?;
+                            if !handler.on_key(&key) {
+                                return None;
+                            }
+                            skip_ws(src, &mut pos);
+                            if pos >= src.len() || src[pos] != b':' {
+                                return None;
+                            }
+                            pos += 1;
+                            expect_value = true;
+                        } else {
+                            return None;
+                        }
+                    }
+                    Frame::ArrayStart => {
+                        if pos >= src.len() {
+                            return None;
+                        }
+                        if src[pos] == b']' {
+                            pos += 1;
+                            stack.pop();
+                            if !handler.on_end_array() {
+                                return None;
+                            }
+                        } else {
+                            *top = Frame::ArrayComma;
+                            expect_value = true;
+                        }
+                    }
+                    Frame::ArrayComma => {
+                        if pos >= src.len() {
+                            return None;
+                        }
+                        if src[pos] == b']' {
+                            pos += 1;
+                            stack.pop();
+                            if !handler.on_end_array() {
+                                return None;
+                            }
+                        } else if src[pos] == b',' {
+                            pos += 1;
+                            expect_value = true;
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Recovers a `fc::raw`-packed WebAuthn public key (`WireWebAuthnPublicKey`) from a
 /// `fc::raw`-packed WebAuthn signature (`WireWebAuthnSignature`) matching Spring
 /// `elliptic_webauthn.cpp:219-278`:
-/// - Strictly validates top-level JSON object and string fields `type == "webauthn.get"`,
-///   `challenge` (base64url == 32-byte `digest`), and `origin` starting with `"https://"`.
+/// - Parses `client_json` up to the first NUL byte with an iterative RapidJSON-compatible
+///   state machine (no 128-depth limit, no UTF-8 validation, first-failure-wins on duplicate keys).
+/// - Validates `type == "webauthn.get"`, `challenge` (base64url == 32-byte `digest`), and
+///   `origin` starting with `"https://"`.
 /// - Extracts `rpid` by stripping `"https://"` and any `:port` suffix (`rfind(':')`).
 /// - Verifies `auth_data.len() >= 37` and `auth_data[0..32] == sha256(rpid)`.
-/// - Recovers P-256 key over `sha256(auth_data || sha256(client_json))` with `31 <= nV < 35`
-///   and **NO** low-S check.
+/// - Recovers P-256 key over `sha256(auth_data || sha256(full_client_json_bytes))` with
+///   `31 <= nV < 35`, OpenSSL `ECDSA_SIG_recover_key_GFp` scalar rules, and **NO** low-S check.
 pub fn recover_webauthn(digest: &Checksum256, sig_bytes: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let wa_sig = WireWebAuthnSignature::from_fc_bytes_exact(sig_bytes, "WireWebAuthnSignature")
         .map_err(|_| CryptoError::InvalidSignature {
             reason: "failed to unpack WebAuthn signature payload",
         })?;
 
-    let json: Value =
-        serde_json::from_str(&wa_sig.client_json).map_err(|_| CryptoError::InvalidSignature {
+    let parsed =
+        webauthn_json::parse(&wa_sig.client_json).ok_or(CryptoError::InvalidSignature {
             reason: "Failed to parse client data JSON",
         })?;
-    let obj = json.as_object().ok_or(CryptoError::InvalidSignature {
-        reason: "Failed to parse client data JSON",
-    })?;
 
-    // Mirror RapidJSON webauthn_json_handler: if type/origin/challenge exist, they MUST be strings.
-    let found_type = match obj.get("type") {
-        Some(Value::String(s)) => s.as_str(),
-        Some(_) => {
-            return Err(CryptoError::InvalidSignature {
-                reason: "Failed to parse client data JSON",
-            });
-        }
-        None => "",
-    };
-    let found_challenge = match obj.get("challenge") {
-        Some(Value::String(s)) => s.as_str(),
-        Some(_) => {
-            return Err(CryptoError::InvalidSignature {
-                reason: "Failed to parse client data JSON",
-            });
-        }
-        None => "",
-    };
-    let found_origin = match obj.get("origin") {
-        Some(Value::String(s)) => s.as_str(),
-        Some(_) => {
-            return Err(CryptoError::InvalidSignature {
-                reason: "Failed to parse client data JSON",
-            });
-        }
-        None => "",
-    };
-
-    if found_type != "webauthn.get" {
+    if parsed.found_type.as_slice() != b"webauthn.get" {
         return Err(CryptoError::InvalidSignature {
             reason: "webauthn signature type not an assertion",
         });
     }
 
-    let challenge_bytes = base64url::decode(found_challenge)?;
+    let challenge_str = core::str::from_utf8(&parsed.found_challenge).map_err(|_| {
+        CryptoError::InvalidSignature {
+            reason: "webauthn challenge contains non-UTF-8 bytes",
+        }
+    })?;
+    let challenge_bytes = base64url::decode(challenge_str)?;
     if challenge_bytes.len() != 32 {
         return Err(CryptoError::InvalidSignature {
             reason: "webauthn challenge sha256: size mismatch",
@@ -383,13 +912,13 @@ pub fn recover_webauthn(digest: &Checksum256, sig_bytes: &[u8]) -> Result<Vec<u8
         });
     }
 
-    let Some(origin_rest) = found_origin.strip_prefix("https://") else {
+    let Some(origin_rest) = parsed.found_origin.strip_prefix(b"https://") else {
         return Err(CryptoError::InvalidSignature {
             reason: "webauthn origin must begin with https://",
         });
     };
     // Mirrors `origin.substr(8, origin.rfind(':') - 8)` in `elliptic_webauthn.cpp:233`.
-    let rpid = match origin_rest.rfind(':') {
+    let rpid_bytes = match origin_rest.iter().rposition(|&b| b == b':') {
         Some(port_sep) => &origin_rest[..port_sep],
         None => origin_rest,
     };
@@ -409,15 +938,15 @@ pub fn recover_webauthn(digest: &Checksum256, sig_bytes: &[u8]) -> Result<Vec<u8
         user_verification_type = 2; // USER_PRESENCE_VERIFIED
     }
 
-    let rpid_hash = sha256(rpid.as_bytes());
+    let rpid_hash = sha256(rpid_bytes);
     if &wa_sig.auth_data[0..32] != rpid_hash.as_bytes() {
         return Err(CryptoError::InvalidSignature {
             reason: "webauthn rpid hash doesn't match origin",
         });
     }
 
-    // Signed digest = SHA-256(auth_data || SHA-256(client_json)).
-    let client_data_hash = sha256(wa_sig.client_json.as_bytes());
+    // Signed digest = SHA-256(auth_data || SHA-256(FULL client_json bytes including NUL/trailing)).
+    let client_data_hash = sha256(&wa_sig.client_json);
     let mut preimage = Vec::with_capacity(wa_sig.auth_data.len() + 32);
     preimage.extend_from_slice(&wa_sig.auth_data);
     preimage.extend_from_slice(client_data_hash.as_bytes());
@@ -426,16 +955,17 @@ pub fn recover_webauthn(digest: &Checksum256, sig_bytes: &[u8]) -> Result<Vec<u8
     // WebAuthn requires 31 <= nV < 35 and does NOT enforce low-S.
     let key_data = recover_r1_inner(&signed_digest, &wa_sig.compact_signature, false, 31)?;
 
-    let pub_key = WireWebAuthnPublicKey {
-        key_data,
-        user_verification_type,
-        rpid: rpid.to_owned(),
-    };
-    pub_key
-        .to_fc_bytes()
+    // Pack WireWebAuthnPublicKey (`key_data || user_verification_type || rpid_bytes`) using raw string
+    // encoding so even non-UTF-8 rpid bytes pack identically to Spring `fc::raw::pack(public_key)`.
+    let mut writer = FcWriter::new();
+    writer.write_raw(&key_data);
+    writer.write_u8(user_verification_type);
+    writer
+        .write_raw_string(rpid_bytes)
         .map_err(|_| CryptoError::InvalidPublicKey {
             reason: "failed to pack recovered WebAuthn public key",
-        })
+        })?;
+    Ok(writer.into_bytes())
 }
 
 /// Verifies a WebAuthn signature against a packed WebAuthn public key.

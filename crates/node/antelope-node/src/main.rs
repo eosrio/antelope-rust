@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use antelope_chain::ProtocolFeature;
 use antelope_finality::QuorumThresholds;
-use antelope_node::light_client::{self, LightClientConfig};
+use antelope_node::light_client::{self, LightClientConfig, LightClientRunOptions};
 use antelope_node::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
 use antelope_primitives::{ChainSpec, Checksum256};
 use antelope_snapshot::SnapshotVersion;
@@ -50,9 +50,17 @@ pub struct LightClientArgs {
     #[arg(long, value_name = "PATH")]
     pub snapshot: Option<PathBuf>,
 
-    /// Optional public HTTP/HTTPS URL of a Spring v8 portable snapshot (streams only the leading 512 KiB bootstrap prefix).
+    /// Optional public HTTPS URL of a Spring v8 portable snapshot (streams only the leading 512 KiB bootstrap prefix unless `--snapshot-sha256` is pinned).
     #[arg(long, value_name = "URL")]
     pub snapshot_url: Option<String>,
+
+    /// Explicitly allow plain `http://` URLs for `--snapshot-url` (insecure; disabled by default).
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_http: bool,
+
+    /// Optional expected SHA-256 hex digest pinning the `--snapshot` file or `--snapshot-url` download.
+    #[arg(long, value_name = "HEX")]
+    pub snapshot_sha256: Option<String>,
 
     /// Public Antelope P2P peer endpoint (`HOST:PORT`, e.g. `peer.example.org:9876`).
     #[arg(long, value_name = "HOST:PORT")]
@@ -127,10 +135,18 @@ async fn run_light_client(args: LightClientArgs) -> Result<()> {
             args.chain_spec.display()
         )
     })?;
+    let allow_chain_id_override = args.chain_id.is_some();
     let chain_id = match &args.chain_id {
         Some(hex_id) => Checksum256::from_str(hex_id)
             .with_context(|| format!("invalid --chain-id hex '{hex_id}'"))?,
         None => spec.network.chain_id,
+    };
+    let snapshot_sha256 = match &args.snapshot_sha256 {
+        Some(hex_sha) => Some(
+            Checksum256::from_str(hex_sha)
+                .with_context(|| format!("invalid --snapshot-sha256 hex '{hex_sha}'"))?,
+        ),
+        None => None,
     };
 
     let cfg = LightClientConfig {
@@ -147,8 +163,14 @@ async fn run_light_client(args: LightClientArgs) -> Result<()> {
         max_frame_bytes: args.max_frame_bytes,
         sync_batch_size: args.sync_batch_size,
     };
+    let opts = LightClientRunOptions {
+        allow_insecure_http: args.allow_insecure_http,
+        snapshot_sha256,
+        allow_chain_id_override,
+        max_rpc_response_bytes: None,
+    };
 
-    let _report = light_client::run(cfg).await?;
+    let _report = light_client::run_with_options(cfg, opts).await?;
     Ok(())
 }
 
@@ -247,6 +269,7 @@ mod tests {
 
     #[test]
     fn parses_light_client_subcommand_flags() {
+        let sha_hex = "a".repeat(64);
         let cli = Cli::try_parse_from([
             "antelope-node",
             "light-client",
@@ -254,6 +277,9 @@ mod tests {
             "specs/vaulta.toml",
             "--snapshot",
             "snap.bin.zst",
+            "--snapshot-sha256",
+            &sha_hex,
+            "--allow-insecure-http",
             "--peer",
             "peer.example.org:9876",
             "--max-blocks",
@@ -269,6 +295,8 @@ mod tests {
             Some(Commands::LightClient(args)) => {
                 assert_eq!(args.chain_spec, PathBuf::from("specs/vaulta.toml"));
                 assert_eq!(args.snapshot, Some(PathBuf::from("snap.bin.zst")));
+                assert_eq!(args.snapshot_sha256.as_deref(), Some(sha_hex.as_str()));
+                assert!(args.allow_insecure_http);
                 assert_eq!(args.peer.as_deref(), Some("peer.example.org:9876"));
                 assert_eq!(args.max_blocks, Some(50));
                 assert_eq!(args.safety_file, Some(PathBuf::from("safety.dat")));

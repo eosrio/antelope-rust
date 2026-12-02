@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use antelope_primitives::{
     Checksum256, CodecError, Extension, FcDecode, FcEncode, FcReader, FcWriter, SignedBlockHeader,
-    WireBlsPublicKey, WireBlsSignature, WirePublicKey, WireSignature,
+    TransactionReceipt, WireBlsPublicKey, WireBlsSignature, WirePublicKey, WireSignature,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -548,23 +548,50 @@ impl FcDecode for SyncRequestMessage {
     }
 }
 
-/// Light-client projection of Spring `eosio::chain::signed_block` (variant `7`, `block.hpp:95-146`).
+/// Antelope P2P / RPC representation of Spring `eosio::chain::signed_block` (variant `7`, `block.hpp:95-146`).
 ///
-/// Decodes the full [`SignedBlockHeader`] and trailing `block_extensions` (carrying
-/// `additional_block_signatures_extension` and `quorum_certificate_extension`) while
-/// structurally skipping each `transaction_receipt` in bounded time without allocating
-/// transaction execution payloads.
+/// Decodes the full [`SignedBlockHeader`], all [`TransactionReceipt`] entries (so the
+/// light client can verify `header.transaction_mroot`), and trailing `block_extensions`
+/// (`additional_block_signatures_extension` and `quorum_certificate_extension`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedBlock {
     /// Consensus block header plus producer signature.
     pub header: SignedBlockHeader,
     /// Number of transaction receipts present in the block body.
     pub transaction_count: u32,
+    /// Decoded transaction receipts when full block body is present (`Some` on P2P
+    /// `signed_block` and RPC `get_raw_block`; `None` on header-only RPC responses).
+    pub transactions: Option<Vec<TransactionReceipt>>,
     /// Trailing `block_extensions` (`ID 2 = additional_block_signatures`, `ID 3 = quorum_certificate`).
     pub block_extensions: Vec<Extension>,
 }
 
 impl SignedBlock {
+    /// Converts a canonical [`antelope_primitives::SignedBlock`] into a P2P [`SignedBlock`].
+    #[must_use]
+    pub fn from_primitives(sb: antelope_primitives::SignedBlock) -> Self {
+        let transaction_count = u32::try_from(sb.transactions.len()).unwrap_or(u32::MAX);
+        Self {
+            header: sb.signed_header,
+            transaction_count,
+            transactions: Some(sb.transactions),
+            block_extensions: sb.block_extensions,
+        }
+    }
+
+    /// Converts `self` into a canonical [`antelope_primitives::SignedBlock`] when full
+    /// transaction receipts are present.
+    #[must_use]
+    pub fn to_primitives(&self) -> Option<antelope_primitives::SignedBlock> {
+        self.transactions
+            .as_ref()
+            .map(|txs| antelope_primitives::SignedBlock {
+                signed_header: self.header.clone(),
+                transactions: txs.clone(),
+                block_extensions: self.block_extensions.clone(),
+            })
+    }
+
     /// Returns the block number (`num_from_id(previous) + 1`).
     #[must_use]
     pub const fn block_num(&self) -> u32 {
@@ -575,56 +602,56 @@ impl SignedBlock {
     pub fn block_id(&self) -> Result<Checksum256, CodecError> {
         self.header.block_id()
     }
+
+    /// Computes `transaction_mroot` over `self.transactions` via
+    /// [`antelope_primitives::SignedBlock::compute_transaction_mroot`] when receipts are present.
+    pub fn compute_transaction_mroot(&self) -> Result<Option<Checksum256>, CodecError> {
+        match self.to_primitives() {
+            Some(prim) => prim.compute_transaction_mroot().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Verifies that `compute_transaction_mroot()` matches `self.header.header.transaction_mroot`
+    /// whenever full transaction receipts are present.
+    pub fn verify_transaction_mroot(&self) -> Result<(), CodecError> {
+        if let Some(computed) = self.compute_transaction_mroot()?
+            && computed != self.header.header.transaction_mroot
+        {
+            return Err(CodecError::InvalidValue {
+                reason: "signed_block transaction_mroot does not match transaction receipts",
+            });
+        }
+        Ok(())
+    }
 }
 
-/// Skips a single `eosio::chain::transaction_receipt` (`block.hpp:34-53`, `transaction.hpp:196-221`).
-fn skip_transaction_receipt(reader: &mut FcReader<'_>) -> Result<(), CodecError> {
-    let _status = u8::fc_decode(reader)?;
-    let _cpu_usage_us = u32::fc_decode(reader)?;
-    let _net_usage_words = reader.read_varuint32()?;
-    match reader.read_varuint32()? {
-        0 => {
-            // transaction_id_type (32 bytes)
-            let _ = Checksum256::fc_decode(reader)?;
-            Ok(())
-        }
-        1 => {
-            // packed_transaction: (signatures)(compression)(packed_context_free_data)(packed_trx)
-            let sig_count = reader.read_varuint32()? as usize;
-            if sig_count > antelope_primitives::MAX_NUM_ARRAY_ELEMENTS {
-                return Err(CodecError::ArrayTooLarge { len: sig_count });
-            }
-            for _ in 0..sig_count {
-                let _ = WireSignature::fc_decode(reader)?;
-            }
-            let _compression = u8::fc_decode(reader)?;
-            let _packed_cfd = reader.read_bytes()?;
-            let _packed_trx = reader.read_bytes()?;
-            Ok(())
-        }
-        tag => Err(CodecError::InvalidVariantTag {
-            kind: "TransactionReceiptTrx",
-            tag,
-        }),
+impl FcEncode for SignedBlock {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        let Some(txs) = self.transactions.as_ref() else {
+            return Err(CodecError::InvalidValue {
+                reason: "cannot fc_encode SignedBlock without full transaction receipts",
+            });
+        };
+        self.header.fc_encode(writer)?;
+        txs.fc_encode(writer)?;
+        self.block_extensions.fc_encode(writer)
     }
 }
 
 impl FcDecode for SignedBlock {
     fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
         let header = SignedBlockHeader::fc_decode(reader)?;
-        let tx_count = reader.read_varuint32()?;
-        if (tx_count as usize) > antelope_primitives::MAX_NUM_ARRAY_ELEMENTS {
-            return Err(CodecError::ArrayTooLarge {
-                len: tx_count as usize,
-            });
-        }
-        for _ in 0..tx_count {
-            skip_transaction_receipt(reader)?;
-        }
+        let transactions = Vec::<TransactionReceipt>::fc_decode(reader)?;
+        let transaction_count =
+            u32::try_from(transactions.len()).map_err(|_| CodecError::ArrayTooLarge {
+                len: transactions.len(),
+            })?;
         let block_extensions = Vec::<Extension>::fc_decode(reader)?;
         Ok(Self {
             header,
-            transaction_count: tx_count,
+            transaction_count,
+            transactions: Some(transactions),
             block_extensions,
         })
     }

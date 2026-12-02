@@ -13,6 +13,7 @@ pub mod codec;
 pub mod name;
 pub mod spec;
 pub mod time;
+pub mod transaction;
 
 pub use bitset::DynamicBitset;
 pub use block::{
@@ -26,9 +27,17 @@ pub use block::{
 };
 pub use checksum::{Checksum256, ChecksumError};
 pub use codec::{
-    CodecError, FcBytes, FcDecode, FcEncode, FcReader, FcWriter, MAX_NUM_ARRAY_ELEMENTS,
-    MAX_SIZE_OF_BYTE_ARRAYS, VarInt32, VarUint32,
+    CodecError, FcBytes, FcDecode, FcEncode, FcRawString, FcReader, FcWriter,
+    MAX_NUM_ARRAY_ELEMENTS, MAX_SIZE_OF_BYTE_ARRAYS, VarInt32, VarUint32,
 };
 pub use name::{Name, NameError};
 pub use spec::{ChainSpec, ForkExtensions, IdentitySpec, NetworkSpec, SpecError};
 pub use time::{BlockSlot, TimeError, TimingSpec};
+pub use transaction::{
+    Action, ActionReceipt, CompressionType, FINALITY_LEAF_VERSION_MAJOR,
+    FINALITY_LEAF_VERSION_MINOR, FIXED_NET_OVERHEAD_OF_PACKED_TRX, FinalityLeafNode,
+    IncrementalMerkleTree, MAX_DECOMPRESSED_TRX_BYTES, PackedTransaction, PermissionLevel,
+    SavannaValidState, SignedBlock, SignedTransaction, Transaction, TransactionHeader,
+    TransactionReceipt, TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus,
+    savanna_merkle_root,
+};

@@ -144,7 +144,7 @@ pub struct FinalizerSafetyInfo {
 /// Error returned by a [`SafetyStore`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SafetyStoreError {
-    /// Persistence rejected a regression in `last_vote` or `lock` timestamps.
+    /// Persistence rejected a regression or same-slot equivocation in `last_vote` or `lock`.
     #[error("safety monotonicity violation: {detail}")]
     MonotonicityViolation {
         /// Diagnostic description of the attempted regression.
@@ -156,6 +156,12 @@ pub enum SafetyStoreError {
     /// Safety file version is newer than this binary understands.
     #[error("unsupported safety file version {0}")]
     UnsupportedVersion(u64),
+    /// Host platform cannot guarantee crash-safe parent-directory `fsync` durability
+    /// (e.g. Windows without explicit [`FileSafetyStore::open_without_dir_sync_for_dev`]).
+    #[error(
+        "unsupported safety store durability on this platform (parent-directory fsync unavailable)"
+    )]
+    UnsupportedDurability,
     /// Underlying filesystem or durability (`fsync`) error.
     #[error("safety store durability error: {0}")]
     Io(String),
@@ -188,13 +194,15 @@ fn validate_monotonicity(
     prev: &FinalizerSafetyInfo,
     next: &FinalizerSafetyInfo,
 ) -> Result<(), SafetyStoreError> {
+    // Spring `finalizer.cpp:11`: `res.monotony_check = fsi.last_vote.empty() || bsp->timestamp() > fsi.last_vote.timestamp;`
+    // Rejecting `<=` prevents double-voting/equivocation at the same slot with a competing block_id.
     match (&prev.last_vote, &next.last_vote) {
-        (Some(prev_vote), Some(next_vote)) if next_vote.timestamp < prev_vote.timestamp => {
+        (Some(prev_vote), Some(next_vote)) if next_vote.timestamp <= prev_vote.timestamp => {
             return Err(SafetyStoreError::MonotonicityViolation {
                 detail: format!(
-                    "last_vote timestamp regressed from {} to {}",
-                    prev_vote.timestamp.as_u32(),
-                    next_vote.timestamp.as_u32()
+                    "last_vote timestamp {} must strictly exceed previous vote timestamp {}",
+                    next_vote.timestamp.as_u32(),
+                    prev_vote.timestamp.as_u32()
                 ),
             });
         }
@@ -209,6 +217,8 @@ fn validate_monotonicity(
         _ => {}
     }
 
+    // Spring `finalizer.cpp:90-92`: lock advances strictly when `latest_qc_block_timestamp > fsi.lock.timestamp`,
+    // or remains unchanged on the exact same block. Never allow regression or a conflicting block at the same slot.
     match (&prev.lock, &next.lock) {
         (Some(prev_lock), Some(next_lock)) if next_lock.timestamp < prev_lock.timestamp => {
             return Err(SafetyStoreError::MonotonicityViolation {
@@ -216,6 +226,19 @@ fn validate_monotonicity(
                     "lock timestamp regressed from {} to {}",
                     prev_lock.timestamp.as_u32(),
                     next_lock.timestamp.as_u32()
+                ),
+            });
+        }
+        (Some(prev_lock), Some(next_lock))
+            if next_lock.timestamp == prev_lock.timestamp
+                && next_lock.block_id != prev_lock.block_id =>
+        {
+            return Err(SafetyStoreError::MonotonicityViolation {
+                detail: format!(
+                    "lock at slot {} switched from {} to conflicting block {}",
+                    prev_lock.timestamp.as_u32(),
+                    prev_lock.block_id,
+                    next_lock.block_id
                 ),
             });
         }
@@ -285,36 +308,83 @@ pub struct FileSafetyStore {
     path: PathBuf,
     records: BTreeMap<BlsPublicKey, FinalizerSafetyInfo>,
     persist_count: u64,
+    allow_missing_dir_sync: bool,
+    existed_on_open: bool,
 }
 
 impl FileSafetyStore {
     /// Opens an existing `safety.dat` file (validating magic, version, and IEEE CRC-32)
-    /// or initializes an empty store bound to `path` if the file does not yet exist.
+    /// or initializes an empty store bound to `path` if the file does not yet exist (`NotFound`).
+    ///
+    /// Unreadable files (`PermissionDenied`, directories, I/O errors) fail honestly instead of
+    /// masquerading as a missing file. Production persistence enforces parent-directory `fsync`
+    /// and returns [`SafetyStoreError::UnsupportedDurability`] on non-Unix platforms unless
+    /// [`FileSafetyStore::open_without_dir_sync_for_dev`] is explicitly opted into.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, SafetyStoreError> {
-        let path = path.into();
+        Self::open_inner(path.into(), false, false)
+    }
+
+    /// Opens an existing `safety.dat` file, returning [`SafetyStoreError::Io`] if the file is
+    /// missing, unreadable, or truncated, and [`SafetyStoreError::CorruptedChecksum`] on CRC mismatch.
+    pub fn open_existing(path: impl Into<PathBuf>) -> Result<Self, SafetyStoreError> {
+        Self::open_inner(path.into(), false, true)
+    }
+
+    /// Explicit development/testing opt-in constructor that permits `persist_before_vote`
+    /// on non-Unix platforms (e.g. Windows) where POSIX parent-directory `fsync` is unavailable.
+    ///
+    /// MUST NOT be used by production finalizers.
+    pub fn open_without_dir_sync_for_dev(
+        path: impl Into<PathBuf>,
+    ) -> Result<Self, SafetyStoreError> {
+        Self::open_inner(path.into(), true, false)
+    }
+
+    fn open_inner(
+        path: PathBuf,
+        allow_missing_dir_sync: bool,
+        require_existing: bool,
+    ) -> Result<Self, SafetyStoreError> {
+        #[cfg(not(unix))]
+        if !allow_missing_dir_sync {
+            return Err(SafetyStoreError::UnsupportedDurability);
+        }
+
         if path.as_os_str().is_empty() {
             return Err(SafetyStoreError::Io(
                 "safety file path cannot be empty".into(),
             ));
         }
 
-        if !path.exists() {
-            return Ok(Self {
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let records = decode_safety_file(&bytes)?;
+                Ok(Self {
+                    path,
+                    records,
+                    persist_count: 0,
+                    allow_missing_dir_sync,
+                    existed_on_open: true,
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_existing => Ok(Self {
                 path,
                 records: BTreeMap::new(),
                 persist_count: 0,
-            });
+                allow_missing_dir_sync,
+                existed_on_open: false,
+            }),
+            Err(e) => Err(SafetyStoreError::Io(format!(
+                "failed to read safety file '{}': {e}",
+                path.display()
+            ))),
         }
+    }
 
-        let bytes = fs::read(&path)
-            .map_err(|e| SafetyStoreError::Io(format!("failed to read safety file: {e}")))?;
-        let records = decode_safety_file(&bytes)?;
-
-        Ok(Self {
-            path,
-            records,
-            persist_count: 0,
-        })
+    /// Returns `true` iff `safety.dat` already existed on disk and passed validation when opened.
+    #[must_use]
+    pub const fn existed_on_open(&self) -> bool {
+        self.existed_on_open
     }
 
     /// Returns the filesystem path managed by this store.
@@ -336,6 +406,13 @@ impl FileSafetyStore {
     }
 
     fn write_atomic(&self, payload: &[u8]) -> Result<(), SafetyStoreError> {
+        // Fail BEFORE touching disk on platforms that lack crash-safe parent-directory fsync
+        // unless the caller explicitly opted in via `open_without_dir_sync_for_dev`.
+        #[cfg(not(unix))]
+        if !self.allow_missing_dir_sync {
+            return Err(SafetyStoreError::UnsupportedDurability);
+        }
+
         let parent = self
             .path
             .parent()
@@ -376,7 +453,7 @@ impl FileSafetyStore {
                 SafetyStoreError::Io(format!("failed to atomically rename safety file: {e}"))
             })?;
 
-            sync_parent_dir(parent)?;
+            sync_parent_dir(parent, self.allow_missing_dir_sync)?;
             Ok(())
         })();
 
@@ -417,7 +494,7 @@ impl SafetyStore for FileSafetyStore {
 }
 
 #[cfg(unix)]
-fn sync_parent_dir(dir: &Path) -> Result<(), SafetyStoreError> {
+fn sync_parent_dir(dir: &Path, _allow_missing_dir_sync: bool) -> Result<(), SafetyStoreError> {
     let handle = File::open(dir)
         .map_err(|e| SafetyStoreError::Io(format!("failed to open parent directory: {e}")))?;
     handle
@@ -426,11 +503,12 @@ fn sync_parent_dir(dir: &Path) -> Result<(), SafetyStoreError> {
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_dir: &Path) -> Result<(), SafetyStoreError> {
-    // Windows NTFS does not allow opening a directory handle with standard File::open
-    // for FlushFileBuffers; File::sync_all() on the temp file prior to MoveFileExW
-    // ensures data durability on Windows hosts.
-    Ok(())
+fn sync_parent_dir(_dir: &Path, allow_missing_dir_sync: bool) -> Result<(), SafetyStoreError> {
+    if allow_missing_dir_sync {
+        Ok(())
+    } else {
+        Err(SafetyStoreError::UnsupportedDurability)
+    }
 }
 
 /// Computes standard IEEE 802.3 CRC-32 (polynomial `0xEDB8_8320`), matching Boost `crc_32_type`
@@ -637,10 +715,15 @@ mod tests {
         assert_eq!(crc32_ieee(b""), 0x0000_0000);
     }
 
+    fn sample_bls_key(seed: u8) -> BlsPublicKey {
+        let sk = [seed.max(1); 32];
+        antelope_crypto::bls_public_key_from_secret(&sk).expect("valid bls pk")
+    }
+
     #[test]
     fn safety_store_enforces_monotonicity() {
         let mut store = InMemorySafetyStore::new();
-        let key = BlsPublicKey([0x11u8; 96]);
+        let key = sample_bls_key(1);
 
         let initial = FinalizerSafetyInfo {
             last_vote: Some(sample_ref(10, 100)),
@@ -662,6 +745,19 @@ mod tests {
             store.persist_before_vote(&key, &regressed),
             Err(SafetyStoreError::MonotonicityViolation { .. })
         ));
+
+        // Same-slot equivocation with a different block_id MUST also be rejected (`finalizer.cpp:11`).
+        let mut alt_ref = sample_ref(10, 100);
+        alt_ref.block_id.0[31] ^= 0xff;
+        let same_slot_equiv = FinalizerSafetyInfo {
+            last_vote: Some(alt_ref),
+            lock: Some(sample_ref(9, 99)),
+            other_branch_latest_time: BlockSlot::ZERO,
+        };
+        assert!(matches!(
+            store.persist_before_vote(&key, &same_slot_equiv),
+            Err(SafetyStoreError::MonotonicityViolation { .. })
+        ));
         assert_eq!(store.persist_count(), 1);
     }
 
@@ -669,8 +765,8 @@ mod tests {
     fn file_safety_store_round_trip_and_reload() {
         let dir = temp_test_dir("roundtrip");
         let path = dir.join("safety.dat");
-        let key_a = BlsPublicKey([0x21u8; 96]);
-        let key_b = BlsPublicKey([0x42u8; 96]);
+        let key_a = sample_bls_key(2);
+        let key_b = sample_bls_key(3);
 
         let info_a1 = FinalizerSafetyInfo {
             last_vote: Some(sample_ref(100, 500)),
@@ -689,7 +785,9 @@ mod tests {
         };
 
         {
-            let mut store = FileSafetyStore::open(&path).expect("open fresh store");
+            let mut store =
+                FileSafetyStore::open_without_dir_sync_for_dev(&path).expect("open fresh store");
+            assert!(!store.existed_on_open());
             assert_eq!(store.load(&key_a).expect("empty load"), None);
             store
                 .persist_before_vote(&key_a, &info_a1)
@@ -712,7 +810,8 @@ mod tests {
         assert_eq!(entries[0], "safety.dat");
 
         // Reopen from disk and verify exact state persisted.
-        let reopened = FileSafetyStore::open(&path).expect("reopen");
+        let reopened = FileSafetyStore::open_without_dir_sync_for_dev(&path).expect("reopen");
+        assert!(reopened.existed_on_open());
         assert_eq!(reopened.load(&key_a).expect("load a"), Some(info_a2));
         assert_eq!(reopened.load(&key_b).expect("load b"), Some(info_b));
 
@@ -723,14 +822,14 @@ mod tests {
     fn file_safety_store_rejects_regression_without_mutating_disk() {
         let dir = temp_test_dir("monotonic");
         let path = dir.join("safety.dat");
-        let key = BlsPublicKey([0x55u8; 96]);
+        let key = sample_bls_key(4);
 
         let good = FinalizerSafetyInfo {
             last_vote: Some(sample_ref(20, 200)),
             lock: Some(sample_ref(18, 198)),
             other_branch_latest_time: BlockSlot::ZERO,
         };
-        let mut store = FileSafetyStore::open(&path).expect("open");
+        let mut store = FileSafetyStore::open_without_dir_sync_for_dev(&path).expect("open");
         store.persist_before_vote(&key, &good).expect("persist");
         let disk_before = fs::read(&path).expect("read before");
 
@@ -763,14 +862,14 @@ mod tests {
     fn file_safety_store_detects_corrupted_checksum_truncation_and_future_version() {
         let dir = temp_test_dir("corrupt");
         let path = dir.join("safety.dat");
-        let key = BlsPublicKey([0x77u8; 96]);
+        let key = sample_bls_key(5);
 
         let info = FinalizerSafetyInfo {
             last_vote: Some(sample_ref(50, 1000)),
             lock: Some(sample_ref(49, 999)),
             other_branch_latest_time: BlockSlot::ZERO,
         };
-        let mut store = FileSafetyStore::open(&path).expect("open");
+        let mut store = FileSafetyStore::open_without_dir_sync_for_dev(&path).expect("open");
         store.persist_before_vote(&key, &info).expect("persist");
         let valid_bytes = fs::read(&path).expect("read valid");
 
@@ -779,14 +878,14 @@ mod tests {
         flipped[30] ^= 0x01;
         fs::write(&path, &flipped).expect("write flipped");
         assert_eq!(
-            FileSafetyStore::open(&path).unwrap_err(),
+            FileSafetyStore::open_without_dir_sync_for_dev(&path).unwrap_err(),
             SafetyStoreError::CorruptedChecksum
         );
 
         // 2. Truncated file fails cleanly.
         fs::write(&path, &valid_bytes[..20]).expect("write truncated");
         assert!(matches!(
-            FileSafetyStore::open(&path),
+            FileSafetyStore::open_without_dir_sync_for_dev(&path),
             Err(SafetyStoreError::Io(_))
         ));
 
@@ -795,7 +894,7 @@ mod tests {
         future[8..16].copy_from_slice(&2u64.to_le_bytes());
         fs::write(&path, &future).expect("write v2");
         assert_eq!(
-            FileSafetyStore::open(&path).unwrap_err(),
+            FileSafetyStore::open_without_dir_sync_for_dev(&path).unwrap_err(),
             SafetyStoreError::UnsupportedVersion(2)
         );
 
@@ -803,7 +902,8 @@ mod tests {
         fs::write(&path, &valid_bytes).expect("restore valid");
         fs::write(dir.join("safety.dat.tmp.99999.0"), b"torn-partial-write")
             .expect("write leftover tmp");
-        let recovered = FileSafetyStore::open(&path).expect("reopen ignores torn tmp");
+        let recovered =
+            FileSafetyStore::open_without_dir_sync_for_dev(&path).expect("reopen ignores torn tmp");
         assert_eq!(recovered.load(&key).expect("load"), Some(info));
 
         let _ = fs::remove_dir_all(&dir);

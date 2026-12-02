@@ -235,10 +235,21 @@ fn spring_bls_aggregation_pop_qc_and_subgroup_rejection() {
             .expect("wrong strong/weak partition")
     );
 
-    // 5. Reject point at infinity, off-curve, and wrong-subgroup inputs.
+    // 5. Match Spring Fork #11 (`bls_public_key.cpp`, `bls_signature.cpp`):
+    //    - Point at infinity (all zeros) is ACCEPTED on wire and `verify(0, msg, 0) == true`.
+    //    - Off-curve points are REJECTED.
+    //    - On-curve non-subgroup G1 point `(0, 2)` is ACCEPTED at decode/validation (no subgroup
+    //      check at unpack in Spring's `g1::fromAffineBytesLE`).
     let zero_pk = BlsPublicKey([0u8; 96]);
-    assert!(backend.validate_bls_public_key(&zero_pk).is_err());
-    assert!(bls_verify(&zero_pk, &MESSAGE_1, &BlsSignature([0u8; 192])).is_err());
+    assert!(
+        backend.validate_bls_public_key(&zero_pk).is_ok(),
+        "Spring accepts BLS G1 point at infinity (all zeros)"
+    );
+    assert!(
+        bls_verify(&zero_pk, &MESSAGE_1, &BlsSignature([0u8; 192]))
+            .expect("Spring bls_verify(0, msg, 0) does not error"),
+        "Spring bls12_381::verify(zero, msg, zero) returns true"
+    );
 
     let mut off_curve_pk = pk1;
     off_curve_pk.0[0] ^= 0x01;
@@ -248,14 +259,15 @@ fn spring_bls_aggregation_pop_qc_and_subgroup_rejection() {
     off_curve_sig.0[0] ^= 0x01;
     assert!(bls_validate_signature(&off_curve_sig).is_err());
 
-    // Non-torsion-free G1 point: x = 0 has y = 2 on E(Fp): y^2 = x^3 + 4 = 4, which has order dividing h_1 * r (NOT in G1 prime-order subgroup!).
+    // Non-torsion-free G1 point: x = 0 has y = 2 on E(Fp): y^2 = x^3 + 4 = 4 (on curve, cofactor torsion).
+    // Spring's `g1::fromAffineBytesLE` checks canonical field encoding + curve equation only (no subgroup check).
     let mut non_subgroup_g1 = [0u8; 96];
-    non_subgroup_g1[48] = 2; // x = 0 (LE), y = 2 (LE) -> 2^2 = 0^3 + 4 on curve, cofactor torsion!
+    non_subgroup_g1[48] = 2; // x = 0 (LE), y = 2 (LE) -> 2^2 = 0^3 + 4 on curve
     assert!(
         backend
             .validate_bls_public_key(&BlsPublicKey(non_subgroup_g1))
-            .is_err(),
-        "(0, 2) is on E1(Fp) but NOT in prime-order subgroup G1 and MUST be rejected"
+            .is_ok(),
+        "Spring accepts on-curve non-subgroup G1 (0, 2) without subgroup check at unpack"
     );
 
     // Non-empty aggregate over wrong message returns false.
@@ -455,7 +467,7 @@ fn spring_webauthn_test_suite_parity() {
         WireWebAuthnSignature {
             compact_signature: compact,
             auth_data: auth_data.to_vec(),
-            client_json: client_json.to_owned(),
+            client_json: client_json.as_bytes().to_vec(),
         }
         .to_fc_bytes()
         .expect("pack wa sig")
