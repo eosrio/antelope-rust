@@ -1,19 +1,23 @@
-//! Layer 5 CLI binary shell for `antelope-node`.
+//! Layer 5 CLI binary for `antelope-node` — node shell and Phase 1 Savanna P2P light client.
 //!
-//! All chain specs, snapshot paths, and data directories are provided strictly via
-//! CLI flags (or environment variables); zero environment-specific paths, hostnames,
-//! or IP addresses are compiled into the binary.
+//! All chain specs, snapshot paths, peer endpoints, RPC URLs, and data directories are
+//! provided strictly via CLI flags (or environment variables); zero environment-specific
+//! paths, hostnames, or IP addresses are compiled into the binary.
 
 use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Duration;
 
 use antelope_chain::ProtocolFeature;
 use antelope_finality::QuorumThresholds;
-use antelope_primitives::ChainSpec;
+use antelope_node::light_client::{self, LightClientConfig};
+use antelope_node::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
+use antelope_primitives::{ChainSpec, Checksum256};
 use antelope_snapshot::SnapshotVersion;
 use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
-/// Operating mode for `antelope-node`.
+/// Operating mode for top-level legacy scaffold invocations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum NodeMode {
     /// Offline snapshot-forward block-log / SHiP replay verification.
@@ -24,6 +28,65 @@ pub enum NodeMode {
     Validate,
 }
 
+/// Subcommands supported by `antelope-node`.
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Run the Phase 1 Savanna finality light client over Antelope P2P (or auxiliary HTTP RPC).
+    LightClient(LightClientArgs),
+}
+
+/// CLI arguments for `antelope-node light-client`.
+#[derive(Debug, Args)]
+pub struct LightClientArgs {
+    /// Path to a public chain specification TOML file (e.g. `specs/vaulta.toml`).
+    #[arg(long, value_name = "PATH")]
+    pub chain_spec: PathBuf,
+
+    /// Optional hex chain ID override (useful when reusing a timing-compatible chain spec on a public testnet).
+    #[arg(long, value_name = "HEX")]
+    pub chain_id: Option<String>,
+
+    /// Path to a local Spring v8 portable snapshot (`.bin`, `.bin.gz`, or `.bin.zst`) for bootstrap.
+    #[arg(long, value_name = "PATH")]
+    pub snapshot: Option<PathBuf>,
+
+    /// Optional public HTTP/HTTPS URL of a Spring v8 portable snapshot (streams only the leading 512 KiB bootstrap prefix).
+    #[arg(long, value_name = "URL")]
+    pub snapshot_url: Option<String>,
+
+    /// Public Antelope P2P peer endpoint (`HOST:PORT`, e.g. `peer.example.org:9876`).
+    #[arg(long, value_name = "HOST:PORT")]
+    pub peer: Option<String>,
+
+    /// Auxiliary public Antelope HTTP/HTTPS API endpoint (`https://...`) for catch-up/verification.
+    #[arg(long, value_name = "URL")]
+    pub rpc_url: Option<String>,
+
+    /// Optional maximum number of consecutive blocks to sync and verify before exiting.
+    #[arg(long, value_name = "N")]
+    pub max_blocks: Option<u64>,
+
+    /// Optional path to durable `safety.dat` state (`SB-04` atomic-fsync store).
+    #[arg(long, value_name = "PATH")]
+    pub safety_file: Option<PathBuf>,
+
+    /// Optional path to write a machine-readable JSON verification report.
+    #[arg(long, value_name = "PATH")]
+    pub json_report: Option<PathBuf>,
+
+    /// Per-socket operation timeout in seconds.
+    #[arg(long, default_value_t = 15)]
+    pub timeout_secs: u64,
+
+    /// Maximum accepted incoming P2P frame size in bytes (`SB-06`).
+    #[arg(long, default_value_t = DEFAULT_MAX_FRAME_BYTES)]
+    pub max_frame_bytes: usize,
+
+    /// Maximum consecutive blocks requested per `sync_request_message` batch.
+    #[arg(long, default_value_t = DEFAULT_SYNC_BATCH_SIZE)]
+    pub sync_batch_size: u32,
+}
+
 /// Command-line options for `antelope-node`.
 #[derive(Debug, Parser)]
 #[command(
@@ -32,9 +95,13 @@ pub enum NodeMode {
     about = "Antelope in Rust — independent second node implementation"
 )]
 pub struct Cli {
+    /// Optional subcommand (`light-client`).
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+
     /// Path to a public chain specification TOML file (e.g. `specs/vaulta.toml`).
     #[arg(long, value_name = "PATH")]
-    pub chain_spec: PathBuf,
+    pub chain_spec: Option<PathBuf>,
 
     /// Optional path to a Spring v8 portable snapshot for snapshot-forward bootstrap.
     #[arg(long, value_name = "PATH")]
@@ -42,7 +109,7 @@ pub struct Cli {
 
     /// Directory for local node state, WAL, and durable `safety.dat` storage.
     #[arg(long, value_name = "PATH", env = "ANTELOPE_DATA_DIR")]
-    pub data_dir: PathBuf,
+    pub data_dir: Option<PathBuf>,
 
     /// Node operating mode.
     #[arg(long, value_enum, default_value_t = NodeMode::Validate)]
@@ -53,13 +120,46 @@ pub struct Cli {
     pub validate_only: bool,
 }
 
-fn run(cli: Cli) -> Result<()> {
-    let spec = ChainSpec::from_toml_file(&cli.chain_spec).with_context(|| {
+async fn run_light_client(args: LightClientArgs) -> Result<()> {
+    let spec = ChainSpec::from_toml_file(&args.chain_spec).with_context(|| {
         format!(
             "failed to load chain spec from {}",
-            cli.chain_spec.display()
+            args.chain_spec.display()
         )
     })?;
+    let chain_id = match &args.chain_id {
+        Some(hex_id) => Checksum256::from_str(hex_id)
+            .with_context(|| format!("invalid --chain-id hex '{hex_id}'"))?,
+        None => spec.network.chain_id,
+    };
+
+    let cfg = LightClientConfig {
+        spec,
+        chain_id,
+        snapshot_path: args.snapshot,
+        snapshot_url: args.snapshot_url,
+        peer: args.peer,
+        rpc_url: args.rpc_url,
+        max_blocks: args.max_blocks,
+        safety_file: args.safety_file,
+        json_report: args.json_report,
+        timeout: Duration::from_secs(args.timeout_secs),
+        max_frame_bytes: args.max_frame_bytes,
+        sync_batch_size: args.sync_batch_size,
+    };
+
+    let _report = light_client::run(cfg).await?;
+    Ok(())
+}
+
+fn run_scaffold(cli: Cli) -> Result<()> {
+    let chain_spec = cli
+        .chain_spec
+        .ok_or_else(|| anyhow::anyhow!("--chain-spec <PATH> is required"))?;
+    let data_dir = cli.data_dir.unwrap_or_else(|| PathBuf::from("node-data"));
+
+    let spec = ChainSpec::from_toml_file(&chain_spec)
+        .with_context(|| format!("failed to load chain spec from {}", chain_spec.display()))?;
 
     let bft_reference = QuorumThresholds::standard_bft(21)
         .context("failed to compute reference 21-finalizer BFT quorum thresholds")?;
@@ -69,7 +169,7 @@ fn run(cli: Cli) -> Result<()> {
         chain_id = %spec.network.chain_id,
         block_interval_ms = spec.timing.block_interval_ms,
         blocks_per_round = spec.timing.blocks_per_round,
-        data_dir = %cli.data_dir.display(),
+        data_dir = %data_dir.display(),
         mode = ?cli.mode,
         "loaded antelope-node configuration"
     );
@@ -101,16 +201,20 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     println!(
-        "antelope-node: scaffold ready (mode={:?}, data_dir={}); Phase 1/2 runtime engines not yet attached",
+        "antelope-node: scaffold ready (mode={:?}, data_dir={}); use `antelope-node light-client` for Phase 1 P2P verification",
         cli.mode,
-        cli.data_dir.display()
+        data_dir.display()
     );
     Ok(())
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
-    run(cli)
+    match cli.command {
+        Some(Commands::LightClient(args)) => run_light_client(args).await,
+        None => run_scaffold(cli),
+    }
 }
 
 #[cfg(test)]
@@ -133,11 +237,45 @@ mod tests {
         ])
         .expect("valid CLI flags");
 
-        assert_eq!(cli.chain_spec, PathBuf::from("specs/vaulta.toml"));
+        assert!(cli.command.is_none());
+        assert_eq!(cli.chain_spec, Some(PathBuf::from("specs/vaulta.toml")));
         assert_eq!(cli.snapshot, Some(PathBuf::from("bootstrap.bin")));
-        assert_eq!(cli.data_dir, PathBuf::from("node-data"));
+        assert_eq!(cli.data_dir, Some(PathBuf::from("node-data")));
         assert_eq!(cli.mode, NodeMode::Replay);
         assert!(cli.validate_only);
+    }
+
+    #[test]
+    fn parses_light_client_subcommand_flags() {
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "light-client",
+            "--chain-spec",
+            "specs/vaulta.toml",
+            "--snapshot",
+            "snap.bin.zst",
+            "--peer",
+            "peer.example.org:9876",
+            "--max-blocks",
+            "50",
+            "--safety-file",
+            "safety.dat",
+            "--json-report",
+            "report.json",
+        ])
+        .expect("valid light-client flags");
+
+        match cli.command {
+            Some(Commands::LightClient(args)) => {
+                assert_eq!(args.chain_spec, PathBuf::from("specs/vaulta.toml"));
+                assert_eq!(args.snapshot, Some(PathBuf::from("snap.bin.zst")));
+                assert_eq!(args.peer.as_deref(), Some("peer.example.org:9876"));
+                assert_eq!(args.max_blocks, Some(50));
+                assert_eq!(args.safety_file, Some(PathBuf::from("safety.dat")));
+                assert_eq!(args.json_report, Some(PathBuf::from("report.json")));
+            }
+            None => panic!("expected LightClient subcommand"),
+        }
     }
 
     #[test]
@@ -152,13 +290,14 @@ mod tests {
         for rel in ["specs/vaulta.toml", "specs/alcor-testnet.toml"] {
             let spec_path = workspace_root.join(rel);
             let cli = Cli {
-                chain_spec: spec_path,
+                command: None,
+                chain_spec: Some(spec_path),
                 snapshot: None,
-                data_dir: PathBuf::from("unused-validate-only"),
+                data_dir: Some(PathBuf::from("unused-validate-only")),
                 mode: NodeMode::LightClient,
                 validate_only: true,
             };
-            run(cli).expect("spec should validate cleanly");
+            run_scaffold(cli).expect("spec should validate cleanly");
         }
     }
 }
