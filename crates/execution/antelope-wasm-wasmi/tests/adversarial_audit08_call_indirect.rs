@@ -327,17 +327,19 @@ fn run_action(
         .expect("engine.execute must not return EngineError")
 }
 
-fn assert_trapped_indirect_mismatch(outcome: &ExecutionOutcome, label: &str) {
-    assert!(
-        matches!(
-            outcome,
-            ExecutionOutcome::Trapped(
-                TrapKind::IndirectCallTypeMismatch
-                    | TrapKind::Unreachable
-                    | TrapKind::UndefinedTableElement
-            )
-        ),
-        "{label}: expected indirect call trap (IndirectCallTypeMismatch/Unreachable/UndefinedTableElement), got {outcome:?}"
+fn assert_trapped_type_mismatch(outcome: &ExecutionOutcome, label: &str) {
+    assert_eq!(
+        outcome,
+        &ExecutionOutcome::Trapped(TrapKind::IndirectCallTypeMismatch),
+        "{label}: expected strictly TrapKind::IndirectCallTypeMismatch, got {outcome:?}"
+    );
+}
+
+fn assert_trapped_undefined_element(outcome: &ExecutionOutcome, label: &str) {
+    assert_eq!(
+        outcome,
+        &ExecutionOutcome::Trapped(TrapKind::UndefinedTableElement),
+        "{label}: expected strictly TrapKind::UndefinedTableElement, got {outcome:?}"
     );
 }
 
@@ -569,33 +571,36 @@ fn audit08_fork2_high_arity_call_indirect_1000_vs_999_traps_and_exact_1000_succe
         "matching 1000 x i32 call_indirect must pass all spilled parameters accurately"
     );
 
-    // 2. Audit #08 PoC: 999 x i32 call_indirect targeting a 1,000 x i32 function MUST TRAP!
+    // 2. Audit #08 PoC: 999 x i32 call_indirect targeting a 1,000 x i32 function MUST TRAP
+    //    with `TrapKind::IndirectCallTypeMismatch`!
     let mut host_999 = RecordingHost::new(n("alice"));
     let out_999 = run_action(&engine, &prepared, "badone", &mut host_999);
-    assert_trapped_indirect_mismatch(&out_999, "1000 x i32 invoked as 999 x i32");
+    assert_trapped_type_mismatch(&out_999, "1000 x i32 invoked as 999 x i32");
     assert!(host_999.recorded_values.is_empty());
 
-    // 3. 1,001 x i32 call_indirect targeting a 1,000 x i32 function MUST TRAP!
+    // 3. 1,001 x i32 call_indirect targeting a 1,000 x i32 function MUST TRAP
+    //    with `TrapKind::IndirectCallTypeMismatch`!
     let mut host_1001 = RecordingHost::new(n("alice"));
     let out_1001 = run_action(&engine, &prepared, "badtwo", &mut host_1001);
-    assert_trapped_indirect_mismatch(&out_1001, "1000 x i32 invoked as 1001 x i32");
+    assert_trapped_type_mismatch(&out_1001, "1000 x i32 invoked as 1001 x i32");
     assert!(host_1001.recorded_values.is_empty());
 
-    // 4. 1,000 x i64 call_indirect targeting a 1,000 x i32 function MUST TRAP!
+    // 4. 1,000 x i64 call_indirect targeting a 1,000 x i32 function MUST TRAP
+    //    with `TrapKind::IndirectCallTypeMismatch`!
     let mut host_i64 = RecordingHost::new(n("alice"));
     let out_i64 = run_action(&engine, &prepared, "badthree", &mut host_i64);
-    assert_trapped_indirect_mismatch(&out_i64, "1000 x i32 invoked as 1000 x i64");
+    assert_trapped_type_mismatch(&out_i64, "1000 x i32 invoked as 1000 x i64");
     assert!(host_i64.recorded_values.is_empty());
 
-    // 5. Uninitialized table slot MUST TRAP!
+    // 5. Uninitialized table slot MUST TRAP with `TrapKind::UndefinedTableElement`!
     let mut host_uninit = RecordingHost::new(n("alice"));
     let out_uninit = run_action(&engine, &prepared, "uninit", &mut host_uninit);
-    assert_trapped_indirect_mismatch(&out_uninit, "uninitialized table slot");
+    assert_trapped_undefined_element(&out_uninit, "uninitialized table slot");
 
-    // 6. Out-of-bounds table slot MUST TRAP!
+    // 6. Out-of-bounds table slot MUST TRAP with `TrapKind::UndefinedTableElement`!
     let mut host_oob = RecordingHost::new(n("alice"));
     let out_oob = run_action(&engine, &prepared, "oob", &mut host_oob);
-    assert_trapped_indirect_mismatch(&out_oob, "out-of-bounds table slot");
+    assert_trapped_undefined_element(&out_oob, "out-of-bounds table slot");
 }
 
 // =============================================================================
@@ -754,12 +759,12 @@ fn audit08_fork2_overlapping_elem_segments_last_segment_wins_and_traps_old_type(
         (ExecutionOutcome::Completed, vec![1111])
     );
     let (out, vals) = call_slot(0, "tb");
-    assert_trapped_indirect_mismatch(&out, "slot 0 (fn_a) as tb");
+    assert_trapped_type_mismatch(&out, "slot 0 (fn_a) as tb");
     assert!(vals.is_empty());
 
     // Slot 1 = fn_b (type 3: 1001 x i32 -> 2222, OVERWROTE fn_a!)
     let (out, vals) = call_slot(1, "ta");
-    assert_trapped_indirect_mismatch(&out, "slot 1 overwritten by fn_b invoked as old ta");
+    assert_trapped_type_mismatch(&out, "slot 1 overwritten by fn_b invoked as old ta");
     assert!(vals.is_empty());
     assert_eq!(
         call_slot(1, "tb"),
@@ -768,18 +773,18 @@ fn audit08_fork2_overlapping_elem_segments_last_segment_wins_and_traps_old_type(
 
     // Slot 2 = fn_c (type 2: 1000 x i32 -> 3333, OVERWROTE fn_b!)
     let (out, vals) = call_slot(2, "tb");
-    assert_trapped_indirect_mismatch(&out, "slot 2 overwritten by fn_c invoked as old tb");
+    assert_trapped_type_mismatch(&out, "slot 2 overwritten by fn_c invoked as old tb");
     assert!(vals.is_empty());
     assert_eq!(
         call_slot(2, "ta"),
         (ExecutionOutcome::Completed, vec![3333])
     );
 
-    // Slot 3 = uninitialized -> traps under both types!
+    // Slot 3 = uninitialized -> traps under both types with `UndefinedTableElement`!
     let (out, _) = call_slot(3, "ta");
-    assert_trapped_indirect_mismatch(&out, "slot 3 uninit as ta");
+    assert_trapped_undefined_element(&out, "slot 3 uninit as ta");
     let (out, _) = call_slot(3, "tb");
-    assert_trapped_indirect_mismatch(&out, "slot 3 uninit as tb");
+    assert_trapped_undefined_element(&out, "slot 3 uninit as tb");
 }
 
 // =============================================================================

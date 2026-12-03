@@ -36,10 +36,10 @@ use crate::controller::{BlockApplyOutcome, ChainController, ChainError, HeadStat
 use crate::features::{FeatureSet, ProtocolFeature};
 use crate::host_adapter::{ApplyActionParams, ApplyHostBackend, state_wasm_config_to_frontend};
 use crate::native::{NativeActionCtx, dispatch_native_action_for_spec};
-use crate::ship::{BlockFinalityData, ShipBlockDeltas, build_ship_block_deltas};
+use crate::ship::{BlockFinalityData, ShipBlockDeltas, build_ship_block_deltas_ordered};
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
-    add_transaction_resource_usage, apply_protocol_feature_activations,
+    add_transaction_resource_usage, apply_protocol_feature_activations_checked,
     process_block_resource_usage, record_input_transaction, update_producers_authority,
     validate_referenced_accounts, validate_transaction_cpu_net_limits,
     validate_transaction_expiration, validate_transaction_tapos, verify_account_ram_usage,
@@ -186,15 +186,39 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             .map(|g| state_wasm_config_to_frontend(&g.wasm_configuration))
             .unwrap_or(WasmConfig::SPRING_DEFAULT);
 
-        let mut features = FeatureSet::all_savanna_active(header_state.block_num());
-        for &digest in header_state.activated_protocol_features() {
-            features.activate_digest(digest);
-        }
-        if let Some(ps) = state.get_protocol_state()? {
-            for f in &ps.activated_protocol_features {
-                features.activate_digest(Checksum256::from_bytes(f.feature_digest));
+        let ps_opt = state.get_protocol_state()?;
+        let has_explicit_activations = !header_state.activated_protocol_features().is_empty()
+            || ps_opt
+                .as_ref()
+                .is_some_and(|ps| !ps.activated_protocol_features.is_empty());
+
+        let mut features = if has_explicit_activations {
+            let mut fs = FeatureSet::empty();
+            if let Some(ps) = &ps_opt {
+                for f in &ps.activated_protocol_features {
+                    fs.activate_digest_at(
+                        Checksum256::from_bytes(f.feature_digest),
+                        f.activation_block_num,
+                    );
+                }
             }
-        }
+            for &digest in header_state.activated_protocol_features() {
+                fs.activate_digest_at(digest, header_state.block_num());
+            }
+            fs
+        } else {
+            let mut fs = FeatureSet::all_savanna_active(header_state.block_num());
+            if let Some(ps) = &ps_opt {
+                for raw in &ps.preactivated_protocol_features {
+                    if let Some(builtin) =
+                        ProtocolFeature::from_default_digest(&Checksum256::from_bytes(*raw))
+                    {
+                        fs.deactivate(builtin);
+                    }
+                }
+            }
+            fs
+        };
         for custom in &spec.extensions.custom_features {
             features.enable_custom_feature(custom.clone());
         }
@@ -223,6 +247,18 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     #[must_use]
     pub const fn chain_id(&self) -> Checksum256 {
         self.chain_id
+    }
+
+    /// Returns a shared reference to the active [`FeatureSet`].
+    #[must_use]
+    pub const fn features(&self) -> &FeatureSet {
+        &self.features
+    }
+
+    /// Returns a mutable reference to the active [`FeatureSet`] (e.g., to configure subjective
+    /// feature restrictions or custom fork feature specifications).
+    pub fn features_mut(&mut self) -> &mut FeatureSet {
+        &mut self.features
     }
 
     /// Returns a shared reference to the underlying 25-table [`ChainState`].
@@ -342,12 +378,44 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         reject_wallet_block_signatures(block_num, &block)?;
         let _tx_mroot = verify_block_transaction_mroot(&block)?;
 
-        // 2. Verify Savanna block header, producer ECDSA sigs, BLS12-381 QC, & policy transitions.
-        let applied = self.header_state.apply_block_header(
-            &block.signed_header,
-            &block.block_extensions,
-            &self.spec.timing,
-        )?;
+        let pending_slot = block.signed_header.header.timestamp;
+        let pending_block_time_us = self
+            .spec
+            .timing
+            .slot_to_timestamp_us(pending_slot)
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("slot_to_timestamp_us conversion failed: {e}"),
+            })?;
+
+        let state_activated: BTreeSet<Checksum256> = self
+            .state
+            .get_protocol_state()?
+            .map(|ps| {
+                ps.activated_protocol_features
+                    .iter()
+                    .map(|f| Checksum256::from_bytes(f.feature_digest))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // 2. Verify Savanna block header, producer ECDSA sigs, BLS12-381 QC, protocol feature
+        //    activations (`controller.cpp:3692-3742, 4295-4304`), & policy transitions.
+        let features_ref = &self.features;
+        let applied = self
+            .header_state
+            .apply_block_header_with_feature_validator(
+                &block.signed_header,
+                &block.block_extensions,
+                &self.spec.timing,
+                |_slot, cur_activated, new_features| {
+                    let mut combined = cur_activated.clone();
+                    combined.extend(&state_activated);
+                    features_ref
+                        .validate_header_activations(pending_block_time_us, &combined, new_features)
+                        .map_err(|e| e.to_string())
+                },
+            )?;
         let prev_lib = self.header_state.last_final_block_num();
         let prev_block_id = self.header_state.block_id();
         let prev_header = self.header_state.header().clone();
@@ -364,16 +432,6 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             claim_is_genesis,
             claim_bn,
         )?;
-
-        let pending_slot = block.signed_header.header.timestamp;
-        let pending_block_time_us = self
-            .spec
-            .timing
-            .slot_to_timestamp_us(pending_slot)
-            .map_err(|e| ChainError::ValidationFailed {
-                block_num,
-                reason: format!("slot_to_timestamp_us conversion failed: {e}"),
-            })?;
 
         let header_exts = block
             .signed_header
@@ -392,7 +450,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         let mut next_features = self.features.clone();
         for &digest in &new_feature_activations {
-            next_features.activate_digest(digest);
+            next_features.activate_digest_at(digest, block_num);
         }
 
         let active_producers = applied
@@ -416,7 +474,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         // 4. Open Level 1 RAII `BlockSession` (auto-rolls back on any error!).
         let mut blk = self.state.open_block_session()?;
-        apply_protocol_feature_activations(&mut blk, &new_feature_activations, block_num)?;
+        apply_protocol_feature_activations_checked(
+            &mut blk,
+            &self.features,
+            &new_feature_activations,
+            block_num,
+        )?;
 
         let mut block_action_receipt_digests: Vec<Checksum256> = Vec::new();
         let mut total_actions_executed = 0u32;
@@ -581,10 +644,11 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let validation_mroot = next_valid.validation_tree.root();
 
         // 10. Record TaPoS `block_summary_object` (`controller.cpp:3491`), build exact Spring
-        //     19-table SHiP deltas from pre/post block diffs, and commit block (notifying `sink`).
+        //     19-table SHiP deltas from chronologically ordered block diffs (`undo_index.hpp:768, 852`),
+        //     and commit block (notifying `sink`).
         blk.record_block_summary(block_num, *applied.block_id.as_bytes())?;
-        let diffs = blk.uncommitted_table_diffs()?;
-        let ship_deltas = build_ship_block_deltas(block_num, applied.block_id, &diffs)?;
+        let diffs = blk.uncommitted_table_diffs_ordered()?;
+        let ship_deltas = build_ship_block_deltas_ordered(block_num, applied.block_id, &diffs)?;
         let write_set = match sink {
             Some(delta_sink) => {
                 blk.commit_block_with_sink(block_num, applied.block_id, delta_sink)?

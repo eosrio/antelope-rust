@@ -79,12 +79,35 @@ const INITIAL_UNDO_JOURNAL_CAP: usize = 256;
 /// Initial pre-allocated capacity for the reusable per-block dirty-key buffer.
 const INITIAL_DIRTY_ENTRIES_CAP: usize = 256;
 
+/// Single uncommitted chainbase table diff carrying exact chronological first-modification
+/// and removal sequence numbers matching Spring `chainbase::undo_index` `on_modify` /
+/// `on_remove` `push_front` LIFO ordering (`undo_index.hpp:768, 852`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderedTableDiff {
+    /// Target chainbase table.
+    pub table: ChainbaseTable,
+    /// Canonical primary/domain key bytes.
+    pub key: Vec<u8>,
+    /// Pre-block serialized row bytes (`None` if created in this block).
+    pub pre_value: Option<Vec<u8>>,
+    /// Post-block serialized row bytes (`None` if deleted in this block).
+    pub post_value: Option<Vec<u8>>,
+    /// Monotonic block-local sequence number of the first modification to this key
+    /// (descending `first_modify_seq` reproduces Spring `_old_values` LIFO order).
+    pub first_modify_seq: Option<u64>,
+    /// Monotonic block-local sequence number of the removal of this key
+    /// (descending `remove_seq` reproduces Spring `_removed_values` LIFO order).
+    pub remove_seq: Option<u64>,
+}
+
 /// Single flat undo journal record capturing the prior overlay entry before one mutation.
 #[derive(Debug, Clone)]
 struct UndoEntry {
     slot: StorageSlot,
     key: Vec<u8>,
     prev_overlay: Option<OverlayEntry>,
+    prev_first_modify_seq: Option<u64>,
+    prev_remove_seq: Option<u64>,
 }
 
 /// Watermark marking one nested undo session frame inside `undo_journal` and `dirty_entries`.
@@ -95,12 +118,15 @@ struct UndoFrameMark {
     dirty_start: usize,
 }
 
-/// Per-block unique dirty key entry recording the pre-block `live_overlay` entry.
+/// Per-block unique dirty key entry recording the pre-block `live_overlay` entry and
+/// chronological first-modification / removal sequence numbers.
 #[derive(Debug, Clone)]
 struct DirtyEntry {
     slot: StorageSlot,
     key: Vec<u8>,
     prev_at_start: Option<OverlayEntry>,
+    first_modify_seq: Option<u64>,
+    remove_seq: Option<u64>,
 }
 
 /// Complete 25-table Antelope state store combining:
@@ -118,6 +144,7 @@ pub struct ChainState<B: FinalizedBackend> {
     dirty_entries: Vec<DirtyEntry>,
     dirty_index: [HashMap<Vec<u8>, usize>; NUM_STORAGE_SLOTS],
     dirty_slot_mask: u64,
+    dirty_op_seq: u64,
     pub(crate) reversible: ReversibleOverlay,
     pub(crate) committed_lib: u32,
     capture_last_write_set: bool,
@@ -216,6 +243,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             dirty_entries: Vec::with_capacity(INITIAL_DIRTY_ENTRIES_CAP),
             dirty_index: std::array::from_fn(|_| HashMap::new()),
             dirty_slot_mask: 0,
+            dirty_op_seq: 0,
             reversible: ReversibleOverlay::new(limits),
             committed_lib: 0,
             capture_last_write_set: false,
@@ -271,6 +299,12 @@ impl<B: FinalizedBackend> ChainState<B> {
             .stats()
             .current_ram_bytes
             .saturating_add(self.live_overlay_bytes)
+    }
+
+    /// Returns the active WAL spillover file path once opened, if any.
+    #[must_use]
+    pub fn wal_path(&self) -> Option<&Path> {
+        self.reversible.wal_path()
     }
 
     /// Returns current reversible overlay RAM (including `live_overlay_bytes`) and WAL spillover statistics.
@@ -348,6 +382,40 @@ impl<B: FinalizedBackend> ChainState<B> {
         Ok(diffs)
     }
 
+    /// Returns uncommitted chainbase table diffs enriched with exact block-local
+    /// `first_modify_seq` and `remove_seq` sequence numbers so Layer 4 SHiP emission can
+    /// reproduce Spring `chainbase::undo_index` LIFO ordering (`undo_index.hpp:768, 852`),
+    /// skipping no-op mutations (`pre == post`).
+    pub fn uncommitted_table_diffs_ordered(&self) -> Result<Vec<OrderedTableDiff>, StateError> {
+        let mut diffs = Vec::with_capacity(self.dirty_entries.len());
+        for entry in &self.dirty_entries {
+            let Some(table) = entry.slot.as_chainbase_table() else {
+                continue;
+            };
+            let pre_value = match &entry.prev_at_start {
+                Some(ov) => ov.value.clone(),
+                None => self.backend.get(entry.slot, &entry.key)?,
+            };
+            let post_value = match self.live_overlay[entry.slot as usize].get(&entry.key) {
+                Some(ov) => ov.value.clone(),
+                None => self.backend.get(entry.slot, &entry.key)?,
+            };
+            if pre_value == post_value {
+                continue;
+            }
+            diffs.push(OrderedTableDiff {
+                table,
+                key: entry.key.clone(),
+                pre_value,
+                post_value,
+                first_modify_seq: entry.first_modify_seq,
+                remove_seq: entry.remove_seq,
+            });
+        }
+        diffs.sort_unstable_by(|a, b| a.table.cmp(&b.table).then_with(|| a.key.cmp(&b.key)));
+        Ok(diffs)
+    }
+
     /// Returns the [`UndoLevel`] of the innermost active undo session, if any.
     #[must_use]
     pub fn active_undo_level(&self) -> Option<UndoLevel> {
@@ -402,6 +470,13 @@ impl<B: FinalizedBackend> ChainState<B> {
             return Err(StateError::NoActiveUndoSession);
         };
         for rec in self.undo_journal.drain(mark.journal_start..).rev() {
+            if let Some(&dirty_idx) = self.dirty_index[rec.slot as usize].get(&rec.key)
+                && dirty_idx < mark.dirty_start
+            {
+                let d = &mut self.dirty_entries[dirty_idx];
+                d.first_modify_seq = rec.prev_first_modify_seq;
+                d.remove_seq = rec.prev_remove_seq;
+            }
             match rec.prev_overlay {
                 Some(prev) => {
                     overlay_insert_tracked(
@@ -477,6 +552,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         }
         self.dirty_slot_mask = 0;
         self.dirty_entries.clear();
+        self.dirty_op_seq = 0;
     }
 
     /// Promotes all uncommitted squashed mutations from the current block into
@@ -599,6 +675,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     slot,
                     key,
                     prev_at_start,
+                    ..
                 } in self.dirty_entries.drain(..)
                 {
                     match prev_at_start {
@@ -714,9 +791,15 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// Finalizes all reversible blocks with `block_num <= lib_block_num` into the persistent
     /// backend, compacts the live overlay, and invokes `hook` for each finalized block.
     ///
-    /// Strictly atomic and retryable: reversible and WAL records are peeked without draining;
-    /// `committed_lib`, `live_overlay` compaction, and reversible/WAL pruning happen **only**
-    /// after both durable `backend.apply_batch` and `StateCommitmentHook` succeed.
+    /// Strictly atomic, crash-durable, and retryable:
+    /// 1. Peeks hot + WAL reversible blocks without draining.
+    /// 2. Invokes `StateCommitmentHook` **strictly BEFORE** mutating the durable backend,
+    ///    so a hook failure leaves the backend completely untouched (allowing either clean
+    ///    retry or `pop_reversible_block()` with zero leaked backend writes).
+    /// 3. Commits to `backend.apply_batch` with explicit `Some(DurabilityMode::Durable)`
+    ///    (forcing `fsync` / `redb::Durability::Immediate` even when opened in `Deferred` mode).
+    /// 4. Prunes reversible/WAL metadata (resetting WAL before popping metadata), then
+    ///    compacts `live_overlay` and advances `committed_lib`.
     pub fn commit_irreversible_with_hook(
         &mut self,
         lib_block_num: u32,
@@ -731,16 +814,8 @@ impl<B: FinalizedBackend> ChainState<B> {
             return Ok(Vec::new());
         }
 
-        let total_ops: usize = blocks.iter().map(|b| b.forward_ops.len()).sum();
-        let mut combined_ops = Vec::with_capacity(total_ops);
-        for blk in &blocks {
-            combined_ops.extend(blk.forward_ops.iter().cloned());
-        }
-        // Step 1: Durable finalized backend commit (no reversible/WAL records drained yet).
-        self.backend.apply_batch(&combined_ops, None)?;
-
-        // Step 2: Run optional commitment hook across all newly finalized blocks BEFORE
-        // advancing `committed_lib`, compacting `live_overlay`, or pruning reversible/WAL state.
+        // Step 1: Run optional commitment hook across all newly finalized blocks STRICTLY BEFORE
+        // touching the durable backend, so a hook failure never pollutes persistent storage.
         let mut commitments = Vec::with_capacity(blocks.len());
         if let Some(h) = hook {
             for blk in &blocks {
@@ -773,8 +848,20 @@ impl<B: FinalizedBackend> ChainState<B> {
             }
         }
 
-        // Step 3: Both backend commit and commitment hook succeeded — now atomically compact
-        // `live_overlay`, advance `committed_lib`, and prune reversible/WAL records.
+        // Step 2: Crash-durable finalized backend commit (forcing `DurabilityMode::Durable`
+        // so finalized LIB writes are fsynced before reversible/WAL recovery records drop).
+        let total_ops: usize = blocks.iter().map(|b| b.forward_ops.len()).sum();
+        let mut combined_ops = Vec::with_capacity(total_ops);
+        for blk in &blocks {
+            combined_ops.extend(blk.forward_ops.iter().cloned());
+        }
+        self.backend
+            .apply_batch(&combined_ops, Some(DurabilityMode::Durable))?;
+
+        // Step 3: Prune reversible/WAL metadata (resets WAL before popping metadata), then
+        // compact `live_overlay` and advance `committed_lib`.
+        self.reversible
+            .commit_finalized_counts(spilled_count, hot_count)?;
         for blk in &blocks {
             for op in &blk.forward_ops {
                 let (slot, key) = match op {
@@ -800,8 +887,6 @@ impl<B: FinalizedBackend> ChainState<B> {
         if lib_block_num > self.committed_lib {
             self.committed_lib = lib_block_num;
         }
-        self.reversible
-            .commit_finalized_counts(spilled_count, hot_count)?;
         Ok(commitments)
     }
 
@@ -836,7 +921,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             key.clone(),
             new_entry,
         );
-        self.record_mutation(slot, key, prev);
+        self.record_mutation(slot, key, prev, false);
         Ok(())
     }
 
@@ -860,41 +945,75 @@ impl<B: FinalizedBackend> ChainState<B> {
             key_vec.clone(),
             tombstone,
         );
-        self.record_mutation(slot, key_vec, prev);
+        self.record_mutation(slot, key_vec, prev, true);
         Ok(true)
     }
 
-    fn record_mutation(&mut self, slot: StorageSlot, key: Vec<u8>, prev: Option<OverlayEntry>) {
+    fn record_mutation(
+        &mut self,
+        slot: StorageSlot,
+        key: Vec<u8>,
+        prev: Option<OverlayEntry>,
+        is_delete: bool,
+    ) {
+        self.dirty_op_seq = self.dirty_op_seq.wrapping_add(1);
+        let seq = self.dirty_op_seq;
         let slot_idx = slot as usize;
-        if !self.dirty_index[slot_idx].contains_key(key.as_slice()) {
-            let entry_idx = self.dirty_entries.len();
-            self.dirty_index[slot_idx].insert(key.clone(), entry_idx);
-            self.dirty_slot_mask |= 1u64 << slot_idx;
-            if self.undo_frames.is_empty() {
-                self.dirty_entries.push(DirtyEntry {
-                    slot,
-                    key,
-                    prev_at_start: prev,
-                });
+
+        if let Some(&entry_idx) = self.dirty_index[slot_idx].get(key.as_slice()) {
+            let entry = &mut self.dirty_entries[entry_idx];
+            let prev_first_modify_seq = entry.first_modify_seq;
+            let prev_remove_seq = entry.remove_seq;
+            if is_delete {
+                entry.remove_seq = Some(seq);
             } else {
-                self.dirty_entries.push(DirtyEntry {
-                    slot,
-                    key: key.clone(),
-                    prev_at_start: prev.clone(),
-                });
+                if entry.first_modify_seq.is_none() {
+                    entry.first_modify_seq = Some(seq);
+                }
+                entry.remove_seq = None;
+            }
+            if !self.undo_frames.is_empty() {
                 self.undo_journal.push(UndoEntry {
                     slot,
                     key,
                     prev_overlay: prev,
+                    prev_first_modify_seq,
+                    prev_remove_seq,
                 });
             }
             return;
         }
-        if !self.undo_frames.is_empty() {
+
+        let entry_idx = self.dirty_entries.len();
+        self.dirty_index[slot_idx].insert(key.clone(), entry_idx);
+        self.dirty_slot_mask |= 1u64 << slot_idx;
+        let (first_modify_seq, remove_seq) = if is_delete {
+            (None, Some(seq))
+        } else {
+            (Some(seq), None)
+        };
+        if self.undo_frames.is_empty() {
+            self.dirty_entries.push(DirtyEntry {
+                slot,
+                key,
+                prev_at_start: prev,
+                first_modify_seq,
+                remove_seq,
+            });
+        } else {
+            self.dirty_entries.push(DirtyEntry {
+                slot,
+                key: key.clone(),
+                prev_at_start: prev.clone(),
+                first_modify_seq,
+                remove_seq,
+            });
             self.undo_journal.push(UndoEntry {
                 slot,
                 key,
                 prev_overlay: prev,
+                prev_first_modify_seq: None,
+                prev_remove_seq: None,
             });
         }
     }
@@ -3948,5 +4067,295 @@ mod tests {
         assert!(state.total_unfinalized_ram_bytes() <= 2 * 1024);
         state.commit_irreversible(1).unwrap();
         assert_eq!(state.live_overlay_bytes(), 0);
+    }
+
+    #[test]
+    fn hook_failure_leaves_backend_untouched_so_pop_reversible_block_leaks_nothing() {
+        struct AlwaysFailHook;
+        impl StateCommitmentHook for AlwaysFailHook {
+            fn on_irreversible_write_set(
+                &mut self,
+                _ws: &BlockWriteSet,
+            ) -> Result<Option<Checksum256>, StateError> {
+                Err(StateError::Backend(
+                    "hook rejected finalized write set".to_owned(),
+                ))
+            }
+        }
+
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put_slot(
+                StorageSlot::Account,
+                b"audit-key".to_vec(),
+                b"block-one".to_vec(),
+            )
+            .unwrap();
+            blk.commit_block(1, Checksum256::from([1u8; 32])).unwrap();
+        }
+        assert_eq!(state.reversible_block_count(), 1);
+
+        let mut hook = AlwaysFailHook;
+        let err = state
+            .commit_irreversible_with_hook(1, Some(&mut hook))
+            .unwrap_err();
+        assert!(matches!(err, StateError::Backend(_)));
+
+        // Persistent backend MUST remain completely untouched!
+        assert_eq!(
+            state
+                .backend()
+                .get(StorageSlot::Account, b"audit-key")
+                .unwrap(),
+            None
+        );
+        assert_eq!(state.committed_lib_block_num(), 0);
+        assert_eq!(state.reversible_block_count(), 1);
+
+        // Popping the reversible block MUST revert all state cleanly with zero ghost writes!
+        let popped = state.pop_reversible_block().unwrap();
+        assert_eq!(popped, Some((1, Checksum256::from([1u8; 32]))));
+        assert_eq!(state.reversible_block_count(), 0);
+        assert_eq!(
+            state.get_slot(StorageSlot::Account, b"audit-key").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn redb_deferred_commit_irreversible_persists_durably_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "antelope_state_redb_durability_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.redb");
+
+        {
+            let mut state = ChainState::open_redb(
+                &db_path,
+                DurabilityMode::Deferred,
+                ReversibleLimits::default(),
+            )
+            .unwrap();
+            let mut blk = state.open_block_session().unwrap();
+            blk.put_slot(
+                StorageSlot::Account,
+                b"durable-lib-key".to_vec(),
+                b"finalized-val".to_vec(),
+            )
+            .unwrap();
+            blk.commit_block(1, Checksum256::from([9u8; 32])).unwrap();
+            state.commit_irreversible(1).unwrap();
+            assert_eq!(state.committed_lib_block_num(), 1);
+            assert_eq!(state.reversible_block_count(), 0);
+        }
+
+        // Reopen fresh RedbBackend and verify finalized write is durably present.
+        let reopened = RedbBackend::open_or_create(&db_path, DurabilityMode::Deferred).unwrap();
+        assert_eq!(
+            reopened
+                .get(StorageSlot::Account, b"durable-lib-key")
+                .unwrap(),
+            Some(b"finalized-val".to_vec())
+        );
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uncommitted_table_diffs_ordered_tracks_lifo_first_modify_and_remove_across_inner_undo() {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        // Seed pre-existing rows PK 10, 20, 30, 40 in finalized block 1.
+        {
+            let mut blk = state.open_block_session().unwrap();
+            for pk in [10u64, 20, 30, 40] {
+                blk.put(ChainbaseTable::Account, &encode_u64_key(pk), b"v0")
+                    .unwrap();
+            }
+            blk.commit_block(1, Checksum256::from([1u8; 32])).unwrap();
+            state.commit_irreversible(1).unwrap();
+        }
+
+        // Block 2: test first_modify_seq, repeat-modify stability, remove_seq, and inner undo!
+        let mut blk2 = state.open_block_session().unwrap();
+        // Modify PK 10 first, then PK 20, then modify PK 10 AGAIN -> PK 10 keeps earlier seq!
+        blk2.put(ChainbaseTable::Account, &encode_u64_key(10), b"v1")
+            .unwrap();
+        blk2.put(ChainbaseTable::Account, &encode_u64_key(20), b"v1")
+            .unwrap();
+        blk2.put(ChainbaseTable::Account, &encode_u64_key(10), b"v2")
+            .unwrap();
+        // Remove PK 30 first, then PK 40 -> PK 40 has higher remove_seq (LIFO emits 40 then 30).
+        assert!(
+            blk2.delete(ChainbaseTable::Account, &encode_u64_key(30))
+                .unwrap()
+        );
+        assert!(
+            blk2.delete(ChainbaseTable::Account, &encode_u64_key(40))
+                .unwrap()
+        );
+
+        // Inner failed tx modifies PK 10 and deletes PK 20, then rolls back -> MUST restore seqs!
+        blk2.start_session(UndoLevel::Transaction);
+        blk2.put(ChainbaseTable::Account, &encode_u64_key(10), b"rolled_back")
+            .unwrap();
+        assert!(
+            blk2.delete(ChainbaseTable::Account, &encode_u64_key(20))
+                .unwrap()
+        );
+        blk2.put(ChainbaseTable::Account, &encode_u64_key(99), b"ghost")
+            .unwrap();
+        blk2.undo_session().unwrap();
+
+        let diffs = blk2.uncommitted_table_diffs_ordered().unwrap();
+        assert_eq!(diffs.len(), 4);
+        let d10 = diffs.iter().find(|d| d.key == encode_u64_key(10)).unwrap();
+        let d20 = diffs.iter().find(|d| d.key == encode_u64_key(20)).unwrap();
+        let d30 = diffs.iter().find(|d| d.key == encode_u64_key(30)).unwrap();
+        let d40 = diffs.iter().find(|d| d.key == encode_u64_key(40)).unwrap();
+
+        assert_eq!(d10.post_value.as_deref(), Some(b"v2".as_slice()));
+        assert_eq!(d20.post_value.as_deref(), Some(b"v1".as_slice()));
+        assert!(d10.first_modify_seq < d20.first_modify_seq);
+        assert_eq!(d10.remove_seq, None);
+        assert_eq!(d20.remove_seq, None);
+
+        assert_eq!(d30.post_value, None);
+        assert_eq!(d40.post_value, None);
+        assert!(d30.remove_seq < d40.remove_seq);
+    }
+
+    #[test]
+    fn wal_reset_failure_preserves_metadata_and_short_write_truncates_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "antelope_state_wal_atomic_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let limits = ReversibleLimits {
+            max_resident_bytes: 512,
+            max_in_memory_blocks: 1,
+            wal_spill_dir: Some(dir.clone()),
+            shared_finality_refs: true,
+        };
+        let mut state = ChainState::new_in_memory(limits);
+
+        // Push block 1 and block 2 -> block 1 spills to WAL, block 2 stays hot.
+        for bn in 1..=2u32 {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(
+                ChainbaseTable::Account,
+                &encode_u64_key(u64::from(bn)),
+                &[bn as u8; 64],
+            )
+            .unwrap();
+            blk.commit_block(bn, Checksum256::from([bn as u8; 32]))
+                .unwrap();
+        }
+        assert_eq!(state.spillover_stats().blocks_spilled_to_wal, 1);
+        let wal_path = state.wal_path().expect("WAL path must exist").to_path_buf();
+        let wal_len_after_blk1 = std::fs::metadata(&wal_path).unwrap().len();
+        assert!(wal_len_after_blk1 > 0);
+
+        // Pop hot block 2 so only spilled block 1 remains in WAL.
+        assert_eq!(
+            state.pop_reversible_block().unwrap(),
+            Some((2, Checksum256::from([2u8; 32])))
+        );
+        assert_eq!(state.spillover_stats().blocks_spilled_to_wal, 1);
+
+        // Make WAL read-only so reset_wal_file fails during pop_reversible_block(1)!
+        let mut ro = std::fs::metadata(&wal_path).unwrap().permissions();
+        ro.set_readonly(true);
+        std::fs::set_permissions(&wal_path, ro).unwrap();
+
+        let err = state.pop_reversible_block().unwrap_err();
+        assert!(matches!(err, StateError::Backend(_)));
+        // Spilled block 1 metadata & live overlay MUST remain completely intact!
+        assert_eq!(state.spillover_stats().blocks_spilled_to_wal, 1);
+        assert_eq!(state.reversible_block_count(), 1);
+        assert_eq!(
+            state
+                .get(ChainbaseTable::Account, &encode_u64_key(1))
+                .unwrap(),
+            Some(vec![1u8; 64])
+        );
+
+        // Clear read-only and retry -> pop_reversible_block succeeds and resets WAL to 0!
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut rw = std::fs::metadata(&wal_path).unwrap().permissions();
+            rw.set_readonly(false);
+            std::fs::set_permissions(&wal_path, rw).unwrap();
+        }
+        assert_eq!(
+            state.pop_reversible_block().unwrap(),
+            Some((1, Checksum256::from([1u8; 32])))
+        );
+        assert_eq!(state.reversible_block_count(), 0);
+        assert_eq!(
+            state
+                .get(ChainbaseTable::Account, &encode_u64_key(1))
+                .unwrap(),
+            None
+        );
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
+
+        // Also verify `ensure_wal_open` preserves spilled frames and truncates dirty tail bytes!
+        for bn in 1..=2u32 {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(
+                ChainbaseTable::Account,
+                &encode_u64_key(u64::from(bn)),
+                &[bn as u8; 64],
+            )
+            .unwrap();
+            blk.commit_block(bn, Checksum256::from([bn as u8; 32]))
+                .unwrap();
+        }
+        let clean_len = state.spillover_stats().wal_bytes_on_disk;
+        // Simulate partial/dirty tail bytes appended beyond `clean_len` + failed write recovery.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .unwrap();
+            f.write_all(b"PARTIAL_SHORT_WRITE_GARBAGE").unwrap();
+        }
+        assert!(std::fs::metadata(&wal_path).unwrap().len() > clean_len);
+        state.reversible.recover_wal_after_failed_write(clean_len);
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), clean_len);
+
+        // Next spill (block 3 pushes block 2 to WAL) + finalize all 3 succeeds cleanly!
+        {
+            let mut blk3 = state.open_block_session().unwrap();
+            blk3.put(ChainbaseTable::Account, &encode_u64_key(3), &[3u8; 64])
+                .unwrap();
+            blk3.commit_block(3, Checksum256::from([3u8; 32])).unwrap();
+        }
+        state.commit_irreversible(3).unwrap();
+        assert_eq!(state.reversible_block_count(), 0);
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
+        assert_eq!(
+            state
+                .get(ChainbaseTable::Account, &encode_u64_key(2))
+                .unwrap(),
+            Some(vec![2u8; 64])
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

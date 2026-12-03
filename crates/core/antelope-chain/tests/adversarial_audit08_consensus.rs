@@ -29,11 +29,18 @@
 //! 8. **Fork #8 (Alcor `ED` vs `EM` Authority Validation):** Alcor `ED` accepts
 //!    non-canonical & small-order 32-byte keys in `newaccount` / `updateauth`,
 //!    while `EM` still rejects off-curve points (and non-Alcor rejects `ED`).
-//! 9. **SHiP 3-Phase Row Ordering:** Multi-row mixed create/update/delete block
-//!    emits `modified -> removed -> created` (`create_deltas.cpp:117-130`).
+//! 9. **SHiP 3-Phase & LIFO Row Ordering:** Multi-row mixed create/update/delete
+//!    block emits `modified (LIFO by first modification) -> removed (LIFO by removal)
+//!    -> created (ascending ID/PK order)` (`create_deltas.cpp:117-130`,
+//!    `undo_index.hpp:755-774,843-856`).
 //! 10. **Safety #3 (`mod_exp` Speculative Guards):** Rejects `exp > max(base, mod)`
 //!     and `5*ceil_log2(exp) + 8*ceil_log2(max) > 106` when `is_speculative_block == true`,
 //!     and executes them cleanly with exact results when `is_speculative_block == false`.
+//! 11. **Block-Header `protocol_feature_activation` Validation (`controller.cpp:3273-3333,3692-3754,4293-4304`):**
+//!     Rejects unrecognized, already-activated, unpreactivated (when required),
+//!     out-of-order dependency, and missing/partial preactivated digests in signed
+//!     block headers; accepts valid dependency order and clears
+//!     `protocol_state_object.preactivated_protocol_features` upon activation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
@@ -62,17 +69,18 @@ use antelope_primitives::{
     Action, BlockExtension, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot,
     ChainSpec, Checksum256, CompressionType, DynamicBitset, FinalityExtension, ForkExtensions,
     HeaderExtension, IdentitySpec, KeyWeight, Name, NetworkSpec, PackedTransaction,
-    PermissionLevel, ProducerAuthority, ProducerAuthoritySchedule, ProposerPolicy, Qc, QcClaim,
-    QcSig, QuorumCertificateExtension, SignedBlock, SignedBlockHeader, SignedTransaction,
-    TimingSpec, Transaction, TransactionHeader, TransactionReceipt, TransactionReceiptHeader,
-    TransactionReceiptTrx, TransactionStatus, VarUint32, WireBlsPublicKey, WireBlsSignature,
-    WirePublicKey, WireSignature, WireWebAuthnPublicKey, WireWebAuthnSignature,
+    PermissionLevel, ProducerAuthority, ProducerAuthoritySchedule, ProposerPolicy,
+    ProtocolFeatureActivation, Qc, QcClaim, QcSig, QuorumCertificateExtension, SignedBlock,
+    SignedBlockHeader, SignedTransaction, TimingSpec, Transaction, TransactionHeader,
+    TransactionReceipt, TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus,
+    VarUint32, WireBlsPublicKey, WireBlsSignature, WirePublicKey, WireSignature,
+    WireWebAuthnPublicKey, WireWebAuthnSignature,
 };
 use antelope_state::types::{
-    AccountMetadataRow, AccountRow, BlockSummaryRow, ChainConfig, DynamicGlobalPropertyRow,
-    ElasticLimitParameters, GlobalPropertyRow, ProtocolStateRow, Ratio, ResourceLimitsConfigRow,
-    ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow, UsageAccumulator,
-    WasmConfig as StateWasmConfig,
+    AccountMetadataRow, AccountRow, ActivatedProtocolFeature, BlockSummaryRow, ChainConfig,
+    DynamicGlobalPropertyRow, ElasticLimitParameters, GlobalPropertyRow, ProtocolStateRow, Ratio,
+    ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow,
+    UsageAccumulator, WasmConfig as StateWasmConfig,
 };
 use antelope_state::{
     ChainState, MemBackend, ReversibleLimits, SINGLETON_KEY, SnapshotInput, StorageSlot,
@@ -467,6 +475,13 @@ struct ChainHarness {
 }
 
 fn build_harness_with_spec(spec: ChainSpec) -> ChainHarness {
+    build_harness_with_spec_and_features(spec, &[])
+}
+
+fn build_harness_with_spec_and_features(
+    spec: ChainSpec,
+    initial_features: &[ProtocolFeature],
+) -> ChainHarness {
     let chain_id = spec.network.chain_id;
     let (producer_sk, producer_pk) = make_k1_keypair(0x11);
     let (alice_sk, alice_pk) = make_k1_keypair(0x22);
@@ -533,10 +548,14 @@ fn build_harness_with_spec(spec: ChainSpec) -> ChainHarness {
     };
     let genesis_id = genesis_header.block_id().unwrap();
     let core = FinalityCore::create_for_genesis_block(genesis_id, genesis_slot);
+    let initial_feature_set: BTreeSet<Checksum256> = initial_features
+        .iter()
+        .map(|f| f.default_digest())
+        .collect();
     let bootstrap = SavannaBootstrapState {
         block_id: genesis_id,
         header: genesis_header,
-        activated_protocol_features: BTreeSet::new(),
+        activated_protocol_features: initial_feature_set,
         core,
         active_finalizer_policy,
         active_proposer_policy,
@@ -579,9 +598,16 @@ fn build_harness_with_spec(spec: ChainSpec) -> ChainHarness {
             },
         })
         .unwrap();
+    let initial_pso_features: Vec<ActivatedProtocolFeature> = initial_features
+        .iter()
+        .map(|f| ActivatedProtocolFeature {
+            feature_digest: *f.default_digest().as_bytes(),
+            activation_block_num: 100,
+        })
+        .collect();
     state
         .put_protocol_state(&ProtocolStateRow {
-            activated_protocol_features: vec![],
+            activated_protocol_features: initial_pso_features,
             preactivated_protocol_features: vec![],
             whitelisted_intrinsics: vec![],
             num_supported_key_types: if spec.supports_key_type("ED") { 5 } else { 3 },
@@ -756,6 +782,14 @@ impl ChainHarness {
         &mut self,
         receipts: Vec<TransactionReceipt>,
     ) -> Result<antelope_chain::DetailedBlockOutcome, antelope_chain::ChainError> {
+        self.apply_block_with_receipts_and_activations(receipts, vec![])
+    }
+
+    fn apply_block_with_receipts_and_activations(
+        &mut self,
+        receipts: Vec<TransactionReceipt>,
+        activations: Vec<Checksum256>,
+    ) -> Result<antelope_chain::DetailedBlockOutcome, antelope_chain::ChainError> {
         let prev = self.controller.header_state();
         let next_slot = BlockSlot::new(prev.timestamp().as_u32() + 1);
         let prev_num = prev.block_num();
@@ -796,6 +830,29 @@ impl ChainHarness {
                 )
                 .unwrap_or(Checksum256::ZERO)
         };
+
+        // Header extensions MUST be in strictly ascending extension ID order:
+        // ID 0 (`ProtocolFeatureActivation`) before ID 2 (`Finality`).
+        let mut header_extensions = Vec::new();
+        if !activations.is_empty() {
+            header_extensions.push(
+                HeaderExtension::ProtocolFeatureActivation(ProtocolFeatureActivation {
+                    protocol_features: activations,
+                })
+                .to_extension()
+                .unwrap(),
+            );
+        }
+        header_extensions.push(
+            HeaderExtension::Finality(FinalityExtension {
+                qc_claim,
+                new_finalizer_policy_diff: None,
+                new_proposer_policy_diff: None,
+            })
+            .to_extension()
+            .unwrap(),
+        );
+
         let mut blk = SignedBlock {
             signed_header: SignedBlockHeader {
                 header: BlockHeader {
@@ -807,15 +864,7 @@ impl ChainHarness {
                     action_mroot,
                     schedule_version: PROPER_SVNN_SCHEDULE_VERSION,
                     new_producers: None,
-                    header_extensions: vec![
-                        HeaderExtension::Finality(FinalityExtension {
-                            qc_claim,
-                            new_finalizer_policy_diff: None,
-                            new_proposer_policy_diff: None,
-                        })
-                        .to_extension()
-                        .unwrap(),
-                    ],
+                    header_extensions,
                 },
                 producer_signature: WireSignature::K1([0u8; 65]),
             },
@@ -2115,14 +2164,14 @@ fn build_ship_3phase_contract() -> Vec<u8> {
     let tbl = n("rows").as_u64() as i64;
     let mut ops = Vec::new();
 
-    // "seed": store pk = 10, 20, 30 with "OLD!" (at offset 16)
+    // "seed": store pk = 10, 20, 30, 40 with "OLD!" (at offset 16)
     push_local_get(&mut ops, 2);
     push_i64_const(&mut ops, n("seed").as_u64() as i64);
     ops.push(0x51);
     ops.push(0x04);
     ops.push(0x40);
     {
-        for pk in [10i64, 20, 30] {
+        for pk in [10i64, 20, 30, 40] {
             push_local_get(&mut ops, 0);
             push_i64_const(&mut ops, tbl);
             push_local_get(&mut ops, 0);
@@ -2136,17 +2185,20 @@ fn build_ship_3phase_contract() -> Vec<u8> {
     }
     ops.push(0x0B);
 
-    // "mutate": in deliberately scrambled PK order:
-    //   - CREATE pk = 1 and pk = 5 (lowest PKs -> MUST still come LAST in Phase 3!)
-    //   - REMOVE pk = 10 and pk = 20 (middle PKs -> MUST come SECOND in Phase 2!)
-    //   - MODIFY pk = 30 (highest PK -> MUST come FIRST in Phase 1!)
+    // "mutate": verifies BOTH 3-phase ordering (`modified -> removed -> created`) AND exact
+    // Spring `chainbase::undo_index` LIFO ordering (`undo_index.hpp:755-774,843-856`):
+    //   1. CREATE pk = 1, then pk = 2 ("NEW!") — chronologically first, yet emitted LAST in Phase 3 (`1, 2`)
+    //   2. MODIFY pk = 10 ("MOD!"), then MODIFY pk = 20 ("MOD!"), then re-MODIFY pk = 10 ("MO2!")
+    //      -> Phase 1 MUST emit LIFO by FIRST modification: `20 ("MOD!"), 10 ("MO2!")`!
+    //   3. REMOVE pk = 30, then REMOVE pk = 40
+    //      -> Phase 2 MUST emit LIFO by removal: `40 ("OLD!"), 30 ("OLD!")`!
     push_local_get(&mut ops, 2);
     push_i64_const(&mut ops, n("mutate").as_u64() as i64);
     ops.push(0x51);
     ops.push(0x04);
     ops.push(0x40);
     {
-        for pk in [1i64, 5] {
+        for pk in [1i64, 2] {
             push_local_get(&mut ops, 0);
             push_i64_const(&mut ops, tbl);
             push_local_get(&mut ops, 0);
@@ -2156,6 +2208,39 @@ fn build_ship_3phase_contract() -> Vec<u8> {
             push_call(&mut ops, 0);
             ops.push(0x1A);
         }
+        // Modify pk = 10 ("MOD!"), then pk = 20 ("MOD!"), then re-modify pk = 10 ("MO2!")
+        for (pk, val_off) in [(10i64, 48i32), (20i64, 48i32), (10i64, 64i32)] {
+            push_local_get(&mut ops, 0);
+            push_local_get(&mut ops, 0);
+            push_i64_const(&mut ops, tbl);
+            push_i64_const(&mut ops, pk);
+            push_call(&mut ops, 1);
+            push_local_get(&mut ops, 0);
+            push_i32_const(&mut ops, val_off);
+            push_i32_const(&mut ops, 4);
+            push_call(&mut ops, 2);
+        }
+        // Remove pk = 30, then pk = 40
+        for pk in [30i64, 40] {
+            push_local_get(&mut ops, 0);
+            push_local_get(&mut ops, 0);
+            push_i64_const(&mut ops, tbl);
+            push_i64_const(&mut ops, pk);
+            push_call(&mut ops, 1);
+            push_call(&mut ops, 3);
+        }
+        ops.push(0x0F);
+    }
+    ops.push(0x0B);
+
+    // "remten": explicitly removes pk = 10 then pk = 20 (MUST emit LIFO: 20, 10)
+    // and creates pk = 100 then pk = 200 (MUST emit ascending: 100, 200).
+    push_local_get(&mut ops, 2);
+    push_i64_const(&mut ops, n("remten").as_u64() as i64);
+    ops.push(0x51);
+    ops.push(0x04);
+    ops.push(0x40);
+    {
         for pk in [10i64, 20] {
             push_local_get(&mut ops, 0);
             push_local_get(&mut ops, 0);
@@ -2164,16 +2249,17 @@ fn build_ship_3phase_contract() -> Vec<u8> {
             push_call(&mut ops, 1);
             push_call(&mut ops, 3);
         }
-        // Update pk = 30 to "MOD!" (at offset 48)
-        push_local_get(&mut ops, 0);
-        push_local_get(&mut ops, 0);
-        push_i64_const(&mut ops, tbl);
-        push_i64_const(&mut ops, 30);
-        push_call(&mut ops, 1);
-        push_local_get(&mut ops, 0);
-        push_i32_const(&mut ops, 48);
-        push_i32_const(&mut ops, 4);
-        push_call(&mut ops, 2);
+        for pk in [100i64, 200] {
+            push_local_get(&mut ops, 0);
+            push_i64_const(&mut ops, tbl);
+            push_local_get(&mut ops, 0);
+            push_i64_const(&mut ops, pk);
+            push_i32_const(&mut ops, 32); // "NEW!"
+            push_i32_const(&mut ops, 4);
+            push_call(&mut ops, 0);
+            ops.push(0x1A);
+        }
+        ops.push(0x0F);
     }
     ops.push(0x0B);
 
@@ -2183,10 +2269,11 @@ fn build_ship_3phase_contract() -> Vec<u8> {
     push_section(&mut wasm, SEC_CODE, &code_sec);
 
     let mut data_sec = Vec::new();
-    push_leb_u32(&mut data_sec, 3);
+    push_leb_u32(&mut data_sec, 4);
     push_data_segment(&mut data_sec, 16, b"OLD!");
     push_data_segment(&mut data_sec, 32, b"NEW!");
     push_data_segment(&mut data_sec, 48, b"MOD!");
+    push_data_segment(&mut data_sec, 64, b"MO2!");
     push_section(&mut wasm, SEC_DATA, &data_sec);
 
     wasm
@@ -2202,7 +2289,7 @@ fn audit08_ship_three_phase_modified_removed_created_row_order() {
     };
     let wasm = build_ship_3phase_contract();
 
-    // Block 101: deploy contract and seed pk = 10, 20, 30.
+    // Block 101: deploy contract and seed pk = 10, 20, 30, 40.
     let rec101 = h.sign_receipt(
         h.make_trx(vec![
             mk_setcode_action(alice, &wasm, alice_active),
@@ -2218,7 +2305,29 @@ fn audit08_ship_three_phase_modified_removed_created_row_order() {
     h.apply_block_with_receipts(vec![rec101])
         .expect("Block 101 deploy + seed MUST succeed");
 
-    // Block 102: mixed create(1, 5), remove(10, 20), modify(30) in one block!
+    let decode_contract_rows =
+        |out: &antelope_chain::DetailedBlockOutcome| -> Vec<(bool, u64, Vec<u8>)> {
+            let contract_row = out
+                .ship_deltas
+                .tables
+                .iter()
+                .find(|t| t.name == "contract_row")
+                .expect("block must emit contract_row SHiP delta");
+            // `serialization.hpp:232-240`:
+            // ver(1) | code(8) | scope(8) | table(8) | pk(8) | payer(8) | len(1) | val(4)
+            contract_row
+                .rows
+                .iter()
+                .map(|r| {
+                    let pk = u64::from_le_bytes(r.data[25..33].try_into().unwrap());
+                    let val_len = r.data[41] as usize;
+                    let val = r.data[42..42 + val_len].to_vec();
+                    (r.present, pk, val)
+                })
+                .collect()
+        };
+
+    // Block 102: create(1, 2), modify(10, 20, 10 again), remove(30, 40) in one block!
     let rec102 = h.sign_receipt(
         h.make_trx(vec![Action {
             account: alice,
@@ -2232,40 +2341,45 @@ fn audit08_ship_three_phase_modified_removed_created_row_order() {
         .apply_block_with_receipts(vec![rec102])
         .expect("Block 102 mixed mutate MUST succeed");
 
-    let contract_row = out102
-        .ship_deltas
-        .tables
-        .iter()
-        .find(|t| t.name == "contract_row")
-        .expect("Block 102 must emit contract_row SHiP delta");
-
-    // Decode `(present, primary_key, value)` for every emitted `contract_row` entry
-    // (`serialization.hpp:232-240`: ver(1) | code(8) | scope(8) | table(8) | pk(8) | payer(8) | len(1) | val(4))
-    let decoded: Vec<(bool, u64, &[u8])> = contract_row
-        .rows
-        .iter()
-        .map(|r| {
-            let pk = u64::from_le_bytes(r.data[25..33].try_into().unwrap());
-            let val_len = r.data[41] as usize;
-            let val = &r.data[42..42 + val_len];
-            (r.present, pk, val)
-        })
-        .collect();
-
-    // Spring `create_deltas.cpp:117-130` strict 3-phase order:
-    //   Phase 1 (modified, present=true):  pk=30 ("MOD!")
-    //   Phase 2 (removed,  present=false): pk=10 ("OLD!"), pk=20 ("OLD!")
-    //   Phase 3 (created,  present=true):  pk=1  ("NEW!"), pk=5  ("NEW!")
+    // Spring `create_deltas.cpp:117-130` & `undo_index.hpp:755-774,843-856`:
+    //   Phase 1 (modified, LIFO by FIRST mod): pk=20 ("MOD!"), pk=10 ("MO2!")
+    //   Phase 2 (removed,  LIFO by removal):   pk=40 ("OLD!"), pk=30 ("OLD!")
+    //   Phase 3 (created,  ascending ID/PK):   pk=1  ("NEW!"), pk=2  ("NEW!")
     assert_eq!(
-        decoded,
+        decode_contract_rows(&out102),
         vec![
-            (true, 30, b"MOD!".as_slice()),
-            (false, 10, b"OLD!".as_slice()),
-            (false, 20, b"OLD!".as_slice()),
-            (true, 1, b"NEW!".as_slice()),
-            (true, 5, b"NEW!".as_slice()),
+            (true, 20, b"MOD!".to_vec()),
+            (true, 10, b"MO2!".to_vec()),
+            (false, 40, b"OLD!".to_vec()),
+            (false, 30, b"OLD!".to_vec()),
+            (true, 1, b"NEW!".to_vec()),
+            (true, 2, b"NEW!".to_vec()),
         ],
-        "SHiP rows MUST follow Spring 3-phase order: modified -> removed -> created"
+        "SHiP rows MUST follow Spring 3-phase + LIFO order (modified LIFO -> removed LIFO -> created ascending)"
+    );
+
+    // Block 103: explicitly remove pk=10 then pk=20 -> emits 20, 10; create pk=100 then pk=200 -> emits 100, 200!
+    let rec103 = h.sign_receipt(
+        h.make_trx(vec![Action {
+            account: alice,
+            name: n("remten"),
+            authorization: vec![alice_active],
+            data: vec![],
+        }]),
+        &[h.alice_sk],
+    );
+    let out103 = h
+        .apply_block_with_receipts(vec![rec103])
+        .expect("Block 103 remten MUST succeed");
+    assert_eq!(
+        decode_contract_rows(&out103),
+        vec![
+            (false, 20, b"MOD!".to_vec()),
+            (false, 10, b"MO2!".to_vec()),
+            (true, 100, b"NEW!".to_vec()),
+            (true, 200, b"NEW!".to_vec()),
+        ],
+        "removing pk=10 then pk=20 MUST emit LIFO (20, 10), and creating 100 then 200 MUST emit (100, 200)"
     );
 }
 
@@ -2407,4 +2521,320 @@ fn audit08_safety3_mod_exp_speculative_guards_vs_non_speculative_validation() {
         .expect("Safety #3: non-speculative bit_calc=107 MUST succeed cleanly");
     assert_eq!(rc_nonspec, 0);
     assert_eq!(out_nonspec[256], 6);
+}
+
+// =============================================================================
+// Test 11: Signed-Block Header `protocol_feature_activation` Validation
+//          (`controller.cpp:3273-3333,3692-3754,4293-4304`)
+// =============================================================================
+
+/// Clean-room privileged `eosio` contract: on action `"preact"`, reads the 32-byte
+/// feature digest from action data into linear memory offset 0 and invokes
+/// `env.preactivate_feature(0)`. All other actions (including `onblock`) are no-ops.
+fn build_preactivate_feature_contract() -> Vec<u8> {
+    let mut wasm = WASM_HEADER.to_vec();
+
+    // Types:
+    //  0: (i64, i64, i64) -> ()   [apply]
+    //  1: (i32, i32) -> i32       [env.read_action_data]
+    //  2: (i32) -> ()             [env.preactivate_feature]
+    let mut type_sec = Vec::new();
+    push_leb_u32(&mut type_sec, 3);
+    push_func_type(&mut type_sec, &[TY_I64, TY_I64, TY_I64], &[]);
+    push_func_type(&mut type_sec, &[TY_I32, TY_I32], &[TY_I32]);
+    push_func_type(&mut type_sec, &[TY_I32], &[]);
+    push_section(&mut wasm, SEC_TYPE, &type_sec);
+
+    let mut imp_sec = Vec::new();
+    push_leb_u32(&mut imp_sec, 2);
+    push_import_func(&mut imp_sec, "env", "read_action_data", 1); // func 0
+    push_import_func(&mut imp_sec, "env", "preactivate_feature", 2); // func 1
+    push_section(&mut wasm, SEC_IMPORT, &imp_sec);
+
+    // func 2: apply
+    let mut func_sec = Vec::new();
+    push_leb_u32(&mut func_sec, 1);
+    push_leb_u32(&mut func_sec, 0);
+    push_section(&mut wasm, SEC_FUNCTION, &func_sec);
+
+    let mut mem_sec = Vec::new();
+    push_leb_u32(&mut mem_sec, 1);
+    mem_sec.push(0x01);
+    push_leb_u32(&mut mem_sec, 1);
+    push_leb_u32(&mut mem_sec, 1);
+    push_section(&mut wasm, SEC_MEMORY, &mem_sec);
+
+    let mut exp_sec = Vec::new();
+    push_leb_u32(&mut exp_sec, 2);
+    push_str(&mut exp_sec, "memory");
+    exp_sec.push(0x02);
+    push_leb_u32(&mut exp_sec, 0);
+    push_str(&mut exp_sec, "apply");
+    exp_sec.push(0x00);
+    push_leb_u32(&mut exp_sec, 2);
+    push_section(&mut wasm, SEC_EXPORT, &exp_sec);
+
+    let mut ops = Vec::new();
+    push_local_get(&mut ops, 2); // action
+    push_i64_const(&mut ops, n("preact").as_u64() as i64);
+    ops.push(0x51); // i64.eq
+    ops.push(0x04); // if
+    ops.push(0x40);
+    {
+        // Use non-null linear memory offset `64` (Spring rejects null pointer `0` for `legacy_ptr`).
+        push_i32_const(&mut ops, 64);
+        push_i32_const(&mut ops, 32);
+        push_call(&mut ops, 0); // read_action_data(64, 32)
+        ops.push(0x1A); // drop
+        push_i32_const(&mut ops, 64);
+        push_call(&mut ops, 1); // preactivate_feature(64)
+    }
+    ops.push(0x0B); // end
+
+    let mut code_sec = Vec::new();
+    push_leb_u32(&mut code_sec, 1);
+    push_body(&mut code_sec, &[], &ops);
+    push_section(&mut wasm, SEC_CODE, &code_sec);
+
+    wasm
+}
+
+#[test]
+fn audit08_header_protocol_feature_activation_spring_validation_and_preactivation_flow() {
+    // Seed an explicit non-empty initial activation set (`ONLY_LINK_TO_EXISTING_PERMISSION`)
+    // so `SavannaChainController::from_chain_state` reconstructs the exact active `FeatureSet`
+    // rather than falling back to `all_savanna_active`.
+    let mut h = build_harness_with_spec_and_features(
+        default_test_spec(),
+        &[ProtocolFeature::OnlyLinkToExistingPermission],
+    );
+    let eosio_active = PermissionLevel {
+        actor: EOSIO_ACCOUNT,
+        permission: well_known_name("active"),
+    };
+    let wasm = build_preactivate_feature_contract();
+
+    let preact_feat = ProtocolFeature::PreactivateFeature.default_digest();
+    let only_link = ProtocolFeature::OnlyLinkToExistingPermission.default_digest();
+    let get_sender = ProtocolFeature::GetSender.default_digest();
+    let replace_def = ProtocolFeature::ReplaceDeferred.default_digest();
+    let no_dup_def = ProtocolFeature::NoDuplicateDeferredId.default_digest();
+    let bogus_digest = Checksum256::from_bytes([0xDE; 32]);
+
+    assert!(
+        h.controller
+            .features()
+            .is_activated(ProtocolFeature::OnlyLinkToExistingPermission)
+    );
+    assert!(
+        !h.controller
+            .features()
+            .is_activated(ProtocolFeature::PreactivateFeature)
+    );
+    assert!(
+        !h.controller
+            .features()
+            .is_activated(ProtocolFeature::ReplaceDeferred)
+    );
+    assert!(
+        !h.controller
+            .features()
+            .is_activated(ProtocolFeature::NoDuplicateDeferredId)
+    );
+
+    // 1. Unrecognized digest in signed block header MUST BE REJECTED (`controller.cpp:3703-3705`).
+    assert!(
+        h.apply_block_with_receipts_and_activations(vec![], vec![bogus_digest])
+            .is_err(),
+        "block header activating unrecognized protocol feature digest MUST be rejected"
+    );
+    assert_eq!(h.controller.header_state().block_num(), 100);
+
+    // 2. Already-activated digest (`ONLY_LINK_TO_EXISTING_PERMISSION`) in block header MUST BE REJECTED.
+    assert!(
+        h.apply_block_with_receipts_and_activations(vec![], vec![only_link])
+            .is_err(),
+        "block header re-activating already-activated protocol feature MUST be rejected"
+    );
+    assert_eq!(h.controller.header_state().block_num(), 100);
+
+    // 3. Activating a feature that requires preactivation (`GET_SENDER`)
+    //    without prior preactivation MUST BE REJECTED (`controller.cpp:3293-3296`).
+    assert!(
+        h.apply_block_with_receipts_and_activations(vec![], vec![get_sender])
+            .is_err(),
+        "block header activating preactivation-required feature without prior preactivation MUST be rejected"
+    );
+    assert_eq!(h.controller.header_state().block_num(), 100);
+
+    // 4. `PREACTIVATE_FEATURE` has `preactivation_required == false` (`protocol_feature_manager.cpp:28`):
+    //    Block 101 activates `PREACTIVATE_FEATURE` in its header AND deploys the `preact` contract on `eosio`!
+    let rec_deploy = h.sign_receipt(
+        h.make_trx(vec![mk_setcode_action(EOSIO_ACCOUNT, &wasm, eosio_active)]),
+        &[h.producer_sk],
+    );
+    h.apply_block_with_receipts_and_activations(vec![rec_deploy], vec![preact_feat])
+        .expect("Block 101 activating PREACTIVATE_FEATURE in header MUST succeed");
+    assert_eq!(h.controller.header_state().block_num(), 101);
+    assert!(
+        h.controller
+            .features()
+            .is_activated(ProtocolFeature::PreactivateFeature)
+    );
+    assert!(
+        h.controller
+            .header_state()
+            .activated_protocol_features()
+            .contains(&preact_feat),
+        "header_state must record newly activated PREACTIVATE_FEATURE"
+    );
+    let pso_101 = h.controller.state().get_protocol_state().unwrap().unwrap();
+    assert!(
+        pso_101
+            .activated_protocol_features
+            .iter()
+            .any(|f| f.feature_digest == *preact_feat.as_bytes() && f.activation_block_num == 101),
+        "protocol_state_object must record (PREACTIVATE_FEATURE, 101)"
+    );
+
+    // 5. Re-activating newly activated `PREACTIVATE_FEATURE` in Block 102 header MUST BE REJECTED (`controller.cpp:3722-3726`).
+    assert!(
+        h.apply_block_with_receipts_and_activations(vec![], vec![preact_feat])
+            .is_err(),
+        "block header re-activating already-activated PREACTIVATE_FEATURE MUST be rejected"
+    );
+    assert_eq!(h.controller.header_state().block_num(), 101);
+
+    // 5. Block 102 calls `preactivate_feature` for `ReplaceDeferred` AND `NoDuplicateDeferredId`
+    //    (`NoDuplicateDeferredId` depends on `ReplaceDeferred`).
+    let rec_preact = h.sign_receipt(
+        h.make_trx(vec![
+            Action {
+                account: EOSIO_ACCOUNT,
+                name: n("preact"),
+                authorization: vec![eosio_active],
+                data: replace_def.as_bytes().to_vec(),
+            },
+            Action {
+                account: EOSIO_ACCOUNT,
+                name: n("preact"),
+                authorization: vec![eosio_active],
+                data: no_dup_def.as_bytes().to_vec(),
+            },
+        ]),
+        &[h.producer_sk],
+    );
+    h.apply_block_with_receipts(vec![rec_preact])
+        .expect("Block 102 preactivating ReplaceDeferred + NoDuplicateDeferredId MUST succeed");
+    assert_eq!(h.controller.header_state().block_num(), 102);
+    let pso_102 = h.controller.state().get_protocol_state().unwrap().unwrap();
+    assert_eq!(
+        pso_102.preactivated_protocol_features,
+        vec![*replace_def.as_bytes(), *no_dup_def.as_bytes()],
+        "Block 102 must persist both preactivated digests in protocol_state_object"
+    );
+
+    // 6. Block 103 negative cases while `preactivated_protocol_features` is non-empty:
+    //    6a. Empty header activation list -> MUST BE REJECTED (`controller.cpp:3321-3323`)!
+    assert!(
+        h.apply_block_with_receipts_and_activations(vec![], vec![])
+            .is_err(),
+        "Block 103 with empty header activation list MUST be rejected when prior block preactivated features"
+    );
+    //    6b. Partial/incomplete activation list (missing `NoDuplicateDeferredId`) -> MUST BE REJECTED!
+    assert!(
+        h.apply_block_with_receipts_and_activations(vec![], vec![replace_def])
+            .is_err(),
+        "Block 103 with incomplete header activation list MUST be rejected"
+    );
+    //    6c. Out-of-order dependency list (`[NoDuplicateDeferredId, ReplaceDeferred]`) -> MUST BE REJECTED
+    //        (`controller.cpp:3728-3740`: dependency must already be active or appear EARLIER in the list)!
+    assert!(
+        h.apply_block_with_receipts_and_activations(vec![], vec![no_dup_def, replace_def])
+            .is_err(),
+        "Block 103 with out-of-order dependencies in header MUST be rejected"
+    );
+    //    6d. Both preactivated digests PLUS an unrecognized digest -> MUST BE REJECTED!
+    assert!(
+        h.apply_block_with_receipts_and_activations(
+            vec![],
+            vec![replace_def, no_dup_def, bogus_digest]
+        )
+        .is_err(),
+        "Block 103 header containing unrecognized extra digest MUST be rejected"
+    );
+    //    6e. Both preactivated digests PLUS an already-activated digest -> MUST BE REJECTED!
+    assert!(
+        h.apply_block_with_receipts_and_activations(
+            vec![],
+            vec![replace_def, no_dup_def, preact_feat]
+        )
+        .is_err(),
+        "Block 103 header containing already-activated extra digest MUST be rejected"
+    );
+    // Verify none of the rejected Block 103 attempts mutated head or cleared preactivated features!
+    assert_eq!(h.controller.header_state().block_num(), 102);
+    assert_eq!(
+        h.controller
+            .state()
+            .get_protocol_state()
+            .unwrap()
+            .unwrap()
+            .preactivated_protocol_features
+            .len(),
+        2,
+        "rejected Block 103 attempts must leave preactivated_protocol_features intact"
+    );
+
+    // 7. Block 103 positive case: valid dependency order `[ReplaceDeferred, NoDuplicateDeferredId]`
+    //    activates ALL preactivated features -> MUST SUCCEED and clear `preactivated_protocol_features`!
+    h.apply_block_with_receipts_and_activations(vec![], vec![replace_def, no_dup_def])
+        .expect(
+            "Block 103 activating all preactivated features in valid dependency order MUST succeed",
+        );
+    assert_eq!(h.controller.header_state().block_num(), 103);
+    assert!(
+        h.controller
+            .features()
+            .is_activated(ProtocolFeature::ReplaceDeferred)
+    );
+    assert!(
+        h.controller
+            .features()
+            .is_activated(ProtocolFeature::NoDuplicateDeferredId)
+    );
+    let active_hdr = h.controller.header_state().activated_protocol_features();
+    assert!(active_hdr.contains(&replace_def));
+    assert!(active_hdr.contains(&no_dup_def));
+
+    let pso_103 = h.controller.state().get_protocol_state().unwrap().unwrap();
+    assert!(
+        pso_103.preactivated_protocol_features.is_empty(),
+        "protocol_state_object.preactivated_protocol_features MUST be cleared upon activation (controller.cpp:3327)"
+    );
+    assert!(
+        pso_103
+            .activated_protocol_features
+            .iter()
+            .any(|f| f.feature_digest == *replace_def.as_bytes() && f.activation_block_num == 103),
+        "protocol_state_object must record (ReplaceDeferred, 103)"
+    );
+    assert!(
+        pso_103
+            .activated_protocol_features
+            .iter()
+            .any(|f| f.feature_digest == *no_dup_def.as_bytes() && f.activation_block_num == 103),
+        "protocol_state_object must record (NoDuplicateDeferredId, 103)"
+    );
+
+    // 8. Block 104: re-activating `ReplaceDeferred` MUST fail, while an empty-activation block
+    //    now succeeds cleanly because `preactivated_protocol_features` is empty!
+    assert!(
+        h.apply_block_with_receipts_and_activations(vec![], vec![replace_def])
+            .is_err(),
+        "Block 104 re-activating ReplaceDeferred MUST be rejected"
+    );
+    h.apply_block_with_receipts(vec![])
+        .expect("Block 104 with empty activations MUST succeed once preactivated list is cleared");
+    assert_eq!(h.controller.header_state().block_num(), 104);
 }

@@ -953,6 +953,102 @@ pub fn is_account_privileged<B: FinalizedBackend>(
         .is_some_and(|m| (m.flags & ACCOUNT_FLAG_PRIVILEGED) != 0))
 }
 
+/// Validates and records newly activated protocol features into `protocol_state_object`
+/// matching Spring `controller_impl::start_block` (`controller.cpp:3271-3333`):
+/// - Rejects any header activation whose `preactivation_required == true` without prior
+///   entry in `protocol_state_object.preactivated_protocol_features`.
+/// - Rejects duplicate activations within the same block.
+/// - Rejects an empty or incomplete activation list when `preactivated_protocol_features`
+///   is non-empty.
+/// - Clears `preactivated_protocol_features` and appends every activated digest to
+///   `activated_protocol_features`.
+pub fn apply_protocol_feature_activations_checked<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    features: &crate::features::FeatureSet,
+    activations: &[Checksum256],
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let Some(mut ps) = state.get_protocol_state()? else {
+        for digest in activations {
+            if features.requires_preactivation(digest) {
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "attempted to activate protocol feature without prior required preactivation: {digest}"
+                    ),
+                });
+            }
+        }
+        return Ok(());
+    };
+
+    let num_preactivated = ps.preactivated_protocol_features.len();
+    let mut handled_all_preactivated = num_preactivated == 0;
+
+    if !activations.is_empty() {
+        let mut activated_map: std::collections::BTreeMap<[u8; 32], bool> =
+            std::collections::BTreeMap::new();
+        for &raw in &ps.preactivated_protocol_features {
+            activated_map.insert(raw, false);
+        }
+        let mut num_preactivated_handled = 0usize;
+
+        for digest in activations {
+            let raw = *digest.as_bytes();
+            match activated_map.entry(raw) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    if features.requires_preactivation(digest) {
+                        return Err(ChainError::ValidationFailed {
+                            block_num,
+                            reason: format!(
+                                "attempted to activate protocol feature without prior required preactivation: {digest}"
+                            ),
+                        });
+                    }
+                    v.insert(true);
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    if *o.get() {
+                        return Err(ChainError::ValidationFailed {
+                            block_num,
+                            reason: format!(
+                                "attempted duplicate activation within a single block: {digest}"
+                            ),
+                        });
+                    }
+                    *o.get_mut() = true;
+                    num_preactivated_handled += 1;
+                }
+            }
+        }
+
+        if num_preactivated_handled == num_preactivated {
+            handled_all_preactivated = true;
+        }
+    }
+
+    if !handled_all_preactivated {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "There are pre-activated protocol features that were not activated at the start of this block".into(),
+        });
+    }
+
+    if !activations.is_empty() {
+        ps.preactivated_protocol_features.clear();
+        for digest in activations {
+            ps.activated_protocol_features
+                .push(ActivatedProtocolFeature {
+                    feature_digest: *digest.as_bytes(),
+                    activation_block_num: block_num,
+                });
+        }
+        state.put_protocol_state(&ps)?;
+    }
+
+    Ok(())
+}
+
 /// Records newly activated protocol features into `protocol_state_object` (and removes them
 /// from `preactivated_protocol_features` if present).
 pub fn apply_protocol_feature_activations<B: FinalizedBackend>(

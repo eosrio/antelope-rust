@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use antelope_primitives::Checksum256;
 use sha2::{Digest, Sha256};
@@ -172,6 +172,12 @@ impl ReversibleOverlay {
             .or_else(|| self.spilled_blocks.back().map(|m| m.block_num))
     }
 
+    /// Returns the active WAL file path once WAL spillover has been opened, if any.
+    #[must_use]
+    pub fn wal_path(&self) -> Option<&Path> {
+        self.wal_path.as_deref()
+    }
+
     /// Returns current memory and WAL spillover metrics.
     #[must_use]
     pub fn stats(&self) -> SpilloverStats {
@@ -267,7 +273,8 @@ impl ReversibleOverlay {
     /// Pops and returns the head (most recent) reversible block for fork rollback,
     /// reading back from disk WAL if all hot blocks have already been popped.
     ///
-    /// Atomic on WAL read failure: metadata is removed only after decoding succeeds.
+    /// Strictly atomic on WAL read AND WAL reset failure: spilled block metadata is
+    /// removed only after both decoding and any required WAL truncation succeed.
     pub fn pop_head_block(&mut self) -> Result<Option<ReversibleBlock>, StateError> {
         if let Some(blk) = self.hot_blocks.pop_back() {
             self.current_ram_bytes = self.current_ram_bytes.saturating_sub(blk.approx_bytes);
@@ -279,10 +286,15 @@ impl ReversibleOverlay {
         };
         self.flush_wal()?;
         let blk = self.read_spilled_frame(meta)?;
+        // Truncate/reset WAL BEFORE dropping metadata so a permission/I/O error preserves
+        // `meta` and leaves `pop_head_block` cleanly retryable with zero lost rollback records.
+        let target_len = if self.spilled_blocks.len() == 1 {
+            0
+        } else {
+            meta.offset
+        };
+        self.truncate_wal_to(target_len)?;
         let _ = self.spilled_blocks.pop_back();
-        if self.spilled_blocks.is_empty() {
-            self.reset_wal_file()?;
-        }
         Ok(Some(blk))
     }
 
@@ -325,12 +337,17 @@ impl ReversibleOverlay {
     }
 
     /// Commits a previously peeked finalization prefix (`spilled_count` WAL blocks and
-    /// `hot_count` RAM blocks), removing their metadata and resetting the WAL once empty.
+    /// `hot_count` RAM blocks), resetting the WAL **before** removing metadata when all
+    /// spilled blocks are finalized so a WAL reset failure never loses recovery metadata.
     pub fn commit_finalized_counts(
         &mut self,
         spilled_count: usize,
         hot_count: usize,
     ) -> Result<(), StateError> {
+        let drains_all_spilled = spilled_count > 0 && spilled_count >= self.spilled_blocks.len();
+        if drains_all_spilled {
+            self.reset_wal_file()?;
+        }
         for _ in 0..spilled_count {
             let _ = self.spilled_blocks.pop_front();
         }
@@ -338,9 +355,6 @@ impl ReversibleOverlay {
             if let Some(blk) = self.hot_blocks.pop_front() {
                 self.current_ram_bytes = self.current_ram_bytes.saturating_sub(blk.approx_bytes);
             }
-        }
-        if spilled_count > 0 && self.spilled_blocks.is_empty() {
-            self.reset_wal_file()?;
         }
         Ok(())
     }
@@ -358,10 +372,10 @@ impl ReversibleOverlay {
 
     /// Clears all tracked reversible blocks and truncates any WAL file.
     pub fn clear(&mut self) -> Result<(), StateError> {
+        self.reset_wal_file()?;
         self.hot_blocks.clear();
         self.spilled_blocks.clear();
         self.current_ram_bytes = 0;
-        self.reset_wal_file()?;
         Ok(())
     }
 
@@ -378,16 +392,26 @@ impl ReversibleOverlay {
             StateError::Backend(format!("create WAL spill dir '{}': {e}", dir.display()))
         })?;
         let path = dir.join("reversible.wal");
-        let file = OpenOptions::new()
+        let fresh = self.spilled_blocks.is_empty();
+        let mut file = OpenOptions::new()
             .create(true)
-            .truncate(true)
+            .truncate(fresh)
             .write(true)
             .read(true)
             .open(&path)
             .map_err(|e| StateError::Backend(format!("open WAL '{}': {e}", path.display())))?;
+        if fresh {
+            self.wal_bytes_written = 0;
+        } else {
+            // Preserve existing spilled WAL frames and position writer at exact tracked offset.
+            file.set_len(self.wal_bytes_written)
+                .and_then(|()| file.seek(SeekFrom::Start(self.wal_bytes_written)))
+                .map_err(|e| {
+                    StateError::Backend(format!("reposition WAL '{}': {e}", path.display()))
+                })?;
+        }
         self.wal_path = Some(path);
         self.wal_writer = Some(BufWriter::with_capacity(WAL_IO_BUF, file));
-        self.wal_bytes_written = 0;
         Ok(())
     }
 
@@ -401,21 +425,57 @@ impl ReversibleOverlay {
     }
 
     fn reset_wal_file(&mut self) -> Result<(), StateError> {
-        self.wal_writer = None;
-        self.wal_bytes_written = 0;
+        self.truncate_wal_to(0)
+    }
+
+    fn truncate_wal_to(&mut self, target_len: u64) -> Result<(), StateError> {
+        if let Some(path) = self.wal_path.as_ref() {
+            if path.exists() {
+                // Open with write access BEFORE dropping the prior handle so a permission
+                // or I/O error leaves `wal_writer` and `wal_bytes_written` completely intact.
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .read(true)
+                    .open(path)
+                    .map_err(|e| {
+                        StateError::Backend(format!("reset WAL '{}': {e}", path.display()))
+                    })?;
+                // Drop any prior BufWriter BEFORE truncating so its Drop cannot flush stale bytes.
+                drop(self.wal_writer.take());
+                if let Err(e) = file
+                    .set_len(target_len)
+                    .and_then(|()| file.seek(SeekFrom::Start(target_len)))
+                {
+                    self.wal_writer = Some(BufWriter::with_capacity(WAL_IO_BUF, file));
+                    return Err(StateError::Backend(format!(
+                        "truncate WAL '{}': {e}",
+                        path.display()
+                    )));
+                }
+                self.wal_writer = Some(BufWriter::with_capacity(WAL_IO_BUF, file));
+            } else {
+                self.wal_writer = None;
+            }
+        } else {
+            self.wal_writer = None;
+        }
+        self.wal_bytes_written = target_len;
+        Ok(())
+    }
+
+    pub(crate) fn recover_wal_after_failed_write(&mut self, prior_len: u64) {
+        // Drop the BufWriter first (even if its Drop flushes partial bytes), then truncate
+        // the WAL file strictly back to `prior_len` and seek back to `prior_len` so no
+        // untracked partial bytes remain at the reused WAL offset.
+        drop(self.wal_writer.take());
         if let Some(path) = self.wal_path.as_ref()
-            && path.exists()
+            && let Ok(mut file) = OpenOptions::new().write(true).read(true).open(path)
+            && file.set_len(prior_len).is_ok()
+            && file.seek(SeekFrom::Start(prior_len)).is_ok()
         {
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .read(true)
-                .open(path)
-                .map_err(|e| StateError::Backend(format!("reset WAL '{}': {e}", path.display())))?;
             self.wal_writer = Some(BufWriter::with_capacity(WAL_IO_BUF, file));
         }
-        Ok(())
+        self.wal_bytes_written = prior_len;
     }
 
     fn spill_oldest(&mut self) -> Result<(), StateError> {
@@ -427,22 +487,29 @@ impl ReversibleOverlay {
         let frame = encode_wal_frame(oldest)?;
         self.ensure_wal_open()?;
 
-        let offset = self.wal_bytes_written;
+        let prior_len = self.wal_bytes_written;
         let frame_len = frame.len() as u64;
 
-        let writer = self.wal_writer.as_mut().expect("WAL opened above");
-        writer
-            .write_all(&frame)
-            .map_err(|e| StateError::Backend(format!("write WAL frame: {e}")))?;
+        let write_res: Result<(), std::io::Error> = (|| {
+            let writer = self.wal_writer.as_mut().expect("WAL opened above");
+            writer.write_all(&frame)?;
+            writer.flush()?;
+            Ok(())
+        })();
 
-        // Mutate hot/spilled tracking only AFTER the WAL frame write succeeds.
+        if let Err(e) = write_res {
+            self.recover_wal_after_failed_write(prior_len);
+            return Err(StateError::Backend(format!("write WAL frame: {e}")));
+        }
+
+        // Mutate hot/spilled tracking only AFTER the WAL frame write & flush succeed.
         let _ = self.hot_blocks.pop_front();
         self.current_ram_bytes = self.current_ram_bytes.saturating_sub(oldest_approx_bytes);
-        self.wal_bytes_written += frame_len;
+        self.wal_bytes_written = prior_len + frame_len;
 
         self.spilled_blocks.push_back(SpilledBlockMeta {
             block_num: oldest_block_num,
-            offset,
+            offset: prior_len,
             frame_len,
         });
         Ok(())

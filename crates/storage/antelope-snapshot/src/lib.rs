@@ -27,7 +27,10 @@ pub use comparator::{
     SnapshotDiffReport, TrailingBytesNotice, UnknownSectionDiff, UnknownSectionSummary,
     V8SnapshotComparator, compare_snapshots, summarize_snapshot,
 };
-pub use stream::{OwnedSnapshotSource, SnapshotSource};
+pub use stream::{
+    OwnedSnapshotSource, SnapshotAuthority, SnapshotKeyWeight, SnapshotPermissionRow,
+    SnapshotSource,
+};
 pub use writer::{
     RoundTripOptions, RoundTripReport, SectionRoundTripResult, SeekableSectionWriter,
     SeekableSnapshotWriter, SnapshotWriteSummary, SnapshotWriter, StreamingSectionWriter,
@@ -471,6 +474,127 @@ mod tests {
         let err = stream
             .read_permission_row_raw()
             .expect_err("empty WebAuthn rpid must be rejected");
+        assert!(matches!(err, SnapshotError::MalformedSection { .. }));
+    }
+
+    #[test]
+    fn typed_read_permission_row_decodes_non_utf8_webauthn_rpid_and_fork_keys() {
+        use crate::stream::SnapshotFrameReader;
+        use crate::writer::SnapshotWriter;
+        use antelope_primitives::{WirePublicKey, WireWebAuthnPublicKey};
+        use hyperion_snapshot::BinWriter;
+
+        let mut perm_raw = BinWriter::new();
+        perm_raw.write_u64(0); // parent
+        perm_raw.write_u64(10); // owner
+        perm_raw.write_u64(20); // name
+        perm_raw.write_i64(100); // last_updated
+        perm_raw.write_i64(200); // last_used
+        perm_raw.write_u32(3); // threshold
+        perm_raw.write_varuint32(5); // 5 keys: K1, R1, WebAuthn(non-UTF-8), EM, ED
+        // K1 (tag 0)
+        perm_raw.write_varuint32(0);
+        perm_raw.write_raw(&[0x02u8; 33]);
+        perm_raw.write_u16(1);
+        // R1 (tag 1)
+        perm_raw.write_varuint32(1);
+        perm_raw.write_raw(&[0x03u8; 33]);
+        perm_raw.write_u16(1);
+        // WebAuthn (tag 2) with raw non-UTF-8 rpid
+        perm_raw.write_varuint32(2);
+        perm_raw.write_raw(&[0x04u8; 33]);
+        perm_raw.write_u8(2);
+        perm_raw.write_bytes(&[0xFF, 0xFE, b'x']);
+        perm_raw.write_u16(2);
+        // EM (tag 3)
+        perm_raw.write_varuint32(3);
+        perm_raw.write_raw(&[0x05u8; 33]);
+        perm_raw.write_u16(1);
+        // ED (tag 4)
+        perm_raw.write_varuint32(4);
+        perm_raw.write_raw(&[0x06u8; 32]);
+        perm_raw.write_u16(1);
+        perm_raw.write_varuint32(0); // accounts_len
+        perm_raw.write_varuint32(0); // waits_len
+
+        let mut snap_bytes = Vec::new();
+        let mut writer = SnapshotWriter::new(&mut snap_bytes).expect("writer");
+        let mut sec = writer
+            .begin_streaming_section(
+                SnapshotSection::Permission.section_name(),
+                1,
+                perm_raw.as_slice().len() as u64,
+            )
+            .expect("begin permission");
+        sec.write_permission_row_raw(perm_raw.as_slice())
+            .expect("write perm");
+        sec.finish().expect("finish permission");
+        writer.finish().expect("finish snapshot");
+
+        let mut reader =
+            SnapshotFrameReader::open(SnapshotSource::Bytes(&snap_bytes), false).expect("open");
+        let frame = reader.next_section().expect("next").expect("perm frame");
+        let mut stream = reader.section_stream(&frame);
+        let row = stream
+            .read_permission_row()
+            .expect("typed read_permission_row must decode non-UTF-8 rpid + EM/ED");
+        assert_eq!(row.owner, 10);
+        assert_eq!(row.name, 20);
+        assert_eq!(row.last_used, 200);
+        assert_eq!(row.auth.threshold, 3);
+        assert_eq!(row.auth.keys.len(), 5);
+        assert_eq!(row.auth.keys[0].key, WirePublicKey::K1([0x02u8; 33]));
+        assert_eq!(row.auth.keys[1].key, WirePublicKey::R1([0x03u8; 33]));
+        assert_eq!(
+            row.auth.keys[2].key,
+            WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+                key_data: [0x04u8; 33],
+                user_verification_type: 2,
+                rpid: vec![0xFF, 0xFE, b'x'],
+            })
+        );
+        assert_eq!(row.auth.keys[3].key, WirePublicKey::Em([0x05u8; 33]));
+        assert_eq!(row.auth.keys[4].key, WirePublicKey::Ed([0x06u8; 32]));
+        assert_eq!(stream.remaining(), 0);
+
+        // Also verify empty WebAuthn rpid is rejected by typed `read_permission_row`!
+        let mut empty_raw = BinWriter::new();
+        empty_raw.write_u64(0);
+        empty_raw.write_u64(10);
+        empty_raw.write_u64(20);
+        empty_raw.write_i64(100);
+        empty_raw.write_i64(200);
+        empty_raw.write_u32(1);
+        empty_raw.write_varuint32(1);
+        empty_raw.write_varuint32(2);
+        empty_raw.write_raw(&[0x04u8; 33]);
+        empty_raw.write_u8(1);
+        empty_raw.write_bytes(&[]);
+        empty_raw.write_u16(1);
+        empty_raw.write_varuint32(0);
+        empty_raw.write_varuint32(0);
+
+        let mut empty_snap = Vec::new();
+        let mut w2 = SnapshotWriter::new(&mut empty_snap).expect("w2");
+        let mut s2 = w2
+            .begin_streaming_section(
+                SnapshotSection::Permission.section_name(),
+                1,
+                empty_raw.as_slice().len() as u64,
+            )
+            .expect("begin empty");
+        s2.write_permission_row_raw(empty_raw.as_slice())
+            .expect("write empty");
+        s2.finish().expect("finish empty");
+        w2.finish().expect("finish empty snap");
+
+        let mut r2 =
+            SnapshotFrameReader::open(SnapshotSource::Bytes(&empty_snap), false).expect("open2");
+        let f2 = r2.next_section().expect("next2").expect("perm frame2");
+        let mut st2 = r2.section_stream(&f2);
+        let err = st2
+            .read_permission_row()
+            .expect_err("typed read_permission_row must reject empty WebAuthn rpid");
         assert!(matches!(err, SnapshotError::MalformedSection { .. }));
     }
 }

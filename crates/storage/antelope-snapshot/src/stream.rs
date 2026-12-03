@@ -9,13 +9,13 @@ use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 
+use antelope_primitives::{WirePublicKey, WireWebAuthnPublicKey};
 use flate2::read::GzDecoder;
 use hyperion_snapshot::types::{
-    AccountMetadataRow, AccountRamCorrectionRow, AccountRow, Authority, BlockSummaryRow,
-    ChainSnapshotHeader, CodeRow, GeneratedTransactionRow, Index64Row, Index128Row, Index256Row,
-    IndexDoubleRow, IndexLongDoubleRow, KeyValueRow, KeyWeight, PermissionLevel,
-    PermissionLevelWeight, PermissionLinkRow, PermissionRow, PublicKey, ResourceLimitsRow,
-    ResourceUsageRow, TableIdRow, TransactionRow, UsageAccumulator, WaitWeight,
+    AccountMetadataRow, AccountRamCorrectionRow, AccountRow, BlockSummaryRow, ChainSnapshotHeader,
+    CodeRow, GeneratedTransactionRow, Index64Row, Index128Row, Index256Row, IndexDoubleRow,
+    IndexLongDoubleRow, KeyValueRow, PermissionLevel, PermissionLevelWeight, PermissionLinkRow,
+    ResourceLimitsRow, ResourceUsageRow, TableIdRow, TransactionRow, UsageAccumulator, WaitWeight,
 };
 use hyperion_snapshot::{BinReader, FILE_FORMAT_VERSION, MAGIC, MAX_SIZE_OF_BYTE_ARRAYS};
 use ruzstd::decoding::StreamingDecoder;
@@ -29,6 +29,48 @@ const SINGLETON_MAX_BYTES: usize = MAX_SIZE_OF_BYTE_ARRAYS;
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// Typed authority key weight entry supporting all Spring core (`K1`/`R1`/`WebAuthn`
+/// with raw non-UTF-8 `rpid: Vec<u8>`) and Alcor fork (`EM`/`ED`) public keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotKeyWeight {
+    /// Decoded lossless wire public key (`K1`, `R1`, `WebAuthn`, `Em`, or `Ed`).
+    pub key: WirePublicKey,
+    /// Authority key weight.
+    pub weight: u16,
+}
+
+/// Typed `eosio::chain::authority` decoded from a Spring v8 snapshot without UTF-8 `rpid`
+/// restrictions or fork key-type rejections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotAuthority {
+    /// Required signature/account/wait weight threshold.
+    pub threshold: u32,
+    /// Public key weights (supports raw non-UTF-8 WebAuthn `rpid` and `EM`/`ED` keys).
+    pub keys: Vec<SnapshotKeyWeight>,
+    /// Delegated permission level weights.
+    pub accounts: Vec<PermissionLevelWeight>,
+    /// Delay wait weights.
+    pub waits: Vec<WaitWeight>,
+}
+
+/// Typed `eosio::chain::permission_object` row decoded from a Spring v8 snapshot (including
+/// inlined `last_used` and lossless [`SnapshotAuthority`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotPermissionRow {
+    /// Parent permission name (`0` for root `owner`).
+    pub parent: u64,
+    /// Owning account name.
+    pub owner: u64,
+    /// Permission name.
+    pub name: u64,
+    /// Last updated timestamp (microseconds).
+    pub last_updated: i64,
+    /// Inlined `permission_usage_object.last_used` timestamp (microseconds).
+    pub last_used: i64,
+    /// Lossless decoded permission authority.
+    pub auth: SnapshotAuthority,
+}
 
 /// Input source for portable snapshot inspection and comparison.
 #[derive(Debug, Clone, Copy)]
@@ -892,27 +934,31 @@ impl SectionStream<'_, '_> {
         })
     }
 
-    /// Decodes one typed [`PublicKey`] directly from the stream.
-    pub fn read_public_key(&mut self) -> Result<PublicKey, SnapshotError> {
+    /// Decodes one lossless [`WirePublicKey`] directly from the stream (supporting core
+    /// `K1`/`R1`/`WebAuthn` with arbitrary non-empty raw `rpid: Vec<u8>` bytes per Spring
+    /// `elliptic_webauthn.hpp:55-64` & `elliptic_webauthn.cpp:276-278`, plus Alcor `EM`/`ED`).
+    pub fn read_public_key(&mut self) -> Result<WirePublicKey, SnapshotError> {
         match self.read_varuint32("public_key.variant")? {
-            0 => Ok(PublicKey::K1(self.read_array::<33>("public_key.k1")?)),
-            1 => Ok(PublicKey::R1(self.read_array::<33>("public_key.r1")?)),
+            0 => Ok(WirePublicKey::K1(self.read_array::<33>("public_key.k1")?)),
+            1 => Ok(WirePublicKey::R1(self.read_array::<33>("public_key.r1")?)),
             2 => {
-                let point = self.read_array::<33>("public_key.wa.point")?;
-                let user_presence = self.read_u8("public_key.wa.user_presence")?;
-                let rpid = self.read_string("public_key.wa.rpid")?;
+                let key_data = self.read_array::<33>("public_key.wa.point")?;
+                let user_verification_type = self.read_u8("public_key.wa.user_presence")?;
+                let rpid = self.read_bytes("public_key.wa.rpid")?;
                 if rpid.is_empty() {
                     return Err(SnapshotError::MalformedSection {
                         section: self.section_name.to_owned(),
                         detail: "webauthn pubkey must have non empty rpid".to_owned(),
                     });
                 }
-                Ok(PublicKey::WebAuthn {
-                    point,
-                    user_presence,
+                Ok(WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+                    key_data,
+                    user_verification_type,
                     rpid,
-                })
+                }))
             }
+            3 => Ok(WirePublicKey::Em(self.read_array::<33>("public_key.em")?)),
+            4 => Ok(WirePublicKey::Ed(self.read_array::<32>("public_key.ed")?)),
             other => Err(SnapshotError::MalformedSection {
                 section: self.section_name.to_owned(),
                 detail: format!("unknown public_key variant {other}"),
@@ -920,13 +966,14 @@ impl SectionStream<'_, '_> {
         }
     }
 
-    /// Decodes one typed [`Authority`] directly from the stream.
-    pub fn read_authority(&mut self) -> Result<Authority, SnapshotError> {
+    /// Decodes one typed [`SnapshotAuthority`] directly from the stream without UTF-8
+    /// `rpid` restrictions.
+    pub fn read_authority(&mut self) -> Result<SnapshotAuthority, SnapshotError> {
         let threshold = self.read_u32("authority.threshold")?;
         let keys_len = self.read_varuint32("authority.keys.len")? as usize;
         let mut keys = Vec::with_capacity(keys_len.min(64));
         for _ in 0..keys_len {
-            keys.push(KeyWeight {
+            keys.push(SnapshotKeyWeight {
                 key: self.read_public_key()?,
                 weight: self.read_u16("key_weight.weight")?,
             });
@@ -950,7 +997,7 @@ impl SectionStream<'_, '_> {
                 weight: self.read_u16("wait_weight.weight")?,
             });
         }
-        Ok(Authority {
+        Ok(SnapshotAuthority {
             threshold,
             keys,
             accounts,
@@ -1019,9 +1066,10 @@ impl SectionStream<'_, '_> {
         Ok(w.into_bytes())
     }
 
-    /// Decodes one typed [`PermissionRow`] (including inlined `last_used` and typed [`Authority`]).
-    pub fn read_permission_row(&mut self) -> Result<PermissionRow, SnapshotError> {
-        Ok(PermissionRow {
+    /// Decodes one typed [`SnapshotPermissionRow`] (including inlined `last_used` and
+    /// lossless [`SnapshotAuthority`] supporting non-UTF-8 WebAuthn `rpid` and `EM`/`ED` keys).
+    pub fn read_permission_row(&mut self) -> Result<SnapshotPermissionRow, SnapshotError> {
+        Ok(SnapshotPermissionRow {
             parent: self.read_u64("permission.parent")?,
             owner: self.read_u64("permission.owner")?,
             name: self.read_u64("permission.name")?,

@@ -37,21 +37,21 @@ pub use native::{
 };
 pub use ship::{
     BlockFinalityData, SHIP_TABLE_ORDER, ShipBlockDeltas, ShipRowDelta, ShipTableDelta,
-    UncommittedTableDiff, build_ship_block_deltas,
+    UncommittedTableDiff, build_ship_block_deltas, build_ship_block_deltas_ordered,
 };
 pub use state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, ChainPermissionRow, RATE_LIMITING_PRECISION, StatePermissionLookup,
     add_pending_ram_usage, add_transaction_resource_usage, apply_blockchain_parameters_v0,
-    apply_protocol_feature_activations, chain_authority_billable_size, chain_authority_to_state,
-    chain_newaccount_ram_delta, chain_permission_billable_size, compute_account_cpu_limit,
-    compute_account_net_limit, encode_blockchain_parameters_v0, get_chain_permission,
-    is_account_privileged, process_block_resource_usage, put_chain_permission,
-    record_input_transaction, state_authority_to_chain, state_pubkey_to_wire,
-    try_wire_pubkey_to_state, update_elastic_limit, update_producers_authority,
-    usage_accumulator_add, usage_accumulator_average, validate_chain_config_v0,
-    validate_chain_config_v1, validate_referenced_accounts, validate_transaction_cpu_net_limits,
-    validate_transaction_expiration, validate_transaction_tapos, verify_account_ram_usage,
-    wire_pubkey_to_state,
+    apply_protocol_feature_activations, apply_protocol_feature_activations_checked,
+    chain_authority_billable_size, chain_authority_to_state, chain_newaccount_ram_delta,
+    chain_permission_billable_size, compute_account_cpu_limit, compute_account_net_limit,
+    encode_blockchain_parameters_v0, get_chain_permission, is_account_privileged,
+    process_block_resource_usage, put_chain_permission, record_input_transaction,
+    state_authority_to_chain, state_pubkey_to_wire, try_wire_pubkey_to_state, update_elastic_limit,
+    update_producers_authority, usage_accumulator_add, usage_accumulator_average,
+    validate_chain_config_v0, validate_chain_config_v1, validate_referenced_accounts,
+    validate_transaction_cpu_net_limits, validate_transaction_expiration,
+    validate_transaction_tapos, verify_account_ram_usage, wire_pubkey_to_state,
 };
 pub use trx::{
     ActionTrace, NetBillingConfig, TRANSACTION_ID_NET_USAGE, TransactionTrace,

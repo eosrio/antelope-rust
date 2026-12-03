@@ -824,6 +824,27 @@ impl SavannaBlockHeaderState {
         block_extensions: &[Extension],
         timing: &TimingSpec,
     ) -> Result<AppliedHeader, FinalityError> {
+        self.apply_block_header_with_feature_validator(
+            block,
+            block_extensions,
+            timing,
+            |_, _, _| Ok(()),
+        )
+    }
+
+    /// Validates and applies a consecutive Proper Savanna signed block header + block
+    /// extensions against `self`, invoking `validate_features(timestamp, currently_activated,
+    /// new_protocol_features)` matching Spring `block_header_state` (`controller.cpp:4295-4304`).
+    pub fn apply_block_header_with_feature_validator<F>(
+        &self,
+        block: &SignedBlockHeader,
+        block_extensions: &[Extension],
+        timing: &TimingSpec,
+        mut validate_features: F,
+    ) -> Result<AppliedHeader, FinalityError>
+    where
+        F: FnMut(BlockSlot, &BTreeSet<Checksum256>, &[Checksum256]) -> Result<(), String>,
+    {
         timing.validate()?;
 
         let header = &block.header;
@@ -896,6 +917,35 @@ impl SavannaBlockHeaderState {
             block_num,
             reason: "Proper Savanna block missing FinalityExtension (ID 2)".into(),
         })?;
+
+        // 2b. Validate header `protocol_feature_activation` digests (`controller.cpp:3692-3742, 4295-4304`).
+        if !new_protocol_features.is_empty() {
+            let mut seen_in_block = BTreeSet::new();
+            for &digest in &new_protocol_features {
+                if !seen_in_block.insert(digest) {
+                    return Err(FinalityError::InvalidExtension {
+                        block_num,
+                        reason: format!(
+                            "duplicate protocol feature activation in block header: {digest}"
+                        ),
+                    });
+                }
+                if self.activated_protocol_features.contains(&digest) {
+                    return Err(FinalityError::InvalidExtension {
+                        block_num,
+                        reason: format!(
+                            "protocol feature with digest '{digest}' has already been activated"
+                        ),
+                    });
+                }
+            }
+        }
+        validate_features(
+            header.timestamp,
+            &self.activated_protocol_features,
+            &new_protocol_features,
+        )
+        .map_err(|reason| FinalityError::InvalidExtension { block_num, reason })?;
 
         let mut additional_signatures: Vec<WireSignature> = Vec::new();
         let mut qc_ext: Option<QuorumCertificateExtension> = None;

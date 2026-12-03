@@ -350,6 +350,15 @@ impl ProtocolFeature {
             .copied()
             .find(|f| f.default_digest() == *digest)
     }
+
+    /// Returns `true` iff Spring requires prior `preactivate_feature` before header activation
+    /// (`protocol_feature_manager.cpp:28`, `protocol_feature_manager.hpp:55`).
+    ///
+    /// Only `PREACTIVATE_FEATURE` (`id == 0`) allows header activation without prior preactivation.
+    #[must_use]
+    pub const fn preactivation_required(self) -> bool {
+        !matches!(self, Self::PreactivateFeature)
+    }
 }
 
 /// Custom (non-builtin) protocol feature specification registered on a [`FeatureSet`].
@@ -358,6 +367,12 @@ struct CustomFeatureSpec {
     dependencies: Vec<Checksum256>,
     enabled: bool,
     earliest_time_us: i64,
+    #[serde(default = "default_true")]
+    preactivation_required: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Active protocol feature set for a chain state at a given block height.
@@ -452,8 +467,104 @@ impl FeatureSet {
                 dependencies,
                 enabled,
                 earliest_time_us,
+                preactivation_required: true,
             },
         );
+    }
+
+    /// Returns `true` iff `digest` requires prior `preactivate_feature` before header activation
+    /// (`controller.cpp:3293`).
+    #[must_use]
+    pub fn requires_preactivation(&self, digest: &Checksum256) -> bool {
+        if let Some(spec) = self.custom_feature_specs.get(digest) {
+            return spec.preactivation_required;
+        }
+        ProtocolFeature::from_default_digest(digest)
+            .is_none_or(ProtocolFeature::preactivation_required)
+    }
+
+    /// Removes `feature` (and its default digest) from the active set (useful when configuring
+    /// pre-activation chain snapshots).
+    pub fn deactivate(&mut self, feature: ProtocolFeature) {
+        self.activated.remove(&feature);
+        self.activated_digests.remove(&feature.default_digest());
+    }
+
+    /// Mirrors Spring `controller_impl::check_protocol_features` (`controller.cpp:3692-3742`):
+    /// validates every digest in a block header's `protocol_feature_activation` extension at
+    /// `now_us`:
+    /// - Rejects unrecognized, disabled, and too-early digests.
+    /// - Rejects digests already present in `currently_activated` or `self`.
+    /// - Rejects duplicate digests within `new_activations`.
+    /// - Rejects missing or out-of-order dependencies (each prerequisite must already be active
+    ///   OR appear strictly earlier in `new_activations`).
+    pub fn validate_header_activations(
+        &self,
+        now_us: i64,
+        currently_activated: &BTreeSet<Checksum256>,
+        new_activations: &[Checksum256],
+    ) -> Result<(), FeatureError> {
+        for (idx, digest) in new_activations.iter().enumerate() {
+            match self.is_recognized(digest, now_us) {
+                FeatureRecognitionStatus::Ready => {}
+                FeatureRecognitionStatus::Unrecognized => {
+                    return Err(FeatureError::Unrecognized(*digest));
+                }
+                FeatureRecognitionStatus::Disabled => {
+                    return Err(FeatureError::Disabled(*digest));
+                }
+                FeatureRecognitionStatus::TooEarly => {
+                    let earliest_time_us = self
+                        .earliest_activation_times_us
+                        .get(digest)
+                        .copied()
+                        .or_else(|| {
+                            self.custom_feature_specs
+                                .get(digest)
+                                .map(|s| s.earliest_time_us)
+                        })
+                        .unwrap_or(0);
+                    return Err(FeatureError::TooEarly {
+                        digest: *digest,
+                        now_us,
+                        earliest_time_us,
+                    });
+                }
+            }
+
+            let is_already_active = |d: &Checksum256| -> bool {
+                currently_activated.contains(d) || self.is_digest_activated(d)
+            };
+
+            if is_already_active(digest) || new_activations[..idx].contains(digest) {
+                return Err(FeatureError::DigestAlreadyActivated(*digest));
+            }
+
+            let dep_digests: Vec<Checksum256> =
+                if let Some(spec) = self.custom_feature_specs.get(digest) {
+                    spec.dependencies.clone()
+                } else if let Some(builtin) = ProtocolFeature::from_default_digest(digest) {
+                    builtin
+                        .dependencies()
+                        .iter()
+                        .map(|dep| dep.default_digest())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+            for dep in dep_digests {
+                // Spring `controller.cpp:3728-3735`: dependency must already be activated OR
+                // appear strictly BEFORE `idx` in the same block header's activation vector.
+                if !is_already_active(&dep) && !new_activations[..idx].contains(&dep) {
+                    return Err(FeatureError::MissingDigestDependency {
+                        digest: *digest,
+                        dependency: dep,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Mirrors `protocol_feature_set::is_recognized(digest, now)` (`protocol_feature_manager.cpp:508-522`).
@@ -589,6 +700,15 @@ impl FeatureSet {
     /// `protocol_state_object`).
     pub fn activate_digest(&mut self, digest: Checksum256) {
         self.activated_digests.insert(digest);
+    }
+
+    /// Records an activated protocol feature digest at `block_num`, also marking the matching
+    /// builtin [`ProtocolFeature`] active when `digest` is a recognized Spring builtin digest.
+    pub fn activate_digest_at(&mut self, digest: Checksum256, block_num: u32) {
+        self.activated_digests.insert(digest);
+        if let Some(builtin) = ProtocolFeature::from_default_digest(&digest) {
+            self.activated.entry(builtin).or_insert(block_num);
+        }
     }
 
     /// Returns `true` if `digest` is present in the activated protocol feature digest set.
@@ -739,6 +859,31 @@ mod tests {
         assert_eq!(
             fs.validate_preactivate(&child, 500, &[], &[]),
             Err(FeatureError::Disabled(child))
+        );
+    }
+
+    #[test]
+    fn validate_header_activations_enforces_spring_dependency_order() {
+        let fs = FeatureSet::empty();
+        let dep = ProtocolFeature::ReplaceDeferred.default_digest();
+        let child = ProtocolFeature::NoDuplicateDeferredId.default_digest();
+        let empty = BTreeSet::new();
+
+        // Out-of-order `[child, dep]` MUST fail (dependency has not appeared earlier in header).
+        assert_eq!(
+            fs.validate_header_activations(100, &empty, &[child, dep]),
+            Err(FeatureError::MissingDigestDependency {
+                digest: child,
+                dependency: dep,
+            })
+        );
+        // In-order `[dep, child]` MUST succeed.
+        fs.validate_header_activations(100, &empty, &[dep, child])
+            .expect("in-order header activations succeed");
+        // Duplicate digest in same header rejected.
+        assert_eq!(
+            fs.validate_header_activations(100, &empty, &[dep, dep]),
+            Err(FeatureError::DigestAlreadyActivated(dep))
         );
     }
 }

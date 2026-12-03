@@ -7,6 +7,7 @@
 //! - `libraries/chain/include/eosio/chain/block_state.hpp:52-69, 207`
 //! - `libraries/chain/block_state.cpp:354-390`
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use antelope_crypto::{BlsPublicKey, bls_public_key_to_str};
@@ -15,7 +16,7 @@ use antelope_primitives::{
     BlockSlot, Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter,
     ProducerAuthoritySchedule,
 };
-use antelope_state::{ChainbaseTable, Key256, decode_primary_row_key};
+use antelope_state::{ChainbaseTable, Key256, OrderedTableDiff, decode_primary_row_key};
 use serde::{Deserialize, Serialize};
 
 use crate::authority::Authority;
@@ -253,6 +254,112 @@ mod serde_bytes_36 {
 /// One uncommitted state-table diff tuple `(table, key, pre_block_value, post_block_value)`
 /// returned by `ChainState::uncommitted_table_diffs()`.
 pub type UncommittedTableDiff = (ChainbaseTable, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// Builds a complete, Spring-exact 19-table [`ShipBlockDeltas`] from chronologically sequenced
+/// [`OrderedTableDiff`] entries (`ChainState::uncommitted_table_diffs_ordered()`).
+///
+/// Mirrors Spring (`e6a99f68b`) `libraries/state_history/create_deltas.cpp:7-188`,
+/// `libraries/chaindb/include/chainbase/undo_index.hpp:560-563, 768, 852`, and
+/// `libraries/state_history/include/eosio/state_history/serialization.hpp:186-556`:
+/// - Skips all 6 SHiP-omitted chainbase tables.
+/// - Applies all 6 `include_delta` update filters.
+/// - Emits rows per table in exact Spring 3-phase order:
+///   1. Modified (`present = true`) in **reverse first-modification order (LIFO)** (`_old_values.push_front`).
+///   2. Removed (`present = false`, pre-delete bytes) in **reverse removal order (LIFO)** (`_removed_values.push_front`).
+///   3. Created (`present = true`) in **ascending creation / object-ID order** (`by_id`).
+/// - Reverses each 16-byte half of `contract_index256` keys (`Key256::to_ship_bytes`).
+pub fn build_ship_block_deltas_ordered(
+    block_num: u32,
+    block_id: Checksum256,
+    diffs: &[OrderedTableDiff],
+) -> Result<ShipBlockDeltas, ChainError> {
+    let mut by_table: BTreeMap<ChainbaseTable, Vec<&OrderedTableDiff>> = BTreeMap::new();
+    for diff in diffs {
+        if diff.table.ship_table_name().is_none() {
+            continue;
+        }
+        by_table.entry(diff.table).or_default().push(diff);
+    }
+
+    let mut tables = Vec::new();
+    for table in SHIP_TABLE_ORDER {
+        let Some(entries) = by_table.get(&table) else {
+            continue;
+        };
+        let table_name = table
+            .ship_table_name()
+            .expect("SHIP_TABLE_ORDER entries always have a SHiP table name");
+
+        let mut modified: Vec<(Reverse<u64>, &[u8], ShipRowDelta)> = Vec::new();
+        let mut removed: Vec<(Reverse<u64>, &[u8], ShipRowDelta)> = Vec::new();
+        let mut created: Vec<(u64, &[u8], ShipRowDelta)> = Vec::new();
+
+        for diff in entries {
+            match (diff.pre_value.as_deref(), diff.post_value.as_deref()) {
+                (Some(old_val), Some(new_val)) => {
+                    if include_delta_for_table(table, old_val, new_val, block_num)? {
+                        let data = encode_ship_row(table, &diff.key, new_val, block_num)?;
+                        modified.push((
+                            Reverse(diff.first_modify_seq.unwrap_or(0)),
+                            diff.key.as_slice(),
+                            ShipRowDelta {
+                                present: true,
+                                data,
+                            },
+                        ));
+                    }
+                }
+                (Some(old_val), None) => {
+                    let data = encode_ship_row(table, &diff.key, old_val, block_num)?;
+                    removed.push((
+                        Reverse(diff.remove_seq.unwrap_or(0)),
+                        diff.key.as_slice(),
+                        ShipRowDelta {
+                            present: false,
+                            data,
+                        },
+                    ));
+                }
+                (None, Some(new_val)) => {
+                    let data = encode_ship_row(table, &diff.key, new_val, block_num)?;
+                    created.push((
+                        diff.first_modify_seq.unwrap_or(u64::MAX),
+                        diff.key.as_slice(),
+                        ShipRowDelta {
+                            present: true,
+                            data,
+                        },
+                    ));
+                }
+                (None, None) => {}
+            }
+        }
+
+        // Exact Spring LIFO modified, LIFO removed, ascending creation/ID created
+        // (`create_deltas.cpp:117-130`, `undo_index.hpp:560-563, 768, 852`).
+        modified.sort_by_key(|(seq, key, _)| (*seq, *key));
+        removed.sort_by_key(|(seq, key, _)| (*seq, *key));
+        created.sort_by_key(|(seq, key, _)| (*seq, *key));
+
+        let total = modified.len() + removed.len() + created.len();
+        if total > 0 {
+            let mut rows = Vec::with_capacity(total);
+            rows.extend(modified.into_iter().map(|(_, _, row)| row));
+            rows.extend(removed.into_iter().map(|(_, _, row)| row));
+            rows.extend(created.into_iter().map(|(_, _, row)| row));
+            tables.push(ShipTableDelta {
+                name: table_name.to_owned(),
+                rows,
+            });
+        }
+    }
+
+    Ok(ShipBlockDeltas {
+        block_num,
+        block_id,
+        tables,
+    })
+}
 
 /// Builds a complete, Spring-exact 19-table [`ShipBlockDeltas`] from pre/post block state diffs.
 ///
@@ -1196,5 +1303,58 @@ mod tests {
         assert_eq!(pl_rows.len(), 1);
         assert!(!pl_rows[0].present);
         assert_eq!(pl_rows[0].data.len(), 1 + 4 * 8);
+    }
+
+    #[test]
+    fn ordered_ship_deltas_match_spring_lifo_modified_removed_and_ascending_created() {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        // Seed PKs 10, 20 (for modify) and 30, 40 (for remove) in block 1.
+        let mut blk1 = state.open_block_session().expect("blk1");
+        blk1.kv_store(100, 100, 200, 100, 10, b"m10_old").unwrap();
+        blk1.kv_store(100, 100, 200, 100, 20, b"m20_old").unwrap();
+        blk1.kv_store(100, 100, 200, 100, 30, b"r30_old").unwrap();
+        blk1.kv_store(100, 100, 200, 100, 40, b"r40_old").unwrap();
+        blk1.commit_block(1, Checksum256([0x01; 32])).unwrap();
+
+        // Block 2: modify 10 then 20, remove 30 then 40, create 50 then 60.
+        let mut blk2 = state.open_block_session().expect("blk2");
+        blk2.kv_update(100, 100, 200, 10, 100, b"m10_new").unwrap();
+        blk2.kv_update(100, 100, 200, 20, 100, b"m20_new").unwrap();
+        // Repeat update on 10 must preserve its FIRST modification order (before 20).
+        blk2.kv_update(100, 100, 200, 10, 100, b"m10_new2").unwrap();
+        blk2.kv_remove(100, 100, 200, 30).unwrap();
+        blk2.kv_remove(100, 100, 200, 40).unwrap();
+        blk2.kv_store(100, 100, 200, 100, 50, b"c50").unwrap();
+        blk2.kv_store(100, 100, 200, 100, 60, b"c60").unwrap();
+
+        let diffs = blk2.uncommitted_table_diffs_ordered().expect("diffs");
+        let ship = build_ship_block_deltas_ordered(2, Checksum256([0x02; 32]), &diffs)
+            .expect("ship ordered");
+        blk2.commit_block(2, Checksum256([0x02; 32])).unwrap();
+
+        let rows = &ship.table("contract_row").expect("contract_row").rows;
+        assert_eq!(rows.len(), 6);
+        let extract = |row: &ShipRowDelta| -> (bool, u64) {
+            let mut r = FcReader::new(&row.data);
+            let _ver = r.read_varuint32().unwrap();
+            let _code = u64::fc_decode(&mut r).unwrap();
+            let _scope = u64::fc_decode(&mut r).unwrap();
+            let _tbl = u64::fc_decode(&mut r).unwrap();
+            let pk = u64::fc_decode(&mut r).unwrap();
+            (row.present, pk)
+        };
+        let seq: Vec<(bool, u64)> = rows.iter().map(extract).collect();
+        // Exact Spring LIFO modified (20, 10) -> LIFO removed (40, 30) -> ascending created (50, 60).
+        assert_eq!(
+            seq,
+            vec![
+                (true, 20),
+                (true, 10),
+                (false, 40),
+                (false, 30),
+                (true, 50),
+                (true, 60),
+            ]
+        );
     }
 }

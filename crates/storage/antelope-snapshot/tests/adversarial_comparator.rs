@@ -4,13 +4,18 @@
 //! 3. Two snapshots both missing the same required consensus section MUST NOT compare equal.
 //! 4. `block_summary_object` rows swapped at different positional slots (`block_num & 0xffff`)
 //!    MUST report a diff!
+//! 5. Audit #08 Follow-Up: typed snapshot reader (`SectionStream::{read_public_key,
+//!    read_authority, read_permission_row}`) MUST accept valid Spring non-UTF-8
+//!    WebAuthn `rpid` bytes losslessly and reject empty `rpid` (`elliptic_webauthn.cpp:276-278`).
 //!
 //! Derived directly from MIT `AntelopeIO/spring` (`e6a99f68b`):
 //! - `libraries/chain/snapshot.cpp` (`ostream_snapshot_writer`, `istream_snapshot_reader`)
 //! - `libraries/chain/controller.cpp` (`add_to_snapshot`, `add_contract_rows_to_snapshot`,
 //!   `block_summary_object` slot = `block_num & 0xffff`)
+//! - `libraries/libfc/src/crypto/elliptic_webauthn.cpp:276-278`
 
-use antelope_primitives::codec::FcWriter;
+use antelope_primitives::codec::{FcEncode, FcWriter};
+use antelope_primitives::{WirePublicKey, WireWebAuthnPublicKey};
 use antelope_snapshot::{
     CompareOptions, SnapshotSection, SnapshotSource, compare_snapshots, summarize_snapshot,
 };
@@ -485,4 +490,174 @@ fn comparator_detects_swapped_block_summary_positional_slots() {
             .iter()
             .any(|d| d.section == SnapshotSection::BlockSummary)
     );
+}
+
+// =============================================================================
+// 5. Audit #08 Follow-Up: Typed Snapshot Reader Non-UTF-8 WebAuthn `rpid`
+// =============================================================================
+
+/// Encodes a single Spring `permission_object` snapshot row matching
+/// `libraries/chain/include/eosio/chain/permission_object.hpp` & `authority.hpp`.
+fn encode_permission_row_with_pk(
+    parent: u64,
+    owner: u64,
+    name: u64,
+    last_updated: i64,
+    last_used: i64,
+    pk: &WirePublicKey,
+) -> Vec<u8> {
+    let mut w = FcWriter::new();
+    w.write_u64(parent);
+    w.write_u64(owner);
+    w.write_u64(name);
+    w.write_i64(last_updated);
+    w.write_i64(last_used);
+    // authority: threshold(u32) | keys(vec<key_weight>) | accounts(vec) | waits(vec)
+    w.write_u32(1);
+    w.write_varuint32(1);
+    pk.fc_encode(&mut w).unwrap();
+    w.write_u16(1);
+    w.write_varuint32(0);
+    w.write_varuint32(0);
+    w.into_bytes()
+}
+
+#[test]
+fn typed_snapshot_reader_accepts_non_utf8_webauthn_rpid_and_rejects_empty_rpid() {
+    use antelope_snapshot::stream::SnapshotFrameReader;
+
+    let alice = 0x3490_6940_0000_0000u64;
+    let active = 0x3232_EDA8_0000_0000u64;
+    let waperm = 0xE295_34D4_0000_0000u64;
+
+    let non_utf8_rpid_a: Vec<u8> = vec![0xFF, 0xFE, b'x', b'.', b't', b'e', b's', b't'];
+    let non_utf8_rpid_b: Vec<u8> = vec![0xFF, 0xFD, b'y', b'.', b't', b'e', b's', b't'];
+    assert!(std::str::from_utf8(&non_utf8_rpid_a).is_err());
+    assert!(std::str::from_utf8(&non_utf8_rpid_b).is_err());
+
+    let mut key_data = [0u8; 33];
+    key_data[0] = 0x02;
+    key_data[32] = 0x01;
+
+    let wa_pk_a = WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+        key_data,
+        user_verification_type: 1,
+        rpid: non_utf8_rpid_a.clone(),
+    });
+    let wa_pk_b = WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+        key_data,
+        user_verification_type: 1,
+        rpid: non_utf8_rpid_b,
+    });
+
+    let perm_payload_a = encode_permission_row_with_pk(active, alice, waperm, 1000, 2000, &wa_pk_a);
+    let perm_payload_b = encode_permission_row_with_pk(active, alice, waperm, 1000, 2000, &wa_pk_b);
+
+    let base_frames = build_baseline_v8_sections(&[(alice, 10)], &[(0, [0x01; 32])], &[]);
+    let perm_name = SnapshotSection::Permission.section_name();
+    let perm_idx = base_frames
+        .iter()
+        .position(|(n, _, _)| n == perm_name)
+        .expect("baseline must contain permission_object");
+
+    let mut frames_a = base_frames.clone();
+    frames_a[perm_idx].1 = 1;
+    frames_a[perm_idx].2 = perm_payload_a;
+    let bytes_a = assemble_frames(&frames_a);
+
+    let mut frames_b = base_frames.clone();
+    frames_b[perm_idx].1 = 1;
+    frames_b[perm_idx].2 = perm_payload_b;
+    let bytes_b = assemble_frames(&frames_b);
+
+    // 1. Typed `SectionStream::read_permission_row` MUST decode non-UTF-8 WebAuthn `rpid`
+    //    losslessly with zero UTF-8 error!
+    let mut reader = SnapshotFrameReader::open(SnapshotSource::Bytes(&bytes_a), false)
+        .expect("open v8 snapshot with non-UTF-8 WebAuthn rpid");
+    let mut found_perm = false;
+    while let Some(frame) = reader.next_section().unwrap() {
+        if frame.name == perm_name {
+            assert_eq!(frame.rows, 1);
+            let mut stream = reader.section_stream(&frame);
+            let row = stream
+                .read_permission_row()
+                .expect("read_permission_row MUST accept non-UTF-8 WebAuthn rpid");
+            assert_eq!(stream.remaining(), 0);
+            assert_eq!(row.parent, active);
+            assert_eq!(row.owner, alice);
+            assert_eq!(row.name, waperm);
+            assert_eq!(row.last_updated, 1000);
+            assert_eq!(row.last_used, 2000);
+            assert_eq!(row.auth.threshold, 1);
+            assert_eq!(row.auth.keys.len(), 1);
+            assert_eq!(row.auth.keys[0].weight, 1);
+            assert_eq!(
+                row.auth.keys[0].key, wa_pk_a,
+                "typed snapshot reader must preserve exact raw non-UTF-8 rpid bytes"
+            );
+            found_perm = true;
+        } else {
+            reader.section_stream(&frame).skip_remaining().unwrap();
+        }
+    }
+    assert!(found_perm, "must have visited permission_object section");
+
+    // 2. `summarize_snapshot` & `compare_snapshots` MUST handle non-UTF-8 `rpid` cleanly
+    //    (equal to self, and distinct when non-UTF-8 `rpid` bytes differ).
+    summarize_snapshot(SnapshotSource::Bytes(&bytes_a), CompareOptions::default())
+        .expect("summarize_snapshot MUST accept non-UTF-8 WebAuthn rpid");
+    let self_cmp = compare_snapshots(
+        SnapshotSource::Bytes(&bytes_a),
+        SnapshotSource::Bytes(&bytes_a),
+        CompareOptions::default(),
+    )
+    .expect("self-compare with non-UTF-8 rpid MUST succeed");
+    assert!(self_cmp.is_equivalent());
+
+    let diff_cmp = compare_snapshots(
+        SnapshotSource::Bytes(&bytes_a),
+        SnapshotSource::Bytes(&bytes_b),
+        CompareOptions::default(),
+    )
+    .expect("compare two snapshots with distinct non-UTF-8 rpids MUST succeed");
+    assert!(!diff_cmp.is_equivalent());
+    assert!(
+        diff_cmp
+            .diffs
+            .iter()
+            .any(|d| d.section == SnapshotSection::Permission)
+    );
+
+    // 3. Empty WebAuthn `rpid` MUST still be rejected (`elliptic_webauthn.cpp:276-278`)!
+    let empty_rpid_pk = WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+        key_data,
+        user_verification_type: 1,
+        rpid: Vec::new(),
+    });
+    let mut frames_empty = base_frames;
+    frames_empty[perm_idx].1 = 1;
+    frames_empty[perm_idx].2 =
+        encode_permission_row_with_pk(active, alice, waperm, 1000, 2000, &empty_rpid_pk);
+    let bytes_empty = assemble_frames(&frames_empty);
+
+    let mut reader_empty =
+        SnapshotFrameReader::open(SnapshotSource::Bytes(&bytes_empty), false).unwrap();
+    let mut checked_empty = false;
+    while let Some(frame) = reader_empty.next_section().unwrap() {
+        if frame.name == perm_name {
+            let mut stream = reader_empty.section_stream(&frame);
+            assert!(
+                stream.read_permission_row().is_err(),
+                "read_permission_row MUST reject empty WebAuthn rpid (elliptic_webauthn.cpp:276-278)"
+            );
+            checked_empty = true;
+            break;
+        } else {
+            reader_empty
+                .section_stream(&frame)
+                .skip_remaining()
+                .unwrap();
+        }
+    }
+    assert!(checked_empty);
 }
