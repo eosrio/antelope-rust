@@ -203,6 +203,13 @@ pub trait HostBackend {
         false
     }
 
+    /// Returns `true` when executing inside a speculative block-production session
+    /// (controls Spring's subjective `mod_exp` operand size guards in `crypto.cpp:160-176`).
+    /// Defaults to `false` so non-speculative block validation/replay is unaffected.
+    fn is_speculative_block(&self) -> bool {
+        false
+    }
+
     /// Returns `true` if `self.receiver()` is a privileged account (`privileged_check`).
     fn is_privileged_receiver(&self) -> bool {
         false
@@ -700,6 +707,7 @@ pub struct InMemoryHostBackend {
     pub block_num: u32,
     pub read_only: bool,
     pub context_free: bool,
+    pub is_speculative_block: bool,
     pub privileged_receiver: bool,
     pub capture_console: bool,
     pub console: String,
@@ -740,6 +748,7 @@ impl InMemoryHostBackend {
             block_num: 1,
             read_only: false,
             context_free: false,
+            is_speculative_block: false,
             privileged_receiver: false,
             capture_console: true,
             console: String::new(),
@@ -811,6 +820,10 @@ impl HostBackend for InMemoryHostBackend {
 
     fn is_context_free(&self) -> bool {
         self.context_free
+    }
+
+    fn is_speculative_block(&self) -> bool {
+        self.is_speculative_block
     }
 
     fn is_privileged_receiver(&self) -> bool {

@@ -485,7 +485,7 @@ fn spring_webauthn_test_suite_parity() {
     let expected_wa_pk =
         WireWebAuthnPublicKey::from_fc_bytes_exact(&recovered_bytes, "WA").expect("unpack pk");
     assert_eq!(expected_wa_pk.user_verification_type, 0);
-    assert_eq!(expected_wa_pk.rpid, "fctesting.invalid");
+    assert_eq!(expected_wa_pk.rpid, b"fctesting.invalid");
 
     // 2. WebAuthn MUST accept high-S P-256 signature (unlike R1) and recover identical key!
     let high_s_recovered =

@@ -4,7 +4,7 @@
 //! and `act.account == eosio` **before** any deployed `eosio` system-contract WASM runs
 //! (with `setcode` skipping WASM unless `FORWARD_SETCODE` is activated).
 
-use antelope_crypto::{sha256, validate_ed_public_key, validate_em_public_key};
+use antelope_crypto::{sha256, validate_em_public_key};
 use antelope_primitives::{
     Action, ChainSpec, Checksum256, CodecError, FcDecode, FcReader, Name, PermissionLevel,
     WirePublicKey,
@@ -236,18 +236,14 @@ fn validate_authority_keys_policy(
                     reason: format!("invalid EM public key: {e}"),
                 })?;
             }
-            WirePublicKey::Ed(bytes) => {
-                if !allow_em_ed {
-                    return Err(ChainError::ValidationFailed {
-                        block_num,
-                        reason: "ED key type is not enabled".into(),
-                    });
-                }
-                validate_ed_public_key(bytes).map_err(|e| ChainError::ValidationFailed {
+            WirePublicKey::Ed(_) if !allow_em_ed => {
+                return Err(ChainError::ValidationFailed {
                     block_num,
-                    reason: format!("invalid ED public key: {e}"),
-                })?;
+                    reason: "ED key type is not enabled".into(),
+                });
             }
+            // Match Alcor `authorization_manager.cpp:147-156`: curve-point validation
+            // during authority storage applies only to `EM`, not `ED`.
             _ => {}
         }
     }

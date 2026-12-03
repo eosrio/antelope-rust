@@ -114,6 +114,10 @@ pub struct SpilloverStats {
     pub current_ram_bytes: usize,
     /// Peak resident RAM bytes observed across hot reversible block records.
     pub peak_ram_bytes: usize,
+    /// Current resident RAM bytes held by unfinalized entries in `ChainState::live_overlay`.
+    pub live_overlay_bytes: usize,
+    /// Peak resident RAM bytes observed in `ChainState::live_overlay`.
+    pub peak_live_overlay_bytes: usize,
     /// Current bytes written to the reversible WAL file on disk.
     pub wal_bytes_on_disk: u64,
 }
@@ -176,6 +180,8 @@ impl ReversibleOverlay {
             blocks_kept_in_ram: self.hot_blocks.len(),
             current_ram_bytes: self.current_ram_bytes,
             peak_ram_bytes: self.peak_ram_bytes,
+            live_overlay_bytes: 0,
+            peak_live_overlay_bytes: 0,
             wal_bytes_on_disk: self.wal_bytes_written,
         }
     }
@@ -183,27 +189,59 @@ impl ReversibleOverlay {
     /// Appends one committed reversible block, spilling older hot blocks to disk WAL
     /// when `limits.wal_spill_dir` is configured and RAM/block bounds are reached.
     pub fn push_block(&mut self, block: ReversibleBlock) -> Result<(), StateError> {
+        self.push_block_with_overlay_bytes(block, 0)
+    }
+
+    /// Appends one committed reversible block while accounting for `live_overlay_bytes`
+    /// in total unfinalized RAM enforcement:
+    /// - When `wal_spill_dir` is `None`, enforces `hot_blocks < max_in_memory_blocks` AND
+    ///   `current_ram_bytes + block.approx_bytes + live_overlay_bytes <= max_resident_bytes`.
+    /// - When `wal_spill_dir` is `Some`, hard-caps `live_overlay_bytes <= 4 * max_resident_bytes`
+    ///   and spills older hot reversible blocks to WAL whenever total RAM or block count exceeds
+    ///   `limits`.
+    pub fn push_block_with_overlay_bytes(
+        &mut self,
+        block: ReversibleBlock,
+        live_overlay_bytes: usize,
+    ) -> Result<(), StateError> {
         let max_blocks = (self.limits.max_in_memory_blocks as usize).max(1);
         let max_bytes = usize::try_from(self.limits.max_resident_bytes).unwrap_or(usize::MAX);
 
         let needs_spill = |hot_len: usize, cur_bytes: usize, incoming_bytes: usize| {
-            hot_len >= max_blocks || cur_bytes.saturating_add(incoming_bytes) > max_bytes
+            hot_len >= max_blocks
+                || cur_bytes
+                    .saturating_add(incoming_bytes)
+                    .saturating_add(live_overlay_bytes)
+                    > max_bytes
         };
 
-        if needs_spill(
-            self.hot_blocks.len(),
-            self.current_ram_bytes,
-            block.approx_bytes,
-        ) {
-            if self.limits.wal_spill_dir.is_none() {
+        if self.limits.wal_spill_dir.is_none() {
+            if needs_spill(
+                self.hot_blocks.len(),
+                self.current_ram_bytes,
+                block.approx_bytes,
+            ) {
                 return Err(StateError::ReversibleLimitExceeded {
                     detail: format!(
-                        "hot_blocks={} (max={}), ram_bytes={} + {} (max={}) and wal_spill_dir is None",
+                        "hot_blocks={} (max={}), ram_bytes={} + incoming={} + live_overlay_bytes={} (max={}) and wal_spill_dir is None",
                         self.hot_blocks.len(),
                         max_blocks,
                         self.current_ram_bytes,
                         block.approx_bytes,
+                        live_overlay_bytes,
                         max_bytes
+                    ),
+                });
+            }
+        } else {
+            // Hard ceiling on resident live_overlay growth even when reversible block history
+            // spills to disk WAL, preventing unbounded OOM under prolonged Savanna finality stalls.
+            let max_overlay_bytes = max_bytes.saturating_mul(4);
+            if live_overlay_bytes > max_overlay_bytes {
+                return Err(StateError::ReversibleLimitExceeded {
+                    detail: format!(
+                        "live_overlay_bytes={} exceeds WAL-mode overlay ceiling {} (4x max_resident_bytes={})",
+                        live_overlay_bytes, max_overlay_bytes, max_bytes
                     ),
                 });
             }
@@ -228,21 +266,83 @@ impl ReversibleOverlay {
 
     /// Pops and returns the head (most recent) reversible block for fork rollback,
     /// reading back from disk WAL if all hot blocks have already been popped.
+    ///
+    /// Atomic on WAL read failure: metadata is removed only after decoding succeeds.
     pub fn pop_head_block(&mut self) -> Result<Option<ReversibleBlock>, StateError> {
         if let Some(blk) = self.hot_blocks.pop_back() {
             self.current_ram_bytes = self.current_ram_bytes.saturating_sub(blk.approx_bytes);
             return Ok(Some(blk));
         }
 
-        let Some(meta) = self.spilled_blocks.pop_back() else {
+        let Some(&meta) = self.spilled_blocks.back() else {
             return Ok(None);
         };
         self.flush_wal()?;
         let blk = self.read_spilled_frame(meta)?;
+        let _ = self.spilled_blocks.pop_back();
         if self.spilled_blocks.is_empty() {
             self.reset_wal_file()?;
         }
         Ok(Some(blk))
+    }
+
+    /// Reads all reversible blocks with `block_num <= lib_block_num` in exact ascending
+    /// block order (spilled WAL blocks first, then hot RAM blocks) **without** draining
+    /// reversible records or truncating WAL metadata.
+    ///
+    /// Returns `(blocks, spilled_count, hot_count)` so callers can atomically persist durable
+    /// state and run commitment hooks before committing the prune via
+    /// [`Self::commit_finalized_counts`].
+    pub fn peek_finalized_up_to(
+        &mut self,
+        lib_block_num: u32,
+    ) -> Result<(Vec<ReversibleBlock>, usize, usize), StateError> {
+        let mut finalized = Vec::new();
+        let spilled_count = self
+            .spilled_blocks
+            .iter()
+            .take_while(|m| m.block_num <= lib_block_num)
+            .count();
+
+        if spilled_count > 0 {
+            self.flush_wal()?;
+            for idx in 0..spilled_count {
+                let meta = self.spilled_blocks[idx];
+                finalized.push(self.read_spilled_frame(meta)?);
+            }
+        }
+
+        let hot_count = self
+            .hot_blocks
+            .iter()
+            .take_while(|b| b.block_num <= lib_block_num)
+            .count();
+        for blk in self.hot_blocks.iter().take(hot_count) {
+            finalized.push(blk.clone());
+        }
+
+        Ok((finalized, spilled_count, hot_count))
+    }
+
+    /// Commits a previously peeked finalization prefix (`spilled_count` WAL blocks and
+    /// `hot_count` RAM blocks), removing their metadata and resetting the WAL once empty.
+    pub fn commit_finalized_counts(
+        &mut self,
+        spilled_count: usize,
+        hot_count: usize,
+    ) -> Result<(), StateError> {
+        for _ in 0..spilled_count {
+            let _ = self.spilled_blocks.pop_front();
+        }
+        for _ in 0..hot_count {
+            if let Some(blk) = self.hot_blocks.pop_front() {
+                self.current_ram_bytes = self.current_ram_bytes.saturating_sub(blk.approx_bytes);
+            }
+        }
+        if spilled_count > 0 && self.spilled_blocks.is_empty() {
+            self.reset_wal_file()?;
+        }
+        Ok(())
     }
 
     /// Drains all reversible blocks with `block_num <= lib_block_num` in exact ascending
@@ -251,35 +351,8 @@ impl ReversibleOverlay {
         &mut self,
         lib_block_num: u32,
     ) -> Result<Vec<ReversibleBlock>, StateError> {
-        let mut finalized = Vec::new();
-
-        if self
-            .spilled_blocks
-            .front()
-            .is_some_and(|m| m.block_num <= lib_block_num)
-        {
-            self.flush_wal()?;
-            while let Some(&meta) = self.spilled_blocks.front() {
-                if meta.block_num > lib_block_num {
-                    break;
-                }
-                self.spilled_blocks.pop_front();
-                finalized.push(self.read_spilled_frame(meta)?);
-            }
-            if self.spilled_blocks.is_empty() {
-                self.reset_wal_file()?;
-            }
-        }
-
-        while let Some(front) = self.hot_blocks.front() {
-            if front.block_num > lib_block_num {
-                break;
-            }
-            let blk = self.hot_blocks.pop_front().expect("checked front");
-            self.current_ram_bytes = self.current_ram_bytes.saturating_sub(blk.approx_bytes);
-            finalized.push(blk);
-        }
-
+        let (finalized, spilled_count, hot_count) = self.peek_finalized_up_to(lib_block_num)?;
+        self.commit_finalized_counts(spilled_count, hot_count)?;
         Ok(finalized)
     }
 
@@ -346,13 +419,14 @@ impl ReversibleOverlay {
     }
 
     fn spill_oldest(&mut self) -> Result<(), StateError> {
-        let Some(oldest) = self.hot_blocks.pop_front() else {
+        let Some(oldest) = self.hot_blocks.front() else {
             return Ok(());
         };
-        self.current_ram_bytes = self.current_ram_bytes.saturating_sub(oldest.approx_bytes);
+        let oldest_block_num = oldest.block_num;
+        let oldest_approx_bytes = oldest.approx_bytes;
+        let frame = encode_wal_frame(oldest)?;
         self.ensure_wal_open()?;
 
-        let frame = encode_wal_frame(&oldest)?;
         let offset = self.wal_bytes_written;
         let frame_len = frame.len() as u64;
 
@@ -360,10 +434,14 @@ impl ReversibleOverlay {
         writer
             .write_all(&frame)
             .map_err(|e| StateError::Backend(format!("write WAL frame: {e}")))?;
+
+        // Mutate hot/spilled tracking only AFTER the WAL frame write succeeds.
+        let _ = self.hot_blocks.pop_front();
+        self.current_ram_bytes = self.current_ram_bytes.saturating_sub(oldest_approx_bytes);
         self.wal_bytes_written += frame_len;
 
         self.spilled_blocks.push_back(SpilledBlockMeta {
-            block_num: oldest.block_num,
+            block_num: oldest_block_num,
             offset,
             frame_len,
         });

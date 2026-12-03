@@ -25,8 +25,26 @@ use crate::bootstrap::{
 use crate::p2p::{DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError, SignedBlock};
 use crate::rpc::{DEFAULT_MAX_RPC_RESPONSE_BYTES, RpcBlockClient};
 
-/// Maximum reversible branch states retained in memory across competing forks.
-const MAX_REVERSIBLE_BRANCH_STATES: usize = 4_096;
+/// Hard default ceiling on reversible branch states retained in memory across competing forks.
+pub const MAX_REVERSIBLE_BRANCH_STATES: usize = 4_096;
+
+/// Typed safety errors returned by [`ForkAwareLightClient`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LightClientError {
+    /// Retained reversible branch states reached `max` under a stalled LIB and no
+    /// non-ancestor branch could be evicted without violating head ancestry.
+    #[error(
+        "reversible branch limit exceeded: {current} retained states (max {max}) with stalled LIB #{lib_block_num} and no evictable non-ancestor branches"
+    )]
+    ReversibleBranchLimitExceeded {
+        /// Current retained reversible branch state count before rejecting the block.
+        current: usize,
+        /// Configured hard reversible branch ceiling.
+        max: usize,
+        /// Current stalled Last Irreversible Block height.
+        lib_block_num: u32,
+    },
+}
 
 /// Maximum consecutive invalid blocks tolerated from a P2P peer before aborting the session.
 const MAX_CONSECUTIVE_PEER_ERRORS: u64 = 64;
@@ -215,6 +233,7 @@ pub struct ForkAwareLightClient {
     spec: ChainSpec,
     chain_id: Checksum256,
     branches: BTreeMap<Checksum256, SavannaBlockHeaderState>,
+    max_reversible_branches: usize,
     head_id: Checksum256,
     best_lib: u32,
     first_verified_block: u32,
@@ -273,6 +292,7 @@ impl ForkAwareLightClient {
             spec,
             chain_id,
             branches,
+            max_reversible_branches: MAX_REVERSIBLE_BRANCH_STATES,
             head_id,
             best_lib,
             first_verified_block: 0,
@@ -338,6 +358,19 @@ impl ForkAwareLightClient {
     #[must_use]
     pub fn get_branch_state(&self, block_id: &Checksum256) -> Option<&SavannaBlockHeaderState> {
         self.branches.get(block_id)
+    }
+
+    /// Returns the hard maximum number of reversible branch states retained in memory.
+    #[must_use]
+    pub const fn max_reversible_branches(&self) -> usize {
+        self.max_reversible_branches
+    }
+
+    /// Overrides the hard reversible branch state cap (clamped to `>= 1`).
+    #[must_use]
+    pub fn with_max_reversible_branches(mut self, max: usize) -> Self {
+        self.max_reversible_branches = max.max(1);
+        self
     }
 
     /// Returns the number of reversible block states currently tracked across all branches.
@@ -475,12 +508,31 @@ impl ForkAwareLightClient {
             }
         };
 
-        // 6. Commit verified branch state and update metrics.
+        // 6. Verify hard reversible memory bound BEFORE committing branch state or metrics
+        //    so a prolonged LIB stall cannot cause unbounded map growth.
         let new_state = applied.state;
         let new_id = applied.block_id;
         let new_num = applied.block_num;
         let new_lib = new_state.last_final_block_num();
 
+        let old_head_id = self.head_id;
+        let old_head_num = self.head_block_num();
+        let old_key = fork_choice_key(self.head_state());
+        let new_key = fork_choice_key(&new_state);
+        let will_switch_head = new_key > old_key;
+
+        if !self.can_fit_incoming_branch(new_id, prev_id, &new_state, will_switch_head, new_lib) {
+            self.errors = self.errors.saturating_add(1);
+            return Err(anyhow::Error::new(
+                LightClientError::ReversibleBranchLimitExceeded {
+                    current: self.branches.len(),
+                    max: self.max_reversible_branches,
+                    lib_block_num: current_lib,
+                },
+            ));
+        }
+
+        // 7. Commit verified branch state and update metrics.
         if self.blocks_verified == 0 {
             self.first_verified_block = new_num;
         }
@@ -511,14 +563,9 @@ impl ForkAwareLightClient {
             self.proposer_policy_transitions = self.proposer_policy_transitions.saturating_add(1);
         }
 
-        let old_head_id = self.head_id;
-        let old_head_num = self.head_block_num();
-        let old_key = fork_choice_key(self.head_state());
-        let new_key = fork_choice_key(&new_state);
-
         self.branches.insert(new_id, new_state);
 
-        let outcome = if new_key > old_key {
+        let outcome = if will_switch_head {
             self.head_id = new_id;
             if new_lib > self.best_lib {
                 self.best_lib = new_lib;
@@ -559,6 +606,89 @@ impl ForkAwareLightClient {
         Ok(outcome)
     }
 
+    fn can_fit_incoming_branch(
+        &self,
+        new_id: Checksum256,
+        prev_id: Checksum256,
+        new_state: &SavannaBlockHeaderState,
+        will_switch_head: bool,
+        new_lib: u32,
+    ) -> bool {
+        let max_cap = self.max_reversible_branches;
+        if self.branches.len() < max_cap {
+            return true;
+        }
+
+        // Compute which existing branches would survive LIB pruning if the new block advances LIB.
+        let lib_prune = will_switch_head && new_lib > self.best_lib;
+        let lib_id = if lib_prune {
+            new_state
+                .core()
+                .get_block_reference(new_lib)
+                .ok()
+                .map(|r| r.block_id)
+        } else {
+            None
+        };
+        let survives_lib = |id: &Checksum256, st: &SavannaBlockHeaderState| -> bool {
+            if !lib_prune {
+                return true;
+            }
+            let bn = st.block_num();
+            if bn < new_lib {
+                return false;
+            }
+            if bn == new_lib {
+                return lib_id.is_none_or(|expected| *id == expected);
+            }
+            match lib_id {
+                Some(expected) => st
+                    .core()
+                    .get_block_reference(new_lib)
+                    .map(|r| r.block_id == expected)
+                    .unwrap_or(true),
+                None => true,
+            }
+        };
+
+        let surviving_existing = self
+            .branches
+            .iter()
+            .filter(|(id, st)| survives_lib(id, st))
+            .count();
+        let projected_len = surviving_existing.saturating_add(1);
+        if projected_len <= max_cap {
+            return true;
+        }
+
+        // Count protected ancestors of the winning head among surviving entries.
+        let mut protected = HashSet::new();
+        let mut cur = if will_switch_head {
+            protected.insert(new_id);
+            prev_id
+        } else {
+            self.head_id
+        };
+        while let Some(st) = self.branches.get(&cur) {
+            if !survives_lib(&cur, st) || !protected.insert(cur) {
+                break;
+            }
+            cur = st.header().previous;
+        }
+
+        // Every surviving existing entry outside `protected` can be evicted.
+        // Note: if `!will_switch_head`, `new_id` itself is non-ancestor and would immediately
+        // be evicted if all existing slots are already occupied by protected head ancestors,
+        // so we require evicting at least `excess` existing entries to store `new_id` cleanly.
+        let evictable_existing = self
+            .branches
+            .iter()
+            .filter(|(id, st)| survives_lib(id, st) && !protected.contains(*id))
+            .count();
+        let excess = projected_len - max_cap;
+        evictable_existing >= excess
+    }
+
     fn prune_below_lib(&mut self) {
         let lib = self.last_final_block_num();
         let lib_id = self
@@ -592,7 +722,7 @@ impl ForkAwareLightClient {
     }
 
     fn enforce_branch_capacity(&mut self) {
-        if self.branches.len() <= MAX_REVERSIBLE_BRANCH_STATES {
+        if self.branches.len() <= self.max_reversible_branches {
             return;
         }
         // Always protect the active best head and its retained ancestor chain.
@@ -605,7 +735,7 @@ impl ForkAwareLightClient {
             cur = st.header().previous;
         }
 
-        let excess = self.branches.len() - MAX_REVERSIBLE_BRANCH_STATES;
+        let excess = self.branches.len() - self.max_reversible_branches;
         let mut candidates: Vec<(ForkChoiceKey, Checksum256)> = self
             .branches
             .iter()
@@ -982,6 +1112,12 @@ async fn run_p2p_loop(
                         }
                     }
                     Err(err) => {
+                        if matches!(
+                            err.downcast_ref::<LightClientError>(),
+                            Some(LightClientError::ReversibleBranchLimitExceeded { .. })
+                        ) {
+                            return Err(err);
+                        }
                         consecutive_errors += 1;
                         tracing::warn!(
                             peer = peer_addr,

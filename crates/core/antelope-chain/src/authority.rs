@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use antelope_crypto::{
     CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, PublicKey, Signature,
-    validate_ed_public_key, validate_em_public_key,
+    validate_em_public_key,
 };
 use antelope_primitives::{
     Action, ChainSpec, Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter, KeyWeight,
@@ -202,20 +202,23 @@ pub fn permission_satisfies(
         return false;
     };
 
-    // Guard against corrupted cyclic parent chains with a bounded walk.
-    for _ in 0..128 {
-        match current.parent {
-            Some(parent_name) if parent_name == declared.permission => return true,
-            Some(parent_name) if !parent_name.is_empty() => {
-                match lookup.find_permission(PermissionLevel {
-                    actor: minimum.actor,
-                    permission: parent_name,
-                }) {
-                    Some(parent_rec) => current = parent_rec,
-                    None => return false,
-                }
-            }
-            _ => return false,
+    // Walk up `minimum`'s parent chain to root (`parent == 0`) with a visited-name cycle guard
+    // matching Spring `permission_object::satisfies` (`permission_object.hpp:47-67`, no depth cutoff).
+    let mut visited = BTreeSet::new();
+    visited.insert(minimum.permission.as_u64());
+    while let Some(parent_name) = current.parent {
+        if parent_name == declared.permission {
+            return true;
+        }
+        if parent_name.is_empty() || !visited.insert(parent_name.as_u64()) {
+            return false;
+        }
+        match lookup.find_permission(PermissionLevel {
+            actor: minimum.actor,
+            permission: parent_name,
+        }) {
+            Some(parent_rec) => current = parent_rec,
+            None => return false,
         }
     }
     false
@@ -447,6 +450,8 @@ pub struct AuthCheckConfig {
     pub provided_delay_us: i64,
     /// Whether unused signing keys are permitted (`false` for normal input transactions).
     pub allow_unused_keys: bool,
+    /// Whether `FIX_LINKAUTH_RESTRICTION` protocol feature is activated (`authorization_manager.cpp:380-393`).
+    pub fix_linkauth_restriction_activated: bool,
     /// Block number used for error diagnostics.
     pub block_num: u32,
 }
@@ -570,6 +575,7 @@ fn check_deleteauth_authorization(
 fn check_linkauth_authorization(
     lookup: &dyn PermissionLookup,
     act: &Action,
+    fix_linkauth_restriction_activated: bool,
     block_num: u32,
 ) -> Result<(), ChainError> {
     let mut r = FcReader::new(&act.data);
@@ -596,7 +602,7 @@ fn check_linkauth_authorization(
         });
     }
     let eosio = well_known_name("eosio");
-    if code == eosio
+    if (code == eosio || !fix_linkauth_restriction_activated)
         && (msg_type == well_known_name("updateauth")
             || msg_type == well_known_name("deleteauth")
             || msg_type == well_known_name("linkauth")
@@ -741,7 +747,12 @@ pub fn check_actions_authorization(
             } else if act.name == well_known_name("deleteauth") {
                 check_deleteauth_authorization(lookup, act, cfg.block_num)?;
             } else if act.name == well_known_name("linkauth") {
-                check_linkauth_authorization(lookup, act, cfg.block_num)?;
+                check_linkauth_authorization(
+                    lookup,
+                    act,
+                    cfg.fix_linkauth_restriction_activated,
+                    cfg.block_num,
+                )?;
             } else if act.name == well_known_name("unlinkauth") {
                 check_unlinkauth_authorization(lookup, act, cfg.block_num)?;
             } else if act.name == well_known_name("canceldelay") {
@@ -978,19 +989,23 @@ pub fn validate_authority_key_types_for_spec(
             });
         }
         match &kw.key {
+            WirePublicKey::WebAuthn(wa) => {
+                if wa.rpid.is_empty() {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: "webauthn pubkey must have non empty rpid".into(),
+                    });
+                }
+            }
             WirePublicKey::Em(bytes) => {
                 validate_em_public_key(bytes).map_err(|e| ChainError::ValidationFailed {
                     block_num,
                     reason: format!("invalid EM public key in authority: {e}"),
                 })?;
             }
-            WirePublicKey::Ed(bytes) => {
-                validate_ed_public_key(bytes).map_err(|e| ChainError::ValidationFailed {
-                    block_num,
-                    reason: format!("invalid ED public key in authority: {e}"),
-                })?;
-            }
-            _ => {}
+            // Match Alcor `authorization_manager.cpp:147-156`: curve-point validation
+            // during authority storage applies only to `EM`, not `ED` (or `K1`).
+            WirePublicKey::Ed(_) | WirePublicKey::K1(_) | WirePublicKey::R1(_) => {}
         }
     }
     Ok(())
@@ -1258,6 +1273,7 @@ mod tests {
             max_transaction_delay_sec: 3_888_000,
             provided_delay_us: 0,
             allow_unused_keys: false,
+            fix_linkauth_restriction_activated: true,
             block_num: 100,
         };
         check_actions_authorization(
@@ -1473,6 +1489,7 @@ mod tests {
             max_transaction_delay_sec: 3_888_000,
             provided_delay_us: 0,
             allow_unused_keys: false,
+            fix_linkauth_restriction_activated: true,
             block_num: 100,
         };
 
@@ -1792,6 +1809,7 @@ mod tests {
             max_transaction_delay_sec: 3_888_000,
             provided_delay_us: 0,
             allow_unused_keys: false,
+            fix_linkauth_restriction_activated: true,
             block_num: 10,
         };
         check_actions_authorization(

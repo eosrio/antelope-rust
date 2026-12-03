@@ -384,6 +384,7 @@ struct CachedInstance {
     set_max_depth_fn: Option<TypedFunc<i32, ()>>,
     get_depth_fn: Option<TypedFunc<(), i32>>,
     get_shrunk_page_fn: Option<TypedFunc<(), i32>>,
+    get_bad_sig_fn: Option<TypedFunc<(), i32>>,
     reset_globals_fn: Option<TypedFunc<(), ()>>,
     dirty: bool,
 }
@@ -864,6 +865,11 @@ impl WasmiEngine {
             .get_shrunk_page
             .as_deref()
             .and_then(|name| instance.get_typed_func::<(), i32>(&store, name).ok());
+        let get_bad_sig_fn = module
+            .internal_exports
+            .get_bad_sig
+            .as_deref()
+            .and_then(|name| instance.get_typed_func::<(), i32>(&store, name).ok());
         let reset_globals_fn = module
             .internal_exports
             .reset_globals
@@ -877,6 +883,7 @@ impl WasmiEngine {
             set_max_depth_fn,
             get_depth_fn,
             get_shrunk_page_fn,
+            get_bad_sig_fn,
             reset_globals_fn,
             dirty: false,
         })))
@@ -1336,6 +1343,16 @@ fn classify_cached_trap(
         }
     }
 
+    // 4b. High-arity `call_indirect` pre-spilling signature mismatch (Audit #08 Fork #2).
+    if let Some(get_bad_sig) = inst.get_bad_sig_fn {
+        let _ = inst.store.set_fuel(SETUP_FUEL_BUDGET);
+        if let Ok(flag) = get_bad_sig.call(&mut inst.store, ())
+            && flag != 0
+        {
+            return ExecutionOutcome::Trapped(TrapKind::IndirectCallTypeMismatch);
+        }
+    }
+
     // 5. Standard WebAssembly trap code mapping.
     if let Some(err) = err {
         if let Some(code) = err.as_trap_code() {
@@ -1547,6 +1564,19 @@ fn classify_execution_trap(
                 offset: u64::from(page) * (WASM_PAGE_BYTES as u64),
                 len: 1,
             });
+        }
+    }
+
+    // 4b. High-arity `call_indirect` pre-spilling signature mismatch (Audit #08 Fork #2).
+    let get_bad_sig_name = store.data().internal_exports.get_bad_sig.clone();
+    if let Some(ref name) = get_bad_sig_name
+        && let Ok(get_bad_sig) = instance.get_typed_func::<(), i32>(&*store, name)
+    {
+        let _ = store.set_fuel(SETUP_FUEL_BUDGET);
+        if let Ok(flag) = get_bad_sig.call(&mut *store, ())
+            && flag != 0
+        {
+            return ExecutionOutcome::Trapped(TrapKind::IndirectCallTypeMismatch);
         }
     }
 

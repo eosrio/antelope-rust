@@ -120,6 +120,9 @@ pub struct ReplayConfig {
     pub export_snapshot: Option<PathBuf>,
     /// Optional expected Spring v8 snapshot path for strict Layer 5 comparison.
     pub compare_snapshot: Option<PathBuf>,
+    /// Strictly compare non-consensus `code_object::first_block_used` metadata during
+    /// `--compare-snapshot` (`--strict-code-meta`, default `false`).
+    pub strict_code_meta: bool,
     /// Optional path to emit per-block Layer 4 SHiP deltas (NDJSON).
     pub deltas_out: Option<PathBuf>,
     /// Optional expected Layer 4 SHiP delta fixture (NDJSON or JSON array) to verify against.
@@ -250,6 +253,8 @@ pub struct ReplayReport {
     pub tx_us_avg: f64,
     /// Total Layer 5 snapshot section/unknown-section diffs (`0` means byte-exact canonical match).
     pub snapshot_diffs: u64,
+    /// Whether `--strict-code-meta` (`code_object::first_block_used` comparison) was enabled.
+    pub strict_code_meta: bool,
     /// Total Layer 4 SHiP delta diffs (`0` means exact per-block SHiP delta match).
     pub delta_diffs: u64,
     /// Path of the exported post-replay Spring v8 snapshot (when `--export-snapshot` was passed).
@@ -973,7 +978,7 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
     {
         let opts = CompareOptions {
             normalize_by_id_order: true,
-            strict_code_meta: false,
+            strict_code_meta: cfg.strict_code_meta,
             allow_unknown_sections: true,
             allow_trailing_bytes: true,
             require_all_25_sections: true,
@@ -1029,13 +1034,14 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
         blk_per_s,
         tx_us_avg,
         snapshot_diffs,
+        strict_code_meta: cfg.strict_code_meta,
         delta_diffs,
         exported_snapshot_path,
         exported_snapshot_sha256,
     };
 
     println!(
-        "antelope-node replay SUMMARY: network={} backend={} source={} blocks={} txs={} actions={} qcs={} head={} lib={} elapsed={:.3}s rate={:.1} blk/s tx_us_avg={:.1} snap_diffs={} delta_diffs={}",
+        "antelope-node replay SUMMARY: network={} backend={} source={} blocks={} txs={} actions={} qcs={} head={} lib={} elapsed={:.3}s rate={:.1} blk/s tx_us_avg={:.1} snap_diffs={} strict_code_meta={} delta_diffs={}",
         report.network,
         report.backend,
         report.source,
@@ -1049,6 +1055,7 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
         report.blk_per_s,
         report.tx_us_avg,
         report.snapshot_diffs,
+        report.strict_code_meta,
         report.delta_diffs,
     );
 

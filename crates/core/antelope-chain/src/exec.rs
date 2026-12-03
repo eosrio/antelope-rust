@@ -851,6 +851,9 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
         max_transaction_delay_sec: cfg.max_transaction_delay,
         provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
         allow_unused_keys: false,
+        fix_linkauth_restriction_activated: env
+            .features
+            .is_activated(ProtocolFeature::FixLinkauthRestriction),
         block_num: env.block_num,
     };
     let lookup = StatePermissionLookup(state);
@@ -1220,6 +1223,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     max_authority_depth: cfg.max_authority_depth,
                     max_transaction_delay_sec: cfg.max_transaction_delay,
                     contracts_console: env.contracts_console,
+                    is_speculative_block: false,
                     already_notified: notified_set.clone(),
                 },
             );

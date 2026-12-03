@@ -285,45 +285,61 @@ pub fn build_ship_block_deltas(
             .ship_table_name()
             .expect("SHIP_TABLE_ORDER entries always have a SHiP table name");
 
-        let mut modified = Vec::new();
-        let mut removed = Vec::new();
-        let mut created = Vec::new();
+        let mut modified: Vec<(&[u8], ShipRowDelta)> = Vec::new();
+        let mut removed: Vec<(&[u8], ShipRowDelta)> = Vec::new();
+        let mut created: Vec<(&[u8], ShipRowDelta)> = Vec::new();
 
         for (_, key, pre, post) in entries {
             match (pre.as_deref(), post.as_deref()) {
                 (Some(old_val), Some(new_val)) => {
                     if include_delta_for_table(table, old_val, new_val, block_num)? {
                         let data = encode_ship_row(table, key, new_val, block_num)?;
-                        modified.push(ShipRowDelta {
-                            present: true,
-                            data,
-                        });
+                        modified.push((
+                            key.as_slice(),
+                            ShipRowDelta {
+                                present: true,
+                                data,
+                            },
+                        ));
                     }
                 }
                 (Some(old_val), None) => {
                     let data = encode_ship_row(table, key, old_val, block_num)?;
-                    removed.push(ShipRowDelta {
-                        present: false,
-                        data,
-                    });
+                    removed.push((
+                        key.as_slice(),
+                        ShipRowDelta {
+                            present: false,
+                            data,
+                        },
+                    ));
                 }
                 (None, Some(new_val)) => {
                     let data = encode_ship_row(table, key, new_val, block_num)?;
-                    created.push(ShipRowDelta {
-                        present: true,
-                        data,
-                    });
+                    created.push((
+                        key.as_slice(),
+                        ShipRowDelta {
+                            present: true,
+                            data,
+                        },
+                    ));
                 }
                 (None, None) => {}
             }
         }
 
+        // Strict Spring 3-phase ordering (`create_deltas.cpp:117-130`):
+        // (1) modified (`present = true`), (2) removed (`present = false`), (3) created (`present = true`),
+        // deterministically ordered by canonical row key within each phase.
+        modified.sort_by_key(|(a, _)| *a);
+        removed.sort_by_key(|(a, _)| *a);
+        created.sort_by_key(|(a, _)| *a);
+
         let total = modified.len() + removed.len() + created.len();
         if total > 0 {
             let mut rows = Vec::with_capacity(total);
-            rows.extend(modified);
-            rows.extend(removed);
-            rows.extend(created);
+            rows.extend(modified.into_iter().map(|(_, row)| row));
+            rows.extend(removed.into_iter().map(|(_, row)| row));
+            rows.extend(created.into_iter().map(|(_, row)| row));
             tables.push(ShipTableDelta {
                 name: table_name.to_owned(),
                 rows,

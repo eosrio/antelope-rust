@@ -111,6 +111,8 @@ struct DirtyEntry {
 pub struct ChainState<B: FinalizedBackend> {
     pub(crate) backend: B,
     pub(crate) live_overlay: [BTreeMap<Vec<u8>, OverlayEntry>; NUM_STORAGE_SLOTS],
+    live_overlay_bytes: usize,
+    peak_live_overlay_bytes: usize,
     undo_frames: Vec<UndoFrameMark>,
     undo_journal: Vec<UndoEntry>,
     dirty_entries: Vec<DirtyEntry>,
@@ -120,6 +122,53 @@ pub struct ChainState<B: FinalizedBackend> {
     pub(crate) committed_lib: u32,
     capture_last_write_set: bool,
     last_write_set: Option<BlockWriteSet>,
+}
+
+#[inline]
+fn overlay_kv_bytes(key: &[u8], entry: &OverlayEntry) -> usize {
+    32usize
+        .saturating_add(key.len())
+        .saturating_add(entry.approx_bytes())
+}
+
+fn overlay_insert_tracked(
+    live_overlay: &mut [BTreeMap<Vec<u8>, OverlayEntry>; NUM_STORAGE_SLOTS],
+    live_overlay_bytes: &mut usize,
+    peak_live_overlay_bytes: &mut usize,
+    slot: StorageSlot,
+    key: Vec<u8>,
+    entry: OverlayEntry,
+) -> Option<OverlayEntry> {
+    let added = overlay_kv_bytes(&key, &entry);
+    let map = &mut live_overlay[slot as usize];
+    let prev = if let Some(existing) = map.get_mut(&key) {
+        let removed = overlay_kv_bytes(&key, existing);
+        *live_overlay_bytes = live_overlay_bytes
+            .saturating_sub(removed)
+            .saturating_add(added);
+        Some(std::mem::replace(existing, entry))
+    } else {
+        *live_overlay_bytes = live_overlay_bytes.saturating_add(added);
+        map.insert(key, entry);
+        None
+    };
+    if *live_overlay_bytes > *peak_live_overlay_bytes {
+        *peak_live_overlay_bytes = *live_overlay_bytes;
+    }
+    prev
+}
+
+fn overlay_remove_tracked(
+    live_overlay: &mut [BTreeMap<Vec<u8>, OverlayEntry>; NUM_STORAGE_SLOTS],
+    live_overlay_bytes: &mut usize,
+    slot: StorageSlot,
+    key: &[u8],
+) -> Option<OverlayEntry> {
+    let prev = live_overlay[slot as usize].remove(key);
+    if let Some(ref old) = prev {
+        *live_overlay_bytes = live_overlay_bytes.saturating_sub(overlay_kv_bytes(key, old));
+    }
+    prev
 }
 
 impl ChainState<MemBackend> {
@@ -160,6 +209,8 @@ impl<B: FinalizedBackend> ChainState<B> {
         Self {
             backend,
             live_overlay: std::array::from_fn(|_| BTreeMap::new()),
+            live_overlay_bytes: 0,
+            peak_live_overlay_bytes: 0,
             undo_frames: Vec::with_capacity(8),
             undo_journal: Vec::with_capacity(INITIAL_UNDO_JOURNAL_CAP),
             dirty_entries: Vec::with_capacity(INITIAL_DIRTY_ENTRIES_CAP),
@@ -201,10 +252,34 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.reversible.head_block_num()
     }
 
-    /// Returns current reversible overlay RAM and WAL spillover statistics.
+    /// Current resident RAM bytes held by unfinalized entries in `live_overlay`.
+    #[must_use]
+    pub const fn live_overlay_bytes(&self) -> usize {
+        self.live_overlay_bytes
+    }
+
+    /// Peak resident RAM bytes observed in `live_overlay`.
+    #[must_use]
+    pub const fn peak_live_overlay_bytes(&self) -> usize {
+        self.peak_live_overlay_bytes
+    }
+
+    /// Total resident RAM bytes held by unfinalized state (`reversible_ram_bytes + live_overlay_bytes`).
+    #[must_use]
+    pub fn total_unfinalized_ram_bytes(&self) -> usize {
+        self.reversible
+            .stats()
+            .current_ram_bytes
+            .saturating_add(self.live_overlay_bytes)
+    }
+
+    /// Returns current reversible overlay RAM (including `live_overlay_bytes`) and WAL spillover statistics.
     #[must_use]
     pub fn spillover_stats(&self) -> SpilloverStats {
-        self.reversible.stats()
+        let mut stats = self.reversible.stats();
+        stats.live_overlay_bytes = self.live_overlay_bytes;
+        stats.peak_live_overlay_bytes = self.peak_live_overlay_bytes;
+        stats
     }
 
     /// Current nesting depth of open undo sessions (`0` = outside any undo session).
@@ -327,13 +402,24 @@ impl<B: FinalizedBackend> ChainState<B> {
             return Err(StateError::NoActiveUndoSession);
         };
         for rec in self.undo_journal.drain(mark.journal_start..).rev() {
-            let map = &mut self.live_overlay[rec.slot as usize];
             match rec.prev_overlay {
                 Some(prev) => {
-                    map.insert(rec.key, prev);
+                    overlay_insert_tracked(
+                        &mut self.live_overlay,
+                        &mut self.live_overlay_bytes,
+                        &mut self.peak_live_overlay_bytes,
+                        rec.slot,
+                        rec.key,
+                        prev,
+                    );
                 }
                 None => {
-                    map.remove(&rec.key);
+                    overlay_remove_tracked(
+                        &mut self.live_overlay,
+                        &mut self.live_overlay_bytes,
+                        rec.slot,
+                        &rec.key,
+                    );
                 }
             }
         }
@@ -405,66 +491,78 @@ impl<B: FinalizedBackend> ChainState<B> {
 
     /// Promotes all uncommitted squashed mutations into [`ReversibleOverlay`] and
     /// optionally emits the resulting [`BlockWriteSet`] to a [`DeltaSink`].
+    ///
+    /// Strictly atomic: if pushing to [`ReversibleOverlay`] fails (e.g.
+    /// [`StateError::ReversibleLimitExceeded`] or WAL I/O error), all uncommitted
+    /// mutations from this block are rolled back cleanly from `live_overlay`.
     pub fn commit_reversible_block_with_sink(
         &mut self,
         block_num: u32,
         block_id: Checksum256,
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<BlockWriteSet, StateError> {
-        if !self.undo_frames.is_empty() {
+        self.commit_block_inner(block_num, block_id, sink, false)
+    }
+
+    fn commit_block_inner(
+        &mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        sink: Option<&mut dyn DeltaSink>,
+        from_open_block_session: bool,
+    ) -> Result<BlockWriteSet, StateError> {
+        if from_open_block_session {
+            if self.undo_frames.len() != 1 {
+                return Err(StateError::InvalidOperation(format!(
+                    "commit_block requires undo depth 1, found {}",
+                    self.undo_frames.len()
+                )));
+            }
+        } else if !self.undo_frames.is_empty() {
             return Err(StateError::InvalidOperation(format!(
                 "cannot commit reversible block {block_num} with {} open undo session(s)",
                 self.undo_frames.len()
             )));
         }
 
-        // Clear dirty-index lookup maps while retaining hash table capacity for the next block.
-        let mut mask = self.dirty_slot_mask;
-        while mask != 0 {
-            let slot_idx = mask.trailing_zeros() as usize;
-            self.dirty_index[slot_idx].clear();
-            mask &= mask - 1;
-        }
-        self.dirty_slot_mask = 0;
-
-        // Sort unique dirty entries in place by canonical `(slot, key)` so `forward_ops`,
-        // `reverse_ops`, and `BlockWriteSet::mutations` are 100% deterministic.
-        self.dirty_entries
-            .sort_unstable_by(|a, b| a.slot.cmp(&b.slot).then_with(|| a.key.cmp(&b.key)));
-
+        // Order unique dirty entries deterministically by `(slot, key)` without mutating
+        // `dirty_entries`, `dirty_index`, `undo_frames`, or `live_overlay` before push succeeds.
         let dirty_len = self.dirty_entries.len();
+        let mut order: Vec<usize> = (0..dirty_len).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let ea = &self.dirty_entries[a];
+            let eb = &self.dirty_entries[b];
+            ea.slot.cmp(&eb.slot).then_with(|| ea.key.cmp(&eb.key))
+        });
+
         let mut forward_ops = Vec::with_capacity(dirty_len);
         let mut reverse_ops = Vec::with_capacity(dirty_len);
         let mut mutations = Vec::with_capacity(dirty_len);
+        let mut committed_indices = Vec::with_capacity(dirty_len);
 
-        for DirtyEntry {
-            slot,
-            key,
-            prev_at_start,
-        } in self.dirty_entries.drain(..)
-        {
-            let cur_opt = self.live_overlay[slot as usize].get_mut(&key);
-            if cur_opt.as_deref() == prev_at_start.as_ref() {
+        for idx in order {
+            let entry = &self.dirty_entries[idx];
+            let slot = entry.slot;
+            let cur_opt = self.live_overlay[slot as usize].get(&entry.key);
+            if cur_opt == entry.prev_at_start.as_ref() {
                 continue;
             }
             let Some(cur_entry) = cur_opt else {
-                // Key was removed from overlay back to `None` while `prev_at_start` was `Some`.
-                // This cannot occur through normal put/delete, only if manually restored.
                 continue;
             };
-            cur_entry.modified_at_block = Some(block_num);
+            committed_indices.push(idx);
 
             match &cur_entry.value {
                 Some(val) => {
                     forward_ops.push(StorageWriteOp::Put {
                         slot,
-                        key: key.clone(),
+                        key: entry.key.clone(),
                         value: val.clone(),
                     });
                     if let Some(table) = slot.as_chainbase_table() {
                         mutations.push(TableMutation::Upsert {
                             table,
-                            key: key.clone(),
+                            key: entry.key.clone(),
                             value: val.clone(),
                         });
                     }
@@ -472,12 +570,12 @@ impl<B: FinalizedBackend> ChainState<B> {
                 None => {
                     forward_ops.push(StorageWriteOp::Delete {
                         slot,
-                        key: key.clone(),
+                        key: entry.key.clone(),
                     });
                     if let Some(table) = slot.as_chainbase_table() {
                         mutations.push(TableMutation::Delete {
                             table,
-                            key: key.clone(),
+                            key: entry.key.clone(),
                         });
                     }
                 }
@@ -485,23 +583,76 @@ impl<B: FinalizedBackend> ChainState<B> {
 
             reverse_ops.push(BlockReverseOp {
                 slot,
-                key,
-                prev_entry: prev_at_start,
+                key: entry.key.clone(),
+                prev_entry: entry.prev_at_start.clone(),
             });
         }
 
-        self.undo_journal.clear();
-
         let rev_block = ReversibleBlock::new(block_num, block_id, forward_ops, reverse_ops);
-        self.reversible.push_block(rev_block)?;
+        if let Err(err) = self
+            .reversible
+            .push_block_with_overlay_bytes(rev_block, self.live_overlay_bytes)
+        {
+            if !from_open_block_session {
+                // Revert all uncommitted mutations back to pre-block `live_overlay` state.
+                for DirtyEntry {
+                    slot,
+                    key,
+                    prev_at_start,
+                } in self.dirty_entries.drain(..)
+                {
+                    match prev_at_start {
+                        Some(prev) => {
+                            overlay_insert_tracked(
+                                &mut self.live_overlay,
+                                &mut self.live_overlay_bytes,
+                                &mut self.peak_live_overlay_bytes,
+                                slot,
+                                key,
+                                prev,
+                            );
+                        }
+                        None => {
+                            overlay_remove_tracked(
+                                &mut self.live_overlay,
+                                &mut self.live_overlay_bytes,
+                                slot,
+                                &key,
+                            );
+                        }
+                    }
+                }
+                self.clear_dirty_tracking();
+                self.undo_journal.clear();
+            }
+            // When called from `BlockSession`, `undo_frames` (depth 1) remains intact so
+            // `BlockSession::drop` atomically rolls back every mutation in reverse order!
+            return Err(err);
+        }
+
+        // Point of no return for reversible state: stamp `modified_at_block` & finalize session.
+        for idx in committed_indices {
+            let entry = &self.dirty_entries[idx];
+            if let Some(cur_entry) = self.live_overlay[entry.slot as usize].get_mut(&entry.key) {
+                cur_entry.modified_at_block = Some(block_num);
+            }
+        }
+        if from_open_block_session {
+            let _ = self.undo_frames.pop();
+        }
+        self.clear_dirty_tracking();
+        self.undo_journal.clear();
 
         let write_set = BlockWriteSet {
             block_num,
             block_id,
             mutations,
         };
-        if let Some(delta_sink) = sink {
-            delta_sink.on_block_deltas(&write_set)?;
+        if let Some(delta_sink) = sink
+            && let Err(err) = delta_sink.on_block_deltas(&write_set)
+        {
+            let _ = self.pop_reversible_block();
+            return Err(err);
         }
         if self.capture_last_write_set {
             self.last_write_set = Some(write_set.clone());
@@ -522,10 +673,14 @@ impl<B: FinalizedBackend> ChainState<B> {
             return Ok(None);
         };
         for rec in blk.reverse_ops.into_iter().rev() {
-            let map = &mut self.live_overlay[rec.slot as usize];
             match rec.prev_entry {
                 None => {
-                    map.remove(&rec.key);
+                    overlay_remove_tracked(
+                        &mut self.live_overlay,
+                        &mut self.live_overlay_bytes,
+                        rec.slot,
+                        &rec.key,
+                    );
                 }
                 Some(prev) => {
                     // If `prev` belonged to an already-finalized block (<= committed_lib),
@@ -534,9 +689,21 @@ impl<B: FinalizedBackend> ChainState<B> {
                         .modified_at_block
                         .is_some_and(|bn| bn <= self.committed_lib)
                     {
-                        map.remove(&rec.key);
+                        overlay_remove_tracked(
+                            &mut self.live_overlay,
+                            &mut self.live_overlay_bytes,
+                            rec.slot,
+                            &rec.key,
+                        );
                     } else {
-                        map.insert(rec.key, prev);
+                        overlay_insert_tracked(
+                            &mut self.live_overlay,
+                            &mut self.live_overlay_bytes,
+                            &mut self.peak_live_overlay_bytes,
+                            rec.slot,
+                            rec.key,
+                            prev,
+                        );
                     }
                 }
             }
@@ -546,12 +713,17 @@ impl<B: FinalizedBackend> ChainState<B> {
 
     /// Finalizes all reversible blocks with `block_num <= lib_block_num` into the persistent
     /// backend, compacts the live overlay, and invokes `hook` for each finalized block.
+    ///
+    /// Strictly atomic and retryable: reversible and WAL records are peeked without draining;
+    /// `committed_lib`, `live_overlay` compaction, and reversible/WAL pruning happen **only**
+    /// after both durable `backend.apply_batch` and `StateCommitmentHook` succeed.
     pub fn commit_irreversible_with_hook(
         &mut self,
         lib_block_num: u32,
-        mut hook: Option<&mut dyn StateCommitmentHook>,
+        hook: Option<&mut dyn StateCommitmentHook>,
     ) -> Result<Vec<Option<Checksum256>>, StateError> {
-        let blocks = self.reversible.drain_finalized_up_to(lib_block_num)?;
+        let (blocks, spilled_count, hot_count) =
+            self.reversible.peek_finalized_up_to(lib_block_num)?;
         if blocks.is_empty() {
             if lib_block_num > self.committed_lib {
                 self.committed_lib = lib_block_num;
@@ -564,39 +736,34 @@ impl<B: FinalizedBackend> ChainState<B> {
         for blk in &blocks {
             combined_ops.extend(blk.forward_ops.iter().cloned());
         }
+        // Step 1: Durable finalized backend commit (no reversible/WAL records drained yet).
         self.backend.apply_batch(&combined_ops, None)?;
 
+        // Step 2: Run optional commitment hook across all newly finalized blocks BEFORE
+        // advancing `committed_lib`, compacting `live_overlay`, or pruning reversible/WAL state.
         let mut commitments = Vec::with_capacity(blocks.len());
-        for blk in blocks {
-            for op in &blk.forward_ops {
-                let (slot, key) = match op {
-                    StorageWriteOp::Put { slot, key, .. }
-                    | StorageWriteOp::Delete { slot, key } => (*slot, key),
-                };
-                let map = &mut self.live_overlay[slot as usize];
-                if map
-                    .get(key)
-                    .is_some_and(|entry| entry.modified_at_block == Some(blk.block_num))
-                {
-                    map.remove(key);
-                }
-            }
-            if blk.block_num > self.committed_lib {
-                self.committed_lib = blk.block_num;
-            }
-            if let Some(h) = hook.as_deref_mut() {
-                let mutations = blk
-                    .forward_ops
-                    .into_iter()
-                    .filter_map(|op| match op {
-                        StorageWriteOp::Put { slot, key, value } => slot
-                            .as_chainbase_table()
-                            .map(|table| TableMutation::Upsert { table, key, value }),
-                        StorageWriteOp::Delete { slot, key } => slot
-                            .as_chainbase_table()
-                            .map(|table| TableMutation::Delete { table, key }),
-                    })
-                    .collect();
+        if let Some(h) = hook {
+            for blk in &blocks {
+                let mutations =
+                    blk.forward_ops
+                        .iter()
+                        .filter_map(|op| match op {
+                            StorageWriteOp::Put { slot, key, value } => slot
+                                .as_chainbase_table()
+                                .map(|table| TableMutation::Upsert {
+                                    table,
+                                    key: key.clone(),
+                                    value: value.clone(),
+                                }),
+                            StorageWriteOp::Delete { slot, key } => {
+                                slot.as_chainbase_table()
+                                    .map(|table| TableMutation::Delete {
+                                        table,
+                                        key: key.clone(),
+                                    })
+                            }
+                        })
+                        .collect();
                 let ws = BlockWriteSet {
                     block_num: blk.block_num,
                     block_id: blk.block_id,
@@ -605,9 +772,36 @@ impl<B: FinalizedBackend> ChainState<B> {
                 commitments.push(h.on_irreversible_write_set(&ws)?);
             }
         }
+
+        // Step 3: Both backend commit and commitment hook succeeded — now atomically compact
+        // `live_overlay`, advance `committed_lib`, and prune reversible/WAL records.
+        for blk in &blocks {
+            for op in &blk.forward_ops {
+                let (slot, key) = match op {
+                    StorageWriteOp::Put { slot, key, .. }
+                    | StorageWriteOp::Delete { slot, key } => (*slot, key),
+                };
+                if self.live_overlay[slot as usize]
+                    .get(key)
+                    .is_some_and(|entry| entry.modified_at_block == Some(blk.block_num))
+                {
+                    overlay_remove_tracked(
+                        &mut self.live_overlay,
+                        &mut self.live_overlay_bytes,
+                        slot,
+                        key,
+                    );
+                }
+            }
+            if blk.block_num > self.committed_lib {
+                self.committed_lib = blk.block_num;
+            }
+        }
         if lib_block_num > self.committed_lib {
             self.committed_lib = lib_block_num;
         }
+        self.reversible
+            .commit_finalized_counts(spilled_count, hot_count)?;
         Ok(commitments)
     }
 
@@ -634,13 +828,14 @@ impl<B: FinalizedBackend> ChainState<B> {
             value: Some(value),
             modified_at_block: None,
         };
-        let map = &mut self.live_overlay[slot as usize];
-        let prev = if let Some(existing) = map.get_mut(&key) {
-            Some(std::mem::replace(existing, new_entry))
-        } else {
-            map.insert(key.clone(), new_entry);
-            None
-        };
+        let prev = overlay_insert_tracked(
+            &mut self.live_overlay,
+            &mut self.live_overlay_bytes,
+            &mut self.peak_live_overlay_bytes,
+            slot,
+            key.clone(),
+            new_entry,
+        );
         self.record_mutation(slot, key, prev);
         Ok(())
     }
@@ -656,14 +851,15 @@ impl<B: FinalizedBackend> ChainState<B> {
             value: None,
             modified_at_block: None,
         };
-        let map = &mut self.live_overlay[slot as usize];
-        let (key_vec, prev) = if let Some(existing) = map.get_mut(key) {
-            (key.to_vec(), Some(std::mem::replace(existing, tombstone)))
-        } else {
-            let kv = key.to_vec();
-            map.insert(kv.clone(), tombstone);
-            (kv, None)
-        };
+        let key_vec = key.to_vec();
+        let prev = overlay_insert_tracked(
+            &mut self.live_overlay,
+            &mut self.live_overlay_bytes,
+            &mut self.peak_live_overlay_bytes,
+            slot,
+            key_vec.clone(),
+            tombstone,
+        );
         self.record_mutation(slot, key_vec, prev);
         Ok(true)
     }
@@ -896,6 +1092,8 @@ impl<B: FinalizedBackend> ChainState<B> {
         for map in &mut self.live_overlay {
             map.clear();
         }
+        self.live_overlay_bytes = 0;
+        self.peak_live_overlay_bytes = 0;
         self.undo_frames.clear();
         self.undo_journal.clear();
         self.clear_dirty_tracking();
@@ -1575,7 +1773,12 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// to the finalized backend (clearing any stale overlay entry) without creating an
     /// uncommitted block write set.
     pub fn set_block_state_raw(&mut self, bytes: Vec<u8>) -> Result<(), StateError> {
-        self.live_overlay[StorageSlot::BlockState as usize].remove(&SINGLETON_KEY[..]);
+        overlay_remove_tracked(
+            &mut self.live_overlay,
+            &mut self.live_overlay_bytes,
+            StorageSlot::BlockState,
+            &SINGLETON_KEY[..],
+        );
         self.backend.apply_batch(
             &[StorageWriteOp::Put {
                 slot: StorageSlot::BlockState,
@@ -3218,41 +3421,42 @@ impl<B: FinalizedBackend> BlockSession<'_, B> {
         self.state.begin_undo_session(UndoLevel::Transaction)
     }
 
-    /// Squashes the outer block session and promotes the block into [`ReversibleOverlay`].
+    /// Atomically promotes the outer block session into [`ReversibleOverlay`].
+    ///
+    /// If promoting the block fails (e.g., [`StateError::ReversibleLimitExceeded`] or WAL I/O
+    /// error), the outer block undo session remains intact and is rolled back automatically on
+    /// drop, leaving `live_overlay` identical to pre-block state.
     pub fn commit_block(
         mut self,
         block_num: u32,
         block_id: Checksum256,
     ) -> Result<BlockWriteSet, StateError> {
-        if self.state.undo_depth() != 1 {
-            return Err(StateError::InvalidOperation(format!(
-                "commit_block requires undo depth 1, found {}",
-                self.state.undo_depth()
-            )));
+        let res = self
+            .state
+            .commit_block_inner(block_num, block_id, None, true);
+        if res.is_ok() {
+            self.finished = true;
         }
-        self.state.squash_session()?;
-        self.finished = true;
-        self.state.commit_reversible_block(block_num, block_id)
+        res
     }
 
-    /// Squashes the outer block session, promotes the block into [`ReversibleOverlay`],
-    /// and notifies `sink`.
+    /// Atomically promotes the outer block session into [`ReversibleOverlay`] and notifies `sink`.
+    ///
+    /// If promoting the block or notifying `sink` fails, all writes from this block are rolled
+    /// back so `live_overlay` stays identical to pre-block state.
     pub fn commit_block_with_sink(
         mut self,
         block_num: u32,
         block_id: Checksum256,
         sink: &mut dyn DeltaSink,
     ) -> Result<BlockWriteSet, StateError> {
-        if self.state.undo_depth() != 1 {
-            return Err(StateError::InvalidOperation(format!(
-                "commit_block_with_sink requires undo depth 1, found {}",
-                self.state.undo_depth()
-            )));
+        let res = self
+            .state
+            .commit_block_inner(block_num, block_id, Some(sink), true);
+        if res.is_ok() {
+            self.finished = true;
         }
-        self.state.squash_session()?;
-        self.finished = true;
-        self.state
-            .commit_reversible_block_with_sink(block_num, block_id, Some(sink))
+        res
     }
 
     /// Explicitly aborts and discards all mutations made during this block session.
@@ -3572,5 +3776,177 @@ mod tests {
             state.pop_reversible_block().unwrap(),
             Some((10, Checksum256::from([10u8; 32])))
         );
+        assert_eq!(state.live_overlay_bytes(), 0);
+    }
+
+    #[test]
+    fn failed_commit_block_atomically_rolls_back_live_overlay_and_bytes() {
+        let limits = ReversibleLimits {
+            max_resident_bytes: 1024 * 1024,
+            max_in_memory_blocks: 2,
+            wal_spill_dir: None,
+            shared_finality_refs: true,
+        };
+        let mut state = ChainState::new_in_memory(limits);
+
+        for bn in 1..=2u32 {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(
+                ChainbaseTable::Account,
+                &encode_u64_key(u64::from(bn)),
+                &bn.to_le_bytes(),
+            )
+            .unwrap();
+            blk.commit_block(bn, Checksum256::from([bn as u8; 32]))
+                .unwrap();
+        }
+        let pre_bytes = state.live_overlay_bytes();
+        assert!(pre_bytes > 0);
+        assert_eq!(state.spillover_stats().live_overlay_bytes, pre_bytes);
+
+        // Block 3 exceeds max_in_memory_blocks == 2 without WAL -> MUST fail AND roll back!
+        {
+            let mut blk3 = state.open_block_session().unwrap();
+            blk3.put(ChainbaseTable::Account, &encode_u64_key(1), b"corrupted")
+                .unwrap();
+            blk3.put(ChainbaseTable::Account, &encode_u64_key(99), b"leaked")
+                .unwrap();
+            let err = blk3
+                .commit_block(3, Checksum256::from([3u8; 32]))
+                .unwrap_err();
+            assert!(matches!(err, StateError::ReversibleLimitExceeded { .. }));
+        }
+
+        // Exact pre-block state and overlay byte count MUST remain intact!
+        assert_eq!(state.undo_depth(), 0);
+        assert_eq!(
+            state
+                .get(ChainbaseTable::Account, &encode_u64_key(1))
+                .unwrap(),
+            Some(1u32.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            state
+                .get(ChainbaseTable::Account, &encode_u64_key(99))
+                .unwrap(),
+            None
+        );
+        assert_eq!(state.live_overlay_bytes(), pre_bytes);
+
+        // Finalizing block 1 frees room and subsequent valid block 3 commits cleanly!
+        state.commit_irreversible(1).unwrap();
+        let mut blk3_retry = state.open_block_session().unwrap();
+        blk3_retry
+            .put(ChainbaseTable::Account, &encode_u64_key(3), b"ok_3")
+            .unwrap();
+        blk3_retry
+            .commit_block(3, Checksum256::from([3u8; 32]))
+            .unwrap();
+        assert_eq!(
+            state
+                .get(ChainbaseTable::Account, &encode_u64_key(3))
+                .unwrap(),
+            Some(b"ok_3".to_vec())
+        );
+    }
+
+    #[test]
+    fn failed_commit_irreversible_hook_preserves_reversible_blocks_and_retries_cleanly() {
+        struct FlakyHook {
+            fail_on_block: Option<u32>,
+            seen: Vec<u32>,
+        }
+        impl StateCommitmentHook for FlakyHook {
+            fn on_irreversible_write_set(
+                &mut self,
+                ws: &BlockWriteSet,
+            ) -> Result<Option<Checksum256>, StateError> {
+                if self.fail_on_block == Some(ws.block_num) {
+                    return Err(StateError::Backend("injected hook failure".to_owned()));
+                }
+                self.seen.push(ws.block_num);
+                Ok(Some(ws.block_id))
+            }
+        }
+
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        for bn in 1..=3u32 {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(
+                ChainbaseTable::Account,
+                &encode_u64_key(u64::from(bn)),
+                &bn.to_le_bytes(),
+            )
+            .unwrap();
+            blk.commit_block(bn, Checksum256::from([bn as u8; 32]))
+                .unwrap();
+        }
+        assert_eq!(state.reversible_block_count(), 3);
+        assert!(state.live_overlay_bytes() > 0);
+
+        let mut hook = FlakyHook {
+            fail_on_block: Some(2),
+            seen: Vec::new(),
+        };
+        let err = state
+            .commit_irreversible_with_hook(3, Some(&mut hook))
+            .unwrap_err();
+        assert!(matches!(err, StateError::Backend(_)));
+        // ZERO reversible blocks dropped, LIB unchanged, overlay uncompacted!
+        assert_eq!(state.reversible_block_count(), 3);
+        assert_eq!(state.committed_lib_block_num(), 0);
+        assert!(state.live_overlay_bytes() > 0);
+
+        // Clear fault and retry -> all 3 blocks finalize durably and compact cleanly!
+        hook.fail_on_block = None;
+        hook.seen.clear();
+        let commits = state
+            .commit_irreversible_with_hook(3, Some(&mut hook))
+            .unwrap();
+        assert_eq!(commits.len(), 3);
+        assert_eq!(hook.seen, vec![1, 2, 3]);
+        assert_eq!(state.reversible_block_count(), 0);
+        assert_eq!(state.committed_lib_block_num(), 3);
+        assert_eq!(state.live_overlay_bytes(), 0);
+    }
+
+    #[test]
+    fn live_overlay_bytes_enforced_under_max_resident_bytes_and_compacts_to_zero() {
+        let limits = ReversibleLimits {
+            max_resident_bytes: 2 * 1024,
+            max_in_memory_blocks: 64,
+            wal_spill_dir: None,
+            shared_finality_refs: true,
+        };
+        let mut state = ChainState::new_in_memory(limits);
+
+        // Single huge write exceeding 2 KiB cap MUST be rejected and rolled back!
+        {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(
+                ChainbaseTable::Account,
+                &encode_u64_key(1),
+                &vec![0xABu8; 3 * 1024],
+            )
+            .unwrap();
+            let err = blk
+                .commit_block(1, Checksum256::from([1u8; 32]))
+                .unwrap_err();
+            assert!(matches!(err, StateError::ReversibleLimitExceeded { .. }));
+        }
+        assert_eq!(state.live_overlay_bytes(), 0);
+        assert_eq!(state.reversible_block_count(), 0);
+
+        // Small write fits cleanly, and finalization compacts live_overlay_bytes back to 0.
+        {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(ChainbaseTable::Account, &encode_u64_key(1), &[1, 2, 3, 4])
+                .unwrap();
+            blk.commit_block(1, Checksum256::from([1u8; 32])).unwrap();
+        }
+        assert!(state.live_overlay_bytes() > 0);
+        assert!(state.total_unfinalized_ram_bytes() <= 2 * 1024);
+        state.commit_irreversible(1).unwrap();
+        assert_eq!(state.live_overlay_bytes(), 0);
     }
 }

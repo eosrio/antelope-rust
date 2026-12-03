@@ -1217,8 +1217,21 @@ pub fn blake2_f_checked<B: HostBackend>(
 // Pure-Rust EIP-198 Modular Exponentiation (`mod_exp`)
 // =============================================================================
 
+/// Exact Spring `ceil_log2` helper (`libraries/chain/webassembly/crypto.cpp:15-21`).
+const fn ceil_log2(n: u32) -> u32 {
+    if n <= 1 {
+        0
+    } else {
+        32 - (n - 1).leading_zeros()
+    }
+}
+
 /// Pure-Rust big-endian arbitrary-precision modular exponentiation (`base^exp mod modulus`)
-/// matching Spring `libfc/src/crypto/modular_arithmetic.cpp:7-45`:
+/// matching Spring `libfc/src/crypto/modular_arithmetic.cpp:7-45` and speculative production
+/// guards in `libraries/chain/webassembly/crypto.cpp:160-176`:
+/// - During speculative block production (`backend.is_speculative_block()`), rejects when
+///   `max(base.len(), modulus.len()) < exp.len()` or
+///   `5 * ceil_log2(exp.len()) + 8 * ceil_log2(max(base.len(), modulus.len())) > 106`.
 /// - Empty `modulus` -> `None` (`-1`).
 /// - All-zero `modulus` -> `modulus.len()` zero bytes (`0`).
 /// - Result is right-aligned big-endian in `modulus.len()` bytes with leading zero padding.
@@ -1228,6 +1241,28 @@ pub fn mod_exp_checked<B: HostBackend>(
     modulus: &[u8],
     backend: &B,
 ) -> Result<Option<Vec<u8>>, HostError> {
+    if backend.is_speculative_block() {
+        let base_size = u32::try_from(base.len()).unwrap_or(u32::MAX);
+        let exp_size = u32::try_from(exp.len()).unwrap_or(u32::MAX);
+        let modulus_size = u32::try_from(modulus.len()).unwrap_or(u32::MAX);
+        let base_modulus_size = base_size.max(modulus_size);
+
+        if base_modulus_size < exp_size {
+            return Err(HostError::Crypto {
+                reason: "mod_exp restriction: exponent bit size cannot exceed bit size of either base or modulus".to_owned(),
+            });
+        }
+
+        const BIT_CALC_LIMIT: u64 = 106;
+        let bit_calc =
+            5u64 * u64::from(ceil_log2(exp_size)) + 8u64 * u64::from(ceil_log2(base_modulus_size));
+        if BIT_CALC_LIMIT < bit_calc {
+            return Err(HostError::Crypto {
+                reason: "mod_exp restriction: bit size too large for input arguments".to_owned(),
+            });
+        }
+    }
+
     if modulus.is_empty() {
         return Ok(None);
     }
@@ -1249,4 +1284,59 @@ pub fn mod_exp_checked<B: HostBackend>(
         out[start..].copy_from_slice(&raw);
     }
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use core::str::FromStr;
+
+    use antelope_primitives::Name;
+
+    use super::*;
+    use crate::backend::InMemoryHostBackend;
+
+    #[test]
+    fn ceil_log2_matches_spring_test_modular_arithmetic_vectors() {
+        assert_eq!(ceil_log2(0), 0);
+        assert_eq!(ceil_log2(1), 0);
+        assert_eq!(ceil_log2(2), 1);
+        assert_eq!(ceil_log2(3), 2);
+        assert_eq!(ceil_log2(4), 2);
+        assert_eq!(ceil_log2(5), 3);
+        assert_eq!(ceil_log2(15), 4);
+        assert_eq!(ceil_log2(16), 4);
+        assert_eq!(ceil_log2(17), 5);
+    }
+
+    #[test]
+    fn mod_exp_speculative_guards_match_spring_crypto_cpp() {
+        let alice = Name::from_str("alice").unwrap();
+        let mut backend = InMemoryHostBackend::new(alice);
+        let b256 = vec![0x02u8; 256];
+        let e256 = vec![0x01u8; 256];
+        let m256 = vec![0x03u8; 256];
+        let b257 = vec![0x02u8; 257];
+        let e257 = vec![0x01u8; 257];
+        let m257 = vec![0x03u8; 257];
+
+        // Non-speculative (default): both 256B and 257B and exp > max(base, mod) succeed!
+        assert!(!backend.is_speculative_block());
+        assert!(mod_exp_checked(&b257, &e257, &m257, &backend).is_ok());
+        assert!(mod_exp_checked(&[2], &[1, 1], &[3], &backend).is_ok());
+
+        // Speculative block production:
+        backend.is_speculative_block = true;
+        // 256B: 5*8 + 8*8 = 104 <= 106 -> allowed
+        assert!(mod_exp_checked(&b256, &e256, &m256, &backend).is_ok());
+        // 257B: 5*9 + 8*9 = 117 > 106 -> rejected
+        assert!(matches!(
+            mod_exp_checked(&b257, &e257, &m257, &backend),
+            Err(HostError::Crypto { .. })
+        ));
+        // exp.len() > max(base.len(), modulus.len()) -> rejected
+        assert!(matches!(
+            mod_exp_checked(&[2], &[1, 1], &[3], &backend),
+            Err(HostError::Crypto { .. })
+        ));
+    }
 }

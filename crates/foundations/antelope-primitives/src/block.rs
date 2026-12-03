@@ -359,15 +359,16 @@ pub struct WireWebAuthnPublicKey {
     pub key_data: [u8; 33],
     /// `0 = USER_PRESENCE_NONE`, `1 = USER_PRESENCE_PRESENT`, `2 = USER_PRESENCE_VERIFIED`.
     pub user_verification_type: u8,
-    /// Relying party identifier (non-empty UTF-8).
-    pub rpid: String,
+    /// Relying party identifier (non-empty arbitrary bytes matching C++ `std::string`,
+    /// `elliptic_webauthn.hpp:55-64` & `elliptic_webauthn.cpp:276-278`).
+    pub rpid: Vec<u8>,
 }
 
 impl FcEncode for WireWebAuthnPublicKey {
     fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
         writer.write_raw(&self.key_data);
         writer.write_u8(self.user_verification_type);
-        writer.write_str(&self.rpid)
+        writer.write_raw_string(&self.rpid)
     }
 }
 
@@ -375,7 +376,7 @@ impl FcDecode for WireWebAuthnPublicKey {
     fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
         let key_data = reader.read_exact_array::<33>()?;
         let user_verification_type = reader.read_u8()?;
-        let rpid = reader.read_string()?;
+        let rpid = reader.read_raw_string()?;
         if rpid.is_empty() {
             return Err(CodecError::InvalidValue {
                 reason: "webauthn pubkey must have non empty rpid",
@@ -2164,5 +2165,26 @@ mod tests {
             WireSignature::from_fc_bytes_exact(&ed_sig_bytes, "ed_sig").expect("decode"),
             ed_sig
         );
+    }
+
+    #[test]
+    fn webauthn_non_utf8_rpid_round_trips_and_empty_rejected() {
+        let non_utf8_wa = WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+            key_data: [0x02; 33],
+            user_verification_type: 1,
+            rpid: vec![0xff, 0xfe, b'x', 0x80],
+        });
+        let encoded = non_utf8_wa.to_fc_bytes().expect("encode non-utf8 wa");
+        assert_eq!(encoded.len(), non_utf8_wa.fc_encoded_len());
+        let decoded = WirePublicKey::from_fc_bytes_exact(&encoded, "wa").expect("decode");
+        assert_eq!(decoded, non_utf8_wa);
+
+        let empty_wa = WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
+            key_data: [0x02; 33],
+            user_verification_type: 0,
+            rpid: Vec::new(),
+        });
+        let empty_encoded = empty_wa.to_fc_bytes().expect("encode empty rpid");
+        assert!(WirePublicKey::from_fc_bytes_exact(&empty_encoded, "empty_wa").is_err());
     }
 }

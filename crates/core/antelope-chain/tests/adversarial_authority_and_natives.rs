@@ -1108,6 +1108,7 @@ fn fork8_active_or_custom_cannot_update_delete_link_unlink_canceldelay_owner() {
         max_transaction_delay_sec: 3600,
         provided_delay_us: 0,
         allow_unused_keys: false,
+        fix_linkauth_restriction_activated: true,
         block_num: 101,
     };
 
@@ -1885,6 +1886,7 @@ fn fork9_set_finalizers_accepts_more_than_21_finalizers_up_to_spring_cap() {
         context_free: false,
         privileged: true,
         read_only: false,
+        is_speculative_block: false,
         block_num: 101,
         pending_block_time_us: 1_000_000,
         publication_time_us: 1_000_000,

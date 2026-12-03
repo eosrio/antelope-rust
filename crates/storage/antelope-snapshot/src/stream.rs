@@ -592,10 +592,10 @@ impl SectionStream<'_, '_> {
                     let pt = self.read_array::<33>("public_key.wa.point")?;
                     let up = self.read_u8("public_key.wa.user_presence")?;
                     self.read_bytes_into(tmp, "public_key.wa.rpid")?;
-                    if std::str::from_utf8(tmp).is_err() {
+                    if tmp.is_empty() {
                         return Err(SnapshotError::MalformedSection {
                             section: self.section_name.to_owned(),
-                            detail: "invalid UTF-8 in WebAuthn rpid".to_owned(),
+                            detail: "webauthn pubkey must have non empty rpid".to_owned(),
                         });
                     }
                     out.extend_from_slice(&pt);
@@ -897,11 +897,22 @@ impl SectionStream<'_, '_> {
         match self.read_varuint32("public_key.variant")? {
             0 => Ok(PublicKey::K1(self.read_array::<33>("public_key.k1")?)),
             1 => Ok(PublicKey::R1(self.read_array::<33>("public_key.r1")?)),
-            2 => Ok(PublicKey::WebAuthn {
-                point: self.read_array::<33>("public_key.wa.point")?,
-                user_presence: self.read_u8("public_key.wa.user_presence")?,
-                rpid: self.read_string("public_key.wa.rpid")?,
-            }),
+            2 => {
+                let point = self.read_array::<33>("public_key.wa.point")?;
+                let user_presence = self.read_u8("public_key.wa.user_presence")?;
+                let rpid = self.read_string("public_key.wa.rpid")?;
+                if rpid.is_empty() {
+                    return Err(SnapshotError::MalformedSection {
+                        section: self.section_name.to_owned(),
+                        detail: "webauthn pubkey must have non empty rpid".to_owned(),
+                    });
+                }
+                Ok(PublicKey::WebAuthn {
+                    point,
+                    user_presence,
+                    rpid,
+                })
+            }
             other => Err(SnapshotError::MalformedSection {
                 section: self.section_name.to_owned(),
                 detail: format!("unknown public_key variant {other}"),
@@ -968,10 +979,16 @@ impl SectionStream<'_, '_> {
                 2 => {
                     let pt = self.read_array::<33>("public_key.wa.point")?;
                     let up = self.read_u8("public_key.wa.user_presence")?;
-                    let rpid = self.read_string("public_key.wa.rpid")?;
+                    let rpid = self.read_bytes("public_key.wa.rpid")?;
+                    if rpid.is_empty() {
+                        return Err(SnapshotError::MalformedSection {
+                            section: self.section_name.to_owned(),
+                            detail: "webauthn pubkey must have non empty rpid".to_owned(),
+                        });
+                    }
                     w.write_raw(&pt);
                     w.write_u8(up);
-                    w.write_string(&rpid);
+                    w.write_bytes(&rpid);
                 }
                 4 => {
                     let pt = self.read_array::<32>("public_key.ed")?;

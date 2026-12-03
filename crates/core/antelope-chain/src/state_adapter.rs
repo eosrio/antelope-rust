@@ -45,33 +45,38 @@ pub fn state_pubkey_to_wire(pk: &StatePublicKey) -> WirePublicKey {
         } => WirePublicKey::WebAuthn(WireWebAuthnPublicKey {
             key_data: *point,
             user_verification_type: *user_presence,
-            rpid: rpid.clone(),
+            rpid: rpid.as_bytes().to_vec(),
         }),
     }
 }
 
 /// Converts a wire [`WirePublicKey`] to an `antelope-state` [`StatePublicKey`].
 ///
-/// Only core Antelope key types (`K1`, `R1`, `WebAuthn`) exist in `hyperion_snapshot::types::PublicKey`;
-/// use [`try_wire_pubkey_to_state`] or [`put_chain_permission`] when fork key types (`EM`/`ED`) may appear.
+/// Only core Antelope key types (`K1`, `R1`, UTF-8 `WebAuthn`) exist in `hyperion_snapshot::types::PublicKey`;
+/// use [`try_wire_pubkey_to_state`] or [`put_chain_permission`] when fork key types (`EM`/`ED`) or
+/// non-UTF-8 WebAuthn `rpid` bytes may appear.
 #[must_use]
 pub fn wire_pubkey_to_state(pk: &WirePublicKey) -> StatePublicKey {
     try_wire_pubkey_to_state(pk).expect(
-        "hyperion_snapshot::types::PublicKey only supports K1/R1/WebAuthn; use put_chain_permission for EM/ED",
+        "hyperion_snapshot::types::PublicKey only supports K1/R1/UTF-8 WebAuthn; use put_chain_permission for EM/ED or raw WebAuthn rpid",
     )
 }
 
-/// Fallible conversion from [`WirePublicKey`] to [`StatePublicKey`] (`None` for fork-only `EM`/`ED`).
+/// Fallible conversion from [`WirePublicKey`] to [`StatePublicKey`] (`None` for fork-only `EM`/`ED`
+/// or non-UTF-8 WebAuthn `rpid` bytes).
 #[must_use]
 pub fn try_wire_pubkey_to_state(pk: &WirePublicKey) -> Option<StatePublicKey> {
     match pk {
         WirePublicKey::K1(bytes) => Some(StatePublicKey::K1(*bytes)),
         WirePublicKey::R1(bytes) => Some(StatePublicKey::R1(*bytes)),
-        WirePublicKey::WebAuthn(wa) => Some(StatePublicKey::WebAuthn {
-            point: wa.key_data,
-            user_presence: wa.user_verification_type,
-            rpid: wa.rpid.clone(),
-        }),
+        WirePublicKey::WebAuthn(wa) => {
+            let rpid = core::str::from_utf8(&wa.rpid).ok()?.to_owned();
+            Some(StatePublicKey::WebAuthn {
+                point: wa.key_data,
+                user_presence: wa.user_verification_type,
+                rpid,
+            })
+        }
         WirePublicKey::Em(_) | WirePublicKey::Ed(_) => None,
     }
 }
@@ -1070,6 +1075,98 @@ pub fn apply_blockchain_parameters_v0(
     Ok(())
 }
 
+/// Exact Spring `config::percent_100 = 10_000` (`config.hpp:44`).
+const CHAIN_CONFIG_PERCENT_100: u32 = 10_000;
+/// Exact Spring `config::percent_1 / 10 = 10` (`config.hpp:45`, `chain_config.cpp:10,14`).
+const CHAIN_CONFIG_MIN_TARGET_PCT: u32 = 10;
+/// Exact Spring `config::min_net_usage_delta_between_base_and_max_for_trx = 10 * 1024` (`config.hpp:107`).
+const CHAIN_CONFIG_MIN_NET_USAGE_DELTA: u32 = 10 * 1024;
+
+/// Validates `chain_config_v0` invariants verbatim from Spring `libraries/chain/chain_config.cpp:7-40`.
+pub fn validate_chain_config_v0(cfg: &ChainConfig, block_num: u32) -> Result<(), ChainError> {
+    let fail = |msg: &str| ChainError::ValidationFailed {
+        block_num,
+        reason: msg.to_owned(),
+    };
+    if cfg.target_block_net_usage_pct > CHAIN_CONFIG_PERCENT_100 {
+        return Err(fail("target block net usage percentage cannot exceed 100%"));
+    }
+    if cfg.target_block_net_usage_pct < CHAIN_CONFIG_MIN_TARGET_PCT {
+        return Err(fail(
+            "target block net usage percentage must be at least 0.1%",
+        ));
+    }
+    if cfg.target_block_cpu_usage_pct > CHAIN_CONFIG_PERCENT_100 {
+        return Err(fail("target block cpu usage percentage cannot exceed 100%"));
+    }
+    if cfg.target_block_cpu_usage_pct < CHAIN_CONFIG_MIN_TARGET_PCT {
+        return Err(fail(
+            "target block cpu usage percentage must be at least 0.1%",
+        ));
+    }
+    if u64::from(cfg.max_transaction_net_usage) >= cfg.max_block_net_usage {
+        return Err(fail(
+            "max transaction net usage must be less than max block net usage",
+        ));
+    }
+    if cfg.max_transaction_cpu_usage >= cfg.max_block_cpu_usage {
+        return Err(fail(
+            "max transaction cpu usage must be less than max block cpu usage",
+        ));
+    }
+    if cfg.base_per_transaction_net_usage >= cfg.max_transaction_net_usage {
+        return Err(fail(
+            "base net usage per transaction must be less than the max transaction net usage",
+        ));
+    }
+    if (cfg.max_transaction_net_usage - cfg.base_per_transaction_net_usage)
+        < CHAIN_CONFIG_MIN_NET_USAGE_DELTA
+    {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "max transaction net usage must be at least {CHAIN_CONFIG_MIN_NET_USAGE_DELTA} bytes larger than base net usage per transaction"
+            ),
+        });
+    }
+    if cfg.context_free_discount_net_usage_den == 0 {
+        return Err(fail(
+            "net usage discount ratio for context free data cannot have a 0 denominator",
+        ));
+    }
+    if cfg.context_free_discount_net_usage_num > cfg.context_free_discount_net_usage_den {
+        return Err(fail(
+            "net usage discount ratio for context free data cannot exceed 1",
+        ));
+    }
+    if cfg.min_transaction_cpu_usage > cfg.max_transaction_cpu_usage {
+        return Err(fail(
+            "min transaction cpu usage cannot exceed max transaction cpu usage",
+        ));
+    }
+    if cfg.max_transaction_cpu_usage >= (cfg.max_block_cpu_usage - cfg.min_transaction_cpu_usage) {
+        return Err(fail(
+            "max transaction cpu usage must be less than the difference between the max block cpu usage and the min transaction cpu usage",
+        ));
+    }
+    if cfg.max_authority_depth < 1 {
+        return Err(fail("max authority depth should be at least 1"));
+    }
+    Ok(())
+}
+
+/// Validates `chain_config_v1` invariants verbatim from Spring `libraries/chain/chain_config.cpp:42-46`.
+pub fn validate_chain_config_v1(cfg: &ChainConfig, block_num: u32) -> Result<(), ChainError> {
+    validate_chain_config_v0(cfg, block_num)?;
+    if (cfg.max_action_return_value_size as usize) > antelope_primitives::MAX_SIZE_OF_BYTE_ARRAYS {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "max action return value size should be less than or equal to MAX_SIZE_OF_BYTE_ARRAYS".into(),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -1161,6 +1258,7 @@ mod tests {
             max_transaction_delay_sec: 3_888_000,
             provided_delay_us: 0,
             allow_unused_keys: false,
+            fix_linkauth_restriction_activated: true,
             block_num: 10,
         };
         check_actions_authorization(

@@ -2249,12 +2249,6 @@ impl<R: Read> BoundedSectionReader<'_, R> {
         self.read_exact_incremental(len, ctx)
     }
 
-    fn read_string(&mut self, ctx: &'static str) -> Result<String, StateError> {
-        let bytes = self.read_bytes(ctx)?;
-        String::from_utf8(bytes)
-            .map_err(|_| StateError::Snapshot(format!("invalid UTF-8 in {ctx}")))
-    }
-
     fn read_account_row(&mut self) -> Result<AccountRow, StateError> {
         Ok(AccountRow {
             name: self.read_u64("account.name")?,
@@ -2342,14 +2336,20 @@ impl<R: Read> BoundedSectionReader<'_, R> {
                 w.write_raw(&pt);
                 Ok(())
             }
-            // 2 = WebAuthn (33B point + 1B user_presence + UTF-8 rpid string)
+            // 2 = WebAuthn (33B point + 1B user_presence + non-empty raw byte rpid;
+            // Spring `elliptic_webauthn.hpp:55-63` & `elliptic_webauthn.cpp:276-278` do NOT require UTF-8)
             2 => {
                 let pt = self.read_array::<33>("public_key.wa.point")?;
                 let up = self.read_u8("public_key.wa.user_presence")?;
-                let rpid = self.read_string("public_key.wa.rpid")?;
+                let rpid = self.read_bytes("public_key.wa.rpid")?;
+                if rpid.is_empty() {
+                    return Err(StateError::Snapshot(
+                        "webauthn pubkey must have non empty rpid".to_owned(),
+                    ));
+                }
                 w.write_raw(&pt);
                 w.write_u8(up);
-                w.write_string(&rpid);
+                w.write_bytes(&rpid);
                 Ok(())
             }
             // 4 = Alcor ED (32B Ed25519 Solana/Phantom public key)

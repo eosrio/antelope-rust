@@ -385,4 +385,92 @@ mod tests {
             Some(ChainbaseTable::Permission)
         );
     }
+
+    #[test]
+    fn webauthn_non_utf8_rpid_roundtrips_and_empty_rpid_rejected() {
+        use crate::stream::SnapshotFrameReader;
+        use crate::writer::{RoundTripOptions, SnapshotWriter, roundtrip_snapshot};
+        use hyperion_snapshot::BinWriter;
+
+        let build_perm_snapshot = |rpid_bytes: &[u8]| -> Vec<u8> {
+            let mut perm_raw = BinWriter::new();
+            perm_raw.write_u64(0); // parent
+            perm_raw.write_u64(1); // owner
+            perm_raw.write_u64(2); // name
+            perm_raw.write_i64(100); // last_updated
+            perm_raw.write_i64(200); // last_used
+            perm_raw.write_u32(1); // threshold
+            perm_raw.write_varuint32(1); // keys_len
+            perm_raw.write_varuint32(2); // WebAuthn variant tag
+            perm_raw.write_raw(&[0x02u8; 33]); // point
+            perm_raw.write_u8(1); // user_presence
+            perm_raw.write_bytes(rpid_bytes); // raw rpid bytes (non-UTF-8 allowed!)
+            perm_raw.write_u16(1); // weight
+            perm_raw.write_varuint32(0); // accounts_len
+            perm_raw.write_varuint32(0); // waits_len
+
+            let mut snap_bytes = Vec::new();
+            let mut writer = SnapshotWriter::new(&mut snap_bytes).expect("writer");
+            let mut sec = writer
+                .begin_streaming_section(
+                    SnapshotSection::Permission.section_name(),
+                    1,
+                    perm_raw.as_slice().len() as u64,
+                )
+                .expect("begin permission");
+            sec.write_permission_row_raw(perm_raw.as_slice())
+                .expect("write perm");
+            sec.finish().expect("finish permission");
+            writer.finish().expect("finish snapshot");
+            snap_bytes
+        };
+
+        // Non-UTF-8 raw rpid MUST load, compare, and byte-identically roundtrip!
+        let valid_snap = build_perm_snapshot(&[0xFF, 0xFE, b'x']);
+        let rt = roundtrip_snapshot(
+            SnapshotSource::Bytes(&valid_snap),
+            RoundTripOptions::default(),
+        )
+        .expect("non-UTF-8 WebAuthn rpid must roundtrip cleanly");
+        assert!(rt.byte_identical);
+
+        let cmp = compare_snapshots(
+            SnapshotSource::Bytes(&valid_snap),
+            SnapshotSource::Bytes(&valid_snap),
+            CompareOptions::default(),
+        )
+        .expect("non-UTF-8 WebAuthn rpid must compare cleanly");
+        assert!(
+            cmp.diffs
+                .iter()
+                .all(|d| d.section != SnapshotSection::Permission),
+            "Permission section with non-UTF-8 rpid must have 0 diffs: {:?}",
+            cmp.diffs
+        );
+        assert!(
+            cmp.lhs_summary
+                .section_summaries
+                .iter()
+                .any(|s| s.section == SnapshotSection::Permission && s.logical_rows == 1)
+        );
+
+        // Empty rpid MUST be rejected (Spring elliptic_webauthn.cpp:276-278) in both roundtrip & comparator.
+        let empty_snap = build_perm_snapshot(&[]);
+        assert!(matches!(
+            compare_snapshots(
+                SnapshotSource::Bytes(&empty_snap),
+                SnapshotSource::Bytes(&empty_snap),
+                CompareOptions::default(),
+            ),
+            Err(SnapshotError::MalformedSection { .. })
+        ));
+        let mut reader =
+            SnapshotFrameReader::open(SnapshotSource::Bytes(&empty_snap), false).expect("open");
+        let frame = reader.next_section().expect("next").expect("perm frame");
+        let mut stream = reader.section_stream(&frame);
+        let err = stream
+            .read_permission_row_raw()
+            .expect_err("empty WebAuthn rpid must be rejected");
+        assert!(matches!(err, SnapshotError::MalformedSection { .. }));
+    }
 }

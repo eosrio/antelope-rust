@@ -23,7 +23,10 @@ pub use authority::{
 };
 pub use controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
 pub use exec::{DetailedBlockOutcome, SavannaChainController};
-pub use features::{FeatureError, FeatureSet, ProtocolFeature, RESERVED_PRIVATE_FORK_FEATURE_ID};
+pub use features::{
+    FeatureError, FeatureRecognitionStatus, FeatureSet, ProtocolFeature,
+    RESERVED_PRIVATE_FORK_FEATURE_ID,
+};
 pub use host_adapter::{
     ApplyActionParams, ApplyHostBackend, ApplyHostOutputs, MAX_FINALIZER_DESCRIPTION_SIZE,
     MAX_FINALIZERS, state_wasm_config_to_frontend,
@@ -45,9 +48,10 @@ pub use state_adapter::{
     is_account_privileged, process_block_resource_usage, put_chain_permission,
     record_input_transaction, state_authority_to_chain, state_pubkey_to_wire,
     try_wire_pubkey_to_state, update_elastic_limit, update_producers_authority,
-    usage_accumulator_add, usage_accumulator_average, validate_referenced_accounts,
-    validate_transaction_cpu_net_limits, validate_transaction_expiration,
-    validate_transaction_tapos, verify_account_ram_usage, wire_pubkey_to_state,
+    usage_accumulator_add, usage_accumulator_average, validate_chain_config_v0,
+    validate_chain_config_v1, validate_referenced_accounts, validate_transaction_cpu_net_limits,
+    validate_transaction_expiration, validate_transaction_tapos, verify_account_ram_usage,
+    wire_pubkey_to_state,
 };
 pub use trx::{
     ActionTrace, NetBillingConfig, TRANSACTION_ID_NET_USAGE, TransactionTrace,

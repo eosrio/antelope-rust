@@ -115,6 +115,10 @@ pub struct ReplayArgs {
     #[arg(long, value_name = "PATH")]
     pub compare_snapshot: Option<PathBuf>,
 
+    /// Strictly compare non-consensus `code_object::first_block_used` metadata during `--compare-snapshot` (default: false).
+    #[arg(long, default_value_t = false)]
+    pub strict_code_meta: bool,
+
     /// Optional output path to write per-block Layer 4 SHiP deltas (NDJSON).
     #[arg(long, value_name = "PATH")]
     pub deltas_out: Option<PathBuf>,
@@ -384,6 +388,7 @@ async fn run_replay_cmd(args: ReplayArgs) -> Result<()> {
         end_block: args.end_block,
         export_snapshot: args.export_snapshot,
         compare_snapshot: args.compare_snapshot,
+        strict_code_meta: args.strict_code_meta,
         deltas_out: args.deltas_out,
         verify_ship_deltas: args.verify_ship_deltas,
         json_report: args.json_report,
@@ -501,6 +506,7 @@ mod tests {
             "out.bin",
             "--compare-snapshot",
             "expected.bin",
+            "--strict-code-meta",
             "--deltas-out",
             "deltas.ndjson",
             "--verify-ship-deltas",
@@ -522,6 +528,7 @@ mod tests {
                 assert_eq!(args.end_block, Some(458_494_130));
                 assert_eq!(args.export_snapshot, Some(PathBuf::from("out.bin")));
                 assert_eq!(args.compare_snapshot, Some(PathBuf::from("expected.bin")));
+                assert!(args.strict_code_meta);
                 assert_eq!(args.deltas_out, Some(PathBuf::from("deltas.ndjson")));
                 assert_eq!(
                     args.verify_ship_deltas,

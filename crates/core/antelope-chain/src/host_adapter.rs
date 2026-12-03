@@ -26,6 +26,7 @@ use crate::features::{FeatureSet, ProtocolFeature};
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
     apply_blockchain_parameters_v0, encode_blockchain_parameters_v0, is_account_privileged,
+    validate_chain_config_v0, validate_chain_config_v1,
 };
 
 fn state_err(err: antelope_state::StateError) -> HostError {
@@ -100,6 +101,7 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     max_authority_depth: u16,
     max_transaction_delay_sec: u32,
     contracts_console: bool,
+    is_speculative_block: bool,
     // Mutable execution outputs drained after `apply()` completes:
     return_value: Vec<u8>,
     console: String,
@@ -157,6 +159,9 @@ pub struct ApplyActionParams<'a> {
     pub max_transaction_delay_sec: u32,
     /// Whether to capture `prints*` console output.
     pub contracts_console: bool,
+    /// `true` during speculative block production (`controller::is_speculative_block`),
+    /// `false` during deterministic block validation / snapshot-forward replay.
+    pub is_speculative_block: bool,
     /// Accounts already scheduled for notification in this `apply_context`.
     pub already_notified: BTreeSet<Name>,
 }
@@ -204,6 +209,20 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         Self::from_backing(state, CacheBacking::Borrowed(caches), params)
     }
 
+    /// Configures whether this backend executes inside speculative block production
+    /// (`controller::is_speculative_block`).
+    #[must_use]
+    pub const fn with_speculative_block(mut self, speculative: bool) -> Self {
+        self.is_speculative_block = speculative;
+        self
+    }
+
+    /// Returns `true` iff executing inside a speculative block.
+    #[must_use]
+    pub const fn is_speculative_block(&self) -> bool {
+        self.is_speculative_block
+    }
+
     fn from_backing(
         state: &'a mut ChainState<B>,
         caches: CacheBacking<'a>,
@@ -233,6 +252,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             max_authority_depth: params.max_authority_depth,
             max_transaction_delay_sec: params.max_transaction_delay_sec,
             contracts_console: params.contracts_console,
+            is_speculative_block: params.is_speculative_block,
             return_value: Vec::new(),
             console: String::new(),
             already_notified: params.already_notified,
@@ -380,6 +400,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         self.context_free
     }
 
+    fn is_speculative_block(&self) -> bool {
+        self.is_speculative_block
+    }
+
     fn is_privileged_receiver(&self) -> bool {
         self.privileged
     }
@@ -480,6 +504,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             max_transaction_delay_sec: self.max_transaction_delay_sec,
             provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
             allow_unused_keys: false,
+            fix_linkauth_restriction_activated: self
+                .features
+                .is_activated(ProtocolFeature::FixLinkauthRestriction),
             block_num: self.block_num,
         };
         Ok(check_actions_authorization(
@@ -532,6 +559,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             max_transaction_delay_sec: self.max_transaction_delay_sec,
             provided_delay_us: delay_i64,
             allow_unused_keys: false,
+            fix_linkauth_restriction_activated: self
+                .features
+                .is_activated(ProtocolFeature::FixLinkauthRestriction),
             block_num: self.block_num,
         };
         check_permission_authorization(
@@ -628,6 +658,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                     .pending_block_time_us
                     .saturating_sub(self.publication_time_us),
                 allow_unused_keys: false,
+                fix_linkauth_restriction_activated: self
+                    .features
+                    .is_activated(ProtocolFeature::FixLinkauthRestriction),
                 block_num: self.block_num,
             };
             check_actions_authorization(
@@ -910,11 +943,17 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .ok_or_else(|| HostError::Execution {
                 reason: "global_property_object missing".into(),
             })?;
-        apply_blockchain_parameters_v0(&mut gp.configuration, packed, self.block_num).map_err(
-            |e| HostError::Execution {
+        let mut next_cfg = gp.configuration;
+        apply_blockchain_parameters_v0(&mut next_cfg, packed, self.block_num).map_err(|e| {
+            HostError::Execution {
                 reason: e.to_string(),
-            },
-        )?;
+            }
+        })?;
+        // Exact Spring `chain_config_v0::validate()` (`privileged.cpp:230`, `chain_config.cpp:7-40`).
+        validate_chain_config_v0(&next_cfg, self.block_num).map_err(|e| HostError::Execution {
+            reason: e.to_string(),
+        })?;
+        gp.configuration = next_cfg;
         self.state.put_global_property(&gp).map_err(state_err)
     }
 
@@ -1100,6 +1139,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 _ => unreachable!(),
             }
         }
+        // Exact Spring `chain_config_v1::validate()` (`privileged.cpp:266`, `chain_config.cpp:42-46`).
+        validate_chain_config_v1(&gp.configuration, self.block_num).map_err(|e| {
+            HostError::Execution {
+                reason: e.to_string(),
+            }
+        })?;
         self.state.put_global_property(&gp).map_err(state_err)
     }
 
@@ -1186,12 +1231,26 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             .ok_or_else(|| HostError::Execution {
                 reason: "protocol_state_object missing".into(),
             })?;
-        let raw = *digest.as_bytes();
-        if !ps.preactivated_protocol_features.contains(&raw) {
-            ps.preactivated_protocol_features.push(raw);
-            self.state.put_protocol_state(&ps).map_err(state_err)?;
-        }
-        Ok(())
+        let activated_in_state: Vec<[u8; 32]> = ps
+            .activated_protocol_features
+            .iter()
+            .map(|f| f.feature_digest)
+            .collect();
+        // Full Spring `controller::preactivate_feature` validation (`controller.cpp:5260-5355`):
+        // rejects unrecognized, disabled, too-early, already-activated, already-preactivated,
+        // and unsatisfied-dependency digests.
+        self.features
+            .validate_preactivate(
+                digest,
+                self.pending_block_time_us,
+                &activated_in_state,
+                &ps.preactivated_protocol_features,
+            )
+            .map_err(|e| HostError::Execution {
+                reason: e.to_string(),
+            })?;
+        ps.preactivated_protocol_features.push(*digest.as_bytes());
+        self.state.put_protocol_state(&ps).map_err(state_err)
     }
 
     fn set_finalizers(&mut self, format: u64, packed: &[u8]) -> Result<(), HostError> {
@@ -1725,6 +1784,7 @@ mod tests {
             max_authority_depth: 6,
             max_transaction_delay_sec: 3_888_000,
             contracts_console: false,
+            is_speculative_block: false,
             already_notified: BTreeSet::new(),
         }
     }

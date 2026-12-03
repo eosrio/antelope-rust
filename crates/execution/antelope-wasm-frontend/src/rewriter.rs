@@ -75,6 +75,9 @@ pub struct InternalExportNames {
     /// spilled-parameter globals, Q7 call-depth globals, and memory-shrink globals) back to
     /// their exact initial constant expressions before reusing an instance across `apply()` calls.
     pub reset_globals: Option<String>,
+    /// Synthetic export for `() -> i32` returning `1` when a high-arity `call_indirect`
+    /// trapped due to an original pre-spilling signature mismatch (Audit #08 Fork #2).
+    pub get_bad_sig: Option<String>,
 }
 
 /// Active linear-memory data segment in original application order, captured so engines
@@ -462,6 +465,23 @@ struct MemRewritePlan {
     initial_mem_bytes: i64,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct TableSigRun {
+    start: u32,
+    end_incl: u32,
+    sig_id: u32,
+}
+
+struct CallIndirectSigPlan {
+    check_fn: u32,
+    bad_sig_global: u32,
+    get_bad_sig_fn: u32,
+    /// Canonical non-zero structural signature ID (`1..`) for each original `orig.types` entry.
+    orig_type_canon_ids: Vec<u32>,
+    /// Sorted, non-overlapping populated table-0 runs `(start..=end_incl) -> sig_id`.
+    runs: Vec<TableSigRun>,
+}
+
 fn softfloat_wasm_sig(op: SoftFloatOp) -> (Vec<WasmValType>, Vec<WasmValType>) {
     use WasmValType::{F32, F64, I32, I64};
     match op {
@@ -765,9 +785,97 @@ fn rewrite_mvp_bytes(
         None
     };
 
+    // High-arity `call_indirect` exact original-signature guard (Audit #08 Fork #2):
+    // When parameter spilling narrows >999-param types, distinct original signatures can
+    // collide in downstream engines. Emit a pure-MVP runtime check on every `call_indirect`
+    // comparing the populated table slot's canonical original signature ID against the
+    // requested `call_indirect` signature ID (zero overhead when no spilled types exist).
+    let uses_call_indirect = orig.bodies.iter().any(|body| {
+        body.instructions
+            .iter()
+            .any(|instr| matches!(instr, MvpInstr::CallIndirect(_)))
+    });
+    let call_indirect_plan =
+        if spill_plan.has_spilled_types() && !orig.tables.is_empty() && uses_call_indirect {
+            let mut canon_map: HashMap<MvpFuncType, u32> = HashMap::with_capacity(orig.types.len());
+            let mut orig_type_canon_ids = Vec::with_capacity(orig.types.len());
+            let mut next_canon_id = 1u32;
+            for ty in &orig.types {
+                let id = *canon_map.entry(ty.clone()).or_insert_with(|| {
+                    let assigned = next_canon_id;
+                    next_canon_id += 1;
+                    assigned
+                });
+                orig_type_canon_ids.push(id);
+            }
+
+            let table_len = orig.tables[0].initial;
+            let mut slot_sigs: BTreeMap<u32, u32> = BTreeMap::new();
+            for elem in &orig.elements {
+                let base = elem.offset as u32;
+                for (i, &orig_fidx) in elem.func_indices.iter().enumerate() {
+                    let Ok(offset_i) = u32::try_from(i) else {
+                        break;
+                    };
+                    let Some(slot) = base.checked_add(offset_i) else {
+                        break;
+                    };
+                    if slot >= table_len {
+                        break;
+                    }
+                    let ty_idx = orig_func_type_idx(&orig, orig_fidx);
+                    slot_sigs.insert(slot, orig_type_canon_ids[ty_idx as usize]);
+                }
+            }
+
+            let mut runs: Vec<TableSigRun> = Vec::new();
+            for (slot, sig_id) in slot_sigs {
+                if let Some(last) = runs.last_mut()
+                    && last.end_incl.checked_add(1) == Some(slot)
+                    && last.sig_id == sig_id
+                {
+                    last.end_incl = slot;
+                } else {
+                    runs.push(TableSigRun {
+                        start: slot,
+                        end_incl: slot,
+                        sig_id,
+                    });
+                }
+            }
+
+            let bad_sig_g = globals.len() as u32;
+            globals.push(MvpGlobal {
+                val_type: WasmValType::I32,
+                mutable: true,
+                init: MvpConstExpr::I32(0),
+            });
+            let check_ty = type_pool.intern(
+                vec![WasmValType::I32, WasmValType::I32],
+                vec![WasmValType::I32],
+            );
+            let get_ty = type_pool.intern(vec![], vec![WasmValType::I32]);
+            let check_fn = next_def_func;
+            next_def_func += 1;
+            let get_bad_sig_fn = next_def_func;
+            next_def_func += 1;
+            Some((
+                CallIndirectSigPlan {
+                    check_fn,
+                    bad_sig_global: bad_sig_g,
+                    get_bad_sig_fn,
+                    orig_type_canon_ids,
+                    runs,
+                },
+                (check_ty, get_ty),
+            ))
+        } else {
+            None
+        };
+
     // Synthesize `reset_globals() -> ()` whenever ANY mutable global exists (contract globals,
-    // Fork #10 spill globals, Q7 depth globals, or memory-shrink globals) so engines reusing
-    // instances across `apply()` calls can reset every mutable global in one zero-alloc call.
+    // Fork #10 spill globals, Q7 depth globals, memory-shrink globals, or bad-sig global) so
+    // engines reusing instances across `apply()` calls reset every mutable global in one call.
     let reset_globals_spec = if globals.iter().any(|g| g.mutable) {
         let reset_ty = type_pool.intern(vec![], vec![]);
         let reset_fn = next_def_func;
@@ -797,6 +905,10 @@ fn rewrite_mvp_bytes(
         new_func_types.push(*chk_ty);
         new_func_types.push(*set_ty);
         new_func_types.push(*get_ty);
+    }
+    if let Some((_, (ci_chk_ty, ci_get_ty))) = &call_indirect_plan {
+        new_func_types.push(*ci_chk_ty);
+        new_func_types.push(*ci_get_ty);
     }
     if let Some((_, reset_ty)) = reset_globals_spec {
         new_func_types.push(reset_ty);
@@ -877,6 +989,16 @@ fn rewrite_mvp_bytes(
         internal_exports.mem_bytes_global = Some(glob_name);
     }
 
+    if let Some((ref ci, _)) = call_indirect_plan {
+        let get_name = allocate_fresh_export(&mut taken_exports, "__antelope_internal_get_bad_sig");
+        new_exports.push(MvpExport {
+            name: get_name.clone(),
+            kind: MvpExportKind::Func,
+            index: ci.get_bad_sig_fn,
+        });
+        internal_exports.get_bad_sig = Some(get_name);
+    }
+
     if let Some((reset_fn, _)) = reset_globals_spec {
         let reset_name =
             allocate_fresh_export(&mut taken_exports, "__antelope_internal_reset_globals");
@@ -931,6 +1053,7 @@ fn rewrite_mvp_bytes(
     // Rewrite every contract-defined function body.
     let mut new_bodies = Vec::with_capacity(new_func_types.len());
     let mem_plan_ref = mem_plan.as_ref().map(|(mp, _)| mp);
+    let ci_plan_ref = call_indirect_plan.as_ref().map(|(ci, _)| ci);
     for (def_idx, orig_body) in orig.bodies.iter().enumerate() {
         let orig_ty_idx = orig.func_type_indices[def_idx];
         let body = rewrite_contract_body(
@@ -946,6 +1069,7 @@ fn rewrite_mvp_bytes(
             depth_cur_global,
             depth_max_global,
             mem_plan_ref,
+            ci_plan_ref,
         );
         new_bodies.push(body);
     }
@@ -1036,6 +1160,35 @@ fn rewrite_mvp_bytes(
         let _ = mp.initial_mem_bytes;
     }
 
+    // Append high-arity `call_indirect` original-signature check helpers (exempt from Q7).
+    if let Some(ci) = ci_plan_ref {
+        // check_call_indirect(table_idx: i32, expected_sig: i32) -> i32
+        let mut check_instrs = Vec::new();
+        emit_table_sig_lookup(&mut check_instrs, &ci.runs);
+        check_instrs.push(MvpInstr::LocalTee(2));
+        check_instrs.push(MvpInstr::If(None));
+        check_instrs.push(MvpInstr::LocalGet(2));
+        check_instrs.push(MvpInstr::LocalGet(1));
+        check_instrs.push(MvpInstr::Numeric(0x47)); // i32.ne
+        check_instrs.push(MvpInstr::If(None));
+        check_instrs.push(MvpInstr::I32Const(1));
+        check_instrs.push(MvpInstr::GlobalSet(ci.bad_sig_global));
+        check_instrs.push(MvpInstr::Unreachable);
+        check_instrs.push(MvpInstr::End);
+        check_instrs.push(MvpInstr::End);
+        check_instrs.push(MvpInstr::LocalGet(0));
+        check_instrs.push(MvpInstr::End);
+        new_bodies.push(MvpFuncBody {
+            local_runs: vec![(1, WasmValType::I32)],
+            instructions: check_instrs,
+        });
+        // get_bad_sig() -> i32
+        new_bodies.push(MvpFuncBody {
+            local_runs: Vec::new(),
+            instructions: vec![MvpInstr::GlobalGet(ci.bad_sig_global), MvpInstr::End],
+        });
+    }
+
     // Append `reset_globals() -> ()` helper body (exempt from Q7 depth counting).
     if reset_globals_spec.is_some() {
         let mut instrs = Vec::with_capacity(globals.len() * 2 + 1);
@@ -1100,6 +1253,52 @@ fn orig_func_type_idx(orig: &MvpModule, orig_func_idx: u32) -> u32 {
     }
 }
 
+/// Emits a balanced O(log R) binary-search pure-MVP lookup pushing the canonical
+/// non-zero signature ID (`1..`) for table-0 slot `local 0` (or `0` when uninitialized / OOB).
+fn emit_table_sig_lookup(out: &mut Vec<MvpInstr>, runs: &[TableSigRun]) {
+    match runs {
+        [] => {
+            out.push(MvpInstr::I32Const(0));
+        }
+        [run] => {
+            if run.start == run.end_incl {
+                out.push(MvpInstr::LocalGet(0));
+                out.push(MvpInstr::I32Const(run.start as i32));
+                out.push(MvpInstr::Numeric(0x46)); // i32.eq
+            } else if run.start == 0 {
+                out.push(MvpInstr::LocalGet(0));
+                out.push(MvpInstr::I32Const(run.end_incl as i32));
+                out.push(MvpInstr::Numeric(0x4D)); // i32.le_u
+            } else {
+                out.push(MvpInstr::LocalGet(0));
+                out.push(MvpInstr::I32Const(run.start as i32));
+                out.push(MvpInstr::Numeric(0x4F)); // i32.ge_u
+                out.push(MvpInstr::LocalGet(0));
+                out.push(MvpInstr::I32Const(run.end_incl as i32));
+                out.push(MvpInstr::Numeric(0x4D)); // i32.le_u
+                out.push(MvpInstr::Numeric(0x71)); // i32.and
+            }
+            out.push(MvpInstr::If(Some(WasmValType::I32)));
+            out.push(MvpInstr::I32Const(run.sig_id as i32));
+            out.push(MvpInstr::Else);
+            out.push(MvpInstr::I32Const(0));
+            out.push(MvpInstr::End);
+        }
+        _ => {
+            let mid = runs.len() / 2;
+            let split = runs[mid].start;
+            out.push(MvpInstr::LocalGet(0));
+            out.push(MvpInstr::I32Const(split as i32));
+            out.push(MvpInstr::Numeric(0x49)); // i32.lt_u
+            out.push(MvpInstr::If(Some(WasmValType::I32)));
+            emit_table_sig_lookup(out, &runs[..mid]);
+            out.push(MvpInstr::Else);
+            emit_table_sig_lookup(out, &runs[mid..]);
+            out.push(MvpInstr::End);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rewrite_contract_body(
     orig_body: &MvpFuncBody,
@@ -1114,6 +1313,7 @@ fn rewrite_contract_body(
     depth_cur_global: u32,
     depth_max_global: u32,
     mem_plan: Option<&MemRewritePlan>,
+    call_indirect_plan: Option<&CallIndirectSigPlan>,
 ) -> MvpFuncBody {
     let orig_ty = &orig_module.types[orig_ty_idx as usize];
     let result_type = orig_ty.results.first().copied();
@@ -1311,6 +1511,11 @@ fn rewrite_contract_body(
                 out.push(MvpInstr::Call(remap_func(orig_target)));
             }
             MvpInstr::CallIndirect(orig_ty_idx) => {
+                if let Some(ci) = call_indirect_plan {
+                    let expected_sig = ci.orig_type_canon_ids[orig_ty_idx as usize] as i32;
+                    out.push(MvpInstr::I32Const(expected_sig));
+                    out.push(MvpInstr::Call(ci.check_fn));
+                }
                 if spill_plan.has_spilled_types() {
                     let excess = spill_plan.excess_params_for_type(orig_ty_idx);
                     if !excess.is_empty() {

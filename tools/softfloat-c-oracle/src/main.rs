@@ -804,13 +804,31 @@ fn stream_testfloat(bin: &PathBuf, op: &str, mut verify_line: impl FnMut(&[&str]
     count
 }
 
-fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
-    let mut suites = 0usize;
-    let mut vectors = 0u64;
+#[derive(Default)]
+struct Stage2Stats {
+    suites: usize,
+    /// Total vectors bit-compared against pinned BSD-3 `berkeley-softfloat-3` (`8086-SSE`),
+    /// including 100% of NaN payloads and invalid float-to-int sentinels.
+    c_softfloat_checked: u64,
+    /// Vectors additionally bit-compared against Berkeley TestFloat's target-independent
+    /// `slowfloat` reference (all non-NaN float results, all comparisons, all int->float
+    /// conversions, and all non-invalid `f128->int` conversions).
+    slowfloat_non_nan_checked: u64,
+    /// Float-result vectors where `slowfloat` emits a target-independent generic NaN payload;
+    /// verified `is_nan()` in Rust and bit-exact against C `berkeley-softfloat-3` (`8086-SSE`),
+    /// not payload-compared against `slowfloat`.
+    slowfloat_nan_skipped_as_generic: u64,
+    /// `f128 -> int` vectors raising IEEE `invalid` (NaN/out-of-range), where `slowfloat`
+    /// emits target-independent sentinels; verified bit-exact against C `8086-SSE`.
+    slowfloat_invalid_int_skipped: u64,
+}
+
+fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> Stage2Stats {
+    let mut stats = Stage2Stats::default();
 
     macro_rules! tf_f32_bin {
         ($op:literal, $rust_fn:ident, $c_fn:ident) => {
-            vectors += stream_testfloat(bin, $op, |cols| {
+            stats.c_softfloat_checked += stream_testfloat(bin, $op, |cols| {
                 let a = u32::from_str_radix(cols[0], 16).unwrap();
                 let b = u32::from_str_radix(cols[1], 16).unwrap();
                 let tf_z = u32::from_str_radix(cols[2], 16).unwrap();
@@ -827,15 +845,23 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
                         "TestFloat {} slowfloat mismatch on ({a:#010x}, {b:#010x})",
                         $op
                     );
+                    stats.slowfloat_non_nan_checked += 1;
+                } else {
+                    assert!(
+                        F32Bits(r).is_nan(),
+                        "TestFloat {} expected NaN on ({a:#010x}, {b:#010x}), got {r:#010x}",
+                        $op
+                    );
+                    stats.slowfloat_nan_skipped_as_generic += 1;
                 }
             });
-            suites += 1;
+            stats.suites += 1;
         };
     }
 
     macro_rules! tf_f64_bin {
         ($op:literal, $rust_fn:ident, $c_fn:ident) => {
-            vectors += stream_testfloat(bin, $op, |cols| {
+            stats.c_softfloat_checked += stream_testfloat(bin, $op, |cols| {
                 let a = u64::from_str_radix(cols[0], 16).unwrap();
                 let b = u64::from_str_radix(cols[1], 16).unwrap();
                 let tf_z = u64::from_str_radix(cols[2], 16).unwrap();
@@ -852,15 +878,23 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
                         "TestFloat {} slowfloat mismatch on ({a:#018x}, {b:#018x})",
                         $op
                     );
+                    stats.slowfloat_non_nan_checked += 1;
+                } else {
+                    assert!(
+                        F64Bits(r).is_nan(),
+                        "TestFloat {} expected NaN on ({a:#018x}, {b:#018x}), got {r:#018x}",
+                        $op
+                    );
+                    stats.slowfloat_nan_skipped_as_generic += 1;
                 }
             });
-            suites += 1;
+            stats.suites += 1;
         };
     }
 
     macro_rules! tf_f128_bin {
         ($op:literal, $rust_fn:ident, $c_fn:ident) => {
-            vectors += stream_testfloat(bin, $op, |cols| {
+            stats.c_softfloat_checked += stream_testfloat(bin, $op, |cols| {
                 let a = parse_f128_hex(cols[0]);
                 let b = parse_f128_hex(cols[1]);
                 let tf_z = parse_f128_hex(cols[2]);
@@ -877,9 +911,17 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
                         "TestFloat {} slowfloat mismatch on ({a:?}, {b:?})",
                         $op
                     );
+                    stats.slowfloat_non_nan_checked += 1;
+                } else {
+                    assert!(
+                        r.is_nan(),
+                        "TestFloat {} expected NaN on ({a:?}, {b:?}), got {r:?}",
+                        $op
+                    );
+                    stats.slowfloat_nan_skipped_as_generic += 1;
                 }
             });
-            suites += 1;
+            stats.suites += 1;
         };
     }
 
@@ -903,7 +945,7 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
 
     // Comparisons across f32, f64, f128
     for op in ["f32_eq", "f32_le", "f32_lt"] {
-        vectors += stream_testfloat(bin, op, |cols| {
+        stats.c_softfloat_checked += stream_testfloat(bin, op, |cols| {
             let a = u32::from_str_radix(cols[0], 16).unwrap();
             let b = u32::from_str_radix(cols[1], 16).unwrap();
             let tf_z = u32::from_str_radix(cols[2], 16).unwrap();
@@ -916,11 +958,12 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
             };
             assert_eq!(r, c, "TestFloat {op} C-vs-Rust mismatch");
             assert_eq!(r, tf_z, "TestFloat {op} slowfloat mismatch");
+            stats.slowfloat_non_nan_checked += 1;
         });
-        suites += 1;
+        stats.suites += 1;
     }
     for op in ["f64_eq", "f64_le", "f64_lt"] {
-        vectors += stream_testfloat(bin, op, |cols| {
+        stats.c_softfloat_checked += stream_testfloat(bin, op, |cols| {
             let a = u64::from_str_radix(cols[0], 16).unwrap();
             let b = u64::from_str_radix(cols[1], 16).unwrap();
             let tf_z = u32::from_str_radix(cols[2], 16).unwrap();
@@ -933,11 +976,12 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
             };
             assert_eq!(r, c, "TestFloat {op} C-vs-Rust mismatch");
             assert_eq!(r, tf_z, "TestFloat {op} slowfloat mismatch");
+            stats.slowfloat_non_nan_checked += 1;
         });
-        suites += 1;
+        stats.suites += 1;
     }
     for op in ["f128_eq", "f128_le", "f128_lt"] {
-        vectors += stream_testfloat(bin, op, |cols| {
+        stats.c_softfloat_checked += stream_testfloat(bin, op, |cols| {
             let a = parse_f128_hex(cols[0]);
             let b = parse_f128_hex(cols[1]);
             let tf_z = u32::from_str_radix(cols[2], 16).unwrap();
@@ -959,12 +1003,13 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
             };
             assert_eq!(r, c, "TestFloat {op} C-vs-Rust mismatch");
             assert_eq!(r, tf_z, "TestFloat {op} slowfloat mismatch");
+            stats.slowfloat_non_nan_checked += 1;
         });
-        suites += 1;
+        stats.suites += 1;
     }
 
     // Unary sqrt + float/float conversions + int/float conversions
-    vectors += stream_testfloat(bin, "f32_sqrt", |cols| {
+    stats.c_softfloat_checked += stream_testfloat(bin, "f32_sqrt", |cols| {
         let a = u32::from_str_radix(cols[0], 16).unwrap();
         let tf_z = u32::from_str_radix(cols[1], 16).unwrap();
         let r = f32_sqrt(F32Bits(a)).0;
@@ -972,11 +1017,15 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
         assert_eq!(r, c, "f32_sqrt({a:#010x})");
         if !F32Bits(tf_z).is_nan() {
             assert_eq!(r, tf_z);
+            stats.slowfloat_non_nan_checked += 1;
+        } else {
+            assert!(F32Bits(r).is_nan());
+            stats.slowfloat_nan_skipped_as_generic += 1;
         }
     });
-    suites += 1;
+    stats.suites += 1;
 
-    vectors += stream_testfloat(bin, "f64_sqrt", |cols| {
+    stats.c_softfloat_checked += stream_testfloat(bin, "f64_sqrt", |cols| {
         let a = u64::from_str_radix(cols[0], 16).unwrap();
         let tf_z = u64::from_str_radix(cols[1], 16).unwrap();
         let r = f64_sqrt(F64Bits(a)).0;
@@ -984,11 +1033,15 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
         assert_eq!(r, c, "f64_sqrt({a:#018x})");
         if !F64Bits(tf_z).is_nan() {
             assert_eq!(r, tf_z);
+            stats.slowfloat_non_nan_checked += 1;
+        } else {
+            assert!(F64Bits(r).is_nan());
+            stats.slowfloat_nan_skipped_as_generic += 1;
         }
     });
-    suites += 1;
+    stats.suites += 1;
 
-    vectors += stream_testfloat(bin, "f32_to_f64", |cols| {
+    stats.c_softfloat_checked += stream_testfloat(bin, "f32_to_f64", |cols| {
         let a = u32::from_str_radix(cols[0], 16).unwrap();
         let tf_z = u64::from_str_radix(cols[1], 16).unwrap();
         let r = f32_promote(F32Bits(a)).0;
@@ -996,11 +1049,15 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
         assert_eq!(r, c, "f32_to_f64({a:#010x})");
         if !F64Bits(tf_z).is_nan() {
             assert_eq!(r, tf_z);
+            stats.slowfloat_non_nan_checked += 1;
+        } else {
+            assert!(F64Bits(r).is_nan());
+            stats.slowfloat_nan_skipped_as_generic += 1;
         }
     });
-    suites += 1;
+    stats.suites += 1;
 
-    vectors += stream_testfloat(bin, "f64_to_f32", |cols| {
+    stats.c_softfloat_checked += stream_testfloat(bin, "f64_to_f32", |cols| {
         let a = u64::from_str_radix(cols[0], 16).unwrap();
         let tf_z = u32::from_str_radix(cols[1], 16).unwrap();
         let r = f64_demote(F64Bits(a)).0;
@@ -1008,11 +1065,15 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
         assert_eq!(r, c, "f64_to_f32({a:#018x})");
         if !F32Bits(tf_z).is_nan() {
             assert_eq!(r, tf_z);
+            stats.slowfloat_non_nan_checked += 1;
+        } else {
+            assert!(F32Bits(r).is_nan());
+            stats.slowfloat_nan_skipped_as_generic += 1;
         }
     });
-    suites += 1;
+    stats.suites += 1;
 
-    vectors += stream_testfloat(bin, "f32_to_f128", |cols| {
+    stats.c_softfloat_checked += stream_testfloat(bin, "f32_to_f128", |cols| {
         let a = u32::from_str_radix(cols[0], 16).unwrap();
         let tf_z = parse_f128_hex(cols[1]);
         let r = f32_to_f128(F32Bits(a));
@@ -1021,11 +1082,15 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
         assert_eq!(r, F128Bits([lo, hi]), "f32_to_f128({a:#010x})");
         if !tf_z.is_nan() {
             assert_eq!(r, tf_z);
+            stats.slowfloat_non_nan_checked += 1;
+        } else {
+            assert!(r.is_nan());
+            stats.slowfloat_nan_skipped_as_generic += 1;
         }
     });
-    suites += 1;
+    stats.suites += 1;
 
-    vectors += stream_testfloat(bin, "f64_to_f128", |cols| {
+    stats.c_softfloat_checked += stream_testfloat(bin, "f64_to_f128", |cols| {
         let a = u64::from_str_radix(cols[0], 16).unwrap();
         let tf_z = parse_f128_hex(cols[1]);
         let r = f64_to_f128(F64Bits(a));
@@ -1034,11 +1099,15 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
         assert_eq!(r, F128Bits([lo, hi]), "f64_to_f128({a:#018x})");
         if !tf_z.is_nan() {
             assert_eq!(r, tf_z);
+            stats.slowfloat_non_nan_checked += 1;
+        } else {
+            assert!(r.is_nan());
+            stats.slowfloat_nan_skipped_as_generic += 1;
         }
     });
-    suites += 1;
+    stats.suites += 1;
 
-    vectors += stream_testfloat(bin, "f128_to_f32", |cols| {
+    stats.c_softfloat_checked += stream_testfloat(bin, "f128_to_f32", |cols| {
         let a = parse_f128_hex(cols[0]);
         let tf_z = u32::from_str_radix(cols[1], 16).unwrap();
         let r = f128_to_f32(a).0;
@@ -1046,11 +1115,15 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
         assert_eq!(r, c, "f128_to_f32({a:?})");
         if !F32Bits(tf_z).is_nan() {
             assert_eq!(r, tf_z);
+            stats.slowfloat_non_nan_checked += 1;
+        } else {
+            assert!(F32Bits(r).is_nan());
+            stats.slowfloat_nan_skipped_as_generic += 1;
         }
     });
-    suites += 1;
+    stats.suites += 1;
 
-    vectors += stream_testfloat(bin, "f128_to_f64", |cols| {
+    stats.c_softfloat_checked += stream_testfloat(bin, "f128_to_f64", |cols| {
         let a = parse_f128_hex(cols[0]);
         let tf_z = u64::from_str_radix(cols[1], 16).unwrap();
         let r = f128_to_f64(a).0;
@@ -1058,39 +1131,76 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
         assert_eq!(r, c, "f128_to_f64({a:?})");
         if !F64Bits(tf_z).is_nan() {
             assert_eq!(r, tf_z);
+            stats.slowfloat_non_nan_checked += 1;
+        } else {
+            assert!(F64Bits(r).is_nan());
+            stats.slowfloat_nan_skipped_as_generic += 1;
         }
     });
-    suites += 1;
+    stats.suites += 1;
 
     // f128 -> i32/u32/i64/u64 (round_near_even, exact = false, matching compiler_builtins.cpp)
-    vectors += stream_testfloat(bin, "f128_to_i32", |cols| {
+    // TestFloat col[2] bit 0x10 is IEEE invalid (NaN/out-of-range -> target-specific sentinel).
+    stats.c_softfloat_checked += stream_testfloat(bin, "f128_to_i32", |cols| {
         let a = parse_f128_hex(cols[0]);
+        let tf_z = u32::from_str_radix(cols[1], 16).unwrap() as i32;
+        let flags = u8::from_str_radix(cols[2], 16).unwrap();
         let r = f128_to_i32(a);
         let c = unsafe { sf_f128_to_i32(a.lo(), a.hi()) };
         assert_eq!(r, c, "f128_to_i32({a:?})");
+        if (flags & 0x10) == 0 {
+            assert_eq!(r, tf_z, "f128_to_i32 slowfloat mismatch on ({a:?})");
+            stats.slowfloat_non_nan_checked += 1;
+        } else {
+            stats.slowfloat_invalid_int_skipped += 1;
+        }
     });
-    suites += 1;
-    vectors += stream_testfloat(bin, "f128_to_ui32", |cols| {
+    stats.suites += 1;
+    stats.c_softfloat_checked += stream_testfloat(bin, "f128_to_ui32", |cols| {
         let a = parse_f128_hex(cols[0]);
+        let tf_z = u32::from_str_radix(cols[1], 16).unwrap();
+        let flags = u8::from_str_radix(cols[2], 16).unwrap();
         let r = f128_to_ui32(a);
         let c = unsafe { sf_f128_to_ui32(a.lo(), a.hi()) };
         assert_eq!(r, c, "f128_to_ui32({a:?})");
+        if (flags & 0x10) == 0 {
+            assert_eq!(r, tf_z, "f128_to_ui32 slowfloat mismatch on ({a:?})");
+            stats.slowfloat_non_nan_checked += 1;
+        } else {
+            stats.slowfloat_invalid_int_skipped += 1;
+        }
     });
-    suites += 1;
-    vectors += stream_testfloat(bin, "f128_to_i64", |cols| {
+    stats.suites += 1;
+    stats.c_softfloat_checked += stream_testfloat(bin, "f128_to_i64", |cols| {
         let a = parse_f128_hex(cols[0]);
+        let tf_z = u64::from_str_radix(cols[1], 16).unwrap() as i64;
+        let flags = u8::from_str_radix(cols[2], 16).unwrap();
         let r = f128_to_i64(a);
         let c = unsafe { sf_f128_to_i64(a.lo(), a.hi()) };
         assert_eq!(r, c, "f128_to_i64({a:?})");
+        if (flags & 0x10) == 0 {
+            assert_eq!(r, tf_z, "f128_to_i64 slowfloat mismatch on ({a:?})");
+            stats.slowfloat_non_nan_checked += 1;
+        } else {
+            stats.slowfloat_invalid_int_skipped += 1;
+        }
     });
-    suites += 1;
-    vectors += stream_testfloat(bin, "f128_to_ui64", |cols| {
+    stats.suites += 1;
+    stats.c_softfloat_checked += stream_testfloat(bin, "f128_to_ui64", |cols| {
         let a = parse_f128_hex(cols[0]);
+        let tf_z = u64::from_str_radix(cols[1], 16).unwrap();
+        let flags = u8::from_str_radix(cols[2], 16).unwrap();
         let r = f128_to_ui64(a);
         let c = unsafe { sf_f128_to_ui64(a.lo(), a.hi()) };
         assert_eq!(r, c, "f128_to_ui64({a:?})");
+        if (flags & 0x10) == 0 {
+            assert_eq!(r, tf_z, "f128_to_ui64 slowfloat mismatch on ({a:?})");
+            stats.slowfloat_non_nan_checked += 1;
+        } else {
+            stats.slowfloat_invalid_int_skipped += 1;
+        }
     });
-    suites += 1;
+    stats.suites += 1;
 
     // Integer -> f32 / f64 / f128
     for op in [
@@ -1107,7 +1217,7 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
         "i64_to_f128",
         "ui64_to_f128",
     ] {
-        vectors += stream_testfloat(bin, op, |cols| unsafe {
+        stats.c_softfloat_checked += stream_testfloat(bin, op, |cols| unsafe {
             match op {
                 "i32_to_f32" => {
                     let a = u32::from_str_radix(cols[0], 16).unwrap() as i32;
@@ -1190,11 +1300,20 @@ fn run_stage2_berkeley_testfloat(bin: &PathBuf) -> (usize, u64) {
                     assert_eq!(ui64_to_f128(a), z);
                 }
             }
+            stats.slowfloat_non_nan_checked += 1;
         });
-        suites += 1;
+        stats.suites += 1;
     }
 
-    (suites, vectors)
+    assert_eq!(
+        stats.c_softfloat_checked,
+        stats.slowfloat_non_nan_checked
+            + stats.slowfloat_nan_skipped_as_generic
+            + stats.slowfloat_invalid_int_skipped,
+        "Stage 2 accounting invariant violated"
+    );
+
+    stats
 }
 
 fn main() {
@@ -1214,8 +1333,17 @@ fn main() {
         "Stage 1 PASSED: all 92 Antelope SoftFloat ops (58 WASM + 34 builtins) verified bit-for-bit against C berkeley-softfloat-3 (8086-SSE) across {stage1_checks} checks (0 divergences)."
     );
 
-    let (suites, tf_vectors) = run_stage2_berkeley_testfloat(&tf_bin);
+    let s2 = run_stage2_berkeley_testfloat(&tf_bin);
     println!(
-        "Stage 2 PASSED: Berkeley TestFloat (`testfloat_gen -rnear_even -tininessafter`) verified across {suites} suites / {tf_vectors} vectors against both C berkeley-softfloat-3 (8086-SSE) and slowfloat reference (0 divergences)."
+        "Stage 2 PASSED: Berkeley TestFloat (`testfloat_gen -rnear_even -tininessafter`) verified across {} suites (0 divergences):\n  \
+         - c_softfloat_checked={} (100% bit-for-bit vs pinned BSD-3 berkeley-softfloat-3 8086-SSE, including all NaN payloads and invalid sentinels)\n  \
+         - slowfloat_non_nan_checked={} (bit-for-bit vs independent TestFloat slowfloat reference)\n  \
+         - slowfloat_nan_skipped_as_generic={} (verified is_nan() in Rust + bit-exact vs C 8086-SSE; slowfloat emits target-independent generic NaNs)\n  \
+         - slowfloat_invalid_int_skipped={} (f128->int invalid/overflow sentinels verified bit-exact vs C 8086-SSE)",
+        s2.suites,
+        s2.c_softfloat_checked,
+        s2.slowfloat_non_nan_checked,
+        s2.slowfloat_nan_skipped_as_generic,
+        s2.slowfloat_invalid_int_skipped,
     );
 }

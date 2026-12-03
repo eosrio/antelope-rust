@@ -7,14 +7,27 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use antelope_primitives::Checksum256;
+use antelope_primitives::{Checksum256, FcSha256Writer};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// First feature ID reserved for private/downstream chain forks in Spring (`protocol_feature_manager.hpp:42`).
 pub const RESERVED_PRIVATE_FORK_FEATURE_ID: u32 = 500_000;
 
-/// Error returned when activating a [`ProtocolFeature`] in a [`FeatureSet`].
+/// Spring `protocol_feature_set::recognized_t` (`protocol_feature_manager.cpp:508-522`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FeatureRecognitionStatus {
+    /// Feature digest is recognized, enabled, and its earliest activation time has passed.
+    Ready,
+    /// Feature digest is not in the recognized protocol feature set.
+    Unrecognized,
+    /// Feature digest is recognized but subjectively disabled.
+    Disabled,
+    /// Feature digest is recognized and enabled, but `pending_block_time < earliest_allowed_activation_time`.
+    TooEarly,
+}
+
+/// Error returned when validating, preactivating, or activating a [`ProtocolFeature`] in a [`FeatureSet`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FeatureError {
     /// Required builtin dependency has not been activated yet.
@@ -32,6 +45,40 @@ pub enum FeatureError {
         feature: ProtocolFeature,
         /// Existing activation block number.
         activation_block: u32,
+    },
+    /// Protocol feature digest is unrecognized (`controller.cpp:5266-5274`).
+    #[error("protocol feature with digest '{0}' is unrecognized")]
+    Unrecognized(Checksum256),
+    /// Protocol feature digest is subjectively disabled (`controller.cpp:5275-5283`).
+    #[error("protocol feature with digest '{0}' is disabled")]
+    Disabled(Checksum256),
+    /// Current pending block timestamp precedes `earliest_allowed_activation_time` (`controller.cpp:5284-5292`).
+    #[error(
+        "{now_us} is too early for the earliest allowed activation time ({earliest_time_us}) of the protocol feature with digest '{digest}'"
+    )]
+    TooEarly {
+        /// Feature digest.
+        digest: Checksum256,
+        /// Pending block timestamp in microseconds.
+        now_us: i64,
+        /// Earliest allowed activation timestamp in microseconds.
+        earliest_time_us: i64,
+    },
+    /// Protocol feature digest is already activated (`controller.cpp:5325-5329`).
+    #[error("protocol feature with digest '{0}' is already activated")]
+    DigestAlreadyActivated(Checksum256),
+    /// Protocol feature digest is already pre-activated (`controller.cpp:5333-5340`).
+    #[error("protocol feature with digest '{0}' is already pre-activated")]
+    AlreadyPreactivated(Checksum256),
+    /// Required prerequisite digest has neither been activated nor pre-activated (`controller.cpp:5351-5355`).
+    #[error(
+        "not all dependencies of protocol feature with digest '{digest}' have been activated or pre-activated (missing '{dependency}')"
+    )]
+    MissingDigestDependency {
+        /// Feature being preactivated.
+        digest: Checksum256,
+        /// Unsatisfied dependency digest.
+        dependency: Checksum256,
     },
 }
 
@@ -203,6 +250,114 @@ impl ProtocolFeature {
             _ => &[],
         }
     }
+
+    /// Returns the exact 32-byte Spring `description_digest` from
+    /// `libraries/chain/protocol_feature_manager.cpp:17-366`.
+    #[must_use]
+    pub fn description_digest(self) -> Checksum256 {
+        let hex = match self {
+            Self::PreactivateFeature => {
+                "64fe7df32e9b86be2b296b3f81dfd527f84e82b98e363bc97e40bc7a83733310"
+            }
+            Self::OnlyLinkToExistingPermission => {
+                "f3c3d91c4603cde2397268bfed4e662465293aab10cd9416db0d442b8cec2949"
+            }
+            Self::ReplaceDeferred => {
+                "9908b3f8413c8474ab2a6be149d3f4f6d0421d37886033f27d4759c47a26d944"
+            }
+            Self::NoDuplicateDeferredId => {
+                "45967387ee92da70171efd9fefd1ca8061b5efe6f124d269cd2468b47f1575a0"
+            }
+            Self::FixLinkauthRestriction => {
+                "a98241c83511dc86c857221b9372b4aa7cea3aaebc567a48604e1d3db3557050"
+            }
+            Self::DisallowEmptyProducerSchedule => {
+                "2853617cec3eabd41881eb48882e6fc5e81a0db917d375057864b3befbe29acd"
+            }
+            Self::RestrictActionToSelf => {
+                "e71b6712188391994c78d8c722c1d42c477cf091e5601b5cf1befd05721a57f3"
+            }
+            Self::OnlyBillFirstAuthorizer => {
+                "2f1f13e291c79da5a2bbad259ed7c1f2d34f697ea460b14b565ac33b063b73e2"
+            }
+            Self::ForwardSetcode => {
+                "898082c59f921d0042e581f00a59d5ceb8be6f1d9c7a45b6f07c0e26eaee0222"
+            }
+            Self::GetSender => "1eab748b95a2e6f4d7cb42065bdee5566af8efddf01a55a0a8d831b823f8828a",
+            Self::RamRestrictions => {
+                "1812fdb5096fd854a4958eb9d53b43219d114de0e858ce00255bd46569ad2c68"
+            }
+            Self::WebauthnKey => "927fdf78c51e77a899f2db938249fb1f8bb38f4e43d9c1f75b190492080cbc34",
+            Self::WtmsigBlockSignatures => {
+                "ab76031cad7a457f4fd5f5fca97a3f03b8a635278e0416f77dcc91eb99a48e10"
+            }
+            Self::ActionReturnValue => {
+                "69b064c5178e2738e144ed6caa9349a3995370d78db29e494b3126ebd9111966"
+            }
+            Self::BlockchainParameters => {
+                "70787548dcea1a2c52c913a37f74ce99e6caae79110d7ca7b859936a0075b314"
+            }
+            Self::GetCodeHash => "d2596697fed14a0840013647b99045022ae6a885089f35a7e78da7a43ad76ed4",
+            Self::ConfigurableWasmLimits => {
+                "8139e99247b87f18ef7eae99f07f00ea3adf39ed53f4d2da3f44e6aa0bfd7c62"
+            }
+            Self::CryptoPrimitives => {
+                "68d6405cb8df3de95bd834ebb408196578500a9f818ff62ccc68f60b932f7d82"
+            }
+            Self::GetBlockNum => "e5d7992006e628a38c5e6c28dd55ff5e57ea682079bf41fef9b3cced0f46b491",
+            Self::BlsPrimitives => {
+                "c0cce5bcd8ea19a28d9e12eafda65ebe6d0e0177e280d4f20c7ad66dcd9e011b"
+            }
+            Self::DisableDeferredTrxsStage1 => {
+                "440c3efaaab212c387ce967c574dc813851cf8332d041beb418dfaf55facd5a9"
+            }
+            Self::DisableDeferredTrxsStage2 => {
+                "a857eeb932774c511a40efb30346ec01bfb7796916b54c3c69fe7e5fb70d5cba"
+            }
+            Self::Savanna => "01a8bebb4922c38293a8909668f7d00ba4a21a455c69719ad7dcc33ea1e631c0",
+        };
+        hex.parse()
+            .expect("hardcoded Spring description_digest is valid hex")
+    }
+
+    /// Computes the exact default Spring `builtin_protocol_feature::digest()`
+    /// (`protocol_feature_manager.cpp:446-454`):
+    /// `SHA-256(u32_le(0) || description_digest || fc::raw::pack(sorted dep_digests) || u32_le(id))`.
+    #[must_use]
+    pub fn default_digest(self) -> Checksum256 {
+        let mut dep_digests = BTreeSet::new();
+        for &dep in self.dependencies() {
+            dep_digests.insert(dep.default_digest());
+        }
+        let mut h = FcSha256Writer::new();
+        // `protocol_feature_t::builtin = 0u32` (non-reflected enum -> 4-byte LE).
+        h.write_u32(0);
+        h.write_raw(self.description_digest().as_bytes());
+        h.write_varuint32(dep_digests.len() as u32);
+        for dep_digest in dep_digests {
+            h.write_raw(dep_digest.as_bytes());
+        }
+        // `builtin_protocol_feature_t` (non-reflected enum -> 4-byte LE).
+        h.write_u32(self.id());
+        h.finalize()
+    }
+
+    /// Looks up a Spring builtin protocol feature by its default `feature_digest`.
+    #[must_use]
+    pub fn from_default_digest(digest: &Checksum256) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|f| f.default_digest() == *digest)
+    }
+}
+
+/// Custom (non-builtin) protocol feature specification registered on a [`FeatureSet`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CustomFeatureSpec {
+    dependencies: Vec<Checksum256>,
+    enabled: bool,
+    earliest_time_us: i64,
 }
 
 /// Active protocol feature set for a chain state at a given block height.
@@ -213,6 +368,12 @@ pub struct FeatureSet {
     activated: BTreeMap<ProtocolFeature, u32>,
     activated_digests: BTreeSet<Checksum256>,
     custom_features: BTreeSet<String>,
+    #[serde(default)]
+    disabled_digests: BTreeSet<Checksum256>,
+    #[serde(default)]
+    earliest_activation_times_us: BTreeMap<Checksum256, i64>,
+    #[serde(default)]
+    custom_feature_specs: BTreeMap<Checksum256, CustomFeatureSpec>,
 }
 
 impl FeatureSet {
@@ -229,6 +390,7 @@ impl FeatureSet {
         let mut set = Self::empty();
         for feature in ProtocolFeature::ALL {
             set.activated.insert(feature, activation_block);
+            set.activated_digests.insert(feature.default_digest());
         }
         set
     }
@@ -254,12 +416,155 @@ impl FeatureSet {
             }
         }
         self.activated.insert(feature, block_num);
+        self.activated_digests.insert(feature.default_digest());
         Ok(())
     }
 
     /// Registers a chain-specific fork feature (from `ChainSpec::extensions.custom_features`).
     pub fn enable_custom_feature(&mut self, name: impl Into<String>) {
         self.custom_features.insert(name.into());
+    }
+
+    /// Subjectively disables a protocol feature digest (`protocol_feature_subjective_restrictions::enabled = false`).
+    pub fn disable_feature(&mut self, digest: Checksum256) {
+        self.disabled_digests.insert(digest);
+    }
+
+    /// Sets the subjective `earliest_allowed_activation_time` (microseconds since Unix epoch)
+    /// for a recognized protocol feature digest.
+    pub fn set_earliest_activation_time(&mut self, digest: Checksum256, earliest_time_us: i64) {
+        self.earliest_activation_times_us
+            .insert(digest, earliest_time_us);
+    }
+
+    /// Registers a custom protocol feature specification (digest + prerequisite digests +
+    /// subjective restrictions) for chains that define fork-specific protocol features.
+    pub fn register_custom_feature_spec(
+        &mut self,
+        digest: Checksum256,
+        dependencies: Vec<Checksum256>,
+        enabled: bool,
+        earliest_time_us: i64,
+    ) {
+        self.custom_feature_specs.insert(
+            digest,
+            CustomFeatureSpec {
+                dependencies,
+                enabled,
+                earliest_time_us,
+            },
+        );
+    }
+
+    /// Mirrors `protocol_feature_set::is_recognized(digest, now)` (`protocol_feature_manager.cpp:508-522`).
+    #[must_use]
+    pub fn is_recognized(&self, digest: &Checksum256, now_us: i64) -> FeatureRecognitionStatus {
+        let (base_enabled, base_earliest_us) =
+            if let Some(spec) = self.custom_feature_specs.get(digest) {
+                (spec.enabled, spec.earliest_time_us)
+            } else if ProtocolFeature::from_default_digest(digest).is_some() {
+                // Spring `builtin_protocol_feature_spec` defaults: `enabled = true`, `earliest = 0`.
+                (true, 0)
+            } else {
+                return FeatureRecognitionStatus::Unrecognized;
+            };
+
+        if !base_enabled || self.disabled_digests.contains(digest) {
+            return FeatureRecognitionStatus::Disabled;
+        }
+        let earliest_us = self
+            .earliest_activation_times_us
+            .get(digest)
+            .copied()
+            .unwrap_or(base_earliest_us);
+        if earliest_us > now_us {
+            return FeatureRecognitionStatus::TooEarly;
+        }
+        FeatureRecognitionStatus::Ready
+    }
+
+    /// Mirrors Spring `controller::preactivate_feature` validation (`controller.cpp:5260-5355`):
+    /// - Rejects unrecognized, disabled, or too-early digests.
+    /// - Rejects digests already activated in `self` or `activated_in_state`.
+    /// - Rejects digests already present in `preactivated_in_state`.
+    /// - Rejects digests whose prerequisite dependencies are neither activated nor pre-activated.
+    pub fn validate_preactivate(
+        &self,
+        digest: &Checksum256,
+        now_us: i64,
+        activated_in_state: &[[u8; 32]],
+        preactivated_in_state: &[[u8; 32]],
+    ) -> Result<(), FeatureError> {
+        match self.is_recognized(digest, now_us) {
+            FeatureRecognitionStatus::Ready => {}
+            FeatureRecognitionStatus::Unrecognized => {
+                return Err(FeatureError::Unrecognized(*digest));
+            }
+            FeatureRecognitionStatus::Disabled => {
+                return Err(FeatureError::Disabled(*digest));
+            }
+            FeatureRecognitionStatus::TooEarly => {
+                let earliest_time_us = self
+                    .earliest_activation_times_us
+                    .get(digest)
+                    .copied()
+                    .or_else(|| {
+                        self.custom_feature_specs
+                            .get(digest)
+                            .map(|s| s.earliest_time_us)
+                    })
+                    .unwrap_or(0);
+                return Err(FeatureError::TooEarly {
+                    digest: *digest,
+                    now_us,
+                    earliest_time_us,
+                });
+            }
+        }
+
+        let is_active = |d: &Checksum256| -> bool {
+            if self.activated_digests.contains(d) {
+                return true;
+            }
+            if let Some(builtin) = ProtocolFeature::from_default_digest(d)
+                && self.activated.contains_key(&builtin)
+            {
+                return true;
+            }
+            activated_in_state.contains(d.as_bytes())
+        };
+
+        if is_active(digest) {
+            return Err(FeatureError::DigestAlreadyActivated(*digest));
+        }
+
+        if preactivated_in_state.contains(digest.as_bytes()) {
+            return Err(FeatureError::AlreadyPreactivated(*digest));
+        }
+
+        let dep_digests: Vec<Checksum256> =
+            if let Some(spec) = self.custom_feature_specs.get(digest) {
+                spec.dependencies.clone()
+            } else if let Some(builtin) = ProtocolFeature::from_default_digest(digest) {
+                builtin
+                    .dependencies()
+                    .iter()
+                    .map(|dep| dep.default_digest())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        for dep in dep_digests {
+            if !is_active(&dep) && !preactivated_in_state.contains(dep.as_bytes()) {
+                return Err(FeatureError::MissingDigestDependency {
+                    digest: *digest,
+                    dependency: dep,
+                });
+            }
+        }
+
+        Ok(())
     }
 
     /// Returns `true` if `feature` is currently activated.
@@ -289,7 +594,11 @@ impl FeatureSet {
     /// Returns `true` if `digest` is present in the activated protocol feature digest set.
     #[must_use]
     pub fn is_digest_activated(&self, digest: &Checksum256) -> bool {
-        self.activated_digests.contains(digest)
+        if self.activated_digests.contains(digest) {
+            return true;
+        }
+        ProtocolFeature::from_default_digest(digest)
+            .is_some_and(|builtin| self.activated.contains_key(&builtin))
     }
 
     /// Returns the number of activated builtin protocol features.
@@ -364,5 +673,72 @@ mod tests {
         fs.enable_custom_feature("priority_actions");
         assert!(fs.has_custom_feature("priority_actions"));
         assert!(!fs.has_custom_feature("unknown_ext"));
+    }
+
+    #[test]
+    fn spring_builtin_default_digests_and_preactivate_validation() {
+        // Canonical EOSIO/Spring `PREACTIVATE_FEATURE` digest verified on EOS/Vaulta/Telos/WAX.
+        assert_eq!(
+            ProtocolFeature::PreactivateFeature
+                .default_digest()
+                .to_string(),
+            "0ec7e080177b2c02b278d5088611686b49d739925a92d9bfcacd7fc6b74053bd"
+        );
+        // All 23 default digests are distinct and round-trip via `from_default_digest`.
+        let mut seen = BTreeSet::new();
+        for f in ProtocolFeature::ALL {
+            let d = f.default_digest();
+            assert!(seen.insert(d), "duplicate digest for {f:?}");
+            assert_eq!(ProtocolFeature::from_default_digest(&d), Some(f));
+        }
+
+        let mut fs = FeatureSet::empty();
+        let unknown = Checksum256::from_bytes([0xaa; 32]);
+        assert_eq!(
+            fs.validate_preactivate(&unknown, 100, &[], &[]),
+            Err(FeatureError::Unrecognized(unknown))
+        );
+
+        let dep = ProtocolFeature::ReplaceDeferred.default_digest();
+        let child = ProtocolFeature::NoDuplicateDeferredId.default_digest();
+        // Missing dependency rejected.
+        assert_eq!(
+            fs.validate_preactivate(&child, 100, &[], &[]),
+            Err(FeatureError::MissingDigestDependency {
+                digest: child,
+                dependency: dep,
+            })
+        );
+        // Dependency preactivated in state satisfies prerequisite.
+        fs.validate_preactivate(&child, 100, &[], &[*dep.as_bytes()])
+            .expect("preactivated dependency satisfies prerequisite");
+        // Duplicate preactivation rejected.
+        assert_eq!(
+            fs.validate_preactivate(&dep, 100, &[], &[*dep.as_bytes()]),
+            Err(FeatureError::AlreadyPreactivated(dep))
+        );
+        // Already activated rejected.
+        fs.activate(ProtocolFeature::ReplaceDeferred, 1).unwrap();
+        assert_eq!(
+            fs.validate_preactivate(&dep, 100, &[], &[]),
+            Err(FeatureError::DigestAlreadyActivated(dep))
+        );
+        // Too-early and disabled subjective restrictions enforced.
+        fs.set_earliest_activation_time(child, 500);
+        assert_eq!(
+            fs.validate_preactivate(&child, 100, &[], &[]),
+            Err(FeatureError::TooEarly {
+                digest: child,
+                now_us: 100,
+                earliest_time_us: 500,
+            })
+        );
+        fs.validate_preactivate(&child, 500, &[], &[])
+            .expect("ready at earliest_time_us");
+        fs.disable_feature(child);
+        assert_eq!(
+            fs.validate_preactivate(&child, 500, &[], &[]),
+            Err(FeatureError::Disabled(child))
+        );
     }
 }
