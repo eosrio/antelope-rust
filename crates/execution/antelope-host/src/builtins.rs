@@ -440,6 +440,8 @@ fn wire_key_type_index(sig: &WireSignature) -> u32 {
         WireSignature::K1(_) => 0,
         WireSignature::R1(_) => 1,
         WireSignature::WebAuthn(_) => 2,
+        WireSignature::Em(_) => 3,
+        WireSignature::Ed(_) => 4,
     }
 }
 
@@ -448,6 +450,8 @@ fn wire_pubkey_type_index(pk: &WirePublicKey) -> u32 {
         WirePublicKey::K1(_) => 0,
         WirePublicKey::R1(_) => 1,
         WirePublicKey::WebAuthn(_) => 2,
+        WirePublicKey::Em(_) => 3,
+        WirePublicKey::Ed(_) => 4,
     }
 }
 
@@ -474,6 +478,18 @@ fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, HostError> {
                     }
                 })?;
             Ok(WirePublicKey::WebAuthn(wa))
+        }
+        PublicKey::Em(bytes) => {
+            let arr: [u8; 33] = bytes.as_slice().try_into().map_err(|_| HostError::Crypto {
+                reason: "invalid EM key length".to_owned(),
+            })?;
+            Ok(WirePublicKey::Em(arr))
+        }
+        PublicKey::Ed(bytes) => {
+            let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| HostError::Crypto {
+                reason: "invalid ED key length".to_owned(),
+            })?;
+            Ok(WirePublicKey::Ed(arr))
         }
         _ => Err(HostError::Crypto {
             reason: "unsupported recovered key type".to_owned(),

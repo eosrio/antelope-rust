@@ -12,7 +12,8 @@
 
 mod softfloat_host;
 
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use antelope_softfloat::INJECTED_MODULE_NAME;
@@ -27,13 +28,16 @@ use antelope_wasm_frontend::{
 use thiserror::Error;
 use wasmi::{
     Caller, CompilationMode, Config, Engine, Error as WasmiError, Extern, ExternType, F32, F64,
-    FuncType, Instance, Linker, Memory, Module, Store, TrapCode, TypedResumableCall, Val, ValType,
+    FuncType, Global, Instance, Linker, Memory, Module, Store, TrapCode, TypedFunc,
+    TypedResumableCall, Val, ValType,
 };
 
 use crate::softfloat_host::{InjectedHostState, register_injected_import};
 
 const WASM_PAGE_BYTES: usize = 65_536;
-const SETUP_FUEL_BUDGET: u64 = 10_000;
+const SETUP_FUEL_BUDGET: u64 = 1_000_000;
+const MAX_CACHED_INSTANCES_PER_MODULE: usize = 4;
+const MAX_INLINE_HOST_ARGS: usize = 16;
 
 /// Minimum upstream `wasmi` release permitted by Antelope's security/correctness policy.
 pub const MIN_WASMI_VERSION: &str = "2.0.4";
@@ -199,6 +203,11 @@ pub struct WasmiEngineConfig {
     /// tail-call stack overflows in unoptimized debug builds while preserving fast tail-call
     /// dispatch in release builds; Spike 3 empirical constraint).
     pub auto_dispatch: bool,
+    /// Reuse instantiated `wasmi::Store` + `Instance` + linear memory handles across repeated
+    /// `apply()` calls to the same [`WasmiPreparedModule`] with full clean-slate reset
+    /// (zeroed linear memory + re-applied active data segments + reset of all mutable globals +
+    /// discard-on-memory-grow). Defaults to `true`.
+    pub reuse_instances: bool,
 }
 
 impl WasmiEngineConfig {
@@ -240,6 +249,7 @@ impl Default for WasmiEngineConfig {
                 .saturating_add(Self::SOFTFLOAT_FRAME_HEADROOM),
             memory_shrink_strategy: MemoryShrinkStrategy::InterpreterFallback,
             auto_dispatch: true,
+            reuse_instances: true,
         }
     }
 }
@@ -250,22 +260,188 @@ enum PreparedImport {
     Injected { name: String },
 }
 
+#[derive(Clone, Debug)]
+struct EnvImportMeta {
+    name: String,
+    func_ty: FuncType,
+    result_type: Option<ValType>,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedDataSegment {
+    offset: usize,
+    bytes: Box<[u8]>,
+}
+
+enum HostCallArgs {
+    Inline {
+        buf: [u64; MAX_INLINE_HOST_ARGS],
+        len: u8,
+    },
+    Heap(Vec<u64>),
+}
+
+impl HostCallArgs {
+    fn from_vals(params: &[Val]) -> Result<Self, WasmiError> {
+        if params.len() <= MAX_INLINE_HOST_ARGS {
+            let mut buf = [0u64; MAX_INLINE_HOST_ARGS];
+            for (i, val) in params.iter().enumerate() {
+                buf[i] = val_to_u64(val)?;
+            }
+            Ok(Self::Inline {
+                buf,
+                len: params.len() as u8,
+            })
+        } else {
+            let mut v = Vec::with_capacity(params.len());
+            for val in params {
+                v.push(val_to_u64(val)?);
+            }
+            Ok(Self::Heap(v))
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+struct PendingHostCall {
+    env_import_idx: usize,
+    args: HostCallArgs,
+}
+
+struct CachedStoreState {
+    max_pages: u32,
+    declared_max_pages: Option<u32>,
+    max_call_depth: u32,
+    count_env_host_calls: bool,
+    logical_pages: u32,
+    internal_exports: Arc<InternalExportNames>,
+    cached_memory: Option<Memory>,
+    cached_depth_cur: Option<Global>,
+    cached_mem_bytes: Option<Global>,
+    recorded_trap: Option<TrapKind>,
+    pending_host_call: Option<PendingHostCall>,
+}
+
+impl InjectedHostState for CachedStoreState {
+    fn record_trap(&mut self, trap: TrapKind) {
+        if self.recorded_trap.is_none() {
+            self.recorded_trap = Some(trap);
+        }
+    }
+
+    fn max_pages(&self) -> u32 {
+        self.max_pages
+    }
+
+    fn declared_max_pages(&self) -> Option<u32> {
+        self.declared_max_pages
+    }
+
+    fn logical_pages(&self) -> u32 {
+        self.logical_pages
+    }
+
+    fn set_logical_pages(&mut self, pages: u32) {
+        self.logical_pages = pages;
+    }
+
+    fn cached_memory(&self) -> Option<Memory> {
+        self.cached_memory
+    }
+
+    fn set_cached_memory(&mut self, mem: Memory) {
+        self.cached_memory = Some(mem);
+    }
+
+    fn cached_mem_bytes_global(&self) -> Option<Global> {
+        self.cached_mem_bytes
+    }
+
+    fn set_cached_mem_bytes_global(&mut self, glob: Global) {
+        self.cached_mem_bytes = Some(glob);
+    }
+
+    fn memory_export_name(&self) -> Option<&str> {
+        self.internal_exports.memory.as_deref()
+    }
+
+    fn mem_bytes_global_name(&self) -> Option<&str> {
+        self.internal_exports.mem_bytes_global.as_deref()
+    }
+}
+
+struct CachedInstance {
+    store: Store<CachedStoreState>,
+    memory: Option<Memory>,
+    apply_fn: TypedFunc<(i64, i64, i64), ()>,
+    set_max_depth_fn: Option<TypedFunc<i32, ()>>,
+    get_depth_fn: Option<TypedFunc<(), i32>>,
+    get_shrunk_page_fn: Option<TypedFunc<(), i32>>,
+    reset_globals_fn: Option<TypedFunc<(), ()>>,
+    dirty: bool,
+}
+
+impl CachedInstance {
+    #[inline]
+    fn is_reusable(&self, declared_initial_pages: Option<u32>) -> bool {
+        if let Some(mem) = self.memory {
+            let init_pages = declared_initial_pages.unwrap_or(0);
+            if (mem.size(&self.store) as u32) != init_pages {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct PooledInstance(Box<CachedInstance>);
+
 /// Prepared, eagerly compiled `wasmi` module handle held by [`WasmiEngine`].
 ///
 /// Cheap to clone (`Arc`-backed) and reusable across repeated `apply()` invocations
-/// with different dynamic `max_pages` and `max_call_depth` parameters.
-#[derive(Clone, Debug)]
+/// with different dynamic `max_pages` and `max_call_depth` parameters. Clones share the
+/// same thread-safe reusable `wasmi::Store` instance pool so cached modules automatically
+/// benefit from clean-slate instance reuse without redundant re-instantiation.
+#[derive(Clone)]
 pub struct WasmiPreparedModule {
     code_hash: Checksum256,
     profile: ProfileId,
     may_shrink_memory: bool,
+    has_start: bool,
     softfloat_placement: SoftFloatPlacement,
     call_depth_policy: CallDepthPolicy,
     internal_exports: Arc<InternalExportNames>,
     module: Arc<Module>,
     declared_initial_pages: Option<u32>,
     declared_max_pages: Option<u32>,
+    initial_data: Arc<Vec<PreparedDataSegment>>,
     imports: Arc<Vec<PreparedImport>>,
+    env_imports: Arc<Vec<EnvImportMeta>>,
+    injected_imports: Arc<Vec<String>>,
+    instance_pool: Arc<Mutex<Vec<PooledInstance>>>,
+}
+
+impl fmt::Debug for WasmiPreparedModule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WasmiPreparedModule")
+            .field("code_hash", &self.code_hash)
+            .field("profile", &self.profile)
+            .field("may_shrink_memory", &self.may_shrink_memory)
+            .field("has_start", &self.has_start)
+            .field("softfloat_placement", &self.softfloat_placement)
+            .field("call_depth_policy", &self.call_depth_policy)
+            .field("declared_initial_pages", &self.declared_initial_pages)
+            .field("declared_max_pages", &self.declared_max_pages)
+            .field("cached_instances", &self.cached_instance_count())
+            .finish()
+    }
 }
 
 impl WasmiPreparedModule {
@@ -285,6 +461,33 @@ impl WasmiPreparedModule {
     #[must_use]
     pub fn internal_exports(&self) -> &InternalExportNames {
         &self.internal_exports
+    }
+
+    /// Returns `true` if this module declares a WebAssembly `start` function.
+    #[must_use]
+    pub const fn has_start(&self) -> bool {
+        self.has_start
+    }
+
+    /// Returns the number of currently pooled reusable `wasmi::Store` instances for this module.
+    #[must_use]
+    pub fn cached_instance_count(&self) -> usize {
+        self.instance_pool.lock().map_or(0, |pool| pool.len())
+    }
+
+    fn take_cached_instance(&self) -> Option<Box<CachedInstance>> {
+        self.instance_pool
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop().map(|p| p.0))
+    }
+
+    fn return_cached_instance(&self, inst: Box<CachedInstance>) {
+        if let Ok(mut pool) = self.instance_pool.lock()
+            && pool.len() < MAX_CACHED_INSTANCES_PER_MODULE
+        {
+            pool.push(PooledInstance(inst));
+        }
     }
 }
 
@@ -315,6 +518,7 @@ struct StoreState<'a> {
     logical_pages: u32,
     internal_exports: Arc<InternalExportNames>,
     cached_memory: Option<Memory>,
+    cached_mem_bytes: Option<Global>,
     recorded_trap: Option<TrapKind>,
     exited_code: Option<i32>,
 }
@@ -348,6 +552,14 @@ impl InjectedHostState for StoreState<'_> {
 
     fn set_cached_memory(&mut self, mem: Memory) {
         self.cached_memory = Some(mem);
+    }
+
+    fn cached_mem_bytes_global(&self) -> Option<Global> {
+        self.cached_mem_bytes
+    }
+
+    fn set_cached_mem_bytes_global(&mut self, glob: Global) {
+        self.cached_mem_bytes = Some(glob);
     }
 
     fn memory_export_name(&self) -> Option<&str> {
@@ -451,6 +663,8 @@ impl WasmEngine for WasmiEngine {
         }
 
         let mut imports = Vec::new();
+        let mut env_imports = Vec::new();
+        let mut injected_imports = Vec::new();
         for import in compiled.imports() {
             let ExternType::Func(func_ty) = import.ty() else {
                 return Err(EngineError::CompilationFailed {
@@ -462,13 +676,24 @@ impl WasmEngine for WasmiEngine {
                 });
             };
             match import.module() {
-                "env" => imports.push(PreparedImport::Env {
-                    name: import.name().to_owned(),
-                    func_ty: func_ty.clone(),
-                }),
-                INJECTED_MODULE_NAME => imports.push(PreparedImport::Injected {
-                    name: import.name().to_owned(),
-                }),
+                "env" => {
+                    let name = import.name().to_owned();
+                    let result_type = func_ty.results().first().copied();
+                    env_imports.push(EnvImportMeta {
+                        name: name.clone(),
+                        func_ty: func_ty.clone(),
+                        result_type,
+                    });
+                    imports.push(PreparedImport::Env {
+                        name,
+                        func_ty: func_ty.clone(),
+                    });
+                }
+                INJECTED_MODULE_NAME => {
+                    let name = import.name().to_owned();
+                    injected_imports.push(name.clone());
+                    imports.push(PreparedImport::Injected { name });
+                }
                 other => {
                     return Err(EngineError::CompilationFailed {
                         reason: format!(
@@ -480,17 +705,32 @@ impl WasmEngine for WasmiEngine {
             }
         }
 
+        let initial_data: Vec<PreparedDataSegment> = module
+            .initial_data_segments
+            .iter()
+            .filter(|seg| !seg.bytes.is_empty())
+            .map(|seg| PreparedDataSegment {
+                offset: seg.offset as usize,
+                bytes: seg.bytes.clone().into_boxed_slice(),
+            })
+            .collect();
+
         Ok(WasmiPreparedModule {
             code_hash: module.code_hash,
             profile: module.profile,
             may_shrink_memory: module.may_shrink_memory,
+            has_start: module.has_start,
             softfloat_placement: module.softfloat_placement,
             call_depth_policy: module.call_depth_policy,
             internal_exports: Arc::new(module.internal_exports.clone()),
             module: Arc::new(compiled),
             declared_initial_pages,
             declared_max_pages,
+            initial_data: Arc::new(initial_data),
             imports: Arc::new(imports),
+            env_imports: Arc::new(env_imports),
+            injected_imports: Arc::new(injected_imports),
+            instance_pool: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -513,6 +753,344 @@ impl WasmEngine for WasmiEngine {
             }));
         }
 
+        if self.config.reuse_instances && !module.has_start {
+            self.execute_reusable(module, invocation, host)
+        } else {
+            self.execute_fresh(module, invocation, host)
+        }
+    }
+}
+
+enum InstantiateCachedOutcome {
+    Ready(Box<CachedInstance>),
+    Trapped(ExecutionOutcome),
+}
+
+impl WasmiEngine {
+    fn instantiate_cached(
+        &self,
+        module: &WasmiPreparedModule,
+        invocation: &ApplyInvocation,
+    ) -> Result<InstantiateCachedOutcome, EngineError> {
+        let state = CachedStoreState {
+            max_pages: invocation.max_pages,
+            declared_max_pages: module.declared_max_pages,
+            max_call_depth: invocation.max_call_depth,
+            count_env_host_calls: module.call_depth_policy.count_env_host_calls,
+            logical_pages: module.declared_initial_pages.unwrap_or(0),
+            internal_exports: Arc::clone(&module.internal_exports),
+            cached_memory: None,
+            cached_depth_cur: None,
+            cached_mem_bytes: None,
+            recorded_trap: None,
+            pending_host_call: None,
+        };
+
+        let mut store = Store::new(&self.engine, state);
+        let mut linker: Linker<CachedStoreState> = Linker::new(&self.engine);
+
+        for (env_idx, env_meta) in module.env_imports.iter().enumerate() {
+            register_cached_env_import(&mut linker, env_idx, &env_meta.name, &env_meta.func_ty)?;
+        }
+        for name in module.injected_imports.iter() {
+            register_injected_import(&mut linker, name)?;
+        }
+
+        store
+            .set_fuel(self.config.fuel_slice.fuel_per_slice)
+            .map_err(|err| EngineError::InstantiationFailed {
+                reason: format!("failed to set initial fuel: {err}"),
+            })?;
+
+        let instance = match linker.instantiate_and_start(&mut store, &module.module) {
+            Ok(inst) => inst,
+            Err(err) => {
+                if let Some(trap) = store.data_mut().recorded_trap.take() {
+                    return Ok(InstantiateCachedOutcome::Trapped(
+                        ExecutionOutcome::Trapped(trap),
+                    ));
+                }
+                if let Some(code) = err.as_trap_code() {
+                    return Ok(InstantiateCachedOutcome::Trapped(
+                        ExecutionOutcome::Trapped(map_trap_code(code, invocation.max_call_depth)),
+                    ));
+                }
+                return Err(EngineError::InstantiationFailed {
+                    reason: format!("wasmi instantiation failed: {err}"),
+                });
+            }
+        };
+
+        let memory = module
+            .internal_exports
+            .memory
+            .as_deref()
+            .and_then(|name| instance.get_memory(&store, name));
+        let depth_cur_global = module
+            .internal_exports
+            .depth_cur_global
+            .as_deref()
+            .and_then(|name| instance.get_global(&store, name));
+        let mem_bytes_global = module
+            .internal_exports
+            .mem_bytes_global
+            .as_deref()
+            .and_then(|name| instance.get_global(&store, name));
+
+        {
+            let data = store.data_mut();
+            data.cached_memory = memory;
+            data.cached_depth_cur = depth_cur_global;
+            data.cached_mem_bytes = mem_bytes_global;
+        }
+
+        let apply_fn = instance
+            .get_typed_func::<(i64, i64, i64), ()>(&store, "apply")
+            .map_err(|err| EngineError::InstantiationFailed {
+                reason: format!("missing or ill-typed `apply(i64, i64, i64) -> ()`: {err}"),
+            })?;
+        let set_max_depth_fn = module
+            .internal_exports
+            .set_max_depth
+            .as_deref()
+            .and_then(|name| instance.get_typed_func::<i32, ()>(&store, name).ok());
+        let get_depth_fn = module
+            .internal_exports
+            .get_depth
+            .as_deref()
+            .and_then(|name| instance.get_typed_func::<(), i32>(&store, name).ok());
+        let get_shrunk_page_fn = module
+            .internal_exports
+            .get_shrunk_page
+            .as_deref()
+            .and_then(|name| instance.get_typed_func::<(), i32>(&store, name).ok());
+        let reset_globals_fn = module
+            .internal_exports
+            .reset_globals
+            .as_deref()
+            .and_then(|name| instance.get_typed_func::<(), ()>(&store, name).ok());
+
+        Ok(InstantiateCachedOutcome::Ready(Box::new(CachedInstance {
+            store,
+            memory,
+            apply_fn,
+            set_max_depth_fn,
+            get_depth_fn,
+            get_shrunk_page_fn,
+            reset_globals_fn,
+            dirty: false,
+        })))
+    }
+
+    fn execute_reusable(
+        &self,
+        module: &WasmiPreparedModule,
+        invocation: &ApplyInvocation,
+        host: &mut dyn HostContext,
+    ) -> Result<ExecutionOutcome, EngineError> {
+        let mut inst = match module.take_cached_instance() {
+            Some(cached) => cached,
+            None => match self.instantiate_cached(module, invocation)? {
+                InstantiateCachedOutcome::Ready(fresh) => fresh,
+                InstantiateCachedOutcome::Trapped(outcome) => return Ok(outcome),
+            },
+        };
+
+        let result = self.execute_on_cached(&mut inst, module, invocation, host);
+
+        if result.is_ok() && inst.is_reusable(module.declared_initial_pages) {
+            module.return_cached_instance(inst);
+        }
+
+        result
+    }
+
+    fn execute_on_cached(
+        &self,
+        inst: &mut CachedInstance,
+        module: &WasmiPreparedModule,
+        invocation: &ApplyInvocation,
+        host: &mut dyn HostContext,
+    ) -> Result<ExecutionOutcome, EngineError> {
+        let start_time = Instant::now();
+        let deadline = Duration::from_micros(invocation.deadline_us);
+        let init_pages = module.declared_initial_pages.unwrap_or(0);
+
+        {
+            let state = inst.store.data_mut();
+            state.max_pages = invocation.max_pages;
+            state.max_call_depth = invocation.max_call_depth;
+            state.logical_pages = init_pages;
+            state.recorded_trap = None;
+            state.pending_host_call = None;
+        }
+
+        if inst.dirty {
+            // 1. Restore pristine linear memory: zero all initial pages and replay active
+            //    data segments in original WebAssembly instantiation order.
+            if let Some(mem) = inst.memory {
+                let data = mem.data_mut(&mut inst.store);
+                data.fill(0);
+                for seg in module.initial_data.iter() {
+                    if let Some(end) = seg.offset.checked_add(seg.bytes.len())
+                        && end <= data.len()
+                    {
+                        data[seg.offset..end].copy_from_slice(&seg.bytes);
+                    }
+                }
+            }
+
+            // 2. Restore ALL mutable globals (contract mutable globals, Fork #10 spilled
+            //    parameter globals, Q7 call-depth globals, and memory-shrink globals).
+            if let Some(reset_fn) = inst.reset_globals_fn {
+                inst.store.set_fuel(SETUP_FUEL_BUDGET).map_err(|err| {
+                    EngineError::InstantiationFailed {
+                        reason: format!("failed to set global-reset fuel: {err}"),
+                    }
+                })?;
+                reset_fn.call(&mut inst.store, ()).map_err(|err| {
+                    EngineError::InstantiationFailed {
+                        reason: format!("failed to reset mutable globals: {err}"),
+                    }
+                })?;
+            }
+        }
+
+        // Mark dirty BEFORE entering contract bytecode so even an early trap triggers full
+        // clean-slate reset on the next action.
+        inst.dirty = true;
+
+        // 3. Apply dynamic `max_call_depth` per invocation (Q7) without leaking setup fuel.
+        if let Some(set_depth_fn) = inst.set_max_depth_fn {
+            inst.store.set_fuel(SETUP_FUEL_BUDGET).map_err(|err| {
+                EngineError::InstantiationFailed {
+                    reason: format!("failed to set setup fuel: {err}"),
+                }
+            })?;
+            set_depth_fn
+                .call(&mut inst.store, invocation.max_call_depth as i32)
+                .map_err(|err| EngineError::InstantiationFailed {
+                    reason: format!("failed to initialize dynamic max_call_depth: {err}"),
+                })?;
+        }
+
+        inst.store
+            .set_fuel(self.config.fuel_slice.fuel_per_slice)
+            .map_err(|err| EngineError::InstantiationFailed {
+                reason: format!("failed to grant execution fuel slice: {err}"),
+            })?;
+
+        let params = (
+            invocation.receiver.as_u64() as i64,
+            invocation.code.as_u64() as i64,
+            invocation.action.as_u64() as i64,
+        );
+
+        let mut call_result = inst.apply_fn.call_resumable(&mut inst.store, params);
+
+        loop {
+            match call_result {
+                Ok(TypedResumableCall::Finished(())) => {
+                    return Ok(ExecutionOutcome::Completed);
+                }
+                Ok(TypedResumableCall::OutOfFuel(handle)) => {
+                    if !self.config.fuel_slice.resumable_deadline_polling {
+                        return Ok(ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded));
+                    }
+                    if start_time.elapsed() >= deadline {
+                        return Ok(ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded));
+                    }
+                    if let Err(trap) = host.check_deadline() {
+                        return Ok(ExecutionOutcome::Trapped(trap));
+                    }
+                    inst.store
+                        .set_fuel(self.config.fuel_slice.fuel_per_slice)
+                        .map_err(|err| EngineError::InstantiationFailed {
+                            reason: format!("failed to refill fuel slice: {err}"),
+                        })?;
+                    call_result = handle.resume(&mut inst.store);
+                }
+                Ok(TypedResumableCall::HostTrap(handle)) => {
+                    let pending = inst.store.data_mut().pending_host_call.take();
+                    if let Some(pending) = pending {
+                        let env_meta = &module.env_imports[pending.env_import_idx];
+                        let host_outcome = if let Some(mem) = inst.memory {
+                            let logical_pages = inst.store.data().logical_pages;
+                            let mem_bytes = mem.data_mut(&mut inst.store);
+                            let logical_len = (logical_pages as usize)
+                                .saturating_mul(WASM_PAGE_BYTES)
+                                .min(mem_bytes.len());
+                            host.call_host_with_memory(
+                                &env_meta.name,
+                                pending.args.as_slice(),
+                                Some(&mut mem_bytes[..logical_len]),
+                            )
+                        } else {
+                            host.call_host_with_memory(
+                                &env_meta.name,
+                                pending.args.as_slice(),
+                                None,
+                            )
+                        };
+
+                        match host_outcome {
+                            Ok(ret) => {
+                                if let Some(res_ty) = env_meta.result_type {
+                                    let val =
+                                        u64_to_val(ret.unwrap_or(0), res_ty).map_err(|err| {
+                                            EngineError::InstantiationFailed {
+                                                reason: format!(
+                                                    "invalid host return value for `env.{}`: {err}",
+                                                    env_meta.name
+                                                ),
+                                            }
+                                        })?;
+                                    call_result = handle.resume(&mut inst.store, &[val]);
+                                } else {
+                                    call_result = handle.resume(&mut inst.store, &[]);
+                                }
+                            }
+                            Err(trap) => {
+                                drop(handle);
+                                if let Some(code) = host.exit_code() {
+                                    return Ok(ExecutionOutcome::Exited { code });
+                                }
+                                return Ok(ExecutionOutcome::Trapped(trap));
+                            }
+                        }
+                    } else {
+                        let host_err = handle.host_error().as_trap_code();
+                        drop(handle);
+                        return Ok(classify_cached_trap(
+                            inst,
+                            None,
+                            host_err,
+                            invocation,
+                            module.may_shrink_memory,
+                            host,
+                        ));
+                    }
+                }
+                Err(err) => {
+                    return Ok(classify_cached_trap(
+                        inst,
+                        Some(&err),
+                        None,
+                        invocation,
+                        module.may_shrink_memory,
+                        host,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn execute_fresh(
+        &self,
+        module: &WasmiPreparedModule,
+        invocation: &ApplyInvocation,
+        host: &mut dyn HostContext,
+    ) -> Result<ExecutionOutcome, EngineError> {
         let start_time = Instant::now();
         let deadline = Duration::from_micros(invocation.deadline_us);
 
@@ -525,6 +1103,7 @@ impl WasmEngine for WasmiEngine {
             logical_pages: module.declared_initial_pages.unwrap_or(0),
             internal_exports: Arc::clone(&module.internal_exports),
             cached_memory: None,
+            cached_mem_bytes: None,
             recorded_trap: None,
             exited_code: None,
         };
@@ -653,6 +1232,126 @@ impl WasmEngine for WasmiEngine {
             }
         }
     }
+}
+
+fn register_cached_env_import(
+    linker: &mut Linker<CachedStoreState>,
+    env_import_idx: usize,
+    name: &str,
+    func_ty: &FuncType,
+) -> Result<(), EngineError> {
+    linker
+        .func_new(
+            "env",
+            name,
+            func_ty.clone(),
+            move |mut caller: Caller<'_, CachedStoreState>,
+                  params: &[Val],
+                  _results: &mut [Val]|
+                  -> Result<(), WasmiError> {
+                // Q7 call-depth check for `env.*` host calls (catches both direct calls and
+                // `call_indirect` targeting an `env.*` import without double-counting).
+                if caller.data().count_env_host_calls {
+                    let cur_depth = caller
+                        .data()
+                        .cached_depth_cur
+                        .and_then(|g| g.get(&caller).i32())
+                        .map(|v| v as u32);
+                    if let Some(cur) = cur_depth {
+                        let limit = caller.data().max_call_depth;
+                        if cur >= limit {
+                            caller
+                                .data_mut()
+                                .record_trap(TrapKind::CallDepthExceeded { limit });
+                            return Err(WasmiError::from(TrapCode::UnreachableCodeReached));
+                        }
+                    }
+                }
+
+                let args = HostCallArgs::from_vals(params)?;
+                caller.data_mut().pending_host_call = Some(PendingHostCall {
+                    env_import_idx,
+                    args,
+                });
+                // Static zero-allocation TrapCode pauses `call_resumable` into
+                // `TypedResumableCall::HostTrap` so `execute_on_cached` dispatches
+                // directly against `&mut dyn HostContext` and resumes in place.
+                Err(WasmiError::from(TrapCode::UnreachableCodeReached))
+            },
+        )
+        .map_err(|err| EngineError::InstantiationFailed {
+            reason: format!("failed to link `env.{name}`: {err}"),
+        })?;
+    Ok(())
+}
+
+fn classify_cached_trap(
+    inst: &mut CachedInstance,
+    err: Option<&WasmiError>,
+    host_trap_code: Option<TrapCode>,
+    invocation: &ApplyInvocation,
+    may_shrink_memory: bool,
+    host: &dyn HostContext,
+) -> ExecutionOutcome {
+    // 1. Clean early exit via `env.eosio_exit(code)` takes highest precedence.
+    if let Some(code) = host.exit_code() {
+        return ExecutionOutcome::Exited { code };
+    }
+
+    // 2. Structured trap captured by a host callback, Q7 depth guard, or SoftFloat trunc helper.
+    if let Some(trap) = inst.store.data_mut().recorded_trap.take() {
+        return ExecutionOutcome::Trapped(trap);
+    }
+
+    // 3. Q7 instrumented call-depth overflow (`$depth_cur > max_call_depth`).
+    if let Some(get_depth) = inst.get_depth_fn {
+        let _ = inst.store.set_fuel(SETUP_FUEL_BUDGET);
+        if let Ok(depth) = get_depth.call(&mut inst.store, ())
+            && (depth as u32) > invocation.max_call_depth
+        {
+            return ExecutionOutcome::Trapped(TrapKind::CallDepthExceeded {
+                limit: invocation.max_call_depth,
+            });
+        }
+    }
+
+    // 4. Shrunk-page vs never-allocated logical bounds trap from `memory.grow` rewriting.
+    if may_shrink_memory && let Some(get_page) = inst.get_shrunk_page_fn {
+        let _ = inst.store.set_fuel(SETUP_FUEL_BUDGET);
+        if let Ok(page_i32) = get_page.call(&mut inst.store, ())
+            && page_i32 >= 0
+        {
+            let page = page_i32 as u32;
+            let logical_pages = inst.store.data().logical_pages;
+            let backing_pages = inst
+                .memory
+                .map_or(logical_pages, |m| m.size(&inst.store) as u32);
+            if page >= logical_pages && page < backing_pages {
+                return ExecutionOutcome::Trapped(TrapKind::ShrunkPageAccess { page });
+            }
+            return ExecutionOutcome::Trapped(TrapKind::MemoryOutOfBounds {
+                offset: u64::from(page) * (WASM_PAGE_BYTES as u64),
+                len: 1,
+            });
+        }
+    }
+
+    // 5. Standard WebAssembly trap code mapping.
+    if let Some(err) = err {
+        if let Some(code) = err.as_trap_code() {
+            return ExecutionOutcome::Trapped(map_trap_code(code, invocation.max_call_depth));
+        }
+        return ExecutionOutcome::Trapped(TrapKind::Other {
+            detail: err.to_string(),
+        });
+    }
+    if let Some(code) = host_trap_code {
+        return ExecutionOutcome::Trapped(map_trap_code(code, invocation.max_call_depth));
+    }
+
+    ExecutionOutcome::Trapped(TrapKind::Other {
+        detail: "host trap without recorded reason".to_owned(),
+    })
 }
 
 fn register_env_import(
@@ -903,9 +1602,10 @@ mod tests {
     };
     use sha2::{Digest, Sha256};
     use wasm_encoder::{
-        BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection,
-        ImportSection, Instruction, MemArg, MemArgTarget, MemorySection, MemoryType,
-        Module as EncModule, TypeSection, ValType as EncValType,
+        BlockType, CodeSection, ConstExpr, DataSection, ElementSection, Elements, ExportKind,
+        ExportSection, Function, FunctionSection, GlobalSection, GlobalType, ImportSection,
+        Instruction, MemArg, MemArgTarget, MemorySection, MemoryType, Module as EncModule, RefType,
+        StartSection, TableSection, TableType, TypeSection, ValType as EncValType,
     };
 
     use super::*;
@@ -1673,26 +2373,757 @@ mod tests {
             });
             assert_eq!(prepared.engine_id(), WASMI_ENGINE_ID);
 
-            // Instantiate and invoke `apply` with a benign no-op action name to prove
-            // every `env.*` and `eosio_injection.*` import links cleanly with 0 missing symbols!
-            let mut rt = HostRuntime::new(InMemoryHostBackend::new(alice));
-            let outcome = engine
-                .execute(&prepared, &test_invocation("alice", "noopact"), &mut rt)
+            // Instantiate and invoke `apply` twice on the same prepared module (first run
+            // instantiates, second run exercises clean-slate Store/Instance reuse) and verify
+            // identical outcome against a non-reusing engine!
+            let mut rt1 = HostRuntime::new(InMemoryHostBackend::new(alice));
+            let outcome1 = engine
+                .execute(&prepared, &test_invocation("alice", "noopact"), &mut rt1)
                 .unwrap_or_else(|e| {
                     panic!(
                         "real contract {} failed instantiation/linking: {e}",
                         hex::encode(code_hash.as_bytes())
                     )
                 });
+            let mut rt2 = HostRuntime::new(InMemoryHostBackend::new(alice));
+            let outcome2 = engine
+                .execute(&prepared, &test_invocation("alice", "noopact"), &mut rt2)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "real contract {} failed reused invocation: {e}",
+                        hex::encode(code_hash.as_bytes())
+                    )
+                });
+            assert_eq!(
+                outcome1,
+                outcome2,
+                "real contract {} diverged between fresh and reused Store",
+                hex::encode(code_hash.as_bytes())
+            );
             assert!(
                 matches!(
-                    outcome,
+                    outcome1,
                     ExecutionOutcome::Completed
                         | ExecutionOutcome::Exited { .. }
                         | ExecutionOutcome::Trapped(_)
                 ),
-                "unexpected outcome: {outcome:?}"
+                "unexpected outcome: {outcome1:?}"
             );
+        }
+    }
+
+    #[test]
+    fn reused_store_isolates_linear_memory_active_data_and_mutable_globals() {
+        // 2-page memory with active data segment at offset 32 (`b"PRISTINE_DATA_42"`)
+        // and 4 unexported mutable globals (i32=111, i64=222, f32=3.5, f64=7.25).
+        // Actions:
+        // - "check": copies [mem[32..48], mem[1024..1028], mem[65536..65540], g0, g1, g2, g3]
+        //   into mem[2048..2096] and emits via `set_action_return_value(2048, 48)`.
+        // - "mutate": overwrites active data, heap, page 1, and all 4 globals, then completes.
+        // - "trap": overwrites active data, heap, page 1, and all 4 globals, then `unreachable`.
+        // - "exit": overwrites active data, heap, page 1, and all 4 globals, then `eosio_exit(9)`.
+        let init_tag = b"PRISTINE_DATA_42";
+        let mutate_act = Name::from_str("mutate").unwrap().as_u64() as i64;
+        let trap_act = Name::from_str("trap").unwrap().as_u64() as i64;
+        let exit_act = Name::from_str("exit").unwrap().as_u64() as i64;
+
+        let mut m = EncModule::new();
+        let mut types = TypeSection::new();
+        types.ty().function([EncValType::I32, EncValType::I32], []); // 0 set_action_return_value
+        types.ty().function([EncValType::I32], []); // 1 eosio_exit
+        types
+            .ty()
+            .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 2 apply
+        types.ty().function([], []); // 3 helper_dirty
+        m.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import(
+            "env",
+            "set_action_return_value",
+            wasm_encoder::EntityType::Function(0),
+        );
+        imports.import("env", "eosio_exit", wasm_encoder::EntityType::Function(1));
+        m.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(2); // fn 2 = apply
+        funcs.function(3); // fn 3 = helper_dirty
+        m.section(&funcs);
+
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 2,
+            maximum: Some(4),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        m.section(&mems);
+
+        let mut globals = GlobalSection::new();
+        globals.global(
+            GlobalType {
+                val_type: EncValType::I32,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::i32_const(111),
+        );
+        globals.global(
+            GlobalType {
+                val_type: EncValType::I64,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::i64_const(222),
+        );
+        globals.global(
+            GlobalType {
+                val_type: EncValType::F32,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::f32_const(3.5f32.into()),
+        );
+        globals.global(
+            GlobalType {
+                val_type: EncValType::F64,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::f64_const(7.25f64.into()),
+        );
+        m.section(&globals);
+
+        let mut exports = ExportSection::new();
+        exports.export("apply", ExportKind::Func, 2);
+        m.section(&exports);
+
+        let mut code = CodeSection::new();
+        // fn 2: apply
+        let mut apply_fn = Function::new([]);
+        // if action == mutate -> helper_dirty(); return;
+        apply_fn.instruction(&Instruction::LocalGet(2));
+        apply_fn.instruction(&Instruction::I64Const(mutate_act));
+        apply_fn.instruction(&Instruction::I64Eq);
+        apply_fn.instruction(&Instruction::If(BlockType::Empty));
+        apply_fn.instruction(&Instruction::Call(3));
+        apply_fn.instruction(&Instruction::Return);
+        apply_fn.instruction(&Instruction::End);
+        // if action == trap -> helper_dirty(); unreachable;
+        apply_fn.instruction(&Instruction::LocalGet(2));
+        apply_fn.instruction(&Instruction::I64Const(trap_act));
+        apply_fn.instruction(&Instruction::I64Eq);
+        apply_fn.instruction(&Instruction::If(BlockType::Empty));
+        apply_fn.instruction(&Instruction::Call(3));
+        apply_fn.instruction(&Instruction::Unreachable);
+        apply_fn.instruction(&Instruction::End);
+        // if action == exit -> helper_dirty(); eosio_exit(9);
+        apply_fn.instruction(&Instruction::LocalGet(2));
+        apply_fn.instruction(&Instruction::I64Const(exit_act));
+        apply_fn.instruction(&Instruction::I64Eq);
+        apply_fn.instruction(&Instruction::If(BlockType::Empty));
+        apply_fn.instruction(&Instruction::Call(3));
+        apply_fn.instruction(&Instruction::I32Const(9));
+        apply_fn.instruction(&Instruction::Call(1));
+        apply_fn.instruction(&Instruction::End);
+
+        // "check": serialize observed memory & globals into mem[2048..2096]
+        // 0..16: active data bytes at 32..48
+        apply_fn.instruction(&Instruction::I32Const(2048));
+        apply_fn.instruction(&Instruction::I32Const(32));
+        apply_fn.instruction(&Instruction::I64Load(mem_arg(0, 3)));
+        apply_fn.instruction(&Instruction::I64Store(mem_arg(0, 3)));
+        apply_fn.instruction(&Instruction::I32Const(2056));
+        apply_fn.instruction(&Instruction::I32Const(40));
+        apply_fn.instruction(&Instruction::I64Load(mem_arg(0, 3)));
+        apply_fn.instruction(&Instruction::I64Store(mem_arg(0, 3)));
+        // 16..20: heap word at 1024
+        apply_fn.instruction(&Instruction::I32Const(2064));
+        apply_fn.instruction(&Instruction::I32Const(1024));
+        apply_fn.instruction(&Instruction::I32Load(mem_arg(0, 2)));
+        apply_fn.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        // 20..24: page-1 word at 65536
+        apply_fn.instruction(&Instruction::I32Const(2068));
+        apply_fn.instruction(&Instruction::I32Const(65_536));
+        apply_fn.instruction(&Instruction::I32Load(mem_arg(0, 2)));
+        apply_fn.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        // 24..28: global 0 (i32)
+        apply_fn.instruction(&Instruction::I32Const(2072));
+        apply_fn.instruction(&Instruction::GlobalGet(0));
+        apply_fn.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        // 28..36: global 1 (i64)
+        apply_fn.instruction(&Instruction::I32Const(2076));
+        apply_fn.instruction(&Instruction::GlobalGet(1));
+        apply_fn.instruction(&Instruction::I64Store(mem_arg(0, 2)));
+        // 36..40: global 2 (f32 bits)
+        apply_fn.instruction(&Instruction::I32Const(2084));
+        apply_fn.instruction(&Instruction::GlobalGet(2));
+        apply_fn.instruction(&Instruction::I32ReinterpretF32);
+        apply_fn.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        // 40..48: global 3 (f64 bits)
+        apply_fn.instruction(&Instruction::I32Const(2088));
+        apply_fn.instruction(&Instruction::GlobalGet(3));
+        apply_fn.instruction(&Instruction::I64ReinterpretF64);
+        apply_fn.instruction(&Instruction::I64Store(mem_arg(0, 2)));
+        // set_action_return_value(2048, 48)
+        apply_fn.instruction(&Instruction::I32Const(2048));
+        apply_fn.instruction(&Instruction::I32Const(48));
+        apply_fn.instruction(&Instruction::Call(0));
+        apply_fn.instruction(&Instruction::End);
+        code.function(&apply_fn);
+
+        // fn 3: helper_dirty mutates active data, heap, page 1, and all 4 globals
+        let mut dirty_fn = Function::new([]);
+        dirty_fn.instruction(&Instruction::I32Const(32));
+        dirty_fn.instruction(&Instruction::I64Const(0xAAAA_AAAA_AAAA_AAAAu64 as i64));
+        dirty_fn.instruction(&Instruction::I64Store(mem_arg(0, 3)));
+        dirty_fn.instruction(&Instruction::I32Const(40));
+        dirty_fn.instruction(&Instruction::I64Const(0xBBBB_BBBB_BBBB_BBBBu64 as i64));
+        dirty_fn.instruction(&Instruction::I64Store(mem_arg(0, 3)));
+        dirty_fn.instruction(&Instruction::I32Const(1024));
+        dirty_fn.instruction(&Instruction::I32Const(0xDEAD_BEEFu32 as i32));
+        dirty_fn.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        dirty_fn.instruction(&Instruction::I32Const(65_536));
+        dirty_fn.instruction(&Instruction::I32Const(0xCAFE_BABEu32 as i32));
+        dirty_fn.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        dirty_fn.instruction(&Instruction::I32Const(9999));
+        dirty_fn.instruction(&Instruction::GlobalSet(0));
+        dirty_fn.instruction(&Instruction::I64Const(-777_777));
+        dirty_fn.instruction(&Instruction::GlobalSet(1));
+        dirty_fn.instruction(&Instruction::F32Const((-99.5f32).into()));
+        dirty_fn.instruction(&Instruction::GlobalSet(2));
+        dirty_fn.instruction(&Instruction::F64Const((-1234.5f64).into()));
+        dirty_fn.instruction(&Instruction::GlobalSet(3));
+        dirty_fn.instruction(&Instruction::End);
+        code.function(&dirty_fn);
+        m.section(&code);
+
+        let mut data = DataSection::new();
+        data.active(0, &ConstExpr::i32_const(32), init_tag.iter().copied());
+        m.section(&data);
+
+        let wasm = m.finish();
+        let frontend = WasmFrontend::for_wasmi();
+        let rewritten = validate_and_rewrite_all(&frontend, &wasm, ValidationMode::Setcode);
+        assert!(rewritten.internal_exports.reset_globals.is_some());
+        assert_eq!(rewritten.initial_data_segments.len(), 1);
+
+        let mut expected_pristine = Vec::with_capacity(48);
+        expected_pristine.extend_from_slice(init_tag);
+        expected_pristine.extend_from_slice(&0u32.to_le_bytes());
+        expected_pristine.extend_from_slice(&0u32.to_le_bytes());
+        expected_pristine.extend_from_slice(&111i32.to_le_bytes());
+        expected_pristine.extend_from_slice(&222i64.to_le_bytes());
+        expected_pristine.extend_from_slice(&3.5f32.to_bits().to_le_bytes());
+        expected_pristine.extend_from_slice(&7.25f64.to_bits().to_le_bytes());
+
+        let alice = Name::from_str("alice").unwrap();
+        for reuse in [true, false] {
+            let cfg = WasmiEngineConfig {
+                reuse_instances: reuse,
+                ..WasmiEngineConfig::default()
+            };
+            let engine = WasmiEngine::new(cfg, &WasmConfig::default()).expect("engine");
+            let prepared = engine.prepare(&rewritten).expect("prepare");
+
+            // 1. Mutate cleanly
+            let mut rt = HostRuntime::new(InMemoryHostBackend::new(alice));
+            assert_eq!(
+                engine
+                    .execute(&prepared, &test_invocation("alice", "mutate"), &mut rt)
+                    .unwrap(),
+                ExecutionOutcome::Completed
+            );
+            assert_eq!(prepared.cached_instance_count(), usize::from(reuse));
+
+            // 2. Check on a cloned `WasmiPreparedModule` (shares pool just like `PreparedCache`)
+            let cloned = prepared.clone();
+            let mut rt_chk1 = HostRuntime::new(InMemoryHostBackend::new(alice));
+            assert_eq!(
+                engine
+                    .execute(&cloned, &test_invocation("alice", "check"), &mut rt_chk1)
+                    .unwrap(),
+                ExecutionOutcome::Completed
+            );
+            assert_eq!(
+                rt_chk1.backend().return_value,
+                expected_pristine,
+                "leak after mutate (reuse={reuse})"
+            );
+
+            // 3. Mutate + trap (`unreachable`)
+            let mut rt_trap = HostRuntime::new(InMemoryHostBackend::new(alice));
+            assert_eq!(
+                engine
+                    .execute(&prepared, &test_invocation("alice", "trap"), &mut rt_trap)
+                    .unwrap(),
+                ExecutionOutcome::Trapped(TrapKind::Unreachable)
+            );
+            assert_eq!(prepared.cached_instance_count(), usize::from(reuse));
+
+            // 4. Check pristine after trap
+            let mut rt_chk2 = HostRuntime::new(InMemoryHostBackend::new(alice));
+            assert_eq!(
+                engine
+                    .execute(&prepared, &test_invocation("alice", "check"), &mut rt_chk2)
+                    .unwrap(),
+                ExecutionOutcome::Completed
+            );
+            assert_eq!(
+                rt_chk2.backend().return_value,
+                expected_pristine,
+                "leak after trap (reuse={reuse})"
+            );
+
+            // 5. Mutate + `eosio_exit(9)`
+            let mut rt_exit = HostRuntime::new(InMemoryHostBackend::new(alice));
+            assert_eq!(
+                engine
+                    .execute(&prepared, &test_invocation("alice", "exit"), &mut rt_exit)
+                    .unwrap(),
+                ExecutionOutcome::Exited { code: 9 }
+            );
+            assert_eq!(prepared.cached_instance_count(), usize::from(reuse));
+
+            // 6. Check pristine after `eosio_exit`
+            let mut rt_chk3 = HostRuntime::new(InMemoryHostBackend::new(alice));
+            assert_eq!(
+                engine
+                    .execute(&prepared, &test_invocation("alice", "check"), &mut rt_chk3)
+                    .unwrap(),
+                ExecutionOutcome::Completed
+            );
+            assert_eq!(
+                rt_chk3.backend().return_value,
+                expected_pristine,
+                "leak after eosio_exit (reuse={reuse})"
+            );
+        }
+    }
+
+    #[test]
+    fn reused_store_discards_instance_after_memory_grow_and_resets_after_shrink() {
+        // Memory starts at 2 pages (max=4), active data at offset 0 = b"INIT".
+        // Actions:
+        // - "shrinktrap": corrupts offset 0, writes page 1, shrinks -1, reads page 1 -> ShrunkPageAccess(1)
+        // - "grow": grows +2 (backing=4), writes page 3 -> Completed (instance MUST be discarded!)
+        // - "growshrink": grows +2 then shrinks -2 (logical=2, backing=4) -> Completed (MUST be discarded!)
+        // - "readpage2": reads offset 2*65536 -> MUST trap MemoryOutOfBounds (NEVER ShrunkPageAccess!)
+        // - "verify": returns [mem_size (4B), mem[0..4], mem[65536..65540]] (12B)
+        let shrinktrap_act = Name::from_str("shrinktrap").unwrap().as_u64() as i64;
+        let grow_act = Name::from_str("grow").unwrap().as_u64() as i64;
+        let growshrink_act = Name::from_str("growshrink").unwrap().as_u64() as i64;
+        let readpage2_act = Name::from_str("readpage2").unwrap().as_u64() as i64;
+
+        let mut m = EncModule::new();
+        let mut types = TypeSection::new();
+        types.ty().function([EncValType::I32, EncValType::I32], []); // 0 set_action_return_value
+        types
+            .ty()
+            .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 1 apply
+        m.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import(
+            "env",
+            "set_action_return_value",
+            wasm_encoder::EntityType::Function(0),
+        );
+        m.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(1);
+        m.section(&funcs);
+
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 2,
+            maximum: Some(4),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        m.section(&mems);
+
+        let mut exports = ExportSection::new();
+        exports.export("apply", ExportKind::Func, 1);
+        m.section(&exports);
+
+        let mut code = CodeSection::new();
+        let mut body = Function::new([]);
+        // shrinktrap
+        body.instruction(&Instruction::LocalGet(2));
+        body.instruction(&Instruction::I64Const(shrinktrap_act));
+        body.instruction(&Instruction::I64Eq);
+        body.instruction(&Instruction::If(BlockType::Empty));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Const(0x1111_2222));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        body.instruction(&Instruction::I32Const(65_536));
+        body.instruction(&Instruction::I32Const(0x3333_4444));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        body.instruction(&Instruction::I32Const(-1));
+        body.instruction(&Instruction::MemoryGrow(0));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::I32Const(65_536));
+        body.instruction(&Instruction::I32Load(mem_arg(0, 2)));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::Return);
+        body.instruction(&Instruction::End);
+
+        // grow
+        body.instruction(&Instruction::LocalGet(2));
+        body.instruction(&Instruction::I64Const(grow_act));
+        body.instruction(&Instruction::I64Eq);
+        body.instruction(&Instruction::If(BlockType::Empty));
+        body.instruction(&Instruction::I32Const(2));
+        body.instruction(&Instruction::MemoryGrow(0));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::I32Const(3 * 65_536));
+        body.instruction(&Instruction::I32Const(0x5555_6666));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        body.instruction(&Instruction::Return);
+        body.instruction(&Instruction::End);
+
+        // growshrink
+        body.instruction(&Instruction::LocalGet(2));
+        body.instruction(&Instruction::I64Const(growshrink_act));
+        body.instruction(&Instruction::I64Eq);
+        body.instruction(&Instruction::If(BlockType::Empty));
+        body.instruction(&Instruction::I32Const(2));
+        body.instruction(&Instruction::MemoryGrow(0));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::I32Const(-2));
+        body.instruction(&Instruction::MemoryGrow(0));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::Return);
+        body.instruction(&Instruction::End);
+
+        // readpage2
+        body.instruction(&Instruction::LocalGet(2));
+        body.instruction(&Instruction::I64Const(readpage2_act));
+        body.instruction(&Instruction::I64Eq);
+        body.instruction(&Instruction::If(BlockType::Empty));
+        body.instruction(&Instruction::I32Const(2 * 65_536));
+        body.instruction(&Instruction::I32Load(mem_arg(0, 2)));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::Return);
+        body.instruction(&Instruction::End);
+
+        // verify -> write [size, mem[0..4], mem[65536..65540]] to mem[1024..1036]
+        body.instruction(&Instruction::I32Const(1024));
+        body.instruction(&Instruction::MemorySize(0));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        body.instruction(&Instruction::I32Const(1028));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Load(mem_arg(0, 2)));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        body.instruction(&Instruction::I32Const(1032));
+        body.instruction(&Instruction::I32Const(65_536));
+        body.instruction(&Instruction::I32Load(mem_arg(0, 2)));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        body.instruction(&Instruction::I32Const(1024));
+        body.instruction(&Instruction::I32Const(12));
+        body.instruction(&Instruction::Call(0));
+        body.instruction(&Instruction::End);
+        code.function(&body);
+        m.section(&code);
+
+        let mut data = DataSection::new();
+        data.active(0, &ConstExpr::i32_const(0), b"INIT".iter().copied());
+        m.section(&data);
+
+        let frontend = WasmFrontend::for_wasmi();
+        let rewritten = validate_and_rewrite_all(&frontend, &m.finish(), ValidationMode::Setcode);
+        let engine =
+            WasmiEngine::new(WasmiEngineConfig::default(), &WasmConfig::default()).expect("engine");
+        let prepared = engine.prepare(&rewritten).expect("prepare");
+        let alice = Name::from_str("alice").unwrap();
+
+        let mut expected_verify = Vec::with_capacity(12);
+        expected_verify.extend_from_slice(&2i32.to_le_bytes());
+        expected_verify.extend_from_slice(b"INIT");
+        expected_verify.extend_from_slice(&0u32.to_le_bytes());
+
+        // 1. Shrink + trap on page 1 -> backing pages still 2, so instance stays pooled
+        let mut rt = HostRuntime::new(InMemoryHostBackend::new(alice));
+        assert_eq!(
+            engine
+                .execute(&prepared, &test_invocation("alice", "shrinktrap"), &mut rt)
+                .unwrap(),
+            ExecutionOutcome::Trapped(TrapKind::ShrunkPageAccess { page: 1 })
+        );
+        assert_eq!(prepared.cached_instance_count(), 1);
+
+        // 2. Verify clean reset after shrink trap
+        let mut rt2 = HostRuntime::new(InMemoryHostBackend::new(alice));
+        assert_eq!(
+            engine
+                .execute(&prepared, &test_invocation("alice", "verify"), &mut rt2)
+                .unwrap(),
+            ExecutionOutcome::Completed
+        );
+        assert_eq!(rt2.backend().return_value, expected_verify);
+        assert_eq!(prepared.cached_instance_count(), 1);
+
+        // 3. Grow +2 -> backing pages = 4 != 2, so instance MUST be discarded
+        let mut rt3 = HostRuntime::new(InMemoryHostBackend::new(alice));
+        assert_eq!(
+            engine
+                .execute(&prepared, &test_invocation("alice", "grow"), &mut rt3)
+                .unwrap(),
+            ExecutionOutcome::Completed
+        );
+        assert_eq!(prepared.cached_instance_count(), 0);
+
+        // 4. Grow +2 then shrink -2 -> backing pages still 4 != 2, MUST still be discarded
+        let mut rt4 = HostRuntime::new(InMemoryHostBackend::new(alice));
+        assert_eq!(
+            engine
+                .execute(&prepared, &test_invocation("alice", "growshrink"), &mut rt4)
+                .unwrap(),
+            ExecutionOutcome::Completed
+        );
+        assert_eq!(prepared.cached_instance_count(), 0);
+
+        // 5. Next action reading page 2 MUST see MemoryOutOfBounds (NOT stale ShrunkPageAccess!)
+        let mut rt5 = HostRuntime::new(InMemoryHostBackend::new(alice));
+        assert_eq!(
+            engine
+                .execute(&prepared, &test_invocation("alice", "readpage2"), &mut rt5)
+                .unwrap(),
+            ExecutionOutcome::Trapped(TrapKind::MemoryOutOfBounds {
+                offset: 2 * 65_536,
+                len: 1,
+            })
+        );
+        assert_eq!(prepared.cached_instance_count(), 1);
+
+        // 6. Final verify observes pristine 2-page memory with active data
+        let mut rt6 = HostRuntime::new(InMemoryHostBackend::new(alice));
+        assert_eq!(
+            engine
+                .execute(&prepared, &test_invocation("alice", "verify"), &mut rt6)
+                .unwrap(),
+            ExecutionOutcome::Completed
+        );
+        assert_eq!(rt6.backend().return_value, expected_verify);
+    }
+
+    #[test]
+    fn reused_store_call_indirect_to_env_host_and_q7_depth() {
+        // Table slot 0 holds `env.current_time`; `apply` calls it via `call_indirect` and
+        // stores the returned i64 via `set_action_return_value`.
+        let mut m = EncModule::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], [EncValType::I64]); // 0 current_time
+        types.ty().function([EncValType::I32, EncValType::I32], []); // 1 set_action_return_value
+        types
+            .ty()
+            .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 2 apply
+        m.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import("env", "current_time", wasm_encoder::EntityType::Function(0));
+        imports.import(
+            "env",
+            "set_action_return_value",
+            wasm_encoder::EntityType::Function(1),
+        );
+        m.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(2); // fn 2 = apply
+        m.section(&funcs);
+
+        let mut tables = TableSection::new();
+        tables.table(TableType {
+            element_type: RefType::FUNCREF,
+            minimum: 1,
+            maximum: Some(1),
+            table64: false,
+            shared: false,
+        });
+        m.section(&tables);
+
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(1),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        m.section(&mems);
+
+        let mut exports = ExportSection::new();
+        exports.export("apply", ExportKind::Func, 2);
+        m.section(&exports);
+
+        let mut elems = ElementSection::new();
+        elems.active(
+            None,
+            &ConstExpr::i32_const(0),
+            Elements::Functions(std::borrow::Cow::Borrowed(&[0u32])),
+        );
+        m.section(&elems);
+
+        let mut code = CodeSection::new();
+        let mut body = Function::new([]);
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::CallIndirect {
+            type_index: 0,
+            table_index: 0,
+        });
+        body.instruction(&Instruction::I64Store(mem_arg(0, 3)));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Const(8));
+        body.instruction(&Instruction::Call(1));
+        body.instruction(&Instruction::End);
+        code.function(&body);
+        m.section(&code);
+
+        let frontend = WasmFrontend::for_wasmi();
+        let rewritten = validate_and_rewrite_all(&frontend, &m.finish(), ValidationMode::Setcode);
+        let engine =
+            WasmiEngine::new(WasmiEngineConfig::default(), &WasmConfig::default()).expect("engine");
+        let prepared = engine.prepare(&rewritten).expect("prepare");
+        let alice = Name::from_str("alice").unwrap();
+
+        // Depth limit 2: apply (1) + call_indirect env.current_time (2) -> succeeds!
+        let mut backend1 = InMemoryHostBackend::new(alice);
+        backend1.current_time_us = 1_700_000_123_000;
+        let mut rt1 = HostRuntime::new(backend1);
+        let mut inv = test_invocation("alice", "indirect");
+        inv.max_call_depth = 2;
+        assert_eq!(
+            engine.execute(&prepared, &inv, &mut rt1).unwrap(),
+            ExecutionOutcome::Completed
+        );
+        assert_eq!(
+            rt1.backend().return_value,
+            1_700_000_123_000u64.to_le_bytes()
+        );
+        assert_eq!(prepared.cached_instance_count(), 1);
+
+        // Depth limit 1 on the SAME reused instance: apply (1) + call_indirect env.current_time -> traps!
+        let mut rt2 = HostRuntime::new(InMemoryHostBackend::new(alice));
+        inv.max_call_depth = 1;
+        assert_eq!(
+            engine.execute(&prepared, &inv, &mut rt2).unwrap(),
+            ExecutionOutcome::Trapped(TrapKind::CallDepthExceeded { limit: 1 })
+        );
+        assert_eq!(prepared.cached_instance_count(), 1);
+
+        // Depth limit 2 again with a new host timestamp -> succeeds cleanly with fresh timestamp!
+        let mut backend3 = InMemoryHostBackend::new(alice);
+        backend3.current_time_us = 1_700_000_999_500;
+        let mut rt3 = HostRuntime::new(backend3);
+        inv.max_call_depth = 2;
+        assert_eq!(
+            engine.execute(&prepared, &inv, &mut rt3).unwrap(),
+            ExecutionOutcome::Completed
+        );
+        assert_eq!(
+            rt3.backend().return_value,
+            1_700_000_999_500u64.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn start_section_contract_runs_start_on_every_apply_without_stale_cache() {
+        // Module has a `start` function that writes `0x1234_5678` into global 0;
+        // `apply` copies global 0 into mem[0..4] and emits it via `set_action_return_value`.
+        let mut m = EncModule::new();
+        let mut types = TypeSection::new();
+        types.ty().function([EncValType::I32, EncValType::I32], []); // 0 set_action_return_value
+        types.ty().function([], []); // 1 start
+        types
+            .ty()
+            .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 2 apply
+        m.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import(
+            "env",
+            "set_action_return_value",
+            wasm_encoder::EntityType::Function(0),
+        );
+        m.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(1); // fn 1 = start
+        funcs.function(2); // fn 2 = apply
+        m.section(&funcs);
+
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(1),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        m.section(&mems);
+
+        let mut globals = GlobalSection::new();
+        globals.global(
+            GlobalType {
+                val_type: EncValType::I32,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::i32_const(0),
+        );
+        m.section(&globals);
+
+        let mut exports = ExportSection::new();
+        exports.export("apply", ExportKind::Func, 2);
+        m.section(&exports);
+
+        m.section(&StartSection { function_index: 1 });
+
+        let mut code = CodeSection::new();
+        let mut start_fn = Function::new([]);
+        start_fn.instruction(&Instruction::I32Const(0x1234_5678));
+        start_fn.instruction(&Instruction::GlobalSet(0));
+        start_fn.instruction(&Instruction::End);
+        code.function(&start_fn);
+
+        let mut apply_fn = Function::new([]);
+        apply_fn.instruction(&Instruction::I32Const(0));
+        apply_fn.instruction(&Instruction::GlobalGet(0));
+        apply_fn.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        apply_fn.instruction(&Instruction::I32Const(0));
+        apply_fn.instruction(&Instruction::I32Const(4));
+        apply_fn.instruction(&Instruction::Call(0));
+        apply_fn.instruction(&Instruction::End);
+        code.function(&apply_fn);
+        m.section(&code);
+
+        let frontend = WasmFrontend::for_wasmi();
+        let rewritten = validate_and_rewrite_all(&frontend, &m.finish(), ValidationMode::Setcode);
+        assert!(rewritten.has_start);
+
+        let engine =
+            WasmiEngine::new(WasmiEngineConfig::default(), &WasmConfig::default()).expect("engine");
+        let prepared = engine.prepare(&rewritten).expect("prepare");
+        assert!(prepared.has_start());
+
+        let alice = Name::from_str("alice").unwrap();
+        for _ in 0..2 {
+            let mut rt = HostRuntime::new(InMemoryHostBackend::new(alice));
+            assert_eq!(
+                engine
+                    .execute(&prepared, &test_invocation("alice", "go"), &mut rt)
+                    .unwrap(),
+                ExecutionOutcome::Completed
+            );
+            assert_eq!(rt.backend().return_value, 0x1234_5678u32.to_le_bytes());
+            assert_eq!(prepared.cached_instance_count(), 0);
         }
     }
 }

@@ -784,6 +784,14 @@ impl<W: Write> StreamingSectionWriter<'_, W> {
         self.emit_encoded_row(|w| row.encode(w))
     }
 
+    /// Writes one pre-validated `fc::raw` `permission_object` row (supporting core `K1`/`R1`/`WA`
+    /// as well as Alcor fork `EM`/`ED` public keys).
+    pub fn write_permission_row_raw(&mut self, raw: &[u8]) -> Result<(), SnapshotError> {
+        self.emit_raw_bytes(raw, "permission row")?;
+        self.rows_written += 1;
+        Ok(())
+    }
+
     /// Encodes one typed [`PermissionLinkRow`].
     pub fn write_permission_link_row(
         &mut self,
@@ -1535,8 +1543,8 @@ fn roundtrip_multi_row_section<W: Write>(
         }
         SnapshotSection::Permission => {
             for _ in 0..declared_rows {
-                let row = stream.read_permission_row()?;
-                sec_w.write_permission_row(&row)?;
+                let raw = stream.read_permission_row_raw()?;
+                sec_w.write_permission_row_raw(&raw)?;
                 logical_rows += 1;
             }
         }

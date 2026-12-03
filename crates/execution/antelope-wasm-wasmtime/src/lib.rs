@@ -18,7 +18,10 @@ use antelope_wasm_engine::{
     ApplyInvocation, EngineError, EngineKind, ExecutionOutcome, HostContext, MemoryShrinkStrategy,
     PreparedModule, WasmEngine,
 };
-use antelope_wasm_frontend::{ProfileId, RewrittenModule, WasmConfig};
+use antelope_wasm_frontend::{
+    ActiveDataSegment, CallDepthPolicy, InternalExportNames, ProfileId, RewrittenModule,
+    SoftFloatPlacement, WasmConfig,
+};
 use thiserror::Error;
 
 /// Stable identifier for the Winch baseline tier.
@@ -267,6 +270,39 @@ pub struct WasmtimePreparedModule {
     engine_id: &'static str,
 }
 
+impl WasmtimePreparedModule {
+    /// Returns the SoftFloat lowering strategy embedded in this prepared module.
+    #[must_use]
+    pub const fn softfloat_placement(&self) -> SoftFloatPlacement {
+        self.module.softfloat_placement
+    }
+
+    /// Returns the Q7 call-depth instrumentation policy embedded in this prepared module.
+    #[must_use]
+    pub const fn call_depth_policy(&self) -> CallDepthPolicy {
+        self.module.call_depth_policy
+    }
+
+    /// Returns the collision-free internal export names synthesized for this prepared module
+    /// (including `reset_globals` for Phase 3 reusable Wasmtime `Store`/instance pools).
+    #[must_use]
+    pub const fn internal_exports(&self) -> &InternalExportNames {
+        &self.module.internal_exports
+    }
+
+    /// Returns `true` if this module declares a WebAssembly `start` function (`section 8`).
+    #[must_use]
+    pub const fn has_start(&self) -> bool {
+        self.module.has_start
+    }
+
+    /// Returns the active linear-memory data segments in original instantiation order.
+    #[must_use]
+    pub fn initial_data_segments(&self) -> &[ActiveDataSegment] {
+        &self.module.initial_data_segments
+    }
+}
+
 impl PreparedModule for WasmtimePreparedModule {
     fn code_hash(&self) -> antelope_wasm_engine::Checksum256 {
         self.module.code_hash
@@ -425,5 +461,60 @@ mod tests {
             in_proc_cranelift.validate(&wasm_cfg),
             Err(WasmtimeConfigError::CraneliftMustBeOutOfProcess)
         );
+    }
+
+    #[test]
+    fn prepared_module_stays_synced_with_frontend_internal_exports_and_data() {
+        use antelope_wasm_engine::Checksum256;
+        use antelope_wasm_frontend::{
+            FEAT_ALL, ValidationMode, WasmFrontend, whitelisted_intrinsics_for_mask,
+        };
+
+        // Minimal valid Antelope MVP module:
+        // - 1 memory (initial=1, max=2)
+        // - 1 mutable i32 global = 7
+        // - 1 active data segment at offset 16: b"ABCD"
+        // - exported `apply(i64, i64, i64) -> ()`
+        #[rustfmt::skip]
+        let wasm: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+            // Type section: (i64, i64, i64) -> ()
+            0x01, 0x07, 0x01, 0x60, 0x03, 0x7E, 0x7E, 0x7E, 0x00,
+            // Function section: 1 func of type 0
+            0x03, 0x02, 0x01, 0x00,
+            // Memory section: 1 memory min=1 max=2
+            0x05, 0x04, 0x01, 0x01, 0x01, 0x02,
+            // Global section: 1 mutable i32 = 7
+            0x06, 0x06, 0x01, 0x7F, 0x01, 0x41, 0x07, 0x0B,
+            // Export section: "apply" -> func 0
+            0x07, 0x09, 0x01, 0x05, b'a', b'p', b'p', b'l', b'y', 0x00, 0x00,
+            // Code section: empty body
+            0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B,
+            // Data section: mem 0, offset 16, b"ABCD"
+            0x0B, 0x0A, 0x01, 0x00, 0x41, 0x10, 0x0B, 0x04, b'A', b'B', b'C', b'D',
+        ];
+
+        let cfg = WasmConfig::default();
+        let wl = whitelisted_intrinsics_for_mask(FEAT_ALL);
+        let rewritten = WasmFrontend::for_in_module_softfloat()
+            .validate_and_rewrite(Checksum256::ZERO, &wasm, ValidationMode::Setcode, &cfg, &wl)
+            .expect("validate and rewrite");
+
+        let winch =
+            WasmtimeEngine::new(WasmtimeEngineConfig::winch_default(), &cfg).expect("winch engine");
+        let prepared = winch.prepare(&rewritten).expect("prepare");
+
+        assert_eq!(
+            prepared.softfloat_placement(),
+            SoftFloatPlacement::InModulePureWasm
+        );
+        assert_eq!(prepared.call_depth_policy(), CallDepthPolicy::LEGACY);
+        assert!(!prepared.has_start());
+        assert!(prepared.internal_exports().memory.is_some());
+        assert!(prepared.internal_exports().set_max_depth.is_some());
+        assert!(prepared.internal_exports().reset_globals.is_some());
+        assert_eq!(prepared.initial_data_segments().len(), 1);
+        assert_eq!(prepared.initial_data_segments()[0].offset, 16);
+        assert_eq!(prepared.initial_data_segments()[0].bytes, b"ABCD");
     }
 }

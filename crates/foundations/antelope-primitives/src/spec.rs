@@ -68,6 +68,30 @@ pub struct ForkExtensions {
     pub custom_features: Vec<String>,
 }
 
+impl ForkExtensions {
+    /// Returns `true` iff `key_type` (e.g. `"K1"`, `"R1"`, `"WA"`, `"BLS"`, `"EM"`, `"ED"`)
+    /// is enabled by this chain specification.
+    ///
+    /// When `key_types` is empty (default `[extensions]`), only the 4 core Antelope key types
+    /// (`K1`, `R1`, `WA`, `BLS`) are enabled; fork extensions (`EM`, `ED`) require explicit
+    /// listing in `extensions.key_types` (such as `specs/alcor-testnet.toml`).
+    #[must_use]
+    pub fn supports_key_type(&self, key_type: &str) -> bool {
+        if self.key_types.is_empty() {
+            matches!(
+                key_type.to_ascii_uppercase().as_str(),
+                "K1" | "R1" | "WA" | "WEBAUTHN" | "BLS"
+            )
+        } else {
+            self.key_types.iter().any(|k| {
+                k.eq_ignore_ascii_case(key_type)
+                    || (key_type.eq_ignore_ascii_case("WA") && k.eq_ignore_ascii_case("WEBAUTHN"))
+                    || (key_type.eq_ignore_ascii_case("WEBAUTHN") && k.eq_ignore_ascii_case("WA"))
+            })
+        }
+    }
+}
+
 /// Complete public consensus chain specification (`specs/*.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainSpec {
@@ -94,6 +118,13 @@ impl ChainSpec {
     pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self, SpecError> {
         let raw = fs::read_to_string(path)?;
         Self::from_toml_str(&raw)
+    }
+
+    /// Returns `true` iff `key_type` (`"K1"`, `"R1"`, `"WA"`, `"BLS"`, `"EM"`, `"ED"`) is
+    /// enabled under [`ForkExtensions::key_types`].
+    #[must_use]
+    pub fn supports_key_type(&self, key_type: &str) -> bool {
+        self.extensions.supports_key_type(key_type)
     }
 
     /// Validates consensus-critical spec invariants.

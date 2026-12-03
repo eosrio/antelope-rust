@@ -13,7 +13,7 @@ use antelope_softfloat::{
 };
 use antelope_wasm_engine::{EngineError, TrapKind};
 use antelope_wasm_frontend::{MEMORY_GROW_IMPORT, MEMORY_SIZE_IMPORT};
-use wasmi::{Caller, Error as WasmiError, Linker, Memory, TrapCode, Val};
+use wasmi::{Caller, Error as WasmiError, Global, Linker, Memory, TrapCode, Val};
 
 const WASM_PAGE_BYTES: usize = 65_536;
 
@@ -26,6 +26,8 @@ pub(crate) trait InjectedHostState {
     fn set_logical_pages(&mut self, pages: u32);
     fn cached_memory(&self) -> Option<Memory>;
     fn set_cached_memory(&mut self, mem: Memory);
+    fn cached_mem_bytes_global(&self) -> Option<Global>;
+    fn set_cached_mem_bytes_global(&mut self, glob: Global);
     fn memory_export_name(&self) -> Option<&str>;
     fn mem_bytes_global_name(&self) -> Option<&str>;
 }
@@ -657,11 +659,15 @@ fn register_memory_grow<T: InjectedHostState>(linker: &mut Linker<T>) -> Result<
                 };
 
                 caller.data_mut().set_logical_pages(new_pages);
-                if let Some(glob_name) = caller.data().mem_bytes_global_name().map(str::to_owned)
-                    && let Some(mem_bytes_global) = caller
+                let mem_bytes_global = caller.data().cached_mem_bytes_global().or_else(|| {
+                    let glob_name = caller.data().mem_bytes_global_name()?.to_owned();
+                    let g = caller
                         .get_export(&glob_name)
-                        .and_then(wasmi::Extern::into_global)
-                {
+                        .and_then(wasmi::Extern::into_global)?;
+                    caller.data_mut().set_cached_mem_bytes_global(g);
+                    Some(g)
+                });
+                if let Some(mem_bytes_global) = mem_bytes_global {
                     let new_bytes = (i64::from(new_pages)) * (WASM_PAGE_BYTES as i64);
                     let _ = mem_bytes_global.set(&mut caller, Val::I64(new_bytes));
                 }

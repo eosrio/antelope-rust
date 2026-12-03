@@ -10,6 +10,7 @@ pub mod exec;
 pub mod features;
 pub mod host_adapter;
 pub mod native;
+pub mod ship;
 pub mod state_adapter;
 pub mod trx;
 
@@ -17,7 +18,8 @@ pub use authority::{
     AuthCheckConfig, Authority, AuthorityChecker, EOSIO_ACCOUNT, PermissionLevelWeight,
     PermissionLookup, PermissionRecord, WaitWeight, check_actions_authorization,
     check_permission_authorization, lookup_linked_permission, lookup_minimum_permission,
-    permission_satisfies, recover_transaction_keys, well_known_name,
+    permission_satisfies, recover_transaction_keys, recover_transaction_keys_for_spec,
+    validate_authority_key_types_for_spec, well_known_name,
 };
 pub use controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
 pub use exec::{DetailedBlockOutcome, SavannaChainController};
@@ -28,18 +30,24 @@ pub use host_adapter::{
 };
 pub use native::{
     NativeActionCtx, NativeDispatchOutcome, WasmValidatorFn, dispatch_native_action,
-    validate_authority,
+    dispatch_native_action_for_spec, validate_authority,
+};
+pub use ship::{
+    BlockFinalityData, SHIP_TABLE_ORDER, ShipBlockDeltas, ShipRowDelta, ShipTableDelta,
+    UncommittedTableDiff, build_ship_block_deltas,
 };
 pub use state_adapter::{
-    ACCOUNT_FLAG_PRIVILEGED, RATE_LIMITING_PRECISION, StatePermissionLookup, add_pending_ram_usage,
-    add_transaction_resource_usage, apply_blockchain_parameters_v0,
-    apply_protocol_feature_activations, chain_authority_to_state, compute_account_cpu_limit,
-    compute_account_net_limit, encode_blockchain_parameters_v0, is_account_privileged,
-    process_block_resource_usage, record_input_transaction, state_authority_to_chain,
-    state_pubkey_to_wire, update_elastic_limit, update_producers_authority, usage_accumulator_add,
-    usage_accumulator_average, validate_referenced_accounts, validate_transaction_cpu_net_limits,
-    validate_transaction_expiration, validate_transaction_tapos, verify_account_ram_usage,
-    wire_pubkey_to_state,
+    ACCOUNT_FLAG_PRIVILEGED, ChainPermissionRow, RATE_LIMITING_PRECISION, StatePermissionLookup,
+    add_pending_ram_usage, add_transaction_resource_usage, apply_blockchain_parameters_v0,
+    apply_protocol_feature_activations, chain_authority_billable_size, chain_authority_to_state,
+    chain_newaccount_ram_delta, chain_permission_billable_size, compute_account_cpu_limit,
+    compute_account_net_limit, encode_blockchain_parameters_v0, get_chain_permission,
+    is_account_privileged, process_block_resource_usage, put_chain_permission,
+    record_input_transaction, state_authority_to_chain, state_pubkey_to_wire,
+    try_wire_pubkey_to_state, update_elastic_limit, update_producers_authority,
+    usage_accumulator_add, usage_accumulator_average, validate_referenced_accounts,
+    validate_transaction_cpu_net_limits, validate_transaction_expiration,
+    validate_transaction_tapos, verify_account_ram_usage, wire_pubkey_to_state,
 };
 pub use trx::{
     ActionTrace, NetBillingConfig, TRANSACTION_ID_NET_USAGE, TransactionTrace,

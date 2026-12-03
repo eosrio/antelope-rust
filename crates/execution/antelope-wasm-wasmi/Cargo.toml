@@ -16,6 +16,7 @@ thiserror.workspace = true
 wasmi = { version = "2.0.5", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
 
 [dev-dependencies]
+antelope-crypto.workspace = true
 antelope-host.workspace = true
 antelope-primitives.workspace = true
 antelope-snapshot.workspace = true

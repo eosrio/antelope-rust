@@ -19,7 +19,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
 
 use crate::bitset::DynamicBitset;
-use crate::codec::{CodecError, FcDecode, FcEncode, FcReader, FcWriter};
+use crate::codec::{
+    CodecError, FcDecode, FcEncode, FcReader, FcSha256Writer, FcWriter, varuint32_encoded_len,
+};
 use crate::{BlockSlot, Checksum256, Name};
 
 /// Pure-Rust BLS12-381 wire point validation (`Fp` canonical `< p` and affine curve equations
@@ -387,7 +389,10 @@ impl FcDecode for WireWebAuthnPublicKey {
     }
 }
 
-/// Wire layout of `fc::crypto::public_key` (`std::variant<K1, R1, WebAuthn>`).
+/// Wire layout of `fc::crypto::public_key` (`std::variant<K1, R1, WebAuthn, Em, Ed>`).
+///
+/// Core Antelope uses tags `0..=2` (`K1`, `R1`, `WebAuthn`); Alcor Chain fork extensions
+/// add tags `3` (`EM`: 33-byte compressed secp256k1) and `4` (`ED`: 32-byte Ed25519).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum WirePublicKey {
     /// Variant index 0: 33-byte compressed secp256k1 key.
@@ -396,6 +401,48 @@ pub enum WirePublicKey {
     R1(#[serde(with = "serde_bytes_33")] [u8; 33]),
     /// Variant index 2: WebAuthn public key.
     WebAuthn(WireWebAuthnPublicKey),
+    /// Variant index 3 (fork extension): 33-byte compressed secp256k1 Ethereum/MetaMask key (`PUB_EM_`).
+    Em(#[serde(with = "serde_bytes_33")] [u8; 33]),
+    /// Variant index 4 (fork extension): 32-byte Ed25519 Solana/Phantom key (`PUB_ED_`).
+    Ed([u8; 32]),
+}
+
+impl WirePublicKey {
+    /// Returns the wire `std::variant` index (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED`).
+    #[must_use]
+    pub const fn key_type_tag(&self) -> u32 {
+        match self {
+            Self::K1(_) => 0,
+            Self::R1(_) => 1,
+            Self::WebAuthn(_) => 2,
+            Self::Em(_) => 3,
+            Self::Ed(_) => 4,
+        }
+    }
+
+    /// Returns the canonical `ChainSpec.extensions.key_types` name (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`).
+    #[must_use]
+    pub const fn key_type_name(&self) -> &'static str {
+        match self {
+            Self::K1(_) => "K1",
+            Self::R1(_) => "R1",
+            Self::WebAuthn(_) => "WA",
+            Self::Em(_) => "EM",
+            Self::Ed(_) => "ED",
+        }
+    }
+
+    /// Returns the exact canonical `fc::raw` packed byte length without allocating.
+    #[must_use]
+    pub fn fc_encoded_len(&self) -> usize {
+        match self {
+            Self::K1(_) | Self::R1(_) | Self::Em(_) => 1 + 33,
+            Self::Ed(_) => 1 + 32,
+            Self::WebAuthn(wa) => {
+                1 + 33 + 1 + varuint32_encoded_len(wa.rpid.len() as u32) + wa.rpid.len()
+            }
+        }
+    }
 }
 
 impl FcEncode for WirePublicKey {
@@ -415,6 +462,16 @@ impl FcEncode for WirePublicKey {
                 writer.write_varuint32(2);
                 wa.fc_encode(writer)
             }
+            Self::Em(bytes) => {
+                writer.write_varuint32(3);
+                writer.write_raw(bytes);
+                Ok(())
+            }
+            Self::Ed(bytes) => {
+                writer.write_varuint32(4);
+                writer.write_raw(bytes);
+                Ok(())
+            }
         }
     }
 }
@@ -425,6 +482,8 @@ impl FcDecode for WirePublicKey {
             0 => Ok(Self::K1(reader.read_exact_array::<33>()?)),
             1 => Ok(Self::R1(reader.read_exact_array::<33>()?)),
             2 => Ok(Self::WebAuthn(WireWebAuthnPublicKey::fc_decode(reader)?)),
+            3 => Ok(Self::Em(reader.read_exact_array::<33>()?)),
+            4 => Ok(Self::Ed(reader.read_exact_array::<32>()?)),
             tag => Err(CodecError::InvalidVariantTag {
                 kind: "WirePublicKey",
                 tag,
@@ -466,7 +525,11 @@ impl FcDecode for WireWebAuthnSignature {
     }
 }
 
-/// Wire layout of `fc::crypto::signature` (`std::variant<K1, R1, WebAuthn>`).
+/// Wire layout of `fc::crypto::signature` (`std::variant<K1, R1, WebAuthn, Em, Ed>`).
+///
+/// Core Antelope uses tags `0..=2`; Alcor Chain fork extensions add tags `3`
+/// (`EM`: 65-byte Ethereum `r || s || v`, `v ∈ {27, 28}`, low-S) and `4`
+/// (`ED`: 96-byte `ed25519_pubkey(32) || ed25519_sig(64)`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum WireSignature {
     /// Variant index 0: 65-byte compact secp256k1 signature.
@@ -475,6 +538,84 @@ pub enum WireSignature {
     R1(#[serde(with = "serde_bytes_65")] [u8; 65]),
     /// Variant index 2: WebAuthn signature.
     WebAuthn(WireWebAuthnSignature),
+    /// Variant index 3 (fork extension): 65-byte Ethereum `r(32) || s(32) || v(1)` signature (`SIG_EM_`).
+    Em(#[serde(with = "serde_bytes_65")] [u8; 65]),
+    /// Variant index 4 (fork extension): 96-byte `pubkey(32) || ed25519_sig(64)` signature (`SIG_ED_`).
+    Ed(#[serde(with = "serde_bytes_96")] [u8; 96]),
+}
+
+impl WireSignature {
+    /// Returns the wire `std::variant` index (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED`).
+    #[must_use]
+    pub const fn key_type_tag(&self) -> u32 {
+        match self {
+            Self::K1(_) => 0,
+            Self::R1(_) => 1,
+            Self::WebAuthn(_) => 2,
+            Self::Em(_) => 3,
+            Self::Ed(_) => 4,
+        }
+    }
+
+    /// Returns the canonical `ChainSpec.extensions.key_types` name (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`).
+    #[must_use]
+    pub const fn key_type_name(&self) -> &'static str {
+        match self {
+            Self::K1(_) => "K1",
+            Self::R1(_) => "R1",
+            Self::WebAuthn(_) => "WA",
+            Self::Em(_) => "EM",
+            Self::Ed(_) => "ED",
+        }
+    }
+
+    /// Returns the exact canonical `fc::raw` packed byte length without allocating.
+    #[must_use]
+    pub fn fc_encoded_len(&self) -> usize {
+        match self {
+            Self::K1(_) | Self::R1(_) | Self::Em(_) => 1 + 65,
+            Self::Ed(_) => 1 + 96,
+            Self::WebAuthn(wa) => {
+                1 + 65
+                    + varuint32_encoded_len(wa.auth_data.len() as u32)
+                    + wa.auth_data.len()
+                    + varuint32_encoded_len(wa.client_json.len() as u32)
+                    + wa.client_json.len()
+            }
+        }
+    }
+
+    /// Streams canonical `fc::raw` bytes directly into [`FcSha256Writer`] without allocating.
+    pub fn write_to_sha256(&self, writer: &mut FcSha256Writer) -> Result<(), CodecError> {
+        match self {
+            Self::K1(bytes) => {
+                writer.write_varuint32(0);
+                writer.write_raw(bytes);
+                Ok(())
+            }
+            Self::R1(bytes) => {
+                writer.write_varuint32(1);
+                writer.write_raw(bytes);
+                Ok(())
+            }
+            Self::WebAuthn(wa) => {
+                writer.write_varuint32(2);
+                writer.write_raw(&wa.compact_signature);
+                writer.write_bytes(&wa.auth_data)?;
+                writer.write_raw_string(&wa.client_json)
+            }
+            Self::Em(bytes) => {
+                writer.write_varuint32(3);
+                writer.write_raw(bytes);
+                Ok(())
+            }
+            Self::Ed(bytes) => {
+                writer.write_varuint32(4);
+                writer.write_raw(bytes);
+                Ok(())
+            }
+        }
+    }
 }
 
 impl FcEncode for WireSignature {
@@ -494,6 +635,16 @@ impl FcEncode for WireSignature {
                 writer.write_varuint32(2);
                 wa.fc_encode(writer)
             }
+            Self::Em(bytes) => {
+                writer.write_varuint32(3);
+                writer.write_raw(bytes);
+                Ok(())
+            }
+            Self::Ed(bytes) => {
+                writer.write_varuint32(4);
+                writer.write_raw(bytes);
+                Ok(())
+            }
         }
     }
 }
@@ -504,6 +655,8 @@ impl FcDecode for WireSignature {
             0 => Ok(Self::K1(reader.read_exact_array::<65>()?)),
             1 => Ok(Self::R1(reader.read_exact_array::<65>()?)),
             2 => Ok(Self::WebAuthn(WireWebAuthnSignature::fc_decode(reader)?)),
+            3 => Ok(Self::Em(reader.read_exact_array::<65>()?)),
+            4 => Ok(Self::Ed(reader.read_exact_array::<96>()?)),
             tag => Err(CodecError::InvalidVariantTag {
                 kind: "WireSignature",
                 tag,
@@ -1672,6 +1825,24 @@ mod serde_bytes_65 {
     }
 }
 
+mod serde_bytes_96 {
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8; 96], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 96], D::Error> {
+        let v = Vec::<u8>::deserialize(d)?;
+        if v.len() != 96 {
+            return Err(de::Error::invalid_length(v.len(), &"96 bytes"));
+        }
+        let mut out = [0u8; 96];
+        out.copy_from_slice(&v);
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::str::FromStr;
@@ -1946,5 +2117,52 @@ mod tests {
         let mut bad_g2 = g2_le;
         bad_g2[0] ^= 1;
         assert!(WireBlsSignature(bad_g2).validate_wire_encoding().is_err());
+    }
+
+    #[test]
+    fn em_and_ed_wire_keys_and_signatures_round_trip() {
+        let em_pk = WirePublicKey::Em([0x02; 33]);
+        let em_bytes = em_pk.to_fc_bytes().expect("encode em pk");
+        assert_eq!(em_bytes.len(), em_pk.fc_encoded_len());
+        assert_eq!(em_bytes[0], 3);
+        assert_eq!(em_pk.key_type_tag(), 3);
+        assert_eq!(em_pk.key_type_name(), "EM");
+        assert_eq!(
+            WirePublicKey::from_fc_bytes_exact(&em_bytes, "em_pk").expect("decode"),
+            em_pk
+        );
+
+        let ed_pk = WirePublicKey::Ed([0x77; 32]);
+        let ed_bytes = ed_pk.to_fc_bytes().expect("encode ed pk");
+        assert_eq!(ed_bytes.len(), ed_pk.fc_encoded_len());
+        assert_eq!(ed_bytes[0], 4);
+        assert_eq!(ed_pk.key_type_tag(), 4);
+        assert_eq!(ed_pk.key_type_name(), "ED");
+        assert_eq!(
+            WirePublicKey::from_fc_bytes_exact(&ed_bytes, "ed_pk").expect("decode"),
+            ed_pk
+        );
+
+        let em_sig = WireSignature::Em([0x1b; 65]);
+        let em_sig_bytes = em_sig.to_fc_bytes().expect("encode em sig");
+        assert_eq!(em_sig_bytes.len(), em_sig.fc_encoded_len());
+        assert_eq!(em_sig_bytes[0], 3);
+        assert_eq!(em_sig.key_type_tag(), 3);
+        assert_eq!(em_sig.key_type_name(), "EM");
+        assert_eq!(
+            WireSignature::from_fc_bytes_exact(&em_sig_bytes, "em_sig").expect("decode"),
+            em_sig
+        );
+
+        let ed_sig = WireSignature::Ed([0x99; 96]);
+        let ed_sig_bytes = ed_sig.to_fc_bytes().expect("encode ed sig");
+        assert_eq!(ed_sig_bytes.len(), ed_sig.fc_encoded_len());
+        assert_eq!(ed_sig_bytes[0], 4);
+        assert_eq!(ed_sig.key_type_tag(), 4);
+        assert_eq!(ed_sig.key_type_name(), "ED");
+        assert_eq!(
+            WireSignature::from_fc_bytes_exact(&ed_sig_bytes, "ed_sig").expect("decode"),
+            ed_sig
+        );
     }
 }

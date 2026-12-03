@@ -6,7 +6,13 @@ use antelope_primitives::{
     ProducerAuthority, Transaction, WirePublicKey, WireWebAuthnPublicKey,
 };
 use antelope_state::backend::FinalizedBackend;
+use antelope_state::keys::encode_permission_key;
+use antelope_state::ram::{
+    BILLABLE_SIZE_KEY_WEIGHT, BILLABLE_SIZE_PERMISSION, BILLABLE_SIZE_PERMISSION_LEVEL_WEIGHT,
+    BILLABLE_SIZE_WAIT_WEIGHT, OVERHEAD_PER_ACCOUNT_RAM_BYTES,
+};
 use antelope_state::state::ChainState;
+use antelope_state::tables::StorageSlot;
 use antelope_state::types::{
     ActivatedProtocolFeature, Authority as StateAuthority, ChainConfig, ElasticLimitParameters,
     KeyWeight as StateKeyWeight, PermissionLevel as StatePermissionLevel,
@@ -45,17 +51,137 @@ pub fn state_pubkey_to_wire(pk: &StatePublicKey) -> WirePublicKey {
 }
 
 /// Converts a wire [`WirePublicKey`] to an `antelope-state` [`StatePublicKey`].
+///
+/// Only core Antelope key types (`K1`, `R1`, `WebAuthn`) exist in `hyperion_snapshot::types::PublicKey`;
+/// use [`try_wire_pubkey_to_state`] or [`put_chain_permission`] when fork key types (`EM`/`ED`) may appear.
 #[must_use]
 pub fn wire_pubkey_to_state(pk: &WirePublicKey) -> StatePublicKey {
+    try_wire_pubkey_to_state(pk).expect(
+        "hyperion_snapshot::types::PublicKey only supports K1/R1/WebAuthn; use put_chain_permission for EM/ED",
+    )
+}
+
+/// Fallible conversion from [`WirePublicKey`] to [`StatePublicKey`] (`None` for fork-only `EM`/`ED`).
+#[must_use]
+pub fn try_wire_pubkey_to_state(pk: &WirePublicKey) -> Option<StatePublicKey> {
     match pk {
-        WirePublicKey::K1(bytes) => StatePublicKey::K1(*bytes),
-        WirePublicKey::R1(bytes) => StatePublicKey::R1(*bytes),
-        WirePublicKey::WebAuthn(wa) => StatePublicKey::WebAuthn {
+        WirePublicKey::K1(bytes) => Some(StatePublicKey::K1(*bytes)),
+        WirePublicKey::R1(bytes) => Some(StatePublicKey::R1(*bytes)),
+        WirePublicKey::WebAuthn(wa) => Some(StatePublicKey::WebAuthn {
             point: wa.key_data,
             user_presence: wa.user_verification_type,
             rpid: wa.rpid.clone(),
-        },
+        }),
+        WirePublicKey::Em(_) | WirePublicKey::Ed(_) => None,
     }
+}
+
+/// Full chainbase `permission_object` row supporting all [`WirePublicKey`] variants
+/// (`K1`, `R1`, `WebAuthn`, plus fork extensions `EM` and `ED`), wire-identical to
+/// `antelope_state::types::PermissionRow` for core key types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainPermissionRow {
+    /// Parent permission name (`0` for root `owner`).
+    pub parent: u64,
+    /// Owning account name.
+    pub owner: u64,
+    /// Permission name.
+    pub name: u64,
+    /// Last updated timestamp in microseconds.
+    pub last_updated: i64,
+    /// Last used timestamp in microseconds (synchronized with `StorageSlot::PermissionUsage`).
+    pub last_used: i64,
+    /// Authority supporting K1/R1/WA/EM/ED keys.
+    pub auth: Authority,
+}
+
+/// Computes exact Spring `shared_authority::get_billable_size()` (`authority.hpp:274-284`)
+/// across all [`WirePublicKey`] variants (including `EM` and `ED`).
+#[must_use]
+pub fn chain_authority_billable_size(auth: &Authority) -> u64 {
+    let accounts_size = (auth.accounts.len() as u64) * BILLABLE_SIZE_PERMISSION_LEVEL_WEIGHT;
+    let waits_size = (auth.waits.len() as u64) * BILLABLE_SIZE_WAIT_WEIGHT;
+    let mut keys_size = 0u64;
+    for kw in &auth.keys {
+        keys_size += BILLABLE_SIZE_KEY_WEIGHT;
+        keys_size += kw.key.fc_encoded_len() as u64;
+    }
+    accounts_size + waits_size + keys_size
+}
+
+/// Computes exact Spring `permission_object` RAM charge (`288 + auth.get_billable_size()`).
+#[must_use]
+pub fn chain_permission_billable_size(auth: &Authority) -> u64 {
+    BILLABLE_SIZE_PERMISSION + chain_authority_billable_size(auth)
+}
+
+/// Computes exact Spring `eosio::newaccount` RAM charge supporting all key types (`K1`/`R1`/`WA`/`EM`/`ED`).
+#[must_use]
+pub fn chain_newaccount_ram_delta(owner_auth: &Authority, active_auth: &Authority) -> i64 {
+    (OVERHEAD_PER_ACCOUNT_RAM_BYTES
+        + 2 * BILLABLE_SIZE_PERMISSION
+        + chain_authority_billable_size(owner_auth)
+        + chain_authority_billable_size(active_auth)) as i64
+}
+
+/// Reads a `permission_object` directly from `StorageSlot::Permission` (merging `last_used`
+/// from `StorageSlot::PermissionUsage`), supporting both core and fork (`EM`/`ED`) key types.
+pub fn get_chain_permission<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    owner: u64,
+    name: u64,
+) -> Result<Option<ChainPermissionRow>, ChainError> {
+    let key = encode_permission_key(owner, name);
+    let Some(raw) = state.get_slot(StorageSlot::Permission, &key)? else {
+        return Ok(None);
+    };
+    let mut r = FcReader::new(&raw);
+    let err = |e: antelope_primitives::CodecError| ChainError::ValidationFailed {
+        block_num: 0,
+        reason: format!("failed decoding permission_object row: {e}"),
+    };
+    let parent = u64::fc_decode(&mut r).map_err(err)?;
+    let row_owner = u64::fc_decode(&mut r).map_err(err)?;
+    let row_name = u64::fc_decode(&mut r).map_err(err)?;
+    let last_updated = i64::fc_decode(&mut r).map_err(err)?;
+    let mut last_used = i64::fc_decode(&mut r).map_err(err)?;
+    let auth = Authority::fc_decode(&mut r).map_err(err)?;
+    if let Some(usage) = state.get_permission_usage(owner, name)? {
+        last_used = usage.last_used;
+    }
+    Ok(Some(ChainPermissionRow {
+        parent,
+        owner: row_owner,
+        name: row_name,
+        last_updated,
+        last_used,
+        auth,
+    }))
+}
+
+/// Writes a `permission_object` directly to `StorageSlot::Permission` (wire-identical to
+/// `ChainState::put_permission` for `K1`/`R1`/`WebAuthn` while also supporting `EM`/`ED`),
+/// synchronizing its paired `StorageSlot::PermissionUsage`.
+pub fn put_chain_permission<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    row: &ChainPermissionRow,
+) -> Result<(), ChainError> {
+    let mut w = FcWriter::new();
+    let err = |e: antelope_primitives::CodecError| ChainError::ValidationFailed {
+        block_num: 0,
+        reason: format!("failed encoding permission_object row: {e}"),
+    };
+    row.parent.fc_encode(&mut w).map_err(err)?;
+    row.owner.fc_encode(&mut w).map_err(err)?;
+    row.name.fc_encode(&mut w).map_err(err)?;
+    row.last_updated.fc_encode(&mut w).map_err(err)?;
+    row.last_used.fc_encode(&mut w).map_err(err)?;
+    row.auth.fc_encode(&mut w).map_err(err)?;
+
+    let key = encode_permission_key(row.owner, row.name);
+    state.put_slot(StorageSlot::Permission, key.to_vec(), w.into_bytes())?;
+    state.put_permission_usage(row.owner, row.name, row.last_used)?;
+    Ok(())
 }
 
 /// Converts an `antelope-state` [`StateAuthority`] into an `antelope-chain` [`Authority`].
@@ -133,9 +259,7 @@ pub struct StatePermissionLookup<'a, B: FinalizedBackend>(pub &'a ChainState<B>)
 
 impl<B: FinalizedBackend> PermissionLookup for StatePermissionLookup<'_, B> {
     fn find_permission(&self, level: PermissionLevel) -> Option<PermissionRecord> {
-        let row = self
-            .0
-            .get_permission(level.actor.as_u64(), level.permission.as_u64())
+        let row = get_chain_permission(self.0, level.actor.as_u64(), level.permission.as_u64())
             .ok()??;
         let parent = if row.parent == 0 {
             None
@@ -146,7 +270,7 @@ impl<B: FinalizedBackend> PermissionLookup for StatePermissionLookup<'_, B> {
             owner: Name::from_raw(row.owner),
             name: Name::from_raw(row.name),
             parent,
-            auth: state_authority_to_chain(&row.auth),
+            auth: row.auth,
         })
     }
 
@@ -173,12 +297,12 @@ pub fn update_producers_authority<B: FinalizedBackend>(
     let n = producers.len() as u32;
     let calc_threshold = |num: u32, den: u32| -> u32 { (n * num) / den + 1 };
 
-    let accounts: Vec<StatePermissionLevelWeight> = producers
+    let accounts: Vec<PermissionLevelWeight> = producers
         .iter()
-        .map(|p| StatePermissionLevelWeight {
-            permission: StatePermissionLevel {
-                actor: p.producer_name.as_u64(),
-                permission: active_perm,
+        .map(|p| PermissionLevelWeight {
+            permission: PermissionLevel {
+                actor: p.producer_name,
+                permission: Name::from_raw(active_perm),
             },
             weight: 1,
         })
@@ -189,8 +313,8 @@ pub fn update_producers_authority<B: FinalizedBackend>(
         (major_perm, calc_threshold(1, 2)),
         (minor_perm, calc_threshold(1, 3)),
     ] {
-        if let Some(mut row) = state.get_permission(prods_acct, perm_name)? {
-            let desired = StateAuthority {
+        if let Some(mut row) = get_chain_permission(state, prods_acct, perm_name)? {
+            let desired = Authority {
                 threshold,
                 keys: Vec::new(),
                 accounts: accounts.clone(),
@@ -198,7 +322,7 @@ pub fn update_producers_authority<B: FinalizedBackend>(
             };
             if row.auth != desired {
                 row.auth = desired;
-                state.put_permission(&row)?;
+                put_chain_permission(state, &row)?;
             }
         }
     }
@@ -527,9 +651,7 @@ pub fn validate_referenced_accounts<B: FinalizedBackend>(
                     reason: format!("action's authorizing actor '{}' does not exist", auth.actor),
                 });
             }
-            if state
-                .get_permission(auth.actor.as_u64(), auth.permission.as_u64())?
-                .is_none()
+            if get_chain_permission(state, auth.actor.as_u64(), auth.permission.as_u64())?.is_none()
             {
                 return Err(ChainError::ValidationFailed {
                     block_num,

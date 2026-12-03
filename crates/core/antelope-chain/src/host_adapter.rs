@@ -548,13 +548,17 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn get_permission_last_used(&self, account: Name, permission: Name) -> Result<i64, HostError> {
-        let perm = self
-            .state
-            .get_permission(account.as_u64(), permission.as_u64())
-            .map_err(state_err)?
-            .ok_or_else(|| HostError::Execution {
-                reason: format!("permission {account}@{permission} not found"),
-            })?;
+        let perm = crate::state_adapter::get_chain_permission(
+            self.state,
+            account.as_u64(),
+            permission.as_u64(),
+        )
+        .map_err(|e| HostError::Execution {
+            reason: e.to_string(),
+        })?
+        .ok_or_else(|| HostError::Execution {
+            reason: format!("permission {account}@{permission} not found"),
+        })?;
         Ok(perm.last_used)
     }
 
@@ -1622,6 +1626,18 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                 return Err(HostError::Execution {
                     reason: format!("duplicate producer {}", p.producer_name),
                 });
+            }
+            let BlockSigningAuthority::V0(ref auth_v0) = p.authority;
+            for kw in &auth_v0.keys {
+                if matches!(kw.key, WirePublicKey::Em(_) | WirePublicKey::Ed(_)) {
+                    return Err(HostError::Execution {
+                        reason: format!(
+                            "producer {} cannot use wallet-only key type '{}' for block signing",
+                            p.producer_name,
+                            kw.key.key_type_name()
+                        ),
+                    });
+                }
             }
         }
         if producers == self.last_proposed_producers {

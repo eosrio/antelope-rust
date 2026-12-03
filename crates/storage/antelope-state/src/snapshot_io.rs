@@ -20,12 +20,11 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use hyperion_snapshot::types::{
-    AccountMetadataRow, AccountRamCorrectionRow, AccountRow, Authority, BlockStateDataV8,
-    BlockSummaryRow, ChainSnapshotHeader, CodeRow, DynamicGlobalPropertyRow,
-    GeneratedTransactionRow, GlobalPropertyRow, KeyWeight, PermissionLevel, PermissionLevelWeight,
-    PermissionLinkRow, PermissionRow, ProtocolStateRow, PublicKey, ResourceLimitsConfigRow,
+    AccountMetadataRow, AccountRamCorrectionRow, AccountRow, BlockStateDataV8, BlockSummaryRow,
+    ChainSnapshotHeader, CodeRow, DynamicGlobalPropertyRow, GeneratedTransactionRow,
+    GlobalPropertyRow, PermissionLinkRow, ProtocolStateRow, ResourceLimitsConfigRow,
     ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow, TableIdRow, TransactionRow,
-    UsageAccumulator, WaitWeight,
+    UsageAccumulator,
 };
 use hyperion_snapshot::{
     BinReader, BinWriter, FILE_FORMAT_VERSION, MAGIC, MAX_SIZE_OF_BYTE_ARRAYS,
@@ -929,19 +928,17 @@ impl<B: FinalizedBackend> ChainState<B> {
                 }
                 SEC_PERMISSION => {
                     for _ in 0..sec_rows {
-                        let row = sec.read_permission_row()?;
-                        let key = encode_permission_key(row.owner, row.name);
-                        let mut w = BinWriter::new();
-                        row.encode(&mut w);
+                        let (owner, name, last_used, raw_bytes) = sec.read_permission_row_raw()?;
+                        let key = encode_permission_key(owner, name);
                         batch.push(StorageWriteOp::Put {
                             slot: StorageSlot::Permission,
                             key: key.to_vec(),
-                            value: w.into_bytes(),
+                            value: raw_bytes,
                         });
                         batch.push(StorageWriteOp::Put {
                             slot: StorageSlot::PermissionUsage,
                             key: key.to_vec(),
-                            value: row.last_used.to_le_bytes().to_vec(),
+                            value: last_used.to_le_bytes().to_vec(),
                         });
                         if batch.len() >= BULK_BATCH_OPS {
                             flush_batch(&self.backend, &mut batch)?;
@@ -1348,19 +1345,26 @@ impl<B: FinalizedBackend> ChainState<B> {
     ) -> Result<u64, StateError> {
         let mut sec = sink.begin_section(SEC_PERMISSION)?;
         let mut rows = 0u64;
-        let mut w = BinWriter::new();
+        let mut patched = Vec::new();
         self.for_each_merged_in_slot(StorageSlot::Permission, |k, v| {
-            let mut r = BinReader::new(v);
-            let mut row = PermissionRow::decode(&mut r)
-                .map_err(|e| StateError::Snapshot(format!("decode stored permission: {e}")))?;
+            if v.len() < 40 {
+                return Err(StateError::Snapshot(
+                    "stored permission_object payload shorter than 40-byte header".to_owned(),
+                ));
+            }
             if let Some(usage_bytes) = self.get_slot(StorageSlot::PermissionUsage, k)?
                 && usage_bytes.len() == 8
             {
-                row.last_used = i64::from_le_bytes(usage_bytes.try_into().expect("8 bytes"));
+                patched.clear();
+                patched.extend_from_slice(v);
+                // Fixed-offset `permission_object.last_used` sits at bytes `32..40`
+                // (`parent:8 | owner:8 | name:8 | last_updated:8 | last_used:8 | auth:...`),
+                // preserving all core + fork (`EM`/`ED`) authority key types verbatim.
+                patched[32..40].copy_from_slice(&usage_bytes);
+                sec.write_bytes(&patched)?;
+            } else {
+                sec.write_bytes(v)?;
             }
-            w = BinWriter::new();
-            row.encode(&mut w);
-            sec.write_bytes(w.as_slice())?;
             rows += 1;
             Ok(())
         })?;
@@ -1718,7 +1722,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         &self,
         sink: &mut StreamingV8Sink<W>,
     ) -> Result<u64, StateError> {
-        // PermissionRow wire length is invariant with respect to last_used (fixed 8 bytes)!
+        // PermissionRow wire length is invariant with respect to last_used (fixed 8 bytes at offset 32..40)!
         let mut rows = 0u64;
         let mut payload_len = 0u64;
         self.for_each_merged_in_slot(StorageSlot::Permission, |_, v| {
@@ -1727,18 +1731,23 @@ impl<B: FinalizedBackend> ChainState<B> {
             Ok(())
         })?;
         sink.write_section_header(SEC_PERMISSION, rows, payload_len)?;
+        let mut patched = Vec::new();
         self.for_each_merged_in_slot(StorageSlot::Permission, |k, v| {
-            let mut r = BinReader::new(v);
-            let mut row = PermissionRow::decode(&mut r)
-                .map_err(|e| StateError::Snapshot(format!("decode stored permission: {e}")))?;
+            if v.len() < 40 {
+                return Err(StateError::Snapshot(
+                    "stored permission_object payload shorter than 40-byte header".to_owned(),
+                ));
+            }
             if let Some(usage_bytes) = self.get_slot(StorageSlot::PermissionUsage, k)?
                 && usage_bytes.len() == 8
             {
-                row.last_used = i64::from_le_bytes(usage_bytes.try_into().expect("8 bytes"));
+                patched.clear();
+                patched.extend_from_slice(v);
+                patched[32..40].copy_from_slice(&usage_bytes);
+                sink.write_payload(&patched)
+            } else {
+                sink.write_payload(v)
             }
-            let mut w = BinWriter::new();
-            row.encode(&mut w);
-            sink.write_payload(w.as_slice())
         })?;
         Ok(rows)
     }
@@ -2323,67 +2332,77 @@ impl<R: Read> BoundedSectionReader<'_, R> {
         })
     }
 
-    fn read_public_key(&mut self) -> Result<PublicKey, StateError> {
-        match self.read_varuint32("public_key.variant")? {
-            0 => Ok(PublicKey::K1(self.read_array::<33>("public_key.k1")?)),
-            1 => Ok(PublicKey::R1(self.read_array::<33>("public_key.r1")?)),
-            2 => Ok(PublicKey::WebAuthn {
-                point: self.read_array::<33>("public_key.wa.point")?,
-                user_presence: self.read_u8("public_key.wa.user_presence")?,
-                rpid: self.read_string("public_key.wa.rpid")?,
-            }),
+    fn read_public_key_into(&mut self, w: &mut BinWriter) -> Result<(), StateError> {
+        let variant = self.read_varuint32("public_key.variant")?;
+        w.write_varuint32(variant);
+        match variant {
+            // 0 = K1 (33B compressed), 1 = R1 (33B compressed), 3 = Alcor EM (33B compressed secp256k1)
+            0 | 1 | 3 => {
+                let pt = self.read_array::<33>("public_key.point")?;
+                w.write_raw(&pt);
+                Ok(())
+            }
+            // 2 = WebAuthn (33B point + 1B user_presence + UTF-8 rpid string)
+            2 => {
+                let pt = self.read_array::<33>("public_key.wa.point")?;
+                let up = self.read_u8("public_key.wa.user_presence")?;
+                let rpid = self.read_string("public_key.wa.rpid")?;
+                w.write_raw(&pt);
+                w.write_u8(up);
+                w.write_string(&rpid);
+                Ok(())
+            }
+            // 4 = Alcor ED (32B Ed25519 Solana/Phantom public key)
+            4 => {
+                let pt = self.read_array::<32>("public_key.ed")?;
+                w.write_raw(&pt);
+                Ok(())
+            }
             other => Err(StateError::Snapshot(format!(
                 "unknown public_key variant {other}"
             ))),
         }
     }
 
-    fn read_authority(&mut self) -> Result<Authority, StateError> {
+    fn read_authority_into(&mut self, w: &mut BinWriter) -> Result<(), StateError> {
         let threshold = self.read_u32("authority.threshold")?;
-        let keys_len = self.read_varuint32("authority.keys.len")? as usize;
-        let mut keys = Vec::with_capacity(keys_len.min(64));
+        w.write_u32(threshold);
+        let keys_len = self.read_varuint32("authority.keys.len")?;
+        w.write_varuint32(keys_len);
         for _ in 0..keys_len {
-            keys.push(KeyWeight {
-                key: self.read_public_key()?,
-                weight: self.read_u16("key_weight.weight")?,
-            });
+            self.read_public_key_into(w)?;
+            let weight = self.read_u16("key_weight.weight")?;
+            w.write_u16(weight);
         }
-        let accounts_len = self.read_varuint32("authority.accounts.len")? as usize;
-        let mut accounts = Vec::with_capacity(accounts_len.min(64));
+        let accounts_len = self.read_varuint32("authority.accounts.len")?;
+        w.write_varuint32(accounts_len);
         for _ in 0..accounts_len {
-            accounts.push(PermissionLevelWeight {
-                permission: PermissionLevel {
-                    actor: self.read_u64("permission_level.actor")?,
-                    permission: self.read_u64("permission_level.permission")?,
-                },
-                weight: self.read_u16("permission_level_weight.weight")?,
-            });
+            let entry = self.read_array::<18>("permission_level_weight")?;
+            w.write_raw(&entry);
         }
-        let waits_len = self.read_varuint32("authority.waits.len")? as usize;
-        let mut waits = Vec::with_capacity(waits_len.min(64));
+        let waits_len = self.read_varuint32("authority.waits.len")?;
+        w.write_varuint32(waits_len);
         for _ in 0..waits_len {
-            waits.push(WaitWeight {
-                wait_sec: self.read_u32("wait_weight.wait_sec")?,
-                weight: self.read_u16("wait_weight.weight")?,
-            });
+            let entry = self.read_array::<6>("wait_weight")?;
+            w.write_raw(&entry);
         }
-        Ok(Authority {
-            threshold,
-            keys,
-            accounts,
-            waits,
-        })
+        Ok(())
     }
 
-    fn read_permission_row(&mut self) -> Result<PermissionRow, StateError> {
-        Ok(PermissionRow {
-            parent: self.read_u64("permission.parent")?,
-            owner: self.read_u64("permission.owner")?,
-            name: self.read_u64("permission.name")?,
-            last_updated: self.read_i64("permission.last_updated")?,
-            last_used: self.read_i64("permission.last_used")?,
-            auth: self.read_authority()?,
-        })
+    fn read_permission_row_raw(&mut self) -> Result<(u64, u64, i64, Vec<u8>), StateError> {
+        let parent = self.read_u64("permission.parent")?;
+        let owner = self.read_u64("permission.owner")?;
+        let name = self.read_u64("permission.name")?;
+        let last_updated = self.read_i64("permission.last_updated")?;
+        let last_used = self.read_i64("permission.last_used")?;
+        let mut w = BinWriter::new();
+        w.write_u64(parent);
+        w.write_u64(owner);
+        w.write_u64(name);
+        w.write_i64(last_updated);
+        w.write_i64(last_used);
+        self.read_authority_into(&mut w)?;
+        Ok((owner, name, last_used, w.into_bytes()))
     }
 
     fn read_permission_link_row(&mut self) -> Result<PermissionLinkRow, StateError> {

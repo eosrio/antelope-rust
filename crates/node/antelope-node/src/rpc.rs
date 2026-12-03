@@ -591,6 +591,20 @@ pub fn parse_antelope_signature_str(s: &str) -> Result<WireSignature> {
         anyhow::ensure!(reader.remaining() == 0, "trailing bytes in SIG_WA payload");
         return Ok(WireSignature::WebAuthn(wa));
     }
+    if let Some(b58) = s.strip_prefix("SIG_EM_") {
+        let raw = decode_base58(b58)?;
+        anyhow::ensure!(raw.len() == 69, "SIG_EM decoded len {} != 69", raw.len());
+        let mut sig = [0u8; 65];
+        sig.copy_from_slice(&raw[..65]);
+        return Ok(WireSignature::Em(sig));
+    }
+    if let Some(b58) = s.strip_prefix("SIG_ED_") {
+        let raw = decode_base58(b58)?;
+        anyhow::ensure!(raw.len() == 100, "SIG_ED decoded len {} != 100", raw.len());
+        let mut sig = [0u8; 96];
+        sig.copy_from_slice(&raw[..96]);
+        return Ok(WireSignature::Ed(sig));
+    }
     bail!("unsupported Antelope signature prefix in '{s}'")
 }
 

@@ -4,6 +4,7 @@
 //! Mirrors Spring `libraries/libfc/include/fc/io/raw.hpp` and `fc/utility.hpp`.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{BlockSlot, Checksum256, Name};
@@ -215,6 +216,31 @@ impl FcWriter {
         self.buf.push(v);
     }
 
+    /// Appends a canonical boolean byte (`0` or `1`).
+    pub fn write_bool(&mut self, v: bool) {
+        self.write_u8(u8::from(v));
+    }
+
+    /// Appends a little-endian `u16`.
+    pub fn write_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// Appends a little-endian `u32`.
+    pub fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// Appends a little-endian `u64`.
+    pub fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// Appends a little-endian `i64`.
+    pub fn write_i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
     /// Appends a canonical `fc::unsigned_int` (`varuint32`).
     pub fn write_varuint32(&mut self, mut v: u32) {
         loop {
@@ -258,6 +284,158 @@ impl FcWriter {
     pub fn write_raw_string(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
         self.write_bytes(bytes)
     }
+}
+
+/// Zero-allocation streaming `fc::raw` SHA-256 hasher.
+///
+/// Mirrors [`FcWriter`]'s exact canonical `fc::raw::pack` byte encoding while streaming
+/// directly into `sha2::Sha256::update` without allocating an intermediate `Vec<u8>`.
+#[derive(Debug, Default, Clone)]
+pub struct FcSha256Writer {
+    hasher: Sha256,
+}
+
+impl FcSha256Writer {
+    /// Creates a fresh streaming `fc::raw` SHA-256 writer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+        }
+    }
+
+    /// Streams raw bytes directly into the SHA-256 state.
+    #[inline]
+    pub fn write_raw(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+    }
+
+    /// Streams a single byte.
+    #[inline]
+    pub fn write_u8(&mut self, v: u8) {
+        self.hasher.update([v]);
+    }
+
+    /// Streams a canonical boolean byte (`0` or `1`).
+    #[inline]
+    pub fn write_bool(&mut self, v: bool) {
+        self.write_u8(u8::from(v));
+    }
+
+    /// Streams a little-endian `u16`.
+    #[inline]
+    pub fn write_u16(&mut self, v: u16) {
+        self.hasher.update(v.to_le_bytes());
+    }
+
+    /// Streams a little-endian `u32`.
+    #[inline]
+    pub fn write_u32(&mut self, v: u32) {
+        self.hasher.update(v.to_le_bytes());
+    }
+
+    /// Streams a little-endian `u64`.
+    #[inline]
+    pub fn write_u64(&mut self, v: u64) {
+        self.hasher.update(v.to_le_bytes());
+    }
+
+    /// Streams a little-endian `i64`.
+    #[inline]
+    pub fn write_i64(&mut self, v: i64) {
+        self.hasher.update(v.to_le_bytes());
+    }
+
+    /// Streams an Antelope [`Name`] (`u64` little-endian).
+    #[inline]
+    pub fn write_name(&mut self, name: Name) {
+        self.write_u64(name.as_u64());
+    }
+
+    /// Streams a [`BlockSlot`] (`u32` little-endian).
+    #[inline]
+    pub fn write_block_slot(&mut self, slot: BlockSlot) {
+        self.write_u32(slot.as_u32());
+    }
+
+    /// Streams a 32-byte [`Checksum256`].
+    #[inline]
+    pub fn write_checksum(&mut self, digest: &Checksum256) {
+        self.hasher.update(digest.as_bytes());
+    }
+
+    /// Streams a canonical `fc::unsigned_int` (`varuint32`) without heap allocation.
+    #[inline]
+    pub fn write_varuint32(&mut self, mut v: u32) {
+        let mut buf = [0u8; 5];
+        let mut idx = 0usize;
+        loop {
+            let mut byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            buf[idx] = byte;
+            idx += 1;
+            if v == 0 {
+                break;
+            }
+        }
+        self.hasher.update(&buf[..idx]);
+    }
+
+    /// Streams a canonical ZigZag-encoded `fc::signed_int` (`varint32`).
+    #[inline]
+    pub fn write_varint32(&mut self, v: i32) {
+        let zigzag = ((v as u32) << 1) ^ ((v >> 31) as u32);
+        self.write_varuint32(zigzag);
+    }
+
+    /// Streams a length-prefixed byte slice, enforcing [`MAX_SIZE_OF_BYTE_ARRAYS`].
+    #[inline]
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
+        if bytes.len() > MAX_SIZE_OF_BYTE_ARRAYS {
+            return Err(CodecError::ByteArrayTooLarge { len: bytes.len() });
+        }
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| CodecError::ByteArrayTooLarge { len: bytes.len() })?;
+        self.write_varuint32(len);
+        self.write_raw(bytes);
+        Ok(())
+    }
+
+    /// Streams a length-prefixed UTF-8 string, enforcing [`MAX_SIZE_OF_BYTE_ARRAYS`].
+    #[inline]
+    pub fn write_str(&mut self, s: &str) -> Result<(), CodecError> {
+        self.write_bytes(s.as_bytes())
+    }
+
+    /// Streams a length-prefixed raw byte string (`std::string`), enforcing [`MAX_SIZE_OF_BYTE_ARRAYS`].
+    #[inline]
+    pub fn write_raw_string(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
+        self.write_bytes(bytes)
+    }
+
+    /// Finalizes the SHA-256 digest.
+    #[must_use]
+    pub fn finalize(self) -> Checksum256 {
+        let d = self.hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&d);
+        Checksum256(out)
+    }
+}
+
+/// Returns the canonical `fc::unsigned_int` (`varuint32`) encoded byte length (`1..=5`).
+#[inline]
+#[must_use]
+pub const fn varuint32_encoded_len(mut v: u32) -> usize {
+    let mut len = 1usize;
+    while v >= 0x80 {
+        v >>= 7;
+        len += 1;
+    }
+    len
 }
 
 /// Lenient `fc::raw::unpack` byte cursor matching Spring consensus deserialization.

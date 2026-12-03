@@ -19,6 +19,7 @@ antelope-crypto.workspace = true
 antelope-chain.workspace = true
 antelope-finality.workspace = true
 antelope-snapshot.workspace = true
+antelope-state.workspace = true
 anyhow.workspace = true
 clap = { workspace = true, features = ["env"] }
 hex.workspace = true

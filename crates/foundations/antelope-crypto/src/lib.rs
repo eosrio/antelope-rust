@@ -29,10 +29,13 @@ pub use bls::{
     bls_verify_aggregate_messages, bls_verify_pop, bls_verify_qc_sig,
 };
 pub use ecdsa::{
-    COMPACT_PUBLIC_KEY_LEN, COMPACT_SIGNATURE_LEN, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN,
-    UNCOMPRESSED_PUBLIC_KEY_LEN, is_canonical_k1, is_low_s_r1, recover_k1, recover_k1_uncompressed,
-    recover_r1, recover_webauthn, sign_k1_compact, sign_r1_compact, verify_ed25519, verify_k1,
-    verify_r1, verify_webauthn,
+    ALCOR_TRANSACTION_SIGNING_PREFIX, COMPACT_PUBLIC_KEY_LEN, COMPACT_SIGNATURE_LEN,
+    ED_WIRE_SIGNATURE_LEN, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, EM_SIGNATURE_LEN,
+    UNCOMPRESSED_PUBLIC_KEY_LEN, alcor_transaction_signing_text, ed25519_public_key_from_seed,
+    em_message_hash, em_personal_message, is_canonical_k1, is_low_s_r1, keccak256, recover_ed,
+    recover_em, recover_k1, recover_k1_uncompressed, recover_r1, recover_webauthn, sign_ed_wire,
+    sign_em_compact, sign_k1_compact, sign_r1_compact, validate_ed_public_key,
+    validate_em_public_key, verify_ed25519, verify_em, verify_k1, verify_r1, verify_webauthn,
 };
 pub use keys::{
     BLS_PUBLIC_KEY_LEN, BLS_SIGNATURE_LEN, BlsPublicKey, BlsSignature, CanonicalCheckMode,

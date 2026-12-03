@@ -10,7 +10,8 @@ use thiserror::Error;
 
 use crate::bls::{bls_validate_public_key, bls_verify, bls_verify_aggregate};
 use crate::ecdsa::{
-    recover_k1, recover_r1, recover_webauthn, verify_ed25519, verify_k1, verify_r1, verify_webauthn,
+    ED_WIRE_SIGNATURE_LEN, ED25519_SIGNATURE_LEN, recover_ed, recover_em, recover_k1, recover_r1,
+    recover_webauthn, verify_ed25519, verify_em, verify_k1, verify_r1, verify_webauthn,
 };
 
 /// Uncompressed little-endian non-Montgomery affine G1 byte length in Spring (`bls_public_key.cpp:15-20`).
@@ -288,6 +289,8 @@ impl TryFrom<&WirePublicKey> for PublicKey {
             WirePublicKey::K1(bytes) => Ok(Self::K1(bytes.to_vec())),
             WirePublicKey::R1(bytes) => Ok(Self::R1(bytes.to_vec())),
             WirePublicKey::WebAuthn(wa) => Ok(Self::WebAuthn(wa.to_fc_bytes()?)),
+            WirePublicKey::Em(bytes) => Ok(Self::Em(bytes.to_vec())),
+            WirePublicKey::Ed(bytes) => Ok(Self::Ed(bytes.to_vec())),
         }
     }
 }
@@ -332,6 +335,8 @@ impl TryFrom<&WireSignature> for Signature {
             WireSignature::K1(bytes) => Ok(Self::K1(bytes.to_vec())),
             WireSignature::R1(bytes) => Ok(Self::R1(bytes.to_vec())),
             WireSignature::WebAuthn(wa) => Ok(Self::WebAuthn(wa.to_fc_bytes()?)),
+            WireSignature::Em(bytes) => Ok(Self::Em(bytes.to_vec())),
+            WireSignature::Ed(bytes) => Ok(Self::Ed(bytes.to_vec())),
         }
     }
 }
@@ -421,9 +426,17 @@ impl CryptoBackend for DefaultCryptoBackend {
             Signature::K1(bytes) => Ok(PublicKey::K1(recover_k1(digest, bytes, mode)?.to_vec())),
             Signature::R1(bytes) => Ok(PublicKey::R1(recover_r1(digest, bytes)?.to_vec())),
             Signature::WebAuthn(bytes) => Ok(PublicKey::WebAuthn(recover_webauthn(digest, bytes)?)),
+            Signature::Em(bytes) => Ok(PublicKey::Em(recover_em(digest, bytes)?.to_vec())),
+            Signature::Ed(bytes) => match bytes.len() {
+                ED_WIRE_SIGNATURE_LEN => Ok(PublicKey::Ed(recover_ed(digest, bytes)?.to_vec())),
+                ED25519_SIGNATURE_LEN => Err(CryptoError::UnsupportedKeyType(KeyType::Ed)),
+                actual => Err(CryptoError::InvalidLength {
+                    kind: "ED wire signature",
+                    expected: ED_WIRE_SIGNATURE_LEN,
+                    actual,
+                }),
+            },
             Signature::Bls(_) => Err(CryptoError::UnsupportedKeyType(KeyType::Bls)),
-            Signature::Ed(_) => Err(CryptoError::UnsupportedKeyType(KeyType::Ed)),
-            Signature::Em(_) => Err(CryptoError::UnsupportedKeyType(KeyType::Em)),
         }
     }
 
@@ -446,11 +459,20 @@ impl CryptoBackend for DefaultCryptoBackend {
                 let digest = digest_from_slice(message)?;
                 verify_webauthn(pk, &digest, sig)
             }
-            (PublicKey::Ed(pk), Signature::Ed(sig)) => verify_ed25519(pk, message, sig),
-            (PublicKey::Bls(pk), Signature::Bls(sig)) => bls_verify(pk, message, sig),
-            (PublicKey::Em(_), _) | (_, Signature::Em(_)) => {
-                Err(CryptoError::UnsupportedKeyType(KeyType::Em))
+            (PublicKey::Em(pk), Signature::Em(sig)) => {
+                let digest = digest_from_slice(message)?;
+                verify_em(pk, &digest, sig)
             }
+            (PublicKey::Ed(pk), Signature::Ed(sig)) => {
+                if sig.len() == ED_WIRE_SIGNATURE_LEN && message.len() == 32 {
+                    let digest = digest_from_slice(message)?;
+                    let recovered = recover_ed(&digest, sig)?;
+                    Ok(recovered.as_slice() == pk.as_slice())
+                } else {
+                    verify_ed25519(pk, message, sig)
+                }
+            }
+            (PublicKey::Bls(pk), Signature::Bls(sig)) => bls_verify(pk, message, sig),
             _ => Err(CryptoError::InvalidSignature {
                 reason: "public key and signature algorithm mismatch",
             }),
@@ -519,5 +541,117 @@ mod tests {
         assert!(KeyType::Bls.is_core_antelope());
         assert!(KeyType::Em.is_fork_extension());
         assert!(KeyType::Ed.is_fork_extension());
+    }
+
+    #[test]
+    fn em_and_ed_alcor_sign_recover_and_negative_checks() {
+        use crate::ecdsa::{
+            alcor_transaction_signing_text, ed25519_public_key_from_seed, em_message_hash,
+            keccak256, recover_ed, recover_em, sign_ed_wire, sign_em_compact,
+            validate_ed_public_key, validate_em_public_key, verify_em,
+        };
+
+        // Known Ethereum Keccak-256 empty string vector: c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
+        assert_eq!(
+            keccak256(b"").to_string(),
+            "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        );
+
+        let digest = sha256(b"alcor-stage2-tx-digest");
+        let text = alcor_transaction_signing_text(&digest);
+        assert!(text.starts_with("Alcor Chain transaction\nSign only in an app you trust\n"));
+        assert_eq!(text.len(), 54 + 64);
+        assert!(!em_message_hash(&digest).is_zero());
+
+        // EM sign / recover / verify + reject v=0/1 and high-S.
+        let mut em_sk = [0u8; 32];
+        em_sk[0] = 0x11;
+        em_sk[31] = 0x42;
+        let em_sig = sign_em_compact(&em_sk, &digest).expect("sign em");
+        assert!(em_sig[64] == 27 || em_sig[64] == 28);
+        let em_pk = recover_em(&digest, &em_sig).expect("recover em");
+        validate_em_public_key(&em_pk).expect("valid em pk");
+        assert!(verify_em(&em_pk, &digest, &em_sig).expect("verify em"));
+
+        // DefaultCryptoBackend integration for EM.
+        let backend = DefaultCryptoBackend;
+        let wire_em_sig = WireSignature::Em(em_sig);
+        let crypto_em_sig = Signature::try_from(&wire_em_sig).expect("try_from em sig");
+        let rec_em = backend
+            .recover_key(
+                &digest,
+                &crypto_em_sig,
+                CanonicalCheckMode::EnforceCanonical,
+            )
+            .expect("backend recover em");
+        assert_eq!(rec_em, PublicKey::Em(em_pk.to_vec()));
+        assert!(
+            backend
+                .verify_signature(&rec_em, digest.as_bytes(), &crypto_em_sig)
+                .expect("backend verify em")
+        );
+
+        // Reject v = 0 (Ethereum wallet raw recid must be normalized to 27/28).
+        let mut bad_v = em_sig;
+        bad_v[64] -= 27;
+        assert!(recover_em(&digest, &bad_v).is_err());
+
+        // Reject high-S malleated EM signature (`s' = n - s`, `v' = v ^ 1`).
+        const SECP256K1_N: [u8; 32] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c,
+            0xd0, 0x36, 0x41, 0x41,
+        ];
+        let mut high_s_sig = em_sig;
+        let mut borrow = 0u16;
+        for i in (0..32).rev() {
+            let a = u16::from(SECP256K1_N[i]);
+            let b = u16::from(em_sig[32 + i]) + borrow;
+            if a < b {
+                high_s_sig[32 + i] = (a + 256 - b) as u8;
+                borrow = 1;
+            } else {
+                high_s_sig[32 + i] = (a - b) as u8;
+                borrow = 0;
+            }
+        }
+        high_s_sig[64] = if em_sig[64] == 27 { 28 } else { 27 };
+        assert!(recover_em(&digest, &high_s_sig).is_err());
+
+        // ED sign / recover / verify + reject tampered sig & small-order identity key.
+        let ed_seed = [0x37u8; 32];
+        let ed_pk = ed25519_public_key_from_seed(&ed_seed);
+        validate_ed_public_key(&ed_pk).expect("valid ed pk");
+        let ed_sig = sign_ed_wire(&ed_seed, &digest);
+        assert_eq!(&ed_sig[0..32], &ed_pk);
+        let rec_ed_pk = recover_ed(&digest, &ed_sig).expect("recover ed");
+        assert_eq!(rec_ed_pk, ed_pk);
+
+        let wire_ed_sig = WireSignature::Ed(ed_sig);
+        let crypto_ed_sig = Signature::try_from(&wire_ed_sig).expect("try_from ed sig");
+        let rec_ed = backend
+            .recover_key(
+                &digest,
+                &crypto_ed_sig,
+                CanonicalCheckMode::EnforceCanonical,
+            )
+            .expect("backend recover ed");
+        assert_eq!(rec_ed, PublicKey::Ed(ed_pk.to_vec()));
+        assert!(
+            backend
+                .verify_signature(&rec_ed, digest.as_bytes(), &crypto_ed_sig)
+                .expect("backend verify ed wire")
+        );
+
+        // Tampered ED signature or wrong digest must fail.
+        let mut bad_ed = ed_sig;
+        bad_ed[40] ^= 0x01;
+        assert!(recover_ed(&digest, &bad_ed).is_err());
+        assert!(recover_ed(&sha256(b"other-digest"), &ed_sig).is_err());
+
+        // Small-order Ed25519 identity point (`0x01 || [0; 31]`) must be rejected.
+        let mut identity_ed = [0u8; 32];
+        identity_ed[0] = 1;
+        assert!(validate_ed_public_key(&identity_ed).is_err());
     }
 }

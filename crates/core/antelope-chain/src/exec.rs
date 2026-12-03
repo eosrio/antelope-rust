@@ -13,27 +13,30 @@ use antelope_finality::{
 };
 use antelope_host::HostRuntime;
 use antelope_primitives::{
-    Action, ActionReceipt, BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode, FcWriter,
-    FinalityLeafNode, HeaderExtension, Name, PackedTransaction, ProducerAuthority,
+    Action, ActionReceipt, BlockExtension, BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode,
+    FcWriter, FinalityLeafNode, HeaderExtension, Name, PackedTransaction, ProducerAuthority,
     SavannaValidState, SignedBlock, Transaction, TransactionReceiptHeader, TransactionReceiptTrx,
-    TransactionStatus, VarUint32,
+    TransactionStatus, VarUint32, WireSignature,
 };
 use antelope_state::backend::FinalizedBackend;
 use antelope_state::iterators::ActionIteratorCaches;
 use antelope_state::state::ChainState;
 use antelope_state::types::ChainConfig;
-use antelope_state::{StateStore, UndoSession};
+use antelope_state::{BlockWriteSet, DeltaSink, StateStore, UndoSession};
 use antelope_wasm_engine::{ApplyInvocation, ExecutionOutcome, WasmEngine};
 use antelope_wasm_frontend::{
     FEAT_ALL, ValidationMode, WasmConfig, WasmFrontend, whitelisted_intrinsics_for_mask,
 };
 use antelope_wasm_wasmi::{WasmiEngine, WasmiEngineConfig, WasmiPreparedModule};
 
-use crate::authority::{AuthCheckConfig, check_actions_authorization, recover_transaction_keys};
+use crate::authority::{
+    AuthCheckConfig, check_actions_authorization, recover_transaction_keys_for_spec,
+};
 use crate::controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
 use crate::features::{FeatureSet, ProtocolFeature};
 use crate::host_adapter::{ApplyActionParams, ApplyHostBackend, state_wasm_config_to_frontend};
-use crate::native::{NativeActionCtx, dispatch_native_action};
+use crate::native::{NativeActionCtx, dispatch_native_action_for_spec};
+use crate::ship::{BlockFinalityData, ShipBlockDeltas, build_ship_block_deltas};
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
     add_transaction_resource_usage, apply_protocol_feature_activations,
@@ -51,7 +54,8 @@ use crate::trx::{
 /// Default per-action wall-clock execution budget for deterministic block validation (30 seconds).
 const DEFAULT_VALIDATION_DEADLINE_US: u64 = 30_000_000;
 
-/// Full per-block execution report returned by [`SavannaChainController::apply_block_detailed`].
+/// Full per-block execution report returned by [`SavannaChainController::apply_block_detailed`]
+/// and [`SavannaChainController::apply_block_with_sink`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailedBlockOutcome {
     /// Frozen trait consensus outcome.
@@ -68,6 +72,13 @@ pub struct DetailedBlockOutcome {
     pub action_receipt_digests: Vec<Checksum256>,
     /// New Savanna validation Merkle tree root after appending this block's `FinalityLeafNode`.
     pub validation_mroot: Checksum256,
+    /// Complete per-block Savanna finality metadata (`action_mroot`, `strong_digest`,
+    /// `weak_digest`, `finality_mroot_claim`, `reversible_blocks_mroot`, `base_digest`, etc.).
+    pub finality_data: BlockFinalityData,
+    /// Spring-exact Layer 4 SHiP 19-table delta batch (`create_deltas.cpp` + `serialization.hpp`).
+    pub ship_deltas: ShipBlockDeltas,
+    /// Raw deterministic chainbase [`BlockWriteSet`] emitted by committing this block.
+    pub write_set: BlockWriteSet,
 }
 
 struct PreparedCache {
@@ -304,10 +315,21 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
     /// Validates and applies one raw `fc::raw`-encoded `signed_block` through the full
     /// 5-layer Antelope consensus pipeline, returning all execution traces, action receipts,
-    /// and Merkle commitments.
+    /// SHiP 19-table deltas, Savanna `finality_data`, and Merkle commitments.
     pub fn apply_block_detailed(
         &mut self,
         raw_signed_block: &[u8],
+    ) -> Result<DetailedBlockOutcome, ChainError> {
+        self.apply_block_with_sink(raw_signed_block, None)
+    }
+
+    /// Validates and applies one raw `fc::raw`-encoded `signed_block` through the full
+    /// 5-layer Antelope consensus pipeline, streaming committed state mutations to an optional
+    /// [`DeltaSink`] and returning complete SHiP 19-table deltas and Savanna [`BlockFinalityData`].
+    pub fn apply_block_with_sink(
+        &mut self,
+        raw_signed_block: &[u8],
+        sink: Option<&mut dyn DeltaSink>,
     ) -> Result<DetailedBlockOutcome, ChainError> {
         // 1. Decode wire `SignedBlock` and verify `transaction_mroot` (`controller.cpp:4289`).
         let block = SignedBlock::from_fc_bytes(raw_signed_block).map_err(|e| {
@@ -317,6 +339,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             }
         })?;
         let block_num = block.block_num();
+        reject_wallet_block_signatures(block_num, &block)?;
         let _tx_mroot = verify_block_transaction_mroot(&block)?;
 
         // 2. Verify Savanna block header, producer ECDSA sigs, BLS12-381 QC, & policy transitions.
@@ -399,6 +422,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let mut total_actions_executed = 0u32;
 
         let exec_env = BlockExecEnv {
+            spec: &self.spec,
             timing: self.spec.timing,
             features: &next_features,
             active_producers: &active_producers,
@@ -556,16 +580,51 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             })?;
         let validation_mroot = next_valid.validation_tree.root();
 
-        // 10. Record TaPoS `block_summary_object` (`controller.cpp:3491`) and commit block!
+        // 10. Record TaPoS `block_summary_object` (`controller.cpp:3491`), build exact Spring
+        //     19-table SHiP deltas from pre/post block diffs, and commit block (notifying `sink`).
         blk.record_block_summary(block_num, *applied.block_id.as_bytes())?;
-        let _write_set = blk.commit_block(block_num, applied.block_id)?;
+        let diffs = blk.uncommitted_table_diffs()?;
+        let ship_deltas = build_ship_block_deltas(block_num, applied.block_id, &diffs)?;
+        let write_set = match sink {
+            Some(delta_sink) => {
+                blk.commit_block_with_sink(block_num, applied.block_id, delta_sink)?
+            }
+            None => blk.commit_block(block_num, applied.block_id)?,
+        };
 
-        // 11. Persist irreversible blocks into finalized backend up to `applied.new_lib`.
+        // 11. Build exact Savanna `BlockFinalityData` (`block_state.cpp:354-390`).
+        let reversible_blocks_mroot = applied.state.core().get_reversible_blocks_mroot()?;
+        let base_digest = applied.state.compute_base_digest()?;
+        let pending_finalizer_policy = applied
+            .state
+            .pending_finalizer_policy()
+            .and_then(|(promoted_bn, pol)| (promoted_bn == block_num).then(|| pol.clone()));
+        let finality_data = BlockFinalityData {
+            major_version: LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+            minor_version: LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+            active_finalizer_policy_generation: applied.state.active_finalizer_policy().generation,
+            action_mroot,
+            strong_digest: applied.strong_digest,
+            weak_digest: applied.weak_digest,
+            finality_mroot_claim: header_finality_mroot,
+            reversible_blocks_mroot,
+            latest_qc_claim_block_num: claim_bn,
+            latest_qc_claim_finality_digest: applied.state.core().latest_qc_claim_finality_digest(),
+            latest_qc_claim_timestamp: applied.state.core().latest_qc_claim_timestamp(),
+            base_digest,
+            pending_finalizer_policy,
+            last_pending_finalizer_policy_generation: applied
+                .state
+                .last_pending_finalizer_policy()
+                .generation,
+        };
+
+        // 12. Persist irreversible blocks into finalized backend up to `applied.new_lib`.
         if applied.new_lib > self.state.committed_lib_block_num() {
             self.state.commit_irreversible(applied.new_lib)?;
         }
 
-        // 12. Atomically advance controller head state.
+        // 13. Atomically advance controller head state.
         let transactions_applied = block.transactions.len() as u32;
         let reversible_depth = self.state.reversible_block_count() as u32;
         self.header_state = applied.state;
@@ -592,8 +651,46 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             transaction_traces,
             action_receipt_digests: block_action_receipt_digests,
             validation_mroot,
+            finality_data,
+            ship_deltas,
+            write_set,
         })
     }
+}
+
+/// Rejects wallet-only fork key types (`EM` / `ED`) as block-signing signatures
+/// (`alcor-chain/libraries/chain/include/eosio/chain/key_types.hpp:is_block_signing_key_type`).
+fn reject_wallet_block_signatures(block_num: u32, block: &SignedBlock) -> Result<(), ChainError> {
+    if matches!(
+        block.signed_header.producer_signature,
+        WireSignature::Em(_) | WireSignature::Ed(_)
+    ) {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "block producer signature uses wallet-only key type '{}' which cannot sign blocks",
+                block.signed_header.producer_signature.key_type_name()
+            ),
+        });
+    }
+    for ext in &block.block_extensions {
+        if let Ok(BlockExtension::AdditionalBlockSignatures(addl)) =
+            BlockExtension::from_extension(ext)
+        {
+            for sig in &addl.signatures {
+                if matches!(sig, WireSignature::Em(_) | WireSignature::Ed(_)) {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "additional block signature uses wallet-only key type '{}' which cannot sign blocks",
+                            sig.key_type_name()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl<B: FinalizedBackend + Send> ChainController for SavannaChainController<B> {
@@ -620,6 +717,7 @@ impl<B: FinalizedBackend + Send> ChainController for SavannaChainController<B> {
 }
 
 struct BlockExecEnv<'a> {
+    spec: &'a ChainSpec,
     timing: antelope_primitives::TimingSpec,
     features: &'a FeatureSet,
     active_producers: &'a [ProducerAuthority],
@@ -737,13 +835,15 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
     record_input_transaction(state, &trx_id, trx.header.expiration, env.block_num)?;
     validate_referenced_accounts(state, &trx, false, env.block_num)?;
 
-    // Recover ECDSA keys and verify all action authorizations (`SB-08`: explicit gate!).
-    let recovered_keys = recover_transaction_keys(
+    // Recover signing keys (strictly gated by `ChainSpec.extensions.key_types`) and verify
+    // all action authorizations (`SB-08`: explicit gate!).
+    let recovered_keys = recover_transaction_keys_for_spec(
         &trx,
         &packed.signatures,
         chain_id,
         &context_free_data,
         false,
+        env.spec,
         env.block_num,
     )?;
     let auth_cfg = AuthCheckConfig {
@@ -1039,7 +1139,8 @@ fn execute_action_tree<B: FinalizedBackend>(
             pending_block_slot: env.pending_slot.as_u32(),
             wasm_validator: Some(&validator),
         };
-        let native_out = dispatch_native_action(&mut native_ctx, cur_receiver, act)?;
+        let native_out =
+            dispatch_native_action_for_spec(&mut native_ctx, env.spec, cur_receiver, act)?;
         let skip_wasm = native_out.skip_wasm;
         for (acct, delta) in native_out.ram_deltas {
             add_pending_ram_usage(state, acct, delta, env.block_num)?;

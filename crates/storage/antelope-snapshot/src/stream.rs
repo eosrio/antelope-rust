@@ -583,7 +583,8 @@ impl SectionStream<'_, '_> {
             let pk_kind = self.read_varuint32("public_key.variant")?;
             out.extend_from_slice(&pk_kind.to_le_bytes());
             match pk_kind {
-                0 | 1 => {
+                // 0 = K1 (33B), 1 = R1 (33B), 3 = Alcor EM (33B compressed secp256k1)
+                0 | 1 | 3 => {
                     let pt = self.read_array::<33>("public_key.point")?;
                     out.extend_from_slice(&pt);
                 }
@@ -601,6 +602,11 @@ impl SectionStream<'_, '_> {
                     out.push(up);
                     out.extend_from_slice(&(tmp.len() as u32).to_le_bytes());
                     out.extend_from_slice(tmp);
+                }
+                // 4 = Alcor ED (32B Ed25519 Solana/Phantom public key)
+                4 => {
+                    let pt = self.read_array::<32>("public_key.ed")?;
+                    out.extend_from_slice(&pt);
                 }
                 other => {
                     return Err(SnapshotError::MalformedSection {
@@ -939,6 +945,61 @@ impl SectionStream<'_, '_> {
             accounts,
             waits,
         })
+    }
+
+    /// Decodes one `permission_object` row into exact `fc::raw` wire bytes while supporting
+    /// both core (`K1`/`R1`/`WebAuthn`) and Alcor fork (`EM` tag 3 / `ED` tag 4) public keys.
+    pub fn read_permission_row_raw(&mut self) -> Result<Vec<u8>, SnapshotError> {
+        let mut w = hyperion_snapshot::BinWriter::new();
+        let hdr = self.read_array::<40>("permission.header")?;
+        w.write_raw(&hdr);
+        let threshold = self.read_u32("authority.threshold")?;
+        w.write_u32(threshold);
+        let keys_len = self.read_varuint32("authority.keys.len")?;
+        w.write_varuint32(keys_len);
+        for _ in 0..keys_len {
+            let pk_kind = self.read_varuint32("public_key.variant")?;
+            w.write_varuint32(pk_kind);
+            match pk_kind {
+                0 | 1 | 3 => {
+                    let pt = self.read_array::<33>("public_key.point")?;
+                    w.write_raw(&pt);
+                }
+                2 => {
+                    let pt = self.read_array::<33>("public_key.wa.point")?;
+                    let up = self.read_u8("public_key.wa.user_presence")?;
+                    let rpid = self.read_string("public_key.wa.rpid")?;
+                    w.write_raw(&pt);
+                    w.write_u8(up);
+                    w.write_string(&rpid);
+                }
+                4 => {
+                    let pt = self.read_array::<32>("public_key.ed")?;
+                    w.write_raw(&pt);
+                }
+                other => {
+                    return Err(SnapshotError::MalformedSection {
+                        section: self.section_name.to_owned(),
+                        detail: format!("unknown public_key variant {other}"),
+                    });
+                }
+            }
+            let weight = self.read_u16("key_weight.weight")?;
+            w.write_u16(weight);
+        }
+        let accounts_len = self.read_varuint32("authority.accounts.len")?;
+        w.write_varuint32(accounts_len);
+        for _ in 0..accounts_len {
+            let entry = self.read_array::<18>("permission_level_weight")?;
+            w.write_raw(&entry);
+        }
+        let waits_len = self.read_varuint32("authority.waits.len")?;
+        w.write_varuint32(waits_len);
+        for _ in 0..waits_len {
+            let entry = self.read_array::<6>("wait_weight")?;
+            w.write_raw(&entry);
+        }
+        Ok(w.into_bytes())
     }
 
     /// Decodes one typed [`PermissionRow`] (including inlined `last_used` and typed [`Authority`]).

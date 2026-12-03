@@ -12,9 +12,10 @@ use antelope_chain::ProtocolFeature;
 use antelope_finality::QuorumThresholds;
 use antelope_node::light_client::{self, LightClientConfig, LightClientRunOptions};
 use antelope_node::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
+use antelope_node::replay::{self, ReplayBackendKind, ReplayConfig, ReplaySource};
 use antelope_primitives::{ChainSpec, Checksum256};
 use antelope_snapshot::SnapshotVersion;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Operating mode for top-level legacy scaffold invocations.
@@ -33,6 +34,114 @@ pub enum NodeMode {
 pub enum Commands {
     /// Run the Phase 1 Savanna finality light client over Antelope P2P (or auxiliary HTTP RPC).
     LightClient(LightClientArgs),
+    /// Run the Phase 2 validating-node snapshot-forward replay with Layer 4 SHiP & Layer 5 snapshot oracles.
+    Replay(ReplayArgs),
+}
+
+/// CLI selector for finalized storage backend in `antelope-node replay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReplayBackendArg {
+    /// In-memory BTreeMap backend (`MemBackend`).
+    Mem,
+    /// Persistent pure-Rust `redb 5.0` backend (`RedbBackend`).
+    Redb,
+}
+
+impl From<ReplayBackendArg> for ReplayBackendKind {
+    fn from(value: ReplayBackendArg) -> Self {
+        match value {
+            ReplayBackendArg::Mem => Self::Mem,
+            ReplayBackendArg::Redb => Self::Redb,
+        }
+    }
+}
+
+/// CLI arguments for `antelope-node replay`.
+#[derive(Debug, Args)]
+pub struct ReplayArgs {
+    /// Path to a public chain specification TOML file (e.g. `specs/telos.toml`, `specs/vaulta.toml`).
+    #[arg(long, alias = "chain-spec", value_name = "PATH")]
+    pub spec: PathBuf,
+
+    /// Optional hex chain ID override (when reusing a timing-compatible chain spec on a public testnet).
+    #[arg(long, value_name = "HEX")]
+    pub chain_id: Option<String>,
+
+    /// Spring v8 portable snapshot local path (`.bin`, `.bin.gz`, `.bin.zst`) or public `https://` URL.
+    #[arg(long, value_name = "PATH_OR_URL")]
+    pub snapshot: String,
+
+    /// Optional expected SHA-256 hex digest pinning the `--snapshot` file or URL download.
+    #[arg(long, value_name = "HEX")]
+    pub snapshot_sha256: Option<String>,
+
+    /// Explicitly allow plain `http://` URLs and HTTPS->HTTP redirects for `--snapshot` (disabled by default).
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_http: bool,
+
+    /// Finalized state store backend (`mem` or `redb`).
+    #[arg(long, value_enum, default_value_t = ReplayBackendArg::Mem)]
+    pub backend: ReplayBackendArg,
+
+    /// Path to persistent `.redb` database file (required when `--backend redb`).
+    #[arg(long, value_name = "PATH")]
+    pub redb_path: Option<PathBuf>,
+
+    /// Public Antelope P2P peer endpoint (`HOST:PORT`) for live/sync block replay.
+    #[arg(long, value_name = "HOST:PORT")]
+    pub p2p_peer: Option<String>,
+
+    /// Public Antelope HTTP/HTTPS API endpoint (`https://...`) for `get_raw_block` replay.
+    #[arg(long, alias = "rpc-url", value_name = "URL")]
+    pub rpc: Option<String>,
+
+    /// Offline block-log file (`ABLG\x01` binary, raw length-prefixed, JSON array/golden object, or JSONL).
+    #[arg(long, value_name = "PATH")]
+    pub blocks_file: Option<PathBuf>,
+
+    /// Optional maximum number of consecutive blocks to replay before stopping.
+    #[arg(long, value_name = "N")]
+    pub max_blocks: Option<u64>,
+
+    /// Optional inclusive target end block height.
+    #[arg(long, value_name = "HEIGHT")]
+    pub end_block: Option<u32>,
+
+    /// Optional output path to export the post-replay 25-section Spring v8 portable snapshot (`.bin` or `.bin.gz`).
+    #[arg(long, value_name = "PATH")]
+    pub export_snapshot: Option<PathBuf>,
+
+    /// Optional expected Spring v8 snapshot path for strict Layer 5 25-section canonical comparison (exits non-zero on any diff).
+    #[arg(long, value_name = "PATH")]
+    pub compare_snapshot: Option<PathBuf>,
+
+    /// Optional output path to write per-block Layer 4 SHiP deltas (NDJSON).
+    #[arg(long, value_name = "PATH")]
+    pub deltas_out: Option<PathBuf>,
+
+    /// Optional expected Layer 4 SHiP delta fixture path (NDJSON or JSON array; exits non-zero on any diff).
+    #[arg(long, value_name = "PATH")]
+    pub verify_ship_deltas: Option<PathBuf>,
+
+    /// Optional output path for the structured machine-readable JSON replay report.
+    #[arg(long, value_name = "PATH")]
+    pub json_report: Option<PathBuf>,
+
+    /// Per-socket / HTTP request timeout in seconds.
+    #[arg(long, default_value_t = 15)]
+    pub timeout_secs: u64,
+
+    /// Maximum accepted incoming P2P frame size in bytes (`SB-06`).
+    #[arg(long, default_value_t = DEFAULT_MAX_FRAME_BYTES)]
+    pub max_frame_bytes: usize,
+
+    /// Maximum consecutive blocks requested per P2P `sync_request_message` batch.
+    #[arg(long, default_value_t = DEFAULT_SYNC_BATCH_SIZE)]
+    pub sync_batch_size: u32,
+
+    /// Enable WASM contract console output capture (`prints*`).
+    #[arg(long, default_value_t = false)]
+    pub contracts_console: bool,
 }
 
 /// CLI arguments for `antelope-node light-client`.
@@ -230,11 +339,71 @@ fn run_scaffold(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+async fn run_replay_cmd(args: ReplayArgs) -> Result<()> {
+    let spec = ChainSpec::from_toml_file(&args.spec)
+        .with_context(|| format!("failed to load chain spec from {}", args.spec.display()))?;
+    let allow_chain_id_override = args.chain_id.is_some();
+    let chain_id = match &args.chain_id {
+        Some(hex_id) => Checksum256::from_str(hex_id)
+            .with_context(|| format!("invalid --chain-id hex '{hex_id}'"))?,
+        None => spec.network.chain_id,
+    };
+    let snapshot_sha256 = match &args.snapshot_sha256 {
+        Some(hex_sha) => Some(
+            Checksum256::from_str(hex_sha)
+                .with_context(|| format!("invalid --snapshot-sha256 hex '{hex_sha}'"))?,
+        ),
+        None => None,
+    };
+
+    let mut sources: Vec<ReplaySource> = Vec::new();
+    if let Some(path) = args.blocks_file {
+        sources.push(ReplaySource::BlocksFile(path));
+    }
+    if let Some(peer) = args.p2p_peer {
+        sources.push(ReplaySource::P2pPeer(peer));
+    }
+    if let Some(rpc) = args.rpc {
+        sources.push(ReplaySource::Rpc(rpc));
+    }
+    if sources.len() > 1 {
+        bail!("specify at most one block source (--blocks-file, --p2p-peer, or --rpc)");
+    }
+
+    let cfg = ReplayConfig {
+        spec,
+        chain_id,
+        allow_chain_id_override,
+        snapshot: args.snapshot,
+        snapshot_sha256,
+        allow_insecure_http: args.allow_insecure_http,
+        backend: args.backend.into(),
+        redb_path: args.redb_path,
+        source: sources.into_iter().next(),
+        max_blocks: args.max_blocks,
+        end_block: args.end_block,
+        export_snapshot: args.export_snapshot,
+        compare_snapshot: args.compare_snapshot,
+        deltas_out: args.deltas_out,
+        verify_ship_deltas: args.verify_ship_deltas,
+        json_report: args.json_report,
+        timeout: Duration::from_secs(args.timeout_secs),
+        max_frame_bytes: args.max_frame_bytes,
+        sync_batch_size: args.sync_batch_size,
+        max_rpc_response_bytes: None,
+        contracts_console: args.contracts_console,
+    };
+
+    let _report = replay::run_replay(cfg).await?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Commands::LightClient(args)) => run_light_client(args).await,
+        Some(Commands::Replay(args)) => run_replay_cmd(args).await,
         None => run_scaffold(cli),
     }
 }
@@ -302,7 +471,65 @@ mod tests {
                 assert_eq!(args.safety_file, Some(PathBuf::from("safety.dat")));
                 assert_eq!(args.json_report, Some(PathBuf::from("report.json")));
             }
-            None => panic!("expected LightClient subcommand"),
+            _ => panic!("expected LightClient subcommand"),
+        }
+    }
+
+    #[test]
+    fn parses_replay_subcommand_flags() {
+        let sha_hex = "b".repeat(64);
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "replay",
+            "--spec",
+            "specs/telos.toml",
+            "--snapshot",
+            "snap.bin.gz",
+            "--snapshot-sha256",
+            &sha_hex,
+            "--backend",
+            "redb",
+            "--redb-path",
+            "state.redb",
+            "--blocks-file",
+            "blocks.json",
+            "--max-blocks",
+            "10",
+            "--end-block",
+            "458494130",
+            "--export-snapshot",
+            "out.bin",
+            "--compare-snapshot",
+            "expected.bin",
+            "--deltas-out",
+            "deltas.ndjson",
+            "--verify-ship-deltas",
+            "expected_deltas.ndjson",
+            "--json-report",
+            "replay_report.json",
+        ])
+        .expect("valid replay flags");
+
+        match cli.command {
+            Some(Commands::Replay(args)) => {
+                assert_eq!(args.spec, PathBuf::from("specs/telos.toml"));
+                assert_eq!(args.snapshot, "snap.bin.gz");
+                assert_eq!(args.snapshot_sha256.as_deref(), Some(sha_hex.as_str()));
+                assert_eq!(args.backend, ReplayBackendArg::Redb);
+                assert_eq!(args.redb_path, Some(PathBuf::from("state.redb")));
+                assert_eq!(args.blocks_file, Some(PathBuf::from("blocks.json")));
+                assert_eq!(args.max_blocks, Some(10));
+                assert_eq!(args.end_block, Some(458_494_130));
+                assert_eq!(args.export_snapshot, Some(PathBuf::from("out.bin")));
+                assert_eq!(args.compare_snapshot, Some(PathBuf::from("expected.bin")));
+                assert_eq!(args.deltas_out, Some(PathBuf::from("deltas.ndjson")));
+                assert_eq!(
+                    args.verify_ship_deltas,
+                    Some(PathBuf::from("expected_deltas.ndjson"))
+                );
+                assert_eq!(args.json_report, Some(PathBuf::from("replay_report.json")));
+            }
+            _ => panic!("expected Replay subcommand"),
         }
     }
 

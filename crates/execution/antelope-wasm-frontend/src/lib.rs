@@ -17,8 +17,8 @@ pub use profile::{
     ExecutionProfile, FrontendError, LegacyProfile, ProfileId, ValidatedModule, WasmFrontend,
 };
 pub use rewriter::{
-    AntelopeModuleRewriter, CallDepthPolicy, InternalExportNames, MEMORY_GROW_IMPORT,
-    MEMORY_SIZE_IMPORT, ModuleRewriter, RewrittenModule, SoftFloatPlacement,
+    ActiveDataSegment, AntelopeModuleRewriter, CallDepthPolicy, InternalExportNames,
+    MEMORY_GROW_IMPORT, MEMORY_SIZE_IMPORT, ModuleRewriter, RewrittenModule, SoftFloatPlacement,
 };
 pub use signatures::{
     ENV_HOST_SIGNATURES, FEAT_ACTION_RETURN_VALUE, FEAT_ALL, FEAT_BLOCKCHAIN_PARAMETERS,

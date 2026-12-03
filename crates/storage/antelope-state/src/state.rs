@@ -3,7 +3,7 @@
 //! typed accessors for all 25 Spring chainbase tables + non-chainbase `block_state`.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::{Bound, Deref, DerefMut};
 use std::path::Path;
 
@@ -73,31 +73,53 @@ pub struct SecondaryIndexRecord<K> {
     pub secondary_key: K,
 }
 
+/// Initial pre-allocated capacity for the reusable flat undo journal across transactions/blocks.
+const INITIAL_UNDO_JOURNAL_CAP: usize = 256;
+
+/// Initial pre-allocated capacity for the reusable per-block dirty-key buffer.
+const INITIAL_DIRTY_ENTRIES_CAP: usize = 256;
+
+/// Single flat undo journal record capturing the prior overlay entry before one mutation.
 #[derive(Debug, Clone)]
-struct UndoRecord {
+struct UndoEntry {
     slot: StorageSlot,
     key: Vec<u8>,
     prev_overlay: Option<OverlayEntry>,
 }
 
-#[derive(Debug)]
-struct UndoFrame {
+/// Watermark marking one nested undo session frame inside `undo_journal` and `dirty_entries`.
+#[derive(Debug, Clone, Copy)]
+struct UndoFrameMark {
     level: UndoLevel,
-    records: Vec<UndoRecord>,
+    journal_start: usize,
+    dirty_start: usize,
+}
+
+/// Per-block unique dirty key entry recording the pre-block `live_overlay` entry.
+#[derive(Debug, Clone)]
+struct DirtyEntry {
+    slot: StorageSlot,
+    key: Vec<u8>,
+    prev_at_start: Option<OverlayEntry>,
 }
 
 /// Complete 25-table Antelope state store combining:
 /// - A finalized persistent or in-memory [`FinalizedBackend`] (`MemBackend` or `RedbBackend`),
 /// - A live ordered in-RAM overlay for unfinalized blocks and active block execution,
-/// - 3-level nested undo sessions (`Block` -> `ScheduledTx` -> `Transaction`), and
+/// - Allocation-free reusable flat 3-level nested undo journal (`Block` -> `ScheduledTx` -> `Transaction`), and
 /// - A bounded-RAM [`ReversibleOverlay`] with checksummed disk WAL spillover.
 pub struct ChainState<B: FinalizedBackend> {
     pub(crate) backend: B,
     pub(crate) live_overlay: [BTreeMap<Vec<u8>, OverlayEntry>; NUM_STORAGE_SLOTS],
-    undo_stack: Vec<UndoFrame>,
-    uncommitted_dirty: BTreeMap<(StorageSlot, Vec<u8>), Option<OverlayEntry>>,
+    undo_frames: Vec<UndoFrameMark>,
+    undo_journal: Vec<UndoEntry>,
+    dirty_entries: Vec<DirtyEntry>,
+    dirty_index: [HashMap<Vec<u8>, usize>; NUM_STORAGE_SLOTS],
+    dirty_slot_mask: u64,
     pub(crate) reversible: ReversibleOverlay,
     pub(crate) committed_lib: u32,
+    capture_last_write_set: bool,
+    last_write_set: Option<BlockWriteSet>,
 }
 
 impl ChainState<MemBackend> {
@@ -132,16 +154,21 @@ impl ChainState<RedbBackend> {
 }
 
 impl<B: FinalizedBackend> ChainState<B> {
-    /// Wraps any [`FinalizedBackend`] with reversible overlay and nested undo support.
+    /// Wraps any [`FinalizedBackend`] with reversible overlay and flat reusable nested undo support.
     #[must_use]
     pub fn with_backend(backend: B, limits: ReversibleLimits) -> Self {
         Self {
             backend,
             live_overlay: std::array::from_fn(|_| BTreeMap::new()),
-            undo_stack: Vec::with_capacity(4),
-            uncommitted_dirty: BTreeMap::new(),
+            undo_frames: Vec::with_capacity(8),
+            undo_journal: Vec::with_capacity(INITIAL_UNDO_JOURNAL_CAP),
+            dirty_entries: Vec::with_capacity(INITIAL_DIRTY_ENTRIES_CAP),
+            dirty_index: std::array::from_fn(|_| HashMap::new()),
+            dirty_slot_mask: 0,
             reversible: ReversibleOverlay::new(limits),
             committed_lib: 0,
+            capture_last_write_set: false,
+            last_write_set: None,
         }
     }
 
@@ -183,22 +210,82 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// Current nesting depth of open undo sessions (`0` = outside any undo session).
     #[must_use]
     pub fn undo_depth(&self) -> usize {
-        self.undo_stack.len()
+        self.undo_frames.len()
+    }
+
+    /// Current number of active entries recorded in the flat undo journal.
+    #[must_use]
+    pub fn undo_journal_len(&self) -> usize {
+        self.undo_journal.len()
+    }
+
+    /// Allocated capacity of the reusable flat undo journal buffer.
+    #[must_use]
+    pub fn undo_journal_capacity(&self) -> usize {
+        self.undo_journal.capacity()
+    }
+
+    /// Enables or disables retaining the most recently committed [`BlockWriteSet`] so
+    /// callers (such as Layer 4 SHiP delta reporters) can inspect per-block mutations
+    /// without zero-cost fast-path overhead when disabled (`false` by default).
+    pub fn set_capture_last_write_set(&mut self, enabled: bool) {
+        self.capture_last_write_set = enabled;
+        if !enabled {
+            self.last_write_set = None;
+        }
+    }
+
+    /// Takes the most recently committed [`BlockWriteSet`] captured when
+    /// [`Self::set_capture_last_write_set`] is enabled.
+    pub fn take_last_write_set(&mut self) -> Option<BlockWriteSet> {
+        self.last_write_set.take()
+    }
+
+    /// Returns deterministic `(table, key, pre_block_value, post_block_value)` diffs for
+    /// all currently dirty chainbase table keys in the active uncommitted block (before
+    /// [`Self::commit_reversible_block_with_sink`]), skipping no-op mutations (`pre == post`).
+    ///
+    /// Zero overhead when not called; provides exact pre-block values for Spring SHiP
+    /// `include_delta` filters and `present = false` deleted row serialization.
+    #[allow(clippy::type_complexity)]
+    pub fn uncommitted_table_diffs(
+        &self,
+    ) -> Result<Vec<(ChainbaseTable, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)>, StateError> {
+        let mut diffs = Vec::with_capacity(self.dirty_entries.len());
+        for entry in &self.dirty_entries {
+            let Some(table) = entry.slot.as_chainbase_table() else {
+                continue;
+            };
+            let pre_val = match &entry.prev_at_start {
+                Some(ov) => ov.value.clone(),
+                None => self.backend.get(entry.slot, &entry.key)?,
+            };
+            let post_val = match self.live_overlay[entry.slot as usize].get(&entry.key) {
+                Some(ov) => ov.value.clone(),
+                None => self.backend.get(entry.slot, &entry.key)?,
+            };
+            if pre_val == post_val {
+                continue;
+            }
+            diffs.push((table, entry.key.clone(), pre_val, post_val));
+        }
+        diffs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(diffs)
     }
 
     /// Returns the [`UndoLevel`] of the innermost active undo session, if any.
     #[must_use]
     pub fn active_undo_level(&self) -> Option<UndoLevel> {
-        self.undo_stack.last().map(|f| f.level)
+        self.undo_frames.last().map(|f| f.level)
     }
 
     /// Opens a block execution handle that starts an outer [`UndoLevel::Block`] session
     /// and rolls back automatically on drop unless [`BlockSession::commit_block`] is called.
     pub fn open_block_session(&mut self) -> Result<BlockSession<'_, B>, StateError> {
-        if !self.undo_stack.is_empty() {
+        if !self.undo_frames.is_empty() {
             return Err(StateError::InvalidOperation(format!(
                 "cannot open BlockSession while {} undo session(s) are already open",
-                self.undo_stack.len()
+                self.undo_frames.len()
             )));
         }
         self.start_session(UndoLevel::Block);
@@ -208,32 +295,38 @@ impl<B: FinalizedBackend> ChainState<B> {
         })
     }
 
-    /// Pushes a new nested undo session frame (`Block`, `ScheduledTx`, or `Transaction`).
+    /// Pushes a new nested undo session watermark (`Block`, `ScheduledTx`, or `Transaction`)
+    /// onto the flat reusable undo journal with zero heap allocation in the common case.
     pub fn start_session(&mut self, level: UndoLevel) -> usize {
-        self.undo_stack.push(UndoFrame {
+        self.undo_frames.push(UndoFrameMark {
             level,
-            records: Vec::new(),
+            journal_start: self.undo_journal.len(),
+            dirty_start: self.dirty_entries.len(),
         });
-        self.undo_stack.len()
+        self.undo_frames.len()
     }
 
-    /// Squashes the top undo session into its parent session (or uncommitted block staging at depth 1).
+    /// Squashes the top undo session into its parent session (or uncommitted block staging at depth 1)
+    /// in `O(1)` time without moving records or freeing journal capacity.
     pub fn squash_session(&mut self) -> Result<(), StateError> {
-        let Some(mut top) = self.undo_stack.pop() else {
+        let Some(_mark) = self.undo_frames.pop() else {
             return Err(StateError::NoActiveUndoSession);
         };
-        if let Some(parent) = self.undo_stack.last_mut() {
-            parent.records.append(&mut top.records);
+        if self.undo_frames.is_empty() {
+            // Outermost block session squashed into uncommitted block staging; clear journal
+            // while retaining its backing heap capacity for the next block.
+            self.undo_journal.clear();
         }
         Ok(())
     }
 
-    /// Rolls back all mutations recorded in the top undo session in exact reverse order.
+    /// Rolls back all mutations recorded in the top undo session in exact reverse order,
+    /// retaining backing journal and dirty-buffer capacity for subsequent sessions.
     pub fn undo_session(&mut self) -> Result<(), StateError> {
-        let Some(top) = self.undo_stack.pop() else {
+        let Some(mark) = self.undo_frames.pop() else {
             return Err(StateError::NoActiveUndoSession);
         };
-        for rec in top.records.into_iter().rev() {
+        for rec in self.undo_journal.drain(mark.journal_start..).rev() {
             let map = &mut self.live_overlay[rec.slot as usize];
             match rec.prev_overlay {
                 Some(prev) => {
@@ -244,16 +337,60 @@ impl<B: FinalizedBackend> ChainState<B> {
                 }
             }
         }
-        if self.undo_stack.is_empty() {
+        for dirty in self.dirty_entries.drain(mark.dirty_start..) {
+            let slot_idx = dirty.slot as usize;
+            let idx_map = &mut self.dirty_index[slot_idx];
+            idx_map.remove(&dirty.key);
+            if idx_map.is_empty() {
+                self.dirty_slot_mask &= !(1u64 << slot_idx);
+            }
+        }
+        if self.undo_frames.is_empty() {
             self.prune_clean_dirty_entries();
         }
         Ok(())
     }
 
     fn prune_clean_dirty_entries(&mut self) {
-        self.uncommitted_dirty.retain(|(slot, key), prev_at_start| {
-            self.live_overlay[*slot as usize].get(key) != prev_at_start.as_ref()
-        });
+        if self.dirty_entries.is_empty() {
+            return;
+        }
+        let mut write_idx = 0usize;
+        for read_idx in 0..self.dirty_entries.len() {
+            let is_dirty = {
+                let entry = &self.dirty_entries[read_idx];
+                self.live_overlay[entry.slot as usize].get(&entry.key)
+                    != entry.prev_at_start.as_ref()
+            };
+            if is_dirty {
+                if write_idx != read_idx {
+                    self.dirty_entries.swap(write_idx, read_idx);
+                    let moved = &self.dirty_entries[write_idx];
+                    self.dirty_index[moved.slot as usize].insert(moved.key.clone(), write_idx);
+                }
+                write_idx += 1;
+            } else {
+                let removed = &self.dirty_entries[read_idx];
+                let slot_idx = removed.slot as usize;
+                let idx_map = &mut self.dirty_index[slot_idx];
+                idx_map.remove(&removed.key);
+                if idx_map.is_empty() {
+                    self.dirty_slot_mask &= !(1u64 << slot_idx);
+                }
+            }
+        }
+        self.dirty_entries.truncate(write_idx);
+    }
+
+    fn clear_dirty_tracking(&mut self) {
+        let mut mask = self.dirty_slot_mask;
+        while mask != 0 {
+            let slot_idx = mask.trailing_zeros() as usize;
+            self.dirty_index[slot_idx].clear();
+            mask &= mask - 1;
+        }
+        self.dirty_slot_mask = 0;
+        self.dirty_entries.clear();
     }
 
     /// Promotes all uncommitted squashed mutations from the current block into
@@ -274,19 +411,38 @@ impl<B: FinalizedBackend> ChainState<B> {
         block_id: Checksum256,
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<BlockWriteSet, StateError> {
-        if !self.undo_stack.is_empty() {
+        if !self.undo_frames.is_empty() {
             return Err(StateError::InvalidOperation(format!(
                 "cannot commit reversible block {block_num} with {} open undo session(s)",
-                self.undo_stack.len()
+                self.undo_frames.len()
             )));
         }
 
-        let dirty = std::mem::take(&mut self.uncommitted_dirty);
-        let mut forward_ops = Vec::with_capacity(dirty.len());
-        let mut reverse_ops = Vec::with_capacity(dirty.len());
-        let mut mutations = Vec::new();
+        // Clear dirty-index lookup maps while retaining hash table capacity for the next block.
+        let mut mask = self.dirty_slot_mask;
+        while mask != 0 {
+            let slot_idx = mask.trailing_zeros() as usize;
+            self.dirty_index[slot_idx].clear();
+            mask &= mask - 1;
+        }
+        self.dirty_slot_mask = 0;
 
-        for ((slot, key), prev_at_start) in dirty {
+        // Sort unique dirty entries in place by canonical `(slot, key)` so `forward_ops`,
+        // `reverse_ops`, and `BlockWriteSet::mutations` are 100% deterministic.
+        self.dirty_entries
+            .sort_unstable_by(|a, b| a.slot.cmp(&b.slot).then_with(|| a.key.cmp(&b.key)));
+
+        let dirty_len = self.dirty_entries.len();
+        let mut forward_ops = Vec::with_capacity(dirty_len);
+        let mut reverse_ops = Vec::with_capacity(dirty_len);
+        let mut mutations = Vec::with_capacity(dirty_len);
+
+        for DirtyEntry {
+            slot,
+            key,
+            prev_at_start,
+        } in self.dirty_entries.drain(..)
+        {
             let cur_opt = self.live_overlay[slot as usize].get_mut(&key);
             if cur_opt.as_deref() == prev_at_start.as_ref() {
                 continue;
@@ -334,6 +490,8 @@ impl<B: FinalizedBackend> ChainState<B> {
             });
         }
 
+        self.undo_journal.clear();
+
         let rev_block = ReversibleBlock::new(block_num, block_id, forward_ops, reverse_ops);
         self.reversible.push_block(rev_block)?;
 
@@ -345,13 +503,16 @@ impl<B: FinalizedBackend> ChainState<B> {
         if let Some(delta_sink) = sink {
             delta_sink.on_block_deltas(&write_set)?;
         }
+        if self.capture_last_write_set {
+            self.last_write_set = Some(write_set.clone());
+        }
         Ok(write_set)
     }
 
     /// Pops and reverts the head reversible block (for Savanna / DPoS fork switches),
     /// returning `(popped_block_num, popped_block_id)` or `None` if no reversible blocks exist.
     pub fn pop_reversible_block(&mut self) -> Result<Option<(u32, Checksum256)>, StateError> {
-        if !self.undo_stack.is_empty() || !self.uncommitted_dirty.is_empty() {
+        if !self.undo_frames.is_empty() || !self.dirty_entries.is_empty() {
             return Err(StateError::InvalidOperation(
                 "cannot pop reversible block while uncommitted mutations or undo sessions are active"
                     .to_owned(),
@@ -469,13 +630,17 @@ impl<B: FinalizedBackend> ChainState<B> {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<(), StateError> {
-        let prev = self.live_overlay[slot as usize].insert(
-            key.clone(),
-            OverlayEntry {
-                value: Some(value),
-                modified_at_block: None,
-            },
-        );
+        let new_entry = OverlayEntry {
+            value: Some(value),
+            modified_at_block: None,
+        };
+        let map = &mut self.live_overlay[slot as usize];
+        let prev = if let Some(existing) = map.get_mut(&key) {
+            Some(std::mem::replace(existing, new_entry))
+        } else {
+            map.insert(key.clone(), new_entry);
+            None
+        };
         self.record_mutation(slot, key, prev);
         Ok(())
     }
@@ -487,24 +652,50 @@ impl<B: FinalizedBackend> ChainState<B> {
         if !existed {
             return Ok(false);
         }
-        let key_vec = key.to_vec();
-        let prev = self.live_overlay[slot as usize].insert(
-            key_vec.clone(),
-            OverlayEntry {
-                value: None,
-                modified_at_block: None,
-            },
-        );
+        let tombstone = OverlayEntry {
+            value: None,
+            modified_at_block: None,
+        };
+        let map = &mut self.live_overlay[slot as usize];
+        let (key_vec, prev) = if let Some(existing) = map.get_mut(key) {
+            (key.to_vec(), Some(std::mem::replace(existing, tombstone)))
+        } else {
+            let kv = key.to_vec();
+            map.insert(kv.clone(), tombstone);
+            (kv, None)
+        };
         self.record_mutation(slot, key_vec, prev);
         Ok(true)
     }
 
     fn record_mutation(&mut self, slot: StorageSlot, key: Vec<u8>, prev: Option<OverlayEntry>) {
-        self.uncommitted_dirty
-            .entry((slot, key.clone()))
-            .or_insert_with(|| prev.clone());
-        if let Some(frame) = self.undo_stack.last_mut() {
-            frame.records.push(UndoRecord {
+        let slot_idx = slot as usize;
+        if !self.dirty_index[slot_idx].contains_key(key.as_slice()) {
+            let entry_idx = self.dirty_entries.len();
+            self.dirty_index[slot_idx].insert(key.clone(), entry_idx);
+            self.dirty_slot_mask |= 1u64 << slot_idx;
+            if self.undo_frames.is_empty() {
+                self.dirty_entries.push(DirtyEntry {
+                    slot,
+                    key,
+                    prev_at_start: prev,
+                });
+            } else {
+                self.dirty_entries.push(DirtyEntry {
+                    slot,
+                    key: key.clone(),
+                    prev_at_start: prev.clone(),
+                });
+                self.undo_journal.push(UndoEntry {
+                    slot,
+                    key,
+                    prev_overlay: prev,
+                });
+            }
+            return;
+        }
+        if !self.undo_frames.is_empty() {
+            self.undo_journal.push(UndoEntry {
                 slot,
                 key,
                 prev_overlay: prev,
@@ -705,10 +896,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         for map in &mut self.live_overlay {
             map.clear();
         }
-        self.undo_stack.clear();
-        self.uncommitted_dirty.clear();
+        self.undo_frames.clear();
+        self.undo_journal.clear();
+        self.clear_dirty_tracking();
         self.reversible.clear()?;
         self.committed_lib = 0;
+        self.last_write_set = None;
         Ok(())
     }
 
@@ -1094,6 +1287,52 @@ impl<B: FinalizedBackend> ChainState<B> {
         )
     }
 
+    /// Returns `true` if `permission_object` `(owner, name)` exists, regardless of key variants
+    /// (supports core `K1`/`R1`/`WebAuthn` as well as Alcor fork `EM`/`ED` keys).
+    pub fn has_permission(&self, owner: u64, name: u64) -> Result<bool, StateError> {
+        let key = encode_permission_key(owner, name);
+        Ok(self.get_slot(StorageSlot::Permission, &key)?.is_some())
+    }
+
+    /// Reads raw `fc::raw` `permission_object` bytes for `(owner, name)` with `last_used`
+    /// (bytes `32..40`) synchronized from `permission_usage_object`. Supports all core and
+    /// fork (`EM`/`ED`) authority key types.
+    pub fn get_permission_raw(&self, owner: u64, name: u64) -> Result<Option<Vec<u8>>, StateError> {
+        let key = encode_permission_key(owner, name);
+        let Some(mut raw) = self.get_slot(StorageSlot::Permission, &key)? else {
+            return Ok(None);
+        };
+        if raw.len() < 40 {
+            return Err(StateError::InvalidOperation(
+                "corrupt permission_object payload (< 40 bytes)".to_owned(),
+            ));
+        }
+        if let Some(usage) = self.get_permission_usage(owner, name)? {
+            raw[32..40].copy_from_slice(&usage.last_used.to_le_bytes());
+        }
+        Ok(Some(raw))
+    }
+
+    /// Upserts raw `fc::raw` `permission_object` bytes (supporting core + `EM`/`ED` keys)
+    /// and synchronizes its paired `permission_usage_object`.
+    pub fn put_permission_raw(
+        &mut self,
+        owner: u64,
+        name: u64,
+        last_used: i64,
+        mut raw: Vec<u8>,
+    ) -> Result<(), StateError> {
+        if raw.len() < 40 {
+            return Err(StateError::InvalidOperation(
+                "corrupt permission_object payload (< 40 bytes)".to_owned(),
+            ));
+        }
+        raw[32..40].copy_from_slice(&last_used.to_le_bytes());
+        let key = encode_permission_key(owner, name);
+        self.put_slot(StorageSlot::Permission, key.to_vec(), raw)?;
+        self.put_permission_usage(owner, name, last_used)
+    }
+
     /// Reads `permission_object` by `(owner, name)`, merging current `last_used` from
     /// `permission_usage_object`.
     pub fn get_permission(
@@ -1330,6 +1569,21 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// Reads raw `fc::raw` bytes of non-chainbase v8 `eosio::chain::block_state`.
     pub fn get_block_state_raw(&self) -> Result<Option<Vec<u8>>, StateError> {
         self.get_slot(StorageSlot::BlockState, &SINGLETON_KEY)
+    }
+
+    /// Persists raw `fc::raw` bytes of non-chainbase v8 `eosio::chain::block_state` directly
+    /// to the finalized backend (clearing any stale overlay entry) without creating an
+    /// uncommitted block write set.
+    pub fn set_block_state_raw(&mut self, bytes: Vec<u8>) -> Result<(), StateError> {
+        self.live_overlay[StorageSlot::BlockState as usize].remove(&SINGLETON_KEY[..]);
+        self.backend.apply_batch(
+            &[StorageWriteOp::Put {
+                slot: StorageSlot::BlockState,
+                key: SINGLETON_KEY.to_vec(),
+                value: bytes,
+            }],
+            None,
+        )
     }
 
     /// Writes non-chainbase v8 `eosio::chain::block_state` (`BlockStateDataV8`).
@@ -3190,4 +3444,133 @@ fn decode_idx_long_double_sec(
     let pk = u64::from_be_bytes(k[40..48].try_into().expect("8 bytes"));
     let raw_bits: [u8; 16] = v[0..16].try_into().expect("16 bytes");
     Ok(Some((pk, Float128Key::from_bytes(raw_bits)?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_undo_journal_reuses_capacity_across_transactions() {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let initial_cap = state.undo_journal_capacity();
+        assert!(initial_cap >= INITIAL_UNDO_JOURNAL_CAP);
+        assert_eq!(state.undo_journal_len(), 0);
+
+        for blk_num in 1u32..=10 {
+            let mut blk = state.open_block_session().unwrap();
+            for tx_idx in 0u64..15 {
+                let mut tx = blk.begin_undo_session(UndoLevel::Transaction).unwrap();
+                tx.put(
+                    ChainbaseTable::Account,
+                    &encode_u64_key(tx_idx + 1),
+                    &blk_num.to_le_bytes(),
+                )
+                .unwrap();
+                if tx_idx % 3 == 0 {
+                    tx.undo().unwrap();
+                } else {
+                    tx.squash().unwrap();
+                }
+            }
+            blk.commit_block(blk_num, Checksum256::from([blk_num as u8; 32]))
+                .unwrap();
+            assert_eq!(state.undo_journal_len(), 0);
+            assert_eq!(state.undo_journal_capacity(), initial_cap);
+        }
+    }
+
+    #[test]
+    fn uncommitted_table_diffs_resolves_pre_post_and_skips_noops() {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+
+        // Seed block 1 with two accounts (k1=1, k2=2) and finalize into backend.
+        {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(ChainbaseTable::Account, &encode_u64_key(1), b"old_1")
+                .unwrap();
+            blk.put(ChainbaseTable::Account, &encode_u64_key(2), b"old_2")
+                .unwrap();
+            blk.put(ChainbaseTable::Account, &encode_u64_key(5), b"same_5")
+                .unwrap();
+            blk.commit_block(1, Checksum256::from([1u8; 32])).unwrap();
+        }
+        state.commit_irreversible(1).unwrap();
+
+        // Block 2: update k1, delete k2, insert k3, insert+delete k4 (no-op),
+        // update+revert k5 to identical bytes (no-op).
+        let mut blk = state.open_block_session().unwrap();
+        blk.put(ChainbaseTable::Account, &encode_u64_key(1), b"new_1")
+            .unwrap();
+        blk.delete(ChainbaseTable::Account, &encode_u64_key(2))
+            .unwrap();
+        blk.put(ChainbaseTable::Account, &encode_u64_key(3), b"ins_3")
+            .unwrap();
+        blk.put(ChainbaseTable::Account, &encode_u64_key(4), b"tmp_4")
+            .unwrap();
+        blk.delete(ChainbaseTable::Account, &encode_u64_key(4))
+            .unwrap();
+        blk.put(ChainbaseTable::Account, &encode_u64_key(5), b"chg_5")
+            .unwrap();
+        blk.put(ChainbaseTable::Account, &encode_u64_key(5), b"same_5")
+            .unwrap();
+
+        let diffs = blk.uncommitted_table_diffs().unwrap();
+        assert_eq!(
+            diffs,
+            vec![
+                (
+                    ChainbaseTable::Account,
+                    encode_u64_key(1).to_vec(),
+                    Some(b"old_1".to_vec()),
+                    Some(b"new_1".to_vec()),
+                ),
+                (
+                    ChainbaseTable::Account,
+                    encode_u64_key(2).to_vec(),
+                    Some(b"old_2".to_vec()),
+                    None,
+                ),
+                (
+                    ChainbaseTable::Account,
+                    encode_u64_key(3).to_vec(),
+                    None,
+                    Some(b"ins_3".to_vec()),
+                ),
+            ]
+        );
+        blk.commit_block(2, Checksum256::from([2u8; 32])).unwrap();
+    }
+
+    #[test]
+    fn set_block_state_raw_and_capture_last_write_set_work_cleanly() {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        state.set_capture_last_write_set(true);
+        assert!(state.take_last_write_set().is_none());
+
+        {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(ChainbaseTable::Account, &encode_u64_key(7), b"alice")
+                .unwrap();
+            blk.commit_block(10, Checksum256::from([10u8; 32])).unwrap();
+        }
+        let ws = state
+            .take_last_write_set()
+            .expect("captured write set on commit");
+        assert_eq!(ws.block_num, 10);
+        assert_eq!(ws.mutations.len(), 1);
+        assert!(state.take_last_write_set().is_none());
+
+        state.set_block_state_raw(vec![0xAA, 0xBB, 0xCC]).unwrap();
+        assert_eq!(
+            state.get_block_state_raw().unwrap(),
+            Some(vec![0xAA, 0xBB, 0xCC])
+        );
+        // Must not dirty uncommitted tracking or block fork rollback!
+        assert!(state.uncommitted_table_diffs().unwrap().is_empty());
+        assert_eq!(
+            state.pop_reversible_block().unwrap(),
+            Some((10, Checksum256::from([10u8; 32])))
+        );
+    }
 }

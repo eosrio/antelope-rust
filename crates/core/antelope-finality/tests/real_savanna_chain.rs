@@ -179,6 +179,8 @@ fn real_live_blocks_reject_tampered_bls_qc_producer_sig_and_wrong_timing() {
         WireSignature::K1(bytes) => bytes[32] ^= 0x01,
         WireSignature::R1(bytes) => bytes[32] ^= 0x01,
         WireSignature::WebAuthn(wa) => wa.compact_signature[32] ^= 0x01,
+        WireSignature::Em(bytes) => bytes[32] ^= 0x01,
+        WireSignature::Ed(bytes) => bytes[32] ^= 0x01,
     }
     assert!(matches!(
         state.apply_block_header(&tampered_sbh, &block_exts, &TimingSpec::ANTELOPE_500MS),

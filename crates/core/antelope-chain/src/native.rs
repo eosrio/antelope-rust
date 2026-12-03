@@ -4,28 +4,30 @@
 //! and `act.account == eosio` **before** any deployed `eosio` system-contract WASM runs
 //! (with `setcode` skipping WASM unless `FORWARD_SETCODE` is activated).
 
-use antelope_crypto::sha256;
+use antelope_crypto::{sha256, validate_ed_public_key, validate_em_public_key};
 use antelope_primitives::{
-    Action, Checksum256, CodecError, FcDecode, FcReader, Name, PermissionLevel,
+    Action, ChainSpec, Checksum256, CodecError, FcDecode, FcReader, Name, PermissionLevel,
+    WirePublicKey,
 };
 use antelope_state::backend::FinalizedBackend;
 use antelope_state::keys::{encode_permission_key, encode_permission_link_key};
 use antelope_state::ram::{
-    BILLABLE_SIZE_PERMISSION, BILLABLE_SIZE_PERMISSION_LINK, newaccount_ram_delta,
-    permission_billable_size, setabi_ram_delta, setcode_ram_delta,
+    BILLABLE_SIZE_PERMISSION, BILLABLE_SIZE_PERMISSION_LINK, setabi_ram_delta, setcode_ram_delta,
 };
 use antelope_state::state::ChainState;
 use antelope_state::tables::StorageSlot;
 use antelope_state::types::{
-    AccountMetadataRow, AccountRow, CodeRow, PermissionLinkRow, PermissionRow, ResourceLimitsRow,
+    AccountMetadataRow, AccountRow, CodeRow, PermissionLinkRow, ResourceLimitsRow,
     ResourceUsageRow, UsageAccumulator,
 };
 
-use crate::authority::{Authority, well_known_name};
+use crate::authority::{Authority, validate_authority_key_types_for_spec, well_known_name};
 use crate::controller::ChainError;
 use crate::features::{FeatureSet, ProtocolFeature};
 use crate::state_adapter::{
-    ACCOUNT_FLAG_PRIVILEGED, chain_authority_to_state, is_account_privileged,
+    ACCOUNT_FLAG_PRIVILEGED, ChainPermissionRow, chain_newaccount_ram_delta,
+    chain_permission_billable_size, get_chain_permission, is_account_privileged,
+    put_chain_permission,
 };
 
 /// Callback validating non-empty contract WASM bytecode during `eosio::setcode`.
@@ -171,12 +173,12 @@ fn validate_authority_precondition<B: FinalizedBackend>(
         {
             continue;
         }
-        if state
-            .get_permission(
-                a.permission.actor.as_u64(),
-                a.permission.permission.as_u64(),
-            )?
-            .is_none()
+        if get_chain_permission(
+            state,
+            a.permission.actor.as_u64(),
+            a.permission.permission.as_u64(),
+        )?
+        .is_none()
         {
             return Err(ChainError::ValidationFailed {
                 block_num,
@@ -196,6 +198,68 @@ pub fn dispatch_native_action<B: FinalizedBackend>(
     receiver: Name,
     act: &Action,
 ) -> Result<NativeDispatchOutcome, ChainError> {
+    dispatch_native_action_inner(ctx, None, receiver, act)
+}
+
+/// Dispatches native `eosio` system contract actions while strictly enforcing
+/// `spec.extensions.key_types` on `newaccount` / `updateauth` authorities.
+pub fn dispatch_native_action_for_spec<B: FinalizedBackend>(
+    ctx: &mut NativeActionCtx<'_, B>,
+    spec: &ChainSpec,
+    receiver: Name,
+    act: &Action,
+) -> Result<NativeDispatchOutcome, ChainError> {
+    dispatch_native_action_inner(ctx, Some(spec), receiver, act)
+}
+
+fn validate_authority_keys_policy(
+    auth: &Authority,
+    spec: Option<&ChainSpec>,
+    features: &FeatureSet,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    if let Some(chain_spec) = spec {
+        return validate_authority_key_types_for_spec(auth, chain_spec, block_num);
+    }
+    let allow_em_ed = features.has_custom_feature("em_ed_keys");
+    for kw in &auth.keys {
+        match &kw.key {
+            WirePublicKey::Em(bytes) => {
+                if !allow_em_ed {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: "EM key type is not enabled".into(),
+                    });
+                }
+                validate_em_public_key(bytes).map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("invalid EM public key: {e}"),
+                })?;
+            }
+            WirePublicKey::Ed(bytes) => {
+                if !allow_em_ed {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: "ED key type is not enabled".into(),
+                    });
+                }
+                validate_ed_public_key(bytes).map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("invalid ED public key: {e}"),
+                })?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn dispatch_native_action_inner<B: FinalizedBackend>(
+    ctx: &mut NativeActionCtx<'_, B>,
+    spec: Option<&ChainSpec>,
+    receiver: Name,
+    act: &Action,
+) -> Result<NativeDispatchOutcome, ChainError> {
     let eosio = well_known_name("eosio");
     if receiver != eosio || act.account != eosio {
         return Ok(NativeDispatchOutcome::default());
@@ -203,7 +267,7 @@ pub fn dispatch_native_action<B: FinalizedBackend>(
 
     let action_name = act.name;
     if action_name == well_known_name("newaccount") {
-        let deltas = apply_newaccount(ctx, act)?;
+        let deltas = apply_newaccount(ctx, spec, act)?;
         Ok(NativeDispatchOutcome {
             handled: true,
             skip_wasm: false,
@@ -225,7 +289,7 @@ pub fn dispatch_native_action<B: FinalizedBackend>(
             ram_deltas: deltas,
         })
     } else if action_name == well_known_name("updateauth") {
-        let deltas = apply_updateauth(ctx, act)?;
+        let deltas = apply_updateauth(ctx, spec, act)?;
         Ok(NativeDispatchOutcome {
             handled: true,
             skip_wasm: false,
@@ -266,6 +330,7 @@ pub fn dispatch_native_action<B: FinalizedBackend>(
 
 fn apply_newaccount<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
+    spec: Option<&ChainSpec>,
     act: &Action,
 ) -> Result<Vec<(Name, i64)>, ChainError> {
     let mut r = FcReader::new(&act.data);
@@ -280,6 +345,8 @@ fn apply_newaccount<B: FinalizedBackend>(
     require_actor_auth(act, creator, ctx.block_num)?;
     validate_authority(&owner, ctx.block_num)?;
     validate_authority(&active, ctx.block_num)?;
+    validate_authority_keys_policy(&owner, spec, ctx.features, ctx.block_num)?;
+    validate_authority_keys_policy(&active, spec, ctx.features, ctx.block_num)?;
 
     let name_str = name.to_string();
     if name.is_empty() || name_str.len() > 12 {
@@ -323,27 +390,31 @@ fn apply_newaccount<B: FinalizedBackend>(
     validate_authority_precondition(ctx.state, &owner, ctx.block_num)?;
     validate_authority_precondition(ctx.state, &active, ctx.block_num)?;
 
-    let owner_state = chain_authority_to_state(&owner);
-    let active_state = chain_authority_to_state(&active);
     let owner_perm = well_known_name("owner").as_u64();
     let active_perm = well_known_name("active").as_u64();
 
-    ctx.state.put_permission(&PermissionRow {
-        parent: 0,
-        owner: name.as_u64(),
-        name: owner_perm,
-        last_updated: ctx.pending_block_time_us,
-        last_used: ctx.pending_block_time_us,
-        auth: owner_state.clone(),
-    })?;
-    ctx.state.put_permission(&PermissionRow {
-        parent: owner_perm,
-        owner: name.as_u64(),
-        name: active_perm,
-        last_updated: ctx.pending_block_time_us,
-        last_used: ctx.pending_block_time_us,
-        auth: active_state.clone(),
-    })?;
+    put_chain_permission(
+        ctx.state,
+        &ChainPermissionRow {
+            parent: 0,
+            owner: name.as_u64(),
+            name: owner_perm,
+            last_updated: ctx.pending_block_time_us,
+            last_used: ctx.pending_block_time_us,
+            auth: owner.clone(),
+        },
+    )?;
+    put_chain_permission(
+        ctx.state,
+        &ChainPermissionRow {
+            parent: owner_perm,
+            owner: name.as_u64(),
+            name: active_perm,
+            last_updated: ctx.pending_block_time_us,
+            last_used: ctx.pending_block_time_us,
+            auth: active.clone(),
+        },
+    )?;
     ctx.state.put_resource_limits(&ResourceLimitsRow {
         owner: name.as_u64(),
         net_weight: -1,
@@ -357,7 +428,7 @@ fn apply_newaccount<B: FinalizedBackend>(
         ram_usage: 0,
     })?;
 
-    let ram_delta = newaccount_ram_delta(&owner_state, &active_state);
+    let ram_delta = chain_newaccount_ram_delta(&owner, &active);
     Ok(vec![(name, ram_delta)])
 }
 
@@ -501,6 +572,7 @@ fn apply_setabi<B: FinalizedBackend>(
 
 fn apply_updateauth<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
+    spec: Option<&ChainSpec>,
     act: &Action,
 ) -> Result<Vec<(Name, i64)>, ChainError> {
     let mut r = FcReader::new(&act.data);
@@ -527,6 +599,7 @@ fn apply_updateauth<B: FinalizedBackend>(
         });
     }
     validate_authority(&auth, ctx.block_num)?;
+    validate_authority_keys_policy(&auth, spec, ctx.features, ctx.block_num)?;
 
     let owner = well_known_name("owner");
     let active = well_known_name("active");
@@ -566,11 +639,7 @@ fn apply_updateauth<B: FinalizedBackend>(
     let parent_raw = if permission == owner {
         0u64
     } else {
-        if ctx
-            .state
-            .get_permission(account.as_u64(), parent.as_u64())?
-            .is_none()
-        {
+        if get_chain_permission(ctx.state, account.as_u64(), parent.as_u64())?.is_none() {
             return Err(ChainError::ValidationFailed {
                 block_num: ctx.block_num,
                 reason: format!("parent permission {account}@{parent} does not exist"),
@@ -579,12 +648,10 @@ fn apply_updateauth<B: FinalizedBackend>(
         parent.as_u64()
     };
 
-    let state_auth = chain_authority_to_state(&auth);
-    let new_size = permission_billable_size(&state_auth) as i64;
+    let new_size = chain_permission_billable_size(&auth) as i64;
 
-    if let Some(mut existing) = ctx
-        .state
-        .get_permission(account.as_u64(), permission.as_u64())?
+    if let Some(mut existing) =
+        get_chain_permission(ctx.state, account.as_u64(), permission.as_u64())?
     {
         if existing.parent != parent_raw {
             return Err(ChainError::ValidationFailed {
@@ -592,20 +659,23 @@ fn apply_updateauth<B: FinalizedBackend>(
                 reason: "changing parent authority is not supported".into(),
             });
         }
-        let old_size = permission_billable_size(&existing.auth) as i64;
-        existing.auth = state_auth;
+        let old_size = chain_permission_billable_size(&existing.auth) as i64;
+        existing.auth = auth;
         existing.last_updated = ctx.pending_block_time_us;
-        ctx.state.put_permission(&existing)?;
+        put_chain_permission(ctx.state, &existing)?;
         Ok(vec![(account, new_size - old_size)])
     } else {
-        ctx.state.put_permission(&PermissionRow {
-            parent: parent_raw,
-            owner: account.as_u64(),
-            name: permission.as_u64(),
-            last_updated: ctx.pending_block_time_us,
-            last_used: ctx.pending_block_time_us,
-            auth: state_auth,
-        })?;
+        put_chain_permission(
+            ctx.state,
+            &ChainPermissionRow {
+                parent: parent_raw,
+                owner: account.as_u64(),
+                name: permission.as_u64(),
+                last_updated: ctx.pending_block_time_us,
+                last_used: ctx.pending_block_time_us,
+                auth,
+            },
+        )?;
         Ok(vec![(account, new_size)])
     }
 }
@@ -659,9 +729,7 @@ fn apply_deleteauth<B: FinalizedBackend>(
             .upper_bound_slot(StorageSlot::PermissionLink, &key)?;
     }
 
-    let existing = ctx
-        .state
-        .get_permission(account.as_u64(), permission.as_u64())?
+    let existing = get_chain_permission(ctx.state, account.as_u64(), permission.as_u64())?
         .ok_or_else(|| ChainError::ValidationFailed {
             block_num: ctx.block_num,
             reason: format!("permission {account}@{permission} not found"),
@@ -677,7 +745,7 @@ fn apply_deleteauth<B: FinalizedBackend>(
             break;
         }
         let child_name = u64::from_be_bytes(key[8..16].try_into().expect("8 bytes"));
-        if let Some(perm) = ctx.state.get_permission(account.as_u64(), child_name)?
+        if let Some(perm) = get_chain_permission(ctx.state, account.as_u64(), child_name)?
             && perm.parent == permission.as_u64()
         {
             return Err(ChainError::ValidationFailed {
@@ -691,7 +759,7 @@ fn apply_deleteauth<B: FinalizedBackend>(
         perm_entry = ctx.state.upper_bound_slot(StorageSlot::Permission, &key)?;
     }
 
-    let old_size = permission_billable_size(&existing.auth) as i64;
+    let old_size = chain_permission_billable_size(&existing.auth) as i64;
     ctx.state
         .delete_permission(account.as_u64(), permission.as_u64())?;
     debug_assert!(old_size >= BILLABLE_SIZE_PERMISSION as i64);
@@ -725,10 +793,7 @@ fn apply_linkauth<B: FinalizedBackend>(
         });
     }
     if requirement != well_known_name("eosio.any")
-        && ctx
-            .state
-            .get_permission(account.as_u64(), requirement.as_u64())?
-            .is_none()
+        && get_chain_permission(ctx.state, account.as_u64(), requirement.as_u64())?.is_none()
     {
         return Err(ChainError::ValidationFailed {
             block_num: ctx.block_num,
@@ -807,8 +872,10 @@ pub const fn is_privileged_flag(flags: u32) -> bool {
 mod tests {
     use antelope_primitives::{FcEncode, FcWriter, KeyWeight, WirePublicKey};
     use antelope_state::ReversibleLimits;
+    use antelope_state::types::PermissionRow;
 
     use super::*;
+    use crate::state_adapter::chain_authority_to_state;
 
     #[test]
     fn native_newaccount_updateauth_linkauth_unlinkauth_setcode_setabi_roundtrip() {

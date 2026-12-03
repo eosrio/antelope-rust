@@ -71,6 +71,21 @@ pub struct InternalExportNames {
     pub get_shrunk_page: Option<String>,
     /// Synthetic export for the mutable `i64` global holding logical linear memory byte length.
     pub mem_bytes_global: Option<String>,
+    /// Synthetic export for `() -> ()` resetting all mutable globals (contract globals,
+    /// spilled-parameter globals, Q7 call-depth globals, and memory-shrink globals) back to
+    /// their exact initial constant expressions before reusing an instance across `apply()` calls.
+    pub reset_globals: Option<String>,
+}
+
+/// Active linear-memory data segment in original application order, captured so engines
+/// that reuse linear memory across `apply()` calls can restore pristine initial bytes
+/// without re-instantiating the module.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct ActiveDataSegment {
+    /// Unsigned byte offset into linear memory 0 (MVP `i32.const` interpreted as `u32`).
+    pub offset: u32,
+    /// Raw initial segment bytes.
+    pub bytes: Vec<u8>,
 }
 
 /// Where rewritten SoftFloat helper functions live relative to the contract module.
@@ -134,6 +149,10 @@ pub struct RewrittenModule {
     pub may_shrink_memory: bool,
     /// Collision-free internal export names synthesized for engine runtime hooks.
     pub internal_exports: InternalExportNames,
+    /// `true` if the module declares a WebAssembly `start` function (`section 8`).
+    pub has_start: bool,
+    /// Active linear-memory data segments in original application order.
+    pub initial_data_segments: Vec<ActiveDataSegment>,
 }
 
 /// Frozen module rewriting trait transforming a [`ValidatedModule`] into an engine-neutral
@@ -208,7 +227,7 @@ impl ModuleRewriter for AntelopeModuleRewriter {
     }
 
     fn rewrite(&self, validated: &ValidatedModule) -> Result<RewrittenModule, FrontendError> {
-        let (wasm_bytes, internal_exports) =
+        let (wasm_bytes, internal_exports, has_start, initial_data_segments) =
             rewrite_mvp_bytes(&validated.raw_wasm, *self, validated.uses_memory_grow)?;
         Ok(RewrittenModule {
             profile: validated.profile,
@@ -218,6 +237,8 @@ impl ModuleRewriter for AntelopeModuleRewriter {
             call_depth_policy: self.call_depth_policy,
             may_shrink_memory: validated.uses_memory_grow,
             internal_exports,
+            has_start,
+            initial_data_segments,
         })
     }
 }
@@ -499,11 +520,13 @@ fn softfloat_wasm_sig(op: SoftFloatOp) -> (Vec<WasmValType>, Vec<WasmValType>) {
     }
 }
 
+type RewriteOutput = (Vec<u8>, InternalExportNames, bool, Vec<ActiveDataSegment>);
+
 fn rewrite_mvp_bytes(
     wasm: &[u8],
     options: AntelopeModuleRewriter,
     uses_memory_grow: bool,
-) -> Result<(Vec<u8>, InternalExportNames), FrontendError> {
+) -> Result<RewriteOutput, FrontendError> {
     let orig = decode_mvp_module_unchecked_host(wasm)?;
     let lib = if options.placement == SoftFloatPlacement::InModulePureWasm {
         Some(SoftFloatWasmLib::global()?)
@@ -724,6 +747,7 @@ fn rewrite_mvp_bytes(
         let set_fn = next_def_func;
         next_def_func += 1;
         let get_fn = next_def_func;
+        next_def_func += 1;
         Some((
             MemRewritePlan {
                 grow_import_fn: grow_fn,
@@ -740,6 +764,19 @@ fn rewrite_mvp_bytes(
     } else {
         None
     };
+
+    // Synthesize `reset_globals() -> ()` whenever ANY mutable global exists (contract globals,
+    // Fork #10 spill globals, Q7 depth globals, or memory-shrink globals) so engines reusing
+    // instances across `apply()` calls can reset every mutable global in one zero-alloc call.
+    let reset_globals_spec = if globals.iter().any(|g| g.mutable) {
+        let reset_ty = type_pool.intern(vec![], vec![]);
+        let reset_fn = next_def_func;
+        next_def_func += 1;
+        Some((reset_fn, reset_ty))
+    } else {
+        None
+    };
+    let _ = next_def_func;
 
     // Assemble imports, function types, exports, elements, data, and rewritten bodies.
     let mut new_imports = orig.imports.clone();
@@ -760,6 +797,9 @@ fn rewrite_mvp_bytes(
         new_func_types.push(*chk_ty);
         new_func_types.push(*set_ty);
         new_func_types.push(*get_ty);
+    }
+    if let Some((_, reset_ty)) = reset_globals_spec {
+        new_func_types.push(reset_ty);
     }
 
     // Remap contract exports + synthesize guaranteed collision-free internal exports (Fork #5).
@@ -837,7 +877,28 @@ fn rewrite_mvp_bytes(
         internal_exports.mem_bytes_global = Some(glob_name);
     }
 
+    if let Some((reset_fn, _)) = reset_globals_spec {
+        let reset_name =
+            allocate_fresh_export(&mut taken_exports, "__antelope_internal_reset_globals");
+        new_exports.push(MvpExport {
+            name: reset_name.clone(),
+            kind: MvpExportKind::Func,
+            index: reset_fn,
+        });
+        internal_exports.reset_globals = Some(reset_name);
+    }
+
+    let has_start = orig.start.is_some();
     let new_start = orig.start.map(remap_func);
+
+    let initial_data_segments: Vec<ActiveDataSegment> = orig
+        .data
+        .iter()
+        .map(|seg| ActiveDataSegment {
+            offset: seg.offset as u32,
+            bytes: seg.bytes.clone(),
+        })
+        .collect();
 
     let new_elements = orig
         .elements
@@ -975,6 +1036,30 @@ fn rewrite_mvp_bytes(
         let _ = mp.initial_mem_bytes;
     }
 
+    // Append `reset_globals() -> ()` helper body (exempt from Q7 depth counting).
+    if reset_globals_spec.is_some() {
+        let mut instrs = Vec::with_capacity(globals.len() * 2 + 1);
+        for (idx, g) in globals.iter().enumerate() {
+            if !g.mutable {
+                continue;
+            }
+            match g.init {
+                MvpConstExpr::I32(v) => instrs.push(MvpInstr::I32Const(v)),
+                MvpConstExpr::I64(v) => instrs.push(MvpInstr::I64Const(v)),
+                MvpConstExpr::F32(bits) => instrs.push(MvpInstr::F32Const(bits)),
+                MvpConstExpr::F64(bits) => instrs.push(MvpInstr::F64Const(bits)),
+            }
+            instrs.push(MvpInstr::GlobalSet(idx as u32));
+        }
+        instrs.push(MvpInstr::End);
+        new_bodies.push(MvpFuncBody {
+            local_runs: Vec::new(),
+            instructions: instrs,
+        });
+    }
+
+    debug_assert_eq!(new_func_types.len(), new_bodies.len());
+
     let rewritten_mod = MvpModule {
         types: type_pool.types,
         imports: new_imports,
@@ -989,7 +1074,12 @@ fn rewrite_mvp_bytes(
         data: new_data,
     };
 
-    Ok((encode_mvp_module(&rewritten_mod), internal_exports))
+    Ok((
+        encode_mvp_module(&rewritten_mod),
+        internal_exports,
+        has_start,
+        initial_data_segments,
+    ))
 }
 
 const fn zero_const_expr(ty: WasmValType) -> MvpConstExpr {

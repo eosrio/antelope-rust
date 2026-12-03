@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::block::{BlockHeader, Extension, SignedBlockHeader, WireSignature};
-use crate::codec::{CodecError, FcBytes, FcDecode, FcEncode, FcReader, FcWriter, VarUint32};
+use crate::codec::{
+    CodecError, FcBytes, FcDecode, FcEncode, FcReader, FcSha256Writer, FcWriter, VarUint32,
+    varuint32_encoded_len,
+};
 use crate::{BlockSlot, Checksum256, Name};
 
 /// Maximum decompressed byte length for zlib `packed_transaction` payloads
@@ -38,6 +41,14 @@ pub struct PermissionLevel {
     pub actor: Name,
     /// Permission name (e.g. `active`, `owner`, `eosio.code`).
     pub permission: Name,
+}
+
+impl PermissionLevel {
+    #[inline]
+    fn write_to_sha256(&self, w: &mut FcSha256Writer) {
+        w.write_name(self.actor);
+        w.write_name(self.permission);
+    }
 }
 
 impl FcEncode for PermissionLevel {
@@ -70,27 +81,53 @@ pub struct Action {
 }
 
 impl Action {
+    /// Streams canonical `fc::raw` bytes of this action into [`FcSha256Writer`] without allocating.
+    pub fn write_to_sha256(&self, w: &mut FcSha256Writer) -> Result<(), CodecError> {
+        w.write_name(self.account);
+        w.write_name(self.name);
+        let auth_len =
+            u32::try_from(self.authorization.len()).map_err(|_| CodecError::ArrayTooLarge {
+                len: self.authorization.len(),
+            })?;
+        w.write_varuint32(auth_len);
+        for perm in &self.authorization {
+            perm.write_to_sha256(w);
+        }
+        w.write_bytes(&self.data)
+    }
+
     /// Computes the pre-`ACTION_RETURN_VALUE` legacy action digest `SHA-256(fc::raw::pack(self))`
-    /// (`apply_context.cpp:139`).
+    /// (`apply_context.cpp:139`) using zero-allocation streaming SHA-256.
     pub fn digest_legacy(&self) -> Result<Checksum256, CodecError> {
-        Ok(sha256_bytes(&self.to_fc_bytes()?))
+        let mut w = FcSha256Writer::new();
+        self.write_to_sha256(&mut w)?;
+        Ok(w.finalize())
     }
 
     /// Computes the post-`ACTION_RETURN_VALUE` action digest matching Spring
     /// `generate_action_digest(act, action_output)` (`action.hpp:98-101`):
     ///
     /// `SHA-256(SHA-256(fc::raw::pack(account, name, authorization)) || SHA-256(fc::raw::pack(data) || fc::raw::pack(return_value)))`.
+    ///
+    /// Streams directly into [`FcSha256Writer`] with zero intermediate heap allocations.
     pub fn digest(&self, return_value: &[u8]) -> Result<Checksum256, CodecError> {
-        let mut base_w = FcWriter::new();
-        self.account.fc_encode(&mut base_w)?;
-        self.name.fc_encode(&mut base_w)?;
-        self.authorization.fc_encode(&mut base_w)?;
-        let base_hash = sha256_bytes(&base_w.into_bytes());
+        let mut base_w = FcSha256Writer::new();
+        base_w.write_name(self.account);
+        base_w.write_name(self.name);
+        let auth_len =
+            u32::try_from(self.authorization.len()).map_err(|_| CodecError::ArrayTooLarge {
+                len: self.authorization.len(),
+            })?;
+        base_w.write_varuint32(auth_len);
+        for perm in &self.authorization {
+            perm.write_to_sha256(&mut base_w);
+        }
+        let base_hash = base_w.finalize();
 
-        let mut payload_w = FcWriter::new();
+        let mut payload_w = FcSha256Writer::new();
         payload_w.write_bytes(&self.data)?;
         payload_w.write_bytes(return_value)?;
-        let payload_hash = sha256_bytes(&payload_w.into_bytes());
+        let payload_hash = payload_w.finalize();
 
         Ok(sha256_concat(&base_hash, &payload_hash))
     }
@@ -139,39 +176,64 @@ pub struct ActionReceipt {
 impl ActionReceipt {
     /// Computes the Savanna IBC witness hash (`action_trace::savanna_witness_hash`, `trace.hpp:50-61`):
     /// `SHA-256(fc::raw::pack(global_sequence, auth_sequence, code_sequence, abi_sequence))`.
+    ///
+    /// Streams directly into [`FcSha256Writer`] with zero heap allocations.
     pub fn savanna_witness_hash(&self) -> Result<Checksum256, CodecError> {
-        let mut w = FcWriter::new();
-        self.global_sequence.fc_encode(&mut w)?;
-        encode_auth_sequence(&self.auth_sequence, &mut w)?;
-        self.code_sequence.fc_encode(&mut w)?;
-        self.abi_sequence.fc_encode(&mut w)?;
-        Ok(sha256_bytes(&w.into_bytes()))
+        let mut w = FcSha256Writer::new();
+        w.write_u64(self.global_sequence);
+        stream_auth_sequence(&self.auth_sequence, &mut w)?;
+        w.write_varuint32(self.code_sequence.0);
+        w.write_varuint32(self.abi_sequence.0);
+        Ok(w.finalize())
     }
 
     /// Computes the Savanna action-receipt leaf digest (`action_trace::digest_savanna`, `trace.hpp:63-76`)
     /// hashed into Savanna's per-block `action_mroot`:
     /// `SHA-256(fc::raw::pack(receiver, recv_sequence, act_account, act_name, act_digest, savanna_witness_hash()))`.
+    ///
+    /// Streams directly into [`FcSha256Writer`] with zero heap allocations.
     pub fn digest_savanna(
         &self,
         act_account: Name,
         act_name: Name,
     ) -> Result<Checksum256, CodecError> {
         let witness = self.savanna_witness_hash()?;
-        let mut w = FcWriter::new();
-        self.receiver.fc_encode(&mut w)?;
-        self.recv_sequence.fc_encode(&mut w)?;
-        act_account.fc_encode(&mut w)?;
-        act_name.fc_encode(&mut w)?;
-        self.act_digest.fc_encode(&mut w)?;
-        witness.fc_encode(&mut w)?;
-        Ok(sha256_bytes(&w.into_bytes()))
+        let mut w = FcSha256Writer::new();
+        w.write_name(self.receiver);
+        w.write_u64(self.recv_sequence);
+        w.write_name(act_account);
+        w.write_name(act_name);
+        w.write_checksum(&self.act_digest);
+        w.write_checksum(&witness);
+        Ok(w.finalize())
     }
 
     /// Computes the Legacy DPoS action-receipt leaf digest (`action_trace::digest_legacy`, `trace.hpp:78-91`):
-    /// `SHA-256(fc::raw::pack(self))`.
+    /// `SHA-256(fc::raw::pack(self))` using zero-allocation streaming SHA-256.
     pub fn digest_legacy(&self) -> Result<Checksum256, CodecError> {
-        Ok(sha256_bytes(&self.to_fc_bytes()?))
+        let mut w = FcSha256Writer::new();
+        w.write_name(self.receiver);
+        w.write_checksum(&self.act_digest);
+        w.write_u64(self.global_sequence);
+        w.write_u64(self.recv_sequence);
+        stream_auth_sequence(&self.auth_sequence, &mut w)?;
+        w.write_varuint32(self.code_sequence.0);
+        w.write_varuint32(self.abi_sequence.0);
+        Ok(w.finalize())
     }
+}
+
+fn stream_auth_sequence(
+    map: &BTreeMap<Name, u64>,
+    writer: &mut FcSha256Writer,
+) -> Result<(), CodecError> {
+    let len = u32::try_from(map.len()).map_err(|_| CodecError::ArrayTooLarge { len: map.len() })?;
+    writer.write_varuint32(len);
+    for (&account, &seq) in map {
+        writer.write_name(account);
+        writer.write_u64(seq);
+    }
+    Ok(())
 }
 
 fn encode_auth_sequence(
@@ -272,6 +334,16 @@ impl TransactionHeader {
         }
         Ok(())
     }
+
+    #[inline]
+    fn write_to_sha256(&self, w: &mut FcSha256Writer) {
+        w.write_u32(self.expiration);
+        w.write_u16(self.ref_block_num);
+        w.write_u32(self.ref_block_prefix);
+        w.write_varuint32(self.max_net_usage_words.0);
+        w.write_u8(self.max_cpu_usage_ms);
+        w.write_varuint32(self.delay_sec.0);
+    }
 }
 
 impl FcEncode for TransactionHeader {
@@ -312,25 +384,62 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    /// Computes canonical `transaction_id_type = SHA-256(fc::raw::pack(self))` (`transaction.cpp:41-45`).
+    /// Streams canonical `fc::raw` bytes of this transaction into [`FcSha256Writer`] without allocating.
+    pub fn write_to_sha256(&self, w: &mut FcSha256Writer) -> Result<(), CodecError> {
+        self.header.write_to_sha256(w);
+        let cfa_len = u32::try_from(self.context_free_actions.len()).map_err(|_| {
+            CodecError::ArrayTooLarge {
+                len: self.context_free_actions.len(),
+            }
+        })?;
+        w.write_varuint32(cfa_len);
+        for act in &self.context_free_actions {
+            act.write_to_sha256(w)?;
+        }
+        let act_len = u32::try_from(self.actions.len()).map_err(|_| CodecError::ArrayTooLarge {
+            len: self.actions.len(),
+        })?;
+        w.write_varuint32(act_len);
+        for act in &self.actions {
+            act.write_to_sha256(w)?;
+        }
+        let ext_len = u32::try_from(self.transaction_extensions.len()).map_err(|_| {
+            CodecError::ArrayTooLarge {
+                len: self.transaction_extensions.len(),
+            }
+        })?;
+        w.write_varuint32(ext_len);
+        for ext in &self.transaction_extensions {
+            w.write_u16(ext.kind);
+            w.write_bytes(&ext.data)?;
+        }
+        Ok(())
+    }
+
+    /// Computes canonical `transaction_id_type = SHA-256(fc::raw::pack(self))` (`transaction.cpp:41-45`)
+    /// using zero-allocation streaming SHA-256.
     pub fn id(&self) -> Result<Checksum256, CodecError> {
-        Ok(sha256_bytes(&self.to_fc_bytes()?))
+        let mut w = FcSha256Writer::new();
+        self.write_to_sha256(&mut w)?;
+        Ok(w.finalize())
     }
 
     /// Computes exact Spring `transaction::sig_digest(chain_id, cfd)` (`transaction.cpp:47-57`):
     /// `SHA-256(chain_id || fc::raw::pack(self) || (cfd.is_empty() ? ZERO : SHA-256(fc::raw::pack(cfd))))`.
+    ///
+    /// Streams directly into [`FcSha256Writer`] with zero intermediate heap allocations.
     pub fn sig_digest(
         &self,
         chain_id: &Checksum256,
         context_free_data: &[Vec<u8>],
     ) -> Result<Checksum256, CodecError> {
-        let mut w = FcWriter::new();
-        chain_id.fc_encode(&mut w)?;
-        self.fc_encode(&mut w)?;
+        let mut w = FcSha256Writer::new();
+        w.write_checksum(chain_id);
+        self.write_to_sha256(&mut w)?;
         let cfd_hash = if context_free_data.is_empty() {
             Checksum256::ZERO
         } else {
-            let mut cfd_w = FcWriter::new();
+            let mut cfd_w = FcSha256Writer::new();
             let len =
                 u32::try_from(context_free_data.len()).map_err(|_| CodecError::ArrayTooLarge {
                     len: context_free_data.len(),
@@ -339,10 +448,10 @@ impl Transaction {
             for item in context_free_data {
                 cfd_w.write_bytes(item)?;
             }
-            sha256_bytes(&cfd_w.into_bytes())
+            cfd_w.finalize()
         };
-        cfd_hash.fc_encode(&mut w)?;
-        Ok(sha256_bytes(&w.into_bytes()))
+        w.write_checksum(&cfd_hash);
+        Ok(w.finalize())
     }
 
     /// Returns the first authorizing actor declared across `self.actions` (`transaction.hpp:93-99`).
@@ -552,17 +661,26 @@ impl PackedTransaction {
     /// Computes exact Spring `packed_transaction::packed_digest()` (`transaction.cpp:163-174`):
     /// - `prunable = SHA-256(fc::raw::pack(signatures, packed_context_free_data))`
     /// - `result = SHA-256(fc::raw::pack(compression, packed_trx, prunable))`.
+    ///
+    /// Streams directly into [`FcSha256Writer`] with zero intermediate heap allocations.
     pub fn packed_digest(&self) -> Result<Checksum256, CodecError> {
-        let mut prunable = FcWriter::new();
-        self.signatures.fc_encode(&mut prunable)?;
+        let mut prunable = FcSha256Writer::new();
+        let sig_len =
+            u32::try_from(self.signatures.len()).map_err(|_| CodecError::ArrayTooLarge {
+                len: self.signatures.len(),
+            })?;
+        prunable.write_varuint32(sig_len);
+        for sig in &self.signatures {
+            sig.write_to_sha256(&mut prunable)?;
+        }
         prunable.write_bytes(&self.packed_context_free_data)?;
-        let prunable_hash = sha256_bytes(&prunable.into_bytes());
+        let prunable_hash = prunable.finalize();
 
-        let mut enc = FcWriter::new();
-        self.compression.fc_encode(&mut enc)?;
+        let mut enc = FcSha256Writer::new();
+        enc.write_u8(self.compression as u8);
         enc.write_bytes(&self.packed_trx)?;
-        prunable_hash.fc_encode(&mut enc)?;
-        Ok(sha256_bytes(&enc.into_bytes()))
+        enc.write_checksum(&prunable_hash);
+        Ok(enc.finalize())
     }
 
     /// Returns unprunable byte size for NET billing (`transaction.cpp:139-144`).
@@ -573,10 +691,25 @@ impl PackedTransaction {
         })
     }
 
-    /// Returns prunable byte size for NET billing (`transaction.cpp:146-151`).
+    /// Returns prunable byte size for NET billing (`transaction.cpp:146-151`) without allocating.
     pub fn prunable_size(&self) -> Result<u32, CodecError> {
-        let sig_bytes = self.signatures.to_fc_bytes()?.len() as u64;
-        let total = sig_bytes + (self.packed_context_free_data.len() as u64);
+        let sig_count =
+            u32::try_from(self.signatures.len()).map_err(|_| CodecError::ArrayTooLarge {
+                len: self.signatures.len(),
+            })?;
+        let mut sig_bytes = varuint32_encoded_len(sig_count) as u64;
+        for sig in &self.signatures {
+            sig_bytes = sig_bytes.checked_add(sig.fc_encoded_len() as u64).ok_or(
+                CodecError::InvalidValue {
+                    reason: "packed_transaction prunable size overflow",
+                },
+            )?;
+        }
+        let total = sig_bytes
+            .checked_add(self.packed_context_free_data.len() as u64)
+            .ok_or(CodecError::InvalidValue {
+                reason: "packed_transaction prunable size overflow",
+            })?;
         u32::try_from(total).map_err(|_| CodecError::InvalidValue {
             reason: "packed_transaction prunable size overflow",
         })
@@ -721,18 +854,21 @@ pub struct TransactionReceipt {
 }
 
 impl TransactionReceipt {
-    /// Computes exact Spring `transaction_receipt::digest()` (`block.hpp:42-52`).
+    /// Computes exact Spring `transaction_receipt::digest()` (`block.hpp:42-52`)
+    /// using zero-allocation streaming SHA-256.
     ///
     /// Notice the variant tag is intentionally NOT hashed — only `status`, `cpu_usage_us`,
     /// `net_usage_words`, and the 32-byte `transaction_id` or `packed_digest()`.
     pub fn digest(&self) -> Result<Checksum256, CodecError> {
-        let mut w = FcWriter::new();
-        self.header.fc_encode(&mut w)?;
+        let mut w = FcSha256Writer::new();
+        w.write_u8(self.header.status as u8);
+        w.write_u32(self.header.cpu_usage_us);
+        w.write_varuint32(self.header.net_usage_words.0);
         match &self.trx {
-            TransactionReceiptTrx::Id(id) => id.fc_encode(&mut w)?,
-            TransactionReceiptTrx::Packed(pt) => pt.packed_digest()?.fc_encode(&mut w)?,
+            TransactionReceiptTrx::Id(id) => w.write_checksum(id),
+            TransactionReceiptTrx::Packed(pt) => w.write_checksum(&pt.packed_digest()?),
         }
-        Ok(sha256_bytes(&w.into_bytes()))
+        Ok(w.finalize())
     }
 }
 
@@ -784,6 +920,11 @@ impl SignedBlock {
     /// Computes `transaction_mroot` over `self.transactions` using Savanna `bit_floor` Merkle
     /// for Proper Savanna Blocks and Legacy Merkle otherwise (`controller.cpp:4289, 4679-4685`).
     pub fn compute_transaction_mroot(&self) -> Result<Checksum256, CodecError> {
+        match self.transactions.as_slice() {
+            [] => return Ok(Checksum256::ZERO),
+            [only] => return only.digest(),
+            _ => {}
+        }
         let mut digests = Vec::with_capacity(self.transactions.len());
         for receipt in &self.transactions {
             digests.push(receipt.digest()?);
@@ -854,9 +995,18 @@ impl FinalityLeafNode {
         }
     }
 
-    /// Computes `SHA-256(fc::raw::pack(self))` appended to `valid_t::validation_tree`.
+    /// Computes `SHA-256(fc::raw::pack(self))` appended to `valid_t::validation_tree`
+    /// using zero-allocation streaming SHA-256.
     pub fn digest(&self) -> Result<Checksum256, CodecError> {
-        Ok(sha256_bytes(&self.to_fc_bytes()?))
+        let mut w = FcSha256Writer::new();
+        w.write_u32(self.major_version);
+        w.write_u32(self.minor_version);
+        w.write_u32(self.block_num);
+        w.write_block_slot(self.timestamp);
+        w.write_block_slot(self.parent_timestamp);
+        w.write_checksum(&self.finality_digest);
+        w.write_checksum(&self.action_mroot);
+        Ok(w.finalize())
     }
 }
 
@@ -1248,5 +1398,175 @@ mod tests {
             .expect("savanna receipt digest");
         let legacy = receipt.digest_legacy().expect("legacy receipt digest");
         assert_ne!(svnn, legacy);
+    }
+
+    #[test]
+    fn streaming_fc_sha256_writer_matches_fc_writer_bit_for_bit() {
+        let act = Action {
+            account: Name::from_str("eosio.token").expect("acct"),
+            name: Name::from_str("transfer").expect("act"),
+            authorization: vec![
+                PermissionLevel {
+                    actor: Name::from_str("alice").expect("actor"),
+                    permission: Name::from_str("active").expect("perm"),
+                },
+                PermissionLevel {
+                    actor: Name::from_str("bob").expect("actor2"),
+                    permission: Name::from_str("custom").expect("perm2"),
+                },
+            ],
+            data: vec![0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03],
+        };
+        let rv = b"return-payload";
+
+        // Action::digest_legacy vs FcWriter
+        assert_eq!(
+            act.digest_legacy().expect("stream legacy"),
+            sha256_bytes(&act.to_fc_bytes().expect("pack act"))
+        );
+
+        // Action::digest vs FcWriter
+        let mut base_w = FcWriter::new();
+        act.account.fc_encode(&mut base_w).unwrap();
+        act.name.fc_encode(&mut base_w).unwrap();
+        act.authorization.fc_encode(&mut base_w).unwrap();
+        let mut pay_w = FcWriter::new();
+        pay_w.write_bytes(&act.data).unwrap();
+        pay_w.write_bytes(rv).unwrap();
+        let expected_act_digest = sha256_concat(
+            &sha256_bytes(&base_w.into_bytes()),
+            &sha256_bytes(&pay_w.into_bytes()),
+        );
+        assert_eq!(act.digest(rv).expect("stream digest"), expected_act_digest);
+
+        // ActionReceipt::{savanna_witness_hash, digest_savanna, digest_legacy} vs FcWriter
+        let mut auth_seq = BTreeMap::new();
+        auth_seq.insert(Name::from_str("alice").unwrap(), 100);
+        auth_seq.insert(Name::from_str("bob").unwrap(), 200);
+        let receipt = ActionReceipt {
+            receiver: Name::from_str("charlie").unwrap(),
+            act_digest: expected_act_digest,
+            global_sequence: 99_999,
+            recv_sequence: 42,
+            auth_sequence: auth_seq,
+            code_sequence: VarUint32(129),
+            abi_sequence: VarUint32(3),
+        };
+        assert_eq!(
+            receipt.digest_legacy().unwrap(),
+            sha256_bytes(&receipt.to_fc_bytes().unwrap())
+        );
+        let mut wit_w = FcWriter::new();
+        receipt.global_sequence.fc_encode(&mut wit_w).unwrap();
+        encode_auth_sequence(&receipt.auth_sequence, &mut wit_w).unwrap();
+        receipt.code_sequence.fc_encode(&mut wit_w).unwrap();
+        receipt.abi_sequence.fc_encode(&mut wit_w).unwrap();
+        let expected_witness = sha256_bytes(&wit_w.into_bytes());
+        assert_eq!(receipt.savanna_witness_hash().unwrap(), expected_witness);
+
+        let mut svnn_w = FcWriter::new();
+        receipt.receiver.fc_encode(&mut svnn_w).unwrap();
+        receipt.recv_sequence.fc_encode(&mut svnn_w).unwrap();
+        act.account.fc_encode(&mut svnn_w).unwrap();
+        act.name.fc_encode(&mut svnn_w).unwrap();
+        receipt.act_digest.fc_encode(&mut svnn_w).unwrap();
+        expected_witness.fc_encode(&mut svnn_w).unwrap();
+        assert_eq!(
+            receipt.digest_savanna(act.account, act.name).unwrap(),
+            sha256_bytes(&svnn_w.into_bytes())
+        );
+
+        // Transaction::{id, sig_digest} vs FcWriter
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: 1_764_617_413,
+                ref_block_num: 0x0e6b,
+                ref_block_prefix: 0xa0be_a8ab,
+                max_net_usage_words: VarUint32(512),
+                max_cpu_usage_ms: 50,
+                delay_sec: VarUint32(10),
+            },
+            context_free_actions: vec![act.clone()],
+            actions: vec![act],
+            transaction_extensions: vec![Extension {
+                kind: 1,
+                data: vec![7, 8, 9],
+            }],
+        };
+        assert_eq!(trx.id().unwrap(), sha256_bytes(&trx.to_fc_bytes().unwrap()));
+
+        let chain_id = Checksum256([0x44; 32]);
+        let cfd = vec![b"one".to_vec(), b"two".to_vec()];
+        let mut cfd_w = FcWriter::new();
+        cfd_w.write_varuint32(cfd.len() as u32);
+        for item in &cfd {
+            cfd_w.write_bytes(item).unwrap();
+        }
+        let mut sig_w = FcWriter::new();
+        chain_id.fc_encode(&mut sig_w).unwrap();
+        trx.fc_encode(&mut sig_w).unwrap();
+        sha256_bytes(&cfd_w.into_bytes())
+            .fc_encode(&mut sig_w)
+            .unwrap();
+        assert_eq!(
+            trx.sig_digest(&chain_id, &cfd).unwrap(),
+            sha256_bytes(&sig_w.into_bytes())
+        );
+
+        // PackedTransaction::{packed_digest, prunable_size} & TransactionReceipt::digest
+        let stx = SignedTransaction {
+            transaction: trx,
+            signatures: vec![
+                WireSignature::K1([0x11; 65]),
+                WireSignature::Em([0x22; 65]),
+                WireSignature::Ed([0x33; 96]),
+            ],
+            context_free_data: cfd,
+        };
+        let packed =
+            PackedTransaction::from_signed_transaction(&stx, CompressionType::Zlib).expect("pack");
+        let expected_prunable = (packed.signatures.to_fc_bytes().unwrap().len()
+            + packed.packed_context_free_data.len()) as u32;
+        assert_eq!(packed.prunable_size().unwrap(), expected_prunable);
+
+        let mut prun_w = FcWriter::new();
+        packed.signatures.fc_encode(&mut prun_w).unwrap();
+        prun_w
+            .write_bytes(&packed.packed_context_free_data)
+            .unwrap();
+        let mut enc_w = FcWriter::new();
+        packed.compression.fc_encode(&mut enc_w).unwrap();
+        enc_w.write_bytes(&packed.packed_trx).unwrap();
+        sha256_bytes(&prun_w.into_bytes())
+            .fc_encode(&mut enc_w)
+            .unwrap();
+        let expected_packed_digest = sha256_bytes(&enc_w.into_bytes());
+        assert_eq!(packed.packed_digest().unwrap(), expected_packed_digest);
+
+        let tr = TransactionReceipt {
+            header: TransactionReceiptHeader {
+                status: TransactionStatus::Executed,
+                cpu_usage_us: 250,
+                net_usage_words: VarUint32(16),
+            },
+            trx: TransactionReceiptTrx::Packed(Box::new(packed)),
+        };
+        let mut tr_w = FcWriter::new();
+        tr.header.fc_encode(&mut tr_w).unwrap();
+        expected_packed_digest.fc_encode(&mut tr_w).unwrap();
+        assert_eq!(tr.digest().unwrap(), sha256_bytes(&tr_w.into_bytes()));
+
+        // FinalityLeafNode::digest vs FcWriter
+        let leaf = FinalityLeafNode::new(
+            12345,
+            BlockSlot(999),
+            BlockSlot(998),
+            Checksum256([0xaa; 32]),
+            Checksum256([0xbb; 32]),
+        );
+        assert_eq!(
+            leaf.digest().unwrap(),
+            sha256_bytes(&leaf.to_fc_bytes().unwrap())
+        );
     }
 }

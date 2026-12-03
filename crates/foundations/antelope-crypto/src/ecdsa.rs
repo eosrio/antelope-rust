@@ -10,7 +10,10 @@
 use antelope_primitives::{
     Checksum256, FcDecode, FcWriter, WireWebAuthnPublicKey, WireWebAuthnSignature,
 };
-use ed25519_dalek::{Signature as EdSignature, VerifyingKey as EdVerifyingKey};
+use ed25519_dalek::{
+    Signature as EdSignature, Signer as EdSigner, SigningKey as EdSigningKey,
+    VerifyingKey as EdVerifyingKey,
+};
 use k256::ecdsa::{
     RecoveryId as K1RecoveryId, Signature as K1Signature, SigningKey as K1SigningKey,
     VerifyingKey as K1VerifyingKey,
@@ -23,6 +26,7 @@ use p256::elliptic_curve::group::Group;
 use p256::elliptic_curve::ops::Reduce;
 use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
 use p256::{AffinePoint, ProjectivePoint, Scalar, Sec1Point};
+use sha3::{Digest as Sha3Digest, Keccak256};
 
 use crate::base64url;
 use crate::keys::{CanonicalCheckMode, CryptoError, sha256};
@@ -39,8 +43,24 @@ pub const COMPACT_SIGNATURE_LEN: usize = 65;
 /// Ed25519 public key byte length.
 pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 
-/// Ed25519 signature byte length.
+/// Detached Ed25519 signature byte length.
 pub const ED25519_SIGNATURE_LEN: usize = 64;
+
+/// Alcor `EM` (Ethereum/MetaMask) compact signature length (`r(32) || s(32) || v(1)`).
+pub const EM_SIGNATURE_LEN: usize = 65;
+
+/// Alcor `ED` (Solana/Phantom) wire signature length (`pubkey(32) || ed25519_sig(64)`).
+pub const ED_WIRE_SIGNATURE_LEN: usize = 96;
+
+/// Exact Alcor Chain transaction signing text prefix (`alcor-chain/libraries/libfc/include/fc/crypto/signing_message.hpp`).
+pub const ALCOR_TRANSACTION_SIGNING_PREFIX: &str =
+    "Alcor Chain transaction\nSign only in an app you trust\n";
+
+/// Half the secp256k1 subgroup order: `floor(n / 2)` for EIP-2 low-S enforcement on `EM` signatures.
+const SECP256K1_HALF_ORDER: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+];
 
 /// Half the NIST P-256 curve order: `floor(n / 2)` where
 /// `n = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551`.
@@ -1014,6 +1034,243 @@ pub fn verify_ed25519(pubkey: &[u8], message: &[u8], sig: &[u8]) -> Result<bool,
     })?;
     let ed_sig = EdSignature::from_bytes(&sig_arr);
     Ok(vk.verify_strict(message, &ed_sig).is_ok())
+}
+
+/// Computes Ethereum Keccak-256 (original pre-NIST padding `0x01`, NOT SHA3-256).
+#[must_use]
+pub fn keccak256(data: &[u8]) -> Checksum256 {
+    let digest = Keccak256::digest(data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Checksum256(out)
+}
+
+/// Builds the exact Alcor transaction signing text signed by `EM` (MetaMask `personal_sign`)
+/// and `ED` (Solana `signMessage`) wallets (`alcor-chain/fc/crypto/signing_message.hpp`):
+///
+/// `"Alcor Chain transaction\nSign only in an app you trust\n" + lowercase_hex(digest)`
+#[must_use]
+pub fn alcor_transaction_signing_text(digest: &Checksum256) -> String {
+    let mut text = String::with_capacity(ALCOR_TRANSACTION_SIGNING_PREFIX.len() + 64);
+    text.push_str(ALCOR_TRANSACTION_SIGNING_PREFIX);
+    text.push_str(&digest.to_string());
+    text
+}
+
+/// Wraps `text` in an EIP-191 `personal_sign` envelope (`"\x19Ethereum Signed Message:\n" || len || text`).
+#[must_use]
+pub fn em_personal_message(text: &str) -> Vec<u8> {
+    let prefix = b"\x19Ethereum Signed Message:\n";
+    let len_dec = text.len().to_string();
+    let mut out = Vec::with_capacity(prefix.len() + len_dec.len() + text.len());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(len_dec.as_bytes());
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// Computes the exact 32-byte Keccak-256 digest signed by an Alcor `EM` key for a
+/// transaction signing digest (`alcor-chain/libraries/libfc/src/crypto/elliptic_em.cpp`).
+#[must_use]
+pub fn em_message_hash(digest: &Checksum256) -> Checksum256 {
+    let text = alcor_transaction_signing_text(digest);
+    let personal = em_personal_message(&text);
+    keccak256(&personal)
+}
+
+/// Validates that `pubkey` is a 33-byte compressed SEC1 point on secp256k1 (`0x02`/`0x03 || x`).
+pub fn validate_em_public_key(pubkey: &[u8]) -> Result<(), CryptoError> {
+    if pubkey.len() != COMPACT_PUBLIC_KEY_LEN {
+        return Err(CryptoError::InvalidLength {
+            kind: "EM public key",
+            expected: COMPACT_PUBLIC_KEY_LEN,
+            actual: pubkey.len(),
+        });
+    }
+    if pubkey[0] != 0x02 && pubkey[0] != 0x03 {
+        return Err(CryptoError::InvalidPublicKey {
+            reason: "EM compressed public key must start with 0x02 or 0x03",
+        });
+    }
+    K1VerifyingKey::from_sec1_bytes(pubkey).map_err(|_| CryptoError::InvalidPublicKey {
+        reason: "EM public key point is not on secp256k1",
+    })?;
+    Ok(())
+}
+
+/// Recovers a 33-byte compressed secp256k1 `EM` public key from a 65-byte Ethereum
+/// `r(32) || s(32) || v(1)` signature matching `alcor-chain/elliptic_em.cpp`:
+/// - Strictly requires `v == 27 || v == 28` (one canonical encoding per signature).
+/// - Strictly requires `0 < r < n` and `0 < s <= floor(n / 2)` (EIP-2 low-S).
+/// - Recovers over `em_message_hash(digest)`.
+pub fn recover_em(
+    digest: &Checksum256,
+    sig: &[u8],
+) -> Result<[u8; COMPACT_PUBLIC_KEY_LEN], CryptoError> {
+    if sig.len() != EM_SIGNATURE_LEN {
+        return Err(CryptoError::InvalidLength {
+            kind: "EM signature",
+            expected: EM_SIGNATURE_LEN,
+            actual: sig.len(),
+        });
+    }
+    let v = sig[64];
+    if v != 27 && v != 28 {
+        return Err(CryptoError::InvalidSignature {
+            reason: "EM signature v must be 27 or 28",
+        });
+    }
+    let mut r_bytes = [0u8; 32];
+    let mut s_bytes = [0u8; 32];
+    r_bytes.copy_from_slice(&sig[0..32]);
+    s_bytes.copy_from_slice(&sig[32..64]);
+    if r_bytes == [0u8; 32] || s_bytes == [0u8; 32] {
+        return Err(CryptoError::InvalidSignature {
+            reason: "EM signature r or s is zero",
+        });
+    }
+    if s_bytes > SECP256K1_HALF_ORDER {
+        return Err(CryptoError::InvalidSignature {
+            reason: "EM signature has high s (non-canonical EIP-2)",
+        });
+    }
+
+    let recid = K1RecoveryId::from_byte(v - 27).ok_or(CryptoError::InvalidSignature {
+        reason: "invalid EM recovery id",
+    })?;
+    let rs = K1Signature::from_slice(&sig[0..64]).map_err(|_| CryptoError::InvalidSignature {
+        reason: "EM signature r or s out of curve range",
+    })?;
+    if rs.normalize_s() != rs {
+        return Err(CryptoError::InvalidSignature {
+            reason: "EM signature has high s (non-canonical)",
+        });
+    }
+
+    let msg_hash = em_message_hash(digest);
+    let vk =
+        K1VerifyingKey::recover_from_prehash(msg_hash.as_bytes(), &rs, recid).map_err(|_| {
+            CryptoError::InvalidSignature {
+                reason: "unable to recover EM public key from signature",
+            }
+        })?;
+    let encoded = vk.to_sec1_point(true);
+    let bytes = encoded.as_bytes();
+    if bytes.len() != COMPACT_PUBLIC_KEY_LEN {
+        return Err(CryptoError::InvalidPublicKey {
+            reason: "unexpected compressed EM key length",
+        });
+    }
+    let mut out = [0u8; COMPACT_PUBLIC_KEY_LEN];
+    out.copy_from_slice(bytes);
+    Ok(out)
+}
+
+/// Verifies a 65-byte Alcor `EM` signature (`r || s || v`) against a 33-byte compressed secp256k1 key.
+pub fn verify_em(pubkey: &[u8], digest: &Checksum256, sig: &[u8]) -> Result<bool, CryptoError> {
+    validate_em_public_key(pubkey)?;
+    let recovered = recover_em(digest, sig)?;
+    Ok(recovered.as_slice() == pubkey)
+}
+
+/// Signs `digest` as an Alcor `EM` (Ethereum/MetaMask `personal_sign`) key using RFC 6979,
+/// producing canonical low-S `r(32) || s(32) || v(1)` (`v ∈ {27, 28}`).
+pub fn sign_em_compact(
+    secret: &[u8; 32],
+    digest: &Checksum256,
+) -> Result<[u8; EM_SIGNATURE_LEN], CryptoError> {
+    let sk =
+        K1SigningKey::from_bytes(secret.into()).map_err(|_| CryptoError::InvalidPublicKey {
+            reason: "invalid EM secret key scalar",
+        })?;
+    let msg_hash = em_message_hash(digest);
+    let (raw_sig, raw_recid) = sk.sign_prehash_recoverable(msg_hash.as_bytes());
+    let normalized = raw_sig.normalize_s();
+    let recid = if normalized == raw_sig {
+        raw_recid
+    } else {
+        K1RecoveryId::new(!raw_recid.is_y_odd(), raw_recid.is_x_reduced())
+    };
+    if recid.is_x_reduced() {
+        return Err(CryptoError::InvalidSignature {
+            reason: "EM signature produced x-reduced recovery id > 1",
+        });
+    }
+    let mut out = [0u8; EM_SIGNATURE_LEN];
+    out[0..64].copy_from_slice(&normalized.to_bytes());
+    out[64] = 27 + recid.to_byte();
+    Ok(out)
+}
+
+/// Validates that `pubkey` is a canonical 32-byte Ed25519 point not of small order
+/// (matching libsodium `crypto_core_ed25519_is_valid_point`).
+pub fn validate_ed_public_key(pubkey: &[u8]) -> Result<(), CryptoError> {
+    if pubkey.len() != ED25519_PUBLIC_KEY_LEN {
+        return Err(CryptoError::InvalidLength {
+            kind: "ED public key",
+            expected: ED25519_PUBLIC_KEY_LEN,
+            actual: pubkey.len(),
+        });
+    }
+    let mut arr = [0u8; ED25519_PUBLIC_KEY_LEN];
+    arr.copy_from_slice(pubkey);
+    let vk = EdVerifyingKey::from_bytes(&arr).map_err(|_| CryptoError::InvalidPublicKey {
+        reason: "invalid Ed25519 public key encoding",
+    })?;
+    if vk.is_weak() {
+        return Err(CryptoError::InvalidPublicKey {
+            reason: "Ed25519 public key is a small-order torsion point",
+        });
+    }
+    Ok(())
+}
+
+/// Derives the 32-byte Ed25519 public key (`PUB_ED_`) from a 32-byte secret seed.
+#[must_use]
+pub fn ed25519_public_key_from_seed(seed: &[u8; 32]) -> [u8; ED25519_PUBLIC_KEY_LEN] {
+    EdSigningKey::from_bytes(seed).verifying_key().to_bytes()
+}
+
+/// Signs `digest` as an Alcor `ED` (Solana/Phantom `signMessage`) key over
+/// [`alcor_transaction_signing_text`], returning the 96-byte wire signature `pubkey(32) || sig(64)`.
+#[must_use]
+pub fn sign_ed_wire(seed: &[u8; 32], digest: &Checksum256) -> [u8; ED_WIRE_SIGNATURE_LEN] {
+    let sk = EdSigningKey::from_bytes(seed);
+    let pub_bytes = sk.verifying_key().to_bytes();
+    let text = alcor_transaction_signing_text(digest);
+    let sig = sk.sign(text.as_bytes());
+    let mut out = [0u8; ED_WIRE_SIGNATURE_LEN];
+    out[0..32].copy_from_slice(&pub_bytes);
+    out[32..96].copy_from_slice(&sig.to_bytes());
+    out
+}
+
+/// Verifies an Alcor 96-byte wire `ED` signature (`pubkey(32) || detached_sig(64)`) over
+/// [`alcor_transaction_signing_text`] and returns the embedded 32-byte Ed25519 public key
+/// (`alcor-chain/libraries/libfc/src/crypto/elliptic_ed.cpp`).
+pub fn recover_ed(
+    digest: &Checksum256,
+    sig_96: &[u8],
+) -> Result<[u8; ED25519_PUBLIC_KEY_LEN], CryptoError> {
+    if sig_96.len() != ED_WIRE_SIGNATURE_LEN {
+        return Err(CryptoError::InvalidLength {
+            kind: "ED wire signature",
+            expected: ED_WIRE_SIGNATURE_LEN,
+            actual: sig_96.len(),
+        });
+    }
+    let pub_slice = &sig_96[0..32];
+    let sig_slice = &sig_96[32..96];
+    validate_ed_public_key(pub_slice)?;
+    let text = alcor_transaction_signing_text(digest);
+    if !verify_ed25519(pub_slice, text.as_bytes(), sig_slice)? {
+        return Err(CryptoError::InvalidSignature {
+            reason: "ED signature does not verify against its public key",
+        });
+    }
+    let mut pk = [0u8; ED25519_PUBLIC_KEY_LEN];
+    pk.copy_from_slice(pub_slice);
+    Ok(pk)
 }
 
 /// Deterministic 32-byte RNG adapter used only for canonical-K1 retry counter derivation.

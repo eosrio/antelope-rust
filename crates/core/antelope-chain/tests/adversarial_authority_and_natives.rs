@@ -81,7 +81,7 @@ fn wire_pk_to_state(pk: &WirePublicKey) -> StatePublicKey {
     match pk {
         WirePublicKey::K1(bytes) => StatePublicKey::K1(*bytes),
         WirePublicKey::R1(bytes) => StatePublicKey::R1(*bytes),
-        WirePublicKey::WebAuthn(_) => panic!("unexpected WA key in helper"),
+        _ => panic!("unexpected non-K1/R1 key in helper"),
     }
 }
 

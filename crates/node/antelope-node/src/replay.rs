@@ -1,0 +1,1486 @@
+//! Production validating-node snapshot-forward replay driver (`antelope-node replay`)
+//! with Layer 4 SHiP delta emission/verification and Layer 5 full-state Spring v8
+//! portable snapshot export & canonical 25-section comparison.
+//!
+//! Wires all 5 Antelope layers via [`SavannaChainController`]:
+//! - Layer 1: `antelope-primitives`, `antelope-crypto`
+//! - Layer 2: `antelope-state` (`MemBackend` / `RedbBackend`, flat 3-level nested undo)
+//! - Layer 3: `antelope-wasm-frontend`, `antelope-wasm-wasmi`, `antelope-host`
+//! - Layer 4: `antelope-finality` (BLS12-381 QCs + Savanna LIB) + `antelope-chain`
+//! - Layer 5: `antelope-snapshot` (25-section v8 export & canonical comparator) + P2P/RPC/file replay
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use antelope_chain::{ChainController, SavannaChainController};
+use antelope_primitives::{ChainSpec, Checksum256, FcEncode};
+use antelope_snapshot::{CompareOptions, SnapshotSource, compare_snapshots};
+use antelope_state::{
+    BlockWriteSet, ChainState, DeltaSink, DurabilityMode, FinalizedBackend, ReversibleLimits,
+    SnapshotInput, StateError, TableMutation,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::p2p::{DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError};
+use crate::rpc::{DEFAULT_MAX_RPC_RESPONSE_BYTES, RpcBlockClient};
+
+/// Magic header for compact binary offline block-log files (`[ABLG\x01]` followed by
+/// repeated `[u32 LE byte_len][raw fc::raw SignedBlock bytes]`).
+pub const BLOCKS_FILE_MAGIC: [u8; 5] = *b"ABLG\x01";
+
+/// Hard upper bound on a single offline block payload (`32 MiB`) to prevent OOM on corrupt files.
+const MAX_OFFLINE_BLOCK_BYTES: usize = 32 * 1024 * 1024;
+
+/// Hard upper bound on buffered out-of-order blocks during P2P sync.
+const MAX_P2P_PENDING_BLOCKS: usize = 2_048;
+
+/// Monotonic counter ensuring unique temporary file names across concurrent tests.
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Finalized storage backend selection for `antelope-node replay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplayBackendKind {
+    /// Fast in-memory `BTreeMap` finalized backend (`MemBackend`).
+    #[default]
+    Mem,
+    /// Persistent pure-Rust `redb 5.0` CoW B+tree backend (`RedbBackend`).
+    Redb,
+}
+
+impl ReplayBackendKind {
+    /// Lowercase string label emitted in [`ReplayReport::backend`].
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mem => "mem",
+            Self::Redb => "redb",
+        }
+    }
+}
+
+/// Block input transport for `antelope-node replay`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplaySource {
+    /// Offline file containing raw `fc::raw` `SignedBlock` payloads (binary `ABLG\x01`,
+    /// raw length-prefixed frames, JSON array, golden JSON object, or JSONL).
+    BlocksFile(PathBuf),
+    /// Public Antelope P2P `net_plugin` peer (`HOST:PORT`).
+    P2pPeer(String),
+    /// Public Antelope HTTP/HTTPS `chain_api_plugin` endpoint (`https://...`).
+    Rpc(String),
+}
+
+impl ReplaySource {
+    /// Short transport label emitted in [`ReplayReport::source`].
+    #[must_use]
+    pub const fn kind_label(&self) -> &'static str {
+        match self {
+            Self::BlocksFile(_) => "blocks-file",
+            Self::P2pPeer(_) => "p2p",
+            Self::Rpc(_) => "rpc",
+        }
+    }
+}
+
+/// Full runtime configuration for [`run_replay`].
+#[derive(Debug, Clone)]
+pub struct ReplayConfig {
+    /// Loaded chain specification (`specs/*.toml`).
+    pub spec: ChainSpec,
+    /// Target `chain_id` (verified against `spec.network.chain_id` unless `allow_chain_id_override`).
+    pub chain_id: Checksum256,
+    /// Allow `chain_id` to differ from `spec.network.chain_id` (for testnet timing reuse).
+    pub allow_chain_id_override: bool,
+    /// Spring v8 snapshot local path OR `https://` URL (or `http://` with `allow_insecure_http`).
+    pub snapshot: String,
+    /// Optional SHA-256 hex digest pinning the raw snapshot file or URL stream.
+    pub snapshot_sha256: Option<Checksum256>,
+    /// Explicitly allow plain `http://` URLs and HTTPS->HTTP redirects for `--snapshot`.
+    pub allow_insecure_http: bool,
+    /// Finalized state backend (`mem` or `redb`).
+    pub backend: ReplayBackendKind,
+    /// Persistent `.redb` file path (required when `backend == ReplayBackendKind::Redb`).
+    pub redb_path: Option<PathBuf>,
+    /// Block input source (optional only when zero blocks are requested).
+    pub source: Option<ReplaySource>,
+    /// Optional maximum number of blocks to replay before stopping.
+    pub max_blocks: Option<u64>,
+    /// Optional inclusive target end block height.
+    pub end_block: Option<u32>,
+    /// Optional path to export a post-replay 25-section Spring v8 portable snapshot.
+    pub export_snapshot: Option<PathBuf>,
+    /// Optional expected Spring v8 snapshot path for strict Layer 5 comparison.
+    pub compare_snapshot: Option<PathBuf>,
+    /// Optional path to emit per-block Layer 4 SHiP deltas (NDJSON).
+    pub deltas_out: Option<PathBuf>,
+    /// Optional expected Layer 4 SHiP delta fixture (NDJSON or JSON array) to verify against.
+    pub verify_ship_deltas: Option<PathBuf>,
+    /// Optional path to emit the machine-readable JSON [`ReplayReport`].
+    pub json_report: Option<PathBuf>,
+    /// Per-socket / HTTP request timeout.
+    pub timeout: Duration,
+    /// Strict `SB-06` incoming P2P frame byte ceiling.
+    pub max_frame_bytes: usize,
+    /// Maximum blocks requested per P2P `sync_request_message` batch.
+    pub sync_batch_size: u32,
+    /// Maximum HTTP RPC response body bytes (`None` -> `16 MiB` default).
+    pub max_rpc_response_bytes: Option<usize>,
+    /// Capture WASM contract console output (`prints*`).
+    pub contracts_console: bool,
+}
+
+/// One deterministic SHiP-covered table mutation emitted for a committed block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShipDeltaEntry {
+    /// Canonical Spring SHiP `table_delta` name (one of the 19 SHiP tables, e.g. `"contract_row"`).
+    pub table: String,
+    /// `true` for insert/update (`present = true`), `false` for delete (`present = false`).
+    pub present: bool,
+    /// Lowercase hex-encoded canonical primary/domain key bytes.
+    pub key_hex: String,
+    /// Lowercase hex-encoded serialized row bytes (`None` for deletes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_hex: Option<String>,
+}
+
+/// Per-block Layer 4 SHiP-table delta bundle emitted by `antelope-node replay`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockShipDeltas {
+    /// Committed block number.
+    pub block_num: u32,
+    /// Hex-encoded canonical block ID.
+    pub block_id: String,
+    /// Lowercase hex-encoded Spring `state_history::pack_deltas()` binary `table_delta_v0` payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_bytes_hex: Option<String>,
+    /// Deterministic ordered SHiP-covered table mutations for this block.
+    pub deltas: Vec<ShipDeltaEntry>,
+}
+
+impl BlockShipDeltas {
+    /// Projects a [`BlockWriteSet`] down to its 19 SHiP-covered tables in deterministic order,
+    /// optionally attaching exact Spring `state_history::pack_deltas()` wire bytes.
+    #[must_use]
+    pub fn from_write_set(ws: &BlockWriteSet) -> Self {
+        Self::from_write_set_with_ship_bytes(ws, None)
+    }
+
+    /// Projects a [`BlockWriteSet`] down to its 19 SHiP-covered tables and attaches the exact
+    /// Spring `state_history::pack_deltas()` binary wire bytes when available.
+    #[must_use]
+    pub fn from_write_set_with_ship_bytes(
+        ws: &BlockWriteSet,
+        ship_wire_bytes: Option<&[u8]>,
+    ) -> Self {
+        let mut deltas = Vec::with_capacity(ws.mutations.len());
+        for m in &ws.mutations {
+            match m {
+                TableMutation::Upsert { table, key, value } => {
+                    if let Some(ship_name) = table.ship_table_name() {
+                        deltas.push(ShipDeltaEntry {
+                            table: ship_name.to_owned(),
+                            present: true,
+                            key_hex: hex::encode(key),
+                            value_hex: Some(hex::encode(value)),
+                        });
+                    }
+                }
+                TableMutation::Delete { table, key } => {
+                    if let Some(ship_name) = table.ship_table_name() {
+                        deltas.push(ShipDeltaEntry {
+                            table: ship_name.to_owned(),
+                            present: false,
+                            key_hex: hex::encode(key),
+                            value_hex: None,
+                        });
+                    }
+                }
+            }
+        }
+        Self {
+            block_num: ws.block_num,
+            block_id: ws.block_id.to_string(),
+            ship_bytes_hex: ship_wire_bytes.map(hex::encode),
+            deltas,
+        }
+    }
+}
+
+/// Structured machine-readable verification report emitted by `antelope-node replay`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayReport {
+    /// Chain name from `--spec`.
+    pub network: String,
+    /// Active 32-byte chain ID (hex).
+    pub chain_id: String,
+    /// Finalized state backend (`"mem"` or `"redb"`).
+    pub backend: String,
+    /// Block input transport (`"blocks-file"`, `"p2p"`, `"rpc"`, or `"none"`).
+    pub source: String,
+    /// Initial snapshot block height.
+    pub snapshot_block_num: u32,
+    /// Total consecutive blocks cryptographically validated and applied.
+    pub blocks_replayed: u64,
+    /// Total transactions executed and applied across all replayed blocks.
+    pub txs_applied: u64,
+    /// Total actions executed (including `eosio::onblock`, inline, and notification actions).
+    pub actions_executed: u64,
+    /// Total Savanna BLS12-381 Quorum Certificates verified.
+    pub qcs_verified: u64,
+    /// Final head block number reached.
+    pub head_block_num: u32,
+    /// Final head block ID (hex).
+    pub head_block_id: String,
+    /// Final Savanna Last Irreversible Block (LIB) reached.
+    pub lib_final: u32,
+    /// Wall-clock replay execution duration in seconds (excludes snapshot load/export).
+    pub elapsed_s: f64,
+    /// Sustained block validation throughput (`blocks_replayed / elapsed_s`).
+    pub blk_per_s: f64,
+    /// Average amortized microseconds per applied transaction (`0.0` when `txs_applied == 0`).
+    pub tx_us_avg: f64,
+    /// Total Layer 5 snapshot section/unknown-section diffs (`0` means byte-exact canonical match).
+    pub snapshot_diffs: u64,
+    /// Total Layer 4 SHiP delta diffs (`0` means exact per-block SHiP delta match).
+    pub delta_diffs: u64,
+    /// Path of the exported post-replay Spring v8 snapshot (when `--export-snapshot` was passed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_snapshot_path: Option<String>,
+    /// Uncompressed SHA-256 of the exported post-replay v8 snapshot, if exported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_snapshot_sha256: Option<String>,
+}
+
+/// RAII cleanup guard removing temporary files on normal return or error.
+struct TempFileGuard(PathBuf);
+
+impl TempFileGuard {
+    fn unique_path(prefix: &str, suffix: &str) -> PathBuf {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("{prefix}_{}_{seq}{suffix}", std::process::id()))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Writes raw `fc::raw`-encoded `SignedBlock` payloads into the compact binary offline
+/// block-log format (`ABLG\x01` + repeated `[u32 LE len][raw bytes]`).
+pub fn write_binary_blocks_file(path: &Path, blocks: &[Vec<u8>]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::create(path)
+        .with_context(|| format!("failed to create blocks file {}", path.display()))?;
+    let mut writer = BufWriter::new(file);
+    writer.write_all(&BLOCKS_FILE_MAGIC)?;
+    for block in blocks {
+        let len = u32::try_from(block.len())
+            .map_err(|_| anyhow!("block byte length {} overflows u32", block.len()))?;
+        writer.write_all(&len.to_le_bytes())?;
+        writer.write_all(block)?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+/// Reads raw `fc::raw`-encoded `SignedBlock` payloads from `--blocks-file <PATH>`.
+///
+/// Automatically supports all 4 offline formats:
+/// 1. Compact binary block-log (`ABLG\x01` + repeated `[u32 LE len][raw bytes]`).
+/// 2. Raw length-prefixed binary stream (`[u32 LE len][raw bytes]` repeated to EOF).
+/// 3. JSON array (`["<hex>", ...]`), object with `"blocks": ["<hex>", ...]`, or golden
+///    fixture object with `"block_<NUM>_hex": "<hex>"` keys (sorted numerically by `<NUM>`).
+/// 4. JSONL / NDJSON lines each containing `"signed_block_hex"` (or `"raw_hex"` / `"hex"`).
+pub fn read_blocks_file(path: &Path) -> Result<Vec<Vec<u8>>> {
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open blocks file {}", path.display()))?;
+    let mut peek = [0u8; 64];
+    let n = file.read(&mut peek)?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    drop(file);
+
+    // 1. Magic-tagged compact binary block-log.
+    if n >= BLOCKS_FILE_MAGIC.len() && peek[..BLOCKS_FILE_MAGIC.len()] == BLOCKS_FILE_MAGIC {
+        return read_binary_blocks_file(path, true);
+    }
+
+    // 2. Sniff JSON / JSONL if first non-whitespace byte is '{' or '['.
+    let first_non_ws = peek[..n].iter().copied().find(|b| !b.is_ascii_whitespace());
+    if matches!(first_non_ws, Some(b'{' | b'[')) {
+        return read_json_or_jsonl_blocks_file(path);
+    }
+
+    // 3. Fallback: magicless raw length-prefixed binary frames `[u32 LE len][raw bytes]`.
+    read_binary_blocks_file(path, false)
+}
+
+fn read_binary_blocks_file(path: &Path, has_magic: bool) -> Result<Vec<Vec<u8>>> {
+    let file = File::open(path)
+        .with_context(|| format!("failed to open binary blocks file {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    if has_magic {
+        let mut magic = [0u8; 5];
+        reader
+            .read_exact(&mut magic)
+            .with_context(|| format!("reading magic from {}", path.display()))?;
+        anyhow::ensure!(magic == BLOCKS_FILE_MAGIC, "invalid blocks file magic");
+    }
+
+    let mut out = Vec::new();
+    let mut len_buf = [0u8; 4];
+    loop {
+        match reader.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("reading block length in {}", path.display()));
+            }
+        }
+        let len = u32::from_le_bytes(len_buf) as usize;
+        anyhow::ensure!(
+            len > 0 && len <= MAX_OFFLINE_BLOCK_BYTES,
+            "offline block #{} in {} has invalid length {} (allowed 1..={})",
+            out.len(),
+            path.display(),
+            len,
+            MAX_OFFLINE_BLOCK_BYTES
+        );
+        let mut payload = vec![0u8; len];
+        reader.read_exact(&mut payload).with_context(|| {
+            format!(
+                "truncated binary block #{} ({len} bytes) in {}",
+                out.len(),
+                path.display()
+            )
+        })?;
+        out.push(payload);
+    }
+    Ok(out)
+}
+
+fn read_json_or_jsonl_blocks_file(path: &Path) -> Result<Vec<Vec<u8>>> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("failed to read JSON blocks file {}", path.display()))?;
+
+    // Try single JSON document first (array, `{"blocks": [...]}`, or golden `block_<N>_hex`).
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+        if let Some(arr) = val.as_array() {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let hex_str = extract_hex_from_json_value(item).ok_or_else(|| {
+                    anyhow!(
+                        "JSON blocks array entry #{idx} in {} must be a hex string or object with 'signed_block_hex'",
+                        path.display()
+                    )
+                })?;
+                out.push(decode_bounded_hex(hex_str, idx, path)?);
+            }
+            return Ok(out);
+        }
+
+        if let Some(obj) = val.as_object() {
+            if let Some(blocks_arr) = obj.get("blocks").and_then(serde_json::Value::as_array) {
+                let mut out = Vec::with_capacity(blocks_arr.len());
+                for (idx, item) in blocks_arr.iter().enumerate() {
+                    let hex_str = extract_hex_from_json_value(item).ok_or_else(|| {
+                        anyhow!(
+                            "'blocks[{idx}]' in {} must be a hex string or object with 'signed_block_hex'",
+                            path.display()
+                        )
+                    })?;
+                    out.push(decode_bounded_hex(hex_str, idx, path)?);
+                }
+                return Ok(out);
+            }
+
+            // Single JSONL object (`{"signed_block_hex": "..."}`) on a 1-line file.
+            if let Some(hex_str) = extract_hex_from_json_value(&val) {
+                return Ok(vec![decode_bounded_hex(hex_str, 0, path)?]);
+            }
+
+            // Golden fixture object with `"block_<NUM>_hex": "..."` entries sorted numerically.
+            let mut numbered: Vec<(u64, &str)> = Vec::new();
+            for (k, v) in obj {
+                if let Some(num_str) = k
+                    .strip_prefix("block_")
+                    .and_then(|rest| rest.strip_suffix("_hex"))
+                    && let Ok(num) = num_str.parse::<u64>()
+                {
+                    let hex_str = v.as_str().ok_or_else(|| {
+                        anyhow!("key '{k}' in {} is not a hex string", path.display())
+                    })?;
+                    numbered.push((num, hex_str));
+                }
+            }
+            if !numbered.is_empty() {
+                numbered.sort_by_key(|(n, _)| *n);
+                let mut out = Vec::with_capacity(numbered.len());
+                for (idx, (_, hex_str)) in numbered.into_iter().enumerate() {
+                    out.push(decode_bounded_hex(hex_str, idx, path)?);
+                }
+                return Ok(out);
+            }
+
+            bail!(
+                "JSON object in {} contains neither 'blocks', 'signed_block_hex', nor 'block_<NUM>_hex' keys",
+                path.display()
+            );
+        }
+    }
+
+    // Fallback: NDJSON / JSONL (one JSON object or hex string per non-empty line).
+    let mut out = Vec::new();
+    for (line_idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed).with_context(|| {
+            format!(
+                "failed to parse JSONL line {} in {}",
+                line_idx + 1,
+                path.display()
+            )
+        })?;
+        let hex_str = extract_hex_from_json_value(&val).ok_or_else(|| {
+            anyhow!(
+                "JSONL line {} in {} missing 'signed_block_hex'/'raw_hex'/'hex'",
+                line_idx + 1,
+                path.display()
+            )
+        })?;
+        out.push(decode_bounded_hex(hex_str, out.len(), path)?);
+    }
+    Ok(out)
+}
+
+fn extract_hex_from_json_value(val: &serde_json::Value) -> Option<&str> {
+    if let Some(s) = val.as_str() {
+        return Some(s);
+    }
+    let obj = val.as_object()?;
+    obj.get("signed_block_hex")
+        .or_else(|| obj.get("raw_hex"))
+        .or_else(|| obj.get("block_hex"))
+        .or_else(|| obj.get("hex"))
+        .and_then(serde_json::Value::as_str)
+}
+
+fn decode_bounded_hex(hex_str: &str, idx: usize, path: &Path) -> Result<Vec<u8>> {
+    let trimmed = hex_str.trim();
+    let max_hex_len = MAX_OFFLINE_BLOCK_BYTES.saturating_mul(2);
+    anyhow::ensure!(
+        !trimmed.is_empty() && trimmed.len() <= max_hex_len,
+        "hex block #{idx} in {} has invalid length {}",
+        path.display(),
+        trimmed.len()
+    );
+    hex::decode(trimmed)
+        .with_context(|| format!("invalid hex for block #{idx} in {}", path.display()))
+}
+
+/// Reads expected Layer 4 SHiP delta fixtures from either NDJSON (one [`BlockShipDeltas`]
+/// per line) or a JSON array (`[BlockShipDeltas, ...]`).
+pub fn read_ship_deltas_file(path: &Path) -> Result<Vec<BlockShipDeltas>> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("failed to read SHiP deltas file {}", path.display()))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        let parsed: Vec<BlockShipDeltas> = serde_json::from_str(trimmed)
+            .with_context(|| format!("failed to parse JSON array in {}", path.display()))?;
+        return Ok(parsed);
+    }
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let rec: BlockShipDeltas = serde_json::from_str(l).with_context(|| {
+            format!(
+                "failed to parse NDJSON delta line {} in {}",
+                idx + 1,
+                path.display()
+            )
+        })?;
+        out.push(rec);
+    }
+    Ok(out)
+}
+
+/// Compares actual emitted [`BlockShipDeltas`] against expected fixtures, returning
+/// `(total_diff_count, first_mismatch_detail)`.
+#[must_use]
+pub fn compare_ship_deltas(
+    expected: &[BlockShipDeltas],
+    actual: &[BlockShipDeltas],
+) -> (u64, Option<String>) {
+    let exp_map: BTreeMap<u32, &BlockShipDeltas> =
+        expected.iter().map(|b| (b.block_num, b)).collect();
+    let act_map: BTreeMap<u32, &BlockShipDeltas> =
+        actual.iter().map(|b| (b.block_num, b)).collect();
+
+    let all_blocks: BTreeSet<u32> = exp_map.keys().chain(act_map.keys()).copied().collect();
+    let mut diffs = 0u64;
+    let mut first_detail: Option<String> = None;
+
+    for bn in all_blocks {
+        match (exp_map.get(&bn), act_map.get(&bn)) {
+            (Some(_), None) => {
+                diffs += 1;
+                first_detail.get_or_insert_with(|| {
+                    format!("block #{bn}: present in expected SHiP deltas but missing in replay")
+                });
+            }
+            (None, Some(_)) => {
+                diffs += 1;
+                first_detail.get_or_insert_with(|| {
+                    format!("block #{bn}: unexpected block emitted in replay SHiP deltas")
+                });
+            }
+            (Some(exp), Some(act)) => {
+                if !exp.block_id.eq_ignore_ascii_case(&act.block_id) {
+                    diffs += 1;
+                    first_detail.get_or_insert_with(|| {
+                        format!(
+                            "block #{bn}: block_id mismatch (expected {}, actual {})",
+                            exp.block_id, act.block_id
+                        )
+                    });
+                }
+                if let (Some(exp_wire), Some(act_wire)) = (&exp.ship_bytes_hex, &act.ship_bytes_hex)
+                    && !exp_wire.eq_ignore_ascii_case(act_wire)
+                {
+                    diffs += 1;
+                    first_detail.get_or_insert_with(|| {
+                        format!(
+                            "block #{bn}: Spring SHiP wire table_delta_v0 bytes mismatch (expected {} hex chars, actual {} hex chars)",
+                            exp_wire.len(),
+                            act_wire.len()
+                        )
+                    });
+                } else if exp.ship_bytes_hex.is_some() != act.ship_bytes_hex.is_some() {
+                    diffs += 1;
+                    first_detail.get_or_insert_with(|| {
+                        format!("block #{bn}: ship_bytes_hex presence mismatch")
+                    });
+                }
+                let max_len = exp.deltas.len().max(act.deltas.len());
+                for i in 0..max_len {
+                    match (exp.deltas.get(i), act.deltas.get(i)) {
+                        (Some(e), Some(a)) if e == a => {}
+                        (Some(e), Some(a)) => {
+                            diffs += 1;
+                            first_detail.get_or_insert_with(|| {
+                                format!(
+                                    "block #{bn} delta #{i}: mismatch (expected table={} present={} key={}, actual table={} present={} key={})",
+                                    e.table, e.present, e.key_hex, a.table, a.present, a.key_hex
+                                )
+                            });
+                        }
+                        (Some(e), None) => {
+                            diffs += 1;
+                            first_detail.get_or_insert_with(|| {
+                                format!(
+                                    "block #{bn} delta #{i}: missing expected delta table={} key={}",
+                                    e.table, e.key_hex
+                                )
+                            });
+                        }
+                        (None, Some(a)) => {
+                            diffs += 1;
+                            first_detail.get_or_insert_with(|| {
+                                format!(
+                                    "block #{bn} delta #{i}: unexpected extra delta table={} key={}",
+                                    a.table, a.key_hex
+                                )
+                            });
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    (diffs, first_detail)
+}
+
+fn is_http_url(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+fn sha256_file(path: &Path) -> Result<Checksum256> {
+    let file =
+        File::open(path).with_context(|| format!("open '{}' for SHA-256", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("read '{}' for SHA-256", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(Checksum256::from_bytes(digest))
+}
+
+async fn resolve_snapshot_path(cfg: &ReplayConfig) -> Result<(PathBuf, Option<TempFileGuard>)> {
+    if !is_http_url(&cfg.snapshot) {
+        let path = PathBuf::from(&cfg.snapshot);
+        anyhow::ensure!(
+            path.exists(),
+            "snapshot file does not exist: {}",
+            path.display()
+        );
+        if let Some(expected) = cfg.snapshot_sha256 {
+            let actual = sha256_file(&path)?;
+            if actual != expected {
+                bail!("snapshot SHA-256 mismatch: expected {expected}, actual {actual}");
+            }
+        }
+        return Ok((path, None));
+    }
+
+    let url = cfg.snapshot.trim();
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") && !cfg.allow_insecure_http {
+        bail!(
+            "plain http:// snapshot URL rejected (use https:// or pass --allow-insecure-http): {url}"
+        );
+    }
+
+    let allow_insecure = cfg.allow_insecure_http;
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error("too many HTTP redirects")
+        } else if !allow_insecure && attempt.url().scheme() != "https" {
+            attempt.error("refusing HTTPS-to-HTTP redirect downgrade without --allow-insecure-http")
+        } else {
+            attempt.follow()
+        }
+    });
+
+    let client = Client::builder()
+        .timeout(cfg.timeout)
+        .redirect(redirect_policy)
+        .user_agent("antelope-rust-replay/0.1")
+        .build()
+        .context("failed to build HTTP client for snapshot download")?;
+
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url} failed"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("GET {url} returned HTTP {status}");
+    }
+
+    let suffix = if lower.ends_with(".zst") {
+        ".bin.zst"
+    } else if lower.ends_with(".gz") {
+        ".bin.gz"
+    } else {
+        ".bin"
+    };
+    let guard = TempFileGuard(TempFileGuard::unique_path("antelope_replay_snap", suffix));
+    let out_file = File::create(guard.path())
+        .with_context(|| format!("create temporary snapshot file {}", guard.path().display()))?;
+    let mut writer = BufWriter::new(out_file);
+    let mut hasher = Sha256::new();
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .with_context(|| format!("reading snapshot stream from {url}"))?
+    {
+        hasher.update(&chunk);
+        writer.write_all(&chunk)?;
+    }
+    writer.flush()?;
+
+    if let Some(expected) = cfg.snapshot_sha256 {
+        let digest: [u8; 32] = hasher.finalize().into();
+        let actual = Checksum256::from_bytes(digest);
+        if actual != expected {
+            bail!("snapshot SHA-256 mismatch: expected {expected}, actual {actual}");
+        }
+    }
+
+    Ok((guard.path().to_path_buf(), Some(guard)))
+}
+
+/// Runs the full validating-node snapshot-forward replay CLI workflow, returning the
+/// verified [`ReplayReport`] on success.
+///
+/// If `--compare-snapshot` or `--verify-ship-deltas` detects any discrepancy
+/// (`snapshot_diffs > 0 || delta_diffs > 0`), this function still writes `--json-report`
+/// (if configured) and prints the summary before returning an `Err` so the CLI exits
+/// non-zero while preserving machine-readable diagnostics.
+pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
+    cfg.spec.validate().context("invalid chain specification")?;
+    anyhow::ensure!(
+        cfg.chain_id != Checksum256::ZERO,
+        "chain_id must not be all zeros"
+    );
+
+    if !cfg.allow_chain_id_override && cfg.chain_id != cfg.spec.network.chain_id {
+        bail!(
+            "chain_id mismatch against ChainSpec '{}': expected {}, got {} (pass --chain-id to override explicitly)",
+            cfg.spec.network.name,
+            cfg.spec.network.chain_id,
+            cfg.chain_id
+        );
+    }
+
+    let (snapshot_path, _snap_tmp_guard) = resolve_snapshot_path(&cfg).await?;
+
+    match cfg.backend {
+        ReplayBackendKind::Mem => {
+            let state = ChainState::new_in_memory(ReversibleLimits::default());
+            run_replay_with_state(&cfg, &snapshot_path, state).await
+        }
+        ReplayBackendKind::Redb => {
+            let redb_path = cfg.redb_path.as_ref().ok_or_else(|| {
+                anyhow!("--redb-path <PATH> is required when --backend redb is selected")
+            })?;
+            let state = ChainState::open_redb(
+                redb_path,
+                DurabilityMode::Deferred,
+                ReversibleLimits::default(),
+            )
+            .with_context(|| format!("failed to open redb state at {}", redb_path.display()))?;
+            run_replay_with_state(&cfg, &snapshot_path, state).await
+        }
+    }
+}
+
+struct ReplayMetrics {
+    blocks_replayed: u64,
+    txs_applied: u64,
+    actions_executed: u64,
+    qcs_verified: u64,
+    emitted_deltas: Vec<BlockShipDeltas>,
+}
+
+async fn run_replay_with_state<B: FinalizedBackend + Send>(
+    cfg: &ReplayConfig,
+    snapshot_path: &Path,
+    mut state: ChainState<B>,
+) -> Result<ReplayReport> {
+    let t_load = Instant::now();
+    let load_summary = state
+        .load_from_v8_snapshot(SnapshotInput::Path(snapshot_path))
+        .with_context(|| {
+            format!(
+                "failed to load Spring v8 snapshot from {}",
+                snapshot_path.display()
+            )
+        })?;
+
+    let snapshot_block_num = load_summary
+        .head_block_num
+        .ok_or_else(|| anyhow!("snapshot missing block_state head block number"))?;
+
+    // Verify `global_property_object.chain_id` against configured chain_id!
+    if let Some(gp) = state.get_global_property()? {
+        let snap_cid = Checksum256::from_bytes(gp.chain_id);
+        if snap_cid != Checksum256::ZERO && snap_cid != cfg.chain_id {
+            bail!(
+                "snapshot chain_id mismatch: expected {}, snapshot global_property_object has {}",
+                cfg.chain_id,
+                snap_cid
+            );
+        }
+    }
+
+    println!(
+        "antelope-node replay: loaded v{} snapshot head={} ({} rows, {} sections) into {} backend in {:.2}s",
+        load_summary.version,
+        snapshot_block_num,
+        load_summary.total_rows_loaded,
+        load_summary.standard_sections_loaded,
+        cfg.backend.as_str(),
+        t_load.elapsed().as_secs_f64(),
+    );
+
+    if let Some(end) = cfg.end_block
+        && end < snapshot_block_num
+    {
+        bail!("--end-block {end} precedes snapshot head block {snapshot_block_num}");
+    }
+
+    let need_deltas = cfg.deltas_out.is_some() || cfg.verify_ship_deltas.is_some();
+
+    let mut ctrl = SavannaChainController::from_chain_state(cfg.spec.clone(), state)
+        .context("failed to initialize SavannaChainController from loaded snapshot")?;
+    ctrl.set_contracts_console(cfg.contracts_console);
+
+    // Ensure target block count check is honored cleanly even when 0 blocks requested.
+    let zero_blocks_requested =
+        cfg.max_blocks == Some(0) || cfg.end_block == Some(snapshot_block_num);
+
+    if !zero_blocks_requested && cfg.source.is_none() {
+        bail!(
+            "one block input source is required (--blocks-file, --p2p-peer, or --rpc) unless --max-blocks 0"
+        );
+    }
+
+    let mut metrics = ReplayMetrics {
+        blocks_replayed: 0,
+        txs_applied: 0,
+        actions_executed: 0,
+        qcs_verified: 0,
+        emitted_deltas: Vec::new(),
+    };
+
+    let t_replay = Instant::now();
+    if !zero_blocks_requested {
+        match cfg.source.as_ref() {
+            Some(ReplaySource::BlocksFile(path)) => {
+                replay_from_blocks_file(cfg, path, &mut ctrl, need_deltas, &mut metrics)?;
+            }
+            Some(ReplaySource::P2pPeer(peer)) => {
+                replay_from_p2p(cfg, peer, &mut ctrl, need_deltas, &mut metrics).await?;
+            }
+            Some(ReplaySource::Rpc(url)) => {
+                replay_from_rpc(cfg, url, &mut ctrl, need_deltas, &mut metrics).await?;
+            }
+            None => unreachable!(),
+        }
+    }
+    let elapsed_s = t_replay.elapsed().as_secs_f64();
+    let safe_elapsed = elapsed_s.max(1e-6);
+    let blk_per_s = if metrics.blocks_replayed > 0 {
+        (metrics.blocks_replayed as f64) / safe_elapsed
+    } else {
+        0.0
+    };
+    let tx_us_avg = if metrics.txs_applied > 0 {
+        (elapsed_s * 1_000_000.0) / (metrics.txs_applied as f64)
+    } else {
+        0.0
+    };
+
+    // Flush finalized backend before snapshot export / report.
+    ctrl.state().backend().sync()?;
+
+    // Layer 4: Emit `--deltas-out` and verify `--verify-ship-deltas`.
+    if let Some(deltas_path) = &cfg.deltas_out {
+        write_ship_deltas_ndjson(deltas_path, &metrics.emitted_deltas)?;
+    }
+
+    let (delta_diffs, first_delta_err) = if let Some(expected_path) = &cfg.verify_ship_deltas {
+        let expected = read_ship_deltas_file(expected_path)?;
+        compare_ship_deltas(&expected, &metrics.emitted_deltas)
+    } else {
+        (0, None)
+    };
+
+    // Layer 5: Export post-replay Spring v8 snapshot & run canonical 25-section comparison.
+    let mut exported_snapshot_path: Option<String> = None;
+    let mut exported_snapshot_sha256: Option<String> = None;
+    let mut tmp_export_guard: Option<TempFileGuard> = None;
+
+    let compare_candidate_path: Option<PathBuf> = if let Some(out_path) = &cfg.export_snapshot {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let bs_bytes = ctrl
+            .encode_v8_block_state_bytes()
+            .context("failed encoding post-replay v8 block_state")?;
+        ctrl.state_mut()
+            .set_block_state_raw(bs_bytes)
+            .context("failed persisting post-replay v8 block_state")?;
+        let exp = ctrl
+            .state()
+            .export_to_v8_snapshot_file(out_path)
+            .with_context(|| {
+                format!(
+                    "failed exporting post-replay v8 snapshot to {}",
+                    out_path.display()
+                )
+            })?;
+        exported_snapshot_path = Some(out_path.display().to_string());
+        exported_snapshot_sha256 = Some(exp.uncompressed_sha256.to_string());
+        Some(out_path.clone())
+    } else if cfg.compare_snapshot.is_some() {
+        let guard = TempFileGuard(TempFileGuard::unique_path(
+            "antelope_replay_compare",
+            ".bin",
+        ));
+        let bs_bytes = ctrl
+            .encode_v8_block_state_bytes()
+            .context("failed encoding post-replay v8 block_state")?;
+        ctrl.state_mut()
+            .set_block_state_raw(bs_bytes)
+            .context("failed persisting post-replay v8 block_state")?;
+        let _exp = ctrl
+            .state()
+            .export_to_v8_snapshot_file(guard.path())
+            .with_context(|| {
+                format!(
+                    "failed exporting temporary v8 snapshot to {}",
+                    guard.path().display()
+                )
+            })?;
+        let p = guard.path().to_path_buf();
+        tmp_export_guard = Some(guard);
+        Some(p)
+    } else {
+        None
+    };
+
+    let mut snapshot_diffs = 0u64;
+    let mut first_snap_err: Option<String> = None;
+    if let (Some(expected_snap), Some(actual_snap)) =
+        (&cfg.compare_snapshot, &compare_candidate_path)
+    {
+        let opts = CompareOptions {
+            normalize_by_id_order: true,
+            strict_code_meta: false,
+            allow_unknown_sections: true,
+            allow_trailing_bytes: true,
+            require_all_25_sections: true,
+            ..CompareOptions::default()
+        };
+        let diff_report = compare_snapshots(
+            SnapshotSource::Path(expected_snap),
+            SnapshotSource::Path(actual_snap),
+            opts,
+        )
+        .with_context(|| {
+            format!(
+                "Layer 5 snapshot comparison failed ({} vs {})",
+                expected_snap.display(),
+                actual_snap.display()
+            )
+        })?;
+        if !diff_report.is_equivalent() {
+            snapshot_diffs =
+                (diff_report.diffs.len() + diff_report.unknown_section_diffs.len()).max(1) as u64;
+            if let Some(d) = diff_report.diffs.first() {
+                first_snap_err = Some(format!(
+                    "section {}: {}",
+                    d.section.section_name(),
+                    d.first_mismatch
+                ));
+            } else if let Some(u) = diff_report.unknown_section_diffs.first() {
+                first_snap_err = Some(format!("unknown section {}: {}", u.name, u.detail));
+            }
+        }
+    }
+    drop(tmp_export_guard);
+
+    let head = ctrl.head();
+    let report = ReplayReport {
+        network: cfg.spec.network.name.clone(),
+        chain_id: ctrl.chain_id().to_string(),
+        backend: cfg.backend.as_str().to_owned(),
+        source: cfg
+            .source
+            .as_ref()
+            .map_or("none", ReplaySource::kind_label)
+            .to_owned(),
+        snapshot_block_num,
+        blocks_replayed: metrics.blocks_replayed,
+        txs_applied: metrics.txs_applied,
+        actions_executed: metrics.actions_executed,
+        qcs_verified: metrics.qcs_verified,
+        head_block_num: head.block_num,
+        head_block_id: head.block_id.to_string(),
+        lib_final: head.last_irreversible_block_num,
+        elapsed_s,
+        blk_per_s,
+        tx_us_avg,
+        snapshot_diffs,
+        delta_diffs,
+        exported_snapshot_path,
+        exported_snapshot_sha256,
+    };
+
+    println!(
+        "antelope-node replay SUMMARY: network={} backend={} source={} blocks={} txs={} actions={} qcs={} head={} lib={} elapsed={:.3}s rate={:.1} blk/s tx_us_avg={:.1} snap_diffs={} delta_diffs={}",
+        report.network,
+        report.backend,
+        report.source,
+        report.blocks_replayed,
+        report.txs_applied,
+        report.actions_executed,
+        report.qcs_verified,
+        report.head_block_num,
+        report.lib_final,
+        report.elapsed_s,
+        report.blk_per_s,
+        report.tx_us_avg,
+        report.snapshot_diffs,
+        report.delta_diffs,
+    );
+
+    if let Some(report_path) = &cfg.json_report {
+        if let Some(parent) = report_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(&report)?;
+        fs::write(report_path, json)
+            .with_context(|| format!("failed to write JSON report to {}", report_path.display()))?;
+    }
+
+    if snapshot_diffs > 0 {
+        bail!(
+            "Layer 5 snapshot comparison FAILED with {snapshot_diffs} section diff(s): {}",
+            first_snap_err.unwrap_or_else(|| "see diff report".to_owned())
+        );
+    }
+    if delta_diffs > 0 {
+        bail!(
+            "Layer 4 SHiP delta verification FAILED with {delta_diffs} diff(s): {}",
+            first_delta_err.unwrap_or_else(|| "see delta report".to_owned())
+        );
+    }
+
+    Ok(report)
+}
+
+fn should_stop(cfg: &ReplayConfig, head_block_num: u32, blocks_replayed: u64) -> bool {
+    if let Some(max) = cfg.max_blocks
+        && blocks_replayed >= max
+    {
+        return true;
+    }
+    if let Some(end) = cfg.end_block
+        && head_block_num >= end
+    {
+        return true;
+    }
+    false
+}
+
+struct ReplayDeltaSink {
+    captured: Option<BlockWriteSet>,
+}
+
+impl DeltaSink for ReplayDeltaSink {
+    fn on_block_deltas(&mut self, write_set: &BlockWriteSet) -> Result<(), StateError> {
+        self.captured = Some(write_set.clone());
+        Ok(())
+    }
+}
+
+fn apply_one_block<B: FinalizedBackend + Send>(
+    ctrl: &mut SavannaChainController<B>,
+    raw_block: &[u8],
+    need_deltas: bool,
+    metrics: &mut ReplayMetrics,
+) -> Result<u32> {
+    let mut sink = ReplayDeltaSink { captured: None };
+    let detailed = ctrl
+        .apply_block_with_sink(
+            raw_block,
+            need_deltas.then_some(&mut sink as &mut dyn DeltaSink),
+        )
+        .with_context(|| {
+            format!(
+                "consensus validation failed after head block #{}",
+                ctrl.head().block_num
+            )
+        })?;
+    metrics.blocks_replayed += 1;
+    metrics.txs_applied += u64::from(detailed.outcome.transactions_applied);
+    metrics.actions_executed += u64::from(detailed.outcome.actions_executed);
+    if detailed.qc_verified {
+        metrics.qcs_verified += 1;
+    }
+    if need_deltas && let Some(ws) = sink.captured.take() {
+        let ship_bytes = detailed
+            .ship_deltas
+            .to_ship_bytes()
+            .context("failed encoding Spring SHiP table_delta_v0 wire bytes")?;
+        metrics
+            .emitted_deltas
+            .push(BlockShipDeltas::from_write_set_with_ship_bytes(
+                &ws,
+                Some(&ship_bytes),
+            ));
+    }
+    Ok(detailed.outcome.block_num)
+}
+
+fn replay_from_blocks_file<B: FinalizedBackend + Send>(
+    cfg: &ReplayConfig,
+    path: &Path,
+    ctrl: &mut SavannaChainController<B>,
+    need_deltas: bool,
+    metrics: &mut ReplayMetrics,
+) -> Result<()> {
+    let blocks = read_blocks_file(path)?;
+    for raw in blocks {
+        if should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
+            break;
+        }
+        apply_one_block(ctrl, &raw, need_deltas, metrics)?;
+    }
+    if let Some(end) = cfg.end_block
+        && ctrl.head().block_num < end
+        && cfg
+            .max_blocks
+            .is_none_or(|max| metrics.blocks_replayed < max)
+    {
+        bail!(
+            "blocks file {} ended at block #{} before requested --end-block {end}",
+            path.display(),
+            ctrl.head().block_num
+        );
+    }
+    Ok(())
+}
+
+async fn replay_from_p2p<B: FinalizedBackend + Send>(
+    cfg: &ReplayConfig,
+    peer_addr: &str,
+    ctrl: &mut SavannaChainController<B>,
+    need_deltas: bool,
+    metrics: &mut ReplayMetrics,
+) -> Result<()> {
+    let mut client = P2pClient::connect(peer_addr, cfg.chain_id, cfg.timeout, cfg.max_frame_bytes)
+        .await
+        .with_context(|| format!("failed to connect P2P peer {peer_addr}"))?;
+
+    let head = ctrl.head();
+    let lib_num = head.last_irreversible_block_num;
+    let lib_id = ctrl
+        .header_state()
+        .core()
+        .get_block_reference(lib_num)
+        .map_or(head.block_id, |r| r.block_id);
+
+    let peer_hs = client
+        .handshake(
+            cfg.chain_id,
+            lib_num,
+            lib_id,
+            head.block_num,
+            head.block_id,
+            cfg.timeout,
+        )
+        .await
+        .with_context(|| format!("P2P handshake failed with {peer_addr}"))?;
+
+    let mut peer_head = peer_hs.fork_db_head_num;
+    println!(
+        "antelope-node replay: P2P handshake OK peer={} agent='{}' proto_v={} peer_head={} peer_lib={}",
+        peer_addr,
+        peer_hs.agent,
+        peer_hs.protocol_version(),
+        peer_head,
+        peer_hs.fork_db_root_num,
+    );
+
+    let batch_size = cfg.sync_batch_size.clamp(1, DEFAULT_SYNC_BATCH_SIZE * 4);
+    let mut pending: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let mut inflight_end: u32 = 0;
+
+    let compute_batch =
+        |head_num: u32, current_peer_head: u32, replayed: u64| -> Option<(u32, u32)> {
+            let mut count = batch_size;
+            if let Some(max) = cfg.max_blocks {
+                let rem = max.saturating_sub(replayed);
+                if rem == 0 {
+                    return None;
+                }
+                count = count.min(u32::try_from(rem).unwrap_or(u32::MAX));
+            }
+            let start = head_num.saturating_add(1);
+            let mut end = start.saturating_add(count.saturating_sub(1));
+            if let Some(target_end) = cfg.end_block {
+                if start > target_end {
+                    return None;
+                }
+                end = end.min(target_end);
+            }
+            if start > current_peer_head {
+                return None;
+            }
+            end = end.min(current_peer_head);
+            Some((start, end))
+        };
+
+    if let Some((start, end)) =
+        compute_batch(ctrl.head().block_num, peer_head, metrics.blocks_replayed)
+    {
+        client.request_sync_blocks(start, end, cfg.timeout).await?;
+        inflight_end = end;
+    }
+
+    while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
+        let msg = match client.recv_message(cfg.timeout).await {
+            Ok(m) => m,
+            Err(P2pError::GoAway { reason, detail }) => {
+                bail!("peer {peer_addr} sent go_away: {reason:?} ({detail})");
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "P2P recv error from {peer_addr} after {} replayed blocks (head={})",
+                        metrics.blocks_replayed,
+                        ctrl.head().block_num
+                    )
+                });
+            }
+        };
+
+        match msg {
+            NetMessage::SignedBlock(sb) => {
+                let bnum = sb.block_num();
+                if bnum > peer_head {
+                    peer_head = bnum;
+                }
+                let expected_next = ctrl.head().block_num.saturating_add(1);
+                if bnum < expected_next {
+                    continue;
+                }
+
+                let raw = sb
+                    .to_fc_bytes()
+                    .with_context(|| format!("failed encoding P2P block #{bnum} to fc::raw"))?;
+
+                if bnum == expected_next {
+                    apply_one_block(ctrl, &raw, need_deltas, metrics)?;
+                    // Drain any contiguous buffered blocks.
+                    while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
+                        let next = ctrl.head().block_num.saturating_add(1);
+                        let Some(buffered) = pending.remove(&next) else {
+                            break;
+                        };
+                        apply_one_block(ctrl, &buffered, need_deltas, metrics)?;
+                    }
+                    if metrics.blocks_replayed > 0 && metrics.blocks_replayed.is_multiple_of(500) {
+                        println!(
+                            "antelope-node replay: progress blocks={} head={} lib={} txs={} actions={}",
+                            metrics.blocks_replayed,
+                            ctrl.head().block_num,
+                            ctrl.head().last_irreversible_block_num,
+                            metrics.txs_applied,
+                            metrics.actions_executed,
+                        );
+                    }
+                } else if bnum <= inflight_end.max(expected_next.saturating_add(batch_size))
+                    && pending.len() < MAX_P2P_PENDING_BLOCKS
+                {
+                    pending.entry(bnum).or_insert(raw);
+                }
+
+                if !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed)
+                    && ctrl.head().block_num >= inflight_end
+                    && let Some((start, end)) =
+                        compute_batch(ctrl.head().block_num, peer_head, metrics.blocks_replayed)
+                {
+                    client.request_sync_blocks(start, end, cfg.timeout).await?;
+                    inflight_end = end;
+                }
+            }
+            NetMessage::Time(tm) => {
+                let _ = client.send_time_reply(&tm, cfg.timeout).await;
+            }
+            NetMessage::GoAway(ga) => {
+                bail!(
+                    "peer {peer_addr} sent go_away: {:?} ({})",
+                    ga.reason,
+                    ga.reason.as_str()
+                );
+            }
+            NetMessage::ChainSize(cs) if cs.last_irreversible_block_num > peer_head => {
+                peer_head = cs.last_irreversible_block_num;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+async fn replay_from_rpc<B: FinalizedBackend + Send>(
+    cfg: &ReplayConfig,
+    rpc_url: &str,
+    ctrl: &mut SavannaChainController<B>,
+    need_deltas: bool,
+    metrics: &mut ReplayMetrics,
+) -> Result<()> {
+    let max_bytes = cfg
+        .max_rpc_response_bytes
+        .unwrap_or(DEFAULT_MAX_RPC_RESPONSE_BYTES);
+    let client = RpcBlockClient::with_max_response_bytes(rpc_url, cfg.timeout, max_bytes)?;
+    let info = client.get_info().await?;
+    let remote_cid = Checksum256::from_str(&info.chain_id)
+        .with_context(|| format!("invalid chain_id '{}' from RPC get_info", info.chain_id))?;
+    if remote_cid != cfg.chain_id {
+        bail!(
+            "RPC chain_id mismatch at {rpc_url}: expected {}, remote reported {remote_cid}",
+            cfg.chain_id
+        );
+    }
+
+    println!(
+        "antelope-node replay: RPC connected url={} server='{}' remote_head={} remote_lib={}",
+        rpc_url, info.server_version_string, info.head_block_num, info.last_irreversible_block_num,
+    );
+
+    while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
+        let next_num = ctrl.head().block_num.saturating_add(1);
+        let sb = client
+            .fetch_signed_block(next_num, &cfg.spec.timing)
+            .await
+            .with_context(|| format!("RPC fetch_signed_block({next_num}) failed"))?;
+        anyhow::ensure!(
+            sb.transactions.is_some(),
+            "RPC endpoint {rpc_url} returned header-only response for block #{next_num}; full /v1/chain/get_raw_block is required for validating replay"
+        );
+        let raw = sb
+            .to_fc_bytes()
+            .with_context(|| format!("failed encoding RPC block #{next_num} to fc::raw"))?;
+        apply_one_block(ctrl, &raw, need_deltas, metrics)?;
+        if metrics.blocks_replayed > 0 && metrics.blocks_replayed.is_multiple_of(500) {
+            println!(
+                "antelope-node replay: progress blocks={} head={} lib={} txs={} actions={}",
+                metrics.blocks_replayed,
+                ctrl.head().block_num,
+                ctrl.head().last_irreversible_block_num,
+                metrics.txs_applied,
+                metrics.actions_executed,
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn write_ship_deltas_ndjson(path: &Path, deltas: &[BlockShipDeltas]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::create(path)
+        .with_context(|| format!("failed to create SHiP deltas file {}", path.display()))?;
+    let mut writer = BufWriter::new(file);
+    for rec in deltas {
+        serde_json::to_writer(&mut writer, rec)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_blocks_file_roundtrip_and_bounds() {
+        let guard = TempFileGuard(TempFileGuard::unique_path("antelope_test_blks", ".bin"));
+        let sample = vec![vec![0xDE, 0xAD, 0xBE, 0xEF], vec![1, 2, 3, 4, 5]];
+        write_binary_blocks_file(guard.path(), &sample).expect("write binary blocks");
+        let loaded = read_blocks_file(guard.path()).expect("read binary blocks");
+        assert_eq!(loaded, sample);
+    }
+
+    #[test]
+    fn reads_golden_json_array_and_jsonl_block_formats() {
+        // 1. JSON array
+        let g1 = TempFileGuard(TempFileGuard::unique_path("antelope_test_arr", ".json"));
+        fs::write(g1.path(), r#"["aabbcc", "0102"]"#).unwrap();
+        assert_eq!(
+            read_blocks_file(g1.path()).unwrap(),
+            vec![vec![0xaa, 0xbb, 0xcc], vec![0x01, 0x02]]
+        );
+
+        // 2. Golden numbered keys sorted numerically
+        let g2 = TempFileGuard(TempFileGuard::unique_path("antelope_test_gold", ".json"));
+        fs::write(
+            g2.path(),
+            r#"{"block_10_hex":"0a0b","block_2_hex":"0203","chain":"test"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_blocks_file(g2.path()).unwrap(),
+            vec![vec![0x02, 0x03], vec![0x0a, 0x0b]]
+        );
+
+        // 3. JSONL
+        let g3 = TempFileGuard(TempFileGuard::unique_path("antelope_test_jsonl", ".jsonl"));
+        fs::write(
+            g3.path(),
+            "{\"block_num\":1,\"signed_block_hex\":\"ff00\"}\n{\"block_num\":2,\"signed_block_hex\":\"ee11\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_blocks_file(g3.path()).unwrap(),
+            vec![vec![0xff, 0x00], vec![0xee, 0x11]]
+        );
+    }
+
+    #[test]
+    fn ship_delta_comparison_detects_missing_and_mutated_entries() {
+        let a = vec![BlockShipDeltas {
+            block_num: 100,
+            block_id: Checksum256::from([0x11; 32]).to_string(),
+            ship_bytes_hex: Some("0100".to_owned()),
+            deltas: vec![ShipDeltaEntry {
+                table: "contract_row".to_owned(),
+                present: true,
+                key_hex: "0102".to_owned(),
+                value_hex: Some("aabb".to_owned()),
+            }],
+        }];
+        assert_eq!(compare_ship_deltas(&a, &a), (0, None));
+
+        let mut mutated_wire = a.clone();
+        mutated_wire[0].ship_bytes_hex = Some("0101".to_owned());
+        let (wire_diffs, wire_detail) = compare_ship_deltas(&a, &mutated_wire);
+        assert_eq!(wire_diffs, 1);
+        assert!(wire_detail.is_some());
+
+        let mut mutated = a.clone();
+        mutated[0].deltas[0].value_hex = Some("aabc".to_owned());
+        let (diffs, detail) = compare_ship_deltas(&a, &mutated);
+        assert_eq!(diffs, 1);
+        assert!(detail.is_some());
+    }
+}

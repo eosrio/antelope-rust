@@ -6,10 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use antelope_crypto::{
     CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, PublicKey, Signature,
+    validate_ed_public_key, validate_em_public_key,
 };
 use antelope_primitives::{
-    Action, Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter, KeyWeight, Name,
-    PermissionLevel, Transaction, WirePublicKey, WireSignature, WireWebAuthnPublicKey,
+    Action, ChainSpec, Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter, KeyWeight,
+    Name, PermissionLevel, Transaction, WirePublicKey, WireSignature, WireWebAuthnPublicKey,
 };
 use serde::{Deserialize, Serialize};
 
@@ -864,6 +865,49 @@ pub fn recover_transaction_keys(
     allow_duplicate_keys: bool,
     block_num: u32,
 ) -> Result<BTreeSet<WirePublicKey>, ChainError> {
+    recover_transaction_keys_inner(
+        trx,
+        signatures,
+        chain_id,
+        context_free_data,
+        allow_duplicate_keys,
+        None,
+        block_num,
+    )
+}
+
+/// Recovers canonical signing keys from `signatures` over `trx.sig_digest(chain_id, cfd)`
+/// while strictly gating every signature's key type against `spec.extensions.key_types`
+/// (e.g. accepting `EM` / `ED` on `alcor-testnet` and rejecting them on Vaulta / Telos).
+pub fn recover_transaction_keys_for_spec(
+    trx: &Transaction,
+    signatures: &[WireSignature],
+    chain_id: &Checksum256,
+    context_free_data: &[Vec<u8>],
+    allow_duplicate_keys: bool,
+    spec: &ChainSpec,
+    block_num: u32,
+) -> Result<BTreeSet<WirePublicKey>, ChainError> {
+    recover_transaction_keys_inner(
+        trx,
+        signatures,
+        chain_id,
+        context_free_data,
+        allow_duplicate_keys,
+        Some(spec),
+        block_num,
+    )
+}
+
+fn recover_transaction_keys_inner(
+    trx: &Transaction,
+    signatures: &[WireSignature],
+    chain_id: &Checksum256,
+    context_free_data: &[Vec<u8>],
+    allow_duplicate_keys: bool,
+    spec: Option<&ChainSpec>,
+    block_num: u32,
+) -> Result<BTreeSet<WirePublicKey>, ChainError> {
     let mut recovered = BTreeSet::new();
     if signatures.is_empty() {
         return Ok(recovered);
@@ -878,6 +922,18 @@ pub fn recover_transaction_keys(
 
     let crypto = DefaultCryptoBackend;
     for (idx, wire_sig) in signatures.iter().enumerate() {
+        if let Some(chain_spec) = spec
+            && !chain_spec.supports_key_type(wire_sig.key_type_name())
+        {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "signature #{idx} uses key type '{}' which is not enabled in chain spec '{}'",
+                    wire_sig.key_type_name(),
+                    chain_spec.network.name
+                ),
+            });
+        }
         let sig = Signature::try_from(wire_sig).map_err(|e| ChainError::ValidationFailed {
             block_num,
             reason: format!("invalid transaction wire signature #{idx}: {e}"),
@@ -901,6 +957,43 @@ pub fn recover_transaction_keys(
     }
 
     Ok(recovered)
+}
+
+/// Validates that every key inside `authority` is enabled by `spec.extensions.key_types`
+/// and passes algorithm-specific point validation (for `EM` secp256k1 and `ED` Ed25519).
+pub fn validate_authority_key_types_for_spec(
+    authority: &Authority,
+    spec: &ChainSpec,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    for kw in &authority.keys {
+        if !spec.supports_key_type(kw.key.key_type_name()) {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "authority key type '{}' is not enabled in chain spec '{}'",
+                    kw.key.key_type_name(),
+                    spec.network.name
+                ),
+            });
+        }
+        match &kw.key {
+            WirePublicKey::Em(bytes) => {
+                validate_em_public_key(bytes).map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("invalid EM public key in authority: {e}"),
+                })?;
+            }
+            WirePublicKey::Ed(bytes) => {
+                validate_ed_public_key(bytes).map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("invalid ED public key in authority: {e}"),
+                })?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, CodecError> {
@@ -933,8 +1026,32 @@ fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, CodecError> {
             let wa = WireWebAuthnPublicKey::from_fc_bytes_exact(bytes, "WireWebAuthnPublicKey")?;
             Ok(WirePublicKey::WebAuthn(wa))
         }
-        _ => Err(CodecError::InvalidValue {
-            reason: "unsupported key type for wire authority conversion",
+        PublicKey::Em(bytes) => {
+            let arr: [u8; 33] =
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| CodecError::InvalidFixedLength {
+                        kind: "WirePublicKey::Em",
+                        expected: 33,
+                        actual: bytes.len(),
+                    })?;
+            Ok(WirePublicKey::Em(arr))
+        }
+        PublicKey::Ed(bytes) => {
+            let arr: [u8; 32] =
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| CodecError::InvalidFixedLength {
+                        kind: "WirePublicKey::Ed",
+                        expected: 32,
+                        actual: bytes.len(),
+                    })?;
+            Ok(WirePublicKey::Ed(arr))
+        }
+        PublicKey::Bls(_) => Err(CodecError::InvalidValue {
+            reason: "BLS public key is not valid in transaction wire authorities",
         }),
     }
 }
@@ -1536,5 +1653,155 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn em_and_ed_keys_and_signatures_are_strictly_gated_by_chain_spec() {
+        use antelope_crypto::{
+            ed25519_public_key_from_seed, recover_em, sign_ed_wire, sign_em_compact,
+        };
+        use antelope_primitives::ChainSpec;
+
+        let alcor_spec =
+            ChainSpec::from_toml_str(include_str!("../../../../specs/alcor-testnet.toml"))
+                .expect("parse alcor-testnet.toml");
+        let telos_spec = ChainSpec::from_toml_str(include_str!("../../../../specs/telos.toml"))
+            .expect("parse telos.toml");
+
+        assert!(alcor_spec.supports_key_type("EM"));
+        assert!(alcor_spec.supports_key_type("ED"));
+        assert!(!telos_spec.supports_key_type("EM"));
+        assert!(!telos_spec.supports_key_type("ED"));
+
+        let chain_id = alcor_spec.network.chain_id;
+        let alice = well_known_name("alice");
+        let active = well_known_name("active");
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: 1_800_000_000,
+                ref_block_num: 1,
+                ref_block_prefix: 2,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: well_known_name("eosio.token"),
+                name: well_known_name("transfer"),
+                authorization: vec![PermissionLevel {
+                    actor: alice,
+                    permission: active,
+                }],
+                data: vec![1, 2, 3, 4],
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        let digest = trx.sig_digest(&chain_id, &[]).expect("sig_digest");
+
+        // Construct valid EM and ED signatures.
+        let mut em_sk = [0u8; 32];
+        em_sk[0] = 0x22;
+        em_sk[31] = 0x77;
+        let em_sig_bytes = sign_em_compact(&em_sk, &digest).expect("sign em");
+        let em_pk_bytes = recover_em(&digest, &em_sig_bytes).expect("recover em");
+        let em_wire_pk = WirePublicKey::Em(em_pk_bytes);
+        let em_wire_sig = WireSignature::Em(em_sig_bytes);
+
+        let ed_seed = [0x55u8; 32];
+        let ed_pk_bytes = ed25519_public_key_from_seed(&ed_seed);
+        let ed_sig_bytes = sign_ed_wire(&ed_seed, &digest);
+        let ed_wire_pk = WirePublicKey::Ed(ed_pk_bytes);
+        let ed_wire_sig = WireSignature::Ed(ed_sig_bytes);
+
+        // 1. Alcor spec accepts both EM and ED signatures and recovers both keys.
+        let recovered = recover_transaction_keys_for_spec(
+            &trx,
+            &[em_wire_sig.clone(), ed_wire_sig.clone()],
+            &chain_id,
+            &[],
+            false,
+            &alcor_spec,
+            10,
+        )
+        .expect("alcor spec accepts EM + ED signatures");
+        assert!(recovered.contains(&em_wire_pk));
+        assert!(recovered.contains(&ed_wire_pk));
+
+        // 2. Telos spec MUST reject EM and ED signatures!
+        assert!(
+            recover_transaction_keys_for_spec(
+                &trx,
+                &[em_wire_sig],
+                &chain_id,
+                &[],
+                false,
+                &telos_spec,
+                10,
+            )
+            .is_err()
+        );
+        assert!(
+            recover_transaction_keys_for_spec(
+                &trx,
+                &[ed_wire_sig],
+                &chain_id,
+                &[],
+                false,
+                &telos_spec,
+                10,
+            )
+            .is_err()
+        );
+
+        // 3. Multi-sig 2-of-2 authority combining EM + ED keys passes AuthorityChecker.
+        let auth = Authority {
+            threshold: 2,
+            keys: vec![
+                KeyWeight {
+                    key: em_wire_pk,
+                    weight: 1,
+                },
+                KeyWeight {
+                    key: ed_wire_pk,
+                    weight: 1,
+                },
+            ],
+            accounts: Vec::new(),
+            waits: Vec::new(),
+        };
+        validate_authority_key_types_for_spec(&auth, &alcor_spec, 10)
+            .expect("alcor spec allows EM/ED authority keys");
+        assert!(validate_authority_key_types_for_spec(&auth, &telos_spec, 10).is_err());
+
+        let mut db = MapLookup::default();
+        db.perms.insert(
+            PermissionLevel {
+                actor: alice,
+                permission: active,
+            },
+            PermissionRecord {
+                owner: alice,
+                name: active,
+                parent: Some(well_known_name("owner")),
+                auth,
+            },
+        );
+        let cfg = AuthCheckConfig {
+            max_authority_depth: 6,
+            max_transaction_delay_sec: 3_888_000,
+            provided_delay_us: 0,
+            allow_unused_keys: false,
+            block_num: 10,
+        };
+        check_actions_authorization(
+            &db,
+            &trx.actions,
+            &recovered,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &cfg,
+        )
+        .expect("2-of-2 EM + ED authority satisfied");
     }
 }
