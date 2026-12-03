@@ -22,10 +22,16 @@ use crate::tables::{NUM_STORAGE_SLOTS, StorageSlot};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DurabilityMode {
-    /// Per-commit `fsync` durability (`redb::Durability::Immediate`).
+    /// Per-commit `fsync` durability (`redb::Durability::Immediate`, `libmdbx::SyncMode::Durable`).
     #[default]
     Durable,
-    /// Deferred-sync / bulk-load mode (`redb::Durability::None`), checkpointed via [`FinalizedBackend::sync`].
+    /// Flush data pages on commit without waiting for meta-page `fsync`
+    /// (`libmdbx::SyncMode::NoMetaSync`, `redb::Durability::None`), avoiding `SafeNoSync`
+    /// page-reclaim stalls while guaranteeing full durability via [`FinalizedBackend::sync`]
+    /// or explicit `Some(DurabilityMode::Durable)` LIB commits.
+    NoMetaSync,
+    /// Deferred-sync / bulk-load mode (`redb::Durability::None`, `libmdbx::SyncMode::NoMetaSync`),
+    /// checkpointed via [`FinalizedBackend::sync`].
     Deferred,
 }
 
@@ -515,7 +521,7 @@ impl FinalizedBackend for RedbBackend {
             .map_err(|e| map_redb_err("begin_write", e))?;
         let dur = match durability_override.unwrap_or(self.durability) {
             DurabilityMode::Durable => RedbDurability::Immediate,
-            DurabilityMode::Deferred => RedbDurability::None,
+            DurabilityMode::NoMetaSync | DurabilityMode::Deferred => RedbDurability::None,
         };
         write_txn
             .set_durability(dur)

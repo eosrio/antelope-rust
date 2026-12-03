@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use antelope_chain::ProtocolFeature;
+use antelope_chain::{ExecutionTier, ProtocolFeature};
 use antelope_finality::QuorumThresholds;
 use antelope_node::light_client::{self, LightClientConfig, LightClientRunOptions};
 use antelope_node::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
@@ -45,6 +45,8 @@ pub enum ReplayBackendArg {
     Mem,
     /// Persistent pure-Rust `redb 5.0` backend (`RedbBackend`).
     Redb,
+    /// Persistent `libmdbx 0.9` mmap B+tree backend (`MdbxBackend`).
+    Mdbx,
 }
 
 impl From<ReplayBackendArg> for ReplayBackendKind {
@@ -52,6 +54,31 @@ impl From<ReplayBackendArg> for ReplayBackendKind {
         match value {
             ReplayBackendArg::Mem => Self::Mem,
             ReplayBackendArg::Redb => Self::Redb,
+            ReplayBackendArg::Mdbx => Self::Mdbx,
+        }
+    }
+}
+
+/// CLI selector for WASM execution tier in `antelope-node replay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReplayEngineArg {
+    /// Reference pure-Rust `wasmi 2.0.5` MVP interpreter (default).
+    Wasmi,
+    /// Wasmtime `51.0` Winch single-pass baseline compiler (Approach B in-module SoftFloat).
+    Winch,
+    /// Out-of-process Wasmtime `51.0` Cranelift optimizing compiler with automatic Winch fallback.
+    Cranelift,
+    /// Dual-engine lockstep verification (`wasmi == Winch`, hard-fails on any divergence).
+    Lockstep,
+}
+
+impl From<ReplayEngineArg> for ExecutionTier {
+    fn from(value: ReplayEngineArg) -> Self {
+        match value {
+            ReplayEngineArg::Wasmi => Self::Wasmi,
+            ReplayEngineArg::Winch => Self::Winch,
+            ReplayEngineArg::Cranelift => Self::Cranelift,
+            ReplayEngineArg::Lockstep => Self::Lockstep,
         }
     }
 }
@@ -79,13 +106,21 @@ pub struct ReplayArgs {
     #[arg(long, default_value_t = false)]
     pub allow_insecure_http: bool,
 
-    /// Finalized state store backend (`mem` or `redb`).
+    /// Finalized state store backend (`mem`, `redb`, or `mdbx`).
     #[arg(long, value_enum, default_value_t = ReplayBackendArg::Mem)]
     pub backend: ReplayBackendArg,
 
     /// Path to persistent `.redb` database file (required when `--backend redb`).
     #[arg(long, value_name = "PATH")]
     pub redb_path: Option<PathBuf>,
+
+    /// Path to persistent `libmdbx` database directory (required when `--backend mdbx`).
+    #[arg(long, value_name = "DIR")]
+    pub mdbx_path: Option<PathBuf>,
+
+    /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, or `lockstep`).
+    #[arg(long, value_enum, default_value_t = ReplayEngineArg::Wasmi)]
+    pub engine: ReplayEngineArg,
 
     /// Public Antelope P2P peer endpoint (`HOST:PORT`) for live/sync block replay.
     #[arg(long, value_name = "HOST:PORT")]
@@ -383,6 +418,8 @@ async fn run_replay_cmd(args: ReplayArgs) -> Result<()> {
         allow_insecure_http: args.allow_insecure_http,
         backend: args.backend.into(),
         redb_path: args.redb_path,
+        mdbx_path: args.mdbx_path,
+        engine: args.engine.into(),
         source: sources.into_iter().next(),
         max_blocks: args.max_blocks,
         end_block: args.end_block,
@@ -537,6 +574,56 @@ mod tests {
                 assert_eq!(args.json_report, Some(PathBuf::from("replay_report.json")));
             }
             _ => panic!("expected Replay subcommand"),
+        }
+
+        let mdbx_cli = Cli::try_parse_from([
+            "antelope-node",
+            "replay",
+            "--spec",
+            "specs/telos-testnet.toml",
+            "--snapshot",
+            "snap.bin.zst",
+            "--backend",
+            "mdbx",
+            "--mdbx-path",
+            "state.mdbx",
+            "--engine",
+            "winch",
+            "--max-blocks",
+            "2050",
+        ])
+        .expect("valid replay mdbx flags");
+        match mdbx_cli.command {
+            Some(Commands::Replay(args)) => {
+                assert_eq!(args.backend, ReplayBackendArg::Mdbx);
+                assert_eq!(args.mdbx_path, Some(PathBuf::from("state.mdbx")));
+                assert_eq!(args.engine, ReplayEngineArg::Winch);
+                assert_eq!(args.max_blocks, Some(2050));
+            }
+            _ => panic!("expected Replay subcommand"),
+        }
+
+        for (raw, expected) in [
+            ("wasmi", ReplayEngineArg::Wasmi),
+            ("winch", ReplayEngineArg::Winch),
+            ("cranelift", ReplayEngineArg::Cranelift),
+            ("lockstep", ReplayEngineArg::Lockstep),
+        ] {
+            let cli = Cli::try_parse_from([
+                "antelope-node",
+                "replay",
+                "--spec",
+                "specs/telos-testnet.toml",
+                "--snapshot",
+                "snap.bin.zst",
+                "--engine",
+                raw,
+            ])
+            .expect("valid replay engine flag");
+            match cli.command {
+                Some(Commands::Replay(args)) => assert_eq!(args.engine, expected),
+                _ => panic!("expected Replay subcommand"),
+            }
         }
     }
 

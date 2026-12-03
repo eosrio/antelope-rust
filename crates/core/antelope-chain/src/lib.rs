@@ -22,7 +22,7 @@ pub use authority::{
     validate_authority_key_types_for_spec, well_known_name,
 };
 pub use controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
-pub use exec::{DetailedBlockOutcome, SavannaChainController};
+pub use exec::{DetailedBlockOutcome, ExecutionTier, SavannaChainController};
 pub use features::{
     FeatureError, FeatureRecognitionStatus, FeatureSet, ProtocolFeature,
     RESERVED_PRIVATE_FORK_FEATURE_ID,

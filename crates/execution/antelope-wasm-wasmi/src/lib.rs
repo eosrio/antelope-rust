@@ -588,10 +588,21 @@ impl WasmiEngine {
                 reason: err.to_string(),
             })?;
 
+        let max_frames = config.max_stack_frames as usize + 64;
+        // Worst-case legal Antelope frame has `max_func_local_bytes / 4` `i32` locals, each
+        // occupying an 8-byte register/value slot in `wasmi 2.0.5`, plus operand stack headroom.
+        // Sizing `max_stack_height` dynamically avoids spurious `StackOverflow` traps before
+        // Antelope's consensus Q7 `max_call_depth` boundary (both 251 and Vaulta 1,024).
+        let per_frame_bytes = (wasm_cfg.max_func_local_bytes as usize)
+            .saturating_mul(2)
+            .saturating_add(4_096);
+        let max_stack_bytes = max_frames.saturating_mul(per_frame_bytes).max(1_000_000);
+
         let mut cfg = Config::default();
         cfg.compilation_mode(CompilationMode::Eager);
         cfg.consume_fuel(true);
-        cfg.set_max_recursion_depth(config.max_stack_frames as usize + 64);
+        cfg.set_max_recursion_depth(max_frames);
+        cfg.set_max_stack_height(max_stack_bytes);
         cfg.wasm_mutable_global(config.features.mutable_global);
         cfg.wasm_multi_value(config.features.multi_value);
         cfg.wasm_multi_memory(false);

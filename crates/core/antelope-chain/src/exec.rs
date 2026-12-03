@@ -23,11 +23,13 @@ use antelope_state::iterators::ActionIteratorCaches;
 use antelope_state::state::ChainState;
 use antelope_state::types::ChainConfig;
 use antelope_state::{BlockWriteSet, DeltaSink, StateStore, UndoSession};
-use antelope_wasm_engine::{ApplyInvocation, ExecutionOutcome, WasmEngine};
+use antelope_wasm_engine::{ApplyInvocation, ExecutionOutcome, HostContext, WasmEngine};
 use antelope_wasm_frontend::{
     FEAT_ALL, ValidationMode, WasmConfig, WasmFrontend, whitelisted_intrinsics_for_mask,
 };
 use antelope_wasm_wasmi::{WasmiEngine, WasmiEngineConfig, WasmiPreparedModule};
+use antelope_wasm_wasmtime::{LockstepEngine, WasmtimeEngine, WasmtimePreparedModule};
+use serde::{Deserialize, Serialize};
 
 use crate::authority::{
     AuthCheckConfig, check_actions_authorization, recover_transaction_keys_for_spec,
@@ -81,25 +83,158 @@ pub struct DetailedBlockOutcome {
     pub write_set: BlockWriteSet,
 }
 
+/// WebAssembly execution tier selected for [`SavannaChainController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ExecutionTier {
+    /// Pure-Rust `wasmi` interpreter (reference oracle).
+    #[default]
+    Wasmi,
+    /// Wasmtime single-pass Winch baseline compiler with in-module pure-WASM SoftFloat.
+    Winch,
+    /// Out-of-process Cranelift optimizing compiler with automatic Winch fallback.
+    Cranelift,
+    /// Dual-engine differential lockstep (`wasmi` primary == `Wasmtime Winch` secondary).
+    Lockstep,
+}
+
+impl ExecutionTier {
+    /// Returns the canonical lowercase CLI/config name for this execution tier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wasmi => "wasmi",
+            Self::Winch => "winch",
+            Self::Cranelift => "cranelift",
+            Self::Lockstep => "lockstep",
+        }
+    }
+}
+
+impl core::fmt::Display for ExecutionTier {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl core::str::FromStr for ExecutionTier {
+    type Err = ChainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wasmi" => Ok(Self::Wasmi),
+            "winch" => Ok(Self::Winch),
+            "cranelift" => Ok(Self::Cranelift),
+            "lockstep" => Ok(Self::Lockstep),
+            other => Err(ChainError::Spec(format!(
+                "unknown execution tier '{other}' (expected one of: wasmi, winch, cranelift, lockstep)"
+            ))),
+        }
+    }
+}
+
+enum EngineBackend {
+    Wasmi {
+        frontend: WasmFrontend,
+        engine: WasmiEngine,
+        modules: HashMap<(Checksum256, u8, u8), WasmiPreparedModule>,
+    },
+    Wasmtime {
+        frontend: WasmFrontend,
+        engine: WasmtimeEngine,
+        modules: HashMap<(Checksum256, u8, u8), WasmtimePreparedModule>,
+    },
+    Lockstep {
+        wasmi_frontend: WasmFrontend,
+        wasmtime_frontend: WasmFrontend,
+        engine: Box<LockstepEngine>,
+        modules: HashMap<(Checksum256, u8, u8), (WasmiPreparedModule, WasmtimePreparedModule)>,
+    },
+}
+
+impl EngineBackend {
+    fn build(tier: ExecutionTier, wasm_cfg: &WasmConfig) -> Result<Self, ChainError> {
+        match tier {
+            ExecutionTier::Wasmi => {
+                let wasmi_cfg = WasmiEngineConfig {
+                    max_stack_frames: wasm_cfg
+                        .max_call_depth
+                        .saturating_add(WasmiEngineConfig::SOFTFLOAT_FRAME_HEADROOM),
+                    ..WasmiEngineConfig::default()
+                };
+                let engine = WasmiEngine::new(wasmi_cfg, wasm_cfg).map_err(|e| {
+                    ChainError::Spec(format!("failed initializing wasmi engine: {e}"))
+                })?;
+                Ok(Self::Wasmi {
+                    frontend: WasmFrontend::for_wasmi(),
+                    engine,
+                    modules: HashMap::new(),
+                })
+            }
+            ExecutionTier::Winch => {
+                let engine = WasmtimeEngine::winch(wasm_cfg).map_err(|e| {
+                    ChainError::Spec(format!("failed initializing Wasmtime Winch engine: {e}"))
+                })?;
+                Ok(Self::Wasmtime {
+                    frontend: WasmFrontend::for_in_module_softfloat(),
+                    engine,
+                    modules: HashMap::new(),
+                })
+            }
+            ExecutionTier::Cranelift => {
+                let engine = WasmtimeEngine::cranelift(wasm_cfg).map_err(|e| {
+                    ChainError::Spec(format!(
+                        "failed initializing Wasmtime OOP Cranelift engine: {e}"
+                    ))
+                })?;
+                Ok(Self::Wasmtime {
+                    frontend: WasmFrontend::for_in_module_softfloat(),
+                    engine,
+                    modules: HashMap::new(),
+                })
+            }
+            ExecutionTier::Lockstep => {
+                let engine = LockstepEngine::new_wasmi_winch(wasm_cfg).map_err(|e| {
+                    ChainError::Spec(format!("failed initializing Lockstep engine: {e}"))
+                })?;
+                Ok(Self::Lockstep {
+                    wasmi_frontend: WasmFrontend::for_wasmi(),
+                    wasmtime_frontend: WasmFrontend::for_in_module_softfloat(),
+                    engine: Box::new(engine),
+                    modules: HashMap::new(),
+                })
+            }
+        }
+    }
+}
+
 struct PreparedCache {
-    frontend: WasmFrontend,
-    engine: WasmiEngine,
-    modules: HashMap<(Checksum256, u8, u8), WasmiPreparedModule>,
+    tier: ExecutionTier,
+    active_wasm_cfg: WasmConfig,
+    backend: EngineBackend,
 }
 
 impl PreparedCache {
-    fn new(wasm_cfg: &WasmConfig) -> Result<Self, ChainError> {
-        let engine = WasmiEngine::new(WasmiEngineConfig::default(), wasm_cfg)
-            .map_err(|e| ChainError::Spec(format!("failed initializing wasmi engine: {e}")))?;
+    fn new(tier: ExecutionTier, wasm_cfg: &WasmConfig) -> Result<Self, ChainError> {
+        let backend = EngineBackend::build(tier, wasm_cfg)?;
         Ok(Self {
-            frontend: WasmFrontend::for_wasmi(),
-            engine,
-            modules: HashMap::new(),
+            tier,
+            active_wasm_cfg: *wasm_cfg,
+            backend,
         })
     }
 
+    fn ensure_wasm_config(&mut self, wasm_cfg: &WasmConfig) -> Result<(), ChainError> {
+        if *wasm_cfg != self.active_wasm_cfg {
+            // Dynamically resize Wasmtime/wasmi stack limits (e.g. Vaulta max_call_depth = 1,024 ->
+            // >= 12 MiB native & async stack) and invalidate cached modules compiled under old params.
+            self.backend = EngineBackend::build(self.tier, wasm_cfg)?;
+            self.active_wasm_cfg = *wasm_cfg;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn get_or_prepare(
+    fn prepare_and_execute(
         &mut self,
         code_hash: Checksum256,
         vm_type: u8,
@@ -107,46 +242,174 @@ impl PreparedCache {
         raw_wasm: &[u8],
         wasm_cfg: &WasmConfig,
         whitelisted: &[&str],
+        invocation: &ApplyInvocation,
+        host: &mut dyn HostContext,
         block_num: u32,
-    ) -> Result<WasmiPreparedModule, ChainError> {
-        let key = (code_hash, vm_type, vm_version);
-        if let Some(existing) = self.modules.get(&key) {
-            return Ok(existing.clone());
-        }
+        cur_receiver: Name,
+        act: &Action,
+    ) -> Result<ExecutionOutcome, ChainError> {
         if vm_type != 0 || vm_version != 0 {
             return Err(ChainError::ValidationFailed {
                 block_num,
                 reason: format!("unsupported contract VM profile ({vm_type}, {vm_version})"),
             });
         }
-        let rewritten = self
-            .frontend
-            .validate_and_rewrite(
-                code_hash,
-                raw_wasm,
-                ValidationMode::Apply,
-                wasm_cfg,
-                whitelisted,
-            )
-            .map_err(|e| ChainError::ValidationFailed {
-                block_num,
-                reason: format!("WASM frontend validation/rewrite failed for {code_hash}: {e}"),
-            })?;
-        let prepared =
-            self.engine
-                .prepare(&rewritten)
-                .map_err(|e| ChainError::ValidationFailed {
-                    block_num,
-                    reason: format!("wasmi module preparation failed for {code_hash}: {e}"),
-                })?;
-        self.modules.insert(key, prepared.clone());
-        Ok(prepared)
+
+        self.ensure_wasm_config(wasm_cfg)?;
+        let key = (code_hash, vm_type, vm_version);
+        let map_exec_err = |e: antelope_wasm_engine::EngineError| ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "WASM engine ({}) error on {cur_receiver} <= {}::{}: {e}",
+                self.tier.as_str(),
+                act.account,
+                act.name
+            ),
+        };
+
+        match &mut self.backend {
+            EngineBackend::Wasmi {
+                frontend,
+                engine,
+                modules,
+            } => {
+                let prepared = match modules.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        let rewritten = frontend
+                            .validate_and_rewrite(
+                                code_hash,
+                                raw_wasm,
+                                ValidationMode::Apply,
+                                wasm_cfg,
+                                whitelisted,
+                            )
+                            .map_err(|e| ChainError::ValidationFailed {
+                                block_num,
+                                reason: format!(
+                                    "WASM frontend validation/rewrite failed for {code_hash}: {e}"
+                                ),
+                            })?;
+                        let prepared = engine.prepare(&rewritten).map_err(|e| {
+                            ChainError::ValidationFailed {
+                                block_num,
+                                reason: format!(
+                                    "wasmi module preparation failed for {code_hash}: {e}"
+                                ),
+                            }
+                        })?;
+                        vac.insert(prepared)
+                    }
+                };
+                engine
+                    .execute(prepared, invocation, host)
+                    .map_err(map_exec_err)
+            }
+            EngineBackend::Wasmtime {
+                frontend,
+                engine,
+                modules,
+            } => {
+                let prepared = match modules.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        let rewritten = frontend
+                            .validate_and_rewrite(
+                                code_hash,
+                                raw_wasm,
+                                ValidationMode::Apply,
+                                wasm_cfg,
+                                whitelisted,
+                            )
+                            .map_err(|e| ChainError::ValidationFailed {
+                                block_num,
+                                reason: format!(
+                                    "WASM frontend validation/rewrite failed for {code_hash}: {e}"
+                                ),
+                            })?;
+                        let prepared = engine.prepare(&rewritten).map_err(|e| {
+                            ChainError::ValidationFailed {
+                                block_num,
+                                reason: format!(
+                                    "wasmtime ({}) module preparation failed for {code_hash}: {e}",
+                                    self.tier.as_str()
+                                ),
+                            }
+                        })?;
+                        vac.insert(prepared)
+                    }
+                };
+                engine
+                    .execute(prepared, invocation, host)
+                    .map_err(map_exec_err)
+            }
+            EngineBackend::Lockstep {
+                wasmi_frontend,
+                wasmtime_frontend,
+                engine,
+                modules,
+            } => {
+                let (wasmi_mod, winch_mod) = match modules.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        let wasmi_rewritten = wasmi_frontend
+                            .validate_and_rewrite(
+                                code_hash,
+                                raw_wasm,
+                                ValidationMode::Apply,
+                                wasm_cfg,
+                                whitelisted,
+                            )
+                            .map_err(|e| ChainError::ValidationFailed {
+                                block_num,
+                                reason: format!(
+                                    "WASM frontend (wasmi) validation/rewrite failed for {code_hash}: {e}"
+                                ),
+                            })?;
+                        let wasmtime_rewritten = wasmtime_frontend
+                            .validate_and_rewrite(
+                                code_hash,
+                                raw_wasm,
+                                ValidationMode::Apply,
+                                wasm_cfg,
+                                whitelisted,
+                            )
+                            .map_err(|e| ChainError::ValidationFailed {
+                                block_num,
+                                reason: format!(
+                                    "WASM frontend (wasmtime) validation/rewrite failed for {code_hash}: {e}"
+                                ),
+                            })?;
+                        let wasmi_mod = engine.wasmi().prepare(&wasmi_rewritten).map_err(|e| {
+                            ChainError::ValidationFailed {
+                                block_num,
+                                reason: format!(
+                                    "lockstep wasmi module preparation failed for {code_hash}: {e}"
+                                ),
+                            }
+                        })?;
+                        let winch_mod = engine.winch().prepare(&wasmtime_rewritten).map_err(
+                            |e| ChainError::ValidationFailed {
+                                block_num,
+                                reason: format!(
+                                    "lockstep winch module preparation failed for {code_hash}: {e}"
+                                ),
+                            },
+                        )?;
+                        vac.insert((wasmi_mod, winch_mod))
+                    }
+                };
+                engine
+                    .compare_executions(wasmi_mod, winch_mod, invocation, host)
+                    .map_err(map_exec_err)
+            }
+        }
     }
 }
 
 /// Concrete single-threaded Savanna Antelope chain controller wiring all 5 layers:
 /// `antelope-primitives` + `antelope-crypto` + `antelope-state` +
-/// `antelope-wasm-{frontend,wasmi}` + `antelope-host` + `antelope-finality`.
+/// `antelope-wasm-{frontend,wasmi,wasmtime}` + `antelope-host` + `antelope-finality`.
 pub struct SavannaChainController<B: FinalizedBackend> {
     spec: ChainSpec,
     chain_id: Checksum256,
@@ -161,8 +424,19 @@ pub struct SavannaChainController<B: FinalizedBackend> {
 
 impl<B: FinalizedBackend> SavannaChainController<B> {
     /// Bootstraps a [`SavannaChainController`] directly from a [`ChainState`] loaded from a
-    /// Spring v8 portable Savanna snapshot (`.bin`, `.bin.gz`, `.bin.zst`, or in-memory bytes).
+    /// Spring v8 portable Savanna snapshot using the default [`ExecutionTier::Wasmi`] tier.
     pub fn from_chain_state(spec: ChainSpec, state: ChainState<B>) -> Result<Self, ChainError> {
+        Self::from_chain_state_with_tier(spec, state, ExecutionTier::Wasmi)
+    }
+
+    /// Bootstraps a [`SavannaChainController`] directly from a [`ChainState`] loaded from a
+    /// Spring v8 portable Savanna snapshot using the requested [`ExecutionTier`]
+    /// (`Wasmi`, `Winch`, `Cranelift`, or `Lockstep`).
+    pub fn from_chain_state_with_tier(
+        spec: ChainSpec,
+        state: ChainState<B>,
+        tier: ExecutionTier,
+    ) -> Result<Self, ChainError> {
         spec.validate()?;
 
         let raw_bs = state.get_block_state_raw()?.ok_or_else(|| {
@@ -223,7 +497,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             features.enable_custom_feature(custom.clone());
         }
 
-        let wasm_cache = PreparedCache::new(&wasm_cfg)?;
+        let wasm_cache = PreparedCache::new(tier, &wasm_cfg)?;
 
         Ok(Self {
             spec,
@@ -236,6 +510,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             contracts_console: false,
             validation_deadline_us: DEFAULT_VALIDATION_DEADLINE_US,
         })
+    }
+
+    /// Returns the active [`ExecutionTier`] configured on this controller.
+    #[must_use]
+    pub const fn execution_tier(&self) -> ExecutionTier {
+        self.wasm_cache.tier
     }
 
     /// Enables or disables contract console output capture (`prints*`).
@@ -1243,16 +1523,6 @@ fn execute_action_tree<B: FinalizedBackend>(
             let wl_owned = load_whitelisted_intrinsics(state)?;
             let wl_refs: Vec<&str> = wl_owned.iter().map(String::as_str).collect();
 
-            let prepared = wasm_cache.get_or_prepare(
-                code_hash,
-                receiver_meta_post_native.vm_type,
-                receiver_meta_post_native.vm_version,
-                &code_row.code,
-                &wasm_cfg,
-                &wl_refs,
-                env.block_num,
-            )?;
-
             let invocation = ApplyInvocation {
                 receiver: cur_receiver,
                 code: act.account,
@@ -1292,16 +1562,19 @@ fn execute_action_tree<B: FinalizedBackend>(
                 },
             );
             let mut runtime = HostRuntime::new(backend);
-            let exec_res = wasm_cache
-                .engine
-                .execute(&prepared, &invocation, &mut runtime)
-                .map_err(|e| ChainError::ValidationFailed {
-                    block_num: env.block_num,
-                    reason: format!(
-                        "WASM engine error on {cur_receiver} <= {}::{}: {e}",
-                        act.account, act.name
-                    ),
-                })?;
+            let exec_res = wasm_cache.prepare_and_execute(
+                code_hash,
+                receiver_meta_post_native.vm_type,
+                receiver_meta_post_native.vm_version,
+                &code_row.code,
+                &wasm_cfg,
+                &wl_refs,
+                &invocation,
+                &mut runtime,
+                env.block_num,
+                cur_receiver,
+                act,
+            )?;
 
             let outputs = runtime.into_backend().into_outputs();
 
@@ -1483,4 +1756,54 @@ fn execute_action_tree<B: FinalizedBackend>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use core::str::FromStr;
+
+    use super::*;
+
+    #[test]
+    fn execution_tier_parses_formats_and_defaults_to_wasmi() {
+        assert_eq!(ExecutionTier::default(), ExecutionTier::Wasmi);
+        for (input, expected) in [
+            ("wasmi", ExecutionTier::Wasmi),
+            ("WINCH", ExecutionTier::Winch),
+            ("  cranelift ", ExecutionTier::Cranelift),
+            ("Lockstep", ExecutionTier::Lockstep),
+        ] {
+            let parsed = ExecutionTier::from_str(input).expect("valid tier");
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), expected.as_str());
+        }
+        assert!(ExecutionTier::from_str("llvm").is_err());
+    }
+
+    #[test]
+    fn prepared_cache_initializes_and_dynamically_resizes_for_vaulta_1024_depth() {
+        let default_cfg = WasmConfig::SPRING_DEFAULT;
+        let vaulta_cfg = WasmConfig {
+            max_call_depth: 1_024,
+            ..WasmConfig::SPRING_DEFAULT
+        };
+
+        for tier in [
+            ExecutionTier::Wasmi,
+            ExecutionTier::Winch,
+            ExecutionTier::Cranelift,
+            ExecutionTier::Lockstep,
+        ] {
+            let mut cache = PreparedCache::new(tier, &default_cfg).expect("init default tier");
+            assert_eq!(cache.tier, tier);
+            assert_eq!(cache.active_wasm_cfg, default_cfg);
+
+            // Dynamic on-chain `setwasmparams` raising `max_call_depth` to Vaulta's 1,024 must
+            // cleanly resize Wasmtime's `max_wasm_stack_bytes` & `async_stack_size_bytes`.
+            cache
+                .ensure_wasm_config(&vaulta_cfg)
+                .expect("dynamic resize to max_call_depth=1024");
+            assert_eq!(cache.active_wasm_cfg, vaulta_cfg);
+        }
+    }
 }

@@ -6,6 +6,7 @@
 pub mod backend;
 pub mod iterators;
 pub mod keys;
+pub mod mdbx_backend;
 pub mod ram;
 pub mod reversible;
 pub mod snapshot_io;
@@ -46,6 +47,7 @@ pub use keys::{
     encode_idx256_secondary_key, encode_permission_key, encode_permission_link_key,
     encode_primary_row_key, encode_table_key, encode_tx_expiration_key, encode_u64_key,
 };
+pub use mdbx_backend::{MdbxBackend, MdbxOptions, MdbxRoPoolStats};
 pub use ram::{
     BILLABLE_ALIGNMENT, BILLABLE_SIZE_GENERATED_TRANSACTION, BILLABLE_SIZE_INDEX_DOUBLE,
     BILLABLE_SIZE_INDEX_LONG_DOUBLE, BILLABLE_SIZE_INDEX64, BILLABLE_SIZE_INDEX128,

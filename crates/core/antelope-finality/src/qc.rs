@@ -334,11 +334,25 @@ impl QcSigAggregator {
     /// Initializes a vote aggregator for `policy`, validating thresholds and checked 64-bit weights.
     pub fn new(policy: &FinalizerPolicy) -> Result<Self, QuorumError> {
         let thresholds = policy.validate()?;
-        let num_finalizers = policy.finalizers.len();
-        Ok(Self {
-            weights: policy.finalizers.iter().map(|f| f.weight).collect(),
-            quorum: thresholds.threshold,
-            max_weak_sum_before_weak_final: thresholds.max_weak_sum_before_weak_final,
+        Ok(Self::from_validated_weights(
+            policy.finalizers.iter().map(|f| f.weight).collect(),
+            thresholds.threshold,
+            thresholds.max_weak_sum_before_weak_final,
+        ))
+    }
+
+    /// Initializes a vote aggregator from pre-validated policy weights & thresholds (used by
+    /// high-throughput DST campaigns that already validated the policy once at genesis).
+    pub(crate) fn from_validated_weights(
+        weights: Vec<u64>,
+        quorum: u64,
+        max_weak_sum_before_weak_final: u64,
+    ) -> Self {
+        let num_finalizers = weights.len();
+        Self {
+            weights,
+            quorum,
+            max_weak_sum_before_weak_final,
             state: QcAggregatorState::Unrestricted,
             strong_sum: 0,
             weak_sum: 0,
@@ -346,7 +360,7 @@ impl QcSigAggregator {
             weak_bits: DynamicBitset::new(num_finalizers),
             strong_sigs: Vec::new(),
             weak_sigs: Vec::new(),
-        })
+        }
     }
 
     /// Returns the current [`QcAggregatorState`].
@@ -391,6 +405,25 @@ impl QcSigAggregator {
         strong: bool,
         sig: BlsSignature,
     ) -> Result<VoteAggregateOutcome, FinalityError> {
+        self.add_vote_inner(index, strong, Some(sig))
+    }
+
+    /// Aggregates a vote through the exact `SB-02` weight/state machine without buffering a
+    /// 192-byte BLS signature (used in high-throughput DST when `verify_real_bls_crypto == false`).
+    pub(crate) fn add_vote_without_sig(
+        &mut self,
+        index: usize,
+        strong: bool,
+    ) -> Result<VoteAggregateOutcome, FinalityError> {
+        self.add_vote_inner(index, strong, None)
+    }
+
+    fn add_vote_inner(
+        &mut self,
+        index: usize,
+        strong: bool,
+        sig: Option<BlsSignature>,
+    ) -> Result<VoteAggregateOutcome, FinalityError> {
         let weight = *self
             .weights
             .get(index)
@@ -404,7 +437,9 @@ impl QcSigAggregator {
 
         if strong {
             self.strong_bits.set(index, true);
-            self.strong_sigs.push(sig);
+            if let Some(s) = sig {
+                self.strong_sigs.push(s);
+            }
             self.strong_sum = self
                 .strong_sum
                 .checked_add(weight)
@@ -437,7 +472,9 @@ impl QcSigAggregator {
             }
         } else {
             self.weak_bits.set(index, true);
-            self.weak_sigs.push(sig);
+            if let Some(s) = sig {
+                self.weak_sigs.push(s);
+            }
             self.weak_sum = self
                 .weak_sum
                 .checked_add(weight)
@@ -497,7 +534,7 @@ impl QcSigAggregator {
         let agg = bls_aggregate_signatures(&all_sigs)
             .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
 
-        let strong_votes = if self.strong_sigs.is_empty() {
+        let strong_votes = if self.strong_sum == 0 {
             None
         } else {
             Some(self.strong_bits.clone())
@@ -509,6 +546,35 @@ impl QcSigAggregator {
             weak_votes,
             sig: WireBlsSignature::from(agg),
         }))
+    }
+
+    /// Extracts an aggregated [`QcSig`] with the exact same quorum bitsets and strong/weak
+    /// classification as [`Self::extract_qc_sig`], omitting the BLS12-381 G2 point addition
+    /// for high-throughput DST campaigns when `verify_real_bls_crypto == false`.
+    pub(crate) fn extract_qc_sig_unaggregated(&self) -> Option<QcSig> {
+        if !self.is_quorum_met() {
+            return None;
+        }
+        let zero_sig = WireBlsSignature::from(
+            BlsSignature::from_slice(&[0u8; 192]).expect("192-byte zero BLS signature"),
+        );
+        if self.state == QcAggregatorState::Strong {
+            return Some(QcSig {
+                strong_votes: Some(self.strong_bits.clone()),
+                weak_votes: None,
+                sig: zero_sig,
+            });
+        }
+        let strong_votes = if self.strong_sum == 0 {
+            None
+        } else {
+            Some(self.strong_bits.clone())
+        };
+        Some(QcSig {
+            strong_votes,
+            weak_votes: Some(self.weak_bits.clone()),
+            sig: zero_sig,
+        })
     }
 }
 

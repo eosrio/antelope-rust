@@ -7,13 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Antelope 25-table chainbase-compatible state store, 3-level nested undo, bounded-RAM reversible overlay, Spring RAM billing, redb 5.0 backend, and v8 snapshot I/O."
+description = "Antelope 25-table chainbase-compatible state store, 3-level nested undo, bounded-RAM reversible overlay, Spring RAM billing, redb 5.0 & libmdbx 0.9 backends, and v8 snapshot I/O."
 
 [dependencies]
 antelope-primitives.workspace = true
 antelope-softfloat.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hyperion-snapshot = { git = "https://github.com/eosrio/hyperion-tools", rev = "e414b60b42e29a874373672b313e77a744424644" }
+libmdbx = "0.9"
+mdbx-sys = "=14.4.0"
 redb = "5.0"
 ruzstd = "0.9.1"
 serde.workspace = true

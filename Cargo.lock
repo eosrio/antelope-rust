@@ -106,6 +106,7 @@ dependencies = [
  "antelope-wasm-engine",
  "antelope-wasm-frontend",
  "antelope-wasm-wasmi",
+ "antelope-wasm-wasmtime",
  "hex",
  "serde",
  "serde_json",
@@ -234,6 +235,8 @@ dependencies = [
  "antelope-softfloat",
  "flate2",
  "hyperion-snapshot",
+ "libmdbx",
+ "mdbx-sys",
  "redb",
  "ruzstd",
  "serde",
@@ -288,9 +291,19 @@ dependencies = [
 name = "antelope-wasm-wasmtime"
 version = "0.1.0"
 dependencies = [
+ "antelope-crypto",
+ "antelope-host",
+ "antelope-primitives",
+ "antelope-snapshot",
+ "antelope-softfloat",
  "antelope-wasm-engine",
  "antelope-wasm-frontend",
+ "antelope-wasm-wasmi",
+ "hex",
+ "sha2 0.10.9",
  "thiserror",
+ "wasm-encoder",
+ "wasmtime",
 ]
 
 [[package]]

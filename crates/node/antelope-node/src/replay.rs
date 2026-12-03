@@ -17,7 +17,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use antelope_chain::{ChainController, SavannaChainController};
+use antelope_chain::{ChainController, ExecutionTier, SavannaChainController};
 use antelope_primitives::{ChainSpec, Checksum256, FcEncode};
 use antelope_snapshot::{CompareOptions, SnapshotSource, compare_snapshots};
 use antelope_state::{
@@ -54,6 +54,8 @@ pub enum ReplayBackendKind {
     Mem,
     /// Persistent pure-Rust `redb 5.0` CoW B+tree backend (`RedbBackend`).
     Redb,
+    /// Persistent `libmdbx 0.9` mmap B+tree backend (`MdbxBackend`, `NoMetaSync` + durable LIB barriers).
+    Mdbx,
 }
 
 impl ReplayBackendKind {
@@ -63,6 +65,7 @@ impl ReplayBackendKind {
         match self {
             Self::Mem => "mem",
             Self::Redb => "redb",
+            Self::Mdbx => "mdbx",
         }
     }
 }
@@ -106,10 +109,14 @@ pub struct ReplayConfig {
     pub snapshot_sha256: Option<Checksum256>,
     /// Explicitly allow plain `http://` URLs and HTTPS->HTTP redirects for `--snapshot`.
     pub allow_insecure_http: bool,
-    /// Finalized state backend (`mem` or `redb`).
+    /// Finalized state backend (`mem`, `redb`, or `mdbx`).
     pub backend: ReplayBackendKind,
     /// Persistent `.redb` file path (required when `backend == ReplayBackendKind::Redb`).
     pub redb_path: Option<PathBuf>,
+    /// Persistent `libmdbx` directory path (required when `backend == ReplayBackendKind::Mdbx`).
+    pub mdbx_path: Option<PathBuf>,
+    /// WASM execution tier (`wasmi`, `winch`, `cranelift`, or `lockstep`).
+    pub engine: ExecutionTier,
     /// Block input source (optional only when zero blocks are requested).
     pub source: Option<ReplaySource>,
     /// Optional maximum number of blocks to replay before stopping.
@@ -225,8 +232,10 @@ pub struct ReplayReport {
     pub network: String,
     /// Active 32-byte chain ID (hex).
     pub chain_id: String,
-    /// Finalized state backend (`"mem"` or `"redb"`).
+    /// Finalized state backend (`"mem"`, `"redb"`, or `"mdbx"`).
     pub backend: String,
+    /// Active WASM execution tier (`"wasmi"`, `"winch"`, `"cranelift"`, or `"lockstep"`).
+    pub engine: String,
     /// Block input transport (`"blocks-file"`, `"p2p"`, `"rpc"`, or `"none"`).
     pub source: String,
     /// Initial snapshot block height.
@@ -790,6 +799,18 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
             .with_context(|| format!("failed to open redb state at {}", redb_path.display()))?;
             run_replay_with_state(&cfg, &snapshot_path, state).await
         }
+        ReplayBackendKind::Mdbx => {
+            let mdbx_path = cfg.mdbx_path.as_ref().ok_or_else(|| {
+                anyhow!("--mdbx-path <DIR> is required when --backend mdbx is selected")
+            })?;
+            let state = ChainState::open_mdbx(
+                mdbx_path,
+                DurabilityMode::NoMetaSync,
+                ReversibleLimits::default(),
+            )
+            .with_context(|| format!("failed to open mdbx state at {}", mdbx_path.display()))?;
+            run_replay_with_state(&cfg, &snapshot_path, state).await
+        }
     }
 }
 
@@ -833,12 +854,13 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
     }
 
     println!(
-        "antelope-node replay: loaded v{} snapshot head={} ({} rows, {} sections) into {} backend in {:.2}s",
+        "antelope-node replay: loaded v{} snapshot head={} ({} rows, {} sections) into {} backend (engine={}) in {:.2}s",
         load_summary.version,
         snapshot_block_num,
         load_summary.total_rows_loaded,
         load_summary.standard_sections_loaded,
         cfg.backend.as_str(),
+        cfg.engine.as_str(),
         t_load.elapsed().as_secs_f64(),
     );
 
@@ -850,8 +872,9 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
 
     let need_deltas = cfg.deltas_out.is_some() || cfg.verify_ship_deltas.is_some();
 
-    let mut ctrl = SavannaChainController::from_chain_state(cfg.spec.clone(), state)
-        .context("failed to initialize SavannaChainController from loaded snapshot")?;
+    let mut ctrl =
+        SavannaChainController::from_chain_state_with_tier(cfg.spec.clone(), state, cfg.engine)
+            .context("failed to initialize SavannaChainController from loaded snapshot")?;
     ctrl.set_contracts_console(cfg.contracts_console);
 
     // Ensure target block count check is honored cleanly even when 0 blocks requested.
@@ -1017,6 +1040,7 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
         network: cfg.spec.network.name.clone(),
         chain_id: ctrl.chain_id().to_string(),
         backend: cfg.backend.as_str().to_owned(),
+        engine: ctrl.execution_tier().as_str().to_owned(),
         source: cfg
             .source
             .as_ref()
@@ -1041,9 +1065,10 @@ async fn run_replay_with_state<B: FinalizedBackend + Send>(
     };
 
     println!(
-        "antelope-node replay SUMMARY: network={} backend={} source={} blocks={} txs={} actions={} qcs={} head={} lib={} elapsed={:.3}s rate={:.1} blk/s tx_us_avg={:.1} snap_diffs={} strict_code_meta={} delta_diffs={}",
+        "antelope-node replay SUMMARY: network={} backend={} engine={} source={} blocks={} txs={} actions={} qcs={} head={} lib={} elapsed={:.3}s rate={:.1} blk/s tx_us_avg={:.1} snap_diffs={} strict_code_meta={} delta_diffs={}",
         report.network,
         report.backend,
+        report.engine,
         report.source,
         report.blocks_replayed,
         report.txs_applied,
@@ -1186,9 +1211,56 @@ async fn replay_from_p2p<B: FinalizedBackend + Send>(
     need_deltas: bool,
     metrics: &mut ReplayMetrics,
 ) -> Result<()> {
+    const MAX_P2P_RECONNECTS: usize = 5;
+    let mut consecutive_disconnects = 0usize;
+
+    while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
+        let blocks_before_session = metrics.blocks_replayed;
+        match replay_from_p2p_session(cfg, peer_addr, ctrl, need_deltas, metrics).await {
+            Ok(()) => return Ok(()),
+            Err(P2pSessionErr::Transient(err)) => {
+                if metrics.blocks_replayed > blocks_before_session {
+                    consecutive_disconnects = 0;
+                }
+                consecutive_disconnects += 1;
+                if consecutive_disconnects > MAX_P2P_RECONNECTS {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "P2P recv error from {peer_addr} after {} replayed blocks (head={}) and {MAX_P2P_RECONNECTS} reconnect attempts",
+                            metrics.blocks_replayed,
+                            ctrl.head().block_num
+                        )
+                    });
+                }
+                eprintln!(
+                    "antelope-node replay: P2P peer {peer_addr} disconnected ({err}) at head=#{}, reconnecting ({consecutive_disconnects}/{MAX_P2P_RECONNECTS})...",
+                    ctrl.head().block_num
+                );
+                tokio::time::sleep(Duration::from_millis(250 * consecutive_disconnects as u64))
+                    .await;
+            }
+            Err(P2pSessionErr::Fatal(err)) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+enum P2pSessionErr {
+    Transient(P2pError),
+    Fatal(anyhow::Error),
+}
+
+async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
+    cfg: &ReplayConfig,
+    peer_addr: &str,
+    ctrl: &mut SavannaChainController<B>,
+    need_deltas: bool,
+    metrics: &mut ReplayMetrics,
+) -> std::result::Result<(), P2pSessionErr> {
     let mut client = P2pClient::connect(peer_addr, cfg.chain_id, cfg.timeout, cfg.max_frame_bytes)
         .await
-        .with_context(|| format!("failed to connect P2P peer {peer_addr}"))?;
+        .with_context(|| format!("failed to connect P2P peer {peer_addr}"))
+        .map_err(P2pSessionErr::Fatal)?;
 
     let head = ctrl.head();
     let lib_num = head.last_irreversible_block_num;
@@ -1208,7 +1280,8 @@ async fn replay_from_p2p<B: FinalizedBackend + Send>(
             cfg.timeout,
         )
         .await
-        .with_context(|| format!("P2P handshake failed with {peer_addr}"))?;
+        .with_context(|| format!("P2P handshake failed with {peer_addr}"))
+        .map_err(P2pSessionErr::Fatal)?;
 
     let mut peer_head = peer_hs.fork_db_head_num;
     println!(
@@ -1252,7 +1325,10 @@ async fn replay_from_p2p<B: FinalizedBackend + Send>(
     if let Some((start, end)) =
         compute_batch(ctrl.head().block_num, peer_head, metrics.blocks_replayed)
     {
-        client.request_sync_blocks(start, end, cfg.timeout).await?;
+        client
+            .request_sync_blocks(start, end, cfg.timeout)
+            .await
+            .map_err(P2pSessionErr::Transient)?;
         inflight_end = end;
     }
 
@@ -1260,16 +1336,21 @@ async fn replay_from_p2p<B: FinalizedBackend + Send>(
         let msg = match client.recv_message(cfg.timeout).await {
             Ok(m) => m,
             Err(P2pError::GoAway { reason, detail }) => {
-                bail!("peer {peer_addr} sent go_away: {reason:?} ({detail})");
+                return Err(P2pSessionErr::Fatal(anyhow!(
+                    "peer {peer_addr} sent go_away: {reason:?} ({detail})"
+                )));
+            }
+            Err(e @ (P2pError::Closed | P2pError::Io(_) | P2pError::Timeout(_))) => {
+                return Err(P2pSessionErr::Transient(e));
             }
             Err(e) => {
-                return Err(e).with_context(|| {
+                return Err(P2pSessionErr::Fatal(anyhow::Error::from(e).context(
                     format!(
                         "P2P recv error from {peer_addr} after {} replayed blocks (head={})",
                         metrics.blocks_replayed,
                         ctrl.head().block_num
-                    )
-                });
+                    ),
+                )));
             }
         };
 
@@ -1286,17 +1367,20 @@ async fn replay_from_p2p<B: FinalizedBackend + Send>(
 
                 let raw = sb
                     .to_fc_bytes()
-                    .with_context(|| format!("failed encoding P2P block #{bnum} to fc::raw"))?;
+                    .with_context(|| format!("failed encoding P2P block #{bnum} to fc::raw"))
+                    .map_err(P2pSessionErr::Fatal)?;
 
                 if bnum == expected_next {
-                    apply_one_block(ctrl, &raw, need_deltas, metrics)?;
+                    apply_one_block(ctrl, &raw, need_deltas, metrics)
+                        .map_err(P2pSessionErr::Fatal)?;
                     // Drain any contiguous buffered blocks.
                     while !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed) {
                         let next = ctrl.head().block_num.saturating_add(1);
                         let Some(buffered) = pending.remove(&next) else {
                             break;
                         };
-                        apply_one_block(ctrl, &buffered, need_deltas, metrics)?;
+                        apply_one_block(ctrl, &buffered, need_deltas, metrics)
+                            .map_err(P2pSessionErr::Fatal)?;
                     }
                     if metrics.blocks_replayed > 0 && metrics.blocks_replayed.is_multiple_of(500) {
                         println!(
@@ -1319,7 +1403,10 @@ async fn replay_from_p2p<B: FinalizedBackend + Send>(
                     && let Some((start, end)) =
                         compute_batch(ctrl.head().block_num, peer_head, metrics.blocks_replayed)
                 {
-                    client.request_sync_blocks(start, end, cfg.timeout).await?;
+                    client
+                        .request_sync_blocks(start, end, cfg.timeout)
+                        .await
+                        .map_err(P2pSessionErr::Transient)?;
                     inflight_end = end;
                 }
             }
@@ -1327,11 +1414,11 @@ async fn replay_from_p2p<B: FinalizedBackend + Send>(
                 let _ = client.send_time_reply(&tm, cfg.timeout).await;
             }
             NetMessage::GoAway(ga) => {
-                bail!(
+                return Err(P2pSessionErr::Fatal(anyhow!(
                     "peer {peer_addr} sent go_away: {:?} ({})",
                     ga.reason,
                     ga.reason.as_str()
-                );
+                )));
             }
             NetMessage::ChainSize(cs) if cs.last_irreversible_block_num > peer_head => {
                 peer_head = cs.last_irreversible_block_num;

@@ -26,6 +26,7 @@ use crate::keys::{
     encode_permission_key, encode_permission_link_key, encode_primary_row_key, encode_table_key,
     encode_tx_expiration_key, encode_u64_key,
 };
+use crate::mdbx_backend::{MdbxBackend, MdbxOptions};
 use crate::ram::{
     RamDeltaList, SecondaryIndexKind, kv_remove_deltas, kv_store_deltas, kv_update_deltas,
     secondary_remove_deltas, secondary_store_deltas, secondary_update_deltas,
@@ -225,6 +226,30 @@ impl ChainState<RedbBackend> {
         limits: ReversibleLimits,
     ) -> Result<Self, StateError> {
         let backend = RedbBackend::open_or_create_with_cache(db_path, cache_bytes, durability)?;
+        Ok(Self::with_backend(backend, limits))
+    }
+}
+
+impl ChainState<MdbxBackend> {
+    /// Opens or creates a persistent `libmdbx 0.9`-backed [`ChainState`] directory at `db_dir`.
+    pub fn open_mdbx(
+        db_dir: impl AsRef<Path>,
+        durability: DurabilityMode,
+        limits: ReversibleLimits,
+    ) -> Result<Self, StateError> {
+        let backend = MdbxBackend::open_or_create(db_dir, durability)?;
+        Ok(Self::with_backend(backend, limits))
+    }
+
+    /// Opens or creates a persistent `libmdbx 0.9`-backed [`ChainState`] directory with explicit
+    /// geometry and reader-slot limits.
+    pub fn open_mdbx_with_options(
+        db_dir: impl AsRef<Path>,
+        durability: DurabilityMode,
+        options: MdbxOptions,
+        limits: ReversibleLimits,
+    ) -> Result<Self, StateError> {
+        let backend = MdbxBackend::open_or_create_with_options(db_dir, durability, options)?;
         Ok(Self::with_backend(backend, limits))
     }
 }

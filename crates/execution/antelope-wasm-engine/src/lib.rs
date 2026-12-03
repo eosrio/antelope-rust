@@ -109,6 +109,16 @@ pub enum EngineError {
     /// Engine backend is a Phase 0 scaffold whose execution hook is not yet wired.
     #[error("engine `{engine}` execution is not yet implemented in this Phase 0 scaffold")]
     NotYetImplemented { engine: &'static str },
+    /// Lockstep multi-engine verification detected a consensus-relevant divergence.
+    #[error("lockstep divergence between `{primary}` and `{secondary}`: {detail}")]
+    LockstepDivergence {
+        /// Identifier of the primary reference engine.
+        primary: String,
+        /// Identifier of the secondary engine under verification.
+        secondary: String,
+        /// Exact description of the mismatched outcome, host call, arguments, or memory state.
+        detail: String,
+    },
 }
 
 /// Host callback bridge invoked by an executing [`WasmEngine`].

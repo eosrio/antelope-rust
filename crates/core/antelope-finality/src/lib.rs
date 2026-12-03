@@ -6,13 +6,19 @@
 //! `antelope-crypto`), incorporating clean-room fixes `SB-01`, `SB-02`, `SB-04`, and `SB-05`.
 
 pub mod core;
+pub mod dst;
 pub mod engine;
 pub mod header_state;
 pub mod qc;
 pub mod quorum;
 pub mod safety;
+pub mod voting;
 
 pub use core::{CoreMetadata, FinalityCore, PersistentChain};
+pub use dst::{
+    CrashableSafetyStore, DstCampaignSummary, DstConfig, DstOutcome, SafetyViolation,
+    run_dst_campaign, run_dst_simulation,
+};
 pub use engine::{
     FinalityAdvance, FinalityEngine, FinalityError, QcClaim, QcLink, VoteDecision, VoteStrength,
 };
@@ -30,4 +36,8 @@ pub use safety::{
     BlockRef, FileSafetyStore, FinalizerSafetyInfo, InMemorySafetyStore, SAFETY_FILE_MAGIC,
     SAFETY_FILE_VERSION_0, SAFETY_FILE_VERSION_1, SafetyStore, SafetyStoreError, crc32_ieee,
     decode_safety_file, encode_safety_file_v1,
+};
+pub use voting::{
+    BlsSecretKey, SavannaFinalityEngine, VoteEvaluation, VoteMessage, bls_sign_vote,
+    decide_vote_for_core,
 };

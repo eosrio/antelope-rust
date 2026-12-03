@@ -190,7 +190,7 @@ pub trait SafetyStore: Send + Sync {
     ) -> Result<(), SafetyStoreError>;
 }
 
-fn validate_monotonicity(
+pub(crate) fn validate_monotonicity(
     prev: &FinalizerSafetyInfo,
     next: &FinalizerSafetyInfo,
 ) -> Result<(), SafetyStoreError> {
