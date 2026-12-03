@@ -1,0 +1,4582 @@
+//! Pure-Rust, zero-`unsafe` off-thread HTTP/1.1 Spring `chain_api_plugin` server (Port Lane C).
+//!
+//! Mirrors Spring (`e6a99f68b`):
+//! - `plugins/http_plugin/include/eosio/http_plugin/http_plugin.hpp` & `http_plugin.cpp`
+//!   (Spring `error_results` JSON envelope, `max-body-size`, `max-response-time-ms`,
+//!   HTTP/1.1 Keep-Alive, optional CORS headers & `OPTIONS` preflight)
+//! - `plugins/chain_api_plugin/chain_api_plugin.cpp` & `plugins/chain_plugin/chain_plugin.{hpp,cpp}`
+//!   (all core `/v1/chain/*` read/write endpoints and status codes `200`/`202`/`400`/`401`/`403`/`404`/`408`/`409`/`413`/`500`)
+//! - `plugins/producer_api_plugin/producer_api_plugin.cpp` (`/v1/producer/create_snapshot`, `201 Created`
+//!   when explicitly enabled via `enable_admin_snapshot_api`, `403 Forbidden` by default)
+//!
+//! # Architecture & Thread Isolation
+//! All JSON parsing, `rs_abieos` (`rust-backend`) ABI encoding/decoding, Base64/hex
+//! formatting, and `serde_json` serialization execute exclusively on the HTTP blocking
+//! worker pool via `tokio::task::spawn_blocking` — **never** on the single-threaded
+//! consensus/state-writer thread.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use antelope_chain::{
+    AccountPermissionInfo, AccountQueryInfo, AccountResourceLimit, ActionTrace, Asset, ChainError,
+    ChainInfoSnapshot, CurrencyStats, MAX_PRODUCERS_LIMIT, MAX_TABLE_ROWS_LIMIT,
+    ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi, TableBoundKey, TableIndexKind,
+    TableRowsRawResult, TableRowsRequest, TransactionTrace, parse_index_position,
+    symbol_code_to_u64,
+};
+use antelope_crypto::sha256;
+use antelope_primitives::{
+    Action, BlockSlot, Checksum256, CompressionType, Extension, FcDecode, FcEncode, FcReader, Name,
+    PackedTransaction, PermissionLevel, SignedBlock, SignedBlockHeader, TimingSpec, Transaction,
+    TransactionHeader, TransactionReceipt, TransactionReceiptTrx, TransactionStatus, VarUint32,
+    WirePublicKey, WireSignature,
+};
+use antelope_state::keys::Key256;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use rs_abieos::{AbiHandle, Abieos};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinHandle;
+
+use crate::rpc::parse_antelope_signature_str;
+
+/// Default hard upper bound on incoming HTTP request body bytes (`1 MiB`).
+pub const DEFAULT_HTTP_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Default hard upper bound on incoming HTTP request header bytes (`16 KiB`).
+pub const DEFAULT_HTTP_MAX_HEADER_BYTES: usize = 16 * 1024;
+
+/// Default per-request execution deadline in milliseconds (`500 ms`).
+pub const DEFAULT_HTTP_REQUEST_TIMEOUT_MS: u64 = 500;
+
+/// Default idle Keep-Alive connection timeout in seconds (`15 s`).
+pub const DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS: u64 = 15;
+
+/// Default maximum concurrent in-flight HTTP requests.
+pub const DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS: usize = 128;
+
+/// Default hard upper bound on rows returned by `/v1/chain/get_table_rows` (`1,000`).
+pub const DEFAULT_HTTP_MAX_TABLE_ROWS_LIMIT: u32 = MAX_TABLE_ROWS_LIMIT;
+
+/// Hard cap on a single HTTP chunk-size line (`<hex>[;ext]\r\n`).
+const MAX_CHUNK_LINE_BYTES: usize = 128;
+
+/// Hard cap on parsed HTTP header count per request.
+const MAX_HEADER_COUNT: usize = 128;
+
+/// Hard cap on read chunk size while draining socket bytes.
+const SOCKET_READ_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Configuration for [`HttpApiServer`].
+#[derive(Debug, Clone)]
+pub struct HttpApiConfig {
+    /// Local TCP bind address (e.g. `127.0.0.1:8888` or `127.0.0.1:0` in tests).
+    pub listen_addr: SocketAddr,
+    /// Hard maximum request body size in bytes (requests exceeding this receive `413` before allocation).
+    pub max_body_bytes: usize,
+    /// Hard maximum HTTP header block size in bytes (exceeding returns `431`).
+    pub max_header_bytes: usize,
+    /// Hard per-request timeout covering body read and handler execution (exceeding returns `408`).
+    pub request_timeout: Duration,
+    /// Idle timeout waiting for the next HTTP/1.1 Keep-Alive request on an open TCP connection.
+    pub keep_alive_timeout: Duration,
+    /// Bounded concurrency ceiling enforced via [`Semaphore`].
+    pub max_concurrent_requests: usize,
+    /// Server-side upper bound on `/v1/chain/get_table_rows` `limit` (clamped to [`MAX_TABLE_ROWS_LIMIT`]).
+    pub max_table_rows_limit: u32,
+    /// Enables `POST /v1/producer/create_snapshot` (`201 Created`). Disabled (`false` -> `403`) by default.
+    pub enable_admin_snapshot_api: bool,
+    /// Optional `Access-Control-Allow-Origin` header value (e.g. `Some("*".into())`).
+    pub cors_origin: Option<String>,
+    /// Short server version hash/tag emitted in `/v1/chain/get_info` (`server_version`).
+    pub server_version: String,
+    /// Human-readable version emitted in `/v1/chain/get_info` (`server_version_string`).
+    pub server_version_string: String,
+    /// Full version banner emitted in `/v1/chain/get_info` (`server_full_version_string`).
+    pub server_full_version_string: String,
+}
+
+impl HttpApiConfig {
+    /// Builds a default-hardened [`HttpApiConfig`] bound to `listen_addr`.
+    #[must_use]
+    pub fn new(listen_addr: SocketAddr) -> Self {
+        let ver = env!("CARGO_PKG_VERSION");
+        Self {
+            listen_addr,
+            max_body_bytes: DEFAULT_HTTP_MAX_BODY_BYTES,
+            max_header_bytes: DEFAULT_HTTP_MAX_HEADER_BYTES,
+            request_timeout: Duration::from_millis(DEFAULT_HTTP_REQUEST_TIMEOUT_MS),
+            keep_alive_timeout: Duration::from_secs(DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS),
+            max_concurrent_requests: DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS,
+            max_table_rows_limit: DEFAULT_HTTP_MAX_TABLE_ROWS_LIMIT,
+            enable_admin_snapshot_api: false,
+            cors_origin: None,
+            server_version: format!("antelope-rust-{ver}"),
+            server_version_string: format!("v{ver}"),
+            server_full_version_string: format!("antelope-rust-v{ver}"),
+        }
+    }
+
+    fn validate(&self) -> Result<(), HttpApiError> {
+        if self.max_body_bytes == 0 {
+            return Err(HttpApiError::InvalidConfig(
+                "max_body_bytes must be > 0".into(),
+            ));
+        }
+        if self.max_header_bytes < 256 {
+            return Err(HttpApiError::InvalidConfig(
+                "max_header_bytes must be >= 256".into(),
+            ));
+        }
+        if self.request_timeout.is_zero() {
+            return Err(HttpApiError::InvalidConfig(
+                "request_timeout must be > 0".into(),
+            ));
+        }
+        if self.max_concurrent_requests == 0 {
+            return Err(HttpApiError::InvalidConfig(
+                "max_concurrent_requests must be > 0".into(),
+            ));
+        }
+        if self.max_table_rows_limit == 0 {
+            return Err(HttpApiError::InvalidConfig(
+                "max_table_rows_limit must be > 0".into(),
+            ));
+        }
+        if let Some(origin) = &self.cors_origin
+            && (origin.contains('\r') || origin.contains('\n'))
+        {
+            return Err(HttpApiError::InvalidConfig(
+                "cors_origin must not contain CR/LF characters".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for HttpApiConfig {
+    fn default() -> Self {
+        Self::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8888))
+    }
+}
+
+/// Server startup/lifecycle errors for [`HttpApiServer`].
+#[derive(Debug, Error)]
+pub enum HttpApiError {
+    /// Socket bind or listener I/O error.
+    #[error("HTTP API I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Invalid [`HttpApiConfig`] parameter.
+    #[error("invalid HTTP API config: {0}")]
+    InvalidConfig(String),
+    /// Background accept-loop join error during shutdown.
+    #[error("HTTP API task join error: {0}")]
+    Join(String),
+}
+
+/// Spring `http_plugin::error_results::error_info::error_detail` (`http_plugin.hpp:150-156`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpringErrorDetail {
+    /// Diagnostic detail message.
+    pub message: String,
+    /// Source file tag.
+    pub file: String,
+    /// Source line number.
+    pub line_number: u32,
+    /// Method or endpoint tag.
+    pub method: String,
+}
+
+/// Spring `http_plugin::error_results::error_info` (`http_plugin.hpp:149-160`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpringErrorBody {
+    /// Numeric Spring/FC exception code (e.g. `3100002` for `unknown_block_exception`).
+    pub code: i64,
+    /// Exception symbolic name (e.g. `"unknown_block_exception"`).
+    pub name: String,
+    /// Short exception summary.
+    pub what: String,
+    /// Ordered diagnostic detail records.
+    pub details: Vec<SpringErrorDetail>,
+}
+
+/// Exact Spring `http_plugin::error_results` JSON envelope (`http_plugin.hpp:144-166`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpringErrorResponse {
+    /// HTTP status code (e.g. `400`, `403`, `404`, `408`, `413`, `500`).
+    pub code: u16,
+    /// HTTP status phrase matching Spring `http_plugin` (`"Bad Request"`, `"Unknown Block"`, ...).
+    pub message: String,
+    /// Nested FC exception object.
+    pub error: SpringErrorBody,
+}
+
+impl SpringErrorResponse {
+    /// Constructs a [`SpringErrorResponse`] with one detail entry.
+    #[must_use]
+    pub fn new(
+        http_code: u16,
+        http_message: impl Into<String>,
+        fc_code: i64,
+        name: impl Into<String>,
+        what: impl Into<String>,
+        detail: impl Into<String>,
+        method: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: http_code,
+            message: http_message.into(),
+            error: SpringErrorBody {
+                code: fc_code,
+                name: name.into(),
+                what: what.into(),
+                details: vec![SpringErrorDetail {
+                    message: detail.into(),
+                    file: "http_api.rs".to_owned(),
+                    line_number: 0,
+                    method: method.into(),
+                }],
+            },
+        }
+    }
+}
+
+/// Typed application-level API error returned by [`ChainApiService`] and endpoint handlers.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApiError {
+    /// Malformed JSON, missing field, or invalid parameter (`HTTP 400`).
+    #[error("{0}")]
+    BadRequest(String),
+    /// Missing or unsatisfied authorization (`HTTP 401`).
+    #[error("{0}")]
+    Unauthorized(String),
+    /// Disabled or unauthorized admin route (`HTTP 403`).
+    #[error("{0}")]
+    Forbidden(String),
+    /// Unknown route or missing resource (`HTTP 404`).
+    #[error("{0}")]
+    NotFound(String),
+    /// Requested block height or block ID does not exist (`HTTP 400`, `unknown_block_exception`).
+    #[error("unknown block: {0}")]
+    UnknownBlock(String),
+    /// Requested account does not exist (`HTTP 400`, `account_query_exception`).
+    #[error("unknown account: {0}")]
+    UnknownAccount(String),
+    /// Duplicate transaction conflict (`HTTP 409`, `tx_duplicate`).
+    #[error("{0}")]
+    Conflict(String),
+    /// ABI parse, lookup, or serialization/deserialization error (`HTTP 500`, `abi_exception`).
+    #[error("{0}")]
+    AbiError(String),
+    /// Speculative or pushed transaction execution failed (`HTTP 500`).
+    #[error("{0}")]
+    TransactionFailed(String),
+    /// Request or execution deadline expired (`HTTP 408`, `deadline_exception`).
+    #[error("{0}")]
+    Timeout(String),
+    /// Unexpected internal error (`HTTP 500`, `chain_exception`).
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl ApiError {
+    /// Converts this error into its `(HTTP status code, SpringErrorResponse)` pair matching
+    /// Spring `http_plugin::handle_exception` (`http_plugin.cpp:546-600`).
+    #[must_use]
+    pub fn to_spring_response(&self, method: &str) -> (u16, SpringErrorResponse) {
+        match self {
+            Self::BadRequest(msg) => (
+                400,
+                SpringErrorResponse::new(
+                    400,
+                    "Bad Request",
+                    3_010_000,
+                    "chain_type_exception",
+                    "Invalid request parameters",
+                    msg.clone(),
+                    method,
+                ),
+            ),
+            Self::Unauthorized(msg) => (
+                401,
+                SpringErrorResponse::new(
+                    401,
+                    "UnAuthorized",
+                    3_090_003,
+                    "unsatisfied_authorization",
+                    "Provided keys, permissions, and delays do not satisfy declared authorizations",
+                    msg.clone(),
+                    method,
+                ),
+            ),
+            Self::Forbidden(msg) => (
+                403,
+                SpringErrorResponse::new(
+                    403,
+                    "Forbidden",
+                    3_110_000,
+                    "plugin_exception",
+                    "Forbidden",
+                    msg.clone(),
+                    method,
+                ),
+            ),
+            Self::NotFound(msg) => (
+                404,
+                SpringErrorResponse::new(
+                    404,
+                    "Not Found",
+                    3_060_002,
+                    "not_found_exception",
+                    "Not Found",
+                    msg.clone(),
+                    method,
+                ),
+            ),
+            Self::UnknownBlock(msg) => (
+                400,
+                SpringErrorResponse::new(
+                    400,
+                    "Unknown Block",
+                    3_100_002,
+                    "unknown_block_exception",
+                    "Could not find block",
+                    msg.clone(),
+                    method,
+                ),
+            ),
+            Self::UnknownAccount(msg) => (
+                400,
+                SpringErrorResponse::new(
+                    400,
+                    "Account lookup",
+                    3_060_002,
+                    "account_query_exception",
+                    "Account Query Exception",
+                    msg.clone(),
+                    method,
+                ),
+            ),
+            Self::Conflict(msg) => (
+                409,
+                SpringErrorResponse::new(
+                    409,
+                    "Conflict",
+                    3_040_008,
+                    "tx_duplicate",
+                    "Duplicate transaction",
+                    msg.clone(),
+                    method,
+                ),
+            ),
+            Self::AbiError(msg) => (
+                500,
+                SpringErrorResponse::new(
+                    500,
+                    "Internal Service Error",
+                    3_015_000,
+                    "abi_exception",
+                    "ABI serialization/deserialization error",
+                    msg.clone(),
+                    method,
+                ),
+            ),
+            Self::TransactionFailed(msg) => (
+                500,
+                SpringErrorResponse::new(
+                    500,
+                    "Internal Service Error",
+                    3_050_003,
+                    "eosio_assert_message_exception",
+                    "Transaction execution failed",
+                    msg.clone(),
+                    method,
+                ),
+            ),
+            Self::Timeout(msg) => (
+                408,
+                SpringErrorResponse::new(
+                    408,
+                    "Request Timeout",
+                    3_080_004,
+                    "deadline_exception",
+                    "Transaction or request exceeded deadline",
+                    msg.clone(),
+                    method,
+                ),
+            ),
+            Self::Internal(msg) => (
+                500,
+                SpringErrorResponse::new(
+                    500,
+                    "Internal Service Error",
+                    3_000_000,
+                    "chain_exception",
+                    "Internal Service Error",
+                    msg.clone(),
+                    method,
+                ),
+            ),
+        }
+    }
+}
+
+impl From<ChainError> for ApiError {
+    fn from(err: ChainError) -> Self {
+        match err {
+            ChainError::Spec(msg) => Self::BadRequest(msg),
+            ChainError::ValidationFailed { reason, .. } => {
+                let lower = reason.to_ascii_lowercase();
+                if lower.contains("duplicate transaction") {
+                    Self::Conflict(reason)
+                } else if lower.contains("authorization") || lower.contains("available_keys") {
+                    Self::Unauthorized(reason)
+                } else {
+                    Self::TransactionFailed(reason)
+                }
+            }
+            ChainError::UnknownParent {
+                block_num,
+                previous,
+            } => Self::UnknownBlock(format!("block {block_num} has unknown parent {previous}")),
+            other => Self::Internal(other.to_string()),
+        }
+    }
+}
+
+/// Block identifier parsed from Spring's `block_num_or_id` request parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockLookup {
+    /// 1-based block height.
+    Num(u32),
+    /// 32-byte canonical block ID.
+    Id(Checksum256),
+}
+
+/// Typed header-state info returned by [`ChainApiService::get_block_header_state`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockHeaderStateInfo {
+    /// Canonical block ID.
+    pub id: Checksum256,
+    /// Block height.
+    pub block_num: u32,
+    /// Signed block header.
+    pub header: SignedBlockHeader,
+    /// Optional additional block signatures (block extension ID `1`).
+    pub additional_signatures: Vec<WireSignature>,
+}
+
+/// Metadata returned by `POST /v1/producer/create_snapshot` (`201 Created`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotCreatedInfo {
+    /// Head block ID at snapshot creation time.
+    pub head_block_id: Checksum256,
+    /// Head block height at snapshot creation time.
+    pub head_block_num: u32,
+    /// Head block timestamp in microseconds since Unix epoch.
+    pub head_block_time_us: i64,
+    /// Portable snapshot format version (`8` for Spring v8).
+    pub version: u32,
+    /// Snapshot output path or file name.
+    pub snapshot_name: String,
+}
+
+/// Decoupled, `Send + Sync` chain query and transaction service powering [`HttpApiServer`].
+///
+/// Every method executes inside `tokio::task::spawn_blocking` off the HTTP async reactor and
+/// returns strictly typed Rust structs or raw binary bytes — **zero `rs_abieos` ABI decoding
+/// or `serde_json` formatting occurs inside the state writer**.
+pub trait ChainApiService: Send + Sync + 'static {
+    /// Returns the chain's [`TimingSpec`] for converting [`BlockSlot`] to ISO-8601 timestamps.
+    fn timing_spec(&self) -> TimingSpec;
+
+    /// Returns the chain's core token contract account (default: `eosio.token`).
+    fn core_token_contract(&self) -> Name {
+        Name::from_str("eosio.token").expect("valid static name eosio.token")
+    }
+
+    /// Returns the chain's optional core token symbol code (e.g. `Some("TLOS")`) used to
+    /// populate `core_liquid_balance` on `/v1/chain/get_account`.
+    fn core_symbol_code(&self) -> Option<&str> {
+        None
+    }
+
+    /// Reads head, LIB, and elastic resource limits for `/v1/chain/get_info`.
+    fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError>;
+
+    /// Reads a signed block by height or ID for `/v1/chain/get_block`, `/v1/chain/get_raw_block`,
+    /// `/v1/chain/get_block_info`, and default `/v1/chain/get_block_header_state`.
+    fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError>;
+
+    /// Reads header state for `/v1/chain/get_block_header_state`.
+    /// Default implementation derives header state directly from [`Self::get_signed_block`].
+    fn get_block_header_state(
+        &self,
+        lookup: BlockLookup,
+    ) -> Result<BlockHeaderStateInfo, ApiError> {
+        let block = self.get_signed_block(lookup)?;
+        let id = block
+            .block_id()
+            .map_err(|e| ApiError::Internal(format!("compute block_id failed: {e}")))?;
+        Ok(BlockHeaderStateInfo {
+            id,
+            block_num: block.block_num(),
+            header: block.signed_header,
+            additional_signatures: Vec::new(),
+        })
+    }
+
+    /// Reads complete account metadata, resources, and permissions for `/v1/chain/get_account`.
+    fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError>;
+
+    /// Reads raw binary `abi_def` bytes for `account` (`Vec::new()` if account exists with no ABI).
+    fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError>;
+
+    /// Reads deployed contract `code_hash` for `account`.
+    fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError>;
+
+    /// Reads raw deployed WASM bytecode and raw binary ABI bytes for `account`.
+    fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError>;
+
+    /// Queries raw contract table rows across primary or secondary indexes.
+    fn get_table_rows_raw(&self, req: &TableRowsRequest) -> Result<TableRowsRawResult, ApiError>;
+
+    /// Queries token balances for `(code, account)` with optional case-insensitive symbol filter.
+    fn get_currency_balance(
+        &self,
+        code: Name,
+        account: Name,
+        symbol_filter: Option<&str>,
+    ) -> Result<Vec<Asset>, ApiError>;
+
+    /// Queries token statistics for `(code, symbol)`.
+    fn get_currency_stats(
+        &self,
+        code: Name,
+        symbol: &str,
+    ) -> Result<BTreeMap<String, CurrencyStats>, ApiError>;
+
+    /// Queries raw `eosio::producers` rows ordered by descending vote weight.
+    fn get_producers_raw(
+        &self,
+        req: &ProducersQueryRequest,
+    ) -> Result<ProducersQueryResult, ApiError>;
+
+    /// Computes the required subset of `available_keys` needed to authorize `trx`.
+    fn get_required_keys(
+        &self,
+        trx: &Transaction,
+        available_keys: &[WirePublicKey],
+    ) -> Result<Vec<WirePublicKey>, ApiError>;
+
+    /// Executes `packed_trx` (`read_only == true` for `/v1/chain/send_read_only_transaction`,
+    /// `read_only == false` for `/v1/chain/push_transaction` and `/v1/chain/send_transaction`).
+    fn push_transaction(
+        &self,
+        packed_trx: &PackedTransaction,
+        read_only: bool,
+    ) -> Result<TransactionTrace, ApiError>;
+
+    /// Exports a portable v8 snapshot for `POST /v1/producer/create_snapshot` (invoked ONLY
+    /// when [`HttpApiConfig::enable_admin_snapshot_api`] is `true`).
+    fn create_snapshot(&self) -> Result<SnapshotCreatedInfo, ApiError> {
+        Err(ApiError::Forbidden(
+            "snapshot creation is not supported by this service".into(),
+        ))
+    }
+}
+
+/// Pure-Rust, zero-`unsafe` async HTTP/1.1 Spring `chain_api_plugin` server.
+pub struct HttpApiServer;
+
+impl HttpApiServer {
+    /// Binds a TCP listener on `config.listen_addr` and starts serving Spring HTTP/1.1 requests.
+    pub async fn bind(
+        config: HttpApiConfig,
+        service: Arc<dyn ChainApiService>,
+    ) -> Result<HttpApiHandle, HttpApiError> {
+        config.validate()?;
+        let listener = TcpListener::bind(config.listen_addr).await?;
+        let local_addr = listener.local_addr()?;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let semaphore = Arc::new(Semaphore::new(config.max_concurrent_requests));
+        let state = Arc::new(ServerState {
+            config,
+            service,
+            semaphore,
+            in_flight: Arc::clone(&in_flight),
+        });
+
+        let accept_task = tokio::spawn(run_accept_loop(listener, state, shutdown_rx));
+        Ok(HttpApiHandle {
+            local_addr,
+            in_flight,
+            shutdown_tx,
+            accept_task: Some(accept_task),
+        })
+    }
+}
+
+/// Running handle for a bound [`HttpApiServer`].
+pub struct HttpApiHandle {
+    local_addr: SocketAddr,
+    in_flight: Arc<AtomicUsize>,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: Option<JoinHandle<()>>,
+}
+
+impl HttpApiHandle {
+    /// Returns the actual local TCP socket address (resolving ephemeral port `0`).
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns the number of HTTP requests currently executing.
+    #[must_use]
+    pub fn in_flight_requests(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
+    /// Signals the accept loop and active Keep-Alive connections to stop accepting new requests.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Signals shutdown and awaits clean termination of the accept loop.
+    pub async fn wait_stopped(mut self) -> Result<(), HttpApiError> {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.accept_task.take() {
+            task.await.map_err(|e| HttpApiError::Join(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HttpApiHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+struct ServerState {
+    config: HttpApiConfig,
+    service: Arc<dyn ChainApiService>,
+    semaphore: Arc<Semaphore>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl InFlightGuard {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn run_accept_loop(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        let _ = stream.set_nodelay(true);
+                        let conn_state = Arc::clone(&state);
+                        let conn_shutdown = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            handle_connection(stream, conn_state, conn_shutdown).await;
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!("http_api accept error: {err}");
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Pure-Rust HTTP/1.1 connection framing & parser (0 unsafe)
+// ============================================================================
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+    keep_alive: bool,
+}
+
+enum ReadRequestError {
+    Eof,
+    IdleTimeout,
+    RequestTimeout,
+    HeadersTooLarge,
+    PayloadTooLarge { max_bytes: usize },
+    BadRequest(String),
+    Io,
+}
+
+struct ConnReader {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ConnReader {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            buf: Vec::with_capacity(4096),
+            pos: 0,
+        }
+    }
+
+    fn buffered(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 8192 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    async fn read_more_within(
+        &mut self,
+        deadline: Instant,
+        max_chunk: usize,
+    ) -> Result<usize, ReadRequestError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ReadRequestError::RequestTimeout);
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let mut tmp = vec![0u8; max_chunk.clamp(1, SOCKET_READ_CHUNK_BYTES)];
+        let n = tokio::time::timeout(rem, self.stream.read(&mut tmp))
+            .await
+            .map_err(|_| ReadRequestError::RequestTimeout)?
+            .map_err(|_| ReadRequestError::Io)?;
+        if n > 0 {
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok(n)
+    }
+
+    async fn read_more_idle(
+        &mut self,
+        timeout: Duration,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> Result<usize, ReadRequestError> {
+        let mut tmp = [0u8; 4096];
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return Err(ReadRequestError::Eof);
+                }
+                Err(ReadRequestError::IdleTimeout)
+            }
+            res = tokio::time::timeout(timeout, self.stream.read(&mut tmp)) => {
+                match res {
+                    Ok(Ok(0)) => Err(ReadRequestError::Eof),
+                    Ok(Ok(n)) => {
+                        self.buf.extend_from_slice(&tmp[..n]);
+                        Ok(n)
+                    }
+                    Ok(Err(_)) => Err(ReadRequestError::Io),
+                    Err(_) => Err(ReadRequestError::IdleTimeout),
+                }
+            }
+        }
+    }
+
+    async fn read_line_crlf(
+        &mut self,
+        deadline: Instant,
+        max_len: usize,
+    ) -> Result<Vec<u8>, ReadRequestError> {
+        loop {
+            if let Some(idx) = find_crlf(self.buffered()) {
+                if idx > max_len {
+                    return Err(ReadRequestError::BadRequest(
+                        "HTTP chunk line exceeds maximum length".into(),
+                    ));
+                }
+                let line = self.buffered()[..idx].to_vec();
+                self.consume(idx + 2);
+                return Ok(line);
+            }
+            if self.buffered().len() > max_len + 2 {
+                return Err(ReadRequestError::BadRequest(
+                    "HTTP chunk line exceeds maximum length".into(),
+                ));
+            }
+            let n = self.read_more_within(deadline, 512).await?;
+            if n == 0 {
+                return Err(ReadRequestError::BadRequest(
+                    "unexpected EOF reading chunked request".into(),
+                ));
+            }
+        }
+    }
+
+    async fn read_exact_into(
+        &mut self,
+        deadline: Instant,
+        out: &mut Vec<u8>,
+        mut remaining: usize,
+    ) -> Result<(), ReadRequestError> {
+        while remaining > 0 {
+            if !self.buffered().is_empty() {
+                let take = remaining.min(self.buffered().len());
+                out.extend_from_slice(&self.buffered()[..take]);
+                self.consume(take);
+                remaining -= take;
+                continue;
+            }
+            let n = self
+                .read_more_within(deadline, remaining.min(SOCKET_READ_CHUNK_BYTES))
+                .await?;
+            if n == 0 {
+                return Err(ReadRequestError::BadRequest(
+                    "unexpected EOF while reading HTTP request body".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn discard_exact(
+        &mut self,
+        deadline: Instant,
+        mut remaining: usize,
+    ) -> Result<(), ReadRequestError> {
+        while remaining > 0 {
+            if !self.buffered().is_empty() {
+                let take = remaining.min(self.buffered().len());
+                self.consume(take);
+                remaining -= take;
+                continue;
+            }
+            let n = self.read_more_within(deadline, remaining.min(256)).await?;
+            if n == 0 {
+                return Err(ReadRequestError::BadRequest(
+                    "unexpected EOF reading chunk delimiter".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+async fn read_http_request(
+    conn: &mut ConnReader,
+    config: &HttpApiConfig,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<(HttpRequest, Instant), ReadRequestError> {
+    // Wait for first byte of request (respecting keep-alive idle timeout and shutdown).
+    if conn.buffered().is_empty() {
+        conn.read_more_idle(config.keep_alive_timeout, shutdown_rx)
+            .await?;
+    }
+
+    // Request timer starts once request bytes begin arriving.
+    let deadline = Instant::now() + config.request_timeout;
+
+    // 1. Read header block strictly bounded by `max_header_bytes`.
+    let header_end = loop {
+        if let Some(pos) = find_header_end(conn.buffered()) {
+            if pos + 4 > config.max_header_bytes {
+                return Err(ReadRequestError::HeadersTooLarge);
+            }
+            break pos;
+        }
+        if conn.buffered().len() >= config.max_header_bytes {
+            return Err(ReadRequestError::HeadersTooLarge);
+        }
+        let max_more = (config.max_header_bytes - conn.buffered().len()).min(4096);
+        let n = conn.read_more_within(deadline, max_more).await?;
+        if n == 0 {
+            return Err(ReadRequestError::Eof);
+        }
+    };
+
+    let header_bytes = conn.buffered()[..header_end].to_vec();
+    conn.consume(header_end + 4);
+
+    let header_str = std::str::from_utf8(&header_bytes)
+        .map_err(|_| ReadRequestError::BadRequest("non-UTF-8 HTTP request headers".into()))?;
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| ReadRequestError::BadRequest("empty HTTP request line".into()))?;
+    let mut parts = request_line.split_ascii_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| ReadRequestError::BadRequest("missing HTTP method".into()))?;
+    let target = parts
+        .next()
+        .ok_or_else(|| ReadRequestError::BadRequest("missing HTTP request target".into()))?;
+    let version = parts
+        .next()
+        .ok_or_else(|| ReadRequestError::BadRequest("missing HTTP version".into()))?;
+    if parts.next().is_some() {
+        return Err(ReadRequestError::BadRequest(
+            "malformed HTTP request line".into(),
+        ));
+    }
+    let is_http_11 = match version {
+        "HTTP/1.1" => true,
+        "HTTP/1.0" => false,
+        other => {
+            return Err(ReadRequestError::BadRequest(format!(
+                "unsupported HTTP version '{other}'"
+            )));
+        }
+    };
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
+    let mut expect_continue = false;
+    let mut header_count = 0usize;
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return Err(ReadRequestError::HeadersTooLarge);
+        }
+        let Some((raw_name, raw_val)) = line.split_once(':') else {
+            return Err(ReadRequestError::BadRequest(
+                "malformed HTTP header line".into(),
+            ));
+        };
+        let name = raw_name.trim();
+        let val = raw_val.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            let parsed = val.parse::<usize>().map_err(|_| {
+                ReadRequestError::BadRequest(format!("invalid Content-Length header '{val}'"))
+            })?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(ReadRequestError::BadRequest(
+                    "conflicting duplicate Content-Length headers".into(),
+                ));
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if val.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            } else {
+                return Err(ReadRequestError::BadRequest(format!(
+                    "unsupported Transfer-Encoding '{val}'"
+                )));
+            }
+        } else if name.eq_ignore_ascii_case("connection") {
+            for tok in val.split(',').map(|s| s.trim()) {
+                if tok.eq_ignore_ascii_case("close") {
+                    connection_close = true;
+                } else if tok.eq_ignore_ascii_case("keep-alive") {
+                    connection_keep_alive = true;
+                }
+            }
+        } else if name.eq_ignore_ascii_case("expect") && val.eq_ignore_ascii_case("100-continue") {
+            expect_continue = true;
+        }
+    }
+
+    // RFC 9112 §6.3 smuggling guard: reject simultaneous Transfer-Encoding and Content-Length.
+    if chunked && content_length.is_some() {
+        return Err(ReadRequestError::BadRequest(
+            "both Transfer-Encoding and Content-Length specified".into(),
+        ));
+    }
+
+    // Strict pre-allocation DoS guard: reject oversized Content-Length BEFORE allocating.
+    if let Some(cl) = content_length
+        && cl > config.max_body_bytes
+    {
+        return Err(ReadRequestError::PayloadTooLarge {
+            max_bytes: config.max_body_bytes,
+        });
+    }
+
+    if expect_continue {
+        let _ = conn
+            .stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await;
+    }
+
+    // 2. Read bounded request body.
+    let body = if chunked {
+        let mut out = Vec::new();
+        loop {
+            let line = conn.read_line_crlf(deadline, MAX_CHUNK_LINE_BYTES).await?;
+            let line_str = std::str::from_utf8(&line)
+                .map_err(|_| ReadRequestError::BadRequest("non-UTF-8 chunk size".into()))?;
+            let hex_len = line_str.split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(hex_len, 16).map_err(|_| {
+                ReadRequestError::BadRequest(format!("invalid chunk size '{hex_len}'"))
+            })?;
+            if chunk_len == 0 {
+                // Consume optional trailer headers up to empty line.
+                let mut trailer_bytes = 0usize;
+                loop {
+                    let tr = conn.read_line_crlf(deadline, MAX_CHUNK_LINE_BYTES).await?;
+                    if tr.is_empty() {
+                        break;
+                    }
+                    trailer_bytes = trailer_bytes.saturating_add(tr.len() + 2);
+                    if trailer_bytes > config.max_header_bytes {
+                        return Err(ReadRequestError::HeadersTooLarge);
+                    }
+                }
+                break;
+            }
+            if out
+                .len()
+                .checked_add(chunk_len)
+                .is_none_or(|total| total > config.max_body_bytes)
+            {
+                return Err(ReadRequestError::PayloadTooLarge {
+                    max_bytes: config.max_body_bytes,
+                });
+            }
+            conn.read_exact_into(deadline, &mut out, chunk_len).await?;
+            // Consume trailing `\r\n` after chunk payload.
+            let mut crlf = Vec::with_capacity(2);
+            conn.read_exact_into(deadline, &mut crlf, 2).await?;
+            if crlf != b"\r\n" {
+                return Err(ReadRequestError::BadRequest(
+                    "missing CRLF after chunk payload".into(),
+                ));
+            }
+        }
+        out
+    } else if let Some(cl) = content_length {
+        // Cap initial capacity at 64 KiB so a lying Content-Length header cannot pre-allocate 1 MiB.
+        let mut out = Vec::with_capacity(cl.min(64 * 1024));
+        conn.read_exact_into(deadline, &mut out, cl).await?;
+        out
+    } else {
+        let _ = conn.discard_exact(deadline, 0).await;
+        Vec::new()
+    };
+
+    let keep_alive = if connection_close {
+        false
+    } else if is_http_11 {
+        true
+    } else {
+        connection_keep_alive
+    };
+
+    let path = target.split('?').next().unwrap_or(target).to_owned();
+    Ok((
+        HttpRequest {
+            method: method.to_owned(),
+            path,
+            body,
+            keep_alive,
+        },
+        deadline,
+    ))
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &[u8],
+    keep_alive: bool,
+    cors_origin: Option<&str>,
+) -> bool {
+    let reason = http_reason_phrase(status);
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+    let mut header = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: {conn_hdr}\r\n",
+        body.len()
+    );
+    if let Some(origin) = cors_origin {
+        header.push_str(&format!(
+            "Access-Control-Allow-Origin: {origin}\r\n\
+             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Content-Type, Accept, Authorization\r\n"
+        ));
+    }
+    header.push_str("\r\n");
+
+    let write_timeout = Duration::from_secs(5);
+    let res = tokio::time::timeout(write_timeout, async {
+        stream.write_all(header.as_bytes()).await?;
+        if !body.is_empty() {
+            stream.write_all(body).await?;
+        }
+        stream.flush().await
+    })
+    .await;
+    let ok = matches!(res, Ok(Ok(())));
+    if !keep_alive {
+        // RFC 9112 §9.6 graceful TCP write half-close + brief zero-heap-allocation drain
+        // so clients pushing oversized bodies (e.g. multi-MiB 413) reliably receive the
+        // full HTTP response before socket teardown without TCP RST on Windows loopback.
+        let _ = stream.shutdown().await;
+        let drain_deadline = Instant::now() + Duration::from_millis(150);
+        let mut discard = [0u8; 16 * 1024];
+        let mut drained = 0usize;
+        while drained < 16 * 1024 * 1024 {
+            let rem = drain_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, stream.read(&mut discard)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => drained += n,
+            }
+        }
+    }
+    ok
+}
+
+const fn http_reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Service Error",
+        503 => "Service Unavailable",
+        _ => "Unknown",
+    }
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    state: Arc<ServerState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut conn = ConnReader::new(stream);
+    let cors = state.config.cors_origin.clone();
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let (req, deadline) = match read_http_request(&mut conn, &state.config, &mut shutdown_rx)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(ReadRequestError::Eof | ReadRequestError::IdleTimeout | ReadRequestError::Io) => {
+                break;
+            }
+            Err(ReadRequestError::HeadersTooLarge) => {
+                let err = SpringErrorResponse::new(
+                    431,
+                    "Request Header Fields Too Large",
+                    3_010_000,
+                    "invalid_http_request",
+                    "HTTP headers exceeded max_header_bytes",
+                    format!(
+                        "HTTP request headers exceeded limit of {} bytes",
+                        state.config.max_header_bytes
+                    ),
+                    "http_parse",
+                );
+                let bytes = serde_json::to_vec(&err).unwrap_or_default();
+                let _ = write_http_response(&mut conn.stream, 431, &bytes, false, cors.as_deref())
+                    .await;
+                break;
+            }
+            Err(ReadRequestError::PayloadTooLarge { max_bytes }) => {
+                let err = SpringErrorResponse::new(
+                    413,
+                    "Payload Too Large",
+                    3_010_000,
+                    "invalid_http_request",
+                    "Request body exceeded max_body_bytes",
+                    format!("HTTP request body exceeded hard limit of {max_bytes} bytes"),
+                    "http_parse",
+                );
+                let bytes = serde_json::to_vec(&err).unwrap_or_default();
+                let _ = write_http_response(&mut conn.stream, 413, &bytes, false, cors.as_deref())
+                    .await;
+                break;
+            }
+            Err(ReadRequestError::RequestTimeout) => {
+                let err = SpringErrorResponse::new(
+                    408,
+                    "Request Timeout",
+                    3_080_004,
+                    "deadline_exception",
+                    "HTTP request timed out while reading body",
+                    format!(
+                        "HTTP request exceeded timeout of {:?}",
+                        state.config.request_timeout
+                    ),
+                    "http_parse",
+                );
+                let bytes = serde_json::to_vec(&err).unwrap_or_default();
+                let _ = write_http_response(&mut conn.stream, 408, &bytes, false, cors.as_deref())
+                    .await;
+                break;
+            }
+            Err(ReadRequestError::BadRequest(msg)) => {
+                let err = SpringErrorResponse::new(
+                    400,
+                    "Bad Request",
+                    3_010_000,
+                    "invalid_http_request",
+                    "Malformed HTTP request",
+                    msg,
+                    "http_parse",
+                );
+                let bytes = serde_json::to_vec(&err).unwrap_or_default();
+                let _ = write_http_response(&mut conn.stream, 400, &bytes, false, cors.as_deref())
+                    .await;
+                break;
+            }
+        };
+
+        // Handle CORS OPTIONS preflight directly on the async reactor.
+        if req.method.eq_ignore_ascii_case("OPTIONS") {
+            let ok =
+                write_http_response(&mut conn.stream, 204, &[], req.keep_alive, cors.as_deref())
+                    .await;
+            if !ok || !req.keep_alive {
+                break;
+            }
+            continue;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let err = SpringErrorResponse::new(
+                408,
+                "Request Timeout",
+                3_080_004,
+                "deadline_exception",
+                "HTTP request exceeded configured timeout",
+                format!(
+                    "HTTP request {} exceeded {:?}",
+                    req.path, state.config.request_timeout
+                ),
+                &req.path,
+            );
+            let bytes = serde_json::to_vec(&err).unwrap_or_default();
+            let _ =
+                write_http_response(&mut conn.stream, 408, &bytes, false, cors.as_deref()).await;
+            break;
+        }
+
+        // Enforce bounded concurrency via semaphore within remaining request deadline.
+        let permit =
+            match tokio::time::timeout(remaining, Arc::clone(&state.semaphore).acquire_owned())
+                .await
+            {
+                Ok(Ok(p)) => p,
+                Ok(Err(_)) => {
+                    let err = SpringErrorResponse::new(
+                        503,
+                        "Service Unavailable",
+                        3_000_000,
+                        "chain_exception",
+                        "HTTP server shutting down",
+                        "HTTP API server is shutting down",
+                        &req.path,
+                    );
+                    let bytes = serde_json::to_vec(&err).unwrap_or_default();
+                    let _ =
+                        write_http_response(&mut conn.stream, 503, &bytes, false, cors.as_deref())
+                            .await;
+                    break;
+                }
+                Err(_) => {
+                    let err = SpringErrorResponse::new(
+                        408,
+                        "Request Timeout",
+                        3_080_004,
+                        "deadline_exception",
+                        "Timed out waiting for HTTP worker slot",
+                        format!(
+                            "concurrency limit ({}) saturated past {:?}",
+                            state.config.max_concurrent_requests, state.config.request_timeout
+                        ),
+                        &req.path,
+                    );
+                    let bytes = serde_json::to_vec(&err).unwrap_or_default();
+                    let _ =
+                        write_http_response(&mut conn.stream, 408, &bytes, false, cors.as_deref())
+                            .await;
+                    break;
+                }
+            };
+
+        let _in_flight_guard = InFlightGuard::acquire(&state.in_flight);
+
+        // Execute ALL JSON decoding, `rs_abieos` ABI work, and service queries off the async
+        // reactor inside `spawn_blocking` bounded by remaining request timeout.
+        let dispatch_state = Arc::clone(&state);
+        let method = req.method;
+        let path = req.path;
+        let body = req.body;
+        let keep_alive = req.keep_alive;
+        let path_for_err = path.clone();
+
+        let rem_exec = deadline.saturating_duration_since(Instant::now());
+        let blocking_fut = tokio::task::spawn_blocking(move || {
+            dispatch_http_request(
+                &dispatch_state.config,
+                dispatch_state.service.as_ref(),
+                &method,
+                &path,
+                &body,
+            )
+        });
+
+        let (status, resp_bytes, force_close) =
+            match tokio::time::timeout(rem_exec, blocking_fut).await {
+                Ok(Ok((status, bytes))) => (status, bytes, false),
+                Ok(Err(join_err)) => {
+                    let err = SpringErrorResponse::new(
+                        500,
+                        "Internal Service Error",
+                        3_000_000,
+                        "chain_exception",
+                        "HTTP worker task panicked",
+                        join_err.to_string(),
+                        &path_for_err,
+                    );
+                    (500, serde_json::to_vec(&err).unwrap_or_default(), true)
+                }
+                Err(_) => {
+                    let err = SpringErrorResponse::new(
+                        408,
+                        "Request Timeout",
+                        3_080_004,
+                        "deadline_exception",
+                        "HTTP request timed out",
+                        format!(
+                            "request {} exceeded deadline of {:?}",
+                            path_for_err, state.config.request_timeout
+                        ),
+                        &path_for_err,
+                    );
+                    (408, serde_json::to_vec(&err).unwrap_or_default(), true)
+                }
+            };
+
+        drop(permit);
+        drop(_in_flight_guard);
+
+        let keep = keep_alive && !force_close;
+        let ok =
+            write_http_response(&mut conn.stream, status, &resp_bytes, keep, cors.as_deref()).await;
+        if !ok || !keep {
+            break;
+        }
+    }
+}
+
+// ============================================================================
+// Route dispatch & Spring endpoint implementations (blocking worker pool)
+// ============================================================================
+
+const BASE_SUPPORTED_APIS: &[&str] = &[
+    "/v1/chain/abi_bin_to_json",
+    "/v1/chain/abi_json_to_bin",
+    "/v1/chain/get_abi",
+    "/v1/chain/get_account",
+    "/v1/chain/get_block",
+    "/v1/chain/get_block_header_state",
+    "/v1/chain/get_block_info",
+    "/v1/chain/get_code_hash",
+    "/v1/chain/get_currency_balance",
+    "/v1/chain/get_currency_stats",
+    "/v1/chain/get_info",
+    "/v1/chain/get_producers",
+    "/v1/chain/get_raw_abi",
+    "/v1/chain/get_raw_block",
+    "/v1/chain/get_raw_code_and_abi",
+    "/v1/chain/get_required_keys",
+    "/v1/chain/get_table_rows",
+    "/v1/chain/push_transaction",
+    "/v1/chain/send_read_only_transaction",
+    "/v1/chain/send_transaction",
+    "/v1/node/get_supported_apis",
+];
+
+fn dispatch_http_request(
+    config: &HttpApiConfig,
+    service: &dyn ChainApiService,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    let normalized = path.trim_end_matches('/');
+    let is_get = method.eq_ignore_ascii_case("GET");
+    let is_post = method.eq_ignore_ascii_case("POST");
+
+    if !is_get && !is_post {
+        let err = SpringErrorResponse::new(
+            405,
+            "Method Not Allowed",
+            3_010_000,
+            "invalid_http_request",
+            "Unsupported HTTP method",
+            format!("HTTP method '{method}' is not supported for '{normalized}'"),
+            normalized,
+        );
+        return (405, encode_json_bytes(&err));
+    }
+
+    let result: Result<(u16, Value), ApiError> =
+        match normalized {
+            "/v1/chain/get_info" => handle_get_info(config, service).map(|v| (200, v)),
+            "/v1/node/get_supported_apis" => Ok((200, handle_get_supported_apis(config))),
+            "/v1/chain/get_block" => require_post(is_post, normalized)
+                .and_then(|()| handle_get_block(service, body, false)),
+            "/v1/chain/get_raw_block" => require_post(is_post, normalized)
+                .and_then(|()| handle_get_block(service, body, true)),
+            "/v1/chain/get_block_info" => require_post(is_post, normalized)
+                .and_then(|()| handle_get_block_info(service, body)),
+            "/v1/chain/get_block_header_state" => require_post(is_post, normalized)
+                .and_then(|()| handle_get_block_header_state(service, body)),
+            "/v1/chain/get_account" => {
+                require_post(is_post, normalized).and_then(|()| handle_get_account(service, body))
+            }
+            "/v1/chain/get_abi" => {
+                require_post(is_post, normalized).and_then(|()| handle_get_abi(service, body))
+            }
+            "/v1/chain/get_raw_abi" => {
+                require_post(is_post, normalized).and_then(|()| handle_get_raw_abi(service, body))
+            }
+            "/v1/chain/get_code_hash" => {
+                require_post(is_post, normalized).and_then(|()| handle_get_code_hash(service, body))
+            }
+            "/v1/chain/get_raw_code_and_abi" => require_post(is_post, normalized)
+                .and_then(|()| handle_get_raw_code_and_abi(service, body)),
+            "/v1/chain/abi_json_to_bin" => require_post(is_post, normalized)
+                .and_then(|()| handle_abi_json_to_bin(service, body)),
+            "/v1/chain/abi_bin_to_json" => require_post(is_post, normalized)
+                .and_then(|()| handle_abi_bin_to_json(service, body)),
+            "/v1/chain/get_table_rows" => require_post(is_post, normalized)
+                .and_then(|()| handle_get_table_rows(config, service, body)),
+            "/v1/chain/get_currency_balance" => require_post(is_post, normalized)
+                .and_then(|()| handle_get_currency_balance(service, body)),
+            "/v1/chain/get_currency_stats" => require_post(is_post, normalized)
+                .and_then(|()| handle_get_currency_stats(service, body)),
+            "/v1/chain/get_producers" => {
+                require_post(is_post, normalized).and_then(|()| handle_get_producers(service, body))
+            }
+            "/v1/chain/get_required_keys" => require_post(is_post, normalized)
+                .and_then(|()| handle_get_required_keys(service, body)),
+            "/v1/chain/push_transaction" | "/v1/chain/send_transaction" => {
+                require_post(is_post, normalized)
+                    .and_then(|()| handle_push_transaction(service, body, false, 202))
+            }
+            "/v1/chain/send_read_only_transaction" => require_post(is_post, normalized)
+                .and_then(|()| handle_push_transaction(service, body, true, 200)),
+            "/v1/producer/create_snapshot" => {
+                if !is_post {
+                    return method_not_allowed(method, normalized);
+                }
+                if !config.enable_admin_snapshot_api {
+                    Err(ApiError::Forbidden(
+                    "/v1/producer/create_snapshot is disabled (enable_admin_snapshot_api = false)"
+                        .into(),
+                ))
+                } else {
+                    handle_create_snapshot(service)
+                }
+            }
+            _ => Err(ApiError::NotFound(format!("unknown API route '{path}'"))),
+        };
+
+    match result {
+        Ok((status, val)) => (status, encode_json_bytes(&val)),
+        Err(ApiError::BadRequest(msg)) if msg.starts_with("__METHOD_NOT_ALLOWED__:") => {
+            method_not_allowed(method, normalized)
+        }
+        Err(err) => {
+            let (status, spring_err) = err.to_spring_response(normalized);
+            (status, encode_json_bytes(&spring_err))
+        }
+    }
+}
+
+fn require_post(is_post: bool, route: &str) -> Result<(), ApiError> {
+    if is_post {
+        Ok(())
+    } else {
+        Err(ApiError::BadRequest(format!(
+            "__METHOD_NOT_ALLOWED__:{route}"
+        )))
+    }
+}
+
+fn method_not_allowed(method: &str, route: &str) -> (u16, Vec<u8>) {
+    let err = SpringErrorResponse::new(
+        405,
+        "Method Not Allowed",
+        3_010_000,
+        "invalid_http_request",
+        "Method Not Allowed",
+        format!("endpoint '{route}' requires POST, got '{method}'"),
+        route,
+    );
+    (405, encode_json_bytes(&err))
+}
+
+fn encode_json_bytes<T: Serialize>(val: &T) -> Vec<u8> {
+    serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn parse_json_object(body: &[u8]) -> Result<Map<String, Value>, ApiError> {
+    if body.is_empty() {
+        return Ok(Map::new());
+    }
+    let val: Value = serde_json::from_slice(body)
+        .map_err(|e| ApiError::BadRequest(format!("malformed JSON request body: {e}")))?;
+    val.as_object()
+        .cloned()
+        .ok_or_else(|| ApiError::BadRequest("expected JSON object request body".into()))
+}
+
+fn parse_required_name(obj: &Map<String, Value>, field: &str) -> Result<Name, ApiError> {
+    let raw = obj
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::BadRequest(format!("missing required string field '{field}'")))?;
+    Name::from_str(raw).map_err(|e| {
+        ApiError::BadRequest(format!("invalid Antelope name '{raw}' in '{field}': {e}"))
+    })
+}
+
+fn parse_optional_name(obj: &Map<String, Value>, field: &str) -> Result<Option<Name>, ApiError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.is_empty() => Ok(None),
+        Some(Value::String(s)) => Name::from_str(s).map(Some).map_err(|e| {
+            ApiError::BadRequest(format!("invalid Antelope name '{s}' in '{field}': {e}"))
+        }),
+        Some(_) => Err(ApiError::BadRequest(format!(
+            "expected string for field '{field}'"
+        ))),
+    }
+}
+
+fn parse_block_lookup(val: &Value, field: &str) -> Result<BlockLookup, ApiError> {
+    if let Some(n) = val.as_u64() {
+        let num = u32::try_from(n)
+            .map_err(|_| ApiError::BadRequest(format!("'{field}' {n} overflows u32")))?;
+        return Ok(BlockLookup::Num(num));
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let id = Checksum256::from_str(trimmed).map_err(|e| {
+                ApiError::BadRequest(format!(
+                    "invalid hex block id '{trimmed}' in '{field}': {e}"
+                ))
+            })?;
+            return Ok(BlockLookup::Id(id));
+        }
+        let num = trimmed.parse::<u32>().map_err(|_| {
+            ApiError::BadRequest(format!(
+                "invalid block_num_or_id '{trimmed}' in '{field}' (expected u32 or 64-char hex id)"
+            ))
+        })?;
+        return Ok(BlockLookup::Num(num));
+    }
+    Err(ApiError::BadRequest(format!(
+        "'{field}' must be an integer block number or string"
+    )))
+}
+
+fn handle_get_info(
+    config: &HttpApiConfig,
+    service: &dyn ChainApiService,
+) -> Result<Value, ApiError> {
+    let info = service.get_info()?;
+    let mut obj = Map::new();
+    obj.insert("server_version".into(), json!(config.server_version));
+    obj.insert("chain_id".into(), json!(info.chain_id.to_string()));
+    obj.insert("head_block_num".into(), json!(info.head_block_num));
+    obj.insert(
+        "last_irreversible_block_num".into(),
+        json!(info.last_irreversible_block_num),
+    );
+    obj.insert(
+        "last_irreversible_block_id".into(),
+        json!(info.last_irreversible_block_id.to_string()),
+    );
+    obj.insert(
+        "head_block_id".into(),
+        json!(info.head_block_id.to_string()),
+    );
+    obj.insert(
+        "head_block_time".into(),
+        json!(format_time_point_us(info.head_block_time_us)),
+    );
+    obj.insert(
+        "head_block_producer".into(),
+        json!(info.head_block_producer.to_string()),
+    );
+    obj.insert(
+        "virtual_block_cpu_limit".into(),
+        json!(info.virtual_block_cpu_limit),
+    );
+    obj.insert(
+        "virtual_block_net_limit".into(),
+        json!(info.virtual_block_net_limit),
+    );
+    obj.insert("block_cpu_limit".into(), json!(info.block_cpu_limit));
+    obj.insert("block_net_limit".into(), json!(info.block_net_limit));
+    obj.insert(
+        "server_version_string".into(),
+        json!(config.server_version_string),
+    );
+    obj.insert(
+        "fork_db_head_block_num".into(),
+        json!(info.fork_db_head_block_num),
+    );
+    obj.insert(
+        "fork_db_head_block_id".into(),
+        json!(info.fork_db_head_block_id.to_string()),
+    );
+    obj.insert(
+        "server_full_version_string".into(),
+        json!(config.server_full_version_string),
+    );
+    obj.insert("total_cpu_weight".into(), json!(info.total_cpu_weight));
+    obj.insert("total_net_weight".into(), json!(info.total_net_weight));
+    obj.insert(
+        "earliest_available_block_num".into(),
+        json!(info.earliest_available_block_num),
+    );
+    if let Some(lib_time_us) = info.last_irreversible_block_time_us {
+        obj.insert(
+            "last_irreversible_block_time".into(),
+            json!(format_time_point_us(lib_time_us)),
+        );
+    }
+    Ok(Value::Object(obj))
+}
+
+fn handle_get_supported_apis(config: &HttpApiConfig) -> Value {
+    let mut apis: Vec<&str> = BASE_SUPPORTED_APIS.to_vec();
+    if config.enable_admin_snapshot_api {
+        apis.push("/v1/producer/create_snapshot");
+    }
+    json!({ "apis": apis })
+}
+
+fn handle_get_block(
+    service: &dyn ChainApiService,
+    body: &[u8],
+    raw: bool,
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let val = params
+        .get("block_num_or_id")
+        .ok_or_else(|| ApiError::BadRequest("missing required field 'block_num_or_id'".into()))?;
+    let lookup = parse_block_lookup(val, "block_num_or_id")?;
+    let block = service.get_signed_block(lookup)?;
+    let timing = service.timing_spec();
+    let id = block
+        .block_id()
+        .map_err(|e| ApiError::Internal(format!("compute block_id failed: {e}")))?;
+    let block_num = block.block_num();
+    let ref_block_prefix = u32::from_le_bytes([id.0[8], id.0[9], id.0[10], id.0[11]]);
+
+    let mut obj = format_signed_block_header_fields(&block.signed_header, &timing)?;
+    let mut abi_cache = AbiCache::new(service);
+    let mut tx_json = Vec::with_capacity(block.transactions.len());
+    for receipt in &block.transactions {
+        tx_json.push(format_transaction_receipt(receipt, raw, &mut abi_cache)?);
+    }
+    obj.insert("transactions".into(), Value::Array(tx_json));
+    obj.insert(
+        "block_extensions".into(),
+        format_extensions_json(&block.block_extensions),
+    );
+    obj.insert("id".into(), json!(id.to_string()));
+    obj.insert("block_num".into(), json!(block_num));
+    obj.insert("ref_block_prefix".into(), json!(ref_block_prefix));
+    Ok((200, Value::Object(obj)))
+}
+
+fn handle_get_block_info(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let val = params
+        .get("block_num")
+        .or_else(|| params.get("block_num_or_id"))
+        .ok_or_else(|| ApiError::BadRequest("missing required field 'block_num'".into()))?;
+    let lookup = parse_block_lookup(val, "block_num")?;
+    let block = service.get_signed_block(lookup)?;
+    let timing = service.timing_spec();
+    let id = block
+        .block_id()
+        .map_err(|e| ApiError::Internal(format!("compute block_id failed: {e}")))?;
+    let block_num = block.block_num();
+    let ref_block_num = (block_num & 0xFFFF) as u16;
+    let ref_block_prefix = u32::from_le_bytes([id.0[8], id.0[9], id.0[10], id.0[11]]);
+    let hdr = &block.signed_header.header;
+    let ts_us = timing.slot_to_timestamp_us(hdr.timestamp).unwrap_or(0);
+    let sig_str = format_wire_signature(&block.signed_header.producer_signature)?;
+
+    Ok((
+        200,
+        json!({
+            "block_num": block_num,
+            "ref_block_num": ref_block_num,
+            "id": id.to_string(),
+            "timestamp": format_time_point_us(ts_us),
+            "producer": hdr.producer.to_string(),
+            "confirmed": hdr.confirmed,
+            "previous": hdr.previous.to_string(),
+            "transaction_mroot": hdr.transaction_mroot.to_string(),
+            "action_mroot": hdr.action_mroot.to_string(),
+            "schedule_version": hdr.schedule_version,
+            "producer_signature": sig_str,
+            "ref_block_prefix": ref_block_prefix,
+        }),
+    ))
+}
+
+fn handle_get_block_header_state(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let val = params
+        .get("block_num_or_id")
+        .ok_or_else(|| ApiError::BadRequest("missing required field 'block_num_or_id'".into()))?;
+    let lookup = parse_block_lookup(val, "block_num_or_id")?;
+    let state = service.get_block_header_state(lookup)?;
+    let timing = service.timing_spec();
+    let header_obj = Value::Object(format_signed_block_header_fields(&state.header, &timing)?);
+    let mut add_sigs = Vec::with_capacity(state.additional_signatures.len());
+    for sig in &state.additional_signatures {
+        add_sigs.push(Value::String(format_wire_signature(sig)?));
+    }
+    Ok((
+        200,
+        json!({
+            "id": state.id.to_string(),
+            "block_num": state.block_num,
+            "header": header_obj,
+            "additional_signatures": add_sigs,
+        }),
+    ))
+}
+
+fn handle_get_account(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let account = parse_required_name(&params, "account_name")?;
+    let expected_symbol_owned = params
+        .get("expected_core_symbol")
+        .and_then(Value::as_str)
+        .map(|raw| {
+            raw.split_once(',')
+                .map_or(raw, |(_, sym)| sym)
+                .trim()
+                .to_owned()
+        })
+        .filter(|s| !s.is_empty());
+
+    let info = service.get_account(account)?;
+    let timing = service.timing_spec();
+
+    // Best-effort lookup of `core_liquid_balance` from the core token contract (`eosio.token`).
+    let sym_filter = expected_symbol_owned
+        .as_deref()
+        .or_else(|| service.core_symbol_code());
+    let core_liquid_balance = service
+        .get_currency_balance(service.core_token_contract(), account, sym_filter)
+        .ok()
+        .and_then(|balances| {
+            if balances.len() == 1 {
+                Some(balances[0].format_string())
+            } else {
+                None
+            }
+        });
+
+    let mut perms_json = Vec::with_capacity(info.permissions.len());
+    for perm in &info.permissions {
+        perms_json.push(format_account_permission(perm)?);
+    }
+
+    let mut out = Map::new();
+    out.insert("account_name".into(), json!(info.account_name.to_string()));
+    out.insert("head_block_num".into(), json!(info.head_block_num));
+    out.insert(
+        "head_block_time".into(),
+        json!(format_time_point_us(info.head_block_time_us)),
+    );
+    out.insert("privileged".into(), json!(info.privileged));
+    out.insert(
+        "last_code_update".into(),
+        json!(format_time_point_us(info.last_code_update_us)),
+    );
+    out.insert(
+        "created".into(),
+        json!(format_time_point_us(info.created_us)),
+    );
+    if let Some(bal) = core_liquid_balance {
+        out.insert("core_liquid_balance".into(), json!(bal));
+    }
+    out.insert("ram_quota".into(), json!(info.ram_quota));
+    out.insert("net_weight".into(), json!(info.net_weight));
+    out.insert("cpu_weight".into(), json!(info.cpu_weight));
+    out.insert(
+        "net_limit".into(),
+        format_resource_limit(&info.net_limit, &timing),
+    );
+    out.insert(
+        "cpu_limit".into(),
+        format_resource_limit(&info.cpu_limit, &timing),
+    );
+    out.insert("ram_usage".into(), json!(info.ram_usage));
+    out.insert("permissions".into(), Value::Array(perms_json));
+    out.insert("total_resources".into(), Value::Null);
+    out.insert("self_delegated_bandwidth".into(), Value::Null);
+    out.insert("refund_request".into(), Value::Null);
+    out.insert("voter_info".into(), Value::Null);
+    out.insert("rex_info".into(), Value::Null);
+    out.insert("eosio_any_linked_actions".into(), json!([]));
+    Ok((200, Value::Object(out)))
+}
+
+fn handle_get_abi(service: &dyn ChainApiService, body: &[u8]) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let account = parse_required_name(&params, "account_name")?;
+    let abi_bytes = service.get_abi_bytes(account)?;
+    let mut out = Map::new();
+    out.insert("account_name".into(), json!(account.to_string()));
+    if !abi_bytes.is_empty() {
+        let abieos = Abieos::new();
+        let abi_json_str = abieos
+            .abi_bin_to_json(&abi_bytes)
+            .map_err(|e| ApiError::AbiError(format!("failed decoding ABI for '{account}': {e}")))?;
+        let abi_val: Value = serde_json::from_str(&abi_json_str).map_err(|e| {
+            ApiError::AbiError(format!("decoded ABI JSON for '{account}' invalid: {e}"))
+        })?;
+        out.insert("abi".into(), abi_val);
+    }
+    Ok((200, Value::Object(out)))
+}
+
+fn handle_get_raw_abi(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let account = parse_required_name(&params, "account_name")?;
+    let expected_hash = match params.get("abi_hash") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(Value::String(s)) => Some(
+            Checksum256::from_str(s)
+                .map_err(|e| ApiError::BadRequest(format!("invalid hex 'abi_hash' '{s}': {e}")))?,
+        ),
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "'abi_hash' must be a 64-character hex string".into(),
+            ));
+        }
+    };
+
+    let raw = service.get_raw_code_and_abi(account)?;
+    let abi_hash = if raw.abi.is_empty() {
+        Checksum256::ZERO
+    } else {
+        sha256(&raw.abi)
+    };
+
+    let mut out = Map::new();
+    out.insert("account_name".into(), json!(raw.account_name.to_string()));
+    out.insert("code_hash".into(), json!(raw.code_hash.to_string()));
+    out.insert("abi_hash".into(), json!(abi_hash.to_string()));
+    if expected_hash != Some(abi_hash) && !raw.abi.is_empty() {
+        out.insert("abi".into(), json!(BASE64_STANDARD.encode(&raw.abi)));
+    }
+    Ok((200, Value::Object(out)))
+}
+
+fn handle_get_code_hash(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let account = parse_required_name(&params, "account_name")?;
+    let code_hash = service.get_code_hash(account)?;
+    Ok((
+        200,
+        json!({
+            "account_name": account.to_string(),
+            "code_hash": code_hash.to_string(),
+        }),
+    ))
+}
+
+fn handle_get_raw_code_and_abi(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let account = parse_required_name(&params, "account_name")?;
+    let raw = service.get_raw_code_and_abi(account)?;
+    Ok((
+        200,
+        json!({
+            "account_name": raw.account_name.to_string(),
+            "wasm": BASE64_STANDARD.encode(&raw.wasm),
+            "abi": BASE64_STANDARD.encode(&raw.abi),
+        }),
+    ))
+}
+
+fn handle_abi_json_to_bin(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let code = parse_required_name(&params, "code")?;
+    let action = parse_required_name(&params, "action")?;
+    let args = params
+        .get("args")
+        .ok_or_else(|| ApiError::BadRequest("missing required field 'args'".into()))?;
+    let args_json = if let Some(s) = args.as_str() {
+        s.to_owned()
+    } else {
+        serde_json::to_string(args)
+            .map_err(|e| ApiError::BadRequest(format!("failed serializing 'args': {e}")))?
+    };
+
+    let abi_bytes = service.get_abi_bytes(code)?;
+    if abi_bytes.is_empty() {
+        return Err(ApiError::AbiError(format!(
+            "contract '{code}' does not have an ABI set"
+        )));
+    }
+    let mut handle = AbiHandle::from_bin(&abi_bytes)
+        .map_err(|e| ApiError::AbiError(format!("failed loading ABI for '{code}': {e}")))?;
+    let action_type = handle
+        .type_for_action(action.as_u64())
+        .ok_or_else(|| {
+            ApiError::AbiError(format!(
+                "action '{action}' not found in ABI for contract '{code}'"
+            ))
+        })?
+        .to_owned();
+    let bin = handle.json_to_bin(&action_type, &args_json).map_err(|e| {
+        ApiError::AbiError(format!("abi_json_to_bin({code}::{action}) failed: {e}"))
+    })?;
+    Ok((200, json!({ "binargs": hex::encode(&bin) })))
+}
+
+fn handle_abi_bin_to_json(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let code = parse_required_name(&params, "code")?;
+    let action = parse_required_name(&params, "action")?;
+    let binargs_hex = params
+        .get("binargs")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ApiError::BadRequest("missing required hex string field 'binargs'".into())
+        })?;
+    let bin = hex::decode(binargs_hex.trim())
+        .map_err(|e| ApiError::BadRequest(format!("invalid hex in 'binargs': {e}")))?;
+
+    let abi_bytes = service.get_abi_bytes(code)?;
+    if abi_bytes.is_empty() {
+        return Err(ApiError::AbiError(format!(
+            "contract '{code}' does not have an ABI set"
+        )));
+    }
+    let mut handle = AbiHandle::from_bin(&abi_bytes)
+        .map_err(|e| ApiError::AbiError(format!("failed loading ABI for '{code}': {e}")))?;
+    let decoded_json = handle.decode_action(action.as_u64(), &bin).map_err(|e| {
+        ApiError::AbiError(format!("abi_bin_to_json({code}::{action}) failed: {e}"))
+    })?;
+    let args_val: Value = serde_json::from_str(&decoded_json)
+        .map_err(|e| ApiError::AbiError(format!("decoded action JSON invalid: {e}")))?;
+    Ok((200, json!({ "args": args_val })))
+}
+
+fn handle_get_table_rows(
+    config: &HttpApiConfig,
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let want_json = params.get("json").and_then(Value::as_bool).unwrap_or(false);
+    let code = parse_required_name(&params, "code")?;
+    let scope_val = params
+        .get("scope")
+        .ok_or_else(|| ApiError::BadRequest("missing required field 'scope'".into()))?;
+    let scope = parse_table_scope(scope_val)?;
+    let table = parse_required_name(&params, "table")?;
+
+    let index_pos_str = match params.get("index_position") {
+        None | Some(Value::Null) => "1".to_owned(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "'index_position' must be a string or integer".into(),
+            ));
+        }
+    };
+    let index_position = parse_index_position(&index_pos_str)?;
+    let key_type = params
+        .get("key_type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let encode_type = params
+        .get("encode_type")
+        .and_then(Value::as_str)
+        .unwrap_or("dec")
+        .trim()
+        .to_ascii_lowercase();
+    let index_kind = TableIndexKind::from_key_type(index_position, &key_type)?;
+
+    let lower_bound = match params.get("lower_bound") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(v) => Some(parse_table_bound_key(
+            v,
+            index_kind,
+            &key_type,
+            &encode_type,
+        )?),
+    };
+    let upper_bound = match params.get("upper_bound") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(v) => Some(parse_table_bound_key(
+            v,
+            index_kind,
+            &key_type,
+            &encode_type,
+        )?),
+    };
+
+    let raw_limit = match params.get("limit") {
+        None | Some(Value::Null) => 10u32,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+            .ok_or_else(|| ApiError::BadRequest("'limit' must be a non-negative integer".into()))?,
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| ApiError::BadRequest(format!("invalid integer 'limit' '{s}'")))?,
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "'limit' must be a non-negative integer".into(),
+            ));
+        }
+    };
+    let effective_cap = config.max_table_rows_limit.min(MAX_TABLE_ROWS_LIMIT);
+    let limit = if raw_limit == 0 {
+        10.min(effective_cap)
+    } else {
+        raw_limit.min(effective_cap)
+    };
+    let reverse = params
+        .get("reverse")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let show_payer = params
+        .get("show_payer")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let req = TableRowsRequest {
+        code,
+        scope,
+        table,
+        index_position,
+        index_kind,
+        lower_bound,
+        upper_bound,
+        limit,
+        reverse,
+        show_payer,
+    };
+    let raw = service.get_table_rows_raw(&req)?;
+
+    // Decode table rows strictly off-thread via `rs_abieos` when `json == true`.
+    let mut abi_handle = if want_json {
+        match service.get_abi_bytes(code) {
+            Ok(bytes) if !bytes.is_empty() => AbiHandle::from_bin(&bytes).ok(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let mut rows_out = Vec::with_capacity(raw.rows.len());
+    for row in &raw.rows {
+        let row_val = if let Some(handle) = abi_handle.as_mut() {
+            match handle.decode_table_row(table.as_u64(), &row.data) {
+                Ok(decoded) => serde_json::from_str(&decoded)
+                    .unwrap_or_else(|_| Value::String(hex::encode(&row.data))),
+                Err(_) => Value::String(hex::encode(&row.data)),
+            }
+        } else {
+            Value::String(hex::encode(&row.data))
+        };
+
+        if show_payer {
+            rows_out.push(json!({
+                "data": row_val,
+                "payer": row.payer.to_string(),
+            }));
+        } else {
+            rows_out.push(row_val);
+        }
+    }
+
+    Ok((
+        200,
+        json!({
+            "rows": rows_out,
+            "more": raw.more,
+            "next_key": raw.next_key,
+        }),
+    ))
+}
+
+fn handle_get_currency_balance(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let code = parse_required_name(&params, "code")?;
+    let account = parse_required_name(&params, "account")?;
+    let symbol = params
+        .get("symbol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let balances = service.get_currency_balance(code, account, symbol)?;
+    let formatted: Vec<Value> = balances
+        .iter()
+        .map(|a| Value::String(a.format_string()))
+        .collect();
+    Ok((200, Value::Array(formatted)))
+}
+
+fn handle_get_currency_stats(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let code = parse_required_name(&params, "code")?;
+    let symbol = params
+        .get("symbol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("missing required string field 'symbol'".into()))?;
+
+    let stats = service.get_currency_stats(code, symbol)?;
+    let mut out = Map::new();
+    for (sym, entry) in stats {
+        out.insert(
+            sym,
+            json!({
+                "supply": entry.supply.format_string(),
+                "max_supply": entry.max_supply.format_string(),
+                "issuer": entry.issuer.to_string(),
+            }),
+        );
+    }
+    Ok((200, Value::Object(out)))
+}
+
+fn handle_get_producers(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let want_json = params.get("json").and_then(Value::as_bool).unwrap_or(false);
+    let lower_bound = parse_optional_name(&params, "lower_bound")?.unwrap_or(Name::EMPTY);
+    let limit = match params.get("limit") {
+        None | Some(Value::Null) => 50u32,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|v| u32::try_from(v).unwrap_or(MAX_PRODUCERS_LIMIT))
+            .ok_or_else(|| ApiError::BadRequest("'limit' must be a non-negative integer".into()))?,
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| ApiError::BadRequest(format!("invalid integer 'limit' '{s}'")))?,
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "'limit' must be a non-negative integer".into(),
+            ));
+        }
+    }
+    .min(MAX_PRODUCERS_LIMIT);
+
+    let req = ProducersQueryRequest { lower_bound, limit };
+    let res = service.get_producers_raw(&req)?;
+
+    let eosio = Name::from_str("eosio").expect("valid name eosio");
+    let producers_tbl = Name::from_str("producers").expect("valid name producers");
+    let global_tbl = Name::from_str("global").expect("valid name global");
+
+    let mut eosio_abi = match service.get_abi_bytes(eosio) {
+        Ok(bytes) if !bytes.is_empty() => AbiHandle::from_bin(&bytes).ok(),
+        _ => None,
+    };
+
+    let total_producer_vote_weight = res
+        .global_row_bytes
+        .as_deref()
+        .and_then(|bytes| {
+            let handle = eosio_abi.as_mut()?;
+            let decoded = handle.decode_table_row(global_tbl.as_u64(), bytes).ok()?;
+            let val: Value = serde_json::from_str(&decoded).ok()?;
+            val.get("total_producer_vote_weight").map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+        })
+        .unwrap_or_default();
+
+    let mut rows_out = Vec::with_capacity(res.rows.len());
+    for row in &res.rows {
+        let row_val = if want_json {
+            if let Some(handle) = eosio_abi.as_mut() {
+                match handle.decode_table_row(producers_tbl.as_u64(), &row.data) {
+                    Ok(decoded) => serde_json::from_str(&decoded)
+                        .unwrap_or_else(|_| Value::String(hex::encode(&row.data))),
+                    Err(_) => Value::String(hex::encode(&row.data)),
+                }
+            } else {
+                Value::String(hex::encode(&row.data))
+            }
+        } else {
+            Value::String(hex::encode(&row.data))
+        };
+        rows_out.push(row_val);
+    }
+
+    Ok((
+        200,
+        json!({
+            "rows": rows_out,
+            "total_producer_vote_weight": total_producer_vote_weight,
+            "more": res.more.map_or_else(String::new, |n| n.to_string()),
+        }),
+    ))
+}
+
+fn handle_get_required_keys(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let trx_val = params
+        .get("transaction")
+        .ok_or_else(|| ApiError::BadRequest("missing required field 'transaction'".into()))?;
+    let keys_arr = params
+        .get("available_keys")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ApiError::BadRequest("missing required array field 'available_keys'".into())
+        })?;
+
+    let mut abi_cache = AbiCache::new(service);
+    let trx = parse_transaction_json(trx_val, &mut abi_cache)?;
+    let mut available_keys = Vec::with_capacity(keys_arr.len());
+    for k in keys_arr {
+        let ks = k.as_str().ok_or_else(|| {
+            ApiError::BadRequest("'available_keys' entries must be strings".into())
+        })?;
+        available_keys.push(parse_wire_public_key(ks)?);
+    }
+
+    let required = service.get_required_keys(&trx, &available_keys)?;
+    let mut formatted = Vec::with_capacity(required.len());
+    for key in &required {
+        formatted.push(Value::String(format_wire_public_key(key)?));
+    }
+    Ok((200, json!({ "required_keys": formatted })))
+}
+
+fn handle_push_transaction(
+    service: &dyn ChainApiService,
+    body: &[u8],
+    read_only: bool,
+    success_status: u16,
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let mut abi_cache = AbiCache::new(service);
+    let packed = parse_packed_transaction_params(&params, read_only, &mut abi_cache)?;
+    let trace = service.push_transaction(&packed, read_only)?;
+    let timing = service.timing_spec();
+    let processed = format_transaction_trace(&trace, &timing, &mut abi_cache)?;
+    Ok((
+        success_status,
+        json!({
+            "transaction_id": trace.id.to_string(),
+            "processed": processed,
+        }),
+    ))
+}
+
+fn handle_create_snapshot(service: &dyn ChainApiService) -> Result<(u16, Value), ApiError> {
+    let snap = service.create_snapshot()?;
+    Ok((
+        201,
+        json!({
+            "head_block_id": snap.head_block_id.to_string(),
+            "head_block_num": snap.head_block_num,
+            "head_block_time": format_time_point_us(snap.head_block_time_us),
+            "version": snap.version,
+            "snapshot_name": snap.snapshot_name,
+        }),
+    ))
+}
+
+// ============================================================================
+// Off-thread per-request `rs_abieos` ABI cache & JSON formatters/parsers
+// ============================================================================
+
+struct AbiCache<'a> {
+    service: &'a dyn ChainApiService,
+    handles: HashMap<Name, Option<AbiHandle>>,
+}
+
+impl<'a> AbiCache<'a> {
+    fn new(service: &'a dyn ChainApiService) -> Self {
+        Self {
+            service,
+            handles: HashMap::new(),
+        }
+    }
+
+    fn get_mut(&mut self, account: Name) -> Option<&mut AbiHandle> {
+        if !self.handles.contains_key(&account) {
+            let loaded = match self.service.get_abi_bytes(account) {
+                Ok(bytes) if !bytes.is_empty() => AbiHandle::from_bin(&bytes).ok(),
+                _ => None,
+            };
+            self.handles.insert(account, loaded);
+        }
+        self.handles.get_mut(&account).and_then(Option::as_mut)
+    }
+
+    fn decode_action_data(&mut self, act: &Action) -> Option<Value> {
+        let handle = self.get_mut(act.account)?;
+        let decoded = handle.decode_action(act.name.as_u64(), &act.data).ok()?;
+        serde_json::from_str(&decoded).ok()
+    }
+
+    fn encode_action_data(
+        &mut self,
+        account: Name,
+        action: Name,
+        args: &Value,
+    ) -> Result<Vec<u8>, ApiError> {
+        if let Some(hex_str) = args.as_str() {
+            return hex::decode(hex_str.trim())
+                .map_err(|e| ApiError::BadRequest(format!("invalid hex action data: {e}")));
+        }
+        let args_json = serde_json::to_string(args)
+            .map_err(|e| ApiError::BadRequest(format!("failed serializing action args: {e}")))?;
+        let handle = self.get_mut(account).ok_or_else(|| {
+            ApiError::AbiError(format!(
+                "cannot encode JSON action data for {account}::{action}: ABI unavailable"
+            ))
+        })?;
+        let ty = handle
+            .type_for_action(action.as_u64())
+            .ok_or_else(|| {
+                ApiError::AbiError(format!(
+                    "action '{action}' not declared in ABI for '{account}'"
+                ))
+            })?
+            .to_owned();
+        handle
+            .json_to_bin(&ty, &args_json)
+            .map_err(|e| ApiError::AbiError(format!("encode {account}::{action} failed: {e}")))
+    }
+}
+
+fn format_signed_block_header_fields(
+    signed: &SignedBlockHeader,
+    timing: &TimingSpec,
+) -> Result<Map<String, Value>, ApiError> {
+    let hdr = &signed.header;
+    let ts_us = timing.slot_to_timestamp_us(hdr.timestamp).unwrap_or(0);
+    let new_producers = match &hdr.new_producers {
+        None => Value::Null,
+        Some(sched) => {
+            let mut producers = Vec::with_capacity(sched.producers.len());
+            for p in &sched.producers {
+                producers.push(json!({
+                    "producer_name": p.producer_name.to_string(),
+                    "block_signing_key": format_wire_public_key(&p.block_signing_key)?,
+                }));
+            }
+            json!({
+                "version": sched.version,
+                "producers": producers,
+            })
+        }
+    };
+    let mut obj = Map::new();
+    obj.insert("timestamp".into(), json!(format_time_point_us(ts_us)));
+    obj.insert("producer".into(), json!(hdr.producer.to_string()));
+    obj.insert("confirmed".into(), json!(hdr.confirmed));
+    obj.insert("previous".into(), json!(hdr.previous.to_string()));
+    obj.insert(
+        "transaction_mroot".into(),
+        json!(hdr.transaction_mroot.to_string()),
+    );
+    obj.insert("action_mroot".into(), json!(hdr.action_mroot.to_string()));
+    obj.insert("schedule_version".into(), json!(hdr.schedule_version));
+    obj.insert("new_producers".into(), new_producers);
+    obj.insert(
+        "header_extensions".into(),
+        format_extensions_json(&hdr.header_extensions),
+    );
+    obj.insert(
+        "producer_signature".into(),
+        json!(format_wire_signature(&signed.producer_signature)?),
+    );
+    Ok(obj)
+}
+
+fn format_extensions_json(exts: &[Extension]) -> Value {
+    let mut arr = Vec::with_capacity(exts.len());
+    for e in exts {
+        arr.push(json!([e.kind, hex::encode(&e.data)]));
+    }
+    Value::Array(arr)
+}
+
+fn format_tx_status(status: TransactionStatus) -> &'static str {
+    match status {
+        TransactionStatus::Executed => "executed",
+        TransactionStatus::SoftFail => "soft_fail",
+        TransactionStatus::HardFail => "hard_fail",
+        TransactionStatus::Delayed => "delayed",
+        TransactionStatus::Expired => "expired",
+    }
+}
+
+fn format_compression(compression: CompressionType) -> &'static str {
+    match compression {
+        CompressionType::None => "none",
+        CompressionType::Zlib => "zlib",
+    }
+}
+
+fn format_transaction_receipt(
+    receipt: &TransactionReceipt,
+    raw: bool,
+    abi_cache: &mut AbiCache<'_>,
+) -> Result<Value, ApiError> {
+    let trx_val = match &receipt.trx {
+        TransactionReceiptTrx::Id(id) => Value::String(id.to_string()),
+        TransactionReceiptTrx::Packed(pt) => {
+            let mut sigs = Vec::with_capacity(pt.signatures.len());
+            for s in &pt.signatures {
+                sigs.push(Value::String(format_wire_signature(s)?));
+            }
+            if raw {
+                json!({
+                    "signatures": sigs,
+                    "compression": format_compression(pt.compression),
+                    "packed_context_free_data": hex::encode(&pt.packed_context_free_data),
+                    "packed_trx": hex::encode(&pt.packed_trx),
+                })
+            } else {
+                let id_str = pt
+                    .id()
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|_| Checksum256::ZERO.to_string());
+                let cfd_hex: Vec<Value> = pt
+                    .unpack_context_free_data()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|b| Value::String(hex::encode(b)))
+                    .collect();
+                let unpacked_trx = pt
+                    .unpack_transaction()
+                    .ok()
+                    .map(|t| format_transaction_json(&t, abi_cache));
+
+                let mut trx_obj = Map::new();
+                trx_obj.insert("id".into(), json!(id_str));
+                trx_obj.insert("signatures".into(), Value::Array(sigs));
+                trx_obj.insert(
+                    "compression".into(),
+                    json!(format_compression(pt.compression)),
+                );
+                trx_obj.insert(
+                    "packed_context_free_data".into(),
+                    json!(hex::encode(&pt.packed_context_free_data)),
+                );
+                trx_obj.insert("context_free_data".into(), Value::Array(cfd_hex));
+                trx_obj.insert("packed_trx".into(), json!(hex::encode(&pt.packed_trx)));
+                if let Some(trx_json) = unpacked_trx {
+                    trx_obj.insert("transaction".into(), trx_json);
+                }
+                Value::Object(trx_obj)
+            }
+        }
+    };
+
+    Ok(json!({
+        "status": format_tx_status(receipt.header.status),
+        "cpu_usage_us": receipt.header.cpu_usage_us,
+        "net_usage_words": receipt.header.net_usage_words.0,
+        "trx": trx_val,
+    }))
+}
+
+fn format_transaction_json(trx: &Transaction, abi_cache: &mut AbiCache<'_>) -> Value {
+    let cf_actions: Vec<Value> = trx
+        .context_free_actions
+        .iter()
+        .map(|a| format_action_json(a, abi_cache))
+        .collect();
+    let actions: Vec<Value> = trx
+        .actions
+        .iter()
+        .map(|a| format_action_json(a, abi_cache))
+        .collect();
+    json!({
+        "expiration": format_time_point_sec(trx.header.expiration),
+        "ref_block_num": trx.header.ref_block_num,
+        "ref_block_prefix": trx.header.ref_block_prefix,
+        "max_net_usage_words": trx.header.max_net_usage_words.0,
+        "max_cpu_usage_ms": trx.header.max_cpu_usage_ms,
+        "delay_sec": trx.header.delay_sec.0,
+        "context_free_actions": cf_actions,
+        "actions": actions,
+        "transaction_extensions": format_extensions_json(&trx.transaction_extensions),
+    })
+}
+
+fn format_action_json(act: &Action, abi_cache: &mut AbiCache<'_>) -> Value {
+    let hex_data = hex::encode(&act.data);
+    let data_val = abi_cache
+        .decode_action_data(act)
+        .unwrap_or_else(|| Value::String(hex_data.clone()));
+    let auth: Vec<Value> = act
+        .authorization
+        .iter()
+        .map(|p| {
+            json!({
+                "actor": p.actor.to_string(),
+                "permission": p.permission.to_string(),
+            })
+        })
+        .collect();
+    json!({
+        "account": act.account.to_string(),
+        "name": act.name.to_string(),
+        "authorization": auth,
+        "data": data_val,
+        "hex_data": hex_data,
+    })
+}
+
+fn format_transaction_trace(
+    trace: &TransactionTrace,
+    timing: &TimingSpec,
+    abi_cache: &mut AbiCache<'_>,
+) -> Result<Value, ApiError> {
+    let block_time_us = timing.slot_to_timestamp_us(trace.block_time).unwrap_or(0);
+    let receipt_val = match &trace.receipt {
+        Some(r) => json!({
+            "status": format_tx_status(r.status),
+            "cpu_usage_us": r.cpu_usage_us,
+            "net_usage_words": r.net_usage_words.0,
+        }),
+        None => Value::Null,
+    };
+    let mut actions = Vec::with_capacity(trace.action_traces.len());
+    for at in &trace.action_traces {
+        actions.push(format_action_trace(at, timing, abi_cache));
+    }
+    Ok(json!({
+        "id": trace.id.to_string(),
+        "block_num": trace.block_num,
+        "block_time": format_time_point_us(block_time_us),
+        "producer_block_id": Value::Null,
+        "receipt": receipt_val,
+        "elapsed": trace.receipt.map_or(0, |r| r.cpu_usage_us),
+        "net_usage": trace.net_usage,
+        "scheduled": trace.scheduled,
+        "action_traces": actions,
+        "account_ram_delta": Value::Null,
+        "except": Value::Null,
+        "error_code": Value::Null,
+    }))
+}
+
+fn format_action_trace(
+    at: &ActionTrace,
+    timing: &TimingSpec,
+    abi_cache: &mut AbiCache<'_>,
+) -> Value {
+    let block_time_us = timing.slot_to_timestamp_us(at.block_time).unwrap_or(0);
+    let receipt_val = match &at.receipt {
+        Some(r) => {
+            let auth_seq: Vec<Value> = r
+                .auth_sequence
+                .iter()
+                .map(|(acct, seq)| json!([acct.to_string(), seq]))
+                .collect();
+            json!({
+                "receiver": r.receiver.to_string(),
+                "act_digest": r.act_digest.to_string(),
+                "global_sequence": r.global_sequence,
+                "recv_sequence": r.recv_sequence,
+                "auth_sequence": auth_seq,
+                "code_sequence": r.code_sequence.0,
+                "abi_sequence": r.abi_sequence.0,
+            })
+        }
+        None => Value::Null,
+    };
+    let ram_deltas: Vec<Value> = at
+        .account_ram_deltas
+        .iter()
+        .map(|(acct, delta)| {
+            json!({
+                "account": acct.to_string(),
+                "delta": delta,
+            })
+        })
+        .collect();
+
+    let mut obj = Map::new();
+    obj.insert("action_ordinal".into(), json!(at.action_ordinal));
+    obj.insert(
+        "creator_action_ordinal".into(),
+        json!(at.creator_action_ordinal),
+    );
+    obj.insert(
+        "closest_unnotified_ancestor_action_ordinal".into(),
+        json!(at.closest_unnotified_ancestor_action_ordinal),
+    );
+    obj.insert("receipt".into(), receipt_val);
+    obj.insert("receiver".into(), json!(at.receiver.to_string()));
+    obj.insert("act".into(), format_action_json(&at.act, abi_cache));
+    obj.insert("context_free".into(), json!(at.context_free));
+    obj.insert("elapsed".into(), json!(0));
+    obj.insert("console".into(), json!(at.console));
+    obj.insert("trx_id".into(), json!(at.trx_id.to_string()));
+    obj.insert("block_num".into(), json!(at.block_num));
+    obj.insert(
+        "block_time".into(),
+        json!(format_time_point_us(block_time_us)),
+    );
+    obj.insert("producer_block_id".into(), Value::Null);
+    obj.insert("account_ram_deltas".into(), Value::Array(ram_deltas));
+    obj.insert("except".into(), Value::Null);
+    obj.insert("error_code".into(), Value::Null);
+    if !at.return_value.is_empty() {
+        obj.insert(
+            "return_value_hex_data".into(),
+            json!(hex::encode(&at.return_value)),
+        );
+    }
+    Value::Object(obj)
+}
+
+fn format_resource_limit(limit: &AccountResourceLimit, timing: &TimingSpec) -> Value {
+    let update_us = timing
+        .slot_to_timestamp_us(BlockSlot::new(limit.last_usage_update_slot))
+        .unwrap_or(0);
+    json!({
+        "used": limit.used,
+        "available": limit.available,
+        "max": limit.max,
+        "last_usage_update_time": format_time_point_us(update_us),
+        "current_used": limit.current_used,
+    })
+}
+
+fn format_account_permission(perm: &AccountPermissionInfo) -> Result<Value, ApiError> {
+    let mut keys = Vec::with_capacity(perm.required_auth.keys.len());
+    for kw in &perm.required_auth.keys {
+        keys.push(json!({
+            "key": format_wire_public_key(&kw.key)?,
+            "weight": kw.weight,
+        }));
+    }
+    let accounts: Vec<Value> = perm
+        .required_auth
+        .accounts
+        .iter()
+        .map(|aw| {
+            json!({
+                "permission": {
+                    "actor": aw.permission.actor.to_string(),
+                    "permission": aw.permission.permission.to_string(),
+                },
+                "weight": aw.weight,
+            })
+        })
+        .collect();
+    let waits: Vec<Value> = perm
+        .required_auth
+        .waits
+        .iter()
+        .map(|ww| {
+            json!({
+                "wait_sec": ww.wait_sec,
+                "weight": ww.weight,
+            })
+        })
+        .collect();
+    let linked: Vec<Value> = perm
+        .linked_actions
+        .iter()
+        .map(|(code, action)| {
+            json!({
+                "account": code.to_string(),
+                "action": action.to_string(),
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "perm_name": perm.perm_name.to_string(),
+        "parent": perm.parent.to_string(),
+        "required_auth": {
+            "threshold": perm.required_auth.threshold,
+            "keys": keys,
+            "accounts": accounts,
+            "waits": waits,
+        },
+        "linked_actions": linked,
+    }))
+}
+
+fn parse_table_scope(val: &Value) -> Result<u64, ApiError> {
+    if let Some(n) = val.as_u64() {
+        return Ok(n);
+    }
+    let Some(s) = val.as_str() else {
+        return Err(ApiError::BadRequest(
+            "'scope' must be an Antelope name string or unsigned integer".into(),
+        ));
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    if let Some(hex_body) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(hex_body, 16)
+            .map_err(|_| ApiError::BadRequest(format!("invalid hex scope '{trimmed}'")));
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = trimmed.parse::<u64>()
+    {
+        return Ok(n);
+    }
+    if let Ok(name) = Name::from_str(trimmed) {
+        return Ok(name.as_u64());
+    }
+    if let Ok(sym) = symbol_code_to_u64(trimmed) {
+        return Ok(sym);
+    }
+    Err(ApiError::BadRequest(format!(
+        "invalid table scope '{trimmed}' (expected name, u64, 0x-hex, or symbol code)"
+    )))
+}
+
+fn parse_table_bound_key(
+    val: &Value,
+    kind: TableIndexKind,
+    key_type: &str,
+    encode_type: &str,
+) -> Result<TableBoundKey, ApiError> {
+    let kt = key_type.to_ascii_lowercase();
+    match kind {
+        TableIndexKind::Primary | TableIndexKind::SecondaryI64 => {
+            if let Some(n) = val.as_u64() {
+                return Ok(TableBoundKey::U64(n));
+            }
+            let Some(s) = val.as_str() else {
+                return Err(ApiError::BadRequest(
+                    "bound key must be a string or unsigned integer".into(),
+                ));
+            };
+            let t = s.trim();
+            if kt == "name" {
+                let n = Name::from_str(t)
+                    .map(|n| n.as_u64())
+                    .or_else(|_| t.parse::<u64>())
+                    .map_err(|_| ApiError::BadRequest(format!("invalid name bound '{t}'")))?;
+                return Ok(TableBoundKey::U64(n));
+            }
+            if kt == "symbol_code" {
+                return Ok(TableBoundKey::U64(symbol_code_to_u64(t)?));
+            }
+            if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                let n = u64::from_str_radix(h, 16)
+                    .map_err(|_| ApiError::BadRequest(format!("invalid hex u64 bound '{t}'")))?;
+                return Ok(TableBoundKey::U64(n));
+            }
+            if let Ok(n) = t.parse::<u64>() {
+                return Ok(TableBoundKey::U64(n));
+            }
+            if let Ok(name) = Name::from_str(t) {
+                return Ok(TableBoundKey::U64(name.as_u64()));
+            }
+            if let Ok(sym) = symbol_code_to_u64(t) {
+                return Ok(TableBoundKey::U64(sym));
+            }
+            Err(ApiError::BadRequest(format!(
+                "invalid u64/name bound key '{t}'"
+            )))
+        }
+        TableIndexKind::SecondaryI128 => {
+            if let Some(n) = val.as_u64() {
+                return Ok(TableBoundKey::U128(u128::from(n)));
+            }
+            let s = val.as_str().ok_or_else(|| {
+                ApiError::BadRequest("i128 bound key must be a string or integer".into())
+            })?;
+            let t = s.trim();
+            let v = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u128::from_str_radix(h, 16)
+                    .map_err(|_| ApiError::BadRequest(format!("invalid hex i128 bound '{t}'")))?
+            } else if encode_type == "hex" {
+                u128::from_str_radix(t, 16)
+                    .map_err(|_| ApiError::BadRequest(format!("invalid hex i128 bound '{t}'")))?
+            } else {
+                t.parse::<u128>().map_err(|_| {
+                    ApiError::BadRequest(format!("invalid decimal i128 bound '{t}'"))
+                })?
+            };
+            Ok(TableBoundKey::U128(v))
+        }
+        TableIndexKind::SecondaryI256 => {
+            let s = val.as_str().ok_or_else(|| {
+                ApiError::BadRequest("i256/sha256 bound key must be a hex string".into())
+            })?;
+            let raw_hex = s
+                .trim()
+                .strip_prefix("0x")
+                .or_else(|| s.trim().strip_prefix("0X"))
+                .unwrap_or_else(|| s.trim());
+            let decoded = hex::decode(raw_hex)
+                .map_err(|e| ApiError::BadRequest(format!("invalid hex i256 bound '{s}': {e}")))?;
+            let mut buf = [0u8; 32];
+            if decoded.len() == 32 {
+                buf.copy_from_slice(&decoded);
+            } else if kt == "ripemd160" && decoded.len() == 20 {
+                buf[..20].copy_from_slice(&decoded);
+            } else {
+                return Err(ApiError::BadRequest(format!(
+                    "i256/sha256 bound key must be 32 bytes (64 hex chars), got {} bytes",
+                    decoded.len()
+                )));
+            }
+            Ok(TableBoundKey::Key256(Key256::from_ship_bytes(buf).0))
+        }
+        TableIndexKind::SecondaryFloat64 => {
+            let f = if let Some(f) = val.as_f64() {
+                f
+            } else if let Some(s) = val.as_str() {
+                s.trim()
+                    .parse::<f64>()
+                    .map_err(|_| ApiError::BadRequest(format!("invalid float64 bound '{s}'")))?
+            } else {
+                return Err(ApiError::BadRequest(
+                    "float64 bound key must be a number or numeric string".into(),
+                ));
+            };
+            if f.is_nan() {
+                return Err(ApiError::BadRequest(
+                    "NaN is not a valid float64 table bound".into(),
+                ));
+            }
+            Ok(TableBoundKey::Float64Bits(f.to_bits()))
+        }
+        TableIndexKind::SecondaryFloat128 => {
+            let s = val.as_str().ok_or_else(|| {
+                ApiError::BadRequest("float128 bound key must be a 16-byte hex string".into())
+            })?;
+            let raw_hex = s
+                .trim()
+                .strip_prefix("0x")
+                .or_else(|| s.trim().strip_prefix("0X"))
+                .unwrap_or_else(|| s.trim());
+            let decoded = hex::decode(raw_hex).map_err(|e| {
+                ApiError::BadRequest(format!("invalid hex float128 bound '{s}': {e}"))
+            })?;
+            let arr: [u8; 16] = decoded.try_into().map_err(|_| {
+                ApiError::BadRequest(format!(
+                    "float128 bound key must be exactly 16 bytes (32 hex chars): '{s}'"
+                ))
+            })?;
+            Ok(TableBoundKey::Float128Bits(arr))
+        }
+    }
+}
+
+fn parse_packed_transaction_params(
+    params: &Map<String, Value>,
+    read_only: bool,
+    abi_cache: &mut AbiCache<'_>,
+) -> Result<PackedTransaction, ApiError> {
+    // Support both bare `packed_transaction` and Spring `send_transaction` / `send_read_only_transaction`
+    // wrapper `{ "transaction": { ... } }`.
+    let target = if params.contains_key("packed_trx") {
+        params
+    } else if let Some(inner) = params.get("transaction").and_then(Value::as_object) {
+        if inner.contains_key("packed_trx") {
+            inner
+        } else {
+            // Unpacked JSON transaction nested inside `{ "signatures": [...], "transaction": { actions: ... } }`.
+            let trx = parse_transaction_json(&Value::Object(inner.clone()), abi_cache)?;
+            let packed_trx = trx.to_fc_bytes().map_err(|e| {
+                ApiError::BadRequest(format!("failed packing JSON transaction: {e}"))
+            })?;
+            let signatures = parse_signatures_field(params, read_only)?;
+            return Ok(PackedTransaction {
+                signatures,
+                compression: CompressionType::None,
+                packed_context_free_data: Vec::new(),
+                packed_trx,
+            });
+        }
+    } else if params.contains_key("actions") {
+        // Bare unpacked JSON transaction.
+        let trx = parse_transaction_json(&Value::Object(params.clone()), abi_cache)?;
+        let packed_trx = trx
+            .to_fc_bytes()
+            .map_err(|e| ApiError::BadRequest(format!("failed packing JSON transaction: {e}")))?;
+        let signatures = parse_signatures_field(params, read_only)?;
+        return Ok(PackedTransaction {
+            signatures,
+            compression: CompressionType::None,
+            packed_context_free_data: Vec::new(),
+            packed_trx,
+        });
+    } else {
+        return Err(ApiError::BadRequest(
+            "expected 'packed_trx' or 'transaction' in request body".into(),
+        ));
+    };
+
+    let signatures = parse_signatures_field(target, read_only)?;
+    let compression = match target.get("compression") {
+        None | Some(Value::Null) => CompressionType::None,
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "0" => CompressionType::None,
+            "zlib" | "1" => CompressionType::Zlib,
+            other => {
+                return Err(ApiError::BadRequest(format!(
+                    "unsupported packed_transaction compression '{other}'"
+                )));
+            }
+        },
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(0) => CompressionType::None,
+            Some(1) => CompressionType::Zlib,
+            _ => {
+                return Err(ApiError::BadRequest(format!(
+                    "unsupported numeric compression '{n}'"
+                )));
+            }
+        },
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "'compression' must be string or integer".into(),
+            ));
+        }
+    };
+    let cfd_hex = target
+        .get("packed_context_free_data")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let packed_context_free_data = hex::decode(cfd_hex.trim()).map_err(|e| {
+        ApiError::BadRequest(format!("invalid hex in 'packed_context_free_data': {e}"))
+    })?;
+    let trx_hex = target
+        .get("packed_trx")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::BadRequest("missing string field 'packed_trx'".into()))?;
+    let packed_trx = hex::decode(trx_hex.trim())
+        .map_err(|e| ApiError::BadRequest(format!("invalid hex in 'packed_trx': {e}")))?;
+
+    Ok(PackedTransaction {
+        signatures,
+        compression,
+        packed_context_free_data,
+        packed_trx,
+    })
+}
+
+fn parse_signatures_field(
+    obj: &Map<String, Value>,
+    allow_missing: bool,
+) -> Result<Vec<WireSignature>, ApiError> {
+    match obj.get("signatures") {
+        None | Some(Value::Null) if allow_missing => Ok(Vec::new()),
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    ApiError::BadRequest("signature entry must be a string".into())
+                })?;
+                let sig = parse_antelope_signature_str(s)
+                    .map_err(|e| ApiError::BadRequest(format!("invalid signature '{s}': {e}")))?;
+                out.push(sig);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(ApiError::BadRequest("'signatures' must be an array".into())),
+    }
+}
+
+fn parse_transaction_json(
+    val: &Value,
+    abi_cache: &mut AbiCache<'_>,
+) -> Result<Transaction, ApiError> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| ApiError::BadRequest("'transaction' must be a JSON object".into()))?;
+    let expiration = match obj.get("expiration") {
+        None | Some(Value::Null) => 0u32,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| ApiError::BadRequest("invalid numeric 'expiration'".into()))?,
+        Some(Value::String(s)) => parse_iso8601_to_sec(s)?,
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "'expiration' must be ISO-8601 string or unix timestamp".into(),
+            ));
+        }
+    };
+    let ref_block_num = obj
+        .get("ref_block_num")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let ref_block_num = u16::try_from(ref_block_num)
+        .map_err(|_| ApiError::BadRequest("'ref_block_num' overflows u16".into()))?;
+    let ref_block_prefix = obj
+        .get("ref_block_prefix")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let ref_block_prefix = u32::try_from(ref_block_prefix)
+        .map_err(|_| ApiError::BadRequest("'ref_block_prefix' overflows u32".into()))?;
+    let max_net_usage_words = obj
+        .get("max_net_usage_words")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let max_net_usage_words = u32::try_from(max_net_usage_words)
+        .map_err(|_| ApiError::BadRequest("'max_net_usage_words' overflows u32".into()))?;
+    let max_cpu_usage_ms = obj
+        .get("max_cpu_usage_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let max_cpu_usage_ms = u8::try_from(max_cpu_usage_ms)
+        .map_err(|_| ApiError::BadRequest("'max_cpu_usage_ms' overflows u8".into()))?;
+    let delay_sec = obj.get("delay_sec").and_then(Value::as_u64).unwrap_or(0);
+    let delay_sec = u32::try_from(delay_sec)
+        .map_err(|_| ApiError::BadRequest("'delay_sec' overflows u32".into()))?;
+
+    let context_free_actions = parse_actions_array(obj.get("context_free_actions"), abi_cache)?;
+    let actions = parse_actions_array(obj.get("actions"), abi_cache)?;
+    let transaction_extensions = parse_extensions_opt(obj.get("transaction_extensions"))?;
+
+    Ok(Transaction {
+        header: TransactionHeader {
+            expiration,
+            ref_block_num,
+            ref_block_prefix,
+            max_net_usage_words: VarUint32(max_net_usage_words),
+            max_cpu_usage_ms,
+            delay_sec: VarUint32(delay_sec),
+        },
+        context_free_actions,
+        actions,
+        transaction_extensions,
+    })
+}
+
+fn parse_actions_array(
+    val: Option<&Value>,
+    abi_cache: &mut AbiCache<'_>,
+) -> Result<Vec<Action>, ApiError> {
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| ApiError::BadRequest("actions field must be a JSON array".into()))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| ApiError::BadRequest("action entry must be a JSON object".into()))?;
+        let account = parse_required_name(obj, "account")?;
+        let name = parse_required_name(obj, "name")?;
+        let mut authorization = Vec::new();
+        if let Some(auth_arr) = obj.get("authorization").and_then(Value::as_array) {
+            for a in auth_arr {
+                let aobj = a.as_object().ok_or_else(|| {
+                    ApiError::BadRequest("authorization entry must be a JSON object".into())
+                })?;
+                authorization.push(PermissionLevel {
+                    actor: parse_required_name(aobj, "actor")?,
+                    permission: parse_required_name(aobj, "permission")?,
+                });
+            }
+        }
+        let data = if let Some(hex_data) = obj.get("hex_data").and_then(Value::as_str) {
+            hex::decode(hex_data.trim())
+                .map_err(|e| ApiError::BadRequest(format!("invalid action hex_data: {e}")))?
+        } else if let Some(data_val) = obj.get("data") {
+            abi_cache.encode_action_data(account, name, data_val)?
+        } else {
+            Vec::new()
+        };
+        out.push(Action {
+            account,
+            name,
+            authorization,
+            data,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_extensions_opt(val: Option<&Value>) -> Result<Vec<Extension>, ApiError> {
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| ApiError::BadRequest("extensions field must be an array".into()))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let (kind_u64, hex_s) = if let Some(pair) = item.as_array() {
+            if pair.len() != 2 {
+                return Err(ApiError::BadRequest(
+                    "extension tuple must have 2 elements".into(),
+                ));
+            }
+            let id = pair[0]
+                .as_u64()
+                .ok_or_else(|| ApiError::BadRequest("extension id must be integer".into()))?;
+            let data = pair[1]
+                .as_str()
+                .ok_or_else(|| ApiError::BadRequest("extension data must be hex string".into()))?;
+            (id, data)
+        } else if let Some(obj) = item.as_object() {
+            let id = obj
+                .get("type")
+                .or_else(|| obj.get("first"))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| ApiError::BadRequest("extension missing numeric 'type'".into()))?;
+            let data = obj
+                .get("data")
+                .or_else(|| obj.get("second"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::BadRequest("extension missing hex 'data'".into()))?;
+            (id, data)
+        } else {
+            return Err(ApiError::BadRequest("invalid extension entry".into()));
+        };
+        let kind = u16::try_from(kind_u64)
+            .map_err(|_| ApiError::BadRequest("extension id overflows u16".into()))?;
+        let data = hex::decode(hex_s.trim())
+            .map_err(|e| ApiError::BadRequest(format!("invalid extension hex: {e}")))?;
+        out.push(Extension { kind, data });
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Public Antelope time, public-key, and signature formatting helpers
+// ============================================================================
+
+/// Formats a Unix timestamp in microseconds into Spring's exact ISO-8601 UTC format
+/// (`YYYY-MM-DDTHH:MM:SS.mmm`, no trailing `Z`).
+#[must_use]
+pub fn format_time_point_us(us: i64) -> String {
+    let total_ms = us.div_euclid(1_000);
+    let ms = total_ms.rem_euclid(1_000) as u32;
+    let total_sec = total_ms.div_euclid(1_000);
+    let sec_of_day = total_sec.rem_euclid(86_400) as u32;
+    let days = total_sec.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = sec_of_day / 3_600;
+    let minute = (sec_of_day % 3_600) / 60;
+    let second = sec_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{ms:03}")
+}
+
+/// Formats Unix seconds (`fc::time_point_sec`) into Spring's `YYYY-MM-DDTHH:MM:SS` UTC format.
+#[must_use]
+pub fn format_time_point_sec(sec: u32) -> String {
+    let total_sec = i64::from(sec);
+    let sec_of_day = total_sec.rem_euclid(86_400) as u32;
+    let days = total_sec.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = sec_of_day / 3_600;
+    let minute = (sec_of_day % 3_600) / 60;
+    let second = sec_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
+}
+
+/// Howard Hinnant's exact civil-date-from-days-since-1970-01-01 algorithm.
+const fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_iso8601_to_sec(ts: &str) -> Result<u32, ApiError> {
+    let s = ts.trim().trim_end_matches('Z');
+    let (date_part, time_part) = s
+        .split_once('T')
+        .ok_or_else(|| ApiError::BadRequest(format!("invalid ISO-8601 timestamp '{ts}'")))?;
+    let mut d_it = date_part.split('-');
+    let year: i64 = d_it
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| ApiError::BadRequest(format!("invalid year in '{ts}'")))?;
+    let month: u32 = d_it
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| ApiError::BadRequest(format!("invalid month in '{ts}'")))?;
+    let day: u32 = d_it
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| ApiError::BadRequest(format!("invalid day in '{ts}'")))?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(ApiError::BadRequest(format!("out-of-range date in '{ts}'")));
+    }
+
+    let hms_part = time_part.split('.').next().unwrap_or(time_part);
+    let mut t_it = hms_part.split(':');
+    let hour: i64 = t_it
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| ApiError::BadRequest(format!("invalid hour in '{ts}'")))?;
+    let minute: i64 = t_it
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| ApiError::BadRequest(format!("invalid minute in '{ts}'")))?;
+    let second: i64 = t_it
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| ApiError::BadRequest(format!("invalid second in '{ts}'")))?;
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
+        return Err(ApiError::BadRequest(format!("out-of-range time in '{ts}'")));
+    }
+
+    let days = days_from_civil(year, month, day);
+    let unix_sec = days
+        .checked_mul(86_400)
+        .and_then(|v| v.checked_add(hour * 3_600 + minute * 60 + second))
+        .ok_or_else(|| ApiError::BadRequest(format!("timestamp overflow for '{ts}'")))?;
+    u32::try_from(unix_sec)
+        .map_err(|_| ApiError::BadRequest(format!("timestamp '{ts}' out of u32 range")))
+}
+
+/// Formats a [`WirePublicKey`] into canonical Spring `PUB_K1_`/`PUB_R1_`/`PUB_WA_` notation
+/// using `rs_abieos::AbiHandle::builtin_only()` (plus `PUB_EM_`/`PUB_ED_` hex fallback).
+pub fn format_wire_public_key(key: &WirePublicKey) -> Result<String, ApiError> {
+    match key {
+        WirePublicKey::K1(_) | WirePublicKey::R1(_) | WirePublicKey::WebAuthn(_) => {
+            let fc_bytes = key
+                .to_fc_bytes()
+                .map_err(|e| ApiError::Internal(format!("encode WirePublicKey failed: {e}")))?;
+            let mut handle = AbiHandle::builtin_only();
+            let json_str = handle
+                .bin_to_json("public_key", &fc_bytes)
+                .map_err(|e| ApiError::Internal(format!("format public_key failed: {e}")))?;
+            serde_json::from_str::<String>(&json_str)
+                .map_err(|e| ApiError::Internal(format!("unquote public_key JSON failed: {e}")))
+        }
+        WirePublicKey::Em(bytes) => Ok(format!("PUB_EM_{}", hex::encode(bytes))),
+        WirePublicKey::Ed(bytes) => Ok(format!("PUB_ED_{}", hex::encode(bytes))),
+    }
+}
+
+/// Parses a Spring public key string (`PUB_K1_...`, `PUB_R1_...`, `PUB_WA_...`, or legacy `EOS...`)
+/// into [`WirePublicKey`] using `rs_abieos::AbiHandle::builtin_only()`.
+pub fn parse_wire_public_key(s: &str) -> Result<WirePublicKey, ApiError> {
+    let trimmed = s.trim();
+    if let Some(hex_body) = trimmed.strip_prefix("PUB_EM_")
+        && hex_body.len() == 66
+        && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let raw = hex::decode(hex_body)
+            .map_err(|e| ApiError::BadRequest(format!("invalid PUB_EM key '{trimmed}': {e}")))?;
+        let arr: [u8; 33] = raw
+            .try_into()
+            .map_err(|_| ApiError::BadRequest("PUB_EM key must be 33 bytes".into()))?;
+        return Ok(WirePublicKey::Em(arr));
+    }
+    if let Some(hex_body) = trimmed.strip_prefix("PUB_ED_")
+        && hex_body.len() == 64
+        && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let raw = hex::decode(hex_body)
+            .map_err(|e| ApiError::BadRequest(format!("invalid PUB_ED key '{trimmed}': {e}")))?;
+        let arr: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| ApiError::BadRequest("PUB_ED key must be 32 bytes".into()))?;
+        return Ok(WirePublicKey::Ed(arr));
+    }
+
+    let quoted = serde_json::to_string(trimmed)
+        .map_err(|e| ApiError::BadRequest(format!("invalid public key string: {e}")))?;
+    let mut handle = AbiHandle::builtin_only();
+    let fc_bytes = handle.json_to_bin("public_key", &quoted).map_err(|e| {
+        ApiError::BadRequest(format!("invalid Antelope public key '{trimmed}': {e}"))
+    })?;
+    let mut reader = FcReader::new(&fc_bytes);
+    WirePublicKey::fc_decode(&mut reader).map_err(|e| {
+        ApiError::BadRequest(format!("failed decoding WirePublicKey '{trimmed}': {e}"))
+    })
+}
+
+/// Formats a [`WireSignature`] into canonical Spring `SIG_K1_`/`SIG_R1_`/`SIG_WA_` notation
+/// using `rs_abieos::AbiHandle::builtin_only()`.
+pub fn format_wire_signature(sig: &WireSignature) -> Result<String, ApiError> {
+    match sig {
+        WireSignature::K1(_) | WireSignature::R1(_) | WireSignature::WebAuthn(_) => {
+            let fc_bytes = sig
+                .to_fc_bytes()
+                .map_err(|e| ApiError::Internal(format!("encode WireSignature failed: {e}")))?;
+            let mut handle = AbiHandle::builtin_only();
+            let json_str = handle
+                .bin_to_json("signature", &fc_bytes)
+                .map_err(|e| ApiError::Internal(format!("format signature failed: {e}")))?;
+            serde_json::from_str::<String>(&json_str)
+                .map_err(|e| ApiError::Internal(format!("unquote signature JSON failed: {e}")))
+        }
+        WireSignature::Em(bytes) => Ok(format!("SIG_EM_{}", hex::encode(bytes))),
+        WireSignature::Ed(bytes) => Ok(format!("SIG_ED_{}", hex::encode(bytes))),
+    }
+}
+
+// ============================================================================
+// Unit & loopback integration tests (real HTTP/1.1 TCP + real `rs_abieos` ABI)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    use antelope_chain::{Authority, RawTableRow};
+    use antelope_primitives::{ActionReceipt, BlockHeader, KeyWeight, TransactionReceiptHeader};
+
+    const EOSIO_TOKEN_ABI_JSON: &str = r#"{
+        "version": "eosio::abi/1.1",
+        "types": [],
+        "structs": [
+            {
+                "name": "transfer",
+                "base": "",
+                "fields": [
+                    { "name": "from", "type": "name" },
+                    { "name": "to", "type": "name" },
+                    { "name": "quantity", "type": "asset" },
+                    { "name": "memo", "type": "string" }
+                ]
+            },
+            {
+                "name": "account",
+                "base": "",
+                "fields": [
+                    { "name": "balance", "type": "asset" }
+                ]
+            }
+        ],
+        "actions": [
+            { "name": "transfer", "type": "transfer", "ricardian_contract": "" }
+        ],
+        "tables": [
+            { "name": "accounts", "index_type": "i64", "key_names": [], "key_types": [], "type": "account" }
+        ],
+        "ricardian_clauses": [],
+        "error_messages": [],
+        "abi_extensions": [],
+        "variants": []
+    }"#;
+
+    struct MockChainService {
+        timing: TimingSpec,
+        token_abi_bin: Vec<u8>,
+        sample_block: SignedBlock,
+        sample_key: WirePublicKey,
+        delay_get_info: Option<Duration>,
+        last_push_read_only: AtomicBool,
+        snapshot_called: AtomicBool,
+    }
+
+    impl MockChainService {
+        fn new() -> Self {
+            let abieos = Abieos::new();
+            let token_abi_bin = abieos
+                .abi_json_to_bin(EOSIO_TOKEN_ABI_JSON)
+                .expect("compile eosio.token ABI");
+
+            let timing = TimingSpec {
+                block_interval_ms: 500,
+                epoch_ms: 946_684_800_000,
+                blocks_per_round: 12,
+            };
+
+            let mut handle = AbiHandle::from_bin(&token_abi_bin).expect("load token ABI");
+            let transfer_bin = handle
+                .json_to_bin(
+                    "transfer",
+                    r#"{"from":"alice","to":"bob","quantity":"1.2500 TLOS","memo":"hello"}"#,
+                )
+                .expect("encode transfer");
+
+            let trx = Transaction {
+                header: TransactionHeader {
+                    expiration: 1_750_000_000,
+                    ref_block_num: 1,
+                    ref_block_prefix: 42,
+                    max_net_usage_words: VarUint32(0),
+                    max_cpu_usage_ms: 0,
+                    delay_sec: VarUint32(0),
+                },
+                context_free_actions: Vec::new(),
+                actions: vec![Action {
+                    account: Name::from_str("eosio.token").unwrap(),
+                    name: Name::from_str("transfer").unwrap(),
+                    authorization: vec![PermissionLevel {
+                        actor: Name::from_str("alice").unwrap(),
+                        permission: Name::from_str("active").unwrap(),
+                    }],
+                    data: transfer_bin,
+                }],
+                transaction_extensions: Vec::new(),
+            };
+            let packed = PackedTransaction {
+                signatures: vec![WireSignature::K1([0x1fu8; 65])],
+                compression: CompressionType::None,
+                packed_context_free_data: Vec::new(),
+                packed_trx: trx.to_fc_bytes().unwrap(),
+            };
+
+            let mut prev = [0u8; 32];
+            prev[0..4].copy_from_slice(&99u32.to_be_bytes());
+            let mut block = SignedBlock {
+                signed_header: SignedBlockHeader {
+                    header: BlockHeader {
+                        timestamp: BlockSlot::new(100),
+                        producer: Name::from_str("eosio").unwrap(),
+                        confirmed: 0,
+                        previous: Checksum256::from_bytes(prev),
+                        transaction_mroot: Checksum256::ZERO,
+                        action_mroot: Checksum256::ZERO,
+                        schedule_version: BlockHeader::PROPER_SVNN_SCHEDULE_VERSION,
+                        new_producers: None,
+                        header_extensions: Vec::new(),
+                    },
+                    producer_signature: WireSignature::K1([0x20u8; 65]),
+                },
+                transactions: vec![TransactionReceipt {
+                    header: TransactionReceiptHeader {
+                        status: TransactionStatus::Executed,
+                        cpu_usage_us: 250,
+                        net_usage_words: VarUint32(16),
+                    },
+                    trx: TransactionReceiptTrx::Packed(Box::new(packed)),
+                }],
+                block_extensions: Vec::new(),
+            };
+            block.signed_header.header.transaction_mroot =
+                block.compute_transaction_mroot().unwrap();
+
+            // Valid 33-byte compressed secp256k1 generator point G.
+            let sample_key = WirePublicKey::K1([
+                0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+                0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+                0x5b, 0x16, 0xf8, 0x17, 0x98,
+            ]);
+
+            Self {
+                timing,
+                token_abi_bin,
+                sample_block: block,
+                sample_key,
+                delay_get_info: None,
+                last_push_read_only: AtomicBool::new(false),
+                snapshot_called: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl ChainApiService for MockChainService {
+        fn timing_spec(&self) -> TimingSpec {
+            self.timing
+        }
+
+        fn core_symbol_code(&self) -> Option<&str> {
+            Some("TLOS")
+        }
+
+        fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+            if let Some(d) = self.delay_get_info {
+                std::thread::sleep(d);
+            }
+            let head_id = self.sample_block.block_id().unwrap();
+            Ok(ChainInfoSnapshot {
+                chain_id: Checksum256::from_bytes([0x11; 32]),
+                head_block_num: 100,
+                head_block_id: head_id,
+                head_block_slot: BlockSlot::new(100),
+                head_block_time_us: self
+                    .timing
+                    .slot_to_timestamp_us(BlockSlot::new(100))
+                    .unwrap(),
+                head_block_producer: Name::from_str("eosio").unwrap(),
+                last_irreversible_block_num: 98,
+                last_irreversible_block_id: Checksum256::from_bytes([0x22; 32]),
+                last_irreversible_block_time_us: Some(
+                    self.timing
+                        .slot_to_timestamp_us(BlockSlot::new(98))
+                        .unwrap(),
+                ),
+                fork_db_head_block_num: 100,
+                fork_db_head_block_id: head_id,
+                earliest_available_block_num: 1,
+                virtual_block_cpu_limit: 200_000,
+                virtual_block_net_limit: 1_048_576,
+                block_cpu_limit: 200_000,
+                block_net_limit: 1_048_576,
+                total_cpu_weight: 5_000,
+                total_net_weight: 5_000,
+            })
+        }
+
+        fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+            let id = self.sample_block.block_id().unwrap();
+            match lookup {
+                BlockLookup::Num(100) => Ok(self.sample_block.clone()),
+                BlockLookup::Id(q) if q == id => Ok(self.sample_block.clone()),
+                other => Err(ApiError::UnknownBlock(format!("{other:?}"))),
+            }
+        }
+
+        fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
+            if account != Name::from_str("alice").unwrap()
+                && account != Name::from_str("eosio.token").unwrap()
+            {
+                return Err(ApiError::UnknownAccount(account.to_string()));
+            }
+            Ok(AccountQueryInfo {
+                account_name: account,
+                head_block_num: 100,
+                head_block_time_us: self
+                    .timing
+                    .slot_to_timestamp_us(BlockSlot::new(100))
+                    .unwrap(),
+                privileged: false,
+                last_code_update_us: 0,
+                created_us: self.timing.slot_to_timestamp_us(BlockSlot::new(1)).unwrap(),
+                ram_quota: 65_536,
+                net_weight: 100,
+                cpu_weight: 100,
+                net_limit: AccountResourceLimit {
+                    used: 128,
+                    available: 4096,
+                    max: 4224,
+                    last_usage_update_slot: 100,
+                    current_used: 128,
+                },
+                cpu_limit: AccountResourceLimit {
+                    used: 500,
+                    available: 10_000,
+                    max: 10_500,
+                    last_usage_update_slot: 100,
+                    current_used: 500,
+                },
+                ram_usage: 4096,
+                permissions: vec![AccountPermissionInfo {
+                    perm_name: Name::from_str("active").unwrap(),
+                    parent: Name::from_str("owner").unwrap(),
+                    required_auth: Authority {
+                        threshold: 1,
+                        keys: vec![KeyWeight {
+                            key: self.sample_key.clone(),
+                            weight: 1,
+                        }],
+                        accounts: Vec::new(),
+                        waits: Vec::new(),
+                    },
+                    last_used_us: 0,
+                    linked_actions: Vec::new(),
+                }],
+                abi_bytes: if account == Name::from_str("eosio.token").unwrap() {
+                    self.token_abi_bin.clone()
+                } else {
+                    Vec::new()
+                },
+                code_hash: Checksum256::from_bytes([0xab; 32]),
+                vm_type: 0,
+                vm_version: 0,
+            })
+        }
+
+        fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
+            if account == Name::from_str("eosio.token").unwrap() {
+                Ok(self.token_abi_bin.clone())
+            } else if account == Name::from_str("alice").unwrap() {
+                Ok(Vec::new())
+            } else {
+                Err(ApiError::UnknownAccount(account.to_string()))
+            }
+        }
+
+        fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError> {
+            if account == Name::from_str("eosio.token").unwrap() {
+                Ok(Checksum256::from_bytes([0xab; 32]))
+            } else {
+                Err(ApiError::UnknownAccount(account.to_string()))
+            }
+        }
+
+        fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
+            if account != Name::from_str("eosio.token").unwrap() {
+                return Err(ApiError::UnknownAccount(account.to_string()));
+            }
+            Ok(RawCodeAndAbi {
+                account_name: account,
+                code_hash: Checksum256::from_bytes([0xab; 32]),
+                vm_type: 0,
+                vm_version: 0,
+                wasm: b"\0asm\x01\0\0\0".to_vec(),
+                abi: self.token_abi_bin.clone(),
+            })
+        }
+
+        fn get_table_rows_raw(
+            &self,
+            req: &TableRowsRequest,
+        ) -> Result<TableRowsRawResult, ApiError> {
+            assert!(req.limit <= MAX_TABLE_ROWS_LIMIT);
+            let mut row_bytes = [0u8; 16];
+            row_bytes[0..8].copy_from_slice(&420_000i64.to_le_bytes());
+            let sym = 4u64
+                | (u64::from(b'T') << 8)
+                | (u64::from(b'L') << 16)
+                | (u64::from(b'O') << 24)
+                | (u64::from(b'S') << 32);
+            row_bytes[8..16].copy_from_slice(&sym.to_le_bytes());
+            Ok(TableRowsRawResult {
+                rows: vec![RawTableRow {
+                    primary_key: sym >> 8,
+                    payer: Name::from_str("alice").unwrap(),
+                    data: row_bytes.to_vec(),
+                }],
+                more: false,
+                next_key: String::new(),
+            })
+        }
+
+        fn get_currency_balance(
+            &self,
+            _code: Name,
+            account: Name,
+            symbol_filter: Option<&str>,
+        ) -> Result<Vec<Asset>, ApiError> {
+            if account != Name::from_str("alice").unwrap() {
+                return Ok(Vec::new());
+            }
+            let asset = Asset {
+                amount: 420_000,
+                precision: 4,
+                symbol: "TLOS".into(),
+            };
+            if let Some(f) = symbol_filter
+                && !f.eq_ignore_ascii_case("TLOS")
+            {
+                return Ok(Vec::new());
+            }
+            Ok(vec![asset])
+        }
+
+        fn get_currency_stats(
+            &self,
+            _code: Name,
+            symbol: &str,
+        ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
+            let mut map = BTreeMap::new();
+            if symbol.eq_ignore_ascii_case("TLOS") {
+                map.insert(
+                    "TLOS".into(),
+                    CurrencyStats {
+                        supply: Asset {
+                            amount: 10_000_000_000,
+                            precision: 4,
+                            symbol: "TLOS".into(),
+                        },
+                        max_supply: Asset {
+                            amount: 100_000_000_000,
+                            precision: 4,
+                            symbol: "TLOS".into(),
+                        },
+                        issuer: Name::from_str("eosio").unwrap(),
+                    },
+                );
+            }
+            Ok(map)
+        }
+
+        fn get_producers_raw(
+            &self,
+            _req: &ProducersQueryRequest,
+        ) -> Result<ProducersQueryResult, ApiError> {
+            Ok(ProducersQueryResult {
+                rows: vec![RawTableRow {
+                    primary_key: Name::from_str("eosio").unwrap().as_u64(),
+                    payer: Name::from_str("eosio").unwrap(),
+                    data: vec![0xde, 0xad, 0xbe, 0xef],
+                }],
+                more: None,
+                global_row_bytes: None,
+            })
+        }
+
+        fn get_required_keys(
+            &self,
+            _trx: &Transaction,
+            available_keys: &[WirePublicKey],
+        ) -> Result<Vec<WirePublicKey>, ApiError> {
+            Ok(available_keys
+                .iter()
+                .filter(|k| **k == self.sample_key)
+                .cloned()
+                .collect())
+        }
+
+        fn push_transaction(
+            &self,
+            packed_trx: &PackedTransaction,
+            read_only: bool,
+        ) -> Result<TransactionTrace, ApiError> {
+            self.last_push_read_only.store(read_only, Ordering::SeqCst);
+            let trx = packed_trx
+                .unpack_transaction()
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+            let id = trx.id().map_err(|e| ApiError::Internal(e.to_string()))?;
+            let act = trx.actions.first().cloned().unwrap_or_default();
+            Ok(TransactionTrace {
+                id,
+                block_num: 101,
+                block_time: BlockSlot::new(101),
+                receipt: Some(TransactionReceiptHeader {
+                    status: TransactionStatus::Executed,
+                    cpu_usage_us: 120,
+                    net_usage_words: VarUint32(12),
+                }),
+                net_usage: 96,
+                scheduled: false,
+                action_traces: vec![ActionTrace {
+                    action_ordinal: 1,
+                    creator_action_ordinal: 0,
+                    closest_unnotified_ancestor_action_ordinal: 0,
+                    receipt: Some(ActionReceipt {
+                        receiver: act.account,
+                        act_digest: Checksum256::ZERO,
+                        global_sequence: 1,
+                        recv_sequence: 1,
+                        auth_sequence: BTreeMap::new(),
+                        code_sequence: VarUint32(1),
+                        abi_sequence: VarUint32(1),
+                    }),
+                    receiver: act.account,
+                    act,
+                    context_free: false,
+                    console: "ok".into(),
+                    trx_id: id,
+                    block_num: 101,
+                    block_time: BlockSlot::new(101),
+                    account_ram_deltas: BTreeMap::new(),
+                    return_value: Vec::new(),
+                }],
+            })
+        }
+
+        fn create_snapshot(&self) -> Result<SnapshotCreatedInfo, ApiError> {
+            self.snapshot_called.store(true, Ordering::SeqCst);
+            Ok(SnapshotCreatedInfo {
+                head_block_id: self.sample_block.block_id().unwrap(),
+                head_block_num: 100,
+                head_block_time_us: self
+                    .timing
+                    .slot_to_timestamp_us(BlockSlot::new(100))
+                    .unwrap(),
+                version: 8,
+                snapshot_name: "snapshot-00000064.bin".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn time_point_and_public_key_roundtrip() {
+        assert_eq!(
+            format_time_point_us(946_684_800_000_000),
+            "2000-01-01T00:00:00.000"
+        );
+        assert_eq!(
+            format_time_point_us(946_684_800_500_000),
+            "2000-01-01T00:00:00.500"
+        );
+        assert_eq!(format_time_point_sec(946_684_800), "2000-01-01T00:00:00");
+        assert_eq!(
+            parse_iso8601_to_sec("2000-01-01T00:00:00").unwrap(),
+            946_684_800
+        );
+
+        let key = WirePublicKey::K1([
+            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+            0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ]);
+        let formatted = format_wire_public_key(&key).expect("format K1");
+        assert!(formatted.starts_with("PUB_K1_"));
+        let parsed = parse_wire_public_key(&formatted).expect("parse K1");
+        assert_eq!(parsed, key);
+    }
+
+    #[tokio::test]
+    async fn full_spring_endpoints_rs_abieos_and_rpc_block_client_interop() {
+        let svc = Arc::new(MockChainService::new());
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.cors_origin = Some("*".into());
+        let handle = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
+            .await
+            .expect("bind http server");
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // 1. GET /v1/chain/get_info & RpcBlockClient interoperability!
+        let rpc_client = crate::rpc::RpcBlockClient::new(&base, Duration::from_secs(5)).unwrap();
+        let info = rpc_client
+            .get_info()
+            .await
+            .expect("RpcBlockClient::get_info");
+        assert_eq!(info.head_block_num, 100);
+        assert_eq!(info.last_irreversible_block_num, 98);
+        let fetched_block = rpc_client
+            .fetch_signed_block(100, &svc.timing)
+            .await
+            .expect("RpcBlockClient::fetch_signed_block via get_raw_block");
+        assert_eq!(fetched_block.header.block_num(), 100);
+        assert_eq!(fetched_block.transaction_count, 1);
+
+        // 2. POST /v1/chain/get_block decodes action data via rs_abieos!
+        let blk_resp: Value = client
+            .post(format!("{base}/v1/chain/get_block"))
+            .json(&json!({ "block_num_or_id": "100" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(blk_resp["block_num"], 100);
+        assert_eq!(
+            blk_resp["transactions"][0]["trx"]["transaction"]["actions"][0]["data"]["quantity"],
+            "1.2500 TLOS"
+        );
+
+        // 3. POST /v1/chain/get_block_info & /v1/chain/get_block_header_state
+        let binfo: Value = client
+            .post(format!("{base}/v1/chain/get_block_info"))
+            .json(&json!({ "block_num": 100 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(binfo["ref_block_num"], 100);
+
+        let bhdr: Value = client
+            .post(format!("{base}/v1/chain/get_block_header_state"))
+            .json(&json!({ "block_num_or_id": 100 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bhdr["block_num"], 100);
+
+        // 4. POST /v1/chain/get_account
+        let acct: Value = client
+            .post(format!("{base}/v1/chain/get_account"))
+            .json(&json!({ "account_name": "alice" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(acct["account_name"], "alice");
+        assert_eq!(acct["core_liquid_balance"], "42.0000 TLOS");
+        assert_eq!(acct["permissions"][0]["perm_name"], "active");
+
+        // 5. ABI endpoints: get_abi, get_raw_abi, get_code_hash, get_raw_code_and_abi,
+        //    abi_json_to_bin & abi_bin_to_json round-trip
+        let abi_resp: Value = client
+            .post(format!("{base}/v1/chain/get_abi"))
+            .json(&json!({ "account_name": "eosio.token" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(abi_resp["abi"]["version"], "eosio::abi/1.1");
+
+        let j2b: Value = client
+            .post(format!("{base}/v1/chain/abi_json_to_bin"))
+            .json(&json!({
+                "code": "eosio.token",
+                "action": "transfer",
+                "args": { "from": "alice", "to": "bob", "quantity": "9.5000 TLOS", "memo": "hi" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let binargs = j2b["binargs"].as_str().unwrap();
+        let b2j: Value = client
+            .post(format!("{base}/v1/chain/abi_bin_to_json"))
+            .json(&json!({
+                "code": "eosio.token",
+                "action": "transfer",
+                "binargs": binargs
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(b2j["args"]["quantity"], "9.5000 TLOS");
+        assert_eq!(b2j["args"]["memo"], "hi");
+
+        // 6. get_table_rows (json=true decoded via rs_abieos, show_payer=true, json=false hex)
+        let tbl_json: Value = client
+            .post(format!("{base}/v1/chain/get_table_rows"))
+            .json(&json!({
+                "code": "eosio.token",
+                "scope": "alice",
+                "table": "accounts",
+                "json": true,
+                "show_payer": true,
+                "limit": 99_999
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tbl_json["rows"][0]["data"]["balance"], "42.0000 TLOS");
+        assert_eq!(tbl_json["rows"][0]["payer"], "alice");
+
+        // 7. get_currency_balance, get_currency_stats, get_producers, get_required_keys
+        let bal: Value = client
+            .post(format!("{base}/v1/chain/get_currency_balance"))
+            .json(&json!({ "code": "eosio.token", "account": "alice", "symbol": "TLOS" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bal, json!(["42.0000 TLOS"]));
+
+        let stats: Value = client
+            .post(format!("{base}/v1/chain/get_currency_stats"))
+            .json(&json!({ "code": "eosio.token", "symbol": "TLOS" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stats["TLOS"]["issuer"], "eosio");
+
+        let prods: Value = client
+            .post(format!("{base}/v1/chain/get_producers"))
+            .json(&json!({ "json": false, "limit": 10 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(prods["rows"][0], "deadbeef");
+
+        let pub_str = format_wire_public_key(&svc.sample_key).unwrap();
+        let req_keys: Value = client
+            .post(format!("{base}/v1/chain/get_required_keys"))
+            .json(&json!({
+                "transaction": {
+                    "expiration": "2026-01-01T00:00:00",
+                    "ref_block_num": 1,
+                    "ref_block_prefix": 2,
+                    "actions": [{
+                        "account": "eosio.token",
+                        "name": "transfer",
+                        "authorization": [{ "actor": "alice", "permission": "active" }],
+                        "data": { "from": "alice", "to": "bob", "quantity": "1.0000 TLOS", "memo": "" }
+                    }]
+                },
+                "available_keys": [pub_str]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(req_keys["required_keys"][0], pub_str);
+
+        // 8. push_transaction (202 Accepted) vs send_read_only_transaction (200 OK)
+        let push_resp = client
+            .post(format!("{base}/v1/chain/push_transaction"))
+            .json(&json!({
+                "signatures": [],
+                "transaction": {
+                    "expiration": "2026-01-01T00:00:00",
+                    "actions": [{
+                        "account": "eosio.token",
+                        "name": "transfer",
+                        "authorization": [{ "actor": "alice", "permission": "active" }],
+                        "data": { "from": "alice", "to": "bob", "quantity": "1.0000 TLOS", "memo": "" }
+                    }]
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(push_resp.status(), 202);
+        assert!(!svc.last_push_read_only.load(Ordering::SeqCst));
+
+        let ro_resp = client
+            .post(format!("{base}/v1/chain/send_read_only_transaction"))
+            .json(&json!({
+                "transaction": {
+                    "expiration": "2026-01-01T00:00:00",
+                    "actions": [{
+                        "account": "eosio.token",
+                        "name": "transfer",
+                        "authorization": [{ "actor": "alice", "permission": "active" }],
+                        "data": { "from": "alice", "to": "bob", "quantity": "1.0000 TLOS", "memo": "" }
+                    }]
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ro_resp.status(), 200);
+        assert!(svc.last_push_read_only.load(Ordering::SeqCst));
+
+        // 9. get_supported_apis omits create_snapshot when disabled; create_snapshot returns 403!
+        let apis: Value = client
+            .get(format!("{base}/v1/node/get_supported_apis"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let api_list = apis["apis"].as_array().unwrap();
+        assert!(!api_list.iter().any(|v| v == "/v1/producer/create_snapshot"));
+
+        let snap_denied = client
+            .post(format!("{base}/v1/producer/create_snapshot"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(snap_denied.status(), 403);
+        assert!(!svc.snapshot_called.load(Ordering::SeqCst));
+
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn enforces_413_400_408_201_snapshot_and_spring_error_results() {
+        // A. Oversized body -> 413 Payload Too Large & malformed JSON -> 400 Spring error_results
+        let svc = Arc::new(MockChainService::new());
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.max_body_bytes = 256;
+        cfg.enable_admin_snapshot_api = true;
+        let handle = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
+            .await
+            .unwrap();
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        let big = client
+            .post(format!("{base}/v1/chain/get_account"))
+            .body(vec![b'a'; 1024])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big.status(), 413);
+        let big_err: SpringErrorResponse = big.json().await.unwrap();
+        assert_eq!(big_err.code, 413);
+        assert_eq!(big_err.error.name, "invalid_http_request");
+
+        let bad_json = client
+            .post(format!("{base}/v1/chain/get_account"))
+            .body("{not valid json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_json.status(), 400);
+        let bad_err: SpringErrorResponse = bad_json.json().await.unwrap();
+        assert_eq!(bad_err.code, 400);
+        assert!(!bad_err.error.details.is_empty());
+
+        // Enabled create_snapshot -> 201 Created
+        let snap_ok = client
+            .post(format!("{base}/v1/producer/create_snapshot"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(snap_ok.status(), 201);
+        let snap_val: Value = snap_ok.json().await.unwrap();
+        assert_eq!(snap_val["version"], 8);
+        assert_eq!(snap_val["snapshot_name"], "snapshot-00000064.bin");
+        handle.wait_stopped().await.unwrap();
+
+        // B. Per-request deadline -> 408 Request Timeout
+        let mut slow_svc = MockChainService::new();
+        slow_svc.delay_get_info = Some(Duration::from_millis(250));
+        let mut slow_cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        slow_cfg.request_timeout = Duration::from_millis(60);
+        let slow_handle = HttpApiServer::bind(slow_cfg, Arc::new(slow_svc))
+            .await
+            .unwrap();
+        let slow_resp = client
+            .get(format!(
+                "http://{}/v1/chain/get_info",
+                slow_handle.local_addr()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(slow_resp.status(), 408);
+        let slow_err: SpringErrorResponse = slow_resp.json().await.unwrap();
+        assert_eq!(slow_err.code, 408);
+        assert_eq!(slow_err.error.name, "deadline_exception");
+        slow_handle.wait_stopped().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keep_alive_chunked_smuggling_431_404_405_options_and_raw_abi_cache() {
+        let svc = Arc::new(MockChainService::new());
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.max_header_bytes = 512;
+        cfg.max_body_bytes = 1024;
+        cfg.cors_origin = Some("https://example.org".into());
+        let handle = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
+            .await
+            .unwrap();
+        let addr = handle.local_addr();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Two sequential HTTP/1.1 Keep-Alive requests on ONE raw TCP socket (including chunked POST).
+        let mut raw = TcpStream::connect(addr).await.unwrap();
+        let req1 = "GET /v1/chain/get_info HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        raw.write_all(req1.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n1 = raw.read(&mut buf).await.unwrap();
+        let resp1 = std::str::from_utf8(&buf[..n1]).unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 200 OK\r\n"), "got: {resp1}");
+        assert!(resp1.contains("Connection: keep-alive"));
+        assert!(resp1.contains("Access-Control-Allow-Origin: https://example.org"));
+
+        let chunk_body = r#"{"account_name":"eosio.token"}"#;
+        let req2 = format!(
+            "POST /v1/chain/get_code_hash HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n\
+             {:x}\r\n{chunk_body}\r\n0\r\n\r\n",
+            chunk_body.len()
+        );
+        raw.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp2_bytes = Vec::new();
+        raw.read_to_end(&mut resp2_bytes).await.unwrap();
+        let resp2 = String::from_utf8(resp2_bytes).unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 200 OK\r\n"), "got: {resp2}");
+        assert!(resp2.contains("abababab"), "got: {resp2}");
+
+        // 2. Oversized chunked body -> 413 pre-allocation.
+        let mut s_chunk413 = TcpStream::connect(addr).await.unwrap();
+        let over_chunk = "POST /v1/chain/get_account HTTP/1.1\r\n\
+                          Host: localhost\r\n\
+                          Transfer-Encoding: chunked\r\n\r\n\
+                          800\r\n";
+        s_chunk413.write_all(over_chunk.as_bytes()).await.unwrap();
+        let mut out413 = Vec::new();
+        s_chunk413.read_to_end(&mut out413).await.unwrap();
+        let s413 = String::from_utf8(out413).unwrap();
+        assert!(
+            s413.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+            "got: {s413}"
+        );
+
+        // 3. Request smuggling (both Transfer-Encoding and Content-Length) -> 400.
+        let mut s_smug = TcpStream::connect(addr).await.unwrap();
+        s_smug
+            .write_all(
+                b"POST /v1/chain/get_account HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Content-Length: 2\r\n\
+                  Transfer-Encoding: chunked\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        let mut out_smug = Vec::new();
+        s_smug.read_to_end(&mut out_smug).await.unwrap();
+        assert!(
+            String::from_utf8(out_smug)
+                .unwrap()
+                .starts_with("HTTP/1.1 400 Bad Request\r\n")
+        );
+
+        // 4. Oversized headers (> 512 bytes) -> 431.
+        let mut s_hdr = TcpStream::connect(addr).await.unwrap();
+        let huge_hdr = format!(
+            "GET /v1/chain/get_info HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
+            "x".repeat(700)
+        );
+        s_hdr.write_all(huge_hdr.as_bytes()).await.unwrap();
+        let mut out_hdr = Vec::new();
+        s_hdr.read_to_end(&mut out_hdr).await.unwrap();
+        assert!(
+            String::from_utf8(out_hdr)
+                .unwrap()
+                .starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n")
+        );
+
+        // 5. OPTIONS preflight, 404 unknown route, 405 wrong method.
+        let opt = client
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{base}/v1/chain/get_info"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opt.status(), 204);
+        assert_eq!(
+            opt.headers().get("access-control-allow-origin").unwrap(),
+            "https://example.org"
+        );
+
+        let nf = client
+            .get(format!("{base}/v1/chain/nonexistent_endpoint"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(nf.status(), 404);
+        let nf_err: SpringErrorResponse = nf.json().await.unwrap();
+        assert_eq!(nf_err.code, 404);
+
+        let wrong_method = client
+            .get(format!("{base}/v1/chain/get_account"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_method.status(), 405);
+
+        // 6. get_raw_abi conditional hash caching + UnknownBlock/UnknownAccount Spring codes.
+        let raw_abi1: Value = client
+            .post(format!("{base}/v1/chain/get_raw_abi"))
+            .json(&json!({ "account_name": "eosio.token" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let abi_hash = raw_abi1["abi_hash"].as_str().unwrap().to_owned();
+        assert!(raw_abi1.get("abi").is_some());
+
+        let raw_abi2: Value = client
+            .post(format!("{base}/v1/chain/get_raw_abi"))
+            .json(&json!({ "account_name": "eosio.token", "abi_hash": abi_hash }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(raw_abi2.get("abi").is_none());
+
+        let unk_blk = client
+            .post(format!("{base}/v1/chain/get_block"))
+            .json(&json!({ "block_num_or_id": 999_999 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unk_blk.status(), 400);
+        let unk_blk_err: SpringErrorResponse = unk_blk.json().await.unwrap();
+        assert_eq!(unk_blk_err.error.code, 3_100_002);
+        assert_eq!(unk_blk_err.error.name, "unknown_block_exception");
+
+        let unk_acct = client
+            .post(format!("{base}/v1/chain/get_account"))
+            .json(&json!({ "account_name": "ghostacct" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unk_acct.status(), 400);
+        let unk_acct_err: SpringErrorResponse = unk_acct.json().await.unwrap();
+        assert_eq!(unk_acct_err.error.code, 3_060_002);
+        assert_eq!(unk_acct_err.error.name, "account_query_exception");
+
+        handle.wait_stopped().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn table_bound_key_parsers_and_concurrent_burst() {
+        // Verify secondary index bound parsing across all 5 Antelope index kinds.
+        assert_eq!(
+            parse_table_bound_key(&json!("alice"), TableIndexKind::Primary, "name", "dec").unwrap(),
+            TableBoundKey::U64(Name::from_str("alice").unwrap().as_u64())
+        );
+        assert_eq!(
+            parse_table_bound_key(
+                &json!("TLOS"),
+                TableIndexKind::Primary,
+                "symbol_code",
+                "dec"
+            )
+            .unwrap(),
+            TableBoundKey::U64(symbol_code_to_u64("TLOS").unwrap())
+        );
+        assert_eq!(
+            parse_table_bound_key(
+                &json!("12345678901234567890"),
+                TableIndexKind::SecondaryI128,
+                "i128",
+                "dec"
+            )
+            .unwrap(),
+            TableBoundKey::U128(12_345_678_901_234_567_890)
+        );
+        let hex256 = "01".repeat(32);
+        let k256 = parse_table_bound_key(
+            &json!(hex256),
+            TableIndexKind::SecondaryI256,
+            "sha256",
+            "hex",
+        )
+        .unwrap();
+        assert!(matches!(k256, TableBoundKey::Key256(_)));
+        assert_eq!(
+            parse_table_bound_key(
+                &json!("3.5"),
+                TableIndexKind::SecondaryFloat64,
+                "float64",
+                "dec"
+            )
+            .unwrap(),
+            TableBoundKey::Float64Bits(3.5f64.to_bits())
+        );
+        assert!(
+            parse_table_bound_key(
+                &json!("NaN"),
+                TableIndexKind::SecondaryFloat64,
+                "float64",
+                "dec"
+            )
+            .is_err()
+        );
+        let hex128 = format!("0x{}", "00".repeat(16));
+        assert_eq!(
+            parse_table_bound_key(
+                &json!(hex128),
+                TableIndexKind::SecondaryFloat128,
+                "float128",
+                "hex"
+            )
+            .unwrap(),
+            TableBoundKey::Float128Bits([0u8; 16])
+        );
+
+        // Concurrent 32-request burst verifying bounded concurrency + clean drain.
+        let svc = Arc::new(MockChainService::new());
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.max_concurrent_requests = 16;
+        cfg.request_timeout = Duration::from_secs(5);
+        let handle = HttpApiServer::bind(cfg, svc).await.unwrap();
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        let mut tasks = Vec::new();
+        for _ in 0..32 {
+            let c = client.clone();
+            let u = format!("{base}/v1/chain/get_info");
+            tasks.push(tokio::spawn(async move {
+                let r = c.get(u).send().await.unwrap();
+                assert_eq!(r.status(), 200);
+                let v: Value = r.json().await.unwrap();
+                assert_eq!(v["head_block_num"], 100);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(handle.in_flight_requests(), 0);
+
+        // Multi-megabyte (> 1 MiB default limit) POST reliably receives 413 Payload Too Large.
+        let big_2mib = client
+            .post(format!("{base}/v1/chain/get_account"))
+            .body(vec![b'z'; 2 * 1024 * 1024])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big_2mib.status(), 413);
+        let err_413: SpringErrorResponse = big_2mib.json().await.unwrap();
+        assert_eq!(err_413.code, 413);
+
+        handle.wait_stopped().await.unwrap();
+    }
+}

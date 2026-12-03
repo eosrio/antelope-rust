@@ -1,10 +1,17 @@
-//! Layer 5 library modules for `antelope-node` (Antelope P2P `net_plugin` client,
-//! streaming Spring v8 snapshot bootstrap, auxiliary HTTP RPC block client,
-//! Phase 1 Savanna finality light-client driver, and Phase 2 validating-node
-//! snapshot-forward replay CLI with Layer 4 SHiP & Layer 5 snapshot oracles).
+//! Layer 5 library modules for `antelope-node` (Antelope P2P `net_plugin` client & server,
+//! crash-safe block log & fork-DB store, streaming Spring v8 snapshot bootstrap, off-thread
+//! HTTP/1.1 `chain_api_plugin` server, RFC 6455 SHiP v1 WebSocket server, single-writer full
+//! node runtime, auxiliary HTTP RPC block client, Savanna light-client, replay CLI, and live
+//! tip shadowing harness).
 
+pub mod block_log;
 pub mod bootstrap;
+pub mod http_api;
 pub mod light_client;
+pub mod node_runtime;
 pub mod p2p;
+pub mod p2p_server;
 pub mod replay;
 pub mod rpc;
+pub mod shadow;
+pub mod ship_server;

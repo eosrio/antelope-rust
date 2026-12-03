@@ -10,6 +10,7 @@ pub mod exec;
 pub mod features;
 pub mod host_adapter;
 pub mod native;
+pub mod query;
 pub mod ship;
 pub mod state_adapter;
 pub mod trx;
@@ -34,6 +35,15 @@ pub use host_adapter::{
 pub use native::{
     NativeActionCtx, NativeDispatchOutcome, WasmValidatorFn, dispatch_native_action,
     dispatch_native_action_for_spec, validate_authority,
+};
+pub use query::{
+    AccountPermissionInfo, AccountQueryInfo, AccountResourceLimit, Asset, ChainInfoSnapshot,
+    CurrencyStats, DEFAULT_TABLE_ROWS_LIMIT, MAX_PRODUCERS_LIMIT, MAX_TABLE_ROWS_LIMIT,
+    ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi, RawTableRow, TableBoundKey,
+    TableIndexKind, TableRowsRawResult, TableRowsRequest, get_abi_bytes, get_account_info,
+    get_code_hash, get_currency_balance, get_currency_stats, get_producers_raw,
+    get_raw_code_and_abi, get_required_keys, get_table_rows_raw, parse_index_position,
+    symbol_code_to_u64,
 };
 pub use ship::{
     BlockFinalityData, SHIP_TABLE_ORDER, ShipBlockDeltas, ShipRowDelta, ShipTableDelta,

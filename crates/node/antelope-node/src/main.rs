@@ -4,6 +4,7 @@
 //! provided strictly via CLI flags (or environment variables); zero environment-specific
 //! paths, hostnames, or IP addresses are compiled into the binary.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -11,8 +12,11 @@ use std::time::Duration;
 use antelope_chain::{ExecutionTier, ProtocolFeature};
 use antelope_finality::QuorumThresholds;
 use antelope_node::light_client::{self, LightClientConfig, LightClientRunOptions};
+use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig};
 use antelope_node::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
 use antelope_node::replay::{self, ReplayBackendKind, ReplayConfig, ReplaySource};
+use antelope_node::shadow::{self, ShadowConfig, ShadowTableCheck};
+use antelope_node::ship_server::DEFAULT_SHIP_ARCHIVE_CAPACITY;
 use antelope_primitives::{ChainSpec, Checksum256};
 use antelope_snapshot::SnapshotVersion;
 use anyhow::{Context, Result, bail};
@@ -36,6 +40,10 @@ pub enum Commands {
     LightClient(LightClientArgs),
     /// Run the Phase 2 validating-node snapshot-forward replay with Layer 4 SHiP & Layer 5 snapshot oracles.
     Replay(ReplayArgs),
+    /// Run a full validating node serving Antelope P2P, off-thread HTTP Chain API, SHiP v1 WebSocket, and atomic snapshots.
+    Run(RunNodeArgs),
+    /// Follow a live public Savanna chain over P2P and cross-check live outputs & state against a reference nodeos RPC.
+    Shadow(ShadowArgs),
 }
 
 /// CLI selector for finalized storage backend in `antelope-node replay`.
@@ -163,6 +171,206 @@ pub struct ReplayArgs {
     pub verify_ship_deltas: Option<PathBuf>,
 
     /// Optional output path for the structured machine-readable JSON replay report.
+    #[arg(long, value_name = "PATH")]
+    pub json_report: Option<PathBuf>,
+
+    /// Per-socket / HTTP request timeout in seconds.
+    #[arg(long, default_value_t = 15)]
+    pub timeout_secs: u64,
+
+    /// Maximum accepted incoming P2P frame size in bytes (`SB-06`).
+    #[arg(long, default_value_t = DEFAULT_MAX_FRAME_BYTES)]
+    pub max_frame_bytes: usize,
+
+    /// Maximum consecutive blocks requested per P2P `sync_request_message` batch.
+    #[arg(long, default_value_t = DEFAULT_SYNC_BATCH_SIZE)]
+    pub sync_batch_size: u32,
+
+    /// Enable WASM contract console output capture (`prints*`).
+    #[arg(long, default_value_t = false)]
+    pub contracts_console: bool,
+}
+
+/// CLI arguments for `antelope-node run`.
+#[derive(Debug, Args)]
+pub struct RunNodeArgs {
+    /// Path to a public chain specification TOML file (e.g. `specs/telos-testnet.toml`).
+    #[arg(long, alias = "chain-spec", value_name = "PATH")]
+    pub spec: PathBuf,
+
+    /// Optional hex chain ID override.
+    #[arg(long, value_name = "HEX")]
+    pub chain_id: Option<String>,
+
+    /// Spring v8 portable snapshot local path (`.bin`, `.bin.gz`, `.bin.zst`) or public `https://` URL.
+    #[arg(long, value_name = "PATH_OR_URL")]
+    pub snapshot: String,
+
+    /// Optional expected SHA-256 hex digest pinning `--snapshot`.
+    #[arg(long, value_name = "HEX")]
+    pub snapshot_sha256: Option<String>,
+
+    /// Explicitly allow plain `http://` URLs for `--snapshot`.
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_http: bool,
+
+    /// Finalized state store backend (`mem`, `redb`, or `mdbx`).
+    #[arg(long, value_enum, default_value_t = ReplayBackendArg::Mdbx)]
+    pub backend: ReplayBackendArg,
+
+    /// Root directory for node data (`blocks/`, `fork_db.dat`, default state & snapshots).
+    #[arg(long, value_name = "DIR", default_value = "node-data")]
+    pub data_dir: PathBuf,
+
+    /// Optional explicit path to `.redb` database file (defaults to `<data-dir>/state.redb`).
+    #[arg(long, value_name = "PATH")]
+    pub redb_path: Option<PathBuf>,
+
+    /// Optional explicit path to `libmdbx` directory (defaults to `<data-dir>/state-mdbx`).
+    #[arg(long, value_name = "DIR")]
+    pub mdbx_path: Option<PathBuf>,
+
+    /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, or `lockstep`).
+    #[arg(long, value_enum, default_value_t = ReplayEngineArg::Winch)]
+    pub engine: ReplayEngineArg,
+
+    /// Optional local TCP address for inbound Antelope P2P server (e.g. `0.0.0.0:9876`).
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub p2p_listen: Option<SocketAddr>,
+
+    /// Outbound Antelope P2P peers (`HOST:PORT`) to sync and follow (repeatable).
+    #[arg(long = "p2p-peer", value_name = "HOST:PORT")]
+    pub p2p_peers: Vec<String>,
+
+    /// Optional local TCP address for off-thread HTTP/1.1 Chain API server (e.g. `127.0.0.1:8888`).
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub http_listen: Option<SocketAddr>,
+
+    /// Optional local TCP address for pure-Rust RFC 6455 SHiP v1 WebSocket server (e.g. `127.0.0.1:8080`).
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub ship_listen: Option<SocketAddr>,
+
+    /// Serve Savanna `finality_data` on SHiP v1 `get_blocks_request_v1` (`--finality-data-history`).
+    #[arg(long, default_value_t = true)]
+    pub finality_data_history: bool,
+
+    /// Maximum recent blocks retained in memory by the SHiP archive ring.
+    #[arg(long, default_value_t = DEFAULT_SHIP_ARCHIVE_CAPACITY)]
+    pub ship_retain_blocks: usize,
+
+    /// Directory for periodic and on-demand atomic v8 snapshot exports.
+    #[arg(long, value_name = "DIR")]
+    pub snapshot_dir: Option<PathBuf>,
+
+    /// Automatically export an atomic Spring v8 snapshot every N applied blocks.
+    #[arg(long, value_name = "N")]
+    pub snapshot_interval_blocks: Option<u64>,
+
+    /// Explicitly enable `POST /v1/producer/create_snapshot` over HTTP (disabled by default).
+    #[arg(long, default_value_t = false)]
+    pub enable_admin_snapshot_api: bool,
+
+    /// Per-socket I/O timeout in seconds.
+    #[arg(long, default_value_t = 15)]
+    pub timeout_secs: u64,
+
+    /// Maximum accepted incoming P2P frame size in bytes (`SB-06`).
+    #[arg(long, default_value_t = DEFAULT_MAX_FRAME_BYTES)]
+    pub max_frame_bytes: usize,
+
+    /// Maximum consecutive blocks requested per P2P `sync_request_message` batch.
+    #[arg(long, default_value_t = DEFAULT_SYNC_BATCH_SIZE)]
+    pub sync_batch_size: u32,
+
+    /// Enable WASM contract console output capture (`prints*`).
+    #[arg(long, default_value_t = false)]
+    pub contracts_console: bool,
+}
+
+/// CLI arguments for `antelope-node shadow`.
+#[derive(Debug, Args)]
+pub struct ShadowArgs {
+    /// Path to a public chain specification TOML file (e.g. `specs/telos-testnet.toml`).
+    #[arg(long, alias = "chain-spec", value_name = "PATH")]
+    pub spec: PathBuf,
+
+    /// Optional hex chain ID override.
+    #[arg(long, value_name = "HEX")]
+    pub chain_id: Option<String>,
+
+    /// Spring v8 portable snapshot local path (`.bin`, `.bin.gz`, `.bin.zst`) or public `https://` URL.
+    #[arg(long, value_name = "PATH_OR_URL")]
+    pub snapshot: String,
+
+    /// Optional expected SHA-256 hex digest pinning `--snapshot`.
+    #[arg(long, value_name = "HEX")]
+    pub snapshot_sha256: Option<String>,
+
+    /// Explicitly allow plain `http://` URLs for `--snapshot`.
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_http: bool,
+
+    /// Finalized state store backend (`mem`, `redb`, or `mdbx`).
+    #[arg(long, value_enum, default_value_t = ReplayBackendArg::Mem)]
+    pub backend: ReplayBackendArg,
+
+    /// Path to persistent `.redb` database file (required when `--backend redb`).
+    #[arg(long, value_name = "PATH")]
+    pub redb_path: Option<PathBuf>,
+
+    /// Path to persistent `libmdbx` database directory (required when `--backend mdbx`).
+    #[arg(long, value_name = "DIR")]
+    pub mdbx_path: Option<PathBuf>,
+
+    /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, or `lockstep`).
+    #[arg(long, value_enum, default_value_t = ReplayEngineArg::Wasmi)]
+    pub engine: ReplayEngineArg,
+
+    /// Public Antelope P2P peer endpoint (`HOST:PORT`) streaming live/catch-up blocks.
+    #[arg(long, value_name = "HOST:PORT")]
+    pub p2p_peer: String,
+
+    /// Reference public `nodeos` HTTP/HTTPS API endpoint (`https://...`) for live cross-checking.
+    #[arg(long, value_name = "URL")]
+    pub reference_rpc: String,
+
+    /// Optional maximum number of consecutive blocks to validate before exiting.
+    #[arg(long, value_name = "N")]
+    pub max_blocks: Option<u64>,
+
+    /// Optional inclusive target end block height.
+    #[arg(long, value_name = "HEIGHT")]
+    pub end_block: Option<u32>,
+
+    /// Cross-check cadence against `--reference-rpc` in blocks (always checks final block).
+    #[arg(long, default_value_t = 50, value_name = "N")]
+    pub check_every: u64,
+
+    /// Accounts cross-checked via `/v1/chain/get_account` and `/v1/chain/get_currency_balance` (repeatable).
+    #[arg(long = "check-account", value_name = "ACCOUNT")]
+    pub check_accounts: Vec<String>,
+
+    /// Token contract account for `get_currency_balance` checks.
+    #[arg(long, default_value = "eosio.token", value_name = "ACCOUNT")]
+    pub currency_code: String,
+
+    /// Optional symbol filter for `get_currency_balance` (e.g. `TLOS`).
+    #[arg(long, value_name = "SYMBOL")]
+    pub currency_symbol: Option<String>,
+
+    /// Tables cross-checked via `get_table_rows` (`json: false`), formatted `CODE:SCOPE:TABLE[:LIMIT]` (repeatable).
+    #[arg(long = "check-table", value_name = "CODE:SCOPE:TABLE[:LIMIT]")]
+    pub check_tables: Vec<String>,
+
+    /// Skip live-head account/balance/table checks while catching up behind `--reference-rpc` (block checks still run strictly).
+    #[arg(long, default_value_t = false)]
+    pub allow_lagged_state_skip: bool,
+
+    /// Optional output path to atomically export a post-shadow 25-section Spring v8 snapshot.
+    #[arg(long, value_name = "PATH")]
+    pub export_snapshot: Option<PathBuf>,
+
+    /// Optional output path for the structured machine-readable JSON shadow report.
     #[arg(long, value_name = "PATH")]
     pub json_report: Option<PathBuf>,
 
@@ -440,12 +648,155 @@ async fn run_replay_cmd(args: ReplayArgs) -> Result<()> {
     Ok(())
 }
 
+fn parse_shadow_table_spec(raw: &str) -> Result<ShadowTableCheck> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        bail!("invalid --check-table '{raw}': expected CODE:SCOPE:TABLE or CODE:SCOPE:TABLE:LIMIT");
+    }
+    let limit = if parts.len() == 4 {
+        parts[3]
+            .parse::<u32>()
+            .with_context(|| format!("invalid limit in --check-table '{raw}'"))?
+    } else {
+        10
+    };
+    Ok(ShadowTableCheck {
+        code: parts[0].to_owned(),
+        scope: parts[1].to_owned(),
+        table: parts[2].to_owned(),
+        limit,
+    })
+}
+
+async fn run_shadow_cmd(args: ShadowArgs) -> Result<()> {
+    let spec = ChainSpec::from_toml_file(&args.spec)
+        .with_context(|| format!("failed to load chain spec from {}", args.spec.display()))?;
+    let allow_chain_id_override = args.chain_id.is_some();
+    let chain_id = match &args.chain_id {
+        Some(hex_id) => Checksum256::from_str(hex_id)
+            .with_context(|| format!("invalid --chain-id hex '{hex_id}'"))?,
+        None => spec.network.chain_id,
+    };
+    let snapshot_sha256 = match &args.snapshot_sha256 {
+        Some(hex_sha) => Some(
+            Checksum256::from_str(hex_sha)
+                .with_context(|| format!("invalid --snapshot-sha256 hex '{hex_sha}'"))?,
+        ),
+        None => None,
+    };
+    let check_accounts = if args.check_accounts.is_empty() {
+        vec!["eosio.token".to_owned()]
+    } else {
+        args.check_accounts
+    };
+    let mut check_tables = Vec::with_capacity(args.check_tables.len());
+    for raw in &args.check_tables {
+        check_tables.push(parse_shadow_table_spec(raw)?);
+    }
+    if check_tables.is_empty() {
+        check_tables.push(ShadowTableCheck {
+            code: "eosio.token".to_owned(),
+            scope: "eosio.token".to_owned(),
+            table: "accounts".to_owned(),
+            limit: 10,
+        });
+    }
+
+    let cfg = ShadowConfig {
+        spec,
+        chain_id,
+        allow_chain_id_override,
+        snapshot: args.snapshot,
+        snapshot_sha256,
+        allow_insecure_http: args.allow_insecure_http,
+        backend: args.backend.into(),
+        redb_path: args.redb_path,
+        mdbx_path: args.mdbx_path,
+        engine: args.engine.into(),
+        p2p_peer: args.p2p_peer,
+        reference_rpc: args.reference_rpc,
+        max_blocks: args.max_blocks,
+        end_block: args.end_block,
+        check_every_n_blocks: args.check_every.max(1),
+        check_accounts,
+        check_currency_code: args.currency_code,
+        check_currency_symbol: args.currency_symbol,
+        check_tables,
+        require_tip_state_match: !args.allow_lagged_state_skip,
+        export_snapshot: args.export_snapshot,
+        json_report: args.json_report,
+        timeout: Duration::from_secs(args.timeout_secs),
+        max_frame_bytes: args.max_frame_bytes,
+        sync_batch_size: args.sync_batch_size,
+        max_rpc_response_bytes: None,
+        contracts_console: args.contracts_console,
+    };
+
+    let _report = shadow::run_shadow(cfg).await?;
+    Ok(())
+}
+
+async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
+    let spec = ChainSpec::from_toml_file(&args.spec)
+        .with_context(|| format!("failed to load chain spec from {}", args.spec.display()))?;
+    let allow_chain_id_override = args.chain_id.is_some();
+    let chain_id = match &args.chain_id {
+        Some(hex_id) => Checksum256::from_str(hex_id)
+            .with_context(|| format!("invalid --chain-id hex '{hex_id}'"))?,
+        None => spec.network.chain_id,
+    };
+    let snapshot_sha256 = match &args.snapshot_sha256 {
+        Some(hex_sha) => Some(
+            Checksum256::from_str(hex_sha)
+                .with_context(|| format!("invalid --snapshot-sha256 hex '{hex_sha}'"))?,
+        ),
+        None => None,
+    };
+
+    let cfg = NodeRuntimeConfig {
+        spec,
+        chain_id,
+        allow_chain_id_override,
+        snapshot: args.snapshot,
+        snapshot_sha256,
+        allow_insecure_http: args.allow_insecure_http,
+        backend: args.backend.into(),
+        data_dir: args.data_dir,
+        redb_path: args.redb_path,
+        mdbx_path: args.mdbx_path,
+        engine: args.engine.into(),
+        p2p_listen: args.p2p_listen,
+        p2p_peers: args.p2p_peers,
+        http_listen: args.http_listen,
+        ship_listen: args.ship_listen,
+        finality_data_history: args.finality_data_history,
+        ship_retain_blocks: args.ship_retain_blocks,
+        snapshot_dir: args.snapshot_dir,
+        snapshot_interval_blocks: args.snapshot_interval_blocks,
+        enable_admin_snapshot_api: args.enable_admin_snapshot_api,
+        io_timeout: Duration::from_secs(args.timeout_secs),
+        max_frame_bytes: args.max_frame_bytes,
+        sync_batch_size: args.sync_batch_size,
+        contracts_console: args.contracts_console,
+    };
+
+    let handle = NodeRuntime::start(cfg).await?;
+    tokio::signal::ctrl_c()
+        .await
+        .context("failed awaiting Ctrl-C shutdown signal")?;
+    println!("antelope-node run: received shutdown signal, flushing state and stopping...");
+    handle.wait_stopped().await?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Commands::LightClient(args)) => run_light_client(args).await,
         Some(Commands::Replay(args)) => run_replay_cmd(args).await,
+        Some(Commands::Run(args)) => run_full_node_cmd(args).await,
+        Some(Commands::Shadow(args)) => run_shadow_cmd(args).await,
         None => run_scaffold(cli),
     }
 }
@@ -647,6 +998,101 @@ mod tests {
                 validate_only: true,
             };
             run_scaffold(cli).expect("spec should validate cleanly");
+        }
+    }
+
+    #[test]
+    fn parses_run_and_shadow_subcommand_flags() {
+        let run_cli = Cli::try_parse_from([
+            "antelope-node",
+            "run",
+            "--spec",
+            "specs/telos-testnet.toml",
+            "--snapshot",
+            "snap.bin.zst",
+            "--backend",
+            "mdbx",
+            "--engine",
+            "winch",
+            "--data-dir",
+            "node-dir",
+            "--p2p-listen",
+            "127.0.0.1:9876",
+            "--p2p-peer",
+            "peer.example.org:9876",
+            "--http-listen",
+            "127.0.0.1:8888",
+            "--ship-listen",
+            "127.0.0.1:8080",
+            "--snapshot-dir",
+            "snaps",
+            "--snapshot-interval-blocks",
+            "500",
+        ])
+        .expect("valid run flags");
+        match run_cli.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.backend, ReplayBackendArg::Mdbx);
+                assert_eq!(args.engine, ReplayEngineArg::Winch);
+                assert_eq!(args.p2p_listen, Some("127.0.0.1:9876".parse().unwrap()));
+                assert_eq!(args.p2p_peers, vec!["peer.example.org:9876"]);
+                assert_eq!(args.http_listen, Some("127.0.0.1:8888".parse().unwrap()));
+                assert_eq!(args.ship_listen, Some("127.0.0.1:8080".parse().unwrap()));
+                assert_eq!(args.snapshot_dir, Some(PathBuf::from("snaps")));
+                assert_eq!(args.snapshot_interval_blocks, Some(500));
+                assert!(!args.enable_admin_snapshot_api);
+            }
+            _ => panic!("expected Run subcommand"),
+        }
+
+        let shadow_cli = Cli::try_parse_from([
+            "antelope-node",
+            "shadow",
+            "--spec",
+            "specs/telos-testnet.toml",
+            "--snapshot",
+            "snap.bin.zst",
+            "--backend",
+            "mdbx",
+            "--mdbx-path",
+            "mdbx-dir",
+            "--engine",
+            "winch",
+            "--p2p-peer",
+            "peer.example.org:9876",
+            "--reference-rpc",
+            "https://rpc.example.org",
+            "--max-blocks",
+            "550",
+            "--check-every",
+            "50",
+            "--check-account",
+            "eosio.token",
+            "--check-table",
+            "eosio.token:eosio.token:accounts:10",
+            "--export-snapshot",
+            "post.bin",
+            "--json-report",
+            "shadow.json",
+        ])
+        .expect("valid shadow flags");
+        match shadow_cli.command {
+            Some(Commands::Shadow(args)) => {
+                assert_eq!(args.backend, ReplayBackendArg::Mdbx);
+                assert_eq!(args.engine, ReplayEngineArg::Winch);
+                assert_eq!(args.p2p_peer, "peer.example.org:9876");
+                assert_eq!(args.reference_rpc, "https://rpc.example.org");
+                assert_eq!(args.max_blocks, Some(550));
+                assert_eq!(args.check_every, 50);
+                assert_eq!(args.check_accounts, vec!["eosio.token"]);
+                assert_eq!(
+                    args.check_tables,
+                    vec!["eosio.token:eosio.token:accounts:10"]
+                );
+                assert_eq!(args.export_snapshot, Some(PathBuf::from("post.bin")));
+                assert_eq!(args.json_report, Some(PathBuf::from("shadow.json")));
+            }
+            _ => panic!("expected Shadow subcommand"),
         }
     }
 }

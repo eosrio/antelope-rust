@@ -32,12 +32,21 @@ use antelope_wasm_wasmtime::{LockstepEngine, WasmtimeEngine, WasmtimePreparedMod
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{
-    AuthCheckConfig, check_actions_authorization, recover_transaction_keys_for_spec,
+    AuthCheckConfig, EOSIO_ACCOUNT, check_actions_authorization, recover_transaction_keys_for_spec,
 };
 use crate::controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
 use crate::features::{FeatureSet, ProtocolFeature};
 use crate::host_adapter::{ApplyActionParams, ApplyHostBackend, state_wasm_config_to_frontend};
 use crate::native::{NativeActionCtx, dispatch_native_action_for_spec};
+use crate::query::{
+    AccountQueryInfo, Asset, ChainInfoSnapshot, CurrencyStats, ProducersQueryRequest,
+    ProducersQueryResult, RawCodeAndAbi, TableRowsRawResult, TableRowsRequest,
+    get_abi_bytes as query_abi_bytes, get_account_info as query_account_info,
+    get_code_hash as query_code_hash, get_currency_balance as query_currency_balance,
+    get_currency_stats as query_currency_stats, get_producers_raw as query_producers_raw,
+    get_raw_code_and_abi as query_raw_code_and_abi, get_required_keys as query_required_keys,
+    get_table_rows_raw as query_table_rows_raw,
+};
 use crate::ship::{BlockFinalityData, ShipBlockDeltas, build_ship_block_deltas_ordered};
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
@@ -564,6 +573,330 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         &self.valid_state
     }
 
+    /// Returns a typed [`ChainInfoSnapshot`] for off-thread `/v1/chain/get_info` serialization.
+    pub fn chain_info_snapshot(
+        &self,
+        earliest_available_block_num: u32,
+    ) -> Result<ChainInfoSnapshot, ChainError> {
+        let head_slot = self.header_state.timestamp();
+        let head_block_time_us = self
+            .spec
+            .timing
+            .slot_to_timestamp_us(head_slot)
+            .unwrap_or(0);
+        let lib_num = self.header_state.last_final_block_num();
+        let (lib_id, lib_time_us) = match self.header_state.core().get_block_reference(lib_num) {
+            Ok(r) => (
+                r.block_id,
+                self.spec.timing.slot_to_timestamp_us(r.timestamp).ok(),
+            ),
+            Err(_) => {
+                let id = self
+                    .state
+                    .get_block_summary((lib_num & 0xffff) as u16)?
+                    .map(|s| Checksum256::from_bytes(s.block_id))
+                    .unwrap_or(self.header_state.block_id());
+                let ts = self
+                    .spec
+                    .timing
+                    .slot_to_timestamp_us(self.header_state.core().last_final_block_timestamp())
+                    .ok();
+                (id, ts)
+            }
+        };
+        let cfg = load_chain_config(&self.state)?;
+        let rls = self.state.get_resource_limits_state()?;
+        let (virtual_cpu, virtual_net, total_cpu_w, total_net_w) = match rls {
+            Some(s) => (
+                s.virtual_cpu_limit,
+                s.virtual_net_limit,
+                s.total_cpu_weight,
+                s.total_net_weight,
+            ),
+            None => (
+                u64::from(cfg.max_block_cpu_usage),
+                cfg.max_block_net_usage,
+                0,
+                0,
+            ),
+        };
+        Ok(ChainInfoSnapshot {
+            chain_id: self.chain_id,
+            head_block_num: self.header_state.block_num(),
+            head_block_id: self.header_state.block_id(),
+            head_block_slot: head_slot,
+            head_block_time_us,
+            head_block_producer: self.header_state.header().producer,
+            last_irreversible_block_num: lib_num,
+            last_irreversible_block_id: lib_id,
+            last_irreversible_block_time_us: lib_time_us,
+            fork_db_head_block_num: self.header_state.block_num(),
+            fork_db_head_block_id: self.header_state.block_id(),
+            earliest_available_block_num,
+            virtual_block_cpu_limit: virtual_cpu,
+            virtual_block_net_limit: virtual_net,
+            block_cpu_limit: u64::from(cfg.max_block_cpu_usage),
+            block_net_limit: cfg.max_block_net_usage,
+            total_cpu_weight: total_cpu_w,
+            total_net_weight: total_net_w,
+        })
+    }
+
+    /// Reads complete typed account state for `account` at the current controller head.
+    pub fn get_account_info(&self, account: Name) -> Result<Option<AccountQueryInfo>, ChainError> {
+        let head_slot = self.header_state.timestamp();
+        let head_time_us = self
+            .spec
+            .timing
+            .slot_to_timestamp_us(head_slot)
+            .unwrap_or(0);
+        query_account_info(
+            &self.state,
+            account,
+            self.header_state.block_num(),
+            head_slot,
+            head_time_us,
+            self.spec.timing,
+        )
+    }
+
+    /// Reads raw ABI bytes for `account`.
+    pub fn get_abi_bytes(&self, account: Name) -> Result<Option<Vec<u8>>, ChainError> {
+        query_abi_bytes(&self.state, account)
+    }
+
+    /// Reads deployed contract `code_hash` for `account`.
+    pub fn get_code_hash(&self, account: Name) -> Result<Option<Checksum256>, ChainError> {
+        query_code_hash(&self.state, account)
+    }
+
+    /// Reads raw deployed WASM bytecode and raw binary ABI bytes for `account`.
+    pub fn get_raw_code_and_abi(&self, account: Name) -> Result<Option<RawCodeAndAbi>, ChainError> {
+        query_raw_code_and_abi(&self.state, account)
+    }
+
+    /// Queries raw contract table rows across primary or secondary indexes (bounded by `MAX_TABLE_ROWS_LIMIT`).
+    pub fn get_table_rows_raw(
+        &self,
+        req: &TableRowsRequest,
+    ) -> Result<TableRowsRawResult, ChainError> {
+        query_table_rows_raw(&self.state, req)
+    }
+
+    /// Queries token balances for `(code, account)` with optional case-insensitive symbol filter.
+    pub fn get_currency_balance(
+        &self,
+        code: Name,
+        account: Name,
+        symbol_filter: Option<&str>,
+    ) -> Result<Vec<Asset>, ChainError> {
+        query_currency_balance(&self.state, code, account, symbol_filter)
+    }
+
+    /// Queries token statistics for `(code, symbol)`.
+    pub fn get_currency_stats(
+        &self,
+        code: Name,
+        symbol: &str,
+    ) -> Result<BTreeMap<String, CurrencyStats>, ChainError> {
+        query_currency_stats(&self.state, code, symbol)
+    }
+
+    /// Queries raw `eosio::producers` rows ordered by secondary `float64` vote weight.
+    pub fn get_producers_raw(
+        &self,
+        req: &ProducersQueryRequest,
+    ) -> Result<ProducersQueryResult, ChainError> {
+        query_producers_raw(&self.state, req)
+    }
+
+    /// Computes the required subset of `available_keys` needed to authorize `trx`.
+    pub fn get_required_keys(
+        &self,
+        trx: &Transaction,
+        available_keys: &[antelope_primitives::WirePublicKey],
+    ) -> Result<Vec<antelope_primitives::WirePublicKey>, ChainError> {
+        query_required_keys(
+            &self.state,
+            &self.features,
+            trx,
+            available_keys,
+            self.header_state.block_num(),
+        )
+    }
+
+    /// Executes a [`PackedTransaction`] speculatively against the current head state inside a
+    /// nested RAII undo session with **`is_speculative_block = true`** (enabling Spring's
+    /// speculative `mod_exp` guards and read-only enforcement).
+    ///
+    /// - When `read_only == true`: skips signature/authorization verification and unconditionally
+    ///   rolls back the undo session so **zero** state mutations can ever escape.
+    /// - When `read_only == false`: runs full expiration, TaPoS, deduplication, signature recovery,
+    ///   authorization, resource limit, and WASM execution checks before rolling back the
+    ///   speculative session so canonical head state remains cleanly aligned for subsequent blocks.
+    pub fn push_transaction_speculative(
+        &mut self,
+        packed_trx: &PackedTransaction,
+        read_only: bool,
+    ) -> Result<TransactionTrace, ChainError> {
+        let block_num = self.header_state.block_num().saturating_add(1);
+        let pending_slot = BlockSlot::new(self.header_state.timestamp().as_u32().saturating_add(1));
+        let pending_block_time_us = self
+            .spec
+            .timing
+            .slot_to_timestamp_us(pending_slot)
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("slot_to_timestamp_us conversion failed: {e}"),
+            })?;
+
+        let active_producers = self
+            .header_state
+            .active_proposer_policy()
+            .proposer_schedule
+            .producers
+            .clone();
+        let last_proposed_producers = self
+            .header_state
+            .last_proposed_proposer_policy()
+            .proposer_schedule
+            .producers
+            .clone();
+        let next_proposer_version = self
+            .header_state
+            .last_proposed_proposer_policy()
+            .proposer_schedule
+            .version
+            .saturating_add(1);
+
+        let exec_env = BlockExecEnv {
+            spec: &self.spec,
+            timing: self.spec.timing,
+            features: &self.features,
+            active_producers: &active_producers,
+            last_proposed_producers: &last_proposed_producers,
+            next_proposer_version,
+            block_num,
+            pending_slot,
+            pending_block_time_us,
+            contracts_console: self.contracts_console,
+            deadline_us: self.validation_deadline_us,
+            is_speculative_block: true,
+        };
+
+        // Open an isolated Level-1 RAII `BlockSession`; dropping it without `commit_block`
+        // unconditionally rolls back every mutation in reverse order on both `Ok` and `Err`.
+        let mut blk = self.state.open_block_session()?;
+        let mut tx_session = blk.begin_transaction()?;
+
+        let trx = packed_trx
+            .unpack_transaction()
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("failed unpacking packed_transaction: {e}"),
+            })?;
+        let context_free_data =
+            packed_trx
+                .unpack_context_free_data()
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("failed unpacking packed_context_free_data: {e}"),
+                })?;
+        let trx_id = trx.id().map_err(|e| ChainError::ValidationFailed {
+            block_num,
+            reason: format!("failed computing transaction id: {e}"),
+        })?;
+
+        if !trx.transaction_extensions.is_empty() {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!("disallowed transaction extensions on {trx_id}"),
+            });
+        }
+
+        let cfg = load_chain_config(&tx_session)?;
+        let initial_net_usage = if read_only {
+            validate_referenced_accounts(&tx_session, &trx, true, block_num)?;
+            0
+        } else {
+            if self
+                .features
+                .is_activated(ProtocolFeature::DisableDeferredTrxsStage1)
+                && trx.header.delay_sec.0 != 0
+            {
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "delayed transaction {trx_id} disallowed after DISABLE_DEFERRED_TRXS_STAGE_1"
+                    ),
+                });
+            }
+            validate_transaction_expiration(
+                &trx,
+                pending_block_time_us,
+                cfg.max_transaction_lifetime,
+                block_num,
+            )?;
+            validate_transaction_tapos(&tx_session, &trx, block_num)?;
+            record_input_transaction(&mut tx_session, &trx_id, trx.header.expiration, block_num)?;
+            validate_referenced_accounts(&tx_session, &trx, false, block_num)?;
+
+            let recovered_keys = recover_transaction_keys_for_spec(
+                &trx,
+                &packed_trx.signatures,
+                &self.chain_id,
+                &context_free_data,
+                false,
+                &self.spec,
+                block_num,
+            )?;
+            let auth_cfg = AuthCheckConfig {
+                max_authority_depth: cfg.max_authority_depth,
+                max_transaction_delay_sec: cfg.max_transaction_delay,
+                provided_delay_us: i64::from(trx.header.delay_sec.0).saturating_mul(1_000_000),
+                allow_unused_keys: false,
+                fix_linkauth_restriction_activated: self
+                    .features
+                    .is_activated(ProtocolFeature::FixLinkauthRestriction),
+                block_num,
+            };
+            let lookup = StatePermissionLookup(&tx_session);
+            check_actions_authorization(
+                &lookup,
+                &trx.actions,
+                &recovered_keys,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &auth_cfg,
+            )?;
+
+            let net_cfg = NetBillingConfig {
+                base_per_transaction_net_usage: cfg.base_per_transaction_net_usage,
+                context_free_discount_net_usage_num: cfg.context_free_discount_net_usage_num,
+                context_free_discount_net_usage_den: cfg.context_free_discount_net_usage_den,
+            };
+            calculate_initial_net_usage(packed_trx, &trx, &net_cfg, block_num)?
+        };
+
+        let (trace, _digests) = execute_transaction_body(
+            &mut tx_session,
+            &mut self.wasm_cache,
+            &exec_env,
+            &trx,
+            &context_free_data,
+            false,
+            false,
+            read_only,
+            initial_net_usage,
+            None,
+        )?;
+
+        // Explicitly roll back transaction & speculative block session so zero mutations escape.
+        tx_session.undo()?;
+        drop(blk);
+        Ok(trace)
+    }
+
     /// Encodes the current head `(SavannaBlockHeaderState, SavannaValidState)` into exact
     /// Spring v8 `eosio::chain::block_state` (`snapshot_block_state_data_v8`) wire bytes.
     pub fn encode_v8_block_state_bytes(&self) -> Result<Vec<u8>, ChainError> {
@@ -776,6 +1109,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             pending_block_time_us,
             contracts_console: self.contracts_console,
             deadline_us: self.validation_deadline_us,
+            is_speculative_block: false,
         };
 
         // 5. Execute implicit `eosio::onblock` (`controller.cpp:3365-3402`).
@@ -1072,6 +1406,7 @@ struct BlockExecEnv<'a> {
     pending_block_time_us: i64,
     contracts_console: bool,
     deadline_us: u64,
+    is_speculative_block: bool,
 }
 
 fn load_chain_config<B: FinalizedBackend>(
@@ -1315,8 +1650,10 @@ fn execute_transaction_body<B: FinalizedBackend>(
         }
     }
 
-    for acct in &validate_ram_usage {
-        verify_account_ram_usage(state, *acct, env.block_num)?;
+    if !read_only {
+        for acct in &validate_ram_usage {
+            verify_account_ram_usage(state, *acct, env.block_num)?;
+        }
     }
 
     let rounded_net_usage = initial_net_usage.div_ceil(8) * 8;
@@ -1478,6 +1815,26 @@ fn execute_action_tree<B: FinalizedBackend>(
                     reason: format!("setcode WASM validation failed: {e}"),
                 })
         };
+        if read_only
+            && cur_receiver == EOSIO_ACCOUNT
+            && act.account == EOSIO_ACCOUNT
+            && matches!(
+                act.name.to_string().as_str(),
+                "newaccount"
+                    | "setcode"
+                    | "setabi"
+                    | "updateauth"
+                    | "deleteauth"
+                    | "linkauth"
+                    | "unlinkauth"
+                    | "canceldelay"
+            )
+        {
+            return Err(ChainError::ValidationFailed {
+                block_num: env.block_num,
+                reason: format!("{} not allowed in read-only transaction", act.name),
+            });
+        }
         let mut native_ctx = NativeActionCtx {
             state,
             features: env.features,
@@ -1557,7 +1914,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     max_authority_depth: cfg.max_authority_depth,
                     max_transaction_delay_sec: cfg.max_transaction_delay,
                     contracts_console: env.contracts_console,
-                    is_speculative_block: false,
+                    is_speculative_block: env.is_speculative_block,
                     already_notified: notified_set.clone(),
                 },
             );
@@ -1654,10 +2011,18 @@ fn execute_action_tree<B: FinalizedBackend>(
             reason: format!("compute act_digest: {e}"),
         })?;
 
-        // 5. Emit exact `ActionReceipt` (`apply_context.cpp:161-181`).
+        // 5. Emit exact `ActionReceipt` (`apply_context.cpp:161-181, 1037-1060`).
         // CRITICAL: `code_sequence` & `abi_sequence` always come from `act.account` (first_receiver)!
-        let global_sequence = state.next_global_action_sequence()?;
-        let recv_sequence = state.next_recv_sequence(cur_receiver.as_u64())?;
+        // In read-only transactions, `global_sequence` & `recv_sequence` are hard-coded to `0`
+        // without mutating DGP or receiver metadata (`apply_context.cpp:1039-1054`).
+        let (global_sequence, recv_sequence) = if read_only {
+            (0, 0)
+        } else {
+            (
+                state.next_global_action_sequence()?,
+                state.next_recv_sequence(cur_receiver.as_u64())?,
+            )
+        };
         let first_receiver_meta = state
             .get_account_metadata(act.account.as_u64())?
             .ok_or_else(|| ChainError::ValidationFailed {

@@ -1,0 +1,3409 @@
+//! Pure-Rust, zero-`unsafe` RFC 6455 WebSocket server speaking Spring
+//! `state_history_plugin` (SHiP) v1 verbatim.
+//!
+//! Mirrors Spring (`e6a99f68b`):
+//! - `libraries/state_history/abi.cpp` (exact initial ABI JSON text frame)
+//! - `libraries/state_history/include/eosio/state_history/types.hpp`
+//!   (`state_request`, `state_result`, `get_status_{request,result}_v{0,1}`,
+//!   `get_blocks_{request,result}_v{0,1}`, `get_blocks_ack_request_v0`)
+//! - `libraries/state_history/include/eosio/state_history/serialization.hpp`
+//!   (`history_pack_varuint64`, `history_pack_big_bytes`, `action_trace_v1`,
+//!   `transaction_trace_v0`)
+//! - `plugins/state_history_plugin/include/eosio/state_history_plugin/session.hpp`
+//!   (`max_messages_in_flight` credit-based backpressure, `have_positions` fork
+//!   reconciliation, fork cursor rewind, `irreversible_only`, `finality_data_history`)
+
+use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use antelope_chain::TransactionTrace;
+use antelope_primitives::{Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
+use tokio::task::JoinHandle;
+
+/// Default maximum accepted incoming client WebSocket frame/message size (`4 MiB`).
+pub const DEFAULT_SHIP_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default maximum simultaneous SHiP WebSocket clients.
+pub const DEFAULT_SHIP_MAX_CLIENTS: usize = 64;
+
+/// Default per-client bounded outbound frame queue capacity.
+pub const DEFAULT_SHIP_SEND_QUEUE_CAPACITY: usize = 64;
+
+/// Default number of recent blocks retained in [`ShipArchive`].
+pub const DEFAULT_SHIP_ARCHIVE_CAPACITY: usize = 4_096;
+
+/// Hard upper bound on HTTP WebSocket upgrade request header bytes (`16 KiB`).
+const MAX_HTTP_HANDSHAKE_BYTES: usize = 16 * 1024;
+
+/// Hard upper bound on `have_positions` count inside `get_blocks_request_v{0,1}`.
+const MAX_HAVE_POSITIONS: usize = 100_000;
+
+/// Hard upper bound on buffered control/status replies per slow client before disconnect.
+const MAX_PENDING_CONTROL_REPLIES: usize = 32;
+
+/// RFC 6455 §1.3 WebSocket handshake GUID.
+const WEBSOCKET_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// Monotonic client masking seed counter for [`ShipWsClient`].
+static WS_CLIENT_MASK_COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+/// Exact verbatim Spring `state_history_plugin` v1 ABI JSON text frame
+/// (`libraries/state_history/abi.cpp:4-743`).
+pub const SHIP_ABI_JSON: &str = r#"{
+    "version": "eosio::abi/1.1",
+    "structs": [
+        {
+            "name": "get_status_request_v0", "fields": []
+        },
+        {
+            "name": "get_status_request_v1", "fields": []
+        },
+        {
+            "name": "block_position", "fields": [
+                { "name": "block_num", "type": "uint32" },
+                { "name": "block_id", "type": "checksum256" }
+            ]
+        },
+        {
+            "name": "get_status_result_v0", "fields": [
+                { "name": "head", "type": "block_position" },
+                { "name": "last_irreversible", "type": "block_position" },
+                { "name": "trace_begin_block", "type": "uint32" },
+                { "name": "trace_end_block", "type": "uint32" },
+                { "name": "chain_state_begin_block", "type": "uint32" },
+                { "name": "chain_state_end_block", "type": "uint32" },
+                { "name": "chain_id", "type": "checksum256$" }
+            ]
+        },
+        {
+            "name": "get_status_result_v1", "fields": [
+                { "name": "head", "type": "block_position" },
+                { "name": "last_irreversible", "type": "block_position" },
+                { "name": "trace_begin_block", "type": "uint32" },
+                { "name": "trace_end_block", "type": "uint32" },
+                { "name": "chain_state_begin_block", "type": "uint32" },
+                { "name": "chain_state_end_block", "type": "uint32" },
+                { "name": "chain_id", "type": "checksum256" },
+                { "name": "finality_data_begin_block", "type": "uint32" },
+                { "name": "finality_data_end_block", "type": "uint32" }
+            ]
+        },
+        {
+            "name": "get_blocks_request_v0", "fields": [
+                { "name": "start_block_num", "type": "uint32" },
+                { "name": "end_block_num", "type": "uint32" },
+                { "name": "max_messages_in_flight", "type": "uint32" },
+                { "name": "have_positions", "type": "block_position[]" },
+                { "name": "irreversible_only", "type": "bool" },
+                { "name": "fetch_block", "type": "bool" },
+                { "name": "fetch_traces", "type": "bool" },
+                { "name": "fetch_deltas", "type": "bool" }
+            ]
+        },
+        {
+            "name": "get_blocks_request_v1", "fields": [
+                { "name": "start_block_num", "type": "uint32" },
+                { "name": "end_block_num", "type": "uint32" },
+                { "name": "max_messages_in_flight", "type": "uint32" },
+                { "name": "have_positions", "type": "block_position[]" },
+                { "name": "irreversible_only", "type": "bool" },
+                { "name": "fetch_block", "type": "bool" },
+                { "name": "fetch_traces", "type": "bool" },
+                { "name": "fetch_deltas", "type": "bool" },
+                { "name": "fetch_finality_data", "type": "bool" }
+            ]
+        },
+        {
+            "name": "get_blocks_ack_request_v0", "fields": [
+                { "name": "num_messages", "type": "uint32" }
+            ]
+        },
+        {
+            "name": "get_blocks_result_v0", "fields": [
+                { "name": "head", "type": "block_position" },
+                { "name": "last_irreversible", "type": "block_position" },
+                { "name": "this_block", "type": "block_position?" },
+                { "name": "prev_block", "type": "block_position?" },
+                { "name": "block", "type": "bytes?" },
+                { "name": "traces", "type": "bytes?" },
+                { "name": "deltas", "type": "bytes?" }
+            ]
+        },
+        {
+            "name": "get_blocks_result_v1", "fields": [
+                { "name": "head", "type": "block_position" },
+                { "name": "last_irreversible", "type": "block_position" },
+                { "name": "this_block", "type": "block_position?" },
+                { "name": "prev_block", "type": "block_position?" },
+                { "name": "block", "type": "bytes?" },
+                { "name": "traces", "type": "bytes?" },
+                { "name": "deltas", "type": "bytes?" },
+                { "name": "finality_data", "type": "bytes?" }
+            ]
+        },
+        {
+            "name": "row", "fields": [
+                { "name": "present", "type": "bool" },
+                { "name": "data", "type": "bytes" }
+            ]
+        },
+        {
+            "name": "table_delta_v0", "fields": [
+                { "name": "name", "type": "string" },
+                { "name": "rows", "type": "row[]" }
+            ]
+        },
+        {
+            "name": "action", "fields": [
+                { "name": "account", "type": "name" },
+                { "name": "name", "type": "name" },
+                { "name": "authorization", "type": "permission_level[]" },
+                { "name": "data", "type": "bytes" }
+            ]
+        },
+        {
+            "name": "account_auth_sequence", "fields": [
+                { "name": "account", "type": "name" },
+                { "name": "sequence", "type": "uint64" }
+            ]
+        },
+        {
+            "name": "action_receipt_v0", "fields": [
+                { "name": "receiver", "type": "name" },
+                { "name": "act_digest", "type": "checksum256" },
+                { "name": "global_sequence", "type": "uint64" },
+                { "name": "recv_sequence", "type": "uint64" },
+                { "name": "auth_sequence", "type": "account_auth_sequence[]" },
+                { "name": "code_sequence", "type": "varuint32" },
+                { "name": "abi_sequence", "type": "varuint32" }
+            ]
+        },
+        {
+            "name": "account_delta", "fields": [
+                { "name": "account", "type": "name" },
+                { "name": "delta", "type": "int64" }
+            ]
+        },
+        {
+            "name": "action_trace_v0", "fields": [
+                { "name": "action_ordinal", "type": "varuint32" },
+                { "name": "creator_action_ordinal", "type": "varuint32" },
+                { "name": "receipt", "type": "action_receipt?" },
+                { "name": "receiver", "type": "name" },
+                { "name": "act", "type": "action" },
+                { "name": "context_free", "type": "bool" },
+                { "name": "elapsed", "type": "int64" },
+                { "name": "console", "type": "string" },
+                { "name": "account_ram_deltas", "type": "account_delta[]" },
+                { "name": "except", "type": "string?" },
+                { "name": "error_code", "type": "uint64?" }
+            ]
+        },
+        {
+            "name": "action_trace_v1", "fields": [
+                { "name": "action_ordinal", "type": "varuint32" },
+                { "name": "creator_action_ordinal", "type": "varuint32" },
+                { "name": "receipt", "type": "action_receipt?" },
+                { "name": "receiver", "type": "name" },
+                { "name": "act", "type": "action" },
+                { "name": "context_free", "type": "bool" },
+                { "name": "elapsed", "type": "int64" },
+                { "name": "console", "type": "string" },
+                { "name": "account_ram_deltas", "type": "account_delta[]" },
+                { "name": "except", "type": "string?" },
+                { "name": "error_code", "type": "uint64?" },
+                { "name": "return_value", "type": "bytes"}
+            ]
+        },
+        {
+            "name": "partial_transaction_v0", "fields": [
+                { "name": "expiration", "type": "time_point_sec" },
+                { "name": "ref_block_num", "type": "uint16" },
+                { "name": "ref_block_prefix", "type": "uint32" },
+                { "name": "max_net_usage_words", "type": "varuint32" },
+                { "name": "max_cpu_usage_ms", "type": "uint8" },
+                { "name": "delay_sec", "type": "varuint32" },
+                { "name": "transaction_extensions", "type": "extension[]" },
+                { "name": "signatures", "type": "signature[]" },
+                { "name": "context_free_data", "type": "bytes[]" }
+            ]
+        },
+        {
+            "name": "transaction_trace_v0", "fields": [
+                { "name": "id", "type": "checksum256" },
+                { "name": "status", "type": "uint8" },
+                { "name": "cpu_usage_us", "type": "uint32" },
+                { "name": "net_usage_words", "type": "varuint32" },
+                { "name": "elapsed", "type": "int64" },
+                { "name": "net_usage", "type": "uint64" },
+                { "name": "scheduled", "type": "bool" },
+                { "name": "action_traces", "type": "action_trace[]" },
+                { "name": "account_ram_delta", "type": "account_delta?" },
+                { "name": "except", "type": "string?" },
+                { "name": "error_code", "type": "uint64?" },
+                { "name": "failed_dtrx_trace", "type": "transaction_trace?" },
+                { "name": "partial", "type": "partial_transaction?" }
+            ]
+        },
+        {
+            "name": "packed_transaction", "fields": [
+                { "name": "signatures", "type": "signature[]" },
+                { "name": "compression", "type": "uint8" },
+                { "name": "packed_context_free_data", "type": "bytes" },
+                { "name": "packed_trx", "type": "bytes" }
+            ]
+        },
+        {
+            "name": "transaction_receipt_header", "fields": [
+                { "name": "status", "type": "uint8" },
+                { "name": "cpu_usage_us", "type": "uint32" },
+                { "name": "net_usage_words", "type": "varuint32" }
+            ]
+        },
+        {
+            "name": "transaction_receipt", "base": "transaction_receipt_header", "fields": [
+                { "name": "trx", "type": "transaction_variant" }
+            ]
+        },
+        {
+            "name": "extension", "fields": [
+                { "name": "type", "type": "uint16" },
+                { "name": "data", "type": "bytes" }
+            ]
+        },
+        {
+            "name": "block_header", "fields": [
+                { "name": "timestamp", "type": "block_timestamp_type" },
+                { "name": "producer", "type": "name" },
+                { "name": "confirmed", "type": "uint16" },
+                { "name": "previous", "type": "checksum256" },
+                { "name": "transaction_mroot", "type": "checksum256" },
+                { "name": "action_mroot", "type": "checksum256" },
+                { "name": "schedule_version", "type": "uint32" },
+                { "name": "new_producers", "type": "producer_schedule?" },
+                { "name": "header_extensions", "type": "extension[]" }
+            ]
+        },
+        {
+            "name": "signed_block_header", "base": "block_header", "fields": [
+                { "name": "producer_signature", "type": "signature" }
+            ]
+        },
+        {
+            "name": "signed_block", "base": "signed_block_header", "fields": [
+                { "name": "transactions", "type": "transaction_receipt[]" },
+                { "name": "block_extensions", "type": "extension[]" }
+            ]
+        },
+        {   "name": "transaction_header", "fields": [
+                { "name": "expiration", "type": "time_point_sec" },
+                { "name": "ref_block_num", "type": "uint16" },
+                { "name": "ref_block_prefix", "type": "uint32" },
+                { "name": "max_net_usage_words", "type": "varuint32" },
+                { "name": "max_cpu_usage_ms", "type": "uint8" },
+                { "name": "delay_sec", "type": "varuint32" }
+            ]
+        },
+        {   "name": "transaction", "base": "transaction_header", "fields": [
+                { "name": "context_free_actions", "type": "action[]" },
+                { "name": "actions", "type": "action[]" },
+                { "name": "transaction_extensions", "type": "extension[]" }
+            ]
+        },
+        {
+            "name": "code_id", "fields": [
+                { "type": "uint8", "name": "vm_type" },
+                { "type": "uint8", "name": "vm_version" },
+                { "type": "checksum256", "name": "code_hash" }
+            ]
+        },
+        {
+            "name": "account_v0", "fields": [
+                { "type": "name", "name": "name" },
+                { "type": "block_timestamp_type", "name": "creation_date" },
+                { "type": "bytes", "name": "abi" }
+            ]
+        },
+        {
+            "name": "account_metadata_v0", "fields": [
+                { "type": "name", "name": "name" },
+                { "type": "bool", "name": "privileged" },
+                { "type": "time_point", "name": "last_code_update" },
+                { "type": "code_id?", "name": "code" }
+            ]
+        },
+        {
+            "name": "code_v0", "fields": [
+                { "type": "uint8", "name": "vm_type" },
+                { "type": "uint8", "name": "vm_version" },
+                { "type": "checksum256", "name": "code_hash" },
+                { "type": "bytes", "name": "code" }
+            ]
+        },
+        {
+            "name": "contract_table_v0", "fields": [
+                { "type": "name", "name": "code" },
+                { "type": "name", "name": "scope" },
+                { "type": "name", "name": "table" },
+                { "type": "name", "name": "payer" }
+            ]
+        },
+        {
+            "name": "contract_row_v0", "fields": [
+                { "type": "name", "name": "code" },
+                { "type": "name", "name": "scope" },
+                { "type": "name", "name": "table" },
+                { "type": "uint64", "name": "primary_key" },
+                { "type": "name", "name": "payer" },
+                { "type": "bytes", "name": "value" }
+            ]
+        },
+        {
+            "name": "contract_index64_v0", "fields": [
+                { "type": "name", "name": "code" },
+                { "type": "name", "name": "scope" },
+                { "type": "name", "name": "table" },
+                { "type": "uint64", "name": "primary_key" },
+                { "type": "name", "name": "payer" },
+                { "type": "uint64", "name": "secondary_key" }
+            ]
+        },
+        {
+            "name": "contract_index128_v0", "fields": [
+                { "type": "name", "name": "code" },
+                { "type": "name", "name": "scope" },
+                { "type": "name", "name": "table" },
+                { "type": "uint64", "name": "primary_key" },
+                { "type": "name", "name": "payer" },
+                { "type": "uint128", "name": "secondary_key" }
+            ]
+        },
+        {
+            "name": "contract_index256_v0", "fields": [
+                { "type": "name", "name": "code" },
+                { "type": "name", "name": "scope" },
+                { "type": "name", "name": "table" },
+                { "type": "uint64", "name": "primary_key" },
+                { "type": "name", "name": "payer" },
+                { "type": "checksum256", "name": "secondary_key" }
+            ]
+        },
+        {
+            "name": "contract_index_double_v0", "fields": [
+                { "type": "name", "name": "code" },
+                { "type": "name", "name": "scope" },
+                { "type": "name", "name": "table" },
+                { "type": "uint64", "name": "primary_key" },
+                { "type": "name", "name": "payer" },
+                { "type": "float64", "name": "secondary_key" }
+            ]
+        },
+        {
+            "name": "contract_index_long_double_v0", "fields": [
+                { "type": "name", "name": "code" },
+                { "type": "name", "name": "scope" },
+                { "type": "name", "name": "table" },
+                { "type": "uint64", "name": "primary_key" },
+                { "type": "name", "name": "payer" },
+                { "type": "float128", "name": "secondary_key" }
+            ]
+        },
+        {
+            "name": "producer_key", "fields": [
+                { "type": "name", "name": "producer_name" },
+                { "type": "public_key", "name": "block_signing_key" }
+            ]
+        },
+        {
+            "name": "producer_schedule", "fields": [
+                { "type": "uint32", "name": "version" },
+                { "type": "producer_key[]", "name": "producers" }
+            ]
+        },
+        {
+            "name": "block_signing_authority_v0", "fields": [
+                { "type": "uint32", "name": "threshold" },
+                { "type": "key_weight[]", "name": "keys" }
+            ]
+        },
+        {
+            "name": "producer_authority", "fields": [
+                { "type": "name", "name": "producer_name" },
+                { "type": "block_signing_authority", "name": "authority" }
+            ]
+        },
+        {
+            "name": "producer_authority_schedule", "fields": [
+                { "type": "uint32", "name": "version" },
+                { "type": "producer_authority[]", "name": "producers" }
+            ]
+        },
+        {
+            "name": "chain_config_v0", "fields": [
+                { "type": "uint64", "name": "max_block_net_usage" },
+                { "type": "uint32", "name": "target_block_net_usage_pct" },
+                { "type": "uint32", "name": "max_transaction_net_usage" },
+                { "type": "uint32", "name": "base_per_transaction_net_usage" },
+                { "type": "uint32", "name": "net_usage_leeway" },
+                { "type": "uint32", "name": "context_free_discount_net_usage_num" },
+                { "type": "uint32", "name": "context_free_discount_net_usage_den" },
+                { "type": "uint32", "name": "max_block_cpu_usage" },
+                { "type": "uint32", "name": "target_block_cpu_usage_pct" },
+                { "type": "uint32", "name": "max_transaction_cpu_usage" },
+                { "type": "uint32", "name": "min_transaction_cpu_usage" },
+                { "type": "uint32", "name": "max_transaction_lifetime" },
+                { "type": "uint32", "name": "deferred_trx_expiration_window" },
+                { "type": "uint32", "name": "max_transaction_delay" },
+                { "type": "uint32", "name": "max_inline_action_size" },
+                { "type": "uint16", "name": "max_inline_action_depth" },
+                { "type": "uint16", "name": "max_authority_depth" }
+            ]
+        },
+        {
+            "name": "chain_config_v1", "fields": [
+                { "type": "uint64", "name": "max_block_net_usage" },
+                { "type": "uint32", "name": "target_block_net_usage_pct" },
+                { "type": "uint32", "name": "max_transaction_net_usage" },
+                { "type": "uint32", "name": "base_per_transaction_net_usage" },
+                { "type": "uint32", "name": "net_usage_leeway" },
+                { "type": "uint32", "name": "context_free_discount_net_usage_num" },
+                { "type": "uint32", "name": "context_free_discount_net_usage_den" },
+                { "type": "uint32", "name": "max_block_cpu_usage" },
+                { "type": "uint32", "name": "target_block_cpu_usage_pct" },
+                { "type": "uint32", "name": "max_transaction_cpu_usage" },
+                { "type": "uint32", "name": "min_transaction_cpu_usage" },
+                { "type": "uint32", "name": "max_transaction_lifetime" },
+                { "type": "uint32", "name": "deferred_trx_expiration_window" },
+                { "type": "uint32", "name": "max_transaction_delay" },
+                { "type": "uint32", "name": "max_inline_action_size" },
+                { "type": "uint16", "name": "max_inline_action_depth" },
+                { "type": "uint16", "name": "max_authority_depth" },
+                { "type": "uint32", "name": "max_action_return_value_size" }
+            ]
+        },
+        {
+            "name": "wasm_config_v0", "fields": [
+                { "type": "uint32", "name": "max_mutable_global_bytes" },
+                { "type": "uint32", "name": "max_table_elements" },
+                { "type": "uint32", "name": "max_section_elements" },
+                { "type": "uint32", "name": "max_linear_memory_init" },
+                { "type": "uint32", "name": "max_func_local_bytes" },
+                { "type": "uint32", "name": "max_nested_structures" },
+                { "type": "uint32", "name": "max_symbol_bytes" },
+                { "type": "uint32", "name": "max_module_bytes" },
+                { "type": "uint32", "name": "max_code_bytes" },
+                { "type": "uint32", "name": "max_pages" },
+                { "type": "uint32", "name": "max_call_depth" }
+            ]
+        },
+        {
+            "name": "global_property_v0", "fields": [
+                { "type": "uint32?", "name": "proposed_schedule_block_num" },
+                { "type": "producer_schedule", "name": "proposed_schedule" },
+                { "type": "chain_config", "name": "configuration" }
+            ]
+        },
+        {
+            "name": "global_property_v1", "fields": [
+                { "type": "uint32?", "name": "proposed_schedule_block_num" },
+                { "type": "producer_authority_schedule", "name": "proposed_schedule" },
+                { "type": "chain_config", "name": "configuration" },
+                { "type": "checksum256", "name": "chain_id" },
+                { "type": "wasm_config$", "name": "wasm_configuration" }
+            ]
+        },
+        {
+            "name": "generated_transaction_v0", "fields": [
+                { "type": "name", "name": "sender" },
+                { "type": "uint128", "name": "sender_id" },
+                { "type": "name", "name": "payer" },
+                { "type": "checksum256", "name": "trx_id" },
+                { "type": "bytes", "name": "packed_trx" }
+            ]
+        },
+        {
+            "name": "activated_protocol_feature_v0", "fields": [
+                { "type": "checksum256", "name": "feature_digest" },
+                { "type": "uint32", "name": "activation_block_num" }
+            ]
+        },
+        {
+            "name": "protocol_state_v0", "fields": [
+                { "type": "activated_protocol_feature[]", "name": "activated_protocol_features" }
+            ]
+        },
+        {
+            "name": "key_weight", "fields": [
+                { "type": "public_key", "name": "key" },
+                { "type": "uint16", "name": "weight" }
+            ]
+        },
+        {
+            "name": "permission_level", "fields": [
+                { "type": "name", "name": "actor" },
+                { "type": "name", "name": "permission" }
+            ]
+        },
+        {
+            "name": "permission_level_weight", "fields": [
+                { "type": "permission_level", "name": "permission" },
+                { "type": "uint16", "name": "weight" }
+            ]
+        },
+        {
+            "name": "wait_weight", "fields": [
+                { "type": "uint32", "name": "wait_sec" },
+                { "type": "uint16", "name": "weight" }
+            ]
+        },
+        {
+            "name": "authority", "fields": [
+                { "type": "uint32", "name": "threshold" },
+                { "type": "key_weight[]", "name": "keys" },
+                { "type": "permission_level_weight[]", "name": "accounts" },
+                { "type": "wait_weight[]", "name": "waits" }
+            ]
+        },
+        {
+            "name": "permission_v0", "fields": [
+                { "type": "name", "name": "owner" },
+                { "type": "name", "name": "name" },
+                { "type": "name", "name": "parent" },
+                { "type": "time_point", "name": "last_updated" },
+                { "type": "authority", "name": "auth" }
+            ]
+        },
+        {
+            "name": "permission_link_v0", "fields": [
+                { "type": "name", "name": "account" },
+                { "type": "name", "name": "code" },
+                { "type": "name", "name": "message_type" },
+                { "type": "name", "name": "required_permission" }
+            ]
+        },
+        {
+            "name": "resource_limits_v0", "fields": [
+                { "type": "name", "name": "owner" },
+                { "type": "int64", "name": "net_weight" },
+                { "type": "int64", "name": "cpu_weight" },
+                { "type": "int64", "name": "ram_bytes" }
+            ]
+        },
+        {
+            "name": "usage_accumulator_v0", "fields": [
+                { "type": "uint32", "name": "last_ordinal" },
+                { "type": "uint64", "name": "value_ex" },
+                { "type": "uint64", "name": "consumed" }
+            ]
+        },
+        {
+            "name": "resource_usage_v0", "fields": [
+                { "type": "name", "name": "owner" },
+                { "type": "usage_accumulator", "name": "net_usage" },
+                { "type": "usage_accumulator", "name": "cpu_usage" },
+                { "type": "uint64", "name": "ram_usage" }
+            ]
+        },
+        {
+            "name": "resource_limits_state_v0", "fields": [
+                { "type": "usage_accumulator", "name": "average_block_net_usage" },
+                { "type": "usage_accumulator", "name": "average_block_cpu_usage" },
+                { "type": "uint64", "name": "total_net_weight" },
+                { "type": "uint64", "name": "total_cpu_weight" },
+                { "type": "uint64", "name": "total_ram_bytes" },
+                { "type": "uint64", "name": "virtual_net_limit" },
+                { "type": "uint64", "name": "virtual_cpu_limit" }
+            ]
+        },
+        {
+            "name": "resource_limits_ratio_v0", "fields": [
+                { "type": "uint64", "name": "numerator" },
+                { "type": "uint64", "name": "denominator" }
+            ]
+        },
+        {
+            "name": "elastic_limit_parameters_v0", "fields": [
+                { "type": "uint64", "name": "target" },
+                { "type": "uint64", "name": "max" },
+                { "type": "uint32", "name": "periods" },
+                { "type": "uint32", "name": "max_multiplier" },
+                { "type": "resource_limits_ratio", "name": "contract_rate" },
+                { "type": "resource_limits_ratio", "name": "expand_rate" }
+            ]
+        },
+        {
+            "name": "resource_limits_config_v0", "fields": [
+                { "type": "elastic_limit_parameters", "name": "cpu_limit_parameters" },
+                { "type": "elastic_limit_parameters", "name": "net_limit_parameters" },
+                { "type": "uint32", "name": "account_cpu_usage_average_window" },
+                { "type": "uint32", "name": "account_net_usage_average_window" }
+            ]
+        },
+        {
+            "name": "finalizer_authority", "fields": [
+                { "name": "description", "type": "string" },
+                { "name": "weight", "type": "uint64" },
+                { "name": "public_key", "type": "bytes" }
+            ]
+        },
+        {
+            "name": "finalizer_authority_with_string_key", "fields": [
+                { "name": "description", "type": "string" },
+                { "name": "weight", "type": "uint64" },
+                { "name": "public_key", "type": "string" }
+            ]
+        },
+        {
+            "name": "finalizer_policy_with_string_key", "fields": [
+                { "name": "generation", "type": "uint32" },
+                { "name": "threshold", "type": "uint64" },
+                { "name": "finalizers", "type": "finalizer_authority_with_string_key[]" }
+            ]
+        },
+        {
+            "name": "finality_data", "fields": [
+                { "name": "major_version", "type": "uint32" },
+                { "name": "minor_version", "type": "uint32" },
+                { "name": "active_finalizer_policy_generation", "type": "uint32" },
+                { "name": "action_mroot", "type": "checksum256" },
+                { "name": "reversible_blocks_mroot", "type": "checksum256" },
+                { "name": "latest_qc_claim_block_num", "type": "uint32" },
+                { "name": "latest_qc_claim_finality_digest", "type": "checksum256" },
+                { "name": "latest_qc_claim_timestamp", "type": "block_timestamp_type" },
+                { "name": "base_digest", "type": "checksum256" },
+                { "name": "pending_finalizer_policy", "type": "finalizer_policy_with_string_key?" },
+                { "name": "last_pending_finalizer_policy_generation", "type": "uint32" }
+            ]
+        },
+        {
+            "name": "protocol_feature_activation_extension", "fields": [
+                { "name": "protocol_features", "type": "checksum256[]" }
+            ]
+        },
+        {
+            "name": "producer_schedule_change_extension", "base": "producer_authority_schedule", "fields": []
+        },
+        {
+            "name": "qc_claim", "fields": [
+                { "name": "block_num", "type": "uint32" },
+                { "name": "is_strong_qc", "type": "bool" }
+            ]
+        },
+        {
+            "name": "insert_finalizer_policy_index_pair", "fields": [
+                { "name": "index", "type": "uint16" },
+                { "name": "value", "type": "finalizer_authority" }
+            ]
+        },
+        {
+            "name": "finalizer_policy_diff", "fields": [
+                { "name": "generation", "type": "uint32" },
+                { "name": "threshold", "type": "uint64" },
+                { "name": "remove_indexes", "type": "uint16[]" },
+                { "name": "insert_indexes", "type": "insert_finalizer_policy_index_pair[]" }
+            ]
+        },
+        {
+            "name": "insert_proposer_policy_index_pair", "fields": [
+                { "name": "index", "type": "uint16" },
+                { "name": "value", "type": "producer_authority" }
+            ]
+        },
+        {
+            "name": "proposer_policy_diff", "fields": [
+                { "name": "version", "type": "uint32" },
+                { "name": "proposal_time", "type": "block_timestamp_type" },
+                { "name": "remove_indexes", "type": "uint16[]" },
+                { "name": "insert_indexes", "type": "insert_proposer_policy_index_pair[]" }
+            ]
+        },
+        {
+            "name": "finality_extension", "fields": [
+                { "name": "qc_claim", "type": "qc_claim" },
+                { "name": "new_finalizer_policy_diff", "type": "finalizer_policy_diff?" },
+                { "name": "new_proposer_policy_diff", "type": "proposer_policy_diff?" }
+            ]
+        }
+    ],
+    "types": [
+        { "new_type_name": "transaction_id", "type": "checksum256" }
+    ],
+    "variants": [
+        { "name": "request", "types": ["get_status_request_v0", "get_blocks_request_v0", "get_blocks_ack_request_v0", "get_blocks_request_v1", "get_status_request_v1"] },
+        { "name": "result", "types": ["get_status_result_v0", "get_blocks_result_v0", "get_blocks_result_v1", "get_status_result_v1"] },
+
+        { "name": "action_receipt", "types": ["action_receipt_v0"] },
+        { "name": "action_trace", "types": ["action_trace_v0", "action_trace_v1"] },
+        { "name": "partial_transaction", "types": ["partial_transaction_v0"] },
+        { "name": "transaction_trace", "types": ["transaction_trace_v0"] },
+        { "name": "transaction_variant", "types": ["transaction_id", "packed_transaction"] },
+
+        { "name": "table_delta", "types": ["table_delta_v0"] },
+        { "name": "account", "types": ["account_v0"] },
+        { "name": "account_metadata", "types": ["account_metadata_v0"] },
+        { "name": "code", "types": ["code_v0"] },
+        { "name": "contract_table", "types": ["contract_table_v0"] },
+        { "name": "contract_row", "types": ["contract_row_v0"] },
+        { "name": "contract_index64", "types": ["contract_index64_v0"] },
+        { "name": "contract_index128", "types": ["contract_index128_v0"] },
+        { "name": "contract_index256", "types": ["contract_index256_v0"] },
+        { "name": "contract_index_double", "types": ["contract_index_double_v0"] },
+        { "name": "contract_index_long_double", "types": ["contract_index_long_double_v0"] },
+        { "name": "chain_config", "types": ["chain_config_v0", "chain_config_v1"] },
+        { "name": "wasm_config", "types": ["wasm_config_v0"] },
+        { "name": "global_property", "types": ["global_property_v0", "global_property_v1"] },
+        { "name": "generated_transaction", "types": ["generated_transaction_v0"] },
+        { "name": "activated_protocol_feature", "types": ["activated_protocol_feature_v0"] },
+        { "name": "protocol_state", "types": ["protocol_state_v0"] },
+        { "name": "permission", "types": ["permission_v0"] },
+        { "name": "permission_link", "types": ["permission_link_v0"] },
+        { "name": "resource_limits", "types": ["resource_limits_v0"] },
+        { "name": "usage_accumulator", "types": ["usage_accumulator_v0"] },
+        { "name": "resource_usage", "types": ["resource_usage_v0"] },
+        { "name": "resource_limits_state", "types": ["resource_limits_state_v0"] },
+        { "name": "resource_limits_ratio", "types": ["resource_limits_ratio_v0"] },
+        { "name": "elastic_limit_parameters", "types": ["elastic_limit_parameters_v0"] },
+        { "name": "resource_limits_config", "types": ["resource_limits_config_v0"] },
+        { "name": "block_signing_authority", "types": ["block_signing_authority_v0"] },
+        { "name": "block_header_extension", "types": ["protocol_feature_activation_extension", "producer_schedule_change_extension", "finality_extension"] }
+    ],
+    "tables": [
+        { "name": "account", "type": "account", "key_names": ["name"] },
+        { "name": "account_metadata", "type": "account_metadata", "key_names": ["name"] },
+        { "name": "code", "type": "code", "key_names": ["vm_type", "vm_version", "code_hash"] },
+        { "name": "contract_table", "type": "contract_table", "key_names": ["code", "scope", "table"] },
+        { "name": "contract_row", "type": "contract_row", "key_names": ["code", "scope", "table", "primary_key"] },
+        { "name": "contract_index64", "type": "contract_index64", "key_names": ["code", "scope", "table", "primary_key"] },
+        { "name": "contract_index128", "type": "contract_index128", "key_names": ["code", "scope", "table", "primary_key"] },
+        { "name": "contract_index256", "type": "contract_index256", "key_names": ["code", "scope", "table", "primary_key"] },
+        { "name": "contract_index_double", "type": "contract_index_double", "key_names": ["code", "scope", "table", "primary_key"] },
+        { "name": "contract_index_long_double", "type": "contract_index_long_double", "key_names": ["code", "scope", "table", "primary_key"] },
+        { "name": "global_property", "type": "global_property", "key_names": [] },
+        { "name": "generated_transaction", "type": "generated_transaction", "key_names": ["sender", "sender_id"] },
+        { "name": "protocol_state", "type": "protocol_state", "key_names": [] },
+        { "name": "permission", "type": "permission", "key_names": ["owner", "name"] },
+        { "name": "permission_link", "type": "permission_link", "key_names": ["account", "code", "message_type"] },
+        { "name": "resource_limits", "type": "resource_limits", "key_names": ["owner"] },
+        { "name": "resource_usage", "type": "resource_usage", "key_names": ["owner"] },
+        { "name": "resource_limits_state", "type": "resource_limits_state", "key_names": [] },
+        { "name": "resource_limits_config", "type": "resource_limits_config", "key_names": [] }
+    ]
+}"#;
+
+/// Errors returned by the pure-Rust SHiP v1 WebSocket server, client, or wire codec.
+#[derive(Debug, Error)]
+pub enum ShipError {
+    /// Underlying TCP or stream I/O failure.
+    #[error("SHiP I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// `fc::raw` binary serialization/deserialization error.
+    #[error("SHiP binary codec error: {0}")]
+    Codec(#[from] CodecError),
+    /// RFC 6455 or SHiP protocol violation.
+    #[error("SHiP protocol error: {0}")]
+    Protocol(String),
+    /// WebSocket frame or message exceeded the configured byte ceiling.
+    #[error("SHiP frame size {len} exceeded maximum {max} bytes")]
+    FrameTooLarge {
+        /// Declared or accumulated payload length.
+        len: u64,
+        /// Configured hard byte limit.
+        max: usize,
+    },
+    /// Server client limit or per-client bounded queue capacity exceeded.
+    #[error("SHiP capacity exceeded: {0}")]
+    CapacityExceeded(String),
+    /// Peer closed the WebSocket connection cleanly.
+    #[error("SHiP WebSocket connection closed")]
+    Closed,
+    /// Socket operation timed out.
+    #[error("SHiP operation timed out after {0:?}")]
+    Timeout(Duration),
+}
+
+/// Pure-Rust RFC 3174 SHA-1 digest (used strictly for RFC 6455 `Sec-WebSocket-Accept`).
+fn sha1_digest(input: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(input.len() + 72);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0x00);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in padded.as_chunks::<64>().0 {
+        for (i, &word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Computes the exact RFC 6455 §1.3 `Sec-WebSocket-Accept` response header value for a
+/// client-supplied `Sec-WebSocket-Key`.
+#[must_use]
+pub fn compute_websocket_accept(sec_websocket_key: &str) -> String {
+    let mut combined = String::with_capacity(sec_websocket_key.len() + WEBSOCKET_GUID.len());
+    combined.push_str(sec_websocket_key.trim());
+    combined.push_str(WEBSOCKET_GUID);
+    let digest = sha1_digest(combined.as_bytes());
+    BASE64_STANDARD.encode(digest)
+}
+
+/// Spring `eosio::state_history::block_position` (`types.hpp:79-82`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlockPosition {
+    /// Block number.
+    pub block_num: u32,
+    /// Canonical 32-byte block ID.
+    pub block_id: Checksum256,
+}
+
+impl FcEncode for BlockPosition {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.block_num.fc_encode(writer)?;
+        self.block_id.fc_encode(writer)
+    }
+}
+
+impl FcDecode for BlockPosition {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        let block_num = u32::fc_decode(reader)?;
+        let block_id = Checksum256::fc_decode(reader)?;
+        Ok(Self {
+            block_num,
+            block_id,
+        })
+    }
+}
+
+/// Spring `eosio::state_history::get_blocks_request_v0` (`types.hpp:103-112`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetBlocksRequestV0 {
+    /// First block number to stream (inclusive).
+    pub start_block_num: u32,
+    /// Stop block number (exclusive; `u32::MAX` streams indefinitely).
+    pub end_block_num: u32,
+    /// Initial flow-control credit count (`send_credits`).
+    pub max_messages_in_flight: u32,
+    /// Client's known reversible block positions for fork reconciliation.
+    pub have_positions: Vec<BlockPosition>,
+    /// When `true`, only stream blocks up to `last_irreversible`.
+    pub irreversible_only: bool,
+    /// Include `fc::raw`-encoded `signed_block` bytes in `result.block`.
+    pub fetch_block: bool,
+    /// Include `fc::raw`-encoded `transaction_trace[]` bytes in `result.traces`.
+    pub fetch_traces: bool,
+    /// Include Spring `state_history::pack_deltas()` 19-table bytes in `result.deltas`.
+    pub fetch_deltas: bool,
+}
+
+impl GetBlocksRequestV0 {
+    fn encode_into(&self, w: &mut FcWriter) -> Result<(), ShipError> {
+        self.start_block_num.fc_encode(w)?;
+        self.end_block_num.fc_encode(w)?;
+        self.max_messages_in_flight.fc_encode(w)?;
+        let len =
+            u32::try_from(self.have_positions.len()).map_err(|_| CodecError::ArrayTooLarge {
+                len: self.have_positions.len(),
+            })?;
+        w.write_varuint32(len);
+        for pos in &self.have_positions {
+            pos.fc_encode(w)?;
+        }
+        self.irreversible_only.fc_encode(w)?;
+        self.fetch_block.fc_encode(w)?;
+        self.fetch_traces.fc_encode(w)?;
+        self.fetch_deltas.fc_encode(w)?;
+        Ok(())
+    }
+
+    fn decode_from(r: &mut FcReader<'_>) -> Result<Self, ShipError> {
+        let start_block_num = u32::fc_decode(r)?;
+        let end_block_num = u32::fc_decode(r)?;
+        let max_messages_in_flight = u32::fc_decode(r)?;
+        let have_len = r.read_varuint32()? as usize;
+        if have_len > MAX_HAVE_POSITIONS {
+            return Err(ShipError::Protocol(format!(
+                "have_positions length {have_len} exceeds limit {MAX_HAVE_POSITIONS}"
+            )));
+        }
+        let mut have_positions = Vec::with_capacity(have_len.min(1_024));
+        for _ in 0..have_len {
+            have_positions.push(BlockPosition::fc_decode(r)?);
+        }
+        let irreversible_only = bool::fc_decode(r)?;
+        let fetch_block = bool::fc_decode(r)?;
+        let fetch_traces = bool::fc_decode(r)?;
+        let fetch_deltas = bool::fc_decode(r)?;
+        Ok(Self {
+            start_block_num,
+            end_block_num,
+            max_messages_in_flight,
+            have_positions,
+            irreversible_only,
+            fetch_block,
+            fetch_traces,
+            fetch_deltas,
+        })
+    }
+}
+
+/// Spring `eosio::state_history::get_blocks_request_v1` (`types.hpp:114-116`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetBlocksRequestV1 {
+    /// Inherited `get_blocks_request_v0` fields.
+    pub base: GetBlocksRequestV0,
+    /// Include `fc::raw`-encoded Savanna `finality_data_t` bytes in `result.finality_data`.
+    pub fetch_finality_data: bool,
+}
+
+/// Spring `eosio::state_history::state_request` variant (`types.hpp:140`, `abi.cpp:684`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShipRequest {
+    /// Variant index `0`: `get_status_request_v0`.
+    GetStatusV0,
+    /// Variant index `1`: `get_blocks_request_v0`.
+    GetBlocksV0(GetBlocksRequestV0),
+    /// Variant index `2`: `get_blocks_ack_request_v0`.
+    GetBlocksAckV0 {
+        /// Number of processed `get_blocks_result` messages to replenish credits by.
+        num_messages: u32,
+    },
+    /// Variant index `3`: `get_blocks_request_v1`.
+    GetBlocksV1(GetBlocksRequestV1),
+    /// Variant index `4`: `get_status_request_v1`.
+    GetStatusV1,
+}
+
+impl ShipRequest {
+    /// Encodes this request into exact Spring `fc::raw` `state_request` wire bytes.
+    pub fn encode_fc(&self) -> Result<Vec<u8>, ShipError> {
+        let mut w = FcWriter::new();
+        match self {
+            Self::GetStatusV0 => w.write_varuint32(0),
+            Self::GetBlocksV0(req) => {
+                w.write_varuint32(1);
+                req.encode_into(&mut w)?;
+            }
+            Self::GetBlocksAckV0 { num_messages } => {
+                w.write_varuint32(2);
+                num_messages.fc_encode(&mut w)?;
+            }
+            Self::GetBlocksV1(req) => {
+                w.write_varuint32(3);
+                req.base.encode_into(&mut w)?;
+                req.fetch_finality_data.fc_encode(&mut w)?;
+            }
+            Self::GetStatusV1 => w.write_varuint32(4),
+        }
+        Ok(w.into_bytes())
+    }
+
+    /// Decodes Spring `fc::raw` `state_request` wire bytes.
+    pub fn decode_fc(bytes: &[u8]) -> Result<Self, ShipError> {
+        let mut r = FcReader::new(bytes);
+        let tag = r.read_varuint32()?;
+        let req = match tag {
+            0 => Self::GetStatusV0,
+            1 => Self::GetBlocksV0(GetBlocksRequestV0::decode_from(&mut r)?),
+            2 => Self::GetBlocksAckV0 {
+                num_messages: u32::fc_decode(&mut r)?,
+            },
+            3 => {
+                let base = GetBlocksRequestV0::decode_from(&mut r)?;
+                let fetch_finality_data = bool::fc_decode(&mut r)?;
+                Self::GetBlocksV1(GetBlocksRequestV1 {
+                    base,
+                    fetch_finality_data,
+                })
+            }
+            4 => Self::GetStatusV1,
+            other => {
+                return Err(ShipError::Codec(CodecError::InvalidVariantTag {
+                    kind: "ShipRequest",
+                    tag: other,
+                }));
+            }
+        };
+        if r.remaining() != 0 {
+            return Err(ShipError::Codec(CodecError::TrailingBytes {
+                kind: "ShipRequest",
+                remaining: r.remaining(),
+            }));
+        }
+        Ok(req)
+    }
+}
+
+/// Spring `eosio::state_history::get_status_result_v0` (`types.hpp:88-96`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetStatusResultV0 {
+    /// Current chain head block position.
+    pub head: BlockPosition,
+    /// Current Savanna Last Irreversible Block (LIB) position.
+    pub last_irreversible: BlockPosition,
+    /// Inclusive first block with available trace history (`0` if disabled/empty).
+    pub trace_begin_block: u32,
+    /// Exclusive one-past-last block with available trace history (`0` if disabled/empty).
+    pub trace_end_block: u32,
+    /// Inclusive first block with available chain state delta history (`0` if disabled/empty).
+    pub chain_state_begin_block: u32,
+    /// Exclusive one-past-last block with available chain state delta history (`0` if disabled/empty).
+    pub chain_state_end_block: u32,
+    /// Chain ID served by this node.
+    pub chain_id: Checksum256,
+}
+
+impl GetStatusResultV0 {
+    fn encode_into(&self, w: &mut FcWriter) -> Result<(), ShipError> {
+        self.head.fc_encode(w)?;
+        self.last_irreversible.fc_encode(w)?;
+        self.trace_begin_block.fc_encode(w)?;
+        self.trace_end_block.fc_encode(w)?;
+        self.chain_state_begin_block.fc_encode(w)?;
+        self.chain_state_end_block.fc_encode(w)?;
+        self.chain_id.fc_encode(w)?;
+        Ok(())
+    }
+
+    fn decode_from(r: &mut FcReader<'_>) -> Result<Self, ShipError> {
+        Ok(Self {
+            head: BlockPosition::fc_decode(r)?,
+            last_irreversible: BlockPosition::fc_decode(r)?,
+            trace_begin_block: u32::fc_decode(r)?,
+            trace_end_block: u32::fc_decode(r)?,
+            chain_state_begin_block: u32::fc_decode(r)?,
+            chain_state_end_block: u32::fc_decode(r)?,
+            chain_id: Checksum256::fc_decode(r)?,
+        })
+    }
+}
+
+/// Spring `eosio::state_history::get_status_result_v1` (`types.hpp:98-101`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetStatusResultV1 {
+    /// Inherited `get_status_result_v0` fields.
+    pub base: GetStatusResultV0,
+    /// Inclusive first block with available Savanna finality data (`0` if disabled/empty).
+    pub finality_data_begin_block: u32,
+    /// Exclusive one-past-last block with available Savanna finality data (`0` if disabled/empty).
+    pub finality_data_end_block: u32,
+}
+
+/// Spring `eosio::state_history::get_blocks_result_v0` (`types.hpp:122-133`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetBlocksResultV0 {
+    /// Current head block position at emission time.
+    pub head: BlockPosition,
+    /// Current LIB position at emission time.
+    pub last_irreversible: BlockPosition,
+    /// Block position for this result (`None` if block unavailable).
+    pub this_block: Option<BlockPosition>,
+    /// Previous block position (`None` if unavailable or block 0).
+    pub prev_block: Option<BlockPosition>,
+    /// Raw `fc::raw`-encoded `signed_block` bytes (when `fetch_block == true`).
+    pub block: Option<Vec<u8>>,
+    /// Raw `fc::raw`-encoded `transaction_trace[]` bytes (when `fetch_traces == true`).
+    pub traces: Option<Vec<u8>>,
+    /// Exact Spring `state_history::pack_deltas()` bytes (when `fetch_deltas == true`).
+    pub deltas: Option<Vec<u8>>,
+}
+
+/// Spring `eosio::state_history::get_blocks_result_v1` (`types.hpp:135-137`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetBlocksResultV1 {
+    /// Inherited `get_blocks_result_v0` fields.
+    pub base: GetBlocksResultV0,
+    /// Raw `fc::raw`-encoded Savanna `finality_data_t` bytes (when `fetch_finality_data == true`).
+    pub finality_data: Option<Vec<u8>>,
+}
+
+/// Spring `eosio::state_history::state_result` variant (`types.hpp:141`, `abi.cpp:685`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShipResult {
+    /// Variant index `0`: `get_status_result_v0`.
+    GetStatusV0(GetStatusResultV0),
+    /// Variant index `1`: `get_blocks_result_v0`.
+    GetBlocksV0(GetBlocksResultV0),
+    /// Variant index `2`: `get_blocks_result_v1`.
+    GetBlocksV1(GetBlocksResultV1),
+    /// Variant index `3`: `get_status_result_v1`.
+    GetStatusV1(GetStatusResultV1),
+}
+
+fn write_varuint64(out: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut b = (val & 0x7f) as u8;
+        val >>= 7;
+        if val > 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn read_varuint64(r: &mut FcReader<'_>) -> Result<u64, ShipError> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let b = u8::fc_decode(r)?;
+        if shift >= 64 || (shift == 63 && (b & 0x7f) > 1) {
+            return Err(ShipError::Protocol("varuint64 overflow".into()));
+        }
+        val |= u64::from(b & 0x7f) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+    }
+}
+
+fn write_opt_big_bytes(out: &mut Vec<u8>, bytes: Option<&[u8]>) {
+    match bytes {
+        None => out.push(0),
+        Some(data) => {
+            out.push(1);
+            write_varuint64(out, data.len() as u64);
+            out.extend_from_slice(data);
+        }
+    }
+}
+
+fn read_opt_big_bytes(r: &mut FcReader<'_>) -> Result<Option<Vec<u8>>, ShipError> {
+    let present = bool::fc_decode(r)?;
+    if !present {
+        return Ok(None);
+    }
+    let len_u64 = read_varuint64(r)?;
+    let len = usize::try_from(len_u64)
+        .map_err(|_| ShipError::Protocol(format!("big_bytes length {len_u64} exceeds usize")))?;
+    if len > r.remaining() {
+        return Err(ShipError::Codec(CodecError::UnexpectedEof {
+            needed: len,
+            remaining: r.remaining(),
+        }));
+    }
+    let slice = r.read_exact(len)?;
+    Ok(Some(slice.to_vec()))
+}
+
+fn encode_blocks_result_v0_body(
+    out: &mut Vec<u8>,
+    res: &GetBlocksResultV0,
+) -> Result<(), ShipError> {
+    let mut w = FcWriter::new();
+    res.head.fc_encode(&mut w)?;
+    res.last_irreversible.fc_encode(&mut w)?;
+    res.this_block.fc_encode(&mut w)?;
+    res.prev_block.fc_encode(&mut w)?;
+    out.extend_from_slice(&w.into_bytes());
+    write_opt_big_bytes(out, res.block.as_deref());
+    write_opt_big_bytes(out, res.traces.as_deref());
+    write_opt_big_bytes(out, res.deltas.as_deref());
+    Ok(())
+}
+
+fn decode_blocks_result_v0_body(r: &mut FcReader<'_>) -> Result<GetBlocksResultV0, ShipError> {
+    let head = BlockPosition::fc_decode(r)?;
+    let last_irreversible = BlockPosition::fc_decode(r)?;
+    let this_block = Option::<BlockPosition>::fc_decode(r)?;
+    let prev_block = Option::<BlockPosition>::fc_decode(r)?;
+    let block = read_opt_big_bytes(r)?;
+    let traces = read_opt_big_bytes(r)?;
+    let deltas = read_opt_big_bytes(r)?;
+    Ok(GetBlocksResultV0 {
+        head,
+        last_irreversible,
+        this_block,
+        prev_block,
+        block,
+        traces,
+        deltas,
+    })
+}
+
+impl ShipResult {
+    /// Encodes this result into exact Spring `fc::raw` `state_result` wire bytes
+    /// (`serialization.hpp:711-733`).
+    pub fn encode_fc(&self) -> Result<Vec<u8>, ShipError> {
+        match self {
+            Self::GetStatusV0(res) => {
+                let mut w = FcWriter::new();
+                w.write_varuint32(0);
+                res.encode_into(&mut w)?;
+                Ok(w.into_bytes())
+            }
+            Self::GetBlocksV0(res) => {
+                let mut out = Vec::with_capacity(256);
+                out.push(1);
+                encode_blocks_result_v0_body(&mut out, res)?;
+                Ok(out)
+            }
+            Self::GetBlocksV1(res) => {
+                let mut out = Vec::with_capacity(256);
+                out.push(2);
+                encode_blocks_result_v0_body(&mut out, &res.base)?;
+                write_opt_big_bytes(&mut out, res.finality_data.as_deref());
+                Ok(out)
+            }
+            Self::GetStatusV1(res) => {
+                let mut w = FcWriter::new();
+                w.write_varuint32(3);
+                res.base.encode_into(&mut w)?;
+                res.finality_data_begin_block.fc_encode(&mut w)?;
+                res.finality_data_end_block.fc_encode(&mut w)?;
+                Ok(w.into_bytes())
+            }
+        }
+    }
+
+    /// Decodes Spring `fc::raw` `state_result` wire bytes.
+    pub fn decode_fc(bytes: &[u8]) -> Result<Self, ShipError> {
+        let mut r = FcReader::new(bytes);
+        let tag = r.read_varuint32()?;
+        let res = match tag {
+            0 => Self::GetStatusV0(GetStatusResultV0::decode_from(&mut r)?),
+            1 => Self::GetBlocksV0(decode_blocks_result_v0_body(&mut r)?),
+            2 => {
+                let base = decode_blocks_result_v0_body(&mut r)?;
+                let finality_data = read_opt_big_bytes(&mut r)?;
+                Self::GetBlocksV1(GetBlocksResultV1 {
+                    base,
+                    finality_data,
+                })
+            }
+            3 => {
+                let base = GetStatusResultV0::decode_from(&mut r)?;
+                let finality_data_begin_block = u32::fc_decode(&mut r)?;
+                let finality_data_end_block = u32::fc_decode(&mut r)?;
+                Self::GetStatusV1(GetStatusResultV1 {
+                    base,
+                    finality_data_begin_block,
+                    finality_data_end_block,
+                })
+            }
+            other => {
+                return Err(ShipError::Codec(CodecError::InvalidVariantTag {
+                    kind: "ShipResult",
+                    tag: other,
+                }));
+            }
+        };
+        if r.remaining() != 0 {
+            return Err(ShipError::Codec(CodecError::TrailingBytes {
+                kind: "ShipResult",
+                remaining: r.remaining(),
+            }));
+        }
+        Ok(res)
+    }
+}
+
+/// Serializes block execution traces (`onblock_trace` + block `transaction_traces`) into
+/// exact Spring `state_history/serialization.hpp:558-708` `transaction_trace_v0` /
+/// `action_trace_v1` binary wire bytes.
+pub fn pack_ship_traces(
+    onblock_trace: Option<&TransactionTrace>,
+    traces: &[TransactionTrace],
+    debug_mode: bool,
+) -> Result<Vec<u8>, ShipError> {
+    let total_count = usize::from(onblock_trace.is_some()) + traces.len();
+    let count_u32 =
+        u32::try_from(total_count).map_err(|_| CodecError::ArrayTooLarge { len: total_count })?;
+    let mut w = FcWriter::new();
+    w.write_varuint32(count_u32);
+    if let Some(ob) = onblock_trace {
+        encode_ship_transaction_trace(&mut w, ob, debug_mode)?;
+    }
+    for tr in traces {
+        encode_ship_transaction_trace(&mut w, tr, debug_mode)?;
+    }
+    Ok(w.into_bytes())
+}
+
+fn encode_ship_transaction_trace(
+    w: &mut FcWriter,
+    trace: &TransactionTrace,
+    debug_mode: bool,
+) -> Result<(), ShipError> {
+    // `transaction_trace` variant tag `0` = `transaction_trace_v0`.
+    w.write_varuint32(0);
+    trace.id.fc_encode(w)?;
+    if let Some(rcpt) = &trace.receipt {
+        rcpt.status.fc_encode(w)?;
+        rcpt.cpu_usage_us.fc_encode(w)?;
+        w.write_varuint32(rcpt.net_usage_words.0);
+    } else {
+        // Spring default fallback status = hard_fail (2), 0 cpu, 0 net words.
+        2u8.fc_encode(w)?;
+        0u32.fc_encode(w)?;
+        w.write_varuint32(0);
+    }
+    // `elapsed`: deterministic `0` when `!debug_mode` (`serialization.hpp:655`).
+    0i64.fc_encode(w)?;
+    trace.net_usage.fc_encode(w)?;
+    trace.scheduled.fc_encode(w)?;
+
+    let act_len =
+        u32::try_from(trace.action_traces.len()).map_err(|_| CodecError::ArrayTooLarge {
+            len: trace.action_traces.len(),
+        })?;
+    w.write_varuint32(act_len);
+    for act in &trace.action_traces {
+        // `action_trace` variant tag `1` = `action_trace_v1` (`serialization.hpp:606`).
+        w.write_varuint32(1);
+        w.write_varuint32(act.action_ordinal);
+        w.write_varuint32(act.creator_action_ordinal);
+        match &act.receipt {
+            None => false.fc_encode(w)?,
+            Some(r) => {
+                true.fc_encode(w)?;
+                // `action_receipt` variant tag `0` = `action_receipt_v0`.
+                w.write_varuint32(0);
+                r.receiver.fc_encode(w)?;
+                r.act_digest.fc_encode(w)?;
+                r.global_sequence.fc_encode(w)?;
+                r.recv_sequence.fc_encode(w)?;
+                let auth_len = u32::try_from(r.auth_sequence.len()).map_err(|_| {
+                    CodecError::ArrayTooLarge {
+                        len: r.auth_sequence.len(),
+                    }
+                })?;
+                w.write_varuint32(auth_len);
+                for (acct, seq) in &r.auth_sequence {
+                    acct.fc_encode(w)?;
+                    seq.fc_encode(w)?;
+                }
+                w.write_varuint32(r.code_sequence.0);
+                w.write_varuint32(r.abi_sequence.0);
+            }
+        }
+        act.receiver.fc_encode(w)?;
+        act.act.account.fc_encode(w)?;
+        act.act.name.fc_encode(w)?;
+        let authz_len =
+            u32::try_from(act.act.authorization.len()).map_err(|_| CodecError::ArrayTooLarge {
+                len: act.act.authorization.len(),
+            })?;
+        w.write_varuint32(authz_len);
+        for perm in &act.act.authorization {
+            perm.actor.fc_encode(w)?;
+            perm.permission.fc_encode(w)?;
+        }
+        w.write_bytes(&act.act.data)?;
+        act.context_free.fc_encode(w)?;
+        0i64.fc_encode(w)?;
+        if debug_mode {
+            w.write_str(&act.console)?;
+        } else {
+            w.write_str("")?;
+        }
+        let ram_len =
+            u32::try_from(act.account_ram_deltas.len()).map_err(|_| CodecError::ArrayTooLarge {
+                len: act.account_ram_deltas.len(),
+            })?;
+        w.write_varuint32(ram_len);
+        for (acct, delta) in &act.account_ram_deltas {
+            acct.fc_encode(w)?;
+            delta.fc_encode(w)?;
+        }
+        // `except: Option<String>` = None
+        false.fc_encode(w)?;
+        // `error_code: Option<u64>` = None
+        false.fc_encode(w)?;
+        // `return_value: bytes`
+        w.write_bytes(&act.return_value)?;
+    }
+
+    // `account_ram_delta`, `except`, `error_code`, `failed_dtrx_trace`, `partial` = None
+    false.fc_encode(w)?;
+    false.fc_encode(w)?;
+    false.fc_encode(w)?;
+    false.fc_encode(w)?;
+    false.fc_encode(w)?;
+    Ok(())
+}
+
+/// Complete per-block SHiP archive entry stored inside [`ShipArchive`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShipBlockRecord {
+    /// Block number.
+    pub block_num: u32,
+    /// Canonical 32-byte block ID.
+    pub block_id: Checksum256,
+    /// Previous block's canonical ID (`None` for block 0 or unknown).
+    pub prev_block_id: Option<Checksum256>,
+    /// Raw `fc::raw`-encoded `signed_block` bytes.
+    pub raw_block: Option<Vec<u8>>,
+    /// Raw Spring SHiP `transaction_trace[]` bytes.
+    pub traces: Option<Vec<u8>>,
+    /// Exact Spring `state_history::pack_deltas()` 19-table bytes.
+    pub deltas: Option<Vec<u8>>,
+    /// Exact Spring `fc::raw::pack(finality_data_t)` bytes.
+    pub finality_data: Option<Vec<u8>>,
+}
+
+#[derive(Debug)]
+struct ShipArchiveInner {
+    chain_id: Checksum256,
+    max_retained_blocks: usize,
+    enable_traces: bool,
+    enable_deltas: bool,
+    enable_finality_data: bool,
+    head: BlockPosition,
+    last_irreversible: BlockPosition,
+    blocks: BTreeMap<u32, ShipBlockRecord>,
+    /// Preserves block IDs for recently observed blocks (including bootstrap head/prev)
+    /// so `prev_block` and `have_positions` reconciliation work seamlessly.
+    block_ids: BTreeMap<u32, Checksum256>,
+}
+
+/// Bounded in-memory SHiP block ring + real-time tip broadcast feed.
+///
+/// Thread-safe and lock-minimal so `SavannaChainController` (writer) and arbitrary
+/// concurrent WebSocket subscriber tasks never block one another.
+#[derive(Debug, Clone)]
+pub struct ShipArchive {
+    inner: Arc<RwLock<ShipArchiveInner>>,
+    block_tx: broadcast::Sender<u32>,
+}
+
+impl ShipArchive {
+    /// Creates a new bounded [`ShipArchive`] with capacity `max_retained_blocks`.
+    #[must_use]
+    pub fn new(
+        chain_id: Checksum256,
+        max_retained_blocks: usize,
+        enable_traces: bool,
+        enable_deltas: bool,
+        enable_finality_data: bool,
+    ) -> Self {
+        let (block_tx, _) = broadcast::channel(1_024);
+        Self {
+            inner: Arc::new(RwLock::new(ShipArchiveInner {
+                chain_id,
+                max_retained_blocks: max_retained_blocks.max(1),
+                enable_traces,
+                enable_deltas,
+                enable_finality_data,
+                head: BlockPosition::default(),
+                last_irreversible: BlockPosition::default(),
+                blocks: BTreeMap::new(),
+                block_ids: BTreeMap::new(),
+            })),
+            block_tx,
+        }
+    }
+
+    /// Initializes chain head & LIB positions (e.g. immediately after v8 snapshot load).
+    pub fn set_initial_head(&self, head: BlockPosition, last_irreversible: BlockPosition) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.head = head;
+        guard.last_irreversible = last_irreversible;
+        if head.block_num > 0 {
+            guard.block_ids.insert(head.block_num, head.block_id);
+        }
+        if last_irreversible.block_num > 0 {
+            guard
+                .block_ids
+                .insert(last_irreversible.block_num, last_irreversible.block_id);
+        }
+    }
+
+    /// Records a newly applied block, updates head/LIB, handles fork rewinds, enforces
+    /// bounded retention, and wakes all live SHiP tip subscribers.
+    pub fn record_block(
+        &self,
+        record: ShipBlockRecord,
+        head: BlockPosition,
+        last_irreversible: BlockPosition,
+    ) {
+        let block_num = record.block_num;
+        {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            // Fork rewind: discard any previously archived entries >= `block_num`.
+            if block_num <= guard.head.block_num {
+                let stale_keys: Vec<u32> =
+                    guard.blocks.range(block_num..).map(|(&k, _)| k).collect();
+                for k in stale_keys {
+                    guard.blocks.remove(&k);
+                }
+                let stale_ids: Vec<u32> = guard
+                    .block_ids
+                    .range(block_num..)
+                    .map(|(&k, _)| k)
+                    .collect();
+                for k in stale_ids {
+                    guard.block_ids.remove(&k);
+                }
+            }
+
+            guard.block_ids.insert(block_num, record.block_id);
+            if let Some(prev_id) = record.prev_block_id
+                && block_num > 0
+            {
+                guard.block_ids.entry(block_num - 1).or_insert(prev_id);
+            }
+            guard.blocks.insert(block_num, record);
+            guard.head = head;
+            guard.last_irreversible = last_irreversible;
+
+            // Enforce bounded retention on both block payloads and block_id index.
+            while guard.blocks.len() > guard.max_retained_blocks {
+                let Some(oldest) = guard.blocks.keys().next().copied() else {
+                    break;
+                };
+                guard.blocks.remove(&oldest);
+            }
+            let max_ids = guard.max_retained_blocks.saturating_add(64);
+            while guard.block_ids.len() > max_ids {
+                let Some(oldest) = guard.block_ids.keys().next().copied() else {
+                    break;
+                };
+                if oldest == guard.last_irreversible.block_num || oldest == guard.head.block_num {
+                    break;
+                }
+                guard.block_ids.remove(&oldest);
+            }
+        }
+
+        // Notify live subscribers (ignore error when zero active subscribers).
+        let _ = self.block_tx.send(block_num);
+    }
+
+    /// Returns the current Spring SHiP `get_status_result_v1` snapshot.
+    #[must_use]
+    pub fn status_v1(&self) -> GetStatusResultV1 {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let range = |enabled: bool, has_payload: fn(&ShipBlockRecord) -> bool| -> (u32, u32) {
+            if !enabled {
+                return (0, 0);
+            }
+            let first = guard
+                .blocks
+                .iter()
+                .find(|(_, r)| has_payload(r))
+                .map(|(&n, _)| n);
+            let last = guard
+                .blocks
+                .iter()
+                .rev()
+                .find(|(_, r)| has_payload(r))
+                .map(|(&n, _)| n);
+            match (first, last) {
+                (Some(begin), Some(end_incl)) => (begin, end_incl.saturating_add(1)),
+                _ => (0, 0),
+            }
+        };
+
+        let (trace_begin_block, trace_end_block) =
+            range(guard.enable_traces, |r| r.traces.is_some());
+        let (chain_state_begin_block, chain_state_end_block) =
+            range(guard.enable_deltas, |r| r.deltas.is_some());
+        let (finality_data_begin_block, finality_data_end_block) =
+            range(guard.enable_finality_data, |r| r.finality_data.is_some());
+
+        GetStatusResultV1 {
+            base: GetStatusResultV0 {
+                head: guard.head,
+                last_irreversible: guard.last_irreversible,
+                trace_begin_block,
+                trace_end_block,
+                chain_state_begin_block,
+                chain_state_end_block,
+                chain_id: guard.chain_id,
+            },
+            finality_data_begin_block,
+            finality_data_end_block,
+        }
+    }
+
+    /// Returns the current Spring SHiP `get_status_result_v0` snapshot.
+    #[must_use]
+    pub fn status_v0(&self) -> GetStatusResultV0 {
+        self.status_v1().base
+    }
+
+    /// Fetches the archived [`ShipBlockRecord`] for `block_num`, if retained.
+    #[must_use]
+    pub fn get_block(&self, block_num: u32) -> Option<ShipBlockRecord> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.blocks.get(&block_num).cloned()
+    }
+
+    /// Fetches the canonical `block_id` for `block_num`, if known.
+    #[must_use]
+    pub fn get_block_id(&self, block_num: u32) -> Option<Checksum256> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .blocks
+            .get(&block_num)
+            .map(|r| r.block_id)
+            .or_else(|| guard.block_ids.get(&block_num).copied())
+    }
+
+    /// Subscribes to live block-applied notifications (emitting each applied `block_num`).
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<u32> {
+        self.block_tx.subscribe()
+    }
+
+    /// Number of block records currently retained in memory.
+    #[must_use]
+    pub fn retained_len(&self) -> usize {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.blocks.len()
+    }
+
+    fn flags(&self) -> (bool, bool, bool) {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            guard.enable_traces,
+            guard.enable_deltas,
+            guard.enable_finality_data,
+        )
+    }
+}
+
+/// Configuration for [`ShipServer`].
+#[derive(Debug, Clone)]
+pub struct ShipServerConfig {
+    /// TCP socket address to bind (use `127.0.0.1:0` in tests for an ephemeral port).
+    pub listen_addr: SocketAddr,
+    /// Hard ceiling on simultaneous WebSocket clients.
+    pub max_clients: usize,
+    /// Hard ceiling on incoming client frame/message bytes (rejected before allocation).
+    pub max_frame_bytes: usize,
+    /// Per-client bounded outbound WebSocket frame queue capacity.
+    pub send_queue_capacity: usize,
+    /// Per-socket handshake and write timeout.
+    pub io_timeout: Duration,
+    /// Enable serving Savanna `finality_data` on `get_blocks_request_v1` (`--finality-data-history`).
+    pub finality_data_history: bool,
+}
+
+impl ShipServerConfig {
+    /// Creates a [`ShipServerConfig`] with safe production defaults bound to `listen_addr`.
+    #[must_use]
+    pub const fn new(listen_addr: SocketAddr) -> Self {
+        Self {
+            listen_addr,
+            max_clients: DEFAULT_SHIP_MAX_CLIENTS,
+            max_frame_bytes: DEFAULT_SHIP_MAX_FRAME_BYTES,
+            send_queue_capacity: DEFAULT_SHIP_SEND_QUEUE_CAPACITY,
+            io_timeout: Duration::from_secs(30),
+            finality_data_history: true,
+        }
+    }
+}
+
+/// Pure-Rust RFC 6455 SHiP v1 WebSocket server.
+pub struct ShipServer;
+
+/// Live handle to a running [`ShipServer`].
+pub struct ShipServerHandle {
+    local_addr: SocketAddr,
+    active_clients: Arc<AtomicUsize>,
+    archive: ShipArchive,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: JoinHandle<()>,
+}
+
+impl ShipServerHandle {
+    /// Actual bound TCP address (resolves port `0`).
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Number of currently connected SHiP WebSocket clients.
+    #[must_use]
+    pub fn active_clients(&self) -> usize {
+        self.active_clients.load(Ordering::Relaxed)
+    }
+
+    /// Reference to the backing [`ShipArchive`].
+    #[must_use]
+    pub const fn archive(&self) -> &ShipArchive {
+        &self.archive
+    }
+
+    /// Signals graceful shutdown to the listener and all active WebSocket client sessions.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Signals shutdown and awaits full teardown of the accept loop.
+    pub async fn wait_stopped(self) {
+        self.shutdown();
+        let _ = self.accept_task.await;
+    }
+}
+
+impl ShipServer {
+    /// Binds a TCP listener and spawns the async RFC 6455 SHiP v1 WebSocket server.
+    pub async fn bind(
+        config: ShipServerConfig,
+        archive: ShipArchive,
+    ) -> Result<ShipServerHandle, ShipError> {
+        if config.max_clients == 0 {
+            return Err(ShipError::Protocol("max_clients must be > 0".into()));
+        }
+        if config.max_frame_bytes == 0 {
+            return Err(ShipError::Protocol("max_frame_bytes must be > 0".into()));
+        }
+        if config.send_queue_capacity == 0 {
+            return Err(ShipError::Protocol(
+                "send_queue_capacity must be > 0".into(),
+            ));
+        }
+
+        let listener = TcpListener::bind(config.listen_addr).await?;
+        let local_addr = listener.local_addr()?;
+        let active_clients = Arc::new(AtomicUsize::new(0));
+        let client_semaphore = Arc::new(Semaphore::new(config.max_clients));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let task_archive = archive.clone();
+        let task_active = Arc::clone(&active_clients);
+        let task_shutdown_rx = shutdown_rx.clone();
+
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = listener.accept() => res,
+                };
+
+                let (mut stream, _peer_addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+
+                let Ok(permit) = Arc::clone(&client_semaphore).try_acquire_owned() else {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        ),
+                    )
+                    .await;
+                    continue;
+                };
+
+                let session_cfg = config.clone();
+                let session_archive = task_archive.clone();
+                let session_active = Arc::clone(&task_active);
+                let session_shutdown = task_shutdown_rx.clone();
+
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _guard = ActiveClientGuard::enter(session_active);
+                    let _ = handle_ship_connection(
+                        stream,
+                        session_cfg,
+                        session_archive,
+                        session_shutdown,
+                    )
+                    .await;
+                });
+            }
+        });
+
+        Ok(ShipServerHandle {
+            local_addr,
+            active_clients,
+            archive,
+            shutdown_tx,
+            accept_task,
+        })
+    }
+}
+
+struct ActiveClientGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveClientGuard {
+    fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+// ============================================================================
+// RFC 6455 Pure-Rust WebSocket Framing Engine (0 `unsafe`)
+// ============================================================================
+
+const WS_OP_CONTINUATION: u8 = 0x0;
+const WS_OP_TEXT: u8 = 0x1;
+const WS_OP_BINARY: u8 = 0x2;
+const WS_OP_CLOSE: u8 = 0x8;
+const WS_OP_PING: u8 = 0x9;
+const WS_OP_PONG: u8 = 0xA;
+
+#[derive(Debug, Clone)]
+enum WsOutboundFrame {
+    Binary(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(u16),
+}
+
+#[derive(Debug)]
+enum WsInboundMessage {
+    Text(Vec<u8>),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close,
+}
+
+#[derive(Debug)]
+struct ActiveBlocksRequest {
+    next_block_cursor: u32,
+    end_block_num: u32,
+    send_credits: u32,
+    irreversible_only: bool,
+    fetch_block: bool,
+    fetch_traces: bool,
+    fetch_deltas: bool,
+    is_v1: bool,
+    fetch_finality_data: bool,
+}
+
+async fn write_ws_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &[u8],
+    mask_key: Option<[u8; 4]>,
+) -> Result<(), ShipError> {
+    let mut header = Vec::with_capacity(14);
+    header.push(0x80 | (opcode & 0x0f));
+    let mask_bit = if mask_key.is_some() { 0x80u8 } else { 0x00u8 };
+    let len = payload.len();
+    if len <= 125 {
+        header.push(mask_bit | (len as u8));
+    } else if len <= u16::MAX as usize {
+        header.push(mask_bit | 126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(mask_bit | 127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    if let Some(mask) = mask_key {
+        header.extend_from_slice(&mask);
+        writer.write_all(&header).await?;
+        let mut masked = payload.to_vec();
+        for (i, b) in masked.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        writer.write_all(&masked).await?;
+    } else {
+        writer.write_all(&header).await?;
+        if !payload.is_empty() {
+            writer.write_all(payload).await?;
+        }
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn write_ws_outbound<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &WsOutboundFrame,
+    mask_key: Option<[u8; 4]>,
+) -> Result<(), ShipError> {
+    match frame {
+        WsOutboundFrame::Binary(b) => write_ws_frame(writer, WS_OP_BINARY, b, mask_key).await,
+        WsOutboundFrame::Pong(b) => {
+            let capped = &b[..b.len().min(125)];
+            write_ws_frame(writer, WS_OP_PONG, capped, mask_key).await
+        }
+        WsOutboundFrame::Close(code) => {
+            let bytes = code.to_be_bytes();
+            write_ws_frame(writer, WS_OP_CLOSE, &bytes, mask_key).await
+        }
+    }
+}
+
+struct WsFrameReader<R> {
+    reader: R,
+    require_masked: bool,
+    max_frame_bytes: usize,
+    frag_opcode: Option<u8>,
+    frag_buf: Vec<u8>,
+}
+
+impl<R: AsyncRead + Unpin> WsFrameReader<R> {
+    fn new(reader: R, require_masked: bool, max_frame_bytes: usize) -> Self {
+        Self {
+            reader,
+            require_masked,
+            max_frame_bytes,
+            frag_opcode: None,
+            frag_buf: Vec::new(),
+        }
+    }
+
+    async fn read_message(&mut self) -> Result<WsInboundMessage, ShipError> {
+        loop {
+            let mut hdr2 = [0u8; 2];
+            match self.reader.read_exact(&mut hdr2).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(ShipError::Closed);
+                }
+                Err(e) => return Err(ShipError::Io(e)),
+            }
+
+            let fin = (hdr2[0] & 0x80) != 0;
+            let rsv = hdr2[0] & 0x70;
+            let opcode = hdr2[0] & 0x0f;
+            let masked = (hdr2[1] & 0x80) != 0;
+            let len7 = hdr2[1] & 0x7f;
+
+            if rsv != 0 {
+                return Err(ShipError::Protocol(format!(
+                    "non-zero WebSocket RSV bits: 0x{rsv:02x}"
+                )));
+            }
+            if self.require_masked && !masked {
+                return Err(ShipError::Protocol(
+                    "client WebSocket frame must be masked (RFC 6455 §5.1)".into(),
+                ));
+            }
+            if !self.require_masked && masked {
+                return Err(ShipError::Protocol(
+                    "server WebSocket frame must not be masked (RFC 6455 §5.1)".into(),
+                ));
+            }
+
+            let is_control = (opcode & 0x08) != 0;
+            if is_control && !fin {
+                return Err(ShipError::Protocol(
+                    "fragmented WebSocket control frame forbidden (RFC 6455 §5.5)".into(),
+                ));
+            }
+
+            let payload_len_u64: u64 = match len7 {
+                0..=125 => u64::from(len7),
+                126 => {
+                    let mut b = [0u8; 2];
+                    self.reader.read_exact(&mut b).await?;
+                    u64::from(u16::from_be_bytes(b))
+                }
+                127 => {
+                    let mut b = [0u8; 8];
+                    self.reader.read_exact(&mut b).await?;
+                    let v = u64::from_be_bytes(b);
+                    if (v >> 63) != 0 {
+                        return Err(ShipError::Protocol(
+                            "WebSocket 64-bit payload length has MSB set (RFC 6455 §5.2)".into(),
+                        ));
+                    }
+                    v
+                }
+                _ => unreachable!(),
+            };
+
+            if is_control && payload_len_u64 > 125 {
+                return Err(ShipError::Protocol(format!(
+                    "WebSocket control frame length {payload_len_u64} exceeds 125 bytes"
+                )));
+            }
+            if payload_len_u64 > self.max_frame_bytes as u64 {
+                return Err(ShipError::FrameTooLarge {
+                    len: payload_len_u64,
+                    max: self.max_frame_bytes,
+                });
+            }
+            let payload_len = payload_len_u64 as usize;
+
+            if !is_control {
+                let projected = self.frag_buf.len().saturating_add(payload_len);
+                if projected > self.max_frame_bytes {
+                    return Err(ShipError::FrameTooLarge {
+                        len: projected as u64,
+                        max: self.max_frame_bytes,
+                    });
+                }
+            }
+
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                self.reader.read_exact(&mut m).await?;
+                Some(m)
+            } else {
+                None
+            };
+
+            let mut payload = vec![0u8; payload_len];
+            if payload_len > 0 {
+                self.reader.read_exact(&mut payload).await?;
+                if let Some(m) = mask {
+                    for (i, b) in payload.iter_mut().enumerate() {
+                        *b ^= m[i & 3];
+                    }
+                }
+            }
+
+            match opcode {
+                WS_OP_CLOSE => return Ok(WsInboundMessage::Close),
+                WS_OP_PING => return Ok(WsInboundMessage::Ping(payload)),
+                WS_OP_PONG => return Ok(WsInboundMessage::Pong(payload)),
+                WS_OP_TEXT | WS_OP_BINARY => {
+                    if self.frag_opcode.is_some() {
+                        return Err(ShipError::Protocol(
+                            "unexpected new data frame before previous fragmented message finished"
+                                .into(),
+                        ));
+                    }
+                    if fin {
+                        return Ok(if opcode == WS_OP_TEXT {
+                            WsInboundMessage::Text(payload)
+                        } else {
+                            WsInboundMessage::Binary(payload)
+                        });
+                    }
+                    self.frag_opcode = Some(opcode);
+                    self.frag_buf = payload;
+                }
+                WS_OP_CONTINUATION => {
+                    let Some(orig_op) = self.frag_opcode else {
+                        return Err(ShipError::Protocol(
+                            "unexpected WebSocket continuation frame with no active fragmented message"
+                                .into(),
+                        ));
+                    };
+                    self.frag_buf.extend_from_slice(&payload);
+                    if fin {
+                        self.frag_opcode = None;
+                        let full = std::mem::take(&mut self.frag_buf);
+                        return Ok(if orig_op == WS_OP_TEXT {
+                            WsInboundMessage::Text(full)
+                        } else {
+                            WsInboundMessage::Binary(full)
+                        });
+                    }
+                }
+                other => {
+                    return Err(ShipError::Protocol(format!(
+                        "unsupported WebSocket opcode 0x{other:x}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+async fn perform_server_handshake(
+    stream: &mut TcpStream,
+    timeout: Duration,
+) -> Result<(), ShipError> {
+    let mut raw = Vec::with_capacity(1_024);
+    let mut chunk = [0u8; 1_024];
+
+    let header_end = tokio::time::timeout(timeout, async {
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(ShipError::Closed);
+            }
+            if raw.len().saturating_add(n) > MAX_HTTP_HANDSHAKE_BYTES {
+                return Err(ShipError::Protocol(format!(
+                    "WebSocket HTTP upgrade headers exceeded {MAX_HTTP_HANDSHAKE_BYTES} bytes"
+                )));
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(pos + 4);
+            }
+        }
+    })
+    .await
+    .map_err(|_| ShipError::Timeout(timeout))??;
+
+    // Reject pipelined extra bytes after upgrade request (or only parse headers cleanly).
+    let header_text = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| ShipError::Protocol("non-UTF-8 HTTP WebSocket upgrade request".into()))?;
+
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut req_parts = request_line.split_whitespace();
+    let method = req_parts.next().unwrap_or("");
+    let _path = req_parts.next().unwrap_or("");
+    let version = req_parts.next().unwrap_or("");
+    if method != "GET" || !version.starts_with("HTTP/1.1") {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Err(ShipError::Protocol(format!(
+            "invalid WebSocket upgrade request line: '{request_line}'"
+        )));
+    }
+
+    let mut upgrade_ws = false;
+    let mut conn_upgrade = false;
+    let mut ws_version: Option<&str> = None;
+    let mut ws_key: Option<&str> = None;
+
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name_lower = name.trim().to_ascii_lowercase();
+        let val = value.trim();
+        match name_lower.as_str() {
+            "upgrade" => {
+                if val.eq_ignore_ascii_case("websocket") {
+                    upgrade_ws = true;
+                }
+            }
+            "connection" => {
+                if val
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+                {
+                    conn_upgrade = true;
+                }
+            }
+            "sec-websocket-version" => ws_version = Some(val),
+            "sec-websocket-key" => ws_key = Some(val),
+            _ => {}
+        }
+    }
+
+    if ws_version != Some("13") {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Err(ShipError::Protocol(format!(
+            "unsupported Sec-WebSocket-Version: {ws_version:?}"
+        )));
+    }
+
+    let Some(key) = ws_key else {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Err(ShipError::Protocol("missing Sec-WebSocket-Key".into()));
+    };
+
+    let decoded_key = BASE64_STANDARD
+        .decode(key.as_bytes())
+        .map_err(|_| ShipError::Protocol("Sec-WebSocket-Key is not valid Base64".into()))?;
+    if !upgrade_ws || !conn_upgrade || decoded_key.len() != 16 {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Err(ShipError::Protocol(
+            "invalid WebSocket upgrade headers or Sec-WebSocket-Key length".into(),
+        ));
+    }
+
+    let accept = compute_websocket_accept(key);
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\
+         Server: antelope-rust-state-history/0.1\r\n\r\n"
+    );
+    tokio::time::timeout(timeout, async {
+        stream.write_all(response.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| ShipError::Timeout(timeout))??;
+
+    Ok(())
+}
+
+async fn handle_ship_connection(
+    mut stream: TcpStream,
+    config: ShipServerConfig,
+    archive: ShipArchive,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), ShipError> {
+    perform_server_handshake(&mut stream, config.io_timeout).await?;
+
+    let (read_half, mut write_half) = stream.into_split();
+    let mut ws_reader = WsFrameReader::new(read_half, true, config.max_frame_bytes);
+
+    // Emit the exact Spring SHiP v1 ABI JSON text frame immediately on connect.
+    tokio::time::timeout(
+        config.io_timeout,
+        write_ws_frame(&mut write_half, WS_OP_TEXT, SHIP_ABI_JSON.as_bytes(), None),
+    )
+    .await
+    .map_err(|_| ShipError::Timeout(config.io_timeout))??;
+
+    let (out_tx, mut out_rx) = mpsc::channel::<WsOutboundFrame>(config.send_queue_capacity);
+    let write_timeout = config.io_timeout;
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = out_rx.recv().await {
+            let is_close = matches!(frame, WsOutboundFrame::Close(_));
+            let res = tokio::time::timeout(
+                write_timeout,
+                write_ws_outbound(&mut write_half, &frame, None),
+            )
+            .await;
+            if res.is_err() || matches!(res, Ok(Err(_))) || is_close {
+                break;
+            }
+        }
+    });
+
+    let mut block_rx = archive.subscribe();
+    let mut active_req: Option<ActiveBlocksRequest> = None;
+    let mut control_queue: VecDeque<WsOutboundFrame> = VecDeque::new();
+    let mut close_code: Option<u16> = None;
+
+    let session_result: Result<(), ShipError> = loop {
+        // 1. Flush queued control/status replies first (matching Spring `session.hpp:289-294`).
+        while !control_queue.is_empty() && out_tx.capacity() > 0 {
+            let frame = control_queue.pop_front().expect("checked non-empty");
+            if out_tx.try_send(frame).is_err() {
+                break;
+            }
+        }
+
+        // 2. Stream available blocks strictly bounded by `send_credits` AND `out_tx` capacity.
+        let mut has_ready_outbound = !control_queue.is_empty();
+        if control_queue.is_empty()
+            && let Some(req) = active_req.as_mut()
+        {
+            while req.send_credits > 0 && req.next_block_cursor < req.end_block_num {
+                let status = archive.status_v1();
+                let latest_to_consider = if req.irreversible_only {
+                    status.base.last_irreversible.block_num
+                } else {
+                    status.base.head.block_num
+                };
+                if req.next_block_cursor > latest_to_consider {
+                    break;
+                }
+                if out_tx.capacity() == 0 {
+                    has_ready_outbound = true;
+                    break;
+                }
+                let result =
+                    build_blocks_result(&archive, &status, req, config.finality_data_history);
+                let payload = match result.encode_fc() {
+                    Ok(bytes) => bytes,
+                    Err(_e) => break, // unreachable for valid archive payloads
+                };
+                if out_tx.try_send(WsOutboundFrame::Binary(payload)).is_err() {
+                    break;
+                }
+                req.next_block_cursor = req.next_block_cursor.saturating_add(1);
+                req.send_credits -= 1;
+            }
+        }
+
+        if writer_task.is_finished() {
+            break Ok(());
+        }
+
+        // 3. Wait reactively for next client frame, new block, outbound queue capacity, or shutdown.
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    close_code = Some(1001);
+                    break Ok(());
+                }
+            }
+            Ok(_permit) = out_tx.reserve(), if has_ready_outbound => {
+                // Outbound channel has space again; top of loop drains immediately.
+            }
+            notify = block_rx.recv() => {
+                match notify {
+                    Ok(applied_block_num) => {
+                        if let Some(req) = active_req.as_mut()
+                            && applied_block_num < req.next_block_cursor
+                        {
+                            // Exact Spring fork cursor rewind (`session.hpp:53-54`).
+                            req.next_block_cursor = applied_block_num;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Archive retains latest state; top of loop re-checks cursor.
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break Ok(()),
+                }
+            }
+            msg = ws_reader.read_message() => {
+                match msg {
+                    Ok(WsInboundMessage::Close) => {
+                        close_code = Some(1000);
+                        break Ok(());
+                    }
+                    Ok(WsInboundMessage::Ping(data)) => {
+                        if control_queue.len() >= MAX_PENDING_CONTROL_REPLIES {
+                            close_code = Some(1008);
+                            break Err(ShipError::CapacityExceeded(
+                                "client control/status reply backlog exceeded".into(),
+                            ));
+                        }
+                        control_queue.push_back(WsOutboundFrame::Pong(data));
+                    }
+                    Ok(WsInboundMessage::Pong(_)) => {}
+                    Ok(WsInboundMessage::Text(_)) => {
+                        close_code = Some(1003);
+                        break Err(ShipError::Protocol(
+                            "unexpected WebSocket text frame from SHiP client (binary expected)".into(),
+                        ));
+                    }
+                    Ok(WsInboundMessage::Binary(data)) => {
+                        let req = match ShipRequest::decode_fc(&data) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                close_code = Some(1002);
+                                break Err(e);
+                            }
+                        };
+                        match req {
+                            ShipRequest::GetStatusV0 => {
+                                if control_queue.len() >= MAX_PENDING_CONTROL_REPLIES {
+                                    close_code = Some(1008);
+                                    break Err(ShipError::CapacityExceeded(
+                                        "client status reply backlog exceeded".into(),
+                                    ));
+                                }
+                                let bytes = ShipResult::GetStatusV0(archive.status_v0()).encode_fc()?;
+                                control_queue.push_back(WsOutboundFrame::Binary(bytes));
+                            }
+                            ShipRequest::GetStatusV1 => {
+                                if control_queue.len() >= MAX_PENDING_CONTROL_REPLIES {
+                                    close_code = Some(1008);
+                                    break Err(ShipError::CapacityExceeded(
+                                        "client status reply backlog exceeded".into(),
+                                    ));
+                                }
+                                let mut status = archive.status_v1();
+                                if !config.finality_data_history {
+                                    status.finality_data_begin_block = 0;
+                                    status.finality_data_end_block = 0;
+                                }
+                                let bytes = ShipResult::GetStatusV1(status).encode_fc()?;
+                                control_queue.push_back(WsOutboundFrame::Binary(bytes));
+                            }
+                            ShipRequest::GetBlocksV0(mut gbr) => {
+                                reconcile_have_positions(&archive, &mut gbr);
+                                active_req = Some(ActiveBlocksRequest {
+                                    next_block_cursor: gbr.start_block_num,
+                                    end_block_num: gbr.end_block_num,
+                                    send_credits: gbr.max_messages_in_flight,
+                                    irreversible_only: gbr.irreversible_only,
+                                    fetch_block: gbr.fetch_block,
+                                    fetch_traces: gbr.fetch_traces,
+                                    fetch_deltas: gbr.fetch_deltas,
+                                    is_v1: false,
+                                    fetch_finality_data: false,
+                                });
+                            }
+                            ShipRequest::GetBlocksV1(mut gbr1) => {
+                                reconcile_have_positions(&archive, &mut gbr1.base);
+                                active_req = Some(ActiveBlocksRequest {
+                                    next_block_cursor: gbr1.base.start_block_num,
+                                    end_block_num: gbr1.base.end_block_num,
+                                    send_credits: gbr1.base.max_messages_in_flight,
+                                    irreversible_only: gbr1.base.irreversible_only,
+                                    fetch_block: gbr1.base.fetch_block,
+                                    fetch_traces: gbr1.base.fetch_traces,
+                                    fetch_deltas: gbr1.base.fetch_deltas,
+                                    is_v1: true,
+                                    fetch_finality_data: gbr1.fetch_finality_data,
+                                });
+                            }
+                            ShipRequest::GetBlocksAckV0 { num_messages } => {
+                                if let Some(cur) = active_req.as_mut() {
+                                    cur.send_credits = cur.send_credits.saturating_add(num_messages);
+                                }
+                            }
+                        }
+                    }
+                    Err(ShipError::Closed) => break Ok(()),
+                    Err(e @ ShipError::FrameTooLarge { .. }) => {
+                        close_code = Some(1009);
+                        break Err(e);
+                    }
+                    Err(e) => {
+                        close_code = Some(1002);
+                        break Err(e);
+                    }
+                }
+            }
+        }
+    };
+
+    if let Some(code) = close_code {
+        let _ = out_tx.try_send(WsOutboundFrame::Close(code));
+    }
+    drop(out_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+    session_result
+}
+
+/// Exact Spring `have_positions` fork reconciliation (`session.hpp:163-169`).
+fn reconcile_have_positions(archive: &ShipArchive, req: &mut GetBlocksRequestV0) {
+    for have in &req.have_positions {
+        if req.start_block_num <= have.block_num {
+            continue;
+        }
+        match archive.get_block_id(have.block_num) {
+            Some(id) if id == have.block_id => {}
+            _ => {
+                req.start_block_num = req.start_block_num.min(have.block_num);
+            }
+        }
+    }
+    req.have_positions.clear();
+}
+
+fn build_blocks_result(
+    archive: &ShipArchive,
+    status: &GetStatusResultV1,
+    req: &ActiveBlocksRequest,
+    server_finality_enabled: bool,
+) -> ShipResult {
+    let block_num = req.next_block_cursor;
+    let (traces_enabled, deltas_enabled, archive_finality_enabled) = archive.flags();
+
+    let mut base = GetBlocksResultV0 {
+        head: status.base.head,
+        last_irreversible: status.base.last_irreversible,
+        this_block: None,
+        prev_block: None,
+        block: None,
+        traces: None,
+        deltas: None,
+    };
+    let mut finality_data: Option<Vec<u8>> = None;
+
+    if let Some(rec) = archive.get_block(block_num) {
+        base.this_block = Some(BlockPosition {
+            block_num,
+            block_id: rec.block_id,
+        });
+        if block_num > 0 {
+            let prev_id = rec
+                .prev_block_id
+                .or_else(|| archive.get_block_id(block_num - 1));
+            if let Some(id) = prev_id {
+                base.prev_block = Some(BlockPosition {
+                    block_num: block_num - 1,
+                    block_id: id,
+                });
+            }
+        }
+        if req.fetch_block {
+            base.block = rec.raw_block;
+        }
+        if req.fetch_traces && traces_enabled {
+            base.traces = rec.traces;
+        }
+        if req.fetch_deltas && deltas_enabled {
+            base.deltas = rec.deltas;
+        }
+        if req.is_v1
+            && req.fetch_finality_data
+            && server_finality_enabled
+            && archive_finality_enabled
+        {
+            finality_data = rec.finality_data;
+        }
+    } else if let Some(block_id) = archive.get_block_id(block_num) {
+        base.this_block = Some(BlockPosition {
+            block_num,
+            block_id,
+        });
+        if block_num > 0
+            && let Some(prev_id) = archive.get_block_id(block_num - 1)
+        {
+            base.prev_block = Some(BlockPosition {
+                block_num: block_num - 1,
+                block_id: prev_id,
+            });
+        }
+    }
+
+    if req.is_v1 {
+        ShipResult::GetBlocksV1(GetBlocksResultV1 {
+            base,
+            finality_data,
+        })
+    } else {
+        ShipResult::GetBlocksV0(base)
+    }
+}
+
+// ============================================================================
+// Pure-Rust RFC 6455 SHiP v1 WebSocket Client (0 `unsafe`)
+// ============================================================================
+
+/// Async pure-Rust RFC 6455 SHiP v1 WebSocket client for integration tests and tooling.
+pub struct ShipWsClient {
+    reader: WsFrameReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: tokio::net::tcp::OwnedWriteHalf,
+    timeout: Duration,
+}
+
+impl ShipWsClient {
+    /// Connects to a SHiP v1 WebSocket endpoint, performs the RFC 6455 HTTP upgrade
+    /// handshake, validates `Sec-WebSocket-Accept`, and reads the mandatory initial SHiP
+    /// ABI JSON text frame.
+    pub async fn connect(
+        addr: SocketAddr,
+        timeout: Duration,
+        max_frame_bytes: usize,
+    ) -> Result<(Self, String), ShipError> {
+        let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+            .await
+            .map_err(|_| ShipError::Timeout(timeout))??;
+        let _ = stream.set_nodelay(true);
+
+        let key_seed = WS_CLIENT_MASK_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut key_raw = [0u8; 16];
+        key_raw[..8].copy_from_slice(&key_seed.to_le_bytes());
+        key_raw[8..].copy_from_slice(&key_seed.rotate_left(29).to_be_bytes());
+        let ws_key = BASE64_STANDARD.encode(key_raw);
+        let expected_accept = compute_websocket_accept(&ws_key);
+
+        let req = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {ws_key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        tokio::time::timeout(timeout, async {
+            stream.write_all(req.as_bytes()).await?;
+            stream.flush().await
+        })
+        .await
+        .map_err(|_| ShipError::Timeout(timeout))??;
+
+        // Read HTTP 101 response byte-by-byte up to `\r\n\r\n` so we never over-read
+        // into the immediately following WebSocket ABI text frame!
+        let mut resp_bytes = Vec::with_capacity(512);
+        let mut one = [0u8; 1];
+        tokio::time::timeout(timeout, async {
+            loop {
+                let n = stream.read(&mut one).await?;
+                if n == 0 {
+                    return Err(ShipError::Closed);
+                }
+                resp_bytes.push(one[0]);
+                if resp_bytes.len() > MAX_HTTP_HANDSHAKE_BYTES {
+                    return Err(ShipError::Protocol(
+                        "server WebSocket handshake response exceeded 16 KiB".into(),
+                    ));
+                }
+                if resp_bytes.ends_with(b"\r\n\r\n") {
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .map_err(|_| ShipError::Timeout(timeout))??;
+
+        let resp_text = std::str::from_utf8(&resp_bytes)
+            .map_err(|_| ShipError::Protocol("non-UTF-8 WebSocket handshake response".into()))?;
+        let mut lines = resp_text.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        if !status_line.starts_with("HTTP/1.1 101 ") {
+            return Err(ShipError::Protocol(format!(
+                "WebSocket upgrade rejected: '{status_line}'"
+            )));
+        }
+        let mut got_accept: Option<&str> = None;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("sec-websocket-accept")
+            {
+                got_accept = Some(v.trim());
+            }
+        }
+        if got_accept != Some(expected_accept.as_str()) {
+            return Err(ShipError::Protocol(format!(
+                "Sec-WebSocket-Accept mismatch: expected '{expected_accept}', got {got_accept:?}"
+            )));
+        }
+
+        let (read_half, write_half) = stream.into_split();
+        let mut client = Self {
+            reader: WsFrameReader::new(read_half, false, max_frame_bytes),
+            writer: write_half,
+            timeout,
+        };
+
+        let abi_frame = tokio::time::timeout(timeout, client.reader.read_message())
+            .await
+            .map_err(|_| ShipError::Timeout(timeout))??;
+        let abi_json = match abi_frame {
+            WsInboundMessage::Text(bytes) => String::from_utf8(bytes).map_err(|_| {
+                ShipError::Protocol("initial SHiP ABI frame is not valid UTF-8".into())
+            })?,
+            other => {
+                return Err(ShipError::Protocol(format!(
+                    "expected initial SHiP ABI text frame, got {other:?}"
+                )));
+            }
+        };
+
+        Ok((client, abi_json))
+    }
+
+    fn next_mask() -> [u8; 4] {
+        let v = WS_CLIENT_MASK_COUNTER
+            .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+            .rotate_left(13);
+        let b = (v as u32).to_be_bytes();
+        if b == [0; 4] {
+            [0xA5, 0x5A, 0x3C, 0xC3]
+        } else {
+            b
+        }
+    }
+
+    /// Sends a binary `fc::raw`-encoded [`ShipRequest`] frame (client-masked per RFC 6455).
+    pub async fn send_request(&mut self, request: &ShipRequest) -> Result<(), ShipError> {
+        let payload = request.encode_fc()?;
+        let mask = Self::next_mask();
+        tokio::time::timeout(
+            self.timeout,
+            write_ws_frame(&mut self.writer, WS_OP_BINARY, &payload, Some(mask)),
+        )
+        .await
+        .map_err(|_| ShipError::Timeout(self.timeout))?
+    }
+
+    /// Reads the next binary [`ShipResult`] frame (automatically replying to server Pings).
+    pub async fn recv_result(&mut self) -> Result<ShipResult, ShipError> {
+        loop {
+            let msg = tokio::time::timeout(self.timeout, self.reader.read_message())
+                .await
+                .map_err(|_| ShipError::Timeout(self.timeout))??;
+            match msg {
+                WsInboundMessage::Binary(bytes) => return ShipResult::decode_fc(&bytes),
+                WsInboundMessage::Ping(data) => {
+                    let mask = Self::next_mask();
+                    write_ws_frame(&mut self.writer, WS_OP_PONG, &data, Some(mask)).await?;
+                }
+                WsInboundMessage::Pong(_) => {}
+                WsInboundMessage::Close => return Err(ShipError::Closed),
+                WsInboundMessage::Text(_) => {
+                    return Err(ShipError::Protocol(
+                        "unexpected text frame while awaiting binary SHiP result".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Sends an RFC 6455 Ping control frame.
+    pub async fn send_ping(&mut self, payload: &[u8]) -> Result<(), ShipError> {
+        let mask = Self::next_mask();
+        tokio::time::timeout(
+            self.timeout,
+            write_ws_frame(&mut self.writer, WS_OP_PING, payload, Some(mask)),
+        )
+        .await
+        .map_err(|_| ShipError::Timeout(self.timeout))?
+    }
+
+    /// Awaits an RFC 6455 Pong control frame and returns its payload.
+    pub async fn recv_pong(&mut self) -> Result<Vec<u8>, ShipError> {
+        let msg = tokio::time::timeout(self.timeout, self.reader.read_message())
+            .await
+            .map_err(|_| ShipError::Timeout(self.timeout))??;
+        match msg {
+            WsInboundMessage::Pong(data) => Ok(data),
+            WsInboundMessage::Close => Err(ShipError::Closed),
+            other => Err(ShipError::Protocol(format!(
+                "expected Pong frame, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Sends an RFC 6455 Close (`1000`) control frame and drops the connection.
+    pub async fn close(mut self) -> Result<(), ShipError> {
+        let mask = Self::next_mask();
+        let _ = tokio::time::timeout(
+            self.timeout,
+            write_ws_frame(
+                &mut self.writer,
+                WS_OP_CLOSE,
+                &1000u16.to_be_bytes(),
+                Some(mask),
+            ),
+        )
+        .await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use antelope_chain::ActionTrace;
+    use antelope_primitives::{
+        Action, ActionReceipt, BlockSlot, Name, PermissionLevel, TransactionReceiptHeader,
+        TransactionStatus, VarUint32,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use std::str::FromStr;
+
+    fn test_id(byte: u8) -> Checksum256 {
+        Checksum256::from_bytes([byte; 32])
+    }
+
+    #[test]
+    fn rfc6455_and_fips180_sha1_vectors_match() {
+        // FIPS 180-4 SHA-1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
+        assert_eq!(
+            hex::encode(sha1_digest(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        // FIPS 180-4 SHA-1("") = da39a3ee5e6b4b0d3255bfef95601890afd80709
+        assert_eq!(
+            hex::encode(sha1_digest(b"")),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        );
+        // RFC 6455 §1.3 official WebSocket accept vector.
+        assert_eq!(
+            compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn ship_abi_json_is_valid_json_with_expected_variants() {
+        let val: serde_json::Value =
+            serde_json::from_str(SHIP_ABI_JSON).expect("SHIP_ABI_JSON must parse as valid JSON");
+        assert_eq!(val["version"], "eosio::abi/1.1");
+        let variants = val["variants"].as_array().expect("variants array");
+        assert_eq!(variants[0]["name"], "request");
+        assert_eq!(variants[1]["name"], "result");
+        assert_eq!(val["tables"].as_array().expect("tables").len(), 19);
+    }
+
+    #[test]
+    fn ship_request_and_result_wire_roundtrip_all_v0_and_v1_variants() {
+        let requests = vec![
+            ShipRequest::GetStatusV0,
+            ShipRequest::GetStatusV1,
+            ShipRequest::GetBlocksAckV0 { num_messages: 42 },
+            ShipRequest::GetBlocksV0(GetBlocksRequestV0 {
+                start_block_num: 100,
+                end_block_num: 200,
+                max_messages_in_flight: 5,
+                have_positions: vec![BlockPosition {
+                    block_num: 99,
+                    block_id: test_id(0xAA),
+                }],
+                irreversible_only: false,
+                fetch_block: true,
+                fetch_traces: true,
+                fetch_deltas: true,
+            }),
+            ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: 10,
+                    end_block_num: u32::MAX,
+                    max_messages_in_flight: 1,
+                    have_positions: vec![],
+                    irreversible_only: true,
+                    fetch_block: true,
+                    fetch_traces: false,
+                    fetch_deltas: true,
+                },
+                fetch_finality_data: true,
+            }),
+        ];
+        for req in requests {
+            let bytes = req.encode_fc().expect("encode request");
+            let decoded = ShipRequest::decode_fc(&bytes).expect("decode request");
+            assert_eq!(decoded, req);
+        }
+
+        let results = vec![
+            ShipResult::GetStatusV0(GetStatusResultV0 {
+                head: BlockPosition {
+                    block_num: 50,
+                    block_id: test_id(0x01),
+                },
+                last_irreversible: BlockPosition {
+                    block_num: 48,
+                    block_id: test_id(0x02),
+                },
+                trace_begin_block: 10,
+                trace_end_block: 51,
+                chain_state_begin_block: 10,
+                chain_state_end_block: 51,
+                chain_id: test_id(0xCC),
+            }),
+            ShipResult::GetStatusV1(GetStatusResultV1 {
+                base: GetStatusResultV0 {
+                    head: BlockPosition {
+                        block_num: 50,
+                        block_id: test_id(0x01),
+                    },
+                    last_irreversible: BlockPosition {
+                        block_num: 48,
+                        block_id: test_id(0x02),
+                    },
+                    trace_begin_block: 10,
+                    trace_end_block: 51,
+                    chain_state_begin_block: 10,
+                    chain_state_end_block: 51,
+                    chain_id: test_id(0xCC),
+                },
+                finality_data_begin_block: 10,
+                finality_data_end_block: 51,
+            }),
+            ShipResult::GetBlocksV0(GetBlocksResultV0 {
+                head: BlockPosition {
+                    block_num: 50,
+                    block_id: test_id(0x01),
+                },
+                last_irreversible: BlockPosition {
+                    block_num: 48,
+                    block_id: test_id(0x02),
+                },
+                this_block: Some(BlockPosition {
+                    block_num: 49,
+                    block_id: test_id(0x03),
+                }),
+                prev_block: Some(BlockPosition {
+                    block_num: 48,
+                    block_id: test_id(0x02),
+                }),
+                block: Some(vec![1, 2, 3]),
+                traces: Some(vec![4, 5]),
+                deltas: Some(vec![6, 7, 8, 9]),
+            }),
+            ShipResult::GetBlocksV1(GetBlocksResultV1 {
+                base: GetBlocksResultV0 {
+                    head: BlockPosition {
+                        block_num: 50,
+                        block_id: test_id(0x01),
+                    },
+                    last_irreversible: BlockPosition {
+                        block_num: 48,
+                        block_id: test_id(0x02),
+                    },
+                    this_block: Some(BlockPosition {
+                        block_num: 49,
+                        block_id: test_id(0x03),
+                    }),
+                    prev_block: None,
+                    block: None,
+                    traces: None,
+                    deltas: None,
+                },
+                finality_data: Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            }),
+        ];
+        for res in results {
+            let bytes = res.encode_fc().expect("encode result");
+            let decoded = ShipResult::decode_fc(&bytes).expect("decode result");
+            assert_eq!(decoded, res);
+        }
+    }
+
+    #[test]
+    fn pack_ship_traces_encodes_spring_transaction_and_action_trace_v1() {
+        let mut auth_seq = BTreeMap::new();
+        auth_seq.insert(Name::from_str("eosio").unwrap(), 7);
+        let mut ram_deltas = BTreeMap::new();
+        ram_deltas.insert(Name::from_str("alice").unwrap(), -128);
+        let trace = TransactionTrace {
+            id: test_id(0x55),
+            block_num: 10,
+            block_time: BlockSlot(1234),
+            receipt: Some(TransactionReceiptHeader {
+                status: TransactionStatus::Executed,
+                cpu_usage_us: 250,
+                net_usage_words: VarUint32(16),
+            }),
+            net_usage: 128,
+            scheduled: false,
+            action_traces: vec![ActionTrace {
+                action_ordinal: 1,
+                creator_action_ordinal: 0,
+                closest_unnotified_ancestor_action_ordinal: 0,
+                receipt: Some(ActionReceipt {
+                    receiver: Name::from_str("eosio.token").unwrap(),
+                    act_digest: test_id(0x77),
+                    global_sequence: 99,
+                    recv_sequence: 12,
+                    auth_sequence: auth_seq,
+                    code_sequence: VarUint32(1),
+                    abi_sequence: VarUint32(2),
+                }),
+                receiver: Name::from_str("eosio.token").unwrap(),
+                act: Action {
+                    account: Name::from_str("eosio.token").unwrap(),
+                    name: Name::from_str("transfer").unwrap(),
+                    authorization: vec![PermissionLevel {
+                        actor: Name::from_str("alice").unwrap(),
+                        permission: Name::from_str("active").unwrap(),
+                    }],
+                    data: vec![0x01, 0x02],
+                },
+                context_free: false,
+                console: "debug-only".into(),
+                trx_id: test_id(0x55),
+                block_num: 10,
+                block_time: BlockSlot(1234),
+                account_ram_deltas: ram_deltas,
+                return_value: vec![0xAB, 0xCD],
+            }],
+        };
+
+        let packed = pack_ship_traces(None, &[trace], false).expect("pack traces");
+        let mut r = FcReader::new(&packed);
+        assert_eq!(r.read_varuint32().unwrap(), 1); // 1 transaction trace
+        assert_eq!(r.read_varuint32().unwrap(), 0); // transaction_trace_v0
+        assert_eq!(Checksum256::fc_decode(&mut r).unwrap(), test_id(0x55));
+        assert_eq!(u8::fc_decode(&mut r).unwrap(), 0); // Executed
+        assert_eq!(u32::fc_decode(&mut r).unwrap(), 250);
+        assert_eq!(r.read_varuint32().unwrap(), 16);
+        assert_eq!(i64::fc_decode(&mut r).unwrap(), 0); // elapsed=0 in non-debug mode
+        assert_eq!(u64::fc_decode(&mut r).unwrap(), 128);
+        assert!(!bool::fc_decode(&mut r).unwrap());
+        assert_eq!(r.read_varuint32().unwrap(), 1); // 1 action_trace
+        assert_eq!(r.read_varuint32().unwrap(), 1); // action_trace_v1
+        assert_eq!(r.read_varuint32().unwrap(), 1); // action_ordinal
+        assert_eq!(r.read_varuint32().unwrap(), 0); // creator_action_ordinal
+        assert!(bool::fc_decode(&mut r).unwrap()); // has receipt
+        assert_eq!(r.read_varuint32().unwrap(), 0); // action_receipt_v0
+    }
+
+    #[tokio::test]
+    async fn ship_server_handshake_status_backpressure_and_live_streaming() {
+        let chain_id = test_id(0x42);
+        let archive = ShipArchive::new(chain_id, 16, true, true, true);
+        for n in 10u32..=12 {
+            let pos = BlockPosition {
+                block_num: n,
+                block_id: test_id(n as u8),
+            };
+            let lib = BlockPosition {
+                block_num: n - 1,
+                block_id: test_id((n - 1) as u8),
+            };
+            archive.record_block(
+                ShipBlockRecord {
+                    block_num: n,
+                    block_id: test_id(n as u8),
+                    prev_block_id: Some(test_id((n - 1) as u8)),
+                    raw_block: Some(vec![0xB0, n as u8]),
+                    traces: Some(vec![0x00]),
+                    deltas: Some(vec![0xD0, n as u8]),
+                    finality_data: Some(vec![0xF0, n as u8]),
+                },
+                pos,
+                lib,
+            );
+        }
+
+        let cfg = ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        let handle = ShipServer::bind(cfg, archive.clone()).await.expect("bind");
+
+        let (mut client, abi) =
+            ShipWsClient::connect(handle.local_addr(), Duration::from_secs(5), 1024 * 1024)
+                .await
+                .expect("connect");
+        assert_eq!(abi, SHIP_ABI_JSON);
+
+        // Ping / Pong check
+        client.send_ping(b"ship-ping").await.expect("ping");
+        assert_eq!(client.recv_pong().await.expect("pong"), b"ship-ping");
+
+        // get_status_request_v1
+        client
+            .send_request(&ShipRequest::GetStatusV1)
+            .await
+            .expect("send status v1");
+        let status = client.recv_result().await.expect("recv status v1");
+        match status {
+            ShipResult::GetStatusV1(s) => {
+                assert_eq!(s.base.head.block_num, 12);
+                assert_eq!(s.base.last_irreversible.block_num, 11);
+                assert_eq!(s.base.chain_id, chain_id);
+                assert_eq!(s.base.trace_begin_block, 10);
+                assert_eq!(s.base.trace_end_block, 13);
+                assert_eq!(s.base.chain_state_begin_block, 10);
+                assert_eq!(s.base.chain_state_end_block, 13);
+                assert_eq!(s.finality_data_begin_block, 10);
+                assert_eq!(s.finality_data_end_block, 13);
+            }
+            other => panic!("unexpected status result: {other:?}"),
+        }
+
+        // get_blocks_request_v1 with strict max_messages_in_flight = 1 backpressure
+        client
+            .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: 10,
+                    end_block_num: 14,
+                    max_messages_in_flight: 1,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: true,
+                },
+                fetch_finality_data: true,
+            }))
+            .await
+            .expect("send get_blocks_v1");
+
+        // Block 10 arrives immediately; block 11 MUST pause until ack!
+        let r10 = client.recv_result().await.expect("recv block 10");
+        match r10 {
+            ShipResult::GetBlocksV1(b) => {
+                assert_eq!(b.base.this_block.unwrap().block_num, 10);
+                assert_eq!(b.base.block.as_deref(), Some(&[0xB0, 10][..]));
+                assert_eq!(b.base.deltas.as_deref(), Some(&[0xD0, 10][..]));
+                assert_eq!(b.finality_data.as_deref(), Some(&[0xF0, 10][..]));
+            }
+            other => panic!("expected GetBlocksV1, got {other:?}"),
+        }
+
+        // Verify backpressure holds while credits == 0
+        let paused = tokio::time::timeout(Duration::from_millis(120), client.recv_result()).await;
+        assert!(paused.is_err(), "server must pause when send_credits == 0");
+
+        // Replenish 2 credits -> receive blocks 11 and 12
+        client
+            .send_request(&ShipRequest::GetBlocksAckV0 { num_messages: 2 })
+            .await
+            .expect("ack 2");
+        let r11 = client.recv_result().await.expect("recv block 11");
+        let r12 = client.recv_result().await.expect("recv block 12");
+        assert!(
+            matches!(r11, ShipResult::GetBlocksV1(b) if b.base.this_block.unwrap().block_num == 11)
+        );
+        assert!(
+            matches!(r12, ShipResult::GetBlocksV1(b) if b.base.this_block.unwrap().block_num == 12)
+        );
+
+        // Replenish 1 credit and push live block 13 -> wakes subscriber immediately!
+        client
+            .send_request(&ShipRequest::GetBlocksAckV0 { num_messages: 1 })
+            .await
+            .expect("ack 1");
+        archive.record_block(
+            ShipBlockRecord {
+                block_num: 13,
+                block_id: test_id(13),
+                prev_block_id: Some(test_id(12)),
+                raw_block: Some(vec![0xB0, 13]),
+                traces: Some(vec![0x00]),
+                deltas: Some(vec![0xD0, 13]),
+                finality_data: Some(vec![0xF0, 13]),
+            },
+            BlockPosition {
+                block_num: 13,
+                block_id: test_id(13),
+            },
+            BlockPosition {
+                block_num: 12,
+                block_id: test_id(12),
+            },
+        );
+        let r13 = client.recv_result().await.expect("recv live block 13");
+        assert!(
+            matches!(r13, ShipResult::GetBlocksV1(b) if b.base.this_block.unwrap().block_num == 13)
+        );
+
+        client.close().await.expect("close");
+        handle.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn ship_server_rejects_oversized_and_unmasked_frames() {
+        let archive = ShipArchive::new(test_id(0x11), 8, true, true, true);
+        let mut cfg = ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.max_frame_bytes = 64;
+        let handle = ShipServer::bind(cfg, archive).await.expect("bind");
+
+        // 1. Oversized frame header (advertises 1024 bytes when limit is 64)
+        let mut raw = TcpStream::connect(handle.local_addr()).await.expect("tcp");
+        let key = BASE64_STANDARD.encode([7u8; 16]);
+        let hs = format!(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        raw.write_all(hs.as_bytes()).await.unwrap();
+        // Drain HTTP 101 + ABI text frame via WsFrameReader after headers
+        let mut b = [0u8; 1];
+        let mut hdr = Vec::new();
+        while !hdr.ends_with(b"\r\n\r\n") {
+            raw.read_exact(&mut b).await.unwrap();
+            hdr.push(b[0]);
+        }
+        let (rh, mut wh) = raw.into_split();
+        let mut rdr = WsFrameReader::new(rh, false, 1024 * 1024);
+        assert!(matches!(
+            rdr.read_message().await.unwrap(),
+            WsInboundMessage::Text(_)
+        ));
+
+        // Send masked binary frame declaring length 1024 (> 64 limit)
+        let fake_oversize_hdr = [0x82u8, 0x80 | 126, 0x04, 0x00, 1, 2, 3, 4];
+        wh.write_all(&fake_oversize_hdr).await.unwrap();
+        wh.flush().await.unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(2), rdr.read_message())
+            .await
+            .expect("should close quickly");
+        assert!(
+            matches!(next, Ok(WsInboundMessage::Close) | Err(ShipError::Closed)),
+            "expected Close on oversized frame, got {next:?}"
+        );
+
+        // 2. Unmasked client frame must be rejected per RFC 6455 §5.1
+        let mut raw2 = TcpStream::connect(handle.local_addr()).await.expect("tcp2");
+        let hs2 = format!(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        raw2.write_all(hs2.as_bytes()).await.unwrap();
+        let mut hdr2 = Vec::new();
+        while !hdr2.ends_with(b"\r\n\r\n") {
+            raw2.read_exact(&mut b).await.unwrap();
+            hdr2.push(b[0]);
+        }
+        let (rh2, mut wh2) = raw2.into_split();
+        let mut rdr2 = WsFrameReader::new(rh2, false, 1024 * 1024);
+        assert!(matches!(
+            rdr2.read_message().await.unwrap(),
+            WsInboundMessage::Text(_)
+        ));
+        // Unmasked binary frame (MASK bit = 0)
+        wh2.write_all(&[0x82u8, 0x01, 0x00]).await.unwrap();
+        wh2.flush().await.unwrap();
+        let next2 = tokio::time::timeout(Duration::from_secs(2), rdr2.read_message())
+            .await
+            .expect("should close on unmasked frame");
+        assert!(
+            matches!(next2, Ok(WsInboundMessage::Close) | Err(ShipError::Closed)),
+            "expected Close on unmasked frame, got {next2:?}"
+        );
+
+        handle.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn ship_server_enforces_max_clients_and_fork_rewind_and_fragmented_frames() {
+        let chain_id = test_id(0x33);
+        let archive = ShipArchive::new(chain_id, 16, true, true, true);
+        for n in 1u32..=3 {
+            archive.record_block(
+                ShipBlockRecord {
+                    block_num: n,
+                    block_id: test_id(n as u8),
+                    prev_block_id: (n > 1).then(|| test_id((n - 1) as u8)),
+                    raw_block: Some(vec![n as u8]),
+                    traces: Some(vec![0]),
+                    deltas: Some(vec![0]),
+                    finality_data: Some(vec![n as u8]),
+                },
+                BlockPosition {
+                    block_num: n,
+                    block_id: test_id(n as u8),
+                },
+                BlockPosition {
+                    block_num: 1,
+                    block_id: test_id(1),
+                },
+            );
+        }
+
+        let mut cfg = ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.max_clients = 1;
+        let handle = ShipServer::bind(cfg, archive.clone()).await.expect("bind");
+
+        let (mut c1, _abi) =
+            ShipWsClient::connect(handle.local_addr(), Duration::from_secs(5), 1024 * 1024)
+                .await
+                .expect("client 1 connects");
+
+        // Second client exceeds `max_clients = 1` and receives HTTP 503 rejection
+        let c2 =
+            ShipWsClient::connect(handle.local_addr(), Duration::from_secs(2), 1024 * 1024).await;
+        assert!(
+            c2.is_err(),
+            "second client must be rejected when max_clients=1"
+        );
+
+        // `have_positions` fork mismatch rewinds start_block_num from 3 back to 2
+        c1.send_request(&ShipRequest::GetBlocksV0(GetBlocksRequestV0 {
+            start_block_num: 3,
+            end_block_num: 10,
+            max_messages_in_flight: 10,
+            have_positions: vec![BlockPosition {
+                block_num: 2,
+                block_id: test_id(0xEE), // mismatched fork ID!
+            }],
+            irreversible_only: false,
+            fetch_block: true,
+            fetch_traces: false,
+            fetch_deltas: false,
+        }))
+        .await
+        .expect("send get_blocks");
+
+        let first = c1.recv_result().await.expect("rewound block 2");
+        assert!(
+            matches!(first, ShipResult::GetBlocksV0(b) if b.this_block.unwrap().block_num == 2)
+        );
+        let second = c1.recv_result().await.expect("block 3");
+        assert!(
+            matches!(second, ShipResult::GetBlocksV0(b) if b.this_block.unwrap().block_num == 3)
+        );
+
+        // Live fork rewind at block 2: archive replaces block 2 with new ID `0x92` ->
+        // live session rewinds cursor and re-emits block 2!
+        archive.record_block(
+            ShipBlockRecord {
+                block_num: 2,
+                block_id: test_id(0x92),
+                prev_block_id: Some(test_id(1)),
+                raw_block: Some(vec![0x92]),
+                traces: Some(vec![0]),
+                deltas: Some(vec![0]),
+                finality_data: Some(vec![0x92]),
+            },
+            BlockPosition {
+                block_num: 2,
+                block_id: test_id(0x92),
+            },
+            BlockPosition {
+                block_num: 1,
+                block_id: test_id(1),
+            },
+        );
+        let rewound = c1.recv_result().await.expect("live fork rewind block 2");
+        match rewound {
+            ShipResult::GetBlocksV0(b) => {
+                assert_eq!(b.this_block.unwrap().block_num, 2);
+                assert_eq!(b.this_block.unwrap().block_id, test_id(0x92));
+            }
+            other => panic!("expected GetBlocksV0 fork rewind, got {other:?}"),
+        }
+
+        c1.close().await.expect("close");
+        handle.wait_stopped().await;
+    }
+}
