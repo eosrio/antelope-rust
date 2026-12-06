@@ -1,0 +1,1801 @@
+//! Phase 5 block production, bounded mempool, multi-branch Savanna fork tree + dual-policy QC
+//! vote aggregation, and active BLS12-381 finalizer voting (`SavannaFinalityEngine<FileSafetyStore>`).
+//!
+//! Mirrors Spring (`e6a99f68b`):
+//! - `libraries/chain/controller.cpp:673-699` (`get_qc_data` branch traversal)
+//! - `libraries/chain/fork_database.cpp:68-75` (`by_best_branch_if_t` Savanna fork choice)
+//! - `libraries/chain/qc.cpp:408-532` (`aggregating_qc_t` dual-policy BLS verification & aggregation)
+//! - `libraries/chain/finalizer.cpp:8-192` (`decide_vote`, `maybe_update_fsi`, `SB-04` persist-before-vote)
+//! - `plugins/producer_plugin/producer_plugin.cpp` (runtime options, pause/resume, slot scheduling)
+//!
+//! Zero `unsafe` code throughout.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use antelope_chain::verify_block_body_integrity;
+
+use antelope_crypto::{BlsPublicKey, BlsSignature};
+use antelope_finality::{
+    AggregatingQc, BlsSecretKey, FileSafetyStore, FinalityError, QcClaim, SafetyStore,
+    SafetyStoreError, SavannaBlockHeaderState, SavannaFinalityEngine, VoteIngestOutcome,
+    VoteMessage as FinalityVoteMessage,
+};
+use antelope_primitives::{
+    BlockExtension, BlockSlot, Checksum256, FcDecode, FcEncode, Name, PackedTransaction, Qc,
+    SavannaValidState, SignedBlock, TimingSpec, WireBlsPublicKey, WireBlsSignature,
+};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::p2p::VoteMessage as WireVoteMessage;
+
+/// Default maximum pending transactions held in [`PendingTrxPool`].
+pub const DEFAULT_MAX_MEMPOOL_TRXS: usize = 4_096;
+
+/// Default maximum total packed bytes held in [`PendingTrxPool`] (32 MiB).
+pub const DEFAULT_MAX_MEMPOOL_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum recently included transaction IDs remembered to suppress immediate re-gossip.
+const RECENT_INCLUDED_CACHE_CAP: usize = 4_096;
+
+/// Maximum unknown block IDs buffered in the early-vote cache (bounds memory against floods).
+const MAX_EARLY_VOTE_BLOCKS: usize = 256;
+
+/// Maximum buffered early votes retained per unknown block ID.
+const MAX_EARLY_VOTES_PER_BLOCK: usize = 64;
+
+/// Maximum reversible fork-tree nodes retained simultaneously (bounds memory against fork floods).
+const MAX_FORK_TREE_NODES: usize = 2_048;
+
+/// Maximum total raw serialized block bytes held across off-head fork-tree nodes (128 MiB).
+const MAX_FORK_TREE_RAW_BYTES: usize = 128 * 1024 * 1024;
+
+/// Producer and active Savanna finalizer configuration passed to
+/// [`crate::node_runtime::NodeRuntime::start_with_producer`].
+#[derive(Clone)]
+pub struct ProducerNodeConfig {
+    /// Local scheduled producer account names this node is authorized to sign blocks for.
+    pub producer_names: Vec<Name>,
+    /// Spring-compatible `PUB=KEY:...` signature providers (ECDSA K1/R1 block keys and/or
+    /// `PUB_BLS_=KEY:PVT_BLS_` finalizer keys).
+    pub signature_providers: Vec<String>,
+    /// Optional line-oriented signature provider file (`PUB=KEY:...`, `#` comments allowed) so
+    /// secrets never appear in CLI argv or process listings.
+    pub signature_provider_file: Option<PathBuf>,
+    /// Optional explicit path to `safety.dat` (defaults to `<data_dir>/safety.dat`).
+    pub safety_file: Option<PathBuf>,
+    /// Allow non-durable `FileSafetyStore` without parent-directory `fsync` on platforms that do
+    /// not support directory `fsync` (such as Windows dev/test runs). Default `false`.
+    pub allow_non_durable_safety_store: bool,
+    /// Explicitly enable `/v1/producer/{pause,resume,paused,get_runtime_options,
+    /// update_runtime_options,schedule_protocol_feature_activations}` over HTTP. Default `false`.
+    pub enable_producer_api: bool,
+    /// Start block production paused (can be resumed via `/v1/producer/resume` or handle).
+    pub start_paused: bool,
+    /// Spawn the automatic wall-clock slot production loop when `producer_names` is non-empty.
+    /// Set to `false` in deterministic tests that step slots explicitly via
+    /// [`crate::node_runtime::NodeRuntimeHandle::produce_block_for_slot`].
+    pub enable_production_loop: bool,
+    /// Maximum pending transactions retained in [`PendingTrxPool`].
+    pub max_mempool_trxs: usize,
+    /// Maximum total bytes retained in [`PendingTrxPool`].
+    pub max_mempool_bytes: usize,
+    /// Initial Spring-compatible producer runtime options.
+    pub runtime_options: ProducerRuntimeOptions,
+}
+
+impl fmt::Debug for ProducerNodeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProducerNodeConfig")
+            .field("producer_names", &self.producer_names)
+            .field(
+                "signature_providers",
+                &format!("[REDACTED; {} entries]", self.signature_providers.len()),
+            )
+            .field("signature_provider_file", &self.signature_provider_file)
+            .field("safety_file", &self.safety_file)
+            .field(
+                "allow_non_durable_safety_store",
+                &self.allow_non_durable_safety_store,
+            )
+            .field("enable_producer_api", &self.enable_producer_api)
+            .field("start_paused", &self.start_paused)
+            .field("enable_production_loop", &self.enable_production_loop)
+            .field("max_mempool_trxs", &self.max_mempool_trxs)
+            .field("max_mempool_bytes", &self.max_mempool_bytes)
+            .field("runtime_options", &self.runtime_options)
+            .finish()
+    }
+}
+
+impl Default for ProducerNodeConfig {
+    fn default() -> Self {
+        Self {
+            producer_names: Vec::new(),
+            signature_providers: Vec::new(),
+            signature_provider_file: None,
+            safety_file: None,
+            allow_non_durable_safety_store: false,
+            enable_producer_api: false,
+            start_paused: false,
+            enable_production_loop: true,
+            max_mempool_trxs: DEFAULT_MAX_MEMPOOL_TRXS,
+            max_mempool_bytes: DEFAULT_MAX_MEMPOOL_BYTES,
+            runtime_options: ProducerRuntimeOptions::default(),
+        }
+    }
+}
+
+/// Spring-compatible producer runtime options exposed via `/v1/producer/get_runtime_options`
+/// and updated via `/v1/producer/update_runtime_options` (strictly when `--enable-producer-api`
+/// is enabled).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProducerRuntimeOptions {
+    /// Maximum subjective per-transaction execution time in milliseconds.
+    pub max_transaction_time: i32,
+    /// Maximum irreversible block age in seconds (`-1` = disabled).
+    pub max_irreversible_block_age: i32,
+    /// Block production finish offset in microseconds.
+    pub produce_time_offset_us: i32,
+    /// Last block of round finish offset in microseconds.
+    pub last_block_time_offset_us: i32,
+    /// Maximum scheduled transaction time per block in milliseconds.
+    pub max_scheduled_transaction_time_per_block_ms: i32,
+    /// Percentage (`1..=100`) of block interval spent packing transactions.
+    pub cpu_effort_percent: u32,
+    /// Percentage (`1..=100`) of last block interval spent packing transactions.
+    pub last_block_cpu_effort_percent: u32,
+}
+
+impl Default for ProducerRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            max_transaction_time: 30,
+            max_irreversible_block_age: -1,
+            produce_time_offset_us: 0,
+            last_block_time_offset_us: 0,
+            max_scheduled_transaction_time_per_block_ms: 100,
+            cpu_effort_percent: 80,
+            last_block_cpu_effort_percent: 80,
+        }
+    }
+}
+
+/// Partial update payload for `POST /v1/producer/update_runtime_options`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProducerRuntimeOptionsUpdate {
+    /// Updated `max_transaction_time` (ms).
+    pub max_transaction_time: Option<i32>,
+    /// Updated `max_irreversible_block_age` (sec).
+    pub max_irreversible_block_age: Option<i32>,
+    /// Updated `produce_time_offset_us`.
+    pub produce_time_offset_us: Option<i32>,
+    /// Updated `last_block_time_offset_us`.
+    pub last_block_time_offset_us: Option<i32>,
+    /// Updated `max_scheduled_transaction_time_per_block_ms`.
+    pub max_scheduled_transaction_time_per_block_ms: Option<i32>,
+    /// Updated `cpu_effort_percent` (`1..=100`).
+    pub cpu_effort_percent: Option<u32>,
+    /// Updated `last_block_cpu_effort_percent` (`1..=100`).
+    pub last_block_cpu_effort_percent: Option<u32>,
+}
+
+impl ProducerRuntimeOptions {
+    /// Applies non-`None` fields from `update`, validating bounds cleanly.
+    pub fn apply_update(&mut self, update: &ProducerRuntimeOptionsUpdate) -> Result<()> {
+        if let Some(v) = update.max_transaction_time {
+            anyhow::ensure!(v > 0, "max_transaction_time must be > 0");
+            self.max_transaction_time = v;
+        }
+        if let Some(v) = update.max_irreversible_block_age {
+            self.max_irreversible_block_age = v;
+        }
+        if let Some(v) = update.produce_time_offset_us {
+            self.produce_time_offset_us = v;
+        }
+        if let Some(v) = update.last_block_time_offset_us {
+            self.last_block_time_offset_us = v;
+        }
+        if let Some(v) = update.max_scheduled_transaction_time_per_block_ms {
+            anyhow::ensure!(
+                v >= 0,
+                "max_scheduled_transaction_time_per_block_ms must be >= 0"
+            );
+            self.max_scheduled_transaction_time_per_block_ms = v;
+        }
+        if let Some(v) = update.cpu_effort_percent {
+            anyhow::ensure!(
+                (1..=100).contains(&v),
+                "cpu_effort_percent must be in 1..=100"
+            );
+            self.cpu_effort_percent = v;
+        }
+        if let Some(v) = update.last_block_cpu_effort_percent {
+            anyhow::ensure!(
+                (1..=100).contains(&v),
+                "last_block_cpu_effort_percent must be in 1..=100"
+            );
+            self.last_block_cpu_effort_percent = v;
+        }
+        Ok(())
+    }
+}
+
+/// Converts a wire P2P [`WireVoteMessage`] into an `antelope_finality` [`FinalityVoteMessage`].
+#[must_use]
+pub fn wire_vote_to_finality(vote: &WireVoteMessage) -> FinalityVoteMessage {
+    FinalityVoteMessage {
+        block_id: vote.block_id,
+        strong: vote.strong,
+        finalizer_key: BlsPublicKey::from(vote.finalizer_key),
+        sig: BlsSignature::from(vote.sig),
+    }
+}
+
+/// Converts an `antelope_finality` [`FinalityVoteMessage`] into a wire P2P [`WireVoteMessage`].
+#[must_use]
+pub fn finality_vote_to_wire(vote: &FinalityVoteMessage) -> WireVoteMessage {
+    WireVoteMessage {
+        block_id: vote.block_id,
+        strong: vote.strong,
+        finalizer_key: WireBlsPublicKey::from(vote.finalizer_key),
+        sig: WireBlsSignature::from(vote.sig),
+    }
+}
+
+/// Extracts an embedded [`Qc`] from a [`SignedBlock`]'s `QuorumCertificate` block extension, if any.
+#[must_use]
+pub fn extract_qc_from_signed_block(block: &SignedBlock) -> Option<Qc> {
+    for ext in &block.block_extensions {
+        if let Ok(BlockExtension::QuorumCertificate(qc_ext)) = BlockExtension::from_extension(ext) {
+            return Some(qc_ext.qc);
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Bounded Deduplicated Mempool (`PendingTrxPool`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct QueuedTrx {
+    expiration_sec: u32,
+    received_seq: u64,
+    byte_len: usize,
+    packed: PackedTransaction,
+}
+
+/// Bounded, deduplicated, expiration-pruned transaction mempool feeding block production.
+#[derive(Debug)]
+pub struct PendingTrxPool {
+    max_transactions: usize,
+    max_total_bytes: usize,
+    next_seq: u64,
+    total_bytes: usize,
+    by_id: HashMap<Checksum256, QueuedTrx>,
+    recent_included: HashSet<Checksum256>,
+    recent_included_order: VecDeque<Checksum256>,
+}
+
+impl Default for PendingTrxPool {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_MEMPOOL_TRXS, DEFAULT_MAX_MEMPOOL_BYTES)
+    }
+}
+
+impl PendingTrxPool {
+    /// Creates a [`PendingTrxPool`] bounded by `max_transactions` and `max_total_bytes`.
+    #[must_use]
+    pub fn new(max_transactions: usize, max_total_bytes: usize) -> Self {
+        Self {
+            max_transactions: max_transactions.max(1),
+            max_total_bytes: max_total_bytes.max(1024),
+            next_seq: 1,
+            total_bytes: 0,
+            by_id: HashMap::new(),
+            recent_included: HashSet::new(),
+            recent_included_order: VecDeque::new(),
+        }
+    }
+
+    /// Returns the number of queued pending transactions.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    /// Returns `true` iff no pending transactions are queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    /// Returns the total serialized byte footprint currently held in the mempool.
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Returns `true` iff `trx_id` is already queued in the mempool or was recently included in a
+    /// canonical block (cheap pre-filter before running speculative WASM execution).
+    #[must_use]
+    pub fn contains_or_recent(&self, trx_id: &Checksum256) -> bool {
+        self.by_id.contains_key(trx_id) || self.recent_included.contains(trx_id)
+    }
+
+    /// Inserts a validated [`PackedTransaction`] into the mempool.
+    ///
+    /// Returns:
+    /// - `Ok(Some(trx_id))` if newly queued,
+    /// - `Ok(None)` if already queued or recently included in a block (deduplicated),
+    /// - `Err(_)` if unpacking fails, the transaction is already expired at `now_sec`, or pool
+    ///   capacity/byte limits would be exceeded.
+    pub fn insert(
+        &mut self,
+        packed: PackedTransaction,
+        now_sec: u32,
+    ) -> Result<Option<Checksum256>> {
+        self.prune_expired(now_sec);
+
+        let trx = packed
+            .unpack_transaction()
+            .map_err(|e| anyhow::anyhow!("unpack_transaction failed: {e}"))?;
+        let trx_id = trx
+            .id()
+            .map_err(|e| anyhow::anyhow!("compute transaction id failed: {e}"))?;
+        if trx.header.expiration <= now_sec {
+            bail!(
+                "transaction {trx_id} expired (exp={} <= now={now_sec})",
+                trx.header.expiration
+            );
+        }
+        if self.by_id.contains_key(&trx_id) || self.recent_included.contains(&trx_id) {
+            return Ok(None);
+        }
+
+        let byte_len = packed
+            .to_fc_bytes()
+            .map(|b| b.len())
+            .unwrap_or(packed.packed_trx.len() + packed.packed_context_free_data.len());
+        if self.by_id.len() >= self.max_transactions {
+            bail!(
+                "mempool transaction limit ({}) reached",
+                self.max_transactions
+            );
+        }
+        if self.total_bytes.saturating_add(byte_len) > self.max_total_bytes {
+            bail!(
+                "mempool byte budget ({} bytes) reached",
+                self.max_total_bytes
+            );
+        }
+
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
+        self.by_id.insert(
+            trx_id,
+            QueuedTrx {
+                expiration_sec: trx.header.expiration,
+                received_seq: seq,
+                byte_len,
+                packed,
+            },
+        );
+        Ok(Some(trx_id))
+    }
+
+    /// Prunes all transactions with `expiration_sec <= now_sec`, returning the removed count.
+    pub fn prune_expired(&mut self, now_sec: u32) -> usize {
+        let mut removed = 0usize;
+        self.by_id.retain(|_, q| {
+            if q.expiration_sec <= now_sec {
+                self.total_bytes = self.total_bytes.saturating_sub(q.byte_len);
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    /// Returns up to `max_count` unexpired candidate transactions ordered deterministically by
+    /// arrival sequence (FIFO).
+    pub fn snapshot_candidates(
+        &mut self,
+        max_count: usize,
+        now_sec: u32,
+    ) -> Vec<PackedTransaction> {
+        self.prune_expired(now_sec);
+        let mut items: Vec<&QueuedTrx> = self.by_id.values().collect();
+        items.sort_by_key(|q| q.received_seq);
+        items
+            .into_iter()
+            .take(max_count)
+            .map(|q| q.packed.clone())
+            .collect()
+    }
+
+    /// Removes `trx_ids` that were included in a committed block and remembers them in the bounded
+    /// deduplication ring so re-gossiped duplicates are dropped cleanly.
+    pub fn mark_included(&mut self, trx_ids: &[Checksum256]) {
+        for &id in trx_ids {
+            if let Some(q) = self.by_id.remove(&id) {
+                self.total_bytes = self.total_bytes.saturating_sub(q.byte_len);
+            }
+            if self.recent_included.insert(id) {
+                self.recent_included_order.push_back(id);
+                while self.recent_included_order.len() > RECENT_INCLUDED_CACHE_CAP {
+                    if let Some(old) = self.recent_included_order.pop_front() {
+                        self.recent_included.remove(&old);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes permanently rejected transactions (invalid signature, WASM trap, expired, etc.).
+    pub fn evict_permanent(&mut self, trx_ids: &[Checksum256]) {
+        for &id in trx_ids {
+            if let Some(q) = self.by_id.remove(&id) {
+                self.total_bytes = self.total_bytes.saturating_sub(q.byte_len);
+            }
+        }
+    }
+
+    /// Re-inserts transactions from popped reversible blocks during a fork switch so user
+    /// transactions on an abandoned branch can be included on the winning branch.
+    pub fn reinsert_from_popped_block(&mut self, raw_signed_block: &[u8], now_sec: u32) {
+        let Ok(block) = SignedBlock::from_fc_bytes(raw_signed_block) else {
+            return;
+        };
+        for receipt in block.transactions {
+            if let antelope_primitives::TransactionReceiptTrx::Packed(packed) = receipt.trx {
+                if let Ok(trx) = packed.unpack_transaction()
+                    && let Ok(id) = trx.id()
+                {
+                    self.recent_included.remove(&id);
+                }
+                let _ = self.insert(*packed, now_sec);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Multi-Branch Reversible Savanna Fork Tree + Per-Block Dual-Policy Aggregators
+// ============================================================================
+
+/// Outcome of ingesting a gossiped or local BLS12-381 vote into [`SavannaForkTree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkVoteOutcome {
+    /// Vote passed BLS12-381 verification on a known reversible block and was newly aggregated.
+    Accepted {
+        /// Height of the voted block.
+        block_num: u32,
+        /// `true` iff this vote caused active (+ optional pending) quorum to be met.
+        quorum_newly_met: bool,
+        /// `true` iff this vote caused strong quorum to be met.
+        strong_newly_met: bool,
+    },
+    /// Finalizer already voted on this block (do NOT re-gossip).
+    Duplicate,
+    /// Block ID is not yet known; vote buffered in bounded early-vote pool (do NOT re-gossip yet).
+    Buffered,
+    /// Finalizer key is not in active or pending policy (do NOT gossip).
+    UnknownFinalizer,
+    /// BLS12-381 signature verification failed (do NOT gossip).
+    InvalidSignature,
+}
+
+/// Outcome of inserting an off-head reversible block into [`SavannaForkTree`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchInsertOutcome {
+    /// Block was already tracked in the fork tree.
+    Duplicate,
+    /// Block was inserted on a non-head fork branch that does NOT beat the current head (or was
+    /// locked out by `SB-05` strong-QC finality safety).
+    AddedNonHead {
+        /// Inserted block height.
+        block_num: u32,
+        /// `true` iff `SB-05` strong-QC lockout prevented switching to this branch.
+        locked_out_by_sb05: bool,
+    },
+    /// Competing branch beats current canonical head under Spring Savanna fork choice
+    /// `(latest_qc_block_timestamp, timestamp, block_id)` and is NOT locked out by `SB-05`.
+    SwitchRequired {
+        /// Exact number of reversible blocks to pop from current head back to common ancestor.
+        pop_count: usize,
+        /// Ordered raw `SignedBlock` bytes along the new winning branch from common ancestor
+        /// (exclusive) up to the new head (inclusive).
+        apply_branch: Vec<Vec<u8>>,
+        /// Common ancestor block ID.
+        common_ancestor_id: Checksum256,
+        /// Target new head block ID.
+        new_head_id: Checksum256,
+    },
+}
+
+#[derive(Clone)]
+struct ForkNode {
+    block_num: u32,
+    previous_id: Checksum256,
+    header_state: SavannaBlockHeaderState,
+    valid_state: Option<SavannaValidState>,
+    aggregating_qc: AggregatingQc,
+    raw_signed_block: Option<Vec<u8>>,
+    validated: bool,
+}
+
+/// Multi-branch reversible Savanna fork tree managing per-block [`AggregatingQc`] instances,
+/// `get_qc_data` ancestor traversal (`controller.cpp:673-699`), exact Spring Savanna fork choice
+/// (`fork_database.cpp:68-75`), and clean-room `SB-05` branch lockout.
+pub struct SavannaForkTree {
+    root_block_num: u32,
+    root_block_id: Checksum256,
+    canonical_head_id: Checksum256,
+    nodes: HashMap<Checksum256, ForkNode>,
+    raw_bytes_total: usize,
+    early_votes: HashMap<Checksum256, Vec<FinalityVoteMessage>>,
+    early_vote_order: VecDeque<Checksum256>,
+}
+
+impl SavannaForkTree {
+    /// Initializes a [`SavannaForkTree`] rooted at the bootstrap snapshot head.
+    pub fn new_from_root(
+        header_state: SavannaBlockHeaderState,
+        valid_state: SavannaValidState,
+    ) -> Result<Self> {
+        let block_id = header_state.block_id();
+        let block_num = header_state.block_num();
+        let prev_id = header_state.header().previous;
+        let agg = AggregatingQc::new(
+            header_state.strong_digest(),
+            Arc::new(header_state.active_finalizer_policy().clone()),
+            header_state
+                .pending_finalizer_policy()
+                .map(|(_, p)| Arc::new(p.clone())),
+        )
+        .context("failed initializing root AggregatingQc")?;
+        let mut nodes = HashMap::new();
+        nodes.insert(
+            block_id,
+            ForkNode {
+                block_num,
+                previous_id: prev_id,
+                header_state,
+                valid_state: Some(valid_state),
+                aggregating_qc: agg,
+                raw_signed_block: None,
+                validated: true,
+            },
+        );
+        Ok(Self {
+            root_block_num: block_num,
+            root_block_id: block_id,
+            canonical_head_id: block_id,
+            nodes,
+            raw_bytes_total: 0,
+            early_votes: HashMap::new(),
+            early_vote_order: VecDeque::new(),
+        })
+    }
+
+    /// Returns the currently tracked canonical head block ID.
+    #[must_use]
+    pub const fn canonical_head_id(&self) -> Checksum256 {
+        self.canonical_head_id
+    }
+
+    /// Updates the canonical head pointer after a successful fork switch or pop.
+    pub fn set_canonical_head_id(&mut self, id: Checksum256) {
+        if self.nodes.contains_key(&id) {
+            self.canonical_head_id = id;
+        }
+    }
+
+    /// Returns `true` iff `block_id` is currently tracked in the reversible tree.
+    #[must_use]
+    pub fn contains(&self, block_id: &Checksum256) -> bool {
+        self.nodes.contains_key(block_id)
+    }
+
+    /// Returns the number of reversible nodes currently tracked (including root).
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns the stored [`SavannaBlockHeaderState`] for `block_id`, if present.
+    #[must_use]
+    pub fn header_state(&self, block_id: &Checksum256) -> Option<&SavannaBlockHeaderState> {
+        self.nodes.get(block_id).map(|n| &n.header_state)
+    }
+
+    /// Looks up the block on `branch_head_id`'s ancestry at exact height `target_block_num`.
+    #[must_use]
+    pub fn find_ancestor_by_num(
+        &self,
+        branch_head_id: &Checksum256,
+        target_block_num: u32,
+    ) -> Option<&SavannaBlockHeaderState> {
+        let mut cur = *branch_head_id;
+        while let Some(node) = self.nodes.get(&cur) {
+            if node.block_num == target_block_num {
+                return Some(&node.header_state);
+            }
+            if node.block_num < target_block_num || cur == self.root_block_id {
+                break;
+            }
+            cur = node.previous_id;
+        }
+        None
+    }
+
+    /// Records a fully validated & applied block (either produced locally or applied on the
+    /// canonical branch), installs any embedded verified `received_qc` on its target ancestor,
+    /// drains any buffered early votes for `block_id`, and returns newly accepted buffered votes
+    /// safe for P2P relay.
+    pub fn record_applied_block(
+        &mut self,
+        header_state: SavannaBlockHeaderState,
+        valid_state: SavannaValidState,
+        raw_signed_block: Vec<u8>,
+        received_qc: Option<&Qc>,
+    ) -> Result<Vec<FinalityVoteMessage>> {
+        let block_id = header_state.block_id();
+        let block_num = header_state.block_num();
+        let prev_id = header_state.header().previous;
+
+        if let Some(qc) = received_qc {
+            self.record_received_qc_on_branch(&prev_id, qc);
+        }
+
+        let new_raw_len = raw_signed_block.len();
+        if let Some(existing) = self.nodes.get_mut(&block_id) {
+            let old_len = existing.raw_signed_block.as_ref().map_or(0, Vec::len);
+            self.raw_bytes_total = self
+                .raw_bytes_total
+                .saturating_sub(old_len)
+                .saturating_add(new_raw_len);
+            existing.header_state = header_state;
+            existing.valid_state = Some(valid_state);
+            existing.raw_signed_block = Some(raw_signed_block);
+            existing.validated = true;
+        } else {
+            let agg = AggregatingQc::new(
+                header_state.strong_digest(),
+                Arc::new(header_state.active_finalizer_policy().clone()),
+                header_state
+                    .pending_finalizer_policy()
+                    .map(|(_, p)| Arc::new(p.clone())),
+            )
+            .context("failed initializing AggregatingQc for applied block")?;
+            self.raw_bytes_total = self.raw_bytes_total.saturating_add(new_raw_len);
+            self.nodes.insert(
+                block_id,
+                ForkNode {
+                    block_num,
+                    previous_id: prev_id,
+                    header_state,
+                    valid_state: Some(valid_state),
+                    aggregating_qc: agg,
+                    raw_signed_block: Some(raw_signed_block),
+                    validated: true,
+                },
+            );
+        }
+
+        self.canonical_head_id = block_id;
+        let newly_accepted = self.drain_early_votes(&block_id);
+        Ok(newly_accepted)
+    }
+
+    /// Validates body integrity (`transaction_mroot`, wallet-key rejection), header, producer
+    /// signatures, and BLS QC of a block linking to any known ancestor in the reversible tree,
+    /// inserts it, and reports whether an atomic fork switch is required (`SB-05` lockout).
+    pub fn insert_fork_candidate(
+        &mut self,
+        raw_signed_block: Vec<u8>,
+        timing: &TimingSpec,
+    ) -> Result<(BranchInsertOutcome, Vec<FinalityVoteMessage>)> {
+        self.insert_fork_candidate_checked(raw_signed_block, timing, |_, _, _| Ok(()))
+    }
+
+    /// Same as [`Self::insert_fork_candidate`], also running protocol-feature header validation
+    /// (`controller.cpp:4278-4304`) strictly BEFORE caching the candidate in the fork tree.
+    pub fn insert_fork_candidate_checked<F>(
+        &mut self,
+        raw_signed_block: Vec<u8>,
+        timing: &TimingSpec,
+        validate_features: F,
+    ) -> Result<(BranchInsertOutcome, Vec<FinalityVoteMessage>)>
+    where
+        F: FnMut(BlockSlot, &BTreeSet<Checksum256>, &[Checksum256]) -> Result<(), String>,
+    {
+        let block = SignedBlock::from_fc_bytes(&raw_signed_block)
+            .map_err(|e| anyhow::anyhow!("decode fork candidate SignedBlock: {e}"))?;
+        // Verify body integrity (`transaction_mroot` + wallet-key ban) strictly BEFORE caching so
+        // an attacker cannot poison `nodes[block_id]` with a corrupted body under a valid header
+        // (`controller.cpp:4278-4292`).
+        verify_block_body_integrity(&block)
+            .map_err(|e| anyhow::anyhow!("fork candidate body integrity failed: {e}"))?;
+
+        let block_id = block
+            .signed_header
+            .header
+            .block_id()
+            .map_err(|e| anyhow::anyhow!("compute fork candidate block_id: {e}"))?;
+        let prev_id = block.signed_header.header.previous;
+
+        if self.nodes.contains_key(&block_id) {
+            return Ok((BranchInsertOutcome::Duplicate, Vec::new()));
+        }
+
+        if self.nodes.len() >= MAX_FORK_TREE_NODES {
+            bail!(
+                "reversible fork tree node cap ({MAX_FORK_TREE_NODES}) reached; rejecting off-head candidate #{}",
+                block.block_num()
+            );
+        }
+        if self.raw_bytes_total.saturating_add(raw_signed_block.len()) > MAX_FORK_TREE_RAW_BYTES {
+            bail!(
+                "reversible fork tree byte budget ({MAX_FORK_TREE_RAW_BYTES} bytes) reached; rejecting off-head candidate #{}",
+                block.block_num()
+            );
+        }
+
+        let parent_hs = self
+            .nodes
+            .get(&prev_id)
+            .map(|n| n.header_state.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unlinkable block #{} ({block_id}): parent {prev_id} not in fork tree",
+                    block.block_num()
+                )
+            })?;
+
+        let applied = parent_hs
+            .apply_block_header_with_feature_validator(
+                &block.signed_header,
+                &block.block_extensions,
+                timing,
+                validate_features,
+            )
+            .map_err(|e| anyhow::anyhow!("fork candidate header validation failed: {e}"))?;
+
+        if let Some(qc) = extract_qc_from_signed_block(&block) {
+            self.record_received_qc_on_branch(&prev_id, &qc);
+        }
+
+        let agg = AggregatingQc::new(
+            applied.strong_digest,
+            Arc::new(applied.state.active_finalizer_policy().clone()),
+            applied
+                .state
+                .pending_finalizer_policy()
+                .map(|(_, p)| Arc::new(p.clone())),
+        )
+        .context("failed initializing AggregatingQc for fork candidate")?;
+
+        let block_num = applied.block_num;
+        self.raw_bytes_total = self.raw_bytes_total.saturating_add(raw_signed_block.len());
+        self.nodes.insert(
+            block_id,
+            ForkNode {
+                block_num,
+                previous_id: prev_id,
+                header_state: applied.state,
+                valid_state: None,
+                aggregating_qc: agg,
+                raw_signed_block: Some(raw_signed_block),
+                validated: false,
+            },
+        );
+        let drained = self.drain_early_votes(&block_id);
+
+        let current_head_hs = self
+            .nodes
+            .get(&self.canonical_head_id)
+            .map(|n| &n.header_state)
+            .expect("canonical head must exist in fork tree");
+        let candidate_hs = &self
+            .nodes
+            .get(&block_id)
+            .expect("just inserted candidate")
+            .header_state;
+
+        // Clean-room SB-05 check: if current head has a strong QC locking out candidate's branch,
+        // NEVER switch onto the locked-out fork!
+        if current_head_hs
+            .core()
+            .locks_out_branch_of_head(&block_id, candidate_hs.core())
+        {
+            return Ok((
+                BranchInsertOutcome::AddedNonHead {
+                    block_num,
+                    locked_out_by_sb05: true,
+                },
+                drained,
+            ));
+        }
+
+        if !candidate_hs.is_better_fork_than(current_head_hs) {
+            return Ok((
+                BranchInsertOutcome::AddedNonHead {
+                    block_num,
+                    locked_out_by_sb05: false,
+                },
+                drained,
+            ));
+        }
+
+        let (pop_count, apply_branch, common_ancestor_id) =
+            self.compute_branch_switch(self.canonical_head_id, block_id)?;
+        Ok((
+            BranchInsertOutcome::SwitchRequired {
+                pop_count,
+                apply_branch,
+                common_ancestor_id,
+                new_head_id: block_id,
+            },
+            drained,
+        ))
+    }
+
+    /// Removes an invalid candidate block (and any descendants) if full transaction execution
+    /// fails during a fork switch attempt.
+    pub fn remove_branch(&mut self, block_id: &Checksum256) {
+        if *block_id == self.root_block_id || *block_id == self.canonical_head_id {
+            return;
+        }
+        let mut to_remove = vec![*block_id];
+        let mut idx = 0;
+        while idx < to_remove.len() {
+            let parent = to_remove[idx];
+            idx += 1;
+            for (id, node) in &self.nodes {
+                if node.previous_id == parent && !to_remove.contains(id) {
+                    to_remove.push(*id);
+                }
+            }
+        }
+        for id in to_remove {
+            if let Some(removed) = self.nodes.remove(&id) {
+                let bytes = removed.raw_signed_block.as_ref().map_or(0, Vec::len);
+                self.raw_bytes_total = self.raw_bytes_total.saturating_sub(bytes);
+            }
+        }
+    }
+
+    /// Computes `(pop_count, ordered_raw_blocks_to_apply, common_ancestor_id)` to switch from
+    /// `from_head_id` to `to_head_id`.
+    fn compute_branch_switch(
+        &self,
+        from_head_id: Checksum256,
+        to_head_id: Checksum256,
+    ) -> Result<(usize, Vec<Vec<u8>>, Checksum256)> {
+        let mut from_ancestors: HashMap<Checksum256, usize> = HashMap::new();
+        let mut cur = from_head_id;
+        let mut steps = 0usize;
+        loop {
+            from_ancestors.insert(cur, steps);
+            if cur == self.root_block_id {
+                break;
+            }
+            let Some(node) = self.nodes.get(&cur) else {
+                break;
+            };
+            cur = node.previous_id;
+            steps += 1;
+        }
+
+        let mut to_apply_rev: Vec<Vec<u8>> = Vec::new();
+        let mut cur_to = to_head_id;
+        loop {
+            if let Some(&pop_count) = from_ancestors.get(&cur_to) {
+                to_apply_rev.reverse();
+                return Ok((pop_count, to_apply_rev, cur_to));
+            }
+            let node = self.nodes.get(&cur_to).ok_or_else(|| {
+                anyhow::anyhow!("missing ancestor {cur_to} while computing fork switch")
+            })?;
+            let raw = node.raw_signed_block.clone().ok_or_else(|| {
+                anyhow::anyhow!("missing raw block bytes at #{} ({cur_to})", node.block_num)
+            })?;
+            to_apply_rev.push(raw);
+            if cur_to == self.root_block_id {
+                bail!("no common ancestor found between {from_head_id} and {to_head_id}");
+            }
+            cur_to = node.previous_id;
+        }
+    }
+
+    fn record_received_qc_on_branch(&mut self, start_id: &Checksum256, qc: &Qc) {
+        let mut cur = *start_id;
+        while let Some(node) = self.nodes.get_mut(&cur) {
+            if node.block_num == qc.block_num {
+                let _ = node.aggregating_qc.set_received_qc(qc);
+                break;
+            }
+            if node.block_num < qc.block_num || cur == self.root_block_id {
+                break;
+            }
+            cur = node.previous_id;
+        }
+    }
+
+    fn drain_early_votes(&mut self, block_id: &Checksum256) -> Vec<FinalityVoteMessage> {
+        let Some(buffered) = self.early_votes.remove(block_id) else {
+            return Vec::new();
+        };
+        self.early_vote_order.retain(|id| id != block_id);
+        let mut accepted = Vec::new();
+        if let Some(node) = self.nodes.get_mut(block_id) {
+            for vote in buffered {
+                if let Ok(VoteIngestOutcome::Accepted { .. }) =
+                    node.aggregating_qc.ingest_vote(&vote)
+                {
+                    accepted.push(vote);
+                }
+            }
+        }
+        accepted
+    }
+
+    /// Ingests a BLS12-381 [`FinalityVoteMessage`], strictly verifying its BLS signature before
+    /// aggregation or relay. Unknown-block votes are boundedly buffered (never blindly relayed).
+    pub fn ingest_vote(&mut self, vote: &FinalityVoteMessage) -> Result<ForkVoteOutcome> {
+        if let Some(node) = self.nodes.get_mut(&vote.block_id) {
+            let block_num = node.block_num;
+            return match node.aggregating_qc.ingest_vote(vote)? {
+                VoteIngestOutcome::Accepted {
+                    quorum_newly_met,
+                    strong_newly_met,
+                } => Ok(ForkVoteOutcome::Accepted {
+                    block_num,
+                    quorum_newly_met,
+                    strong_newly_met,
+                }),
+                VoteIngestOutcome::Duplicate => Ok(ForkVoteOutcome::Duplicate),
+                VoteIngestOutcome::UnknownFinalizer => Ok(ForkVoteOutcome::UnknownFinalizer),
+                VoteIngestOutcome::InvalidSignature => Ok(ForkVoteOutcome::InvalidSignature),
+            };
+        }
+
+        // Unknown block ID: buffer boundedly until block arrives (deduplicating per finalizer key).
+        let entry = self.early_votes.entry(vote.block_id).or_insert_with(|| {
+            self.early_vote_order.push_back(vote.block_id);
+            Vec::new()
+        });
+        if entry.iter().any(|v| v.finalizer_key == vote.finalizer_key) {
+            return Ok(ForkVoteOutcome::Duplicate);
+        }
+        if entry.len() < MAX_EARLY_VOTES_PER_BLOCK {
+            entry.push(vote.clone());
+        }
+        while self.early_votes.len() > MAX_EARLY_VOTE_BLOCKS {
+            if let Some(oldest) = self.early_vote_order.pop_front() {
+                self.early_votes.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        Ok(ForkVoteOutcome::Buffered)
+    }
+
+    /// Exact port of Spring `controller.cpp:673-699` (`get_qc_data`):
+    /// traverses ancestors backwards from `parent_id` down to `root`, picks the most recent
+    /// ancestor with an available `best_qc`, and returns `Some(qc)` iff
+    /// `parent.is_qc_claim_needed(qc.to_qc_claim())`.
+    pub fn get_qc_data(&self, parent_id: &Checksum256) -> Result<Option<Qc>> {
+        let Some(parent) = self.nodes.get(parent_id) else {
+            return Ok(None);
+        };
+        let mut cur = *parent_id;
+        while let Some(node) = self.nodes.get(&cur) {
+            if let Some(qc) = node.aggregating_qc.get_best_qc(node.block_num)? {
+                let claim = QcClaim::from(qc.to_qc_claim());
+                if parent.header_state.is_qc_claim_needed(claim) {
+                    return Ok(Some(qc));
+                }
+                return Ok(None);
+            }
+            if cur == self.root_block_id {
+                break;
+            }
+            cur = node.previous_id;
+        }
+        Ok(None)
+    }
+
+    /// Advances the fork tree root to the canonical irreversible block at `new_lib` and prunes
+    /// blocks below `new_lib` plus any non-descendant competing forks.
+    pub fn prune_irreversible(&mut self, new_lib: u32) -> usize {
+        if new_lib <= self.root_block_num {
+            return 0;
+        }
+        // Locate canonical ancestor at `new_lib`.
+        let mut new_root_id = None;
+        let mut cur = self.canonical_head_id;
+        while let Some(node) = self.nodes.get(&cur) {
+            if node.block_num == new_lib {
+                new_root_id = Some(cur);
+                break;
+            }
+            if node.block_num < new_lib || cur == self.root_block_id {
+                break;
+            }
+            cur = node.previous_id;
+        }
+        let Some(root_id) = new_root_id else {
+            return 0;
+        };
+
+        // Keep only nodes reachable as descendants of `root_id` (plus `root_id` itself) in O(N).
+        let mut children: HashMap<Checksum256, Vec<Checksum256>> =
+            HashMap::with_capacity(self.nodes.len());
+        for (&id, node) in &self.nodes {
+            if node.block_num > new_lib {
+                children.entry(node.previous_id).or_default().push(id);
+            }
+        }
+        let mut keep: HashSet<Checksum256> = HashSet::with_capacity(self.nodes.len());
+        let mut stack = vec![root_id];
+        keep.insert(root_id);
+        while let Some(parent) = stack.pop() {
+            if let Some(kids) = children.get(&parent) {
+                for &kid in kids {
+                    if keep.insert(kid) {
+                        stack.push(kid);
+                    }
+                }
+            }
+        }
+
+        let before = self.nodes.len();
+        self.nodes.retain(|id, node| {
+            let kept = keep.contains(id);
+            if !kept {
+                let bytes = node.raw_signed_block.as_ref().map_or(0, Vec::len);
+                self.raw_bytes_total = self.raw_bytes_total.saturating_sub(bytes);
+            }
+            kept
+        });
+        self.root_block_num = new_lib;
+        self.root_block_id = root_id;
+        before.saturating_sub(self.nodes.len())
+    }
+}
+
+// ============================================================================
+// Active Savanna Finalizer Pool (`FinalizerVoterPool`) with Shared `SB-04` Store
+// ============================================================================
+
+/// Thread-safe handle allowing multiple local finalizer engines to share one atomic
+/// [`FileSafetyStore`] (`safety.dat`) without contending on file renames.
+pub struct SharedSafetyStore<S: SafetyStore> {
+    inner: Arc<Mutex<S>>,
+}
+
+impl<S: SafetyStore> Clone for SharedSafetyStore<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<S: SafetyStore> SharedSafetyStore<S> {
+    /// Wraps `store` in a shared mutex handle.
+    #[must_use]
+    pub fn new(store: S) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(store)),
+        }
+    }
+
+    /// Executes a closure against the underlying safety store.
+    pub fn with_store<R>(&self, f: impl FnOnce(&S) -> R) -> R {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&guard)
+    }
+}
+
+impl<S: SafetyStore> SafetyStore for SharedSafetyStore<S> {
+    fn load(
+        &self,
+        public_key: &BlsPublicKey,
+    ) -> Result<Option<antelope_finality::FinalizerSafetyInfo>, SafetyStoreError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.load(public_key)
+    }
+
+    fn persist_before_vote(
+        &mut self,
+        public_key: &BlsPublicKey,
+        info: &antelope_finality::FinalizerSafetyInfo,
+    ) -> Result<(), SafetyStoreError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.persist_before_vote(public_key, info)
+    }
+}
+
+/// Manages `0..N` local BLS12-381 Savanna finalizer voting engines sharing a single durable
+/// [`SafetyStore`] (`SB-04` persist-before-vote + `maybe_update_fsi_from_qc` restart guard).
+pub struct FinalizerVoterPool<S: SafetyStore> {
+    shared_store: SharedSafetyStore<S>,
+    engines: Vec<SavannaFinalityEngine<SharedSafetyStore<S>>>,
+}
+
+impl FinalizerVoterPool<FileSafetyStore> {
+    /// Opens `safety_path` with strict Unix `fsync` durability (or explicit non-durable dev opt-in
+    /// on Windows when `allow_non_durable_dev == true`) and initializes one
+    /// [`SavannaFinalityEngine`] per configured local BLS12-381 finalizer secret key.
+    pub fn open_file_backed(
+        safety_path: &Path,
+        allow_non_durable_dev: bool,
+        head_state: &SavannaBlockHeaderState,
+        secret_keys: Vec<BlsSecretKey>,
+    ) -> Result<Self> {
+        let store = if allow_non_durable_dev {
+            FileSafetyStore::open_without_dir_sync_for_dev(safety_path)
+        } else {
+            FileSafetyStore::open(safety_path)
+        }
+        .with_context(|| {
+            format!(
+                "failed opening Savanna finalizer safety store at {}",
+                safety_path.display()
+            )
+        })?;
+        Self::new_with_store(store, head_state, secret_keys)
+            .context("failed initializing SavannaFinalityEngine pool")
+    }
+}
+
+impl<S: SafetyStore> FinalizerVoterPool<S> {
+    /// Initializes a finalizer voter pool backed by `store`.
+    pub fn new_with_store(
+        store: S,
+        head_state: &SavannaBlockHeaderState,
+        secret_keys: Vec<BlsSecretKey>,
+    ) -> Result<Self, FinalityError> {
+        let shared_store = SharedSafetyStore::new(store);
+        let initial_lock = head_state
+            .core()
+            .get_block_reference(head_state.last_final_block_num())
+            .cloned()
+            .unwrap_or_else(|_| head_state.make_block_ref());
+        let active_pol = head_state.active_finalizer_policy().clone();
+        let pending_pol = head_state
+            .pending_finalizer_policy()
+            .map(|(_, p)| p.clone());
+
+        let mut engines = Vec::with_capacity(secret_keys.len());
+        for sk in secret_keys {
+            let eng = SavannaFinalityEngine::new(
+                head_state.core().clone(),
+                active_pol.clone(),
+                pending_pol.clone(),
+                shared_store.clone(),
+                Some(sk),
+                initial_lock.clone(),
+            )?;
+            engines.push(eng);
+        }
+
+        Ok(Self {
+            shared_store,
+            engines,
+        })
+    }
+
+    /// Returns the number of configured local BLS12-381 finalizer keys.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.engines.len()
+    }
+
+    /// Returns `true` iff no local finalizer keys are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.engines.is_empty()
+    }
+
+    /// Returns a handle to the underlying shared [`SafetyStore`].
+    #[must_use]
+    pub const fn shared_store(&self) -> &SharedSafetyStore<S> {
+        &self.shared_store
+    }
+
+    /// Fast-forwards finalizer safety info (`fsi.{lock, last_vote}`) from an incoming verified
+    /// strong QC before this node casts its first vote after startup (`controller.cpp:4318-4324`,
+    /// `finalizer.cpp:162-191`), including on accepted non-head blocks.
+    pub fn maybe_update_fsi_from_block_qc(
+        &mut self,
+        received_qc: &Qc,
+        qc_target_state: &SavannaBlockHeaderState,
+    ) -> Result<bool, FinalityError> {
+        if self.engines.is_empty() || !received_qc.is_strong() {
+            return Ok(false);
+        }
+        let target_ref = qc_target_state.make_block_ref();
+        let target_active = qc_target_state.active_finalizer_policy();
+        let target_pending = qc_target_state.pending_finalizer_policy().map(|(_, p)| p);
+        let mut any_updated = false;
+        for eng in &mut self.engines {
+            any_updated |= eng.maybe_update_fsi_from_qc(
+                &target_ref,
+                qc_target_state.core(),
+                received_qc,
+                target_active,
+                target_pending,
+            )?;
+        }
+        Ok(any_updated)
+    }
+
+    /// Evaluates Savanna finalizer voting rules on a newly validated/accepted block:
+    /// 1. If the block carried a verified strong `received_qc` for `qc_target_state`, invokes
+    ///    `maybe_update_fsi_from_qc` before any first local vote on restart (`finalizer.cpp:162-191`).
+    /// 2. Updates every engine's tracked head core & policies.
+    /// 3. Evaluates `maybe_vote` (persisting `safety.dat` strictly *before* signing — `SB-04`),
+    ///    returning all signed BLS12-381 [`FinalityVoteMessage`]s to aggregate & gossip.
+    pub fn on_block_accepted(
+        &mut self,
+        accepted: &SavannaBlockHeaderState,
+        received_qc: Option<&Qc>,
+        qc_target_state: Option<&SavannaBlockHeaderState>,
+    ) -> Result<Vec<FinalityVoteMessage>, FinalityError> {
+        if self.engines.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if let (Some(qc), Some(target)) = (received_qc, qc_target_state)
+            && qc.is_strong()
+        {
+            let target_ref = target.make_block_ref();
+            let target_active = target.active_finalizer_policy();
+            let target_pending = target.pending_finalizer_policy().map(|(_, p)| p);
+            for eng in &mut self.engines {
+                let _ = eng.maybe_update_fsi_from_qc(
+                    &target_ref,
+                    target.core(),
+                    qc,
+                    target_active,
+                    target_pending,
+                )?;
+            }
+        }
+
+        let candidate_ref = accepted.make_block_ref();
+        let active_pol = accepted.active_finalizer_policy();
+        let pending_pol = accepted.pending_finalizer_policy().map(|(_, p)| p);
+        let mut votes = Vec::new();
+        for eng in &mut self.engines {
+            eng.set_core(accepted.core().clone());
+            eng.set_policies(active_pol.clone(), pending_pol.cloned())?;
+            if let Some(vote) =
+                eng.maybe_vote(&candidate_ref, accepted.core(), active_pol, pending_pol)?
+            {
+                votes.push(vote);
+            }
+        }
+        Ok(votes)
+    }
+}
+
+/// Computes the wire [`BlockSlot`] for wall-clock Unix time `now_us` under `timing`
+/// (flooring to the current slot boundary).
+#[must_use]
+pub fn unix_us_to_slot(now_us: i64, timing: &TimingSpec) -> BlockSlot {
+    let Ok(interval_ms_i64) = i64::try_from(timing.block_interval_ms) else {
+        return BlockSlot::ZERO;
+    };
+    let interval_us = interval_ms_i64.saturating_mul(1_000);
+    let epoch_us = timing.epoch_ms.saturating_mul(1_000);
+    if interval_us <= 0 || now_us <= epoch_us {
+        return BlockSlot::ZERO;
+    }
+    let slots = (now_us - epoch_us) / interval_us;
+    BlockSlot::new(u32::try_from(slots).unwrap_or(u32::MAX))
+}
+
+/// Returns current wall-clock Unix time in microseconds.
+#[must_use]
+pub fn current_unix_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Returns current wall-clock Unix time in whole seconds.
+#[must_use]
+pub fn current_unix_sec() -> u32 {
+    u32::try_from(current_unix_us() / 1_000_000).unwrap_or(u32::MAX)
+}
+
+/// Returns `true` iff `slot` is the final block of a producer's contiguous round slice
+/// (`(slot + 1) % blocks_per_round == 0`).
+#[must_use]
+pub const fn is_last_block_of_round(slot: BlockSlot, timing: &TimingSpec) -> bool {
+    if timing.blocks_per_round == 0 {
+        return false;
+    }
+    slot.as_u32()
+        .wrapping_add(1)
+        .is_multiple_of(timing.blocks_per_round)
+}
+
+/// Resolves the scheduled producer account name at `slot` for a block extending `head`.
+pub fn scheduled_producer_at(
+    head: &SavannaBlockHeaderState,
+    slot: BlockSlot,
+    timing: &TimingSpec,
+) -> Result<Name, FinalityError> {
+    Ok(head.producer_for_block_at(slot, timing)?.producer_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use antelope_crypto::PrivateKey;
+    use antelope_finality::{
+        FinalizerAuthority, FinalizerPolicy, NextHeaderBuildInput, bls_sign_vote,
+    };
+    use antelope_primitives::{
+        Action, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, CompressionType,
+        FinalityExtension, FinalityLeafNode, HeaderExtension, IncrementalMerkleTree, KeyWeight,
+        PermissionLevel, ProducerAuthority, ProducerAuthoritySchedule, SignedBlockHeader,
+        SignedTransaction, Transaction, TransactionHeader, VarUint32, WirePublicKey,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn mk_dummy_packed_tx(exp_sec: u32, salt: u8) -> PackedTransaction {
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: exp_sec,
+                ref_block_num: 1,
+                ref_block_prefix: u32::from(salt),
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: "alice".parse().unwrap(),
+                name: "ping".parse().unwrap(),
+                authorization: vec![PermissionLevel {
+                    actor: "alice".parse().unwrap(),
+                    permission: "active".parse().unwrap(),
+                }],
+                data: vec![salt; 16],
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        PackedTransaction::from_signed_transaction(
+            &SignedTransaction {
+                transaction: trx,
+                signatures: Vec::new(),
+                context_free_data: Vec::new(),
+            },
+            CompressionType::None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn mempool_dedups_prunes_expired_enforces_cap_and_marks_included() {
+        let mut pool = PendingTrxPool::new(2, 1024 * 1024);
+        let t1 = mk_dummy_packed_tx(100, 1);
+        let t2 = mk_dummy_packed_tx(200, 2);
+        let t3 = mk_dummy_packed_tx(200, 3);
+        let expired = mk_dummy_packed_tx(50, 4);
+
+        assert!(pool.insert(expired, 50).is_err());
+        let id1 = pool.insert(t1.clone(), 50).unwrap().expect("queued t1");
+        assert_eq!(pool.insert(t1, 50).unwrap(), None); // duplicate ignored
+        let id2 = pool.insert(t2, 50).unwrap().expect("queued t2");
+        assert!(pool.insert(t3.clone(), 50).is_err()); // capacity 2 reached
+
+        // Prune at t=100 evicts t1 and frees a slot for t3.
+        let cands = pool.snapshot_candidates(10, 100);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(pool.len(), 1);
+        let id3 = pool.insert(t3, 100).unwrap().expect("queued t3");
+        assert_eq!(pool.len(), 2);
+
+        // Mark id2 included -> evicted AND re-inserting duplicate is suppressed.
+        pool.mark_included(&[id2]);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.insert(mk_dummy_packed_tx(200, 2), 100).unwrap(), None);
+
+        pool.evict_permanent(&[id1, id3]);
+        assert!(pool.is_empty());
+        assert_eq!(pool.total_bytes(), 0);
+    }
+
+    fn build_genesis_state() -> (
+        SavannaBlockHeaderState,
+        SavannaValidState,
+        Vec<BlsSecretKey>,
+        PrivateKey,
+        PrivateKey,
+    ) {
+        let sk_a = PrivateKey::from_k1_bytes([0x11u8; 32]).unwrap();
+        let sk_b = PrivateKey::from_k1_bytes([0x22u8; 32]).unwrap();
+        let prod_a: Name = "proda".parse().unwrap();
+        let prod_b: Name = "prodb".parse().unwrap();
+        let fin_sks: Vec<BlsSecretKey> = (1u8..=3)
+            .map(|i| BlsSecretKey::from_seed(&[i.wrapping_mul(23); 32]).unwrap())
+            .collect();
+        let fin_pol = FinalizerPolicy {
+            generation: 1,
+            threshold: 2,
+            finalizers: fin_sks
+                .iter()
+                .enumerate()
+                .map(|(i, sk)| FinalizerAuthority {
+                    description: format!("fin-{i}"),
+                    weight: 1,
+                    public_key: sk.public_key(),
+                })
+                .collect(),
+        };
+        let mk_prod = |name: Name, pk: WirePublicKey| ProducerAuthority {
+            producer_name: name,
+            authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                threshold: 1,
+                keys: vec![KeyWeight { key: pk, weight: 1 }],
+            }),
+        };
+        let schedule = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![
+                mk_prod(prod_a, sk_a.public_key()),
+                mk_prod(prod_b, sk_b.public_key()),
+            ],
+        };
+        let mut prev_id = [0u8; 32];
+        prev_id[0..4].copy_from_slice(&99u32.to_be_bytes());
+        let gen_fin_ext = FinalityExtension {
+            qc_claim: antelope_primitives::QcClaim {
+                block_num: 100,
+                is_strong_qc: false,
+            },
+            new_finalizer_policy_diff: Some(
+                FinalizerPolicy::default().create_diff(&fin_pol).unwrap(),
+            ),
+            new_proposer_policy_diff: None,
+        };
+        let gen_header = BlockHeader {
+            timestamp: BlockSlot(100),
+            producer: prod_a,
+            confirmed: 0,
+            previous: Checksum256(prev_id),
+            transaction_mroot: Checksum256::ZERO,
+            action_mroot: Checksum256::ZERO,
+            schedule_version: 1,
+            new_producers: None,
+            header_extensions: vec![
+                HeaderExtension::Finality(gen_fin_ext)
+                    .to_extension()
+                    .unwrap(),
+            ],
+        };
+        let hs =
+            SavannaBlockHeaderState::from_savanna_genesis(gen_header, BTreeSet::new(), schedule)
+                .unwrap();
+        let leaf = FinalityLeafNode {
+            major_version: antelope_finality::LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+            minor_version: antelope_finality::LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+            block_num: 100,
+            timestamp: BlockSlot(100),
+            parent_timestamp: BlockSlot(0),
+            finality_digest: hs.strong_digest(),
+            action_mroot: Checksum256::ZERO,
+        };
+        let mut tree = IncrementalMerkleTree::default();
+        tree.append(leaf.digest().unwrap());
+        let valid = SavannaValidState {
+            validation_mroots: vec![tree.root()],
+            validation_tree: tree,
+        };
+        (hs, valid, fin_sks, sk_a, sk_b)
+    }
+
+    fn sign_empty_child(
+        parent: &SavannaBlockHeaderState,
+        slot: BlockSlot,
+        sk: &PrivateKey,
+        qc: Option<Qc>,
+        valid: &SavannaValidState,
+        timing: &TimingSpec,
+    ) -> (SavannaBlockHeaderState, SavannaValidState, Vec<u8>) {
+        let producer = parent
+            .producer_for_block_at(slot, timing)
+            .unwrap()
+            .producer_name;
+        let qc_claim = qc
+            .as_ref()
+            .map(|q| QcClaim::from(q.to_qc_claim()))
+            .unwrap_or_else(|| parent.latest_qc_claim());
+        let f_mroot = parent.finality_mroot_claim_for(valid, qc_claim).unwrap();
+        let applied = parent
+            .build_next_header_state(
+                NextHeaderBuildInput {
+                    timestamp: slot,
+                    producer,
+                    transaction_mroot: Checksum256::ZERO,
+                    qc_claim,
+                    finality_mroot_claim: f_mroot,
+                    new_protocol_feature_activations: Vec::new(),
+                    new_proposer_policy: None,
+                    new_finalizer_policy: None,
+                },
+                timing,
+            )
+            .unwrap();
+        let sig = sk.sign_digest(&applied.block_id).unwrap();
+        let mut block_extensions = Vec::new();
+        if let Some(q) = qc {
+            block_extensions.push(
+                BlockExtension::QuorumCertificate(Box::new(
+                    antelope_primitives::QuorumCertificateExtension { qc: q },
+                ))
+                .to_extension()
+                .unwrap(),
+            );
+        }
+        let sb = SignedBlock {
+            signed_header: SignedBlockHeader {
+                header: applied.state.header().clone(),
+                producer_signature: sig,
+            },
+            transactions: Vec::new(),
+            block_extensions,
+        };
+        let leaf = FinalityLeafNode {
+            major_version: antelope_finality::LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+            minor_version: antelope_finality::LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+            block_num: applied.block_num,
+            timestamp: slot,
+            parent_timestamp: parent.timestamp(),
+            finality_digest: applied.strong_digest,
+            action_mroot: Checksum256::ZERO,
+        };
+        let next_valid = valid
+            .advance(parent.last_final_block_num(), applied.new_lib, &leaf)
+            .unwrap();
+        (applied.state, next_valid, sb.to_fc_bytes().unwrap())
+    }
+
+    #[test]
+    fn fork_tree_aggregates_early_votes_switches_better_fork_and_enforces_sb05_lockout() {
+        let timing = TimingSpec::ANTELOPE_500MS;
+        let (gen_hs, gen_valid, fin_sks, sk_a, _sk_b) = build_genesis_state();
+        let mut tree = SavannaForkTree::new_from_root(gen_hs.clone(), gen_valid.clone()).unwrap();
+
+        // Build competing siblings 101a (slot 101) and 101b (slot 102).
+        let (hs101a, valid101a, raw101a) =
+            sign_empty_child(&gen_hs, BlockSlot(101), &sk_a, None, &gen_valid, &timing);
+        let (_hs101b, _valid101b, raw101b) =
+            sign_empty_child(&gen_hs, BlockSlot(102), &sk_a, None, &gen_valid, &timing);
+
+        // Buffer a valid early vote for 101a BEFORE 101a arrives.
+        let early_vote = FinalityVoteMessage {
+            block_id: hs101a.block_id(),
+            strong: true,
+            finalizer_key: fin_sks[0].public_key(),
+            sig: bls_sign_vote(&fin_sks[0], &hs101a.strong_digest(), true).unwrap(),
+        };
+        assert_eq!(
+            tree.ingest_vote(&early_vote).unwrap(),
+            ForkVoteOutcome::Buffered
+        );
+
+        // Apply 101a -> early vote drains & is accepted! Second vote achieves strong QC!
+        let drained = tree
+            .record_applied_block(hs101a.clone(), valid101a.clone(), raw101a, None)
+            .unwrap();
+        assert_eq!(drained.len(), 1);
+        let vote1 = FinalityVoteMessage {
+            block_id: hs101a.block_id(),
+            strong: true,
+            finalizer_key: fin_sks[1].public_key(),
+            sig: bls_sign_vote(&fin_sks[1], &hs101a.strong_digest(), true).unwrap(),
+        };
+        assert_eq!(
+            tree.ingest_vote(&vote1).unwrap(),
+            ForkVoteOutcome::Accepted {
+                block_num: 101,
+                quorum_newly_met: true,
+                strong_newly_met: true,
+            }
+        );
+
+        let qc101a = tree
+            .get_qc_data(&hs101a.block_id())
+            .unwrap()
+            .expect("strong QC on 101a");
+        assert!(qc101a.is_strong());
+
+        // Competing sibling 101b (slot 102 > 101, same QC timestamp 100) triggers fork switch
+        // BEFORE 102a carries the strong QC on 101a!
+        let (outcome, _) = tree.insert_fork_candidate(raw101b, &timing).unwrap();
+        assert!(matches!(
+            outcome,
+            BranchInsertOutcome::SwitchRequired { pop_count: 1, .. }
+        ));
+
+        // Now advance canonical head with 102a carrying strong QC on 101a -> 102a locks out 101b!
+        let (hs102a, valid102a, raw102a) = sign_empty_child(
+            &hs101a,
+            BlockSlot(103),
+            &sk_a,
+            Some(qc101a.clone()),
+            &valid101a,
+            &timing,
+        );
+        tree.record_applied_block(hs102a.clone(), valid102a, raw102a, Some(&qc101a))
+            .unwrap();
+
+        // A competing 101c at slot 104 (even higher slot!) is strictly locked out by SB-05
+        // because canonical head 102a carries strong QC on 101a!
+        let (_hs101c, _valid101c, raw101c) =
+            sign_empty_child(&gen_hs, BlockSlot(104), &sk_a, None, &gen_valid, &timing);
+        let (outcome_c, _) = tree.insert_fork_candidate(raw101c, &timing).unwrap();
+        assert!(matches!(
+            outcome_c,
+            BranchInsertOutcome::AddedNonHead {
+                locked_out_by_sb05: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn finalizer_voter_pool_persists_safety_dat_and_prevents_equivocation_across_restart() {
+        let timing = TimingSpec::ANTELOPE_500MS;
+        let (gen_hs, gen_valid, fin_sks, sk_a, _) = build_genesis_state();
+        let tmp = TempDir::new().unwrap();
+        let safety_path = tmp.path().join("safety.dat");
+
+        let (hs101a, _v101a, _r101a) =
+            sign_empty_child(&gen_hs, BlockSlot(101), &sk_a, None, &gen_valid, &timing);
+        let (hs101b_same_slot, _v101b, _r101b) = {
+            // Different block_id at the EXACT SAME slot 101 (equivocation trap!).
+            let applied = gen_hs
+                .build_next_header_state(
+                    NextHeaderBuildInput {
+                        timestamp: BlockSlot(101),
+                        producer: "proda".parse().unwrap(),
+                        transaction_mroot: Checksum256([0x99u8; 32]),
+                        qc_claim: gen_hs.latest_qc_claim(),
+                        finality_mroot_claim: Checksum256::ZERO,
+                        new_protocol_feature_activations: Vec::new(),
+                        new_proposer_policy: None,
+                        new_finalizer_policy: None,
+                    },
+                    &timing,
+                )
+                .unwrap();
+            (applied.state, gen_valid.clone(), Vec::<u8>::new())
+        };
+
+        // Session 1: 2 local finalizer keys vote strong on 101a -> persisted to safety.dat.
+        {
+            let mut pool = FinalizerVoterPool::open_file_backed(
+                &safety_path,
+                true,
+                &gen_hs,
+                vec![fin_sks[0].clone(), fin_sks[1].clone()],
+            )
+            .unwrap();
+            let votes = pool.on_block_accepted(&hs101a, None, None).unwrap();
+            assert_eq!(votes.len(), 2);
+            assert!(votes.iter().all(|v| v.strong));
+        }
+
+        // Session 2 (restart): reopen safety.dat -> competing block at SAME slot 101 MUST produce
+        // ZERO votes (SB-04 monotonicity)!
+        {
+            let mut pool = FinalizerVoterPool::open_file_backed(
+                &safety_path,
+                true,
+                &gen_hs,
+                vec![fin_sks[0].clone(), fin_sks[1].clone()],
+            )
+            .unwrap();
+            let votes = pool
+                .on_block_accepted(&hs101b_same_slot, None, None)
+                .unwrap();
+            assert!(
+                votes.is_empty(),
+                "restarted finalizer must NEVER equivocate at the same slot"
+            );
+        }
+    }
+
+    #[test]
+    fn fork_cache_rejects_poisoned_body_and_config_redacts_secrets() {
+        let timing = TimingSpec::ANTELOPE_500MS;
+        let (gen_hs, gen_valid, _fin_sks, sk_a, _) = build_genesis_state();
+
+        // 1. ProducerNodeConfig::Debug MUST redact raw signature_providers secrets.
+        let pvt = sk_a.to_pvt_string();
+        let pub_str = antelope_crypto::format_ecdsa_public_key(&sk_a.public_key()).unwrap();
+        let cfg = ProducerNodeConfig {
+            signature_providers: vec![format!("{pub_str}=KEY:{pvt}")],
+            ..ProducerNodeConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains(&pvt),
+            "ProducerNodeConfig Debug output leaked raw private key!"
+        );
+        assert!(dbg.contains("[REDACTED; 1 entries]"));
+
+        // 2. Submitting an off-head block with valid header/producer sig but tampered transactions
+        //    (`transaction_mroot` mismatch) MUST fail BEFORE caching, allowing the honest block!
+        let mut tree = SavannaForkTree::new_from_root(gen_hs.clone(), gen_valid.clone()).unwrap();
+        let (hs101a, v101a, raw101a) =
+            sign_empty_child(&gen_hs, BlockSlot(101), &sk_a, None, &gen_valid, &timing);
+        tree.record_applied_block(hs101a, v101a, raw101a, None)
+            .unwrap();
+
+        let (hs101b, _v101b, raw101b_legit) =
+            sign_empty_child(&gen_hs, BlockSlot(102), &sk_a, None, &gen_valid, &timing);
+        let mut poisoned = SignedBlock::from_fc_bytes(&raw101b_legit).unwrap();
+        poisoned
+            .transactions
+            .push(antelope_primitives::TransactionReceipt {
+                header: antelope_primitives::TransactionReceiptHeader {
+                    status: antelope_primitives::TransactionStatus::Executed,
+                    cpu_usage_us: 100,
+                    net_usage_words: antelope_primitives::VarUint32(1),
+                },
+                trx: antelope_primitives::TransactionReceiptTrx::Id(Checksum256([0xEEu8; 32])),
+            });
+        let raw_poisoned = poisoned.to_fc_bytes().unwrap();
+
+        assert!(
+            tree.insert_fork_candidate(raw_poisoned, &timing).is_err(),
+            "poisoned block body with mismatched transaction_mroot MUST be rejected"
+        );
+        assert!(
+            !tree.contains(&hs101b.block_id()),
+            "rejected poisoned block MUST NOT occupy nodes[block_id]"
+        );
+
+        let (outcome, _) = tree
+            .insert_fork_candidate(raw101b_legit, &timing)
+            .expect("legitimate block with same block_id MUST succeed after poisoned attempt");
+        assert!(matches!(
+            outcome,
+            BranchInsertOutcome::SwitchRequired { .. }
+        ));
+        assert!(tree.contains(&hs101b.block_id()));
+    }
+}

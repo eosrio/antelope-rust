@@ -14,10 +14,13 @@ use antelope_finality::QuorumThresholds;
 use antelope_node::light_client::{self, LightClientConfig, LightClientRunOptions};
 use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig};
 use antelope_node::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
+use antelope_node::producer::{
+    DEFAULT_MAX_MEMPOOL_TRXS, ProducerNodeConfig, ProducerRuntimeOptions,
+};
 use antelope_node::replay::{self, ReplayBackendKind, ReplayConfig, ReplaySource};
 use antelope_node::shadow::{self, ShadowConfig, ShadowTableCheck};
 use antelope_node::ship_server::DEFAULT_SHIP_ARCHIVE_CAPACITY;
-use antelope_primitives::{ChainSpec, Checksum256};
+use antelope_primitives::{ChainSpec, Checksum256, Name};
 use antelope_snapshot::SnapshotVersion;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -192,7 +195,7 @@ pub struct ReplayArgs {
 }
 
 /// CLI arguments for `antelope-node run`.
-#[derive(Debug, Args)]
+#[derive(Args)]
 pub struct RunNodeArgs {
     /// Path to a public chain specification TOML file (e.g. `specs/telos-testnet.toml`).
     #[arg(long, alias = "chain-spec", value_name = "PATH")]
@@ -285,6 +288,73 @@ pub struct RunNodeArgs {
     /// Enable WASM contract console output capture (`prints*`).
     #[arg(long, default_value_t = false)]
     pub contracts_console: bool,
+
+    /// Scheduled producer account name(s) authorized to produce blocks on this node (repeatable).
+    #[arg(long = "producer-name", value_name = "ACCOUNT")]
+    pub producer_names: Vec<String>,
+
+    /// Spring-compatible `PUB=KEY:...` block or BLS12-381 finalizer signature provider (repeatable).
+    /// Prefer `--signature-provider-file` in production so secrets do not appear in process lists.
+    #[arg(long = "signature-provider", value_name = "PUB=KEY:SECRET")]
+    pub signature_providers: Vec<String>,
+
+    /// Line-oriented file containing `PUB=KEY:...` signature providers (`#` comments allowed).
+    #[arg(long = "signature-provider-file", value_name = "PATH")]
+    pub signature_provider_file: Option<PathBuf>,
+
+    /// Explicit path to Savanna finalizer `safety.dat` (defaults to `<data_dir>/safety.dat`).
+    #[arg(long = "safety-file", value_name = "PATH")]
+    pub safety_file: Option<PathBuf>,
+
+    /// Explicitly allow non-durable `FileSafetyStore` without parent-directory `fsync` on
+    /// platforms lacking directory `fsync` (such as Windows dev/test runs).
+    #[arg(long, default_value_t = false)]
+    pub allow_non_durable_safety_store: bool,
+
+    /// Explicitly enable `/v1/producer/{pause,resume,paused,get_runtime_options,
+    /// update_runtime_options,schedule_protocol_feature_activations}` over HTTP (disabled by default).
+    #[arg(long, default_value_t = false)]
+    pub enable_producer_api: bool,
+
+    /// Start block production paused until resumed via `/v1/producer/resume`.
+    #[arg(long, default_value_t = false)]
+    pub start_paused: bool,
+
+    /// Maximum pending transactions retained in the mempool.
+    #[arg(long, default_value_t = DEFAULT_MAX_MEMPOOL_TRXS)]
+    pub max_mempool_trxs: usize,
+
+    /// Percentage (`1..=100`) of block interval spent packing transactions.
+    #[arg(long, default_value_t = 80)]
+    pub cpu_effort_percent: u32,
+}
+
+impl std::fmt::Debug for RunNodeArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunNodeArgs")
+            .field("spec", &self.spec)
+            .field("chain_id", &self.chain_id)
+            .field("snapshot", &self.snapshot)
+            .field("backend", &self.backend)
+            .field("data_dir", &self.data_dir)
+            .field("engine", &self.engine)
+            .field("p2p_listen", &self.p2p_listen)
+            .field("p2p_peers", &self.p2p_peers)
+            .field("http_listen", &self.http_listen)
+            .field("ship_listen", &self.ship_listen)
+            .field("producer_names", &self.producer_names)
+            .field(
+                "signature_providers",
+                &format!("[REDACTED; {} entries]", self.signature_providers.len()),
+            )
+            .field("signature_provider_file", &self.signature_provider_file)
+            .field("safety_file", &self.safety_file)
+            .field("enable_producer_api", &self.enable_producer_api)
+            .field("start_paused", &self.start_paused)
+            .field("max_mempool_trxs", &self.max_mempool_trxs)
+            .field("cpu_effort_percent", &self.cpu_effort_percent)
+            .finish()
+    }
 }
 
 /// CLI arguments for `antelope-node shadow`.
@@ -780,7 +850,38 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         contracts_console: args.contracts_console,
     };
 
-    let handle = NodeRuntime::start(cfg).await?;
+    let mut producer_names = Vec::with_capacity(args.producer_names.len());
+    for raw in &args.producer_names {
+        let name: Name = raw
+            .parse()
+            .with_context(|| format!("invalid --producer-name '{raw}'"))?;
+        producer_names.push(name);
+    }
+    anyhow::ensure!(
+        (1..=100).contains(&args.cpu_effort_percent),
+        "--cpu-effort-percent must be in 1..=100"
+    );
+    let runtime_options = ProducerRuntimeOptions {
+        cpu_effort_percent: args.cpu_effort_percent,
+        last_block_cpu_effort_percent: args.cpu_effort_percent,
+        ..ProducerRuntimeOptions::default()
+    };
+
+    let producer_cfg = ProducerNodeConfig {
+        producer_names,
+        signature_providers: args.signature_providers,
+        signature_provider_file: args.signature_provider_file,
+        safety_file: args.safety_file,
+        allow_non_durable_safety_store: args.allow_non_durable_safety_store,
+        enable_producer_api: args.enable_producer_api,
+        start_paused: args.start_paused,
+        enable_production_loop: true,
+        max_mempool_trxs: args.max_mempool_trxs,
+        runtime_options,
+        ..ProducerNodeConfig::default()
+    };
+
+    let handle = NodeRuntime::start_with_producer(cfg, producer_cfg).await?;
     tokio::signal::ctrl_c()
         .await
         .context("failed awaiting Ctrl-C shutdown signal")?;
@@ -1041,6 +1142,51 @@ mod tests {
                 assert_eq!(args.snapshot_dir, Some(PathBuf::from("snaps")));
                 assert_eq!(args.snapshot_interval_blocks, Some(500));
                 assert!(!args.enable_admin_snapshot_api);
+                assert!(!args.enable_producer_api);
+                assert!(!args.allow_non_durable_safety_store);
+                assert!(!args.start_paused);
+                assert!(args.producer_names.is_empty());
+            }
+            _ => panic!("expected Run subcommand"),
+        }
+
+        let prod_run_cli = Cli::try_parse_from([
+            "antelope-node",
+            "run",
+            "--spec",
+            "specs/telos-testnet.toml",
+            "--snapshot",
+            "snap.bin.zst",
+            "--producer-name",
+            "proda",
+            "--producer-name",
+            "prodb",
+            "--signature-provider-file",
+            "keys.txt",
+            "--safety-file",
+            "safety.dat",
+            "--allow-non-durable-safety-store",
+            "--enable-producer-api",
+            "--start-paused",
+            "--max-mempool-trxs",
+            "2048",
+            "--cpu-effort-percent",
+            "75",
+        ])
+        .expect("valid producer run flags");
+        match prod_run_cli.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.producer_names, vec!["proda", "prodb"]);
+                assert_eq!(
+                    args.signature_provider_file,
+                    Some(PathBuf::from("keys.txt"))
+                );
+                assert_eq!(args.safety_file, Some(PathBuf::from("safety.dat")));
+                assert!(args.allow_non_durable_safety_store);
+                assert!(args.enable_producer_api);
+                assert!(args.start_paused);
+                assert_eq!(args.max_mempool_trxs, 2048);
+                assert_eq!(args.cpu_effort_percent, 75);
             }
             _ => panic!("expected Run subcommand"),
         }

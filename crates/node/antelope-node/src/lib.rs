@@ -11,6 +11,7 @@ pub mod light_client;
 pub mod node_runtime;
 pub mod p2p;
 pub mod p2p_server;
+pub mod producer;
 pub mod replay;
 pub mod rpc;
 pub mod shadow;

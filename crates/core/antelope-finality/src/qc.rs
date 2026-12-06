@@ -13,11 +13,15 @@
 
 use std::sync::Arc;
 
-use antelope_crypto::{BlsSignature, bls_aggregate_signatures, bls_verify_qc_sig};
+use antelope_crypto::{
+    BlsPublicKey, BlsSignature, bls_aggregate_signatures, bls_verify, bls_verify_qc_sig,
+    savanna_weak_digest,
+};
 use antelope_primitives::{Checksum256, DynamicBitset, Qc, QcSig, WireBlsSignature};
 
 use crate::engine::FinalityError;
 use crate::quorum::{FinalizerPolicy, QuorumError};
+use crate::voting::VoteMessage;
 
 /// Active (and optional pending) finalizer policies resolved for a QC's target block height.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -534,7 +538,7 @@ impl QcSigAggregator {
         let agg = bls_aggregate_signatures(&all_sigs)
             .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
 
-        let strong_votes = if self.strong_sum == 0 {
+        let strong_votes = if self.strong_bits.as_bytes().iter().all(|&b| b == 0) {
             None
         } else {
             Some(self.strong_bits.clone())
@@ -544,6 +548,34 @@ impl QcSigAggregator {
         Ok(Some(QcSig {
             strong_votes,
             weak_votes,
+            sig: WireBlsSignature::from(agg),
+        }))
+    }
+
+    /// Extracts a combined (`strong + weak`) [`QcSig`] whenever quorum is met, even if strong
+    /// quorum has already been achieved. Used during dual-policy transitions when one policy is
+    /// Strong and the other is Weak with overlapping weak voters so every dual finalizer bit
+    /// remains identical across `active_policy_sig` and `pending_policy_sig`.
+    pub fn extract_combined_qc_sig(&self) -> Result<Option<QcSig>, FinalityError> {
+        if !self.is_quorum_met() {
+            return Ok(None);
+        }
+        if self.weak_sigs.is_empty() {
+            return self.extract_qc_sig();
+        }
+        let mut all_sigs = Vec::with_capacity(self.strong_sigs.len() + self.weak_sigs.len());
+        all_sigs.extend_from_slice(&self.strong_sigs);
+        all_sigs.extend_from_slice(&self.weak_sigs);
+        let agg = bls_aggregate_signatures(&all_sigs)
+            .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
+        let strong_votes = if self.strong_bits.as_bytes().iter().all(|&b| b == 0) {
+            None
+        } else {
+            Some(self.strong_bits.clone())
+        };
+        Ok(Some(QcSig {
+            strong_votes,
+            weak_votes: Some(self.weak_bits.clone()),
             sig: WireBlsSignature::from(agg),
         }))
     }
@@ -565,7 +597,7 @@ impl QcSigAggregator {
                 sig: zero_sig,
             });
         }
-        let strong_votes = if self.strong_sum == 0 {
+        let strong_votes = if self.strong_bits.as_bytes().iter().all(|&b| b == 0) {
             None
         } else {
             Some(self.strong_bits.clone())
@@ -575,6 +607,286 @@ impl QcSigAggregator {
             weak_votes: Some(self.weak_bits.clone()),
             sig: zero_sig,
         })
+    }
+}
+
+/// Outcome of submitting a gossiped or local [`VoteMessage`] into [`AggregatingQc::ingest_vote`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VoteIngestOutcome {
+    /// Vote passed BLS12-381 signature verification and was newly aggregated into active and/or
+    /// pending policy aggregators. Safe to gossip to peers.
+    Accepted {
+        /// `true` iff this vote caused overall (active + optional pending) quorum to be met.
+        quorum_newly_met: bool,
+        /// `true` iff this vote caused overall strong quorum to be met.
+        strong_newly_met: bool,
+    },
+    /// Finalizer already cast a vote on this block (no-op; do NOT re-gossip).
+    Duplicate,
+    /// `vote.finalizer_key` is not in the active or pending finalizer policy (do NOT gossip).
+    UnknownFinalizer,
+    /// BLS12-381 signature failed verification over `strong_digest` / `weak_digest` (do NOT gossip).
+    InvalidSignature,
+}
+
+/// Thread-compatible dual-policy Savanna QC vote aggregator mirroring Spring
+/// `eosio::chain::aggregating_qc_t` (`libraries/chain/qc.cpp:365-532`).
+///
+/// Enforces:
+/// - Cheap unknown-key and duplicate checks *before* BLS12-381 pairing verification.
+/// - Strict BLS12-381 signature verification *before* mutating any bitset or aggregate signature.
+/// - Dual-policy quorum gating: when `pending_policy` is present, BOTH active and pending
+///   policies must satisfy quorum AND every dual finalizer's vote must match (`SB-01` & `SB-02`).
+#[derive(Debug, Clone)]
+pub struct AggregatingQc {
+    strong_digest: Checksum256,
+    weak_digest: [u8; 36],
+    active_policy: Arc<FinalizerPolicy>,
+    active_agg: QcSigAggregator,
+    pending_policy: Option<Arc<FinalizerPolicy>>,
+    pending_agg: Option<QcSigAggregator>,
+    /// Verified received QC stored atomically as a consistent `(active, optional pending)` pair
+    /// so dual-policy weak QCs from two peers can never mix incompatible dual-voter bitsets.
+    received_qc: Option<Qc>,
+}
+
+impl AggregatingQc {
+    /// Creates a new dual-policy [`AggregatingQc`] for a block with `strong_digest`,
+    /// `active_policy`, and optional `pending_policy`.
+    pub fn new(
+        strong_digest: Checksum256,
+        active_policy: Arc<FinalizerPolicy>,
+        pending_policy: Option<Arc<FinalizerPolicy>>,
+    ) -> Result<Self, QuorumError> {
+        let active_agg = QcSigAggregator::new(&active_policy)?;
+        let pending_agg = match &pending_policy {
+            Some(p) => Some(QcSigAggregator::new(p)?),
+            None => None,
+        };
+        Ok(Self {
+            strong_digest,
+            weak_digest: savanna_weak_digest(&strong_digest),
+            active_policy,
+            active_agg,
+            pending_policy,
+            pending_agg,
+            received_qc: None,
+        })
+    }
+
+    /// Returns the strong finality digest tracked by this aggregator.
+    #[must_use]
+    pub const fn strong_digest(&self) -> Checksum256 {
+        self.strong_digest
+    }
+
+    /// Returns `true` iff both active and (if present) pending policies have reached quorum
+    /// (either via aggregated live votes or a previously received verified QC).
+    #[must_use]
+    pub fn is_quorum_met(&self) -> bool {
+        if self.received_qc.is_some() {
+            return true;
+        }
+        let active_met = self.active_agg.is_quorum_met();
+        let pending_met = self
+            .pending_agg
+            .as_ref()
+            .is_none_or(QcSigAggregator::is_quorum_met);
+        active_met && pending_met
+    }
+
+    /// Returns `true` iff a strong QC is currently available across active and optional pending
+    /// policies.
+    #[must_use]
+    pub fn is_strong_met(&self) -> bool {
+        if self.received_qc_is_strong() {
+            return true;
+        }
+        let active_strong = self.active_agg.state() == QcAggregatorState::Strong;
+        let pending_strong = self
+            .pending_agg
+            .as_ref()
+            .is_none_or(|p| p.state() == QcAggregatorState::Strong);
+        active_strong && pending_strong
+    }
+
+    /// Returns `true` iff a previously received QC is strong across active and optional pending
+    /// policies (`qc.cpp:436-441`).
+    #[must_use]
+    pub fn received_qc_is_strong(&self) -> bool {
+        self.received_qc.as_ref().is_some_and(Qc::is_strong)
+    }
+
+    /// Returns `true` iff `key` has already voted in the active or pending aggregator.
+    #[must_use]
+    pub fn has_voted(&self, key: &BlsPublicKey) -> bool {
+        let active_voted = self
+            .active_policy
+            .finalizers
+            .iter()
+            .position(|f| f.public_key == *key)
+            .is_some_and(|idx| self.active_agg.has_voted(idx));
+        let pending_voted = match (&self.pending_policy, &self.pending_agg) {
+            (Some(pol), Some(agg)) => pol
+                .finalizers
+                .iter()
+                .position(|f| f.public_key == *key)
+                .is_some_and(|idx| agg.has_voted(idx)),
+            _ => false,
+        };
+        active_voted || pending_voted
+    }
+
+    /// Records a previously verified [`Qc`] received from another block (`qc.cpp:424-434`),
+    /// upgrading atomically only when no received QC is stored or a Strong QC supersedes a Weak QC.
+    /// Returns `true` iff the received QC improved on any previously stored received QC.
+    pub fn set_received_qc(&mut self, qc: &Qc) -> Result<bool, FinalityError> {
+        let policies = ResolvedFinalizerPolicies {
+            finality_digest: self.strong_digest,
+            active_policy: Arc::clone(&self.active_policy),
+            pending_policy: self.pending_policy.clone(),
+        };
+        verify_qc_basic(qc, &policies)?;
+
+        let replace = match &self.received_qc {
+            None => true,
+            Some(prev) => !prev.is_strong() && qc.is_strong(),
+        };
+        if replace {
+            self.received_qc = Some(qc.clone());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Verifies and aggregates one [`VoteMessage`] into active and/or pending policy aggregators
+    /// (`qc.cpp:443-500`). Never mutates state on unknown keys, duplicates, or invalid signatures.
+    pub fn ingest_vote(&mut self, vote: &VoteMessage) -> Result<VoteIngestOutcome, FinalityError> {
+        let active_idx = self
+            .active_policy
+            .finalizers
+            .iter()
+            .position(|f| f.public_key == vote.finalizer_key);
+        let pending_idx = self.pending_policy.as_ref().and_then(|pol| {
+            pol.finalizers
+                .iter()
+                .position(|f| f.public_key == vote.finalizer_key)
+        });
+
+        if active_idx.is_none() && pending_idx.is_none() {
+            return Ok(VoteIngestOutcome::UnknownFinalizer);
+        }
+
+        let need_active = active_idx.is_some_and(|i| !self.active_agg.has_voted(i));
+        let need_pending = match (pending_idx, &self.pending_agg) {
+            (Some(i), Some(agg)) => !agg.has_voted(i),
+            _ => false,
+        };
+        if !need_active && !need_pending {
+            return Ok(VoteIngestOutcome::Duplicate);
+        }
+
+        // Verify BLS12-381 signature BEFORE mutating any aggregator bitset.
+        let msg: &[u8] = if vote.strong {
+            self.strong_digest.as_bytes()
+        } else {
+            &self.weak_digest
+        };
+        match bls_verify(&vote.finalizer_key, msg, &vote.sig) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return Ok(VoteIngestOutcome::InvalidSignature),
+        }
+
+        let was_quorum = self.is_quorum_met();
+        let was_strong = self.is_strong_met();
+
+        if need_active && let Some(i) = active_idx {
+            let _ = self.active_agg.add_vote(i, vote.strong, vote.sig)?;
+        }
+        if need_pending && let (Some(i), Some(agg)) = (pending_idx, self.pending_agg.as_mut()) {
+            let _ = agg.add_vote(i, vote.strong, vote.sig)?;
+        }
+
+        Ok(VoteIngestOutcome::Accepted {
+            quorum_newly_met: !was_quorum && self.is_quorum_met(),
+            strong_newly_met: !was_strong && self.is_strong_met(),
+        })
+    }
+
+    fn extract_local_qc(&self, block_num: u32) -> Result<Option<Qc>, FinalityError> {
+        let Some(active_sig) = self.active_agg.extract_qc_sig()? else {
+            return Ok(None);
+        };
+        let (Some(pending_pol), Some(pending_agg)) = (&self.pending_policy, &self.pending_agg)
+        else {
+            return Ok(Some(Qc {
+                block_num,
+                active_policy_sig: active_sig,
+                pending_policy_sig: None,
+            }));
+        };
+        let Some(pending_sig) = pending_agg.extract_qc_sig()? else {
+            return Ok(None);
+        };
+        let candidate = Qc {
+            block_num,
+            active_policy_sig: active_sig,
+            pending_policy_sig: Some(pending_sig),
+        };
+        let policies = ResolvedFinalizerPolicies {
+            finality_digest: self.strong_digest,
+            active_policy: Arc::clone(&self.active_policy),
+            pending_policy: Some(Arc::clone(pending_pol)),
+        };
+        if verify_qc_basic(&candidate, &policies).is_ok() {
+            return Ok(Some(candidate));
+        }
+
+        // If one side reached Strong (omitting weak bits) while the other is Weak with an
+        // overlapping weak dual-finalizer, align both local aggregators using combined strong+weak
+        // signatures so dual-finalizer vote bits are identical (`verify_dual_finalizers_votes`).
+        if let (Some(a_comb), Some(p_comb)) = (
+            self.active_agg.extract_combined_qc_sig()?,
+            pending_agg.extract_combined_qc_sig()?,
+        ) {
+            let aligned = Qc {
+                block_num,
+                active_policy_sig: a_comb,
+                pending_policy_sig: Some(p_comb),
+            };
+            if verify_qc_basic(&aligned, &policies).is_ok() {
+                return Ok(Some(aligned));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Selects the strongest valid [`Qc`] currently available for `block_num` (`qc.cpp:408-422`),
+    /// guaranteeing dual-policy finalizer consistency across `active_policy_sig` and
+    /// `pending_policy_sig`.
+    pub fn get_best_qc(&self, block_num: u32) -> Result<Option<Qc>, FinalityError> {
+        if let Some(rec) = &self.received_qc
+            && rec.is_strong()
+        {
+            let mut out = rec.clone();
+            out.block_num = block_num;
+            return Ok(Some(out));
+        }
+
+        let local = self.extract_local_qc(block_num)?;
+        match (local, &self.received_qc) {
+            (Some(loc), _) if loc.is_strong() => Ok(Some(loc)),
+            (_, Some(rec)) => {
+                // Strong beats weak; tie-break by received (`qc.cpp:384`).
+                let mut out = rec.clone();
+                out.block_num = block_num;
+                Ok(Some(out))
+            }
+            (Some(loc), None) => Ok(Some(loc)),
+            (None, None) => Ok(None),
+        }
     }
 }
 
@@ -937,5 +1249,252 @@ mod tests {
         agg3.add_vote(3, true, sign_strong(&sd, &digest))
             .expect("sd");
         assert_eq!(agg3.state(), QcAggregatorState::Strong);
+    }
+
+    #[test]
+    fn aggregating_qc_dual_policy_verifies_signatures_rejects_forgeries_and_aligns_dual_voters() {
+        let digest = Checksum256([0x7au8; 32]);
+        let block_id = Checksum256([0x12u8; 32]);
+        let (sk0, f0) = test_finalizer(50, 1);
+        let (sk1, f1) = test_finalizer(51, 1);
+        let (sk2, f2) = test_finalizer(52, 1);
+        let (sk3, f3) = test_finalizer(53, 1);
+        let (sk_unknown, _) = test_finalizer(99, 1);
+
+        // Active = [f0, f1, f2] (T=2); Pending = [f1, f2, f3] (T=2). Dual finalizers: f1, f2.
+        let active = Arc::new(FinalizerPolicy {
+            generation: 1,
+            threshold: 2,
+            finalizers: vec![f0.clone(), f1.clone(), f2.clone()],
+        });
+        let pending = Arc::new(FinalizerPolicy {
+            generation: 2,
+            threshold: 2,
+            finalizers: vec![f1.clone(), f2.clone(), f3.clone()],
+        });
+
+        let mut agg = AggregatingQc::new(digest, Arc::clone(&active), Some(Arc::clone(&pending)))
+            .expect("dual aggregating qc");
+
+        // Unknown finalizer rejected without mutating state.
+        let unknown_vote = VoteMessage {
+            block_id,
+            strong: true,
+            finalizer_key: bls_public_key_from_secret(&sk_unknown).unwrap(),
+            sig: sign_strong(&sk_unknown, &digest),
+        };
+        assert_eq!(
+            agg.ingest_vote(&unknown_vote).unwrap(),
+            VoteIngestOutcome::UnknownFinalizer
+        );
+
+        // Forged signature (signed over wrong digest) rejected BEFORE mutating bitsets.
+        let forged_vote = VoteMessage {
+            block_id,
+            strong: true,
+            finalizer_key: f0.public_key,
+            sig: sign_strong(&sk0, &Checksum256([0x99u8; 32])),
+        };
+        assert_eq!(
+            agg.ingest_vote(&forged_vote).unwrap(),
+            VoteIngestOutcome::InvalidSignature
+        );
+        assert!(!agg.has_voted(&f0.public_key));
+
+        // f0 (active only) strong, f1 (dual) strong -> active reaches Strong (2/3), pending has 1/3.
+        let v0 = VoteMessage {
+            block_id,
+            strong: true,
+            finalizer_key: f0.public_key,
+            sig: sign_strong(&sk0, &digest),
+        };
+        let v1 = VoteMessage {
+            block_id,
+            strong: true,
+            finalizer_key: f1.public_key,
+            sig: sign_strong(&sk1, &digest),
+        };
+        assert_eq!(
+            agg.ingest_vote(&v0).unwrap(),
+            VoteIngestOutcome::Accepted {
+                quorum_newly_met: false,
+                strong_newly_met: false,
+            }
+        );
+        assert_eq!(agg.ingest_vote(&v0).unwrap(), VoteIngestOutcome::Duplicate);
+        assert_eq!(
+            agg.ingest_vote(&v1).unwrap(),
+            VoteIngestOutcome::Accepted {
+                quorum_newly_met: false,
+                strong_newly_met: false,
+            }
+        );
+        assert!(agg.get_best_qc(42).unwrap().is_none());
+
+        // f2 (dual) votes WEAK -> active is Strong, pending hits WeakAchieved!
+        // `get_best_qc` MUST reconcile dual voter f2 so `verify_qc` passes cleanly!
+        let v2_weak = VoteMessage {
+            block_id,
+            strong: false,
+            finalizer_key: f2.public_key,
+            sig: sign_weak(&sk2, &digest),
+        };
+        assert_eq!(
+            agg.ingest_vote(&v2_weak).unwrap(),
+            VoteIngestOutcome::Accepted {
+                quorum_newly_met: true,
+                strong_newly_met: false,
+            }
+        );
+        let weak_qc = agg.get_best_qc(42).unwrap().expect("aligned dual weak QC");
+        assert!(!weak_qc.is_strong());
+        let policies = ResolvedFinalizerPolicies {
+            finality_digest: digest,
+            active_policy: Arc::clone(&active),
+            pending_policy: Some(Arc::clone(&pending)),
+        };
+        verify_qc(&weak_qc, &policies).expect("aligned dual weak QC must pass verify_qc");
+
+        // f3 (pending only) votes STRONG -> BOTH policies now have strong weight >= 2!
+        let v3_strong = VoteMessage {
+            block_id,
+            strong: true,
+            finalizer_key: f3.public_key,
+            sig: sign_strong(&sk3, &digest),
+        };
+        assert_eq!(
+            agg.ingest_vote(&v3_strong).unwrap(),
+            VoteIngestOutcome::Accepted {
+                quorum_newly_met: false,
+                strong_newly_met: true,
+            }
+        );
+        let strong_qc = agg.get_best_qc(42).unwrap().expect("dual strong QC");
+        assert!(strong_qc.is_strong());
+        verify_qc(&strong_qc, &policies).expect("dual strong QC must pass verify_qc");
+    }
+
+    #[test]
+    fn zero_weight_strong_voter_and_atomic_dual_policy_received_qc() {
+        let digest = Checksum256([0x88u8; 32]);
+        let (sk0, f0) = test_finalizer(40, 0); // 0-weight finalizer!
+        let (sk1, f1) = test_finalizer(41, 1);
+        let (sk2, f2) = test_finalizer(42, 1);
+        let (sk3, f3) = test_finalizer(43, 1);
+
+        // Part 1: 0-weight finalizer votes STRONG alongside weak quorum -> MUST preserve
+        // `strong_votes = Some(...)` so BLS aggregate verification succeeds!
+        let zero_w_pol = Arc::new(FinalizerPolicy {
+            generation: 1,
+            threshold: 2,
+            finalizers: vec![f0, f1.clone(), f2.clone()],
+        });
+        let mut agg_zw = QcSigAggregator::new(&zero_w_pol).unwrap();
+        agg_zw
+            .add_vote(0, true, sign_strong(&sk0, &digest))
+            .unwrap();
+        agg_zw.add_vote(1, false, sign_weak(&sk1, &digest)).unwrap();
+        agg_zw.add_vote(2, false, sign_weak(&sk2, &digest)).unwrap();
+        let qc_zw = Qc {
+            block_num: 77,
+            active_policy_sig: agg_zw.extract_qc_sig().unwrap().unwrap(),
+            pending_policy_sig: None,
+        };
+        assert!(
+            qc_zw.active_policy_sig.strong_votes.is_some(),
+            "0-weight strong voter MUST keep strong_votes bitset to match aggregate BLS sig"
+        );
+        verify_qc(
+            &qc_zw,
+            &ResolvedFinalizerPolicies {
+                finality_digest: digest,
+                active_policy: Arc::clone(&zero_w_pol),
+                pending_policy: None,
+            },
+        )
+        .expect("QC with 0-weight strong voter + weak quorum must verify cleanly");
+
+        // Part 2: Two incompatible weak dual-policy QCs received via `set_received_qc` MUST NOT
+        // mix active from qc1 with pending from qc2 or corrupt `received_qc_is_strong` / `get_best_qc`.
+        let (_, fa0) = test_finalizer(50, 1);
+        let (ska0, _) = test_finalizer(50, 1);
+        let active = Arc::new(FinalizerPolicy {
+            generation: 1,
+            threshold: 2,
+            finalizers: vec![fa0, f1.clone(), f2.clone()],
+        });
+        let pending = Arc::new(FinalizerPolicy {
+            generation: 2,
+            threshold: 2,
+            finalizers: vec![f1.clone(), f2.clone(), f3.clone()],
+        });
+        let dual_policies = ResolvedFinalizerPolicies {
+            finality_digest: digest,
+            active_policy: Arc::clone(&active),
+            pending_policy: Some(Arc::clone(&pending)),
+        };
+
+        // qc1: active=Strong {fa0, f1} + f2 weak, pending=Weak {f1 strong, f2 weak} -> aligned weak QC!
+        let mut a1 =
+            AggregatingQc::new(digest, Arc::clone(&active), Some(Arc::clone(&pending))).unwrap();
+        let bid = Checksum256([0x12u8; 32]);
+        for (pk, strong, sig) in [
+            (
+                active.finalizers[0].public_key,
+                true,
+                sign_strong(&ska0, &digest),
+            ),
+            (f1.public_key, true, sign_strong(&sk1, &digest)),
+            (f2.public_key, false, sign_weak(&sk2, &digest)),
+        ] {
+            a1.ingest_vote(&VoteMessage {
+                block_id: bid,
+                strong,
+                finalizer_key: pk,
+                sig,
+            })
+            .unwrap();
+        }
+        let qc1 = a1.get_best_qc(99).unwrap().unwrap();
+        assert!(!qc1.is_strong());
+        verify_qc(&qc1, &dual_policies).unwrap();
+
+        // qc2: active=Weak {fa0 weak, f2 strong}, pending=Strong {f2 strong, f3 strong} + f1 absent -> valid weak QC!
+        let mut a2 =
+            AggregatingQc::new(digest, Arc::clone(&active), Some(Arc::clone(&pending))).unwrap();
+        for (pk, strong, sig) in [
+            (
+                active.finalizers[0].public_key,
+                false,
+                sign_weak(&ska0, &digest),
+            ),
+            (f2.public_key, true, sign_strong(&sk2, &digest)),
+            (f3.public_key, true, sign_strong(&sk3, &digest)),
+        ] {
+            a2.ingest_vote(&VoteMessage {
+                block_id: bid,
+                strong,
+                finalizer_key: pk,
+                sig,
+            })
+            .unwrap();
+        }
+        let qc2 = a2.get_best_qc(99).unwrap().unwrap();
+        assert!(!qc2.is_strong());
+        verify_qc(&qc2, &dual_policies).unwrap();
+
+        let mut target =
+            AggregatingQc::new(digest, Arc::clone(&active), Some(Arc::clone(&pending))).unwrap();
+        assert!(target.set_received_qc(&qc1).unwrap());
+        assert!(!target.set_received_qc(&qc2).unwrap());
+        assert!(
+            !target.received_qc_is_strong(),
+            "two weak dual-policy QCs must NEVER combine into a fake strong received QC"
+        );
+        let best = target
+            .get_best_qc(99)
+            .unwrap()
+            .expect("valid received QC preserved");
+        verify_qc(&best, &dual_policies).expect("preserved received QC must still verify");
     }
 }

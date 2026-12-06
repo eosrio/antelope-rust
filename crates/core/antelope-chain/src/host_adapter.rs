@@ -1669,9 +1669,27 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
         &mut self,
         producers: Vec<ProducerAuthority>,
     ) -> Result<i64, HostError> {
+        const MAX_LEGACY_PRODUCERS: usize = 125;
+        const MAX_SAVANNA_PROPOSERS: usize = 64 * 1024;
+
         if producers.is_empty() {
             return Err(HostError::Execution {
                 reason: "producer schedule cannot be empty".into(),
+            });
+        }
+        let is_savanna = self.features.is_activated(ProtocolFeature::Savanna);
+        let max_count = if is_savanna {
+            MAX_SAVANNA_PROPOSERS
+        } else {
+            MAX_LEGACY_PRODUCERS
+        };
+        if producers.len() > max_count {
+            return Err(HostError::Execution {
+                reason: format!(
+                    "producer schedule length {} exceeds maximum {}",
+                    producers.len(),
+                    max_count
+                ),
             });
         }
         let mut seen = BTreeSet::new();
@@ -1687,6 +1705,8 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                 });
             }
             let BlockSigningAuthority::V0(ref auth_v0) = p.authority;
+            let mut seen_keys = BTreeSet::new();
+            let mut sum_weights = 0u32;
             for kw in &auth_v0.keys {
                 if matches!(kw.key, WirePublicKey::Em(_) | WirePublicKey::Ed(_)) {
                     return Err(HostError::Execution {
@@ -1697,7 +1717,43 @@ impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
                         ),
                     });
                 }
+                let encoded_key = kw.key.to_fc_bytes().map_err(|e| HostError::Execution {
+                    reason: format!("failed encoding producer key: {e}"),
+                })?;
+                if !seen_keys.insert(encoded_key) {
+                    return Err(HostError::Execution {
+                        reason: format!(
+                            "producer schedule includes a duplicated key for {}",
+                            p.producer_name
+                        ),
+                    });
+                }
+                sum_weights = sum_weights.saturating_add(u32::from(kw.weight));
             }
+            if auth_v0.threshold == 0 {
+                return Err(HostError::Execution {
+                    reason: format!(
+                        "producer schedule includes an authority with threshold 0 for {}",
+                        p.producer_name
+                    ),
+                });
+            }
+            if sum_weights < auth_v0.threshold {
+                return Err(HostError::Execution {
+                    reason: format!(
+                        "producer schedule includes an unsatisfiable authority for {}",
+                        p.producer_name
+                    ),
+                });
+            }
+        }
+        // Under Savanna (`controller.cpp:5727-5729`, `transaction_context.cpp:883-895`),
+        // `set_proposed_producers*` always records the schedule and returns `u32::MAX`;
+        // deduplication against the last proposed policy happens later in `assemble_block`
+        // (`controller.cpp:491-515, 3469-3479`).
+        if is_savanna {
+            self.proposed_schedule = Some(producers);
+            return Ok(i64::from(u32::MAX));
         }
         if producers == self.last_proposed_producers {
             return Ok(-1);

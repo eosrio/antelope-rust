@@ -48,6 +48,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
+use crate::producer::{ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate};
+
 use crate::rpc::parse_antelope_signature_str;
 
 /// Default hard upper bound on incoming HTTP request body bytes (`1 MiB`).
@@ -96,6 +98,9 @@ pub struct HttpApiConfig {
     pub max_table_rows_limit: u32,
     /// Enables `POST /v1/producer/create_snapshot` (`201 Created`). Disabled (`false` -> `403`) by default.
     pub enable_admin_snapshot_api: bool,
+    /// Enables `/v1/producer/{pause,resume,paused,get_runtime_options,update_runtime_options,
+    /// schedule_protocol_feature_activations}`. Disabled (`false` -> `403`) by default.
+    pub enable_producer_api: bool,
     /// Optional `Access-Control-Allow-Origin` header value (e.g. `Some("*".into())`).
     pub cors_origin: Option<String>,
     /// Short server version hash/tag emitted in `/v1/chain/get_info` (`server_version`).
@@ -120,6 +125,7 @@ impl HttpApiConfig {
             max_concurrent_requests: DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS,
             max_table_rows_limit: DEFAULT_HTTP_MAX_TABLE_ROWS_LIMIT,
             enable_admin_snapshot_api: false,
+            enable_producer_api: false,
             cors_origin: None,
             server_version: format!("antelope-rust-{ver}"),
             server_version_string: format!("v{ver}"),
@@ -592,6 +598,54 @@ pub trait ChainApiService: Send + Sync + 'static {
     fn create_snapshot(&self) -> Result<SnapshotCreatedInfo, ApiError> {
         Err(ApiError::Forbidden(
             "snapshot creation is not supported by this service".into(),
+        ))
+    }
+
+    /// Pauses block production (`POST /v1/producer/pause`).
+    fn producer_pause(&self) -> Result<(), ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Resumes block production (`POST /v1/producer/resume`).
+    fn producer_resume(&self) -> Result<(), ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Returns whether block production is currently paused (`GET/POST /v1/producer/paused`).
+    fn producer_paused(&self) -> Result<bool, ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Returns current [`ProducerRuntimeOptions`] (`GET/POST /v1/producer/get_runtime_options`).
+    fn producer_get_runtime_options(&self) -> Result<ProducerRuntimeOptions, ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Applies partial runtime option updates (`POST /v1/producer/update_runtime_options`).
+    fn producer_update_runtime_options(
+        &self,
+        _update: &ProducerRuntimeOptionsUpdate,
+    ) -> Result<(), ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Schedules protocol feature activation digests (`POST /v1/producer/schedule_protocol_feature_activations`).
+    fn producer_schedule_protocol_feature_activations(
+        &self,
+        _digests: &[Checksum256],
+    ) -> Result<(), ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
         ))
     }
 }
@@ -1493,68 +1547,148 @@ fn dispatch_http_request(
         return (405, encode_json_bytes(&err));
     }
 
-    let result: Result<(u16, Value), ApiError> =
-        match normalized {
-            "/v1/chain/get_info" => handle_get_info(config, service).map(|v| (200, v)),
-            "/v1/node/get_supported_apis" => Ok((200, handle_get_supported_apis(config))),
-            "/v1/chain/get_block" => require_post(is_post, normalized)
-                .and_then(|()| handle_get_block(service, body, false)),
-            "/v1/chain/get_raw_block" => require_post(is_post, normalized)
-                .and_then(|()| handle_get_block(service, body, true)),
-            "/v1/chain/get_block_info" => require_post(is_post, normalized)
-                .and_then(|()| handle_get_block_info(service, body)),
-            "/v1/chain/get_block_header_state" => require_post(is_post, normalized)
-                .and_then(|()| handle_get_block_header_state(service, body)),
-            "/v1/chain/get_account" => {
-                require_post(is_post, normalized).and_then(|()| handle_get_account(service, body))
+    let result: Result<(u16, Value), ApiError> = match normalized {
+        "/v1/chain/get_info" => handle_get_info(config, service).map(|v| (200, v)),
+        "/v1/node/get_supported_apis" => Ok((200, handle_get_supported_apis(config))),
+        "/v1/chain/get_block" => {
+            require_post(is_post, normalized).and_then(|()| handle_get_block(service, body, false))
+        }
+        "/v1/chain/get_raw_block" => {
+            require_post(is_post, normalized).and_then(|()| handle_get_block(service, body, true))
+        }
+        "/v1/chain/get_block_info" => {
+            require_post(is_post, normalized).and_then(|()| handle_get_block_info(service, body))
+        }
+        "/v1/chain/get_block_header_state" => require_post(is_post, normalized)
+            .and_then(|()| handle_get_block_header_state(service, body)),
+        "/v1/chain/get_account" => {
+            require_post(is_post, normalized).and_then(|()| handle_get_account(service, body))
+        }
+        "/v1/chain/get_abi" => {
+            require_post(is_post, normalized).and_then(|()| handle_get_abi(service, body))
+        }
+        "/v1/chain/get_raw_abi" => {
+            require_post(is_post, normalized).and_then(|()| handle_get_raw_abi(service, body))
+        }
+        "/v1/chain/get_code_hash" => {
+            require_post(is_post, normalized).and_then(|()| handle_get_code_hash(service, body))
+        }
+        "/v1/chain/get_raw_code_and_abi" => require_post(is_post, normalized)
+            .and_then(|()| handle_get_raw_code_and_abi(service, body)),
+        "/v1/chain/abi_json_to_bin" => {
+            require_post(is_post, normalized).and_then(|()| handle_abi_json_to_bin(service, body))
+        }
+        "/v1/chain/abi_bin_to_json" => {
+            require_post(is_post, normalized).and_then(|()| handle_abi_bin_to_json(service, body))
+        }
+        "/v1/chain/get_table_rows" => require_post(is_post, normalized)
+            .and_then(|()| handle_get_table_rows(config, service, body)),
+        "/v1/chain/get_currency_balance" => require_post(is_post, normalized)
+            .and_then(|()| handle_get_currency_balance(service, body)),
+        "/v1/chain/get_currency_stats" => require_post(is_post, normalized)
+            .and_then(|()| handle_get_currency_stats(service, body)),
+        "/v1/chain/get_producers" => {
+            require_post(is_post, normalized).and_then(|()| handle_get_producers(service, body))
+        }
+        "/v1/chain/get_required_keys" => {
+            require_post(is_post, normalized).and_then(|()| handle_get_required_keys(service, body))
+        }
+        "/v1/chain/push_transaction" | "/v1/chain/send_transaction" => {
+            require_post(is_post, normalized)
+                .and_then(|()| handle_push_transaction(service, body, false, 202))
+        }
+        "/v1/chain/send_read_only_transaction" => require_post(is_post, normalized)
+            .and_then(|()| handle_push_transaction(service, body, true, 200)),
+        "/v1/producer/create_snapshot" => {
+            if !is_post {
+                return method_not_allowed(method, normalized);
             }
-            "/v1/chain/get_abi" => {
-                require_post(is_post, normalized).and_then(|()| handle_get_abi(service, body))
-            }
-            "/v1/chain/get_raw_abi" => {
-                require_post(is_post, normalized).and_then(|()| handle_get_raw_abi(service, body))
-            }
-            "/v1/chain/get_code_hash" => {
-                require_post(is_post, normalized).and_then(|()| handle_get_code_hash(service, body))
-            }
-            "/v1/chain/get_raw_code_and_abi" => require_post(is_post, normalized)
-                .and_then(|()| handle_get_raw_code_and_abi(service, body)),
-            "/v1/chain/abi_json_to_bin" => require_post(is_post, normalized)
-                .and_then(|()| handle_abi_json_to_bin(service, body)),
-            "/v1/chain/abi_bin_to_json" => require_post(is_post, normalized)
-                .and_then(|()| handle_abi_bin_to_json(service, body)),
-            "/v1/chain/get_table_rows" => require_post(is_post, normalized)
-                .and_then(|()| handle_get_table_rows(config, service, body)),
-            "/v1/chain/get_currency_balance" => require_post(is_post, normalized)
-                .and_then(|()| handle_get_currency_balance(service, body)),
-            "/v1/chain/get_currency_stats" => require_post(is_post, normalized)
-                .and_then(|()| handle_get_currency_stats(service, body)),
-            "/v1/chain/get_producers" => {
-                require_post(is_post, normalized).and_then(|()| handle_get_producers(service, body))
-            }
-            "/v1/chain/get_required_keys" => require_post(is_post, normalized)
-                .and_then(|()| handle_get_required_keys(service, body)),
-            "/v1/chain/push_transaction" | "/v1/chain/send_transaction" => {
-                require_post(is_post, normalized)
-                    .and_then(|()| handle_push_transaction(service, body, false, 202))
-            }
-            "/v1/chain/send_read_only_transaction" => require_post(is_post, normalized)
-                .and_then(|()| handle_push_transaction(service, body, true, 200)),
-            "/v1/producer/create_snapshot" => {
-                if !is_post {
-                    return method_not_allowed(method, normalized);
-                }
-                if !config.enable_admin_snapshot_api {
-                    Err(ApiError::Forbidden(
+            if !config.enable_admin_snapshot_api {
+                Err(ApiError::Forbidden(
                     "/v1/producer/create_snapshot is disabled (enable_admin_snapshot_api = false)"
                         .into(),
                 ))
-                } else {
-                    handle_create_snapshot(service)
-                }
+            } else {
+                handle_create_snapshot(service)
             }
-            _ => Err(ApiError::NotFound(format!("unknown API route '{path}'"))),
-        };
+        }
+        "/v1/producer/pause" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/pause is disabled (enable_producer_api = false)".into(),
+                ))
+            } else if !is_post {
+                return method_not_allowed(method, normalized);
+            } else {
+                service
+                    .producer_pause()
+                    .map(|()| (201, json!({ "result": "ok" })))
+            }
+        }
+        "/v1/producer/resume" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/resume is disabled (enable_producer_api = false)".into(),
+                ))
+            } else if !is_post {
+                return method_not_allowed(method, normalized);
+            } else {
+                service
+                    .producer_resume()
+                    .map(|()| (201, json!({ "result": "ok" })))
+            }
+        }
+        "/v1/producer/paused" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/paused is disabled (enable_producer_api = false)".into(),
+                ))
+            } else {
+                service
+                    .producer_paused()
+                    .map(|paused| (200, Value::Bool(paused)))
+            }
+        }
+        "/v1/producer/get_runtime_options" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/get_runtime_options is disabled (enable_producer_api = false)"
+                        .into(),
+                ))
+            } else {
+                service.producer_get_runtime_options().and_then(|opts| {
+                    serde_json::to_value(opts)
+                        .map(|v| (200, v))
+                        .map_err(|e| ApiError::Internal(e.to_string()))
+                })
+            }
+        }
+        "/v1/producer/update_runtime_options" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/update_runtime_options is disabled (enable_producer_api = false)"
+                        .into(),
+                ))
+            } else if !is_post {
+                return method_not_allowed(method, normalized);
+            } else {
+                handle_update_runtime_options(service, body)
+            }
+        }
+        "/v1/producer/schedule_protocol_feature_activations" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/schedule_protocol_feature_activations is disabled (enable_producer_api = false)"
+                        .into(),
+                ))
+            } else if !is_post {
+                return method_not_allowed(method, normalized);
+            } else {
+                handle_schedule_protocol_feature_activations(service, body)
+            }
+        }
+        _ => Err(ApiError::NotFound(format!("unknown API route '{path}'"))),
+    };
 
     match result {
         Ok((status, val)) => (status, encode_json_bytes(&val)),
@@ -1731,6 +1865,16 @@ fn handle_get_supported_apis(config: &HttpApiConfig) -> Value {
     let mut apis: Vec<&str> = BASE_SUPPORTED_APIS.to_vec();
     if config.enable_admin_snapshot_api {
         apis.push("/v1/producer/create_snapshot");
+    }
+    if config.enable_producer_api {
+        apis.extend_from_slice(&[
+            "/v1/producer/pause",
+            "/v1/producer/resume",
+            "/v1/producer/paused",
+            "/v1/producer/get_runtime_options",
+            "/v1/producer/update_runtime_options",
+            "/v1/producer/schedule_protocol_feature_activations",
+        ]);
     }
     json!({ "apis": apis })
 }
@@ -2420,6 +2564,54 @@ fn handle_create_snapshot(service: &dyn ChainApiService) -> Result<(u16, Value),
             "snapshot_name": snap.snapshot_name,
         }),
     ))
+}
+
+fn handle_update_runtime_options(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let update: ProducerRuntimeOptionsUpdate = if body.is_empty() {
+        ProducerRuntimeOptionsUpdate::default()
+    } else {
+        serde_json::from_slice(body)
+            .map_err(|e| ApiError::BadRequest(format!("invalid runtime options JSON: {e}")))?
+    };
+    service.producer_update_runtime_options(&update)?;
+    Ok((201, json!({ "result": "ok" })))
+}
+
+fn handle_schedule_protocol_feature_activations(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    const MAX_SCHEDULED_PROTOCOL_FEATURES: usize = 256;
+
+    let val: Value = serde_json::from_slice(body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid JSON body: {e}")))?;
+    let arr = val
+        .get("protocol_features_to_activate")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ApiError::BadRequest("missing array field 'protocol_features_to_activate'".into())
+        })?;
+    if arr.len() > MAX_SCHEDULED_PROTOCOL_FEATURES {
+        return Err(ApiError::BadRequest(format!(
+            "protocol_features_to_activate length {} exceeds maximum {MAX_SCHEDULED_PROTOCOL_FEATURES}",
+            arr.len()
+        )));
+    }
+    let mut digests = Vec::with_capacity(arr.len());
+    for item in arr {
+        let hex_str = item.as_str().ok_or_else(|| {
+            ApiError::BadRequest("protocol_features_to_activate entries must be hex strings".into())
+        })?;
+        let digest = Checksum256::from_str(hex_str).map_err(|e| {
+            ApiError::BadRequest(format!("invalid feature digest '{hex_str}': {e}"))
+        })?;
+        digests.push(digest);
+    }
+    service.producer_schedule_protocol_feature_activations(&digests)?;
+    Ok((201, json!({ "result": "ok" })))
 }
 
 // ============================================================================

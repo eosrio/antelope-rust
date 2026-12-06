@@ -670,6 +670,12 @@ impl ForkDbStore {
             .collect()
     }
 
+    /// Removes a specific block entry by `block_id` (e.g., abandoned blocks popped during a fork
+    /// switch), returning `true` iff an entry was removed.
+    pub fn remove(&mut self, block_id: &Checksum256) -> bool {
+        self.entries.remove(block_id).is_some()
+    }
+
     /// Removes all entries with `block_num <= lib_block_num`, returning the number pruned.
     pub fn prune_irreversible(&mut self, lib_block_num: u32) -> usize {
         let before = self.entries.len();

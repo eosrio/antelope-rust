@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Base constant added to Spring `proto_version_t` (`net_plugin.cpp:251`).
 pub const NET_VERSION_BASE: u16 = 0x04b5;
@@ -958,6 +959,28 @@ impl P2pClient {
         Ok(NetMessage::decode_payload(&payload)?)
     }
 
+    /// Splits the connected [`P2pClient`] into independent cancel-safe read and write halves
+    /// so full-duplex outbound gossip can run concurrently with inbound reads without ever
+    /// cancelling `read_exact` mid-frame.
+    #[must_use]
+    pub fn into_split(self) -> (P2pReadHalf, P2pWriteHalf) {
+        let (reader, writer) = self.stream.into_split();
+        (
+            P2pReadHalf {
+                reader,
+                max_frame_bytes: self.max_frame_bytes,
+                hdr_buf: [0u8; 4],
+                hdr_pos: 0,
+                payload_buf: Vec::new(),
+                payload_pos: 0,
+            },
+            P2pWriteHalf {
+                writer,
+                max_frame_bytes: self.max_frame_bytes,
+            },
+        )
+    }
+
     /// Sends a `handshake_message` advertising our current LIB and head block.
     pub async fn send_handshake(
         &mut self,
@@ -1064,6 +1087,174 @@ impl P2pClient {
             dst: 0,
         };
         self.send_message(&NetMessage::Time(reply), timeout).await
+    }
+}
+
+/// Cancel-safe, timeout-resumable reader half of a split [`P2pClient`].
+///
+/// Stores partial header/payload progress inside the struct so that a `P2pError::Timeout` or
+/// `tokio::select!` cancellation mid-frame never drops bytes or desynchronizes TCP framing.
+pub struct P2pReadHalf {
+    reader: OwnedReadHalf,
+    max_frame_bytes: usize,
+    hdr_buf: [u8; 4],
+    hdr_pos: usize,
+    payload_buf: Vec<u8>,
+    payload_pos: usize,
+}
+
+impl P2pReadHalf {
+    /// Receives the next length-prefixed P2P frame, returning both the decoded [`NetMessage`] and
+    /// its raw unframed payload bytes (`[varuint32 tag][body]`).
+    pub async fn recv_message_with_raw(
+        &mut self,
+        read_timeout: Duration,
+    ) -> Result<(NetMessage, Vec<u8>), P2pError> {
+        let deadline = tokio::time::Instant::now() + read_timeout;
+
+        while self.hdr_pos < 4 {
+            let n = match tokio::time::timeout_at(
+                deadline,
+                self.reader.read(&mut self.hdr_buf[self.hdr_pos..]),
+            )
+            .await
+            {
+                Ok(Ok(0)) => return Err(P2pError::Closed),
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Err(P2pError::Io(e)),
+                Err(_) => return Err(P2pError::Timeout(read_timeout)),
+            };
+            self.hdr_pos += n;
+        }
+
+        let len = u32::from_le_bytes(self.hdr_buf) as usize;
+        if len == 0 || len > self.max_frame_bytes {
+            self.hdr_pos = 0;
+            self.payload_buf.clear();
+            self.payload_pos = 0;
+            return Err(P2pError::FrameTooLarge {
+                len,
+                max: self.max_frame_bytes,
+            });
+        }
+
+        if self.payload_buf.len() != len {
+            self.payload_buf.resize(len, 0);
+            self.payload_pos = 0;
+        }
+
+        while self.payload_pos < len {
+            let n = match tokio::time::timeout_at(
+                deadline,
+                self.reader.read(&mut self.payload_buf[self.payload_pos..]),
+            )
+            .await
+            {
+                Ok(Ok(0)) => return Err(P2pError::Closed),
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => return Err(P2pError::Io(e)),
+                Err(_) => return Err(P2pError::Timeout(read_timeout)),
+            };
+            self.payload_pos += n;
+        }
+
+        let payload = std::mem::take(&mut self.payload_buf);
+        self.hdr_pos = 0;
+        self.payload_pos = 0;
+
+        let decoded = NetMessage::decode_payload(&payload)?;
+        Ok((decoded, payload))
+    }
+}
+
+/// Writer half of a split [`P2pClient`] supporting outbound [`NetMessage`] and pre-framed gossip.
+pub struct P2pWriteHalf {
+    writer: OwnedWriteHalf,
+    max_frame_bytes: usize,
+}
+
+impl P2pWriteHalf {
+    /// Sends a pre-framed `[u32 LE len][payload]` wire frame.
+    pub async fn send_raw_frame(
+        &mut self,
+        frame: &[u8],
+        write_timeout: Duration,
+    ) -> Result<(), P2pError> {
+        if frame.len() < 5 || frame.len() - 4 > self.max_frame_bytes {
+            return Err(P2pError::FrameTooLarge {
+                len: frame.len().saturating_sub(4),
+                max: self.max_frame_bytes,
+            });
+        }
+        tokio::time::timeout(write_timeout, self.writer.write_all(frame))
+            .await
+            .map_err(|_| P2pError::Timeout(write_timeout))??;
+        tokio::time::timeout(write_timeout, self.writer.flush())
+            .await
+            .map_err(|_| P2pError::Timeout(write_timeout))??;
+        Ok(())
+    }
+
+    /// Encodes and sends one [`NetMessage`] frame.
+    pub async fn send_message(
+        &mut self,
+        msg: &NetMessage,
+        write_timeout: Duration,
+    ) -> Result<(), P2pError> {
+        let payload = msg.encode_payload()?;
+        if payload.is_empty() || payload.len() > self.max_frame_bytes {
+            return Err(P2pError::FrameTooLarge {
+                len: payload.len(),
+                max: self.max_frame_bytes,
+            });
+        }
+        let len_u32 = u32::try_from(payload.len()).map_err(|_| P2pError::FrameTooLarge {
+            len: payload.len(),
+            max: self.max_frame_bytes,
+        })?;
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&len_u32.to_le_bytes());
+        frame.extend_from_slice(&payload);
+        self.send_raw_frame(&frame, write_timeout).await
+    }
+
+    /// Sends a `sync_request_message` for `[start_block ..= end_block]`.
+    pub async fn request_sync_blocks(
+        &mut self,
+        start_block: u32,
+        end_block: u32,
+        timeout: Duration,
+    ) -> Result<(), P2pError> {
+        self.send_message(
+            &NetMessage::SyncRequest(SyncRequestMessage {
+                start_block,
+                end_block,
+            }),
+            timeout,
+        )
+        .await
+    }
+
+    /// Replies to an incoming [`TimeMessage`].
+    pub async fn send_time_reply(
+        &mut self,
+        incoming: &TimeMessage,
+        timeout: Duration,
+    ) -> Result<(), P2pError> {
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(0))
+            .unwrap_or(0);
+        self.send_message(
+            &NetMessage::Time(TimeMessage {
+                org: incoming.xmt,
+                rec: now_ns,
+                xmt: now_ns,
+                dst: 0,
+            }),
+            timeout,
+        )
+        .await
     }
 }
 

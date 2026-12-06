@@ -27,7 +27,7 @@ use antelope_primitives::{
     BlockSlot, Checksum256, CodecError, Extension, FcDecode, FcEncode, FcReader, FcWriter,
     FinalityExtension, HeaderExtension, LegacyProducerSchedule, Name, ProducerAuthority,
     ProducerAuthoritySchedule, ProposerPolicy, ProtocolFeatureActivation,
-    QuorumCertificateExtension, SignedBlockHeader, TimingSpec, WireSignature,
+    QuorumCertificateExtension, SavannaValidState, SignedBlockHeader, TimingSpec, WireSignature,
 };
 use serde::{Deserialize, Serialize};
 
@@ -207,6 +207,28 @@ fn skip_snapshot_legacy_v3(reader: &mut FcReader<'_>) -> Result<(), CodecError> 
     let _activated_features = Option::<Vec<Checksum256>>::fc_decode(reader)?;
     let _additional_sigs = Vec::<WireSignature>::fc_decode(reader)?;
     Ok(())
+}
+
+/// Input fields for assembling a new Proper Savanna block header via
+/// [`SavannaBlockHeaderState::build_next_header_state`] (`block_header_state.cpp:439-485`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextHeaderBuildInput {
+    /// Wire slot of the block being produced (must strictly exceed parent timestamp).
+    pub timestamp: BlockSlot,
+    /// Scheduled producer account name for `timestamp`.
+    pub producer: Name,
+    /// Savanna Merkle root of included transaction receipts.
+    pub transaction_mroot: Checksum256,
+    /// Best ancestor QC claim (either a newly aggregated QC or repeated parent claim).
+    pub qc_claim: QcClaim,
+    /// Savanna validation Merkle root at `next_core.latest_qc_claim().block_num` (or zero if genesis).
+    pub finality_mroot_claim: Checksum256,
+    /// Protocol feature digests activated at the start of this block.
+    pub new_protocol_feature_activations: Vec<Checksum256>,
+    /// Newly proposed proposer schedule from `set_proposed_producers*`, if any.
+    pub new_proposer_policy: Option<ProposerPolicy>,
+    /// Newly proposed finalizer policy from `set_finalizers`, if any.
+    pub new_finalizer_policy: Option<FinalizerPolicy>,
 }
 
 /// Result of applying and verifying one Savanna block header and its block extensions.
@@ -449,6 +471,75 @@ impl SavannaBlockHeaderState {
     #[must_use]
     pub fn active_proposer_policy(&self) -> &ProposerPolicy {
         &self.active_proposer_policy
+    }
+
+    /// Returns the highest proposed finalizer policy generation observed so far.
+    #[must_use]
+    pub const fn finalizer_policy_generation(&self) -> u32 {
+        self.finalizer_policy_generation
+    }
+
+    /// Returns `true` iff a child descending from `self` needs a `QuorumCertificateExtension`
+    /// carrying `qc_claim` (`block_header_state.hpp:195`: `qc_claim > core.latest_qc_claim()`).
+    #[must_use]
+    pub fn is_qc_claim_needed(&self, qc_claim: QcClaim) -> bool {
+        qc_claim > self.core.latest_qc_claim()
+    }
+
+    /// Computes Spring's exact Savanna fork-choice tuple `(latest_qc_block_timestamp, timestamp,
+    /// block_id)` (`libraries/chain/fork_database.cpp:68-75`). Larger tuples win.
+    #[must_use]
+    pub fn fork_choice_key(&self) -> (BlockSlot, BlockSlot, Checksum256) {
+        (
+            self.core.latest_qc_block_timestamp(),
+            self.timestamp(),
+            self.block_id,
+        )
+    }
+
+    /// Returns `true` iff `self` beats `other` under Spring's Savanna `by_best_branch_if_t`
+    /// ordering (`fork_database.cpp:68-75`).
+    #[must_use]
+    pub fn is_better_fork_than(&self, other: &Self) -> bool {
+        self.fork_choice_key() > other.fork_choice_key()
+    }
+
+    /// Computes `finality_mroot_claim` (`header.action_mroot`) for a child block carrying
+    /// `qc_claim`, matching Spring `block_state::get_finality_mroot_claim`
+    /// (`libraries/chain/block_state.cpp:328-352`).
+    pub fn finality_mroot_claim_for(
+        &self,
+        valid_state: &SavannaValidState,
+        qc_claim: QcClaim,
+    ) -> Result<Checksum256, FinalityError> {
+        let next_meta = self.core.next_metadata(qc_claim)?;
+        if self
+            .core
+            .is_genesis_block_num(next_meta.latest_qc_claim_block_num)
+        {
+            return Ok(Checksum256::ZERO);
+        }
+        let low = self.core.last_final_block_num();
+        let target = next_meta.latest_qc_claim_block_num;
+        let offset = target
+            .checked_sub(low)
+            .ok_or_else(|| FinalityError::InvalidQcClaim {
+                block_num: self.block_num().saturating_add(1),
+                reason: format!(
+                    "latest_qc_claim_block_num {target} below validation window start {low}"
+                ),
+            })? as usize;
+        valid_state
+            .validation_mroots
+            .get(offset)
+            .copied()
+            .ok_or_else(|| FinalityError::InvalidQcClaim {
+                block_num: self.block_num().saturating_add(1),
+                reason: format!(
+                    "latest_qc_claim_block_num {target} exceeds validation_mroots window [{low}..{})",
+                    low.saturating_add(valid_state.validation_mroots.len() as u32)
+                ),
+            })
     }
 
     /// Returns the sorted set of activated protocol feature digests.
@@ -940,8 +1031,10 @@ impl SavannaBlockHeaderState {
                 }
             }
         }
+        // Spring `block_header_state.cpp:514`: `validator( timestamp(), ... )` validates
+        // `earliest_allowed_activation_time` against the PARENT block timestamp (`self.timestamp()`).
         validate_features(
-            header.timestamp,
+            self.timestamp(),
             &self.activated_protocol_features,
             &new_protocol_features,
         )
@@ -1187,6 +1280,254 @@ impl SavannaBlockHeaderState {
             weak_digest,
             qc_verified,
             verified_qc_claim,
+            previous_lib,
+            new_lib,
+            lib_advanced: new_lib > previous_lib,
+        })
+    }
+
+    /// Builds the next [`SavannaBlockHeaderState`] for a locally produced Proper Savanna Block,
+    /// mirroring Spring `block_header_state::next(block_header_state_input&)`
+    /// (`libraries/chain/block_header_state.cpp:439-485`).
+    ///
+    /// Constructs canonical sorted `header_extensions` (`ID 0 ProtocolFeatureActivation` if
+    /// non-empty, `ID 2 FinalityExtension`), advances proposer/finalizer policies and
+    /// `FinalityCore`, and computes exact `block_id`, `strong_digest`, and `weak_digest`.
+    pub fn build_next_header_state(
+        &self,
+        input: NextHeaderBuildInput,
+        timing: &TimingSpec,
+    ) -> Result<AppliedHeader, FinalityError> {
+        timing.validate()?;
+        if self.header.is_legacy_block() {
+            return Err(FinalityError::InvalidBootstrap {
+                reason: "cannot produce Proper Savanna Block on top of a legacy parent block"
+                    .into(),
+            });
+        }
+        let block_num = self
+            .block_num()
+            .checked_add(1)
+            .ok_or(FinalityError::InvalidLinkage {
+                expected_previous: self.block_id,
+                actual_previous: self.block_id,
+            })?;
+        if input.timestamp <= self.timestamp() {
+            return Err(FinalityError::InvalidTimestamp {
+                prev_slot: self.timestamp(),
+                block_slot: input.timestamp,
+            });
+        }
+
+        let scheduled = self.producer_for_block_at(input.timestamp, timing)?;
+        if input.producer != scheduled.producer_name {
+            return Err(FinalityError::WrongProducer {
+                expected: scheduled.producer_name,
+                actual: input.producer,
+            });
+        }
+
+        let prev_qc_claim = self.extract_prev_qc_claim()?;
+        if input.qc_claim.block_num < prev_qc_claim.block_num
+            || input.qc_claim.block_num > self.block_num()
+        {
+            return Err(FinalityError::InvalidQcClaim {
+                block_num,
+                reason: format!(
+                    "produced qc_claim.block_num {} outside valid range [{}..={}]",
+                    input.qc_claim.block_num,
+                    prev_qc_claim.block_num,
+                    self.block_num()
+                ),
+            });
+        }
+        if input.qc_claim.block_num == prev_qc_claim.block_num
+            && prev_qc_claim.is_strong
+            && !input.qc_claim.is_strong
+        {
+            return Err(FinalityError::InvalidQcClaim {
+                block_num,
+                reason: "cannot downgrade same-height strong qc_claim to weak".into(),
+            });
+        }
+
+        // Validate finality-tree association against `finality_mroot_claim`.
+        let next_meta = self.core.next_metadata(input.qc_claim)?;
+        let no_finality_tree_associated = self
+            .core
+            .is_genesis_block_num(next_meta.latest_qc_claim_block_num);
+        if no_finality_tree_associated != input.finality_mroot_claim.is_zero() {
+            return Err(FinalityError::InvalidExtension {
+                block_num,
+                reason: format!(
+                    "no_finality_tree_associated ({no_finality_tree_associated}) != finality_mroot_claim.is_zero() ({})",
+                    input.finality_mroot_claim.is_zero()
+                ),
+            });
+        }
+
+        // Compute optional policy diffs relative to `last_proposed_*_policy`.
+        let new_finalizer_policy_diff = match &input.new_finalizer_policy {
+            Some(new_pol) => {
+                new_pol.validate()?;
+                if new_pol.generation <= self.finalizer_policy_generation {
+                    return Err(FinalityError::InvalidPolicy {
+                        block_num,
+                        reason: format!(
+                            "new finalizer policy generation {} must exceed {}",
+                            new_pol.generation, self.finalizer_policy_generation
+                        ),
+                    });
+                }
+                Some(self.last_proposed_finalizer_policy().create_diff(new_pol)?)
+            }
+            None => None,
+        };
+        let new_proposer_policy_diff = match &input.new_proposer_policy {
+            Some(new_pol) => {
+                if new_pol.proposer_schedule.producers.is_empty() {
+                    return Err(FinalityError::InvalidPolicy {
+                        block_num,
+                        reason: "proposed proposer policy has empty producer schedule".into(),
+                    });
+                }
+                Some(self.last_proposed_proposer_policy().create_diff(new_pol)?)
+            }
+            None => None,
+        };
+
+        let f_ext = FinalityExtension {
+            qc_claim: input.qc_claim.into(),
+            new_finalizer_policy_diff,
+            new_proposer_policy_diff,
+        };
+
+        // Construct header extensions strictly in ascending ID order (0, then 2).
+        let mut header_extensions = Vec::with_capacity(2);
+        if !input.new_protocol_feature_activations.is_empty() {
+            let mut seen = BTreeSet::new();
+            for &digest in &input.new_protocol_feature_activations {
+                if !seen.insert(digest) {
+                    return Err(FinalityError::InvalidExtension {
+                        block_num,
+                        reason: format!("duplicate protocol feature activation: {digest}"),
+                    });
+                }
+                if self.activated_protocol_features.contains(&digest) {
+                    return Err(FinalityError::InvalidExtension {
+                        block_num,
+                        reason: format!("protocol feature {digest} already activated"),
+                    });
+                }
+            }
+            header_extensions.push(
+                HeaderExtension::ProtocolFeatureActivation(ProtocolFeatureActivation {
+                    protocol_features: input.new_protocol_feature_activations.clone(),
+                })
+                .to_extension()?,
+            );
+        }
+        header_extensions.push(HeaderExtension::Finality(f_ext.clone()).to_extension()?);
+
+        let header = BlockHeader {
+            timestamp: input.timestamp,
+            producer: input.producer,
+            confirmed: 0,
+            previous: self.block_id,
+            transaction_mroot: input.transaction_mroot,
+            action_mroot: input.finality_mroot_claim,
+            schedule_version: BlockHeader::PROPER_SVNN_SCHEDULE_VERSION,
+            new_producers: None,
+            header_extensions,
+        };
+        let new_block_id = header.block_id()?;
+
+        // Run exact `finish_next` transitions (`block_header_state.cpp:329-410`).
+        let previous_lib = self.last_final_block_num();
+        let next_activated_features = if input.new_protocol_feature_activations.is_empty() {
+            Arc::clone(&self.activated_protocol_features)
+        } else {
+            let mut updated = (*self.activated_protocol_features).clone();
+            for digest in input.new_protocol_feature_activations {
+                updated.insert(digest);
+            }
+            Arc::new(updated)
+        };
+
+        let mut proposer_state =
+            self.evaluate_proposer_policies_for_promotion(header.timestamp, timing)?;
+        if let Some(proposer_diff) = &f_ext.new_proposer_policy_diff {
+            let applied = self
+                .last_proposed_proposer_policy()
+                .apply_diff(proposer_diff)?;
+            proposer_state.proposed = Some(Arc::new(applied));
+        }
+
+        let next_core = self.core.next(self.make_block_ref(), input.qc_claim)?;
+        let new_lib = next_core.last_final_block_num();
+
+        let mut finalizer_state =
+            self.evaluate_finalizer_policies_for_promotion(new_lib, block_num, header.timestamp);
+        let last_pending_pol_ref = match &finalizer_state.pending {
+            Some((_, pol)) => pol.as_ref(),
+            None => finalizer_state.active.as_ref(),
+        };
+        let next_last_pending_digest = last_pending_pol_ref.digest()?;
+
+        let next_finalizer_policy_generation =
+            if let Some(fin_diff) = &f_ext.new_finalizer_policy_diff {
+                let new_pol = self.last_proposed_finalizer_policy().apply_diff(fin_diff)?;
+                let new_gen = new_pol.generation;
+                finalizer_state
+                    .proposed
+                    .push((block_num, Arc::new(new_pol)));
+                new_gen
+            } else {
+                self.finalizer_policy_generation
+            };
+
+        let next_latest_qc_bn = next_core.latest_qc_claim().block_num;
+        let next_active_gen = finalizer_state.active.generation;
+        let next_latest_qc_block_active_policy =
+            if self.get_active_finalizer_policy_generation(next_latest_qc_bn)? != next_active_gen {
+                let qc_ref = next_core.get_block_reference(next_latest_qc_bn)?;
+                Some(self.get_finalizer_policies_for_ref(qc_ref)?.active_policy)
+            } else {
+                None
+            };
+
+        let mut next_state = Self {
+            block_id: new_block_id,
+            header,
+            activated_protocol_features: next_activated_features,
+            core: next_core,
+            active_finalizer_policy: finalizer_state.active,
+            active_proposer_policy: proposer_state.active,
+            latest_proposed_proposer_policy: proposer_state.proposed,
+            latest_pending_proposer_policy: proposer_state.pending,
+            proposed_finalizer_policies: finalizer_state.proposed,
+            pending_finalizer_policy: finalizer_state.pending,
+            latest_qc_claim_block_active_finalizer_policy: next_latest_qc_block_active_policy,
+            finalizer_policy_generation: next_finalizer_policy_generation,
+            last_pending_finalizer_policy_digest: next_last_pending_digest,
+            last_pending_finalizer_policy_start_timestamp: finalizer_state.last_pending_start_ts,
+            strong_digest: Checksum256::ZERO,
+            weak_digest: [0u8; 36],
+        };
+        let strong_digest = next_state.compute_finality_digest()?;
+        let weak_digest = savanna_weak_digest(&strong_digest);
+        next_state.strong_digest = strong_digest;
+        next_state.weak_digest = weak_digest;
+
+        let qc_attached = input.qc_claim != prev_qc_claim;
+        Ok(AppliedHeader {
+            state: next_state,
+            block_id: new_block_id,
+            block_num,
+            strong_digest,
+            weak_digest,
+            qc_verified: qc_attached,
+            verified_qc_claim: qc_attached.then_some(input.qc_claim),
             previous_lib,
             new_lib,
             lib_advanced: new_lib > previous_lib,
@@ -2219,5 +2560,134 @@ mod tests {
         assert!(a106.qc_verified);
         assert_eq!(a106.new_lib, 104);
         assert_eq!(a106.state.active_finalizer_policy().generation, 2);
+    }
+
+    #[test]
+    fn build_next_header_state_round_trips_apply_block_header_and_fork_choice() {
+        let sk_a = [0x31u8; 32];
+        let sk_b = [0x32u8; 32];
+        let pk_a = antelope_crypto::PrivateKey::from_k1_bytes(sk_a)
+            .unwrap()
+            .public_key();
+        let pk_b = antelope_crypto::PrivateKey::from_k1_bytes(sk_b)
+            .unwrap()
+            .public_key();
+        let prod_a = "proda".parse::<Name>().unwrap();
+        let prod_b = "prodb".parse::<Name>().unwrap();
+        let timing = TimingSpec::ANTELOPE_500MS;
+
+        let fin_sks: Vec<[u8; 32]> = (1u8..=3).map(|i| [i.wrapping_mul(17); 32]).collect();
+        let fin_pol = FinalizerPolicy {
+            generation: 1,
+            threshold: 2,
+            finalizers: fin_sks
+                .iter()
+                .enumerate()
+                .map(|(i, sk)| FinalizerAuthority {
+                    description: format!("fin-{i}"),
+                    weight: 1,
+                    public_key: antelope_crypto::bls_public_key_from_secret(
+                        &antelope_crypto::bls_secret_key_from_seed(sk).unwrap(),
+                    )
+                    .unwrap(),
+                })
+                .collect(),
+        };
+        let mk_prod = |name: Name, pk: antelope_primitives::WirePublicKey| ProducerAuthority {
+            producer_name: name,
+            authority: BlockSigningAuthority::V0(antelope_primitives::BlockSigningAuthorityV0 {
+                threshold: 1,
+                keys: vec![antelope_primitives::KeyWeight { key: pk, weight: 1 }],
+            }),
+        };
+        let schedule = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![mk_prod(prod_a, pk_a), mk_prod(prod_b, pk_b)],
+        };
+        let gen_fin_ext = FinalityExtension {
+            qc_claim: antelope_primitives::QcClaim {
+                block_num: 100,
+                is_strong_qc: false,
+            },
+            new_finalizer_policy_diff: Some(
+                FinalizerPolicy::default().create_diff(&fin_pol).unwrap(),
+            ),
+            new_proposer_policy_diff: None,
+        };
+        let mut prev_id_bytes = [0u8; 32];
+        prev_id_bytes[0..4].copy_from_slice(&99u32.to_be_bytes());
+        let gen_header = BlockHeader {
+            timestamp: BlockSlot(100),
+            producer: prod_a,
+            confirmed: 0,
+            previous: Checksum256(prev_id_bytes),
+            transaction_mroot: Checksum256::ZERO,
+            action_mroot: Checksum256::ZERO,
+            schedule_version: 1,
+            new_producers: None,
+            header_extensions: vec![
+                HeaderExtension::Finality(gen_fin_ext)
+                    .to_extension()
+                    .unwrap(),
+            ],
+        };
+        let parent =
+            SavannaBlockHeaderState::from_savanna_genesis(gen_header, BTreeSet::new(), schedule)
+                .expect("genesis");
+
+        let built = parent
+            .build_next_header_state(
+                NextHeaderBuildInput {
+                    timestamp: BlockSlot(101),
+                    producer: prod_a,
+                    transaction_mroot: Checksum256([0xabu8; 32]),
+                    qc_claim: QcClaim {
+                        block_num: 100,
+                        is_strong: false,
+                    },
+                    finality_mroot_claim: Checksum256::ZERO,
+                    new_protocol_feature_activations: vec![Checksum256([0x44u8; 32])],
+                    new_proposer_policy: None,
+                    new_finalizer_policy: None,
+                },
+                &timing,
+            )
+            .expect("build next header state");
+
+        // Sign built.state.header().block_id() and verify `apply_block_header` produces IDENTICAL state!
+        let sig = antelope_crypto::sign_k1_compact(&sk_a, &built.block_id).unwrap();
+        let signed = SignedBlockHeader {
+            header: built.state.header().clone(),
+            producer_signature: WireSignature::K1(sig),
+        };
+        let verified = parent
+            .apply_block_header(&signed, &[], &timing)
+            .expect("built header must pass apply_block_header");
+        assert_eq!(verified.block_id, built.block_id);
+        assert_eq!(verified.strong_digest, built.strong_digest);
+        assert_eq!(verified.weak_digest, built.weak_digest);
+        assert_eq!(verified.state, built.state);
+
+        // Competing fork at later slot 102 beats slot 101 under Savanna fork choice.
+        let built_later = parent
+            .build_next_header_state(
+                NextHeaderBuildInput {
+                    timestamp: BlockSlot(102),
+                    producer: prod_a,
+                    transaction_mroot: Checksum256([0xabu8; 32]),
+                    qc_claim: QcClaim {
+                        block_num: 100,
+                        is_strong: false,
+                    },
+                    finality_mroot_claim: Checksum256::ZERO,
+                    new_protocol_feature_activations: Vec::new(),
+                    new_proposer_policy: None,
+                    new_finalizer_policy: None,
+                },
+                &timing,
+            )
+            .expect("build later");
+        assert!(built_later.state.is_better_fork_than(&built.state));
+        assert!(!built.state.is_better_fork_than(&built_later.state));
     }
 }

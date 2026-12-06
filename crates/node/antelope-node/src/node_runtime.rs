@@ -10,7 +10,7 @@
 //!
 //! Zero `unsafe` code throughout.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::net::SocketAddr;
@@ -18,16 +18,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, mpsc as std_mpsc};
 use std::thread::JoinHandle as ThreadJoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use antelope_chain::{
     AccountQueryInfo, Asset, BlockApplyOutcome, ChainController, ChainError, ChainInfoSnapshot,
-    CurrencyStats, ExecutionTier, HeadState, ProducersQueryRequest, ProducersQueryResult,
-    RawCodeAndAbi, SavannaChainController, TableRowsRawResult, TableRowsRequest, TransactionTrace,
+    CurrencyStats, DetailedBlockOutcome, ExecutionTier, HeadState, ProduceBlockRequest,
+    ProducedBlockOutcome, ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi,
+    SavannaChainController, TableRowsRawResult, TableRowsRequest, TransactionTrace,
 };
+use antelope_crypto::{LocalKeyStore, parse_signature_provider_lines};
+use antelope_finality::{BlsSecretKey, FileSafetyStore, SavannaBlockHeaderState};
 use antelope_primitives::{
-    ChainSpec, Checksum256, FcDecode, FcEncode, Name, PackedTransaction, SignedBlock, TimingSpec,
-    Transaction, WirePublicKey,
+    BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode, Name, PackedTransaction,
+    SavannaValidState, SignedBlock, TimingSpec, Transaction, WirePublicKey,
 };
 use antelope_state::{
     ChainState, DurabilityMode, FinalizedBackend, ReversibleLimits, SnapshotInput,
@@ -36,7 +39,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{broadcast, mpsc as tokio_mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::block_log::{BlockLog, ForkDbEntry, ForkDbStore};
@@ -44,9 +47,19 @@ use crate::http_api::{
     ApiError, BlockLookup, ChainApiService, HttpApiConfig, HttpApiHandle, HttpApiServer,
     SnapshotCreatedInfo,
 };
-use crate::p2p::{DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError};
+use crate::p2p::{
+    DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError, TimeMessage,
+    VoteMessage as WireVoteMessage,
+};
 use crate::p2p_server::{
     BlockProvider, ChainHeadInfo, InboundP2pEvent, P2pServer, P2pServerConfig, P2pServerHandle,
+    encode_raw_variant_frame, encode_vote_payload, frame_payload,
+};
+use crate::producer::{
+    BranchInsertOutcome, FinalizerVoterPool, ForkVoteOutcome, PendingTrxPool, ProducerNodeConfig,
+    ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate, SavannaForkTree, current_unix_sec,
+    current_unix_us, extract_qc_from_signed_block, finality_vote_to_wire, is_last_block_of_round,
+    scheduled_producer_at, unix_us_to_slot, wire_vote_to_finality,
 };
 use crate::replay::ReplayBackendKind;
 use crate::shadow::export_snapshot_v8_atomic;
@@ -179,6 +192,17 @@ impl RuntimeBlockProvider {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.head = new_head;
+        // On fork switch, remove any stale higher block numbers from the abandoned branch.
+        let stale_nums: Vec<u32> = guard
+            .by_num
+            .range((block_num.saturating_add(1))..)
+            .map(|(n, _)| *n)
+            .collect();
+        for n in stale_nums {
+            if let Some((old_id, _)) = guard.by_num.remove(&n) {
+                guard.by_id.remove(&old_id);
+            }
+        }
         guard
             .by_num
             .insert(block_num, (block_id, raw_signed_block.clone()));
@@ -294,11 +318,161 @@ impl BlockProvider for RuntimeBlockProvider {
     }
 }
 
+/// Outbound gossip envelope carrying optional originating outbound peer ID so peers never receive
+/// echoes of frames they just sent.
+#[derive(Clone)]
+struct OutboundGossipMsg {
+    source_outbound_id: Option<u64>,
+    frame: Vec<u8>,
+}
+
+/// Unified gossip broadcaster sending verified blocks, transactions, and BLS12-381 votes to
+/// BOTH inbound [`P2pServer`] peers and outbound [`P2pClient`] full-duplex peer sessions,
+/// excluding the originating peer to prevent gossip echo storms.
+#[derive(Clone)]
+struct GossipHub {
+    p2p_slot: Arc<RwLock<Option<P2pServerHandle>>>,
+    outbound_tx: broadcast::Sender<OutboundGossipMsg>,
+    next_outbound_id: Arc<AtomicU64>,
+    max_frame_bytes: usize,
+}
+
+impl GossipHub {
+    fn new(p2p_slot: Arc<RwLock<Option<P2pServerHandle>>>, max_frame_bytes: usize) -> Self {
+        let (outbound_tx, _) = broadcast::channel(512);
+        Self {
+            p2p_slot,
+            outbound_tx,
+            next_outbound_id: Arc::new(AtomicU64::new(1)),
+            max_frame_bytes,
+        }
+    }
+
+    fn subscribe_outbound(&self) -> (u64, broadcast::Receiver<OutboundGossipMsg>) {
+        let id = self.next_outbound_id.fetch_add(1, Ordering::Relaxed);
+        (id, self.outbound_tx.subscribe())
+    }
+
+    fn broadcast_raw_signed_block(&self, raw_signed_block: Vec<u8>) {
+        self.broadcast_raw_signed_block_except(raw_signed_block, None, None);
+    }
+
+    fn broadcast_raw_signed_block_except(
+        &self,
+        raw_signed_block: Vec<u8>,
+        exclude_inbound: Option<SocketAddr>,
+        exclude_outbound: Option<u64>,
+    ) {
+        if let Some(frame) = encode_raw_variant_frame(7, &raw_signed_block, self.max_frame_bytes) {
+            let _ = self.outbound_tx.send(OutboundGossipMsg {
+                source_outbound_id: exclude_outbound,
+                frame,
+            });
+        }
+        if let Ok(guard) = self.p2p_slot.read()
+            && let Some(p2p) = guard.as_ref()
+        {
+            let _ = p2p.broadcast_raw_signed_block_except(raw_signed_block, exclude_inbound);
+        }
+    }
+
+    fn broadcast_packed_transaction(&self, raw_trx: Vec<u8>) {
+        self.broadcast_packed_transaction_except(raw_trx, None, None);
+    }
+
+    fn broadcast_packed_transaction_except(
+        &self,
+        raw_trx: Vec<u8>,
+        exclude_inbound: Option<SocketAddr>,
+        exclude_outbound: Option<u64>,
+    ) {
+        if let Some(frame) = encode_raw_variant_frame(8, &raw_trx, self.max_frame_bytes) {
+            let _ = self.outbound_tx.send(OutboundGossipMsg {
+                source_outbound_id: exclude_outbound,
+                frame,
+            });
+        }
+        if let Ok(guard) = self.p2p_slot.read()
+            && let Some(p2p) = guard.as_ref()
+        {
+            let _ = p2p.broadcast_packed_transaction_except(raw_trx, exclude_inbound);
+        }
+    }
+
+    fn broadcast_vote(&self, vote: &WireVoteMessage) {
+        self.broadcast_vote_except(vote, None, None);
+    }
+
+    fn broadcast_vote_except(
+        &self,
+        vote: &WireVoteMessage,
+        exclude_inbound: Option<SocketAddr>,
+        exclude_outbound: Option<u64>,
+    ) {
+        if let Ok(payload) = encode_vote_payload(vote)
+            && let Some(frame) = frame_payload(&payload, self.max_frame_bytes)
+        {
+            let _ = self.outbound_tx.send(OutboundGossipMsg {
+                source_outbound_id: exclude_outbound,
+                frame,
+            });
+        }
+        if let Ok(guard) = self.p2p_slot.read()
+            && let Some(p2p) = guard.as_ref()
+        {
+            let _ = p2p.broadcast_vote_except(vote, exclude_inbound);
+        }
+    }
+}
+
+/// Result returned by applying a raw block on the chain writer (including verified local/drained
+/// BLS12-381 votes to gossip over P2P).
+struct WriterBlockApplyResult {
+    outcome: BlockApplyOutcome,
+    newly_applied: bool,
+    emitted_votes: Vec<WireVoteMessage>,
+}
+
+/// Reply channel carrying an optional produced block alongside any locally emitted Savanna votes.
+type ProduceBlockReply =
+    oneshot::Sender<Result<Option<(ProducedBlockOutcome, Vec<WireVoteMessage>)>>>;
+
 /// Typed command messages processed sequentially on the dedicated single-writer OS thread.
 enum WriterCommand {
     ApplyRawBlock {
         raw_signed_block: Vec<u8>,
-        reply: oneshot::Sender<Result<BlockApplyOutcome>>,
+        reply: oneshot::Sender<Result<WriterBlockApplyResult>>,
+    },
+    ProduceBlock {
+        slot: Option<BlockSlot>,
+        reply: ProduceBlockReply,
+    },
+    IngestVote {
+        vote: WireVoteMessage,
+        reply: oneshot::Sender<Result<ForkVoteOutcome>>,
+    },
+    MempoolLen {
+        reply: oneshot::Sender<usize>,
+    },
+    ProducerPauseSync {
+        reply: std_mpsc::SyncSender<()>,
+    },
+    ProducerResumeSync {
+        reply: std_mpsc::SyncSender<()>,
+    },
+    ProducerPausedSync {
+        reply: std_mpsc::SyncSender<bool>,
+    },
+    ProducerGetOptionsSync {
+        reply: std_mpsc::SyncSender<ProducerRuntimeOptions>,
+    },
+    ProducerUpdateOptionsSync {
+        update: ProducerRuntimeOptionsUpdate,
+        reply: std_mpsc::SyncSender<Result<()>>,
+    },
+    ProducerScheduleFeaturesSync {
+        digests: Vec<Checksum256>,
+        reply: std_mpsc::SyncSender<Result<(), ChainError>>,
     },
     HeadState {
         reply: oneshot::Sender<HeadState>,
@@ -357,12 +531,12 @@ enum WriterCommand {
     PushTransactionAsync {
         packed_trx: PackedTransaction,
         read_only: bool,
-        reply: oneshot::Sender<Result<TransactionTrace, ChainError>>,
+        reply: oneshot::Sender<Result<(TransactionTrace, bool), ChainError>>,
     },
     PushTransactionSync {
         packed_trx: PackedTransaction,
         read_only: bool,
-        reply: std_mpsc::SyncSender<Result<TransactionTrace, ChainError>>,
+        reply: std_mpsc::SyncSender<Result<(TransactionTrace, bool), ChainError>>,
     },
     Shutdown,
 }
@@ -396,7 +570,7 @@ impl WriterClient {
         }
     }
 
-    async fn apply_raw_block(&self, raw_signed_block: Vec<u8>) -> Result<BlockApplyOutcome> {
+    async fn apply_raw_block(&self, raw_signed_block: Vec<u8>) -> Result<WriterBlockApplyResult> {
         let (reply, rx) = oneshot::channel();
         self.send_cmd_async(WriterCommand::ApplyRawBlock {
             raw_signed_block,
@@ -405,6 +579,33 @@ impl WriterClient {
         .await?;
         rx.await
             .map_err(|_| anyhow!("chain writer dropped ApplyRawBlock reply"))?
+    }
+
+    async fn produce_block(
+        &self,
+        slot: Option<BlockSlot>,
+    ) -> Result<Option<(ProducedBlockOutcome, Vec<WireVoteMessage>)>> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd_async(WriterCommand::ProduceBlock { slot, reply })
+            .await?;
+        rx.await
+            .map_err(|_| anyhow!("chain writer dropped ProduceBlock reply"))?
+    }
+
+    async fn ingest_vote(&self, vote: WireVoteMessage) -> Result<ForkVoteOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd_async(WriterCommand::IngestVote { vote, reply })
+            .await?;
+        rx.await
+            .map_err(|_| anyhow!("chain writer dropped IngestVote reply"))?
+    }
+
+    async fn mempool_len(&self) -> Result<usize> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd_async(WriterCommand::MempoolLen { reply })
+            .await?;
+        rx.await
+            .map_err(|_| anyhow!("chain writer dropped MempoolLen reply"))
     }
 
     async fn head_state(&self) -> Result<HeadState> {
@@ -427,7 +628,7 @@ impl WriterClient {
         &self,
         packed_trx: PackedTransaction,
         read_only: bool,
-    ) -> Result<TransactionTrace, ChainError> {
+    ) -> Result<(TransactionTrace, bool), ChainError> {
         let (reply, rx) = oneshot::channel();
         self.send_cmd_async(WriterCommand::PushTransactionAsync {
             packed_trx,
@@ -446,8 +647,9 @@ impl WriterClient {
 struct RuntimeChainApiService {
     timing: TimingSpec,
     writer: WriterClient,
-    p2p_broadcaster: Option<Arc<RwLock<Option<P2pServerHandle>>>>,
+    gossip: GossipHub,
     allow_snapshot_api: bool,
+    allow_producer_api: bool,
 }
 
 impl RuntimeChainApiService {
@@ -588,7 +790,7 @@ impl ChainApiService for RuntimeChainApiService {
         packed_trx: &PackedTransaction,
         read_only: bool,
     ) -> Result<TransactionTrace, ApiError> {
-        let trace = self
+        let (trace, newly_queued) = self
             .call_sync(|reply| WriterCommand::PushTransactionSync {
                 packed_trx: packed_trx.clone(),
                 read_only,
@@ -597,12 +799,10 @@ impl ChainApiService for RuntimeChainApiService {
             .map_err(ApiError::from)?;
 
         if !read_only
-            && let Some(slot) = &self.p2p_broadcaster
+            && newly_queued
             && let Ok(raw_trx) = packed_trx.to_fc_bytes()
-            && let Ok(guard) = slot.read()
-            && let Some(p2p) = guard.as_ref()
         {
-            let _ = p2p.broadcast_packed_transaction(raw_trx);
+            self.gossip.broadcast_packed_transaction(raw_trx);
         }
 
         Ok(trace)
@@ -628,14 +828,84 @@ impl ChainApiService for RuntimeChainApiService {
             snapshot_name: summary.path.display().to_string(),
         })
     }
+
+    fn producer_pause(&self) -> Result<(), ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerPauseSync { reply })
+    }
+
+    fn producer_resume(&self) -> Result<(), ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerResumeSync { reply })
+    }
+
+    fn producer_paused(&self) -> Result<bool, ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerPausedSync { reply })
+    }
+
+    fn producer_get_runtime_options(&self) -> Result<ProducerRuntimeOptions, ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerGetOptionsSync { reply })
+    }
+
+    fn producer_update_runtime_options(
+        &self,
+        update: &ProducerRuntimeOptionsUpdate,
+    ) -> Result<(), ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerUpdateOptionsSync {
+            update: update.clone(),
+            reply,
+        })?
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+    }
+
+    fn producer_schedule_protocol_feature_activations(
+        &self,
+        digests: &[Checksum256],
+    ) -> Result<(), ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerScheduleFeaturesSync {
+            digests: digests.to_vec(),
+            reply,
+        })?
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+    }
 }
 
 /// Top-level orchestrator for `antelope-node run`.
 pub struct NodeRuntime;
 
-/// Live handle to a running full node spawned by [`NodeRuntime::start`].
+/// Live handle to a running full node spawned by [`NodeRuntime::start`] or
+/// [`NodeRuntime::start_with_producer`].
 pub struct NodeRuntimeHandle {
     writer: WriterClient,
+    gossip: GossipHub,
     p2p_slot: Arc<RwLock<Option<P2pServerHandle>>>,
     p2p_local_addr: Option<SocketAddr>,
     http_handle: Option<HttpApiHandle>,
@@ -674,16 +944,111 @@ impl NodeRuntimeHandle {
     }
 
     /// Submits a raw `fc::raw`-encoded `SignedBlock` directly to the single chain writer,
-    /// updating `BlockLog`, `ForkDbStore`, `ShipArchive`, and broadcasting to P2P peers.
+    /// supporting linear tip advancement and multi-branch Savanna fork switches, updating
+    /// `BlockLog`, `ForkDbStore`, `ShipArchive`, triggering active finalizer voting, and
+    /// broadcasting newly applied blocks + verified BLS votes to all inbound & outbound peers.
     pub async fn apply_raw_block(&self, raw_signed_block: Vec<u8>) -> Result<BlockApplyOutcome> {
         let broadcast_bytes = raw_signed_block.clone();
-        let outcome = self.writer.apply_raw_block(raw_signed_block).await?;
-        if let Ok(guard) = self.p2p_slot.read()
-            && let Some(p2p) = guard.as_ref()
+        let res = self.writer.apply_raw_block(raw_signed_block).await?;
+        if res.newly_applied {
+            self.gossip.broadcast_raw_signed_block(broadcast_bytes);
+        }
+        for vote in &res.emitted_votes {
+            self.gossip.broadcast_vote(vote);
+        }
+        Ok(res.outcome)
+    }
+
+    /// Triggers one block production attempt for `slot` (or the current wall-clock slot when
+    /// `None`), broadcasting the signed block and any local BLS12-381 finalizer votes to all
+    /// connected inbound and outbound peers.
+    pub async fn produce_block_for_slot(
+        &self,
+        slot: Option<BlockSlot>,
+    ) -> Result<Option<ProducedBlockOutcome>> {
+        let Some((produced, votes)) = self.writer.produce_block(slot).await? else {
+            return Ok(None);
+        };
+        self.gossip
+            .broadcast_raw_signed_block(produced.raw_signed_block.clone());
+        for vote in &votes {
+            self.gossip.broadcast_vote(vote);
+        }
+        Ok(Some(produced))
+    }
+
+    /// Validates and executes `packed_trx` (queueing it into the mempool and gossiping to peers
+    /// when `read_only == false` and novel).
+    pub async fn push_transaction(
+        &self,
+        packed_trx: PackedTransaction,
+        read_only: bool,
+    ) -> Result<TransactionTrace, ChainError> {
+        let raw_opt = (!read_only)
+            .then(|| packed_trx.to_fc_bytes().ok())
+            .flatten();
+        let (trace, newly_queued) = self
+            .writer
+            .push_transaction_async(packed_trx, read_only)
+            .await?;
+        if !read_only
+            && newly_queued
+            && let Some(raw) = raw_opt
         {
-            let _ = p2p.broadcast_raw_signed_block(broadcast_bytes);
+            self.gossip.broadcast_packed_transaction(raw);
+        }
+        Ok(trace)
+    }
+
+    /// Submits a BLS12-381 finalizer vote for verification & aggregation; relays to peers ONLY
+    /// when verified and newly accepted.
+    pub async fn ingest_vote(&self, vote: WireVoteMessage) -> Result<ForkVoteOutcome> {
+        let outcome = self.writer.ingest_vote(vote.clone()).await?;
+        if matches!(outcome, ForkVoteOutcome::Accepted { .. }) {
+            self.gossip.broadcast_vote(&vote);
         }
         Ok(outcome)
+    }
+
+    /// Returns the number of currently queued pending transactions in the mempool.
+    pub async fn mempool_len(&self) -> Result<usize> {
+        self.writer.mempool_len().await
+    }
+
+    /// Pauses scheduled block production.
+    pub async fn pause_production(&self) -> Result<()> {
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        self.writer
+            .send_cmd_async(WriterCommand::ProducerPauseSync { reply: tx })
+            .await?;
+        tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .map_err(|e| anyhow!("pause join error: {e}"))?
+            .map_err(|_| anyhow!("writer dropped pause reply"))
+    }
+
+    /// Resumes scheduled block production.
+    pub async fn resume_production(&self) -> Result<()> {
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        self.writer
+            .send_cmd_async(WriterCommand::ProducerResumeSync { reply: tx })
+            .await?;
+        tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .map_err(|e| anyhow!("resume join error: {e}"))?
+            .map_err(|_| anyhow!("writer dropped resume reply"))
+    }
+
+    /// Returns whether block production is currently paused.
+    pub async fn is_production_paused(&self) -> Result<bool> {
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        self.writer
+            .send_cmd_async(WriterCommand::ProducerPausedSync { reply: tx })
+            .await?;
+        tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .map_err(|e| anyhow!("paused join error: {e}"))?
+            .map_err(|_| anyhow!("writer dropped paused reply"))
     }
 
     /// Returns the node's current canonical [`HeadState`].
@@ -855,8 +1220,20 @@ struct WriterStartupState {
 
 impl NodeRuntime {
     /// Bootstraps state from `config.snapshot`, starts the dedicated single-writer OS chain
-    /// thread, and binds configured P2P, HTTP, and SHiP servers + outbound P2P sync peers.
+    /// thread, and binds configured P2P, HTTP, and SHiP servers + outbound P2P sync peers
+    /// in non-producing validating mode.
     pub async fn start(config: NodeRuntimeConfig) -> Result<NodeRuntimeHandle> {
+        Self::start_with_producer(config, ProducerNodeConfig::default()).await
+    }
+
+    /// Bootstraps state from `config.snapshot`, loads optional block-producer & active Savanna
+    /// finalizer BLS12-381 keys (`SB-04` durable `safety.dat`), starts the single-writer chain
+    /// thread, binds P2P/HTTP/SHiP servers, and launches outbound bidirectional P2P peers and
+    /// scheduled block production.
+    pub async fn start_with_producer(
+        config: NodeRuntimeConfig,
+        producer_cfg: ProducerNodeConfig,
+    ) -> Result<NodeRuntimeHandle> {
         config
             .spec
             .validate()
@@ -879,10 +1256,32 @@ impl NodeRuntime {
         let blocks_dir = config.data_dir.join("blocks");
         let fork_db_path = config.data_dir.join("fork_db.dat");
         let allow_snapshot_api = config.enable_admin_snapshot_api;
+        let allow_producer_api = producer_cfg.enable_producer_api;
         let default_snapshot_dir = config
             .snapshot_dir
             .clone()
             .unwrap_or_else(|| config.data_dir.join("snapshots"));
+
+        // Parse local signature providers & optional key file (verifying derived public keys).
+        let mut key_store = LocalKeyStore::new();
+        for spec_str in &producer_cfg.signature_providers {
+            key_store
+                .add_signature_provider(spec_str)
+                .map_err(|e| anyhow!("invalid --signature-provider specification: {e}"))?;
+        }
+        if let Some(key_file) = &producer_cfg.signature_provider_file {
+            let contents = fs::read_to_string(key_file).with_context(|| {
+                format!(
+                    "failed reading signature provider file {}",
+                    key_file.display()
+                )
+            })?;
+            let entries = parse_signature_provider_lines(&contents)
+                .map_err(|e| anyhow!("invalid signature provider file entry: {e}"))?;
+            for entry in entries {
+                key_store.insert_provider_entry(entry);
+            }
+        }
 
         let (snapshot_path, _tmp_snap_guard) = resolve_runtime_snapshot(
             &config.snapshot,
@@ -894,20 +1293,27 @@ impl NodeRuntime {
 
         let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<WriterStartupState>>();
+        let p2p_slot: Arc<RwLock<Option<P2pServerHandle>>> = Arc::new(RwLock::new(None));
+        let gossip = GossipHub::new(Arc::clone(&p2p_slot), config.max_frame_bytes);
 
         let writer_cfg = config.clone();
+        let writer_prod_cfg = producer_cfg.clone();
         let snap_for_thread = snapshot_path.clone();
         let snap_dir_for_thread = default_snapshot_dir.clone();
+        let writer_gossip = gossip.clone();
 
         let writer_thread = std::thread::Builder::new()
             .name("antelope-chain-writer".to_owned())
             .spawn(move || {
                 run_writer_thread(
                     writer_cfg,
+                    writer_prod_cfg,
+                    key_store,
                     snap_for_thread,
                     blocks_dir,
                     fork_db_path,
                     snap_dir_for_thread,
+                    writer_gossip,
                     cmd_rx,
                     ready_tx,
                 );
@@ -945,7 +1351,6 @@ impl NodeRuntime {
         };
 
         // 2. Bind inbound Antelope binary P2P server if requested.
-        let p2p_slot: Arc<RwLock<Option<P2pServerHandle>>> = Arc::new(RwLock::new(None));
         let mut p2p_local_addr: Option<SocketAddr> = None;
         if let Some(listen_addr) = config.p2p_listen {
             let mut p2p_cfg = P2pServerConfig::for_chain(listen_addr, config.chain_id);
@@ -965,7 +1370,7 @@ impl NodeRuntime {
                 *guard = Some(handle);
             }
             let pump_writer = writer_client.clone();
-            let pump_p2p = Arc::clone(&p2p_slot);
+            let pump_gossip = gossip.clone();
             let mut pump_shutdown = shutdown_rx.clone();
             let pump_task = tokio::spawn(async move {
                 loop {
@@ -983,38 +1388,45 @@ impl NodeRuntime {
                     };
                     match event {
                         InboundP2pEvent::SignedBlock {
+                            peer_addr,
                             raw_signed_block,
-                            block,
                             ..
                         } => {
-                            let head_num = pump_writer.provider.head_info().head_block_num;
-                            if block.block_num() == head_num.saturating_add(1) {
-                                let relay = raw_signed_block.clone();
-                                if pump_writer.apply_raw_block(raw_signed_block).await.is_ok()
-                                    && let Ok(guard) = pump_p2p.read()
-                                    && let Some(p2p) = guard.as_ref()
-                                {
-                                    let _ = p2p.broadcast_raw_signed_block(relay);
+                            let relay = raw_signed_block.clone();
+                            if let Ok(res) = pump_writer.apply_raw_block(raw_signed_block).await {
+                                if res.newly_applied {
+                                    pump_gossip.broadcast_raw_signed_block_except(
+                                        relay,
+                                        Some(peer_addr),
+                                        None,
+                                    );
+                                }
+                                for vote in &res.emitted_votes {
+                                    pump_gossip.broadcast_vote(vote);
                                 }
                             }
                         }
-                        InboundP2pEvent::PackedTransaction { raw_payload, .. } => {
+                        InboundP2pEvent::PackedTransaction {
+                            peer_addr,
+                            raw_payload,
+                        } => {
                             if let Ok(packed) = PackedTransaction::from_fc_bytes(&raw_payload)
-                                && pump_writer
-                                    .push_transaction_async(packed, false)
-                                    .await
-                                    .is_ok()
-                                && let Ok(guard) = pump_p2p.read()
-                                && let Some(p2p) = guard.as_ref()
+                                && let Ok((_, true)) =
+                                    pump_writer.push_transaction_async(packed, false).await
                             {
-                                let _ = p2p.broadcast_packed_transaction(raw_payload);
+                                pump_gossip.broadcast_packed_transaction_except(
+                                    raw_payload,
+                                    Some(peer_addr),
+                                    None,
+                                );
                             }
                         }
-                        InboundP2pEvent::Vote { vote, .. } => {
-                            if let Ok(guard) = pump_p2p.read()
-                                && let Some(p2p) = guard.as_ref()
+                        InboundP2pEvent::Vote { peer_addr, vote } => {
+                            // Verify BLS12-381 signature & finalizer policy strictly BEFORE relay.
+                            if let Ok(ForkVoteOutcome::Accepted { .. }) =
+                                pump_writer.ingest_vote((*vote).clone()).await
                             {
-                                let _ = p2p.broadcast_vote(&vote);
+                                pump_gossip.broadcast_vote_except(&vote, Some(peer_addr), None);
                             }
                         }
                     }
@@ -1028,15 +1440,16 @@ impl NodeRuntime {
         let (http_handle, http_local_addr) = if let Some(listen_addr) = config.http_listen {
             let mut http_cfg = HttpApiConfig::new(listen_addr);
             http_cfg.enable_admin_snapshot_api = allow_snapshot_api;
-            // Allow enough request budget for atomic snapshot creation when enabled.
+            http_cfg.enable_producer_api = allow_producer_api;
             if allow_snapshot_api {
                 http_cfg.request_timeout = config.io_timeout.max(Duration::from_secs(10));
             }
             let api_service: Arc<dyn ChainApiService> = Arc::new(RuntimeChainApiService {
                 timing: config.spec.timing,
                 writer: writer_client.clone(),
-                p2p_broadcaster: Some(Arc::clone(&p2p_slot)),
+                gossip: gossip.clone(),
                 allow_snapshot_api,
+                allow_producer_api,
             });
             let handle = HttpApiServer::bind(http_cfg, api_service)
                 .await
@@ -1047,11 +1460,11 @@ impl NodeRuntime {
             (None, None)
         };
 
-        // 4. Spawn outbound P2P sync tasks for each configured peer.
+        // 4. Spawn bidirectional outbound P2P sync + gossip tasks for each configured peer.
         for peer_addr in &config.p2p_peers {
             let peer = peer_addr.clone();
             let sync_writer = writer_client.clone();
-            let sync_p2p = Arc::clone(&p2p_slot);
+            let sync_gossip = gossip.clone();
             let sync_chain_id = config.chain_id;
             let sync_timeout = config.io_timeout;
             let sync_max_frame = config.max_frame_bytes;
@@ -1065,7 +1478,7 @@ impl NodeRuntime {
                     sync_max_frame,
                     sync_batch,
                     sync_writer,
-                    sync_p2p,
+                    sync_gossip,
                     sync_shutdown,
                 )
                 .await;
@@ -1073,8 +1486,39 @@ impl NodeRuntime {
             background_tasks.push(task);
         }
 
+        // 5. Spawn scheduled wall-clock Savanna block production loop when producers configured.
+        if !producer_cfg.producer_names.is_empty() && producer_cfg.enable_production_loop {
+            let prod_writer = writer_client.clone();
+            let prod_gossip = gossip.clone();
+            let prod_timing = config.spec.timing;
+            let mut prod_shutdown = shutdown_rx.clone();
+            let tick_ms = (prod_timing.block_interval_ms / 4).clamp(25, 100);
+            let prod_task = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        changed = prod_shutdown.changed() => {
+                            if changed.is_err() || *prod_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            if let Ok(Some((produced, votes))) = prod_writer.produce_block(None).await {
+                                prod_gossip.broadcast_raw_signed_block(produced.raw_signed_block);
+                                for vote in &votes {
+                                    prod_gossip.broadcast_vote(vote);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            background_tasks.push(prod_task);
+        }
+
         println!(
-            "antelope-node run: READY network={} head={} lib={} lib_id={} p2p={:?} http={:?} ship={:?}",
+            "antelope-node run: READY network={} head={} lib={} lib_id={} p2p={:?} http={:?} ship={:?} producers={}",
             config.spec.network.name,
             startup.initial_head.block_num,
             startup.initial_head.last_irreversible_block_num,
@@ -1082,10 +1526,12 @@ impl NodeRuntime {
             p2p_local_addr,
             http_local_addr,
             ship_local_addr,
+            producer_cfg.producer_names.len(),
         );
 
         Ok(NodeRuntimeHandle {
             writer: writer_client,
+            gossip,
             p2p_slot,
             p2p_local_addr,
             http_handle,
@@ -1100,12 +1546,16 @@ impl NodeRuntime {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_writer_thread(
     config: NodeRuntimeConfig,
+    producer_cfg: ProducerNodeConfig,
+    key_store: LocalKeyStore,
     snapshot_path: PathBuf,
     blocks_dir: PathBuf,
     fork_db_path: PathBuf,
     snapshot_dir: PathBuf,
+    gossip: GossipHub,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
 ) {
@@ -1114,10 +1564,13 @@ fn run_writer_thread(
             let state = ChainState::new_in_memory(ReversibleLimits::default());
             run_writer_loop(
                 config,
+                producer_cfg,
+                key_store,
                 snapshot_path,
                 blocks_dir,
                 fork_db_path,
                 snapshot_dir,
+                gossip,
                 state,
                 cmd_rx,
                 ready_tx,
@@ -1135,10 +1588,13 @@ fn run_writer_thread(
             ) {
                 Ok(state) => run_writer_loop(
                     config,
+                    producer_cfg,
+                    key_store,
                     snapshot_path,
                     blocks_dir,
                     fork_db_path,
                     snapshot_dir,
+                    gossip,
                     state,
                     cmd_rx,
                     ready_tx,
@@ -1163,10 +1619,13 @@ fn run_writer_thread(
             ) {
                 Ok(state) => run_writer_loop(
                     config,
+                    producer_cfg,
+                    key_store,
                     snapshot_path,
                     blocks_dir,
                     fork_db_path,
                     snapshot_dir,
+                    gossip,
                     state,
                     cmd_rx,
                     ready_tx,
@@ -1182,18 +1641,41 @@ fn run_writer_thread(
     }
 }
 
+struct WriterContext<B: FinalizedBackend> {
+    ctrl: SavannaChainController<B>,
+    fork_db: ForkDbStore,
+    fork_tree: SavannaForkTree,
+    mempool: PendingTrxPool,
+    finalizer_pool: Option<FinalizerVoterPool<FileSafetyStore>>,
+    key_store: LocalKeyStore,
+    producer_names: HashSet<Name>,
+    runtime_options: ProducerRuntimeOptions,
+    paused: bool,
+    scheduled_features: Vec<Checksum256>,
+    timing: TimingSpec,
+    provider: Arc<RuntimeBlockProvider>,
+    gossip: GossipHub,
+    ship_archive: Option<ShipArchive>,
+    snapshot_dir: PathBuf,
+    snapshot_interval_blocks: Option<u64>,
+    applied_since_boot: u64,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_writer_loop<B: FinalizedBackend + Send>(
     config: NodeRuntimeConfig,
+    producer_cfg: ProducerNodeConfig,
+    key_store: LocalKeyStore,
     snapshot_path: PathBuf,
     blocks_dir: PathBuf,
     fork_db_path: PathBuf,
     snapshot_dir: PathBuf,
+    gossip: GossipHub,
     mut state: ChainState<B>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
 ) {
-    let init_res = (|| -> Result<(SavannaChainController<B>, ForkDbStore, WriterStartupState)> {
+    let init_res = (|| -> Result<(WriterContext<B>, WriterStartupState)> {
         let _summary = state
             .load_from_v8_snapshot(SnapshotInput::Path(&snapshot_path))
             .with_context(|| {
@@ -1226,6 +1708,32 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             .with_context(|| format!("failed opening BlockLog at {}", blocks_dir.display()))?;
         let fork_db = ForkDbStore::open(&fork_db_path)
             .with_context(|| format!("failed opening ForkDbStore at {}", fork_db_path.display()))?;
+        let fork_tree = SavannaForkTree::new_from_root(
+            ctrl.header_state().clone(),
+            ctrl.valid_state().clone(),
+        )?;
+
+        let finalizer_pool = if key_store.finalizer_key_count() > 0 {
+            let safety_path = producer_cfg
+                .safety_file
+                .clone()
+                .unwrap_or_else(|| config.data_dir.join("safety.dat"));
+            let mut bls_keys = Vec::with_capacity(key_store.finalizer_key_count());
+            for (_, sk_bytes) in key_store.finalizer_bls_keys() {
+                bls_keys.push(
+                    BlsSecretKey::from_bytes(*sk_bytes)
+                        .map_err(|e| anyhow!("invalid BLS finalizer secret key: {e}"))?,
+                );
+            }
+            Some(FinalizerVoterPool::open_file_backed(
+                &safety_path,
+                producer_cfg.allow_non_durable_safety_store,
+                ctrl.header_state(),
+                bls_keys,
+            )?)
+        } else {
+            None
+        };
 
         let initial_head = ctrl.head();
         let initial_lib_num = initial_head.last_irreversible_block_num;
@@ -1273,19 +1781,39 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             archive
         });
 
-        Ok((
+        let producer_names: HashSet<Name> = producer_cfg.producer_names.into_iter().collect();
+        let ctx = WriterContext {
             ctrl,
             fork_db,
-            WriterStartupState {
-                provider,
-                ship_archive,
-                initial_head,
-                initial_lib_id,
-            },
-        ))
+            fork_tree,
+            mempool: PendingTrxPool::new(
+                producer_cfg.max_mempool_trxs,
+                producer_cfg.max_mempool_bytes,
+            ),
+            finalizer_pool,
+            key_store,
+            producer_names,
+            runtime_options: producer_cfg.runtime_options,
+            paused: producer_cfg.start_paused,
+            scheduled_features: Vec::new(),
+            timing: config.spec.timing,
+            provider: Arc::clone(&provider),
+            gossip,
+            ship_archive: ship_archive.clone(),
+            snapshot_dir,
+            snapshot_interval_blocks: config.snapshot_interval_blocks,
+            applied_since_boot: 0,
+        };
+        let startup = WriterStartupState {
+            provider,
+            ship_archive,
+            initial_head,
+            initial_lib_id,
+        };
+        Ok((ctx, startup))
     })();
 
-    let (mut ctrl, mut fork_db, startup) = match init_res {
+    let (mut ctx, startup) = match init_res {
         Ok(tuple) => tuple,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
@@ -1293,67 +1821,91 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         }
     };
 
-    let provider = Arc::clone(&startup.provider);
-    let ship_archive = startup.ship_archive.clone();
     if ready_tx.send(Ok(startup)).is_err() {
         return;
     }
 
-    let mut applied_since_boot: u64 = 0;
-
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WriterCommand::Shutdown => {
-                let _ = fork_db.persist();
-                let _ = ctrl.state().backend().sync();
+                let _ = ctx.fork_db.persist();
+                let _ = ctx.ctrl.state().backend().sync();
                 break;
             }
             WriterCommand::HeadState { reply } => {
-                let _ = reply.send(ctrl.head());
+                let _ = reply.send(ctx.ctrl.head());
+            }
+            WriterCommand::MempoolLen { reply } => {
+                let _ = reply.send(ctx.mempool.len());
+            }
+            WriterCommand::ProducerPauseSync { reply } => {
+                ctx.paused = true;
+                let _ = reply.send(());
+            }
+            WriterCommand::ProducerResumeSync { reply } => {
+                ctx.paused = false;
+                let _ = reply.send(());
+            }
+            WriterCommand::ProducerPausedSync { reply } => {
+                let _ = reply.send(ctx.paused);
+            }
+            WriterCommand::ProducerGetOptionsSync { reply } => {
+                let _ = reply.send(ctx.runtime_options.clone());
+            }
+            WriterCommand::ProducerUpdateOptionsSync { update, reply } => {
+                let _ = reply.send(ctx.runtime_options.apply_update(&update));
+            }
+            WriterCommand::ProducerScheduleFeaturesSync { digests, reply } => {
+                // Spring `producer_plugin.cpp:1875-1890`: validate digests & reject
+                // `preactivation_required` features before replacing the scheduled list.
+                let res = ctx.ctrl.validate_protocol_features_to_schedule(&digests);
+                if res.is_ok() {
+                    ctx.scheduled_features = digests;
+                }
+                let _ = reply.send(res);
+            }
+            WriterCommand::IngestVote { vote, reply } => {
+                let fin_vote = wire_vote_to_finality(&vote);
+                let _ = reply.send(ctx.fork_tree.ingest_vote(&fin_vote));
             }
             WriterCommand::ApplyRawBlock {
                 raw_signed_block,
                 reply,
             } => {
-                let res = apply_block_in_writer(
-                    &mut ctrl,
-                    &mut fork_db,
-                    &provider,
-                    ship_archive.as_ref(),
-                    &snapshot_dir,
-                    config.snapshot_interval_blocks,
-                    &mut applied_since_boot,
-                    raw_signed_block,
-                );
+                let res = apply_block_in_writer(&mut ctx, raw_signed_block);
+                let _ = reply.send(res);
+            }
+            WriterCommand::ProduceBlock { slot, reply } => {
+                let res = produce_block_in_writer(&mut ctx, slot);
                 let _ = reply.send(res);
             }
             WriterCommand::ExportSnapshotAsync { output_path, reply } => {
-                let res = perform_snapshot_export(&mut ctrl, &snapshot_dir, output_path)
+                let res = perform_snapshot_export(&mut ctx.ctrl, &ctx.snapshot_dir, output_path)
                     .map(|(summary, _)| summary);
                 let _ = reply.send(res);
             }
             WriterCommand::ExportSnapshotSync { output_path, reply } => {
-                let res = perform_snapshot_export(&mut ctrl, &snapshot_dir, output_path);
+                let res = perform_snapshot_export(&mut ctx.ctrl, &ctx.snapshot_dir, output_path);
                 let _ = reply.send(res);
             }
             WriterCommand::ChainInfoSync { reply } => {
-                let earliest = provider.earliest_available_block_num();
-                let _ = reply.send(ctrl.chain_info_snapshot(earliest));
+                let earliest = ctx.provider.earliest_available_block_num();
+                let _ = reply.send(ctx.ctrl.chain_info_snapshot(earliest));
             }
             WriterCommand::GetAccountSync { account, reply } => {
-                let _ = reply.send(ctrl.get_account_info(account));
+                let _ = reply.send(ctx.ctrl.get_account_info(account));
             }
             WriterCommand::GetAbiSync { account, reply } => {
-                let _ = reply.send(ctrl.get_abi_bytes(account));
+                let _ = reply.send(ctx.ctrl.get_abi_bytes(account));
             }
             WriterCommand::GetCodeHashSync { account, reply } => {
-                let _ = reply.send(ctrl.get_code_hash(account));
+                let _ = reply.send(ctx.ctrl.get_code_hash(account));
             }
             WriterCommand::GetRawCodeAndAbiSync { account, reply } => {
-                let _ = reply.send(ctrl.get_raw_code_and_abi(account));
+                let _ = reply.send(ctx.ctrl.get_raw_code_and_abi(account));
             }
             WriterCommand::GetTableRowsSync { req, reply } => {
-                let _ = reply.send(ctrl.get_table_rows_raw(&req));
+                let _ = reply.send(ctx.ctrl.get_table_rows_raw(&req));
             }
             WriterCommand::GetCurrencyBalanceSync {
                 code,
@@ -1361,42 +1913,91 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 symbol_filter,
                 reply,
             } => {
-                let _ =
-                    reply.send(ctrl.get_currency_balance(code, account, symbol_filter.as_deref()));
+                let _ = reply.send(ctx.ctrl.get_currency_balance(
+                    code,
+                    account,
+                    symbol_filter.as_deref(),
+                ));
             }
             WriterCommand::GetCurrencyStatsSync {
                 code,
                 symbol,
                 reply,
             } => {
-                let _ = reply.send(ctrl.get_currency_stats(code, &symbol));
+                let _ = reply.send(ctx.ctrl.get_currency_stats(code, &symbol));
             }
             WriterCommand::GetProducersSync { req, reply } => {
-                let _ = reply.send(ctrl.get_producers_raw(&req));
+                let _ = reply.send(ctx.ctrl.get_producers_raw(&req));
             }
             WriterCommand::GetRequiredKeysSync {
                 trx,
                 available_keys,
                 reply,
             } => {
-                let _ = reply.send(ctrl.get_required_keys(&trx, &available_keys));
+                let _ = reply.send(ctx.ctrl.get_required_keys(&trx, &available_keys));
             }
             WriterCommand::PushTransactionAsync {
                 packed_trx,
                 read_only,
                 reply,
             } => {
-                let _ = reply.send(ctrl.push_transaction_speculative(&packed_trx, read_only));
+                let _ = reply.send(handle_push_trx_in_writer(&mut ctx, packed_trx, read_only));
             }
             WriterCommand::PushTransactionSync {
                 packed_trx,
                 read_only,
                 reply,
             } => {
-                let _ = reply.send(ctrl.push_transaction_speculative(&packed_trx, read_only));
+                let _ = reply.send(handle_push_trx_in_writer(&mut ctx, packed_trx, read_only));
             }
         }
     }
+}
+
+fn handle_push_trx_in_writer<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    packed_trx: PackedTransaction,
+    read_only: bool,
+) -> Result<(TransactionTrace, bool), ChainError> {
+    // Cheap pre-execution deduplication against mempool & recently included txs so P2P/HTTP
+    // duplicate floods never burn single-writer ECDSA + WASM CPU.
+    if !read_only {
+        let head_bn = ctx.ctrl.head().block_num;
+        let trx = packed_trx
+            .unpack_transaction()
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num: head_bn,
+                reason: format!("failed unpacking packed_transaction: {e}"),
+            })?;
+        let trx_id = trx.id().map_err(|e| ChainError::ValidationFailed {
+            block_num: head_bn,
+            reason: format!("failed computing transaction id: {e}"),
+        })?;
+        if ctx.mempool.contains_or_recent(&trx_id) {
+            return Err(ChainError::ValidationFailed {
+                block_num: head_bn,
+                reason: format!("duplicate transaction {trx_id}"),
+            });
+        }
+    }
+    let trace = ctx
+        .ctrl
+        .push_transaction_speculative(&packed_trx, read_only)?;
+    let newly_queued = if read_only {
+        false
+    } else {
+        let head_slot_sec = (ctx
+            .timing
+            .slot_to_timestamp_us(ctx.ctrl.head().slot)
+            .unwrap_or(0)
+            / 1_000_000) as u32;
+        match ctx.mempool.insert(packed_trx, head_slot_sec) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(_) => false,
+        }
+    };
+    Ok((trace, newly_queued))
 }
 
 fn perform_snapshot_export<B: FinalizedBackend>(
@@ -1426,67 +2027,86 @@ fn perform_snapshot_export<B: FinalizedBackend>(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_block_in_writer<B: FinalizedBackend>(
-    ctrl: &mut SavannaChainController<B>,
-    fork_db: &mut ForkDbStore,
-    provider: &RuntimeBlockProvider,
-    ship_archive: Option<&ShipArchive>,
-    snapshot_dir: &Path,
-    snapshot_interval_blocks: Option<u64>,
-    applied_since_boot: &mut u64,
+fn record_canonical_block_side_effects<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    detailed: &DetailedBlockOutcome,
+    header_state: &SavannaBlockHeaderState,
+    valid_state: &SavannaValidState,
+    prev_id: Checksum256,
     raw_signed_block: Vec<u8>,
-) -> Result<BlockApplyOutcome> {
-    let prev_id = SignedBlock::from_fc_bytes(&raw_signed_block)
-        .ok()
-        .map(|sb| sb.signed_header.header.previous);
-
-    let detailed = ctrl
-        .apply_block_detailed(&raw_signed_block)
-        .with_context(|| {
-            format!(
-                "consensus validation failed after head #{}",
-                ctrl.head().block_num
-            )
-        })?;
-
-    let head = ctrl.head();
+    received_qc: Option<&antelope_primitives::Qc>,
+) -> Result<Vec<WireVoteMessage>> {
     let block_num = detailed.outcome.block_num;
     let block_id = detailed.outcome.block_id;
-    let lib_num = head.last_irreversible_block_num;
-    let lib_id = ctrl
-        .header_state()
+    let lib_num = header_state.last_final_block_num();
+    let lib_id = header_state
         .core()
         .get_block_reference(lib_num)
         .map_or(block_id, |r| r.block_id);
 
-    // 1. Update reversible ForkDbStore and flush contiguous finalized blocks into BlockLog.
-    let _ = fork_db.insert(ForkDbEntry {
+    // Prune any scheduled protocol feature activations that were already activated by this block
+    // (including when activated by another producer) so local block production never stalls.
+    if !ctx.scheduled_features.is_empty() {
+        let activated = header_state.activated_protocol_features();
+        ctx.scheduled_features.retain(|d| !activated.contains(d));
+    }
+
+    // 1. Update multi-branch SavannaForkTree & drain any early-arriving BLS12-381 votes.
+    let drained_votes = ctx.fork_tree.record_applied_block(
+        header_state.clone(),
+        valid_state.clone(),
+        raw_signed_block.clone(),
+        received_qc,
+    )?;
+
+    // 2. Mark included transaction IDs in the mempool.
+    let included_ids: Vec<Checksum256> = detailed.transaction_traces.iter().map(|t| t.id).collect();
+    if !included_ids.is_empty() {
+        ctx.mempool.mark_included(&included_ids);
+    }
+
+    // 3. Update reversible ForkDbStore and flush contiguous canonical finalized blocks into BlockLog.
+    let _ = ctx.fork_db.insert(ForkDbEntry {
         block_num,
         block_id,
-        previous_id: prev_id.unwrap_or(Checksum256::ZERO),
+        previous_id: prev_id,
         raw_signed_block: raw_signed_block.clone(),
     });
-    let mut next_log_num = provider.block_log_last_num();
-    let mut ready_finalized: Vec<(u32, Checksum256, Vec<u8>)> = fork_db
-        .entries()
-        .filter(|e| e.block_num <= lib_num)
-        .map(|e| (e.block_num, e.block_id, e.raw_signed_block.clone()))
-        .collect();
-    ready_finalized.sort_by_key(|(n, _, _)| *n);
+    let mut next_log_num = ctx.provider.block_log_last_num();
+    // Walk strictly backwards along canonical ancestry (`block_id -> previous_id -> ...`) so an
+    // abandoned fork block can NEVER be flushed into immutable `BlockLog`.
+    let mut ready_finalized: Vec<(u32, Checksum256, Vec<u8>)> = Vec::new();
+    let mut walk_id = block_id;
+    while let Some(entry) = ctx.fork_db.get_by_id(&walk_id) {
+        if next_log_num > 0 && entry.block_num <= next_log_num {
+            break;
+        }
+        if entry.block_num <= lib_num {
+            ready_finalized.push((
+                entry.block_num,
+                entry.block_id,
+                entry.raw_signed_block.clone(),
+            ));
+        }
+        if entry.previous_id == walk_id {
+            break;
+        }
+        walk_id = entry.previous_id;
+    }
+    ready_finalized.reverse();
     for (num, id, bytes) in ready_finalized {
         if next_log_num == 0 || num == next_log_num.saturating_add(1) {
-            let _ = provider.append_finalized_to_log(num, id, &bytes);
+            let _ = ctx.provider.append_finalized_to_log(num, id, &bytes);
             next_log_num = num;
         }
     }
-    let pruned = fork_db.prune_irreversible(lib_num);
+    let pruned = ctx.fork_db.prune_irreversible(lib_num);
     if pruned > 0 {
-        let _ = fork_db.persist();
+        let _ = ctx.fork_db.persist();
     }
 
-    // 2. Publish block to lock-minimal P2P/HTTP BlockProvider cache.
-    provider.record_applied_block(
+    // 4. Publish block to lock-minimal P2P/HTTP BlockProvider cache.
+    ctx.provider.record_applied_block(
         block_num,
         block_id,
         raw_signed_block.clone(),
@@ -1498,8 +2118,8 @@ fn apply_block_in_writer<B: FinalizedBackend>(
         },
     );
 
-    // 3. Publish exact Spring SHiP v1 block, traces, 19-table LIFO deltas, and Savanna finality_data.
-    if let Some(archive) = ship_archive {
+    // 5. Publish exact Spring SHiP v1 block, traces, 19-table LIFO deltas, and Savanna finality_data.
+    if let Some(archive) = ctx.ship_archive.as_ref() {
         let traces_bytes = pack_ship_traces(
             detailed.onblock_trace.as_ref(),
             &detailed.transaction_traces,
@@ -1512,7 +2132,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
             ShipBlockRecord {
                 block_num,
                 block_id,
-                prev_block_id: prev_id,
+                prev_block_id: Some(prev_id),
                 raw_block: Some(raw_signed_block),
                 traces: traces_bytes,
                 deltas: deltas_bytes,
@@ -1529,19 +2149,494 @@ fn apply_block_in_writer<B: FinalizedBackend>(
         );
     }
 
-    // 4. Optional periodic atomic Spring v8 snapshot export.
-    *applied_since_boot = applied_since_boot.saturating_add(1);
-    if let Some(interval) = snapshot_interval_blocks
+    // 6. Active Savanna finalizer voting (`SB-04` persist-before-vote + local QC aggregation).
+    let mut emitted_votes: Vec<WireVoteMessage> =
+        drained_votes.iter().map(finality_vote_to_wire).collect();
+    if let Some(pool) = ctx.finalizer_pool.as_mut() {
+        let qc_target_hs = received_qc.and_then(|qc| {
+            ctx.fork_tree
+                .find_ancestor_by_num(&block_id, qc.block_num)
+                .cloned()
+        });
+        let local_votes = pool
+            .on_block_accepted(header_state, received_qc, qc_target_hs.as_ref())
+            .context("Savanna finalizer vote evaluation/persistence failed")?;
+        for v in local_votes {
+            let _ = ctx.fork_tree.ingest_vote(&v);
+            emitted_votes.push(finality_vote_to_wire(&v));
+        }
+    }
+
+    // 7. Prune reversible fork tree below new LIB.
+    let _ = ctx.fork_tree.prune_irreversible(lib_num);
+
+    // 8. Optional periodic atomic Spring v8 snapshot export (only when `ctx.ctrl` is at `block_id`).
+    ctx.applied_since_boot = ctx.applied_since_boot.saturating_add(1);
+    if let Some(interval) = ctx.snapshot_interval_blocks
         && interval > 0
-        && applied_since_boot.is_multiple_of(interval)
+        && ctx.applied_since_boot.is_multiple_of(interval)
+        && ctx.ctrl.head().block_id == block_id
     {
         let id_hex = block_id.to_string();
         let short = &id_hex[..id_hex.len().min(12)];
-        let snap_path = snapshot_dir.join(format!("snapshot-h{block_num}-{short}.bin"));
-        let _ = export_snapshot_v8_atomic(ctrl, &snap_path);
+        let snap_path = ctx
+            .snapshot_dir
+            .join(format!("snapshot-h{block_num}-{short}.bin"));
+        let _ = export_snapshot_v8_atomic(&mut ctx.ctrl, &snap_path);
     }
 
-    Ok(detailed.outcome)
+    Ok(emitted_votes)
+}
+
+fn apply_block_in_writer<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    raw_signed_block: Vec<u8>,
+) -> Result<WriterBlockApplyResult> {
+    let parsed = SignedBlock::from_fc_bytes(&raw_signed_block)
+        .map_err(|e| anyhow!("failed decoding SignedBlock: {e}"))?;
+    let block_id = parsed
+        .signed_header
+        .header
+        .block_id()
+        .map_err(|e| anyhow!("failed computing block_id: {e}"))?;
+    let prev_id = parsed.signed_header.header.previous;
+    let received_qc = extract_qc_from_signed_block(&parsed);
+
+    if ctx.fork_tree.contains(&block_id) {
+        let head = ctx.ctrl.head();
+        return Ok(WriterBlockApplyResult {
+            outcome: BlockApplyOutcome {
+                block_num: head.block_num,
+                block_id: head.block_id,
+                slot: head.slot,
+                action_mroot: Checksum256::ZERO,
+                finality_mroot_claim: None,
+                last_irreversible_block_num: head.last_irreversible_block_num,
+                transactions_applied: 0,
+                actions_executed: 0,
+                reversible_depth: ctx.ctrl.reversible_history_len() as u32,
+            },
+            newly_applied: false,
+            emitted_votes: Vec::new(),
+        });
+    }
+
+    // Fast path: direct linear extension of current canonical head.
+    if prev_id == ctx.ctrl.head().block_id {
+        let detailed = ctx
+            .ctrl
+            .apply_block_detailed(&raw_signed_block)
+            .with_context(|| {
+                format!(
+                    "consensus validation failed after head #{}",
+                    ctx.ctrl.head().block_num
+                )
+            })?;
+        let hs_snap = ctx.ctrl.header_state().clone();
+        let valid_snap = ctx.ctrl.valid_state().clone();
+        let emitted_votes = record_canonical_block_side_effects(
+            ctx,
+            &detailed,
+            &hs_snap,
+            &valid_snap,
+            prev_id,
+            raw_signed_block,
+            received_qc.as_ref(),
+        )?;
+        return Ok(WriterBlockApplyResult {
+            outcome: detailed.outcome,
+            newly_applied: true,
+            emitted_votes,
+        });
+    }
+
+    // Multi-branch path: validate off-head Savanna block and switch forks if superior & not SB-05 locked.
+    if !ctx.fork_tree.contains(&prev_id) {
+        bail!(
+            "unlinkable block #{} ({block_id}): previous {prev_id} not in fork tree (head=#{})",
+            parsed.block_num(),
+            ctx.ctrl.head().block_num
+        );
+    }
+
+    let ctrl_ref = &ctx.ctrl;
+    let (branch_outcome, drained) = ctx.fork_tree.insert_fork_candidate_checked(
+        raw_signed_block,
+        &ctx.timing,
+        |parent_slot, cur_activated, new_features| {
+            ctrl_ref.validate_header_activations_at(parent_slot, cur_activated, new_features)
+        },
+    )?;
+    let mut emitted_votes: Vec<WireVoteMessage> =
+        drained.iter().map(finality_vote_to_wire).collect();
+
+    match branch_outcome {
+        BranchInsertOutcome::Duplicate => {
+            let head = ctx.ctrl.head();
+            Ok(WriterBlockApplyResult {
+                outcome: BlockApplyOutcome {
+                    block_num: head.block_num,
+                    block_id: head.block_id,
+                    slot: head.slot,
+                    action_mroot: Checksum256::ZERO,
+                    finality_mroot_claim: None,
+                    last_irreversible_block_num: head.last_irreversible_block_num,
+                    transactions_applied: 0,
+                    actions_executed: 0,
+                    reversible_depth: ctx.ctrl.reversible_history_len() as u32,
+                },
+                newly_applied: false,
+                emitted_votes,
+            })
+        }
+        BranchInsertOutcome::AddedNonHead {
+            locked_out_by_sb05, ..
+        } => {
+            // Spring `controller.cpp:4318-4324`: fast-forward FSI from verified strong QCs even on
+            // accepted non-head blocks before our first local vote after startup.
+            if let (Some(qc), Some(pool)) = (received_qc.as_ref(), ctx.finalizer_pool.as_mut())
+                && qc.is_strong()
+                && let Some(target_hs) = ctx.fork_tree.find_ancestor_by_num(&block_id, qc.block_num)
+            {
+                let _ = pool.maybe_update_fsi_from_block_qc(qc, target_hs)?;
+            }
+            let head = ctx.ctrl.head();
+            Ok(WriterBlockApplyResult {
+                outcome: BlockApplyOutcome {
+                    block_num: head.block_num,
+                    block_id: head.block_id,
+                    slot: head.slot,
+                    action_mroot: Checksum256::ZERO,
+                    finality_mroot_claim: None,
+                    last_irreversible_block_num: head.last_irreversible_block_num,
+                    transactions_applied: 0,
+                    actions_executed: 0,
+                    reversible_depth: ctx.ctrl.reversible_history_len() as u32,
+                },
+                // Never relay blocks locked out by SB-05; non-locked-out candidates already passed
+                // body integrity (`transaction_mroot`), header/producer/QC & feature validation.
+                newly_applied: !locked_out_by_sb05,
+                emitted_votes,
+            })
+        }
+        BranchInsertOutcome::SwitchRequired {
+            pop_count,
+            apply_branch,
+            ..
+        } => {
+            // Pre-flight check BEFORE mutating `ctx.ctrl` so a missing raw block or irreversible
+            // boundary can NEVER leave `ctrl` partially popped.
+            if pop_count > ctx.ctrl.reversible_history_len() {
+                ctx.fork_tree.remove_branch(&block_id);
+                bail!(
+                    "cannot pop {pop_count} blocks (only {} reversible blocks available)",
+                    ctx.ctrl.reversible_history_len()
+                );
+            }
+            let old_head_id = ctx.ctrl.head().block_id;
+            let pre_switch_lib = ctx.ctrl.head().last_irreversible_block_num;
+            let mut saved_old_branch: Vec<Vec<u8>> = Vec::with_capacity(pop_count);
+            let mut saved_old_ids: Vec<Checksum256> = Vec::with_capacity(pop_count);
+            {
+                let mut cur_id = old_head_id;
+                for _ in 0..pop_count {
+                    let raw = ctx.provider.get_raw_block_by_id(&cur_id).ok_or_else(|| {
+                        anyhow!(
+                            "missing raw bytes for canonical block {cur_id} required for atomic fork switch"
+                        )
+                    })?;
+                    let parsed_old = SignedBlock::from_fc_bytes(&raw).map_err(|e| {
+                        anyhow!("decode canonical block {cur_id} for rollback: {e}")
+                    })?;
+                    saved_old_ids.push(cur_id);
+                    cur_id = parsed_old.signed_header.header.previous;
+                    saved_old_branch.push(raw);
+                }
+            }
+            saved_old_branch.reverse();
+
+            // Pop the old canonical branch from `ctx.ctrl` (now guaranteed reversible & backed up).
+            let mut popped_actual = 0usize;
+            for _ in 0..pop_count {
+                match ctx.ctrl.pop_head_block() {
+                    Ok(Some(_)) => popped_actual += 1,
+                    Ok(None) | Err(_) => {
+                        // Restore any already-popped blocks so `ctx.ctrl` never stays truncated.
+                        let start_idx = pop_count.saturating_sub(popped_actual);
+                        for old_raw in &saved_old_branch[start_idx..] {
+                            let _ = ctx.ctrl.apply_block_detailed(old_raw);
+                        }
+                        ctx.fork_tree.remove_branch(&block_id);
+                        bail!("failed popping reversible canonical branch during fork switch");
+                    }
+                }
+            }
+
+            // Execute the entire candidate branch strictly in `ctx.ctrl` FIRST, snapshotting each
+            // block's exact `(header_state, valid_state)` so `provider`/`fork_db`/`ship_archive`/
+            // `finalizers` are NEVER mutated on failure and multi-block switches publish exact
+            // per-block state rather than the final tip's state.
+            struct AppliedBranchBlock {
+                detailed: DetailedBlockOutcome,
+                header_state: SavannaBlockHeaderState,
+                valid_state: SavannaValidState,
+                prev_id: Checksum256,
+                raw_signed_block: Vec<u8>,
+                received_qc: Option<antelope_primitives::Qc>,
+            }
+            let mut applied_entries: Vec<AppliedBranchBlock> =
+                Vec::with_capacity(apply_branch.len());
+            let mut failed_branch_block_id: Option<Checksum256> = None;
+            let mut switch_err: Option<anyhow::Error> = None;
+
+            for raw_branch_blk in apply_branch {
+                let b_parsed = match SignedBlock::from_fc_bytes(&raw_branch_blk) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        failed_branch_block_id = Some(block_id);
+                        switch_err = Some(anyhow!("decode switch branch block: {e}"));
+                        break;
+                    }
+                };
+                let b_id = b_parsed.signed_header.header.block_id().unwrap_or(block_id);
+                let b_prev = b_parsed.signed_header.header.previous;
+                let b_qc = extract_qc_from_signed_block(&b_parsed);
+                match ctx.ctrl.apply_block_detailed(&raw_branch_blk) {
+                    Ok(detailed) => {
+                        applied_entries.push(AppliedBranchBlock {
+                            detailed,
+                            header_state: ctx.ctrl.header_state().clone(),
+                            valid_state: ctx.ctrl.valid_state().clone(),
+                            prev_id: b_prev,
+                            raw_signed_block: raw_branch_blk,
+                            received_qc: b_qc,
+                        });
+                    }
+                    Err(e) => {
+                        // Prune the exact failing ancestor (and all descendants), matching
+                        // Spring `controller.cpp:4596` (`fork_db.remove((*ritr)->id())`).
+                        failed_branch_block_id = Some(b_id);
+                        switch_err = Some(anyhow!("fork switch block execution failed: {e}"));
+                        break;
+                    }
+                }
+            }
+
+            if let Some(err) = switch_err {
+                let prune_id = failed_branch_block_id.unwrap_or(block_id);
+                if ctx.ctrl.head().last_irreversible_block_num == pre_switch_lib {
+                    // Clean atomic rollback: no block advanced LIB and no external side effects
+                    // have been published yet.
+                    for _ in 0..applied_entries.len() {
+                        let _ = ctx.ctrl.pop_head_block();
+                    }
+                    for old_raw in &saved_old_branch {
+                        let _ = ctx.ctrl.apply_block_detailed(old_raw);
+                    }
+                    ctx.fork_tree.set_canonical_head_id(old_head_id);
+                    ctx.fork_tree.remove_branch(&prune_id);
+                } else {
+                    // An earlier valid prefix legitimately finalized (advanced LIB), so it cannot
+                    // be popped; remove abandoned old-branch entries from `fork_db`, publish exact
+                    // per-block side effects for that valid prefix, gossip any signed/persisted
+                    // BLS votes immediately so they are never dropped, re-queue abandoned user
+                    // txs, and prune only the failing suffix.
+                    let mut removed_any = false;
+                    for abandoned_id in &saved_old_ids {
+                        removed_any |= ctx.fork_db.remove(abandoned_id);
+                    }
+                    if removed_any {
+                        let _ = ctx.fork_db.persist();
+                    }
+                    for entry in applied_entries {
+                        if let Ok(votes) = record_canonical_block_side_effects(
+                            ctx,
+                            &entry.detailed,
+                            &entry.header_state,
+                            &entry.valid_state,
+                            entry.prev_id,
+                            entry.raw_signed_block,
+                            entry.received_qc.as_ref(),
+                        ) {
+                            emitted_votes.extend(votes);
+                        }
+                    }
+                    for vote in &emitted_votes {
+                        ctx.gossip.broadcast_vote(vote);
+                    }
+                    let head_sec = (ctx
+                        .timing
+                        .slot_to_timestamp_us(ctx.ctrl.head().slot)
+                        .unwrap_or(0)
+                        / 1_000_000) as u32;
+                    for old_raw in &saved_old_branch {
+                        ctx.mempool.reinsert_from_popped_block(old_raw, head_sec);
+                    }
+                    ctx.fork_tree.remove_branch(&prune_id);
+                }
+                return Err(err);
+            }
+
+            // Remove abandoned popped canonical blocks from `fork_db` BEFORE publishing new branch
+            // entries so abandoned fork blocks can never pollute `fork_db` or `BlockLog`.
+            let mut removed_any = false;
+            for abandoned_id in &saved_old_ids {
+                removed_any |= ctx.fork_db.remove(abandoned_id);
+            }
+            if removed_any {
+                let _ = ctx.fork_db.persist();
+            }
+
+            let mut last_outcome: Option<BlockApplyOutcome> = None;
+            for entry in applied_entries {
+                let outcome = entry.detailed.outcome.clone();
+                let votes = record_canonical_block_side_effects(
+                    ctx,
+                    &entry.detailed,
+                    &entry.header_state,
+                    &entry.valid_state,
+                    entry.prev_id,
+                    entry.raw_signed_block,
+                    entry.received_qc.as_ref(),
+                )?;
+                emitted_votes.extend(votes);
+                last_outcome = Some(outcome);
+            }
+
+            // Re-queue user transactions from popped abandoned blocks into the mempool.
+            let head_sec = (ctx
+                .timing
+                .slot_to_timestamp_us(ctx.ctrl.head().slot)
+                .unwrap_or(0)
+                / 1_000_000) as u32;
+            for old_raw in &saved_old_branch {
+                ctx.mempool.reinsert_from_popped_block(old_raw, head_sec);
+            }
+
+            Ok(WriterBlockApplyResult {
+                outcome: last_outcome.expect("non-empty apply_branch produced outcome"),
+                newly_applied: true,
+                emitted_votes,
+            })
+        }
+    }
+}
+
+fn produce_block_in_writer<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    explicit_slot: Option<BlockSlot>,
+) -> Result<Option<(ProducedBlockOutcome, Vec<WireVoteMessage>)>> {
+    if ctx.paused || ctx.producer_names.is_empty() {
+        return Ok(None);
+    }
+
+    let head = ctx.ctrl.head();
+    let target_slot =
+        explicit_slot.unwrap_or_else(|| unix_us_to_slot(current_unix_us(), &ctx.timing));
+    if target_slot <= head.slot {
+        return Ok(None);
+    }
+
+    let scheduled = scheduled_producer_at(ctx.ctrl.header_state(), target_slot, &ctx.timing)
+        .context("failed resolving scheduled producer for target slot")?;
+    if !ctx.producer_names.contains(&scheduled) {
+        return Ok(None);
+    }
+
+    // Honor `max_irreversible_block_age` safeguard in wall-clock production mode.
+    if explicit_slot.is_none() && ctx.runtime_options.max_irreversible_block_age >= 0 {
+        let lib_ts_us = ctx
+            .timing
+            .slot_to_timestamp_us(ctx.ctrl.header_state().core().last_final_block_timestamp())
+            .unwrap_or(0);
+        let age_sec = (current_unix_us().saturating_sub(lib_ts_us)) / 1_000_000;
+        if age_sec > i64::from(ctx.runtime_options.max_irreversible_block_age) {
+            return Ok(None);
+        }
+    }
+
+    let qc = ctx.fork_tree.get_qc_data(&head.block_id)?;
+    let slot_sec = (ctx
+        .timing
+        .slot_to_timestamp_us(target_slot)
+        .unwrap_or_else(|_| i64::from(current_unix_sec()) * 1_000_000)
+        / 1_000_000) as u32;
+    let candidates = ctx.mempool.snapshot_candidates(512, slot_sec);
+
+    let effort_pct = if is_last_block_of_round(target_slot, &ctx.timing) {
+        ctx.runtime_options.last_block_cpu_effort_percent
+    } else {
+        ctx.runtime_options.cpu_effort_percent
+    }
+    .clamp(1, 100);
+    let block_cpu_limit = ctx
+        .ctrl
+        .state()
+        .get_global_property()?
+        .map_or(200_000u64, |g| {
+            u64::from(g.configuration.max_block_cpu_usage)
+        });
+    let max_block_cpu_budget_us = Some((block_cpu_limit * u64::from(effort_pct)) / 100);
+    let max_transaction_time_us = (ctx.runtime_options.max_transaction_time > 0)
+        .then_some((ctx.runtime_options.max_transaction_time as u64).saturating_mul(1_000));
+    let production_deadline = explicit_slot.is_none().then(|| {
+        let budget_ms = (ctx.timing.block_interval_ms * u64::from(effort_pct) / 100).max(50);
+        Instant::now() + Duration::from_millis(budget_ms)
+    });
+
+    // Prune any already-activated digests (e.g., activated by another producer) BEFORE calling
+    // `produce_block` so a peer-activated scheduled feature never stalls local production.
+    if !ctx.scheduled_features.is_empty() {
+        let ctrl_ref = &ctx.ctrl;
+        ctx.scheduled_features
+            .retain(|d| !ctrl_ref.is_feature_digest_activated(d));
+    }
+    let additional_features = ctx.scheduled_features.clone();
+    let prev_id = head.block_id;
+    let produced = ctx.ctrl.produce_block(
+        ProduceBlockRequest {
+            slot: target_slot,
+            expected_producer: Some(scheduled),
+            qc: qc.clone(),
+            candidate_transactions: candidates,
+            additional_protocol_feature_activations: additional_features.clone(),
+            max_block_cpu_budget_us,
+            max_transaction_time_us,
+            production_deadline,
+        },
+        &ctx.key_store,
+        None,
+    )?;
+
+    if !additional_features.is_empty() {
+        let activated = ctx.ctrl.header_state().activated_protocol_features();
+        ctx.scheduled_features.retain(|d| !activated.contains(d));
+    }
+
+    let perm_rejected: Vec<Checksum256> = produced
+        .rejected_transactions
+        .iter()
+        .filter(|r| r.permanent && r.trx_id != Checksum256::ZERO)
+        .map(|r| r.trx_id)
+        .collect();
+    if !perm_rejected.is_empty() {
+        ctx.mempool.evict_permanent(&perm_rejected);
+    }
+
+    let attached_qc = extract_qc_from_signed_block(&produced.signed_block);
+    let hs_snap = ctx.ctrl.header_state().clone();
+    let valid_snap = ctx.ctrl.valid_state().clone();
+    let emitted_votes = record_canonical_block_side_effects(
+        ctx,
+        &produced.detailed,
+        &hs_snap,
+        &valid_snap,
+        prev_id,
+        produced.raw_signed_block.clone(),
+        attached_qc.as_ref(),
+    )?;
+
+    Ok(Some((produced, emitted_votes)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1552,7 +2647,7 @@ async fn run_outbound_p2p_peer(
     max_frame_bytes: usize,
     batch_size: u32,
     writer: WriterClient,
-    p2p_slot: Arc<RwLock<Option<P2pServerHandle>>>,
+    gossip: GossipHub,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut backoff_ms: u64 = 250;
@@ -1567,7 +2662,7 @@ async fn run_outbound_p2p_peer(
             max_frame_bytes,
             batch_size,
             &writer,
-            &p2p_slot,
+            &gossip,
             &mut shutdown_rx,
         )
         .await;
@@ -1587,6 +2682,11 @@ async fn run_outbound_p2p_peer(
     }
 }
 
+enum OutboundControlMsg {
+    SyncRequest { start: u32, end: u32 },
+    TimeReply(TimeMessage),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_outbound_p2p_session(
     peer_addr: &str,
@@ -1595,7 +2695,7 @@ async fn run_outbound_p2p_session(
     max_frame_bytes: usize,
     batch_size: u32,
     writer: &WriterClient,
-    p2p_slot: &Arc<RwLock<Option<P2pServerHandle>>>,
+    gossip: &GossipHub,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let mut client = P2pClient::connect(peer_addr, chain_id, timeout, max_frame_bytes).await?;
@@ -1615,37 +2715,94 @@ async fn run_outbound_p2p_session(
     let mut pending: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     let mut inflight_end: u32 = 0;
 
+    let (mut rx_half, mut tx_half) = client.into_split();
+    let (ctrl_tx, mut ctrl_rx) = tokio_mpsc::channel::<OutboundControlMsg>(64);
+    let (outbound_peer_id, mut gossip_rx) = gossip.subscribe_outbound();
+    let mut tx_shutdown = shutdown_rx.clone();
+
     let mut cur_head = writer.provider.head_info().head_block_num;
     if cur_head < peer_head {
         let start = cur_head.saturating_add(1);
         let end = start
             .saturating_add(batch_size.saturating_sub(1))
             .min(peer_head);
-        client.request_sync_blocks(start, end, timeout).await?;
+        let _ = ctrl_tx
+            .send(OutboundControlMsg::SyncRequest { start, end })
+            .await;
         inflight_end = end;
     }
 
-    loop {
-        let msg = tokio::select! {
+    // Dedicated outbound writer task so `rx_half.recv_message_with_raw` is NEVER cancelled mid-frame;
+    // any write error/timeout signals `writer_dead_tx` immediately so the session tears down and
+    // reconnects rather than staying half-dead.
+    let (writer_dead_tx, mut writer_dead_rx) = oneshot::channel::<()>();
+    let writer_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = tx_shutdown.changed() => {
+                    if changed.is_err() || *tx_shutdown.borrow() {
+                        break;
+                    }
+                }
+                ctrl = ctrl_rx.recv() => match ctrl {
+                    Some(OutboundControlMsg::SyncRequest { start, end }) => {
+                        if tx_half.request_sync_blocks(start, end, timeout).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(OutboundControlMsg::TimeReply(tm)) => {
+                        if tx_half.send_time_reply(&tm, timeout).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                env = gossip_rx.recv() => match env {
+                    Ok(msg) => {
+                        if msg.source_outbound_id == Some(outbound_peer_id) {
+                            continue;
+                        }
+                        if tx_half.send_raw_frame(&msg.frame, timeout).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+        let _ = writer_dead_tx.send(());
+    });
+
+    let read_res: Result<()> = loop {
+        let (msg, raw_payload) = tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
-                    return Ok(());
+                    break Ok(());
                 }
                 continue;
             }
-            m = client.recv_message(timeout) => match m {
-                Ok(msg) => msg,
+            _ = &mut writer_dead_rx => {
+                break Err(anyhow!("outbound peer {peer_addr} writer task exited"));
+            }
+            m = rx_half.recv_message_with_raw(timeout) => match m {
+                Ok(pair) => pair,
                 Err(P2pError::Timeout(_)) => {
                     cur_head = writer.provider.head_info().head_block_num;
                     if cur_head < peer_head && cur_head >= inflight_end {
                         let start = cur_head.saturating_add(1);
                         let end = start.saturating_add(batch_size.saturating_sub(1)).min(peer_head);
-                        client.request_sync_blocks(start, end, timeout).await?;
+                        if matches!(
+                            ctrl_tx.try_send(OutboundControlMsg::SyncRequest { start, end }),
+                            Err(tokio_mpsc::error::TrySendError::Closed(_))
+                        ) {
+                            break Err(anyhow!("outbound peer {peer_addr} control channel closed"));
+                        }
                         inflight_end = end;
                     }
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => break Err(e.into()),
             }
         };
 
@@ -1655,56 +2812,106 @@ async fn run_outbound_p2p_session(
                 if bnum > peer_head {
                     peer_head = bnum;
                 }
-                cur_head = writer.provider.head_info().head_block_num;
-                let expected = cur_head.saturating_add(1);
-                if bnum < expected {
-                    continue;
-                }
-                let raw = sb.to_fc_bytes()?;
-                if bnum == expected {
-                    let relay = raw.clone();
-                    let _ = writer.apply_raw_block(raw).await?;
-                    if let Ok(guard) = p2p_slot.read()
-                        && let Some(p2p) = guard.as_ref()
-                    {
-                        let _ = p2p.broadcast_raw_signed_block(relay);
-                    }
-                    cur_head = writer.provider.head_info().head_block_num;
-                    while let Some(buf) = pending.remove(&cur_head.saturating_add(1)) {
-                        let relay = buf.clone();
-                        let _ = writer.apply_raw_block(buf).await?;
-                        if let Ok(guard) = p2p_slot.read()
-                            && let Some(p2p) = guard.as_ref()
-                        {
-                            let _ = p2p.broadcast_raw_signed_block(relay);
+                let raw = raw_payload.get(1..).unwrap_or_default().to_vec();
+                let relay = raw.clone();
+                match writer.apply_raw_block(raw).await {
+                    Ok(res) => {
+                        if res.newly_applied {
+                            gossip.broadcast_raw_signed_block_except(
+                                relay,
+                                None,
+                                Some(outbound_peer_id),
+                            );
+                        }
+                        for vote in &res.emitted_votes {
+                            gossip.broadcast_vote(vote);
                         }
                         cur_head = writer.provider.head_info().head_block_num;
+                        while let Some(buf) = pending.remove(&cur_head.saturating_add(1)) {
+                            let r2 = buf.clone();
+                            if let Ok(r_res) = writer.apply_raw_block(buf).await {
+                                if r_res.newly_applied {
+                                    gossip.broadcast_raw_signed_block_except(
+                                        r2,
+                                        None,
+                                        Some(outbound_peer_id),
+                                    );
+                                }
+                                for vote in &r_res.emitted_votes {
+                                    gossip.broadcast_vote(vote);
+                                }
+                                cur_head = writer.provider.head_info().head_block_num;
+                            } else {
+                                break;
+                            }
+                        }
                     }
-                } else if pending.len() < MAX_OUTBOUND_PENDING_BLOCKS {
-                    pending.entry(bnum).or_insert(raw);
+                    Err(_) => {
+                        cur_head = writer.provider.head_info().head_block_num;
+                        if bnum > cur_head.saturating_add(1)
+                            && pending.len() < MAX_OUTBOUND_PENDING_BLOCKS
+                        {
+                            pending.entry(bnum).or_insert(relay);
+                        }
+                    }
                 }
 
+                cur_head = writer.provider.head_info().head_block_num;
                 if cur_head >= inflight_end && cur_head < peer_head {
                     let start = cur_head.saturating_add(1);
                     let end = start
                         .saturating_add(batch_size.saturating_sub(1))
                         .min(peer_head);
-                    client.request_sync_blocks(start, end, timeout).await?;
+                    if matches!(
+                        ctrl_tx.try_send(OutboundControlMsg::SyncRequest { start, end }),
+                        Err(tokio_mpsc::error::TrySendError::Closed(_))
+                    ) {
+                        break Err(anyhow!("outbound peer {peer_addr} control channel closed"));
+                    }
                     inflight_end = end;
                 }
             }
+            NetMessage::PackedTransaction { .. } => {
+                let raw_trx = raw_payload.get(1..).unwrap_or_default().to_vec();
+                if let Ok(packed) = PackedTransaction::from_fc_bytes(&raw_trx)
+                    && let Ok((_, true)) = writer.push_transaction_async(packed, false).await
+                {
+                    gossip.broadcast_packed_transaction_except(
+                        raw_trx,
+                        None,
+                        Some(outbound_peer_id),
+                    );
+                }
+            }
+            NetMessage::Vote(vote) => {
+                if let Ok(ForkVoteOutcome::Accepted { .. }) =
+                    writer.ingest_vote((*vote).clone()).await
+                {
+                    gossip.broadcast_vote_except(&vote, None, Some(outbound_peer_id));
+                }
+            }
             NetMessage::Time(tm) => {
-                let _ = client.send_time_reply(&tm, timeout).await;
+                if matches!(
+                    ctrl_tx.try_send(OutboundControlMsg::TimeReply(tm)),
+                    Err(tokio_mpsc::error::TrySendError::Closed(_))
+                ) {
+                    break Err(anyhow!("outbound peer {peer_addr} control channel closed"));
+                }
             }
             NetMessage::ChainSize(cs) if cs.last_irreversible_block_num > peer_head => {
                 peer_head = cs.last_irreversible_block_num;
             }
             NetMessage::GoAway(ga) => {
-                bail!("peer {peer_addr} sent go_away: {:?}", ga.reason);
+                break Err(anyhow!("peer {peer_addr} sent go_away: {:?}", ga.reason));
             }
             _ => {}
         }
-    }
+    };
+
+    drop(ctrl_tx);
+    writer_task.abort();
+    let _ = writer_task.await;
+    read_res
 }
 
 #[cfg(test)]

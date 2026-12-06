@@ -17,6 +17,7 @@ pub mod bls;
 pub mod ecdsa;
 pub mod keys;
 pub mod merkle;
+pub mod signer;
 
 pub use bls::{
     BLS_PRIVATE_KEY_PREFIX, BLS_PUBLIC_KEY_PREFIX, BLS_SIGNATURE_PREFIX, SPRING_BLS_POP_DST,
@@ -45,4 +46,9 @@ pub use keys::{
 pub use merkle::{
     LegacyMerkle, MerkleMode, MerkleProofStep, MerkleSide, MerkleTree, SavannaMerkle,
     SavannaMerkleProof, savanna_weak_digest,
+};
+pub use signer::{
+    BlockSigner, LocalKeyStore, PrivateKey, SignatureProviderEntry, base58_decode, base58_encode,
+    format_ecdsa_public_key, parse_ecdsa_public_key_str, parse_signature_provider,
+    parse_signature_provider_lines,
 };

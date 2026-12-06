@@ -1,0 +1,749 @@
+//! Antelope block/finalizer private-key codecs (`WIF`, `PVT_K1_`, `PVT_R1_`, `PVT_BLS_`),
+//! Spring-compatible `PUB=KEY:...` signature-provider parsing, and the extensible
+//! [`BlockSigner`] trait + [`LocalKeyStore`].
+//!
+//! Mirrors Spring (`e6a99f68b`):
+//! - `libraries/libfc/src/crypto/private_key.cpp:62-125`
+//! - `libraries/libfc/src/crypto/public_key.cpp:31-85`
+//! - `libraries/chain/block_state.cpp:71-82` (`sign` with WTMsig `BlockSigningAuthority`)
+//!
+//! All secret material is redacted from `Debug` output and never logged. Zero `unsafe` code.
+
+use std::collections::BTreeMap;
+
+use antelope_primitives::{BlockSigningAuthority, Checksum256, WirePublicKey, WireSignature};
+use k256::ecdsa::SigningKey as K1SigningKey;
+use p256::ecdsa::SigningKey as R1SigningKey;
+use ripemd::{Digest as RipemdDigest, Ripemd160};
+
+use crate::bls::{
+    BLS_PUBLIC_KEY_PREFIX, bls_public_key_from_secret, bls_public_key_from_str,
+    bls_public_key_to_str, bls_secret_key_from_str,
+};
+use crate::ecdsa::{COMPACT_PUBLIC_KEY_LEN, sign_k1_compact, sign_r1_compact};
+use crate::keys::{BlsPublicKey, CryptoError, sha256};
+
+const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+const WIF_VERSION_MAINNET: u8 = 0x80;
+const CHECKSUM_LEN: usize = 4;
+const SECRET_KEY_LEN: usize = 32;
+
+/// Encodes `input` into Bitcoin / Antelope Base58 notation.
+#[must_use]
+pub fn base58_encode(input: &[u8]) -> String {
+    let leading_zeros = input.iter().take_while(|&&b| b == 0).count();
+    let mut digits: Vec<u8> = Vec::with_capacity(input.len() * 138 / 100 + 1);
+    for &byte in input {
+        let mut carry = u32::from(byte);
+        for d in &mut digits {
+            carry += u32::from(*d) << 8;
+            *d = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
+    }
+    let mut out = String::with_capacity(leading_zeros + digits.len());
+    for _ in 0..leading_zeros {
+        out.push('1');
+    }
+    for &d in digits.iter().rev() {
+        out.push(BASE58_ALPHABET[usize::from(d)] as char);
+    }
+    out
+}
+
+/// Decodes a Bitcoin / Antelope Base58 string into raw bytes.
+pub fn base58_decode(input: &str) -> Result<Vec<u8>, CryptoError> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let leading_ones = input.bytes().take_while(|&b| b == b'1').count();
+    let mut bytes: Vec<u8> = Vec::with_capacity(input.len() * 733 / 1000 + 1);
+    for ch in input.bytes() {
+        let val =
+            BASE58_ALPHABET
+                .iter()
+                .position(|&c| c == ch)
+                .ok_or(CryptoError::InvalidPublicKey {
+                    reason: "invalid base58 character",
+                })?;
+        let mut carry = val as u32;
+        for b in &mut bytes {
+            carry += u32::from(*b) * 58;
+            *b = (carry & 0xff) as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            bytes.push((carry & 0xff) as u8);
+            carry >>= 8;
+        }
+    }
+    let mut out = Vec::with_capacity(leading_ones + bytes.len());
+    out.resize(leading_ones, 0u8);
+    out.extend(bytes.into_iter().rev());
+    Ok(out)
+}
+
+fn ripemd160_checksum(data: &[u8], suffix: &[u8]) -> [u8; CHECKSUM_LEN] {
+    let mut hasher = Ripemd160::new();
+    hasher.update(data);
+    if !suffix.is_empty() {
+        hasher.update(suffix);
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; CHECKSUM_LEN];
+    out.copy_from_slice(&digest[..CHECKSUM_LEN]);
+    out
+}
+
+fn encode_ripemd_b58(prefix: &str, data: &[u8], suffix: &[u8]) -> String {
+    let check = ripemd160_checksum(data, suffix);
+    let mut raw = Vec::with_capacity(data.len() + CHECKSUM_LEN);
+    raw.extend_from_slice(data);
+    raw.extend_from_slice(&check);
+    format!("{prefix}{}", base58_encode(&raw))
+}
+
+fn decode_ripemd_b58<const N: usize>(
+    encoded: &str,
+    suffix: &[u8],
+    bad_checksum_reason: &'static str,
+) -> Result<[u8; N], CryptoError> {
+    let raw = base58_decode(encoded)?;
+    if raw.len() != N + CHECKSUM_LEN {
+        return Err(CryptoError::InvalidLength {
+            kind: "base58 checksummed key",
+            expected: N + CHECKSUM_LEN,
+            actual: raw.len(),
+        });
+    }
+    let expected = ripemd160_checksum(&raw[..N], suffix);
+    if raw[N..] != expected {
+        return Err(CryptoError::InvalidPublicKey {
+            reason: bad_checksum_reason,
+        });
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(&raw[..N]);
+    Ok(out)
+}
+
+/// Parses a Spring ECDSA public key string (`PUB_K1_...`, `PUB_R1_...`, or legacy `EOS...`)
+/// into a [`WirePublicKey`], validating checksum and SEC1 point structure.
+pub fn parse_ecdsa_public_key_str(s: &str) -> Result<WirePublicKey, CryptoError> {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed.strip_prefix("PUB_K1_") {
+        let raw = decode_ripemd_b58::<COMPACT_PUBLIC_KEY_LEN>(
+            rest,
+            b"K1",
+            "PUB_K1_ RIPEMD-160 checksum mismatch",
+        )?;
+        k256::ecdsa::VerifyingKey::from_sec1_bytes(&raw).map_err(|_| {
+            CryptoError::InvalidPublicKey {
+                reason: "invalid compressed K1 SEC1 public key",
+            }
+        })?;
+        Ok(WirePublicKey::K1(raw))
+    } else if let Some(rest) = trimmed.strip_prefix("PUB_R1_") {
+        let raw = decode_ripemd_b58::<COMPACT_PUBLIC_KEY_LEN>(
+            rest,
+            b"R1",
+            "PUB_R1_ RIPEMD-160 checksum mismatch",
+        )?;
+        p256::ecdsa::VerifyingKey::from_sec1_bytes(&raw).map_err(|_| {
+            CryptoError::InvalidPublicKey {
+                reason: "invalid compressed R1 SEC1 public key",
+            }
+        })?;
+        Ok(WirePublicKey::R1(raw))
+    } else if let Some(rest) = trimmed.strip_prefix("EOS")
+        && !trimmed.contains('_')
+    {
+        let raw = decode_ripemd_b58::<COMPACT_PUBLIC_KEY_LEN>(
+            rest,
+            b"",
+            "legacy EOS public key RIPEMD-160 checksum mismatch",
+        )?;
+        k256::ecdsa::VerifyingKey::from_sec1_bytes(&raw).map_err(|_| {
+            CryptoError::InvalidPublicKey {
+                reason: "invalid compressed legacy K1 SEC1 public key",
+            }
+        })?;
+        Ok(WirePublicKey::K1(raw))
+    } else {
+        Err(CryptoError::InvalidPublicKey {
+            reason: "unsupported public key prefix (expected PUB_K1_, PUB_R1_, or EOS)",
+        })
+    }
+}
+
+/// Formats a K1 or R1 [`WirePublicKey`] in canonical Spring `PUB_K1_...` / `PUB_R1_...` notation.
+pub fn format_ecdsa_public_key(key: &WirePublicKey) -> Result<String, CryptoError> {
+    match key {
+        WirePublicKey::K1(raw) => Ok(encode_ripemd_b58("PUB_K1_", raw, b"K1")),
+        WirePublicKey::R1(raw) => Ok(encode_ripemd_b58("PUB_R1_", raw, b"R1")),
+        _ => Err(CryptoError::InvalidPublicKey {
+            reason: "only K1 and R1 block-signing public keys can be formatted as PUB_K1_/PUB_R1_",
+        }),
+    }
+}
+
+/// Validated ECDSA block-signing private key (`K1` secp256k1 or `R1` secp256r1).
+///
+/// Wallet-only key types (`EM` / `ED` / `WA`) are intentionally excluded because Antelope
+/// block headers only permit `K1`/`R1` block signing keys.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PrivateKey {
+    /// secp256k1 (`K1`) 32-byte big-endian private scalar.
+    K1([u8; SECRET_KEY_LEN]),
+    /// NIST P-256 (`R1`) 32-byte big-endian private scalar.
+    R1([u8; SECRET_KEY_LEN]),
+}
+
+impl core::fmt::Debug for PrivateKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::K1(_) => f.write_str("PrivateKey::K1(<redacted>)"),
+            Self::R1(_) => f.write_str("PrivateKey::R1(<redacted>)"),
+        }
+    }
+}
+
+impl PrivateKey {
+    /// Constructs a validated `K1` (secp256k1) private key from a 32-byte big-endian scalar.
+    pub fn from_k1_bytes(secret: [u8; SECRET_KEY_LEN]) -> Result<Self, CryptoError> {
+        K1SigningKey::from_bytes((&secret).into()).map_err(|_| CryptoError::InvalidPublicKey {
+            reason: "invalid K1 secret key scalar",
+        })?;
+        Ok(Self::K1(secret))
+    }
+
+    /// Constructs a validated `R1` (secp256r1) private key from a 32-byte big-endian scalar.
+    pub fn from_r1_bytes(secret: [u8; SECRET_KEY_LEN]) -> Result<Self, CryptoError> {
+        R1SigningKey::from_bytes((&secret).into()).map_err(|_| CryptoError::InvalidPublicKey {
+            reason: "invalid R1 secret key scalar",
+        })?;
+        Ok(Self::R1(secret))
+    }
+
+    /// Parses a Spring ECDSA private key from legacy WIF (`5...`), `PVT_K1_...`, or `PVT_R1_...`
+    /// (`libraries/libfc/src/crypto/private_key.cpp:76-108`).
+    pub fn parse_str(s: &str) -> Result<Self, CryptoError> {
+        let trimmed = s.trim();
+        if let Some(rest) = trimmed.strip_prefix("PVT_K1_") {
+            let raw = decode_ripemd_b58::<SECRET_KEY_LEN>(
+                rest,
+                b"K1",
+                "PVT_K1_ RIPEMD-160 checksum mismatch",
+            )?;
+            Self::from_k1_bytes(raw)
+        } else if let Some(rest) = trimmed.strip_prefix("PVT_R1_") {
+            let raw = decode_ripemd_b58::<SECRET_KEY_LEN>(
+                rest,
+                b"R1",
+                "PVT_R1_ RIPEMD-160 checksum mismatch",
+            )?;
+            Self::from_r1_bytes(raw)
+        } else if !trimmed.contains('_') && !trimmed.is_empty() {
+            // Legacy Bitcoin-WIF K1 key (`0x80 || sk(32) || check(4)`).
+            let raw = base58_decode(trimmed)?;
+            if raw.len() != 1 + SECRET_KEY_LEN + CHECKSUM_LEN {
+                return Err(CryptoError::InvalidLength {
+                    kind: "WIF private key",
+                    expected: 1 + SECRET_KEY_LEN + CHECKSUM_LEN,
+                    actual: raw.len(),
+                });
+            }
+            if raw[0] != WIF_VERSION_MAINNET {
+                return Err(CryptoError::InvalidPublicKey {
+                    reason: "invalid WIF version byte (expected 0x80)",
+                });
+            }
+            let payload = &raw[..1 + SECRET_KEY_LEN];
+            let check1 = sha256(payload);
+            let check2 = sha256(check1.as_bytes());
+            let checksum = &raw[1 + SECRET_KEY_LEN..];
+            if checksum != &check2.as_bytes()[..CHECKSUM_LEN]
+                && checksum != &check1.as_bytes()[..CHECKSUM_LEN]
+            {
+                return Err(CryptoError::InvalidPublicKey {
+                    reason: "WIF SHA-256 checksum mismatch",
+                });
+            }
+            let mut secret = [0u8; SECRET_KEY_LEN];
+            secret.copy_from_slice(&raw[1..1 + SECRET_KEY_LEN]);
+            Self::from_k1_bytes(secret)
+        } else {
+            Err(CryptoError::InvalidPublicKey {
+                reason: "unsupported private key format (expected WIF, PVT_K1_, or PVT_R1_)",
+            })
+        }
+    }
+
+    /// Formats a `K1` key in legacy Bitcoin-MainNet WIF notation (`5...`).
+    pub fn to_wif(&self) -> Result<String, CryptoError> {
+        let Self::K1(secret) = self else {
+            return Err(CryptoError::InvalidPublicKey {
+                reason: "WIF encoding is only defined for K1 private keys",
+            });
+        };
+        let mut raw = [0u8; 1 + SECRET_KEY_LEN + CHECKSUM_LEN];
+        raw[0] = WIF_VERSION_MAINNET;
+        raw[1..1 + SECRET_KEY_LEN].copy_from_slice(secret);
+        let check1 = sha256(&raw[..1 + SECRET_KEY_LEN]);
+        let check2 = sha256(check1.as_bytes());
+        raw[1 + SECRET_KEY_LEN..].copy_from_slice(&check2.as_bytes()[..CHECKSUM_LEN]);
+        Ok(base58_encode(&raw))
+    }
+
+    /// Formats this private key as canonical Spring `PVT_K1_...` or `PVT_R1_...`.
+    #[must_use]
+    pub fn to_pvt_string(&self) -> String {
+        match self {
+            Self::K1(secret) => encode_ripemd_b58("PVT_K1_", secret, b"K1"),
+            Self::R1(secret) => encode_ripemd_b58("PVT_R1_", secret, b"R1"),
+        }
+    }
+
+    /// Derives the corresponding compressed SEC1 [`WirePublicKey`].
+    #[must_use]
+    pub fn public_key(&self) -> WirePublicKey {
+        match self {
+            Self::K1(secret) => {
+                let sk = K1SigningKey::from_bytes(secret.into())
+                    .expect("PrivateKey::K1 validated on construction");
+                let encoded = sk.verifying_key().to_sec1_point(true);
+                let mut out = [0u8; COMPACT_PUBLIC_KEY_LEN];
+                out.copy_from_slice(encoded.as_bytes());
+                WirePublicKey::K1(out)
+            }
+            Self::R1(secret) => {
+                let sk = R1SigningKey::from_bytes(secret.into())
+                    .expect("PrivateKey::R1 validated on construction");
+                let encoded = sk.verifying_key().to_sec1_point(true);
+                let mut out = [0u8; COMPACT_PUBLIC_KEY_LEN];
+                out.copy_from_slice(encoded.as_bytes());
+                WirePublicKey::R1(out)
+            }
+        }
+    }
+
+    /// Signs a 32-byte `digest` and returns a canonical Antelope [`WireSignature`].
+    pub fn sign_digest(&self, digest: &Checksum256) -> Result<WireSignature, CryptoError> {
+        match self {
+            Self::K1(secret) => Ok(WireSignature::K1(sign_k1_compact(secret, digest)?)),
+            Self::R1(secret) => Ok(WireSignature::R1(sign_r1_compact(secret, digest)?)),
+        }
+    }
+}
+
+/// Parsed entry from a Spring-compatible `--signature-provider PUB=KEY:...` spec or key file.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SignatureProviderEntry {
+    /// ECDSA block-signing key (`K1` or `R1`).
+    BlockKey {
+        /// Verified compressed SEC1 public key matching `private_key`.
+        public_key: WirePublicKey,
+        /// Private signing key.
+        private_key: PrivateKey,
+    },
+    /// BLS12-381 Savanna finalizer voting key.
+    FinalizerBls {
+        /// Verified 96-byte uncompressed LE affine G1 public key matching `secret_key`.
+        public_key: BlsPublicKey,
+        /// 32-byte little-endian BLS12-381 secret scalar.
+        secret_key: [u8; SECRET_KEY_LEN],
+    },
+}
+
+impl core::fmt::Debug for SignatureProviderEntry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::BlockKey { public_key, .. } => f
+                .debug_struct("SignatureProviderEntry::BlockKey")
+                .field(
+                    "public_key",
+                    &format_ecdsa_public_key(public_key).unwrap_or_else(|_| "<invalid>".into()),
+                )
+                .field("private_key", &"<redacted>")
+                .finish(),
+            Self::FinalizerBls { public_key, .. } => f
+                .debug_struct("SignatureProviderEntry::FinalizerBls")
+                .field("public_key", &bls_public_key_to_str(public_key))
+                .field("secret_key", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+/// Parses one Spring-compatible `--signature-provider` specification of the form
+/// `PUB_K1_...=KEY:5...`, `PUB_K1_...=KEY:PVT_K1_...`, `EOS...=KEY:5...`,
+/// `PUB_R1_...=KEY:PVT_R1_...`, or `PUB_BLS_...=KEY:PVT_BLS_...`.
+///
+/// Strictly verifies that the derived public key matches the declared `PUB` prefix.
+pub fn parse_signature_provider(spec: &str) -> Result<SignatureProviderEntry, CryptoError> {
+    let trimmed = spec.trim();
+    let (pub_str, provider_str) = trimmed
+        .split_once('=')
+        .ok_or(CryptoError::InvalidPublicKey {
+            reason: "signature-provider must have form '<PUB>=KEY:<SECRET>'",
+        })?;
+    let pub_str = pub_str.trim();
+    let provider_str = provider_str.trim();
+    let secret_str = provider_str
+        .strip_prefix("KEY:")
+        .ok_or(CryptoError::InvalidPublicKey {
+            reason: "unsupported signature-provider scheme (only 'KEY:' is supported)",
+        })?
+        .trim();
+
+    if pub_str.starts_with(BLS_PUBLIC_KEY_PREFIX) {
+        let declared_pk = bls_public_key_from_str(pub_str)?;
+        let secret_key = bls_secret_key_from_str(secret_str)?;
+        let derived_pk = bls_public_key_from_secret(&secret_key)?;
+        if derived_pk != declared_pk {
+            return Err(CryptoError::InvalidPublicKey {
+                reason: "BLS secret key does not match declared PUB_BLS_ public key",
+            });
+        }
+        Ok(SignatureProviderEntry::FinalizerBls {
+            public_key: declared_pk,
+            secret_key,
+        })
+    } else {
+        let declared_pk = parse_ecdsa_public_key_str(pub_str)?;
+        let private_key = PrivateKey::parse_str(secret_str)?;
+        let derived_pk = private_key.public_key();
+        if derived_pk != declared_pk {
+            return Err(CryptoError::InvalidPublicKey {
+                reason: "ECDSA private key does not match declared public key",
+            });
+        }
+        Ok(SignatureProviderEntry::BlockKey {
+            public_key: declared_pk,
+            private_key,
+        })
+    }
+}
+
+/// Parses a line-oriented `--signature-provider-file` containing one `PUB=KEY:...` entry per
+/// non-empty, non-`#`-comment line.
+pub fn parse_signature_provider_lines(
+    contents: &str,
+) -> Result<Vec<SignatureProviderEntry>, CryptoError> {
+    let mut entries = Vec::new();
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        entries.push(parse_signature_provider(line)?);
+    }
+    Ok(entries)
+}
+
+/// Extensible trait for signing Savanna block IDs to satisfy a [`BlockSigningAuthority`].
+///
+/// Designed so hardware signers, KMS backends, remote `keosd`, or threshold-MPC signers
+/// can plug into [`antelope_chain`] without modifying consensus code.
+pub trait BlockSigner: Send + Sync {
+    /// Returns `true` iff this signer holds enough keys to satisfy `authority`.
+    fn can_satisfy(&self, authority: &BlockSigningAuthority) -> bool;
+
+    /// Signs `block_id` with a minimal sufficient subset of keys satisfying `authority`.
+    ///
+    /// Matches Spring `block_state.cpp:71-82`: returns non-empty signatures whose last element
+    /// becomes `SignedBlockHeader.producer_signature` and any preceding elements become
+    /// `BlockExtension::AdditionalBlockSignatures`.
+    fn sign_block_id(
+        &self,
+        block_id: &Checksum256,
+        authority: &BlockSigningAuthority,
+    ) -> Result<Vec<WireSignature>, CryptoError>;
+}
+
+/// Pure-Rust in-memory key store implementing [`BlockSigner`] for `K1`/`R1` block signing
+/// and storing optional BLS12-381 Savanna finalizer voting keys.
+#[derive(Clone, Default)]
+pub struct LocalKeyStore {
+    block_keys: BTreeMap<WirePublicKey, PrivateKey>,
+    finalizer_keys: BTreeMap<BlsPublicKey, [u8; SECRET_KEY_LEN]>,
+}
+
+impl core::fmt::Debug for LocalKeyStore {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let block_pubs: Vec<String> = self
+            .block_keys
+            .keys()
+            .filter_map(|k| format_ecdsa_public_key(k).ok())
+            .collect();
+        let fin_pubs: Vec<String> = self
+            .finalizer_keys
+            .keys()
+            .map(bls_public_key_to_str)
+            .collect();
+        f.debug_struct("LocalKeyStore")
+            .field("block_keys", &block_pubs)
+            .field("finalizer_keys", &fin_pubs)
+            .finish()
+    }
+}
+
+impl LocalKeyStore {
+    /// Creates an empty [`LocalKeyStore`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a validated `K1`/`R1` block-signing [`PrivateKey`], returning its public key.
+    pub fn insert_block_key(&mut self, private_key: PrivateKey) -> WirePublicKey {
+        let pub_key = private_key.public_key();
+        self.block_keys.insert(pub_key.clone(), private_key);
+        pub_key
+    }
+
+    /// Inserts a validated 32-byte little-endian BLS12-381 finalizer secret scalar.
+    pub fn insert_finalizer_bls_key(
+        &mut self,
+        secret_key: [u8; SECRET_KEY_LEN],
+    ) -> Result<BlsPublicKey, CryptoError> {
+        let pub_key = bls_public_key_from_secret(&secret_key)?;
+        self.finalizer_keys.insert(pub_key, secret_key);
+        Ok(pub_key)
+    }
+
+    /// Inserts a parsed [`SignatureProviderEntry`].
+    pub fn insert_provider_entry(&mut self, entry: SignatureProviderEntry) {
+        match entry {
+            SignatureProviderEntry::BlockKey {
+                public_key,
+                private_key,
+            } => {
+                self.block_keys.insert(public_key, private_key);
+            }
+            SignatureProviderEntry::FinalizerBls {
+                public_key,
+                secret_key,
+            } => {
+                self.finalizer_keys.insert(public_key, secret_key);
+            }
+        }
+    }
+
+    /// Parses and inserts a `PUB=KEY:...` signature-provider specification.
+    pub fn add_signature_provider(
+        &mut self,
+        spec: &str,
+    ) -> Result<SignatureProviderEntry, CryptoError> {
+        let entry = parse_signature_provider(spec)?;
+        self.insert_provider_entry(entry.clone());
+        Ok(entry)
+    }
+
+    /// Returns the number of configured ECDSA block-signing keys.
+    #[must_use]
+    pub fn block_key_count(&self) -> usize {
+        self.block_keys.len()
+    }
+
+    /// Returns the number of configured BLS12-381 finalizer voting keys.
+    #[must_use]
+    pub fn finalizer_key_count(&self) -> usize {
+        self.finalizer_keys.len()
+    }
+
+    /// Iterates all configured BLS12-381 finalizer `(public_key, secret_key_le)` pairs.
+    pub fn finalizer_bls_keys(
+        &self,
+    ) -> impl Iterator<Item = (&BlsPublicKey, &[u8; SECRET_KEY_LEN])> {
+        self.finalizer_keys.iter()
+    }
+
+    /// Looks up a configured ECDSA block-signing key by its [`WirePublicKey`].
+    #[must_use]
+    pub fn get_block_key(&self, public_key: &WirePublicKey) -> Option<&PrivateKey> {
+        self.block_keys.get(public_key)
+    }
+}
+
+impl BlockSigner for LocalKeyStore {
+    fn can_satisfy(&self, authority: &BlockSigningAuthority) -> bool {
+        let BlockSigningAuthority::V0(auth) = authority;
+        if auth.threshold == 0 {
+            return false;
+        }
+        let mut weight: u32 = 0;
+        for kw in &auth.keys {
+            if self.block_keys.contains_key(&kw.key) {
+                weight = weight.saturating_add(u32::from(kw.weight));
+                if weight >= auth.threshold {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn sign_block_id(
+        &self,
+        block_id: &Checksum256,
+        authority: &BlockSigningAuthority,
+    ) -> Result<Vec<WireSignature>, CryptoError> {
+        let BlockSigningAuthority::V0(auth) = authority;
+        if auth.threshold == 0 {
+            return Err(CryptoError::InvalidSignature {
+                reason: "block signing authority threshold cannot be zero",
+            });
+        }
+        let mut sigs = Vec::new();
+        let mut weight: u32 = 0;
+        for kw in &auth.keys {
+            if let Some(sk) = self.block_keys.get(&kw.key) {
+                sigs.push(sk.sign_digest(block_id)?);
+                weight = weight.saturating_add(u32::from(kw.weight));
+                if weight >= auth.threshold {
+                    return Ok(sigs);
+                }
+            }
+        }
+        Err(CryptoError::InvalidSignature {
+            reason: "local key store lacks sufficient keys to satisfy block signing authority",
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use antelope_primitives::{BlockSigningAuthorityV0, KeyWeight};
+
+    use super::*;
+    use crate::bls::{bls_secret_key_from_seed, bls_secret_key_to_str};
+    use crate::keys::{
+        CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, PublicKey, Signature,
+    };
+
+    #[test]
+    fn k1_r1_wif_and_pvt_string_round_trip_and_signing() {
+        let k1 = PrivateKey::from_k1_bytes([0x11u8; 32]).expect("k1");
+        let wif = k1.to_wif().expect("wif");
+        assert!(wif.starts_with('5'));
+        assert_eq!(PrivateKey::parse_str(&wif).expect("parse wif"), k1);
+
+        let pvt_k1 = k1.to_pvt_string();
+        assert!(pvt_k1.starts_with("PVT_K1_"));
+        assert_eq!(PrivateKey::parse_str(&pvt_k1).expect("parse pvt_k1"), k1);
+
+        // Corrupt last char -> checksum mismatch.
+        let mut bad_wif = wif.clone();
+        bad_wif.pop();
+        bad_wif.push(if wif.ends_with('1') { '2' } else { '1' });
+        assert!(PrivateKey::parse_str(&bad_wif).is_err());
+
+        let r1 = PrivateKey::from_r1_bytes([0x22u8; 32]).expect("r1");
+        assert!(r1.to_wif().is_err());
+        let pvt_r1 = r1.to_pvt_string();
+        assert!(pvt_r1.starts_with("PVT_R1_"));
+        assert_eq!(PrivateKey::parse_str(&pvt_r1).expect("parse pvt_r1"), r1);
+
+        // Sign a digest with both K1 and R1 and recover canonical public keys.
+        let digest = sha256(b"phase5 block signing test");
+        let crypto = DefaultCryptoBackend;
+        for sk in [&k1, &r1] {
+            let sig = sk.sign_digest(&digest).expect("sign");
+            let recovered = crypto
+                .recover_key(
+                    &digest,
+                    &Signature::try_from(&sig).expect("sig"),
+                    CanonicalCheckMode::EnforceCanonical,
+                )
+                .expect("recover");
+            assert_eq!(
+                recovered,
+                PublicKey::try_from(&sk.public_key()).expect("pk")
+            );
+        }
+
+        // Redacted Debug never prints secret strings.
+        assert!(!format!("{k1:?}").contains(&pvt_k1));
+        assert!(!format!("{r1:?}").contains(&pvt_r1));
+    }
+
+    #[test]
+    fn signature_provider_parsing_verifies_pubkey_match_and_wtmsig_authority() {
+        let k1 = PrivateKey::from_k1_bytes([0x33u8; 32]).expect("k1");
+        let r1 = PrivateKey::from_r1_bytes([0x44u8; 32]).expect("r1");
+        let bls_sk = bls_secret_key_from_seed(&[0x55u8; 32]).expect("bls seed");
+        let bls_pk = bls_public_key_from_secret(&bls_sk).expect("bls pk");
+
+        let k1_pub_str = format_ecdsa_public_key(&k1.public_key()).expect("k1 pub");
+        let r1_pub_str = format_ecdsa_public_key(&r1.public_key()).expect("r1 pub");
+        let bls_pub_str = bls_public_key_to_str(&bls_pk);
+
+        // Legacy EOS... prefix works too.
+        let WirePublicKey::K1(k1_raw) = k1.public_key() else {
+            unreachable!()
+        };
+        let legacy_eos_pub = encode_ripemd_b58("EOS", &k1_raw, b"");
+        assert_eq!(
+            parse_ecdsa_public_key_str(&legacy_eos_pub).expect("legacy EOS"),
+            k1.public_key()
+        );
+
+        let file_text = format!(
+            "# comment line\n\n{k1_pub_str}=KEY:{}\n{r1_pub_str}=KEY:{}\n{bls_pub_str}=KEY:{}\n",
+            k1.to_wif().unwrap(),
+            r1.to_pvt_string(),
+            bls_secret_key_to_str(&bls_sk),
+        );
+        let entries = parse_signature_provider_lines(&file_text).expect("parse provider lines");
+        assert_eq!(entries.len(), 3);
+
+        // Mismatched public/private key MUST be rejected!
+        let bad_spec = format!("{k1_pub_str}=KEY:{}", r1.to_pvt_string());
+        assert!(parse_signature_provider(&bad_spec).is_err());
+
+        let mut store = LocalKeyStore::new();
+        for e in entries {
+            store.insert_provider_entry(e);
+        }
+        assert_eq!(store.block_key_count(), 2);
+        assert_eq!(store.finalizer_key_count(), 1);
+
+        // WTMsig threshold=2 across K1(1) + R1(1) -> requires both signatures.
+        let authority = BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+            threshold: 2,
+            keys: vec![
+                KeyWeight {
+                    key: k1.public_key(),
+                    weight: 1,
+                },
+                KeyWeight {
+                    key: r1.public_key(),
+                    weight: 1,
+                },
+            ],
+        });
+        assert!(store.can_satisfy(&authority));
+        let block_id = sha256(b"savanna wtmsig block id");
+        let sigs = store
+            .sign_block_id(&block_id, &authority)
+            .expect("sign wtmsig");
+        assert_eq!(sigs.len(), 2);
+
+        // Higher threshold=3 cannot be satisfied -> error.
+        let impossible = BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+            threshold: 3,
+            keys: vec![KeyWeight {
+                key: k1.public_key(),
+                weight: 1,
+            }],
+        });
+        assert!(!store.can_satisfy(&impossible));
+        assert!(store.sign_block_id(&block_id, &impossible).is_err());
+    }
+}

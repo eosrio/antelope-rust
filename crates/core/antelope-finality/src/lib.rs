@@ -24,12 +24,12 @@ pub use engine::{
 };
 pub use header_state::{
     AppliedHeader, LIGHT_HEADER_PROTOCOL_VERSION_MAJOR, LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
-    SavannaBlockHeaderState, SavannaBootstrapState,
+    NextHeaderBuildInput, SavannaBlockHeaderState, SavannaBootstrapState,
 };
 pub use qc::{
-    QcAggregatorState, QcSigAggregator, ResolvedFinalizerPolicies, VoteAggregateOutcome,
-    verify_dual_finalizers_votes, verify_qc, verify_qc_basic, verify_qc_sig_crypto,
-    verify_qc_sig_format, verify_qc_sig_weights,
+    AggregatingQc, QcAggregatorState, QcSigAggregator, ResolvedFinalizerPolicies,
+    VoteAggregateOutcome, VoteIngestOutcome, verify_dual_finalizers_votes, verify_qc,
+    verify_qc_basic, verify_qc_sig_crypto, verify_qc_sig_format, verify_qc_sig_weights,
 };
 pub use quorum::{FinalizerAuthority, FinalizerPolicy, QuorumError, QuorumThresholds};
 pub use safety::{

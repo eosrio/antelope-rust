@@ -504,6 +504,29 @@ impl FeatureSet {
         currently_activated: &BTreeSet<Checksum256>,
         new_activations: &[Checksum256],
     ) -> Result<(), FeatureError> {
+        self.validate_header_activations_inner(now_us, currently_activated, new_activations, true)
+    }
+
+    /// Same as [`Self::validate_header_activations`], but checks active-set membership strictly
+    /// against `currently_activated` (ignoring `self`'s canonical-head activated set) so off-head
+    /// competing forks can be validated strictly against their own branch parent's
+    /// `activated_protocol_features` (`block_header_state.cpp:514`).
+    pub fn validate_header_activations_strict_set(
+        &self,
+        now_us: i64,
+        currently_activated: &BTreeSet<Checksum256>,
+        new_activations: &[Checksum256],
+    ) -> Result<(), FeatureError> {
+        self.validate_header_activations_inner(now_us, currently_activated, new_activations, false)
+    }
+
+    fn validate_header_activations_inner(
+        &self,
+        now_us: i64,
+        currently_activated: &BTreeSet<Checksum256>,
+        new_activations: &[Checksum256],
+        include_self_activated: bool,
+    ) -> Result<(), FeatureError> {
         for (idx, digest) in new_activations.iter().enumerate() {
             match self.is_recognized(digest, now_us) {
                 FeatureRecognitionStatus::Ready => {}
@@ -533,7 +556,8 @@ impl FeatureSet {
             }
 
             let is_already_active = |d: &Checksum256| -> bool {
-                currently_activated.contains(d) || self.is_digest_activated(d)
+                currently_activated.contains(d)
+                    || (include_self_activated && self.is_digest_activated(d))
             };
 
             if is_already_active(digest) || new_activations[..idx].contains(digest) {

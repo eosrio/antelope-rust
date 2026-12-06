@@ -313,33 +313,26 @@ impl<S: SafetyStore> SavannaFinalityEngine<S> {
             }
         }
 
-        let (fsi, has_voted) = match local_public_key {
-            Some(pk) => {
-                let loaded = safety_store.load(&pk)?;
-                match loaded {
-                    Some(persisted) => {
-                        let voted = persisted.last_vote.as_ref().is_some_and(|v| !v.is_empty());
-                        (persisted, voted)
-                    }
-                    None => (
-                        FinalizerSafetyInfo {
-                            last_vote: None,
-                            lock: Some(initial_lock),
-                            other_branch_latest_time: BlockSlot::ZERO,
-                        },
-                        false,
-                    ),
-                }
-            }
-            None => (
-                FinalizerSafetyInfo {
+        // Spring `finalizer.hpp:100` & `finalizer.cpp:167`: `has_voted` MUST start `false` in
+        // memory on every process startup (even when loading an existing `safety.dat` record) so
+        // `maybe_update_fsi_from_qc` can fast-forward a stale/restored `safety.dat` from verified
+        // incoming strong QCs before casting the first local vote in this session.
+        let fsi = match local_public_key {
+            Some(pk) => match safety_store.load(&pk)? {
+                Some(persisted) => persisted,
+                None => FinalizerSafetyInfo {
                     last_vote: None,
                     lock: Some(initial_lock),
                     other_branch_latest_time: BlockSlot::ZERO,
                 },
-                false,
-            ),
+            },
+            None => FinalizerSafetyInfo {
+                last_vote: None,
+                lock: Some(initial_lock),
+                other_branch_latest_time: BlockSlot::ZERO,
+            },
         };
+        let has_voted = false;
 
         Ok(Self {
             core,
@@ -935,5 +928,128 @@ mod tests {
             },
         )
         .expect("mixed weak QC built from SavannaFinalityEngine votes must verify");
+    }
+
+    #[test]
+    fn sb04_restart_fast_forwards_stale_safety_dat_from_strong_qc() {
+        #[derive(Clone, Default)]
+        struct SharedMemStore(std::sync::Arc<std::sync::Mutex<InMemorySafetyStore>>);
+
+        impl SafetyStore for SharedMemStore {
+            fn load(
+                &self,
+                public_key: &BlsPublicKey,
+            ) -> Result<Option<FinalizerSafetyInfo>, SafetyStoreError> {
+                self.0.lock().unwrap().load(public_key)
+            }
+
+            fn persist_before_vote(
+                &mut self,
+                public_key: &BlsPublicKey,
+                info: &FinalizerSafetyInfo,
+            ) -> Result<(), SafetyStoreError> {
+                self.0.lock().unwrap().persist_before_vote(public_key, info)
+            }
+        }
+
+        let (keys, policy) = make_policy(3, 2);
+        let sk0 = keys[0].clone();
+        let sk1 = keys[1].clone();
+
+        let b10_ref = make_ref(10, 100, 0x10);
+        let b11_ref = make_ref(11, 101, 0x11);
+        let b12_ref = make_ref(12, 102, 0x12);
+        let b13_ref = make_ref(13, 103, 0x13);
+        let b10_core = FinalityCore::create_for_genesis_block(b10_ref.block_id, b10_ref.timestamp);
+        let b11_core = b10_core
+            .next(
+                b10_ref.clone(),
+                QcClaim {
+                    block_num: 10,
+                    is_strong: false,
+                },
+            )
+            .unwrap();
+        let b12_core = b11_core
+            .next(
+                b11_ref.clone(),
+                QcClaim {
+                    block_num: 11,
+                    is_strong: true,
+                },
+            )
+            .unwrap();
+        let b13_core = b12_core
+            .next(
+                b12_ref.clone(),
+                QcClaim {
+                    block_num: 12,
+                    is_strong: true,
+                },
+            )
+            .unwrap();
+
+        // Session 1: persist an earlier vote at block 11 (simulating stale/backed-up safety.dat).
+        let store = SharedMemStore::default();
+        {
+            let mut eng = SavannaFinalityEngine::new(
+                b11_core.clone(),
+                policy.clone(),
+                None,
+                store.clone(),
+                Some(sk0.clone()),
+                b10_ref.clone(),
+            )
+            .unwrap();
+            let v11 = eng
+                .maybe_vote(&b11_ref, &b11_core, &policy, None)
+                .unwrap()
+                .expect("session 1 vote on b11");
+            assert!(v11.strong);
+        }
+
+        // Build a verified strong QC on block 13 proving sk0 + sk1 voted strong on b13 (locking b12).
+        let mut agg13 = QcSigAggregator::new(&policy).unwrap();
+        let sig0 = bls_sign_vote(&sk0, &b13_ref.finality_digest, true).unwrap();
+        let sig1 = bls_sign_vote(&sk1, &b13_ref.finality_digest, true).unwrap();
+        agg13.add_vote(0, true, sig0).unwrap();
+        agg13.add_vote(1, true, sig1).unwrap();
+        let strong_qc_13 = Qc {
+            block_num: 13,
+            active_policy_sig: agg13.extract_qc_sig().unwrap().unwrap(),
+            pending_policy_sig: None,
+        };
+        assert!(strong_qc_13.is_strong());
+
+        // Session 2 (restart over stale safety.dat whose last_vote was b11):
+        // `has_voted` MUST start false so `maybe_update_fsi_from_qc` fast-forwards FSI to b13!
+        let mut restarted =
+            SavannaFinalityEngine::new(b12_core, policy.clone(), None, store, Some(sk0), b10_ref)
+                .unwrap();
+        let updated = restarted
+            .maybe_update_fsi_from_qc(&b13_ref, &b13_core, &strong_qc_13, &policy, None)
+            .expect("maybe_update_fsi_from_qc");
+        assert!(
+            updated,
+            "restarted finalizer with stale safety.dat MUST fast-forward FSI from verified strong QC"
+        );
+        assert_eq!(
+            restarted.safety_info().last_vote.as_ref().unwrap().block_id,
+            b13_ref.block_id
+        );
+        assert_eq!(
+            restarted.safety_info().lock.as_ref().unwrap().block_id,
+            b12_ref.block_id
+        );
+
+        // Now attempting to vote on a competing block at slot 103 MUST emit NO vote!
+        let b13_fork_ref = make_ref(13, 103, 0x99);
+        let vote_on_fork = restarted
+            .maybe_vote(&b13_fork_ref, &b13_core, &policy, None)
+            .unwrap();
+        assert!(
+            vote_on_fork.is_none(),
+            "fast-forwarded finalizer must NEVER equivocate at slot 103"
+        );
     }
 }

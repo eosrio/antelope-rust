@@ -205,6 +205,7 @@ pub enum InboundP2pEvent {
 }
 
 struct PeerEntry {
+    peer_addr: SocketAddr,
     tx: mpsc::Sender<Vec<u8>>,
     blocks_only: bool,
 }
@@ -224,10 +225,17 @@ impl PeerRegistry {
         }
     }
 
-    fn register(&self, tx: mpsc::Sender<Vec<u8>>, blocks_only: bool) -> u64 {
+    fn register(&self, peer_addr: SocketAddr, tx: mpsc::Sender<Vec<u8>>, blocks_only: bool) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut map) = self.peers.write() {
-            map.insert(id, PeerEntry { tx, blocks_only });
+            map.insert(
+                id,
+                PeerEntry {
+                    peer_addr,
+                    tx,
+                    blocks_only,
+                },
+            );
             self.active_count.store(map.len(), Ordering::Release);
         }
         id
@@ -244,13 +252,21 @@ impl PeerRegistry {
         self.active_count.load(Ordering::Acquire)
     }
 
-    fn broadcast_frame(&self, frame: Vec<u8>, skip_blocks_only: bool) -> usize {
+    fn broadcast_frame_except(
+        &self,
+        frame: Vec<u8>,
+        skip_blocks_only: bool,
+        exclude_peer: Option<SocketAddr>,
+    ) -> usize {
         let Ok(map) = self.peers.read() else {
             return 0;
         };
         let mut sent = 0usize;
         for entry in map.values() {
             if skip_blocks_only && entry.blocks_only {
+                continue;
+            }
+            if exclude_peer == Some(entry.peer_addr) {
                 continue;
             }
             if entry.tx.try_send(frame.clone()).is_ok() {
@@ -321,34 +337,61 @@ impl P2pServerHandle {
     /// returning the number of peers enqueued.
     #[must_use]
     pub fn broadcast_raw_signed_block(&self, raw_signed_block: Vec<u8>) -> usize {
+        self.broadcast_raw_signed_block_except(raw_signed_block, None)
+    }
+
+    pub(crate) fn broadcast_raw_signed_block_except(
+        &self,
+        raw_signed_block: Vec<u8>,
+        exclude_peer: Option<SocketAddr>,
+    ) -> usize {
         let Some(frame) = encode_raw_variant_frame(7, &raw_signed_block, self.max_frame_bytes)
         else {
             return 0;
         };
-        self.registry.broadcast_frame(frame, false)
+        self.registry
+            .broadcast_frame_except(frame, false, exclude_peer)
     }
 
     /// Broadcasts a raw `fc::raw`-encoded `packed_transaction` (variant `8`) to all non-`:blk`
     /// handshaked peers, returning the number of peers enqueued.
     #[must_use]
     pub fn broadcast_packed_transaction(&self, raw_packed_trx: Vec<u8>) -> usize {
+        self.broadcast_packed_transaction_except(raw_packed_trx, None)
+    }
+
+    pub(crate) fn broadcast_packed_transaction_except(
+        &self,
+        raw_packed_trx: Vec<u8>,
+        exclude_peer: Option<SocketAddr>,
+    ) -> usize {
         let Some(frame) = encode_raw_variant_frame(8, &raw_packed_trx, self.max_frame_bytes) else {
             return 0;
         };
-        self.registry.broadcast_frame(frame, true)
+        self.registry
+            .broadcast_frame_except(frame, true, exclude_peer)
     }
 
     /// Broadcasts a Savanna [`VoteMessage`] (variant `9`) to all handshaked peers,
     /// returning the number of peers enqueued.
     #[must_use]
     pub fn broadcast_vote(&self, vote: &VoteMessage) -> usize {
+        self.broadcast_vote_except(vote, None)
+    }
+
+    pub(crate) fn broadcast_vote_except(
+        &self,
+        vote: &VoteMessage,
+        exclude_peer: Option<SocketAddr>,
+    ) -> usize {
         let Ok(payload) = encode_vote_payload(vote) else {
             return 0;
         };
         let Some(frame) = frame_payload(&payload, self.max_frame_bytes) else {
             return 0;
         };
-        self.registry.broadcast_frame(frame, false)
+        self.registry
+            .broadcast_frame_except(frame, false, exclude_peer)
     }
 
     /// Signals the accept loop and all active peer tasks to shut down cleanly.
@@ -438,7 +481,7 @@ impl P2pServer {
     }
 }
 
-fn frame_payload(payload: &[u8], max_frame_bytes: usize) -> Option<Vec<u8>> {
+pub(crate) fn frame_payload(payload: &[u8], max_frame_bytes: usize) -> Option<Vec<u8>> {
     if payload.is_empty() || payload.len() > max_frame_bytes {
         return None;
     }
@@ -449,7 +492,11 @@ fn frame_payload(payload: &[u8], max_frame_bytes: usize) -> Option<Vec<u8>> {
     Some(frame)
 }
 
-fn encode_raw_variant_frame(tag: u32, raw_body: &[u8], max_frame_bytes: usize) -> Option<Vec<u8>> {
+pub(crate) fn encode_raw_variant_frame(
+    tag: u32,
+    raw_body: &[u8],
+    max_frame_bytes: usize,
+) -> Option<Vec<u8>> {
     let mut w = FcWriter::new();
     w.write_varuint32(tag);
     let prefix = w.into_bytes();
@@ -470,7 +517,9 @@ fn encode_net_message_frame(msg: &NetMessage, max_frame_bytes: usize) -> Option<
     frame_payload(&payload, max_frame_bytes)
 }
 
-fn encode_vote_payload(vote: &VoteMessage) -> Result<Vec<u8>, antelope_primitives::CodecError> {
+pub(crate) fn encode_vote_payload(
+    vote: &VoteMessage,
+) -> Result<Vec<u8>, antelope_primitives::CodecError> {
     let mut w = FcWriter::new();
     w.write_varuint32(9);
     vote.block_id.fc_encode(&mut w)?;
@@ -696,7 +745,7 @@ async fn handle_peer_connection(
 
                 if peer_id.is_none() {
                     let blocks_only = hs.p2p_address.contains(":blk");
-                    peer_id = Some(registry.register(out_tx.clone(), blocks_only));
+                    peer_id = Some(registry.register(peer_addr, out_tx.clone(), blocks_only));
                 }
             }
             NetMessage::GoAway(_) => break,
