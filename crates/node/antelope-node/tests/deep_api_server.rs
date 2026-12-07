@@ -17,7 +17,7 @@ use deep_api::{
     ADEP_HANDSHAKE_V1, DeepActionRecord, DeepApiClient, DeepApiConfig, DeepApiError, DeepApiServer,
     DeepApiStatus, DeepDeltaArchive, DeepMutationRecord, DeepScanResult, DeepScanRow,
     DeepStateSource, DeepStreamEvent, DeepSubscriptionFilter, ERR_BAD_REQUEST, ERR_FRAME_TOO_LARGE,
-    ERR_LAGGED, MSG_ERROR, MSG_PING, MSG_PONG, constant_time_eq,
+    ERR_LAGGED, ERR_UNAUTHORIZED, MSG_ERROR, MSG_PING, MSG_PONG, constant_time_eq,
 };
 use rs_abieos::{AbiHandle, Abieos};
 use serde_json::Value;
@@ -1574,5 +1574,217 @@ async fn oversized_frame_dos_rejection_max_clients_semaphore_and_lag_error() {
 
     drop(c2);
     drop(c4);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn unauthenticated_slowloris_times_out_and_releases_semaphore_permit() {
+    let state = Arc::new(MockDeepStateSource::new(default_status(60, 58)));
+    let archive = Arc::new(DeepDeltaArchive::new(64));
+
+    let secret = "slowloris-guard-secret";
+    let mut cfg = DeepApiConfig::new("127.0.0.1:0".parse().expect("addr"));
+    cfg.auth_token = Some(secret.to_owned());
+    cfg.max_clients = 1;
+    cfg.io_timeout = Duration::from_millis(150);
+
+    let server = DeepApiServer::bind(cfg, state, archive)
+        .await
+        .expect("bind");
+    let addr = server.local_addr();
+
+    // Hostile peer completes the 6-byte ADEP v1 handshake, trickles 1 byte, and never completes AUTH.
+    let mut slowloris = TcpStream::connect(addr).await.expect("connect slowloris");
+    slowloris
+        .write_all(&ADEP_HANDSHAKE_V1)
+        .await
+        .expect("write handshake");
+    let mut srv_hello = [0u8; 6];
+    slowloris
+        .read_exact(&mut srv_hello)
+        .await
+        .expect("read server handshake");
+    assert_eq!(srv_hello, ADEP_HANDSHAKE_V1);
+
+    // Trickle 1 partial frame byte mid-way to verify the pinned auth deadline cannot be reset.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    slowloris.write_all(&[0x01]).await.expect("trickle 1 byte");
+
+    // Server MUST time out the unauthenticated peer with ERR_UNAUTHORIZED and close the socket.
+    let mut err_hdr = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(2), slowloris.read_exact(&mut err_hdr))
+        .await
+        .expect("timely auth timeout error")
+        .expect("read auth timeout header");
+    assert_eq!(err_hdr[0], MSG_ERROR);
+    let err_len = u32::from_be_bytes([err_hdr[1], err_hdr[2], err_hdr[3], err_hdr[4]]) as usize;
+    let mut err_body = vec![0u8; err_len];
+    slowloris
+        .read_exact(&mut err_body)
+        .await
+        .expect("read auth timeout body");
+    assert_eq!(
+        u16::from_be_bytes([err_body[0], err_body[1]]),
+        ERR_UNAUTHORIZED
+    );
+
+    let mut eof_buf = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(2), slowloris.read(&mut eof_buf))
+        .await
+        .expect("timely disconnect")
+        .expect("read eof");
+    assert_eq!(n, 0);
+
+    // Wait briefly for the task to drop its Semaphore permit and ActiveClientGuard.
+    for _ in 0..20 {
+        if server.stats().active_clients() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(server.stats().active_clients(), 0);
+    assert_eq!(server.stats().auth_failures(), 1);
+
+    // Legitimate authenticated client MUST now succeed (permit was NOT leaked!).
+    let mut legit = DeepApiClient::connect_with_options(
+        addr,
+        Some(secret),
+        deep_api::DEFAULT_DEEP_MAX_FRAME_BYTES,
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("legit client acquires released permit");
+    assert_eq!(legit.ping(b"free").await.expect("ping"), b"free");
+    assert_eq!(legit.get_status().await.expect("status").head_block_num, 60);
+
+    drop(legit);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn fork_churn_max_events_eviction_returns_err_lagged_not_silent_gap() {
+    let state = Arc::new(MockDeepStateSource::new(default_status(101, 99)));
+    // max_retained_blocks = 4 => max_events = 16.
+    let archive = Arc::new(DeepDeltaArchive::new(4));
+    let producer = name_u64("bp.one");
+
+    // Block 100 enters canonical_blocks and events.
+    archive.push(DeepStreamEvent::BlockApplied {
+        block_num: 100,
+        block_id: checksum_byte(100),
+        previous_id: checksum_byte(99),
+        timestamp_us: 100_000,
+        producer,
+        lib_block_num: 99,
+        mutations: Vec::new(),
+        actions: Vec::new(),
+    });
+
+    // Churn block 101 with 12 apply/revert cycles (24 events > max_events = 16) while keeping
+    // canonical_blocks.len() <= 2 (so canonical block 100 is NEVER evicted, only `events` is!).
+    for cycle in 0u8..12 {
+        let fork_id = checksum_byte(0x10 + cycle);
+        archive.push(DeepStreamEvent::BlockApplied {
+            block_num: 101,
+            block_id: fork_id,
+            previous_id: checksum_byte(100),
+            timestamp_us: 101_000 + i64::from(cycle),
+            producer,
+            lib_block_num: 99,
+            mutations: Vec::new(),
+            actions: Vec::new(),
+        });
+        archive.push(DeepStreamEvent::BlockReverted {
+            block_num: 101,
+            block_id: fork_id,
+            new_head_block_num: 100,
+            new_head_block_id: checksum_byte(100),
+        });
+    }
+    let final_101 = checksum_byte(0xF1);
+    archive.push(DeepStreamEvent::BlockApplied {
+        block_num: 101,
+        block_id: final_101,
+        previous_id: checksum_byte(100),
+        timestamp_us: 101_999,
+        producer,
+        lib_block_num: 99,
+        mutations: Vec::new(),
+        actions: Vec::new(),
+    });
+    assert_eq!(
+        archive.retained_block_count(),
+        2,
+        "canonical_blocks still retains blocks 100 and 101"
+    );
+
+    let server = DeepApiServer::bind(
+        DeepApiConfig::new("127.0.0.1:0".parse().expect("addr")),
+        state,
+        Arc::clone(&archive),
+    )
+    .await
+    .expect("bind");
+    let addr = server.local_addr();
+
+    // Live subscription requesting start_block_num = 100 MUST fail closed with ERR_LAGGED
+    // rather than silently jumping past evicted BlockApplied(100).
+    let mut live_client = DeepApiClient::connect(addr, None).await.expect("connect");
+    let err = live_client
+        .subscribe(&DeepSubscriptionFilter {
+            start_block_num: 100,
+            initial_credits: 16,
+            irreversible_only: false,
+            ..Default::default()
+        })
+        .await
+        .expect_err("live sub at churn-evicted block 100 must return ERR_LAGGED");
+    assert!(
+        matches!(err, DeepApiError::ServerError { code, .. } if code == ERR_LAGGED),
+        "expected ERR_LAGGED, got {err:?}"
+    );
+
+    // Meanwhile, once LIB advances to 101, an irreversible_only subscriber starting at 100
+    // still receives canonical blocks 100 and 101 losslessly because canonical_blocks retained them.
+    archive.push(DeepStreamEvent::LibAdvanced {
+        lib_block_num: 101,
+        lib_block_id: final_101,
+        state_commitment: Some(checksum_byte(0xC1)),
+    });
+    live_client
+        .subscribe(&DeepSubscriptionFilter {
+            start_block_num: 100,
+            initial_credits: 16,
+            irreversible_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("irreversible_only sub succeeds while canonical blocks retained");
+    assert_eq!(
+        live_client
+            .next_event()
+            .await
+            .expect("canon 100")
+            .block_num(),
+        100
+    );
+    assert!(matches!(
+        live_client.next_event().await.expect("canon 101"),
+        DeepStreamEvent::BlockApplied {
+            block_num: 101,
+            block_id,
+            ..
+        } if block_id == final_101
+    ));
+    assert_eq!(
+        live_client.next_event().await.expect("lib 101"),
+        DeepStreamEvent::LibAdvanced {
+            lib_block_num: 101,
+            lib_block_id: final_101,
+            state_commitment: Some(checksum_byte(0xC1)),
+        }
+    );
+
+    drop(live_client);
     server.shutdown().await.expect("shutdown");
 }

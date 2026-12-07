@@ -497,6 +497,9 @@ struct DeepDeltaArchiveInner {
     current_lib: u32,
     /// Highest block number evicted from `canonical_blocks` due to bounded ring capacity (`0` if none).
     evicted_through_block: u32,
+    /// Highest block number evicted from the live sequenced `events` ring (`0` if none), including
+    /// under fork-rollback churn when `canonical_blocks.len() <= max_retained_blocks`.
+    live_evicted_through_block: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -533,6 +536,7 @@ impl DeepDeltaArchive {
                 lib_events: BTreeMap::new(),
                 current_lib: 0,
                 evicted_through_block: 0,
+                live_evicted_through_block: 0,
             }),
             notify_tx,
         }
@@ -598,7 +602,10 @@ impl DeepDeltaArchive {
             // predating the oldest retained canonical block once at capacity.
             let max_events = max_blocks.saturating_mul(4).max(16);
             while guard.events.len() > max_events {
-                guard.events.pop_front();
+                if let Some(ev) = guard.events.pop_front() {
+                    guard.live_evicted_through_block =
+                        guard.live_evicted_through_block.max(ev.block_num);
+                }
             }
             if guard.canonical_blocks.len() >= max_blocks
                 && let Some((&min_block, _)) = guard.canonical_blocks.iter().next()
@@ -608,7 +615,10 @@ impl DeepDeltaArchive {
                     .front()
                     .is_some_and(|e| e.block_num < min_block)
                 {
-                    guard.events.pop_front();
+                    if let Some(ev) = guard.events.pop_front() {
+                        guard.live_evicted_through_block =
+                            guard.live_evicted_through_block.max(ev.block_num);
+                    }
                 }
             }
             while guard.lib_events.len() > max_blocks {
@@ -690,13 +700,17 @@ impl DeepDeltaArchive {
     }
 
     /// Computes the starting sequence cursor for a live (`irreversible_only == false`) subscriber.
-    /// Fails closed with `SubscriberLagged` if a positive `start_block_num` was already evicted.
+    /// Fails closed with `SubscriberLagged` if a positive `start_block_num` was already evicted
+    /// (from either canonical block retention or fork-churn event eviction).
     fn initial_live_cursor(&self, start_block_num: u32) -> Result<u64, SubscriberLagged> {
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if start_block_num > 0 && start_block_num <= guard.evicted_through_block {
+        if start_block_num > 0
+            && (start_block_num <= guard.evicted_through_block
+                || start_block_num <= guard.live_evicted_through_block)
+        {
             return Err(SubscriberLagged);
         }
         for entry in &guard.events {
@@ -2221,7 +2235,7 @@ async fn handle_deep_connection(
     let (out_tx, mut out_rx) = mpsc::channel::<RawFrame>(config.send_queue_capacity);
     let write_timeout = config.io_timeout;
     let max_frame_bytes = config.max_frame_bytes;
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
             let res = tokio::time::timeout(
                 write_timeout,
@@ -2240,6 +2254,8 @@ async fn handle_deep_connection(
     });
 
     let mut authenticated = config.auth_token.is_none();
+    let auth_deadline = tokio::time::sleep(config.io_timeout);
+    tokio::pin!(auth_deadline);
     let mut archive_rx = archive.subscribe_notifications();
     let mut active_sub: Option<ActiveSubscription> = None;
     let mut control_queue: VecDeque<RawFrame> = VecDeque::new();
@@ -2360,14 +2376,29 @@ async fn handle_deep_connection(
             break Ok(());
         }
 
-        // 3. Reactively wait for next inbound frame, archive wakeup, outbound capacity, or shutdown.
+        // 3. Reactively wait for next inbound frame, archive wakeup, outbound capacity,
+        //    writer termination, auth deadline, or shutdown.
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
-                    break Ok(());
+                    break 'session Ok(());
                 }
             }
-            Ok(_permit) = out_tx.reserve(), if has_ready_outbound => {
+            () = &mut auth_deadline, if !authenticated => {
+                stats.auth_failures.fetch_add(1, Ordering::Relaxed);
+                fatal_error_to_send = Some((
+                    ERR_UNAUTHORIZED,
+                    "authentication timed out".into(),
+                ));
+                break 'session Err(DeepApiError::Timeout(config.io_timeout));
+            }
+            () = out_tx.closed() => {
+                break 'session Ok(());
+            }
+            permit_res = out_tx.reserve(), if has_ready_outbound => {
+                if permit_res.is_err() {
+                    break 'session Ok(());
+                }
                 // Outbound writer queue has capacity again; top of loop flushes immediately.
             }
             notify = archive_rx.recv() => {
@@ -2375,7 +2406,7 @@ async fn handle_deep_connection(
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         // Top of loop checks archive against our exact subscriber cursor.
                     }
-                    Err(broadcast::error::RecvError::Closed) => break Ok(()),
+                    Err(broadcast::error::RecvError::Closed) => break 'session Ok(()),
                 }
             }
             frame_res = frame_reader.read_frame() => {
@@ -2692,31 +2723,37 @@ async fn handle_deep_connection(
                             }
                         };
 
-                        if archive.is_block_evicted(filter.start_block_num) {
-                            control_queue.push_back(RawFrame {
-                                msg_type: MSG_ERROR,
-                                payload: encode_error_payload(
-                                    ERR_LAGGED,
-                                    &format!(
-                                        "requested start_block_num {} has already been evicted from delta archive",
-                                        filter.start_block_num
-                                    ),
-                                ),
-                            });
-                            continue;
-                        }
-
-                        let next_seq = match archive.initial_live_cursor(filter.start_block_num) {
-                            Ok(seq) => seq,
-                            Err(SubscriberLagged) => {
+                        let next_seq = if filter.irreversible_only {
+                            if archive.is_block_evicted(filter.start_block_num) {
                                 control_queue.push_back(RawFrame {
                                     msg_type: MSG_ERROR,
                                     payload: encode_error_payload(
                                         ERR_LAGGED,
-                                        "requested start_block_num has already been evicted from delta archive",
+                                        &format!(
+                                            "requested start_block_num {} has already been evicted from delta archive",
+                                            filter.start_block_num
+                                        ),
                                     ),
                                 });
                                 continue;
+                            }
+                            0
+                        } else {
+                            match archive.initial_live_cursor(filter.start_block_num) {
+                                Ok(seq) => seq,
+                                Err(SubscriberLagged) => {
+                                    control_queue.push_back(RawFrame {
+                                        msg_type: MSG_ERROR,
+                                        payload: encode_error_payload(
+                                            ERR_LAGGED,
+                                            &format!(
+                                                "requested start_block_num {} has already been evicted from delta archive",
+                                                filter.start_block_num
+                                            ),
+                                        ),
+                                    });
+                                    continue;
+                                }
                             }
                         };
                         let next_irrev_block = filter.start_block_num;
@@ -2806,9 +2843,10 @@ async fn handle_deep_connection(
         }
     };
 
+    let flush_timeout = config.io_timeout.min(Duration::from_secs(2));
     if let Some((code, msg)) = fatal_error_to_send {
         let _ = tokio::time::timeout(
-            Duration::from_secs(2),
+            flush_timeout,
             out_tx.send(RawFrame {
                 msg_type: MSG_ERROR,
                 payload: encode_error_payload(code, &msg),
@@ -2817,7 +2855,12 @@ async fn handle_deep_connection(
         .await;
     }
     drop(out_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+    if tokio::time::timeout(flush_timeout, &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
     session_result
 }
 
