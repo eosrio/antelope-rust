@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="./docs/assets/logo.svg" alt="antelope-rust logo" width="84" height="84">
+</p>
+
 # antelope-rust
 
 An independent, MIT-licensed **Antelope (Spring / Savanna)** node implementation in Rust.

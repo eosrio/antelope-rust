@@ -647,6 +647,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 }
 .brand:hover { text-decoration: none; color: var(--ink); }
 .brand svg { width: 20px; height: 20px; color: var(--accent); flex-shrink: 0; }
+.brand-logo { width: 28px; height: 28px; border-radius: 7px; flex-shrink: 0; display: block; }
 
 .topbar-right { display: flex; align-items: center; gap: 12px; }
 .search-trigger {
@@ -1814,6 +1815,7 @@ def render_shell(
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(page_title)}</title>
   <meta name="description" content="{html.escape(description)}">
+  <link rel="icon" type="image/svg+xml" href="{root_prefix}assets/logo.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -1833,11 +1835,7 @@ def render_shell(
         <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
       </button>
       <a class="brand" href="{root_prefix}index.html">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
-          <polygon points="12 2 21 7 21 17 12 22 3 17 3 7"/>
-          <polyline points="3 7 12 12 21 7"/>
-          <line x1="12" y1="12" x2="12" y2="22"/>
-        </svg>
+        <img class="brand-logo" src="{root_prefix}assets/logo.svg" width="28" height="28" alt="" aria-hidden="true">
         <span>antelope-rust</span>
       </a>
     </div>
@@ -1908,6 +1906,11 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
     (out_dir / ".nojekyll").write_text("", encoding="utf-8")
     (out_dir / "assets" / "style.css").write_text(CSS.strip() + "\n", encoding="utf-8")
     (out_dir / "assets" / "app.js").write_text(JS.strip() + "\n", encoding="utf-8")
+    docs_assets = repo_root / "docs" / "assets"
+    if docs_assets.is_dir():
+        for asset in docs_assets.iterdir():
+            if asset.is_file():
+                shutil.copy2(asset, out_dir / "assets" / asset.name)
 
     rendered: list[RenderedPage] = []
     search_index: list[dict[str, object]] = []
