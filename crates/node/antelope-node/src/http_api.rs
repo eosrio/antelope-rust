@@ -276,8 +276,8 @@ pub enum SpringRpcError {
     BlockIdTypeException(String),
     /// `3010010` (`packed_transaction_type_exception`, HTTP `400`) — invalid packed transaction, compression, or signature encoding.
     PackedTransactionTypeException(String),
-    /// `3010014` (`symbol_code_type_exception`, HTTP `400`) — invalid Antelope token symbol code.
-    SymbolCodeTypeException(String),
+    /// `3010014` (`symbol_type_exception`, HTTP `400`) — invalid Antelope token symbol or symbol code.
+    SymbolTypeException(String),
     /// `3015000` (`abi_exception`, HTTP `500`) — ABI parse, lookup, or JSON/binary serialization error.
     AbiException(String),
     /// `3040000` (`transaction_exception`, HTTP `500`) — general transaction validation failure.
@@ -358,7 +358,7 @@ impl SpringRpcError {
             Self::PublicKeyTypeException(_) => 3_010_002,
             Self::BlockIdTypeException(_) => 3_010_008,
             Self::PackedTransactionTypeException(_) => 3_010_010,
-            Self::SymbolCodeTypeException(_) => 3_010_014,
+            Self::SymbolTypeException(_) => 3_010_014,
             Self::AbiException(_) => 3_015_000,
             Self::TransactionException(_) => 3_040_000,
             Self::TxNoAuths(_) => 3_040_003,
@@ -402,7 +402,7 @@ impl SpringRpcError {
             Self::PublicKeyTypeException(_) => "public_key_type_exception",
             Self::BlockIdTypeException(_) => "block_id_type_exception",
             Self::PackedTransactionTypeException(_) => "packed_transaction_type_exception",
-            Self::SymbolCodeTypeException(_) => "symbol_code_type_exception",
+            Self::SymbolTypeException(_) => "symbol_type_exception",
             Self::AbiException(_) => "abi_exception",
             Self::TransactionException(_) => "transaction_exception",
             Self::TxNoAuths(_) => "tx_no_auths",
@@ -446,7 +446,7 @@ impl SpringRpcError {
             Self::PublicKeyTypeException(_) => "Invalid public key",
             Self::BlockIdTypeException(_) => "Invalid block ID",
             Self::PackedTransactionTypeException(_) => "Invalid packed transaction",
-            Self::SymbolCodeTypeException(_) => "Invalid symbol code",
+            Self::SymbolTypeException(_) => "Invalid symbol",
             Self::AbiException(_) => "ABI exception",
             Self::TransactionException(_) => "Transaction exception",
             Self::TxNoAuths(_) => "Transaction should have at least one required authority",
@@ -497,7 +497,7 @@ impl SpringRpcError {
             | Self::PublicKeyTypeException(_)
             | Self::BlockIdTypeException(_)
             | Self::PackedTransactionTypeException(_)
-            | Self::SymbolCodeTypeException(_)
+            | Self::SymbolTypeException(_)
             | Self::AccountQueryException(_)
             | Self::UnknownBlockException(_) => 400,
             Self::UnsatisfiedAuthorization(_) => 401,
@@ -552,7 +552,7 @@ impl SpringRpcError {
             | Self::PublicKeyTypeException(m)
             | Self::BlockIdTypeException(m)
             | Self::PackedTransactionTypeException(m)
-            | Self::SymbolCodeTypeException(m)
+            | Self::SymbolTypeException(m)
             | Self::AbiException(m)
             | Self::TransactionException(m)
             | Self::TxNoAuths(m)
@@ -656,7 +656,7 @@ fn classify_chain_spec_error(msg: &str) -> SpringRpcError {
         return SpringRpcError::ContractTableQueryException(owned);
     }
     if lower.contains("symbol code") {
-        return SpringRpcError::SymbolCodeTypeException(owned);
+        return SpringRpcError::SymbolTypeException(owned);
     }
     if lower.contains("invalid name") || lower.contains("antelope name") {
         return SpringRpcError::NameTypeException(owned);
@@ -835,13 +835,16 @@ fn classify_chain_validation_error(raw: &str) -> SpringRpcError {
         return SpringRpcError::RamUsageExceeded(owned);
     }
     if (lower.contains("transaction net usage") && lower.contains("exceeds"))
+        || lower.contains("block net budget")
         || lower.contains("tx_net_usage_exceeded")
         || lower.contains("network usage limit")
     {
         return SpringRpcError::TxNetUsageExceeded(owned);
     }
     if (lower.contains("billed cpu time") && lower.contains("exceeds"))
+        || lower.contains("exceeds remaining block cpu")
         || lower.contains("exceeded remaining block cpu")
+        || lower.contains("block cpu budget")
         || lower.contains("tx_cpu_usage_exceeded")
         || lower.contains("cpu usage limit")
     {

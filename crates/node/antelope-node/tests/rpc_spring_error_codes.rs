@@ -541,7 +541,7 @@ async fn spring_rpc_error_codes_comprehensive_loopback_matrix() {
         },
     );
 
-    // 3f. Invalid token symbol code -> `3010014` (`symbol_code_type_exception`).
+    // 3f. Invalid token symbol code -> `3010014` (`symbol_type_exception`).
     let bad_sym = client
         .post(format!("{base}/v1/chain/get_currency_stats"))
         .json(&json!({ "code": "eosio.token", "symbol": "TOOLONGSYMBOL" }))
@@ -557,8 +557,8 @@ async fn spring_rpc_error_codes_comprehensive_loopback_matrix() {
             http_code: 400,
             http_msg: "Bad Request",
             fc_code: 3_010_014,
-            name: "symbol_code_type_exception",
-            what: "Invalid symbol code",
+            name: "symbol_type_exception",
+            what: "Invalid symbol",
             method: "/v1/chain/get_currency_stats",
             detail_substr: "TOOLONGSYMBOL",
         },
@@ -739,6 +739,15 @@ async fn spring_rpc_error_codes_comprehensive_loopback_matrix() {
             "tx_cpu_usage_exceeded",
             "Transaction exceeded the current CPU usage limit imposed on the transaction",
             "billed cpu time",
+        ),
+        (
+            "transaction 0123456789abcdef exceeds remaining block CPU budget (5000us > 1000us)",
+            500,
+            "Internal Service Error",
+            3_080_004,
+            "tx_cpu_usage_exceeded",
+            "Transaction exceeded the current CPU usage limit imposed on the transaction",
+            "exceeds remaining block cpu budget",
         ),
         (
             "WASM trap on asserttest <= asserttest::spin: DeadlineExceeded",
