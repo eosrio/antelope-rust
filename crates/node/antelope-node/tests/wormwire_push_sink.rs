@@ -1380,7 +1380,8 @@ async fn push_worker_irreversible_only_buffers_reverts_and_flushes_on_lib() {
         );
     }
 
-    // Already-irreversible block 12 flushes immediately without waiting for another LIB event.
+    // Already-irreversible block 12 MUST drain buffered block 11 BEFORE pushing block 12
+    // so blocks are pushed strictly in ascending order [10, 11, 12] without stranding 11.
     assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
         block_num: 12,
         block_id: id_with_byte(0xB2),
@@ -1396,13 +1397,190 @@ async fn push_worker_irreversible_only_buffers_reverts_and_flushes_on_lib() {
         )],
         actions: vec![],
     }));
+    assert!(handle.try_enqueue(WormDbPushEvent::IrreversibleAdvanced {
+        lib_block_num: 12,
+        lib_block_id: id_with_byte(0xB2),
+        state_commitment: None,
+    }));
     wait_until(Duration::from_secs(2), || {
-        stats.snapshot().blocks_pushed == 2
+        let s = stats.snapshot();
+        s.blocks_pushed == 3 && s.last_pushed_block == 12
     })
     .await;
 
     assert_eq!(stats.snapshot().reverts_pushed, 0);
     handle.shutdown().await;
+
+    {
+        let st = server.state.lock().unwrap();
+        let tid = StorageSlot::KeyValue as u8;
+        assert!(
+            st.kv
+                .contains_key(format!("antelope:row:{tid}:{}", hex::encode(&blk11_key)).as_bytes()),
+            "buffered block 11 must be drained before block 12"
+        );
+        assert!(
+            st.kv
+                .contains_key(format!("antelope:row:{tid}:{}", hex::encode(&blk12_key)).as_bytes()),
+            "block 12 must be written"
+        );
+        let head: WormDbHeadWatermark =
+            serde_json::from_slice(&st.kv[b"antelope:meta:head".as_slice()].value).unwrap();
+        assert_eq!(
+            head.block_num, 12,
+            "meta:head must stay at 12 and never regress to 11"
+        );
+        // Verify exact ascending block push order via `meta:head` write history: [10, 11, 12].
+        let head_nums: Vec<u32> = st
+            .set_history
+            .iter()
+            .filter(|(k, _, _)| k == b"antelope:meta:head")
+            .map(|(_, v, _)| {
+                serde_json::from_slice::<WormDbHeadWatermark>(v)
+                    .unwrap()
+                    .block_num
+            })
+            .collect();
+        assert_eq!(head_nums, vec![10, 11, 12]);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn push_worker_irreversible_only_drains_buffered_blocks_strictly_ascending_before_irreversible_apply()
+ {
+    let server = MockWormServer::start(MockServerConfig::default()).await;
+    let cfg = WormDbPushConfig {
+        endpoint: server.endpoint(),
+        irreversible_only: true,
+        mode: WormDbPushMode::KvAndExec {
+            procedure: "apply_ordered".to_owned(),
+        },
+        ..WormDbPushConfig::default()
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn ordered irreversible worker");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    let shared_key = encode_primary_row_key(0x42, 1, 1, 7).to_vec();
+
+    // Buffer reversible blocks 10 and 11 (both mutate the same key) with lib = 8.
+    for (num, val) in [(10u32, b"v10".as_slice()), (11u32, b"v11".as_slice())] {
+        assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+            block_num: num,
+            block_id: id_with_byte(num as u8),
+            previous_id: id_with_byte((num - 1) as u8),
+            timestamp_us: i64::from(num),
+            producer: 1,
+            lib_block_num: 8,
+            is_irreversible: false,
+            mutations: vec![WormDbMutationRecord::upsert(
+                StorageSlot::KeyValue as u8,
+                shared_key.clone(),
+                val.to_vec(),
+            )],
+            actions: vec![],
+        }));
+    }
+
+    // Also enqueue a duplicate buffered-then-irreversible block 12 scenario: first reversible 12,
+    // then immediately-irreversible 12 (`lib_block_num = 12`) + `IrreversibleAdvanced(12)`.
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 12,
+        block_id: id_with_byte(12),
+        previous_id: id_with_byte(11),
+        timestamp_us: 12,
+        producer: 1,
+        lib_block_num: 8,
+        is_irreversible: false,
+        mutations: vec![WormDbMutationRecord::upsert(
+            StorageSlot::KeyValue as u8,
+            shared_key.clone(),
+            b"v12-stale".to_vec(),
+        )],
+        actions: vec![],
+    }));
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 12,
+        block_id: id_with_byte(12),
+        previous_id: id_with_byte(11),
+        timestamp_us: 12,
+        producer: 1,
+        lib_block_num: 12,
+        is_irreversible: true,
+        mutations: vec![WormDbMutationRecord::upsert(
+            StorageSlot::KeyValue as u8,
+            shared_key.clone(),
+            b"v12-final".to_vec(),
+        )],
+        actions: vec![],
+    }));
+    assert!(handle.try_enqueue(WormDbPushEvent::IrreversibleAdvanced {
+        lib_block_num: 12,
+        lib_block_id: id_with_byte(12),
+        state_commitment: Some(id_with_byte(0xFE)),
+    }));
+
+    wait_until(Duration::from_secs(2), || {
+        let s = stats.snapshot();
+        s.blocks_pushed == 3 && s.last_pushed_block == 12
+    })
+    .await;
+    handle.shutdown().await;
+
+    {
+        let st = server.state.lock().unwrap();
+        // Exact EXEC sequence must be BlockApplied(10), BlockApplied(11), BlockApplied(12), LibAdvanced(12).
+        assert_eq!(st.exec_history.len(), 4);
+        let seq: Vec<(u8, u32)> = st
+            .exec_history
+            .iter()
+            .map(|e| {
+                (
+                    e.args[0][0],
+                    u32::from_be_bytes(e.args[1].as_slice().try_into().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seq,
+            vec![
+                (EXEC_EVENT_KIND_BLOCK_APPLIED, 10),
+                (EXEC_EVENT_KIND_BLOCK_APPLIED, 11),
+                (EXEC_EVENT_KIND_BLOCK_APPLIED, 12),
+                (EXEC_EVENT_KIND_LIB_ADVANCED, 12),
+            ]
+        );
+
+        // Every drained BlockApplied in EXEC must carry `EXEC_FLAG_IRREVERSIBLE` and `lib_block_num == 12`.
+        for item in st.exec_history.iter().take(3) {
+            let dec = decode_exec_block_applied(&item.args[3]).unwrap();
+            assert_ne!(dec.flags & EXEC_FLAG_IRREVERSIBLE, 0);
+            assert_eq!(dec.lib_block_num, 12);
+        }
+
+        // Shared key final KV value must be block 12's authoritative `"v12-final"`, never overwritten by 10/11!
+        let tid = StorageSlot::KeyValue as u8;
+        let full_key = format!("antelope:row:{tid}:{}", hex::encode(&shared_key));
+        assert_eq!(st.kv[full_key.as_bytes()].value, b"v12-final");
+
+        // `meta:head` must finish at 12 (strict ascending [10, 11, 12]) and `meta:lib` at 12.
+        let head_nums: Vec<u32> = st
+            .set_history
+            .iter()
+            .filter(|(k, _, _)| k == b"antelope:meta:head")
+            .map(|(_, v, _)| {
+                serde_json::from_slice::<WormDbHeadWatermark>(v)
+                    .unwrap()
+                    .block_num
+            })
+            .collect();
+        assert_eq!(head_nums, vec![10, 11, 12]);
+        let lib: WormDbLibWatermark =
+            serde_json::from_slice(&st.kv[b"antelope:meta:lib".as_slice()].value).unwrap();
+        assert_eq!(lib.lib_block_num, 12);
+        assert_eq!(lib.state_commitment, Some(id_with_byte(0xFE)));
+    }
     server.stop().await;
 }
 

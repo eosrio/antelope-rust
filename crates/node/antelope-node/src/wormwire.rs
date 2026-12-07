@@ -1902,7 +1902,7 @@ impl WormDbPushWorker {
     /// Processes a single incoming event through the optional `irreversible_only` gate.
     ///
     /// Returns zero or more events ready for immediate transmission to WormDB.
-    fn resolve_irreversible_gate(&mut self, event: WormDbPushEvent) -> Vec<WormDbPushEvent> {
+    fn resolve_irreversible_gate(&mut self, mut event: WormDbPushEvent) -> Vec<WormDbPushEvent> {
         if !self.config.irreversible_only {
             return vec![event];
         }
@@ -1915,7 +1915,42 @@ impl WormDbPushWorker {
                 ..
             } => {
                 if is_irreversible || block_num <= lib_block_num {
-                    vec![event]
+                    let effective_lib = lib_block_num.max(block_num);
+                    let mut out = Vec::new();
+                    let prior_keys: Vec<u32> = self
+                        .pending_reversible
+                        .range(..=block_num)
+                        .map(|(&k, _)| k)
+                        .collect();
+                    for k in prior_keys {
+                        if let Some(mut buffered) = self.pending_reversible.remove(&k)
+                            && k < block_num
+                        {
+                            if let WormDbPushEvent::BlockApplied {
+                                is_irreversible: ref mut b_irrev,
+                                lib_block_num: ref mut b_lib,
+                                ..
+                            } = buffered
+                            {
+                                *b_irrev = true;
+                                *b_lib = (*b_lib).max(effective_lib);
+                            }
+                            out.push(buffered);
+                        }
+                        // Any buffered duplicate at `k == block_num` is discarded so the
+                        // authoritative incoming irreversible `BlockApplied` supersedes it.
+                    }
+                    if let WormDbPushEvent::BlockApplied {
+                        is_irreversible: ref mut irrev,
+                        lib_block_num: ref mut b_lib,
+                        ..
+                    } = event
+                    {
+                        *irrev = true;
+                        *b_lib = (*b_lib).max(effective_lib);
+                    }
+                    out.push(event);
+                    out
                 } else {
                     if self.pending_reversible.len() >= MAX_IRREVERSIBLE_PENDING_BLOCKS
                         && !self.pending_reversible.contains_key(&block_num)
