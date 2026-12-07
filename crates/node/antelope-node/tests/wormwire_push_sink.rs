@@ -1,0 +1,1801 @@
+//! Integration tests for native WormWire v1 (`"WW"` `0x57 0x57`) binary TCP client
+//! and non-blocking async [`WormDbPushWorker`].
+
+#[path = "../src/wormwire.rs"]
+mod wormwire;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use antelope_primitives::Checksum256;
+use antelope_state::{
+    BlockWriteSet, ChainbaseTable, StorageSlot, TableMutation, encode_primary_row_key,
+    encode_table_key, encode_u64_key,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+
+use wormwire::{
+    CMD_AUTH, CMD_DEL, CMD_EXEC, CMD_GET, CMD_PUB, CMD_SAVE, CMD_SET, CMD_STATUS,
+    EXEC_EVENT_KIND_BLOCK_APPLIED, EXEC_EVENT_KIND_BLOCK_REVERTED, EXEC_EVENT_KIND_LIB_ADVANCED,
+    EXEC_FLAG_IRREVERSIBLE, EXEC_FLAG_WORM, MAX_WORMWIRE_FRAME_BYTES, RESP_ERR, RESP_EVENT,
+    RESP_NULL, RESP_OK, RESP_VALUE, SET_FLAG_NONE, SET_FLAG_WORM, WORMWIRE_MAGIC,
+    WormDbActionRecord, WormDbHeadWatermark, WormDbLibWatermark, WormDbMutationRecord,
+    WormDbPubNotification, WormDbPushConfig, WormDbPushEvent, WormDbPushMode, WormDbPushWorker,
+    WormWireClient, WormWireClientOptions, WormWireError, WormWireResponse,
+    decode_action_record_binary, decode_exec_block_applied, decode_exec_block_reverted,
+    decode_exec_lib_advanced, is_contract_table_slot,
+};
+
+// ============================================================================
+// Loopback Mock WormWire v1 Server
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredEntry {
+    value: Vec<u8>,
+    flags: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedExec {
+    procedure: String,
+    args: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedPub {
+    channel: Vec<u8>,
+    message: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct MockWormState {
+    connections_accepted: usize,
+    magic_verified_count: usize,
+    auth_success_count: usize,
+    auth_failure_count: usize,
+    save_count: usize,
+    kv: HashMap<Vec<u8>, StoredEntry>,
+    set_history: Vec<(Vec<u8>, Vec<u8>, u8)>,
+    del_history: Vec<Vec<u8>>,
+    pub_history: Vec<RecordedPub>,
+    exec_history: Vec<RecordedExec>,
+}
+
+#[derive(Clone)]
+struct MockServerConfig {
+    required_auth_token: Option<Vec<u8>>,
+    auth_opcode: u8,
+    enforce_worm_immutability: bool,
+    status_payload: Vec<u8>,
+}
+
+impl Default for MockServerConfig {
+    fn default() -> Self {
+        Self {
+            required_auth_token: None,
+            auth_opcode: CMD_AUTH,
+            enforce_worm_immutability: true,
+            status_payload: b"wormdb-mock-v1:ok".to_vec(),
+        }
+    }
+}
+
+struct MockWormServer {
+    addr: SocketAddr,
+    state: Arc<Mutex<MockWormState>>,
+    shutdown_tx: broadcast::Sender<()>,
+    accept_task: JoinHandle<()>,
+}
+
+impl MockWormServer {
+    async fn start(cfg: MockServerConfig) -> Self {
+        Self::start_on("127.0.0.1:0".parse().unwrap(), cfg, None).await
+    }
+
+    async fn start_on(
+        bind_addr: SocketAddr,
+        cfg: MockServerConfig,
+        shared_state: Option<Arc<Mutex<MockWormState>>>,
+    ) -> Self {
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .expect("bind loopback mock WormWire listener");
+        let addr = listener.local_addr().expect("mock listener local_addr");
+        let state = shared_state.unwrap_or_else(|| Arc::new(Mutex::new(MockWormState::default())));
+        let (shutdown_tx, mut shutdown_rx) = broadcast::channel::<()>(16);
+
+        let task_state = Arc::clone(&state);
+        let conn_shutdown_tx = shutdown_tx.clone();
+        let accept_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.recv() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _peer)) = accepted else { break };
+                        let conn_state = Arc::clone(&task_state);
+                        let conn_cfg = cfg.clone();
+                        let mut conn_stop = conn_shutdown_tx.subscribe();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                biased;
+                                _ = conn_stop.recv() => {}
+                                _ = handle_mock_connection(stream, conn_state, conn_cfg) => {}
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            state,
+            shutdown_tx,
+            accept_task,
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        self.addr.to_string()
+    }
+
+    async fn stop(self) {
+        let _ = self.shutdown_tx.send(());
+        let _ = self.accept_task.await;
+    }
+}
+
+async fn write_mock_response(
+    stream: &mut TcpStream,
+    code: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(code);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame).await?;
+    stream.flush().await
+}
+
+fn read_u32_be(buf: &[u8], pos: &mut usize) -> Option<u32> {
+    let end = pos.checked_add(4)?;
+    let slice = buf.get(*pos..end)?;
+    *pos = end;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_lp_bytes(buf: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+    let len = read_u32_be(buf, pos)? as usize;
+    let end = pos.checked_add(len)?;
+    let slice = buf.get(*pos..end)?;
+    *pos = end;
+    Some(slice.to_vec())
+}
+
+async fn handle_mock_connection(
+    mut stream: TcpStream,
+    state: Arc<Mutex<MockWormState>>,
+    cfg: MockServerConfig,
+) {
+    {
+        let mut guard = state.lock().unwrap();
+        guard.connections_accepted += 1;
+    }
+
+    // Verify exact 2-byte `"WW"` (`0x57 0x57`) handshake magic immediately on connect.
+    let mut magic = [0u8; 2];
+    if stream.read_exact(&mut magic).await.is_err() {
+        return;
+    }
+    if magic != WORMWIRE_MAGIC {
+        let _ = write_mock_response(&mut stream, RESP_ERR, b"bad magic").await;
+        return;
+    }
+    {
+        let mut guard = state.lock().unwrap();
+        guard.magic_verified_count += 1;
+    }
+
+    let mut authenticated = cfg.required_auth_token.is_none();
+
+    loop {
+        let mut hdr = [0u8; 5];
+        if stream.read_exact(&mut hdr).await.is_err() {
+            break;
+        }
+        let cmd = hdr[0];
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        if len > MAX_WORMWIRE_FRAME_BYTES {
+            let _ = write_mock_response(&mut stream, RESP_ERR, b"frame too large").await;
+            break;
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 && stream.read_exact(&mut payload).await.is_err() {
+            break;
+        }
+
+        if cmd == cfg.auth_opcode {
+            let mut pos = 0usize;
+            let Some(token) = read_lp_bytes(&payload, &mut pos) else {
+                let _ = write_mock_response(&mut stream, RESP_ERR, b"malformed AUTH").await;
+                continue;
+            };
+            if pos != payload.len() {
+                let _ = write_mock_response(&mut stream, RESP_ERR, b"trailing AUTH bytes").await;
+                continue;
+            }
+            let ok = match &cfg.required_auth_token {
+                Some(expected) => expected.as_slice() == token.as_slice(),
+                None => true,
+            };
+            if ok {
+                authenticated = true;
+                state.lock().unwrap().auth_success_count += 1;
+                if write_mock_response(&mut stream, RESP_OK, b"AUTH_OK")
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            } else {
+                state.lock().unwrap().auth_failure_count += 1;
+                if write_mock_response(&mut stream, RESP_ERR, b"unauthorized")
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if !authenticated {
+            if write_mock_response(&mut stream, RESP_ERR, b"ERR auth required")
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+
+        match cmd {
+            CMD_GET => {
+                let mut pos = 0usize;
+                let Some(key) = read_lp_bytes(&payload, &mut pos) else {
+                    let _ = write_mock_response(&mut stream, RESP_ERR, b"malformed GET").await;
+                    continue;
+                };
+                if pos != payload.len() {
+                    let _ = write_mock_response(&mut stream, RESP_ERR, b"trailing GET bytes").await;
+                    continue;
+                }
+                let found = state.lock().unwrap().kv.get(&key).cloned();
+                let res = match found {
+                    Some(entry) => write_mock_response(&mut stream, RESP_VALUE, &entry.value).await,
+                    None => write_mock_response(&mut stream, RESP_NULL, &[]).await,
+                };
+                if res.is_err() {
+                    break;
+                }
+            }
+            CMD_SET => {
+                if payload.is_empty() {
+                    let _ = write_mock_response(&mut stream, RESP_ERR, b"malformed SET").await;
+                    continue;
+                }
+                let flags = payload[0];
+                let mut pos = 1usize;
+                let Some(key) = read_lp_bytes(&payload, &mut pos) else {
+                    let _ = write_mock_response(&mut stream, RESP_ERR, b"malformed SET key").await;
+                    continue;
+                };
+                let Some(val) = read_lp_bytes(&payload, &mut pos) else {
+                    let _ = write_mock_response(&mut stream, RESP_ERR, b"malformed SET val").await;
+                    continue;
+                };
+                if pos != payload.len() {
+                    let _ = write_mock_response(&mut stream, RESP_ERR, b"trailing SET bytes").await;
+                    continue;
+                }
+                let immutable_conflict = {
+                    let mut guard = state.lock().unwrap();
+                    let conflict = cfg.enforce_worm_immutability
+                        && guard
+                            .kv
+                            .get(&key)
+                            .is_some_and(|e| (e.flags & SET_FLAG_WORM) != 0);
+                    if !conflict {
+                        guard.set_history.push((key.clone(), val.clone(), flags));
+                        guard.kv.insert(key, StoredEntry { value: val, flags });
+                    }
+                    conflict
+                };
+                let res = if immutable_conflict {
+                    write_mock_response(&mut stream, RESP_ERR, b"WORM key is immutable").await
+                } else {
+                    write_mock_response(&mut stream, RESP_OK, &[]).await
+                };
+                if res.is_err() {
+                    break;
+                }
+            }
+            CMD_DEL => {
+                let mut pos = 0usize;
+                let Some(key) = read_lp_bytes(&payload, &mut pos) else {
+                    let _ = write_mock_response(&mut stream, RESP_ERR, b"malformed DEL").await;
+                    continue;
+                };
+                if pos != payload.len() {
+                    let _ = write_mock_response(&mut stream, RESP_ERR, b"trailing DEL bytes").await;
+                    continue;
+                }
+                let (removed, worm_blocked) = {
+                    let mut guard = state.lock().unwrap();
+                    if cfg.enforce_worm_immutability
+                        && guard
+                            .kv
+                            .get(&key)
+                            .is_some_and(|e| (e.flags & SET_FLAG_WORM) != 0)
+                    {
+                        (false, true)
+                    } else {
+                        guard.del_history.push(key.clone());
+                        (guard.kv.remove(&key).is_some(), false)
+                    }
+                };
+                let res = if worm_blocked {
+                    write_mock_response(&mut stream, RESP_ERR, b"cannot delete WORM key").await
+                } else if removed {
+                    write_mock_response(&mut stream, RESP_OK, &[]).await
+                } else {
+                    write_mock_response(&mut stream, RESP_NULL, &[]).await
+                };
+                if res.is_err() {
+                    break;
+                }
+            }
+            CMD_STATUS => {
+                if !payload.is_empty() {
+                    let _ =
+                        write_mock_response(&mut stream, RESP_ERR, b"STATUS expects empty payload")
+                            .await;
+                    continue;
+                }
+                if write_mock_response(&mut stream, RESP_VALUE, &cfg.status_payload)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            CMD_PUB => {
+                let mut pos = 0usize;
+                let Some(channel) = read_lp_bytes(&payload, &mut pos) else {
+                    let _ = write_mock_response(&mut stream, RESP_ERR, b"malformed PUB chan").await;
+                    continue;
+                };
+                let Some(message) = read_lp_bytes(&payload, &mut pos) else {
+                    let _ = write_mock_response(&mut stream, RESP_ERR, b"malformed PUB msg").await;
+                    continue;
+                };
+                if pos != payload.len() {
+                    let _ = write_mock_response(&mut stream, RESP_ERR, b"trailing PUB bytes").await;
+                    continue;
+                }
+                state
+                    .lock()
+                    .unwrap()
+                    .pub_history
+                    .push(RecordedPub { channel, message });
+                if write_mock_response(&mut stream, RESP_OK, b"1")
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            CMD_EXEC => {
+                let mut pos = 0usize;
+                let Some(proc_bytes) = read_lp_bytes(&payload, &mut pos) else {
+                    let _ =
+                        write_mock_response(&mut stream, RESP_ERR, b"malformed EXEC proc").await;
+                    continue;
+                };
+                let Ok(procedure) = String::from_utf8(proc_bytes) else {
+                    let _ = write_mock_response(&mut stream, RESP_ERR, b"non-UTF8 EXEC proc").await;
+                    continue;
+                };
+                let Some(arg_count) = read_u32_be(&payload, &mut pos) else {
+                    let _ =
+                        write_mock_response(&mut stream, RESP_ERR, b"malformed EXEC count").await;
+                    continue;
+                };
+                let mut args = Vec::with_capacity(arg_count as usize);
+                let mut bad = false;
+                for _ in 0..arg_count {
+                    let Some(arg) = read_lp_bytes(&payload, &mut pos) else {
+                        bad = true;
+                        break;
+                    };
+                    args.push(arg);
+                }
+                if bad || pos != payload.len() {
+                    let _ =
+                        write_mock_response(&mut stream, RESP_ERR, b"malformed EXEC args").await;
+                    continue;
+                }
+
+                let res = match procedure.as_str() {
+                    "return_null" => write_mock_response(&mut stream, RESP_NULL, &[]).await,
+                    "return_err" => {
+                        write_mock_response(&mut stream, RESP_ERR, b"proc failed").await
+                    }
+                    "return_event" => {
+                        write_mock_response(&mut stream, RESP_EVENT, b"evt:payload").await
+                    }
+                    "echo_count" => {
+                        let out = format!("args={}", args.len());
+                        write_mock_response(&mut stream, RESP_VALUE, out.as_bytes()).await
+                    }
+                    _ => {
+                        state
+                            .lock()
+                            .unwrap()
+                            .exec_history
+                            .push(RecordedExec { procedure, args });
+                        write_mock_response(&mut stream, RESP_OK, b"applied").await
+                    }
+                };
+                if res.is_err() {
+                    break;
+                }
+            }
+            CMD_SAVE => {
+                if !payload.is_empty() {
+                    let _ =
+                        write_mock_response(&mut stream, RESP_ERR, b"SAVE expects empty payload")
+                            .await;
+                    continue;
+                }
+                state.lock().unwrap().save_count += 1;
+                if write_mock_response(&mut stream, RESP_OK, b"saved")
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            other => {
+                let msg = format!("unknown cmd 0x{other:02x}");
+                if write_mock_response(&mut stream, RESP_ERR, msg.as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn wait_until<F>(timeout: Duration, mut pred: F)
+where
+    F: FnMut() -> bool,
+{
+    let start = Instant::now();
+    while !pred() {
+        assert!(
+            start.elapsed() < timeout,
+            "timed out after {timeout:?} waiting for condition"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn id_with_byte(b: u8) -> Checksum256 {
+    Checksum256::from_bytes([b; 32])
+}
+
+fn sample_action(
+    global_sequence: u64,
+    account: u64,
+    receiver: u64,
+    name: u64,
+) -> WormDbActionRecord {
+    WormDbActionRecord {
+        global_sequence,
+        recv_sequence: global_sequence + 10,
+        account,
+        receiver,
+        name,
+        authorization: vec![(0xAAAA, 0xBBBB)],
+        data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        return_value: vec![0x42],
+        console: format!("log-{global_sequence}"),
+        trx_id: id_with_byte((global_sequence & 0xFF) as u8),
+    }
+}
+
+// ============================================================================
+// 1. Exact WormWire v1 Binary Protocol Client Tests
+// ============================================================================
+
+#[tokio::test]
+async fn wormwire_client_protocol_commands_and_all_response_codes() {
+    let server = MockWormServer::start(MockServerConfig {
+        required_auth_token: Some(b"test-bearer-token".to_vec()),
+        ..MockServerConfig::default()
+    })
+    .await;
+
+    let mut client = WormWireClient::connect(
+        &server.endpoint(),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("connect");
+
+    assert_eq!(client.auth_opcode(), CMD_AUTH);
+    assert_eq!(client.max_frame_bytes(), MAX_WORMWIRE_FRAME_BYTES);
+    assert!(!client.is_poisoned());
+    assert!(format!("{client:?}").contains("WormWireClient"));
+
+    // Unauthenticated command must return ServerError without poisoning the stream.
+    let err = client.status().await.expect_err("must require auth");
+    assert!(matches!(err, WormWireError::ServerError(_)));
+    assert!(!err.is_transport_error());
+    assert!(!client.is_poisoned());
+
+    // Wrong token fails with ServerError, stream stays usable.
+    let wrong = client.auth(b"wrong-token").await.expect_err("wrong token");
+    assert!(matches!(wrong, WormWireError::ServerError(_)));
+    assert!(!client.is_poisoned());
+
+    // Valid AUTH succeeds.
+    client.auth(b"test-bearer-token").await.expect("valid auth");
+
+    // STATUS returns VALUE bytes.
+    let status = client.status().await.expect("status");
+    assert_eq!(status, b"wormdb-mock-v1:ok");
+
+    // GET missing returns None (0x02 NULL).
+    assert_eq!(client.get(b"missing:key").await.expect("get missing"), None);
+
+    // SET mutable (flags = 0x00), GET returns Some(VALUE), overwrite succeeds.
+    client
+        .set(b"mutable:k1", b"v1", false)
+        .await
+        .expect("set mutable");
+    assert_eq!(
+        client.get(b"mutable:k1").await.expect("get mutable"),
+        Some(b"v1".to_vec())
+    );
+    client
+        .set(b"mutable:k1", b"v2", false)
+        .await
+        .expect("overwrite mutable");
+    assert_eq!(
+        client.get(b"mutable:k1").await.expect("get overwritten"),
+        Some(b"v2".to_vec())
+    );
+
+    // SET with WORM flag (0x01) -> overwrite and delete rejected with ERR.
+    client
+        .set(b"immutable:k1", b"sealed", true)
+        .await
+        .expect("set worm");
+    let overwrite_err = client
+        .set(b"immutable:k1", b"tamper", true)
+        .await
+        .expect_err("worm overwrite must error");
+    assert!(matches!(overwrite_err, WormWireError::ServerError(_)));
+    assert_eq!(
+        client.get(b"immutable:k1").await.expect("get worm"),
+        Some(b"sealed".to_vec())
+    );
+    assert!(
+        client
+            .del(b"immutable:k1")
+            .await
+            .is_err_and(|e| matches!(e, WormWireError::ServerError(_)))
+    );
+
+    // DEL existing returns true (OK), DEL missing returns false (NULL).
+    assert!(client.del(b"mutable:k1").await.expect("del existing"));
+    assert!(!client.del(b"mutable:k1").await.expect("del missing"));
+
+    // PUB writes channel + message.
+    let pub_ack = client
+        .publish(b"events:chain", b"hello-world")
+        .await
+        .expect("publish");
+    assert_eq!(pub_ack, b"1");
+
+    // EXEC covers OK, VALUE, NULL, EVENT, and ERR response codes!
+    let ok_resp = client
+        .exec("apply_delta", &[b"a1", b"a2"])
+        .await
+        .expect("exec ok");
+    assert_eq!(ok_resp.code(), RESP_OK);
+    assert_eq!(ok_resp, WormWireResponse::Ok(b"applied".to_vec()));
+
+    let val_resp = client
+        .exec("echo_count", &[b"x", b"y", b"z"])
+        .await
+        .expect("exec value");
+    assert_eq!(val_resp.code(), RESP_VALUE);
+    assert_eq!(val_resp, WormWireResponse::Value(b"args=3".to_vec()));
+
+    let null_resp = client.exec("return_null", &[]).await.expect("exec null");
+    assert_eq!(null_resp.code(), RESP_NULL);
+    assert_eq!(null_resp, WormWireResponse::Null);
+
+    let evt_resp = client.exec("return_event", &[]).await.expect("exec event");
+    assert_eq!(evt_resp.code(), RESP_EVENT);
+    assert_eq!(evt_resp, WormWireResponse::Event(b"evt:payload".to_vec()));
+
+    let err_resp = client
+        .exec("return_err", &[])
+        .await
+        .expect_err("exec server error");
+    assert!(matches!(err_resp, WormWireError::ServerError(ref m) if m == "proc failed"));
+
+    // Raw send_raw also exposes RESP_ERR directly without converting.
+    let raw_err = client.send_raw(0xEE, &[]).await.expect("raw unknown cmd");
+    assert_eq!(raw_err.code(), RESP_ERR);
+    assert_eq!(raw_err.kind_name(), "ERR");
+
+    // SAVE command succeeds with empty payload.
+    client.save().await.expect("save");
+
+    // Verify exact server-observed state & flags.
+    {
+        let st = server.state.lock().unwrap();
+        assert_eq!(st.magic_verified_count, 1);
+        assert_eq!(st.auth_failure_count, 1);
+        assert_eq!(st.auth_success_count, 1);
+        assert_eq!(st.save_count, 1);
+        assert_eq!(st.pub_history.len(), 1);
+        assert_eq!(st.pub_history[0].channel, b"events:chain");
+        assert_eq!(st.pub_history[0].message, b"hello-world");
+        assert_eq!(st.exec_history.len(), 1);
+        assert_eq!(st.exec_history[0].procedure, "apply_delta");
+        assert_eq!(
+            st.exec_history[0].args,
+            vec![b"a1".to_vec(), b"a2".to_vec()]
+        );
+        assert_eq!(st.kv[b"immutable:k1".as_slice()].flags, SET_FLAG_WORM);
+        assert_eq!(st.set_history[0].2, SET_FLAG_NONE);
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn wormwire_client_custom_auth_opcode_override() {
+    let custom_opcode = 0x0D;
+    let server = MockWormServer::start(MockServerConfig {
+        required_auth_token: Some(b"custom-op-secret".to_vec()),
+        auth_opcode: custom_opcode,
+        ..MockServerConfig::default()
+    })
+    .await;
+
+    let mut client = WormWireClient::connect_with_options(
+        &server.endpoint(),
+        WormWireClientOptions {
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
+            max_frame_bytes: MAX_WORMWIRE_FRAME_BYTES,
+            auth_opcode: CMD_AUTH,
+        },
+    )
+    .await
+    .expect("connect");
+
+    client.set_auth_opcode(custom_opcode);
+    assert_eq!(client.auth_opcode(), custom_opcode);
+    client
+        .auth(b"custom-op-secret")
+        .await
+        .expect("custom opcode auth");
+    assert_eq!(client.status().await.expect("status"), b"wormdb-mock-v1:ok");
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn wormwire_client_rejects_oversized_frames_and_enforces_timeouts() {
+    // 1. Server advertising a 16 MiB + 1 response header must be rejected BEFORE allocation.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hostile_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut magic = [0u8; 2];
+        stream.read_exact(&mut magic).await.unwrap();
+        assert_eq!(magic, WORMWIRE_MAGIC);
+        let mut req_hdr = [0u8; 5];
+        stream.read_exact(&mut req_hdr).await.unwrap();
+        // Reply with a hostile 16 MiB + 1 payload length header (never sending body).
+        let huge_len = (MAX_WORMWIRE_FRAME_BYTES as u32) + 1;
+        let mut resp_hdr = [0u8; 5];
+        resp_hdr[0] = RESP_VALUE;
+        resp_hdr[1..5].copy_from_slice(&huge_len.to_be_bytes());
+        stream.write_all(&resp_hdr).await.unwrap();
+        stream.flush().await.unwrap();
+    });
+
+    let mut client = WormWireClient::connect(
+        &addr.to_string(),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("connect hostile");
+
+    // Outgoing oversized payload rejected cleanly before writing (does NOT poison stream).
+    let oversized_out = vec![0u8; MAX_WORMWIRE_FRAME_BYTES + 1];
+    let out_err = client
+        .send_raw(CMD_GET, &oversized_out)
+        .await
+        .expect_err("oversized outgoing must fail");
+    assert!(matches!(
+        out_err,
+        WormWireError::FrameTooLarge {
+            len,
+            max
+        } if len == MAX_WORMWIRE_FRAME_BYTES + 1 && max == MAX_WORMWIRE_FRAME_BYTES
+    ));
+    assert!(!client.is_poisoned());
+
+    // Hostile incoming frame length > 16 MiB rejected immediately & poisons connection.
+    let in_err = client
+        .status()
+        .await
+        .expect_err("oversized incoming must fail");
+    assert!(matches!(
+        in_err,
+        WormWireError::FrameTooLarge {
+            len,
+            max
+        } if len == MAX_WORMWIRE_FRAME_BYTES + 1 && max == MAX_WORMWIRE_FRAME_BYTES
+    ));
+    assert!(in_err.is_transport_error());
+    assert!(client.is_poisoned());
+    assert!(matches!(
+        client.status().await.expect_err("poisoned reuse"),
+        WormWireError::Poisoned
+    ));
+    hostile_task.await.unwrap();
+
+    // 2. Stalled peer triggers io_timeout and poisons connection.
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    let stall_task = tokio::spawn(async move {
+        let (mut stream, _) = stall_listener.accept().await.unwrap();
+        let mut magic = [0u8; 2];
+        let _ = stream.read_exact(&mut magic).await;
+        // Hold socket open without replying.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let mut slow_client = WormWireClient::connect(
+        &stall_addr.to_string(),
+        Duration::from_secs(2),
+        Duration::from_millis(80),
+    )
+    .await
+    .expect("connect stalled");
+    let timeout_err = slow_client.status().await.expect_err("must time out");
+    assert!(matches!(timeout_err, WormWireError::Timeout(_)));
+    assert!(timeout_err.is_transport_error());
+    assert!(slow_client.is_poisoned());
+    stall_task.abort();
+
+    // 3. Unknown response code rejected and poisons connection.
+    let badcode_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let badcode_addr = badcode_listener.local_addr().unwrap();
+    let badcode_task = tokio::spawn(async move {
+        let (mut stream, _) = badcode_listener.accept().await.unwrap();
+        let mut magic = [0u8; 2];
+        stream.read_exact(&mut magic).await.unwrap();
+        let mut req_hdr = [0u8; 5];
+        stream.read_exact(&mut req_hdr).await.unwrap();
+        write_mock_response(&mut stream, 0x7F, &[]).await.unwrap();
+    });
+    let mut bad_client = WormWireClient::connect(
+        &badcode_addr.to_string(),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("connect badcode");
+    let code_err = bad_client.status().await.expect_err("unknown code");
+    assert!(matches!(code_err, WormWireError::UnknownResponseCode(0x7F)));
+    assert!(bad_client.is_poisoned());
+    badcode_task.await.unwrap();
+}
+
+// ============================================================================
+// 2. WormDbPushWorker End-to-End: Kv, Exec, and KvAndExec Modes
+// ============================================================================
+
+#[tokio::test]
+async fn push_worker_kv_mode_applied_reverted_and_lib_advanced() {
+    let server = MockWormServer::start(MockServerConfig {
+        required_auth_token: Some(b"kv-secret".to_vec()),
+        enforce_worm_immutability: true,
+        ..MockServerConfig::default()
+    })
+    .await;
+
+    let cfg = WormDbPushConfig {
+        endpoint: server.endpoint(),
+        auth_token: Some("kv-secret".to_owned()),
+        key_prefix: "chain:".to_owned(),
+        set_worm_flag: true,
+        mode: WormDbPushMode::Kv,
+        pub_channel: Some("chain:events".to_owned()),
+        ..WormDbPushConfig::default()
+    };
+    cfg.validate().expect("valid config");
+
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn worker");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    // Build real antelope-state mutations via BlockWriteSet / TableMutation conversions.
+    let key_upsert = encode_primary_row_key(0x1111, 0x2222, 0x3333, 42).to_vec();
+    let key_delete = encode_primary_row_key(0x1111, 0x2222, 0x3333, 99).to_vec();
+    let ws = BlockWriteSet {
+        block_num: 100,
+        block_id: id_with_byte(0xAA),
+        mutations: vec![
+            TableMutation::Upsert {
+                table: ChainbaseTable::KeyValue,
+                key: key_upsert.clone(),
+                value: b"canonical-row-bytes".to_vec(),
+            },
+            TableMutation::Delete {
+                table: ChainbaseTable::KeyValue,
+                key: key_delete.clone(),
+            },
+        ],
+    };
+    let mutations = WormDbMutationRecord::from_write_set(&ws);
+    let action = sample_action(7001, 0x1111, 0x1111, 0x5555);
+
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 100,
+        block_id: id_with_byte(0xAA),
+        previous_id: id_with_byte(0x99),
+        timestamp_us: 1_700_000_000_000_000,
+        producer: 0xABCD,
+        lib_block_num: 98,
+        is_irreversible: false,
+        mutations,
+        actions: vec![action.clone()],
+    }));
+
+    // Fork rollback of block 100 -> head returns to 99.
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockReverted {
+        block_num: 100,
+        block_id: id_with_byte(0xAA),
+        new_head_block_num: 99,
+        new_head_block_id: id_with_byte(0x99),
+    }));
+
+    // LIB advances to 101 with a state commitment (even with `set_worm_flag = true`,
+    // `meta:head` and `meta:lib` MUST stay mutable `SET_FLAG_NONE`!).
+    assert!(handle.try_enqueue(WormDbPushEvent::IrreversibleAdvanced {
+        lib_block_num: 99,
+        lib_block_id: id_with_byte(0x99),
+        state_commitment: Some(id_with_byte(0xCC)),
+    }));
+    assert!(handle.try_enqueue(WormDbPushEvent::IrreversibleAdvanced {
+        lib_block_num: 101,
+        lib_block_id: id_with_byte(0xBB),
+        state_commitment: Some(id_with_byte(0xDD)),
+    }));
+
+    wait_until(Duration::from_secs(2), || {
+        let s = stats.snapshot();
+        s.blocks_pushed == 1 && s.reverts_pushed == 1 && s.last_pushed_block == 101
+    })
+    .await;
+
+    let snap = handle.stats_snapshot();
+    assert_eq!(snap.blocks_pushed, 1);
+    assert_eq!(snap.mutations_pushed, 2);
+    assert_eq!(snap.actions_pushed, 1);
+    assert_eq!(snap.reverts_pushed, 1);
+    assert_eq!(snap.events_dropped, 0);
+    assert_eq!(snap.last_error_count, 0);
+    assert!(snap.commands_sent >= 9);
+
+    handle.shutdown().await;
+
+    // Verify exact WormDB KV keys, values, WORM flags, watermarks, and PUB notifications.
+    {
+        let st = server.state.lock().unwrap();
+        let table_id = StorageSlot::KeyValue as u8;
+        let expected_row_key = format!("chain:row:{table_id}:{}", hex::encode(&key_upsert));
+        let expected_del_key = format!("chain:row:{table_id}:{}", hex::encode(&key_delete));
+        let expected_act_key = "chain:action:100:7001";
+
+        let row_entry = st
+            .kv
+            .get(expected_row_key.as_bytes())
+            .expect("upserted row key present");
+        assert_eq!(row_entry.value, b"canonical-row-bytes");
+        assert_eq!(row_entry.flags, SET_FLAG_WORM);
+        assert!(st.del_history.contains(&expected_del_key.into_bytes()));
+
+        let act_entry = st
+            .kv
+            .get(expected_act_key.as_bytes())
+            .expect("action key present");
+        assert_eq!(act_entry.flags, SET_FLAG_WORM);
+        assert_eq!(
+            decode_action_record_binary(&act_entry.value).expect("decode action"),
+            action
+        );
+
+        let head_entry = st
+            .kv
+            .get(b"chain:meta:head".as_slice())
+            .expect("meta:head present");
+        assert_eq!(head_entry.flags, SET_FLAG_NONE);
+        let head_meta: WormDbHeadWatermark = serde_json::from_slice(&head_entry.value).unwrap();
+        assert_eq!(head_meta.block_num, 99);
+        assert_eq!(head_meta.block_id, id_with_byte(0x99));
+        assert_eq!(head_meta.reverted_block_num, Some(100));
+
+        let lib_entry = st
+            .kv
+            .get(b"chain:meta:lib".as_slice())
+            .expect("meta:lib present");
+        assert_eq!(lib_entry.flags, SET_FLAG_NONE);
+        let lib_meta: WormDbLibWatermark = serde_json::from_slice(&lib_entry.value).unwrap();
+        assert_eq!(lib_meta.lib_block_num, 101);
+        assert_eq!(lib_meta.lib_block_id, id_with_byte(0xBB));
+        assert_eq!(lib_meta.state_commitment, Some(id_with_byte(0xDD)));
+
+        // Verify all 4 PUB notifications (`block_applied`, `block_reverted`, `lib_advanced` x2).
+        assert_eq!(st.pub_history.len(), 4);
+        assert!(st.pub_history.iter().all(|p| p.channel == b"chain:events"));
+        let n0: WormDbPubNotification = serde_json::from_slice(&st.pub_history[0].message).unwrap();
+        let n1: WormDbPubNotification = serde_json::from_slice(&st.pub_history[1].message).unwrap();
+        let n2: WormDbPubNotification = serde_json::from_slice(&st.pub_history[2].message).unwrap();
+        assert!(matches!(
+            n0,
+            WormDbPubNotification::BlockApplied {
+                block_num: 100,
+                mutations: 2,
+                actions: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            n1,
+            WormDbPubNotification::BlockReverted {
+                block_num: 100,
+                new_head_block_num: 99,
+                ..
+            }
+        ));
+        assert!(matches!(
+            n2,
+            WormDbPubNotification::LibAdvanced {
+                lib_block_num: 99,
+                ..
+            }
+        ));
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn push_worker_exec_and_kv_and_exec_modes() {
+    // --- Mode A: Pure Exec ---
+    let server = MockWormServer::start(MockServerConfig::default()).await;
+    let cfg = WormDbPushConfig {
+        endpoint: server.endpoint(),
+        set_worm_flag: true,
+        mode: WormDbPushMode::Exec {
+            procedure: "antelope_apply_v1".to_owned(),
+        },
+        ..WormDbPushConfig::default()
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn exec worker");
+    let stats = handle.stats();
+
+    let mutation = WormDbMutationRecord::upsert(
+        StorageSlot::KeyValue as u8,
+        encode_primary_row_key(0x10, 0x20, 0x30, 1).to_vec(),
+        vec![1, 2, 3, 4],
+    );
+    let action = sample_action(1, 0x10, 0x10, 0x90);
+
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 50,
+        block_id: id_with_byte(0x50),
+        previous_id: id_with_byte(0x4F),
+        timestamp_us: 123_456,
+        producer: 0x7777,
+        lib_block_num: 48,
+        is_irreversible: true,
+        mutations: vec![mutation.clone()],
+        actions: vec![action.clone()],
+    }));
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockReverted {
+        block_num: 50,
+        block_id: id_with_byte(0x50),
+        new_head_block_num: 49,
+        new_head_block_id: id_with_byte(0x4F),
+    }));
+    assert!(handle.try_enqueue(WormDbPushEvent::IrreversibleAdvanced {
+        lib_block_num: 51,
+        lib_block_id: id_with_byte(0x51),
+        state_commitment: Some(id_with_byte(0xEE)),
+    }));
+
+    wait_until(Duration::from_secs(2), || {
+        let s = stats.snapshot();
+        s.blocks_pushed == 1 && s.reverts_pushed == 1 && s.last_pushed_block == 51
+    })
+    .await;
+    handle.shutdown().await;
+
+    {
+        let st = server.state.lock().unwrap();
+        // Pure Exec mode must not emit KV writes.
+        assert!(st.kv.is_empty());
+        assert_eq!(st.exec_history.len(), 3);
+
+        // Call 0: BlockApplied
+        let e0 = &st.exec_history[0];
+        assert_eq!(e0.procedure, "antelope_apply_v1");
+        assert_eq!(e0.args.len(), 4);
+        assert_eq!(e0.args[0], vec![EXEC_EVENT_KIND_BLOCK_APPLIED]);
+        assert_eq!(e0.args[1], 50u32.to_be_bytes().to_vec());
+        assert_eq!(e0.args[2], id_with_byte(0x50).as_bytes().to_vec());
+        let dec0 = decode_exec_block_applied(&e0.args[3]).expect("decode applied");
+        assert_eq!(dec0.previous_id, id_with_byte(0x4F));
+        assert_eq!(dec0.timestamp_us, 123_456);
+        assert_eq!(dec0.producer, 0x7777);
+        assert_eq!(dec0.lib_block_num, 48);
+        assert_eq!(dec0.flags, EXEC_FLAG_IRREVERSIBLE | EXEC_FLAG_WORM);
+        assert_eq!(dec0.mutations, vec![mutation.clone()]);
+        assert_eq!(dec0.actions, vec![action.clone()]);
+
+        // Call 1: BlockReverted
+        let e1 = &st.exec_history[1];
+        assert_eq!(e1.args[0], vec![EXEC_EVENT_KIND_BLOCK_REVERTED]);
+        assert_eq!(e1.args[1], 50u32.to_be_bytes().to_vec());
+        assert_eq!(e1.args[2], id_with_byte(0x50).as_bytes().to_vec());
+        let dec1 = decode_exec_block_reverted(&e1.args[3]).expect("decode reverted");
+        assert_eq!(dec1.new_head_block_num, 49);
+        assert_eq!(dec1.new_head_block_id, id_with_byte(0x4F));
+
+        // Call 2: IrreversibleAdvanced
+        let e2 = &st.exec_history[2];
+        assert_eq!(e2.args[0], vec![EXEC_EVENT_KIND_LIB_ADVANCED]);
+        assert_eq!(e2.args[1], 51u32.to_be_bytes().to_vec());
+        assert_eq!(e2.args[2], id_with_byte(0x51).as_bytes().to_vec());
+        let dec2 = decode_exec_lib_advanced(&e2.args[3]).expect("decode lib");
+        assert_eq!(dec2.state_commitment, Some(id_with_byte(0xEE)));
+    }
+    server.stop().await;
+
+    // --- Mode B: KvAndExec ---
+    let server2 = MockWormServer::start(MockServerConfig::default()).await;
+    let cfg2 = WormDbPushConfig {
+        endpoint: server2.endpoint(),
+        mode: WormDbPushMode::KvAndExec {
+            procedure: "dual_proc".to_owned(),
+        },
+        pub_channel: Some("dual:pub".to_owned()),
+        ..WormDbPushConfig::default()
+    };
+    let handle2 = WormDbPushWorker::spawn(cfg2).expect("spawn dual worker");
+    let stats2 = handle2.stats();
+    assert!(handle2.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 77,
+        block_id: id_with_byte(0x77),
+        previous_id: id_with_byte(0x76),
+        timestamp_us: 999,
+        producer: 1,
+        lib_block_num: 75,
+        is_irreversible: false,
+        mutations: vec![mutation],
+        actions: vec![action],
+    }));
+
+    wait_until(Duration::from_secs(2), || {
+        stats2.snapshot().blocks_pushed == 1
+    })
+    .await;
+    // Verify stats are NOT double-counted in KvAndExec mode.
+    let snap2 = stats2.snapshot();
+    assert_eq!(snap2.blocks_pushed, 1);
+    assert_eq!(snap2.mutations_pushed, 1);
+    assert_eq!(snap2.actions_pushed, 1);
+    handle2.shutdown().await;
+
+    {
+        let st = server2.state.lock().unwrap();
+        assert!(st.kv.contains_key(b"antelope:meta:head".as_slice()));
+        assert_eq!(st.pub_history.len(), 1);
+        assert_eq!(st.exec_history.len(), 1);
+        assert_eq!(st.exec_history[0].procedure, "dual_proc");
+    }
+    server2.stop().await;
+}
+
+// ============================================================================
+// 3. Auto-Reconnect + Re-AUTH Mid-Stream Without Blocking `try_enqueue`
+// ============================================================================
+
+#[tokio::test]
+async fn push_worker_reconnects_and_reauths_after_midstream_server_restart() {
+    let shared_state = Arc::new(Mutex::new(MockWormState::default()));
+    let srv_cfg = MockServerConfig {
+        required_auth_token: Some(b"reauth-token-v1".to_vec()),
+        ..MockServerConfig::default()
+    };
+    let server1 = MockWormServer::start_on(
+        "127.0.0.1:0".parse().unwrap(),
+        srv_cfg.clone(),
+        Some(Arc::clone(&shared_state)),
+    )
+    .await;
+    let fixed_addr = server1.addr;
+
+    let cfg = WormDbPushConfig {
+        endpoint: fixed_addr.to_string(),
+        auth_token: Some("reauth-token-v1".to_owned()),
+        connect_timeout_ms: 500,
+        io_timeout_ms: 500,
+        initial_backoff_ms: 40,
+        max_backoff_ms: 200,
+        mode: WormDbPushMode::Exec {
+            procedure: "ingest".to_owned(),
+        },
+        ..WormDbPushConfig::default()
+    };
+
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn worker");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    // Push block 1 before restart.
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 1,
+        block_id: id_with_byte(1),
+        previous_id: Checksum256::ZERO,
+        timestamp_us: 100,
+        producer: 1,
+        lib_block_num: 1,
+        is_irreversible: true,
+        mutations: vec![],
+        actions: vec![],
+    }));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+
+    // Drop the mock server completely mid-stream (closing listener + active socket).
+    server1.stop().await;
+
+    // Enqueue blocks 2 and 3 while server is DOWN: `try_enqueue` must remain instant/non-blocking!
+    let t0 = Instant::now();
+    for num in 2u32..=3 {
+        assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+            block_num: num,
+            block_id: id_with_byte(num as u8),
+            previous_id: id_with_byte((num - 1) as u8),
+            timestamp_us: i64::from(num) * 100,
+            producer: 1,
+            lib_block_num: num,
+            is_irreversible: true,
+            mutations: vec![],
+            actions: vec![],
+        }));
+    }
+    assert!(
+        t0.elapsed() < Duration::from_millis(50),
+        "try_enqueue must never block during server outage"
+    );
+
+    // Wait briefly so the worker hits disconnect/backoff, then restart server on the SAME port.
+    wait_until(Duration::from_secs(3), || !stats.snapshot().connected).await;
+    let server2 =
+        MockWormServer::start_on(fixed_addr, srv_cfg, Some(Arc::clone(&shared_state))).await;
+
+    // Worker must auto-reconnect, re-AUTH, and deliver blocks 2 and 3 cleanly.
+    wait_until(Duration::from_secs(5), || {
+        let s = stats.snapshot();
+        s.connected && s.blocks_pushed == 3 && s.last_pushed_block == 3
+    })
+    .await;
+
+    let snap = stats.snapshot();
+    assert!(snap.reconnects >= 1, "expected at least 1 reconnect");
+    assert!(
+        snap.last_error_count >= 1,
+        "expected recorded disconnect error"
+    );
+    assert_eq!(snap.events_dropped, 0);
+
+    handle.shutdown().await;
+
+    {
+        let st = shared_state.lock().unwrap();
+        assert!(
+            st.auth_success_count >= 2,
+            "must re-authenticate on reconnect (got {})",
+            st.auth_success_count
+        );
+        assert_eq!(st.exec_history.len(), 3);
+        let nums: Vec<u32> = st
+            .exec_history
+            .iter()
+            .map(|e| u32::from_be_bytes(e.args[1].as_slice().try_into().unwrap()))
+            .collect();
+        assert_eq!(nums, vec![1, 2, 3]);
+    }
+    server2.stop().await;
+}
+
+// ============================================================================
+// 4. Irreversible-Only Gate, Generic Filters, Backpressure & Redaction
+// ============================================================================
+
+#[tokio::test]
+async fn push_worker_irreversible_only_buffers_reverts_and_flushes_on_lib() {
+    let server = MockWormServer::start(MockServerConfig {
+        enforce_worm_immutability: true,
+        ..MockServerConfig::default()
+    })
+    .await;
+
+    let cfg = WormDbPushConfig {
+        endpoint: server.endpoint(),
+        irreversible_only: true,
+        set_worm_flag: true,
+        mode: WormDbPushMode::Kv,
+        ..WormDbPushConfig::default()
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn irreversible worker");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    let fork_a_key = encode_primary_row_key(0xAA, 1, 1, 1).to_vec();
+    let fork_b_key = encode_primary_row_key(0xBB, 1, 1, 1).to_vec();
+    let blk11_key = encode_primary_row_key(0xCC, 1, 1, 1).to_vec();
+    let blk12_key = encode_primary_row_key(0xDD, 1, 1, 1).to_vec();
+
+    // Reversible block 10 (fork A) must NOT be pushed yet.
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 10,
+        block_id: id_with_byte(0xA0),
+        previous_id: id_with_byte(0x09),
+        timestamp_us: 1,
+        producer: 1,
+        lib_block_num: 8,
+        is_irreversible: false,
+        mutations: vec![WormDbMutationRecord::upsert(
+            StorageSlot::KeyValue as u8,
+            fork_a_key.clone(),
+            b"fork-a".to_vec(),
+        )],
+        actions: vec![],
+    }));
+
+    // Revert fork A -> discarded silently, zero commands sent to WormDB.
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockReverted {
+        block_num: 10,
+        block_id: id_with_byte(0xA0),
+        new_head_block_num: 9,
+        new_head_block_id: id_with_byte(0x09),
+    }));
+
+    // Apply winning fork B at block 10 and speculative block 11.
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 10,
+        block_id: id_with_byte(0xB0),
+        previous_id: id_with_byte(0x09),
+        timestamp_us: 2,
+        producer: 2,
+        lib_block_num: 8,
+        is_irreversible: false,
+        mutations: vec![WormDbMutationRecord::upsert(
+            StorageSlot::KeyValue as u8,
+            fork_b_key.clone(),
+            b"fork-b".to_vec(),
+        )],
+        actions: vec![],
+    }));
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 11,
+        block_id: id_with_byte(0xB1),
+        previous_id: id_with_byte(0xB0),
+        timestamp_us: 3,
+        producer: 2,
+        lib_block_num: 8,
+        is_irreversible: false,
+        mutations: vec![WormDbMutationRecord::upsert(
+            StorageSlot::KeyValue as u8,
+            blk11_key.clone(),
+            b"blk-11".to_vec(),
+        )],
+        actions: vec![],
+    }));
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(stats.snapshot().blocks_pushed, 0);
+    assert_eq!(stats.snapshot().reverts_pushed, 0);
+    assert!(server.state.lock().unwrap().kv.is_empty());
+
+    // Finalize LIB = 10 -> releases ONLY fork B block 10 + meta:lib (block 11 stays buffered!).
+    assert!(handle.try_enqueue(WormDbPushEvent::IrreversibleAdvanced {
+        lib_block_num: 10,
+        lib_block_id: id_with_byte(0xB0),
+        state_commitment: None,
+    }));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+
+    {
+        let st = server.state.lock().unwrap();
+        let tid = StorageSlot::KeyValue as u8;
+        assert!(
+            !st.kv.contains_key(
+                format!("antelope:row:{tid}:{}", hex::encode(&fork_a_key)).as_bytes()
+            )
+        );
+        assert!(
+            st.kv.contains_key(
+                format!("antelope:row:{tid}:{}", hex::encode(&fork_b_key)).as_bytes()
+            )
+        );
+        assert!(
+            !st.kv
+                .contains_key(format!("antelope:row:{tid}:{}", hex::encode(&blk11_key)).as_bytes())
+        );
+    }
+
+    // Already-irreversible block 12 flushes immediately without waiting for another LIB event.
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 12,
+        block_id: id_with_byte(0xB2),
+        previous_id: id_with_byte(0xB1),
+        timestamp_us: 4,
+        producer: 2,
+        lib_block_num: 12,
+        is_irreversible: true,
+        mutations: vec![WormDbMutationRecord::upsert(
+            StorageSlot::KeyValue as u8,
+            blk12_key.clone(),
+            b"blk-12".to_vec(),
+        )],
+        actions: vec![],
+    }));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 2
+    })
+    .await;
+
+    assert_eq!(stats.snapshot().reverts_pushed, 0);
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn push_worker_generic_table_contract_and_action_filters() {
+    let server = MockWormServer::start(MockServerConfig::default()).await;
+
+    let contract_a: u64 = 0x1111_0000_0000_0001;
+    let contract_b: u64 = 0x2222_0000_0000_0002;
+    let act_transfer: u64 = 0xAAAA_0000_0000_0001;
+    let act_other: u64 = 0xBBBB_0000_0000_0002;
+
+    assert!(is_contract_table_slot(StorageSlot::KeyValue as u8));
+    assert!(is_contract_table_slot(StorageSlot::TableId as u8));
+    assert!(!is_contract_table_slot(StorageSlot::Account as u8));
+
+    let cfg = WormDbPushConfig {
+        endpoint: server.endpoint(),
+        tables: vec![StorageSlot::KeyValue as u8],
+        contract_codes: vec![contract_a],
+        action_filters: vec![(contract_a, act_transfer)],
+        mode: WormDbPushMode::Kv,
+        ..WormDbPushConfig::default()
+    };
+
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn filtered worker");
+    let stats = handle.stats();
+
+    let keep_kv_key = encode_primary_row_key(contract_a, 1, 2, 10).to_vec();
+    let drop_contract_b_key = encode_primary_row_key(contract_b, 1, 2, 10).to_vec();
+    let drop_table_id_key = encode_table_key(contract_a, 1, 2).to_vec();
+    let drop_account_key = encode_u64_key(contract_a).to_vec();
+
+    // Direct mutation conversion from owned TableMutation as well.
+    let m_keep = WormDbMutationRecord::from(TableMutation::Upsert {
+        table: ChainbaseTable::KeyValue,
+        key: keep_kv_key.clone(),
+        value: b"keep-me".to_vec(),
+    });
+    let m_drop_contract = WormDbMutationRecord::upsert(
+        StorageSlot::KeyValue as u8,
+        drop_contract_b_key.clone(),
+        b"drop-contract".to_vec(),
+    );
+    let m_drop_table = WormDbMutationRecord::upsert(
+        StorageSlot::TableId as u8,
+        drop_table_id_key.clone(),
+        b"drop-table".to_vec(),
+    );
+    let m_drop_acct = WormDbMutationRecord::delete(StorageSlot::Account as u8, drop_account_key);
+
+    // Actions: only `(contract_a, act_transfer)` (direct or receiver notification) should pass.
+    let a_direct_keep = sample_action(1, contract_a, contract_a, act_transfer);
+    let a_notify_keep = sample_action(2, contract_b, contract_a, act_transfer);
+    let a_wrong_name = sample_action(3, contract_a, contract_a, act_other);
+    let a_wrong_acct = sample_action(4, contract_b, contract_b, act_transfer);
+
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 20,
+        block_id: id_with_byte(20),
+        previous_id: id_with_byte(19),
+        timestamp_us: 20,
+        producer: 1,
+        lib_block_num: 20,
+        is_irreversible: true,
+        mutations: vec![m_keep, m_drop_contract, m_drop_table, m_drop_acct],
+        actions: vec![a_direct_keep, a_notify_keep, a_wrong_name, a_wrong_acct],
+    }));
+
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+    handle.shutdown().await;
+
+    let snap = stats.snapshot();
+    assert_eq!(snap.mutations_pushed, 1);
+    assert_eq!(snap.actions_pushed, 2);
+
+    {
+        let st = server.state.lock().unwrap();
+        let kv_tid = StorageSlot::KeyValue as u8;
+        assert!(st.kv.contains_key(
+            format!("antelope:row:{kv_tid}:{}", hex::encode(&keep_kv_key)).as_bytes()
+        ));
+        assert!(
+            !st.kv.contains_key(
+                format!(
+                    "antelope:row:{kv_tid}:{}",
+                    hex::encode(&drop_contract_b_key)
+                )
+                .as_bytes()
+            )
+        );
+        assert!(st.kv.contains_key(b"antelope:action:20:1".as_slice()));
+        assert!(st.kv.contains_key(b"antelope:action:20:2".as_slice()));
+        assert!(!st.kv.contains_key(b"antelope:action:20:3".as_slice()));
+        assert!(!st.kv.contains_key(b"antelope:action:20:4".as_slice()));
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn push_worker_non_blocking_bounded_queue_drops_when_server_down() {
+    // Bind a loopback listener that accepts TCP and never replies so worker stays busy/disconnected.
+    let blackhole = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bh_addr = blackhole.local_addr().unwrap();
+    let _bh_guard = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((s, _)) = blackhole.accept().await {
+            sockets.push(s);
+        }
+    });
+
+    let cfg = WormDbPushConfig {
+        endpoint: bh_addr.to_string(),
+        connect_timeout_ms: 200,
+        io_timeout_ms: 200,
+        queue_capacity: 4,
+        initial_backoff_ms: 500,
+        max_backoff_ms: 1_000,
+        ..WormDbPushConfig::default()
+    };
+
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn worker");
+    let sender = handle.sender().expect("cloneable sender");
+    assert!(format!("{handle:?}").contains("WormDbPushHandle"));
+    assert!(format!("{sender:?}").contains("WormDbPushSender"));
+
+    let t0 = Instant::now();
+    let mut accepted = 0usize;
+    let mut dropped = 0usize;
+    for i in 1u32..=64 {
+        let ev = WormDbPushEvent::BlockApplied {
+            block_num: i,
+            block_id: id_with_byte((i & 0xFF) as u8),
+            previous_id: Checksum256::ZERO,
+            timestamp_us: i64::from(i),
+            producer: 1,
+            lib_block_num: 0,
+            is_irreversible: false,
+            mutations: vec![],
+            actions: vec![],
+        };
+        let ok = if i % 2 == 0 {
+            handle.try_enqueue(ev)
+        } else {
+            sender.try_enqueue(ev)
+        };
+        if ok {
+            accepted += 1;
+        } else {
+            dropped += 1;
+        }
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "64 try_enqueue calls against dead peer took {elapsed:?} (must be non-blocking)"
+    );
+    assert!(
+        accepted >= 4,
+        "bounded queue capacity 4 should accept at least 4"
+    );
+    assert!(
+        dropped >= 50,
+        "excess events must be dropped non-blockingly"
+    );
+    assert_eq!(sender.stats_snapshot().events_dropped, dropped as u64);
+
+    // Shutdown must exit promptly even though server is hung!
+    let shut_t0 = Instant::now();
+    handle.shutdown().await;
+    assert!(
+        shut_t0.elapsed() < Duration::from_secs(2),
+        "shutdown hung against blackhole server"
+    );
+    // Cloned sender after shutdown must also fail non-blockingly and increment drop counter.
+    assert!(!sender.try_enqueue(WormDbPushEvent::IrreversibleAdvanced {
+        lib_block_num: 999,
+        lib_block_id: Checksum256::ZERO,
+        state_commitment: None,
+    }));
+    assert_eq!(
+        sender.stats().snapshot().events_dropped,
+        (dropped + 1) as u64
+    );
+}
+
+#[test]
+fn config_debug_redacts_auth_token_and_validates_bounds() {
+    let secret = "super-sensitive-wormdb-bearer-token-99999";
+    let cfg = WormDbPushConfig {
+        auth_token: Some(secret.to_owned()),
+        ..WormDbPushConfig::default()
+    };
+
+    let dbg_compact = format!("{cfg:?}");
+    let dbg_pretty = format!("{cfg:#?}");
+    assert!(
+        !dbg_compact.contains(secret),
+        "compact Debug leaked auth_token"
+    );
+    assert!(
+        !dbg_pretty.contains(secret),
+        "pretty Debug leaked auth_token"
+    );
+    assert!(dbg_compact.contains("[REDACTED]"));
+    assert!(dbg_pretty.contains("[REDACTED]"));
+
+    // Config validation rejects invalid edge cases.
+    let mut bad = cfg.clone();
+    bad.endpoint = "   ".to_owned();
+    assert!(matches!(
+        bad.validate(),
+        Err(WormWireError::InvalidConfig(_))
+    ));
+
+    let mut bad = cfg.clone();
+    bad.queue_capacity = 0;
+    assert!(matches!(
+        bad.validate(),
+        Err(WormWireError::InvalidConfig(_))
+    ));
+
+    let mut bad = cfg.clone();
+    bad.max_frame_bytes = MAX_WORMWIRE_FRAME_BYTES + 1;
+    assert!(matches!(
+        bad.validate(),
+        Err(WormWireError::InvalidConfig(_))
+    ));
+
+    let mut bad = cfg.clone();
+    bad.mode = WormDbPushMode::Exec {
+        procedure: String::new(),
+    };
+    assert!(matches!(
+        bad.validate(),
+        Err(WormWireError::InvalidConfig(_))
+    ));
+
+    let mut bad = cfg;
+    bad.initial_backoff_ms = 500;
+    bad.max_backoff_ms = 100;
+    assert!(matches!(
+        bad.validate(),
+        Err(WormWireError::InvalidConfig(_))
+    ));
+}
+
+#[tokio::test]
+async fn push_worker_handles_oversized_outgoing_exec_and_worm_conflicts_without_wedging() {
+    // 1. Oversized outgoing EXEC payload (> max_frame_bytes) must NOT trigger a reconnect loop
+    //    or block subsequent normal events.
+    let server = MockWormServer::start(MockServerConfig::default()).await;
+    let cfg = WormDbPushConfig {
+        endpoint: server.endpoint(),
+        max_frame_bytes: 512,
+        mode: WormDbPushMode::Exec {
+            procedure: "ingest".to_owned(),
+        },
+        ..WormDbPushConfig::default()
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn small-cap worker");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    // Event 1 exceeds 512-byte frame cap.
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 1,
+        block_id: id_with_byte(1),
+        previous_id: Checksum256::ZERO,
+        timestamp_us: 1,
+        producer: 1,
+        lib_block_num: 1,
+        is_irreversible: true,
+        mutations: vec![WormDbMutationRecord::upsert(
+            StorageSlot::KeyValue as u8,
+            vec![0x11; 32],
+            vec![0xAB; 1_024],
+        )],
+        actions: vec![],
+    }));
+
+    // Event 2 fits comfortably and must deliver cleanly on the SAME TCP connection.
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 2,
+        block_id: id_with_byte(2),
+        previous_id: id_with_byte(1),
+        timestamp_us: 2,
+        producer: 1,
+        lib_block_num: 2,
+        is_irreversible: true,
+        mutations: vec![WormDbMutationRecord::upsert(
+            StorageSlot::KeyValue as u8,
+            vec![0x22; 32],
+            b"ok".to_vec(),
+        )],
+        actions: vec![],
+    }));
+
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 1 && stats.snapshot().last_pushed_block == 2
+    })
+    .await;
+    let snap = stats.snapshot();
+    assert_eq!(snap.reconnects, 0, "outgoing frame cap must not drop TCP");
+    assert_eq!(snap.last_error_count, 1);
+    handle.shutdown().await;
+    server.stop().await;
+
+    // 2. WORM immutability conflict (`0x03 ERR`) on one row in KV mode logs/counts the error
+    //    while still applying remaining non-conflicting rows and advancing `meta:head`.
+    let server2 = MockWormServer::start(MockServerConfig {
+        enforce_worm_immutability: true,
+        ..MockServerConfig::default()
+    })
+    .await;
+    let cfg2 = WormDbPushConfig {
+        endpoint: server2.endpoint(),
+        set_worm_flag: true,
+        mode: WormDbPushMode::Kv,
+        ..WormDbPushConfig::default()
+    };
+    let handle2 = WormDbPushWorker::spawn(cfg2).expect("spawn worm worker");
+    let stats2 = handle2.stats();
+    wait_until(Duration::from_secs(2), || stats2.snapshot().connected).await;
+
+    let k1 = encode_primary_row_key(0x55, 1, 1, 1).to_vec();
+    let k2 = encode_primary_row_key(0x55, 1, 1, 2).to_vec();
+
+    // Block 1 writes k1 with WORM flag.
+    assert!(handle2.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 1,
+        block_id: id_with_byte(1),
+        previous_id: Checksum256::ZERO,
+        timestamp_us: 1,
+        producer: 1,
+        lib_block_num: 1,
+        is_irreversible: true,
+        mutations: vec![WormDbMutationRecord::upsert(
+            StorageSlot::KeyValue as u8,
+            k1.clone(),
+            b"first".to_vec(),
+        )],
+        actions: vec![],
+    }));
+
+    // Block 2 attempts to overwrite k1 (rejected by WORM!) AND writes fresh k2.
+    assert!(handle2.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 2,
+        block_id: id_with_byte(2),
+        previous_id: id_with_byte(1),
+        timestamp_us: 2,
+        producer: 1,
+        lib_block_num: 2,
+        is_irreversible: true,
+        mutations: vec![
+            WormDbMutationRecord::upsert(
+                StorageSlot::KeyValue as u8,
+                k1.clone(),
+                b"conflict".to_vec(),
+            ),
+            WormDbMutationRecord::upsert(
+                StorageSlot::KeyValue as u8,
+                k2.clone(),
+                b"fresh".to_vec(),
+            ),
+        ],
+        actions: vec![],
+    }));
+
+    wait_until(Duration::from_secs(2), || {
+        stats2.snapshot().blocks_pushed == 2 && stats2.snapshot().last_pushed_block == 2
+    })
+    .await;
+    let snap2 = stats2.snapshot();
+    assert_eq!(snap2.reconnects, 0);
+    assert_eq!(snap2.last_error_count, 1);
+    assert_eq!(snap2.mutations_pushed, 2); // k1 in block 1 + k2 in block 2 (conflict not counted)
+    handle2.shutdown().await;
+
+    {
+        let st = server2.state.lock().unwrap();
+        let tid = StorageSlot::KeyValue as u8;
+        let k1_full = format!("antelope:row:{tid}:{}", hex::encode(&k1));
+        let k2_full = format!("antelope:row:{tid}:{}", hex::encode(&k2));
+        assert_eq!(st.kv[k1_full.as_bytes()].value, b"first");
+        assert_eq!(st.kv[k2_full.as_bytes()].value, b"fresh");
+        let head: WormDbHeadWatermark =
+            serde_json::from_slice(&st.kv[b"antelope:meta:head".as_slice()].value).unwrap();
+        assert_eq!(head.block_num, 2);
+    }
+    server2.stop().await;
+}
