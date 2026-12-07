@@ -2321,8 +2321,18 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
 
         let block_log = BlockLog::open(&blocks_dir)
             .with_context(|| format!("failed opening BlockLog at {}", blocks_dir.display()))?;
-        let fork_db = ForkDbStore::open(&fork_db_path)
+        let (fork_db, fork_db_corrupt) = ForkDbStore::open_or_recover(&fork_db_path)
             .with_context(|| format!("failed opening ForkDbStore at {}", fork_db_path.display()))?;
+        if let Some(reason) = fork_db_corrupt {
+            tracing::warn!(
+                path = %fork_db_path.display(),
+                reason = %reason,
+                "corrupt fork_db.dat quarantined; resuming cleanly from finalized state + BlockLog + P2P"
+            );
+            eprintln!(
+                "WARN   fork_db.dat corrupt ({reason}); quarantined and resuming cleanly from finalized state + BlockLog + P2P"
+            );
+        }
         let fork_tree = SavannaForkTree::new_from_root(
             ctrl.header_state().clone(),
             ctrl.valid_state().clone(),

@@ -664,6 +664,37 @@ impl ForkDbStore {
         }
     }
 
+    /// Crash-resilient opener for `fork_db.dat` during full-node startup.
+    ///
+    /// First removes any orphan `fork_db.dat.tmp.*` files left behind by an abrupt power cut
+    /// mid-persist. If `fork_db.dat` itself was torn or zero-filled by a power loss (failing
+    /// magic/version/CRC-32 validation), quarantines the corrupt file to `<name>.corrupt` and
+    /// returns an empty [`ForkDbStore`] alongside `Some(reason)` so the node seamlessly resumes
+    /// from finalized MDBX/Redb + `BlockLog` + P2P instead of blocking boot.
+    pub fn open_or_recover(
+        path: impl AsRef<Path>,
+    ) -> Result<(Self, Option<String>), BlockLogError> {
+        let path = path.as_ref().to_path_buf();
+        cleanup_orphan_fork_db_temps(&path);
+        match Self::open(&path) {
+            Ok(store) => Ok((store, None)),
+            Err(BlockLogError::Corrupt(reason)) => {
+                let corrupt_path = path.with_extension("dat.corrupt");
+                if fs::rename(&path, &corrupt_path).is_err() {
+                    let _ = fs::remove_file(&path);
+                }
+                Ok((
+                    Self {
+                        path,
+                        entries: BTreeMap::new(),
+                    },
+                    Some(reason),
+                ))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Returns the filesystem path managed by this store.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -766,6 +797,26 @@ impl ForkDbStore {
             let _ = fs::remove_file(&tmp_path);
         }
         write_res
+    }
+}
+
+fn cleanup_orphan_fork_db_temps(path: &Path) {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let Some(base_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let tmp_prefix = format!("{base_name}.tmp.");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && name.starts_with(&tmp_prefix)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -1029,5 +1080,41 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn fork_db_open_or_recover_quarantines_corrupt_file_and_cleans_orphan_temps() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("fork_db.dat");
+        let orphan_tmp = tmp.path().join("fork_db.dat.tmp.9999.0");
+        fs::write(&path, vec![0u8; 64]).unwrap();
+        fs::write(&orphan_tmp, b"partial-write").unwrap();
+
+        // Strict `open` still rejects corruption.
+        assert!(matches!(
+            ForkDbStore::open(&path),
+            Err(BlockLogError::Corrupt(_))
+        ));
+
+        // Crash-resilient `open_or_recover` quarantines the corrupt file, removes orphan temps,
+        // and returns a usable empty store.
+        let (mut store, recovered) = ForkDbStore::open_or_recover(&path).unwrap();
+        assert!(recovered.is_some());
+        assert!(store.is_empty());
+        assert!(!orphan_tmp.exists());
+        assert!(tmp.path().join("fork_db.dat.corrupt").exists());
+
+        store
+            .insert(ForkDbEntry {
+                block_num: 42,
+                block_id: fake_block_id(42, 1),
+                previous_id: fake_block_id(41, 1),
+                raw_signed_block: b"recovered".to_vec(),
+            })
+            .unwrap();
+        store.persist().unwrap();
+        let (reloaded, recovered2) = ForkDbStore::open_or_recover(&path).unwrap();
+        assert!(recovered2.is_none());
+        assert_eq!(reloaded.len(), 1);
     }
 }

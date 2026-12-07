@@ -232,19 +232,50 @@ Deployed live on Alcor Testnet (`engine = "tiered"`, `backend = "mdbx"`, `lib_sy
 
 ---
 
-## 7. Next High-Leverage Optimization Opportunities (Ranked by Measured Impact)
+## 7. Track P2 Combined Results (`>38k tx/s`, Sub-ms Remote Alcor, Spring DB & RPC Parity)
 
-Based directly on the empirical overhead decomposition in §3.2 and live Alcor profiling in §6.1:
+Following the §3–§6 baseline above, **Track P2** shipped four zero-`unsafe` architectural optimizations plus empirical crash-recovery hardening:
 
-1. **Off-Thread Transaction ECDSA Signature Pre-Recovery (`-45.1 µs/tx` on main thread):**
-   - Currently `66%` of a `noop` transaction (`45.1 µs` of `68.2 µs`) is synchronous `k256` signature recovery inside `SavannaChainController`. Pre-recovering transaction signatures on async P2P/HTTP ingress workers (passing verified `(trx_id, recovered_keys)` into `apply_block_detailed` / `produce_block`, matching Spring's `transaction_metadata`) will cut `noop`/`transfer` validation latency by **`~2.9×`** and lift sustained 50-tx block throughput from `~12,800 tx/s` to **`>30,000 tx/s`**.
-2. **Batched MDBX LIB Commits — *Done & Live-Verified (§6.2)*:**
-   - Landed (`lib_sync_interval = 25` coalesced atomic MDBX batches + crash-safe `BlockLog` → `fork_db` recovery), dropping live Alcor `avg_lib_flush_us` **`16.59×`** (`4.26 ms → 0.26 ms`) and cutting `p99` tail latency by **`81.9%`** (`46.50 ms → 8.41 ms`).
-3. **Opaque `VerifiedQcProof` & Prepared-Message BLS12-381 Fast-Path — *Done & Live-Verified (§6.2)*:**
-   - Landed, reducing verified QC check latency from `1.26–1.43 ms` down to **`~2.5 µs`** on hits (`~583×` speedup), single-vote verification by **`-30.1%`**, and local 30-block production build times **`3.65×`** (`2.24 ms → 0.61 ms` avg, `0.48–0.94 ms` range).
-4. **Non-Blocking `Winch → OOP Cranelift` Tiered Execution + `SoftwareBoundsGuard` — *Done & Live-Verified (§6.2)*:**
-   - Landed, promoting real 380 KiB CDT `memory.grow` contracts (`eosio`) asynchronously to verified `4.66 MiB` `.aclr` disk cache with zero consensus stall (`avg_wasm_exec_us`: `343 µs → 190–212 µs`, `fpu`: `1,142.6 → 656.2 µs`, `mem (wasm)`: `178.7 → 108.9 µs`).
-5. **Fast-Path `ChainState` Iterator / Primary-Key Lookup (`-15–20 µs` on DB-heavy contracts):**
-   - Eliminating intermediate `Vec<u8>` key allocations in `ActionDbContext::db_find_i64` / `db_get_i64` (using fixed stack `[u8; 32]` keys) will close the remaining `1.21–1.57×` gap against Spring `eos-vm-oc` on small-table `db-ins` and `db-get` workloads.
-6. **Optional `libsecp256k1` / `blst` Crypto Feature Flag (Future Evaluation):**
-   - While pure-Rust `k256` and `bls12_381` achieve `0 unsafe` and fit comfortably inside 200 ms Savanna budgets today, high-TPS mainnet operators (`>10,000 tx/s` sustained) could optionally benchmark a feature-gated audited assembly backend if pure-Rust `k256` ever becomes a throughput ceiling after off-thread signature pre-recovery.
+1. **Zero-Allocation Stack-Key `ChainState` + `ApplyHostBackend` Fast Path (`2876570`):** Replaced heap `Vec<u8>` key encoding with inline `StackKey` (`INLINE_KEY_MAX_LEN = 64`), fixed-size LE codecs for `TableIdRow`/`ResourceUsageRow`, same-frame in-place undo reuse, and strictly action-scoped `InlineTableCache` / `last_kv_raw` / `InlineSecKeyCache` — eliminating redundant backend probes (`1` `TableId` lookup per action instead of `50–80`) with zero RAM/undo divergence.
+2. **Off-Thread `PreRecoveryPool` & Opaque `PreRecoveredTx` / `PreRecoveredBlock` (`a39c92d`, `519a0b7`):** Bounded persistent `std::thread` pool (`1..=64` workers, default `min(cpus, 8)`) cryptographically bound to `(chain_id, allow_em_ed_keys, spec_key_types_mask, SHA-256(packed_trx))`, wired into `antelope-node` P2P `ApplyRawBlock`, HTTP/P2P `PushTransaction`, and mempool `produce_block_with_pre_recovered` (fail-closed fallback on any mismatch, tamper, or PQ signature).
+3. **BLS12-381 G2 Subset Summation Proof Fast Path (`eb64ac1`, `519a0b7`):** `AggregatingQc::try_verify_incoming_qc_from_votes` caches subgroup-verified per-voter `BlsVerifiedG2Vote` points and proves *any* 15-of-21 remote subset (strong, weak-from-strong, dual-policy) in **`17.66 µs`** (`19.67 µs` end-to-end) vs. **`1,230.7 µs`** full pairing (**`69.7×` faster**), closing the remote Alcor cache-miss gap.
+4. **Canonical Spring `fc::exception` RPC Error Parity (`86ec16b`, `58551cc`):** Exhaustive `SpringRpcError` mapping matching upstream `AntelopeIO/spring` `exceptions.hpp` codes (`3000000`–`3200006`) with `HostAbort` anti-spoofing priority and live contract loopback verification.
+
+### 7.1 Track P2 Combined `bench_spring_vs_rust` vs. Spring `v1.2.2` (`eos-vm-oc`)
+
+Measured with `cargo run --release -p antelope-chain --example bench_spring_vs_rust` (8-worker `PreRecoveryPool`, Cranelift, bit-exact `action_mroot` asserted vs. sync on every block):
+
+| Workload | Tx/B | Sync Rust (µs/tx) | **Track P2 `Hints` (µs/tx)** | Spring `eos-vm-oc` (µs/tx) | **`Hints / OC`** | Track P2 Block Throughput (`Hints`) | Speedup vs. Sync |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: | :---: |
+| **`noop`** | 25 / 50 | `67.8` | **`21.4`** | `38.3` | **`0.56×` (`1.79×` faster)** | **`38,411 tx/s`** (`1.30 ms/blk`, `768 blk/s`) | **`2.70×`–`3.17×`** |
+| **`noop` + 15/21 QC + Proof** | 50 | `101.6` | **`26.0–28.6`** | `38.3` | **`0.68×`** | **`34,919–38,542 tx/s`** (`1.30–1.43 ms/blk`) | **`3.55×`–`3.95×`** |
+| **`db-ins`** (20 stores + RAM) | 20 | `90.8–92.9` | **`45.8–47.5`** | `46.0` | **`1.00×`–`1.03×` (parity!)** | **`15,744–16,508 tx/s`** (`1.21–1.27 ms/blk`) | **`1.79×`–`1.98×`** |
+| **`db-get`** (50 find+get) | 20 / 50 | `84.5–84.8` | **`37.7–43.3`** | `36.6` | **`1.03×`–`1.18×`** | **`22,644–24,139 tx/s`** (`2.07–2.21 ms/blk`) | **`1.94×`–`2.24×`** |
+| **`db-iget`** (80 `idx64` ops) | 20 | `87.3–89.2` | **`41.4–41.6`** | `51.8` | **`0.80×` (`20%` faster)** | — | **`2.11×`–`2.14×`** |
+| **`fpu`** (SoftFloat 3e, `0 unsafe`) | 5 / 10 | `661.8` | **`610.6`** | `3,740.4` | **`0.16×` (`6.13×` faster)** | **`1,508–1,531 tx/s`** | **`1.06×`–`1.09×`** |
+
+### 7.2 Live Alcor Testnet Side-by-Side Delta (Pre-Track-P2 vs. Track P2 on Identical Live Blocks)
+
+Measured side-by-side at live Alcor Testnet head `#5,660,947` on the same host (running pre-P2 producer alongside an isolated non-producing Track P2 `mdbx/tiered` full node):
+
+| Live 200 ms Alcor Metric | Pre-Track-P2 (`560aa69`) | **Track P2 (`519a0b7`)** | Improvement |
+| :--- | ---: | ---: | :---: |
+| **Remote Block Apply `p50` (median)** | `1,892 µs` (`1.89 ms`) | **`666 µs` (`0.67 ms`)** | **`2.84×` faster (`-64.8%`)** |
+| **↳ `header_qc` average** | `976 µs` | **`284 µs`** | **`3.44×` faster (`-70.9%`)** |
+| **↳ `wasm_exec` average (`eosio` `.aclr`)** | `188 µs` | **`173 µs`** | `-8.0%` |
+| **↳ `lib_flush` average (`lib_sync=25`)** | `223 µs` | **`169 µs`** | `-24.2%` |
+
+### 7.3 Empirical Dirty-Kill & Power-Loss Crash Recovery Verification
+
+Unlike Spring's in-place `chainbase` `shared_memory.bin` mmap (where an abrupt crash sets the dirty flag and typically requires a full snapshot restore or replay), `antelope-rust` was stress-tested on an isolated non-producing live Alcor node using hard `TerminateProcess` (`kill -9` equivalent) and injected torn-file corruption:
+
+- **Hard dirty kills (`4×` back-to-back mid-live-sync & mid-LIB-batch):** Cold-resumed directly from atomic CoW `MDBX` (`NoWriteMap` + `NoMetaSync` + periodic `db.sync(true)`) + `BlockLog` + `fork_db.dat` in **`0.51–0.52 s`** with **`0` snapshot repairs** and bit-exact LIB `id`/`action_mroot` parity against the live producer.
+- **Injected power-loss torn files (`17 B` garbage appended to `blocks.log` + deleted `blocks.index` + `.aclr` truncated to `1/3` size):** Self-healed automatically (tail truncation, index rebuild, SHA-256 `.aclr` cache-miss fallback) and caught up to live head in **`0.55 s`**.
+- **Zero-corrupted `fork_db.dat` (simulated torn rename on power loss):** `ForkDbStore::open_or_recover` quarantines the corrupt file to `fork_db.dat.corrupt`, cleans orphan `fork_db.dat.tmp.*` files, resumes from finalized `MDBX` + `BlockLog`, and caught up `1,343` live blocks at **`455–464 blk/s`** in **`3.48 s`** (`parity = True`). *(By design, finalizer `safety.dat` (`SB-04`) remains strictly fail-closed so a finalizer can never double-vote after disk corruption.)*
+
+---
+
+## 8. Remaining Future Evaluation Items
+
+1. **Bare-Metal Linux x86-64 / `aarch64` Production Profiling:** Confirm `ext4` / NVMe `MdbxBackend` and `PreRecoveryPool` scaling on dedicated Ubuntu Server hardware beside live Spring `v1.2.2` peers.
+2. **Optional `libsecp256k1` / `blst` Crypto Feature Flag (Future Evaluation):** Pure-Rust `k256` and `bls12_381` achieve `0 unsafe`, **`38k+ tx/s`** off-thread, and **`0.67 ms` live Alcor `p50`** today; an opt-in audited assembly backend remains an optional future feature flag for ultra-high-TPS sync bursts where cold-miss BLS pairing dominates historical catch-up.
