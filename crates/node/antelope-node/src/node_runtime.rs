@@ -252,11 +252,12 @@ impl RuntimeBlockProvider {
         }
     }
 
-    fn append_finalized_to_log(
+    fn append_finalized_to_log_with_sync(
         &self,
         block_num: u32,
         block_id: Checksum256,
         raw_signed_block: &[u8],
+        sync: bool,
     ) -> Result<()> {
         let mut log = self
             .block_log
@@ -264,12 +265,20 @@ impl RuntimeBlockProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let last = log.last_block_num().unwrap_or(0);
         if last == 0 || block_num == last.saturating_add(1) {
-            log.append_raw(block_num, block_id, raw_signed_block)
+            log.append_raw_with_sync(block_num, block_id, raw_signed_block, sync)
                 .with_context(|| {
                     format!("failed appending finalized block #{block_num} to BlockLog")
                 })?;
         }
         Ok(())
+    }
+
+    fn sync_block_log(&self) -> Result<()> {
+        let log = self
+            .block_log
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        log.sync_all().context("failed syncing BlockLog")
     }
 
     fn block_log_bounds(&self) -> (u32, u32) {
@@ -1639,6 +1648,7 @@ impl NodeRuntime {
             }
             let pump_writer = writer_client.clone();
             let pump_gossip = gossip.clone();
+            let pump_telemetry = Arc::clone(&telemetry);
             let mut pump_shutdown = shutdown_rx.clone();
             let pump_task = tokio::spawn(async move {
                 loop {
@@ -1691,10 +1701,11 @@ impl NodeRuntime {
                         }
                         InboundP2pEvent::Vote { peer_addr, vote } => {
                             // Verify BLS12-381 signature & finalizer policy strictly BEFORE relay.
-                            if let Ok(ForkVoteOutcome::Accepted { .. }) =
-                                pump_writer.ingest_vote((*vote).clone()).await
-                            {
-                                pump_gossip.broadcast_vote_except(&vote, Some(peer_addr), None);
+                            if let Ok(outcome) = pump_writer.ingest_vote((*vote).clone()).await {
+                                record_vote_telemetry(&pump_telemetry, &outcome);
+                                if matches!(outcome, ForkVoteOutcome::Accepted { .. }) {
+                                    pump_gossip.broadcast_vote_except(&vote, Some(peer_addr), None);
+                                }
                             }
                         }
                     }
@@ -1783,12 +1794,16 @@ impl NodeRuntime {
         if !producer_cfg.producer_names.is_empty() && producer_cfg.enable_production_loop {
             let prod_writer = writer_client.clone();
             let prod_gossip = gossip.clone();
+            let prod_telemetry = Arc::clone(&telemetry);
             let prod_timing = config.spec.timing;
             let mut prod_shutdown = shutdown_rx.clone();
-            let tick_ms = (prod_timing.block_interval_ms / 4).clamp(25, 100);
+            // Poll at `block_interval / 20` (10 ms on 200 ms Alcor, 25 ms on 500 ms chains)
+            // so produced blocks start immediately at slot boundaries without 50 ms polling jitter.
+            let tick_ms = (prod_timing.block_interval_ms / 20).clamp(10, 25);
             let prod_task = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut last_err_log: Option<Instant> = None;
                 loop {
                     tokio::select! {
                         changed = prod_shutdown.changed() => {
@@ -1797,10 +1812,33 @@ impl NodeRuntime {
                             }
                         }
                         _ = ticker.tick() => {
-                            if let Ok(Some((produced, votes))) = prod_writer.produce_block(None).await {
-                                prod_gossip.broadcast_raw_signed_block(produced.raw_signed_block);
-                                for vote in &votes {
-                                    prod_gossip.broadcast_vote(vote);
+                            match prod_writer.produce_block(None).await {
+                                Ok(Some((produced, votes))) => {
+                                    let bn = produced.detailed.outcome.block_num;
+                                    let prod_name = produced.signed_block.signed_header.header.producer;
+                                    let slot = produced.detailed.outcome.slot.as_u32();
+                                    let txs = produced.detailed.outcome.transactions_applied;
+                                    let has_qc = extract_qc_from_signed_block(&produced.signed_block).is_some();
+                                    let bytes = produced.raw_signed_block.len();
+                                    let us = produced.detailed.profile.total_us;
+                                    prod_gossip.broadcast_raw_signed_block(produced.raw_signed_block);
+                                    for vote in &votes {
+                                        prod_gossip.broadcast_vote(vote);
+                                    }
+                                    eprintln!(
+                                        "PROD   #{bn} ({prod_name}) slot={slot} txs={txs} qc={has_qc} {bytes}B in {us}us"
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    let should_log = last_err_log
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                                    if should_log {
+                                        let msg = format!("Block production error: {err:#}");
+                                        eprintln!("PROD   {msg}");
+                                        prod_telemetry.record_event("error", "producer", msg);
+                                        last_err_log = Some(Instant::now());
+                                    }
                                 }
                             }
                         }
@@ -1961,8 +1999,15 @@ struct WriterContext<B: FinalizedBackend> {
     snapshot_dir: PathBuf,
     snapshot_interval_blocks: Option<u64>,
     applied_since_boot: u64,
+    finalized_since_durable_sync: u32,
     last_telemetry_schedule_version: Option<u32>,
 }
+
+/// Coalesced durable filesystem checkpoint cadence (`fsync` barrier on MDBX, `BlockLog`, and
+/// `fork_db.dat`) for live full nodes. Every transaction remains atomic Copy-on-Write in libmdbx
+/// and every `BlockLog` entry carries IEEE CRC-32; clean shutdown always forces an immediate full
+/// sync, and `FileSafetyStore` (`safety.dat`) voting durability (`SB-04`) is NEVER batched.
+const RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS: u32 = 25;
 
 #[allow(clippy::too_many_arguments)]
 fn run_writer_loop<B: FinalizedBackend + Send>(
@@ -2120,8 +2165,15 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             snapshot_dir,
             snapshot_interval_blocks: config.snapshot_interval_blocks,
             applied_since_boot: 0,
+            finalized_since_durable_sync: 0,
             last_telemetry_schedule_version: None,
         };
+
+        // Coalesce synchronous disk `fsync` barriers to every 25 finalized blocks (~5 s on 200 ms
+        // chains) plus unconditional sync on graceful shutdown, eliminating 5 Hz per-block NTFS /
+        // NVMe flush stalls while preserving 100% atomic CoW MDBX crash-consistency.
+        ctx.ctrl
+            .set_lib_sync_interval(RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS);
 
         let init_policy = ctx.ctrl.header_state().active_proposer_policy().clone();
         sync_telemetry_active_schedule(&mut ctx, &init_policy);
@@ -2342,6 +2394,12 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
         }
     }
+
+    // Graceful shutdown: durably flush any coalesced MDBX pages, BlockLog buffers, and fork_db.dat
+    // so restarts resume cleanly at the exact pre-shutdown head with zero lost reversible blocks.
+    let _ = ctx.ctrl.sync_state_backend();
+    let _ = ctx.provider.sync_block_log();
+    let _ = ctx.fork_db.persist();
 }
 
 fn handle_push_trx_in_writer<B: FinalizedBackend>(
@@ -2507,15 +2565,30 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         walk_id = entry.previous_id;
     }
     ready_finalized.reverse();
+    let flushed_count = ready_finalized.len() as u32;
+    let next_since_sync = ctx
+        .finalized_since_durable_sync
+        .saturating_add(flushed_count);
+    let do_durable_checkpoint = !produced_locally
+        && flushed_count > 0
+        && next_since_sync >= RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS;
     for (num, id, bytes) in ready_finalized {
         if next_log_num == 0 || num == next_log_num.saturating_add(1) {
-            let _ = ctx.provider.append_finalized_to_log(num, id, &bytes);
+            let _ = ctx
+                .provider
+                .append_finalized_to_log_with_sync(num, id, &bytes, false);
             next_log_num = num;
         }
     }
     let pruned = ctx.fork_db.prune_irreversible(lib_num);
-    if pruned > 0 {
-        let _ = ctx.fork_db.persist();
+    if do_durable_checkpoint {
+        let _ = ctx.provider.sync_block_log();
+        if pruned > 0 {
+            let _ = ctx.fork_db.persist();
+        }
+        ctx.finalized_since_durable_sync = 0;
+    } else if flushed_count > 0 {
+        ctx.finalized_since_durable_sync = next_since_sync;
     }
 
     // 4. Publish block to lock-minimal P2P/HTTP BlockProvider cache.
@@ -2574,6 +2647,7 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         let local_votes = pool
             .on_block_accepted(header_state, received_qc, qc_target_hs.as_ref())
             .context("Savanna finalizer vote evaluation/persistence failed")?;
+        ctx.telemetry.record_votes_emitted(local_votes.len() as u64);
         for v in local_votes {
             let _ = ctx.fork_tree.ingest_vote(&v);
             emitted_votes.push(finality_vote_to_wire(&v));
@@ -2977,6 +3051,8 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                 ctx.telemetry
                     .record_fork_switch(pop_count, out.block_num, out.block_id);
             }
+            // Immediately persist fork_db.dat across canonical fork switches.
+            let _ = ctx.fork_db.persist();
 
             // Re-queue user transactions from popped abandoned blocks into the mempool.
             let head_sec = (ctx
@@ -3182,6 +3258,30 @@ async fn run_outbound_p2p_peer(
     }
 }
 
+/// Records a single inbound P2P Savanna vote ingestion result in [`TelemetryHub`].
+fn record_vote_telemetry(telemetry: &TelemetryHub, outcome: &ForkVoteOutcome) {
+    match outcome {
+        ForkVoteOutcome::Accepted {
+            block_num,
+            quorum_newly_met,
+            strong_newly_met,
+        } => {
+            let qc_info =
+                (*quorum_newly_met || *strong_newly_met).then_some((*block_num, *strong_newly_met));
+            telemetry.record_vote_outcome(true, false, false, qc_info);
+        }
+        ForkVoteOutcome::Duplicate => {
+            telemetry.record_vote_outcome(false, false, false, None);
+        }
+        ForkVoteOutcome::Buffered => {
+            telemetry.record_vote_outcome(false, true, false, None);
+        }
+        ForkVoteOutcome::UnknownFinalizer | ForkVoteOutcome::InvalidSignature => {
+            telemetry.record_vote_outcome(false, false, true, None);
+        }
+    }
+}
+
 /// Outbound P2P keepalive ping cadence.
 ///
 /// Spring `net_plugin` uses a default `p2p-keepalive-interval-ms = 10_000` (`hb_timeout = 20s`).
@@ -3217,7 +3317,7 @@ async fn run_outbound_p2p_session(
             }
             return Ok(());
         }
-        res = P2pClient::connect(peer_addr, chain_id, timeout, max_frame_bytes) => res?,
+        res = P2pClient::connect_full_node(peer_addr, chain_id, timeout, max_frame_bytes) => res?,
     };
     let head = writer.provider.head_info();
     let hs_t0 = Instant::now();
@@ -3494,10 +3594,11 @@ async fn run_outbound_p2p_session(
                 }
             }
             NetMessage::Vote(vote) => {
-                if let Ok(ForkVoteOutcome::Accepted { .. }) =
-                    writer.ingest_vote((*vote).clone()).await
-                {
-                    gossip.broadcast_vote_except(&vote, None, Some(outbound_peer_id));
+                if let Ok(outcome) = writer.ingest_vote((*vote).clone()).await {
+                    record_vote_telemetry(telemetry, &outcome);
+                    if matches!(outcome, ForkVoteOutcome::Accepted { .. }) {
+                        gossip.broadcast_vote_except(&vote, None, Some(outbound_peer_id));
+                    }
                 }
             }
             NetMessage::Time(tm) => {

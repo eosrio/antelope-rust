@@ -407,6 +407,21 @@ impl BlockLog {
         block_id: Checksum256,
         raw_signed_block: &[u8],
     ) -> Result<(), BlockLogError> {
+        self.append_raw_with_sync(block_num, block_id, raw_signed_block, true)
+    }
+
+    /// Appends a raw `fc::raw`-encoded signed block, optionally skipping per-block `sync_data()`
+    /// so callers can coalesce filesystem flushes with periodic durable checkpoints + shutdown.
+    ///
+    /// Because every record carries an IEEE CRC-32 and `BlockLog::open` auto-truncates torn tails
+    /// and rebuilds `blocks.index`, deferred syncing remains 100% crash-consistent.
+    pub fn append_raw_with_sync(
+        &mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        raw_signed_block: &[u8],
+        sync: bool,
+    ) -> Result<(), BlockLogError> {
         if block_num == 0 {
             return Err(BlockLogError::Corrupt(
                 "block_num must be >= 1 in BlockLog".into(),
@@ -447,7 +462,9 @@ impl BlockLog {
 
         self.log_file.seek(SeekFrom::Start(offset))?;
         self.log_file.write_all(&record)?;
-        self.log_file.sync_data()?;
+        if sync {
+            self.log_file.sync_data()?;
+        }
 
         let entry = IndexEntry {
             log_offset: offset,
@@ -457,11 +474,20 @@ impl BlockLog {
         let idx_offset = self.block_count * (INDEX_ENTRY_BYTES as u64);
         self.index_file.seek(SeekFrom::Start(idx_offset))?;
         self.index_file.write_all(&entry.encode())?;
-        self.index_file.sync_data()?;
+        if sync {
+            self.index_file.sync_data()?;
+        }
 
         self.log_bytes = offset + (record.len() as u64);
         self.block_count += 1;
         self.id_to_num.insert(block_id, block_num);
+        Ok(())
+    }
+
+    /// Durably flushes both `blocks.log` and `blocks.index` to disk.
+    pub fn sync_all(&self) -> Result<(), BlockLogError> {
+        self.log_file.sync_data()?;
+        self.index_file.sync_data()?;
         Ok(())
     }
 

@@ -1563,6 +1563,7 @@
       ["Blocks Applied (Session)", fmtInt(s.total_blocks_applied)],
       ["Transactions / Actions", `${fmtInt(s.total_txs_applied)} txs · ${fmtInt(s.total_actions_executed)} actions`],
       ["Savanna QCs Verified", `strong ${fmtInt(s.total_strong_qcs)} · weak ${fmtInt(s.total_weak_qcs)}`],
+      ["Savanna P2P Votes / Local QCs", s.savanna_votes ? `rx ${fmtInt(s.savanna_votes.received)} · acc ${fmtInt(s.savanna_votes.accepted)} · emitted ${fmtInt(s.savanna_votes.emitted)} · QCs ${fmtInt(s.savanna_votes.qcs_formed)}${s.savanna_votes.last_qc_block > 0 ? " (#" + fmtInt(s.savanna_votes.last_qc_block) + ")" : ""}` : "—"],
       ["Finalizer Policy Gen / Forks", `gen ${s.finalizer_policy_gen} · switches ${fmtInt(s.total_fork_switches)}`],
       ["HTTP Chain API", s.endpoints.http || "disabled"],
       ["SHiP v1 WebSocket", s.endpoints.ship || "disabled"],
@@ -1584,8 +1585,14 @@
     $("hdr-network").textContent = s.network;
     $("hdr-runtime").textContent = `${s.backend} · ${s.engine} · ${s.block_interval_ms}ms`;
     const pill = $("hdr-status");
-    pill.className = "status-pill status-" + s.status;
-    $("hdr-status-text").textContent = s.status;
+    const isBpGap = s.status === "IDLE"
+      && s.outbound_connected_peers > 0
+      && s.schedule
+      && s.schedule.currently_missing_producer;
+    pill.className = "status-pill status-" + (isBpGap ? "SYNC" : s.status);
+    $("hdr-status-text").textContent = isBpGap
+      ? `LIVE · BP GAP (${s.schedule.currently_missing_producer})`
+      : s.status;
     $("hdr-uptime").textContent = `uptime ${fmtDuration(s.uptime_secs)} · ${s.boot_mode}`;
 
     // Overview KPIs
@@ -1595,7 +1602,10 @@
     const lagEl = $("kpi-lag-badge");
     lagEl.textContent = `lag ${s.finality_lag}`;
     lagEl.className = "mono " + (s.finality_lag <= 6 ? "text-ok" : (s.finality_lag <= 30 ? "text-warn" : "text-err"));
-    $("kpi-qc-summary").textContent = `strong ${fmtInt(s.total_strong_qcs)} · weak ${fmtInt(s.total_weak_qcs)} · gen ${s.finalizer_policy_gen}`;
+    const votesSuffix = s.savanna_votes && s.savanna_votes.qcs_formed > 0
+      ? ` · agg ${fmtInt(s.savanna_votes.qcs_formed)}`
+      : "";
+    $("kpi-qc-summary").textContent = `strong ${fmtInt(s.total_strong_qcs)} · gen ${s.finalizer_policy_gen}${votesSuffix}`;
 
     $("kpi-interval").textContent = `${s.block_interval_ms}ms target`;
     $("kpi-bps").textContent = `${fmtInt(s.blocks_per_sec)} blk/s`;

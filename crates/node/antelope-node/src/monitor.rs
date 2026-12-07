@@ -287,6 +287,19 @@ pub struct StorageView {
     pub spilled_blocks: usize,
 }
 
+/// Live Savanna P2P BLS12-381 vote ingestion and local QC aggregation telemetry.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct SavannaVotesView {
+    pub received: u64,
+    pub accepted: u64,
+    pub buffered: u64,
+    pub rejected: u64,
+    pub emitted: u64,
+    pub qcs_formed: u64,
+    pub strong_qcs_formed: u64,
+    pub last_qc_block: u32,
+}
+
 /// Complete read-only monitoring & profiling snapshot served at `/api/snapshot` & `/api/stream`.
 #[derive(Debug, Clone, Serialize)]
 pub struct MonitorSnapshot {
@@ -328,6 +341,7 @@ pub struct MonitorSnapshot {
     pub wasm_cache: WasmCacheStats,
     pub storage: StorageView,
     pub schedule: ScheduleHealthView,
+    pub savanna_votes: SavannaVotesView,
     pub peers: Vec<PeerTelemetryView>,
     pub top_actions: Vec<ActionProfileView>,
     pub timeseries: Vec<TimeseriesPoint>,
@@ -423,6 +437,7 @@ struct TelemetryInner {
     total_weak_qcs: u64,
     total_fork_switches: u64,
     total_blocks_produced: u64,
+    savanna_votes: SavannaVotesView,
     wasm_cache: WasmCacheStats,
     last_bps: u32,
     last_tps: u32,
@@ -514,6 +529,7 @@ impl TelemetryHub {
                 total_weak_qcs: 0,
                 total_fork_switches: 0,
                 total_blocks_produced: 0,
+                savanna_votes: SavannaVotesView::default(),
                 wasm_cache: WasmCacheStats::default(),
                 last_bps: 0,
                 last_tps: 0,
@@ -805,6 +821,59 @@ impl TelemetryHub {
             state_commit_us: input.profile.state_commit_us,
             lib_flush_us: input.profile.lib_flush_us,
         });
+    }
+
+    /// Records one inbound Savanna P2P vote ingestion outcome and optional newly-formed QC.
+    pub fn record_vote_outcome(
+        &self,
+        accepted: bool,
+        buffered: bool,
+        rejected: bool,
+        quorum_block: Option<(u32, bool)>,
+    ) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.savanna_votes.received = g.savanna_votes.received.saturating_add(1);
+        if accepted {
+            g.savanna_votes.accepted = g.savanna_votes.accepted.saturating_add(1);
+        } else if buffered {
+            g.savanna_votes.buffered = g.savanna_votes.buffered.saturating_add(1);
+        } else if rejected {
+            g.savanna_votes.rejected = g.savanna_votes.rejected.saturating_add(1);
+        }
+        if let Some((bnum, strong)) = quorum_block {
+            g.savanna_votes.qcs_formed = g.savanna_votes.qcs_formed.saturating_add(1);
+            if strong {
+                g.savanna_votes.strong_qcs_formed =
+                    g.savanna_votes.strong_qcs_formed.saturating_add(1);
+            }
+            if bnum > g.savanna_votes.last_qc_block {
+                g.savanna_votes.last_qc_block = bnum;
+            }
+        }
+    }
+
+    /// Records locally signed Savanna votes broadcast by this node's finalizer pool.
+    pub fn record_votes_emitted(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.savanna_votes.emitted = g.savanna_votes.emitted.saturating_add(count);
+    }
+
+    /// Records a custom operational event (e.g., block production round start or error).
+    pub fn record_event(&self, level: &'static str, category: &'static str, message: String) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        push_event(&mut g.events, level, category, message);
     }
 
     /// Records a Savanna fork switch event.
@@ -1184,6 +1253,7 @@ impl TelemetryHub {
                 spilled_blocks: g.spilled_blocks,
             },
             schedule,
+            savanna_votes: g.savanna_votes,
             peers,
             top_actions,
             timeseries,
@@ -1465,6 +1535,61 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         out,
         "antelope_missing_producers {}",
         s.schedule.missing_count
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_savanna_votes_received_total Inbound Savanna P2P BLS12-381 votes received."
+    );
+    let _ = writeln!(out, "# TYPE antelope_savanna_votes_received_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_savanna_votes_received_total {}",
+        s.savanna_votes.received
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_savanna_votes_accepted_total Verified Savanna votes accepted into fork tree."
+    );
+    let _ = writeln!(out, "# TYPE antelope_savanna_votes_accepted_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_savanna_votes_accepted_total {}",
+        s.savanna_votes.accepted
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_savanna_votes_emitted_total Savanna votes signed and broadcast by this node."
+    );
+    let _ = writeln!(out, "# TYPE antelope_savanna_votes_emitted_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_savanna_votes_emitted_total {}",
+        s.savanna_votes.emitted
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_savanna_qcs_formed_total Quorum certificates locally aggregated from P2P votes."
+    );
+    let _ = writeln!(out, "# TYPE antelope_savanna_qcs_formed_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_savanna_qcs_formed_total {}",
+        s.savanna_votes.qcs_formed
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_savanna_last_qc_block_num Highest block height with a locally aggregated QC."
+    );
+    let _ = writeln!(out, "# TYPE antelope_savanna_last_qc_block_num gauge");
+    let _ = writeln!(
+        out,
+        "antelope_savanna_last_qc_block_num {}",
+        s.savanna_votes.last_qc_block
     );
 
     if !s.schedule.producers.is_empty() {

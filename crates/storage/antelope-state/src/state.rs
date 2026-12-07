@@ -191,6 +191,8 @@ pub struct ChainState<B: FinalizedBackend> {
     dirty_op_seq: u64,
     pub(crate) reversible: ReversibleOverlay,
     pub(crate) committed_lib: u32,
+    lib_sync_interval: u32,
+    lib_commits_since_sync: u32,
     capture_last_write_set: bool,
     last_write_set: Option<BlockWriteSet>,
 }
@@ -314,9 +316,27 @@ impl<B: FinalizedBackend> ChainState<B> {
             dirty_op_seq: 0,
             reversible: ReversibleOverlay::new(limits),
             committed_lib: 0,
+            lib_sync_interval: 1,
+            lib_commits_since_sync: 0,
             capture_last_write_set: false,
             last_write_set: None,
         }
+    }
+
+    /// Configures how often `commit_irreversible` forces an explicit synchronous `Durable`
+    /// filesystem barrier (`fsync`) when the backend is opened in `NoMetaSync` / `Deferred` mode.
+    ///
+    /// Default is `1` (sync on every LIB commit). Setting e.g. `25` keeps every MDBX transaction
+    /// atomic and Copy-on-Write consistent in kernel page cache while coalescing expensive disk
+    /// `FlushFileBuffers` / `fdatasync` calls to once every 25 finalized blocks (plus explicit
+    /// `sync_backend()` on graceful shutdown).
+    pub fn set_lib_sync_interval(&mut self, interval: u32) {
+        self.lib_sync_interval = interval.max(1);
+    }
+
+    /// Forces an immediate durable filesystem sync on the underlying finalized backend.
+    pub fn sync_backend(&self) -> Result<(), StateError> {
+        self.backend.sync()
     }
 
     /// Returns a shared reference to the finalized backend.
@@ -856,6 +876,19 @@ impl<B: FinalizedBackend> ChainState<B> {
         Ok(Some((blk.block_num, blk.block_id)))
     }
 
+    /// Persists finalized blocks through `lib_block_num` into the finalized backend, optionally
+    /// deferring any periodic synchronous disk `fsync` barrier when `allow_periodic_sync == false`
+    /// (for example during an active local block-production round so a periodic flush never stalls
+    /// a 200 ms production deadline; the deferred sync fires on the next non-deferred LIB commit).
+    pub fn commit_irreversible_with_sync(
+        &mut self,
+        lib_block_num: u32,
+        allow_periodic_sync: bool,
+    ) -> Result<(), StateError> {
+        self.commit_irreversible_inner(lib_block_num, None, allow_periodic_sync)?;
+        Ok(())
+    }
+
     /// Finalizes all reversible blocks with `block_num <= lib_block_num` into the persistent
     /// backend, compacts the live overlay, and invokes `hook` for each finalized block.
     ///
@@ -865,13 +898,22 @@ impl<B: FinalizedBackend> ChainState<B> {
     ///    so a hook failure leaves the backend completely untouched (allowing either clean
     ///    retry or `pop_reversible_block()` with zero leaked backend writes).
     /// 3. Commits to `backend.apply_batch` with explicit `Some(DurabilityMode::Durable)`
-    ///    (forcing `fsync` / `redb::Durability::Immediate` even when opened in `Deferred` mode).
+    ///    on every `lib_sync_interval`-th commit (default `1` = every LIB commit).
     /// 4. Prunes reversible/WAL metadata (resetting WAL before popping metadata), then
     ///    compacts `live_overlay` and advances `committed_lib`.
     pub fn commit_irreversible_with_hook(
         &mut self,
         lib_block_num: u32,
         hook: Option<&mut dyn StateCommitmentHook>,
+    ) -> Result<Vec<Option<Checksum256>>, StateError> {
+        self.commit_irreversible_inner(lib_block_num, hook, true)
+    }
+
+    fn commit_irreversible_inner(
+        &mut self,
+        lib_block_num: u32,
+        hook: Option<&mut dyn StateCommitmentHook>,
+        allow_periodic_sync: bool,
     ) -> Result<Vec<Option<Checksum256>>, StateError> {
         let (blocks, spilled_count, hot_count) =
             self.reversible.peek_finalized_up_to(lib_block_num)?;
@@ -916,15 +958,28 @@ impl<B: FinalizedBackend> ChainState<B> {
             }
         }
 
-        // Step 2: Crash-durable finalized backend commit (forcing `DurabilityMode::Durable`
-        // so finalized LIB writes are fsynced before reversible/WAL recovery records drop).
+        // Step 2: Atomic finalized backend commit. Force an explicit `DurabilityMode::Durable`
+        // barrier every `lib_sync_interval` commits (default 1 = every LIB commit) unless the
+        // caller deferred periodic sync during an active local block production round.
         let total_ops: usize = blocks.iter().map(|b| b.forward_ops.len()).sum();
         let mut combined_ops = Vec::with_capacity(total_ops);
         for blk in &blocks {
             combined_ops.extend(blk.forward_ops.iter().cloned());
         }
+        let next_since_sync = self.lib_commits_since_sync.saturating_add(1);
+        let force_durable = if self.lib_sync_interval <= 1 {
+            true
+        } else {
+            allow_periodic_sync && next_since_sync >= self.lib_sync_interval
+        };
+        let durability_override = force_durable.then_some(DurabilityMode::Durable);
         self.backend
-            .apply_batch(&combined_ops, Some(DurabilityMode::Durable))?;
+            .apply_batch(&combined_ops, durability_override)?;
+        if force_durable {
+            self.lib_commits_since_sync = 0;
+        } else {
+            self.lib_commits_since_sync = next_since_sync;
+        }
 
         // Step 3: Prune reversible/WAL metadata (resets WAL before popping metadata), then
         // compact `live_overlay` and advance `committed_lib`.

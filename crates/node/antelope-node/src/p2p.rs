@@ -275,11 +275,68 @@ impl HandshakeMessage {
         fork_db_head_id: Checksum256,
         generation: i16,
     ) -> Self {
-        let now_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(0))
-            .unwrap_or(0);
+        Self::new_with_mode(
+            chain_id,
+            node_id,
+            fork_db_root_num,
+            fork_db_root_id,
+            fork_db_head_num,
+            fork_db_head_id,
+            generation,
+            true,
+        )
+    }
+
+    /// Constructs a full-node Savanna handshake (no `:blk` suffix) so Spring `net_plugin` peers
+    /// relay live `signed_block`, `vote_message`, and mempool `packed_transaction` frames.
+    #[must_use]
+    pub fn new_full_node(
+        chain_id: Checksum256,
+        node_id: Checksum256,
+        fork_db_root_num: u32,
+        fork_db_root_id: Checksum256,
+        fork_db_head_num: u32,
+        fork_db_head_id: Checksum256,
+        generation: i16,
+    ) -> Self {
+        Self::new_with_mode(
+            chain_id,
+            node_id,
+            fork_db_root_num,
+            fork_db_root_id,
+            fork_db_head_num,
+            fork_db_head_id,
+            generation,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_mode(
+        chain_id: Checksum256,
+        node_id: Checksum256,
+        fork_db_root_num: u32,
+        fork_db_root_id: Checksum256,
+        fork_db_head_num: u32,
+        fork_db_head_id: Checksum256,
+        generation: i16,
+        blocks_only: bool,
+    ) -> Self {
+        let now_ns = current_unix_ns();
         let short_id = &hex::encode(node_id.as_bytes())[..7];
+        let (p2p_address, agent) = if blocks_only {
+            // `:blk` requests a blocks-only stream so peers skip mempool tx traffic
+            // while still honoring `sync_request_message` (net_plugin.cpp:3501, 3836).
+            (
+                format!("antelope-rust:0:blk - {short_id}"),
+                "antelope-rust-light-client".to_owned(),
+            )
+        } else {
+            (
+                format!("antelope-rust:0 - {short_id}"),
+                "antelope-rust".to_owned(),
+            )
+        };
         Self {
             network_version: LIGHT_CLIENT_NETWORK_VERSION,
             chain_id,
@@ -288,15 +345,13 @@ impl HandshakeMessage {
             time: now_ns,
             token: Checksum256::ZERO,
             sig: WireSignature::K1([0u8; 65]),
-            // `:blk` requests a blocks-only stream so peers skip mempool tx spam
-            // while still honoring `sync_request_message` (net_plugin.cpp:3501, 3836).
-            p2p_address: format!("antelope-rust:0:blk - {short_id}"),
+            p2p_address,
             fork_db_root_num,
             fork_db_root_id,
             fork_db_head_num,
             fork_db_head_id,
             os: std::env::consts::OS.to_owned(),
-            agent: "antelope-rust-light-client".to_owned(),
+            agent,
             generation,
         }
     }
@@ -866,16 +921,38 @@ pub struct P2pClient {
     node_id: Checksum256,
     max_frame_bytes: usize,
     handshake_generation: i16,
+    blocks_only: bool,
 }
 
 impl P2pClient {
-    /// Connects to a public Antelope P2P peer (`host:port`) with explicit connect timeout
-    /// and strict `SB-06` incoming frame size ceiling.
+    /// Connects to a public Antelope P2P peer (`host:port`) in blocks-only (`:blk`) light-client
+    /// mode with explicit connect timeout and strict `SB-06` incoming frame size ceiling.
     pub async fn connect(
         peer_addr: &str,
         chain_id: Checksum256,
         connect_timeout: Duration,
         max_frame_bytes: usize,
+    ) -> Result<Self, P2pError> {
+        Self::connect_with_mode(peer_addr, chain_id, connect_timeout, max_frame_bytes, true).await
+    }
+
+    /// Connects to an Antelope P2P peer in full-node mode (receiving `signed_block`,
+    /// `vote_message`, and mempool `packed_transaction` frames).
+    pub async fn connect_full_node(
+        peer_addr: &str,
+        chain_id: Checksum256,
+        connect_timeout: Duration,
+        max_frame_bytes: usize,
+    ) -> Result<Self, P2pError> {
+        Self::connect_with_mode(peer_addr, chain_id, connect_timeout, max_frame_bytes, false).await
+    }
+
+    async fn connect_with_mode(
+        peer_addr: &str,
+        chain_id: Checksum256,
+        connect_timeout: Duration,
+        max_frame_bytes: usize,
+        blocks_only: bool,
     ) -> Result<Self, P2pError> {
         let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(peer_addr))
             .await
@@ -887,6 +964,7 @@ impl P2pClient {
             node_id: generate_ephemeral_node_id(chain_id, peer_addr),
             max_frame_bytes,
             handshake_generation: 0,
+            blocks_only,
         })
     }
 
@@ -979,6 +1057,7 @@ impl P2pClient {
                 node_id: self.node_id,
                 handshake_generation: self.handshake_generation,
                 max_frame_bytes: self.max_frame_bytes,
+                blocks_only: self.blocks_only,
             },
         )
     }
@@ -994,15 +1073,27 @@ impl P2pClient {
         timeout: Duration,
     ) -> Result<(), P2pError> {
         self.handshake_generation = self.handshake_generation.saturating_add(1);
-        let msg = HandshakeMessage::new_light_client(
-            chain_id,
-            self.node_id,
-            fork_db_root_num,
-            fork_db_root_id,
-            fork_db_head_num,
-            fork_db_head_id,
-            self.handshake_generation,
-        );
+        let msg = if self.blocks_only {
+            HandshakeMessage::new_light_client(
+                chain_id,
+                self.node_id,
+                fork_db_root_num,
+                fork_db_root_id,
+                fork_db_head_num,
+                fork_db_head_id,
+                self.handshake_generation,
+            )
+        } else {
+            HandshakeMessage::new_full_node(
+                chain_id,
+                self.node_id,
+                fork_db_root_num,
+                fork_db_root_id,
+                fork_db_head_num,
+                fork_db_head_id,
+                self.handshake_generation,
+            )
+        };
         self.send_message(&NetMessage::Handshake(Box::new(msg)), timeout)
             .await
     }
@@ -1175,6 +1266,7 @@ pub struct P2pWriteHalf {
     node_id: Checksum256,
     handshake_generation: i16,
     max_frame_bytes: usize,
+    blocks_only: bool,
 }
 
 impl P2pWriteHalf {
@@ -1190,15 +1282,27 @@ impl P2pWriteHalf {
         timeout: Duration,
     ) -> Result<(), P2pError> {
         self.handshake_generation = self.handshake_generation.saturating_add(1);
-        let msg = HandshakeMessage::new_light_client(
-            chain_id,
-            self.node_id,
-            fork_db_root_num,
-            fork_db_root_id,
-            fork_db_head_num,
-            fork_db_head_id,
-            self.handshake_generation,
-        );
+        let msg = if self.blocks_only {
+            HandshakeMessage::new_light_client(
+                chain_id,
+                self.node_id,
+                fork_db_root_num,
+                fork_db_root_id,
+                fork_db_head_num,
+                fork_db_head_id,
+                self.handshake_generation,
+            )
+        } else {
+            HandshakeMessage::new_full_node(
+                chain_id,
+                self.node_id,
+                fork_db_root_num,
+                fork_db_root_id,
+                fork_db_head_num,
+                fork_db_head_id,
+                self.handshake_generation,
+            )
+        };
         self.send_message(&NetMessage::Handshake(Box::new(msg)), timeout)
             .await
     }
@@ -1489,6 +1593,7 @@ mod tests {
                 node_id: Checksum256::from_bytes([0x22; 32]),
                 max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
                 handshake_generation: 0,
+                blocks_only: true,
             };
             let msg = peer_client
                 .recv_message(Duration::from_secs(2))

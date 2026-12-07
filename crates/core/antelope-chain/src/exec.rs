@@ -776,6 +776,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         self.contracts_console = enabled;
     }
 
+    /// Configures how often finalized LIB commits force a synchronous backend `fsync` barrier.
+    pub fn set_lib_sync_interval(&mut self, interval: u32) {
+        self.state.set_lib_sync_interval(interval);
+    }
+
+    /// Flushes any pending finalized state pages durably to disk (called on graceful shutdown).
+    pub fn sync_state_backend(&self) -> Result<(), ChainError> {
+        self.state.sync_backend().map_err(ChainError::from)
+    }
+
     /// Returns the active 32-byte chain ID used for transaction signature verification.
     #[must_use]
     pub const fn chain_id(&self) -> Checksum256 {
@@ -2267,7 +2277,9 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         let lib_t0 = Instant::now();
         if applied.new_lib > self.state.committed_lib_block_num()
-            && let Err(e) = self.state.commit_irreversible(applied.new_lib)
+            && let Err(e) = self
+                .state
+                .commit_irreversible_with_sync(applied.new_lib, false)
         {
             let _ = self.state.pop_reversible_block();
             return Err(e.into());
