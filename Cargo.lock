@@ -191,15 +191,21 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "reqwest",
+ "ring",
  "rs_abieos",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::p2p::SignedBlock;
+use crate::pq_tls::build_hybrid_tls_client_config;
 
 /// Hard default ceiling on any HTTP RPC response body (`16 MiB`) to prevent OOM DoS.
 pub const DEFAULT_MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -77,7 +78,11 @@ impl RpcBlockClient {
             "rpc-url must start with http:// or https://"
         );
         anyhow::ensure!(max_response_bytes > 0, "max_response_bytes must be > 0");
+        let mut tls_config = build_hybrid_tls_client_config(false)
+            .context("failed to configure hybrid X25519MLKEM768 TLS client")?;
+        tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let client = Client::builder()
+            .use_preconfigured_tls(tls_config)
             .timeout(timeout)
             .user_agent("antelope-rust-light-client/0.1")
             .build()

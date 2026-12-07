@@ -336,6 +336,11 @@ pub struct MonitorSnapshot {
     pub mempool_bytes: usize,
     pub producer_names: Vec<String>,
     pub finalizer_keys_count: usize,
+    pub tls_hybrid_pq_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finalizer_pq_leaves_remaining: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finalizer_pq_leaves_max: Option<u64>,
     pub outbound_connected_peers: usize,
     pub outbound_configured_peers: usize,
     pub inbound_connected_peers: usize,
@@ -456,6 +461,9 @@ struct TelemetryInner {
     events: VecDeque<NodeEventView>,
     disk_sizes: DiskSizes,
     last_block_wall: Instant,
+    tls_hybrid_pq_enabled: bool,
+    finalizer_pq_leaves_remaining: Option<u64>,
+    finalizer_pq_leaves_max: Option<u64>,
 }
 
 /// Lock-minimal shared node telemetry & profiling hub.
@@ -548,8 +556,41 @@ impl TelemetryHub {
                 events,
                 disk_sizes: DiskSizes::default(),
                 last_block_wall: now,
+                tls_hybrid_pq_enabled: crate::pq_tls::is_hybrid_pq_tls_active(),
+                finalizer_pq_leaves_remaining: None,
+                finalizer_pq_leaves_max: None,
             }),
         })
+    }
+
+    /// Updates whether the pure-Rust hybrid PQ TLS 1.3 (`X25519MLKEM768`) provider is active.
+    pub fn set_tls_hybrid_pq_enabled(&self, enabled: bool) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.tls_hybrid_pq_enabled = enabled;
+    }
+
+    /// Updates stateful PQ Savanna finalizer one-time signature leaf capacity telemetry
+    /// (`antelope_finalizer_pq_leaves_remaining` and `antelope_finalizer_pq_leaves_max`).
+    pub fn set_finalizer_pq_leaves(&self, remaining: u64, max: u64) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.finalizer_pq_leaves_remaining = Some(remaining);
+        g.finalizer_pq_leaves_max = Some(max);
+    }
+
+    /// Clears optional stateful PQ Savanna finalizer leaf gauges.
+    pub fn clear_finalizer_pq_leaves(&self) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.finalizer_pq_leaves_remaining = None;
+        g.finalizer_pq_leaves_max = None;
     }
 
     /// Updates boot description and resolved bound listener addresses once startup finishes.
@@ -1268,6 +1309,9 @@ impl TelemetryHub {
             mempool_bytes: g.mempool_bytes,
             producer_names: self.init.producer_names.clone(),
             finalizer_keys_count: self.init.finalizer_keys_count,
+            tls_hybrid_pq_enabled: g.tls_hybrid_pq_enabled,
+            finalizer_pq_leaves_remaining: g.finalizer_pq_leaves_remaining,
+            finalizer_pq_leaves_max: g.finalizer_pq_leaves_max,
             outbound_connected_peers: outbound_connected,
             outbound_configured_peers: self.init.configured_peers.len(),
             inbound_connected_peers,
@@ -1626,6 +1670,35 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         "antelope_savanna_last_qc_block_num {}",
         s.savanna_votes.last_qc_block
     );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_tls_hybrid_pq_enabled Whether pure-Rust hybrid X25519MLKEM768 TLS 1.3 provider is active (1 = enabled, 0 = disabled)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_tls_hybrid_pq_enabled gauge");
+    let _ = writeln!(
+        out,
+        "antelope_tls_hybrid_pq_enabled {}",
+        u8::from(s.tls_hybrid_pq_enabled)
+    );
+
+    if let Some(remaining) = s.finalizer_pq_leaves_remaining {
+        let _ = writeln!(
+            out,
+            "# HELP antelope_finalizer_pq_leaves_remaining Remaining unused one-time signature leaves for stateful PQ Savanna finalizer keys."
+        );
+        let _ = writeln!(out, "# TYPE antelope_finalizer_pq_leaves_remaining gauge");
+        let _ = writeln!(out, "antelope_finalizer_pq_leaves_remaining {remaining}");
+    }
+
+    if let Some(max_leaves) = s.finalizer_pq_leaves_max {
+        let _ = writeln!(
+            out,
+            "# HELP antelope_finalizer_pq_leaves_max Total one-time signature leaf capacity for stateful PQ Savanna finalizer keys."
+        );
+        let _ = writeln!(out, "# TYPE antelope_finalizer_pq_leaves_max gauge");
+        let _ = writeln!(out, "antelope_finalizer_pq_leaves_max {max_leaves}");
+    }
 
     if !s.schedule.producers.is_empty() {
         let _ = writeln!(

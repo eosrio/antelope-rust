@@ -151,6 +151,12 @@ pub struct P2pConfigSection {
     pub max_frame_bytes: Option<usize>,
     /// Maximum consecutive blocks requested per P2P `sync_request_message` batch.
     pub sync_batch_size: Option<u32>,
+    /// Enable opt-in hybrid PQ TLS 1.3 (`X25519MLKEM768`) transport for P2P mesh links (default: `false`).
+    pub pq_tls: bool,
+    /// Optional PEM certificate chain path for P2P TLS listener/peer identity.
+    pub tls_cert: Option<PathBuf>,
+    /// Optional PEM private key path for P2P TLS listener/peer identity.
+    pub tls_key: Option<PathBuf>,
 }
 
 /// `[http]` section of an `antelope-node` TOML configuration file.
@@ -321,6 +327,9 @@ pub struct RunCliOverrides {
     pub engine: Option<ConfigEngine>,
     pub p2p_listen: Option<SocketAddr>,
     pub p2p_peers: Vec<String>,
+    pub p2p_pq_tls: Option<bool>,
+    pub p2p_tls_cert: Option<PathBuf>,
+    pub p2p_tls_key: Option<PathBuf>,
     pub http_listen: Option<SocketAddr>,
     pub ship_listen: Option<SocketAddr>,
     pub monitor_listen: Option<SocketAddr>,
@@ -357,6 +366,9 @@ impl fmt::Debug for RunCliOverrides {
             .field("engine", &self.engine)
             .field("p2p_listen", &self.p2p_listen)
             .field("p2p_peers", &self.p2p_peers)
+            .field("p2p_pq_tls", &self.p2p_pq_tls)
+            .field("p2p_tls_cert", &self.p2p_tls_cert)
+            .field("p2p_tls_key", &self.p2p_tls_key)
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
             .field("monitor_listen", &self.monitor_listen)
@@ -393,6 +405,9 @@ pub struct ResolvedRunOptions {
     pub engine: ConfigEngine,
     pub p2p_listen: Option<SocketAddr>,
     pub p2p_peers: Vec<String>,
+    pub p2p_pq_tls: bool,
+    pub p2p_tls_cert: Option<PathBuf>,
+    pub p2p_tls_key: Option<PathBuf>,
     pub http_listen: Option<SocketAddr>,
     pub ship_listen: Option<SocketAddr>,
     pub monitor_listen: Option<SocketAddr>,
@@ -429,6 +444,9 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("engine", &self.engine)
             .field("p2p_listen", &self.p2p_listen)
             .field("p2p_peers", &self.p2p_peers)
+            .field("p2p_pq_tls", &self.p2p_pq_tls)
+            .field("p2p_tls_cert", &self.p2p_tls_cert)
+            .field("p2p_tls_key", &self.p2p_tls_key)
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
             .field("monitor_listen", &self.monitor_listen)
@@ -517,6 +535,14 @@ pub fn resolve_run_options(
         .unwrap_or(DEFAULT_SYNC_BATCH_SIZE);
     anyhow::ensure!(sync_batch_size >= 1, "sync_batch_size must be >= 1");
 
+    let p2p_pq_tls = cli.p2p_pq_tls.unwrap_or(cfg.p2p.pq_tls);
+    let p2p_tls_cert = cli.p2p_tls_cert.or(cfg.p2p.tls_cert);
+    let p2p_tls_key = cli.p2p_tls_key.or(cfg.p2p.tls_key);
+    anyhow::ensure!(
+        p2p_tls_cert.is_some() == p2p_tls_key.is_some(),
+        "p2p tls_cert and tls_key must either both be set or both be omitted"
+    );
+
     let cpu_effort_percent = cli
         .cpu_effort_percent
         .or(cfg.producer.cpu_effort_percent)
@@ -571,6 +597,9 @@ pub fn resolve_run_options(
             .unwrap_or(ConfigEngine::Winch),
         p2p_listen: cli.p2p_listen.or(cfg.p2p.listen),
         p2p_peers,
+        p2p_pq_tls,
+        p2p_tls_cert,
+        p2p_tls_key,
         http_listen: cli.http_listen.or(cfg.http.listen),
         ship_listen: cli.ship_listen.or(cfg.ship.listen),
         monitor_listen: cli.monitor_listen.or(cfg.monitor.listen),

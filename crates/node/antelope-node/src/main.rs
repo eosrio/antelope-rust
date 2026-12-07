@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use antelope_chain::{ExecutionTier, ProtocolFeature};
 use antelope_crypto::{
-    PrivateKey, bls_pop_prove, bls_public_key_from_secret, bls_public_key_to_str,
-    bls_secret_key_from_seed, bls_secret_key_to_str, bls_signature_to_str, bls_verify_pop,
-    format_ecdsa_public_key,
+    LmotsParam, LmsParamSet, LmsSecretState, LmsTreeParam, MlDsaSecretKey, PrivateKey,
+    bls_pop_prove, bls_public_key_from_secret, bls_public_key_to_str, bls_secret_key_from_seed,
+    bls_secret_key_to_str, bls_signature_to_str, bls_verify_pop, format_ecdsa_public_key,
+    lms_verify_pop, mldsa_verify_pop,
 };
 use antelope_finality::QuorumThresholds;
 use antelope_node::config::{
@@ -21,6 +22,10 @@ use antelope_node::config::{
     resolve_run_options,
 };
 use antelope_node::light_client::{self, LightClientConfig, LightClientRunOptions};
+use antelope_node::manifest::{
+    default_manifest_path, load_mldsa_signing_key_from_provider_file, sign_artifact_file,
+    verify_artifact_manifest_file, write_manifest_file,
+};
 use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig};
 use antelope_node::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
 use antelope_node::producer::{ProducerNodeConfig, ProducerRuntimeOptions, current_unix_us};
@@ -30,6 +35,7 @@ use antelope_primitives::{ChainSpec, Checksum256, Name};
 use antelope_snapshot::SnapshotVersion;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use zeroize::Zeroizing;
 
 /// Operating mode for top-level legacy scaffold invocations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -50,11 +56,13 @@ pub enum Commands {
     /// Run the Phase 2 validating-node snapshot-forward replay with Layer 4 SHiP & Layer 5 snapshot oracles.
     Replay(ReplayArgs),
     /// Run a full validating node serving Antelope P2P, off-thread HTTP Chain API, SHiP v1 WebSocket, and atomic snapshots.
-    Run(RunNodeArgs),
+    Run(Box<RunNodeArgs>),
     /// Follow a live public Savanna chain over P2P and cross-check live outputs & state against a reference nodeos RPC.
     Shadow(ShadowArgs),
-    /// Generate CSPRNG Antelope block-signing (K1/R1) or Savanna finalizer (BLS12-381 + PoP) keys.
+    /// Generate CSPRNG Antelope classical (`k1`/`r1`/`bls`) or post-quantum (`mldsa`/`lms`) keys + PoP.
     Keygen(KeygenArgs),
+    /// Sign or verify Spring v8 snapshots and release artifacts with FIPS 204 ML-DSA-87 manifests.
+    Snapshot(SnapshotArgs),
 }
 
 /// Key type supported by `antelope-node keygen`.
@@ -66,20 +74,101 @@ pub enum KeygenKind {
     K1,
     /// NIST P-256 (`R1`) block-signing or account keypair (`PUB_R1_` / `PVT_R1_`).
     R1,
+    /// FIPS 204 `ML-DSA-87` post-quantum account, BP, or finalizer keypair (`PUB_MLDSA_` / `PVT_MLDSA_`) + PoP (`SIG_MLDSA_`).
+    Mldsa,
+    /// RFC 8554 / SP 800-208 stateful hash-based `LMS` Savanna finalizer keypair (`PUB_LMS_` / `PVT_LMS_`) + PoP (`SIG_LMS_`).
+    Lms,
 }
 
 /// CLI arguments for `antelope-node keygen`.
 #[derive(Debug, Args)]
 pub struct KeygenArgs {
-    /// Key algorithm to generate (`bls`, `k1`, or `r1`).
+    /// Key algorithm to generate (`bls`, `k1`, `r1`, `mldsa`, or `lms`).
     #[arg(long = "type", value_enum, default_value_t = KeygenKind::Bls)]
     pub kind: KeygenKind,
+
+    /// LMS Merkle tree height (`5`, `10`, `15`, `20`, or `25`; default `15` for fast operator generation).
+    #[arg(long, value_name = "HEIGHT", default_value_t = 15)]
+    pub lms_height: u32,
+
+    /// LMS LMOTS Winternitz parameter (`4` or `8`; default `4`).
+    #[arg(long, value_name = "W", default_value_t = 4)]
+    pub lms_winternitz: u32,
 
     /// Optional path to append `PUB=KEY:SECRET` directly (when set, private key is NEVER printed to stdout).
     #[arg(long, value_name = "PATH")]
     pub provider_out: Option<PathBuf>,
 
     /// Emit machine-readable JSON on stdout (private key omitted when `--provider-out` is set).
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// CLI arguments for `antelope-node snapshot`.
+#[derive(Debug, Args)]
+pub struct SnapshotArgs {
+    /// Detached ML-DSA-87 snapshot / artifact manifest action.
+    #[command(subcommand)]
+    pub command: SnapshotCommands,
+}
+
+/// Subcommands under `antelope-node snapshot`.
+#[derive(Debug, Subcommand)]
+pub enum SnapshotCommands {
+    /// Sign a snapshot or release artifact into a detached FIPS 204 ML-DSA-87 manifest.
+    Sign(SnapshotSignArgs),
+    /// Verify a snapshot or release artifact against a detached ML-DSA-87 manifest (fails closed).
+    Verify(SnapshotVerifyArgs),
+}
+
+/// CLI arguments for `antelope-node snapshot sign`.
+#[derive(Debug, Args)]
+pub struct SnapshotSignArgs {
+    /// Path to the snapshot or release artifact file to sign.
+    #[arg(long, value_name = "PATH")]
+    pub file: PathBuf,
+
+    /// Path to a signature provider file (`PUB_MLDSA_=KEY:PVT_MLDSA_`) or `PVT_MLDSA_` key file.
+    #[arg(long, value_name = "PROVIDER_FILE")]
+    pub key_file: PathBuf,
+
+    /// Optional output path for the signed JSON manifest (defaults to `<file>.mldsa.json`).
+    #[arg(long, value_name = "MANIFEST_PATH")]
+    pub out: Option<PathBuf>,
+
+    /// Optional 64-character hex chain ID to bind inside the signed manifest.
+    #[arg(long, value_name = "HEX")]
+    pub chain_id: Option<String>,
+
+    /// Optional snapshot head block height to bind inside the signed manifest.
+    #[arg(long, value_name = "N")]
+    pub block_num: Option<u32>,
+
+    /// Optional `PUB_MLDSA_...` selector when `--key-file` contains multiple ML-DSA-87 keys.
+    #[arg(long, value_name = "PUB_MLDSA")]
+    pub pubkey: Option<String>,
+
+    /// Emit machine-readable JSON summary on stdout.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// CLI arguments for `antelope-node snapshot verify`.
+#[derive(Debug, Args)]
+pub struct SnapshotVerifyArgs {
+    /// Path to the snapshot or release artifact file to verify.
+    #[arg(long, value_name = "PATH")]
+    pub file: PathBuf,
+
+    /// Path to the detached ML-DSA-87 JSON manifest file.
+    #[arg(long, value_name = "PATH")]
+    pub manifest: PathBuf,
+
+    /// Optional pinned `PUB_MLDSA_...` signer public key required to match the manifest.
+    #[arg(long, value_name = "PUB_MLDSA")]
+    pub pubkey: Option<String>,
+
+    /// Emit machine-readable JSON verification report on stdout.
     #[arg(long, default_value_t = false)]
     pub json: bool,
 }
@@ -318,6 +407,18 @@ pub struct RunNodeArgs {
     #[arg(long = "p2p-peer", value_name = "HOST:PORT")]
     pub p2p_peers: Vec<String>,
 
+    /// Enable opt-in hybrid PQ TLS 1.3 (`X25519MLKEM768`) on P2P links (default: false).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub p2p_pq_tls: Option<bool>,
+
+    /// Optional PEM certificate chain path for hybrid PQ P2P TLS listener.
+    #[arg(long, value_name = "PATH")]
+    pub p2p_tls_cert: Option<PathBuf>,
+
+    /// Optional PEM private key path for hybrid PQ P2P TLS listener.
+    #[arg(long, value_name = "PATH")]
+    pub p2p_tls_key: Option<PathBuf>,
+
     /// Optional local TCP address for off-thread HTTP/1.1 Chain API server (e.g. `127.0.0.1:8888`).
     #[arg(long, value_name = "ADDR:PORT")]
     pub http_listen: Option<SocketAddr>,
@@ -436,6 +537,9 @@ impl RunNodeArgs {
             engine: self.engine.map(Into::into),
             p2p_listen: self.p2p_listen,
             p2p_peers: self.p2p_peers,
+            p2p_pq_tls: self.p2p_pq_tls,
+            p2p_tls_cert: self.p2p_tls_cert,
+            p2p_tls_key: self.p2p_tls_key,
             http_listen: self.http_listen,
             ship_listen: self.ship_listen,
             monitor_listen: self.monitor_listen,
@@ -477,6 +581,9 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("engine", &self.engine)
             .field("p2p_listen", &self.p2p_listen)
             .field("p2p_peers", &self.p2p_peers)
+            .field("p2p_pq_tls", &self.p2p_pq_tls)
+            .field("p2p_tls_cert", &self.p2p_tls_cert)
+            .field("p2p_tls_key", &self.p2p_tls_key)
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
             .field("monitor_listen", &self.monitor_listen)
@@ -1163,12 +1270,12 @@ async fn wait_for_shutdown_signal() -> Result<&'static str> {
 }
 
 fn run_keygen_cmd(args: KeygenArgs) -> Result<()> {
-    let mut entropy = [0u8; 32];
-    getrandom::fill(&mut entropy).map_err(|e| anyhow::anyhow!("OS CSPRNG error: {e}"))?;
+    let mut entropy = Zeroizing::new([0u8; 32]);
+    getrandom::fill(entropy.as_mut()).map_err(|e| anyhow::anyhow!("OS CSPRNG error: {e}"))?;
 
-    let (kind_label, public_key, private_key, pop) = match args.kind {
+    let (kind_label, public_key, private_key, pop, lms_meta) = match args.kind {
         KeygenKind::Bls => {
-            let sk = bls_secret_key_from_seed(&entropy)
+            let sk = bls_secret_key_from_seed(entropy.as_slice())
                 .map_err(|e| anyhow::anyhow!("BLS keygen failed: {e}"))?;
             let pk = bls_public_key_from_secret(&sk)
                 .map_err(|e| anyhow::anyhow!("BLS public key derivation failed: {e}"))?;
@@ -1180,23 +1287,85 @@ fn run_keygen_cmd(args: KeygenArgs) -> Result<()> {
             (
                 "bls",
                 bls_public_key_to_str(&pk),
-                bls_secret_key_to_str(&sk),
+                Zeroizing::new(bls_secret_key_to_str(&sk)),
                 Some(bls_signature_to_str(&proof)),
+                None,
             )
         }
         KeygenKind::K1 => {
-            let sk = PrivateKey::from_k1_bytes(entropy)
+            let sk = PrivateKey::from_k1_bytes(*entropy)
                 .map_err(|e| anyhow::anyhow!("K1 keygen failed: {e}"))?;
             let pk = format_ecdsa_public_key(&sk.public_key())
                 .map_err(|e| anyhow::anyhow!("K1 public key format failed: {e}"))?;
-            ("k1", pk, sk.to_pvt_string(), None)
+            ("k1", pk, Zeroizing::new(sk.to_pvt_string()), None, None)
         }
         KeygenKind::R1 => {
-            let sk = PrivateKey::from_r1_bytes(entropy)
+            let sk = PrivateKey::from_r1_bytes(*entropy)
                 .map_err(|e| anyhow::anyhow!("R1 keygen failed: {e}"))?;
             let pk = format_ecdsa_public_key(&sk.public_key())
                 .map_err(|e| anyhow::anyhow!("R1 public key format failed: {e}"))?;
-            ("r1", pk, sk.to_pvt_string(), None)
+            ("r1", pk, Zeroizing::new(sk.to_pvt_string()), None, None)
+        }
+        KeygenKind::Mldsa => {
+            let sk = MlDsaSecretKey::generate_from_seed(&entropy);
+            let pk = sk.public_key();
+            let proof = sk
+                .sign_pop()
+                .map_err(|e| anyhow::anyhow!("ML-DSA-87 PoP generation failed: {e}"))?;
+            let verified = mldsa_verify_pop(&pk, &proof)
+                .map_err(|e| anyhow::anyhow!("ML-DSA-87 PoP self-verify failed: {e}"))?;
+            anyhow::ensure!(verified, "generated ML-DSA-87 PoP failed self-verification");
+            (
+                "mldsa",
+                pk.to_pub_string(),
+                Zeroizing::new(sk.to_pvt_string()),
+                Some(proof.to_sig_string()),
+                None,
+            )
+        }
+        KeygenKind::Lms => {
+            let tree = match args.lms_height {
+                5 => LmsTreeParam::H5,
+                10 => LmsTreeParam::H10,
+                15 => LmsTreeParam::H15,
+                20 => LmsTreeParam::H20,
+                25 => LmsTreeParam::H25,
+                other => {
+                    bail!("unsupported --lms-height {other} (expected 5, 10, 15, 20, or 25)")
+                }
+            };
+            let ots = match args.lms_winternitz {
+                4 => LmotsParam::Sha256N32W4,
+                8 => LmotsParam::Sha256N32W8,
+                other => bail!("unsupported --lms-winternitz {other} (expected 4 or 8)"),
+            };
+            let mut tree_id = [0u8; 16];
+            getrandom::fill(&mut tree_id)
+                .map_err(|e| anyhow::anyhow!("OS CSPRNG error generating LMS tree ID: {e}"))?;
+            let param_set = LmsParamSet::new(tree, ots);
+            let mut state = LmsSecretState::from_seed(&entropy, tree_id, param_set)
+                .map_err(|e| anyhow::anyhow!("LMS keygen failed: {e}"))?;
+            let pk = state.public_key();
+            // CRITICAL: compute PoP (consuming leaf q = 0) BEFORE encoding `PVT_LMS_` so the
+            // persisted private state advances `next_leaf_index` to 1 and never reuses leaf 0.
+            let proof = state
+                .sign_pop()
+                .map_err(|e| anyhow::anyhow!("LMS PoP generation failed: {e}"))?;
+            let verified = lms_verify_pop(&pk, &proof)
+                .map_err(|e| anyhow::anyhow!("LMS PoP self-verify failed: {e}"))?;
+            anyhow::ensure!(verified, "generated LMS PoP failed self-verification");
+            (
+                "lms",
+                pk.to_pub_string(),
+                Zeroizing::new(state.to_pvt_string()),
+                Some(proof.to_sig_string()),
+                Some((
+                    args.lms_height,
+                    args.lms_winternitz,
+                    state.leaves_remaining(),
+                    state.max_leaves(),
+                )),
+            )
         }
     };
 
@@ -1213,7 +1382,7 @@ fn run_keygen_cmd(args: KeygenArgs) -> Result<()> {
             .open(path)
             .with_context(|| format!("failed opening provider file {}", path.display()))?;
         use std::io::Write as _;
-        writeln!(file, "{public_key}=KEY:{private_key}")
+        writeln!(file, "{public_key}=KEY:{}", private_key.as_str())
             .with_context(|| format!("failed writing provider entry to {}", path.display()))?;
         file.sync_all()
             .with_context(|| format!("failed syncing provider file {}", path.display()))?;
@@ -1235,6 +1404,21 @@ fn run_keygen_cmd(args: KeygenArgs) -> Result<()> {
                 serde_json::Value::String(p.clone()),
             );
         }
+        if let Some((height, winternitz, remaining, max_leaves)) = lms_meta {
+            obj.insert("lms_height".to_owned(), serde_json::Value::from(height));
+            obj.insert(
+                "lms_winternitz".to_owned(),
+                serde_json::Value::from(winternitz),
+            );
+            obj.insert(
+                "lms_leaves_remaining".to_owned(),
+                serde_json::Value::from(remaining),
+            );
+            obj.insert(
+                "lms_max_leaves".to_owned(),
+                serde_json::Value::from(max_leaves),
+            );
+        }
         if let Some(path) = &args.provider_out {
             obj.insert(
                 "provider_out".to_owned(),
@@ -1243,7 +1427,7 @@ fn run_keygen_cmd(args: KeygenArgs) -> Result<()> {
         } else {
             obj.insert(
                 "private_key".to_owned(),
-                serde_json::Value::String(private_key),
+                serde_json::Value::String(private_key.as_str().to_owned()),
             );
         }
         println!("{}", serde_json::to_string_pretty(&obj)?);
@@ -1252,13 +1436,76 @@ fn run_keygen_cmd(args: KeygenArgs) -> Result<()> {
         if let Some(p) = &pop {
             println!("proof_of_possession: {p}");
         }
+        if let Some((height, winternitz, remaining, max_leaves)) = lms_meta {
+            println!(
+                "lms_params: H{height}/W{winternitz} (leaves_remaining={remaining}/{max_leaves})"
+            );
+        }
         if let Some(path) = &args.provider_out {
             println!("provider_appended: {}", path.display());
         } else {
-            println!("private_key: {private_key}");
+            println!("private_key: {}", private_key.as_str());
         }
     }
     Ok(())
+}
+
+fn run_snapshot_cmd(args: SnapshotArgs) -> Result<()> {
+    match args.command {
+        SnapshotCommands::Sign(sign_args) => {
+            let sk = load_mldsa_signing_key_from_provider_file(
+                &sign_args.key_file,
+                sign_args.pubkey.as_deref(),
+            )?;
+            let manifest = sign_artifact_file(
+                &sign_args.file,
+                &sk,
+                sign_args.chain_id.as_deref(),
+                sign_args.block_num,
+            )?;
+            let out_path = sign_args
+                .out
+                .unwrap_or_else(|| default_manifest_path(&sign_args.file));
+            write_manifest_file(&out_path, &manifest)?;
+
+            if sign_args.json {
+                let mut val = serde_json::to_value(&manifest)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "manifest_out".to_owned(),
+                        serde_json::Value::String(out_path.display().to_string()),
+                    );
+                }
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                println!("manifest_out: {}", out_path.display());
+                println!("artifact_name: {}", manifest.artifact_name);
+                println!("size_bytes: {}", manifest.size_bytes);
+                println!("sha256: {}", manifest.sha256);
+                println!("sha384: {}", manifest.sha384);
+                println!("pub_mldsa: {}", manifest.pub_mldsa);
+            }
+            Ok(())
+        }
+        SnapshotCommands::Verify(verify_args) => {
+            let report = verify_artifact_manifest_file(
+                &verify_args.file,
+                &verify_args.manifest,
+                verify_args.pubkey.as_deref(),
+            )?;
+            if verify_args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("verified: {}", report.verified);
+                println!("artifact_name: {}", report.artifact_name);
+                println!("size_bytes: {}", report.size_bytes);
+                println!("sha256: {}", report.sha256);
+                println!("sha384: {}", report.sha384);
+                println!("pub_mldsa: {}", report.pub_mldsa);
+            }
+            Ok(())
+        }
+    }
 }
 
 #[tokio::main]
@@ -1267,9 +1514,10 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(Commands::LightClient(args)) => run_light_client(args).await,
         Some(Commands::Replay(args)) => run_replay_cmd(args).await,
-        Some(Commands::Run(args)) => run_full_node_cmd(args).await,
+        Some(Commands::Run(args)) => run_full_node_cmd(*args).await,
         Some(Commands::Shadow(args)) => run_shadow_cmd(args).await,
         Some(Commands::Keygen(args)) => run_keygen_cmd(args),
+        Some(Commands::Snapshot(args)) => run_snapshot_cmd(args),
         None => run_scaffold(cli),
     }
 }
@@ -1506,7 +1754,7 @@ mod tests {
         .expect("valid run flags");
         match run_cli.command {
             Some(Commands::Run(args)) => {
-                let (_, resolved) = args.resolve().expect("run flags should resolve");
+                let (_, resolved) = (*args).resolve().expect("run flags should resolve");
                 assert_eq!(resolved.backend, ConfigBackend::Mdbx);
                 assert_eq!(resolved.engine, ConfigEngine::Winch);
                 assert_eq!(resolved.p2p_listen, Some("127.0.0.1:9876".parse().unwrap()));
@@ -1556,7 +1804,9 @@ mod tests {
         .expect("valid producer run flags");
         match prod_run_cli.command {
             Some(Commands::Run(args)) => {
-                let (_, resolved) = args.resolve().expect("producer run flags should resolve");
+                let (_, resolved) = (*args)
+                    .resolve()
+                    .expect("producer run flags should resolve");
                 assert_eq!(resolved.producer_names, vec!["proda", "prodb"]);
                 assert_eq!(
                     resolved.signature_provider_file,
@@ -1634,7 +1884,7 @@ mod tests {
         .expect("valid run --engine tiered");
         match tiered_run.command {
             Some(Commands::Run(args)) => {
-                let (_, resolved) = args.resolve().expect("tiered run resolves");
+                let (_, resolved) = (*args).resolve().expect("tiered run resolves");
                 assert_eq!(resolved.engine, ConfigEngine::Tiered);
                 assert_eq!(ExecutionTier::from(resolved.engine), ExecutionTier::Tiered);
             }
@@ -1706,7 +1956,7 @@ finality_data_history = false
             .expect("config-only run CLI should parse");
         match cli_only_cfg.command {
             Some(Commands::Run(args)) => {
-                let (loaded_path, resolved) = args.resolve().expect("config resolves cleanly");
+                let (loaded_path, resolved) = (*args).resolve().expect("config resolves cleanly");
                 assert_eq!(loaded_path, Some(cfg_path.clone()));
                 assert_eq!(resolved.spec, PathBuf::from("specs/alcor-testnet.toml"));
                 assert_eq!(resolved.snapshot.as_deref(), Some("data/snap.bin"));
@@ -1745,7 +1995,7 @@ finality_data_history = false
         .expect("config + override CLI should parse");
         match cli_override.command {
             Some(Commands::Run(args)) => {
-                let (_, resolved) = args.resolve().expect("override resolves cleanly");
+                let (_, resolved) = (*args).resolve().expect("override resolves cleanly");
                 assert_eq!(resolved.backend, ConfigBackend::Mdbx);
                 assert_eq!(resolved.engine, ConfigEngine::Winch);
                 assert_eq!(
