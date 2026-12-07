@@ -65,3 +65,6 @@ listen = "127.0.0.1:9090"
 # start_paused = false
 # max_mempool_trxs = 4096
 # cpu_effort_percent = 80
+# Spring-compatible lead offsets in microseconds (negative leads slot/handoff boundary; >= -450000):
+# produce_time_offset_us = -150000
+# last_block_time_offset_us = -250000

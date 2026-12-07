@@ -1,0 +1,1851 @@
+#!/usr/bin/env python3
+"""Zero-dependency static HTML documentation site generator for antelope-rust.
+
+Compiles docs/*.md, docs/research/*.md, specs/README.md, and docs/examples/node-config.example.toml
+into a fast, self-contained GitHub Pages HTML documentation portal with:
+  - Single-source Markdown fidelity (GFM tables, fenced code blocks, callouts, anchors)
+  - Light / Dark switchable theme (aligned with the embedded Monitor WebUI dark palette)
+  - Interactive 5-layer Architecture Explorer on the home sheet
+  - Instant Ctrl+K / '/' client-side full-text search (search-index.json)
+  - Automatic internal .md -> .html and repository link resolution + --check link verification
+
+Usage:
+  python3 tools/build-docs.py [--out _site] [--check]
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import posixpath
+import re
+import shutil
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+REPO_URL = "https://github.com/eosrio/antelope-rust"
+REPO_BLOB_BASE = f"{REPO_URL}/blob/main"
+REPO_TREE_BASE = f"{REPO_URL}/tree/main"
+
+
+@dataclass
+class DocSpec:
+    src: str           # repo-relative POSIX path
+    out: str           # site-relative POSIX path (e.g. "getting-started.html")
+    title: str
+    group: str
+    summary: str = ""
+    raw_code_lang: str | None = None
+
+
+@dataclass
+class Heading:
+    level: int
+    text: str
+    slug: str
+
+
+@dataclass
+class RenderedPage:
+    spec: DocSpec
+    body_html: str
+    headings: list[Heading]
+    plain_text: str
+    internal_links: list[str] = field(default_factory=list)
+
+
+# Ordered navigation structure (single source of truth for sidebar, prev/next, and home grid).
+CORE_PAGES: list[DocSpec] = [
+    DocSpec("docs/getting-started.md", "getting-started.html", "Getting Started", "Start",
+            "Build from source, bootstrap from a v8 snapshot, and run a persistent full node."),
+    DocSpec("docs/configuration.md", "configuration.html", "Configuration & Specs", "Start",
+            "Strict TOML reference, CLI override rules, and built-in chain specifications."),
+    DocSpec("docs/block-production.md", "block-production.html", "Block Production & Finalizer", "Operations",
+            "Keygen, 30/30 handoff lead offsets, zero-spike LIB commits, and SB-04 safety.dat."),
+    DocSpec("docs/apis-and-monitoring.md", "apis-and-monitoring.html", "APIs, SHiP & Monitor", "Operations",
+            "28 HTTP Chain & Producer routes, SHiP v1 WebSockets, Monitor WebUI, and Prometheus metrics."),
+    DocSpec("docs/architecture.md", "architecture.html", "Architecture", "Internals",
+            "Five-layer crate boundaries, single-writer runtime, MDBX/WAL storage, and Savanna invariants."),
+    DocSpec("docs/vm-and-conformance.md", "vm-and-conformance.html", "WASM VM & Conformance", "Internals",
+            "Clean-room MVP frontend, Winch/Cranelift/Lockstep tiers, SoftFloat 3e, and 36/36 Spring parity."),
+    DocSpec("docs/ARCHITECTURE-RULES.md", "architecture-rules.html", "Architecture Rules", "Internals",
+            "Enforced crate dependency matrix, unsafe policy, and consensus safety rules."),
+    DocSpec("docs/roadmap.md", "roadmap.html", "Roadmap & Status", "Project",
+            "Phase 0 through Phase 5 completed milestones, open release gates, and licensing rules."),
+    DocSpec("docs/research.md", "research.html", "Research & Benchmarks", "Project",
+            "Index of Phase 0 viability spikes, benchmarks, light-client, shadow, and E2E reports."),
+    DocSpec("docs/UPSTREAM-BACKLOG.md", "upstream-backlog.html", "Upstream Backlog", "Project",
+            "Changes routed upstream to rs-abieos, hyperion-tools, and fleet-router."),
+    DocSpec("docs/SPRING-FORK-BACKPORTS.md", "spring-fork-backports.html", "Spring Fork Backports", "Project",
+            "Tracked MIT community fork fixes and compatibility details."),
+    DocSpec("specs/README.md", "specs.html", "Chain Specifications", "Reference",
+            "Schema and built-in public chain specs for Vaulta, Telos, Jungle4, and Alcor."),
+    DocSpec("docs/examples/node-config.example.toml", "node-config-example.html", "Example Node Config", "Reference",
+            "Annotated starter TOML configuration for antelope-node run.", raw_code_lang="toml"),
+]
+
+
+def discover_all_pages(repo_root: Path) -> list[DocSpec]:
+    pages = list(CORE_PAGES)
+    research_dir = repo_root / "docs" / "research"
+    if research_dir.is_dir():
+        for md_path in sorted(research_dir.glob("*.md")):
+            rel = md_path.relative_to(repo_root).as_posix()
+            title = extract_first_h1(md_path) or md_path.stem.replace("-", " ").title()
+            out = f"research/{md_path.stem}.html"
+            pages.append(DocSpec(rel, out, title, "Research Reports"))
+    return pages
+
+
+def extract_first_h1(path: Path) -> str | None:
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.match(r"^#\s+(.+?)\s*$", line)
+            if m:
+                clean = re.sub(r"[`*_]", "", m.group(1)).strip()
+                return clean
+    except OSError:
+        return None
+    return None
+
+
+def slugify(text: str, used: set[str]) -> str:
+    plain = re.sub(r"<[^>]+>", "", text)
+    plain = re.sub(r"[`*_~]", "", plain).lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", plain).strip("-") or "section"
+    base = slug
+    n = 2
+    while slug in used:
+        slug = f"{base}-{n}"
+        n += 1
+    used.add(slug)
+    return slug
+
+
+def highlight_code(code: str, lang: str) -> str:
+    """Lightweight deterministic syntax highlighter using zero external dependencies."""
+    lang_norm = (lang or "").strip().lower()
+    escaped = html.escape(code)
+    if lang_norm in ("bash", "sh", "shell"):
+        out_lines = []
+        for line in escaped.splitlines():
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                out_lines.append(f'<span class="tok-com">{line}</span>')
+            else:
+                # Highlight trailing comments, flags, and leading commands
+                parts = re.split(r"(\s+#.*)$", line, maxsplit=1)
+                head = parts[0]
+                tail = f'<span class="tok-com">{parts[1]}</span>' if len(parts) > 1 else ""
+                head = re.sub(r"(?<=\s)(--?[a-zA-Z0-9][a-zA-Z0-9_-]*)", r'<span class="tok-flag">\1</span>', head)
+                head = re.sub(r"(&quot;[^&]*?&quot;)", r'<span class="tok-str">\1</span>', head)
+                head = re.sub(r"^(\s*)(cargo|git|rustup|python3?|./target/release/antelope-node)\b",
+                              r'\1<span class="tok-kw">\2</span>', head)
+                out_lines.append(head + tail)
+        return "\n".join(out_lines)
+    if lang_norm == "toml":
+        out_lines = []
+        for line in escaped.splitlines():
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                out_lines.append(f'<span class="tok-com">{line}</span>')
+            elif stripped.startswith("["):
+                out_lines.append(re.sub(r"(\[[^\]]+\])", r'<span class="tok-sec">\1</span>', line))
+            elif "=" in line:
+                k, v = line.split("=", 1)
+                v_parts = re.split(r"(\s+#.*)$", v, maxsplit=1)
+                val = v_parts[0]
+                com = f'<span class="tok-com">{v_parts[1]}</span>' if len(v_parts) > 1 else ""
+                val = re.sub(r"(&quot;[^&]*?&quot;)", r'<span class="tok-str">\1</span>', val)
+                val = re.sub(r"\b(true|false)\b", r'<span class="tok-kw">\1</span>', val)
+                val = re.sub(r"(?<![a-zA-Z0-9_-])(-?\d+)\b", r'<span class="tok-num">\1</span>', val)
+                out_lines.append(f'<span class="tok-key">{k}</span>={val}{com}')
+            else:
+                out_lines.append(line)
+        return "\n".join(out_lines)
+    if lang_norm == "json":
+        escaped = re.sub(r"(&quot;[^&]+?&quot;)(\s*:)", r'<span class="tok-key">\1</span>\2', escaped)
+        escaped = re.sub(r"(:\s*)(&quot;[^&]*?&quot;)", r'\1<span class="tok-str">\2</span>', escaped)
+        escaped = re.sub(r"\b(true|false|null)\b", r'<span class="tok-kw">\1</span>', escaped)
+        return escaped
+    if lang_norm in ("rust", "rs"):
+        out_lines = []
+        for line in escaped.splitlines():
+            stripped = line.lstrip()
+            if stripped.startswith("//"):
+                out_lines.append(f'<span class="tok-com">{line}</span>')
+            else:
+                line = re.sub(r"(&quot;[^&]*?&quot;)", r'<span class="tok-str">\1</span>', line)
+                line = re.sub(
+                    r"\b(pub|fn|struct|enum|impl|trait|let|mut|const|use|mod|async|await|match|if|else|for|in|return|Result|Option)\b",
+                    r'<span class="tok-kw">\1</span>', line,
+                )
+                out_lines.append(line)
+        return "\n".join(out_lines)
+    return escaped
+
+
+def render_math_inline(expr: str) -> str:
+    """Convert simple LaTeX expressions used in repo docs into clean HTML typography."""
+    s = html.escape(expr.strip())
+    s = s.replace(r"\to", "&rarr;").replace(r"\rightarrow", "&rarr;")
+    s = re.sub(r"\\text\{([^}]+)\}", r"\1", s)
+    s = re.sub(r"([A-Za-z])_([A-Za-z0-9]+)", r"<i>\1</i><sub>\2</sub>", s)
+    s = re.sub(r"\bO\(([^)]+)\)", r"<i>O</i>(<i>\1</i>)", s)
+    return f'<span class="math">{s}</span>'
+
+
+class MarkdownRenderer:
+    def __init__(self, page: DocSpec, src_to_out: dict[str, str]):
+        self.page = page
+        self.src_to_out = src_to_out
+        self.src_dir = posixpath.dirname(page.src)
+        self.out_dir = posixpath.dirname(page.out)
+        self.headings: list[Heading] = []
+        self.used_slugs: set[str] = set()
+        self.internal_links: list[str] = []
+
+    def resolve_href(self, raw_href: str) -> tuple[str, bool]:
+        """Return (resolved_href, is_external)."""
+        href = raw_href.strip()
+        if not href:
+            return "#", False
+        if href.startswith(("http://", "https://", "mailto:")):
+            return href, True
+        if href.startswith("#"):
+            return href, False
+
+        path_part, frag = (href.split("#", 1) + [""])[:2]
+        frag_suffix = f"#{frag}" if frag else ""
+
+        norm_src = posixpath.normpath(posixpath.join(self.src_dir, path_part))
+        if norm_src in self.src_to_out:
+            target_out = self.src_to_out[norm_src]
+            rel_out = posixpath.relpath(target_out, self.out_dir or ".")
+            self.internal_links.append(target_out)
+            return f"{rel_out}{frag_suffix}", False
+
+        # Fallback: point to GitHub repository blob/tree so zero links 404 on GitHub Pages
+        clean_repo_path = norm_src.lstrip("./")
+        if clean_repo_path.endswith("/") or "." not in posixpath.basename(clean_repo_path):
+            return f"{REPO_TREE_BASE}/{clean_repo_path}{frag_suffix}", True
+        return f"{REPO_BLOB_BASE}/{clean_repo_path}{frag_suffix}", True
+
+    def render_inline(self, text: str) -> str:
+        placeholders: list[str] = []
+
+        def stash(rendered: str) -> str:
+            idx = len(placeholders)
+            placeholders.append(rendered)
+            return f"\x00PH{idx}\x00"
+
+        # Inline code spans first so nothing inside backticks is transformed
+        def repl_code(m: re.Match[str]) -> str:
+            return stash(f"<code>{html.escape(m.group(1))}</code>")
+
+        text = re.sub(r"`([^`]+)`", repl_code, text)
+
+        # Inline math ($...$) when it does not look like a currency price
+        def repl_math(m: re.Match[str]) -> str:
+            return stash(render_math_inline(m.group(1)))
+
+        text = re.sub(r"\$([^\s$][^$]*?)\$", repl_math, text)
+
+        # Explicit line breaks (<br> / <br/>) occasionally used in GFM tables
+        text = re.sub(r"<br\s*/?>", lambda _: stash("<br>"), text, flags=re.I)
+
+        # Markdown links [label](href)
+        def repl_link(m: re.Match[str]) -> str:
+            label_raw, raw_href = m.group(1), m.group(2)
+            href, is_ext = self.resolve_href(raw_href)
+            label_html = html.escape(label_raw)
+            label_html = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", label_html)
+            label_html = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", label_html)
+            if is_ext:
+                return stash(f'<a href="{html.escape(href, quote=True)}" target="_blank" rel="noopener">{label_html}</a>')
+            return stash(f'<a href="{html.escape(href, quote=True)}">{label_html}</a>')
+
+        text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", repl_link, text)
+
+        text = html.escape(text)
+        # Bold, italic, strikethrough
+        text = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", text)
+        text = re.sub(r"~~([^~]+)~~", r"<del>\1</del>", text)
+        text = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", text)
+
+        # Restore stashed spans (may nest inside links)
+        for _ in range(3):
+            if "\x00PH" not in text:
+                break
+            text = re.sub(r"\x00PH(\d+)\x00", lambda m: placeholders[int(m.group(1))], text)
+        return text
+
+    def render(self, markdown_text: str) -> str:
+        lines = markdown_text.replace("\r\n", "\n").splitlines()
+        out: list[str] = []
+        i = 0
+        n = len(lines)
+
+        while i < n:
+            line = lines[i]
+            stripped = line.strip()
+
+            if not stripped:
+                i += 1
+                continue
+
+            # Fenced code block
+            fence_m = re.match(r"^```([a-zA-Z0-9_+-]*)\s*$", stripped)
+            if fence_m:
+                lang = fence_m.group(1) or "text"
+                i += 1
+                code_lines: list[str] = []
+                while i < n and not lines[i].strip().startswith("```"):
+                    code_lines.append(lines[i])
+                    i += 1
+                if i < n:
+                    i += 1
+                code_str = "\n".join(code_lines)
+                highlighted = highlight_code(code_str, lang)
+                lang_label = html.escape(lang)
+                out.append(
+                    f'<div class="code-block" data-lang="{lang_label}">'
+                    f'<div class="code-head"><span class="code-lang">{lang_label}</span>'
+                    f'<button type="button" class="copy-btn" aria-label="Copy code">Copy</button></div>'
+                    f'<pre><code>{highlighted}</code></pre></div>'
+                )
+                continue
+
+            # Horizontal rule
+            if re.match(r"^([-*_])\1{2,}\s*$", stripped):
+                out.append("<hr>")
+                i += 1
+                continue
+
+            # ATX heading
+            hm = re.match(r"^(#{1,4})\s+(.+?)\s*#*\s*$", stripped)
+            if hm:
+                level = len(hm.group(1))
+                raw_title = hm.group(2)
+                inner = self.render_inline(raw_title)
+                plain_title = html.unescape(re.sub(r"<[^>]+>", "", inner))
+                slug = slugify(plain_title, self.used_slugs)
+                if level in (2, 3):
+                    self.headings.append(Heading(level, plain_title, slug))
+                if level == 1:
+                    out.append(f'<h1 id="{slug}">{inner}</h1>')
+                else:
+                    out.append(
+                        f'<h{level} id="{slug}">{inner}'
+                        f'<a class="anchor" href="#{slug}" aria-label="Link to section">#</a></h{level}>'
+                    )
+                i += 1
+                continue
+
+            # Blockquote
+            if stripped.startswith(">"):
+                q_lines: list[str] = []
+                while i < n and lines[i].strip().startswith(">"):
+                    q_lines.append(re.sub(r"^>\s?", "", lines[i].strip()))
+                    i += 1
+                inner = self.render_inline(" ".join(q_lines))
+                out.append(f"<blockquote><p>{inner}</p></blockquote>")
+                continue
+
+            # GFM Table
+            if "|" in line and i + 1 < n and re.match(r"^\s*\|?[\s:-]+\|[\s|:-]*$", lines[i + 1]):
+                header_cells = split_table_row(line)
+                i += 2
+                rows: list[list[str]] = []
+                while i < n and "|" in lines[i] and lines[i].strip():
+                    rows.append(split_table_row(lines[i]))
+                    i += 1
+                ths = "".join(f"<th>{self.render_inline(c)}</th>" for c in header_cells)
+                trs = []
+                for row in rows:
+                    tds = "".join(f"<td>{self.render_inline(c)}</td>" for c in row)
+                    trs.append(f"<tr>{tds}</tr>")
+                out.append(
+                    f'<div class="table-wrap"><table><thead><tr>{ths}</tr></thead>'
+                    f'<tbody>{"".join(trs)}</tbody></table></div>'
+                )
+                continue
+
+            # Unordered or ordered list (supports nested sub-bullets)
+            if re.match(r"^(\s*)([-*+]|\d+\.)\s+", line):
+                list_html, i = self.render_list(lines, i)
+                out.append(list_html)
+                continue
+
+            # Paragraph
+            para_lines = [stripped]
+            i += 1
+            while i < n:
+                nxt = lines[i]
+                ns = nxt.strip()
+                if (
+                    not ns
+                    or ns.startswith(("```", "#", ">"))
+                    or re.match(r"^([-*_])\1{2,}\s*$", ns)
+                    or re.match(r"^(\s*)([-*+]|\d+\.)\s+", nxt)
+                    or ("|" in nxt and i + 1 < n and re.match(r"^\s*\|?[\s:-]+\|[\s|:-]*$", lines[i + 1]))
+                ):
+                    break
+                para_lines.append(ns)
+                i += 1
+            out.append(f"<p>{self.render_inline(' '.join(para_lines))}</p>")
+
+        return "\n".join(out)
+
+    def render_list(self, lines: list[str], start: int) -> tuple[str, int]:
+        n = len(lines)
+        m0 = re.match(r"^(\s*)([-*+]|\d+\.)\s+(.*)$", lines[start])
+        assert m0 is not None
+        base_indent = len(m0.group(1))
+        ordered = m0.group(2).endswith(".")
+        tag = "ol" if ordered else "ul"
+        items: list[str] = []
+        i = start
+
+        while i < n:
+            line = lines[i]
+            if not line.strip():
+                # Peek ahead: if next non-empty line continues same list level, keep going
+                j = i + 1
+                while j < n and not lines[j].strip():
+                    j += 1
+                if j < n:
+                    mj = re.match(r"^(\s*)([-*+]|\d+\.)\s+", lines[j])
+                    if mj and len(mj.group(1)) >= base_indent:
+                        i = j
+                        continue
+                break
+
+            m = re.match(r"^(\s*)([-*+]|\d+\.)\s+(.*)$", line)
+            if not m:
+                break
+            indent = len(m.group(1))
+            is_ord = m.group(2).endswith(".")
+            if indent < base_indent or (indent == base_indent and is_ord != ordered):
+                break
+            if indent > base_indent:
+                sub_html, i = self.render_list(lines, i)
+                if items:
+                    items[-1] = items[-1][:-5] + sub_html + "</li>"
+                continue
+
+            item_text_parts = [m.group(3).strip()]
+            i += 1
+            nested_chunks: list[str] = []
+            while i < n:
+                nxt = lines[i]
+                ns = nxt.strip()
+                if not ns:
+                    break
+                # Indented fenced code block inside list item
+                if ns.startswith("```") and (len(nxt) - len(nxt.lstrip())) > base_indent:
+                    lang = ns[3:].strip() or "text"
+                    i += 1
+                    clines: list[str] = []
+                    while i < n and not lines[i].strip().startswith("```"):
+                        clines.append(lines[i].strip() if len(lines[i]) <= base_indent + 2 else lines[i][base_indent + 2 :])
+                        i += 1
+                    if i < n:
+                        i += 1
+                    highlighted = highlight_code("\n".join(clines), lang)
+                    nested_chunks.append(
+                        f'<div class="code-block" data-lang="{html.escape(lang)}">'
+                        f'<div class="code-head"><span class="code-lang">{html.escape(lang)}</span>'
+                        f'<button type="button" class="copy-btn" aria-label="Copy code">Copy</button></div>'
+                        f'<pre><code>{highlighted}</code></pre></div>'
+                    )
+                    continue
+                nm = re.match(r"^(\s*)([-*+]|\d+\.)\s+", nxt)
+                if nm:
+                    if len(nm.group(1)) > base_indent:
+                        sub_html, i = self.render_list(lines, i)
+                        nested_chunks.append(sub_html)
+                        continue
+                    break
+                if (len(nxt) - len(nxt.lstrip())) > base_indent:
+                    item_text_parts.append(ns)
+                    i += 1
+                else:
+                    break
+
+            item_html = self.render_inline(" ".join(item_text_parts)) + "".join(nested_chunks)
+            items.append(f"<li>{item_html}</li>")
+
+        return f"<{tag}>{''.join(items)}</{tag}>", i
+
+
+def split_table_row(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [cell.strip() for cell in s.split("|")]
+
+
+def html_to_plain_text(fragment: str) -> str:
+    txt = re.sub(r'<div class="code-head">.*?</div>', " ", fragment, flags=re.S | re.I)
+    txt = re.sub(r"<(pre|style|script)[^>]*>.*?</\1>", " ", txt, flags=re.S | re.I)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = html.unescape(txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+CSS = r"""
+:root {
+  color-scheme: light;
+  --bg: #fbfcfd;
+  --surface: #ffffff;
+  --surface-alt: #f1f5f9;
+  --surface-code: #f8fafc;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --ink: #0f172a;
+  --ink-soft: #334155;
+  --muted: #475569;
+  --accent: #0369a1;
+  --accent-hover: #075985;
+  --accent-soft: rgba(3, 105, 161, 0.08);
+  --ok: #15803d;
+  --tok-kw: #0369a1;
+  --tok-str: #15803d;
+  --tok-com: #64748b;
+  --tok-key: #0f766e;
+  --tok-num: #b45309;
+  --tok-sec: #7c3aed;
+  --tok-flag: #0369a1;
+
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* 3-step body typographic scale (h1 and header brand wordmark exempt) */
+  --text-h2: 1.375rem;
+  --text-body: 0.96875rem;
+  --text-sm: 0.84375rem;
+
+  --header-h: 56px;
+  --sidebar-w: 256px;
+  --toc-w: 220px;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0f17;
+  --surface: #111827;
+  --surface-alt: #161f30;
+  --surface-code: #0d1422;
+  --border: #1e2a3d;
+  --border-strong: #2d3d56;
+  --ink: #e5ecf6;
+  --ink-soft: #cbd5e1;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  --accent-hover: #7dd3fc;
+  --accent-soft: rgba(56, 189, 248, 0.11);
+  --ok: #22c55e;
+  --tok-kw: #38bdf8;
+  --tok-str: #4ade80;
+  --tok-com: #64748b;
+  --tok-key: #5eead4;
+  --tok-num: #fbbf24;
+  --tok-sec: #c084fc;
+  --tok-flag: #7dd3fc;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html {
+  scroll-behavior: smooth;
+  scroll-padding-top: calc(var(--header-h) + 20px);
+  scrollbar-color: var(--border-strong) transparent;
+}
+.sidebar, .toc, .code-block pre, .table-wrap, .search-results {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+}
+
+a { color: var(--accent); text-decoration: none; transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1); }
+a:hover { color: var(--accent-hover); text-decoration: underline; }
+a:focus-visible, button:focus-visible, input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Header */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  height: var(--header-h);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 20px;
+}
+.topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.menu-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 1.0625rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.brand:hover { text-decoration: none; color: var(--ink); }
+.brand svg { width: 20px; height: 20px; color: var(--accent); flex-shrink: 0; }
+
+.topbar-right { display: flex; align-items: center; gap: 12px; }
+.search-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  height: 34px;
+  padding: 0 10px 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  min-width: 200px;
+  justify-content: space-between;
+  transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.search-trigger:hover { border-color: var(--border-strong); color: var(--ink); }
+.search-trigger kbd {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  padding: 1px 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--muted);
+}
+.header-link {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.header-link:hover { color: var(--ink); text-decoration: none; }
+
+.theme-switch {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  padding: 2px;
+}
+.theme-switch button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.theme-switch button[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+/* Three-column docs shell */
+.shell {
+  max-width: 1440px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--toc-w);
+  min-height: calc(100vh - var(--header-h));
+}
+
+/* Sidebar */
+.sidebar {
+  position: sticky;
+  top: var(--header-h);
+  height: calc(100vh - var(--header-h));
+  overflow-y: auto;
+  padding: 20px 14px 36px 20px;
+  border-right: 1px solid var(--border);
+  background: var(--bg);
+}
+.nav-group { margin-bottom: 20px; }
+.nav-group-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink);
+  margin: 0 0 6px 8px;
+}
+.nav-list { list-style: none; margin: 0; padding: 0; }
+.nav-list li { margin: 1px 0; }
+.nav-list a {
+  display: block;
+  padding: 5px 10px 5px 12px;
+  border-left: 2px solid transparent;
+  border-radius: 0 5px 5px 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  transition: color 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.nav-list a:hover { color: var(--ink); background: var(--surface-alt); text-decoration: none; }
+.nav-list a.active {
+  color: var(--accent);
+  border-left-color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+.sidebar-details summary {
+  list-style: none;
+  cursor: pointer;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink);
+  padding: 4px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.sidebar-details summary::-webkit-details-marker { display: none; }
+.sidebar-details summary::after {
+  content: "+";
+  font-family: var(--font-mono);
+  color: var(--muted);
+}
+.sidebar-details[open] summary::after { content: "-"; }
+
+/* Main article sheet */
+.content {
+  min-width: 0;
+  padding: 36px 48px 72px;
+}
+.doc-article {
+  max-width: 760px;
+  margin: 0 auto;
+}
+.doc-article h1 {
+  margin: 0 0 14px;
+  font-size: clamp(1.85rem, 3vw, 2.35rem);
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+  font-weight: 750;
+  color: var(--ink);
+}
+.doc-article h2 {
+  margin: 36px 0 12px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  font-size: var(--text-h2);
+  line-height: 1.28;
+  letter-spacing: -0.02em;
+  font-weight: 700;
+  color: var(--ink);
+}
+.doc-article h3 {
+  margin: 24px 0 8px;
+  font-size: var(--text-body);
+  font-weight: 700;
+  color: var(--ink);
+}
+.doc-article h4 {
+  margin: 18px 0 6px;
+  font-size: var(--text-body);
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+.anchor {
+  margin-left: 8px;
+  color: var(--muted);
+  opacity: 0;
+  font-weight: 400;
+  transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+h2:hover .anchor, h3:hover .anchor, .anchor:focus { opacity: 1; text-decoration: none; }
+
+.doc-article p, .doc-article li {
+  font-size: var(--text-body);
+  color: var(--ink-soft);
+  max-width: 68ch;
+}
+.doc-article p { margin: 0 0 14px; }
+.doc-article ul, .doc-article ol { margin: 0 0 16px; padding-left: 22px; }
+.doc-article li { margin-bottom: 6px; }
+.doc-article strong { color: var(--ink); font-weight: 600; }
+.doc-article hr { border: 0; border-top: 1px solid var(--border); margin: 28px 0; }
+.doc-article blockquote {
+  margin: 18px 0;
+  padding: 12px 16px;
+  border-left: 3px solid var(--accent);
+  background: var(--surface-alt);
+  border-radius: 0 6px 6px 0;
+}
+.doc-article blockquote p { margin: 0; }
+
+.doc-article code {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--surface-alt);
+  color: var(--ink);
+}
+
+/* Code blocks */
+.code-block {
+  margin: 16px 0 20px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-code);
+  overflow: hidden;
+}
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+.code-lang {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+.copy-btn {
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--ink-soft);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  padding: 2px 9px;
+  cursor: pointer;
+  transition: color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.copy-btn:hover { color: var(--ink); border-color: var(--accent); }
+.code-block pre {
+  margin: 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  color: var(--ink);
+}
+.code-block pre code { padding: 0; background: transparent; font-size: inherit; }
+.tok-kw { color: var(--tok-kw); font-weight: 500; }
+.tok-str { color: var(--tok-str); }
+.tok-com { color: var(--tok-com); }
+.tok-key { color: var(--tok-key); }
+.tok-num { color: var(--tok-num); }
+.tok-sec { color: var(--tok-sec); font-weight: 600; }
+.tok-flag { color: var(--tok-flag); }
+
+/* Tables */
+.table-wrap {
+  margin: 16px 0 22px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+th, td {
+  text-align: left;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+th {
+  background: var(--surface-alt);
+  color: var(--ink);
+  font-weight: 600;
+  white-space: nowrap;
+}
+td { color: var(--ink-soft); }
+tr:last-child td { border-bottom: 0; }
+
+/* Home page interactive 5-layer explorer & guide directory */
+.home-actions {
+  margin: 20px 0 28px;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.primary-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 9px 16px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.primary-btn:hover { background: var(--accent-hover); color: #ffffff; text-decoration: none; }
+[data-theme="dark"] .primary-btn { color: #06131f; }
+[data-theme="dark"] .primary-btn:hover { color: #06131f; }
+
+.arch-explorer {
+  margin: 16px 0 28px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.arch-tabs {
+  display: flex;
+  flex-wrap: nowrap;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+.arch-tab {
+  flex: 1 1 auto;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  padding: 10px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  text-align: center;
+  transition: color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.milestones-table td:last-child { white-space: nowrap; }
+.arch-tab:hover { color: var(--ink); }
+.arch-tab[aria-selected="true"] {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  background: var(--surface);
+  font-weight: 600;
+}
+.arch-panel {
+  padding: 18px 20px;
+}
+.arch-panel[hidden] { display: none; }
+.arch-crates {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--accent);
+  margin: 0 0 10px;
+  word-break: break-word;
+}
+.arch-panel p { margin: 0 0 10px; max-width: 68ch; }
+.arch-meta {
+  font-size: var(--text-sm);
+  color: var(--muted);
+  margin: 0;
+}
+
+.guide-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid var(--border);
+  margin-top: 12px;
+}
+.guide-item {
+  display: block;
+  padding: 16px 18px 16px 0;
+  border-bottom: 1px solid var(--border);
+  color: inherit;
+  transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.guide-item:nth-child(2n) { padding-left: 18px; border-left: 1px solid var(--border); }
+.guide-item:hover { text-decoration: none; }
+.guide-item:hover .guide-title { color: var(--accent); }
+.guide-title {
+  display: block;
+  font-size: var(--text-body);
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 4px;
+  transition: color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.guide-desc {
+  display: block;
+  font-size: var(--text-sm);
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+/* Prev / Next pager & Footer */
+.pager {
+  margin-top: 44px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.pager a {
+  display: block;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  transition: border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.pager a:hover { border-color: var(--accent); text-decoration: none; }
+.pager .pager-next { text-align: right; grid-column: 2; }
+.pager-dir { display: block; font-size: var(--text-sm); color: var(--muted); }
+.pager-title { display: block; font-size: var(--text-body); font-weight: 600; color: var(--ink); }
+
+.doc-footer {
+  margin-top: 40px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+/* Right TOC */
+.toc {
+  position: sticky;
+  top: var(--header-h);
+  height: calc(100vh - var(--header-h));
+  overflow-y: auto;
+  padding: 28px 20px 36px 14px;
+}
+.toc-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--ink);
+  margin: 0 0 10px;
+}
+.toc ul { list-style: none; margin: 0; padding: 0; border-left: 1px solid var(--border); }
+.toc li { margin: 2px 0; }
+.toc a {
+  display: block;
+  padding: 3px 0 3px 12px;
+  font-size: var(--text-sm);
+  color: var(--muted);
+  border-left: 2px solid transparent;
+  margin-left: -1px;
+  line-height: 1.4;
+}
+.toc a.toc-h3 { padding-left: 22px; }
+.toc a:hover, .toc a.active { color: var(--accent); border-left-color: var(--accent); text-decoration: none; }
+
+/* Search modal */
+.search-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(15, 23, 42, 0.55);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 72px 16px 24px;
+}
+.search-backdrop[hidden] { display: none; }
+.search-dialog {
+  width: 100%;
+  max-width: 600px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.25);
+}
+.search-input-wrap {
+  display: flex;
+  align-items: center;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  gap: 10px;
+}
+.search-input {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  outline: none;
+}
+.search-results {
+  max-height: 380px;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+}
+.search-results a {
+  display: block;
+  padding: 10px 12px;
+  border-radius: 6px;
+  color: var(--ink);
+}
+.search-results a:hover, .search-results a.selected {
+  background: var(--accent-soft);
+  text-decoration: none;
+}
+.sr-title { display: block; font-size: var(--text-body); font-weight: 600; color: var(--ink); }
+.sr-group { font-size: var(--text-sm); color: var(--accent); font-weight: 500; margin-left: 8px; }
+.sr-snippet { display: block; font-size: var(--text-sm); color: var(--muted); margin-top: 2px; }
+.search-empty { padding: 18px; text-align: center; font-size: var(--text-sm); color: var(--muted); }
+
+/* Mobile drawer overlay */
+.drawer-scrim {
+  position: fixed;
+  inset: var(--header-h) 0 0 0;
+  background: rgba(15, 23, 42, 0.45);
+  z-index: 30;
+}
+.drawer-scrim[hidden] { display: none; }
+
+@media (max-width: 1200px) {
+  .shell { grid-template-columns: var(--sidebar-w) minmax(0, 1fr); }
+  .toc { display: none; }
+}
+
+@media (max-width: 920px) {
+  .topbar { padding: 0 12px; gap: 8px; }
+  .topbar-left { gap: 8px; }
+  .topbar-right { gap: 8px; }
+  .brand { font-size: 0.96875rem; gap: 6px; }
+  .theme-switch button { padding: 3px 7px; font-size: 0.8125rem; }
+  .menu-btn { display: inline-flex; }
+  .shell { grid-template-columns: minmax(0, 1fr); }
+  .sidebar {
+    position: fixed;
+    top: var(--header-h);
+    left: 0;
+    width: min(290px, 85vw);
+    z-index: 35;
+    transform: translateX(-100%);
+    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
+  }
+  .sidebar.open { transform: translateX(0); }
+  .content { padding: 24px 18px 56px; }
+  .search-trigger { min-width: auto; padding: 0 9px; }
+  .search-trigger .search-label, .search-trigger kbd { display: none; }
+  .header-link { display: none; }
+  .arch-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .arch-tab { border-bottom: 1px solid var(--border); }
+  .arch-tab[aria-selected="true"] { border-bottom-color: var(--accent); }
+  .guide-grid { grid-template-columns: minmax(0, 1fr); }
+  .guide-item:nth-child(2n) { padding-left: 0; border-left: 0; }
+  .pager { grid-template-columns: minmax(0, 1fr); }
+  .pager .pager-next { grid-column: 1; text-align: left; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { transition: none !important; }
+}
+"""
+
+JS = r"""
+(function () {
+  const root = document.documentElement;
+  const themeBtns = document.querySelectorAll('[data-theme-choice]');
+
+  function applyTheme(t) {
+    root.setAttribute('data-theme', t);
+    themeBtns.forEach(function (b) {
+      b.setAttribute('aria-pressed', b.getAttribute('data-theme-choice') === t ? 'true' : 'false');
+    });
+  }
+
+  const saved = localStorage.getItem('antelope-docs-theme');
+  const initial = saved || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  applyTheme(initial);
+
+  themeBtns.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      const choice = btn.getAttribute('data-theme-choice');
+      localStorage.setItem('antelope-docs-theme', choice);
+      applyTheme(choice);
+    });
+  });
+
+  // Mobile sidebar drawer
+  const menuBtn = document.getElementById('menu-toggle');
+  const sidebar = document.getElementById('sidebar');
+  const scrim = document.getElementById('drawer-scrim');
+  function setDrawer(open) {
+    if (!sidebar || !scrim || !menuBtn) return;
+    sidebar.classList.toggle('open', open);
+    scrim.hidden = !open;
+    menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+  if (menuBtn) {
+    menuBtn.addEventListener('click', function () { setDrawer(!sidebar.classList.contains('open')); });
+  }
+  if (scrim) {
+    scrim.addEventListener('click', function () { setDrawer(false); });
+  }
+
+  // Copy buttons on code blocks
+  document.querySelectorAll('.code-block').forEach(function (block) {
+    const btn = block.querySelector('.copy-btn');
+    const code = block.querySelector('pre code');
+    if (!btn || !code) return;
+    btn.addEventListener('click', function () {
+      const text = code.textContent || '';
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+          btn.textContent = 'Copied';
+          setTimeout(function () { btn.textContent = 'Copy'; }, 1400);
+        });
+      }
+    });
+  });
+
+  // Interactive 5-layer Architecture Explorer tabs (home page)
+  const archTabs = document.querySelectorAll('.arch-tab');
+  const archPanels = document.querySelectorAll('.arch-panel');
+  archTabs.forEach(function (tab) {
+    tab.addEventListener('click', function () {
+      const target = tab.getAttribute('aria-controls');
+      archTabs.forEach(function (t) { t.setAttribute('aria-selected', t === tab ? 'true' : 'false'); });
+      archPanels.forEach(function (p) { p.hidden = p.id !== target; });
+    });
+  });
+
+  // Scrollspy for right TOC
+  const tocLinks = Array.from(document.querySelectorAll('.toc a'));
+  if (tocLinks.length > 0 && 'IntersectionObserver' in window) {
+    const targets = tocLinks
+      .map(function (a) { return document.getElementById(a.getAttribute('href').slice(1)); })
+      .filter(Boolean);
+    const observer = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (entry.isIntersecting) {
+          const id = entry.target.id;
+          tocLinks.forEach(function (a) {
+            a.classList.toggle('active', a.getAttribute('href') === '#' + id);
+          });
+        }
+      });
+    }, { rootMargin: '-70px 0px -70% 0px' });
+    targets.forEach(function (el) { observer.observe(el); });
+  }
+
+  // Instant full-text search modal (Ctrl+K or '/')
+  const backdrop = document.getElementById('search-backdrop');
+  const input = document.getElementById('search-input');
+  const resultsEl = document.getElementById('search-results');
+  const openBtn = document.getElementById('search-open');
+  const rootPrefix = root.getAttribute('data-root') || '';
+  let indexData = null;
+  let selectedIdx = 0;
+
+  function loadIndex() {
+    if (indexData) return Promise.resolve(indexData);
+    return fetch(rootPrefix + 'search-index.json')
+      .then(function (r) { return r.json(); })
+      .then(function (d) { indexData = d; return d; })
+      .catch(function () { return []; });
+  }
+
+  function renderResults(query) {
+    if (!resultsEl) return;
+    const q = (query || '').trim().toLowerCase();
+    const items = indexData || [];
+    const matches = [];
+    if (!q) {
+      items.slice(0, 8).forEach(function (doc) {
+        matches.push({ doc: doc, score: 1, snippet: doc.summary || doc.text.slice(0, 120) });
+      });
+    } else {
+      const terms = q.split(/\s+/).filter(Boolean);
+      items.forEach(function (doc) {
+        const hayTitle = (doc.title + ' ' + doc.headings.join(' ')).toLowerCase();
+        const hayText = doc.text.toLowerCase();
+        let score = 0;
+        for (let i = 0; i < terms.length; i++) {
+          const t = terms[i];
+          if (doc.title.toLowerCase().indexOf(t) !== -1) score += 10;
+          else if (hayTitle.indexOf(t) !== -1) score += 6;
+          else if (hayText.indexOf(t) !== -1) score += 2;
+          else return;
+        }
+        const pos = hayText.indexOf(terms[0]);
+        let snippet = doc.summary || doc.text.slice(0, 130);
+        if (pos !== -1) {
+          const start = Math.max(0, pos - 40);
+          snippet = (start > 0 ? '...' : '') + doc.text.slice(start, start + 140) + '...';
+        }
+        matches.push({ doc: doc, score: score, snippet: snippet });
+      });
+      matches.sort(function (a, b) { return b.score - a.score; });
+    }
+
+    selectedIdx = 0;
+    resultsEl.innerHTML = '';
+    if (matches.length === 0) {
+      resultsEl.innerHTML = '<li class="search-empty">No matching pages found.</li>';
+      return;
+    }
+    matches.slice(0, 10).forEach(function (m, idx) {
+      const li = document.createElement('li');
+      const a = document.createElement('a');
+      a.href = rootPrefix + m.doc.url;
+      if (idx === 0) a.className = 'selected';
+      const t = document.createElement('span');
+      t.className = 'sr-title';
+      t.textContent = m.doc.title;
+      const g = document.createElement('span');
+      g.className = 'sr-group';
+      g.textContent = m.doc.group;
+      t.appendChild(g);
+      const s = document.createElement('span');
+      s.className = 'sr-snippet';
+      s.textContent = m.snippet;
+      a.appendChild(t);
+      a.appendChild(s);
+      li.appendChild(a);
+      resultsEl.appendChild(li);
+    });
+  }
+
+  function openSearch() {
+    if (!backdrop || !input) return;
+    backdrop.hidden = false;
+    input.value = '';
+    input.focus();
+    loadIndex().then(function () { renderResults(''); });
+  }
+  function closeSearch() {
+    if (!backdrop) return;
+    backdrop.hidden = true;
+  }
+
+  if (openBtn) openBtn.addEventListener('click', openSearch);
+  if (backdrop) {
+    backdrop.addEventListener('click', function (e) {
+      if (e.target === backdrop) closeSearch();
+    });
+  }
+  if (input) {
+    input.addEventListener('input', function () { renderResults(input.value); });
+    input.addEventListener('keydown', function (e) {
+      const links = Array.from(resultsEl.querySelectorAll('a'));
+      if (e.key === 'Escape') { closeSearch(); return; }
+      if (!links.length) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        selectedIdx = (selectedIdx + 1) % links.length;
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        selectedIdx = (selectedIdx - 1 + links.length) % links.length;
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        links[selectedIdx].click();
+        return;
+      }
+      links.forEach(function (l, i) { l.classList.toggle('selected', i === selectedIdx); });
+    });
+  }
+
+  document.addEventListener('keydown', function (e) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (backdrop && backdrop.hidden) openSearch(); else closeSearch();
+    } else if (e.key === '/' && !e.ctrlKey && !e.metaKey && document.activeElement.tagName !== 'INPUT') {
+      e.preventDefault();
+      openSearch();
+    } else if (e.key === 'Escape' && backdrop && !backdrop.hidden) {
+      closeSearch();
+    }
+  });
+})();
+"""
+
+
+def build_sidebar_html(pages: list[DocSpec], current_out: str, root_prefix: str) -> str:
+    core_groups = ["Start", "Operations", "Internals", "Project", "Reference"]
+    parts: list[str] = []
+
+    home_cls = ' class="active"' if current_out == "index.html" else ""
+    parts.append(
+        f'<div class="nav-group"><ul class="nav-list">'
+        f'<li><a href="{root_prefix}index.html"{home_cls}>Overview</a></li>'
+        f'</ul></div>'
+    )
+
+    for grp in core_groups:
+        grp_pages = [p for p in pages if p.group == grp]
+        if not grp_pages:
+            continue
+        lis = []
+        for p in grp_pages:
+            cls = ' class="active"' if p.out == current_out else ""
+            lis.append(f'<li><a href="{root_prefix}{p.out}"{cls}>{html.escape(p.title)}</a></li>')
+        parts.append(
+            f'<div class="nav-group"><div class="nav-group-title">{html.escape(grp)}</div>'
+            f'<ul class="nav-list">{"".join(lis)}</ul></div>'
+        )
+
+    research_pages = [p for p in pages if p.group == "Research Reports"]
+    if research_pages:
+        is_open = " open" if current_out.startswith("research/") else ""
+        lis = []
+        for p in research_pages:
+            cls = ' class="active"' if p.out == current_out else ""
+            lis.append(f'<li><a href="{root_prefix}{p.out}"{cls}>{html.escape(p.title)}</a></li>')
+        parts.append(
+            f'<details class="sidebar-details nav-group"{is_open}>'
+            f'<summary>Research Reports ({len(research_pages)})</summary>'
+            f'<ul class="nav-list">{"".join(lis)}</ul></details>'
+        )
+
+    return "\n".join(parts)
+
+
+def build_toc_html(headings: list[Heading]) -> str:
+    if not headings:
+        return ""
+    lis = []
+    for h in headings:
+        cls = ' class="toc-h3"' if h.level == 3 else ""
+        lis.append(f'<li><a href="#{h.slug}"{cls}>{html.escape(h.text)}</a></li>')
+    return f'<div class="toc-title">On this page</div><ul>{"".join(lis)}</ul>'
+
+
+def build_home_body(pages: list[DocSpec]) -> tuple[str, list[Heading]]:
+    headings = [
+        Heading(2, "Interactive Five-Layer Architecture", "architecture-layers"),
+        Heading(2, "Quickstart", "quickstart"),
+        Heading(2, "Documentation Guides", "guides"),
+        Heading(2, "Verified Engineering Milestones", "milestones"),
+    ]
+
+    layers = [
+        (
+            "layer-5",
+            "L5 · Node",
+            "crates/node/antelope-node",
+            "CLI (run, light-client, replay, shadow, keygen), strict TOML config, instant MDBX/ForkDB restart, full-duplex binary Antelope P2P client and server, bounded mempool, multi-branch SavannaForkTree, active BLS12-381 FinalizerVoterPool, off-thread rs_abieos HTTP/1.1 API, pure-Rust RFC 6455 SHiP v1 WebSocket server, and embedded Monitor WebUI.",
+            "Zero unsafe code. Runs consensus on a single isolated writer thread while serving concurrent reads and streams off-thread.",
+        ),
+        (
+            "layer-4",
+            "L4 · Core",
+            "crates/core/antelope-finality, crates/core/antelope-chain",
+            "Savanna O(N) FinalityCore, crash-safe SB-04 FileSafetyStore (safety.dat), dual-policy BLS12-381 QC aggregation and verification, SavannaChainController, AuthorityChecker, native system actions, and all 23 Spring protocol features.",
+            "Verified across 10,000 deterministic 21-finalizer DST fault-injection campaigns with 0 conflicting finalizations.",
+        ),
+        (
+            "layer-3",
+            "L3 · Execution",
+            "antelope-wasm-frontend, antelope-wasm-engine, antelope-wasm-wasmi, antelope-wasm-wasmtime, antelope-host",
+            "Clean-room (0,0) WebAssembly 1.0 MVP validator and collision-free SoftFloat/call_depth rewriter, pluggable wasmi 2.0.5, Wasmtime 51.0 Winch baseline, out-of-process Cranelift optimizing compiler, lockstep mode, and all 197 pure-Rust env.* host intrinsics.",
+            "Zero eos-vm linkage. Verified 36/36 live against Spring v1.2.2 and 174/174 against out-of-process eos-vm over ANCR v1.",
+        ),
+        (
+            "layer-2",
+            "L2 · Storage",
+            "crates/storage/antelope-state, crates/storage/antelope-snapshot",
+            "25 chainbase tables with flat reusable 3-level nested RAII undo journal, bounded-RAM WAL reversible overlay, MemBackend, redb 5.0, tuned libmdbx 0.9 with 32-shard pooled RO transactions, and streaming 25-section Spring v8 snapshot read/write/diff.",
+            "Byte-identical 1.36 GiB / 17.99M-row mainnet snapshot round-trips at 16.8 MiB peak RSS (0 diffs).",
+        ),
+        (
+            "layer-1",
+            "L1 · Foundations",
+            "antelope-primitives, antelope-crypto, antelope-softfloat",
+            "Name, Checksum256, spec-parameterized BlockSlot, ChainSpec, Spring fc::raw binary codecs, ECDSA K1/R1/WebAuthn/Ed25519 plus BLS12-381 (_NUL_), and #![no_std] zero-dependency SoftFloat 3e (8086-SSE, 92 ops, native and wasm32).",
+            "SoftFloat verified against BSD-3 berkeley-softfloat-3 and 45 Berkeley TestFloat suites: 1,534,565 checks, 0 divergences.",
+        ),
+        (
+            "harnesses",
+            "Harnesses",
+            "antelope-conformance, antelope-vm-suite, tools/softfloat-c-oracle",
+            "Out-of-process ANCR v1 conformance protocol, pure-Rust wasm-encoder differential VM suite (vmtest_primary importing 161 intrinsics plus vmtest_peer), and standalone Linux CI C SoftFloat differential runner.",
+            "33/33 local triple-tier lockstep (Wasmi == Winch == Cranelift) and 36/36 live Spring differential checks.",
+        ),
+    ]
+
+    tab_btns = []
+    tab_panels = []
+    for idx, (lid, label, crates, desc, meta) in enumerate(layers):
+        sel = "true" if idx == 0 else "false"
+        hid = "" if idx == 0 else " hidden"
+        tab_btns.append(
+            f'<button type="button" class="arch-tab" role="tab" aria-selected="{sel}" '
+            f'aria-controls="panel-{lid}" id="tab-{lid}">{html.escape(label)}</button>'
+        )
+        tab_panels.append(
+            f'<div class="arch-panel" role="tabpanel" id="panel-{lid}" aria-labelledby="tab-{lid}"{hid}>'
+            f'<div class="arch-crates">{html.escape(crates)}</div>'
+            f'<p>{html.escape(desc)}</p>'
+            f'<p class="arch-meta">{html.escape(meta)} '
+            f'<a href="architecture.html">Read full architecture guide &rarr;</a></p>'
+            f'</div>'
+        )
+
+    quickstart_code = highlight_code(
+        "cargo build --release -p antelope-node\n"
+        "./target/release/antelope-node run --config alcor-testnet.local.toml\n"
+        "# Open http://127.0.0.1:9090/ for live Monitor WebUI, latency histograms & VM profiler",
+        "bash",
+    )
+
+    guide_cards = []
+    for p in pages:
+        if (p.group in ("Start", "Operations", "Internals", "Project") or p.out == "specs.html") and p.summary:
+            guide_cards.append(
+                f'<a class="guide-item" href="{p.out}">'
+                f'<span class="guide-title">{html.escape(p.title)}</span>'
+                f'<span class="guide-desc">{html.escape(p.summary)}</span>'
+                f'</a>'
+            )
+
+    body = f"""
+<h1 id="top">antelope-rust Documentation</h1>
+<p>Independent, MIT-licensed Antelope (Spring and Savanna) node implementation in Rust. Built with a clean-room WebAssembly 1.0 MVP frontend, pure-Rust SoftFloat 3e, 197 host intrinsics, MDBX storage, and active Savanna BLS12-381 finality.</p>
+<div class="home-actions">
+  <a class="primary-btn" href="getting-started.html">Get started with antelope-node</a>
+</div>
+
+<h2 id="architecture-layers">Interactive Five-Layer Architecture<a class="anchor" href="#architecture-layers" aria-label="Link to section">#</a></h2>
+<p>Workspace dependencies flow strictly top-to-bottom from Node Shell to Foundations with workspace-wide <code>unsafe_code = &quot;deny&quot;</code> and three audited Phase 3 boundaries.</p>
+<div class="arch-explorer">
+  <div class="arch-tabs" role="tablist" aria-label="Architecture layers">
+    {"".join(tab_btns)}
+  </div>
+  {"".join(tab_panels)}
+</div>
+
+<h2 id="quickstart">Quickstart<a class="anchor" href="#quickstart" aria-label="Link to section">#</a></h2>
+<p>Build the release binary, point a local TOML config at a built-in spec in <code>specs/</code>, and launch with the embedded operator dashboard:</p>
+<div class="code-block" data-lang="bash">
+  <div class="code-head"><span class="code-lang">bash</span><button type="button" class="copy-btn" aria-label="Copy code">Copy</button></div>
+  <pre><code>{quickstart_code}</code></pre>
+</div>
+
+<h2 id="guides">Documentation Guides<a class="anchor" href="#guides" aria-label="Link to section">#</a></h2>
+<div class="guide-grid">
+  {"".join(guide_cards)}
+</div>
+
+<h2 id="milestones">Verified Engineering Milestones<a class="anchor" href="#milestones" aria-label="Link to section">#</a></h2>
+<div class="table-wrap">
+  <table class="milestones-table">
+    <thead>
+      <tr><th>Verification Gate</th><th>Measured Result</th><th>Reference</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Live Alcor Testnet (200 ms Savanna)</td><td>30/30 consecutive block production rounds, 0 fork switches, 0.6 to 2.1 ms build latency</td><td><a href="block-production.html">Block Production</a></td></tr>
+      <tr><td>Live VM Differential Parity</td><td>36/36 live checks matching Spring v1.2.2 (action_mroot, tables, single-byte RAM, traps)</td><td><a href="vm-and-conformance.html">VM &amp; Conformance</a></td></tr>
+      <tr><td>SoftFloat 3e C Oracle</td><td>92/92 ops and 45 Berkeley TestFloat suites (1,534,565 checks, 0 divergences)</td><td><a href="research/phase0-softfloat-oracle.html">SoftFloat Report</a></td></tr>
+      <tr><td>Savanna Finality DST</td><td>10,000/10,000 deterministic 21-finalizer fault runs with 0 conflicting finalizations</td><td><a href="roadmap.html">Roadmap</a></td></tr>
+      <tr><td>Snapshot Round-Trip</td><td>1.36 GiB / 17.99M-row mainnet v8 snapshot byte-identical at 16.8 MiB peak RSS</td><td><a href="research/phase1-snapshot-roundtrip.html">Snapshot Report</a></td></tr>
+      <tr><td>Workspace CI Suite</td><td>476 passing tests (Windows) / 475 (Linux) across 56 suites, 7/7 CI gates green</td><td><a href="getting-started.html">Getting Started</a></td></tr>
+    </tbody>
+  </table>
+</div>
+"""
+    return body, headings
+
+
+def render_shell(
+    *,
+    title: str,
+    description: str,
+    current_out: str,
+    body_html: str,
+    headings: list[Heading],
+    pages: list[DocSpec],
+    prev_page: DocSpec | None,
+    next_page: DocSpec | None,
+    source_rel: str | None,
+) -> str:
+    depth = current_out.count("/")
+    root_prefix = "../" * depth
+    sidebar_html = build_sidebar_html(pages, current_out, root_prefix)
+    toc_html = build_toc_html(headings)
+
+    pager_html = ""
+    if prev_page or next_page:
+        prev_link = (
+            f'<a class="pager-prev" href="{root_prefix}{prev_page.out}">'
+            f'<span class="pager-dir">&larr; Previous</span>'
+            f'<span class="pager-title">{html.escape(prev_page.title)}</span></a>'
+            if prev_page else ""
+        )
+        next_link = (
+            f'<a class="pager-next" href="{root_prefix}{next_page.out}">'
+            f'<span class="pager-dir">Next &rarr;</span>'
+            f'<span class="pager-title">{html.escape(next_page.title)}</span></a>'
+            if next_page else ""
+        )
+        pager_html = f'<nav class="pager" aria-label="Pagination">{prev_link}{next_link}</nav>'
+
+    edit_link = (
+        f'<a href="{REPO_BLOB_BASE}/{source_rel}" target="_blank" rel="noopener">View source on GitHub</a>'
+        if source_rel else
+        f'<a href="{REPO_URL}" target="_blank" rel="noopener">GitHub Repository</a>'
+    )
+
+    page_title = "antelope-rust Documentation" if current_out == "index.html" else f"{title} | antelope-rust Docs"
+
+    return f"""<!DOCTYPE html>
+<html lang="en" data-theme="light" data-root="{root_prefix}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{html.escape(page_title)}</title>
+  <meta name="description" content="{html.escape(description)}">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{root_prefix}assets/style.css">
+  <script>
+    (function(){{
+      var s = localStorage.getItem('antelope-docs-theme');
+      var t = s || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      document.documentElement.setAttribute('data-theme', t);
+    }})();
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <button type="button" class="menu-btn" id="menu-toggle" aria-label="Toggle navigation" aria-expanded="false">
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
+      </button>
+      <a class="brand" href="{root_prefix}index.html">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+          <polygon points="12 2 21 7 21 17 12 22 3 17 3 7"/>
+          <polyline points="3 7 12 12 21 7"/>
+          <line x1="12" y1="12" x2="12" y2="22"/>
+        </svg>
+        <span>antelope-rust</span>
+      </a>
+    </div>
+    <div class="topbar-right">
+      <button type="button" class="search-trigger" id="search-open" aria-label="Search documentation">
+        <span style="display:inline-flex;align-items:center;gap:7px;">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="9" cy="9" r="6"/><path d="m14 14 4 4"/></svg>
+          <span class="search-label">Search docs...</span>
+        </span>
+        <kbd>Ctrl K</kbd>
+      </button>
+      <a class="header-link" href="{REPO_URL}" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Color theme">
+        <button type="button" data-theme-choice="light" aria-pressed="true">Light</button>
+        <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="drawer-scrim" id="drawer-scrim" hidden></div>
+
+  <div class="shell">
+    <nav class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      {sidebar_html}
+    </nav>
+
+    <main class="content">
+      <article class="doc-article">
+        {body_html}
+        {pager_html}
+        <footer class="doc-footer">
+          <span>MIT Licensed · EOS Rio · Independent Antelope (Spring / Savanna) Node in Rust</span>
+          <span>{edit_link}</span>
+        </footer>
+      </article>
+    </main>
+
+    <aside class="toc" aria-label="Table of contents">
+      {toc_html}
+    </aside>
+  </div>
+
+  <div class="search-backdrop" id="search-backdrop" hidden>
+    <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+      <div class="search-input-wrap">
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="9" cy="9" r="6"/><path d="m14 14 4 4"/></svg>
+        <input type="search" class="search-input" id="search-input" placeholder="Search guides, config keys, API routes, reports..." autocomplete="off">
+      </div>
+      <ul class="search-results" id="search-results"></ul>
+    </div>
+  </div>
+
+  <script src="{root_prefix}assets/app.js"></script>
+</body>
+</html>
+"""
+
+
+def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
+    pages = discover_all_pages(repo_root)
+    src_to_out = {p.src: p.out for p in pages}
+
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    (out_dir / "assets").mkdir(parents=True, exist_ok=True)
+    (out_dir / "research").mkdir(parents=True, exist_ok=True)
+
+    (out_dir / ".nojekyll").write_text("", encoding="utf-8")
+    (out_dir / "assets" / "style.css").write_text(CSS.strip() + "\n", encoding="utf-8")
+    (out_dir / "assets" / "app.js").write_text(JS.strip() + "\n", encoding="utf-8")
+
+    rendered: list[RenderedPage] = []
+    search_index: list[dict[str, object]] = []
+
+    # Render index.html
+    home_body, home_headings = build_home_body(pages)
+    home_html = render_shell(
+        title="Overview",
+        description="Independent MIT-licensed Antelope (Spring and Savanna) node implementation in Rust.",
+        current_out="index.html",
+        body_html=home_body,
+        headings=home_headings,
+        pages=pages,
+        prev_page=None,
+        next_page=pages[0] if pages else None,
+        source_rel="README.md",
+    )
+    (out_dir / "index.html").write_text(home_html, encoding="utf-8")
+
+    # Render every markdown / example page
+    for idx, spec in enumerate(pages):
+        src_path = repo_root / spec.src
+        if not src_path.is_file():
+            print(f"ERROR: missing source file {spec.src}", file=sys.stderr)
+            return 1
+        raw_text = src_path.read_text(encoding="utf-8")
+
+        if spec.raw_code_lang:
+            highlighted = highlight_code(raw_text, spec.raw_code_lang)
+            body_html = (
+                f'<h1 id="top">{html.escape(spec.title)}</h1>'
+                f'<p>Source: <code>{html.escape(spec.src)}</code>. Copy to a gitignored '
+                f'<code>*.local.toml</code> file and pass via <code>antelope-node run --config &lt;PATH&gt;</code>.</p>'
+                f'<div class="code-block" data-lang="{html.escape(spec.raw_code_lang)}">'
+                f'<div class="code-head"><span class="code-lang">{html.escape(spec.raw_code_lang)}</span>'
+                f'<button type="button" class="copy-btn" aria-label="Copy code">Copy</button></div>'
+                f'<pre><code>{highlighted}</code></pre></div>'
+            )
+            headings: list[Heading] = []
+            internal_links: list[str] = []
+        else:
+            md = MarkdownRenderer(spec, src_to_out)
+            body_html = md.render(raw_text)
+            headings = md.headings
+            internal_links = md.internal_links
+
+        plain_text = html_to_plain_text(body_html)
+        rp = RenderedPage(spec, body_html, headings, plain_text, internal_links)
+        rendered.append(rp)
+
+        prev_p = pages[idx - 1] if idx > 0 else None
+        next_p = pages[idx + 1] if idx + 1 < len(pages) else None
+        page_html = render_shell(
+            title=spec.title,
+            description=spec.summary or f"{spec.title} documentation for antelope-rust.",
+            current_out=spec.out,
+            body_html=body_html,
+            headings=headings,
+            pages=pages,
+            prev_page=prev_p,
+            next_page=next_p,
+            source_rel=spec.src,
+        )
+        dest = out_dir / spec.out
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(page_html, encoding="utf-8")
+
+        search_index.append({
+            "title": spec.title,
+            "group": spec.group,
+            "url": spec.out,
+            "summary": spec.summary,
+            "headings": [h.text for h in headings],
+            "text": plain_text[:6000],
+        })
+
+    (out_dir / "search-index.json").write_text(
+        json.dumps(search_index, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+
+    if check_links:
+        missing: list[str] = []
+        valid_outputs = {"index.html"} | {p.out for p in pages}
+        for rp in rendered:
+            for target in rp.internal_links:
+                if target not in valid_outputs or not (out_dir / target).is_file():
+                    missing.append(f"{rp.spec.src} -> {target}")
+        if missing:
+            print("BROKEN INTERNAL DOC LINKS:", file=sys.stderr)
+            for m in missing:
+                print(f"  {m}", file=sys.stderr)
+            return 1
+
+    print(f"Built {len(pages) + 1} documentation pages into {out_dir} (search index: {len(search_index)} entries).")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build antelope-rust static HTML documentation site.")
+    parser.add_argument("--out", default="_site", help="Output directory (default: _site)")
+    parser.add_argument("--check", action="store_true", help="Verify all internal links resolve")
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    out_dir = Path(args.out)
+    if not out_dir.is_absolute():
+        out_dir = repo_root / out_dir
+    return build_site(repo_root, out_dir, check_links=args.check)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
