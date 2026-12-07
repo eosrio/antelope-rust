@@ -476,10 +476,28 @@ class MarkdownRenderer:
                 else:
                     break
 
-            item_html = self.render_inline(" ".join(item_text_parts)) + "".join(nested_chunks)
-            items.append(f"<li>{item_html}</li>")
+            raw_item = " ".join(item_text_parts)
+            task_m = re.match(r"^\[([ xX])\]\s+(.*)$", raw_item)
+            if task_m:
+                done = task_m.group(1).lower() == "x"
+                icon = (
+                    '<span class="task-mark task-done" aria-label="Completed">'
+                    '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+                    '<polyline points="3.2 8.4 6.6 11.6 12.8 4.6"/></svg></span>'
+                    if done else
+                    '<span class="task-mark task-open" aria-label="Open gate">'
+                    '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6">'
+                    '<circle cx="8" cy="8" r="5.2"/></svg></span>'
+                )
+                item_html = icon + '<span class="task-body">' + self.render_inline(task_m.group(2)) + "".join(nested_chunks) + '</span>'
+                items.append(f'<li class="task-item {"is-done" if done else "is-open"}">{item_html}</li>')
+            else:
+                item_html = self.render_inline(raw_item) + "".join(nested_chunks)
+                items.append(f"<li>{item_html}</li>")
 
-        return f"<{tag}>{''.join(items)}</{tag}>", i
+        is_task_list = bool(items) and all('class="task-item' in li for li in items)
+        list_cls = ' class="task-list"' if is_task_list else ""
+        return f"<{tag}{list_cls}>{''.join(items)}</{tag}>", i
 
 
 def split_table_row(line: str) -> list[str]:
@@ -1017,6 +1035,102 @@ tr:last-child td { border-bottom: 0; }
   line-height: 1.5;
 }
 
+/* Task checklists & Roadmap visual progress track */
+.doc-article ul.task-list {
+  list-style: none;
+  padding-left: 0;
+  margin: 12px 0 20px;
+}
+.doc-article li.task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 0;
+  margin: 0;
+  border-bottom: 1px solid var(--border);
+  max-width: none;
+}
+.doc-article li.task-item:last-child { border-bottom: 0; }
+.task-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.task-done {
+  background: rgba(21, 128, 61, 0.12);
+  color: var(--ok);
+}
+[data-theme="dark"] .task-done {
+  background: rgba(34, 197, 94, 0.14);
+}
+.task-open {
+  color: var(--muted);
+}
+.task-body { flex: 1; min-width: 0; color: var(--ink-soft); }
+.task-item.is-open .task-body { color: var(--muted); }
+
+.roadmap-track {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 20px 0 28px;
+}
+.phase-tile {
+  display: block;
+  padding: 13px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: inherit;
+  transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.phase-tile:hover {
+  border-color: var(--accent);
+  text-decoration: none;
+}
+.phase-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.phase-num {
+  font-size: var(--text-sm);
+  font-weight: 700;
+  color: var(--ink);
+}
+.phase-frac {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--ok);
+  font-variant-numeric: tabular-nums;
+}
+.phase-name {
+  display: block;
+  font-size: var(--text-sm);
+  color: var(--muted);
+  margin-bottom: 10px;
+  line-height: 1.35;
+}
+.roadmap-summary-table td:first-child { white-space: nowrap; }
+.phase-bar {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--surface-alt);
+  overflow: hidden;
+}
+.phase-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--ok);
+}
+
 /* Prev / Next pager & Footer */
 .pager {
   margin-top: 44px;
@@ -1175,6 +1289,7 @@ tr:last-child td { border-bottom: 0; }
   .search-trigger .search-label, .search-trigger kbd { display: none; }
   .header-link { display: none; }
   .arch-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .roadmap-track { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .arch-tab { border-bottom: 1px solid var(--border); }
   .arch-tab[aria-selected="true"] { border-bottom-color: var(--accent); }
   .guide-grid { grid-template-columns: minmax(0, 1fr); }
@@ -1456,6 +1571,61 @@ def build_toc_html(headings: list[Heading]) -> str:
         cls = ' class="toc-h3"' if h.level == 3 else ""
         lis.append(f'<li><a href="#{h.slug}"{cls}>{html.escape(h.text)}</a></li>')
     return f'<div class="toc-title">On this page</div><ul>{"".join(lis)}</ul>'
+
+
+def inject_roadmap_progress_track(body_html: str, headings: list[Heading]) -> str:
+    """Insert a 6-phase interactive progress grid derived directly from roadmap.md task items."""
+    phase_headings = [h for h in headings if h.level == 2 and re.match(r"^Phase \d+\b", h.text)]
+    if not phase_headings:
+        return body_html
+
+    short_labels = {
+        "Phase 0": "Oracle & Spikes",
+        "Phase 1": "Light Client",
+        "Phase 2": "Validating Node & VM",
+        "Phase 3": "Compiled Tiers & DST",
+        "Phase 4": "Full Node & Monitor",
+        "Phase 5": "Production & Rollout",
+    }
+
+    tiles: list[str] = []
+    for idx, ph in enumerate(phase_headings):
+        start_marker = f'<h2 id="{ph.slug}">'
+        start_pos = body_html.find(start_marker)
+        if start_pos == -1:
+            continue
+        if idx + 1 < len(phase_headings):
+            end_pos = body_html.find(f'<h2 id="{phase_headings[idx + 1].slug}">', start_pos + 1)
+        else:
+            end_pos = body_html.find("<hr>", start_pos + 1)
+        section = body_html[start_pos : (end_pos if end_pos != -1 else len(body_html))]
+        done = section.count('class="task-item is-done"')
+        open_cnt = section.count('class="task-item is-open"')
+        total = done + open_cnt
+        pct = int(round((done / total) * 100)) if total else 0
+
+        parts = re.split(r"\s*[·:]\s*", ph.text, maxsplit=1)
+        num_label = parts[0]
+        focus_label = short_labels.get(num_label, parts[1] if len(parts) > 1 else "")
+        tiles.append(
+            f'<a class="phase-tile" href="#{ph.slug}">'
+            f'<div class="phase-top"><span class="phase-num">{html.escape(num_label)}</span>'
+            f'<span class="phase-frac">{done}/{total}</span></div>'
+            f'<span class="phase-name">{html.escape(focus_label)}</span>'
+            f'<div class="phase-bar" aria-hidden="true"><div class="phase-bar-fill" style="width:{pct}%"></div></div>'
+            f'</a>'
+        )
+
+    if not tiles:
+        return body_html
+
+    # Prevent first column ("Phase 0" .. "Phase 5") wrapping in the Phase Summary table
+    body_html = body_html.replace("<table>", '<table class="roadmap-summary-table">', 1)
+    track_html = f'<div class="roadmap-track" aria-label="Phase progress summary">{"".join(tiles)}</div>'
+    first_h2 = body_html.find("<h2 ")
+    if first_h2 == -1:
+        return body_html + track_html
+    return body_html[:first_h2] + track_html + body_html[first_h2:]
 
 
 def build_home_body(pages: list[DocSpec]) -> tuple[str, list[Heading]]:
@@ -1779,6 +1949,8 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
         else:
             md = MarkdownRenderer(spec, src_to_out)
             body_html = md.render(raw_text)
+            if spec.out == "roadmap.html":
+                body_html = inject_roadmap_progress_track(body_html, md.headings)
             headings = md.headings
             internal_links = md.internal_links
 
