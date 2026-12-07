@@ -3,6 +3,9 @@
 //! - **Out-of-process Cranelift** optimizing compiler (`WasmtimeTier::CraneliftOptimizing`)
 //!   isolated in the standalone `antelope-cranelift-compiler` worker binary with hard
 //!   wall-clock timeouts and automatic fallback to Winch (mirroring `eos-vm-oc`),
+//! - **Live Tiered** execution (`WasmtimeTier::Tiered`) providing instant Winch baseline
+//!   readiness on cold deploys while promoting hot contracts asynchronously via out-of-process
+//!   Cranelift and SHA-256-verified `.aclr` disk caching with zero consensus stall,
 //! - **Lockstep** dual/triple verification engine ([`LockstepEngine`] / [`LockstepPair`])
 //!   asserting bit-exact equivalence across `wasmi`, `Winch`, and `Cranelift`.
 //!
@@ -23,10 +26,11 @@ mod lockstep;
 mod oop_compiler;
 mod scoped_host;
 mod softfloat_host;
+mod tiered;
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use antelope_softfloat::INJECTED_MODULE_NAME;
 use antelope_wasm_engine::{
@@ -49,7 +53,8 @@ use crate::host_bridge::{
     CachedInstance, CachedStoreState, EnvImportMeta, InstantiateOutcome, PreparedDataSegment,
     WASM_PAGE_BYTES, build_module_linker, execute_on_instance, instantiate_fresh,
 };
-use crate::oop_compiler::{OopCraneliftCache, compile_out_of_process};
+use crate::oop_compiler::{OopCraneliftCache, compile_out_of_process, lookup_cached_cwasm};
+use crate::tiered::{PromotionOutcome, TieredCompileJob, TieredCompilerWorker};
 
 pub use crate::config_builder::WASMTIME_VERSION;
 pub use crate::lockstep::{
@@ -57,6 +62,7 @@ pub use crate::lockstep::{
     LockstepPreparedModule, verify_lockstep_pair,
 };
 pub use crate::oop_compiler::CRANELIFT_COMPILER_BIN_ENV;
+pub use crate::tiered::TieredCompileStats;
 
 /// Internal IPC protocol & config-builder exports shared exclusively with the
 /// `antelope-cranelift-compiler` binary in this crate.
@@ -77,6 +83,9 @@ pub const WINCH_ENGINE_ID: &str = "wasmtime-winch-51+";
 
 /// Stable identifier for the out-of-process Cranelift optimizing tier.
 pub const CRANELIFT_ENGINE_ID: &str = "wasmtime-cranelift-oop-51+";
+
+/// Stable identifier for the live Winch -> background OOP Cranelift tiered engine.
+pub const TIERED_ENGINE_ID: &str = "wasmtime-tiered-51+";
 
 const MAX_CACHED_INSTANCES_PER_MODULE: usize = 4;
 
@@ -126,8 +135,11 @@ pub enum WasmtimeConfigError {
 pub enum WasmtimeTier {
     /// Winch single-pass baseline compiler (near-linear compile time, default on consensus path).
     WinchBaseline,
-    /// Out-of-process background Cranelift optimizing compiler with Winch fallback.
+    /// Synchronous out-of-process Cranelift optimizing compiler with Winch fallback.
     CraneliftOptimizing,
+    /// Instant Winch baseline readiness on cold misses with non-blocking background
+    /// out-of-process Cranelift promotion and verified `.aclr` disk caching.
+    Tiered,
 }
 
 /// Winch baseline compiler runtime configuration (`wasmtime >= 51.0.0`).
@@ -336,13 +348,36 @@ impl WasmtimeEngineConfig {
         }
     }
 
+    /// Default live tiered configuration (instant Winch + background OOP Cranelift promotion).
+    #[must_use]
+    pub fn tiered_default() -> Self {
+        Self {
+            tier: WasmtimeTier::Tiered,
+            winch: WinchConfig::default(),
+            cranelift: CraneliftFallbackConfig::default(),
+        }
+    }
+
+    /// Live tiered configuration (instant Winch + background OOP Cranelift promotion) sized
+    /// dynamically for `wasm_cfg`.
+    #[must_use]
+    pub fn tiered_for(wasm_cfg: &WasmConfig) -> Self {
+        Self {
+            tier: WasmtimeTier::Tiered,
+            winch: WinchConfig::for_wasm_config(wasm_cfg),
+            cranelift: CraneliftFallbackConfig::default(),
+        }
+    }
+
     /// Validates all Winch and (when enabled) Cranelift invariants against `wasm_cfg`.
     pub const fn validate(&self, wasm_cfg: &WasmConfig) -> Result<(), WasmtimeConfigError> {
         if let Err(err) = self.winch.validate(wasm_cfg) {
             return Err(err);
         }
-        if matches!(self.tier, WasmtimeTier::CraneliftOptimizing)
-            && let Err(err) = self.cranelift.validate()
+        if matches!(
+            self.tier,
+            WasmtimeTier::CraneliftOptimizing | WasmtimeTier::Tiered
+        ) && let Err(err) = self.cranelift.validate()
         {
             return Err(err);
         }
@@ -364,27 +399,93 @@ impl Default for WasmtimeEngineConfig {
     }
 }
 
-struct PooledInstance(Box<CachedInstance>);
+pub(crate) struct PooledInstance(pub(crate) Box<CachedInstance>);
+
+pub(crate) struct CompiledBackend {
+    pub engine: Engine,
+    pub compiled_module: Arc<Module>,
+    pub linker: Arc<Linker<CachedStoreState>>,
+    pub declared_initial_pages: Option<u32>,
+    pub declared_max_pages: Option<u32>,
+    pub initial_data: Arc<Vec<PreparedDataSegment>>,
+    pub instance_pool: Arc<Mutex<Vec<PooledInstance>>>,
+}
+
+pub(crate) fn build_compiled_backend(
+    engine: &Engine,
+    compiled_module: Arc<Module>,
+    internal_exports: &InternalExportNames,
+    initial_data: Arc<Vec<PreparedDataSegment>>,
+) -> Result<CompiledBackend, EngineError> {
+    let mut declared_initial_pages = None;
+    let mut declared_max_pages = None;
+    if let Some(ref mem_export) = internal_exports.memory {
+        for export in compiled_module.exports() {
+            if export.name() == mem_export
+                && let ExternType::Memory(mem_ty) = export.ty()
+            {
+                declared_initial_pages = Some(mem_ty.minimum() as u32);
+                declared_max_pages = mem_ty.maximum().map(|m| m as u32);
+                break;
+            }
+        }
+    }
+
+    let mut env_imports = Vec::new();
+    let mut injected_imports = Vec::new();
+    for import in compiled_module.imports() {
+        let ExternType::Func(func_ty) = import.ty() else {
+            return Err(EngineError::CompilationFailed {
+                reason: format!(
+                    "unsupported non-function import `{}.{}`",
+                    import.module(),
+                    import.name()
+                ),
+            });
+        };
+        match import.module() {
+            "env" => {
+                env_imports.push(EnvImportMeta {
+                    name: import.name().to_owned(),
+                    func_ty,
+                });
+            }
+            INJECTED_MODULE_NAME => {
+                injected_imports.push(import.name().to_owned());
+            }
+            other => {
+                return Err(EngineError::CompilationFailed {
+                    reason: format!(
+                        "unsupported import module `{other}` (symbol `{}`)",
+                        import.name()
+                    ),
+                });
+            }
+        }
+    }
+
+    let linker = build_module_linker(engine, &env_imports, &injected_imports)?;
+    Ok(CompiledBackend {
+        engine: engine.clone(),
+        compiled_module,
+        linker: Arc::new(linker),
+        declared_initial_pages,
+        declared_max_pages,
+        initial_data,
+        instance_pool: Arc::new(Mutex::new(Vec::new())),
+    })
+}
 
 enum PreparedBackend {
-    Compiled {
-        engine: Engine,
-        compiled_module: Arc<Module>,
-        linker: Arc<Linker<CachedStoreState>>,
-        declared_initial_pages: Option<u32>,
-        declared_max_pages: Option<u32>,
-        initial_data: Arc<Vec<PreparedDataSegment>>,
-        instance_pool: Arc<Mutex<Vec<PooledInstance>>>,
-    },
-    InterpreterFallback {
-        wasmi_module: WasmiPreparedModule,
-    },
+    Compiled(CompiledBackend),
+    InterpreterFallback { wasmi_module: WasmiPreparedModule },
 }
 
 /// Prepared, compiled Wasmtime module handle held by [`WasmtimeEngine`].
 ///
 /// Cheap to clone (`Arc`-backed) and safe to share across threads. Clones share the same
-/// reusable clean-slate `wasmtime::Store` instance pool.
+/// reusable clean-slate `wasmtime::Store` instance pool and (under [`WasmtimeTier::Tiered`])
+/// the same lock-free background Cranelift promotion slot.
 #[derive(Clone)]
 pub struct WasmtimePreparedModule {
     code_hash: Checksum256,
@@ -400,6 +501,7 @@ pub struct WasmtimePreparedModule {
     internal_exports: Arc<InternalExportNames>,
     initial_data_segments: Arc<Vec<ActiveDataSegment>>,
     backend: Arc<PreparedBackend>,
+    promotion_slot: Option<Arc<OnceLock<PromotionOutcome>>>,
 }
 
 impl fmt::Debug for WasmtimePreparedModule {
@@ -408,9 +510,10 @@ impl fmt::Debug for WasmtimePreparedModule {
             .field("code_hash", &self.code_hash)
             .field("profile", &self.profile)
             .field("engine_id", &self.engine_id)
-            .field("compiled_tier", &self.compiled_tier)
-            .field("fell_back_to_winch", &self.fell_back_to_winch)
-            .field("fallback_reason", &self.fallback_reason)
+            .field("compiled_tier", &self.compiled_tier())
+            .field("is_cranelift_promoted", &self.is_cranelift_promoted())
+            .field("fell_back_to_winch", &self.fell_back_to_winch())
+            .field("fallback_reason", &self.fallback_reason())
             .field("may_shrink_memory", &self.may_shrink_memory)
             .field(
                 "uses_interpreter_fallback",
@@ -453,25 +556,62 @@ impl WasmtimePreparedModule {
         &self.initial_data_segments
     }
 
-    /// Returns the actual compilation tier backing this prepared module (`WinchBaseline`
-    /// if compiled directly on Winch or after OOP Cranelift fallback; `CraneliftOptimizing`
-    /// if verified `.cwasm` was loaded from the out-of-process compiler).
+    /// Returns the actual compilation tier currently backing this prepared module (`WinchBaseline`
+    /// while running on Winch or after OOP Cranelift fallback; `CraneliftOptimizing` once a
+    /// verified `.cwasm` artifact is loaded or promoted in the background).
     #[must_use]
-    pub const fn compiled_tier(&self) -> WasmtimeTier {
+    pub fn compiled_tier(&self) -> WasmtimeTier {
+        if self
+            .promotion_slot
+            .as_ref()
+            .and_then(|slot| slot.get())
+            .is_some_and(|outcome| matches!(outcome, PromotionOutcome::Promoted(_)))
+        {
+            return WasmtimeTier::CraneliftOptimizing;
+        }
         self.compiled_tier
     }
 
-    /// Returns `true` if `CraneliftOptimizing` was requested and out-of-process compilation
-    /// timed out or failed, transparently falling back to Winch.
+    /// Returns `true` if this prepared module is currently backed by a verified out-of-process
+    /// Cranelift artifact (either immediately loaded from cache / synchronous OOP compilation,
+    /// or promoted asynchronously in the background under [`WasmtimeTier::Tiered`]).
     #[must_use]
-    pub const fn fell_back_to_winch(&self) -> bool {
-        self.fell_back_to_winch
+    pub fn is_cranelift_promoted(&self) -> bool {
+        if self.uses_interpreter_fallback() {
+            return false;
+        }
+        if self.compiled_tier == WasmtimeTier::CraneliftOptimizing {
+            return true;
+        }
+        self.promotion_slot
+            .as_ref()
+            .and_then(|slot| slot.get())
+            .is_some_and(|outcome| matches!(outcome, PromotionOutcome::Promoted(_)))
+    }
+
+    /// Returns `true` if OOP Cranelift compilation timed out, failed, or was skipped due to
+    /// queue saturation, transparently falling back to Winch.
+    #[must_use]
+    pub fn fell_back_to_winch(&self) -> bool {
+        if self.fell_back_to_winch {
+            return true;
+        }
+        self.promotion_slot
+            .as_ref()
+            .and_then(|slot| slot.get())
+            .is_some_and(|outcome| matches!(outcome, PromotionOutcome::Failed(_)))
     }
 
     /// Returns the human-readable diagnostic reason when [`Self::fell_back_to_winch`] is `true`.
     #[must_use]
     pub fn fallback_reason(&self) -> Option<&str> {
-        self.fallback_reason.as_deref()
+        if let Some(ref reason) = self.fallback_reason {
+            return Some(reason.as_ref());
+        }
+        match self.promotion_slot.as_ref().and_then(|slot| slot.get()) {
+            Some(PromotionOutcome::Failed(reason)) => Some(reason.as_ref()),
+            _ => None,
+        }
     }
 
     /// Returns `true` if this module is transparently routed through the `wasmi` reference
@@ -481,12 +621,20 @@ impl WasmtimePreparedModule {
         matches!(&*self.backend, PreparedBackend::InterpreterFallback { .. })
     }
 
-    /// Returns the number of currently pooled reusable `wasmtime::Store` instances for this module.
+    /// Returns the number of currently pooled reusable `wasmtime::Store` instances for this
+    /// module's active backend.
     #[must_use]
     pub fn cached_instance_count(&self) -> usize {
         match &*self.backend {
-            PreparedBackend::Compiled { instance_pool, .. } => {
-                instance_pool.lock().map_or(0, |pool| pool.len())
+            PreparedBackend::Compiled(primary) => {
+                let active = match &self.promotion_slot {
+                    Some(slot) => match slot.get() {
+                        Some(PromotionOutcome::Promoted(promoted)) => promoted,
+                        _ => primary,
+                    },
+                    None => primary,
+                };
+                active.instance_pool.lock().map_or(0, |pool| pool.len())
             }
             PreparedBackend::InterpreterFallback { wasmi_module } => {
                 wasmi_module.cached_instance_count()
@@ -513,8 +661,9 @@ impl PreparedModule for WasmtimePreparedModule {
     }
 }
 
-/// Real Wasmtime `51.0.0` [`WasmEngine`] supporting Winch single-pass baseline compilation
-/// and out-of-process Cranelift optimization with automatic Winch fallback.
+/// Real Wasmtime `51.0.0` [`WasmEngine`] supporting Winch single-pass baseline compilation,
+/// synchronous out-of-process Cranelift optimization, and live non-blocking Winch -> background
+/// out-of-process Cranelift hot-contract tiering.
 #[derive(Clone)]
 pub struct WasmtimeEngine {
     config: WasmtimeEngineConfig,
@@ -524,6 +673,7 @@ pub struct WasmtimeEngine {
     epoch_driver: Arc<EpochDriver>,
     wasmi_fallback: WasmiEngine,
     oop_cache: Arc<OopCraneliftCache>,
+    tiered_worker: Option<Arc<TieredCompilerWorker>>,
     compiler_bin: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
 }
@@ -534,6 +684,7 @@ impl fmt::Debug for WasmtimeEngine {
             .field("config", &self.config)
             .field("config_fingerprint", &hex::encode(self.config_fingerprint))
             .field("epoch_driver", &self.epoch_driver)
+            .field("tiered_stats", &self.tiered_stats())
             .field("compiler_bin", &self.compiler_bin)
             .field("cache_dir", &self.cache_dir)
             .finish()
@@ -556,7 +707,7 @@ impl WasmtimeEngine {
                 let fp = compute_config_fingerprint(settings, &winch_engine);
                 (None, fp)
             }
-            WasmtimeTier::CraneliftOptimizing => {
+            WasmtimeTier::CraneliftOptimizing | WasmtimeTier::Tiered => {
                 let cl_engine = build_cranelift_engine(settings)?;
                 let fp = compute_config_fingerprint(settings, &cl_engine);
                 (Some(cl_engine), fp)
@@ -576,6 +727,22 @@ impl WasmtimeEngine {
             ..WasmiEngineConfig::default()
         };
         let wasmi_fallback = WasmiEngine::new(wasmi_cfg, wasm_cfg)?;
+        let oop_cache = Arc::new(OopCraneliftCache::default());
+        let tiered_worker = match config.tier {
+            WasmtimeTier::Tiered => {
+                let cl_engine =
+                    cranelift_engine
+                        .as_ref()
+                        .ok_or_else(|| EngineError::InvalidConfig {
+                            reason: "Cranelift engine missing in Tiered mode".to_owned(),
+                        })?;
+                Some(Arc::new(TieredCompilerWorker::new(
+                    cl_engine.clone(),
+                    Arc::clone(&oop_cache),
+                )?))
+            }
+            WasmtimeTier::WinchBaseline | WasmtimeTier::CraneliftOptimizing => None,
+        };
 
         Ok(Self {
             config,
@@ -584,7 +751,8 @@ impl WasmtimeEngine {
             config_fingerprint,
             epoch_driver,
             wasmi_fallback,
-            oop_cache: Arc::new(OopCraneliftCache::default()),
+            oop_cache,
+            tiered_worker,
             compiler_bin: None,
             cache_dir: None,
         })
@@ -598,6 +766,12 @@ impl WasmtimeEngine {
     /// Convenience constructor for an out-of-process Cranelift optimizing engine sized for `wasm_cfg`.
     pub fn cranelift(wasm_cfg: &WasmConfig) -> Result<Self, EngineError> {
         Self::new(WasmtimeEngineConfig::cranelift_for(wasm_cfg), wasm_cfg)
+    }
+
+    /// Convenience constructor for a live tiered engine (instant Winch baseline readiness +
+    /// non-blocking background out-of-process Cranelift promotion) sized for `wasm_cfg`.
+    pub fn tiered(wasm_cfg: &WasmConfig) -> Result<Self, EngineError> {
+        Self::new(WasmtimeEngineConfig::tiered_for(wasm_cfg), wasm_cfg)
     }
 
     /// Overrides the path to the `antelope-cranelift-compiler` worker binary.
@@ -626,6 +800,15 @@ impl WasmtimeEngine {
     pub const fn config_fingerprint(&self) -> [u8; 32] {
         self.config_fingerprint
     }
+
+    /// Returns cumulative background tiering telemetry (`queued`, `promoted`, `fallbacks`,
+    /// `cache_hits`). Returns all zeroes on non-tiered engines.
+    #[must_use]
+    pub fn tiered_stats(&self) -> TieredCompileStats {
+        self.tiered_worker
+            .as_ref()
+            .map_or_else(TieredCompileStats::default, |worker| worker.stats())
+    }
 }
 
 impl WasmEngine for WasmtimeEngine {
@@ -635,13 +818,16 @@ impl WasmEngine for WasmtimeEngine {
         match self.config.tier {
             WasmtimeTier::WinchBaseline => WINCH_ENGINE_ID,
             WasmtimeTier::CraneliftOptimizing => CRANELIFT_ENGINE_ID,
+            WasmtimeTier::Tiered => TIERED_ENGINE_ID,
         }
     }
 
     fn kind(&self) -> EngineKind {
         match self.config.tier {
             WasmtimeTier::WinchBaseline => EngineKind::BaselineCompiler,
-            WasmtimeTier::CraneliftOptimizing => EngineKind::OptimizingCompiler,
+            WasmtimeTier::CraneliftOptimizing | WasmtimeTier::Tiered => {
+                EngineKind::OptimizingCompiler
+            }
         }
     }
 
@@ -676,153 +862,233 @@ impl WasmEngine for WasmtimeEngine {
                 internal_exports: Arc::new(module.internal_exports.clone()),
                 initial_data_segments: Arc::new(module.initial_data_segments.clone()),
                 backend: Arc::new(PreparedBackend::InterpreterFallback { wasmi_module }),
+                promotion_slot: None,
             });
         }
 
-        // Compile via OOP Cranelift (with automatic Winch fallback) or directly via Winch.
-        let (active_engine, compiled_module, compiled_tier, fell_back_to_winch, fallback_reason) =
-            match self.config.tier {
-                WasmtimeTier::WinchBaseline => {
-                    let compiled =
-                        Module::new(&self.winch_engine, &module.wasm_bytes).map_err(|err| {
-                            EngineError::CompilationFailed {
-                                reason: format!("wasmtime Winch compilation failed: {err}"),
-                            }
-                        })?;
-                    (
-                        self.winch_engine.clone(),
-                        Arc::new(compiled),
-                        WasmtimeTier::WinchBaseline,
-                        false,
-                        None,
-                    )
-                }
-                WasmtimeTier::CraneliftOptimizing => {
-                    let cl_engine = self.cranelift_engine.as_ref().ok_or_else(|| {
-                        EngineError::InvalidConfig {
-                            reason: "Cranelift engine missing in CraneliftOptimizing tier"
-                                .to_owned(),
+        let internal_exports = Arc::new(module.internal_exports.clone());
+        let initial_data_segments = Arc::new(module.initial_data_segments.clone());
+        let initial_data: Arc<Vec<PreparedDataSegment>> = Arc::new(
+            module
+                .initial_data_segments
+                .iter()
+                .filter(|seg| !seg.bytes.is_empty())
+                .map(|seg| PreparedDataSegment {
+                    offset: seg.offset as usize,
+                    bytes: seg.bytes.clone().into_boxed_slice(),
+                })
+                .collect(),
+        );
+
+        match self.config.tier {
+            WasmtimeTier::WinchBaseline => {
+                let compiled =
+                    Module::new(&self.winch_engine, &module.wasm_bytes).map_err(|err| {
+                        EngineError::CompilationFailed {
+                            reason: format!("wasmtime Winch compilation failed: {err}"),
                         }
                     })?;
+                let backend = build_compiled_backend(
+                    &self.winch_engine,
+                    Arc::new(compiled),
+                    &internal_exports,
+                    initial_data,
+                )?;
+                Ok(WasmtimePreparedModule {
+                    code_hash: module.code_hash,
+                    profile: module.profile,
+                    engine_id: self.engine_id(),
+                    compiled_tier: WasmtimeTier::WinchBaseline,
+                    fell_back_to_winch: false,
+                    fallback_reason: None,
+                    may_shrink_memory: module.may_shrink_memory,
+                    has_start: module.has_start,
+                    softfloat_placement: module.softfloat_placement,
+                    call_depth_policy: module.call_depth_policy,
+                    internal_exports,
+                    initial_data_segments,
+                    backend: Arc::new(PreparedBackend::Compiled(backend)),
+                    promotion_slot: None,
+                })
+            }
+            WasmtimeTier::CraneliftOptimizing => {
+                let cl_engine =
+                    self.cranelift_engine
+                        .as_ref()
+                        .ok_or_else(|| EngineError::InvalidConfig {
+                            reason: "Cranelift engine missing in CraneliftOptimizing tier"
+                                .to_owned(),
+                        })?;
 
-                    match compile_out_of_process(
+                let (
+                    active_engine,
+                    compiled_module,
+                    compiled_tier,
+                    fell_back_to_winch,
+                    fallback_reason,
+                ) = match compile_out_of_process(
+                    cl_engine,
+                    &self.oop_cache,
+                    self.config.shared_settings(),
+                    self.config_fingerprint,
+                    module.code_hash,
+                    &module.wasm_bytes,
+                    self.config.cranelift.compile_timeout_ms,
+                    self.compiler_bin.as_deref(),
+                    self.cache_dir.as_deref(),
+                ) {
+                    Ok(compiled) => (
+                        cl_engine,
+                        compiled,
+                        WasmtimeTier::CraneliftOptimizing,
+                        false,
+                        None,
+                    ),
+                    Err(reason) => {
+                        let fallback_mod = Module::new(&self.winch_engine, &module.wasm_bytes)
+                            .map_err(|err| EngineError::CompilationFailed {
+                                reason: format!(
+                                    "OOP Cranelift failed ({reason}) and Winch fallback failed: {err}"
+                                ),
+                            })?;
+                        (
+                            &self.winch_engine,
+                            Arc::new(fallback_mod),
+                            WasmtimeTier::WinchBaseline,
+                            true,
+                            Some(Arc::from(reason)),
+                        )
+                    }
+                };
+
+                let backend = build_compiled_backend(
+                    active_engine,
+                    compiled_module,
+                    &internal_exports,
+                    initial_data,
+                )?;
+                Ok(WasmtimePreparedModule {
+                    code_hash: module.code_hash,
+                    profile: module.profile,
+                    engine_id: self.engine_id(),
+                    compiled_tier,
+                    fell_back_to_winch,
+                    fallback_reason,
+                    may_shrink_memory: module.may_shrink_memory,
+                    has_start: module.has_start,
+                    softfloat_placement: module.softfloat_placement,
+                    call_depth_policy: module.call_depth_policy,
+                    internal_exports,
+                    initial_data_segments,
+                    backend: Arc::new(PreparedBackend::Compiled(backend)),
+                    promotion_slot: None,
+                })
+            }
+            WasmtimeTier::Tiered => {
+                let cl_engine =
+                    self.cranelift_engine
+                        .as_ref()
+                        .ok_or_else(|| EngineError::InvalidConfig {
+                            reason: "Cranelift engine missing in Tiered mode".to_owned(),
+                        })?;
+                let worker =
+                    self.tiered_worker
+                        .as_ref()
+                        .ok_or_else(|| EngineError::InvalidConfig {
+                            reason: "tiered background worker missing in Tiered mode".to_owned(),
+                        })?;
+
+                // Fast path: if a verified in-memory or on-disk `.aclr` OOP Cranelift
+                // artifact already exists for `(code_hash, rewritten_sha256, wasmtime_version,
+                // config_fingerprint)`, deserialize and return it immediately as Cranelift!
+                if !module.may_shrink_memory
+                    && let Some(cached_cl) = lookup_cached_cwasm(
                         cl_engine,
                         &self.oop_cache,
-                        self.config.shared_settings(),
                         self.config_fingerprint,
                         module.code_hash,
                         &module.wasm_bytes,
-                        self.config.cranelift.compile_timeout_ms,
-                        self.compiler_bin.as_deref(),
                         self.cache_dir.as_deref(),
-                    ) {
-                        Ok(compiled) => (
-                            cl_engine.clone(),
-                            compiled,
-                            WasmtimeTier::CraneliftOptimizing,
-                            false,
-                            None,
-                        ),
-                        Err(reason) => {
-                            let fallback_mod = Module::new(&self.winch_engine, &module.wasm_bytes)
-                                .map_err(|err| EngineError::CompilationFailed {
-                                    reason: format!(
-                                        "OOP Cranelift failed ({reason}) and Winch fallback failed: {err}"
-                                    ),
-                                })?;
-                            (
-                                self.winch_engine.clone(),
-                                Arc::new(fallback_mod),
-                                WasmtimeTier::WinchBaseline,
-                                true,
-                                Some(Arc::from(reason)),
-                            )
-                        }
-                    }
-                }
-            };
-
-        let mut declared_initial_pages = None;
-        let mut declared_max_pages = None;
-        if let Some(ref mem_export) = module.internal_exports.memory {
-            for export in compiled_module.exports() {
-                if export.name() == mem_export
-                    && let ExternType::Memory(mem_ty) = export.ty()
+                    )
                 {
-                    declared_initial_pages = Some(mem_ty.minimum() as u32);
-                    declared_max_pages = mem_ty.maximum().map(|m| m as u32);
-                    break;
-                }
-            }
-        }
-
-        let mut env_imports = Vec::new();
-        let mut injected_imports = Vec::new();
-        for import in compiled_module.imports() {
-            let ExternType::Func(func_ty) = import.ty() else {
-                return Err(EngineError::CompilationFailed {
-                    reason: format!(
-                        "unsupported non-function import `{}.{}`",
-                        import.module(),
-                        import.name()
-                    ),
-                });
-            };
-            match import.module() {
-                "env" => {
-                    env_imports.push(EnvImportMeta {
-                        name: import.name().to_owned(),
-                        func_ty,
+                    let backend = build_compiled_backend(
+                        cl_engine,
+                        cached_cl,
+                        &internal_exports,
+                        initial_data,
+                    )?;
+                    worker.record_cache_hit();
+                    return Ok(WasmtimePreparedModule {
+                        code_hash: module.code_hash,
+                        profile: module.profile,
+                        engine_id: self.engine_id(),
+                        compiled_tier: WasmtimeTier::CraneliftOptimizing,
+                        fell_back_to_winch: false,
+                        fallback_reason: None,
+                        may_shrink_memory: module.may_shrink_memory,
+                        has_start: module.has_start,
+                        softfloat_placement: module.softfloat_placement,
+                        call_depth_policy: module.call_depth_policy,
+                        internal_exports,
+                        initial_data_segments,
+                        backend: Arc::new(PreparedBackend::Compiled(backend)),
+                        promotion_slot: None,
                     });
                 }
-                INJECTED_MODULE_NAME => {
-                    injected_imports.push(import.name().to_owned());
-                }
-                other => {
-                    return Err(EngineError::CompilationFailed {
-                        reason: format!(
-                            "unsupported import module `{other}` (symbol `{}`)",
-                            import.name()
-                        ),
+
+                // Cold miss: compile immediately via linear-time Winch so execution NEVER blocks!
+                let winch_compiled =
+                    Module::new(&self.winch_engine, &module.wasm_bytes).map_err(|err| {
+                        EngineError::CompilationFailed {
+                            reason: format!("wasmtime Winch compilation failed: {err}"),
+                        }
+                    })?;
+                let winch_backend = build_compiled_backend(
+                    &self.winch_engine,
+                    Arc::new(winch_compiled),
+                    &internal_exports,
+                    Arc::clone(&initial_data),
+                )?;
+
+                let promotion_slot = if !module.may_shrink_memory {
+                    let slot = Arc::new(OnceLock::new());
+                    let winch_pool = Arc::clone(&winch_backend.instance_pool);
+                    worker.enqueue(TieredCompileJob {
+                        settings: self.config.shared_settings(),
+                        expected_config_fingerprint: self.config_fingerprint,
+                        code_hash: module.code_hash,
+                        wasm_bytes: module.wasm_bytes.clone(),
+                        compile_timeout_ms: self.config.cranelift.compile_timeout_ms,
+                        compiler_bin: self.compiler_bin.clone(),
+                        cache_dir: self.cache_dir.clone(),
+                        internal_exports: Arc::clone(&internal_exports),
+                        initial_data,
+                        promotion_slot: Arc::clone(&slot),
+                        winch_pool,
                     });
-                }
+                    Some(slot)
+                } else {
+                    None
+                };
+
+                Ok(WasmtimePreparedModule {
+                    code_hash: module.code_hash,
+                    profile: module.profile,
+                    engine_id: self.engine_id(),
+                    compiled_tier: WasmtimeTier::WinchBaseline,
+                    fell_back_to_winch: false,
+                    fallback_reason: None,
+                    may_shrink_memory: module.may_shrink_memory,
+                    has_start: module.has_start,
+                    softfloat_placement: module.softfloat_placement,
+                    call_depth_policy: module.call_depth_policy,
+                    internal_exports,
+                    initial_data_segments,
+                    backend: Arc::new(PreparedBackend::Compiled(winch_backend)),
+                    promotion_slot,
+                })
             }
         }
-
-        let linker = build_module_linker(&active_engine, &env_imports, &injected_imports)?;
-        let initial_data: Vec<PreparedDataSegment> = module
-            .initial_data_segments
-            .iter()
-            .filter(|seg| !seg.bytes.is_empty())
-            .map(|seg| PreparedDataSegment {
-                offset: seg.offset as usize,
-                bytes: seg.bytes.clone().into_boxed_slice(),
-            })
-            .collect();
-
-        Ok(WasmtimePreparedModule {
-            code_hash: module.code_hash,
-            profile: module.profile,
-            engine_id: self.engine_id(),
-            compiled_tier,
-            fell_back_to_winch,
-            fallback_reason,
-            may_shrink_memory: module.may_shrink_memory,
-            has_start: module.has_start,
-            softfloat_placement: module.softfloat_placement,
-            call_depth_policy: module.call_depth_policy,
-            internal_exports: Arc::new(module.internal_exports.clone()),
-            initial_data_segments: Arc::new(module.initial_data_segments.clone()),
-            backend: Arc::new(PreparedBackend::Compiled {
-                engine: active_engine,
-                compiled_module,
-                linker: Arc::new(linker),
-                declared_initial_pages,
-                declared_max_pages,
-                initial_data: Arc::new(initial_data),
-                instance_pool: Arc::new(Mutex::new(Vec::new())),
-            }),
-        })
     }
 
     fn execute(
@@ -839,16 +1105,16 @@ impl WasmEngine for WasmtimeEngine {
             PreparedBackend::InterpreterFallback { wasmi_module } => {
                 self.wasmi_fallback.execute(wasmi_module, invocation, host)
             }
-            PreparedBackend::Compiled {
-                engine,
-                compiled_module,
-                linker,
-                declared_initial_pages,
-                declared_max_pages,
-                initial_data,
-                instance_pool,
-            } => {
-                if let Some(init_pages) = *declared_initial_pages
+            PreparedBackend::Compiled(primary_compiled) => {
+                let (active, running_pre_promotion_winch) = match &module.promotion_slot {
+                    Some(slot) => match slot.get() {
+                        Some(PromotionOutcome::Promoted(promoted)) => (promoted, false),
+                        _ => (primary_compiled, true),
+                    },
+                    None => (primary_compiled, false),
+                };
+
+                if let Some(init_pages) = active.declared_initial_pages
                     && init_pages > invocation.max_pages
                 {
                     return Ok(ExecutionOutcome::Trapped(TrapKind::MemoryOutOfBounds {
@@ -860,20 +1126,21 @@ impl WasmEngine for WasmtimeEngine {
 
                 let can_reuse = self.config.winch.reuse_instances && !module.has_start;
                 let mut inst = if can_reuse {
-                    let cached = instance_pool
+                    let cached = active
+                        .instance_pool
                         .lock()
                         .ok()
                         .and_then(|mut pool| pool.pop().map(|p| p.0));
                     match cached {
                         Some(inst) => inst,
                         None => match instantiate_fresh(
-                            engine,
+                            &active.engine,
                             &self.epoch_driver,
-                            compiled_module,
-                            linker,
+                            &active.compiled_module,
+                            &active.linker,
                             &module.internal_exports,
-                            *declared_initial_pages,
-                            *declared_max_pages,
+                            active.declared_initial_pages,
+                            active.declared_max_pages,
                             module.call_depth_policy.count_env_host_calls,
                             false,
                             invocation,
@@ -885,13 +1152,13 @@ impl WasmEngine for WasmtimeEngine {
                     }
                 } else {
                     match instantiate_fresh(
-                        engine,
+                        &active.engine,
                         &self.epoch_driver,
-                        compiled_module,
-                        linker,
+                        &active.compiled_module,
+                        &active.linker,
                         &module.internal_exports,
-                        *declared_initial_pages,
-                        *declared_max_pages,
+                        active.declared_initial_pages,
+                        active.declared_max_pages,
                         module.call_depth_policy.count_env_host_calls,
                         module.has_start,
                         invocation,
@@ -905,17 +1172,19 @@ impl WasmEngine for WasmtimeEngine {
                 let result = execute_on_instance(
                     &mut inst,
                     &self.epoch_driver,
-                    *declared_initial_pages,
-                    initial_data,
+                    active.declared_initial_pages,
+                    &active.initial_data,
                     module.may_shrink_memory,
                     invocation,
                     host,
                 );
 
+                let obsolete_winch = running_pre_promotion_winch && module.is_cranelift_promoted();
                 if can_reuse
+                    && !obsolete_winch
                     && result.is_ok()
-                    && inst.is_reusable(*declared_initial_pages)
-                    && let Ok(mut pool) = instance_pool.lock()
+                    && inst.is_reusable(active.declared_initial_pages)
+                    && let Ok(mut pool) = active.instance_pool.lock()
                     && pool.len() < MAX_CACHED_INSTANCES_PER_MODULE
                 {
                     pool.push(PooledInstance(inst));
@@ -1003,6 +1272,11 @@ mod tests {
             .expect("default cranelift config is valid");
         assert_eq!(cranelift.kind(), EngineKind::OptimizingCompiler);
         assert_eq!(cranelift.engine_id(), CRANELIFT_ENGINE_ID);
+
+        let tiered = WasmtimeEngine::tiered(&wasm_cfg).expect("default tiered config is valid");
+        assert_eq!(tiered.kind(), EngineKind::OptimizingCompiler);
+        assert_eq!(tiered.engine_id(), TIERED_ENGINE_ID);
+        assert_eq!(tiered.tiered_stats(), TieredCompileStats::default());
 
         // Vaulta-style 1,024 call depth dynamically scales stack to 12 MiB.
         let vaulta_cfg = WasmConfig {

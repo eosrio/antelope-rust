@@ -1311,6 +1311,7 @@ fn main() {
         let tier_tag = match r.cranelift_tier {
             WasmtimeTier::CraneliftOptimizing => "CL",
             WasmtimeTier::WinchBaseline => "WINCH*",
+            WasmtimeTier::Tiered => "TIERED",
         };
         let vs_wasmi = r.wasmi_us / r.cranelift_us;
         let vs_oc = r.cranelift_us / r.spring_oc_us;

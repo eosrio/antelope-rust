@@ -15,6 +15,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -369,6 +370,47 @@ pub(crate) fn resolve_compiler_binary(explicit: Option<&Path>) -> Result<PathBuf
     ))
 }
 
+/// Monotonic suffix for atomic `.aclr` cache temp files so concurrent writers in the same
+/// process never collide on a shared temp filename.
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Looks up a previously compiled and cryptographically verified Cranelift [`Module`] from
+/// the in-memory cache or optional on-disk `.aclr` cache directory without spawning
+/// `antelope-cranelift-compiler`.
+///
+/// Cache keys bind `(code_hash, rewritten_sha256, wasmtime_version, config_fingerprint)`.
+/// Any corrupt or tampered `.aclr` file fails SHA-256 / header verification inside
+/// [`deserialize_verified_cwasm`] and is safely treated as a cache miss (`None`).
+pub(crate) fn lookup_cached_cwasm(
+    cranelift_engine: &Engine,
+    cache: &OopCraneliftCache,
+    expected_config_fingerprint: [u8; 32],
+    code_hash: Checksum256,
+    rewritten_wasm: &[u8],
+    cache_dir: Option<&Path>,
+) -> Option<Arc<Module>> {
+    let key = CwasmCacheKey::new(code_hash, rewritten_wasm, expected_config_fingerprint);
+    if let Some(cached) = cache.get_in_memory(&key) {
+        return Some(cached);
+    }
+
+    let dir = cache_dir?;
+    let path = dir.join(key.cache_filename());
+    let mut file = fs::File::open(&path).ok()?;
+    let env = read_compile_response(&mut file).ok()?;
+    let module = deserialize_verified_cwasm(
+        cranelift_engine,
+        &env,
+        expected_config_fingerprint,
+        key.rewritten_sha256,
+    )
+    .ok()?;
+
+    let arc = Arc::new(module);
+    cache.insert_in_memory(key, Arc::clone(&arc));
+    Some(arc)
+}
+
 /// Compiles `wasm_bytes` out-of-process using `antelope-cranelift-compiler`, enforcing a hard
 /// `compile_timeout_ms` wall-clock timeout and verifying every field of the returned `.cwasm`
 /// envelope before deserializing into `cranelift_engine`.
@@ -384,29 +426,51 @@ pub(crate) fn compile_out_of_process(
     compiler_bin: Option<&Path>,
     cache_dir: Option<&Path>,
 ) -> Result<Arc<Module>, String> {
-    let key = CwasmCacheKey::new(code_hash, rewritten_wasm, expected_config_fingerprint);
-    if let Some(cached) = cache.get_in_memory(&key) {
+    compile_out_of_process_cancellable(
+        cranelift_engine,
+        cache,
+        settings,
+        expected_config_fingerprint,
+        code_hash,
+        rewritten_wasm,
+        compile_timeout_ms,
+        compiler_bin,
+        cache_dir,
+        None,
+    )
+}
+
+/// Cancellable variant of [`compile_out_of_process`] used by background tiering workers so
+/// engine shutdown (`Drop`) can promptly terminate and reap an in-flight child compiler process.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_out_of_process_cancellable(
+    cranelift_engine: &Engine,
+    cache: &OopCraneliftCache,
+    settings: SharedCompilerSettings,
+    expected_config_fingerprint: [u8; 32],
+    code_hash: Checksum256,
+    rewritten_wasm: &[u8],
+    compile_timeout_ms: u64,
+    compiler_bin: Option<&Path>,
+    cache_dir: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Arc<Module>, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("OOP Cranelift compile cancelled on shutdown".to_owned());
+    }
+
+    if let Some(cached) = lookup_cached_cwasm(
+        cranelift_engine,
+        cache,
+        expected_config_fingerprint,
+        code_hash,
+        rewritten_wasm,
+        cache_dir,
+    ) {
         return Ok(cached);
     }
 
-    // Attempt verified on-disk cache load before spawning the compiler worker.
-    if let Some(dir) = cache_dir {
-        let path = dir.join(key.cache_filename());
-        if let Ok(mut file) = fs::File::open(&path)
-            && let Ok(env) = read_compile_response(&mut file)
-            && let Ok(module) = deserialize_verified_cwasm(
-                cranelift_engine,
-                &env,
-                expected_config_fingerprint,
-                key.rewritten_sha256,
-            )
-        {
-            let arc = Arc::new(module);
-            cache.insert_in_memory(key, Arc::clone(&arc));
-            return Ok(arc);
-        }
-    }
-
+    let key = CwasmCacheKey::new(code_hash, rewritten_wasm, expected_config_fingerprint);
     let bin_path = resolve_compiler_binary(compiler_bin)?;
 
     let mut child = Command::new(&bin_path)
@@ -462,6 +526,14 @@ pub(crate) fn compile_out_of_process(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = writer_handle.join();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err("OOP Cranelift compile cancelled on shutdown".to_owned());
+                }
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -527,8 +599,9 @@ pub(crate) fn compile_out_of_process(
         && fs::create_dir_all(dir).is_ok()
     {
         let final_path = dir.join(key.cache_filename());
+        let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir.join(format!(
-            "{}.tmp-{}",
+            "{}.tmp-{}-{seq}",
             key.cache_filename(),
             std::process::id()
         ));
@@ -537,7 +610,9 @@ pub(crate) fn compile_out_of_process(
             && f.sync_all().is_ok()
         {
             drop(f);
-            let _ = fs::rename(&tmp_path, &final_path);
+            if fs::rename(&tmp_path, &final_path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+            }
         } else {
             let _ = fs::remove_file(&tmp_path);
         }
