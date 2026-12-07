@@ -24,8 +24,9 @@ pub use authority::{
 };
 pub use controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
 pub use exec::{
-    DetailedBlockOutcome, ExecutionTier, ProduceBlockRequest, ProducedBlockOutcome,
-    RejectedMempoolTransaction, SavannaChainController, verify_block_body_integrity,
+    BlockExecutionProfile, DetailedBlockOutcome, ExecutionTier, ProduceBlockRequest,
+    ProducedBlockOutcome, RejectedMempoolTransaction, SavannaChainController, WasmCacheStats,
+    verify_block_body_integrity,
 };
 pub use features::{
     FeatureError, FeatureRecognitionStatus, FeatureSet, ProtocolFeature,

@@ -231,12 +231,17 @@ pub(crate) fn export_snapshot_v8_atomic<B: FinalizedBackend>(
     fs::create_dir_all(parent)
         .with_context(|| format!("failed creating snapshot parent dir {}", parent.display()))?;
 
-    let bs_bytes = ctrl
-        .encode_v8_block_state_bytes()
-        .context("failed encoding v8 block_state for atomic snapshot export")?;
-    ctrl.state_mut()
-        .set_block_state_raw(bs_bytes)
-        .context("failed persisting v8 block_state prior to atomic snapshot export")?;
+    // When reversible blocks are pending, `apply_block_detailed` / `produce_block` already
+    // staged `BlockState(head)` in `live_overlay` while preserving finalized `BlockState(lib)`
+    // in the durable backend; only write `BlockState` directly to the backend when `head == lib`.
+    if ctrl.state().reversible_block_count() == 0 {
+        let bs_bytes = ctrl
+            .encode_v8_block_state_bytes()
+            .context("failed encoding v8 block_state for atomic snapshot export")?;
+        ctrl.state_mut()
+            .set_block_state_raw(bs_bytes)
+            .context("failed persisting v8 block_state prior to atomic snapshot export")?;
+    }
 
     let file_name = output_path
         .file_name()
@@ -1601,6 +1606,53 @@ async fn shadow_p2p_session<B: FinalizedBackend + Send>(
                     pending.entry(bnum).or_insert((raw, tx_mroot, act_mroot));
                 }
 
+                if !should_stop(cfg, ctrl.head().block_num, metrics.blocks_applied)
+                    && ctrl.head().block_num >= inflight_end
+                {
+                    if let Some((start, end)) =
+                        compute_batch(ctrl.head().block_num, peer_head, metrics.blocks_applied)
+                    {
+                        client
+                            .request_sync_blocks(start, end, cfg.timeout)
+                            .await
+                            .map_err(P2pShadowErr::Transient)?;
+                        inflight_end = end;
+                    } else if inflight_end > 0 {
+                        // Caught up to peer_head: advertise updated head so Spring `net_plugin`
+                        // transitions this connection from `peer_sync` into live broadcast mode.
+                        let cur = ctrl.head();
+                        let lib_id = ctrl
+                            .header_state()
+                            .core()
+                            .get_block_reference(cur.last_irreversible_block_num)
+                            .map_or(cur.block_id, |r| r.block_id);
+                        client
+                            .send_handshake(
+                                cfg.chain_id,
+                                cur.last_irreversible_block_num,
+                                lib_id,
+                                cur.block_num,
+                                cur.block_id,
+                                cfg.timeout,
+                            )
+                            .await
+                            .map_err(P2pShadowErr::Transient)?;
+                        inflight_end = 0;
+                    }
+                }
+            }
+            NetMessage::Handshake(hs) => {
+                if hs.chain_id != cfg.chain_id {
+                    return Err(P2pShadowErr::Fatal(anyhow!(
+                        "peer {} re-handshake chain_id mismatch: expected {}, got {}",
+                        cfg.p2p_peer,
+                        cfg.chain_id,
+                        hs.chain_id
+                    )));
+                }
+                if hs.fork_db_head_num > peer_head {
+                    peer_head = hs.fork_db_head_num;
+                }
                 if !should_stop(cfg, ctrl.head().block_num, metrics.blocks_applied)
                     && ctrl.head().block_num >= inflight_end
                     && let Some((start, end)) =

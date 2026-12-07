@@ -66,8 +66,8 @@ pub use reversible::{
 };
 pub use snapshot_io::{SnapshotExportSummary, SnapshotInput, SnapshotLoadSummary};
 pub use state::{
-    BlockSession, ChainState, ContractKvRecord, OrderedTableDiff, SecondaryIndexRecord,
-    StateUndoSession,
+    BlockSession, ChainState, ContractKvRecord, FinalizedCheckpoint, META_CHECKPOINT_KEY,
+    OrderedTableDiff, SecondaryIndexRecord, StateUndoSession,
 };
 pub use store::{
     BlockWriteSet, DeltaSink, KeyValuePair, NoopCommitmentHook, ReversibleLimits,

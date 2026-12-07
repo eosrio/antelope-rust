@@ -40,6 +40,49 @@ use crate::store::{
 };
 use crate::tables::{ChainbaseTable, NUM_STORAGE_SLOTS, StorageSlot};
 
+/// Key inside [`StorageSlot::SnapshotMeta`] storing the atomic finalized state checkpoint
+/// (`u32 LE block_num || [u8; 32] block_id`).
+///
+/// Uses a distinct prefix (`ckpt:`) outside `trail:` / `unk:` so Spring v8 snapshot exports
+/// ignore it completely while persistent MDBX/Redb restarts can verify atomic consistency
+/// between `StorageSlot::BlockState` and all 25 chainbase tables.
+pub const META_CHECKPOINT_KEY: &[u8] = b"ckpt:v1";
+
+/// Atomic finalized state checkpoint committed in the same backend transaction as
+/// `StorageSlot::BlockState` and all 25 chainbase tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalizedCheckpoint {
+    /// Canonical block height of the finalized state stored in the backend.
+    pub block_num: u32,
+    /// Canonical 32-byte block ID corresponding to `block_num`.
+    pub block_id: [u8; 32],
+}
+
+impl FinalizedCheckpoint {
+    /// Encodes the checkpoint into a fixed 36-byte little-endian representation.
+    #[must_use]
+    pub fn encode(self) -> [u8; 36] {
+        let mut out = [0u8; 36];
+        out[0..4].copy_from_slice(&self.block_num.to_le_bytes());
+        out[4..36].copy_from_slice(&self.block_id);
+        out
+    }
+
+    /// Decodes a fixed 36-byte little-endian checkpoint record.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 36 {
+            return None;
+        }
+        let block_num = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+        let block_id: [u8; 32] = bytes[4..36].try_into().ok()?;
+        Some(Self {
+            block_num,
+            block_id,
+        })
+    }
+}
+
 /// Decoded contract primary key-value row (`key_value_object`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContractKvRecord {
@@ -1931,6 +1974,51 @@ impl<B: FinalizedBackend> ChainState<B> {
             }],
             None,
         )
+    }
+
+    /// Stages raw `fc::raw` bytes of non-chainbase v8 `eosio::chain::block_state` inside the
+    /// active block/undo session so reversible rollbacks revert it and `commit_irreversible`
+    /// flushes it atomically in the exact same backend transaction as all finalized tables.
+    pub fn put_block_state_raw_staged(&mut self, bytes: Vec<u8>) -> Result<(), StateError> {
+        self.put_slot(StorageSlot::BlockState, SINGLETON_KEY.to_vec(), bytes)
+    }
+
+    /// Stages an atomic [`FinalizedCheckpoint`] marker inside the active block/undo session so
+    /// `commit_irreversible` persists it atomically with `StorageSlot::BlockState` and all
+    /// finalized tables.
+    pub fn put_checkpoint_staged(
+        &mut self,
+        checkpoint: FinalizedCheckpoint,
+    ) -> Result<(), StateError> {
+        self.put_slot(
+            StorageSlot::SnapshotMeta,
+            META_CHECKPOINT_KEY.to_vec(),
+            checkpoint.encode().to_vec(),
+        )
+    }
+
+    /// Reads the durable [`FinalizedCheckpoint`] persisted directly in the finalized backend
+    /// (ignoring unfinalized reversible overlay entries).
+    pub fn get_finalized_checkpoint(&self) -> Result<Option<FinalizedCheckpoint>, StateError> {
+        let Some(raw) = self
+            .backend
+            .get(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)?
+        else {
+            return Ok(None);
+        };
+        FinalizedCheckpoint::decode(&raw)
+            .map(Some)
+            .ok_or_else(|| StateError::Snapshot("corrupt finalized checkpoint metadata".to_owned()))
+    }
+
+    /// Reads the current merged (`live_overlay ∪ backend`) [`FinalizedCheckpoint`].
+    pub fn get_checkpoint(&self) -> Result<Option<FinalizedCheckpoint>, StateError> {
+        let Some(raw) = self.get_slot(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)? else {
+            return Ok(None);
+        };
+        FinalizedCheckpoint::decode(&raw)
+            .map(Some)
+            .ok_or_else(|| StateError::Snapshot("corrupt checkpoint metadata".to_owned()))
     }
 
     /// Writes non-chainbase v8 `eosio::chain::block_state` (`BlockStateDataV8`).

@@ -11,15 +11,16 @@ use std::time::Duration;
 
 use antelope_chain::{ExecutionTier, ProtocolFeature};
 use antelope_finality::QuorumThresholds;
+use antelope_node::config::{
+    ConfigBackend, ConfigEngine, NodeConfigFile, ResolvedRunOptions, RunCliOverrides,
+    resolve_run_options,
+};
 use antelope_node::light_client::{self, LightClientConfig, LightClientRunOptions};
 use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig};
 use antelope_node::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
-use antelope_node::producer::{
-    DEFAULT_MAX_MEMPOOL_TRXS, ProducerNodeConfig, ProducerRuntimeOptions,
-};
+use antelope_node::producer::{ProducerNodeConfig, ProducerRuntimeOptions, current_unix_us};
 use antelope_node::replay::{self, ReplayBackendKind, ReplayConfig, ReplaySource};
 use antelope_node::shadow::{self, ShadowConfig, ShadowTableCheck};
-use antelope_node::ship_server::DEFAULT_SHIP_ARCHIVE_CAPACITY;
 use antelope_primitives::{ChainSpec, Checksum256, Name};
 use antelope_snapshot::SnapshotVersion;
 use anyhow::{Context, Result, bail};
@@ -70,6 +71,16 @@ impl From<ReplayBackendArg> for ReplayBackendKind {
     }
 }
 
+impl From<ReplayBackendArg> for ConfigBackend {
+    fn from(value: ReplayBackendArg) -> Self {
+        match value {
+            ReplayBackendArg::Mem => Self::Mem,
+            ReplayBackendArg::Redb => Self::Redb,
+            ReplayBackendArg::Mdbx => Self::Mdbx,
+        }
+    }
+}
+
 /// CLI selector for WASM execution tier in `antelope-node replay`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ReplayEngineArg {
@@ -84,6 +95,17 @@ pub enum ReplayEngineArg {
 }
 
 impl From<ReplayEngineArg> for ExecutionTier {
+    fn from(value: ReplayEngineArg) -> Self {
+        match value {
+            ReplayEngineArg::Wasmi => Self::Wasmi,
+            ReplayEngineArg::Winch => Self::Winch,
+            ReplayEngineArg::Cranelift => Self::Cranelift,
+            ReplayEngineArg::Lockstep => Self::Lockstep,
+        }
+    }
+}
+
+impl From<ReplayEngineArg> for ConfigEngine {
     fn from(value: ReplayEngineArg) -> Self {
         match value {
             ReplayEngineArg::Wasmi => Self::Wasmi,
@@ -195,35 +217,48 @@ pub struct ReplayArgs {
 }
 
 /// CLI arguments for `antelope-node run`.
+///
+/// Options can be supplied via `--config <PATH>` (TOML) and/or CLI flags. Explicit CLI flags
+/// override scalar values in `--config`; repeatable lists (`--p2p-peer`, `--producer-name`,
+/// `--signature-provider`) append after entries in `--config` with order-preserving deduplication.
 #[derive(Args)]
 pub struct RunNodeArgs {
-    /// Path to a public chain specification TOML file (e.g. `specs/telos-testnet.toml`).
+    /// Optional TOML node configuration file (CLI flags override scalar values in this file).
+    #[arg(short = 'c', long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Path to a public chain specification TOML file (e.g. `specs/alcor-testnet.toml`).
     #[arg(long, alias = "chain-spec", value_name = "PATH")]
-    pub spec: PathBuf,
+    pub spec: Option<PathBuf>,
 
     /// Optional hex chain ID override.
     #[arg(long, value_name = "HEX")]
     pub chain_id: Option<String>,
 
     /// Spring v8 portable snapshot local path (`.bin`, `.bin.gz`, `.bin.zst`) or public `https://` URL.
+    /// Optional when resuming an already-initialized persistent (`mdbx` / `redb`) `--data-dir`.
     #[arg(long, value_name = "PATH_OR_URL")]
-    pub snapshot: String,
+    pub snapshot: Option<String>,
+
+    /// Force wiping persisted state and re-importing `--snapshot` / `[chain].snapshot`.
+    #[arg(long, default_value_t = false)]
+    pub reset_from_snapshot: bool,
 
     /// Optional expected SHA-256 hex digest pinning `--snapshot`.
     #[arg(long, value_name = "HEX")]
     pub snapshot_sha256: Option<String>,
 
-    /// Explicitly allow plain `http://` URLs for `--snapshot`.
-    #[arg(long, default_value_t = false)]
-    pub allow_insecure_http: bool,
+    /// Explicitly allow plain `http://` URLs for `--snapshot` (default: false).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub allow_insecure_http: Option<bool>,
 
-    /// Finalized state store backend (`mem`, `redb`, or `mdbx`).
-    #[arg(long, value_enum, default_value_t = ReplayBackendArg::Mdbx)]
-    pub backend: ReplayBackendArg,
+    /// Finalized state store backend (`mem`, `redb`, or `mdbx`; default: `mdbx`).
+    #[arg(long, value_enum)]
+    pub backend: Option<ReplayBackendArg>,
 
-    /// Root directory for node data (`blocks/`, `fork_db.dat`, default state & snapshots).
-    #[arg(long, value_name = "DIR", default_value = "node-data")]
-    pub data_dir: PathBuf,
+    /// Root directory for node data (`blocks/`, `fork_db.dat`, default state & snapshots; default: `node-data`).
+    #[arg(long, value_name = "DIR")]
+    pub data_dir: Option<PathBuf>,
 
     /// Optional explicit path to `.redb` database file (defaults to `<data-dir>/state.redb`).
     #[arg(long, value_name = "PATH")]
@@ -233,15 +268,15 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "DIR")]
     pub mdbx_path: Option<PathBuf>,
 
-    /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, or `lockstep`).
-    #[arg(long, value_enum, default_value_t = ReplayEngineArg::Winch)]
-    pub engine: ReplayEngineArg,
+    /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, or `lockstep`; default: `winch`).
+    #[arg(long, value_enum)]
+    pub engine: Option<ReplayEngineArg>,
 
     /// Optional local TCP address for inbound Antelope P2P server (e.g. `0.0.0.0:9876`).
     #[arg(long, value_name = "ADDR:PORT")]
     pub p2p_listen: Option<SocketAddr>,
 
-    /// Outbound Antelope P2P peers (`HOST:PORT`) to sync and follow (repeatable).
+    /// Outbound Antelope P2P peers (`HOST:PORT`) to sync and follow (repeatable; appends to `[p2p].peers`).
     #[arg(long = "p2p-peer", value_name = "HOST:PORT")]
     pub p2p_peers: Vec<String>,
 
@@ -253,13 +288,18 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "ADDR:PORT")]
     pub ship_listen: Option<SocketAddr>,
 
-    /// Serve Savanna `finality_data` on SHiP v1 `get_blocks_request_v1` (`--finality-data-history`).
-    #[arg(long, default_value_t = true)]
-    pub finality_data_history: bool,
+    /// Optional isolated local TCP address for read-only operator WebUI (`/`), SSE (`/api/stream`),
+    /// JSON snapshot (`/api/snapshot`), and Prometheus `/metrics` (e.g. `127.0.0.1:9090`).
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub monitor_listen: Option<SocketAddr>,
+
+    /// Serve Savanna `finality_data` on SHiP v1 `get_blocks_request_v1` (default: true).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub finality_data_history: Option<bool>,
 
     /// Maximum recent blocks retained in memory by the SHiP archive ring.
-    #[arg(long, default_value_t = DEFAULT_SHIP_ARCHIVE_CAPACITY)]
-    pub ship_retain_blocks: usize,
+    #[arg(long, value_name = "N")]
+    pub ship_retain_blocks: Option<usize>,
 
     /// Directory for periodic and on-demand atomic v8 snapshot exports.
     #[arg(long, value_name = "DIR")]
@@ -269,25 +309,25 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "N")]
     pub snapshot_interval_blocks: Option<u64>,
 
-    /// Explicitly enable `POST /v1/producer/create_snapshot` over HTTP (disabled by default).
-    #[arg(long, default_value_t = false)]
-    pub enable_admin_snapshot_api: bool,
+    /// Explicitly enable `POST /v1/producer/create_snapshot` over HTTP (default: false).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub enable_admin_snapshot_api: Option<bool>,
 
-    /// Per-socket I/O timeout in seconds.
-    #[arg(long, default_value_t = 15)]
-    pub timeout_secs: u64,
+    /// Per-socket I/O timeout in seconds (default: 15).
+    #[arg(long, value_name = "SECS")]
+    pub timeout_secs: Option<u64>,
 
     /// Maximum accepted incoming P2P frame size in bytes (`SB-06`).
-    #[arg(long, default_value_t = DEFAULT_MAX_FRAME_BYTES)]
-    pub max_frame_bytes: usize,
+    #[arg(long, value_name = "BYTES")]
+    pub max_frame_bytes: Option<usize>,
 
     /// Maximum consecutive blocks requested per P2P `sync_request_message` batch.
-    #[arg(long, default_value_t = DEFAULT_SYNC_BATCH_SIZE)]
-    pub sync_batch_size: u32,
+    #[arg(long, value_name = "N")]
+    pub sync_batch_size: Option<u32>,
 
-    /// Enable WASM contract console output capture (`prints*`).
-    #[arg(long, default_value_t = false)]
-    pub contracts_console: bool,
+    /// Enable WASM contract console output capture (`prints*`; default: false).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub contracts_console: Option<bool>,
 
     /// Scheduled producer account name(s) authorized to produce blocks on this node (repeatable).
     #[arg(long = "producer-name", value_name = "ACCOUNT")]
@@ -307,31 +347,80 @@ pub struct RunNodeArgs {
     pub safety_file: Option<PathBuf>,
 
     /// Explicitly allow non-durable `FileSafetyStore` without parent-directory `fsync` on
-    /// platforms lacking directory `fsync` (such as Windows dev/test runs).
-    #[arg(long, default_value_t = false)]
-    pub allow_non_durable_safety_store: bool,
+    /// platforms lacking directory `fsync` (such as Windows dev/test runs; default: false).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub allow_non_durable_safety_store: Option<bool>,
 
     /// Explicitly enable `/v1/producer/{pause,resume,paused,get_runtime_options,
-    /// update_runtime_options,schedule_protocol_feature_activations}` over HTTP (disabled by default).
-    #[arg(long, default_value_t = false)]
-    pub enable_producer_api: bool,
+    /// update_runtime_options,schedule_protocol_feature_activations}` over HTTP (default: false).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub enable_producer_api: Option<bool>,
 
-    /// Start block production paused until resumed via `/v1/producer/resume`.
-    #[arg(long, default_value_t = false)]
-    pub start_paused: bool,
+    /// Start block production paused until resumed via `/v1/producer/resume` (default: false).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub start_paused: Option<bool>,
 
     /// Maximum pending transactions retained in the mempool.
-    #[arg(long, default_value_t = DEFAULT_MAX_MEMPOOL_TRXS)]
-    pub max_mempool_trxs: usize,
+    #[arg(long, value_name = "N")]
+    pub max_mempool_trxs: Option<usize>,
 
-    /// Percentage (`1..=100`) of block interval spent packing transactions.
-    #[arg(long, default_value_t = 80)]
-    pub cpu_effort_percent: u32,
+    /// Percentage (`1..=100`) of block interval spent packing transactions (default: 80).
+    #[arg(long, value_name = "PCT")]
+    pub cpu_effort_percent: Option<u32>,
+}
+
+impl RunNodeArgs {
+    fn resolve(self) -> Result<(Option<PathBuf>, ResolvedRunOptions)> {
+        let config_path = self.config.clone();
+        let file_cfg = match &config_path {
+            Some(path) => Some(NodeConfigFile::from_toml_file(path)?),
+            None => None,
+        };
+        let overrides = RunCliOverrides {
+            spec: self.spec,
+            chain_id: self.chain_id,
+            snapshot: self.snapshot,
+            reset_from_snapshot: self.reset_from_snapshot,
+            snapshot_sha256: self.snapshot_sha256,
+            allow_insecure_http: self.allow_insecure_http,
+            backend: self.backend.map(Into::into),
+            data_dir: self.data_dir,
+            redb_path: self.redb_path,
+            mdbx_path: self.mdbx_path,
+            engine: self.engine.map(Into::into),
+            p2p_listen: self.p2p_listen,
+            p2p_peers: self.p2p_peers,
+            http_listen: self.http_listen,
+            ship_listen: self.ship_listen,
+            monitor_listen: self.monitor_listen,
+            finality_data_history: self.finality_data_history,
+            ship_retain_blocks: self.ship_retain_blocks,
+            snapshot_dir: self.snapshot_dir,
+            snapshot_interval_blocks: self.snapshot_interval_blocks,
+            enable_admin_snapshot_api: self.enable_admin_snapshot_api,
+            timeout_secs: self.timeout_secs,
+            max_frame_bytes: self.max_frame_bytes,
+            sync_batch_size: self.sync_batch_size,
+            contracts_console: self.contracts_console,
+            producer_names: self.producer_names,
+            signature_providers: self.signature_providers,
+            signature_provider_file: self.signature_provider_file,
+            safety_file: self.safety_file,
+            allow_non_durable_safety_store: self.allow_non_durable_safety_store,
+            enable_producer_api: self.enable_producer_api,
+            start_paused: self.start_paused,
+            max_mempool_trxs: self.max_mempool_trxs,
+            cpu_effort_percent: self.cpu_effort_percent,
+        };
+        let resolved = resolve_run_options(file_cfg, overrides)?;
+        Ok((config_path, resolved))
+    }
 }
 
 impl std::fmt::Debug for RunNodeArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunNodeArgs")
+            .field("config", &self.config)
             .field("spec", &self.spec)
             .field("chain_id", &self.chain_id)
             .field("snapshot", &self.snapshot)
@@ -342,6 +431,7 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("p2p_peers", &self.p2p_peers)
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
+            .field("monitor_listen", &self.monitor_listen)
             .field("producer_names", &self.producer_names)
             .field(
                 "signature_providers",
@@ -807,15 +897,29 @@ async fn run_shadow_cmd(args: ShadowArgs) -> Result<()> {
 }
 
 async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
-    let spec = ChainSpec::from_toml_file(&args.spec)
-        .with_context(|| format!("failed to load chain spec from {}", args.spec.display()))?;
-    let allow_chain_id_override = args.chain_id.is_some();
-    let chain_id = match &args.chain_id {
+    let (config_path, opts) = args.resolve()?;
+    if let Some(path) = &config_path {
+        println!(
+            "CONFIG {} ({}/{}, peers={}, data={})",
+            path.display(),
+            opts.backend,
+            opts.engine,
+            opts.p2p_peers.len(),
+            opts.data_dir.display(),
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+
+    let spec = ChainSpec::from_toml_file(&opts.spec)
+        .with_context(|| format!("failed to load chain spec from {}", opts.spec.display()))?;
+    let timing = spec.timing;
+    let allow_chain_id_override = opts.chain_id.is_some();
+    let chain_id = match &opts.chain_id {
         Some(hex_id) => Checksum256::from_str(hex_id)
             .with_context(|| format!("invalid --chain-id hex '{hex_id}'"))?,
         None => spec.network.chain_id,
     };
-    let snapshot_sha256 = match &args.snapshot_sha256 {
+    let snapshot_sha256 = match &opts.snapshot_sha256 {
         Some(hex_sha) => Some(
             Checksum256::from_str(hex_sha)
                 .with_context(|| format!("invalid --snapshot-sha256 hex '{hex_sha}'"))?,
@@ -827,67 +931,182 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         spec,
         chain_id,
         allow_chain_id_override,
-        snapshot: args.snapshot,
+        snapshot: opts.snapshot,
+        reset_from_snapshot: opts.reset_from_snapshot,
         snapshot_sha256,
-        allow_insecure_http: args.allow_insecure_http,
-        backend: args.backend.into(),
-        data_dir: args.data_dir,
-        redb_path: args.redb_path,
-        mdbx_path: args.mdbx_path,
-        engine: args.engine.into(),
-        p2p_listen: args.p2p_listen,
-        p2p_peers: args.p2p_peers,
-        http_listen: args.http_listen,
-        ship_listen: args.ship_listen,
-        finality_data_history: args.finality_data_history,
-        ship_retain_blocks: args.ship_retain_blocks,
-        snapshot_dir: args.snapshot_dir,
-        snapshot_interval_blocks: args.snapshot_interval_blocks,
-        enable_admin_snapshot_api: args.enable_admin_snapshot_api,
-        io_timeout: Duration::from_secs(args.timeout_secs),
-        max_frame_bytes: args.max_frame_bytes,
-        sync_batch_size: args.sync_batch_size,
-        contracts_console: args.contracts_console,
+        allow_insecure_http: opts.allow_insecure_http,
+        backend: opts.backend.into(),
+        data_dir: opts.data_dir,
+        redb_path: opts.redb_path,
+        mdbx_path: opts.mdbx_path,
+        engine: opts.engine.into(),
+        p2p_listen: opts.p2p_listen,
+        p2p_peers: opts.p2p_peers,
+        http_listen: opts.http_listen,
+        ship_listen: opts.ship_listen,
+        monitor_listen: opts.monitor_listen,
+        finality_data_history: opts.finality_data_history,
+        ship_retain_blocks: opts.ship_retain_blocks,
+        snapshot_dir: opts.snapshot_dir,
+        snapshot_interval_blocks: opts.snapshot_interval_blocks,
+        enable_admin_snapshot_api: opts.enable_admin_snapshot_api,
+        io_timeout: Duration::from_secs(opts.timeout_secs),
+        max_frame_bytes: opts.max_frame_bytes,
+        sync_batch_size: opts.sync_batch_size,
+        contracts_console: opts.contracts_console,
     };
 
-    let mut producer_names = Vec::with_capacity(args.producer_names.len());
-    for raw in &args.producer_names {
+    let mut producer_names = Vec::with_capacity(opts.producer_names.len());
+    for raw in &opts.producer_names {
         let name: Name = raw
             .parse()
             .with_context(|| format!("invalid --producer-name '{raw}'"))?;
         producer_names.push(name);
     }
     anyhow::ensure!(
-        (1..=100).contains(&args.cpu_effort_percent),
+        (1..=100).contains(&opts.cpu_effort_percent),
         "--cpu-effort-percent must be in 1..=100"
     );
     let runtime_options = ProducerRuntimeOptions {
-        cpu_effort_percent: args.cpu_effort_percent,
-        last_block_cpu_effort_percent: args.cpu_effort_percent,
+        cpu_effort_percent: opts.cpu_effort_percent,
+        last_block_cpu_effort_percent: opts.cpu_effort_percent,
         ..ProducerRuntimeOptions::default()
     };
 
     let producer_cfg = ProducerNodeConfig {
         producer_names,
-        signature_providers: args.signature_providers,
-        signature_provider_file: args.signature_provider_file,
-        safety_file: args.safety_file,
-        allow_non_durable_safety_store: args.allow_non_durable_safety_store,
-        enable_producer_api: args.enable_producer_api,
-        start_paused: args.start_paused,
+        signature_providers: opts.signature_providers,
+        signature_provider_file: opts.signature_provider_file,
+        safety_file: opts.safety_file,
+        allow_non_durable_safety_store: opts.allow_non_durable_safety_store,
+        enable_producer_api: opts.enable_producer_api,
+        start_paused: opts.start_paused,
         enable_production_loop: true,
-        max_mempool_trxs: args.max_mempool_trxs,
+        max_mempool_trxs: opts.max_mempool_trxs,
         runtime_options,
         ..ProducerNodeConfig::default()
     };
 
     let handle = NodeRuntime::start_with_producer(cfg, producer_cfg).await?;
-    tokio::signal::ctrl_c()
-        .await
-        .context("failed awaiting Ctrl-C shutdown signal")?;
-    println!("antelope-node run: received shutdown signal, flushing state and stopping...");
+    let initial = handle.head_state().await?;
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+
+    // Live operator status logger (1 Hz while head advances, 10s heartbeat when idle).
+    let mut last_head = initial.block_num;
+    let mut idle_ticks: u32 = 0;
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let shutdown = wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
+
+    let signal_name = loop {
+        tokio::select! {
+            sig = &mut shutdown => break sig?,
+            _ = ticker.tick() => {
+                if let Ok(head) = handle.head_state().await {
+                    let delta = head.block_num.saturating_sub(last_head);
+                    if delta > 0 || idle_ticks >= 10 {
+                        let mempool = handle.mempool_len().await.unwrap_or(0);
+                        let peers = handle.connected_peers();
+                        let id_hex = head.block_id.to_string();
+                        let short_id = &id_hex[..id_hex.len().min(16)];
+                        let age_ms = timing
+                            .slot_to_timestamp_us(head.slot)
+                            .map(|slot_us| current_unix_us().saturating_sub(slot_us) / 1_000)
+                            .unwrap_or(0);
+                        let age_str = format_block_age(age_ms);
+                        let state_tag = if delta == 0 {
+                            "IDLE"
+                        } else if age_ms <= 5_000 {
+                            "LIVE"
+                        } else {
+                            "SYNC"
+                        };
+                        println!(
+                            "{state_tag:<6} #{} lib=#{} {:>4} blk/s  age={age_str}  peers={peers}  mempool={mempool}  id={short_id}",
+                            head.block_num,
+                            head.last_irreversible_block_num,
+                            format!("+{delta}"),
+                        );
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        last_head = head.block_num;
+                        idle_ticks = 0;
+                    } else {
+                        idle_ticks = idle_ticks.saturating_add(1);
+                    }
+                }
+            }
+        }
+    };
+
+    let final_head = handle.head_state().await.ok();
+    println!("STOP   received {signal_name}, flushing fork_db, BlockLog & finalized state...");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     handle.wait_stopped().await?;
+    if let Some(h) = final_head {
+        println!(
+            "STOP   clean shutdown at head=#{} lib=#{} id={}",
+            h.block_num, h.last_irreversible_block_num, h.block_id
+        );
+    } else {
+        println!("STOP   clean shutdown");
+    }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     Ok(())
+}
+
+fn format_block_age(age_ms: i64) -> String {
+    if age_ms <= 0 {
+        return "  0.0s".to_owned();
+    }
+    if age_ms < 60_000 {
+        return format!("{:5.1}s", (age_ms as f64) / 1_000.0);
+    }
+    let secs = age_ms / 1_000;
+    if secs < 3_600 {
+        return format!("{:>2}m{:02}s", secs / 60, secs % 60);
+    }
+    if secs < 86_400 {
+        return format!("{:>2}h{:02}m", secs / 3_600, (secs % 3_600) / 60);
+    }
+    format!("{}d{:02}h", secs / 86_400, (secs % 86_400) / 3_600)
+}
+
+async fn wait_for_shutdown_signal() -> Result<&'static str> {
+    #[cfg(windows)]
+    {
+        let mut ctrl_c = tokio::signal::windows::ctrl_c()
+            .context("failed registering Windows Ctrl-C handler")?;
+        let mut ctrl_break = tokio::signal::windows::ctrl_break()
+            .context("failed registering Windows Ctrl-Break handler")?;
+        let mut ctrl_close = tokio::signal::windows::ctrl_close()
+            .context("failed registering Windows Ctrl-Close handler")?;
+        tokio::select! {
+            _ = ctrl_c.recv() => Ok("Ctrl-C"),
+            _ = ctrl_break.recv() => Ok("Ctrl-Break"),
+            _ = ctrl_close.recv() => Ok("Ctrl-Close"),
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .context("failed registering SIGTERM handler")?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.context("failed awaiting Ctrl-C shutdown signal")?;
+                Ok("SIGINT")
+            }
+            _ = sigterm.recv() => Ok("SIGTERM"),
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .context("failed awaiting Ctrl-C shutdown signal")?;
+        Ok("Ctrl-C")
+    }
 }
 
 #[tokio::main]
@@ -1133,19 +1352,26 @@ mod tests {
         .expect("valid run flags");
         match run_cli.command {
             Some(Commands::Run(args)) => {
-                assert_eq!(args.backend, ReplayBackendArg::Mdbx);
-                assert_eq!(args.engine, ReplayEngineArg::Winch);
-                assert_eq!(args.p2p_listen, Some("127.0.0.1:9876".parse().unwrap()));
-                assert_eq!(args.p2p_peers, vec!["peer.example.org:9876"]);
-                assert_eq!(args.http_listen, Some("127.0.0.1:8888".parse().unwrap()));
-                assert_eq!(args.ship_listen, Some("127.0.0.1:8080".parse().unwrap()));
-                assert_eq!(args.snapshot_dir, Some(PathBuf::from("snaps")));
-                assert_eq!(args.snapshot_interval_blocks, Some(500));
-                assert!(!args.enable_admin_snapshot_api);
-                assert!(!args.enable_producer_api);
-                assert!(!args.allow_non_durable_safety_store);
-                assert!(!args.start_paused);
-                assert!(args.producer_names.is_empty());
+                let (_, resolved) = args.resolve().expect("run flags should resolve");
+                assert_eq!(resolved.backend, ConfigBackend::Mdbx);
+                assert_eq!(resolved.engine, ConfigEngine::Winch);
+                assert_eq!(resolved.p2p_listen, Some("127.0.0.1:9876".parse().unwrap()));
+                assert_eq!(resolved.p2p_peers, vec!["peer.example.org:9876"]);
+                assert_eq!(
+                    resolved.http_listen,
+                    Some("127.0.0.1:8888".parse().unwrap())
+                );
+                assert_eq!(
+                    resolved.ship_listen,
+                    Some("127.0.0.1:8080".parse().unwrap())
+                );
+                assert_eq!(resolved.snapshot_dir, Some(PathBuf::from("snaps")));
+                assert_eq!(resolved.snapshot_interval_blocks, Some(500));
+                assert!(!resolved.enable_admin_snapshot_api);
+                assert!(!resolved.enable_producer_api);
+                assert!(!resolved.allow_non_durable_safety_store);
+                assert!(!resolved.start_paused);
+                assert!(resolved.producer_names.is_empty());
             }
             _ => panic!("expected Run subcommand"),
         }
@@ -1176,17 +1402,18 @@ mod tests {
         .expect("valid producer run flags");
         match prod_run_cli.command {
             Some(Commands::Run(args)) => {
-                assert_eq!(args.producer_names, vec!["proda", "prodb"]);
+                let (_, resolved) = args.resolve().expect("producer run flags should resolve");
+                assert_eq!(resolved.producer_names, vec!["proda", "prodb"]);
                 assert_eq!(
-                    args.signature_provider_file,
+                    resolved.signature_provider_file,
                     Some(PathBuf::from("keys.txt"))
                 );
-                assert_eq!(args.safety_file, Some(PathBuf::from("safety.dat")));
-                assert!(args.allow_non_durable_safety_store);
-                assert!(args.enable_producer_api);
-                assert!(args.start_paused);
-                assert_eq!(args.max_mempool_trxs, 2048);
-                assert_eq!(args.cpu_effort_percent, 75);
+                assert_eq!(resolved.safety_file, Some(PathBuf::from("safety.dat")));
+                assert!(resolved.allow_non_durable_safety_store);
+                assert!(resolved.enable_producer_api);
+                assert!(resolved.start_paused);
+                assert_eq!(resolved.max_mempool_trxs, 2048);
+                assert_eq!(resolved.cpu_effort_percent, 75);
             }
             _ => panic!("expected Run subcommand"),
         }
@@ -1240,5 +1467,119 @@ mod tests {
             }
             _ => panic!("expected Shadow subcommand"),
         }
+    }
+
+    #[test]
+    fn parses_run_config_file_with_cli_overrides_and_validates_example() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("node.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[chain]
+spec = "specs/alcor-testnet.toml"
+snapshot = "data/snap.bin"
+
+[node]
+data_dir = "data/custom"
+backend = "redb"
+engine = "wasmi"
+timeout_secs = 20
+
+[p2p]
+listen = "127.0.0.1:19876"
+peers = [
+    "peer1.example.org:9876",
+    "peer2.example.org:9876",
+]
+
+[http]
+listen = "127.0.0.1:18888"
+enable_producer_api = true
+
+[ship]
+listen = "127.0.0.1:18080"
+finality_data_history = false
+"#,
+        )
+        .expect("write config");
+
+        // 1. Config-only invocation requires zero extra CLI flags.
+        let cfg_str = cfg_path.to_str().expect("utf8 path");
+        let cli_only_cfg = Cli::try_parse_from(["antelope-node", "run", "--config", cfg_str])
+            .expect("config-only run CLI should parse");
+        match cli_only_cfg.command {
+            Some(Commands::Run(args)) => {
+                let (loaded_path, resolved) = args.resolve().expect("config resolves cleanly");
+                assert_eq!(loaded_path, Some(cfg_path.clone()));
+                assert_eq!(resolved.spec, PathBuf::from("specs/alcor-testnet.toml"));
+                assert_eq!(resolved.snapshot.as_deref(), Some("data/snap.bin"));
+                assert!(!resolved.reset_from_snapshot);
+                assert_eq!(resolved.data_dir, PathBuf::from("data/custom"));
+                assert_eq!(resolved.backend, ConfigBackend::Redb);
+                assert_eq!(resolved.engine, ConfigEngine::Wasmi);
+                assert_eq!(resolved.timeout_secs, 20);
+                assert_eq!(
+                    resolved.p2p_peers,
+                    vec!["peer1.example.org:9876", "peer2.example.org:9876"]
+                );
+                assert!(resolved.enable_producer_api);
+                assert!(!resolved.finality_data_history);
+            }
+            _ => panic!("expected Run subcommand"),
+        }
+
+        // 2. Explicit CLI flags override scalars (including bool=false) and append deduped peers.
+        let cli_override = Cli::try_parse_from([
+            "antelope-node",
+            "run",
+            "-c",
+            cfg_str,
+            "--backend",
+            "mdbx",
+            "--engine",
+            "winch",
+            "--p2p-peer",
+            "peer2.example.org:9876",
+            "--p2p-peer",
+            "peer3.example.org:9876",
+            "--enable-producer-api=false",
+            "--finality-data-history=true",
+        ])
+        .expect("config + override CLI should parse");
+        match cli_override.command {
+            Some(Commands::Run(args)) => {
+                let (_, resolved) = args.resolve().expect("override resolves cleanly");
+                assert_eq!(resolved.backend, ConfigBackend::Mdbx);
+                assert_eq!(resolved.engine, ConfigEngine::Winch);
+                assert_eq!(
+                    resolved.p2p_peers,
+                    vec![
+                        "peer1.example.org:9876",
+                        "peer2.example.org:9876",
+                        "peer3.example.org:9876",
+                    ]
+                );
+                assert!(!resolved.enable_producer_api);
+                assert!(resolved.finality_data_history);
+            }
+            _ => panic!("expected Run subcommand"),
+        }
+
+        // 3. Validate the checked-in docs/examples/node-config.example.toml template.
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let example_path = workspace_root.join("docs/examples/node-config.example.toml");
+        let example = NodeConfigFile::from_toml_file(&example_path)
+            .expect("checked-in example node config must parse cleanly");
+        let resolved_example = resolve_run_options(Some(example), RunCliOverrides::default())
+            .expect("checked-in example node config must resolve cleanly");
+        assert_eq!(resolved_example.p2p_peers.len(), 2);
+        assert_eq!(resolved_example.backend, ConfigBackend::Mdbx);
+        assert_eq!(resolved_example.engine, ConfigEngine::Winch);
     }
 }

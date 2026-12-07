@@ -42,7 +42,9 @@ use crate::keys::{
     encode_permission_key, encode_permission_link_key, encode_primary_row_key, encode_table_key,
     encode_tx_expiration_key, encode_u64_key,
 };
-use crate::state::{ChainState, decode_kv_value, encode_kv_value};
+use crate::state::{
+    ChainState, FinalizedCheckpoint, META_CHECKPOINT_KEY, decode_kv_value, encode_kv_value,
+};
 use crate::store::StateError;
 use crate::tables::StorageSlot;
 
@@ -260,6 +262,17 @@ impl<B: FinalizedBackend> ChainState<B> {
                         key: SINGLETON_KEY.to_vec(),
                         value: raw[..encoded_len].to_vec(),
                     });
+                    if let (Some(bn), Some(sav)) = (head_block_num, bs.savanna.as_ref()) {
+                        let ckpt = FinalizedCheckpoint {
+                            block_num: bn,
+                            block_id: sav.block_id,
+                        };
+                        batch.push(StorageWriteOp::Put {
+                            slot: StorageSlot::SnapshotMeta,
+                            key: META_CHECKPOINT_KEY.to_vec(),
+                            value: ckpt.encode().to_vec(),
+                        });
+                    }
                     if !trailing.is_empty() {
                         trailing_extensions_preserved += 1;
                         batch.push(StorageWriteOp::Put {

@@ -1,0 +1,67 @@
+# Example TOML node configuration for `antelope-node run --config <PATH>`
+#
+# Copy this file to `<network>.local.toml` (gitignored via `*.local.toml`) and fill in
+# your target chain spec, bootstrap snapshot, and public/private peer addresses.
+#
+# Precedence: explicit CLI flags override scalar values in this file.
+# Repeatable list flags (`--p2p-peer`, `--producer-name`, `--signature-provider`) append
+# after entries listed here with order-preserving deduplication.
+# Relative paths resolve against the current working directory (matching CLI flags).
+
+[chain]
+spec = "specs/alcor-testnet.toml"
+# Used only on initial bootstrap when `data_dir` has no persisted state yet (or with `--reset-from-snapshot`).
+# On subsequent restarts with `mdbx` / `redb`, the node resumes automatically from persisted state + `fork_db.dat`.
+snapshot = "snapshots/bootstrap.bin"
+# chain_id = "<64-char hex chain ID override>"
+# snapshot_sha256 = "<64-char hex SHA-256 pinning the snapshot>"
+# allow_insecure_http = false
+
+[node]
+data_dir = "data/node-run"
+backend = "mdbx"          # "mem" | "redb" | "mdbx"
+engine = "winch"          # "wasmi" | "winch" | "cranelift" | "lockstep"
+# redb_path = "data/node-run/state.redb"
+# mdbx_path = "data/node-run/state-mdbx"
+timeout_secs = 15
+contracts_console = false
+
+[p2p]
+listen = "127.0.0.1:9876"
+peers = [
+    "peer1.example.org:9876",
+    "peer2.example.org:9876",
+]
+# max_frame_bytes = 33554432
+# sync_batch_size = 50
+
+[http]
+listen = "127.0.0.1:8888"
+enable_admin_snapshot_api = false
+enable_producer_api = false
+
+[ship]
+listen = "127.0.0.1:8080"
+finality_data_history = true
+# retain_blocks = 10000
+
+[monitor]
+# Isolated read-only operator WebUI (`/`), live SSE stream (`/api/stream`),
+# JSON snapshot (`/api/snapshot`), and Prometheus exposition (`/metrics`).
+# Bind to loopback (`127.0.0.1`) so internal profiler telemetry is never exposed publicly.
+listen = "127.0.0.1:9090"
+
+[snapshots]
+# dir = "data/node-run/snapshots"
+# interval_blocks = 18000
+
+[producer]
+# names = ["myproducer"]
+# Prefer `signature_provider_file` (with restricted file permissions) over inline keys:
+# signature_provider_file = "keys.txt"
+# signature_providers = []
+# safety_file = "data/node-run/safety.dat"
+# allow_non_durable_safety_store = false
+# start_paused = false
+# max_mempool_trxs = 4096
+# cpu_effort_percent = 80

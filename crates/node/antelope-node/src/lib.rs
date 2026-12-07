@@ -6,8 +6,10 @@
 
 pub mod block_log;
 pub mod bootstrap;
+pub mod config;
 pub mod http_api;
 pub mod light_client;
+pub mod monitor;
 pub mod node_runtime;
 pub mod p2p;
 pub mod p2p_server;

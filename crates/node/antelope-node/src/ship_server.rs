@@ -3068,6 +3068,8 @@ mod tests {
                 block_time: BlockSlot(1234),
                 account_ram_deltas: ram_deltas,
                 return_value: vec![0xAB, 0xCD],
+                elapsed_us: 0,
+                executed_wasm: false,
             }],
         };
 

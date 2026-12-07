@@ -1,0 +1,1838 @@
+//! Isolated read-only operator monitoring & profiling server (`--monitor-listen`).
+//!
+//! Architecture & safety guarantees:
+//! - **Zero consensus contention:** All telemetry updates from the single-writer chain thread
+//!   take a sub-microsecond in-memory mutex with zero filesystem or network I/O; disk-size
+//!   sampling (`mdbx.dat`, `blocks.log`, `fork_db.dat`) runs strictly off-thread at 1 Hz.
+//! - **Strictly read-only:** Only `GET` and `HEAD` requests are accepted (`405 Method Not Allowed`
+//!   for every mutating verb). Zero state mutation or admin control paths exist on this listener.
+//! - **Network isolation:** Bound to its own opt-in `--monitor-listen` / `[monitor].listen` TCP
+//!   socket (separate from `--http-listen`), with bounded concurrent connections and strict CSP.
+//! - **Zero external dependencies:** Serves the embedded single-file HTML/CSS/JS dashboard at `/`,
+//!   point-in-time JSON at `/api/snapshot`, live Server-Sent Events at `/api/stream`, and
+//!   Prometheus text exposition at `/metrics`.
+//! - **Zero `unsafe` code.**
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt::Write as _;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use antelope_chain::{BlockExecutionProfile, WasmCacheStats};
+use antelope_primitives::{BlockSlot, Checksum256, TimingSpec};
+use anyhow::{Context, Result};
+use serde::Serialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinHandle;
+
+use crate::p2p_server::P2pServerHandle;
+
+/// Embedded zero-dependency operator WebUI (`GET /`).
+const MONITOR_UI_HTML: &str = include_str!("monitor_ui.html");
+
+/// Default maximum simultaneous HTTP/SSE connections on the monitor listener.
+pub const DEFAULT_MONITOR_MAX_CONNECTIONS: usize = 32;
+
+/// Default SSE stream cadence in milliseconds.
+pub const DEFAULT_MONITOR_STREAM_INTERVAL_MS: u64 = 1_000;
+
+/// Maximum incoming HTTP request header bytes accepted by the monitor server.
+const MAX_MONITOR_REQ_BYTES: usize = 8 * 1024;
+
+/// Bounded ring capacities (strict O(1) memory ceiling).
+const MAX_RECENT_BLOCKS: usize = 120;
+const MAX_TIMESERIES_POINTS: usize = 300;
+const MAX_LATENCY_WINDOW: usize = 1_000;
+const MAX_ACTION_PROFILES: usize = 512;
+const MAX_RECENT_EVENTS: usize = 100;
+
+const SECURITY_HEADERS: &str = concat!(
+    "X-Content-Type-Options: nosniff\r\n",
+    "X-Frame-Options: DENY\r\n",
+    "Referrer-Policy: no-referrer\r\n",
+    "Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'\r\n",
+);
+
+/// Configuration for [`MonitorServer::bind`].
+#[derive(Debug, Clone)]
+pub struct MonitorConfig {
+    /// Local TCP bind address (e.g. `127.0.0.1:9090`).
+    pub listen_addr: SocketAddr,
+    /// Maximum simultaneous HTTP + SSE monitor connections.
+    pub max_connections: usize,
+    /// SSE push interval in milliseconds (clamped to `250..=10_000`).
+    pub stream_interval_ms: u64,
+}
+
+impl MonitorConfig {
+    /// Creates a default [`MonitorConfig`] bound to `listen_addr`.
+    #[must_use]
+    pub const fn new(listen_addr: SocketAddr) -> Self {
+        Self {
+            listen_addr,
+            max_connections: DEFAULT_MONITOR_MAX_CONNECTIONS,
+            stream_interval_ms: DEFAULT_MONITOR_STREAM_INTERVAL_MS,
+        }
+    }
+}
+
+/// Static node identity & storage paths passed once when constructing [`TelemetryHub`].
+#[derive(Debug, Clone)]
+pub struct TelemetryInit {
+    pub network: String,
+    pub chain_id: Checksum256,
+    pub backend: &'static str,
+    pub engine: &'static str,
+    pub timing: TimingSpec,
+    pub boot_mode_label: String,
+    pub data_dir: PathBuf,
+    pub state_path: Option<PathBuf>,
+    pub blocks_dir: PathBuf,
+    pub fork_db_path: PathBuf,
+    pub configured_peers: Vec<String>,
+    pub http_listen: Option<SocketAddr>,
+    pub ship_listen: Option<SocketAddr>,
+    pub p2p_listen: Option<SocketAddr>,
+    pub monitor_listen: Option<SocketAddr>,
+    pub producer_names: Vec<String>,
+}
+
+/// One action timing sample extracted from `ActionTrace`.
+#[derive(Debug, Clone)]
+pub struct ActionSample {
+    pub contract: String,
+    pub action: String,
+    pub elapsed_us: u64,
+    pub executed_wasm: bool,
+}
+
+/// Per-block telemetry payload recorded by the single chain writer after applying/producing a block.
+#[derive(Debug, Clone)]
+pub struct BlockTelemetryInput {
+    pub block_num: u32,
+    pub block_id: Checksum256,
+    pub producer: String,
+    pub slot: BlockSlot,
+    pub lib_num: u32,
+    pub transactions: u32,
+    pub actions: u32,
+    pub qc_verified: bool,
+    pub strong_qc: bool,
+    pub finalizer_policy_gen: u32,
+    pub reversible_depth: u32,
+    pub raw_bytes: usize,
+    pub profile: BlockExecutionProfile,
+    pub wasm_cache: WasmCacheStats,
+    pub live_overlay_bytes: usize,
+    pub peak_live_overlay_bytes: usize,
+    pub spilled_blocks: usize,
+    pub fork_db_entries: usize,
+    pub mempool_len: usize,
+    pub mempool_bytes: usize,
+    pub produced_locally: bool,
+    pub action_samples: Vec<ActionSample>,
+}
+
+/// Recent block row exposed to the operator WebUI.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecentBlockView {
+    pub block_num: u32,
+    pub block_id: String,
+    pub producer: String,
+    pub timestamp_ms: i64,
+    pub lib_num: u32,
+    pub transactions: u32,
+    pub actions: u32,
+    pub raw_bytes: usize,
+    pub qc_kind: &'static str,
+    pub produced_locally: bool,
+    pub total_us: u64,
+    pub header_qc_us: u64,
+    pub trx_exec_us: u64,
+    pub wasm_exec_us: u64,
+    pub wasm_compile_us: u64,
+    pub state_commit_us: u64,
+    pub lib_flush_us: u64,
+}
+
+/// Aggregated per-contract/action execution profile entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionProfileView {
+    pub contract: String,
+    pub action: String,
+    pub calls: u64,
+    pub wasm_calls: u64,
+    pub total_us: u64,
+    pub avg_us: u64,
+    pub max_us: u64,
+}
+
+/// Per-second time-series point for live Canvas charts (last 5 minutes).
+#[derive(Debug, Clone, Serialize)]
+pub struct TimeseriesPoint {
+    pub unix_ms: u64,
+    pub blocks_per_sec: u32,
+    pub txs_per_sec: u32,
+    pub actions_per_sec: u32,
+    pub apply_p50_us: u64,
+    pub apply_p95_us: u64,
+    pub apply_max_us: u64,
+    pub header_qc_avg_us: u64,
+    pub wasm_avg_us: u64,
+    pub state_commit_avg_us: u64,
+    pub lib_flush_avg_us: u64,
+    pub finality_lag: u32,
+}
+
+/// Live P2P peer telemetry row.
+#[derive(Debug, Clone, Serialize)]
+pub struct PeerTelemetryView {
+    pub addr: String,
+    pub direction: &'static str,
+    pub state: &'static str,
+    pub peer_head: u32,
+    pub peer_lib: u32,
+    pub blocks_received: u64,
+    pub bytes_received: u64,
+    pub reconnects: u64,
+    pub last_rtt_ms: Option<u64>,
+    pub last_error: Option<String>,
+    pub connected_secs: Option<u64>,
+}
+
+/// Recent operational event entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeEventView {
+    pub unix_ms: u64,
+    pub level: &'static str,
+    pub category: &'static str,
+    pub message: String,
+}
+
+/// Latency percentile summary over the recent rolling window.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct LatencySummaryView {
+    pub sample_count: usize,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+    pub avg_total_us: u64,
+    pub avg_header_qc_us: u64,
+    pub avg_trx_exec_us: u64,
+    pub avg_wasm_exec_us: u64,
+    pub avg_wasm_compile_us: u64,
+    pub avg_state_commit_us: u64,
+    pub avg_lib_flush_us: u64,
+}
+
+/// Storage & memory telemetry snapshot.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct StorageView {
+    pub backend: String,
+    pub state_bytes: u64,
+    pub block_log_bytes: u64,
+    pub block_index_bytes: u64,
+    pub fork_db_bytes: u64,
+    pub block_log_first: u32,
+    pub block_log_last: u32,
+    pub fork_db_entries: usize,
+    pub reversible_depth: u32,
+    pub live_overlay_bytes: usize,
+    pub peak_live_overlay_bytes: usize,
+    pub spilled_blocks: usize,
+}
+
+/// Complete read-only monitoring & profiling snapshot served at `/api/snapshot` & `/api/stream`.
+#[derive(Debug, Clone, Serialize)]
+pub struct MonitorSnapshot {
+    pub unix_ms: u64,
+    pub uptime_secs: u64,
+    pub status: &'static str,
+    pub network: String,
+    pub chain_id: String,
+    pub backend: String,
+    pub engine: String,
+    pub boot_mode: String,
+    pub block_interval_ms: u64,
+    pub endpoints: EndpointsView,
+    pub head_block_num: u32,
+    pub head_block_id: String,
+    pub head_timestamp_ms: i64,
+    pub head_producer: String,
+    pub lib_block_num: u32,
+    pub finality_lag: u32,
+    pub block_age_ms: i64,
+    pub blocks_per_sec: u32,
+    pub txs_per_sec: u32,
+    pub actions_per_sec: u32,
+    pub total_blocks_applied: u64,
+    pub total_txs_applied: u64,
+    pub total_actions_executed: u64,
+    pub total_strong_qcs: u64,
+    pub total_weak_qcs: u64,
+    pub total_fork_switches: u64,
+    pub total_blocks_produced: u64,
+    pub finalizer_policy_gen: u32,
+    pub mempool_len: usize,
+    pub mempool_bytes: usize,
+    pub producer_names: Vec<String>,
+    pub outbound_connected_peers: usize,
+    pub outbound_configured_peers: usize,
+    pub inbound_connected_peers: usize,
+    pub latency: LatencySummaryView,
+    pub wasm_cache: WasmCacheStats,
+    pub storage: StorageView,
+    pub peers: Vec<PeerTelemetryView>,
+    pub top_actions: Vec<ActionProfileView>,
+    pub timeseries: Vec<TimeseriesPoint>,
+    pub recent_blocks: Vec<RecentBlockView>,
+    pub events: Vec<NodeEventView>,
+}
+
+/// Bound listener addresses reported to the WebUI.
+#[derive(Debug, Clone, Serialize)]
+pub struct EndpointsView {
+    pub http: Option<String>,
+    pub ship: Option<String>,
+    pub p2p: Option<String>,
+    pub monitor: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PeerStateInternal {
+    addr: String,
+    direction: &'static str,
+    state: &'static str,
+    peer_head: u32,
+    peer_lib: u32,
+    blocks_received: u64,
+    bytes_received: u64,
+    reconnects: u64,
+    last_rtt_ms: Option<u64>,
+    last_error: Option<String>,
+    connected_at: Option<Instant>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct ActionProfileInternal {
+    calls: u64,
+    wasm_calls: u64,
+    total_us: u64,
+    max_us: u64,
+}
+
+#[derive(Debug, Default, Clone)]
+struct DiskSizes {
+    state_bytes: u64,
+    block_log_bytes: u64,
+    block_index_bytes: u64,
+    fork_db_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct SecondAccumulator {
+    blocks: u32,
+    txs: u32,
+    actions: u32,
+    totals_us: Vec<u64>,
+    header_qc_sum: u64,
+    wasm_sum: u64,
+    state_commit_sum: u64,
+    lib_flush_sum: u64,
+}
+
+struct TelemetryInner {
+    started_at: Instant,
+    boot_mode_label: String,
+    endpoints: EndpointsView,
+    head_block_num: u32,
+    head_block_id: Checksum256,
+    head_slot: BlockSlot,
+    head_producer: String,
+    lib_block_num: u32,
+    finalizer_policy_gen: u32,
+    reversible_depth: u32,
+    live_overlay_bytes: usize,
+    peak_live_overlay_bytes: usize,
+    spilled_blocks: usize,
+    fork_db_entries: usize,
+    mempool_len: usize,
+    mempool_bytes: usize,
+    total_blocks_applied: u64,
+    total_txs_applied: u64,
+    total_actions_executed: u64,
+    total_strong_qcs: u64,
+    total_weak_qcs: u64,
+    total_fork_switches: u64,
+    total_blocks_produced: u64,
+    wasm_cache: WasmCacheStats,
+    last_bps: u32,
+    last_tps: u32,
+    last_aps: u32,
+    second_acc: SecondAccumulator,
+    latency_window: VecDeque<BlockExecutionProfile>,
+    recent_blocks: VecDeque<RecentBlockView>,
+    timeseries: VecDeque<TimeseriesPoint>,
+    action_profiles: HashMap<(String, String), ActionProfileInternal>,
+    peers: BTreeMap<String, PeerStateInternal>,
+    events: VecDeque<NodeEventView>,
+    disk_sizes: DiskSizes,
+    last_block_wall: Instant,
+}
+
+/// Lock-minimal shared node telemetry & profiling hub.
+pub struct TelemetryHub {
+    init: TelemetryInit,
+    inner: Mutex<TelemetryInner>,
+}
+
+impl TelemetryHub {
+    /// Creates a new [`TelemetryHub`] with pre-registered outbound peer slots.
+    #[must_use]
+    pub fn new(init: TelemetryInit) -> Arc<Self> {
+        let mut peers = BTreeMap::new();
+        for addr in &init.configured_peers {
+            peers.insert(
+                addr.clone(),
+                PeerStateInternal {
+                    addr: addr.clone(),
+                    direction: "outbound",
+                    state: "connecting",
+                    peer_head: 0,
+                    peer_lib: 0,
+                    blocks_received: 0,
+                    bytes_received: 0,
+                    reconnects: 0,
+                    last_rtt_ms: None,
+                    last_error: None,
+                    connected_at: None,
+                },
+            );
+        }
+        let now = Instant::now();
+        let mut events = VecDeque::with_capacity(MAX_RECENT_EVENTS);
+        events.push_back(NodeEventView {
+            unix_ms: current_unix_ms(),
+            level: "info",
+            category: "runtime",
+            message: format!(
+                "Node started on {} ({}/{}, {})",
+                init.network, init.backend, init.engine, init.boot_mode_label
+            ),
+        });
+        let init_boot_label = init.boot_mode_label.clone();
+        let init_endpoints = EndpointsView {
+            http: init.http_listen.map(|a| a.to_string()),
+            ship: init.ship_listen.map(|a| a.to_string()),
+            p2p: init.p2p_listen.map(|a| a.to_string()),
+            monitor: init.monitor_listen.map(|a| a.to_string()),
+        };
+        Arc::new(Self {
+            init,
+            inner: Mutex::new(TelemetryInner {
+                started_at: now,
+                boot_mode_label: init_boot_label,
+                endpoints: init_endpoints,
+                head_block_num: 0,
+                head_block_id: Checksum256::ZERO,
+                head_slot: BlockSlot::new(0),
+                head_producer: String::new(),
+                lib_block_num: 0,
+                finalizer_policy_gen: 0,
+                reversible_depth: 0,
+                live_overlay_bytes: 0,
+                peak_live_overlay_bytes: 0,
+                spilled_blocks: 0,
+                fork_db_entries: 0,
+                mempool_len: 0,
+                mempool_bytes: 0,
+                total_blocks_applied: 0,
+                total_txs_applied: 0,
+                total_actions_executed: 0,
+                total_strong_qcs: 0,
+                total_weak_qcs: 0,
+                total_fork_switches: 0,
+                total_blocks_produced: 0,
+                wasm_cache: WasmCacheStats::default(),
+                last_bps: 0,
+                last_tps: 0,
+                last_aps: 0,
+                second_acc: SecondAccumulator::default(),
+                latency_window: VecDeque::with_capacity(MAX_LATENCY_WINDOW),
+                recent_blocks: VecDeque::with_capacity(MAX_RECENT_BLOCKS),
+                timeseries: VecDeque::with_capacity(MAX_TIMESERIES_POINTS),
+                action_profiles: HashMap::new(),
+                peers,
+                events,
+                disk_sizes: DiskSizes::default(),
+                last_block_wall: now,
+            }),
+        })
+    }
+
+    /// Updates boot description and resolved bound listener addresses once startup finishes.
+    pub fn set_runtime_metadata(
+        &self,
+        boot_mode_label: String,
+        http: Option<SocketAddr>,
+        ship: Option<SocketAddr>,
+        p2p: Option<SocketAddr>,
+        monitor: Option<SocketAddr>,
+    ) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.boot_mode_label = boot_mode_label;
+        g.endpoints = EndpointsView {
+            http: http.map(|a| a.to_string()),
+            ship: ship.map(|a| a.to_string()),
+            p2p: p2p.map(|a| a.to_string()),
+            monitor: monitor.map(|a| a.to_string()),
+        };
+    }
+
+    /// Initializes head & finality gauges right after bootstrap or persistent resume.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_initial_head(
+        &self,
+        block_num: u32,
+        block_id: Checksum256,
+        lib_num: u32,
+        slot: BlockSlot,
+        producer: String,
+        finalizer_policy_gen: u32,
+        reversible_depth: u32,
+        live_overlay_bytes: usize,
+        fork_db_entries: usize,
+    ) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.head_block_num = block_num;
+        g.head_block_id = block_id;
+        g.lib_block_num = lib_num;
+        g.head_slot = slot;
+        g.head_producer = producer;
+        g.finalizer_policy_gen = finalizer_policy_gen;
+        g.reversible_depth = reversible_depth;
+        g.live_overlay_bytes = live_overlay_bytes;
+        g.peak_live_overlay_bytes = g.peak_live_overlay_bytes.max(live_overlay_bytes);
+        g.fork_db_entries = fork_db_entries;
+    }
+
+    /// Records one applied or locally produced canonical block (strictly in-memory, zero I/O).
+    pub fn record_block(&self, input: BlockTelemetryInput) {
+        let timestamp_ms = self
+            .init
+            .timing
+            .slot_to_timestamp_us(input.slot)
+            .map_or(0, |us| us / 1_000);
+        let qc_kind = if !input.qc_verified {
+            "none"
+        } else if input.strong_qc {
+            "strong"
+        } else {
+            "weak"
+        };
+
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.head_block_num = input.block_num;
+        g.head_block_id = input.block_id;
+        g.head_slot = input.slot;
+        g.head_producer.clone_from(&input.producer);
+        g.lib_block_num = input.lib_num;
+        g.finalizer_policy_gen = input.finalizer_policy_gen;
+        g.reversible_depth = input.reversible_depth;
+        g.live_overlay_bytes = input.live_overlay_bytes;
+        g.peak_live_overlay_bytes = input.peak_live_overlay_bytes;
+        g.spilled_blocks = input.spilled_blocks;
+        g.fork_db_entries = input.fork_db_entries;
+        g.mempool_len = input.mempool_len;
+        g.mempool_bytes = input.mempool_bytes;
+        g.wasm_cache = input.wasm_cache;
+        g.last_block_wall = Instant::now();
+
+        g.total_blocks_applied = g.total_blocks_applied.saturating_add(1);
+        g.total_txs_applied = g
+            .total_txs_applied
+            .saturating_add(u64::from(input.transactions));
+        g.total_actions_executed = g
+            .total_actions_executed
+            .saturating_add(u64::from(input.actions));
+        if input.qc_verified {
+            if input.strong_qc {
+                g.total_strong_qcs = g.total_strong_qcs.saturating_add(1);
+            } else {
+                g.total_weak_qcs = g.total_weak_qcs.saturating_add(1);
+            }
+        }
+        if input.produced_locally {
+            g.total_blocks_produced = g.total_blocks_produced.saturating_add(1);
+        }
+
+        // Per-second chart accumulator
+        g.second_acc.blocks = g.second_acc.blocks.saturating_add(1);
+        g.second_acc.txs = g.second_acc.txs.saturating_add(input.transactions);
+        g.second_acc.actions = g.second_acc.actions.saturating_add(input.actions);
+        g.second_acc.totals_us.push(input.profile.total_us);
+        g.second_acc.header_qc_sum = g
+            .second_acc
+            .header_qc_sum
+            .saturating_add(input.profile.header_qc_us);
+        g.second_acc.wasm_sum = g.second_acc.wasm_sum.saturating_add(
+            input
+                .profile
+                .wasm_exec_us
+                .saturating_add(input.profile.wasm_compile_us),
+        );
+        g.second_acc.state_commit_sum = g
+            .second_acc
+            .state_commit_sum
+            .saturating_add(input.profile.state_commit_us);
+        g.second_acc.lib_flush_sum = g
+            .second_acc
+            .lib_flush_sum
+            .saturating_add(input.profile.lib_flush_us);
+
+        // Rolling latency window
+        if g.latency_window.len() >= MAX_LATENCY_WINDOW {
+            g.latency_window.pop_front();
+        }
+        g.latency_window.push_back(input.profile);
+
+        // Per-contract/action profile aggregation (strictly bounded)
+        for sample in input.action_samples {
+            let key = (sample.contract, sample.action);
+            if let Some(agg) = g.action_profiles.get_mut(&key) {
+                agg.calls = agg.calls.saturating_add(1);
+                if sample.executed_wasm {
+                    agg.wasm_calls = agg.wasm_calls.saturating_add(1);
+                }
+                agg.total_us = agg.total_us.saturating_add(sample.elapsed_us);
+                agg.max_us = agg.max_us.max(sample.elapsed_us);
+            } else if g.action_profiles.len() < MAX_ACTION_PROFILES {
+                g.action_profiles.insert(
+                    key,
+                    ActionProfileInternal {
+                        calls: 1,
+                        wasm_calls: u64::from(sample.executed_wasm),
+                        total_us: sample.elapsed_us,
+                        max_us: sample.elapsed_us,
+                    },
+                );
+            }
+        }
+
+        // Recent blocks ring
+        if g.recent_blocks.len() >= MAX_RECENT_BLOCKS {
+            g.recent_blocks.pop_front();
+        }
+        g.recent_blocks.push_back(RecentBlockView {
+            block_num: input.block_num,
+            block_id: input.block_id.to_string(),
+            producer: input.producer,
+            timestamp_ms,
+            lib_num: input.lib_num,
+            transactions: input.transactions,
+            actions: input.actions,
+            raw_bytes: input.raw_bytes,
+            qc_kind,
+            produced_locally: input.produced_locally,
+            total_us: input.profile.total_us,
+            header_qc_us: input.profile.header_qc_us,
+            trx_exec_us: input.profile.trx_exec_us,
+            wasm_exec_us: input.profile.wasm_exec_us,
+            wasm_compile_us: input.profile.wasm_compile_us,
+            state_commit_us: input.profile.state_commit_us,
+            lib_flush_us: input.profile.lib_flush_us,
+        });
+    }
+
+    /// Records a Savanna fork switch event.
+    pub fn record_fork_switch(&self, pop_count: usize, new_head: u32, new_head_id: Checksum256) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.total_fork_switches = g.total_fork_switches.saturating_add(1);
+        let short = &new_head_id.to_string()[..16];
+        push_event(
+            &mut g.events,
+            "warn",
+            "consensus",
+            format!("Fork switch: popped {pop_count} block(s), new head #{new_head} ({short})"),
+        );
+    }
+
+    /// Records a completed atomic Spring v8 snapshot export.
+    pub fn record_snapshot_export(&self, block_num: u32, path_str: &str, total_rows: u64) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        push_event(
+            &mut g.events,
+            "info",
+            "snapshot",
+            format!("Exported v8 snapshot @ #{block_num} ({total_rows} rows) -> {path_str}"),
+        );
+    }
+
+    /// Marks an outbound peer as attempting connection.
+    pub fn peer_connecting(&self, addr: &str) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(p) = g.peers.get_mut(addr) {
+            p.state = "connecting";
+            p.connected_at = None;
+        }
+    }
+
+    /// Marks an outbound peer as handshaked and connected.
+    pub fn peer_connected(&self, addr: &str, peer_head: u32, peer_lib: u32) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = g
+            .peers
+            .entry(addr.to_owned())
+            .or_insert_with(|| PeerStateInternal {
+                addr: addr.to_owned(),
+                direction: "outbound",
+                state: "connected",
+                peer_head,
+                peer_lib,
+                blocks_received: 0,
+                bytes_received: 0,
+                reconnects: 0,
+                last_rtt_ms: None,
+                last_error: None,
+                connected_at: Some(Instant::now()),
+            });
+        p.state = "connected";
+        p.peer_head = peer_head;
+        p.peer_lib = peer_lib;
+        p.last_error = None;
+        p.connected_at = Some(Instant::now());
+        push_event(
+            &mut g.events,
+            "info",
+            "p2p",
+            format!("Connected peer {addr} (head=#{peer_head}, lib=#{peer_lib})"),
+        );
+    }
+
+    /// Updates a peer's advertised head/LIB on re-handshake or block receipt.
+    pub fn peer_block_received(&self, addr: &str, block_num: u32, raw_bytes: usize) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(p) = g.peers.get_mut(addr) {
+            if block_num > p.peer_head {
+                p.peer_head = block_num;
+            }
+            p.blocks_received = p.blocks_received.saturating_add(1);
+            p.bytes_received = p.bytes_received.saturating_add(raw_bytes as u64);
+        }
+    }
+
+    /// Updates a peer's advertised head/LIB from a handshake message.
+    pub fn peer_handshake_updated(&self, addr: &str, peer_head: u32, peer_lib: u32) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(p) = g.peers.get_mut(addr) {
+            if peer_head > p.peer_head {
+                p.peer_head = peer_head;
+            }
+            if peer_lib > p.peer_lib {
+                p.peer_lib = peer_lib;
+            }
+        }
+    }
+
+    /// Updates a peer's measured round-trip latency in milliseconds.
+    pub fn peer_rtt(&self, addr: &str, rtt_ms: u64) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(p) = g.peers.get_mut(addr) {
+            p.last_rtt_ms = Some(rtt_ms);
+        }
+    }
+
+    /// Marks an outbound peer as disconnected / backing off.
+    pub fn peer_disconnected(&self, addr: &str, reason: Option<String>) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(p) = g.peers.get_mut(addr) {
+            let was_connected = p.state == "connected";
+            p.state = "backoff";
+            p.connected_at = None;
+            p.reconnects = p.reconnects.saturating_add(1);
+            p.last_error.clone_from(&reason);
+            if was_connected {
+                let detail = reason.as_deref().unwrap_or("closed");
+                push_event(
+                    &mut g.events,
+                    "warn",
+                    "p2p",
+                    format!("Peer {addr} disconnected ({detail})"),
+                );
+            }
+        }
+    }
+
+    /// Runs off-thread once per second to finalize the 1 Hz time-series bucket and sample on-disk sizes.
+    pub fn sample_1hz_tick(&self) {
+        let disk_sizes = sample_disk_sizes(
+            self.init.state_path.as_deref(),
+            &self.init.blocks_dir,
+            &self.init.fork_db_path,
+        );
+        let unix_ms = current_unix_ms();
+
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.disk_sizes = disk_sizes;
+
+        let acc = std::mem::take(&mut g.second_acc);
+        g.last_bps = acc.blocks;
+        g.last_tps = acc.txs;
+        g.last_aps = acc.actions;
+
+        let n = u64::from(acc.blocks);
+        let mut sorted = acc.totals_us;
+        sorted.sort_unstable();
+        let p50 = percentile_sorted(&sorted, 50);
+        let p95 = percentile_sorted(&sorted, 95);
+        let max = sorted.last().copied().unwrap_or(0);
+        let finality_lag = g.head_block_num.saturating_sub(g.lib_block_num);
+
+        if g.timeseries.len() >= MAX_TIMESERIES_POINTS {
+            g.timeseries.pop_front();
+        }
+        g.timeseries.push_back(TimeseriesPoint {
+            unix_ms,
+            blocks_per_sec: acc.blocks,
+            txs_per_sec: acc.txs,
+            actions_per_sec: acc.actions,
+            apply_p50_us: p50,
+            apply_p95_us: p95,
+            apply_max_us: max,
+            header_qc_avg_us: acc.header_qc_sum.checked_div(n).unwrap_or(0),
+            wasm_avg_us: acc.wasm_sum.checked_div(n).unwrap_or(0),
+            state_commit_avg_us: acc.state_commit_sum.checked_div(n).unwrap_or(0),
+            lib_flush_avg_us: acc.lib_flush_sum.checked_div(n).unwrap_or(0),
+            finality_lag,
+        });
+    }
+
+    /// Produces a complete point-in-time [`MonitorSnapshot`] for JSON/SSE/Prometheus export.
+    #[must_use]
+    pub fn snapshot(
+        &self,
+        inbound_connected_peers: usize,
+        block_log_first: u32,
+        block_log_last: u32,
+    ) -> MonitorSnapshot {
+        let unix_ms = current_unix_ms();
+        let now_us = (unix_ms as i64).saturating_mul(1_000);
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let head_timestamp_ms = self
+            .init
+            .timing
+            .slot_to_timestamp_us(g.head_slot)
+            .map_or(0, |us| us / 1_000);
+        let block_age_ms = if g.head_block_num > 0 {
+            self.init
+                .timing
+                .slot_to_timestamp_us(g.head_slot)
+                .map_or(0, |slot_us| now_us.saturating_sub(slot_us) / 1_000)
+                .max(0)
+        } else {
+            0
+        };
+        let finality_lag = g.head_block_num.saturating_sub(g.lib_block_num);
+        let status = if g.last_bps == 0 && g.last_block_wall.elapsed() > Duration::from_secs(5) {
+            "IDLE"
+        } else if block_age_ms <= 5_000 && g.head_block_num > 0 {
+            "LIVE"
+        } else {
+            "SYNC"
+        };
+
+        let latency = compute_latency_summary(&g.latency_window);
+
+        let mut outbound_connected = 0usize;
+        let peers: Vec<PeerTelemetryView> = g
+            .peers
+            .values()
+            .map(|p| {
+                if p.state == "connected" {
+                    outbound_connected += 1;
+                }
+                PeerTelemetryView {
+                    addr: p.addr.clone(),
+                    direction: p.direction,
+                    state: p.state,
+                    peer_head: p.peer_head,
+                    peer_lib: p.peer_lib,
+                    blocks_received: p.blocks_received,
+                    bytes_received: p.bytes_received,
+                    reconnects: p.reconnects,
+                    last_rtt_ms: p.last_rtt_ms,
+                    last_error: p.last_error.clone(),
+                    connected_secs: p.connected_at.map(|t| t.elapsed().as_secs()),
+                }
+            })
+            .collect();
+
+        let mut top_actions: Vec<ActionProfileView> = g
+            .action_profiles
+            .iter()
+            .map(|((contract, action), agg)| ActionProfileView {
+                contract: contract.clone(),
+                action: action.clone(),
+                calls: agg.calls,
+                wasm_calls: agg.wasm_calls,
+                total_us: agg.total_us,
+                avg_us: agg.total_us.checked_div(agg.calls).unwrap_or(0),
+                max_us: agg.max_us,
+            })
+            .collect();
+        top_actions.sort_by(|a, b| {
+            b.total_us
+                .cmp(&a.total_us)
+                .then_with(|| b.calls.cmp(&a.calls))
+        });
+        top_actions.truncate(40);
+
+        let recent_blocks: Vec<RecentBlockView> = g.recent_blocks.iter().rev().cloned().collect();
+        let timeseries: Vec<TimeseriesPoint> = g.timeseries.iter().cloned().collect();
+        let events: Vec<NodeEventView> = g.events.iter().rev().cloned().collect();
+
+        MonitorSnapshot {
+            unix_ms,
+            uptime_secs: g.started_at.elapsed().as_secs(),
+            status,
+            network: self.init.network.clone(),
+            chain_id: self.init.chain_id.to_string(),
+            backend: self.init.backend.to_owned(),
+            engine: self.init.engine.to_owned(),
+            boot_mode: g.boot_mode_label.clone(),
+            block_interval_ms: self.init.timing.block_interval_ms,
+            endpoints: g.endpoints.clone(),
+            head_block_num: g.head_block_num,
+            head_block_id: g.head_block_id.to_string(),
+            head_timestamp_ms,
+            head_producer: g.head_producer.clone(),
+            lib_block_num: g.lib_block_num,
+            finality_lag,
+            block_age_ms,
+            blocks_per_sec: g.last_bps,
+            txs_per_sec: g.last_tps,
+            actions_per_sec: g.last_aps,
+            total_blocks_applied: g.total_blocks_applied,
+            total_txs_applied: g.total_txs_applied,
+            total_actions_executed: g.total_actions_executed,
+            total_strong_qcs: g.total_strong_qcs,
+            total_weak_qcs: g.total_weak_qcs,
+            total_fork_switches: g.total_fork_switches,
+            total_blocks_produced: g.total_blocks_produced,
+            finalizer_policy_gen: g.finalizer_policy_gen,
+            mempool_len: g.mempool_len,
+            mempool_bytes: g.mempool_bytes,
+            producer_names: self.init.producer_names.clone(),
+            outbound_connected_peers: outbound_connected,
+            outbound_configured_peers: self.init.configured_peers.len(),
+            inbound_connected_peers,
+            latency,
+            wasm_cache: g.wasm_cache,
+            storage: StorageView {
+                backend: self.init.backend.to_owned(),
+                state_bytes: g.disk_sizes.state_bytes,
+                block_log_bytes: g.disk_sizes.block_log_bytes,
+                block_index_bytes: g.disk_sizes.block_index_bytes,
+                fork_db_bytes: g.disk_sizes.fork_db_bytes,
+                block_log_first,
+                block_log_last,
+                fork_db_entries: g.fork_db_entries,
+                reversible_depth: g.reversible_depth,
+                live_overlay_bytes: g.live_overlay_bytes,
+                peak_live_overlay_bytes: g.peak_live_overlay_bytes,
+                spilled_blocks: g.spilled_blocks,
+            },
+            peers,
+            top_actions,
+            timeseries,
+            recent_blocks,
+            events,
+        }
+    }
+}
+
+/// Renders a [`MonitorSnapshot`] into standard Prometheus text exposition format (`0.0.4`).
+#[must_use]
+pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(
+        out,
+        "# HELP antelope_head_block_num Current canonical head block height."
+    );
+    let _ = writeln!(out, "# TYPE antelope_head_block_num gauge");
+    let _ = writeln!(out, "antelope_head_block_num {}", s.head_block_num);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_lib_block_num Current Last Irreversible Block height."
+    );
+    let _ = writeln!(out, "# TYPE antelope_lib_block_num gauge");
+    let _ = writeln!(out, "antelope_lib_block_num {}", s.lib_block_num);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_finality_lag_blocks Difference between head and LIB."
+    );
+    let _ = writeln!(out, "# TYPE antelope_finality_lag_blocks gauge");
+    let _ = writeln!(out, "antelope_finality_lag_blocks {}", s.finality_lag);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_block_age_seconds Wall-clock age of head block in seconds."
+    );
+    let _ = writeln!(out, "# TYPE antelope_block_age_seconds gauge");
+    let _ = writeln!(
+        out,
+        "antelope_block_age_seconds {:.3}",
+        (s.block_age_ms as f64) / 1000.0
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_blocks_per_sec Blocks validated per second."
+    );
+    let _ = writeln!(out, "# TYPE antelope_blocks_per_sec gauge");
+    let _ = writeln!(out, "antelope_blocks_per_sec {}", s.blocks_per_sec);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_blocks_applied_total Total blocks applied since boot."
+    );
+    let _ = writeln!(out, "# TYPE antelope_blocks_applied_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_blocks_applied_total {}",
+        s.total_blocks_applied
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_transactions_applied_total Total transactions applied since boot."
+    );
+    let _ = writeln!(out, "# TYPE antelope_transactions_applied_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_transactions_applied_total {}",
+        s.total_txs_applied
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_actions_executed_total Total actions executed since boot."
+    );
+    let _ = writeln!(out, "# TYPE antelope_actions_executed_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_actions_executed_total {}",
+        s.total_actions_executed
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_strong_qcs_total Verified strong Savanna QCs since boot."
+    );
+    let _ = writeln!(out, "# TYPE antelope_strong_qcs_total counter");
+    let _ = writeln!(out, "antelope_strong_qcs_total {}", s.total_strong_qcs);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_weak_qcs_total Verified weak Savanna QCs since boot."
+    );
+    let _ = writeln!(out, "# TYPE antelope_weak_qcs_total counter");
+    let _ = writeln!(out, "antelope_weak_qcs_total {}", s.total_weak_qcs);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_fork_switches_total Total Savanna fork switches since boot."
+    );
+    let _ = writeln!(out, "# TYPE antelope_fork_switches_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_fork_switches_total {}",
+        s.total_fork_switches
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_block_apply_microseconds Rolling block apply latency percentiles."
+    );
+    let _ = writeln!(out, "# TYPE antelope_block_apply_microseconds gauge");
+    let _ = writeln!(
+        out,
+        "antelope_block_apply_microseconds{{quantile=\"0.5\"}} {}",
+        s.latency.p50_us
+    );
+    let _ = writeln!(
+        out,
+        "antelope_block_apply_microseconds{{quantile=\"0.95\"}} {}",
+        s.latency.p95_us
+    );
+    let _ = writeln!(
+        out,
+        "antelope_block_apply_microseconds{{quantile=\"0.99\"}} {}",
+        s.latency.p99_us
+    );
+    let _ = writeln!(
+        out,
+        "antelope_block_apply_microseconds{{quantile=\"max\"}} {}",
+        s.latency.max_us
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_block_phase_avg_microseconds Rolling average microseconds per execution phase."
+    );
+    let _ = writeln!(out, "# TYPE antelope_block_phase_avg_microseconds gauge");
+    let _ = writeln!(
+        out,
+        "antelope_block_phase_avg_microseconds{{phase=\"header_qc\"}} {}",
+        s.latency.avg_header_qc_us
+    );
+    let _ = writeln!(
+        out,
+        "antelope_block_phase_avg_microseconds{{phase=\"trx_exec\"}} {}",
+        s.latency.avg_trx_exec_us
+    );
+    let _ = writeln!(
+        out,
+        "antelope_block_phase_avg_microseconds{{phase=\"wasm_exec\"}} {}",
+        s.latency.avg_wasm_exec_us
+    );
+    let _ = writeln!(
+        out,
+        "antelope_block_phase_avg_microseconds{{phase=\"wasm_compile\"}} {}",
+        s.latency.avg_wasm_compile_us
+    );
+    let _ = writeln!(
+        out,
+        "antelope_block_phase_avg_microseconds{{phase=\"state_commit\"}} {}",
+        s.latency.avg_state_commit_us
+    );
+    let _ = writeln!(
+        out,
+        "antelope_block_phase_avg_microseconds{{phase=\"lib_flush\"}} {}",
+        s.latency.avg_lib_flush_us
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wasm_cache_modules Cached prepared WASM modules."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wasm_cache_modules gauge");
+    let _ = writeln!(
+        out,
+        "antelope_wasm_cache_modules {}",
+        s.wasm_cache.cached_modules
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wasm_cache_hits_total Cumulative WASM module cache hits."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wasm_cache_hits_total counter");
+    let _ = writeln!(out, "antelope_wasm_cache_hits_total {}", s.wasm_cache.hits);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wasm_cache_misses_total Cumulative WASM module cache misses."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wasm_cache_misses_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_wasm_cache_misses_total {}",
+        s.wasm_cache.misses
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_p2p_connected_peers Connected P2P peers by direction."
+    );
+    let _ = writeln!(out, "# TYPE antelope_p2p_connected_peers gauge");
+    let _ = writeln!(
+        out,
+        "antelope_p2p_connected_peers{{direction=\"outbound\"}} {}",
+        s.outbound_connected_peers
+    );
+    let _ = writeln!(
+        out,
+        "antelope_p2p_connected_peers{{direction=\"inbound\"}} {}",
+        s.inbound_connected_peers
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_mempool_transactions Pending transactions in mempool."
+    );
+    let _ = writeln!(out, "# TYPE antelope_mempool_transactions gauge");
+    let _ = writeln!(out, "antelope_mempool_transactions {}", s.mempool_len);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_storage_bytes On-disk bytes by storage component."
+    );
+    let _ = writeln!(out, "# TYPE antelope_storage_bytes gauge");
+    let _ = writeln!(
+        out,
+        "antelope_storage_bytes{{component=\"state\"}} {}",
+        s.storage.state_bytes
+    );
+    let _ = writeln!(
+        out,
+        "antelope_storage_bytes{{component=\"block_log\"}} {}",
+        s.storage.block_log_bytes
+    );
+    let _ = writeln!(
+        out,
+        "antelope_storage_bytes{{component=\"block_index\"}} {}",
+        s.storage.block_index_bytes
+    );
+    let _ = writeln!(
+        out,
+        "antelope_storage_bytes{{component=\"fork_db\"}} {}",
+        s.storage.fork_db_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_reversible_overlay_bytes Live reversible state overlay bytes in RAM."
+    );
+    let _ = writeln!(out, "# TYPE antelope_reversible_overlay_bytes gauge");
+    let _ = writeln!(
+        out,
+        "antelope_reversible_overlay_bytes {}",
+        s.storage.live_overlay_bytes
+    );
+
+    out
+}
+
+/// Callback returning current `(block_log_first, block_log_last)` without locking the writer thread.
+pub type BlockLogBoundsFn = Arc<dyn Fn() -> (u32, u32) + Send + Sync>;
+
+/// Running handle for the isolated read-only [`MonitorServer`].
+pub struct MonitorServerHandle {
+    local_addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: Option<JoinHandle<()>>,
+    sampler_task: Option<JoinHandle<()>>,
+}
+
+impl MonitorServerHandle {
+    /// Bound local address of the monitor HTTP/SSE server.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Signals graceful shutdown to the monitor accept loop and all active SSE streams.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Signals shutdown and awaits teardown of monitor tasks.
+    pub async fn wait_stopped(mut self) {
+        self.shutdown();
+        if let Some(t) = self.accept_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.sampler_task.take() {
+            let _ = t.await;
+        }
+    }
+}
+
+/// Isolated pure-Rust read-only monitoring & profiling HTTP/1.1 + SSE server.
+pub struct MonitorServer;
+
+impl MonitorServer {
+    /// Binds the monitor TCP listener and spawns its off-thread 1 Hz sampler and HTTP/SSE loop.
+    pub async fn bind(
+        config: MonitorConfig,
+        telemetry: Arc<TelemetryHub>,
+        p2p_slot: Arc<RwLock<Option<P2pServerHandle>>>,
+        block_log_bounds: BlockLogBoundsFn,
+    ) -> Result<MonitorServerHandle> {
+        let listener = TcpListener::bind(config.listen_addr)
+            .await
+            .with_context(|| format!("failed binding monitor server on {}", config.listen_addr))?;
+        let local_addr = listener.local_addr()?;
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let stream_interval = Duration::from_millis(config.stream_interval_ms.clamp(250, 10_000));
+        let conn_sem = Arc::new(Semaphore::new(config.max_connections.max(1)));
+
+        // Off-thread 1 Hz sampler (finalizes time-series bucket & reads disk file sizes).
+        let sampler_telemetry = Arc::clone(&telemetry);
+        let mut sampler_shutdown = shutdown_rx.clone();
+        let sampler_task = tokio::spawn(async move {
+            sampler_telemetry.sample_1hz_tick();
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    changed = sampler_shutdown.changed() => {
+                        if changed.is_err() || *sampler_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let hub = Arc::clone(&sampler_telemetry);
+                        let _ = tokio::task::spawn_blocking(move || hub.sample_1hz_tick()).await;
+                    }
+                }
+            }
+        });
+
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let stream = tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    accepted = listener.accept() => match accepted {
+                        Ok((s, _)) => s,
+                        Err(_) => continue,
+                    }
+                };
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let conn_telemetry = Arc::clone(&telemetry);
+                let conn_p2p = Arc::clone(&p2p_slot);
+                let conn_bounds = Arc::clone(&block_log_bounds);
+                let conn_shutdown = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = handle_monitor_conn(
+                        stream,
+                        conn_telemetry,
+                        conn_p2p,
+                        conn_bounds,
+                        stream_interval,
+                        conn_shutdown,
+                    )
+                    .await;
+                });
+            }
+        });
+
+        Ok(MonitorServerHandle {
+            local_addr,
+            shutdown_tx,
+            accept_task: Some(accept_task),
+            sampler_task: Some(sampler_task),
+        })
+    }
+}
+
+async fn handle_monitor_conn(
+    mut stream: TcpStream,
+    telemetry: Arc<TelemetryHub>,
+    p2p_slot: Arc<RwLock<Option<P2pServerHandle>>>,
+    block_log_bounds: BlockLogBoundsFn,
+    stream_interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_MONITOR_REQ_BYTES {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    if read_res.is_err() || buf.is_empty() {
+        return Ok(());
+    }
+
+    let req_text = String::from_utf8_lossy(&buf);
+    let Some(req_line) = req_text.lines().next() else {
+        return Ok(());
+    };
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("/");
+    let path = raw_target.split('?').next().unwrap_or("/");
+
+    if method != "GET" && method != "HEAD" {
+        write_http_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "application/json",
+            b"{\"error\":\"monitor listener is strictly read-only (GET/HEAD only)\"}",
+            false,
+            false,
+        )
+        .await?;
+        return Ok(());
+    }
+    let head_only = method == "HEAD";
+
+    let build_snap = || {
+        let inbound = p2p_slot
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(P2pServerHandle::peer_count))
+            .unwrap_or(0);
+        let (first, last) = (block_log_bounds)();
+        telemetry.snapshot(inbound, first, last)
+    };
+
+    match path {
+        "/" | "/index.html" => {
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                MONITOR_UI_HTML.as_bytes(),
+                head_only,
+                false,
+            )
+            .await?;
+        }
+        "/api/snapshot" => {
+            let snap = build_snap();
+            let body = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &body,
+                head_only,
+                true,
+            )
+            .await?;
+        }
+        "/metrics" => {
+            let snap = build_snap();
+            let body = render_prometheus_metrics(&snap);
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                body.as_bytes(),
+                head_only,
+                true,
+            )
+            .await?;
+        }
+        "/healthz" => {
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                b"{\"ok\":true}",
+                head_only,
+                true,
+            )
+            .await?;
+        }
+        "/api/stream" => {
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n{SECURITY_HEADERS}\r\n"
+            );
+            stream.write_all(hdr.as_bytes()).await?;
+            stream.flush().await?;
+            if head_only {
+                return Ok(());
+            }
+
+            let mut ticker = tokio::time::interval(stream_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let snap = build_snap();
+                        let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
+                        let frame = format!("event: snapshot\ndata: {json}\n\n");
+                        if stream.write_all(frame.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if stream.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            write_http_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json; charset=utf-8",
+                b"{\"error\":\"not found\"}",
+                head_only,
+                true,
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+    no_store: bool,
+) -> Result<()> {
+    let cache = if no_store {
+        "Cache-Control: no-store\r\n"
+    } else {
+        "Cache-Control: no-cache\r\n"
+    };
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cache}Connection: close\r\n{SECURITY_HEADERS}\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if !head_only {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await?;
+    Ok(())
+}
+
+fn push_event(
+    events: &mut VecDeque<NodeEventView>,
+    level: &'static str,
+    category: &'static str,
+    message: String,
+) {
+    if events.len() >= MAX_RECENT_EVENTS {
+        events.pop_front();
+    }
+    events.push_back(NodeEventView {
+        unix_ms: current_unix_ms(),
+        level,
+        category,
+        message,
+    });
+}
+
+fn compute_latency_summary(window: &VecDeque<BlockExecutionProfile>) -> LatencySummaryView {
+    let count = window.len();
+    if count == 0 {
+        return LatencySummaryView::default();
+    }
+    let mut totals = Vec::with_capacity(count);
+    let mut sum_total = 0u64;
+    let mut sum_header = 0u64;
+    let mut sum_trx = 0u64;
+    let mut sum_wasm = 0u64;
+    let mut sum_compile = 0u64;
+    let mut sum_commit = 0u64;
+    let mut sum_lib = 0u64;
+    for p in window {
+        totals.push(p.total_us);
+        sum_total = sum_total.saturating_add(p.total_us);
+        sum_header = sum_header.saturating_add(p.header_qc_us);
+        sum_trx = sum_trx.saturating_add(p.trx_exec_us);
+        sum_wasm = sum_wasm.saturating_add(p.wasm_exec_us);
+        sum_compile = sum_compile.saturating_add(p.wasm_compile_us);
+        sum_commit = sum_commit.saturating_add(p.state_commit_us);
+        sum_lib = sum_lib.saturating_add(p.lib_flush_us);
+    }
+    totals.sort_unstable();
+    let n = count as u64;
+    LatencySummaryView {
+        sample_count: count,
+        p50_us: percentile_sorted(&totals, 50),
+        p95_us: percentile_sorted(&totals, 95),
+        p99_us: percentile_sorted(&totals, 99),
+        max_us: totals.last().copied().unwrap_or(0),
+        avg_total_us: sum_total / n,
+        avg_header_qc_us: sum_header / n,
+        avg_trx_exec_us: sum_trx / n,
+        avg_wasm_exec_us: sum_wasm / n,
+        avg_wasm_compile_us: sum_compile / n,
+        avg_state_commit_us: sum_commit / n,
+        avg_lib_flush_us: sum_lib / n,
+    }
+}
+
+fn percentile_sorted(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() - 1) * pct) / 100;
+    sorted[idx]
+}
+
+fn sample_disk_sizes(
+    state_path: Option<&std::path::Path>,
+    blocks_dir: &std::path::Path,
+    fork_db_path: &std::path::Path,
+) -> DiskSizes {
+    let state_bytes = state_path.map_or(0, |p| {
+        if p.is_dir() {
+            file_len(&p.join("mdbx.dat"))
+        } else {
+            file_len(p)
+        }
+    });
+    DiskSizes {
+        state_bytes,
+        block_log_bytes: file_len(&blocks_dir.join("blocks.log")),
+        block_index_bytes: file_len(&blocks_dir.join("blocks.index")),
+        fork_db_bytes: file_len(fork_db_path),
+    }
+}
+
+fn file_len(path: &std::path::Path) -> u64 {
+    fs::metadata(path).map_or(0, |m| m.len())
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_init() -> TelemetryInit {
+        TelemetryInit {
+            network: "alcor-testnet".to_owned(),
+            chain_id: Checksum256::from_bytes([0xAB; 32]),
+            backend: "mdbx",
+            engine: "winch",
+            timing: TimingSpec {
+                block_interval_ms: 200,
+                epoch_ms: 1_735_689_600_000,
+                blocks_per_round: 30,
+            },
+            boot_mode_label: "resumed mdbx @ #100".to_owned(),
+            data_dir: PathBuf::from("unused"),
+            state_path: None,
+            blocks_dir: PathBuf::from("unused/blocks"),
+            fork_db_path: PathBuf::from("unused/fork_db.dat"),
+            configured_peers: vec!["peer1.example.org:9876".to_owned()],
+            http_listen: Some("127.0.0.1:18888".parse().unwrap()),
+            ship_listen: None,
+            p2p_listen: None,
+            monitor_listen: Some("127.0.0.1:9090".parse().unwrap()),
+            producer_names: Vec::new(),
+        }
+    }
+
+    async fn http_raw(addr: SocketAddr, req: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp).await;
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    #[tokio::test]
+    async fn monitor_server_serves_ui_snapshot_sse_metrics_and_rejects_writes() {
+        let hub = TelemetryHub::new(test_init());
+        hub.peer_connected("peer1.example.org:9876", 105, 103);
+        hub.peer_block_received("peer1.example.org:9876", 101, 512);
+        hub.record_block(BlockTelemetryInput {
+            block_num: 101,
+            block_id: Checksum256::from_bytes([0x11; 32]),
+            producer: "eosrio".to_owned(),
+            slot: BlockSlot::new(1000),
+            lib_num: 99,
+            transactions: 2,
+            actions: 3,
+            qc_verified: true,
+            strong_qc: true,
+            finalizer_policy_gen: 1,
+            reversible_depth: 2,
+            raw_bytes: 512,
+            profile: BlockExecutionProfile {
+                total_us: 1_250,
+                header_qc_us: 200,
+                trx_exec_us: 700,
+                wasm_exec_us: 500,
+                wasm_compile_us: 50,
+                state_commit_us: 150,
+                lib_flush_us: 200,
+                wasm_cache_hits: 2,
+                wasm_cache_misses: 1,
+            },
+            wasm_cache: WasmCacheStats {
+                cached_modules: 4,
+                hits: 10,
+                misses: 4,
+                compile_us_total: 4_000,
+                exec_calls: 14,
+                exec_us_total: 8_000,
+            },
+            live_overlay_bytes: 4096,
+            peak_live_overlay_bytes: 8192,
+            spilled_blocks: 0,
+            fork_db_entries: 2,
+            mempool_len: 1,
+            mempool_bytes: 256,
+            produced_locally: false,
+            action_samples: vec![
+                ActionSample {
+                    contract: "eosio".to_owned(),
+                    action: "onblock".to_owned(),
+                    elapsed_us: 180,
+                    executed_wasm: true,
+                },
+                ActionSample {
+                    contract: "eosio.token".to_owned(),
+                    action: "transfer".to_owned(),
+                    elapsed_us: 420,
+                    executed_wasm: true,
+                },
+            ],
+        });
+        hub.sample_1hz_tick();
+
+        let cfg = MonitorConfig {
+            listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            max_connections: 16,
+            stream_interval_ms: 250,
+        };
+        let p2p_slot: Arc<RwLock<Option<P2pServerHandle>>> = Arc::new(RwLock::new(None));
+        let bounds: BlockLogBoundsFn = Arc::new(|| (50, 99));
+        let handle = MonitorServer::bind(cfg, Arc::clone(&hub), p2p_slot, bounds)
+            .await
+            .expect("bind monitor server");
+        let addr = handle.local_addr();
+
+        // 1. Embedded HTML dashboard
+        let html_resp = http_raw(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(html_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(html_resp.contains("Content-Security-Policy:"));
+        assert!(html_resp.contains("<!doctype html>"));
+
+        // 2. JSON snapshot
+        let snap_resp = http_raw(
+            addr,
+            "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(snap_resp.starts_with("HTTP/1.1 200 OK"));
+        let (_, json_body) = snap_resp.split_once("\r\n\r\n").expect("split headers");
+        let parsed: serde_json::Value = serde_json::from_str(json_body).expect("valid json");
+        assert_eq!(parsed["head_block_num"], 101);
+        assert_eq!(parsed["lib_block_num"], 99);
+        assert_eq!(parsed["finality_lag"], 2);
+        assert_eq!(parsed["latency"]["p50_us"], 1250);
+        assert_eq!(parsed["top_actions"][0]["contract"], "eosio.token");
+        assert_eq!(parsed["peers"][0]["state"], "connected");
+
+        // 3. Prometheus metrics
+        let prom_resp = http_raw(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(prom_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(prom_resp.contains("antelope_head_block_num 101"));
+        assert!(prom_resp.contains("antelope_block_apply_microseconds{quantile=\"0.5\"} 1250"));
+
+        // 4. SSE live stream emits valid snapshot frame and terminates cleanly on shutdown
+        let mut sse = TcpStream::connect(addr).await.expect("connect sse");
+        sse.write_all(b"GET /api/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("write sse");
+        let mut sse_buf = vec![0u8; 8192];
+        let mut collected = String::new();
+        for _ in 0..10 {
+            let n = tokio::time::timeout(Duration::from_secs(2), sse.read(&mut sse_buf))
+                .await
+                .expect("sse read timeout")
+                .expect("sse read");
+            if n == 0 {
+                break;
+            }
+            collected.push_str(&String::from_utf8_lossy(&sse_buf[..n]));
+            if collected.contains("event: snapshot\ndata: ") && collected.contains("\n\n") {
+                break;
+            }
+        }
+        assert!(collected.contains("Content-Type: text/event-stream"));
+        assert!(collected.contains("event: snapshot\ndata: {"));
+
+        // 5. Strict read-only enforcement
+        let post_resp = http_raw(
+            addr,
+            "POST /api/snapshot HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(post_resp.starts_with("HTTP/1.1 405 Method Not Allowed"));
+
+        let not_found = http_raw(
+            addr,
+            "GET /does-not-exist HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(not_found.starts_with("HTTP/1.1 404 Not Found"));
+
+        handle.wait_stopped().await;
+    }
+}

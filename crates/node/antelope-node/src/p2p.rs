@@ -976,6 +976,8 @@ impl P2pClient {
             },
             P2pWriteHalf {
                 writer,
+                node_id: self.node_id,
+                handshake_generation: self.handshake_generation,
                 max_frame_bytes: self.max_frame_bytes,
             },
         )
@@ -1170,10 +1172,36 @@ impl P2pReadHalf {
 /// Writer half of a split [`P2pClient`] supporting outbound [`NetMessage`] and pre-framed gossip.
 pub struct P2pWriteHalf {
     writer: OwnedWriteHalf,
+    node_id: Checksum256,
+    handshake_generation: i16,
     max_frame_bytes: usize,
 }
 
 impl P2pWriteHalf {
+    /// Sends a follow-up `handshake_message` advertising our updated LIB and head block so
+    /// Spring `net_plugin` promotes this connection from catch-up sync into live push mode.
+    pub async fn send_handshake(
+        &mut self,
+        chain_id: Checksum256,
+        fork_db_root_num: u32,
+        fork_db_root_id: Checksum256,
+        fork_db_head_num: u32,
+        fork_db_head_id: Checksum256,
+        timeout: Duration,
+    ) -> Result<(), P2pError> {
+        self.handshake_generation = self.handshake_generation.saturating_add(1);
+        let msg = HandshakeMessage::new_light_client(
+            chain_id,
+            self.node_id,
+            fork_db_root_num,
+            fork_db_root_id,
+            fork_db_head_num,
+            fork_db_head_id,
+            self.handshake_generation,
+        );
+        self.send_message(&NetMessage::Handshake(Box::new(msg)), timeout)
+            .await
+    }
     /// Sends a pre-framed `[u32 LE len][payload]` wire frame.
     pub async fn send_raw_frame(
         &mut self,

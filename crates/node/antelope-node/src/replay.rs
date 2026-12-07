@@ -1400,6 +1400,50 @@ async fn replay_from_p2p_session<B: FinalizedBackend + Send>(
 
                 if !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed)
                     && ctrl.head().block_num >= inflight_end
+                {
+                    if let Some((start, end)) =
+                        compute_batch(ctrl.head().block_num, peer_head, metrics.blocks_replayed)
+                    {
+                        client
+                            .request_sync_blocks(start, end, cfg.timeout)
+                            .await
+                            .map_err(P2pSessionErr::Transient)?;
+                        inflight_end = end;
+                    } else if inflight_end > 0 {
+                        let cur = ctrl.head();
+                        let lib_id = ctrl
+                            .header_state()
+                            .core()
+                            .get_block_reference(cur.last_irreversible_block_num)
+                            .map_or(cur.block_id, |r| r.block_id);
+                        client
+                            .send_handshake(
+                                cfg.chain_id,
+                                cur.last_irreversible_block_num,
+                                lib_id,
+                                cur.block_num,
+                                cur.block_id,
+                                cfg.timeout,
+                            )
+                            .await
+                            .map_err(P2pSessionErr::Transient)?;
+                        inflight_end = 0;
+                    }
+                }
+            }
+            NetMessage::Handshake(hs) => {
+                if hs.chain_id != cfg.chain_id {
+                    return Err(P2pSessionErr::Fatal(anyhow!(
+                        "peer {peer_addr} re-handshake chain_id mismatch: expected {}, got {}",
+                        cfg.chain_id,
+                        hs.chain_id
+                    )));
+                }
+                if hs.fork_db_head_num > peer_head {
+                    peer_head = hs.fork_db_head_num;
+                }
+                if !should_stop(cfg, ctrl.head().block_num, metrics.blocks_replayed)
+                    && ctrl.head().block_num >= inflight_end
                     && let Some((start, end)) =
                         compute_batch(ctrl.head().block_num, peer_head, metrics.blocks_replayed)
                 {

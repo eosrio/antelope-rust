@@ -4116,6 +4116,8 @@ mod tests {
                     block_time: BlockSlot::new(101),
                     account_ram_deltas: BTreeMap::new(),
                     return_value: Vec::new(),
+                    elapsed_us: 0,
+                    executed_wasm: false,
                 }],
             })
         }

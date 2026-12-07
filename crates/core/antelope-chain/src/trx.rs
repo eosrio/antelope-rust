@@ -48,6 +48,12 @@ pub struct ActionTrace {
     pub account_ram_deltas: BTreeMap<Name, i64>,
     /// Action return value set via `set_action_return_value`.
     pub return_value: Vec<u8>,
+    /// Wall-clock execution time for this action invocation in microseconds (non-consensus telemetry).
+    #[serde(default)]
+    pub elapsed_us: u64,
+    /// `true` iff a WebAssembly contract module ran for this action invocation.
+    #[serde(default)]
+    pub executed_wasm: bool,
 }
 
 impl ActionTrace {

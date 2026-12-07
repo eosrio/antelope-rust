@@ -15,7 +15,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, mpsc as std_mpsc};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
@@ -27,13 +27,16 @@ use antelope_chain::{
     SavannaChainController, TableRowsRawResult, TableRowsRequest, TransactionTrace,
 };
 use antelope_crypto::{LocalKeyStore, parse_signature_provider_lines};
-use antelope_finality::{BlsSecretKey, FileSafetyStore, SavannaBlockHeaderState};
+use antelope_finality::{
+    BlsSecretKey, FileSafetyStore, SavannaBlockHeaderState, SavannaBootstrapState,
+};
 use antelope_primitives::{
     BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode, Name, PackedTransaction,
     SavannaValidState, SignedBlock, TimingSpec, Transaction, WirePublicKey,
 };
 use antelope_state::{
-    ChainState, DurabilityMode, FinalizedBackend, ReversibleLimits, SnapshotInput,
+    ChainState, DurabilityMode, FinalizedBackend, MdbxBackend, MemBackend, RedbBackend,
+    ReversibleLimits, SnapshotInput,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Client;
@@ -46,6 +49,10 @@ use crate::block_log::{BlockLog, ForkDbEntry, ForkDbStore};
 use crate::http_api::{
     ApiError, BlockLookup, ChainApiService, HttpApiConfig, HttpApiHandle, HttpApiServer,
     SnapshotCreatedInfo,
+};
+use crate::monitor::{
+    ActionSample, BlockLogBoundsFn, BlockTelemetryInput, MonitorConfig, MonitorServer,
+    MonitorServerHandle, TelemetryHub, TelemetryInit,
 };
 use crate::p2p::{
     DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError, TimeMessage,
@@ -90,7 +97,12 @@ pub struct NodeRuntimeConfig {
     /// Allow `chain_id` to differ from `spec.network.chain_id`.
     pub allow_chain_id_override: bool,
     /// Spring v8 portable snapshot local path or `https://` URL.
-    pub snapshot: String,
+    ///
+    /// Optional when resuming an already-initialized persistent (`mdbx` / `redb`) `data_dir`;
+    /// required on fresh bootstrap, with `--backend mem`, or when `reset_from_snapshot` is `true`.
+    pub snapshot: Option<String>,
+    /// Force wiping and re-importing `snapshot` even when valid persisted state already exists.
+    pub reset_from_snapshot: bool,
     /// Optional expected SHA-256 hex digest pinning `snapshot`.
     pub snapshot_sha256: Option<Checksum256>,
     /// Explicitly allow plain `http://` snapshot URLs (disabled by default).
@@ -113,6 +125,9 @@ pub struct NodeRuntimeConfig {
     pub http_listen: Option<SocketAddr>,
     /// Optional local TCP address for pure-Rust RFC 6455 SHiP v1 WebSocket server (`--ship-listen`).
     pub ship_listen: Option<SocketAddr>,
+    /// Optional isolated local TCP address for read-only operator WebUI, SSE, and Prometheus
+    /// `/metrics` server (`--monitor-listen`).
+    pub monitor_listen: Option<SocketAddr>,
     /// Enable Savanna `finality_data` history on SHiP v1 (`--finality-data-history`).
     pub finality_data_history: bool,
     /// Maximum recent blocks retained in the SHiP archive ring.
@@ -132,6 +147,25 @@ pub struct NodeRuntimeConfig {
     pub sync_batch_size: u32,
     /// Enable WASM contract console output (`prints*`).
     pub contracts_console: bool,
+}
+
+/// Describes how [`NodeRuntime`] initialized chain state on startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootMode {
+    /// Bootstrapped fresh state from a Spring v8 portable snapshot.
+    Snapshot {
+        /// Snapshot head block height.
+        block_num: u32,
+    },
+    /// Resumed directly from persisted `MDBX` or `Redb` finalized state (+ optional `fork_db.dat` replay).
+    Resumed {
+        /// Persistent storage backend name (`"mdbx"` or `"redb"`).
+        backend: &'static str,
+        /// Finalized checkpoint block height loaded from disk.
+        checkpoint_block_num: u32,
+        /// Number of reversible blocks replayed from `fork_db.dat` above the checkpoint.
+        replayed_fork_db_blocks: usize,
+    },
 }
 
 /// Result metadata returned by periodic or on-demand atomic v8 snapshot export.
@@ -236,6 +270,17 @@ impl RuntimeBlockProvider {
                 })?;
         }
         Ok(())
+    }
+
+    fn block_log_bounds(&self) -> (u32, u32) {
+        let log = self
+            .block_log
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            log.first_block_num().unwrap_or(0),
+            log.last_block_num().unwrap_or(0),
+        )
     }
 
     fn earliest_available_block_num(&self) -> u32 {
@@ -913,12 +958,34 @@ pub struct NodeRuntimeHandle {
     ship_handle: Option<ShipServerHandle>,
     ship_local_addr: Option<SocketAddr>,
     ship_archive: Option<ShipArchive>,
+    monitor_handle: Option<MonitorServerHandle>,
+    monitor_local_addr: Option<SocketAddr>,
+    boot_mode: BootMode,
+    outbound_connected_peers: Arc<AtomicUsize>,
     shutdown_tx: watch::Sender<bool>,
     background_tasks: Vec<JoinHandle<()>>,
     writer_thread: Option<ThreadJoinHandle<()>>,
 }
 
 impl NodeRuntimeHandle {
+    /// How this node initialized state (`Snapshot` vs `Resumed` from persistent storage).
+    #[must_use]
+    pub const fn boot_mode(&self) -> &BootMode {
+        &self.boot_mode
+    }
+
+    /// Total number of currently handshaked peers (outbound sync peers + inbound P2P peers).
+    #[must_use]
+    pub fn connected_peers(&self) -> usize {
+        let outbound = self.outbound_connected_peers.load(Ordering::Relaxed);
+        let inbound = self
+            .p2p_slot
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(P2pServerHandle::peer_count))
+            .unwrap_or(0);
+        outbound.saturating_add(inbound)
+    }
     /// Bound local address of the inbound binary P2P server, if enabled.
     #[must_use]
     pub const fn p2p_local_addr(&self) -> Option<SocketAddr> {
@@ -935,6 +1002,12 @@ impl NodeRuntimeHandle {
     #[must_use]
     pub const fn ship_local_addr(&self) -> Option<SocketAddr> {
         self.ship_local_addr
+    }
+
+    /// Bound local address of the isolated read-only monitoring & profiling WebUI server, if enabled.
+    #[must_use]
+    pub const fn monitor_local_addr(&self) -> Option<SocketAddr> {
+        self.monitor_local_addr
     }
 
     /// Reference to the live [`ShipArchive`], if SHiP serving is enabled.
@@ -1079,6 +1152,9 @@ impl NodeRuntimeHandle {
         if let Some(ship) = &self.ship_handle {
             ship.shutdown();
         }
+        if let Some(monitor) = &self.monitor_handle {
+            monitor.shutdown();
+        }
         let _ = self.writer.tx.try_send(WriterCommand::Shutdown);
     }
 
@@ -1090,6 +1166,9 @@ impl NodeRuntimeHandle {
 
         for task in self.background_tasks.drain(..) {
             let _ = task.await;
+        }
+        if let Some(monitor) = self.monitor_handle.take() {
+            monitor.wait_stopped().await;
         }
         if let Some(http) = self.http_handle.take() {
             let _ = http.wait_stopped().await;
@@ -1215,7 +1294,119 @@ struct WriterStartupState {
     provider: Arc<RuntimeBlockProvider>,
     ship_archive: Option<ShipArchive>,
     initial_head: HeadState,
-    initial_lib_id: Checksum256,
+    boot_mode: BootMode,
+}
+
+enum OpenedChainState {
+    Mem(Box<ChainState<MemBackend>>),
+    Redb(Box<ChainState<RedbBackend>>),
+    Mdbx(Box<ChainState<MdbxBackend>>),
+}
+
+enum ResumeDecision {
+    Resumed,
+    BootstrapFromSnapshot { legacy_upgrade: bool },
+}
+
+fn inspect_persisted_state<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    expected_chain_id: Checksum256,
+    backend_is_persistent: bool,
+    reset_from_snapshot: bool,
+    state_label: &str,
+) -> Result<ResumeDecision> {
+    if let Some(gp) = state.get_global_property()? {
+        let existing_cid = Checksum256::from_bytes(gp.chain_id);
+        if !reset_from_snapshot
+            && existing_cid != Checksum256::ZERO
+            && existing_cid != expected_chain_id
+        {
+            bail!(
+                "existing persistent state ({state_label}) belongs to chain_id {existing_cid}, refusing to run against {expected_chain_id} (use a separate --data-dir or pass --reset-from-snapshot)"
+            );
+        }
+    }
+
+    if !backend_is_persistent || reset_from_snapshot {
+        return Ok(ResumeDecision::BootstrapFromSnapshot {
+            legacy_upgrade: false,
+        });
+    }
+
+    let raw_bs = state.get_block_state_raw()?;
+    let ckpt = state.get_finalized_checkpoint()?;
+    match (ckpt, raw_bs) {
+        (Some(c), Some(bs_bytes)) => {
+            let bootstrap = SavannaBootstrapState::from_snapshot_v8_section_bytes(&bs_bytes)
+                .map_err(|e| anyhow!("corrupt persisted block_state ({state_label}): {e}"))?;
+            if bootstrap.header.block_num() == c.block_num
+                && bootstrap.block_id.as_bytes() == &c.block_id
+            {
+                Ok(ResumeDecision::Resumed)
+            } else {
+                Ok(ResumeDecision::BootstrapFromSnapshot {
+                    legacy_upgrade: true,
+                })
+            }
+        }
+        (None, Some(_)) => Ok(ResumeDecision::BootstrapFromSnapshot {
+            legacy_upgrade: true,
+        }),
+        _ => Ok(ResumeDecision::BootstrapFromSnapshot {
+            legacy_upgrade: false,
+        }),
+    }
+}
+
+fn open_and_probe_state(config: &NodeRuntimeConfig) -> Result<(OpenedChainState, ResumeDecision)> {
+    match config.backend {
+        ReplayBackendKind::Mem => {
+            let state = ChainState::new_in_memory(ReversibleLimits::default());
+            Ok((
+                OpenedChainState::Mem(Box::new(state)),
+                ResumeDecision::BootstrapFromSnapshot {
+                    legacy_upgrade: false,
+                },
+            ))
+        }
+        ReplayBackendKind::Redb => {
+            let path = config
+                .redb_path
+                .clone()
+                .unwrap_or_else(|| config.data_dir.join("state.redb"));
+            let state =
+                ChainState::open_redb(&path, DurabilityMode::Deferred, ReversibleLimits::default())
+                    .with_context(|| format!("failed opening redb state at {}", path.display()))?;
+            let decision = inspect_persisted_state(
+                &state,
+                config.chain_id,
+                true,
+                config.reset_from_snapshot,
+                &path.display().to_string(),
+            )?;
+            Ok((OpenedChainState::Redb(Box::new(state)), decision))
+        }
+        ReplayBackendKind::Mdbx => {
+            let path = config
+                .mdbx_path
+                .clone()
+                .unwrap_or_else(|| config.data_dir.join("state-mdbx"));
+            let state = ChainState::open_mdbx(
+                &path,
+                DurabilityMode::NoMetaSync,
+                ReversibleLimits::default(),
+            )
+            .with_context(|| format!("failed opening mdbx state at {}", path.display()))?;
+            let decision = inspect_persisted_state(
+                &state,
+                config.chain_id,
+                true,
+                config.reset_from_snapshot,
+                &path.display().to_string(),
+            )?;
+            Ok((OpenedChainState::Mdbx(Box::new(state)), decision))
+        }
+    }
 }
 
 impl NodeRuntime {
@@ -1283,13 +1474,86 @@ impl NodeRuntime {
             }
         }
 
-        let (snapshot_path, _tmp_snap_guard) = resolve_runtime_snapshot(
-            &config.snapshot,
-            config.snapshot_sha256,
-            config.allow_insecure_http,
-            config.io_timeout,
-        )
-        .await?;
+        let probe_cfg = config.clone();
+        let (opened_state, resume_decision) =
+            tokio::task::spawn_blocking(move || open_and_probe_state(&probe_cfg))
+                .await
+                .map_err(|e| anyhow!("state open task panicked: {e}"))??;
+
+        let (snapshot_path, _tmp_snap_guard) = match resume_decision {
+            ResumeDecision::Resumed => (None, None),
+            ResumeDecision::BootstrapFromSnapshot { legacy_upgrade } => {
+                if legacy_upgrade {
+                    println!(
+                        "INFO   uncheckpointed legacy state in {}; re-bootstrapping once from snapshot to enable instant resume",
+                        config.data_dir.display()
+                    );
+                }
+                let snap_spec = config.snapshot.as_deref().ok_or_else(|| {
+                    if legacy_upgrade {
+                        anyhow!(
+                            "persisted state in {} predates atomic checkpoints; pass --snapshot <PATH_OR_URL> once to upgrade it",
+                            config.data_dir.display()
+                        )
+                    } else {
+                        anyhow!(
+                            "no persisted state found in {}; pass --snapshot <PATH_OR_URL> or set [chain].snapshot in --config",
+                            config.data_dir.display()
+                        )
+                    }
+                })?;
+                let (path, guard) = resolve_runtime_snapshot(
+                    snap_spec,
+                    config.snapshot_sha256,
+                    config.allow_insecure_http,
+                    config.io_timeout,
+                )
+                .await?;
+                (Some(path), guard)
+            }
+        };
+
+        let state_path_for_telemetry = match config.backend {
+            ReplayBackendKind::Mem => None,
+            ReplayBackendKind::Redb => Some(
+                config
+                    .redb_path
+                    .clone()
+                    .unwrap_or_else(|| config.data_dir.join("state.redb")),
+            ),
+            ReplayBackendKind::Mdbx => Some(
+                config
+                    .mdbx_path
+                    .clone()
+                    .unwrap_or_else(|| config.data_dir.join("state-mdbx")),
+            ),
+        };
+        let boot_label_placeholder = match resume_decision {
+            ResumeDecision::Resumed => format!("resumed {}", config.backend.as_str()),
+            ResumeDecision::BootstrapFromSnapshot { .. } => "snapshot".to_owned(),
+        };
+        let telemetry = TelemetryHub::new(TelemetryInit {
+            network: config.spec.network.name.clone(),
+            chain_id: config.chain_id,
+            backend: config.backend.as_str(),
+            engine: config.engine.as_str(),
+            timing: config.spec.timing,
+            boot_mode_label: boot_label_placeholder,
+            data_dir: config.data_dir.clone(),
+            state_path: state_path_for_telemetry,
+            blocks_dir: blocks_dir.clone(),
+            fork_db_path: fork_db_path.clone(),
+            configured_peers: config.p2p_peers.clone(),
+            http_listen: config.http_listen,
+            ship_listen: config.ship_listen,
+            p2p_listen: config.p2p_listen,
+            monitor_listen: config.monitor_listen,
+            producer_names: producer_cfg
+                .producer_names
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        });
 
         let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<WriterStartupState>>();
@@ -1301,6 +1565,7 @@ impl NodeRuntime {
         let snap_for_thread = snapshot_path.clone();
         let snap_dir_for_thread = default_snapshot_dir.clone();
         let writer_gossip = gossip.clone();
+        let writer_telemetry = Arc::clone(&telemetry);
 
         let writer_thread = std::thread::Builder::new()
             .name("antelope-chain-writer".to_owned())
@@ -1309,11 +1574,13 @@ impl NodeRuntime {
                     writer_cfg,
                     writer_prod_cfg,
                     key_store,
+                    opened_state,
                     snap_for_thread,
                     blocks_dir,
                     fork_db_path,
                     snap_dir_for_thread,
                     writer_gossip,
+                    writer_telemetry,
                     cmd_rx,
                     ready_tx,
                 );
@@ -1460,7 +1727,28 @@ impl NodeRuntime {
             (None, None)
         };
 
+        // 3b. Bind isolated read-only monitoring & profiling WebUI / SSE / Prometheus server if requested.
+        let (monitor_handle, monitor_local_addr) = if let Some(listen_addr) = config.monitor_listen
+        {
+            let provider_for_bounds = Arc::clone(&startup.provider);
+            let bounds_fn: BlockLogBoundsFn =
+                Arc::new(move || provider_for_bounds.block_log_bounds());
+            let handle = MonitorServer::bind(
+                MonitorConfig::new(listen_addr),
+                Arc::clone(&telemetry),
+                Arc::clone(&p2p_slot),
+                bounds_fn,
+            )
+            .await
+            .with_context(|| format!("failed binding monitor server on {listen_addr}"))?;
+            let addr = handle.local_addr();
+            (Some(handle), Some(addr))
+        } else {
+            (None, None)
+        };
+
         // 4. Spawn bidirectional outbound P2P sync + gossip tasks for each configured peer.
+        let outbound_connected_peers = Arc::new(AtomicUsize::new(0));
         for peer_addr in &config.p2p_peers {
             let peer = peer_addr.clone();
             let sync_writer = writer_client.clone();
@@ -1469,6 +1757,8 @@ impl NodeRuntime {
             let sync_timeout = config.io_timeout;
             let sync_max_frame = config.max_frame_bytes;
             let sync_batch = config.sync_batch_size.clamp(1, DEFAULT_SYNC_BATCH_SIZE * 4);
+            let sync_peers_counter = Arc::clone(&outbound_connected_peers);
+            let sync_telemetry = Arc::clone(&telemetry);
             let sync_shutdown = shutdown_rx.clone();
             let task = tokio::spawn(async move {
                 run_outbound_p2p_peer(
@@ -1479,6 +1769,8 @@ impl NodeRuntime {
                     sync_batch,
                     sync_writer,
                     sync_gossip,
+                    sync_peers_counter,
+                    sync_telemetry,
                     sync_shutdown,
                 )
                 .await;
@@ -1517,16 +1809,54 @@ impl NodeRuntime {
             background_tasks.push(prod_task);
         }
 
+        let boot_desc = match &startup.boot_mode {
+            BootMode::Snapshot { block_num } => format!("snapshot #{block_num}"),
+            BootMode::Resumed {
+                backend,
+                checkpoint_block_num,
+                replayed_fork_db_blocks: 0,
+            } => format!("resumed {backend} @ #{checkpoint_block_num}"),
+            BootMode::Resumed {
+                backend,
+                checkpoint_block_num,
+                replayed_fork_db_blocks,
+            } => format!(
+                "resumed {backend} @ #{checkpoint_block_num} +{replayed_fork_db_blocks} fork_db"
+            ),
+        };
+        telemetry.set_runtime_metadata(
+            boot_desc.clone(),
+            http_local_addr,
+            ship_local_addr,
+            p2p_local_addr,
+            monitor_local_addr,
+        );
+        let mut endpoints = Vec::new();
+        if let Some(addr) = http_local_addr {
+            endpoints.push(format!("http={addr}"));
+        }
+        if let Some(addr) = ship_local_addr {
+            endpoints.push(format!("ship={addr}"));
+        }
+        if let Some(addr) = p2p_local_addr {
+            endpoints.push(format!("p2p={addr}"));
+        }
+        if let Some(addr) = monitor_local_addr {
+            endpoints.push(format!("ui=http://{addr}"));
+        }
+        if !producer_cfg.producer_names.is_empty() {
+            endpoints.push(format!("producers={}", producer_cfg.producer_names.len()));
+        }
+        let endpoints_str = if endpoints.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", endpoints.join(" "))
+        };
         println!(
-            "antelope-node run: READY network={} head={} lib={} lib_id={} p2p={:?} http={:?} ship={:?} producers={}",
+            "READY  {} head=#{} lib=#{} ({boot_desc}){endpoints_str}",
             config.spec.network.name,
             startup.initial_head.block_num,
             startup.initial_head.last_irreversible_block_num,
-            startup.initial_lib_id,
-            p2p_local_addr,
-            http_local_addr,
-            ship_local_addr,
-            producer_cfg.producer_names.len(),
         );
 
         Ok(NodeRuntimeHandle {
@@ -1539,6 +1869,10 @@ impl NodeRuntime {
             ship_handle,
             ship_local_addr,
             ship_archive: startup.ship_archive,
+            monitor_handle,
+            monitor_local_addr,
+            boot_mode: startup.boot_mode,
+            outbound_connected_peers,
             shutdown_tx,
             background_tasks,
             writer_thread: Some(writer_thread),
@@ -1551,93 +1885,59 @@ fn run_writer_thread(
     config: NodeRuntimeConfig,
     producer_cfg: ProducerNodeConfig,
     key_store: LocalKeyStore,
-    snapshot_path: PathBuf,
+    opened_state: OpenedChainState,
+    snapshot_path: Option<PathBuf>,
     blocks_dir: PathBuf,
     fork_db_path: PathBuf,
     snapshot_dir: PathBuf,
     gossip: GossipHub,
+    telemetry: Arc<TelemetryHub>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
 ) {
-    match config.backend {
-        ReplayBackendKind::Mem => {
-            let state = ChainState::new_in_memory(ReversibleLimits::default());
-            run_writer_loop(
-                config,
-                producer_cfg,
-                key_store,
-                snapshot_path,
-                blocks_dir,
-                fork_db_path,
-                snapshot_dir,
-                gossip,
-                state,
-                cmd_rx,
-                ready_tx,
-            );
-        }
-        ReplayBackendKind::Redb => {
-            let path = config
-                .redb_path
-                .clone()
-                .unwrap_or_else(|| config.data_dir.join("state.redb"));
-            match ChainState::open_redb(
-                &path,
-                DurabilityMode::Deferred,
-                ReversibleLimits::default(),
-            ) {
-                Ok(state) => run_writer_loop(
-                    config,
-                    producer_cfg,
-                    key_store,
-                    snapshot_path,
-                    blocks_dir,
-                    fork_db_path,
-                    snapshot_dir,
-                    gossip,
-                    state,
-                    cmd_rx,
-                    ready_tx,
-                ),
-                Err(e) => {
-                    let _ = ready_tx.send(Err(anyhow!(
-                        "failed opening redb state at {}: {e}",
-                        path.display()
-                    )));
-                }
-            }
-        }
-        ReplayBackendKind::Mdbx => {
-            let path = config
-                .mdbx_path
-                .clone()
-                .unwrap_or_else(|| config.data_dir.join("state-mdbx"));
-            match ChainState::open_mdbx(
-                &path,
-                DurabilityMode::NoMetaSync,
-                ReversibleLimits::default(),
-            ) {
-                Ok(state) => run_writer_loop(
-                    config,
-                    producer_cfg,
-                    key_store,
-                    snapshot_path,
-                    blocks_dir,
-                    fork_db_path,
-                    snapshot_dir,
-                    gossip,
-                    state,
-                    cmd_rx,
-                    ready_tx,
-                ),
-                Err(e) => {
-                    let _ = ready_tx.send(Err(anyhow!(
-                        "failed opening mdbx state at {}: {e}",
-                        path.display()
-                    )));
-                }
-            }
-        }
+    match opened_state {
+        OpenedChainState::Mem(state) => run_writer_loop(
+            config,
+            producer_cfg,
+            key_store,
+            snapshot_path,
+            blocks_dir,
+            fork_db_path,
+            snapshot_dir,
+            gossip,
+            telemetry,
+            *state,
+            cmd_rx,
+            ready_tx,
+        ),
+        OpenedChainState::Redb(state) => run_writer_loop(
+            config,
+            producer_cfg,
+            key_store,
+            snapshot_path,
+            blocks_dir,
+            fork_db_path,
+            snapshot_dir,
+            gossip,
+            telemetry,
+            *state,
+            cmd_rx,
+            ready_tx,
+        ),
+        OpenedChainState::Mdbx(state) => run_writer_loop(
+            config,
+            producer_cfg,
+            key_store,
+            snapshot_path,
+            blocks_dir,
+            fork_db_path,
+            snapshot_dir,
+            gossip,
+            telemetry,
+            *state,
+            cmd_rx,
+            ready_tx,
+        ),
     }
 }
 
@@ -1655,6 +1955,7 @@ struct WriterContext<B: FinalizedBackend> {
     timing: TimingSpec,
     provider: Arc<RuntimeBlockProvider>,
     gossip: GossipHub,
+    telemetry: Arc<TelemetryHub>,
     ship_archive: Option<ShipArchive>,
     snapshot_dir: PathBuf,
     snapshot_interval_blocks: Option<u64>,
@@ -1666,32 +1967,45 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     config: NodeRuntimeConfig,
     producer_cfg: ProducerNodeConfig,
     key_store: LocalKeyStore,
-    snapshot_path: PathBuf,
+    snapshot_path: Option<PathBuf>,
     blocks_dir: PathBuf,
     fork_db_path: PathBuf,
     snapshot_dir: PathBuf,
     gossip: GossipHub,
+    telemetry: Arc<TelemetryHub>,
     mut state: ChainState<B>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
 ) {
     let init_res = (|| -> Result<(WriterContext<B>, WriterStartupState)> {
-        let _summary = state
-            .load_from_v8_snapshot(SnapshotInput::Path(&snapshot_path))
-            .with_context(|| {
-                format!(
-                    "failed loading Spring v8 snapshot from {}",
-                    snapshot_path.display()
-                )
+        let resumed_checkpoint = if let Some(snap_path) = &snapshot_path {
+            let _summary = state
+                .load_from_v8_snapshot(SnapshotInput::Path(snap_path))
+                .with_context(|| {
+                    format!(
+                        "failed loading Spring v8 snapshot from {}",
+                        snap_path.display()
+                    )
+                })?;
+            if config.reset_from_snapshot && fork_db_path.exists() {
+                let _ = fs::remove_file(&fork_db_path);
+            }
+            None
+        } else {
+            let ckpt = state.get_finalized_checkpoint()?.ok_or_else(|| {
+                anyhow!("persisted state missing finalized checkpoint metadata during resume")
             })?;
+            state.set_committed_lib_block_num(ckpt.block_num);
+            Some(ckpt)
+        };
 
         if let Some(gp) = state.get_global_property()? {
-            let snap_cid = Checksum256::from_bytes(gp.chain_id);
-            if snap_cid != Checksum256::ZERO && snap_cid != config.chain_id {
+            let state_cid = Checksum256::from_bytes(gp.chain_id);
+            if state_cid != Checksum256::ZERO && state_cid != config.chain_id {
                 bail!(
-                    "snapshot chain_id mismatch: expected {}, snapshot has {}",
+                    "state chain_id mismatch: expected {}, state has {}",
                     config.chain_id,
-                    snap_cid
+                    state_cid
                 );
             }
         }
@@ -1701,7 +2015,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             state,
             config.engine,
         )
-        .context("failed initializing SavannaChainController from v8 snapshot")?;
+        .context("failed initializing SavannaChainController from state")?;
         ctrl.set_contracts_console(config.contracts_console);
 
         let block_log = BlockLog::open(&blocks_dir)
@@ -1735,19 +2049,19 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             None
         };
 
-        let initial_head = ctrl.head();
-        let initial_lib_num = initial_head.last_irreversible_block_num;
-        let initial_lib_id = ctrl
+        let base_head = ctrl.head();
+        let base_lib_num = base_head.last_irreversible_block_num;
+        let base_lib_id = ctrl
             .header_state()
             .core()
-            .get_block_reference(initial_lib_num)
-            .map_or(initial_head.block_id, |r| r.block_id);
+            .get_block_reference(base_lib_num)
+            .map_or(base_head.block_id, |r| r.block_id);
 
         let head_info = ChainHeadInfo {
-            lib_block_num: initial_lib_num,
-            lib_block_id: initial_lib_id,
-            head_block_num: initial_head.block_num,
-            head_block_id: initial_head.block_id,
+            lib_block_num: base_lib_num,
+            lib_block_id: base_lib_id,
+            head_block_num: base_head.block_num,
+            head_block_id: base_head.block_id,
         };
         let provider = Arc::new(RuntimeBlockProvider::new(
             config.chain_id,
@@ -1770,19 +2084,19 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             );
             archive.set_initial_head(
                 BlockPosition {
-                    block_num: initial_head.block_num,
-                    block_id: initial_head.block_id,
+                    block_num: base_head.block_num,
+                    block_id: base_head.block_id,
                 },
                 BlockPosition {
-                    block_num: initial_lib_num,
-                    block_id: initial_lib_id,
+                    block_num: base_lib_num,
+                    block_id: base_lib_id,
                 },
             );
             archive
         });
 
         let producer_names: HashSet<Name> = producer_cfg.producer_names.into_iter().collect();
-        let ctx = WriterContext {
+        let mut ctx = WriterContext {
             ctrl,
             fork_db,
             fork_tree,
@@ -1799,16 +2113,73 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             timing: config.spec.timing,
             provider: Arc::clone(&provider),
             gossip,
+            telemetry: Arc::clone(&telemetry),
             ship_archive: ship_archive.clone(),
             snapshot_dir,
             snapshot_interval_blocks: config.snapshot_interval_blocks,
             applied_since_boot: 0,
         };
+
+        let init_head = ctx.ctrl.head();
+        ctx.telemetry.record_initial_head(
+            init_head.block_num,
+            init_head.block_id,
+            init_head.last_irreversible_block_num,
+            init_head.slot,
+            ctx.ctrl.header_state().header().producer.to_string(),
+            ctx.ctrl.header_state().active_finalizer_policy().generation,
+            ctx.ctrl.reversible_history_len() as u32,
+            ctx.ctrl.state().live_overlay_bytes(),
+            ctx.fork_db.len(),
+        );
+
+        // When resuming from persistent MDBX/Redb finalized state, replay any linked reversible
+        // blocks saved in `fork_db.dat` so restart returns directly to pre-shutdown head with
+        // zero lost reversible blocks.
+        let boot_mode = if let Some(ckpt) = resumed_checkpoint {
+            let mut candidates: Vec<(u32, Checksum256, Vec<u8>)> = ctx
+                .fork_db
+                .entries()
+                .filter(|e| e.block_num > ckpt.block_num)
+                .map(|e| (e.block_num, e.previous_id, e.raw_signed_block.clone()))
+                .collect();
+            candidates.sort_by_key(|(bn, _, _)| *bn);
+
+            let mut replayed = 0usize;
+            for (_bn, prev_id, raw_blk) in candidates {
+                if !ctx.fork_tree.contains(&prev_id) {
+                    continue;
+                }
+                if let Ok(res) = apply_block_in_writer(&mut ctx, raw_blk)
+                    && res.newly_applied
+                {
+                    replayed += 1;
+                }
+            }
+            ctx.applied_since_boot = 0;
+            let pruned = ctx
+                .fork_db
+                .prune_irreversible(ctx.ctrl.head().last_irreversible_block_num);
+            if pruned > 0 {
+                let _ = ctx.fork_db.persist();
+            }
+            BootMode::Resumed {
+                backend: config.backend.as_str(),
+                checkpoint_block_num: ckpt.block_num,
+                replayed_fork_db_blocks: replayed,
+            }
+        } else {
+            BootMode::Snapshot {
+                block_num: base_head.block_num,
+            }
+        };
+
+        let initial_head = ctx.ctrl.head();
         let startup = WriterStartupState {
             provider,
             ship_archive,
             initial_head,
-            initial_lib_id,
+            boot_mode,
         };
         Ok((ctx, startup))
     })();
@@ -1881,11 +2252,25 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             WriterCommand::ExportSnapshotAsync { output_path, reply } => {
                 let res = perform_snapshot_export(&mut ctx.ctrl, &ctx.snapshot_dir, output_path)
-                    .map(|(summary, _)| summary);
+                    .map(|(summary, _)| {
+                        ctx.telemetry.record_snapshot_export(
+                            summary.block_num,
+                            &summary.path.display().to_string(),
+                            summary.total_rows,
+                        );
+                        summary
+                    });
                 let _ = reply.send(res);
             }
             WriterCommand::ExportSnapshotSync { output_path, reply } => {
                 let res = perform_snapshot_export(&mut ctx.ctrl, &ctx.snapshot_dir, output_path);
+                if let Ok((ref summary, _)) = res {
+                    ctx.telemetry.record_snapshot_export(
+                        summary.block_num,
+                        &summary.path.display().to_string(),
+                        summary.total_rows,
+                    );
+                }
                 let _ = reply.send(res);
             }
             WriterCommand::ChainInfoSync { reply } => {
@@ -2027,6 +2412,7 @@ fn perform_snapshot_export<B: FinalizedBackend>(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_canonical_block_side_effects<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     detailed: &DetailedBlockOutcome,
@@ -2035,7 +2421,9 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     prev_id: Checksum256,
     raw_signed_block: Vec<u8>,
     received_qc: Option<&antelope_primitives::Qc>,
+    produced_locally: bool,
 ) -> Result<Vec<WireVoteMessage>> {
+    let raw_bytes_len = raw_signed_block.len();
     let block_num = detailed.outcome.block_num;
     let block_id = detailed.outcome.block_id;
     let lib_num = header_state.last_final_block_num();
@@ -2182,8 +2570,62 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         let snap_path = ctx
             .snapshot_dir
             .join(format!("snapshot-h{block_num}-{short}.bin"));
-        let _ = export_snapshot_v8_atomic(&mut ctx.ctrl, &snap_path);
+        if let Ok((_, total_rows)) = export_snapshot_v8_atomic(&mut ctx.ctrl, &snap_path) {
+            ctx.telemetry.record_snapshot_export(
+                block_num,
+                &snap_path.display().to_string(),
+                total_rows,
+            );
+        }
     }
+
+    // 9. Publish lock-minimal execution & profiler telemetry to the read-only monitor hub.
+    let mut action_samples = Vec::new();
+    if let Some(onb) = &detailed.onblock_trace {
+        for at in &onb.action_traces {
+            action_samples.push(ActionSample {
+                contract: at.receiver.to_string(),
+                action: at.act.name.to_string(),
+                elapsed_us: at.elapsed_us,
+                executed_wasm: at.executed_wasm,
+            });
+        }
+    }
+    for tr in &detailed.transaction_traces {
+        for at in &tr.action_traces {
+            action_samples.push(ActionSample {
+                contract: at.receiver.to_string(),
+                action: at.act.name.to_string(),
+                elapsed_us: at.elapsed_us,
+                executed_wasm: at.executed_wasm,
+            });
+        }
+    }
+    let spill = ctx.ctrl.state().spillover_stats();
+    ctx.telemetry.record_block(BlockTelemetryInput {
+        block_num,
+        block_id,
+        producer: header_state.header().producer.to_string(),
+        slot: detailed.outcome.slot,
+        lib_num,
+        transactions: detailed.outcome.transactions_applied,
+        actions: detailed.outcome.actions_executed,
+        qc_verified: detailed.qc_verified,
+        strong_qc: received_qc.is_some_and(antelope_primitives::Qc::is_strong),
+        finalizer_policy_gen: header_state.active_finalizer_policy().generation,
+        reversible_depth: detailed.outcome.reversible_depth,
+        raw_bytes: raw_bytes_len,
+        profile: detailed.profile,
+        wasm_cache: ctx.ctrl.wasm_cache_stats(),
+        live_overlay_bytes: spill.live_overlay_bytes,
+        peak_live_overlay_bytes: spill.peak_live_overlay_bytes,
+        spilled_blocks: spill.blocks_spilled_to_wal,
+        fork_db_entries: ctx.fork_db.len(),
+        mempool_len: ctx.mempool.len(),
+        mempool_bytes: ctx.mempool.total_bytes(),
+        produced_locally,
+        action_samples,
+    });
 
     Ok(emitted_votes)
 }
@@ -2242,6 +2684,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
             prev_id,
             raw_signed_block,
             received_qc.as_ref(),
+            false,
         )?;
         return Ok(WriterBlockApplyResult {
             outcome: detailed.outcome,
@@ -2457,6 +2900,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                             entry.prev_id,
                             entry.raw_signed_block,
                             entry.received_qc.as_ref(),
+                            false,
                         ) {
                             emitted_votes.extend(votes);
                         }
@@ -2498,9 +2942,14 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                     entry.prev_id,
                     entry.raw_signed_block,
                     entry.received_qc.as_ref(),
+                    false,
                 )?;
                 emitted_votes.extend(votes);
                 last_outcome = Some(outcome);
+            }
+            if let Some(ref out) = last_outcome {
+                ctx.telemetry
+                    .record_fork_switch(pop_count, out.block_num, out.block_id);
             }
 
             // Re-queue user transactions from popped abandoned blocks into the mempool.
@@ -2634,9 +3083,25 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         prev_id,
         produced.raw_signed_block.clone(),
         attached_qc.as_ref(),
+        true,
     )?;
 
     Ok(Some((produced, emitted_votes)))
+}
+
+struct ConnectedPeerGuard(Arc<AtomicUsize>);
+
+impl ConnectedPeerGuard {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for ConnectedPeerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2648,6 +3113,8 @@ async fn run_outbound_p2p_peer(
     batch_size: u32,
     writer: WriterClient,
     gossip: GossipHub,
+    connected_peers: Arc<AtomicUsize>,
+    telemetry: Arc<TelemetryHub>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut backoff_ms: u64 = 250;
@@ -2655,6 +3122,7 @@ async fn run_outbound_p2p_peer(
         if *shutdown_rx.borrow() {
             break;
         }
+        telemetry.peer_connecting(&peer_addr);
         let res = run_outbound_p2p_session(
             &peer_addr,
             chain_id,
@@ -2663,6 +3131,8 @@ async fn run_outbound_p2p_peer(
             batch_size,
             &writer,
             &gossip,
+            &connected_peers,
+            &telemetry,
             &mut shutdown_rx,
         )
         .await;
@@ -2670,8 +3140,12 @@ async fn run_outbound_p2p_peer(
             break;
         }
         match res {
-            Ok(()) => backoff_ms = 250,
-            Err(_) => {
+            Ok(()) => {
+                telemetry.peer_disconnected(&peer_addr, None);
+                backoff_ms = 250;
+            }
+            Err(err) => {
+                telemetry.peer_disconnected(&peer_addr, Some(format!("{err:#}")));
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
@@ -2684,6 +3158,7 @@ async fn run_outbound_p2p_peer(
 
 enum OutboundControlMsg {
     SyncRequest { start: u32, end: u32 },
+    SendHandshake(ChainHeadInfo),
     TimeReply(TimeMessage),
 }
 
@@ -2696,20 +3171,44 @@ async fn run_outbound_p2p_session(
     batch_size: u32,
     writer: &WriterClient,
     gossip: &GossipHub,
+    connected_peers: &Arc<AtomicUsize>,
+    telemetry: &Arc<TelemetryHub>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut client = P2pClient::connect(peer_addr, chain_id, timeout, max_frame_bytes).await?;
+    let mut client = tokio::select! {
+        changed = shutdown_rx.changed() => {
+            if changed.is_err() || *shutdown_rx.borrow() {
+                return Ok(());
+            }
+            return Ok(());
+        }
+        res = P2pClient::connect(peer_addr, chain_id, timeout, max_frame_bytes) => res?,
+    };
     let head = writer.provider.head_info();
-    let peer_hs = client
-        .handshake(
+    let hs_t0 = Instant::now();
+    let peer_hs = tokio::select! {
+        changed = shutdown_rx.changed() => {
+            if changed.is_err() || *shutdown_rx.borrow() {
+                return Ok(());
+            }
+            return Ok(());
+        }
+        res = client.handshake(
             chain_id,
             head.lib_block_num,
             head.lib_block_id,
             head.head_block_num,
             head.head_block_id,
             timeout,
-        )
-        .await?;
+        ) => res?,
+    };
+    let _peer_guard = ConnectedPeerGuard::acquire(connected_peers);
+    telemetry.peer_connected(
+        peer_addr,
+        peer_hs.fork_db_head_num,
+        peer_hs.fork_db_root_num,
+    );
+    telemetry.peer_rtt(peer_addr, hs_t0.elapsed().as_millis() as u64);
 
     let mut peer_head = peer_hs.fork_db_head_num;
     let mut pending: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
@@ -2747,6 +3246,22 @@ async fn run_outbound_p2p_session(
                 ctrl = ctrl_rx.recv() => match ctrl {
                     Some(OutboundControlMsg::SyncRequest { start, end }) => {
                         if tx_half.request_sync_blocks(start, end, timeout).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(OutboundControlMsg::SendHandshake(info)) => {
+                        if tx_half
+                            .send_handshake(
+                                chain_id,
+                                info.lib_block_num,
+                                info.lib_block_id,
+                                info.head_block_num,
+                                info.head_block_id,
+                                timeout,
+                            )
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -2813,6 +3328,7 @@ async fn run_outbound_p2p_session(
                     peer_head = bnum;
                 }
                 let raw = raw_payload.get(1..).unwrap_or_default().to_vec();
+                telemetry.peer_block_received(peer_addr, bnum, raw.len());
                 let relay = raw.clone();
                 match writer.apply_raw_block(raw).await {
                     Ok(res) => {
@@ -2856,6 +3372,50 @@ async fn run_outbound_p2p_session(
                     }
                 }
 
+                let cur_info = writer.provider.head_info();
+                cur_head = cur_info.head_block_num;
+                if cur_head >= inflight_end {
+                    if cur_head < peer_head {
+                        let start = cur_head.saturating_add(1);
+                        let end = start
+                            .saturating_add(batch_size.saturating_sub(1))
+                            .min(peer_head);
+                        if matches!(
+                            ctrl_tx.try_send(OutboundControlMsg::SyncRequest { start, end }),
+                            Err(tokio_mpsc::error::TrySendError::Closed(_))
+                        ) {
+                            break Err(anyhow!("outbound peer {peer_addr} control channel closed"));
+                        }
+                        inflight_end = end;
+                    } else if inflight_end > 0 {
+                        // Caught up to peer_head: advertise updated head so Spring `net_plugin`
+                        // transitions this connection from `peer_sync` into live broadcast mode.
+                        if matches!(
+                            ctrl_tx.try_send(OutboundControlMsg::SendHandshake(cur_info)),
+                            Err(tokio_mpsc::error::TrySendError::Closed(_))
+                        ) {
+                            break Err(anyhow!("outbound peer {peer_addr} control channel closed"));
+                        }
+                        inflight_end = 0;
+                    }
+                }
+            }
+            NetMessage::Handshake(hs) => {
+                if hs.chain_id != chain_id {
+                    break Err(anyhow!(
+                        "peer {peer_addr} re-handshake chain_id mismatch: expected {}, got {}",
+                        chain_id,
+                        hs.chain_id
+                    ));
+                }
+                if hs.fork_db_head_num > peer_head {
+                    peer_head = hs.fork_db_head_num;
+                }
+                telemetry.peer_handshake_updated(
+                    peer_addr,
+                    hs.fork_db_head_num,
+                    hs.fork_db_root_num,
+                );
                 cur_head = writer.provider.head_info().head_block_num;
                 if cur_head >= inflight_end && cur_head < peer_head {
                     let start = cur_head.saturating_add(1);
@@ -2954,7 +3514,8 @@ mod tests {
             chain_id: spec.network.chain_id,
             spec,
             allow_chain_id_override: false,
-            snapshot: snap_path.display().to_string(),
+            snapshot: Some(snap_path.display().to_string()),
+            reset_from_snapshot: false,
             snapshot_sha256: None,
             allow_insecure_http: false,
             backend: ReplayBackendKind::Mem,
@@ -2966,6 +3527,7 @@ mod tests {
             p2p_peers: Vec::new(),
             http_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
             ship_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            monitor_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
             finality_data_history: true,
             ship_retain_blocks: 64,
             snapshot_dir: Some(tmp.path().join("snapshots")),
@@ -3179,5 +3741,135 @@ mod tests {
         assert_eq!(reloaded.head_block_num, Some(458_494_130));
 
         handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn full_node_runtime_persists_and_resumes_mdbx_without_snapshot() {
+        let root = workspace_root();
+        let spec = ChainSpec::from_toml_file(root.join("specs/telos-testnet.toml"))
+            .expect("load telos-testnet spec");
+        let snap_path = root.join(
+            "crates/core/antelope-chain/tests/fixtures/telos_testnet_458494128_minimal.bin.gz",
+        );
+        let blocks_path = root.join(
+            "crates/core/antelope-chain/tests/fixtures/telos_testnet_blocks_458494129_458494130.json",
+        );
+        let raw_blocks = read_blocks_file(&blocks_path).expect("read golden blocks");
+        assert_eq!(raw_blocks.len(), 2);
+
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("mdbx-resume");
+
+        // 1. Fresh MDBX boot from snapshot, apply block #458,494,129, and stop cleanly.
+        let boot_cfg = NodeRuntimeConfig {
+            chain_id: spec.network.chain_id,
+            spec: spec.clone(),
+            allow_chain_id_override: false,
+            snapshot: Some(snap_path.display().to_string()),
+            reset_from_snapshot: false,
+            snapshot_sha256: None,
+            allow_insecure_http: false,
+            backend: ReplayBackendKind::Mdbx,
+            data_dir: data_dir.clone(),
+            redb_path: None,
+            mdbx_path: None,
+            engine: ExecutionTier::Wasmi,
+            p2p_listen: None,
+            p2p_peers: Vec::new(),
+            http_listen: None,
+            ship_listen: None,
+            monitor_listen: None,
+            finality_data_history: true,
+            ship_retain_blocks: 64,
+            snapshot_dir: None,
+            snapshot_interval_blocks: None,
+            enable_admin_snapshot_api: false,
+            io_timeout: Duration::from_secs(10),
+            max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            sync_batch_size: 16,
+            contracts_console: false,
+        };
+        let handle = NodeRuntime::start(boot_cfg.clone())
+            .await
+            .expect("initial MDBX boot");
+        assert_eq!(
+            handle.boot_mode(),
+            &BootMode::Snapshot {
+                block_num: 458_494_128
+            }
+        );
+        let out1 = handle
+            .apply_raw_block(raw_blocks[0].clone())
+            .await
+            .expect("apply block 458494129");
+        assert_eq!(out1.block_num, 458_494_129);
+        handle.wait_stopped().await.expect("first clean shutdown");
+
+        // 2. Restart on the EXACT same `data_dir` with `snapshot: None` — must resume from MDBX
+        //    + replay reversible `fork_db.dat` right back to #458,494,129, then apply #458,494,130.
+        let mut resume_cfg = boot_cfg.clone();
+        resume_cfg.snapshot = None;
+        let resumed = NodeRuntime::start(resume_cfg)
+            .await
+            .expect("resume MDBX without snapshot");
+        assert!(
+            matches!(
+                resumed.boot_mode(),
+                BootMode::Resumed {
+                    backend: "mdbx",
+                    ..
+                }
+            ),
+            "expected BootMode::Resumed, got {:?}",
+            resumed.boot_mode()
+        );
+        let resumed_head = resumed.head_state().await.expect("resumed head");
+        assert_eq!(
+            resumed_head.block_num, 458_494_129,
+            "restart must resume directly at pre-shutdown head via persisted state + fork_db"
+        );
+        assert_eq!(resumed_head.block_id, out1.block_id);
+
+        let out2 = resumed
+            .apply_raw_block(raw_blocks[1].clone())
+            .await
+            .expect("apply block 458494130 after resume");
+        assert_eq!(out2.block_num, 458_494_130);
+        resumed.wait_stopped().await.expect("second clean shutdown");
+
+        // 3. Restarting with a different `chain_id` on the same `data_dir` MUST fail fast.
+        let mut wrong_cid_cfg = boot_cfg.clone();
+        wrong_cid_cfg.chain_id = Checksum256::from_bytes([0x55; 32]);
+        wrong_cid_cfg.allow_chain_id_override = true;
+        wrong_cid_cfg.snapshot = None;
+        let err = match NodeRuntime::start(wrong_cid_cfg).await {
+            Ok(_) => panic!("mismatched chain_id must be rejected on resume"),
+            Err(e) => e,
+        };
+        assert!(
+            format!("{err:#}").contains("belongs to chain_id"),
+            "unexpected chain_id mismatch error: {err:#}"
+        );
+
+        // 4. Explicit `reset_from_snapshot: true` forces clean re-bootstrap at #458,494,128.
+        let mut reset_cfg = boot_cfg;
+        reset_cfg.reset_from_snapshot = true;
+        let reset_handle = NodeRuntime::start(reset_cfg)
+            .await
+            .expect("explicit reset_from_snapshot boot");
+        assert_eq!(
+            reset_handle.boot_mode(),
+            &BootMode::Snapshot {
+                block_num: 458_494_128
+            }
+        );
+        assert_eq!(
+            reset_handle.head_state().await.unwrap().block_num,
+            458_494_128
+        );
+        reset_handle
+            .wait_stopped()
+            .await
+            .expect("reset clean shutdown");
     }
 }

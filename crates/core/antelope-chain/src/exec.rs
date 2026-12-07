@@ -26,7 +26,7 @@ use antelope_state::backend::FinalizedBackend;
 use antelope_state::iterators::ActionIteratorCaches;
 use antelope_state::state::ChainState;
 use antelope_state::types::ChainConfig;
-use antelope_state::{BlockWriteSet, DeltaSink, StateStore, UndoSession};
+use antelope_state::{BlockWriteSet, DeltaSink, FinalizedCheckpoint, StateStore, UndoSession};
 use antelope_wasm_engine::{ApplyInvocation, ExecutionOutcome, HostContext, WasmEngine};
 use antelope_wasm_frontend::{
     FEAT_ALL, ValidationMode, WasmConfig, WasmFrontend, whitelisted_intrinsics_for_mask,
@@ -69,6 +69,46 @@ use crate::trx::{
 /// Default per-action wall-clock execution budget for deterministic block validation (30 seconds).
 const DEFAULT_VALIDATION_DEADLINE_US: u64 = 30_000_000;
 
+/// Per-block execution timing breakdown in microseconds (non-consensus profiling telemetry).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockExecutionProfile {
+    /// End-to-end block validation / production time (µs).
+    pub total_us: u64,
+    /// Block decode, `transaction_mroot`, producer sig, BLS12-381 QC, & header transition (µs).
+    pub header_qc_us: u64,
+    /// Transaction auth/signature recovery, native actions, and WASM execution (µs).
+    pub trx_exec_us: u64,
+    /// Subset of `trx_exec_us` spent directly inside the WASM VM engine (`execute`).
+    pub wasm_exec_us: u64,
+    /// Subset of `trx_exec_us` spent validating/compiling uncached WASM modules.
+    pub wasm_compile_us: u64,
+    /// TaPoS `block_summary`, `BlockState`/checkpoint staging, SHiP delta build, & `commit_block` (µs).
+    pub state_commit_us: u64,
+    /// Durable `commit_irreversible` backend flush (`MDBX`/`Redb` transaction fsync) (µs).
+    pub lib_flush_us: u64,
+    /// WASM prepared-module cache hits during this block.
+    pub wasm_cache_hits: u32,
+    /// WASM prepared-module cache misses (compilations) during this block.
+    pub wasm_cache_misses: u32,
+}
+
+/// Cumulative WASM prepared-module cache telemetry snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmCacheStats {
+    /// Number of prepared WASM modules currently resident in cache.
+    pub cached_modules: usize,
+    /// Cumulative cache hits across all contract executions.
+    pub hits: u64,
+    /// Cumulative cache misses (validate + rewrite + prepare compilations).
+    pub misses: u64,
+    /// Cumulative microseconds spent validating/compiling uncached WASM modules.
+    pub compile_us_total: u64,
+    /// Cumulative contract WASM invocations executed.
+    pub exec_calls: u64,
+    /// Cumulative microseconds spent inside WASM `execute`.
+    pub exec_us_total: u64,
+}
+
 /// Full per-block execution report returned by [`SavannaChainController::apply_block_detailed`]
 /// and [`SavannaChainController::apply_block_with_sink`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +134,8 @@ pub struct DetailedBlockOutcome {
     pub ship_deltas: ShipBlockDeltas,
     /// Raw deterministic chainbase [`BlockWriteSet`] emitted by committing this block.
     pub write_set: BlockWriteSet,
+    /// Non-consensus per-phase execution timing profile for operator monitoring/profiling.
+    pub profile: BlockExecutionProfile,
 }
 
 /// WebAssembly execution tier selected for [`SavannaChainController`].
@@ -224,6 +266,11 @@ struct PreparedCache {
     tier: ExecutionTier,
     active_wasm_cfg: WasmConfig,
     backend: EngineBackend,
+    hits: u64,
+    misses: u64,
+    compile_us_total: u64,
+    exec_calls: u64,
+    exec_us_total: u64,
 }
 
 impl PreparedCache {
@@ -233,7 +280,28 @@ impl PreparedCache {
             tier,
             active_wasm_cfg: *wasm_cfg,
             backend,
+            hits: 0,
+            misses: 0,
+            compile_us_total: 0,
+            exec_calls: 0,
+            exec_us_total: 0,
         })
+    }
+
+    fn stats(&self) -> WasmCacheStats {
+        let cached_modules = match &self.backend {
+            EngineBackend::Wasmi { modules, .. } => modules.len(),
+            EngineBackend::Wasmtime { modules, .. } => modules.len(),
+            EngineBackend::Lockstep { modules, .. } => modules.len(),
+        };
+        WasmCacheStats {
+            cached_modules,
+            hits: self.hits,
+            misses: self.misses,
+            compile_us_total: self.compile_us_total,
+            exec_calls: self.exec_calls,
+            exec_us_total: self.exec_us_total,
+        }
     }
 
     fn ensure_wasm_config(&mut self, wasm_cfg: &WasmConfig) -> Result<(), ChainError> {
@@ -287,8 +355,12 @@ impl PreparedCache {
                 modules,
             } => {
                 let prepared = match modules.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+                    std::collections::hash_map::Entry::Occupied(occ) => {
+                        self.hits = self.hits.saturating_add(1);
+                        occ.into_mut()
+                    }
                     std::collections::hash_map::Entry::Vacant(vac) => {
+                        let c_t0 = Instant::now();
                         let rewritten = frontend
                             .validate_and_rewrite(
                                 code_hash,
@@ -311,12 +383,22 @@ impl PreparedCache {
                                 ),
                             }
                         })?;
+                        self.misses = self.misses.saturating_add(1);
+                        self.compile_us_total = self
+                            .compile_us_total
+                            .saturating_add(c_t0.elapsed().as_micros() as u64);
                         vac.insert(prepared)
                     }
                 };
-                engine
+                let e_t0 = Instant::now();
+                let res = engine
                     .execute(prepared, invocation, host)
-                    .map_err(map_exec_err)
+                    .map_err(map_exec_err);
+                self.exec_calls = self.exec_calls.saturating_add(1);
+                self.exec_us_total = self
+                    .exec_us_total
+                    .saturating_add(e_t0.elapsed().as_micros() as u64);
+                res
             }
             EngineBackend::Wasmtime {
                 frontend,
@@ -324,8 +406,12 @@ impl PreparedCache {
                 modules,
             } => {
                 let prepared = match modules.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+                    std::collections::hash_map::Entry::Occupied(occ) => {
+                        self.hits = self.hits.saturating_add(1);
+                        occ.into_mut()
+                    }
                     std::collections::hash_map::Entry::Vacant(vac) => {
+                        let c_t0 = Instant::now();
                         let rewritten = frontend
                             .validate_and_rewrite(
                                 code_hash,
@@ -349,12 +435,22 @@ impl PreparedCache {
                                 ),
                             }
                         })?;
+                        self.misses = self.misses.saturating_add(1);
+                        self.compile_us_total = self
+                            .compile_us_total
+                            .saturating_add(c_t0.elapsed().as_micros() as u64);
                         vac.insert(prepared)
                     }
                 };
-                engine
+                let e_t0 = Instant::now();
+                let res = engine
                     .execute(prepared, invocation, host)
-                    .map_err(map_exec_err)
+                    .map_err(map_exec_err);
+                self.exec_calls = self.exec_calls.saturating_add(1);
+                self.exec_us_total = self
+                    .exec_us_total
+                    .saturating_add(e_t0.elapsed().as_micros() as u64);
+                res
             }
             EngineBackend::Lockstep {
                 wasmi_frontend,
@@ -363,8 +459,12 @@ impl PreparedCache {
                 modules,
             } => {
                 let (wasmi_mod, winch_mod) = match modules.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+                    std::collections::hash_map::Entry::Occupied(occ) => {
+                        self.hits = self.hits.saturating_add(1);
+                        occ.into_mut()
+                    }
                     std::collections::hash_map::Entry::Vacant(vac) => {
+                        let c_t0 = Instant::now();
                         let wasmi_rewritten = wasmi_frontend
                             .validate_and_rewrite(
                                 code_hash,
@@ -409,12 +509,22 @@ impl PreparedCache {
                                 ),
                             },
                         )?;
+                        self.misses = self.misses.saturating_add(1);
+                        self.compile_us_total = self
+                            .compile_us_total
+                            .saturating_add(c_t0.elapsed().as_micros() as u64);
                         vac.insert((wasmi_mod, winch_mod))
                     }
                 };
-                engine
+                let e_t0 = Instant::now();
+                let res = engine
                     .compare_executions(wasmi_mod, winch_mod, invocation, host)
-                    .map_err(map_exec_err)
+                    .map_err(map_exec_err);
+                self.exec_calls = self.exec_calls.saturating_add(1);
+                self.exec_us_total = self
+                    .exec_us_total
+                    .saturating_add(e_t0.elapsed().as_micros() as u64);
+                res
             }
         }
     }
@@ -531,7 +641,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     /// (`Wasmi`, `Winch`, `Cranelift`, or `Lockstep`).
     pub fn from_chain_state_with_tier(
         spec: ChainSpec,
-        state: ChainState<B>,
+        mut state: ChainState<B>,
         tier: ExecutionTier,
     ) -> Result<Self, ChainError> {
         spec.validate()?;
@@ -541,6 +651,9 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         })?;
         let bootstrap = SavannaBootstrapState::from_snapshot_v8_section_bytes(&raw_bs)?;
         let header_state = SavannaBlockHeaderState::from_bootstrap(bootstrap)?;
+        if state.committed_lib_block_num() < header_state.block_num() {
+            state.set_committed_lib_block_num(header_state.block_num());
+        }
         let valid_state = decode_snapshot_v8_valid_state(&raw_bs)?.ok_or_else(|| {
             ChainError::Spec("v8 snapshot block_state is missing Savanna valid_t section".into())
         })?;
@@ -1029,69 +1142,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         Ok(trace)
     }
 
+    /// Returns cumulative WASM prepared-module cache statistics for monitoring/profiling.
+    #[must_use]
+    pub fn wasm_cache_stats(&self) -> WasmCacheStats {
+        self.wasm_cache.stats()
+    }
+
     /// Encodes the current head `(SavannaBlockHeaderState, SavannaValidState)` into exact
     /// Spring v8 `eosio::chain::block_state` (`snapshot_block_state_data_v8`) wire bytes.
     pub fn encode_v8_block_state_bytes(&self) -> Result<Vec<u8>, ChainError> {
-        let bs = self.header_state.to_bootstrap();
-        let mut w = FcWriter::new();
-        let err = |e: antelope_primitives::CodecError| {
-            ChainError::Spec(format!("encode v8 block_state: {e}"))
-        };
-        false.fc_encode(&mut w).map_err(err)?; // no legacy bs_l
-        true.fc_encode(&mut w).map_err(err)?; // has savanna bs
-        bs.block_id.fc_encode(&mut w).map_err(err)?;
-        bs.header.fc_encode(&mut w).map_err(err)?;
-        let feats: Vec<Checksum256> = bs.activated_protocol_features.into_iter().collect();
-        Some(feats).fc_encode(&mut w).map_err(err)?;
-        bs.core.fc_encode(&mut w).map_err(err)?;
-        Some(bs.active_finalizer_policy)
-            .fc_encode(&mut w)
-            .map_err(err)?;
-        Some(bs.active_proposer_policy)
-            .fc_encode(&mut w)
-            .map_err(err)?;
-        bs.latest_proposed_proposer_policy
-            .fc_encode(&mut w)
-            .map_err(err)?;
-        bs.latest_pending_proposer_policy
-            .fc_encode(&mut w)
-            .map_err(err)?;
-        let proposed_wrapped: Vec<(u32, Option<antelope_finality::FinalizerPolicy>)> = bs
-            .proposed_finalizer_policies
-            .into_iter()
-            .map(|(bn, pol)| (bn, Some(pol)))
-            .collect();
-        proposed_wrapped.fc_encode(&mut w).map_err(err)?;
-        let pending_wrapped = bs.pending_finalizer_policy.map(|(bn, pol)| (bn, Some(pol)));
-        pending_wrapped.fc_encode(&mut w).map_err(err)?;
-        bs.latest_qc_claim_block_active_finalizer_policy
-            .fc_encode(&mut w)
-            .map_err(err)?;
-        bs.finalizer_policy_generation
-            .fc_encode(&mut w)
-            .map_err(err)?;
-        bs.last_pending_finalizer_policy_digest
-            .fc_encode(&mut w)
-            .map_err(err)?;
-        bs.last_pending_finalizer_policy_start_timestamp
-            .fc_encode(&mut w)
-            .map_err(err)?;
-        true.fc_encode(&mut w).map_err(err)?; // has valid_t
-        self.valid_state
-            .validation_tree
-            .mask
-            .fc_encode(&mut w)
-            .map_err(err)?;
-        self.valid_state
-            .validation_tree
-            .trees
-            .fc_encode(&mut w)
-            .map_err(err)?;
-        self.valid_state
-            .validation_mroots
-            .fc_encode(&mut w)
-            .map_err(err)?;
-        Ok(w.into_bytes())
+        encode_v8_block_state_for(&self.header_state, &self.valid_state)
     }
 
     /// Validates and applies one raw `fc::raw`-encoded `signed_block` through the full
@@ -1112,6 +1172,9 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         raw_signed_block: &[u8],
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<DetailedBlockOutcome, ChainError> {
+        let block_t0 = Instant::now();
+        let wasm_before = self.wasm_cache.stats();
+
         // 1. Decode wire `SignedBlock` and verify `transaction_mroot` (`controller.cpp:4289`).
         let block = SignedBlock::from_fc_bytes(raw_signed_block).map_err(|e| {
             ChainError::ValidationFailed {
@@ -1230,6 +1293,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             .saturating_add(1);
 
         // 4. Open Level 1 RAII `BlockSession` (auto-rolls back on any error!).
+        let header_qc_us = block_t0.elapsed().as_micros() as u64;
+        let trx_t0 = Instant::now();
         let mut blk = self.state.open_block_session()?;
         apply_protocol_feature_activations_checked(
             &mut blk,
@@ -1465,10 +1530,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             })?;
         let validation_mroot = next_valid.validation_tree.root();
 
-        // 10. Record TaPoS `block_summary_object` (`controller.cpp:3491`), build exact Spring
-        //     19-table SHiP deltas from chronologically ordered block diffs (`undo_index.hpp:768, 852`),
-        //     and commit block (notifying `sink`).
+        // 10. Record TaPoS `block_summary_object` (`controller.cpp:3491`), stage per-block
+        //     `BlockState` + `FinalizedCheckpoint` so finalized commits flush atomically for
+        //     instant crash-safe restarts, build exact Spring 19-table SHiP deltas from
+        //     chronologically ordered block diffs (`undo_index.hpp:768, 852`), and commit block.
+        let trx_exec_us = trx_t0.elapsed().as_micros() as u64;
+        let commit_t0 = Instant::now();
         blk.record_block_summary(block_num, *applied.block_id.as_bytes())?;
+        let bs_bytes = encode_v8_block_state_for(&applied.state, &next_valid)?;
+        blk.put_block_state_raw_staged(bs_bytes)?;
+        blk.put_checkpoint_staged(FinalizedCheckpoint {
+            block_num,
+            block_id: *applied.block_id.as_bytes(),
+        })?;
         let diffs = blk.uncommitted_table_diffs_ordered()?;
         let ship_deltas = build_ship_block_deltas_ordered(block_num, applied.block_id, &diffs)?;
         let write_set = match sink {
@@ -1477,6 +1551,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             }
             None => blk.commit_block(block_num, applied.block_id)?,
         };
+        let state_commit_us = commit_t0.elapsed().as_micros() as u64;
 
         // 11. Build exact Savanna `BlockFinalityData` (`block_state.cpp:354-390`).
         let reversible_blocks_mroot = applied.state.core().get_reversible_blocks_mroot()?;
@@ -1508,12 +1583,30 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         // 12. Persist irreversible blocks into finalized backend up to `applied.new_lib`.
         //     If `commit_irreversible` fails (e.g., disk full), pop the just-committed reversible
         //     block so `self.state` never desynchronizes from `self.header_state`.
+        let lib_t0 = Instant::now();
         if applied.new_lib > self.state.committed_lib_block_num()
             && let Err(e) = self.state.commit_irreversible(applied.new_lib)
         {
             let _ = self.state.pop_reversible_block();
             return Err(e.into());
         }
+        let lib_flush_us = lib_t0.elapsed().as_micros() as u64;
+        let wasm_after = self.wasm_cache.stats();
+        let profile = BlockExecutionProfile {
+            total_us: block_t0.elapsed().as_micros() as u64,
+            header_qc_us,
+            trx_exec_us,
+            wasm_exec_us: wasm_after
+                .exec_us_total
+                .saturating_sub(wasm_before.exec_us_total),
+            wasm_compile_us: wasm_after
+                .compile_us_total
+                .saturating_sub(wasm_before.compile_us_total),
+            state_commit_us,
+            lib_flush_us,
+            wasm_cache_hits: wasm_after.hits.saturating_sub(wasm_before.hits) as u32,
+            wasm_cache_misses: wasm_after.misses.saturating_sub(wasm_before.misses) as u32,
+        };
 
         // 13. Atomically advance controller head state and maintain reversible undo history.
         let transactions_applied = block.transactions.len() as u32;
@@ -1552,6 +1645,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             finality_data,
             ship_deltas,
             write_set,
+            profile,
         })
     }
 
@@ -1665,6 +1759,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         signer: &dyn BlockSigner,
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<ProducedBlockOutcome, ChainError> {
+        let block_t0 = Instant::now();
+        let wasm_before = self.wasm_cache.stats();
         let block_num = self
             .header_state
             .block_num()
@@ -2123,8 +2219,15 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 reason: format!("failed advancing Savanna validation tree: {e}"),
             })?;
         let validation_mroot = next_valid.validation_tree.root();
+        let commit_t0 = Instant::now();
 
         blk.record_block_summary(block_num, *applied.block_id.as_bytes())?;
+        let bs_bytes = encode_v8_block_state_for(&applied.state, &next_valid)?;
+        blk.put_block_state_raw_staged(bs_bytes)?;
+        blk.put_checkpoint_staged(FinalizedCheckpoint {
+            block_num,
+            block_id: *applied.block_id.as_bytes(),
+        })?;
         let diffs = blk.uncommitted_table_diffs_ordered()?;
         let ship_deltas = build_ship_block_deltas_ordered(block_num, applied.block_id, &diffs)?;
         let write_set = match sink {
@@ -2133,6 +2236,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             }
             None => blk.commit_block(block_num, applied.block_id)?,
         };
+        let state_commit_us = commit_t0.elapsed().as_micros() as u64;
 
         let claim_bn = applied.state.latest_qc_claim().block_num;
         let reversible_blocks_mroot = applied.state.core().get_reversible_blocks_mroot()?;
@@ -2161,12 +2265,34 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 .generation,
         };
 
+        let lib_t0 = Instant::now();
         if applied.new_lib > self.state.committed_lib_block_num()
             && let Err(e) = self.state.commit_irreversible(applied.new_lib)
         {
             let _ = self.state.pop_reversible_block();
             return Err(e.into());
         }
+        let lib_flush_us = lib_t0.elapsed().as_micros() as u64;
+        let total_us = block_t0.elapsed().as_micros() as u64;
+        let wasm_after = self.wasm_cache.stats();
+        let wasm_exec_us = wasm_after
+            .exec_us_total
+            .saturating_sub(wasm_before.exec_us_total);
+        let wasm_compile_us = wasm_after
+            .compile_us_total
+            .saturating_sub(wasm_before.compile_us_total);
+        let trx_exec_us = total_us.saturating_sub(state_commit_us.saturating_add(lib_flush_us));
+        let profile = BlockExecutionProfile {
+            total_us,
+            header_qc_us: 0,
+            trx_exec_us,
+            wasm_exec_us,
+            wasm_compile_us,
+            state_commit_us,
+            lib_flush_us,
+            wasm_cache_hits: wasm_after.hits.saturating_sub(wasm_before.hits) as u32,
+            wasm_cache_misses: wasm_after.misses.saturating_sub(wasm_before.misses) as u32,
+        };
 
         let transactions_applied = signed_block.transactions.len() as u32;
         let reversible_depth = self.state.reversible_block_count() as u32;
@@ -2207,6 +2333,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 finality_data,
                 ship_deltas,
                 write_set,
+                profile,
             },
             included_trx_ids,
             rejected_transactions,
@@ -2280,6 +2407,74 @@ fn reject_wallet_block_signatures(block_num: u32, block: &SignedBlock) -> Result
         }
     }
     Ok(())
+}
+
+/// Encodes `(SavannaBlockHeaderState, SavannaValidState)` into exact Spring v8
+/// `eosio::chain::block_state` (`snapshot_block_state_data_v8`) wire bytes.
+fn encode_v8_block_state_for(
+    header_state: &SavannaBlockHeaderState,
+    valid_state: &SavannaValidState,
+) -> Result<Vec<u8>, ChainError> {
+    let bs = header_state.to_bootstrap();
+    let mut w = FcWriter::new();
+    let err = |e: antelope_primitives::CodecError| {
+        ChainError::Spec(format!("encode v8 block_state: {e}"))
+    };
+    false.fc_encode(&mut w).map_err(err)?; // no legacy bs_l
+    true.fc_encode(&mut w).map_err(err)?; // has savanna bs
+    bs.block_id.fc_encode(&mut w).map_err(err)?;
+    bs.header.fc_encode(&mut w).map_err(err)?;
+    let feats: Vec<Checksum256> = bs.activated_protocol_features.into_iter().collect();
+    Some(feats).fc_encode(&mut w).map_err(err)?;
+    bs.core.fc_encode(&mut w).map_err(err)?;
+    Some(bs.active_finalizer_policy)
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    Some(bs.active_proposer_policy)
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    bs.latest_proposed_proposer_policy
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    bs.latest_pending_proposer_policy
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    let proposed_wrapped: Vec<(u32, Option<antelope_finality::FinalizerPolicy>)> = bs
+        .proposed_finalizer_policies
+        .into_iter()
+        .map(|(bn, pol)| (bn, Some(pol)))
+        .collect();
+    proposed_wrapped.fc_encode(&mut w).map_err(err)?;
+    let pending_wrapped = bs.pending_finalizer_policy.map(|(bn, pol)| (bn, Some(pol)));
+    pending_wrapped.fc_encode(&mut w).map_err(err)?;
+    bs.latest_qc_claim_block_active_finalizer_policy
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    bs.finalizer_policy_generation
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    bs.last_pending_finalizer_policy_digest
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    bs.last_pending_finalizer_policy_start_timestamp
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    true.fc_encode(&mut w).map_err(err)?; // has valid_t
+    valid_state
+        .validation_tree
+        .mask
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    valid_state
+        .validation_tree
+        .trees
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    valid_state
+        .validation_mroots
+        .fc_encode(&mut w)
+        .map_err(err)?;
+    Ok(w.into_bytes())
 }
 
 impl<B: FinalizedBackend + Send> ChainController for SavannaChainController<B> {
@@ -2856,8 +3051,10 @@ fn execute_action_tree<B: FinalizedBackend>(
     // Exact Spring `apply_context::exec` FIFO notification loop (`apply_context.cpp:208-213`).
     let mut idx = 0usize;
     while idx < notified_queue.len() {
+        let action_t0 = Instant::now();
         let (cur_receiver, cur_ordinal, cur_creator, cur_sender) = notified_queue[idx];
         idx += 1;
+        let mut executed_wasm = false;
 
         let receiver_meta = state
             .get_account_metadata(cur_receiver.as_u64())?
@@ -2940,6 +3137,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 reason: format!("receiver account {cur_receiver} metadata missing"),
             })?;
         if !skip_wasm && receiver_meta_post_native.code_hash != [0u8; 32] {
+            executed_wasm = true;
             let code_hash = Checksum256::from_bytes(receiver_meta_post_native.code_hash);
             let code_row = state
                 .get_code(
@@ -3145,6 +3343,8 @@ fn execute_action_tree<B: FinalizedBackend>(
             block_time: env.pending_slot,
             account_ram_deltas: action_ram_deltas,
             return_value,
+            elapsed_us: action_t0.elapsed().as_micros() as u64,
+            executed_wasm,
         };
         receipt_digests.push(trace.digest_savanna()?);
         action_traces.push(trace);
