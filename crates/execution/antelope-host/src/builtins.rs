@@ -444,6 +444,8 @@ fn wire_key_type_index(sig: &WireSignature) -> u32 {
         WireSignature::WebAuthn(_) => 2,
         WireSignature::Em(_) => 3,
         WireSignature::Ed(_) => 4,
+        WireSignature::MlDsa { .. } => 5,
+        WireSignature::Lms { .. } => 6,
     }
 }
 
@@ -454,6 +456,8 @@ fn wire_pubkey_type_index(pk: &WirePublicKey) -> u32 {
         WirePublicKey::WebAuthn(_) => 2,
         WirePublicKey::Em(_) => 3,
         WirePublicKey::Ed(_) => 4,
+        WirePublicKey::MlDsa(_) => 5,
+        WirePublicKey::Lms(_) => 6,
     }
 }
 

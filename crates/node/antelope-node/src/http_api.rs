@@ -3612,6 +3612,12 @@ pub fn format_wire_public_key(key: &WirePublicKey) -> Result<String, ApiError> {
         }
         WirePublicKey::Em(bytes) => Ok(format!("PUB_EM_{}", hex::encode(bytes))),
         WirePublicKey::Ed(bytes) => Ok(format!("PUB_ED_{}", hex::encode(bytes))),
+        WirePublicKey::MlDsa(bytes) => {
+            Ok(antelope_crypto::MlDsaPublicKey::from_bytes(**bytes).to_pub_string())
+        }
+        WirePublicKey::Lms(bytes) => antelope_crypto::LmsPublicKey::from_bytes(bytes)
+            .map(|pk| pk.to_pub_string())
+            .map_err(|e| ApiError::Internal(format!("format PUB_LMS key failed: {e}"))),
     }
 }
 
@@ -3671,6 +3677,12 @@ pub fn format_wire_signature(sig: &WireSignature) -> Result<String, ApiError> {
         }
         WireSignature::Em(bytes) => Ok(format!("SIG_EM_{}", hex::encode(bytes))),
         WireSignature::Ed(bytes) => Ok(format!("SIG_ED_{}", hex::encode(bytes))),
+        WireSignature::MlDsa { sig, .. } => {
+            Ok(antelope_crypto::MlDsaSignature::from_bytes(**sig).to_sig_string())
+        }
+        WireSignature::Lms { sig, .. } => antelope_crypto::LmsSignature::from_bytes(sig)
+            .map(|s| s.to_sig_string())
+            .map_err(|e| ApiError::Internal(format!("format SIG_LMS signature failed: {e}"))),
     }
 }
 

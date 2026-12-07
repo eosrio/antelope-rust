@@ -77,7 +77,10 @@ pub fn try_wire_pubkey_to_state(pk: &WirePublicKey) -> Option<StatePublicKey> {
                 rpid,
             })
         }
-        WirePublicKey::Em(_) | WirePublicKey::Ed(_) => None,
+        WirePublicKey::Em(_)
+        | WirePublicKey::Ed(_)
+        | WirePublicKey::MlDsa(_)
+        | WirePublicKey::Lms(_) => None,
     }
 }
 

@@ -1005,7 +1005,11 @@ pub fn validate_authority_key_types_for_spec(
             }
             // Match Alcor `authorization_manager.cpp:147-156`: curve-point validation
             // during authority storage applies only to `EM`, not `ED` (or `K1`).
-            WirePublicKey::Ed(_) | WirePublicKey::K1(_) | WirePublicKey::R1(_) => {}
+            WirePublicKey::Ed(_)
+            | WirePublicKey::K1(_)
+            | WirePublicKey::R1(_)
+            | WirePublicKey::MlDsa(_)
+            | WirePublicKey::Lms(_) => {}
         }
     }
     Ok(())
@@ -1068,6 +1072,8 @@ fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, CodecError> {
         PublicKey::Bls(_) => Err(CodecError::InvalidValue {
             reason: "BLS public key is not valid in transaction wire authorities",
         }),
+        PublicKey::MlDsa(pk) => Ok(WirePublicKey::MlDsa(Box::new(*pk.as_bytes()))),
+        PublicKey::Lms(pk) => Ok(WirePublicKey::Lms(Box::new(pk.to_bytes()))),
     }
 }
 

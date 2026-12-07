@@ -1098,6 +1098,13 @@ impl SavannaBlockHeaderState {
                 BlockExtension::QuorumCertificate(boxed) => {
                     qc_ext = Some(*boxed);
                 }
+                BlockExtension::PqQuorumCertificate(_) => {
+                    return Err(FinalityError::InvalidExtension {
+                        block_num,
+                        reason: "PQ quorum certificate extension requires PQ_SAVANNA_FINALITY activation"
+                            .to_owned(),
+                    });
+                }
             }
         }
 
