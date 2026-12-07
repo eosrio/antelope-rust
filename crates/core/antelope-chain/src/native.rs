@@ -4,7 +4,7 @@
 //! and `act.account == eosio` **before** any deployed `eosio` system-contract WASM runs
 //! (with `setcode` skipping WASM unless `FORWARD_SETCODE` is activated).
 
-use antelope_crypto::{sha256, validate_em_public_key};
+use antelope_crypto::{LmsPublicKey, sha256, validate_em_public_key};
 use antelope_primitives::{
     Action, ChainSpec, Checksum256, CodecError, FcDecode, FcReader, Name, PermissionLevel,
     WirePublicKey,
@@ -222,6 +222,7 @@ fn validate_authority_keys_policy(
         return validate_authority_key_types_for_spec(auth, chain_spec, block_num);
     }
     let allow_em_ed = features.has_custom_feature("em_ed_keys");
+    let allow_pq = features.is_pq_signatures_enabled();
     for kw in &auth.keys {
         match &kw.key {
             WirePublicKey::Em(bytes) => {
@@ -241,6 +242,26 @@ fn validate_authority_keys_policy(
                     block_num,
                     reason: "ED key type is not enabled".into(),
                 });
+            }
+            WirePublicKey::MlDsa(_) if !allow_pq => {
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: "MLDSA key type is not enabled".into(),
+                });
+            }
+            WirePublicKey::Lms(bytes) => {
+                if !allow_pq {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: "LMS key type is not enabled".into(),
+                    });
+                }
+                LmsPublicKey::from_slice(bytes.as_slice()).map_err(|e| {
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("invalid LMS public key: {e}"),
+                    }
+                })?;
             }
             // Match Alcor `authorization_manager.cpp:147-156`: curve-point validation
             // during authority storage applies only to `EM`, not `ED`.
@@ -270,7 +291,7 @@ fn dispatch_native_action_inner<B: FinalizedBackend>(
             ram_deltas: deltas,
         })
     } else if action_name == well_known_name("setcode") {
-        let deltas = apply_setcode(ctx, act)?;
+        let deltas = apply_setcode(ctx, spec, act)?;
         let forward = ctx.features.is_activated(ProtocolFeature::ForwardSetcode);
         Ok(NativeDispatchOutcome {
             handled: true,
@@ -430,6 +451,7 @@ fn apply_newaccount<B: FinalizedBackend>(
 
 fn apply_setcode<B: FinalizedBackend>(
     ctx: &mut NativeActionCtx<'_, B>,
+    spec: Option<&ChainSpec>,
     act: &Action,
 ) -> Result<Vec<(Name, i64)>, ChainError> {
     let mut r = FcReader::new(&act.data);
@@ -439,7 +461,16 @@ fn apply_setcode<B: FinalizedBackend>(
     let code = Vec::<u8>::fc_decode(&mut r).map_err(|e| decode_err(ctx.block_num, "setcode", e))?;
 
     require_actor_auth(act, account, ctx.block_num)?;
-    if vmtype != 0 || vmversion != 0 {
+    let allow_modern_profile = ctx.features.is_pq_signatures_enabled()
+        || spec.is_some_and(|s| {
+            s.extensions
+                .custom_intrinsics
+                .iter()
+                .any(|n| n == "mldsa_verify" || n == "lms_verify")
+        });
+    let valid_profile =
+        (vmtype == 0 && vmversion == 0) || (allow_modern_profile && vmtype == 0 && vmversion == 1);
+    if !valid_profile {
         return Err(ChainError::ValidationFailed {
             block_num: ctx.block_num,
             reason: format!("invalid vmtype={vmtype}/vmversion={vmversion} in setcode"),

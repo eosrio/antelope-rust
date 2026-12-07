@@ -11,18 +11,24 @@
 //!   when `weak_sum > max_weak_sum_before_weak_final` (`W - T`), never prematurely freezing
 //!   aggregation at `weak_sum == W - T`.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use antelope_crypto::bls::{
     PreparedBlsMessage, bls_verify_prepared_message, bls_verify_qc_sig_refs,
 };
 use antelope_crypto::{
-    BlsPublicKey, BlsSignature, bls_aggregate_signatures, savanna_weak_digest, sha256,
+    BlsPublicKey, BlsSignature, HssSecretState, LmsSecretState, MlDsaSecretKey,
+    bls_aggregate_signatures, bls_sign, bls_verify, lms_verify_bytes, mldsa_verify_bytes,
+    savanna_weak_digest, sha256,
 };
-use antelope_primitives::{Checksum256, DynamicBitset, FcEncode, Qc, QcSig, WireBlsSignature};
+use antelope_primitives::{
+    Checksum256, DynamicBitset, FcEncode, PqQc, PqQcPolicySig, PqQcSignatureEntry,
+    PqQcVoteSignature, Qc, QcSig, WIRE_PQ_KEY_HINT_LEN, WireBlsSignature, WireFinalizerPublicKey,
+};
 
 use crate::engine::FinalityError;
-use crate::quorum::{FinalizerPolicy, QuorumError};
+use crate::quorum::{FinalizerPolicy, PqFinalizerPolicy, QuorumError};
 use crate::voting::VoteMessage;
 
 /// Active (and optional pending) finalizer policies resolved for a QC's target block height.
@@ -1125,6 +1131,1029 @@ impl AggregatingQc {
             (Some(loc), None) => Ok(Some(proof_for_local(loc)?)),
             (None, None) => Ok(None),
         }
+    }
+}
+
+// =============================================================================
+// Post-Quantum Savanna Quorum Certificates (`PqQc`, BLS->PQ & PQ->PQ Hot-Swap)
+// =============================================================================
+
+/// Active (and optional pending) tagged [`PqFinalizerPolicy`] set resolved for a [`PqQc`]'s
+/// target block height.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPqFinalizerPolicies {
+    /// Strong finality digest committed by the target block (`strong_digest`).
+    pub finality_digest: Checksum256,
+    /// Active finalizer policy at the target block (`BLS12-381`, `ML-DSA-87`, or `LMS/HSS`).
+    pub active_policy: Arc<PqFinalizerPolicy>,
+    /// Pending finalizer policy during a BLS->PQ or PQ->PQ hot-swap transition, if any.
+    pub pending_policy: Option<Arc<PqFinalizerPolicy>>,
+}
+
+/// Signed Savanna finalizer vote carrying a tagged BLS12-381, ML-DSA-87, or LMS/HSS signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqVoteMessage {
+    /// Canonical ID of the voted block.
+    pub block_id: Checksum256,
+    /// `true` for a strong vote (`strong_digest`), `false` for a weak vote (`strong_digest || b"WEAK"`).
+    pub strong: bool,
+    /// `SHA-256(finalizer_public_key_bytes)` identifying the signing finalizer.
+    pub key_hint: [u8; WIRE_PQ_KEY_HINT_LEN],
+    /// Tagged vote signature payload.
+    pub signature: PqQcVoteSignature,
+}
+
+fn vote_digest_bytes(strong_digest: &Checksum256, strong: bool) -> ([u8; 36], usize) {
+    if strong {
+        let mut buf = [0u8; 36];
+        buf[..32].copy_from_slice(strong_digest.as_bytes());
+        (buf, 32)
+    } else {
+        (savanna_weak_digest(strong_digest), 36)
+    }
+}
+
+/// Signs a Savanna strong or weak vote digest using a BLS12-381 finalizer secret key.
+pub fn pq_sign_vote_bls(
+    secret_key: &[u8; 32],
+    strong_digest: &Checksum256,
+    strong: bool,
+) -> Result<PqQcVoteSignature, FinalityError> {
+    let (buf, len) = vote_digest_bytes(strong_digest, strong);
+    let sig = bls_sign(secret_key, &buf[..len])
+        .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
+    Ok(PqQcVoteSignature::Bls(WireBlsSignature::from(sig)))
+}
+
+/// Signs a Savanna strong or weak vote digest using a FIPS 204 ML-DSA-87 finalizer secret key.
+pub fn pq_sign_vote_mldsa(
+    secret_key: &MlDsaSecretKey,
+    strong_digest: &Checksum256,
+    strong: bool,
+) -> Result<PqQcVoteSignature, FinalityError> {
+    let (buf, len) = vote_digest_bytes(strong_digest, strong);
+    let sig = secret_key
+        .sign(&buf[..len])
+        .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
+    Ok(PqQcVoteSignature::MlDsa87(Box::new(*sig.as_bytes())))
+}
+
+/// Signs a Savanna strong or weak vote digest using a stateful RFC 8554 LMS secret state.
+///
+/// Callers MUST persist the monotonic leaf advance via `PqSafetyStore::persist_pq_before_vote`
+/// strictly BEFORE calling this function (`SB-04`).
+pub fn pq_sign_vote_lms(
+    secret_state: &mut LmsSecretState,
+    strong_digest: &Checksum256,
+    strong: bool,
+) -> Result<PqQcVoteSignature, FinalityError> {
+    let (buf, len) = vote_digest_bytes(strong_digest, strong);
+    let sig = secret_state
+        .sign_next(&buf[..len])
+        .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
+    Ok(PqQcVoteSignature::LmsHss(sig.to_bytes()))
+}
+
+/// Signs a Savanna strong or weak vote digest using a stateful 2-level RFC 8554 HSS secret state.
+pub fn pq_sign_vote_hss(
+    secret_state: &mut HssSecretState,
+    strong_digest: &Checksum256,
+    strong: bool,
+) -> Result<PqQcVoteSignature, FinalityError> {
+    let (buf, len) = vote_digest_bytes(strong_digest, strong);
+    let sig = secret_state
+        .sign_next(&buf[..len])
+        .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
+    Ok(PqQcVoteSignature::LmsHss(sig.to_bytes()))
+}
+
+fn verify_single_pq_vote_signature(
+    public_key: &WireFinalizerPublicKey,
+    strong_digest: &Checksum256,
+    strong: bool,
+    signature: &PqQcVoteSignature,
+) -> bool {
+    let (buf, len) = vote_digest_bytes(strong_digest, strong);
+    let msg = &buf[..len];
+    match (public_key, signature) {
+        (WireFinalizerPublicKey::Bls(pk), PqQcVoteSignature::Bls(sig)) => {
+            bls_verify(&BlsPublicKey(*pk), msg, &BlsSignature::from(*sig)).unwrap_or(false)
+        }
+        (WireFinalizerPublicKey::MlDsa87(pk), PqQcVoteSignature::MlDsa87(sig)) => {
+            mldsa_verify_bytes(pk.as_slice(), msg, sig.as_slice()).unwrap_or(false)
+        }
+        (WireFinalizerPublicKey::LmsHss(pk), PqQcVoteSignature::LmsHss(sig)) => {
+            lms_verify_bytes(pk.as_slice(), msg, sig.as_slice()).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// Validates bitset presence, exact bitset length, mutual exclusivity between strong and weak
+/// votes, and signature-mode consistency for one [`PqQcPolicySig`] (`SB-01`).
+pub fn verify_pq_qc_sig_format(
+    block_num: u32,
+    sig: &PqQcPolicySig,
+    policy: &PqFinalizerPolicy,
+) -> Result<(), FinalityError> {
+    let num_finalizers = policy.finalizers.len();
+
+    if sig.strong_votes.is_none() && sig.weak_votes.is_none() {
+        return Err(FinalityError::InvalidQc {
+            block_num,
+            reason: format!(
+                "neither strong_votes nor weak_votes present for PQ policy generation {}",
+                policy.generation
+            ),
+        });
+    }
+
+    if let Some(strong) = &sig.strong_votes
+        && strong.len() != num_finalizers
+    {
+        return Err(FinalityError::InvalidQc {
+            block_num,
+            reason: format!(
+                "strong_votes bitset length {} does not match PQ policy finalizer count {num_finalizers}",
+                strong.len()
+            ),
+        });
+    }
+
+    if let Some(weak) = &sig.weak_votes
+        && weak.len() != num_finalizers
+    {
+        return Err(FinalityError::InvalidQc {
+            block_num,
+            reason: format!(
+                "weak_votes bitset length {} does not match PQ policy finalizer count {num_finalizers}",
+                weak.len()
+            ),
+        });
+    }
+
+    let mut voter_count: usize = 0;
+    for i in 0..num_finalizers {
+        let is_strong = sig
+            .strong_votes
+            .as_ref()
+            .is_some_and(|bs| bs.get(i) == Some(true));
+        let is_weak = sig
+            .weak_votes
+            .as_ref()
+            .is_some_and(|bs| bs.get(i) == Some(true));
+        if is_strong && is_weak {
+            return Err(FinalityError::InvalidQc {
+                block_num,
+                reason: format!("finalizer bit index {i} voted both strong and weak"),
+            });
+        }
+        if is_strong || is_weak {
+            voter_count += 1;
+        }
+    }
+
+    if sig.bls_aggregate_sig.is_some() {
+        if !policy.is_pure_bls() {
+            return Err(FinalityError::InvalidQc {
+                block_num,
+                reason: "bls_aggregate_sig is only valid for pure BLS12-381 finalizer policies"
+                    .into(),
+            });
+        }
+        if !sig.signature_indices.is_empty() {
+            return Err(FinalityError::InvalidQc {
+                block_num,
+                reason: "PqQcPolicySig cannot mix bls_aggregate_sig with PQ signature_indices"
+                    .into(),
+            });
+        }
+    } else if sig.signature_indices.len() != voter_count {
+        return Err(FinalityError::InvalidQc {
+            block_num,
+            reason: format!(
+                "PQ policy signature_indices count {} does not match voter count {voter_count}",
+                sig.signature_indices.len()
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+/// Validates that voted finalizer weights meet `policy.threshold` using checked 64-bit
+/// accumulation (`SB-02`).
+pub fn verify_pq_qc_sig_weights(
+    block_num: u32,
+    sig: &PqQcPolicySig,
+    policy: &PqFinalizerPolicy,
+) -> Result<(), FinalityError> {
+    let sum_votes = |bitset: &DynamicBitset| -> Result<u64, FinalityError> {
+        let mut sum: u64 = 0;
+        for (idx, fin) in policy.finalizers.iter().enumerate() {
+            if bitset.get(idx) == Some(true) {
+                sum = sum
+                    .checked_add(fin.weight)
+                    .ok_or(QuorumError::WeightOverflow)?;
+            }
+        }
+        Ok(sum)
+    };
+
+    let strong_weight = match &sig.strong_votes {
+        Some(bs) => sum_votes(bs)?,
+        None => 0,
+    };
+    let weak_weight = match &sig.weak_votes {
+        Some(bs) => sum_votes(bs)?,
+        None => 0,
+    };
+
+    if sig.is_strong() {
+        if strong_weight < policy.threshold {
+            return Err(FinalityError::InvalidQc {
+                block_num,
+                reason: format!(
+                    "PQ strong quorum not met: strong_weight={strong_weight} < threshold={}",
+                    policy.threshold
+                ),
+            });
+        }
+    } else {
+        let combined = strong_weight
+            .checked_add(weak_weight)
+            .ok_or(QuorumError::WeightOverflow)?;
+        if combined < policy.threshold {
+            return Err(FinalityError::InvalidQc {
+                block_num,
+                reason: format!(
+                    "PQ weak quorum not met: strong_weight={strong_weight} + weak_weight={weak_weight} < threshold={}",
+                    policy.threshold
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn pq_vote_same_at(
+    active_sig: &PqQcPolicySig,
+    pending_sig: &PqQcPolicySig,
+    active_idx: usize,
+    pending_idx: usize,
+) -> bool {
+    let active_strong = active_sig
+        .strong_votes
+        .as_ref()
+        .is_some_and(|bs| bs.get(active_idx) == Some(true));
+    let pending_strong = pending_sig
+        .strong_votes
+        .as_ref()
+        .is_some_and(|bs| bs.get(pending_idx) == Some(true));
+
+    let active_weak = active_sig
+        .weak_votes
+        .as_ref()
+        .is_some_and(|bs| bs.get(active_idx) == Some(true));
+    let pending_weak = pending_sig
+        .weak_votes
+        .as_ref()
+        .is_some_and(|bs| bs.get(pending_idx) == Some(true));
+
+    active_strong == pending_strong && active_weak == pending_weak
+}
+
+/// Verifies every finalizer present in both active and pending [`PqFinalizerPolicy`] instances
+/// cast the exact same vote (strong, weak, or abstain) in both legs (`SB-01`).
+pub fn verify_pq_dual_finalizers_votes(
+    block_num: u32,
+    active_policy: &PqFinalizerPolicy,
+    pending_policy: &PqFinalizerPolicy,
+    active_sig: &PqQcPolicySig,
+    pending_sig: &PqQcPolicySig,
+) -> Result<(), FinalityError> {
+    for (active_idx, active_fin) in active_policy.finalizers.iter().enumerate() {
+        let active_hint = active_fin.key_hint();
+        for (pending_idx, pending_fin) in pending_policy.finalizers.iter().enumerate() {
+            if active_fin.public_key == pending_fin.public_key
+                || active_hint == pending_fin.key_hint()
+            {
+                if !pq_vote_same_at(active_sig, pending_sig, active_idx, pending_idx) {
+                    return Err(FinalityError::DualPolicyMismatch { block_num });
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Performs all structural, weight, and dual-finalizer checks on a [`PqQc`] in strict
+/// **`SB-01`** order:
+/// 1. Wire table invariants (`PqQc::validate_structure`),
+/// 2. Active policy validation + format + checked `u64` weights,
+/// 3. Pending policy validation + format + checked `u64` weights (STRICTLY BEFORE dual checks),
+/// 4. Dual-finalizer vote consistency across policies.
+pub fn verify_pq_qc_basic(
+    qc: &PqQc,
+    active_policy: &PqFinalizerPolicy,
+    pending_policy: Option<&PqFinalizerPolicy>,
+) -> Result<(), FinalityError> {
+    qc.validate_structure()
+        .map_err(|e| FinalityError::InvalidQc {
+            block_num: qc.block_num,
+            reason: e.to_string(),
+        })?;
+    active_policy.validate()?;
+
+    verify_pq_qc_sig_format(qc.block_num, &qc.active_policy_sig, active_policy)?;
+    verify_pq_qc_sig_weights(qc.block_num, &qc.active_policy_sig, active_policy)?;
+
+    match (&qc.pending_policy_sig, pending_policy) {
+        (Some(pending_sig), Some(pending_pol)) => {
+            pending_pol.validate()?;
+            // SB-01: MUST validate pending policy format & weights BEFORE dual-voter comparison!
+            verify_pq_qc_sig_format(qc.block_num, pending_sig, pending_pol)?;
+            verify_pq_qc_sig_weights(qc.block_num, pending_sig, pending_pol)?;
+            verify_pq_dual_finalizers_votes(
+                qc.block_num,
+                active_policy,
+                pending_pol,
+                &qc.active_policy_sig,
+                pending_sig,
+            )?;
+        }
+        (Some(_), None) => {
+            return Err(FinalityError::InvalidQc {
+                block_num: qc.block_num,
+                reason: "PQ QC contains pending policy signature for nonexistent pending policy"
+                    .into(),
+            });
+        }
+        (None, Some(_)) => {
+            return Err(FinalityError::InvalidQc {
+                block_num: qc.block_num,
+                reason: "PQ QC missing pending policy signature for active pending policy".into(),
+            });
+        }
+        (None, None) => {}
+    }
+
+    Ok(())
+}
+
+fn verify_pq_policy_leg_crypto(
+    block_num: u32,
+    policy_sig: &PqQcPolicySig,
+    policy: &PqFinalizerPolicy,
+    signatures: &[PqQcSignatureEntry],
+    finality_digest: &Checksum256,
+    verified_entries: &mut [Option<bool>],
+) -> Result<(), FinalityError> {
+    if let Some(bls_agg_sig) = policy_sig.bls_aggregate_sig {
+        let mut strong_keys: Vec<BlsPublicKey> = Vec::new();
+        let mut weak_keys: Vec<BlsPublicKey> = Vec::new();
+        for (idx, fin) in policy.finalizers.iter().enumerate() {
+            let pk = fin
+                .as_bls_public_key()
+                .ok_or(FinalityError::InvalidQcSignature { block_num })?;
+            if policy_sig
+                .strong_votes
+                .as_ref()
+                .is_some_and(|bs| bs.get(idx) == Some(true))
+            {
+                strong_keys.push(pk);
+            } else if policy_sig
+                .weak_votes
+                .as_ref()
+                .is_some_and(|bs| bs.get(idx) == Some(true))
+            {
+                weak_keys.push(pk);
+            }
+        }
+        let strong_refs: Vec<&BlsPublicKey> = strong_keys.iter().collect();
+        let weak_refs: Vec<&BlsPublicKey> = weak_keys.iter().collect();
+        let bls_sig = BlsSignature::from(bls_agg_sig);
+        let ok = bls_verify_qc_sig_refs(&strong_refs, finality_digest, &weak_refs, &bls_sig)
+            .map_err(|_| FinalityError::InvalidQcSignature { block_num })?;
+        if !ok {
+            return Err(FinalityError::InvalidQcSignature { block_num });
+        }
+        return Ok(());
+    }
+
+    // Build expected voter map (`key_hint -> (voted_strong, &WireFinalizerPublicKey)`).
+    let mut expected_voters: BTreeMap<[u8; WIRE_PQ_KEY_HINT_LEN], (bool, &WireFinalizerPublicKey)> =
+        BTreeMap::new();
+    for (idx, fin) in policy.finalizers.iter().enumerate() {
+        let is_strong = policy_sig
+            .strong_votes
+            .as_ref()
+            .is_some_and(|bs| bs.get(idx) == Some(true));
+        let is_weak = policy_sig
+            .weak_votes
+            .as_ref()
+            .is_some_and(|bs| bs.get(idx) == Some(true));
+        if is_strong {
+            expected_voters.insert(fin.key_hint(), (true, &fin.public_key));
+        } else if is_weak {
+            expected_voters.insert(fin.key_hint(), (false, &fin.public_key));
+        }
+    }
+
+    for &sig_idx in &policy_sig.signature_indices {
+        let pos = usize::from(sig_idx);
+        let entry = signatures
+            .get(pos)
+            .ok_or_else(|| FinalityError::InvalidQc {
+                block_num,
+                reason: format!("signature index {sig_idx} out of bounds"),
+            })?;
+        let (voted_strong, pk) =
+            expected_voters
+                .remove(&entry.key_hint)
+                .ok_or_else(|| FinalityError::InvalidQc {
+                    block_num,
+                    reason: format!(
+                        "signature table entry {sig_idx} does not correspond to a voted finalizer"
+                    ),
+                })?;
+
+        if let Some(prev_strong) = verified_entries[pos] {
+            if prev_strong != voted_strong {
+                return Err(FinalityError::DualPolicyMismatch { block_num });
+            }
+            // Shared dual-policy voter already cryptographically verified!
+            continue;
+        }
+
+        if !verify_single_pq_vote_signature(pk, finality_digest, voted_strong, &entry.signature) {
+            return Err(FinalityError::InvalidQcSignature { block_num });
+        }
+        verified_entries[pos] = Some(voted_strong);
+    }
+
+    if !expected_voters.is_empty() {
+        return Err(FinalityError::InvalidQc {
+            block_num,
+            reason: format!(
+                "{} voted finalizer(s) missing signatures in PqQc",
+                expected_voters.len()
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+/// Runs complete Savanna post-quantum / dual-policy [`PqQc`] verification:
+/// - `SB-01` pending-policy format & weight validation strictly BEFORE dual-voter comparison,
+/// - `SB-02` checked 64-bit weight sums,
+/// - Shared dual-policy voter deduplication (`PqQcSignatureEntry`),
+/// - Full cryptographic verification of every BLS12-381 aggregate leg, ML-DSA-87 vote, and
+///   stateful LMS/HSS vote.
+pub fn verify_pq_qc(
+    qc: &PqQc,
+    active_policy: &PqFinalizerPolicy,
+    pending_policy: Option<&PqFinalizerPolicy>,
+    finality_digest: &Checksum256,
+) -> Result<(), FinalityError> {
+    verify_pq_qc_basic(qc, active_policy, pending_policy)?;
+
+    let mut verified_entries: Vec<Option<bool>> = vec![None; qc.signatures.len()];
+    verify_pq_policy_leg_crypto(
+        qc.block_num,
+        &qc.active_policy_sig,
+        active_policy,
+        &qc.signatures,
+        finality_digest,
+        &mut verified_entries,
+    )?;
+
+    if let (Some(pending_sig), Some(pending_pol)) = (&qc.pending_policy_sig, pending_policy) {
+        verify_pq_policy_leg_crypto(
+            qc.block_num,
+            pending_sig,
+            pending_pol,
+            &qc.signatures,
+            finality_digest,
+            &mut verified_entries,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Convenience wrapper verifying a [`PqQc`] against [`ResolvedPqFinalizerPolicies`].
+pub fn verify_pq_qc_resolved(
+    qc: &PqQc,
+    policies: &ResolvedPqFinalizerPolicies,
+) -> Result<(), FinalityError> {
+    verify_pq_qc(
+        qc,
+        &policies.active_policy,
+        policies.pending_policy.as_deref(),
+        &policies.finality_digest,
+    )
+}
+
+/// Per-policy vote aggregator for [`PqFinalizerPolicy`] supporting BLS12-381, ML-DSA-87, and
+/// LMS/HSS finalizers under the exact **`SB-02`** checked `u64` weight & strict `weak_sum > W - T`
+/// state machine.
+#[derive(Debug, Clone)]
+pub struct PqQcPolicyAggregator {
+    policy: Arc<PqFinalizerPolicy>,
+    quorum: u64,
+    max_weak_sum_before_weak_final: u64,
+    state: QcAggregatorState,
+    strong_sum: u64,
+    weak_sum: u64,
+    strong_bits: DynamicBitset,
+    weak_bits: DynamicBitset,
+    strong_sigs: BTreeMap<usize, PqQcVoteSignature>,
+    weak_sigs: BTreeMap<usize, PqQcVoteSignature>,
+}
+
+impl PqQcPolicyAggregator {
+    /// Initializes a per-policy PQ vote aggregator after validating `policy`.
+    pub fn new(policy: Arc<PqFinalizerPolicy>) -> Result<Self, QuorumError> {
+        let thresholds = policy.validate()?;
+        let num_finalizers = policy.finalizers.len();
+        Ok(Self {
+            policy,
+            quorum: thresholds.threshold,
+            max_weak_sum_before_weak_final: thresholds.max_weak_sum_before_weak_final,
+            state: QcAggregatorState::Unrestricted,
+            strong_sum: 0,
+            weak_sum: 0,
+            strong_bits: DynamicBitset::new(num_finalizers),
+            weak_bits: DynamicBitset::new(num_finalizers),
+            strong_sigs: BTreeMap::new(),
+            weak_sigs: BTreeMap::new(),
+        })
+    }
+
+    /// Returns the current [`QcAggregatorState`].
+    #[must_use]
+    pub const fn state(&self) -> QcAggregatorState {
+        self.state
+    }
+
+    /// Returns `true` iff strong or weak quorum has been reached.
+    #[must_use]
+    pub const fn is_quorum_met(&self) -> bool {
+        matches!(
+            self.state,
+            QcAggregatorState::WeakAchieved
+                | QcAggregatorState::WeakFinal
+                | QcAggregatorState::Strong
+        )
+    }
+
+    /// Returns accumulated strong vote weight.
+    #[must_use]
+    pub const fn strong_sum(&self) -> u64 {
+        self.strong_sum
+    }
+
+    /// Returns accumulated weak vote weight.
+    #[must_use]
+    pub const fn weak_sum(&self) -> u64 {
+        self.weak_sum
+    }
+
+    /// Returns `true` iff finalizer `index` has already voted.
+    #[must_use]
+    pub fn has_voted(&self, index: usize) -> bool {
+        self.strong_bits.get(index) == Some(true) || self.weak_bits.get(index) == Some(true)
+    }
+
+    /// Aggregates a verified vote for finalizer `index` using `SB-02` checked 64-bit arithmetic
+    /// and strict `weak_sum > W - T` transition rules.
+    pub fn add_vote(
+        &mut self,
+        index: usize,
+        strong: bool,
+        sig: PqQcVoteSignature,
+    ) -> Result<VoteAggregateOutcome, FinalityError> {
+        let weight = self
+            .policy
+            .finalizers
+            .get(index)
+            .ok_or(FinalityError::InvalidTransition {
+                reason: "finalizer index out of bounds in PqQcPolicyAggregator",
+            })?
+            .weight;
+
+        if self.has_voted(index) {
+            return Ok(VoteAggregateOutcome::Duplicate);
+        }
+
+        if strong {
+            self.strong_bits.set(index, true);
+            self.strong_sigs.insert(index, sig);
+            self.strong_sum = self
+                .strong_sum
+                .checked_add(weight)
+                .ok_or(QuorumError::WeightOverflow)?;
+
+            let combined = self
+                .strong_sum
+                .checked_add(self.weak_sum)
+                .ok_or(QuorumError::WeightOverflow)?;
+
+            match self.state {
+                QcAggregatorState::Unrestricted => {
+                    if self.strong_sum >= self.quorum {
+                        self.state = QcAggregatorState::Strong;
+                    } else if combined >= self.quorum {
+                        self.state = QcAggregatorState::WeakAchieved;
+                    }
+                }
+                QcAggregatorState::Restricted => {
+                    if combined >= self.quorum {
+                        self.state = QcAggregatorState::WeakFinal;
+                    }
+                }
+                QcAggregatorState::WeakAchieved => {
+                    if self.strong_sum >= self.quorum {
+                        self.state = QcAggregatorState::Strong;
+                    }
+                }
+                QcAggregatorState::WeakFinal | QcAggregatorState::Strong => {}
+            }
+        } else {
+            self.weak_bits.set(index, true);
+            self.weak_sigs.insert(index, sig);
+            self.weak_sum = self
+                .weak_sum
+                .checked_add(weight)
+                .ok_or(QuorumError::WeightOverflow)?;
+
+            let combined = self
+                .strong_sum
+                .checked_add(self.weak_sum)
+                .ok_or(QuorumError::WeightOverflow)?;
+
+            match self.state {
+                QcAggregatorState::Unrestricted | QcAggregatorState::Restricted => {
+                    if combined >= self.quorum {
+                        self.state = QcAggregatorState::WeakAchieved;
+                    }
+                    if self.weak_sum > self.max_weak_sum_before_weak_final {
+                        if self.state == QcAggregatorState::WeakAchieved {
+                            self.state = QcAggregatorState::WeakFinal;
+                        } else if self.state == QcAggregatorState::Unrestricted {
+                            self.state = QcAggregatorState::Restricted;
+                        }
+                    }
+                }
+                QcAggregatorState::WeakAchieved => {
+                    // SB-02: strict `>` (NOT `>=`) so `weak_sum == W - T` still allows Strong!
+                    if self.weak_sum > self.max_weak_sum_before_weak_final {
+                        self.state = QcAggregatorState::WeakFinal;
+                    }
+                }
+                QcAggregatorState::WeakFinal | QcAggregatorState::Strong => {}
+            }
+        }
+
+        Ok(VoteAggregateOutcome::Accepted)
+    }
+
+    fn extract_leg(
+        &self,
+        include_weak_even_if_strong: bool,
+        sig_table: &mut Vec<PqQcSignatureEntry>,
+        hint_to_idx: &mut BTreeMap<[u8; WIRE_PQ_KEY_HINT_LEN], u16>,
+    ) -> Result<Option<PqQcPolicySig>, FinalityError> {
+        if !self.is_quorum_met() {
+            return Ok(None);
+        }
+        let include_weak = self.state != QcAggregatorState::Strong
+            || (include_weak_even_if_strong && !self.weak_sigs.is_empty());
+
+        let strong_votes = if self.strong_sigs.is_empty() {
+            None
+        } else {
+            Some(self.strong_bits.clone())
+        };
+        let weak_votes = if include_weak {
+            Some(self.weak_bits.clone())
+        } else {
+            None
+        };
+
+        if self.policy.is_pure_bls() {
+            let mut bls_sigs = Vec::with_capacity(
+                self.strong_sigs.len()
+                    + if include_weak {
+                        self.weak_sigs.len()
+                    } else {
+                        0
+                    },
+            );
+            for sig in self.strong_sigs.values() {
+                let PqQcVoteSignature::Bls(raw) = sig else {
+                    return Err(FinalityError::InvalidQcSignature { block_num: 0 });
+                };
+                bls_sigs.push(BlsSignature::from(*raw));
+            }
+            if include_weak {
+                for sig in self.weak_sigs.values() {
+                    let PqQcVoteSignature::Bls(raw) = sig else {
+                        return Err(FinalityError::InvalidQcSignature { block_num: 0 });
+                    };
+                    bls_sigs.push(BlsSignature::from(*raw));
+                }
+            }
+            let agg = bls_aggregate_signatures(&bls_sigs)
+                .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
+            return Ok(Some(PqQcPolicySig {
+                strong_votes,
+                weak_votes,
+                bls_aggregate_sig: Some(WireBlsSignature::from(agg)),
+                signature_indices: Vec::new(),
+            }));
+        }
+
+        let mut indices = Vec::with_capacity(
+            self.strong_sigs.len()
+                + if include_weak {
+                    self.weak_sigs.len()
+                } else {
+                    0
+                },
+        );
+        let mut insert_voter =
+            |fin_idx: usize, vote_sig: &PqQcVoteSignature| -> Result<(), FinalityError> {
+                let hint = self.policy.finalizers[fin_idx].key_hint();
+                let table_idx = if let Some(&existing) = hint_to_idx.get(&hint) {
+                    existing
+                } else {
+                    let new_idx =
+                        u16::try_from(sig_table.len()).map_err(|_| FinalityError::InvalidQc {
+                            block_num: 0,
+                            reason: "PqQc signature table exceeded u16::MAX".into(),
+                        })?;
+                    sig_table.push(PqQcSignatureEntry {
+                        key_hint: hint,
+                        signature: vote_sig.clone(),
+                    });
+                    hint_to_idx.insert(hint, new_idx);
+                    new_idx
+                };
+                indices.push(table_idx);
+                Ok(())
+            };
+
+        for (&fin_idx, sig) in &self.strong_sigs {
+            insert_voter(fin_idx, sig)?;
+        }
+        if include_weak {
+            for (&fin_idx, sig) in &self.weak_sigs {
+                insert_voter(fin_idx, sig)?;
+            }
+        }
+
+        Ok(Some(PqQcPolicySig {
+            strong_votes,
+            weak_votes,
+            bls_aggregate_sig: None,
+            signature_indices: indices,
+        }))
+    }
+}
+
+/// Dual-policy Savanna post-quantum / hybrid vote aggregator supporting:
+/// - **BLS12-381 -> ML-DSA-87 / LMS hot-swap** (active leg uses 192-byte BLS aggregate signature,
+///   pending leg uses `PqQc::signatures` table),
+/// - **PQ -> PQ rotation** with automatic cross-policy voter signature deduplication,
+/// - **Aborted-cutover fallback** (extracting active-only QC if pending PQ never reaches quorum).
+#[derive(Debug, Clone)]
+pub struct AggregatingPqQc {
+    strong_digest: Checksum256,
+    active_policy: Arc<PqFinalizerPolicy>,
+    active_agg: PqQcPolicyAggregator,
+    pending_policy: Option<Arc<PqFinalizerPolicy>>,
+    pending_agg: Option<PqQcPolicyAggregator>,
+}
+
+impl AggregatingPqQc {
+    /// Initializes a dual-policy [`AggregatingPqQc`] for `strong_digest`, `active_policy`, and
+    /// optional `pending_policy`.
+    pub fn new(
+        strong_digest: Checksum256,
+        active_policy: Arc<PqFinalizerPolicy>,
+        pending_policy: Option<Arc<PqFinalizerPolicy>>,
+    ) -> Result<Self, QuorumError> {
+        let active_agg = PqQcPolicyAggregator::new(Arc::clone(&active_policy))?;
+        let pending_agg = match &pending_policy {
+            Some(p) => Some(PqQcPolicyAggregator::new(Arc::clone(p))?),
+            None => None,
+        };
+        Ok(Self {
+            strong_digest,
+            active_policy,
+            active_agg,
+            pending_policy,
+            pending_agg,
+        })
+    }
+
+    /// Returns the strong finality digest tracked by this aggregator.
+    #[must_use]
+    pub const fn strong_digest(&self) -> Checksum256 {
+        self.strong_digest
+    }
+
+    /// Returns `true` iff the active policy alone has reached quorum (even if a pending PQ policy
+    /// has not yet reached quorum — critical for aborted-cutover safety).
+    #[must_use]
+    pub const fn is_active_quorum_met(&self) -> bool {
+        self.active_agg.is_quorum_met()
+    }
+
+    /// Returns `true` iff both active and (if present) pending policies have reached quorum.
+    #[must_use]
+    pub fn is_quorum_met(&self) -> bool {
+        let active_met = self.active_agg.is_quorum_met();
+        let pending_met = self
+            .pending_agg
+            .as_ref()
+            .is_none_or(PqQcPolicyAggregator::is_quorum_met);
+        active_met && pending_met
+    }
+
+    /// Returns `true` iff both active and (if present) pending policies have reached Strong quorum.
+    #[must_use]
+    pub fn is_strong_met(&self) -> bool {
+        let active_strong = self.active_agg.state() == QcAggregatorState::Strong;
+        let pending_strong = self
+            .pending_agg
+            .as_ref()
+            .is_none_or(|p| p.state() == QcAggregatorState::Strong);
+        active_strong && pending_strong
+    }
+
+    /// Verifies and aggregates one [`PqVoteMessage`] into active and/or pending aggregators.
+    ///
+    /// Performs unknown-finalizer and duplicate checks BEFORE cryptographic verification, and
+    /// verifies the signature strictly BEFORE mutating any bitset.
+    pub fn ingest_vote(
+        &mut self,
+        vote: &PqVoteMessage,
+    ) -> Result<VoteIngestOutcome, FinalityError> {
+        let active_idx = self
+            .active_policy
+            .finalizers
+            .iter()
+            .position(|f| f.key_hint() == vote.key_hint);
+        let pending_idx = self.pending_policy.as_ref().and_then(|pol| {
+            pol.finalizers
+                .iter()
+                .position(|f| f.key_hint() == vote.key_hint)
+        });
+
+        if active_idx.is_none() && pending_idx.is_none() {
+            return Ok(VoteIngestOutcome::UnknownFinalizer);
+        }
+
+        let need_active = active_idx.is_some_and(|i| !self.active_agg.has_voted(i));
+        let need_pending = match (pending_idx, &self.pending_agg) {
+            (Some(i), Some(agg)) => !agg.has_voted(i),
+            _ => false,
+        };
+        if !need_active && !need_pending {
+            return Ok(VoteIngestOutcome::Duplicate);
+        }
+
+        let pk = if let Some(i) = active_idx {
+            &self.active_policy.finalizers[i].public_key
+        } else {
+            let p_idx = pending_idx.expect("checked above");
+            &self
+                .pending_policy
+                .as_ref()
+                .expect("pending present")
+                .finalizers[p_idx]
+                .public_key
+        };
+
+        if !verify_single_pq_vote_signature(pk, &self.strong_digest, vote.strong, &vote.signature) {
+            return Ok(VoteIngestOutcome::InvalidSignature);
+        }
+
+        let was_quorum = self.is_quorum_met();
+        let was_strong = self.is_strong_met();
+
+        if need_active && let Some(i) = active_idx {
+            let _ = self
+                .active_agg
+                .add_vote(i, vote.strong, vote.signature.clone())?;
+        }
+        if need_pending && let (Some(i), Some(agg)) = (pending_idx, self.pending_agg.as_mut()) {
+            let _ = agg.add_vote(i, vote.strong, vote.signature.clone())?;
+        }
+
+        Ok(VoteIngestOutcome::Accepted {
+            quorum_newly_met: !was_quorum && self.is_quorum_met(),
+            strong_newly_met: !was_strong && self.is_strong_met(),
+        })
+    }
+
+    /// Extracts the strongest valid [`PqQc`] covering active (and optional pending) policies with
+    /// deduplicated shared voter signatures.
+    pub fn extract_best_pq_qc(&self, block_num: u32) -> Result<Option<PqQc>, FinalityError> {
+        let try_build = |include_weak_even_if_strong: bool| -> Result<Option<PqQc>, FinalityError> {
+            let mut sig_table = Vec::new();
+            let mut hint_to_idx = BTreeMap::new();
+            let Some(active_sig) = self.active_agg.extract_leg(
+                include_weak_even_if_strong,
+                &mut sig_table,
+                &mut hint_to_idx,
+            )?
+            else {
+                return Ok(None);
+            };
+            let pending_sig = match &self.pending_agg {
+                None => None,
+                Some(p_agg) => {
+                    let Some(ps) = p_agg.extract_leg(
+                        include_weak_even_if_strong,
+                        &mut sig_table,
+                        &mut hint_to_idx,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    Some(ps)
+                }
+            };
+            let qc = PqQc {
+                block_num,
+                active_policy_sig: active_sig,
+                pending_policy_sig: pending_sig,
+                signatures: sig_table,
+            };
+            if verify_pq_qc_basic(&qc, &self.active_policy, self.pending_policy.as_deref()).is_ok()
+            {
+                Ok(Some(qc))
+            } else {
+                Ok(None)
+            }
+        };
+
+        if let Some(qc) = try_build(false)? {
+            return Ok(Some(qc));
+        }
+        try_build(true)
+    }
+
+    /// Extracts an active-policy-only [`PqQc`] (ignoring any stalled pending policy). Used during
+    /// aborted-cutover recovery so active BLS (or PQ) finality continues uninterrupted when a
+    /// pending PQ policy lacks quorum.
+    pub fn extract_active_only_pq_qc(&self, block_num: u32) -> Result<Option<PqQc>, FinalityError> {
+        let mut sig_table = Vec::new();
+        let mut hint_to_idx = BTreeMap::new();
+        let Some(active_sig) =
+            self.active_agg
+                .extract_leg(false, &mut sig_table, &mut hint_to_idx)?
+        else {
+            return Ok(None);
+        };
+        let qc = PqQc {
+            block_num,
+            active_policy_sig: active_sig,
+            pending_policy_sig: None,
+            signatures: sig_table,
+        };
+        verify_pq_qc_basic(&qc, &self.active_policy, None)?;
+        Ok(Some(qc))
+    }
+
+    /// Extracts a classical BLS12-381 [`Qc`] from the active leg alone when `active_policy` is
+    /// pure BLS12-381 (aborted-cutover rollback path).
+    pub fn extract_active_only_bls_qc(&self, block_num: u32) -> Result<Option<Qc>, FinalityError> {
+        if !self.active_policy.is_pure_bls() {
+            return Ok(None);
+        }
+        let Some(pq_qc) = self.extract_active_only_pq_qc(block_num)? else {
+            return Ok(None);
+        };
+        let Some(bls_sig) = pq_qc.active_policy_sig.bls_aggregate_sig else {
+            return Ok(None);
+        };
+        Ok(Some(Qc {
+            block_num,
+            active_policy_sig: QcSig {
+                strong_votes: pq_qc.active_policy_sig.strong_votes,
+                weak_votes: pq_qc.active_policy_sig.weak_votes,
+                sig: bls_sig,
+            },
+            pending_policy_sig: None,
+        }))
     }
 }
 

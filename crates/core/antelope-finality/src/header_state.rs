@@ -15,7 +15,7 @@
 //! 5. Proposer and finalizer policy promotions, protocol-feature activations, and
 //!    structurally shared $O(N)$ [`FinalityCore`] two-chain LIB advancement.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use antelope_crypto::{
@@ -25,16 +25,20 @@ use antelope_crypto::{
 use antelope_primitives::{
     AdditionalBlockSignaturesExtension, BlockExtension, BlockHeader, BlockSigningAuthority,
     BlockSlot, Checksum256, CodecError, Extension, FcDecode, FcEncode, FcReader, FcWriter,
-    FinalityExtension, HeaderExtension, LegacyProducerSchedule, Name, ProducerAuthority,
+    FinalityExtension, HeaderExtension, LegacyProducerSchedule, Name, PqQc, ProducerAuthority,
     ProducerAuthoritySchedule, ProposerPolicy, ProtocolFeatureActivation,
-    QuorumCertificateExtension, SavannaValidState, SignedBlockHeader, TimingSpec, WireSignature,
+    QuorumCertificateExtension, SavannaValidState, SignedBlockHeader, TimingSpec,
+    WIRE_PQ_KEY_HINT_LEN, WirePublicKey, WireSignature,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::core::FinalityCore;
 use crate::engine::{FinalityError, QcClaim};
-use crate::qc::{ResolvedFinalizerPolicies, VerifiedQcProof, verify_qc_with_proof};
-use crate::quorum::FinalizerPolicy;
+use crate::qc::{
+    ResolvedFinalizerPolicies, ResolvedPqFinalizerPolicies, VerifiedQcProof, verify_pq_qc,
+    verify_qc_with_proof,
+};
+use crate::quorum::{FinalizerPolicy, PqFinalizerPolicy};
 use crate::safety::BlockRef;
 
 /// Light-header protocol major version (`block_header_state.hpp:13`).
@@ -1847,38 +1851,87 @@ fn verify_producer_signatures(
     let crypto = DefaultCryptoBackend;
     let mut recovered_keys: HashSet<PublicKey> = HashSet::with_capacity(total_sigs);
 
-    let first_sig = Signature::try_from(producer_signature).map_err(|e| {
-        FinalityError::InvalidProducerSignature {
-            block_num,
-            reason: format!("failed converting producer_signature: {e}"),
-        }
-    })?;
-    let first_key = crypto
-        .recover_key(block_id, &first_sig, CanonicalCheckMode::EnforceCanonical)
-        .map_err(|e| FinalityError::InvalidProducerSignature {
-            block_num,
-            reason: format!("failed recovering producer_signature: {e}"),
-        })?;
-    recovered_keys.insert(first_key);
-
-    for (idx, wire_sig) in additional_signatures.iter().enumerate() {
+    let verify_one_sig = |wire_sig: &WireSignature,
+                          label: &str,
+                          recovered: &mut HashSet<PublicKey>|
+     -> Result<(), FinalityError> {
         let sig =
             Signature::try_from(wire_sig).map_err(|e| FinalityError::InvalidProducerSignature {
                 block_num,
-                reason: format!("failed converting additional signature #{idx}: {e}"),
+                reason: format!("failed converting {label}: {e}"),
             })?;
-        let key = crypto
-            .recover_key(block_id, &sig, CanonicalCheckMode::EnforceCanonical)
-            .map_err(|e| FinalityError::InvalidProducerSignature {
-                block_num,
-                reason: format!("failed recovering additional signature #{idx}: {e}"),
-            })?;
-        if !recovered_keys.insert(key) {
+        let key = match wire_sig {
+            WireSignature::MlDsa { key_hint, .. } | WireSignature::Lms { key_hint, .. } => {
+                let want_mldsa = matches!(wire_sig, WireSignature::MlDsa { .. });
+                let matched = auth_v0.keys.iter().find_map(|kw| match &kw.key {
+                    WirePublicKey::MlDsa(pk_bytes)
+                        if want_mldsa && sha256(pk_bytes.as_slice()).0 == *key_hint =>
+                    {
+                        Some(&kw.key)
+                    }
+                    WirePublicKey::Lms(pk_bytes)
+                        if !want_mldsa && sha256(pk_bytes.as_slice()).0 == *key_hint =>
+                    {
+                        Some(&kw.key)
+                    }
+                    _ => None,
+                });
+                let Some(wire_pk) = matched else {
+                    return Err(FinalityError::InvalidProducerSignature {
+                        block_num,
+                        reason: format!(
+                            "{label} PQ key_hint does not match any key in producer authority"
+                        ),
+                    });
+                };
+                let auth_pk = PublicKey::try_from(wire_pk).map_err(|e| {
+                    FinalityError::InvalidProducerSignature {
+                        block_num,
+                        reason: format!("invalid PQ authority public key for {label}: {e}"),
+                    }
+                })?;
+                let ok = crypto
+                    .verify_signature(&auth_pk, block_id.as_bytes(), &sig)
+                    .map_err(|e| FinalityError::InvalidProducerSignature {
+                        block_num,
+                        reason: format!("PQ verification error on {label}: {e}"),
+                    })?;
+                if !ok {
+                    return Err(FinalityError::InvalidProducerSignature {
+                        block_num,
+                        reason: format!("invalid post-quantum signature on {label}"),
+                    });
+                }
+                auth_pk
+            }
+            _ => crypto
+                .recover_key(block_id, &sig, CanonicalCheckMode::EnforceCanonical)
+                .map_err(|e| FinalityError::InvalidProducerSignature {
+                    block_num,
+                    reason: format!("failed recovering {label}: {e}"),
+                })?,
+        };
+        if !recovered.insert(key) {
             return Err(FinalityError::InvalidProducerSignature {
                 block_num,
                 reason: "block signed by the same key twice".into(),
             });
         }
+        Ok(())
+    };
+
+    verify_one_sig(
+        producer_signature,
+        "producer_signature",
+        &mut recovered_keys,
+    )?;
+
+    for (idx, wire_sig) in additional_signatures.iter().enumerate() {
+        verify_one_sig(
+            wire_sig,
+            &format!("additional signature #{idx}"),
+            &mut recovered_keys,
+        )?;
     }
 
     let mut accumulated_weight: u32 = 0;
@@ -1918,8 +1971,528 @@ fn verify_producer_signatures(
     Ok(())
 }
 
-/// Ensures `LegacyProducerSchedule` remains referenced cleanly for type documentation.
+/// Outcome of applying one block through [`PqFinalityState::apply_block`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqFinalityBlockOutcome {
+    /// Block height just applied.
+    pub block_num: u32,
+    /// Previous last irreversible block number.
+    pub previous_lib: u32,
+    /// Updated last irreversible block number.
+    pub new_lib: u32,
+    /// `true` iff `new_lib > previous_lib`.
+    pub lib_advanced: bool,
+    /// `true` iff a [`PqQc`] was verified on this block.
+    pub qc_verified: bool,
+    /// `true` iff the verified QC certified BOTH active and pending policies.
+    pub dual_policy_qc_verified: bool,
+    /// `true` iff the block advanced active-only finality while a pending PQ policy was stalled
+    /// (aborted-cutover resilience).
+    pub active_only_fallback_used: bool,
+    /// `true` iff a pending PQ policy was atomically promoted to `active_policy` on this block.
+    pub policy_promoted: bool,
+    /// Active policy generation after applying this block.
+    pub active_policy_generation: u32,
+    /// Pending policy generation after applying this block (`0` if none).
+    pub pending_policy_generation: u32,
+}
+
+/// Savanna dual-policy BLS12-381 -> Post-Quantum (`ML-DSA-87` or `LMS/HSS`) hot-swap finality
+/// state machine built directly over [`FinalityCore`] and [`verify_pq_qc`].
+///
+/// Guarantees:
+/// - **Zero finality pause during BLS -> PQ cutover:** 2 consecutive strong dual-policy QCs
+///   certifying blocks under `(active = BLS, pending = PQ)` advance LIB via two-chain finality
+///   and atomically promote PQ to `active_policy`.
+/// - **Aborted-cutover safety:** if a pending PQ policy lacks quorum, active-only BLS QCs
+///   continue advancing LIB uninterrupted, the uncertified pending PQ policy is NEVER promoted,
+///   and operators can abort or supersede it cleanly.
+/// - **Full `SB-01` & `SB-02` enforcement:** every [`PqQc`] runs [`verify_pq_qc`] before
+///   advancing [`FinalityCore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqFinalityState {
+    core: FinalityCore,
+    head_ref: BlockRef,
+    active_policy: Arc<PqFinalizerPolicy>,
+    pending_policy: Option<(u32, Arc<PqFinalizerPolicy>)>,
+    proposed_policies: Vec<(u32, Arc<PqFinalizerPolicy>)>,
+    policies_by_gen: BTreeMap<u32, Arc<PqFinalizerPolicy>>,
+    finalizer_policy_generation: u32,
+    consecutive_strong_dual_qcs: u32,
+    last_dual_strong_target_block: Option<u32>,
+    dual_strong_streak_start: Option<u32>,
+    promotions_completed: u64,
+    aborted_cutovers: u64,
+}
+
+impl PqFinalityState {
+    /// Initializes a [`PqFinalityState`] from a Savanna genesis block and initial [`PqFinalizerPolicy`].
+    pub fn from_genesis(
+        genesis_block_id: Checksum256,
+        genesis_timestamp: BlockSlot,
+        genesis_finality_digest: Checksum256,
+        active_policy: PqFinalizerPolicy,
+    ) -> Result<Self, FinalityError> {
+        active_policy.validate()?;
+        if active_policy.generation == 0 {
+            return Err(FinalityError::InvalidPolicy {
+                block_num: BlockHeader::num_from_id(&genesis_block_id),
+                reason: "active PQ finalizer policy generation must be >= 1".into(),
+            });
+        }
+        let policy_gen = active_policy.generation;
+        let active_arc = Arc::new(active_policy);
+        let core = FinalityCore::create_for_genesis_block(genesis_block_id, genesis_timestamp);
+        let head_ref = BlockRef::new(
+            genesis_block_id,
+            genesis_timestamp,
+            genesis_finality_digest,
+            policy_gen,
+            0,
+        );
+        let mut policies_by_gen = BTreeMap::new();
+        policies_by_gen.insert(policy_gen, Arc::clone(&active_arc));
+        Ok(Self {
+            core,
+            head_ref,
+            active_policy: active_arc,
+            pending_policy: None,
+            proposed_policies: Vec::new(),
+            policies_by_gen,
+            finalizer_policy_generation: policy_gen,
+            consecutive_strong_dual_qcs: 0,
+            last_dual_strong_target_block: None,
+            dual_strong_streak_start: None,
+            promotions_completed: 0,
+            aborted_cutovers: 0,
+        })
+    }
+
+    /// Initializes a [`PqFinalityState`] from a classical BLS12-381 [`FinalizerPolicy`], ready
+    /// for a live BLS12-381 -> ML-DSA-87 / LMS dual-policy hot-swap.
+    pub fn from_bls_genesis(
+        genesis_block_id: Checksum256,
+        genesis_timestamp: BlockSlot,
+        genesis_finality_digest: Checksum256,
+        bls_policy: &FinalizerPolicy,
+    ) -> Result<Self, FinalityError> {
+        Self::from_genesis(
+            genesis_block_id,
+            genesis_timestamp,
+            genesis_finality_digest,
+            PqFinalizerPolicy::from_bls_policy(bls_policy),
+        )
+    }
+
+    /// Returns the underlying structurally shared [`FinalityCore`].
+    #[must_use]
+    pub const fn core(&self) -> &FinalityCore {
+        &self.core
+    }
+
+    /// Returns the current head [`BlockRef`].
+    #[must_use]
+    pub const fn head_ref(&self) -> &BlockRef {
+        &self.head_ref
+    }
+
+    /// Returns the current head block height.
+    #[must_use]
+    pub const fn head_block_num(&self) -> u32 {
+        self.head_ref.block_num
+    }
+
+    /// Returns the current last irreversible block number.
+    #[must_use]
+    pub fn last_final_block_num(&self) -> u32 {
+        self.core.last_final_block_num()
+    }
+
+    /// Returns the currently active [`PqFinalizerPolicy`].
+    #[must_use]
+    pub fn active_policy(&self) -> &Arc<PqFinalizerPolicy> {
+        &self.active_policy
+    }
+
+    /// Returns the currently pending `(start_block_num, PqFinalizerPolicy)` during a hot-swap.
+    #[must_use]
+    pub fn pending_policy(&self) -> Option<(u32, &Arc<PqFinalizerPolicy>)> {
+        self.pending_policy.as_ref().map(|(bn, p)| (*bn, p))
+    }
+
+    /// Returns the number of consecutive strong dual-policy QCs observed for the pending policy.
+    #[must_use]
+    pub const fn consecutive_strong_dual_qcs(&self) -> u32 {
+        self.consecutive_strong_dual_qcs
+    }
+
+    /// Returns the total number of atomic policy promotions completed.
+    #[must_use]
+    pub const fn promotions_completed(&self) -> u64 {
+        self.promotions_completed
+    }
+
+    /// Returns the total number of aborted or superseded pending cutovers.
+    #[must_use]
+    pub const fn aborted_cutovers(&self) -> u64 {
+        self.aborted_cutovers
+    }
+
+    /// Queues a new [`PqFinalizerPolicy`] proposal at the current head block height. Once the
+    /// proposal height becomes final (LIB >= proposed height), it automatically enters `pending`.
+    pub fn propose_policy(&mut self, policy: PqFinalizerPolicy) -> Result<(), FinalityError> {
+        policy.validate()?;
+        if policy.generation <= self.finalizer_policy_generation {
+            return Err(FinalityError::InvalidPolicy {
+                block_num: self.head_ref.block_num,
+                reason: format!(
+                    "proposed PQ policy generation {} must exceed {}",
+                    policy.generation, self.finalizer_policy_generation
+                ),
+            });
+        }
+        let policy_gen = policy.generation;
+        let arc = Arc::new(policy);
+        self.policies_by_gen.insert(policy_gen, Arc::clone(&arc));
+        self.proposed_policies.push((self.head_ref.block_num, arc));
+        self.finalizer_policy_generation = policy_gen;
+        Ok(())
+    }
+
+    /// Immediately stages a validated [`PqFinalizerPolicy`] as pending starting at the current
+    /// head block (used when a governance proposal has already finalized and enters dual-policy
+    /// voting on the next block).
+    pub fn stage_pending_policy(&mut self, policy: PqFinalizerPolicy) -> Result<(), FinalityError> {
+        policy.validate()?;
+        if self.pending_policy.is_some() {
+            return Err(FinalityError::InvalidPolicy {
+                block_num: self.head_ref.block_num,
+                reason: "a pending PQ finalizer policy is already active; abort or supersede first"
+                    .into(),
+            });
+        }
+        if policy.generation <= self.finalizer_policy_generation {
+            return Err(FinalityError::InvalidPolicy {
+                block_num: self.head_ref.block_num,
+                reason: format!(
+                    "pending PQ policy generation {} must exceed {}",
+                    policy.generation, self.finalizer_policy_generation
+                ),
+            });
+        }
+        let policy_gen = policy.generation;
+        let arc = Arc::new(policy);
+        self.policies_by_gen.insert(policy_gen, Arc::clone(&arc));
+        self.pending_policy = Some((self.head_ref.block_num, arc));
+        self.head_ref.pending_policy_generation = policy_gen;
+        self.finalizer_policy_generation = policy_gen;
+        self.consecutive_strong_dual_qcs = 0;
+        self.last_dual_strong_target_block = None;
+        self.dual_strong_streak_start = None;
+        Ok(())
+    }
+
+    /// Aborts a stalled pending PQ policy cutover without interrupting active policy finality.
+    pub fn abort_pending_policy(&mut self) -> Option<Arc<PqFinalizerPolicy>> {
+        let removed = self.pending_policy.take().map(|(_, p)| p);
+        if removed.is_some() {
+            self.head_ref.pending_policy_generation = 0;
+            self.consecutive_strong_dual_qcs = 0;
+            self.last_dual_strong_target_block = None;
+            self.dual_strong_streak_start = None;
+            self.aborted_cutovers += 1;
+        }
+        removed
+    }
+
+    /// Atomically aborts any stalled pending policy and stages a validated replacement PQ policy.
+    pub fn supersede_pending_policy(
+        &mut self,
+        replacement: PqFinalizerPolicy,
+    ) -> Result<Option<Arc<PqFinalizerPolicy>>, FinalityError> {
+        replacement.validate()?;
+        if replacement.generation <= self.finalizer_policy_generation {
+            return Err(FinalityError::InvalidPolicy {
+                block_num: self.head_ref.block_num,
+                reason: format!(
+                    "replacement PQ policy generation {} must exceed {}",
+                    replacement.generation, self.finalizer_policy_generation
+                ),
+            });
+        }
+        let old = self.abort_pending_policy();
+        self.stage_pending_policy(replacement)?;
+        Ok(old)
+    }
+
+    /// Resolves `(finality_digest, active_policy, pending_policy)` for a target `block_num` in
+    /// `[core.latest_qc_claim().block_num ..= head_block_num()]`.
+    pub fn policies_for_block(
+        &self,
+        block_num: u32,
+    ) -> Result<ResolvedPqFinalizerPolicies, FinalityError> {
+        let block_ref = if block_num == self.head_ref.block_num {
+            &self.head_ref
+        } else {
+            self.core.get_block_reference(block_num)?
+        };
+        let active_policy = self
+            .policies_by_gen
+            .get(&block_ref.active_policy_generation)
+            .cloned()
+            .ok_or_else(|| FinalityError::InvalidPolicy {
+                block_num,
+                reason: format!(
+                    "cannot resolve active PQ policy generation {}",
+                    block_ref.active_policy_generation
+                ),
+            })?;
+        let pending_policy = if block_ref.pending_policy_generation == 0 {
+            None
+        } else {
+            Some(
+                self.policies_by_gen
+                    .get(&block_ref.pending_policy_generation)
+                    .cloned()
+                    .ok_or_else(|| FinalityError::InvalidPolicy {
+                        block_num,
+                        reason: format!(
+                            "cannot resolve pending PQ policy generation {}",
+                            block_ref.pending_policy_generation
+                        ),
+                    })?,
+            )
+        };
+        Ok(ResolvedPqFinalizerPolicies {
+            finality_digest: block_ref.finality_digest,
+            active_policy,
+            pending_policy,
+        })
+    }
+
+    /// Applies one consecutive block with an optional [`PqQc`] and optional new policy proposal.
+    ///
+    /// - Enforces [`verify_pq_qc`] (`SB-01` & `SB-02` + real cryptographic verification).
+    /// - Advances two-chain LIB via [`FinalityCore::next`].
+    /// - Promotes `pending_policy` to `active_policy` atomically once 2 consecutive strong
+    ///   dual-policy QCs finalize a block carrying `pending_policy`.
+    /// - Supports aborted-cutover safety: if a block carries an active-only [`PqQc`] while a
+    ///   pending policy is staged, verifies the active leg, advances LIB uninterrupted, and
+    ///   never promotes the uncertified pending policy.
+    pub fn apply_block(
+        &mut self,
+        block_id: Checksum256,
+        timestamp: BlockSlot,
+        finality_digest: Checksum256,
+        qc: Option<&PqQc>,
+        new_policy_proposal: Option<PqFinalizerPolicy>,
+    ) -> Result<PqFinalityBlockOutcome, FinalityError> {
+        let block_num = BlockHeader::num_from_id(&block_id);
+        if self.head_ref.block_num.checked_add(1) != Some(block_num) {
+            return Err(FinalityError::InvalidLinkage {
+                expected_previous: self.head_ref.block_id,
+                actual_previous: block_id,
+            });
+        }
+        if timestamp <= self.head_ref.timestamp {
+            return Err(FinalityError::InvalidTimestamp {
+                prev_slot: self.head_ref.timestamp,
+                block_slot: timestamp,
+            });
+        }
+
+        // Validate any new policy proposal upfront BEFORE computing or mutating any state so
+        // `apply_block` is strictly atomic on `Err`.
+        if let Some(ref new_pol) = new_policy_proposal {
+            new_pol.validate()?;
+            if new_pol.generation <= self.finalizer_policy_generation {
+                return Err(FinalityError::InvalidPolicy {
+                    block_num,
+                    reason: format!(
+                        "proposed PQ policy generation {} must exceed {}",
+                        new_pol.generation, self.finalizer_policy_generation
+                    ),
+                });
+            }
+        }
+
+        let previous_lib = self.last_final_block_num();
+        let mut qc_verified = false;
+        let mut dual_policy_qc_verified = false;
+        let mut active_only_fallback_used = false;
+        let mut qc_target_pending_gen: Option<u32> = None;
+        let mut next_consecutive_strong_dual = self.consecutive_strong_dual_qcs;
+        let mut next_last_dual_strong_target = self.last_dual_strong_target_block;
+        let mut next_dual_strong_streak_start = self.dual_strong_streak_start;
+        let prev_claim = self.core.latest_qc_claim();
+
+        let next_claim = if let Some(pq_qc) = qc {
+            let claim = QcClaim::from(pq_qc.to_qc_claim());
+            if claim < prev_claim {
+                return Err(FinalityError::InvalidQcClaim {
+                    block_num,
+                    reason: format!(
+                        "PQ QC claim {} regressed below {}",
+                        claim.block_num, prev_claim.block_num
+                    ),
+                });
+            }
+            if claim.block_num > self.head_ref.block_num {
+                return Err(FinalityError::InvalidQcClaim {
+                    block_num,
+                    reason: format!(
+                        "PQ QC claim block {} exceeds head {}",
+                        claim.block_num, self.head_ref.block_num
+                    ),
+                });
+            }
+            let target_policies = self.policies_for_block(pq_qc.block_num)?;
+            qc_target_pending_gen = target_policies
+                .pending_policy
+                .as_ref()
+                .map(|p| p.generation);
+            if target_policies.pending_policy.is_some() && pq_qc.pending_policy_sig.is_none() {
+                // Aborted-cutover resilience: pending PQ lacked quorum, so verify the active
+                // policy leg alone and continue active finality uninterrupted!
+                verify_pq_qc(
+                    pq_qc,
+                    &target_policies.active_policy,
+                    None,
+                    &target_policies.finality_digest,
+                )?;
+                qc_verified = true;
+                active_only_fallback_used = true;
+                next_consecutive_strong_dual = 0;
+                next_last_dual_strong_target = None;
+                next_dual_strong_streak_start = None;
+            } else {
+                verify_pq_qc(
+                    pq_qc,
+                    &target_policies.active_policy,
+                    target_policies.pending_policy.as_deref(),
+                    &target_policies.finality_digest,
+                )?;
+                qc_verified = true;
+                if pq_qc.pending_policy_sig.is_some() {
+                    dual_policy_qc_verified = true;
+                    if pq_qc.is_strong() {
+                        let is_consecutive = next_last_dual_strong_target
+                            .is_some_and(|prev_bn| pq_qc.block_num == prev_bn.saturating_add(1));
+                        if is_consecutive {
+                            next_consecutive_strong_dual =
+                                next_consecutive_strong_dual.saturating_add(1);
+                        } else {
+                            next_consecutive_strong_dual = 1;
+                            next_dual_strong_streak_start = Some(pq_qc.block_num);
+                        }
+                        next_last_dual_strong_target = Some(pq_qc.block_num);
+                    } else {
+                        next_consecutive_strong_dual = 0;
+                        next_last_dual_strong_target = None;
+                        next_dual_strong_streak_start = None;
+                    }
+                }
+            }
+            claim
+        } else {
+            prev_claim
+        };
+
+        // Last fallible step: advance FinalityCore before mutating any field on `self`.
+        let next_core = self.core.next(self.head_ref.clone(), next_claim)?;
+        let new_lib = next_core.last_final_block_num();
+
+        // All validation succeeded — commit state transitions atomically (infallible below).
+        self.core = next_core;
+        self.consecutive_strong_dual_qcs = next_consecutive_strong_dual;
+        self.last_dual_strong_target_block = next_last_dual_strong_target;
+        self.dual_strong_streak_start = next_dual_strong_streak_start;
+
+        let mut policy_promoted = false;
+        if let Some((pending_start_bn, pending_arc)) = &self.pending_policy {
+            let pending_gen = pending_arc.generation;
+            // Require ALL of:
+            // 1. two-chain finalization past `pending_start_bn` (`new_lib >= pending_start_bn`),
+            // 2. at least 2 consecutive strong dual-policy QCs certifying `pending_gen`, AND
+            // 3. two-chain finalization of the dual-strong streak start (`new_lib >= start`), so
+            //    unlinked dual QCs after an active-only fallback LIB advance can NEVER promote
+            //    before a dual-certified block actually reaches 2-chain finality.
+            let target_matches_pending =
+                dual_policy_qc_verified && qc_target_pending_gen == Some(pending_gen);
+            let streak_finalized = self
+                .dual_strong_streak_start
+                .is_some_and(|start| new_lib >= start);
+            if new_lib >= *pending_start_bn
+                && self.consecutive_strong_dual_qcs >= 2
+                && streak_finalized
+                && target_matches_pending
+            {
+                self.active_policy = Arc::clone(pending_arc);
+                self.pending_policy = None;
+                self.consecutive_strong_dual_qcs = 0;
+                self.last_dual_strong_target_block = None;
+                self.dual_strong_streak_start = None;
+                self.promotions_completed += 1;
+                policy_promoted = true;
+            }
+        }
+
+        // Promote finalized proposals into the pending slot when vacant.
+        if self.pending_policy.is_none() && !self.proposed_policies.is_empty() {
+            let first_rev = self
+                .proposed_policies
+                .iter()
+                .position(|(bn, _)| *bn > new_lib)
+                .unwrap_or(self.proposed_policies.len());
+            if first_rev > 0 {
+                let (_, chosen) = self.proposed_policies[first_rev - 1].clone();
+                self.proposed_policies.drain(0..first_rev);
+                self.pending_policy = Some((block_num, chosen));
+                self.consecutive_strong_dual_qcs = 0;
+                self.last_dual_strong_target_block = None;
+                self.dual_strong_streak_start = None;
+            }
+        }
+
+        if let Some(new_pol) = new_policy_proposal {
+            let policy_gen = new_pol.generation;
+            let arc = Arc::new(new_pol);
+            self.policies_by_gen.insert(policy_gen, Arc::clone(&arc));
+            self.proposed_policies.push((block_num, arc));
+            self.finalizer_policy_generation = policy_gen;
+        }
+
+        let active_gen = self.active_policy.generation;
+        let pending_gen = self
+            .pending_policy
+            .as_ref()
+            .map_or(0, |(_, p)| p.generation);
+        self.head_ref = BlockRef::new(
+            block_id,
+            timestamp,
+            finality_digest,
+            active_gen,
+            pending_gen,
+        );
+
+        Ok(PqFinalityBlockOutcome {
+            block_num,
+            previous_lib,
+            new_lib,
+            lib_advanced: new_lib > previous_lib,
+            qc_verified,
+            dual_policy_qc_verified,
+            active_only_fallback_used,
+            policy_promoted,
+            active_policy_generation: active_gen,
+            pending_policy_generation: pending_gen,
+        })
+    }
+}
+
+/// Ensures `LegacyProducerSchedule` and `WIRE_PQ_KEY_HINT_LEN` remain referenced cleanly.
 const _: fn(&LegacyProducerSchedule) = |_| {};
+const _: usize = WIRE_PQ_KEY_HINT_LEN;
 
 #[cfg(test)]
 mod tests {

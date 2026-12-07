@@ -7,10 +7,10 @@
 
 use std::collections::BTreeSet;
 
-use antelope_crypto::{BlsPublicKey, sha256};
+use antelope_crypto::{BlsPublicKey, HssPublicKey, LmsPublicKey, sha256};
 use antelope_primitives::{
     Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter, FinalizerPolicyDiff,
-    WireBlsPublicKey,
+    WIRE_PQ_KEY_HINT_LEN, WireBlsPublicKey, WireFinalizerPublicKey,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -37,6 +37,12 @@ pub enum QuorumError {
     /// Duplicate BLS public key appeared in a single finalizer policy.
     #[error("duplicate finalizer BLS public key in policy")]
     DuplicatePublicKey,
+    /// A tagged finalizer public key failed scheme-specific encoding validation.
+    #[error("invalid finalizer public key: {reason}")]
+    InvalidPublicKey {
+        /// Validation failure description.
+        reason: String,
+    },
 }
 
 /// Exact Savanna BFT quorum and fault-tolerance thresholds for a policy `(W, T)`.
@@ -289,6 +295,279 @@ impl FcDecode for FinalizerPolicy {
             generation: u32::fc_decode(reader)?,
             threshold: u64::fc_decode(reader)?,
             finalizers: Vec::<FinalizerAuthority>::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Cryptographic scheme tag for a Savanna finalizer key inside [`PqFinalizerAuthority`] /
+/// [`PqFinalizerPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FinalizerKeyScheme {
+    /// Classical 96-byte uncompressed affine BLS12-381 G1 finalizer key (Spring v1).
+    Bls12381,
+    /// FIPS 204 ML-DSA-87 (CNSA 2.0 Category 5) stateless post-quantum finalizer key.
+    MlDsa87,
+    /// RFC 8554 / NIST SP 800-208 stateful LMS or 2-level HSS hash-based finalizer key.
+    LmsHss,
+}
+
+impl FinalizerKeyScheme {
+    /// Extracts the [`FinalizerKeyScheme`] tag from a [`WireFinalizerPublicKey`].
+    #[must_use]
+    pub const fn from_wire_public_key(key: &WireFinalizerPublicKey) -> Self {
+        match key {
+            WireFinalizerPublicKey::Bls(_) => Self::Bls12381,
+            WireFinalizerPublicKey::MlDsa87(_) => Self::MlDsa87,
+            WireFinalizerPublicKey::LmsHss(_) => Self::LmsHss,
+        }
+    }
+
+    /// Returns the canonical `ChainSpec::extensions.key_types` identifier (`"BLS"`, `"MLDSA"`, `"LMS"`).
+    #[must_use]
+    pub const fn key_type_name(self) -> &'static str {
+        match self {
+            Self::Bls12381 => "BLS",
+            Self::MlDsa87 => "MLDSA",
+            Self::LmsHss => "LMS",
+        }
+    }
+
+    /// Returns `true` iff this scheme is post-quantum (`ML-DSA-87` or `LMS/HSS`).
+    #[must_use]
+    pub const fn is_post_quantum(self) -> bool {
+        matches!(self, Self::MlDsa87 | Self::LmsHss)
+    }
+
+    /// Returns `true` iff this scheme requires monotonic leaf-index persistence (`SB-04` `safety.dat` v2).
+    #[must_use]
+    pub const fn is_stateful(self) -> bool {
+        matches!(self, Self::LmsHss)
+    }
+}
+
+/// Tagged Savanna finalizer authority supporting classical BLS12-381 alongside post-quantum
+/// `ML-DSA-87` and stateful `LMS/HSS` finalizers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqFinalizerAuthority {
+    /// Operator-supplied description (UTF-8, max 256 bytes in Spring).
+    pub description: String,
+    /// Voting weight assigned to this finalizer.
+    pub weight: u64,
+    /// Tagged wire finalizer public key (`Bls`, `MlDsa87`, or `LmsHss`).
+    pub public_key: WireFinalizerPublicKey,
+}
+
+impl PqFinalizerAuthority {
+    /// Lifts a classical BLS12-381 [`FinalizerAuthority`] into a tagged [`PqFinalizerAuthority`].
+    #[must_use]
+    pub fn from_bls(auth: &FinalizerAuthority) -> Self {
+        Self {
+            description: auth.description.clone(),
+            weight: auth.weight,
+            public_key: WireFinalizerPublicKey::Bls(*auth.public_key.as_bytes()),
+        }
+    }
+
+    /// Returns the [`FinalizerKeyScheme`] of this authority's public key.
+    #[must_use]
+    pub const fn scheme(&self) -> FinalizerKeyScheme {
+        FinalizerKeyScheme::from_wire_public_key(&self.public_key)
+    }
+
+    /// Returns the 32-byte `SHA-256(public_key_bytes)` voter deduplication identifier.
+    #[must_use]
+    pub fn key_hint(&self) -> [u8; WIRE_PQ_KEY_HINT_LEN] {
+        self.public_key.key_hint()
+    }
+
+    /// Returns the underlying [`BlsPublicKey`] if this authority uses [`FinalizerKeyScheme::Bls12381`].
+    #[must_use]
+    pub const fn as_bls_public_key(&self) -> Option<BlsPublicKey> {
+        match self.public_key {
+            WireFinalizerPublicKey::Bls(bytes) => Some(BlsPublicKey(bytes)),
+            WireFinalizerPublicKey::MlDsa87(_) | WireFinalizerPublicKey::LmsHss(_) => None,
+        }
+    }
+}
+
+impl FcEncode for PqFinalizerAuthority {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.description.fc_encode(writer)?;
+        self.weight.fc_encode(writer)?;
+        self.public_key.fc_encode(writer)
+    }
+}
+
+impl FcDecode for PqFinalizerAuthority {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            description: String::fc_decode(reader)?,
+            weight: u64::fc_decode(reader)?,
+            public_key: WireFinalizerPublicKey::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Versioned tagged Savanna finalizer policy generalizing [`FinalizerPolicy`] across
+/// `BLS12-381`, `ML-DSA-87`, and stateful `LMS/HSS` schemes for zero-pause BLS→PQ hot-swaps.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PqFinalizerPolicy {
+    /// Monotonically incrementing generation number.
+    pub generation: u32,
+    /// Required cumulative weight to form a quorum certificate (`W/2 < threshold <= W`).
+    pub threshold: u64,
+    /// Ordered list of tagged finalizer authorities in this policy generation.
+    pub finalizers: Vec<PqFinalizerAuthority>,
+}
+
+impl PqFinalizerPolicy {
+    /// Converts a classical BLS12-381 [`FinalizerPolicy`] into a tagged [`PqFinalizerPolicy`].
+    #[must_use]
+    pub fn from_bls_policy(policy: &FinalizerPolicy) -> Self {
+        Self {
+            generation: policy.generation,
+            threshold: policy.threshold,
+            finalizers: policy
+                .finalizers
+                .iter()
+                .map(PqFinalizerAuthority::from_bls)
+                .collect(),
+        }
+    }
+
+    /// Converts this policy back into a classical [`FinalizerPolicy`] if every finalizer uses
+    /// [`FinalizerKeyScheme::Bls12381`].
+    #[must_use]
+    pub fn to_bls_policy(&self) -> Option<FinalizerPolicy> {
+        let mut out = Vec::with_capacity(self.finalizers.len());
+        for fin in &self.finalizers {
+            let pk = fin.as_bls_public_key()?;
+            out.push(FinalizerAuthority {
+                description: fin.description.clone(),
+                weight: fin.weight,
+                public_key: pk,
+            });
+        }
+        Some(FinalizerPolicy {
+            generation: self.generation,
+            threshold: self.threshold,
+            finalizers: out,
+        })
+    }
+
+    /// Returns `true` iff this policy is non-empty and every finalizer uses BLS12-381.
+    #[must_use]
+    pub fn is_pure_bls(&self) -> bool {
+        !self.finalizers.is_empty()
+            && self
+                .finalizers
+                .iter()
+                .all(|f| f.scheme() == FinalizerKeyScheme::Bls12381)
+    }
+
+    /// Returns `true` iff at least one finalizer in this policy uses a post-quantum scheme
+    /// (`ML-DSA-87` or `LMS/HSS`).
+    #[must_use]
+    pub fn is_post_quantum(&self) -> bool {
+        self.finalizers.iter().any(|f| f.scheme().is_post_quantum())
+    }
+
+    /// Returns the distinct set of [`FinalizerKeyScheme`] values present in this policy.
+    #[must_use]
+    pub fn schemes(&self) -> BTreeSet<FinalizerKeyScheme> {
+        self.finalizers
+            .iter()
+            .map(PqFinalizerAuthority::scheme)
+            .collect()
+    }
+
+    /// Validates key uniqueness, scheme-specific key encodings, checked 64-bit total weight,
+    /// and Savanna threshold bounds (`W / 2 < threshold <= W`).
+    pub fn validate(&self) -> Result<QuorumThresholds, QuorumError> {
+        if self.finalizers.is_empty() {
+            return Err(QuorumError::EmptyFinalizers);
+        }
+        let mut seen_keys = BTreeSet::new();
+        let mut seen_hints = BTreeSet::new();
+        let mut weight_sum: u64 = 0;
+
+        for auth in &self.finalizers {
+            if !seen_keys.insert(&auth.public_key) || !seen_hints.insert(auth.key_hint()) {
+                return Err(QuorumError::DuplicatePublicKey);
+            }
+            validate_wire_finalizer_key(&auth.public_key)?;
+            weight_sum = weight_sum
+                .checked_add(auth.weight)
+                .ok_or(QuorumError::WeightOverflow)?;
+        }
+
+        QuorumThresholds::from_weights(weight_sum, self.threshold)
+    }
+
+    /// Computes total weight across all finalizers using checked 64-bit arithmetic (`SB-02`).
+    pub fn total_weight(&self) -> Result<u64, QuorumError> {
+        let mut sum: u64 = 0;
+        for auth in &self.finalizers {
+            sum = sum
+                .checked_add(auth.weight)
+                .ok_or(QuorumError::WeightOverflow)?;
+        }
+        Ok(sum)
+    }
+
+    /// Computes `W - T`, the maximum weak vote weight before a strong QC becomes impossible.
+    pub fn max_weak_sum_before_weak_final(&self) -> Result<u64, QuorumError> {
+        Ok(self.validate()?.max_weak_sum_before_weak_final)
+    }
+
+    /// Computes `SHA-256(fc::raw::pack(self))`.
+    pub fn digest(&self) -> Result<Checksum256, CodecError> {
+        Ok(sha256(&self.to_fc_bytes()?))
+    }
+}
+
+fn validate_wire_finalizer_key(key: &WireFinalizerPublicKey) -> Result<(), QuorumError> {
+    match key {
+        WireFinalizerPublicKey::Bls(_) => Ok(()),
+        WireFinalizerPublicKey::MlDsa87(_) => {
+            key.validate_wire_encoding()
+                .map_err(|e| QuorumError::InvalidPublicKey {
+                    reason: e.to_string(),
+                })
+        }
+        WireFinalizerPublicKey::LmsHss(bytes) => {
+            key.validate_wire_encoding()
+                .map_err(|e| QuorumError::InvalidPublicKey {
+                    reason: e.to_string(),
+                })?;
+            if bytes.len() == antelope_crypto::HSS_PUBLIC_KEY_LEN {
+                HssPublicKey::from_slice(bytes).map_err(|e| QuorumError::InvalidPublicKey {
+                    reason: format!("invalid HSS finalizer public key: {e}"),
+                })?;
+            } else {
+                LmsPublicKey::from_slice(bytes).map_err(|e| QuorumError::InvalidPublicKey {
+                    reason: format!("invalid LMS finalizer public key: {e}"),
+                })?;
+            }
+            Ok(())
+        }
+    }
+}
+
+impl FcEncode for PqFinalizerPolicy {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.generation.fc_encode(writer)?;
+        self.threshold.fc_encode(writer)?;
+        self.finalizers.fc_encode(writer)
+    }
+}
+
+impl FcDecode for PqFinalizerPolicy {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            generation: u32::fc_decode(reader)?,
+            threshold: u64::fc_decode(reader)?,
+            finalizers: Vec::<PqFinalizerAuthority>::fc_decode(reader)?,
         })
     }
 }

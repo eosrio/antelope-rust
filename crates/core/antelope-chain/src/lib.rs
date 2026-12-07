@@ -16,10 +16,11 @@ pub mod state_adapter;
 pub mod trx;
 
 pub use authority::{
-    AuthCheckConfig, Authority, AuthorityChecker, EOSIO_ACCOUNT, PermissionLevelWeight,
-    PermissionLookup, PermissionRecord, WaitWeight, check_actions_authorization,
-    check_permission_authorization, lookup_linked_permission, lookup_minimum_permission,
-    permission_satisfies, recover_transaction_keys, recover_transaction_keys_for_spec,
+    AuthCheckConfig, Authority, AuthorityChecker, EOSIO_ACCOUNT, MAX_PQ_SIG_VERIFICATIONS_PER_TX,
+    PermissionLevelWeight, PermissionLookup, PermissionRecord, WaitWeight,
+    check_actions_authorization, check_permission_authorization, collect_candidate_pq_keys,
+    lookup_linked_permission, lookup_minimum_permission, permission_satisfies, pq_key_hint,
+    recover_transaction_keys, recover_transaction_keys_for_spec, resolve_transaction_keys_for_spec,
     validate_authority_key_types_for_spec, well_known_name,
 };
 pub use controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};

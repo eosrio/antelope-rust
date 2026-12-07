@@ -22,9 +22,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use antelope_crypto::BlsPublicKey;
+use antelope_crypto::{BlsPublicKey, sha256};
 use antelope_primitives::{
     BlockHeader, BlockSlot, Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter,
+    WireFinalizerPublicKey,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -35,8 +36,13 @@ pub const SAFETY_FILE_MAGIC: u64 = 0x5AFE_1111_5AFE_1111;
 /// Spring `my_finalizers_t::safety_file_version_0` (legacy read compatibility).
 pub const SAFETY_FILE_VERSION_0: u64 = 0;
 
-/// Spring `my_finalizers_t::safety_file_version_1` (current format with IEEE CRC-32).
+/// Spring `my_finalizers_t::safety_file_version_1` (current BLS-only format with IEEE CRC-32).
 pub const SAFETY_FILE_VERSION_1: u64 = 1;
+
+/// Post-quantum Savanna `safety.dat` v2 format extending v1 with per-key monotonic PQ leaf
+/// counters (`next_leaf_index`, `max_leaves`) under the identical `SB-04` atomic-`fsync` +
+/// trailing IEEE CRC-32 barrier.
+pub const SAFETY_FILE_VERSION_2: u64 = 2;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -141,14 +147,209 @@ pub struct FinalizerSafetyInfo {
     pub other_branch_latest_time: BlockSlot,
 }
 
-/// Error returned by a [`SafetyStore`] implementation.
+/// Canonical 32-byte key identifier (`SHA-256(finalizer_public_key_bytes)`) indexing post-quantum
+/// (and tagged BLS) finalizer records inside `safety.dat` v2.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub struct PqFinalizerKeyId(pub [u8; 32]);
+
+impl PqFinalizerKeyId {
+    /// Wraps a raw 32-byte SHA-256 finalizer key identifier.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Derives the canonical key identifier (`SHA-256(pk_bytes)`) from a [`WireFinalizerPublicKey`].
+    #[must_use]
+    pub fn from_wire_public_key(key: &WireFinalizerPublicKey) -> Self {
+        Self(key.key_hint())
+    }
+
+    /// Derives the canonical key identifier (`SHA-256(pk_bytes)`) from arbitrary public key bytes.
+    #[must_use]
+    pub fn from_public_key_bytes(pk_bytes: &[u8]) -> Self {
+        Self(sha256(pk_bytes).0)
+    }
+
+    /// Derives the canonical key identifier (`SHA-256(pk_bytes)`) from a 96-byte [`BlsPublicKey`].
+    #[must_use]
+    pub fn from_bls_public_key(key: &BlsPublicKey) -> Self {
+        Self(sha256(key.as_bytes()).0)
+    }
+
+    /// Returns the raw 32-byte key identifier.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl FcEncode for PqFinalizerKeyId {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        writer.write_raw(&self.0);
+        Ok(())
+    }
+}
+
+impl FcDecode for PqFinalizerKeyId {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self(reader.read_exact_array::<32>()?))
+    }
+}
+
+/// Alert threshold classification for stateful LMS/HSS leaf utilization monitoring (`75%` warning,
+/// `90%` critical, `100%` exhausted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PqLeafAlertLevel {
+    /// Stateless scheme or `< 75%` of leaf capacity consumed.
+    Normal,
+    /// `>= 75%` and `< 90%` of one-time signature leaves consumed (warning alert).
+    Warning75,
+    /// `>= 90%` and `< 100%` of one-time signature leaves consumed (critical rotation alert).
+    Critical90,
+    /// `next_leaf_index >= max_leaves`; voting MUST halt cleanly rather than wrapping.
+    Exhausted,
+}
+
+/// Monotonic one-time-signature leaf tracking state persisted in `safety.dat` v2 (`SB-04`).
+///
+/// For stateless schemes (`ML-DSA-87`, `BLS12-381`), `max_leaves == 0` and `next_leaf_index == 0`.
+/// For stateful hash-based schemes (`LMS` / `HSS`), `max_leaves > 0` and `next_leaf_index` MUST
+/// strictly advance before every vote and never exceed `max_leaves`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PqLeafState {
+    /// Next unused one-time signature leaf index `q` (persisted as `q + 1` strictly before signing leaf `q`).
+    pub next_leaf_index: u64,
+    /// Total one-time signature capacity `2^h` (or `0` for stateless key schemes).
+    pub max_leaves: u64,
+}
+
+impl PqLeafState {
+    /// Creates a stateless leaf state (`next_leaf_index = 0, max_leaves = 0`).
+    #[must_use]
+    pub const fn stateless() -> Self {
+        Self {
+            next_leaf_index: 0,
+            max_leaves: 0,
+        }
+    }
+
+    /// Creates a stateful leaf state tracking `(next_leaf_index, max_leaves)`.
+    #[must_use]
+    pub const fn stateful(next_leaf_index: u64, max_leaves: u64) -> Self {
+        Self {
+            next_leaf_index,
+            max_leaves,
+        }
+    }
+
+    /// Returns `true` iff this record tracks a stateful one-time signature scheme (`max_leaves > 0`).
+    #[must_use]
+    pub const fn is_stateful(&self) -> bool {
+        self.max_leaves > 0
+    }
+
+    /// Returns remaining unused leaves (`max_leaves - next_leaf_index`).
+    #[must_use]
+    pub const fn leaves_remaining(&self) -> u64 {
+        self.max_leaves.saturating_sub(self.next_leaf_index)
+    }
+
+    /// Returns `true` iff this stateful key has zero remaining leaves (`next_leaf_index >= max_leaves`).
+    #[must_use]
+    pub const fn is_exhausted(&self) -> bool {
+        self.max_leaves > 0 && self.next_leaf_index >= self.max_leaves
+    }
+
+    /// Returns consumed leaf utilization in basis points (`0..=10_000`; `0` for stateless keys).
+    #[must_use]
+    pub const fn utilization_bps(&self) -> u64 {
+        if self.max_leaves == 0 {
+            return 0;
+        }
+        let used = if self.next_leaf_index >= self.max_leaves {
+            self.max_leaves
+        } else {
+            self.next_leaf_index
+        };
+        ((used as u128 * 10_000) / (self.max_leaves as u128)) as u64
+    }
+
+    /// Classifies remaining leaf budget for `75%` warning / `90%` critical operational alerting.
+    #[must_use]
+    pub const fn alert_level(&self) -> PqLeafAlertLevel {
+        if !self.is_stateful() {
+            return PqLeafAlertLevel::Normal;
+        }
+        if self.next_leaf_index >= self.max_leaves {
+            return PqLeafAlertLevel::Exhausted;
+        }
+        let bps = self.utilization_bps();
+        if bps >= 9_000 {
+            PqLeafAlertLevel::Critical90
+        } else if bps >= 7_500 {
+            PqLeafAlertLevel::Warning75
+        } else {
+            PqLeafAlertLevel::Normal
+        }
+    }
+}
+
+impl FcEncode for PqLeafState {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.next_leaf_index.fc_encode(writer)?;
+        self.max_leaves.fc_encode(writer)
+    }
+}
+
+impl FcDecode for PqLeafState {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            next_leaf_index: u64::fc_decode(reader)?,
+            max_leaves: u64::fc_decode(reader)?,
+        })
+    }
+}
+
+/// Complete post-quantum Savanna finalizer safety record persisted atomically in `safety.dat` v2.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PqSafetyRecord {
+    /// Standard Savanna BFT voting safety state (`last_vote`, `lock`, `other_branch_latest_time`).
+    pub safety: FinalizerSafetyInfo,
+    /// Monotonic one-time-signature leaf tracking (`max_leaves == 0` for stateless schemes).
+    pub leaf_state: PqLeafState,
+}
+
+/// Decoded contents of a `safety.dat` file across v0, v1 (BLS-only), and v2 (BLS + PQ).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SafetyFileContents {
+    /// Classical BLS12-381 finalizer records (present in v0, v1, and v2).
+    pub bls_records: BTreeMap<BlsPublicKey, FinalizerSafetyInfo>,
+    /// Post-quantum (and key-ID-indexed) finalizer records with monotonic leaf state (v2 only).
+    pub pq_records: BTreeMap<PqFinalizerKeyId, PqSafetyRecord>,
+}
+
+/// Error returned by a [`SafetyStore`] or [`PqSafetyStore`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SafetyStoreError {
-    /// Persistence rejected a regression or same-slot equivocation in `last_vote` or `lock`.
+    /// Persistence rejected a regression or same-slot equivocation in `last_vote`, `lock`,
+    /// or stateful PQ `next_leaf_index`.
     #[error("safety monotonicity violation: {detail}")]
     MonotonicityViolation {
         /// Diagnostic description of the attempted regression.
         detail: String,
+    },
+    /// Stateful PQ key (LMS/HSS) has exhausted its one-time signature leaf capacity (`max_leaves`).
+    #[error(
+        "stateful PQ finalizer key exhausted: next_leaf_index {next_leaf_index} exceeds or reached max_leaves {max_leaves}"
+    )]
+    LeafExhausted {
+        /// Attempted or current next leaf index.
+        next_leaf_index: u64,
+        /// Configured maximum one-time signature capacity.
+        max_leaves: u64,
     },
     /// On-disk safety file checksum verification failed.
     #[error("safety store checksum mismatch")]
@@ -188,6 +389,163 @@ pub trait SafetyStore: Send + Sync {
         public_key: &BlsPublicKey,
         info: &FinalizerSafetyInfo,
     ) -> Result<(), SafetyStoreError>;
+}
+
+/// Extension trait for `SB-04` `safety.dat` v2 post-quantum finalizer persistence with
+/// strict monotonic one-time-signature leaf tracking (`LMS` / `HSS`) and crash-jump strides.
+pub trait PqSafetyStore: SafetyStore {
+    /// Loads the last durably persisted [`PqSafetyRecord`] for `key_id`.
+    fn load_pq(
+        &self,
+        key_id: &PqFinalizerKeyId,
+    ) -> Result<Option<PqSafetyRecord>, SafetyStoreError>;
+
+    /// Atomically persists `record` for `key_id` strictly BEFORE signing or emitting a PQ vote.
+    ///
+    /// Enforces both Savanna BFT monotonicity (`last_vote`, `lock`) AND stateful PQ leaf
+    /// monotonicity (`next.leaf_state.next_leaf_index > prev.leaf_state.next_leaf_index` and
+    /// `next.leaf_state.next_leaf_index <= next.leaf_state.max_leaves`).
+    fn persist_pq_before_vote(
+        &mut self,
+        key_id: &PqFinalizerKeyId,
+        record: &PqSafetyRecord,
+    ) -> Result<(), SafetyStoreError>;
+
+    /// Advances a stateful PQ key's persisted `next_leaf_index` by `stride` after an unclean
+    /// shutdown/crash recovery (clamped at `max_leaves`) and commits atomically under `SB-04`.
+    fn apply_crash_jump_stride(
+        &mut self,
+        key_id: &PqFinalizerKeyId,
+        stride: u64,
+    ) -> Result<PqLeafState, SafetyStoreError>;
+
+    /// Returns `Some((remaining_leaves, max_leaves))` for any tracked stateful PQ key (`max_leaves > 0`),
+    /// or `None` if the key is unknown or stateless (e.g. `ML-DSA-87`).
+    fn leaves_remaining(&self, key_id: &PqFinalizerKeyId) -> Option<(u64, u64)>;
+
+    /// Atomically reserves the next unused leaf index `q` for a stateful PQ key (`LMS`/`HSS`),
+    /// persisting `next_leaf_index = q + 1` together with `next_safety` BEFORE returning `q`.
+    ///
+    /// Fails closed with [`SafetyStoreError::LeafExhausted`] once `q >= max_leaves`, and never
+    /// hands out `q` if the underlying `SB-04` durability barrier fails.
+    fn reserve_pq_leaf_before_vote(
+        &mut self,
+        key_id: &PqFinalizerKeyId,
+        next_safety: &FinalizerSafetyInfo,
+        max_leaves: u64,
+    ) -> Result<u64, SafetyStoreError> {
+        if max_leaves == 0 {
+            return Err(SafetyStoreError::MonotonicityViolation {
+                detail: "cannot reserve stateful PQ leaf on stateless key (max_leaves == 0)".into(),
+            });
+        }
+        let current = self.load_pq(key_id)?;
+        let leaf_q = match &current {
+            Some(rec) => {
+                if rec.leaf_state.max_leaves != max_leaves {
+                    return Err(SafetyStoreError::MonotonicityViolation {
+                        detail: format!(
+                            "PQ key max_leaves mismatch: persisted {}, requested {max_leaves}",
+                            rec.leaf_state.max_leaves
+                        ),
+                    });
+                }
+                rec.leaf_state.next_leaf_index
+            }
+            None => 0,
+        };
+        if leaf_q >= max_leaves {
+            return Err(SafetyStoreError::LeafExhausted {
+                next_leaf_index: leaf_q,
+                max_leaves,
+            });
+        }
+        let next_record = PqSafetyRecord {
+            safety: next_safety.clone(),
+            leaf_state: PqLeafState {
+                next_leaf_index: leaf_q + 1,
+                max_leaves,
+            },
+        };
+        self.persist_pq_before_vote(key_id, &next_record)?;
+        Ok(leaf_q)
+    }
+}
+
+/// Validates Savanna BFT voting monotonicity AND stateful PQ one-time-signature leaf
+/// monotonicity/bounds (`SB-04` `safety.dat` v2).
+pub fn validate_pq_monotonicity(
+    prev: Option<&PqSafetyRecord>,
+    next: &PqSafetyRecord,
+) -> Result<(), SafetyStoreError> {
+    if next.leaf_state.max_leaves == 0 {
+        if next.leaf_state.next_leaf_index != 0 {
+            return Err(SafetyStoreError::MonotonicityViolation {
+                detail: format!(
+                    "stateless PQ key (max_leaves == 0) must have next_leaf_index == 0, got {}",
+                    next.leaf_state.next_leaf_index
+                ),
+            });
+        }
+    } else if next.leaf_state.next_leaf_index > next.leaf_state.max_leaves {
+        return Err(SafetyStoreError::LeafExhausted {
+            next_leaf_index: next.leaf_state.next_leaf_index,
+            max_leaves: next.leaf_state.max_leaves,
+        });
+    }
+
+    if let Some(prev_rec) = prev {
+        validate_monotonicity(&prev_rec.safety, &next.safety)?;
+
+        if prev_rec.leaf_state.max_leaves != next.leaf_state.max_leaves {
+            return Err(SafetyStoreError::MonotonicityViolation {
+                detail: format!(
+                    "PQ key max_leaves cannot change from {} to {}",
+                    prev_rec.leaf_state.max_leaves, next.leaf_state.max_leaves
+                ),
+            });
+        }
+
+        if next.leaf_state.max_leaves > 0
+            && next.leaf_state.next_leaf_index <= prev_rec.leaf_state.next_leaf_index
+        {
+            return Err(SafetyStoreError::MonotonicityViolation {
+                detail: format!(
+                    "PQ next_leaf_index {} must strictly exceed previous {}",
+                    next.leaf_state.next_leaf_index, prev_rec.leaf_state.next_leaf_index
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn compute_crash_jump_leaf_state(
+    prev: &PqSafetyRecord,
+    stride: u64,
+) -> Result<PqLeafState, SafetyStoreError> {
+    if !prev.leaf_state.is_stateful() {
+        return Ok(prev.leaf_state);
+    }
+    if prev.leaf_state.is_exhausted() {
+        return Err(SafetyStoreError::LeafExhausted {
+            next_leaf_index: prev.leaf_state.next_leaf_index,
+            max_leaves: prev.leaf_state.max_leaves,
+        });
+    }
+    if stride == 0 {
+        return Ok(prev.leaf_state);
+    }
+    let next_idx = prev
+        .leaf_state
+        .next_leaf_index
+        .saturating_add(stride)
+        .min(prev.leaf_state.max_leaves);
+    Ok(PqLeafState {
+        next_leaf_index: next_idx,
+        max_leaves: prev.leaf_state.max_leaves,
+    })
 }
 
 pub(crate) fn validate_monotonicity(
@@ -256,12 +614,13 @@ pub(crate) fn validate_monotonicity(
     Ok(())
 }
 
-/// Deterministic in-memory [`SafetyStore`] for unit tests and simulation harnesses.
+/// Deterministic in-memory [`SafetyStore`] + [`PqSafetyStore`] for unit tests and simulation harnesses.
 ///
 /// Enforces the same monotonicity invariants as the on-disk atomic-fsync store.
 #[derive(Debug, Default)]
 pub struct InMemorySafetyStore {
     records: BTreeMap<BlsPublicKey, FinalizerSafetyInfo>,
+    pq_records: BTreeMap<PqFinalizerKeyId, PqSafetyRecord>,
     persist_count: u64,
 }
 
@@ -272,10 +631,16 @@ impl InMemorySafetyStore {
         Self::default()
     }
 
-    /// Returns the total number of successful `persist_before_vote` calls.
+    /// Returns the total number of successful persistence calls (BLS + PQ).
     #[must_use]
     pub const fn persist_count(&self) -> u64 {
         self.persist_count
+    }
+
+    /// Returns all persisted PQ safety records tracked by this store.
+    #[must_use]
+    pub fn pq_records(&self) -> &BTreeMap<PqFinalizerKeyId, PqSafetyRecord> {
+        &self.pq_records
     }
 }
 
@@ -301,12 +666,59 @@ impl SafetyStore for InMemorySafetyStore {
     }
 }
 
-/// Production crash-safe on-disk [`SafetyStore`] implementing Spring `safety.dat` v1 format
+impl PqSafetyStore for InMemorySafetyStore {
+    fn load_pq(
+        &self,
+        key_id: &PqFinalizerKeyId,
+    ) -> Result<Option<PqSafetyRecord>, SafetyStoreError> {
+        Ok(self.pq_records.get(key_id).cloned())
+    }
+
+    fn persist_pq_before_vote(
+        &mut self,
+        key_id: &PqFinalizerKeyId,
+        record: &PqSafetyRecord,
+    ) -> Result<(), SafetyStoreError> {
+        validate_pq_monotonicity(self.pq_records.get(key_id), record)?;
+        self.pq_records.insert(*key_id, record.clone());
+        self.persist_count += 1;
+        Ok(())
+    }
+
+    fn apply_crash_jump_stride(
+        &mut self,
+        key_id: &PqFinalizerKeyId,
+        stride: u64,
+    ) -> Result<PqLeafState, SafetyStoreError> {
+        let prev = self.pq_records.get(key_id).ok_or_else(|| {
+            SafetyStoreError::Io("cannot apply crash jump stride to unknown PQ key_id".into())
+        })?;
+        let next_leaf = compute_crash_jump_leaf_state(prev, stride)?;
+        if next_leaf != prev.leaf_state {
+            let mut updated = prev.clone();
+            updated.leaf_state = next_leaf;
+            self.pq_records.insert(*key_id, updated);
+            self.persist_count += 1;
+        }
+        Ok(next_leaf)
+    }
+
+    fn leaves_remaining(&self, key_id: &PqFinalizerKeyId) -> Option<(u64, u64)> {
+        let rec = self.pq_records.get(key_id)?;
+        rec.leaf_state
+            .is_stateful()
+            .then_some((rec.leaf_state.leaves_remaining(), rec.leaf_state.max_leaves))
+    }
+}
+
+/// Production crash-safe on-disk [`SafetyStore`] + [`PqSafetyStore`] supporting Spring
+/// `safety.dat` v0/v1 (BLS-only, bit-identical) and v2 (BLS + monotonic PQ leaf counters)
 /// with atomic temp-file + `fsync` + `rename` + parent-directory `fsync` durability (`SB-04`).
 #[derive(Debug)]
 pub struct FileSafetyStore {
     path: PathBuf,
     records: BTreeMap<BlsPublicKey, FinalizerSafetyInfo>,
+    pq_records: BTreeMap<PqFinalizerKeyId, PqSafetyRecord>,
     persist_count: u64,
     allow_missing_dir_sync: bool,
     existed_on_open: bool,
@@ -358,10 +770,11 @@ impl FileSafetyStore {
 
         match fs::read(&path) {
             Ok(bytes) => {
-                let records = decode_safety_file(&bytes)?;
+                let decoded = decode_safety_file_v2(&bytes)?;
                 Ok(Self {
                     path,
-                    records,
+                    records: decoded.bls_records,
+                    pq_records: decoded.pq_records,
                     persist_count: 0,
                     allow_missing_dir_sync,
                     existed_on_open: true,
@@ -370,6 +783,7 @@ impl FileSafetyStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_existing => Ok(Self {
                 path,
                 records: BTreeMap::new(),
+                pq_records: BTreeMap::new(),
                 persist_count: 0,
                 allow_missing_dir_sync,
                 existed_on_open: false,
@@ -399,10 +813,31 @@ impl FileSafetyStore {
         self.persist_count
     }
 
-    /// Returns all persisted safety records currently tracked by this store.
+    /// Returns all persisted BLS safety records currently tracked by this store.
     #[must_use]
     pub fn records(&self) -> &BTreeMap<BlsPublicKey, FinalizerSafetyInfo> {
         &self.records
+    }
+
+    /// Returns all persisted PQ safety records currently tracked by this store (`safety.dat` v2).
+    #[must_use]
+    pub fn pq_records(&self) -> &BTreeMap<PqFinalizerKeyId, PqSafetyRecord> {
+        &self.pq_records
+    }
+
+    /// Inherent convenience wrapper for [`PqSafetyStore::apply_crash_jump_stride`].
+    pub fn apply_crash_jump_stride(
+        &mut self,
+        key_id: &PqFinalizerKeyId,
+        stride: u64,
+    ) -> Result<PqLeafState, SafetyStoreError> {
+        <Self as PqSafetyStore>::apply_crash_jump_stride(self, key_id, stride)
+    }
+
+    /// Inherent convenience wrapper for [`PqSafetyStore::leaves_remaining`].
+    #[must_use]
+    pub fn leaves_remaining(&self, key_id: &PqFinalizerKeyId) -> Option<(u64, u64)> {
+        <Self as PqSafetyStore>::leaves_remaining(self, key_id)
     }
 
     fn write_atomic(&self, payload: &[u8]) -> Result<(), SafetyStoreError> {
@@ -484,12 +919,75 @@ impl SafetyStore for FileSafetyStore {
 
         let mut candidate = self.records.clone();
         candidate.insert(*public_key, info.clone());
-        let encoded = encode_safety_file_v1(&candidate)?;
+        let encoded = if self.pq_records.is_empty() {
+            // Preserve exact Spring v1 binary output whenever no PQ records exist (Non-Goal #2).
+            encode_safety_file_v1(&candidate)?
+        } else {
+            encode_safety_file_v2(&candidate, &self.pq_records)?
+        };
 
         self.write_atomic(&encoded)?;
         self.records = candidate;
         self.persist_count += 1;
         Ok(())
+    }
+}
+
+impl PqSafetyStore for FileSafetyStore {
+    fn load_pq(
+        &self,
+        key_id: &PqFinalizerKeyId,
+    ) -> Result<Option<PqSafetyRecord>, SafetyStoreError> {
+        Ok(self.pq_records.get(key_id).cloned())
+    }
+
+    fn persist_pq_before_vote(
+        &mut self,
+        key_id: &PqFinalizerKeyId,
+        record: &PqSafetyRecord,
+    ) -> Result<(), SafetyStoreError> {
+        validate_pq_monotonicity(self.pq_records.get(key_id), record)?;
+
+        let mut candidate_pq = self.pq_records.clone();
+        candidate_pq.insert(*key_id, record.clone());
+        let encoded = encode_safety_file_v2(&self.records, &candidate_pq)?;
+
+        self.write_atomic(&encoded)?;
+        self.pq_records = candidate_pq;
+        self.persist_count += 1;
+        Ok(())
+    }
+
+    fn apply_crash_jump_stride(
+        &mut self,
+        key_id: &PqFinalizerKeyId,
+        stride: u64,
+    ) -> Result<PqLeafState, SafetyStoreError> {
+        let prev = self.pq_records.get(key_id).ok_or_else(|| {
+            SafetyStoreError::Io("cannot apply crash jump stride to unknown PQ key_id".into())
+        })?;
+        let next_leaf = compute_crash_jump_leaf_state(prev, stride)?;
+        if next_leaf == prev.leaf_state {
+            return Ok(next_leaf);
+        }
+
+        let mut updated = prev.clone();
+        updated.leaf_state = next_leaf;
+        let mut candidate_pq = self.pq_records.clone();
+        candidate_pq.insert(*key_id, updated);
+        let encoded = encode_safety_file_v2(&self.records, &candidate_pq)?;
+
+        self.write_atomic(&encoded)?;
+        self.pq_records = candidate_pq;
+        self.persist_count += 1;
+        Ok(next_leaf)
+    }
+
+    fn leaves_remaining(&self, key_id: &PqFinalizerKeyId) -> Option<(u64, u64)> {
+        let rec = self.pq_records.get(key_id)?;
+        rec.leaf_state
+            .is_stateful()
+            .then_some((rec.leaf_state.leaves_remaining(), rec.leaf_state.max_leaves))
     }
 }
 
@@ -573,11 +1071,75 @@ pub fn encode_safety_file_v1(
     Ok(payload)
 }
 
-/// Decodes a Spring `safety.dat` file (v0 or v1), verifying magic, version bounds,
-/// IEEE CRC-32 checksum (for v1), and exact byte consumption.
+/// Encodes BLS and PQ finalizer records in `safety.dat` v2 binary format with trailing IEEE CRC-32.
+///
+/// Layout:
+/// - `magic: u64 LE` (`SAFETY_FILE_MAGIC`)
+/// - `version: u64 LE` (`SAFETY_FILE_VERSION_2 = 2`)
+/// - `bls_count: u64 LE` followed by `bls_count` v1 BLS records
+/// - `pq_count: u64 LE` followed by `pq_count` PQ records:
+///   `(PqFinalizerKeyId(32B), last_vote_v0, lock_v0, other_branch_latest_time, next_leaf_index: u64, max_leaves: u64)`
+/// - trailing IEEE 802.3 CRC-32 (`u32 LE`) over all preceding bytes.
+pub fn encode_safety_file_v2(
+    bls_records: &BTreeMap<BlsPublicKey, FinalizerSafetyInfo>,
+    pq_records: &BTreeMap<PqFinalizerKeyId, PqSafetyRecord>,
+) -> Result<Vec<u8>, SafetyStoreError> {
+    let mut writer = FcWriter::new();
+    let map_codec = |e: CodecError| SafetyStoreError::Io(format!("encode v2 failed: {e}"));
+
+    SAFETY_FILE_MAGIC
+        .fc_encode(&mut writer)
+        .map_err(map_codec)?;
+    SAFETY_FILE_VERSION_2
+        .fc_encode(&mut writer)
+        .map_err(map_codec)?;
+    (bls_records.len() as u64)
+        .fc_encode(&mut writer)
+        .map_err(map_codec)?;
+
+    for (pubkey, fsi) in bls_records {
+        pubkey.fc_encode(&mut writer).map_err(map_codec)?;
+        encode_opt_block_ref_v0(&mut writer, fsi.last_vote.as_ref()).map_err(map_codec)?;
+        encode_opt_block_ref_v0(&mut writer, fsi.lock.as_ref()).map_err(map_codec)?;
+        fsi.other_branch_latest_time
+            .fc_encode(&mut writer)
+            .map_err(map_codec)?;
+    }
+
+    (pq_records.len() as u64)
+        .fc_encode(&mut writer)
+        .map_err(map_codec)?;
+
+    for (key_id, rec) in pq_records {
+        key_id.fc_encode(&mut writer).map_err(map_codec)?;
+        encode_opt_block_ref_v0(&mut writer, rec.safety.last_vote.as_ref()).map_err(map_codec)?;
+        encode_opt_block_ref_v0(&mut writer, rec.safety.lock.as_ref()).map_err(map_codec)?;
+        rec.safety
+            .other_branch_latest_time
+            .fc_encode(&mut writer)
+            .map_err(map_codec)?;
+        rec.leaf_state.fc_encode(&mut writer).map_err(map_codec)?;
+    }
+
+    let mut payload = writer.into_bytes();
+    let checksum = crc32_ieee(&payload);
+    payload.extend_from_slice(&checksum.to_le_bytes());
+    Ok(payload)
+}
+
+/// Decodes a Spring `safety.dat` file (v0, v1, or v2), returning the BLS finalizer records map.
+///
+/// For v2 files containing post-quantum finalizer records, prefer [`decode_safety_file_v2`].
 pub fn decode_safety_file(
     bytes: &[u8],
 ) -> Result<BTreeMap<BlsPublicKey, FinalizerSafetyInfo>, SafetyStoreError> {
+    Ok(decode_safety_file_v2(bytes)?.bls_records)
+}
+
+/// Decodes a `safety.dat` file across v0 (legacy), v1 (Spring BLS + CRC-32), and v2 (BLS + PQ
+/// monotonic leaf state + CRC-32), verifying magic, version bounds, IEEE CRC-32 checksum,
+/// PQ leaf bounds, and exact byte consumption.
+pub fn decode_safety_file_v2(bytes: &[u8]) -> Result<SafetyFileContents, SafetyStoreError> {
     if bytes.len() < 24 {
         return Err(SafetyStoreError::Io(format!(
             "truncated safety file: expected at least 24 header bytes, got {}",
@@ -596,14 +1158,14 @@ pub fn decode_safety_file(
 
     let version = u64::fc_decode(&mut header_reader)
         .map_err(|e| SafetyStoreError::Io(format!("failed reading safety version: {e}")))?;
-    if version > SAFETY_FILE_VERSION_1 {
+    if version > SAFETY_FILE_VERSION_2 {
         return Err(SafetyStoreError::UnsupportedVersion(version));
     }
 
-    let body_slice = if version == SAFETY_FILE_VERSION_1 {
+    let body_slice = if version >= SAFETY_FILE_VERSION_1 {
         if bytes.len() < 28 {
             return Err(SafetyStoreError::Io(format!(
-                "truncated v1 safety file: expected at least 28 bytes, got {}",
+                "truncated v{version} safety file: expected at least 28 bytes, got {}",
                 bytes.len()
             )));
         }
@@ -640,7 +1202,7 @@ pub fn decode_safety_file(
         )));
     }
 
-    let mut records = BTreeMap::new();
+    let mut bls_records = BTreeMap::new();
     for _ in 0..count {
         let pubkey = BlsPublicKey::fc_decode(&mut reader)
             .map_err(|e| SafetyStoreError::Io(format!("failed reading BLS public key: {e}")))?;
@@ -662,7 +1224,7 @@ pub fn decode_safety_file(
             })?
         };
 
-        records.insert(
+        bls_records.insert(
             pubkey,
             FinalizerSafetyInfo {
                 last_vote,
@@ -672,6 +1234,47 @@ pub fn decode_safety_file(
         );
     }
 
+    let mut pq_records = BTreeMap::new();
+    if version == SAFETY_FILE_VERSION_2 {
+        let num_pq = u64::fc_decode(&mut reader)
+            .map_err(|e| SafetyStoreError::Io(format!("failed reading PQ finalizer count: {e}")))?;
+        let pq_count = usize::try_from(num_pq)
+            .map_err(|_| SafetyStoreError::Io("PQ finalizer count overflow".into()))?;
+        if pq_count > 65_536 {
+            return Err(SafetyStoreError::Io(format!(
+                "PQ finalizer count {pq_count} exceeds safety file limit"
+            )));
+        }
+        for _ in 0..pq_count {
+            let key_id = PqFinalizerKeyId::fc_decode(&mut reader)
+                .map_err(|e| SafetyStoreError::Io(format!("failed reading PQ key_id: {e}")))?;
+            let last_vote = decode_opt_block_ref_v0(&mut reader)
+                .map_err(|e| SafetyStoreError::Io(format!("failed reading PQ last_vote: {e}")))?;
+            let lock = decode_opt_block_ref_v0(&mut reader)
+                .map_err(|e| SafetyStoreError::Io(format!("failed reading PQ lock: {e}")))?;
+            let other_branch_latest_time = BlockSlot::fc_decode(&mut reader).map_err(|e| {
+                SafetyStoreError::Io(format!("failed reading PQ other_branch_latest_time: {e}"))
+            })?;
+            let leaf_state = PqLeafState::fc_decode(&mut reader)
+                .map_err(|e| SafetyStoreError::Io(format!("failed reading PQ leaf_state: {e}")))?;
+            let rec = PqSafetyRecord {
+                safety: FinalizerSafetyInfo {
+                    last_vote,
+                    lock,
+                    other_branch_latest_time,
+                },
+                leaf_state,
+            };
+            // Fail closed on corrupted on-disk leaf bounds (e.g. next_leaf_index > max_leaves).
+            validate_pq_monotonicity(None, &rec)?;
+            if pq_records.insert(key_id, rec).is_some() {
+                return Err(SafetyStoreError::Io(
+                    "duplicate PQ finalizer key_id in safety.dat v2".into(),
+                ));
+            }
+        }
+    }
+
     if reader.remaining() != 0 {
         return Err(SafetyStoreError::Io(format!(
             "unexpected {} trailing bytes in safety file",
@@ -679,7 +1282,10 @@ pub fn decode_safety_file(
         )));
     }
 
-    Ok(records)
+    Ok(SafetyFileContents {
+        bls_records,
+        pq_records,
+    })
 }
 
 #[cfg(test)]
@@ -889,13 +1495,13 @@ mod tests {
             Err(SafetyStoreError::Io(_))
         ));
 
-        // 3. Future version (v2) triggers UnsupportedVersion(2).
+        // 3. Future version (v3) triggers UnsupportedVersion(3).
         let mut future = valid_bytes.clone();
-        future[8..16].copy_from_slice(&2u64.to_le_bytes());
-        fs::write(&path, &future).expect("write v2");
+        future[8..16].copy_from_slice(&3u64.to_le_bytes());
+        fs::write(&path, &future).expect("write v3");
         assert_eq!(
             FileSafetyStore::open_without_dir_sync_for_dev(&path).unwrap_err(),
-            SafetyStoreError::UnsupportedVersion(2)
+            SafetyStoreError::UnsupportedVersion(3)
         );
 
         // 4. Leftover sibling `.tmp` file from a simulated pre-rename crash does not affect reload.

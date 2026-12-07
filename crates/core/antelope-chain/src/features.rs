@@ -136,6 +136,12 @@ pub enum ProtocolFeature {
     DisableDeferredTrxsStage2 = 23,
     /// `SAVANNA` (ID 24; depends on all 21 prior features `1..=13` and `16..=23`).
     Savanna = 24,
+    /// `PQ_SIGNATURES` (ID `500_001`; CNSA 2.0 `ML-DSA-87` / `LMS` tx & block signatures +
+    /// WASM `mldsa_verify`/`lms_verify` intrinsics; strictly gated by `ChainSpec.extensions.custom_features`).
+    PqSignatures = RESERVED_PRIVATE_FORK_FEATURE_ID + 1,
+    /// `PQ_SAVANNA_FINALITY` (ID `500_002`; post-quantum Savanna `PqQc` & BLS->PQ dual-policy
+    /// hot-swap finality; strictly gated by `ChainSpec.extensions.custom_features`).
+    PqSavannaFinality = RESERVED_PRIVATE_FORK_FEATURE_ID + 2,
 }
 
 /// The 21 builtin features required as direct dependencies of `SAVANNA` (`protocol_feature_manager.cpp:343-364`).
@@ -191,6 +197,29 @@ impl ProtocolFeature {
         Self::Savanna,
     ];
 
+    /// Post-quantum CNSA 2.0 protocol feature extensions (private-fork ID range `500_001..=500_002`).
+    ///
+    /// Strictly excluded from [`Self::ALL`] and [`FeatureSet::all_savanna_active`]; recognized
+    /// and activatable ONLY when enabled via `ChainSpec::extensions.custom_features`.
+    pub const PQ_FEATURES: [Self; 2] = [Self::PqSignatures, Self::PqSavannaFinality];
+
+    /// Returns `true` iff this feature is a post-quantum extension strictly gated by `ChainSpec`.
+    #[must_use]
+    pub const fn is_pq_extension(self) -> bool {
+        matches!(self, Self::PqSignatures | Self::PqSavannaFinality)
+    }
+
+    /// Returns the `ChainSpec::extensions.custom_features` gate name required for this feature,
+    /// or `None` for standard Spring builtin features.
+    #[must_use]
+    pub const fn custom_feature_gate(self) -> Option<&'static str> {
+        match self {
+            Self::PqSignatures => Some("pq_signatures"),
+            Self::PqSavannaFinality => Some("pq_savanna_finality"),
+            _ => None,
+        }
+    }
+
     /// Returns the consensus wire numeric discriminant (`builtin_protocol_feature_t`).
     #[must_use]
     pub const fn id(self) -> u32 {
@@ -224,20 +253,30 @@ impl ProtocolFeature {
             Self::DisableDeferredTrxsStage1 => "DISABLE_DEFERRED_TRXS_STAGE_1",
             Self::DisableDeferredTrxsStage2 => "DISABLE_DEFERRED_TRXS_STAGE_2",
             Self::Savanna => "SAVANNA",
+            Self::PqSignatures => "PQ_SIGNATURES",
+            Self::PqSavannaFinality => "PQ_SAVANNA_FINALITY",
         }
     }
 
-    /// Parses a Spring protocol-feature codename into a [`ProtocolFeature`].
+    /// Parses a Spring or PQ-extension protocol-feature codename into a [`ProtocolFeature`].
     #[must_use]
     pub fn from_codename(name: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|f| f.codename() == name)
+        Self::ALL
+            .iter()
+            .chain(Self::PQ_FEATURES.iter())
+            .copied()
+            .find(|f| f.codename() == name)
     }
 
-    /// Looks up a builtin feature by its numeric discriminant, returning `None` for
-    /// reserved IDs (`14`, `15`) or unknown values.
+    /// Looks up a builtin or PQ-extension feature by its numeric discriminant, returning `None`
+    /// for reserved IDs (`14`, `15`) or unknown values.
     #[must_use]
     pub fn from_id(id: u32) -> Option<Self> {
-        Self::ALL.iter().copied().find(|f| f.id() == id)
+        Self::ALL
+            .iter()
+            .chain(Self::PQ_FEATURES.iter())
+            .copied()
+            .find(|f| f.id() == id)
     }
 
     /// Returns the direct builtin dependencies enforced before activating `self`.
@@ -247,6 +286,8 @@ impl ProtocolFeature {
             Self::NoDuplicateDeferredId => &[Self::ReplaceDeferred],
             Self::DisableDeferredTrxsStage2 => &[Self::DisableDeferredTrxsStage1],
             Self::Savanna => &SAVANNA_DEPS,
+            Self::PqSignatures => &[Self::Savanna],
+            Self::PqSavannaFinality => &[Self::Savanna, Self::PqSignatures],
             _ => &[],
         }
     }
@@ -315,6 +356,14 @@ impl ProtocolFeature {
                 "a857eeb932774c511a40efb30346ec01bfb7796916b54c3c69fe7e5fb70d5cba"
             }
             Self::Savanna => "01a8bebb4922c38293a8909668f7d00ba4a21a455c69719ad7dcc33ea1e631c0",
+            // SHA-256("ANTELOPE_PQ_SIGNATURES_PROTOCOL_FEATURE_V1")
+            Self::PqSignatures => {
+                "f23e89463736d2193b4efe4173b90c83c8bd04e71c91cea89a212417dbd8a620"
+            }
+            // SHA-256("ANTELOPE_PQ_SAVANNA_FINALITY_PROTOCOL_FEATURE_V1")
+            Self::PqSavannaFinality => {
+                "ea407a9975bcf88a2f09ec55774c79bba744a13ad99095d2f1c872283d6e5c9d"
+            }
         };
         hex.parse()
             .expect("hardcoded Spring description_digest is valid hex")
@@ -342,11 +391,12 @@ impl ProtocolFeature {
         h.finalize()
     }
 
-    /// Looks up a Spring builtin protocol feature by its default `feature_digest`.
+    /// Looks up a Spring builtin or PQ-extension protocol feature by its default `feature_digest`.
     #[must_use]
     pub fn from_default_digest(digest: &Checksum256) -> Option<Self> {
         Self::ALL
             .iter()
+            .chain(Self::PQ_FEATURES.iter())
             .copied()
             .find(|f| f.default_digest() == *digest)
     }
@@ -410,12 +460,21 @@ impl FeatureSet {
         set
     }
 
-    /// Activates `feature` at `block_num` after verifying all builtin dependencies are active.
+    /// Activates `feature` at `block_num` after verifying chain-spec gating (for PQ extensions)
+    /// and all builtin dependencies are active.
     pub fn activate(
         &mut self,
         feature: ProtocolFeature,
         block_num: u32,
     ) -> Result<(), FeatureError> {
+        if let Some(gate) = feature.custom_feature_gate()
+            && !self.has_custom_feature(gate)
+            && !self
+                .custom_feature_specs
+                .contains_key(&feature.default_digest())
+        {
+            return Err(FeatureError::Unrecognized(feature.default_digest()));
+        }
         if let Some(&existing) = self.activated.get(&feature) {
             return Err(FeatureError::AlreadyActivated {
                 feature,
@@ -592,12 +651,21 @@ impl FeatureSet {
     }
 
     /// Mirrors `protocol_feature_set::is_recognized(digest, now)` (`protocol_feature_manager.cpp:508-522`).
+    ///
+    /// Post-quantum extension features (`PQ_SIGNATURES`, `PQ_SAVANNA_FINALITY`) are recognized
+    /// strictly when gated on via `ChainSpec::extensions.custom_features` (or explicit
+    /// `custom_feature_specs`); non-PQ mainnets treat them as [`FeatureRecognitionStatus::Unrecognized`].
     #[must_use]
     pub fn is_recognized(&self, digest: &Checksum256, now_us: i64) -> FeatureRecognitionStatus {
         let (base_enabled, base_earliest_us) =
             if let Some(spec) = self.custom_feature_specs.get(digest) {
                 (spec.enabled, spec.earliest_time_us)
-            } else if ProtocolFeature::from_default_digest(digest).is_some() {
+            } else if let Some(feature) = ProtocolFeature::from_default_digest(digest) {
+                if let Some(gate) = feature.custom_feature_gate()
+                    && !self.has_custom_feature(gate)
+                {
+                    return FeatureRecognitionStatus::Unrecognized;
+                }
                 // Spring `builtin_protocol_feature_spec` defaults: `enabled = true`, `earliest = 0`.
                 (true, 0)
             } else {
@@ -718,6 +786,19 @@ impl FeatureSet {
     #[must_use]
     pub fn has_custom_feature(&self, name: &str) -> bool {
         self.custom_features.contains(name)
+    }
+
+    /// Returns `true` iff `PQ_SIGNATURES` is activated or enabled via `custom_features`.
+    #[must_use]
+    pub fn is_pq_signatures_enabled(&self) -> bool {
+        self.is_activated(ProtocolFeature::PqSignatures) || self.has_custom_feature("pq_signatures")
+    }
+
+    /// Returns `true` iff `PQ_SAVANNA_FINALITY` is activated or enabled via `custom_features`.
+    #[must_use]
+    pub fn is_pq_savanna_finality_enabled(&self) -> bool {
+        self.is_activated(ProtocolFeature::PqSavannaFinality)
+            || self.has_custom_feature("pq_savanna_finality")
     }
 
     /// Records an activated raw 32-byte protocol feature digest (from `block_state` /

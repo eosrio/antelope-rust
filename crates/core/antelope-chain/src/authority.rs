@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use antelope_crypto::{
-    CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, PublicKey, Signature,
-    validate_em_public_key,
+    CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, LmsPublicKey, PublicKey, Signature,
+    sha256, validate_em_public_key,
 };
 use antelope_primitives::{
     Action, ChainSpec, Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter, KeyWeight,
@@ -970,8 +970,264 @@ fn recover_transaction_keys_inner(
     Ok(recovered)
 }
 
+/// Maximum non-recoverable post-quantum (`ML-DSA-87` / `LMS`) signature verifications permitted
+/// per transaction to bound CPU verification work against DoS attacks.
+pub const MAX_PQ_SIG_VERIFICATIONS_PER_TX: usize = 32;
+
+/// Maximum permission-graph nodes traversed when collecting candidate PQ authority keys.
+const MAX_CANDIDATE_PERMISSION_NODES: usize = 1024;
+
+/// Computes `SHA-256(raw_public_key_bytes)` for a post-quantum [`WirePublicKey`] (`MlDsa` or `Lms`),
+/// returning `None` for classical recoverable key variants.
+#[must_use]
+pub fn pq_key_hint(key: &WirePublicKey) -> Option<[u8; 32]> {
+    match key {
+        WirePublicKey::MlDsa(raw) => Some(sha256(raw.as_slice()).0),
+        WirePublicKey::Lms(raw) => Some(sha256(raw.as_slice()).0),
+        _ => None,
+    }
+}
+
+/// Walks the declared permission graph of `actions` (up to `max_authority_depth`, cycle-safe and
+/// node-capped) to collect all candidate `PUB_MLDSA_` / `PUB_LMS_` keys indexed by `key_hint`.
+#[must_use]
+pub fn collect_candidate_pq_keys(
+    lookup: &dyn PermissionLookup,
+    actions: &[Action],
+    max_authority_depth: u16,
+) -> BTreeMap<[u8; 32], WirePublicKey> {
+    let mut candidates: BTreeMap<[u8; 32], WirePublicKey> = BTreeMap::new();
+    let mut visited: BTreeSet<PermissionLevel> = BTreeSet::new();
+    let mut stack: Vec<(PermissionLevel, u16)> = Vec::new();
+
+    for act in actions {
+        for &perm in &act.authorization {
+            if visited.insert(perm) {
+                stack.push((perm, 0));
+            }
+        }
+    }
+
+    while let Some((level, depth)) = stack.pop() {
+        let Some(rec) = lookup.find_permission(level) else {
+            continue;
+        };
+        for kw in &rec.auth.keys {
+            if let Some(hint) = pq_key_hint(&kw.key) {
+                candidates.entry(hint).or_insert_with(|| kw.key.clone());
+            }
+        }
+        // Walk up the same-account parent hierarchy (e.g. `active -> owner`), which satisfies
+        // child permissions in Antelope without consuming delegation depth.
+        if let Some(parent_perm) = rec.parent
+            && !parent_perm.is_empty()
+            && visited.len() < MAX_CANDIDATE_PERMISSION_NODES
+        {
+            let parent_level = PermissionLevel {
+                actor: rec.owner,
+                permission: parent_perm,
+            };
+            if visited.insert(parent_level) {
+                stack.push((parent_level, depth));
+            }
+        }
+        if depth < max_authority_depth {
+            for acct in &rec.auth.accounts {
+                if visited.len() >= MAX_CANDIDATE_PERMISSION_NODES {
+                    break;
+                }
+                if visited.insert(acct.permission) {
+                    stack.push((acct.permission, depth + 1));
+                }
+            }
+        }
+    }
+
+    candidates
+}
+
+/// Resolves all signing public keys for `trx` from `signatures`, supporting BOTH:
+/// - Classical recoverable signatures (`K1`, `R1`, `WebAuthn`, `EM`, `ED`) via `recover_key`, AND
+/// - Non-recoverable CNSA 2.0 post-quantum signatures (`WireSignature::MlDsa` and
+///   `WireSignature::Lms`) by matching `key_hint == SHA-256(pk)` against candidate `Authority.keys`
+///   reachable from `trx.actions` (strictly capped at [`MAX_PQ_SIG_VERIFICATIONS_PER_TX`]).
+///
+/// Every signature key type is strictly gated against `spec.extensions.key_types`, ensuring
+/// non-PQ chains (`vaulta.toml`, `telos.toml`, `alcor-testnet.toml`) fail closed on PQ signatures.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_transaction_keys_for_spec(
+    lookup: &dyn PermissionLookup,
+    trx: &Transaction,
+    signatures: &[WireSignature],
+    chain_id: &Checksum256,
+    context_free_data: &[Vec<u8>],
+    allow_duplicate_keys: bool,
+    max_authority_depth: u16,
+    spec: &ChainSpec,
+    block_num: u32,
+) -> Result<BTreeSet<WirePublicKey>, ChainError> {
+    let mut resolved = BTreeSet::new();
+    if signatures.is_empty() {
+        return Ok(resolved);
+    }
+
+    let mut total_pq_sigs: usize = 0;
+    for (idx, wire_sig) in signatures.iter().enumerate() {
+        if !spec.supports_key_type(wire_sig.key_type_name()) {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "signature #{idx} uses key type '{}' which is not enabled in chain spec '{}'",
+                    wire_sig.key_type_name(),
+                    spec.network.name
+                ),
+            });
+        }
+        if matches!(
+            wire_sig,
+            WireSignature::MlDsa { .. } | WireSignature::Lms { .. }
+        ) {
+            total_pq_sigs += 1;
+            if total_pq_sigs > MAX_PQ_SIG_VERIFICATIONS_PER_TX {
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "transaction exceeds maximum PQ signature verification cap ({MAX_PQ_SIG_VERIFICATIONS_PER_TX})"
+                    ),
+                });
+            }
+        }
+    }
+
+    let digest =
+        trx.sig_digest(chain_id, context_free_data)
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("failed computing transaction sig_digest: {e}"),
+            })?;
+
+    let crypto = DefaultCryptoBackend;
+    let mut candidate_pq_keys: Option<BTreeMap<[u8; 32], WirePublicKey>> = None;
+    let mut pq_verifications: usize = 0;
+    let mut seen_pq_hints: BTreeSet<[u8; 32]> = BTreeSet::new();
+
+    for (idx, wire_sig) in signatures.iter().enumerate() {
+        match wire_sig {
+            WireSignature::MlDsa { key_hint, .. } | WireSignature::Lms { key_hint, .. } => {
+                if pq_verifications >= MAX_PQ_SIG_VERIFICATIONS_PER_TX {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "transaction exceeds maximum PQ signature verification cap ({MAX_PQ_SIG_VERIFICATIONS_PER_TX})"
+                        ),
+                    });
+                }
+                pq_verifications += 1;
+
+                if !seen_pq_hints.insert(*key_hint) && !allow_duplicate_keys {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "duplicate PQ transaction signature key_hint at index {idx}"
+                        ),
+                    });
+                }
+
+                let candidates = candidate_pq_keys.get_or_insert_with(|| {
+                    collect_candidate_pq_keys(lookup, &trx.actions, max_authority_depth)
+                });
+                let Some(candidate_wire_pk) = candidates.get(key_hint) else {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "PQ transaction signature #{idx} key_hint does not match any candidate authority key"
+                        ),
+                    });
+                };
+
+                let scheme_matches = matches!(
+                    (wire_sig, candidate_wire_pk),
+                    (WireSignature::MlDsa { .. }, WirePublicKey::MlDsa(_))
+                        | (WireSignature::Lms { .. }, WirePublicKey::Lms(_))
+                );
+                if !scheme_matches {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "PQ transaction signature #{idx} scheme '{}' does not match candidate key '{}'",
+                            wire_sig.key_type_name(),
+                            candidate_wire_pk.key_type_name()
+                        ),
+                    });
+                }
+
+                let auth_pk = PublicKey::try_from(candidate_wire_pk).map_err(|e| {
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "invalid candidate PQ public key for signature #{idx}: {e}"
+                        ),
+                    }
+                })?;
+                let sig =
+                    Signature::try_from(wire_sig).map_err(|e| ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("invalid PQ transaction wire signature #{idx}: {e}"),
+                    })?;
+                let ok = crypto
+                    .verify_signature(&auth_pk, digest.as_bytes(), &sig)
+                    .map_err(|e| ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("PQ transaction signature #{idx} verification error: {e}"),
+                    })?;
+                if !ok {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "PQ transaction signature #{idx} failed cryptographic verification"
+                        ),
+                    });
+                }
+
+                if !resolved.insert(candidate_wire_pk.clone()) && !allow_duplicate_keys {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("duplicate transaction signature key at index {idx}"),
+                    });
+                }
+            }
+            _ => {
+                let sig =
+                    Signature::try_from(wire_sig).map_err(|e| ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("invalid transaction wire signature #{idx}: {e}"),
+                    })?;
+                let pk = crypto
+                    .recover_key(&digest, &sig, CanonicalCheckMode::EnforceCanonical)
+                    .map_err(|e| ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("failed recovering transaction signature #{idx}: {e}"),
+                    })?;
+                let wire_pk =
+                    public_key_to_wire(&pk).map_err(|e| ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("recovered unsupported public key #{idx}: {e}"),
+                    })?;
+                if !resolved.insert(wire_pk) && !allow_duplicate_keys {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("duplicate transaction signature key at index {idx}"),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(resolved)
+}
+
 /// Validates that every key inside `authority` is enabled by `spec.extensions.key_types`
-/// and passes algorithm-specific point validation (for `EM` secp256k1 and `ED` Ed25519).
+/// and passes algorithm-specific validation (`EM` secp256k1, `WebAuthn` rpid, `LMS` typecodes).
 pub fn validate_authority_key_types_for_spec(
     authority: &Authority,
     spec: &ChainSpec,
@@ -1003,13 +1259,20 @@ pub fn validate_authority_key_types_for_spec(
                     reason: format!("invalid EM public key in authority: {e}"),
                 })?;
             }
+            WirePublicKey::Lms(bytes) => {
+                LmsPublicKey::from_slice(bytes.as_slice()).map_err(|e| {
+                    ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("invalid LMS public key in authority: {e}"),
+                    }
+                })?;
+            }
             // Match Alcor `authorization_manager.cpp:147-156`: curve-point validation
             // during authority storage applies only to `EM`, not `ED` (or `K1`).
             WirePublicKey::Ed(_)
             | WirePublicKey::K1(_)
             | WirePublicKey::R1(_)
-            | WirePublicKey::MlDsa(_)
-            | WirePublicKey::Lms(_) => {}
+            | WirePublicKey::MlDsa(_) => {}
         }
     }
     Ok(())

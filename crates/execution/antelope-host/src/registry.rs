@@ -43,6 +43,9 @@ pub enum ActivationGate {
     BlsPrimitives,
     /// `SAVANNA` (+1: `set_finalizers`).
     Savanna,
+    /// `PQ_SIGNATURES` (+2 post-quantum verification intrinsics: `mldsa_verify`, `lms_verify`).
+    /// Never included in Legacy Profile `(0, 0)` or the 197-entry Spring table.
+    PqSignatures,
 }
 
 impl ActivationGate {
@@ -83,6 +86,7 @@ pub enum IntrinsicCategory {
     BlockNum,
     CryptoPrimitives,
     BlsPrimitives,
+    PostQuantumCrypto,
 }
 
 /// Metadata entry for a single contract-callable `env.*` host function.
@@ -1534,14 +1538,45 @@ pub const HOST_INTRINSICS: [HostIntrinsic; TOTAL_INTRINSIC_COUNT] = [
     ),
 ];
 
-/// Looks up an `env.*` host intrinsic by exact symbol name.
+/// Number of CNSA 2.0 post-quantum verification `env.*` host intrinsics gated by
+/// [`ActivationGate::PqSignatures`] (`mldsa_verify`, `lms_verify`).
+pub const PQ_INTRINSIC_COUNT: usize = 2;
+
+/// Static registry of post-quantum `env.*` host intrinsics gated strictly behind
+/// [`ActivationGate::PqSignatures`] (excluded from Legacy Profile `(0, 0)` and the
+/// exact 197-entry Spring table [`HOST_INTRINSICS`]).
+pub const PQ_HOST_INTRINSICS: [HostIntrinsic; PQ_INTRINSIC_COUNT] = [
+    entry(
+        "mldsa_verify",
+        ActivationGate::PqSignatures,
+        IntrinsicCategory::PostQuantumCrypto,
+        true,
+        false,
+    ),
+    entry(
+        "lms_verify",
+        ActivationGate::PqSignatures,
+        IntrinsicCategory::PostQuantumCrypto,
+        true,
+        false,
+    ),
+];
+
+/// Looks up an `env.*` host intrinsic by exact symbol name across both the 197 Spring
+/// intrinsics and the post-quantum [`PQ_HOST_INTRINSICS`] extension table.
 pub fn lookup_intrinsic(name: &str) -> Option<&'static HostIntrinsic> {
-    HOST_INTRINSICS.iter().find(|item| item.name == name)
+    HOST_INTRINSICS
+        .iter()
+        .chain(PQ_HOST_INTRINSICS.iter())
+        .find(|item| item.name == name)
 }
 
 /// Iterates over all `env.*` intrinsics activated by `gate`.
 pub fn intrinsics_for_gate(gate: ActivationGate) -> impl Iterator<Item = &'static HostIntrinsic> {
-    HOST_INTRINSICS.iter().filter(move |item| item.gate == gate)
+    HOST_INTRINSICS
+        .iter()
+        .chain(PQ_HOST_INTRINSICS.iter())
+        .filter(move |item| item.gate == gate)
 }
 
 /// Iterates over all 168 genesis `env.*` intrinsics.
@@ -1549,11 +1584,16 @@ pub fn genesis_intrinsics() -> impl Iterator<Item = &'static HostIntrinsic> {
     intrinsics_for_gate(ActivationGate::Genesis)
 }
 
-/// Iterates over all 29 protocol-feature-gated `env.*` intrinsics.
+/// Iterates over all 29 Spring protocol-feature-gated `env.*` intrinsics.
 pub fn feature_gated_intrinsics() -> impl Iterator<Item = &'static HostIntrinsic> {
     HOST_INTRINSICS
         .iter()
         .filter(|item| item.gate != ActivationGate::Genesis)
+}
+
+/// Iterates over all CNSA 2.0 post-quantum `env.*` intrinsics (`ActivationGate::PqSignatures`).
+pub fn pq_intrinsics() -> impl Iterator<Item = &'static HostIntrinsic> {
+    PQ_HOST_INTRINSICS.iter()
 }
 
 #[cfg(test)]
@@ -1607,5 +1647,28 @@ mod tests {
         }
         assert_eq!(seen.len(), 197);
         assert_eq!(lookup_intrinsic("nonexistent_host_fn"), None);
+    }
+
+    #[test]
+    fn pq_intrinsics_are_registered_under_pq_signatures_gate_without_perturbing_spring_197() {
+        assert_eq!(PQ_HOST_INTRINSICS.len(), 2);
+        assert_eq!(intrinsics_for_gate(ActivationGate::PqSignatures).count(), 2);
+        assert_eq!(pq_intrinsics().count(), 2);
+
+        let mldsa = lookup_intrinsic("mldsa_verify").expect("mldsa_verify registered");
+        assert_eq!(mldsa.gate, ActivationGate::PqSignatures);
+        assert_eq!(mldsa.category, IntrinsicCategory::PostQuantumCrypto);
+        assert!(mldsa.context_free_allowed);
+        assert!(!mldsa.privileged_only);
+
+        let lms = lookup_intrinsic("lms_verify").expect("lms_verify registered");
+        assert_eq!(lms.gate, ActivationGate::PqSignatures);
+        assert_eq!(lms.category, IntrinsicCategory::PostQuantumCrypto);
+        assert!(lms.context_free_allowed);
+        assert!(!lms.privileged_only);
+
+        // Spring legacy tables stay exact 197 (168 genesis + 29 feature-gated).
+        assert_eq!(HOST_INTRINSICS.len(), 197);
+        assert_eq!(feature_gated_intrinsics().count(), 29);
     }
 }

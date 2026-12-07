@@ -18,11 +18,11 @@ use antelope_finality::{
 use antelope_host::HostRuntime;
 use antelope_primitives::{
     Action, ActionReceipt, AdditionalBlockSignaturesExtension, BlockExtension, BlockSlot,
-    ChainSpec, Checksum256, FcDecode, FcEncode, FcWriter, FinalityLeafNode, HeaderExtension, Name,
-    PackedTransaction, ProducerAuthority, ProducerAuthoritySchedule, ProposerPolicy, Qc,
-    QuorumCertificateExtension, SavannaValidState, SignedBlock, SignedBlockHeader, Transaction,
-    TransactionReceipt, TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus,
-    VarUint32, WireSignature, savanna_merkle_root,
+    ChainSpec, Checksum256, FcDecode, FcEncode, FcReader, FcWriter, FinalityLeafNode,
+    HeaderExtension, Name, PackedTransaction, ProducerAuthority, ProducerAuthoritySchedule,
+    ProposerPolicy, Qc, QuorumCertificateExtension, SavannaValidState, SignedBlock,
+    SignedBlockHeader, Transaction, TransactionReceipt, TransactionReceiptHeader,
+    TransactionReceiptTrx, TransactionStatus, VarUint32, WireSignature, savanna_merkle_root,
 };
 use antelope_state::backend::FinalizedBackend;
 use antelope_state::iterators::ActionIteratorCaches;
@@ -30,6 +30,7 @@ use antelope_state::state::ChainState;
 use antelope_state::types::ChainConfig;
 use antelope_state::{BlockWriteSet, DeltaSink, FinalizedCheckpoint, StateStore, UndoSession};
 use antelope_wasm_engine::{ApplyInvocation, ExecutionOutcome, HostContext, WasmEngine};
+use antelope_wasm_frontend::profile::ProfileId;
 use antelope_wasm_frontend::{
     FEAT_ALL, ValidationMode, WasmConfig, WasmFrontend, whitelisted_intrinsics_for_mask,
 };
@@ -38,7 +39,8 @@ use antelope_wasm_wasmtime::{LockstepEngine, WasmtimeEngine, WasmtimePreparedMod
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{
-    AuthCheckConfig, EOSIO_ACCOUNT, check_actions_authorization, recover_transaction_keys_for_spec,
+    AuthCheckConfig, EOSIO_ACCOUNT, check_actions_authorization, resolve_transaction_keys_for_spec,
+    well_known_name,
 };
 use crate::controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
 use crate::features::{FeatureSet, ProtocolFeature};
@@ -368,13 +370,17 @@ impl PreparedCache {
         raw_wasm: &[u8],
         wasm_cfg: &WasmConfig,
         whitelisted: &[&str],
+        custom_intrinsics: &[&str],
+        allow_modern_profile: bool,
         invocation: &ApplyInvocation,
         host: &mut dyn HostContext,
         block_num: u32,
         cur_receiver: Name,
         act: &Action,
     ) -> Result<ExecutionOutcome, ChainError> {
-        if vm_type != 0 || vm_version != 0 {
+        let profile = ProfileId::new(vm_type, vm_version);
+        let valid_profile = profile.is_legacy() || (allow_modern_profile && profile.is_modern());
+        if !valid_profile {
             return Err(ChainError::ValidationFailed {
                 block_num,
                 reason: format!("unsupported contract VM profile ({vm_type}, {vm_version})"),
@@ -407,12 +413,14 @@ impl PreparedCache {
                     std::collections::hash_map::Entry::Vacant(vac) => {
                         let c_t0 = Instant::now();
                         let rewritten = frontend
-                            .validate_and_rewrite(
+                            .validate_and_rewrite_for_profile(
+                                profile,
                                 code_hash,
                                 raw_wasm,
                                 ValidationMode::Apply,
                                 wasm_cfg,
                                 whitelisted,
+                                custom_intrinsics,
                             )
                             .map_err(|e| ChainError::ValidationFailed {
                                 block_num,
@@ -458,12 +466,14 @@ impl PreparedCache {
                     std::collections::hash_map::Entry::Vacant(vac) => {
                         let c_t0 = Instant::now();
                         let rewritten = frontend
-                            .validate_and_rewrite(
+                            .validate_and_rewrite_for_profile(
+                                profile,
                                 code_hash,
                                 raw_wasm,
                                 ValidationMode::Apply,
                                 wasm_cfg,
                                 whitelisted,
+                                custom_intrinsics,
                             )
                             .map_err(|e| ChainError::ValidationFailed {
                                 block_num,
@@ -511,12 +521,14 @@ impl PreparedCache {
                     std::collections::hash_map::Entry::Vacant(vac) => {
                         let c_t0 = Instant::now();
                         let wasmi_rewritten = wasmi_frontend
-                            .validate_and_rewrite(
+                            .validate_and_rewrite_for_profile(
+                                profile,
                                 code_hash,
                                 raw_wasm,
                                 ValidationMode::Apply,
                                 wasm_cfg,
                                 whitelisted,
+                                custom_intrinsics,
                             )
                             .map_err(|e| ChainError::ValidationFailed {
                                 block_num,
@@ -525,12 +537,14 @@ impl PreparedCache {
                                 ),
                             })?;
                         let wasmtime_rewritten = wasmtime_frontend
-                            .validate_and_rewrite(
+                            .validate_and_rewrite_for_profile(
+                                profile,
                                 code_hash,
                                 raw_wasm,
                                 ValidationMode::Apply,
                                 wasm_cfg,
                                 whitelisted,
+                                custom_intrinsics,
                             )
                             .map_err(|e| ChainError::ValidationFailed {
                                 block_num,
@@ -1182,12 +1196,15 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             record_input_transaction(&mut tx_session, &trx_id, trx.header.expiration, block_num)?;
             validate_referenced_accounts(&tx_session, &trx, false, block_num)?;
 
-            let recovered_keys = recover_transaction_keys_for_spec(
+            let lookup = StatePermissionLookup(&tx_session);
+            let recovered_keys = resolve_transaction_keys_for_spec(
+                &lookup,
                 &trx,
                 &packed_trx.signatures,
                 &self.chain_id,
                 &context_free_data,
                 false,
+                cfg.max_authority_depth,
                 &self.spec,
                 block_num,
             )?;
@@ -1201,7 +1218,6 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     .is_activated(ProtocolFeature::FixLinkauthRestriction),
                 block_num,
             };
-            let lookup = StatePermissionLookup(&tx_session);
             check_actions_authorization(
                 &lookup,
                 &trx.actions,
@@ -1306,6 +1322,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         })?;
         let block_num = block.block_num();
         reject_wallet_block_signatures(block_num, &block)?;
+        validate_block_signatures_for_spec(block_num, &block, &self.spec)?;
         let _tx_mroot = verify_block_transaction_mroot(&block)?;
 
         let pending_slot = block.signed_header.header.timestamp;
@@ -2324,6 +2341,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             block_extensions,
         };
         reject_wallet_block_signatures(block_num, &signed_block)?;
+        validate_block_signatures_for_spec(block_num, &signed_block, &self.spec)?;
         let _ = verify_block_transaction_mroot(&signed_block)?;
         let raw_signed_block =
             signed_block
@@ -2552,6 +2570,45 @@ fn reject_wallet_block_signatures(block_num: u32, block: &SignedBlock) -> Result
     Ok(())
 }
 
+/// Enforces that every block signature (`producer_signature` and `AdditionalBlockSignatures`)
+/// uses a key type permitted by `spec.extensions.key_types`, strictly rejecting `MLDSA`/`LMS`
+/// block signatures on non-PQ chains (`vaulta.toml`, `telos.toml`, `alcor-testnet.toml`).
+fn validate_block_signatures_for_spec(
+    block_num: u32,
+    block: &SignedBlock,
+    spec: &ChainSpec,
+) -> Result<(), ChainError> {
+    let primary_type = block.signed_header.producer_signature.key_type_name();
+    if !spec.supports_key_type(primary_type) {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "block producer signature uses key type '{primary_type}' which is not enabled in chain spec '{}'",
+                spec.network.name
+            ),
+        });
+    }
+    for ext in &block.block_extensions {
+        if let Ok(BlockExtension::AdditionalBlockSignatures(addl)) =
+            BlockExtension::from_extension(ext)
+        {
+            for sig in &addl.signatures {
+                let kt = sig.key_type_name();
+                if !spec.supports_key_type(kt) {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!(
+                            "additional block signature uses key type '{kt}' which is not enabled in chain spec '{}'",
+                            spec.network.name
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Encodes `(SavannaBlockHeaderState, SavannaValidState)` into exact Spring v8
 /// `eosio::chain::block_state` (`snapshot_block_state_data_v8`) wire bytes.
 fn encode_v8_block_state_for(
@@ -2707,6 +2764,31 @@ fn load_whitelisted_intrinsics<B: FinalizedBackend>(
         .collect())
 }
 
+fn load_whitelisted_intrinsics_for_spec<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    spec: &ChainSpec,
+) -> Result<Vec<String>, ChainError> {
+    let mut wl = load_whitelisted_intrinsics(state)?;
+    for custom in &spec.extensions.custom_intrinsics {
+        if !wl.iter().any(|existing| existing == custom) {
+            wl.push(custom.clone());
+        }
+    }
+    Ok(wl)
+}
+
+fn peek_setcode_profile(act: &Action) -> ProfileId {
+    if act.account == EOSIO_ACCOUNT && act.name == well_known_name("setcode") {
+        let mut r = FcReader::new(&act.data);
+        if Name::fc_decode(&mut r).is_ok()
+            && let (Ok(vm_type), Ok(vm_version)) = (u8::fc_decode(&mut r), u8::fc_decode(&mut r))
+        {
+            return ProfileId::new(vm_type, vm_version);
+        }
+    }
+    ProfileId::LEGACY
+}
+
 fn execute_packed_input_transaction<B: FinalizedBackend>(
     state: &mut ChainState<B>,
     wasm_cache: &mut PreparedCache,
@@ -2763,14 +2845,17 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
     record_input_transaction(state, &trx_id, trx.header.expiration, env.block_num)?;
     validate_referenced_accounts(state, &trx, false, env.block_num)?;
 
-    // Recover signing keys (strictly gated by `ChainSpec.extensions.key_types`) and verify
-    // all action authorizations (`SB-08`: explicit gate!).
-    let recovered_keys = recover_transaction_keys_for_spec(
+    // Recover/verify signing keys (strictly gated by `ChainSpec.extensions.key_types`) and
+    // verify all action authorizations (`SB-08`: explicit gate!).
+    let lookup = StatePermissionLookup(state);
+    let recovered_keys = resolve_transaction_keys_for_spec(
+        &lookup,
         &trx,
         &packed.signatures,
         chain_id,
         &context_free_data,
         false,
+        cfg.max_authority_depth,
         env.spec,
         env.block_num,
     )?;
@@ -2784,7 +2869,6 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
             .is_activated(ProtocolFeature::FixLinkauthRestriction),
         block_num: env.block_num,
     };
-    let lookup = StatePermissionLookup(state);
     check_actions_authorization(
         &lookup,
         &trx.actions,
@@ -2881,12 +2965,15 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         .map_err(|e| (e, false))?;
     validate_referenced_accounts(state, trx, false, env.block_num).map_err(|e| (e, false))?;
 
-    let recovered_keys = recover_transaction_keys_for_spec(
+    let lookup = StatePermissionLookup(state);
+    let recovered_keys = resolve_transaction_keys_for_spec(
+        &lookup,
         trx,
         &packed.signatures,
         chain_id,
         &context_free_data,
         false,
+        cfg.max_authority_depth,
         env.spec,
         env.block_num,
     )
@@ -2901,7 +2988,6 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
             .is_activated(ProtocolFeature::FixLinkauthRestriction),
         block_num: env.block_num,
     };
-    let lookup = StatePermissionLookup(state);
     check_actions_authorization(
         &lookup,
         &trx.actions,
@@ -3214,17 +3300,27 @@ fn execute_action_tree<B: FinalizedBackend>(
         // 1. Native `eosio` handler runs BEFORE WASM, including on context-free actions
         //    (`apply_context.cpp:84-93`).
         let wasm_cfg_for_setcode = load_wasm_config(state)?;
-        let wl_owned = load_whitelisted_intrinsics(state)?;
+        let wl_owned = load_whitelisted_intrinsics_for_spec(state, env.spec)?;
         let wl_refs: Vec<&str> = wl_owned.iter().map(String::as_str).collect();
+        let custom_intrinsics_refs: Vec<&str> = env
+            .spec
+            .extensions
+            .custom_intrinsics
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let setcode_profile = peek_setcode_profile(act);
         let validator = |code: &[u8]| -> Result<(), ChainError> {
             let hash = antelope_crypto::sha256(code);
             WasmFrontend::for_wasmi()
-                .validate(
+                .validate_for_profile(
+                    setcode_profile,
                     hash,
                     code,
                     ValidationMode::Setcode,
                     &wasm_cfg_for_setcode,
                     &wl_refs,
+                    &custom_intrinsics_refs,
                 )
                 .map(|_| ())
                 .map_err(|e| ChainError::ValidationFailed {
@@ -3295,8 +3391,19 @@ fn execute_action_tree<B: FinalizedBackend>(
 
             let cfg = load_chain_config(state)?;
             let wasm_cfg = load_wasm_config(state)?;
-            let wl_owned = load_whitelisted_intrinsics(state)?;
+            let wl_owned = load_whitelisted_intrinsics_for_spec(state, env.spec)?;
             let wl_refs: Vec<&str> = wl_owned.iter().map(String::as_str).collect();
+            let custom_refs: Vec<&str> = env
+                .spec
+                .extensions
+                .custom_intrinsics
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let allow_modern_profile = env.features.is_pq_signatures_enabled()
+                || custom_refs
+                    .iter()
+                    .any(|&n| n == "mldsa_verify" || n == "lms_verify");
 
             let invocation = ApplyInvocation {
                 receiver: cur_receiver,
@@ -3344,6 +3451,8 @@ fn execute_action_tree<B: FinalizedBackend>(
                 &code_row.code,
                 &wasm_cfg,
                 &wl_refs,
+                &custom_refs,
+                allow_modern_profile,
                 &invocation,
                 &mut runtime,
                 env.block_num,

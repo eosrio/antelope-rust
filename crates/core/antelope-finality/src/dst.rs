@@ -15,21 +15,31 @@
 //! - Long finality stalls (`100..=1,000+` unfinalized blocks) with a global safety oracle
 //!   asserting ZERO conflicting finalized blocks at any height across all honest nodes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use antelope_crypto::{BlsPublicKey, BlsSignature};
-use antelope_primitives::{BlockSlot, Checksum256, Qc};
+use antelope_crypto::{
+    BlsPublicKey, BlsSignature, LmsParamSet, LmsSecretState, MlDsaSecretKey,
+    bls_public_key_from_secret, bls_secret_key_from_seed, savanna_weak_digest, sha256,
+};
+use antelope_primitives::{
+    BlockSlot, Checksum256, PqQc, PqQcVoteSignature, Qc, WireFinalizerPublicKey,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::core::FinalityCore;
 use crate::engine::QcClaim;
+use crate::header_state::PqFinalityState;
 use crate::qc::{
-    QcAggregatorState, QcSigAggregator, ResolvedFinalizerPolicies, verify_qc, verify_qc_basic,
+    AggregatingPqQc, PqVoteMessage, QcAggregatorState, QcSigAggregator, ResolvedFinalizerPolicies,
+    VoteIngestOutcome, pq_sign_vote_bls, pq_sign_vote_mldsa, verify_pq_qc, verify_qc,
+    verify_qc_basic,
 };
-use crate::quorum::{FinalizerAuthority, FinalizerPolicy};
+use crate::quorum::{FinalizerAuthority, FinalizerPolicy, PqFinalizerAuthority, PqFinalizerPolicy};
 use crate::safety::{
-    BlockRef, FinalizerSafetyInfo, SafetyStore, SafetyStoreError, validate_monotonicity,
+    BlockRef, FinalizerSafetyInfo, PqFinalizerKeyId, PqLeafState, PqSafetyRecord, PqSafetyStore,
+    SafetyStore, SafetyStoreError, compute_crash_jump_leaf_state, validate_monotonicity,
+    validate_pq_monotonicity,
 };
 use crate::voting::{BlsSecretKey, SavannaFinalityEngine, bls_sign_vote};
 
@@ -1721,6 +1731,831 @@ pub fn run_dst_campaign(
     }
 
     summary
+}
+
+// =============================================================================
+// Post-Quantum Savanna DST (`safety.dat` v2 + BLS -> ML-DSA-87 / LMS Hot-Swap)
+// =============================================================================
+
+/// Fault-injecting in-memory [`SafetyStore`] + [`PqSafetyStore`] modeling `SB-04`
+/// `safety.dat` v2 mid-`fsync` crashes, cold restarts, and monotonic LMS leaf crash-jump strides.
+#[derive(Debug, Clone)]
+pub struct CrashablePqSafetyStore {
+    bls_committed: BTreeMap<BlsPublicKey, FinalizerSafetyInfo>,
+    pq_committed: BTreeMap<PqFinalizerKeyId, PqSafetyRecord>,
+    crash_next: bool,
+    crash_rate_ppm: u32,
+    rng: DstRng,
+    persist_calls: usize,
+    injected_crashes: usize,
+}
+
+impl Default for CrashablePqSafetyStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CrashablePqSafetyStore {
+    /// Creates an empty fault-injecting PQ safety store with deterministic default seed.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_seed(0x5AFE_C4A5_0000_0002)
+    }
+
+    /// Creates an empty fault-injecting PQ safety store with an explicit deterministic seed.
+    #[must_use]
+    pub const fn with_seed(seed: u64) -> Self {
+        Self {
+            bls_committed: BTreeMap::new(),
+            pq_committed: BTreeMap::new(),
+            crash_next: false,
+            crash_rate_ppm: 0,
+            rng: DstRng::new(seed),
+            persist_calls: 0,
+            injected_crashes: 0,
+        }
+    }
+
+    /// Arms a one-shot simulated mid-write crash on the very next persist call.
+    pub fn inject_next_crash(&mut self) {
+        self.crash_next = true;
+    }
+
+    /// Configures a deterministic probabilistic crash rate in parts-per-million (`0..=1_000_000`).
+    pub fn set_crash_rate_ppm(&mut self, ppm: u32) {
+        self.crash_rate_ppm = ppm.min(1_000_000);
+    }
+
+    /// Returns total persist calls observed.
+    #[must_use]
+    pub const fn persist_calls(&self) -> usize {
+        self.persist_calls
+    }
+
+    /// Returns total simulated mid-write crashes injected.
+    #[must_use]
+    pub const fn injected_crashes(&self) -> usize {
+        self.injected_crashes
+    }
+
+    /// Clones ONLY durably committed records, modeling a cold restart after power loss.
+    #[must_use]
+    pub fn durable_restart_clone(&self, next_seed: u64) -> Self {
+        Self {
+            bls_committed: self.bls_committed.clone(),
+            pq_committed: self.pq_committed.clone(),
+            crash_next: false,
+            crash_rate_ppm: self.crash_rate_ppm,
+            rng: DstRng::new(next_seed),
+            persist_calls: self.persist_calls,
+            injected_crashes: self.injected_crashes,
+        }
+    }
+
+    fn should_crash(&mut self) -> bool {
+        let trigger_prob = self.crash_rate_ppm > 0
+            && (self.rng.next_u64() % 1_000_000) < u64::from(self.crash_rate_ppm);
+        if self.crash_next || trigger_prob {
+            self.crash_next = false;
+            self.injected_crashes += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl SafetyStore for CrashablePqSafetyStore {
+    fn load(
+        &self,
+        public_key: &BlsPublicKey,
+    ) -> Result<Option<FinalizerSafetyInfo>, SafetyStoreError> {
+        Ok(self.bls_committed.get(public_key).cloned())
+    }
+
+    fn persist_before_vote(
+        &mut self,
+        public_key: &BlsPublicKey,
+        info: &FinalizerSafetyInfo,
+    ) -> Result<(), SafetyStoreError> {
+        self.persist_calls += 1;
+        if let Some(prev) = self.bls_committed.get(public_key) {
+            validate_monotonicity(prev, info)?;
+        }
+        if self.should_crash() {
+            return Err(SafetyStoreError::Io(
+                "injected simulated crash during safety.dat v2 fsync".into(),
+            ));
+        }
+        self.bls_committed.insert(*public_key, info.clone());
+        Ok(())
+    }
+}
+
+impl PqSafetyStore for CrashablePqSafetyStore {
+    fn load_pq(
+        &self,
+        key_id: &PqFinalizerKeyId,
+    ) -> Result<Option<PqSafetyRecord>, SafetyStoreError> {
+        Ok(self.pq_committed.get(key_id).cloned())
+    }
+
+    fn persist_pq_before_vote(
+        &mut self,
+        key_id: &PqFinalizerKeyId,
+        record: &PqSafetyRecord,
+    ) -> Result<(), SafetyStoreError> {
+        self.persist_calls += 1;
+        validate_pq_monotonicity(self.pq_committed.get(key_id), record)?;
+        if self.should_crash() {
+            return Err(SafetyStoreError::Io(
+                "injected simulated crash during safety.dat v2 PQ fsync".into(),
+            ));
+        }
+        self.pq_committed.insert(*key_id, record.clone());
+        Ok(())
+    }
+
+    fn apply_crash_jump_stride(
+        &mut self,
+        key_id: &PqFinalizerKeyId,
+        stride: u64,
+    ) -> Result<PqLeafState, SafetyStoreError> {
+        let prev = self.pq_committed.get(key_id).ok_or_else(|| {
+            SafetyStoreError::Io("cannot apply crash-jump stride to unknown PQ key".into())
+        })?;
+        let next_leaf = compute_crash_jump_leaf_state(prev, stride)?;
+        if next_leaf != prev.leaf_state {
+            let mut updated = prev.clone();
+            updated.leaf_state = next_leaf;
+            self.pq_committed.insert(*key_id, updated);
+            self.persist_calls += 1;
+        }
+        Ok(next_leaf)
+    }
+
+    fn leaves_remaining(&self, key_id: &PqFinalizerKeyId) -> Option<(u64, u64)> {
+        let rec = self.pq_committed.get(key_id)?;
+        if !rec.leaf_state.is_stateful() {
+            return None;
+        }
+        Some((rec.leaf_state.leaves_remaining(), rec.leaf_state.max_leaves))
+    }
+}
+
+/// Target post-quantum finalizer scheme for [`run_pq_dst_simulation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PqDstScheme {
+    /// FIPS 204 ML-DSA-87 stateless post-quantum finalizer set.
+    MlDsa87,
+    /// RFC 8554 stateful LMS (`H5_W4`, 32 leaves) finalizer set with `SB-04` leaf guard.
+    Lms,
+}
+
+/// Configuration for a deterministic 21-finalizer Savanna PQ DST simulation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqDstConfig {
+    /// Deterministic PRNG seed.
+    pub seed: u64,
+    /// Target post-quantum scheme (`MlDsa87` or `Lms`).
+    pub scheme: PqDstScheme,
+    /// Number of finalizers in both BLS and PQ policies (default: `21`).
+    pub num_finalizers: usize,
+    /// Quorum threshold weight (default: `15` for `W = 21`).
+    pub quorum_threshold: u64,
+    /// Number of Byzantine finalizers attempting forged/equivocating votes.
+    pub num_byzantine: usize,
+    /// Total consecutive blocks simulated after genesis.
+    pub blocks: usize,
+    /// Block index at which the BLS -> PQ policy proposal is submitted.
+    pub cutover_block: usize,
+    /// Number of blocks during which pending PQ withholds `W - T + 1` voters to exercise
+    /// aborted-cutover safety before superseding with a healthy replacement PQ policy.
+    pub abort_cutover_blocks: usize,
+    /// Probability (`0..=100`) per finalizer vote of injecting an `SB-04` mid-`fsync` crash + restart.
+    pub crash_probability_pct: u8,
+    /// Crash-jump leaf stride applied on cold restart for stateful LMS finalizers.
+    pub crash_jump_stride: u64,
+    /// When `true`, also probes `verify_pq_qc` with crafted `SB-01` / `SB-02` malformed PQ QCs.
+    pub probe_malformed_qcs: bool,
+}
+
+impl PqDstConfig {
+    /// 21-finalizer (`W=21, T=15`) BLS -> ML-DSA-87 hot-swap preset.
+    #[must_use]
+    pub const fn default_21_mldsa(seed: u64) -> Self {
+        Self {
+            seed,
+            scheme: PqDstScheme::MlDsa87,
+            num_finalizers: 21,
+            quorum_threshold: 15,
+            num_byzantine: 3,
+            blocks: 14,
+            cutover_block: 3,
+            abort_cutover_blocks: 0,
+            crash_probability_pct: 5,
+            crash_jump_stride: 0,
+            probe_malformed_qcs: true,
+        }
+    }
+
+    /// 21-finalizer (`W=21, T=15`) BLS -> LMS stateful hot-swap + crash-jump stride preset.
+    #[must_use]
+    pub const fn default_21_lms(seed: u64) -> Self {
+        Self {
+            seed,
+            scheme: PqDstScheme::Lms,
+            num_finalizers: 21,
+            quorum_threshold: 15,
+            num_byzantine: 2,
+            blocks: 14,
+            cutover_block: 3,
+            abort_cutover_blocks: 0,
+            crash_probability_pct: 8,
+            crash_jump_stride: 2,
+            probe_malformed_qcs: true,
+        }
+    }
+
+    /// 21-finalizer aborted-cutover drill: stalls pending PQ for 3 blocks while active BLS
+    /// advances LIB uninterrupted, then supersedes with a healthy PQ policy and completes cutover.
+    #[must_use]
+    pub const fn aborted_cutover_21(seed: u64, scheme: PqDstScheme) -> Self {
+        Self {
+            seed,
+            scheme,
+            num_finalizers: 21,
+            quorum_threshold: 15,
+            num_byzantine: 0,
+            blocks: 18,
+            cutover_block: 3,
+            abort_cutover_blocks: 3,
+            crash_probability_pct: 4,
+            crash_jump_stride: 1,
+            probe_malformed_qcs: true,
+        }
+    }
+}
+
+/// Deterministic telemetry and safety audit returned by [`run_pq_dst_simulation`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqDstOutcome {
+    /// Total blocks produced and applied after genesis.
+    pub blocks_produced: usize,
+    /// Pure-BLS QCs verified before PQ pending staging.
+    pub bls_qcs_verified: usize,
+    /// Dual-policy (`BLS + PQ`) QCs verified during cutover.
+    pub dual_policy_qcs_verified: usize,
+    /// Pure-PQ QCs verified after atomic promotion.
+    pub pure_pq_qcs_verified: usize,
+    /// Active-only fallback QCs used during aborted-cutover stall without finality pause.
+    pub active_only_fallbacks: usize,
+    /// Atomic BLS -> PQ policy promotions completed.
+    pub policy_promotions: u64,
+    /// Stalled pending PQ cutovers aborted/superseded.
+    pub aborted_cutovers: u64,
+    /// Mid-`fsync` `safety.dat` v2 crashes injected.
+    pub crashes_injected: usize,
+    /// Cold restarts completed after simulated crashes.
+    pub restarts_completed: usize,
+    /// Forged / equivocating Byzantine votes rejected by `AggregatingPqQc`.
+    pub equivocations_rejected: usize,
+    /// Crafted `SB-01` / `SB-02` malformed PQ QCs rejected by `verify_pq_qc`.
+    pub malformed_qcs_rejected: usize,
+    /// Number of LMS leaf-index reuse violations detected (MUST be `0`!).
+    pub leaf_reuse_violations: usize,
+    /// Highest irreversible block number reached.
+    pub max_finalized_block_num: u32,
+    /// Final active policy generation at simulation end.
+    pub final_active_policy_generation: u32,
+    /// Any safety violations observed (MUST be empty!).
+    pub safety_violations: Vec<SafetyViolation>,
+}
+
+enum PqDstSigner {
+    MlDsa(MlDsaSecretKey),
+    Lms {
+        state: LmsSecretState,
+        seed: [u8; 32],
+        id: [u8; 16],
+        param: LmsParamSet,
+    },
+}
+
+impl PqDstSigner {
+    fn public_key(&self) -> WireFinalizerPublicKey {
+        match self {
+            Self::MlDsa(sk) => {
+                WireFinalizerPublicKey::MlDsa87(Box::new(*sk.public_key().as_bytes()))
+            }
+            Self::Lms { state, .. } => {
+                WireFinalizerPublicKey::LmsHss(state.public_key().to_bytes().to_vec())
+            }
+        }
+    }
+
+    fn key_hint(&self) -> [u8; 32] {
+        self.public_key().key_hint()
+    }
+
+    fn max_leaves(&self) -> u64 {
+        match self {
+            Self::MlDsa(_) => 0,
+            Self::Lms { state, .. } => state.max_leaves(),
+        }
+    }
+
+    fn sign_for_vote(
+        &mut self,
+        strong_digest: &Checksum256,
+        strong: bool,
+        reserved_leaf: Option<u64>,
+    ) -> Result<(PqQcVoteSignature, Option<u64>), String> {
+        match self {
+            Self::MlDsa(sk) => {
+                let sig =
+                    pq_sign_vote_mldsa(sk, strong_digest, strong).map_err(|e| e.to_string())?;
+                Ok((sig, None))
+            }
+            Self::Lms { state, .. } => {
+                let leaf = reserved_leaf.ok_or_else(|| "missing reserved LMS leaf".to_owned())?;
+                let weak = savanna_weak_digest(strong_digest);
+                let msg: &[u8] = if strong {
+                    strong_digest.as_bytes()
+                } else {
+                    &weak
+                };
+                let sig = state.sign_at_leaf(leaf, msg).map_err(|e| e.to_string())?;
+                Ok((PqQcVoteSignature::LmsHss(sig.to_bytes()), Some(leaf)))
+            }
+        }
+    }
+
+    fn reload_after_crash(&mut self, committed_next_leaf: u64) {
+        if let Self::Lms {
+            state,
+            seed,
+            id,
+            param,
+        } = self
+            && let Ok(rebuilt) =
+                LmsSecretState::from_seed_at(seed, *id, *param, committed_next_leaf)
+        {
+            *state = rebuilt;
+        }
+    }
+}
+
+fn build_pq_dst_policy(
+    seed: u64,
+    generation: u32,
+    scheme: PqDstScheme,
+    num_finalizers: usize,
+    threshold: u64,
+) -> (PqFinalizerPolicy, Vec<PqDstSigner>) {
+    let mut finalizers = Vec::with_capacity(num_finalizers);
+    let mut signers = Vec::with_capacity(num_finalizers);
+    for idx in 0..num_finalizers {
+        let mut material = [0u8; 32];
+        material[0..8].copy_from_slice(&seed.to_le_bytes());
+        material[8..12].copy_from_slice(&generation.to_le_bytes());
+        material[12..16].copy_from_slice(&(idx as u32).to_le_bytes());
+        let sk_seed = sha256(&material).0;
+        let signer = match scheme {
+            PqDstScheme::MlDsa87 => {
+                PqDstSigner::MlDsa(MlDsaSecretKey::generate_from_seed(&sk_seed))
+            }
+            PqDstScheme::Lms => {
+                let mut id = [0u8; 16];
+                id.copy_from_slice(&sha256(&[sk_seed.as_slice(), b"LMS_ID"].concat()).0[..16]);
+                let param = LmsParamSet::H5_W4;
+                let state =
+                    LmsSecretState::from_seed(&sk_seed, id, param).expect("valid H5_W4 LMS tree");
+                PqDstSigner::Lms {
+                    state,
+                    seed: sk_seed,
+                    id,
+                    param,
+                }
+            }
+        };
+        let pk = signer.public_key();
+        finalizers.push(PqFinalizerAuthority {
+            description: format!("pq-fin-{generation}-{idx}"),
+            weight: 1,
+            public_key: pk,
+        });
+        signers.push(signer);
+    }
+    (
+        PqFinalizerPolicy {
+            generation,
+            threshold,
+            finalizers,
+        },
+        signers,
+    )
+}
+
+fn make_pq_block_id(block_num: u32, salt: u64) -> Checksum256 {
+    let mut pre = [0u8; 16];
+    pre[0..4].copy_from_slice(&block_num.to_be_bytes());
+    pre[4..12].copy_from_slice(&salt.to_le_bytes());
+    let mut id = sha256(&pre).0;
+    id[0..4].copy_from_slice(&block_num.to_be_bytes());
+    Checksum256(id)
+}
+
+/// Runs a deterministic, zero-wall-clock 21-finalizer Savanna Post-Quantum DST exercising
+/// real BLS12-381, FIPS 204 ML-DSA-87, and stateful RFC 8554 LMS verification, dual-policy
+/// hot-swap promotion, aborted-cutover safety, `SB-01`/`SB-02` malformed QC rejection, and
+/// `SB-04` `safety.dat` v2 crash-restart zero-leaf-reuse invariants.
+#[must_use]
+pub fn run_pq_dst_simulation(cfg: &PqDstConfig) -> PqDstOutcome {
+    let mut rng = DstRng::new(cfg.seed);
+    let mut outcome = PqDstOutcome {
+        blocks_produced: 0,
+        bls_qcs_verified: 0,
+        dual_policy_qcs_verified: 0,
+        pure_pq_qcs_verified: 0,
+        active_only_fallbacks: 0,
+        policy_promotions: 0,
+        aborted_cutovers: 0,
+        crashes_injected: 0,
+        restarts_completed: 0,
+        equivocations_rejected: 0,
+        malformed_qcs_rejected: 0,
+        leaf_reuse_violations: 0,
+        max_finalized_block_num: 1,
+        final_active_policy_generation: 1,
+        safety_violations: Vec::new(),
+    };
+
+    // 1. Build genesis BLS12-381 policy (generation 1).
+    let mut bls_keys: Vec<[u8; 32]> = Vec::with_capacity(cfg.num_finalizers);
+    let mut bls_authorities = Vec::with_capacity(cfg.num_finalizers);
+    for idx in 0..cfg.num_finalizers {
+        let mut seed = [0u8; 32];
+        seed[0..8].copy_from_slice(&cfg.seed.to_le_bytes());
+        seed[8..12].copy_from_slice(&(idx as u32).to_le_bytes());
+        seed[31] = 0xB1;
+        let sk = bls_secret_key_from_seed(&sha256(&seed).0).expect("valid BLS seed");
+        let pk = bls_public_key_from_secret(&sk).expect("valid BLS pk");
+        bls_keys.push(sk);
+        bls_authorities.push(FinalizerAuthority {
+            description: format!("bls-fin-{idx}"),
+            weight: 1,
+            public_key: pk,
+        });
+    }
+    let bls_policy = FinalizerPolicy {
+        generation: 1,
+        threshold: cfg.quorum_threshold,
+        finalizers: bls_authorities,
+    };
+
+    // 2. Build primary PQ policy (gen 2) and optional replacement PQ policy (gen 3) for aborted cutover.
+    let (pq_policy_gen2, pq_signers_gen2) = build_pq_dst_policy(
+        cfg.seed ^ 0xA11C_E002,
+        2,
+        cfg.scheme,
+        cfg.num_finalizers,
+        cfg.quorum_threshold,
+    );
+    let (pq_policy_gen3, pq_signers_gen3) = build_pq_dst_policy(
+        cfg.seed ^ 0xA11C_E003,
+        3,
+        cfg.scheme,
+        cfg.num_finalizers,
+        cfg.quorum_threshold,
+    );
+
+    let mut signers_by_gen: BTreeMap<u32, Vec<PqDstSigner>> = BTreeMap::new();
+    signers_by_gen.insert(2, pq_signers_gen2);
+    signers_by_gen.insert(3, pq_signers_gen3);
+
+    let mut safety_stores: BTreeMap<PqFinalizerKeyId, CrashablePqSafetyStore> = BTreeMap::new();
+    let mut used_leaves: BTreeMap<PqFinalizerKeyId, BTreeSet<u64>> = BTreeMap::new();
+
+    let genesis_id = make_pq_block_id(1, cfg.seed);
+    let genesis_digest = sha256(genesis_id.as_bytes());
+    let mut state = PqFinalityState::from_bls_genesis(
+        genesis_id,
+        BlockSlot::new(100),
+        genesis_digest,
+        &bls_policy,
+    )
+    .expect("valid PQ finality genesis");
+
+    let mut pending_qc: Option<PqQc> = None;
+    let mut stall_remaining = cfg.abort_cutover_blocks;
+    let mut cutover_proposed = false;
+    let mut replacement_staged = false;
+    let mut global_finalized: BTreeMap<u32, Checksum256> = BTreeMap::new();
+    global_finalized.insert(1, genesis_id);
+
+    for step in 1..=cfg.blocks {
+        let next_bn = (step as u32) + 1;
+        let next_slot = BlockSlot::new(100 + (step as u32) * 2);
+        let next_id = make_pq_block_id(next_bn, cfg.seed ^ (step as u64));
+        let mut fd_pre = Vec::with_capacity(37);
+        fd_pre.extend_from_slice(next_id.as_bytes());
+        fd_pre.extend_from_slice(b"PQ_FD");
+        let next_digest = sha256(&fd_pre);
+
+        let proposal = if !cutover_proposed && step == cfg.cutover_block {
+            cutover_proposed = true;
+            Some(pq_policy_gen2.clone())
+        } else {
+            None
+        };
+
+        let applied = state
+            .apply_block(
+                next_id,
+                next_slot,
+                next_digest,
+                pending_qc.as_ref(),
+                proposal,
+            )
+            .expect("honest PQ DST block must apply cleanly");
+
+        outcome.blocks_produced += 1;
+        if applied.qc_verified {
+            if applied.dual_policy_qc_verified {
+                outcome.dual_policy_qcs_verified += 1;
+            } else if applied.active_only_fallback_used {
+                outcome.active_only_fallbacks += 1;
+            } else if state.active_policy().is_pure_bls() {
+                outcome.bls_qcs_verified += 1;
+            } else {
+                outcome.pure_pq_qcs_verified += 1;
+            }
+        }
+        if applied.new_lib > outcome.max_finalized_block_num {
+            outcome.max_finalized_block_num = applied.new_lib;
+        }
+        if let Ok(lib_ref) = state.core().get_block_reference(applied.new_lib) {
+            if let Some(&prev_id) = global_finalized.get(&applied.new_lib)
+                && prev_id != lib_ref.block_id
+            {
+                outcome.safety_violations.push(SafetyViolation {
+                    tick: step,
+                    block_num: applied.new_lib,
+                    first_block_id: prev_id,
+                    conflicting_block_id: lib_ref.block_id,
+                });
+            } else {
+                global_finalized.insert(applied.new_lib, lib_ref.block_id);
+            }
+        }
+
+        // If aborted-cutover stall just finished, supersede stalled gen 2 with healthy gen 3.
+        if cfg.abort_cutover_blocks > 0
+            && !replacement_staged
+            && stall_remaining == 0
+            && state
+                .pending_policy()
+                .is_some_and(|(_, p)| p.generation == 2)
+        {
+            state
+                .supersede_pending_policy(pq_policy_gen3.clone())
+                .expect("supersede stalled pending PQ policy");
+            replacement_staged = true;
+        }
+
+        // Now collect votes on the new head block `next_bn`!
+        let head_ref = state.head_ref().clone();
+        let active_pol = Arc::clone(state.active_policy());
+        let pending_pol = state.pending_policy().map(|(_, p)| Arc::clone(p));
+        let mut agg = AggregatingPqQc::new(
+            head_ref.finality_digest,
+            Arc::clone(&active_pol),
+            pending_pol.clone(),
+        )
+        .expect("valid aggregating PQ QC");
+
+        let is_stalling_pending =
+            pending_pol.as_ref().is_some_and(|p| p.generation == 2) && stall_remaining > 0;
+        if is_stalling_pending {
+            stall_remaining -= 1;
+        }
+
+        // Helper closure to vote for a given policy leg.
+        let mut cast_policy_votes =
+            |pol: &PqFinalizerPolicy, withhold_quorum: bool, agg: &mut AggregatingPqQc| {
+                let max_voters = if withhold_quorum {
+                    // Withhold `W - T + 1` voters so quorum is strictly unreachable.
+                    (cfg.quorum_threshold as usize).saturating_sub(1)
+                } else {
+                    pol.finalizers.len()
+                };
+
+                if pol.is_pure_bls() {
+                    for idx in 0..max_voters {
+                        let hint = pol.finalizers[idx].key_hint();
+                        if idx < cfg.num_byzantine {
+                            // Byzantine finalizer submits a forged vote over a conflicting digest!
+                            let wrong_digest = Checksum256([0xEEu8; 32]);
+                            let forged = pq_sign_vote_bls(&bls_keys[idx], &wrong_digest, true)
+                                .expect("forged BLS");
+                            let res = agg
+                                .ingest_vote(&PqVoteMessage {
+                                    block_id: head_ref.block_id,
+                                    strong: true,
+                                    key_hint: hint,
+                                    signature: forged,
+                                })
+                                .expect("ingest forged");
+                            if res == VoteIngestOutcome::InvalidSignature {
+                                outcome.equivocations_rejected += 1;
+                            }
+                            continue;
+                        }
+                        let sig = pq_sign_vote_bls(&bls_keys[idx], &head_ref.finality_digest, true)
+                            .expect("honest BLS vote");
+                        let _ = agg
+                            .ingest_vote(&PqVoteMessage {
+                                block_id: head_ref.block_id,
+                                strong: true,
+                                key_hint: hint,
+                                signature: sig,
+                            })
+                            .expect("ingest BLS vote");
+                    }
+                    return;
+                }
+
+                let Some(signers) = signers_by_gen.get_mut(&pol.generation) else {
+                    return;
+                };
+                for (idx, signer) in signers.iter_mut().enumerate().take(max_voters) {
+                    let hint = signer.key_hint();
+                    let key_id = PqFinalizerKeyId::from_bytes(hint);
+
+                    if idx < cfg.num_byzantine {
+                        // Byzantine equivocation attempt: sign a wrong branch digest.
+                        let wrong_digest = Checksum256([0xDDu8; 32]);
+                        let forged = match signer {
+                            PqDstSigner::MlDsa(sk) => {
+                                pq_sign_vote_mldsa(sk, &wrong_digest, true).ok()
+                            }
+                            PqDstSigner::Lms { .. } => {
+                                // Use invalid signature bytes so honest leaf budget isn't wasted.
+                                Some(PqQcVoteSignature::LmsHss(vec![0xAAu8; 64]))
+                            }
+                        };
+                        if let Some(sig) = forged {
+                            let res = agg
+                                .ingest_vote(&PqVoteMessage {
+                                    block_id: head_ref.block_id,
+                                    strong: true,
+                                    key_hint: hint,
+                                    signature: sig,
+                                })
+                                .expect("ingest forged PQ vote");
+                            if res == VoteIngestOutcome::InvalidSignature {
+                                outcome.equivocations_rejected += 1;
+                            }
+                        }
+                        continue;
+                    }
+
+                    let store = safety_stores.entry(key_id).or_insert_with(|| {
+                        CrashablePqSafetyStore::with_seed(cfg.seed ^ (idx as u64))
+                    });
+
+                    // Inject deterministic SB-04 mid-fsync crashes & cold restarts!
+                    if cfg.crash_probability_pct > 0 && rng.chance_pct(cfg.crash_probability_pct) {
+                        store.inject_next_crash();
+                    }
+
+                    let mut next_info = store
+                        .load_pq(&key_id)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.safety)
+                        .unwrap_or_default();
+                    next_info.last_vote = Some(head_ref.clone());
+                    next_info.lock = Some(head_ref.clone());
+
+                    let reserve_res: Result<Option<u64>, SafetyStoreError> = if signer.max_leaves()
+                        > 0
+                    {
+                        store
+                            .reserve_pq_leaf_before_vote(&key_id, &next_info, signer.max_leaves())
+                            .map(Some)
+                    } else {
+                        store
+                            .persist_pq_before_vote(
+                                &key_id,
+                                &PqSafetyRecord {
+                                    safety: next_info,
+                                    leaf_state: PqLeafState::stateless(),
+                                },
+                            )
+                            .map(|()| None)
+                    };
+                    let reserved_leaf = match reserve_res {
+                        Ok(leaf_opt) => leaf_opt,
+                        Err(SafetyStoreError::Io(_)) => {
+                            outcome.crashes_injected += 1;
+                            let restarted = store.durable_restart_clone(rng.next_u64());
+                            *store = restarted;
+                            if signer.max_leaves() > 0 && cfg.crash_jump_stride > 0 {
+                                let _ =
+                                    store.apply_crash_jump_stride(&key_id, cfg.crash_jump_stride);
+                            }
+                            let durable_next = store
+                                .load_pq(&key_id)
+                                .ok()
+                                .flatten()
+                                .map_or(0, |r| r.leaf_state.next_leaf_index);
+                            signer.reload_after_crash(durable_next);
+                            outcome.restarts_completed += 1;
+                            continue;
+                        }
+                        Err(_) => continue,
+                    };
+
+                    if let Ok((sig, used_leaf)) =
+                        signer.sign_for_vote(&head_ref.finality_digest, true, reserved_leaf)
+                    {
+                        if let Some(leaf) = used_leaf {
+                            let set = used_leaves.entry(key_id).or_default();
+                            if !set.insert(leaf) {
+                                outcome.leaf_reuse_violations += 1;
+                            }
+                        }
+                        let _ = agg
+                            .ingest_vote(&PqVoteMessage {
+                                block_id: head_ref.block_id,
+                                strong: true,
+                                key_hint: hint,
+                                signature: sig,
+                            })
+                            .expect("ingest honest PQ vote");
+                    }
+                }
+            };
+
+        cast_policy_votes(&active_pol, false, &mut agg);
+        if let Some(ref p_pol) = pending_pol {
+            cast_policy_votes(p_pol, is_stalling_pending, &mut agg);
+        }
+
+        // Extract dual QC if ready; otherwise during aborted-cutover stall extract active-only fallback!
+        let next_qc =
+            if let Some(full_qc) = agg.extract_best_pq_qc(head_ref.block_num).expect("extract") {
+                if cfg.probe_malformed_qcs && pending_pol.is_some() {
+                    // Probe SB-01 undersized pending bitset -> MUST be rejected!
+                    let mut malformed = full_qc.clone();
+                    if let Some(ref mut ps) = malformed.pending_policy_sig {
+                        ps.strong_votes = Some(antelope_primitives::DynamicBitset::new(1));
+                    }
+                    if verify_pq_qc(
+                        &malformed,
+                        &active_pol,
+                        pending_pol.as_deref(),
+                        &head_ref.finality_digest,
+                    )
+                    .is_err()
+                    {
+                        outcome.malformed_qcs_rejected += 1;
+                    }
+                }
+                Some(full_qc)
+            } else if is_stalling_pending {
+                agg.extract_active_only_pq_qc(head_ref.block_num)
+                    .expect("extract active-only fallback")
+            } else {
+                None
+            };
+
+        pending_qc = next_qc;
+    }
+
+    outcome.policy_promotions = state.promotions_completed();
+    outcome.aborted_cutovers = state.aborted_cutovers();
+    outcome.final_active_policy_generation = state.active_policy().generation;
+    outcome
+}
+
+/// Runs a multi-seed deterministic PQ DST campaign.
+#[must_use]
+pub fn run_pq_dst_campaign(
+    base_seed: u64,
+    num_runs: usize,
+    make_config: impl Fn(u64) -> PqDstConfig,
+) -> Vec<(u64, PqDstOutcome)> {
+    let mut results = Vec::with_capacity(num_runs);
+    for i in 0..num_runs {
+        let seed = base_seed.wrapping_add(i as u64);
+        let cfg = make_config(seed);
+        results.push((seed, run_pq_dst_simulation(&cfg)));
+    }
+    results
 }
 
 #[cfg(test)]

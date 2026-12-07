@@ -9,11 +9,13 @@
 use core::ops::Range;
 
 use antelope_crypto::{
-    CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, PublicKey, Signature,
-    recover_k1_uncompressed,
+    CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, MLDSA87_PUBLIC_KEY_LEN,
+    MLDSA87_SIGNATURE_LEN, MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN, PublicKey, Signature,
+    lms_verify_bytes, mldsa_verify_bytes, recover_k1_uncompressed,
 };
 use antelope_primitives::{
-    Checksum256, FcDecode, FcEncode, FcReader, FcWriter, WirePublicKey, WireSignature,
+    Checksum256, FcDecode, FcEncode, FcReader, FcWriter, MAX_WIRE_LMS_HSS_PUBLIC_KEY_LEN,
+    MAX_WIRE_LMS_SIGNATURE_LEN, WirePublicKey, WireSignature,
 };
 use antelope_softfloat::{
     F32Bits, F64Bits, F128Bits, f32_to_f128, f32_to_i128, f32_to_ui128, f64_to_f128, f64_to_i128,
@@ -51,6 +53,10 @@ pub(crate) fn check_no_aliasing(ranges: &[&Range<usize>]) -> Result<(), HostErro
 
 /// Chunk size used by Spring's `hash_with_checktime` (`config::hashing_checktime_block_size`).
 const HASH_CHECKTIME_CHUNK: usize = 1024;
+
+/// Maximum message byte length accepted by `env.mldsa_verify` and `env.lms_verify` (`64 KiB`)
+/// to bound per-call hashing and verification CPU against memory-flooding DoS.
+pub const MAX_PQ_VERIFY_MESSAGE_LEN: usize = 64 * 1024;
 
 #[inline]
 fn write_u128_le(
@@ -990,6 +996,71 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             Some(u64::from(rc as u32))
         }
+        "mldsa_verify" => {
+            // CNSA 2.0 FIPS 204 ML-DSA-87 verification:
+            // env.mldsa_verify(msg_ptr, msg_len, sig_ptr, sig_len, pk_ptr, pk_len) -> i32
+            // Returns 1 if valid, 0 if invalid; traps on out-of-bounds memory or DoS cap breach.
+            let msg_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let pk_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+            if msg_r.len() > MAX_PQ_VERIFY_MESSAGE_LEN {
+                return Err(HostError::Crypto {
+                    reason: format!(
+                        "mldsa_verify message length {} exceeds cap {MAX_PQ_VERIFY_MESSAGE_LEN}",
+                        msg_r.len()
+                    ),
+                });
+            }
+            backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+            if pk_r.len() != MLDSA87_PUBLIC_KEY_LEN
+                || (sig_r.len() != MLDSA87_SIGNATURE_LEN
+                    && sig_r.len() != MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN)
+            {
+                Some(0)
+            } else {
+                let ok = mldsa_verify_bytes(&mem[pk_r], &mem[msg_r], &mem[sig_r]).unwrap_or(false);
+                Some(u64::from(ok))
+            }
+        }
+        "lms_verify" => {
+            // CNSA 2.0 RFC 8554 / SP 800-208 LMS/HSS verification:
+            // env.lms_verify(msg_ptr, msg_len, sig_ptr, sig_len, pk_ptr, pk_len) -> i32
+            // Returns 1 if valid, 0 if invalid; traps on out-of-bounds memory or DoS cap breach.
+            let msg_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let pk_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+            if msg_r.len() > MAX_PQ_VERIFY_MESSAGE_LEN {
+                return Err(HostError::Crypto {
+                    reason: format!(
+                        "lms_verify message length {} exceeds cap {MAX_PQ_VERIFY_MESSAGE_LEN}",
+                        msg_r.len()
+                    ),
+                });
+            }
+            if sig_r.len() > MAX_WIRE_LMS_SIGNATURE_LEN {
+                return Err(HostError::Crypto {
+                    reason: format!(
+                        "lms_verify signature length {} exceeds cap {MAX_WIRE_LMS_SIGNATURE_LEN}",
+                        sig_r.len()
+                    ),
+                });
+            }
+            if pk_r.len() > MAX_WIRE_LMS_HSS_PUBLIC_KEY_LEN {
+                return Err(HostError::Crypto {
+                    reason: format!(
+                        "lms_verify public key length {} exceeds cap {MAX_WIRE_LMS_HSS_PUBLIC_KEY_LEN}",
+                        pk_r.len()
+                    ),
+                });
+            }
+            backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+            let ok = lms_verify_bytes(&mem[pk_r], &mem[msg_r], &mem[sig_r]).unwrap_or(false);
+            Some(u64::from(ok))
+        }
         _ => return Ok(None),
     };
     Ok(Some(res))
@@ -1364,5 +1435,149 @@ mod tests {
         let hi = u64::from_le_bytes(mem[24..32].try_into().unwrap());
         assert_eq!(lo, 0);
         assert_eq!(hi, 0xE000_0000_0000_0000);
+    }
+
+    #[test]
+    fn pq_host_intrinsics_verify_valid_tampered_and_bounds() {
+        use antelope_crypto::{LmsParamSet, LmsSecretState, MlDsaSecretKey};
+
+        let alice = Name::from_str("alice").unwrap();
+        let backend = InMemoryHostBackend::new(alice);
+
+        // 1. ML-DSA-87 valid + tampered + wrong length + OOB trap.
+        let mldsa_sk = MlDsaSecretKey::generate_from_seed(&[0x42u8; 32]);
+        let mldsa_pk = mldsa_sk.public_key();
+        let msg = b"antelope-cnsa2-host-mldsa";
+        let sig = mldsa_sk.sign(msg).expect("mldsa sign");
+
+        let mut mem = vec![0u8; 65_536];
+        let view = LinearMemoryView::with_bytes(mem.len() as u32);
+        let msg_ptr = 64u32;
+        let sig_ptr = 1024u32;
+        let pk_ptr = 8192u32;
+        mem[msg_ptr as usize..msg_ptr as usize + msg.len()].copy_from_slice(msg);
+        mem[sig_ptr as usize..sig_ptr as usize + sig.as_bytes().len()]
+            .copy_from_slice(sig.as_bytes());
+        mem[pk_ptr as usize..pk_ptr as usize + mldsa_pk.as_bytes().len()]
+            .copy_from_slice(mldsa_pk.as_bytes());
+
+        let valid = try_dispatch_crypto(
+            "mldsa_verify",
+            &[
+                u64::from(msg_ptr),
+                msg.len() as u64,
+                u64::from(sig_ptr),
+                sig.as_bytes().len() as u64,
+                u64::from(pk_ptr),
+                mldsa_pk.as_bytes().len() as u64,
+            ],
+            &mut mem,
+            view,
+            &backend,
+        )
+        .expect("mldsa_verify dispatch");
+        assert_eq!(valid, Some(Some(1)));
+
+        // Flip 1 byte in signature -> returns 0 (invalid).
+        mem[sig_ptr as usize + 100] ^= 0x01;
+        let tampered = try_dispatch_crypto(
+            "mldsa_verify",
+            &[
+                u64::from(msg_ptr),
+                msg.len() as u64,
+                u64::from(sig_ptr),
+                sig.as_bytes().len() as u64,
+                u64::from(pk_ptr),
+                mldsa_pk.as_bytes().len() as u64,
+            ],
+            &mut mem,
+            view,
+            &backend,
+        )
+        .expect("tampered mldsa_verify");
+        assert_eq!(tampered, Some(Some(0)));
+
+        // Out-of-bounds memory pointer traps cleanly.
+        assert!(matches!(
+            try_dispatch_crypto(
+                "mldsa_verify",
+                &[
+                    u64::from(msg_ptr),
+                    msg.len() as u64,
+                    u64::from(sig_ptr),
+                    sig.as_bytes().len() as u64,
+                    65_500,
+                    mldsa_pk.as_bytes().len() as u64,
+                ],
+                &mut mem,
+                view,
+                &backend,
+            ),
+            Err(HostError::Pointer(_))
+        ));
+
+        // 2. LMS valid + tampered + oversized sig cap.
+        let mut lms_sk = LmsSecretState::from_seed(&[0x33u8; 32], [0x77u8; 16], LmsParamSet::H5_W8)
+            .expect("lms keygen");
+        let lms_pk = lms_sk.public_key().to_bytes();
+        let lms_sig = lms_sk.sign_next(msg).expect("lms sign").to_bytes();
+        mem[sig_ptr as usize..sig_ptr as usize + lms_sig.len()].copy_from_slice(&lms_sig);
+        mem[pk_ptr as usize..pk_ptr as usize + lms_pk.len()].copy_from_slice(&lms_pk);
+
+        let lms_ok = try_dispatch_crypto(
+            "lms_verify",
+            &[
+                u64::from(msg_ptr),
+                msg.len() as u64,
+                u64::from(sig_ptr),
+                lms_sig.len() as u64,
+                u64::from(pk_ptr),
+                lms_pk.len() as u64,
+            ],
+            &mut mem,
+            view,
+            &backend,
+        )
+        .expect("lms_verify dispatch");
+        assert_eq!(lms_ok, Some(Some(1)));
+
+        mem[sig_ptr as usize + 64] ^= 0x80;
+        let lms_bad = try_dispatch_crypto(
+            "lms_verify",
+            &[
+                u64::from(msg_ptr),
+                msg.len() as u64,
+                u64::from(sig_ptr),
+                lms_sig.len() as u64,
+                u64::from(pk_ptr),
+                lms_pk.len() as u64,
+            ],
+            &mut mem,
+            view,
+            &backend,
+        )
+        .expect("tampered lms_verify");
+        assert_eq!(lms_bad, Some(Some(0)));
+
+        // Message length > 64 KiB cap rejects with HostError::Crypto.
+        let mut big_mem = vec![0u8; 131_072];
+        let big_view = LinearMemoryView::with_bytes(big_mem.len() as u32);
+        assert!(matches!(
+            try_dispatch_crypto(
+                "mldsa_verify",
+                &[
+                    0,
+                    (MAX_PQ_VERIFY_MESSAGE_LEN + 1) as u64,
+                    0,
+                    MLDSA87_SIGNATURE_LEN as u64,
+                    0,
+                    MLDSA87_PUBLIC_KEY_LEN as u64,
+                ],
+                &mut big_mem,
+                big_view,
+                &backend,
+            ),
+            Err(HostError::Crypto { .. })
+        ));
     }
 }
