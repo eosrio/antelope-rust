@@ -1,0 +1,45 @@
+[package]
+name = "antelope-playground"
+description = "AI-native Antelope smart contract studio: deterministic sandbox, multi-frontend WASM compiler, MCP server, invariant fuzzer, lazy RPC forking, and Mission-Control WebUI."
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "antelope-playground"
+path = "src/main.rs"
+
+[dependencies]
+antelope-primitives.workspace = true
+antelope-crypto.workspace = true
+antelope-state.workspace = true
+antelope-wasm-frontend.workspace = true
+antelope-wasm-engine.workspace = true
+antelope-wasm-wasmi.workspace = true
+antelope-wasm-wasmtime.workspace = true
+antelope-host.workspace = true
+antelope-finality.workspace = true
+antelope-chain.workspace = true
+anyhow.workspace = true
+base64 = "0.22"
+clap = { workspace = true, features = ["env"] }
+hex.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+rs_abieos = { git = "https://github.com/eosrio/rs-abieos", rev = "ae1249cc77c7f2750d66b8cfb3049eb3ab0a71d9", default-features = false, features = ["rust-backend"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+tracing.workspace = true
+wat.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

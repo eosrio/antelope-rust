@@ -199,6 +199,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "antelope-playground"
+version = "0.1.0"
+dependencies = [
+ "antelope-chain",
+ "antelope-crypto",
+ "antelope-finality",
+ "antelope-host",
+ "antelope-primitives",
+ "antelope-state",
+ "antelope-wasm-engine",
+ "antelope-wasm-frontend",
+ "antelope-wasm-wasmi",
+ "antelope-wasm-wasmtime",
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "hex",
+ "reqwest",
+ "rs_abieos",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "wat",
+]
+
+[[package]]
 name = "antelope-primitives"
 version = "0.1.0"
 dependencies = [

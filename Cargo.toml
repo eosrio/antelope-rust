@@ -14,6 +14,7 @@ members = [
     "crates/core/antelope-finality",
     "crates/core/antelope-chain",
     "crates/node/antelope-node",
+    "crates/tools/antelope-playground",
     "crates/harness/antelope-conformance",
     "crates/harness/antelope-vm-suite",
     "spikes/bytecode-census",
@@ -41,6 +42,7 @@ sha2 = "0.10"
 thiserror = "2"
 toml = "0.8"
 tracing = "0.1"
+wat = "1.263.0"
 
 # Internal workspace crates (5 layers + harness)
 antelope-primitives = { version = "0.1.0", path = "crates/foundations/antelope-primitives" }
