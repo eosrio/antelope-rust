@@ -20,7 +20,7 @@ snapshot = "snapshots/bootstrap.bin"
 [node]
 data_dir = "data/node-run"
 backend = "mdbx"          # "mem" | "redb" | "mdbx"
-engine = "winch"          # "wasmi" | "winch" | "cranelift" | "tiered" | "lockstep"
+engine = "tiered"         # "wasmi" | "winch" | "cranelift" | "tiered" (recommended) | "lockstep"
 # redb_path = "data/node-run/state.redb"
 # mdbx_path = "data/node-run/state-mdbx"
 timeout_secs = 15

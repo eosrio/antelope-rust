@@ -1,0 +1,173 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and publish (e.g. v0.1.0-beta.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-x86_64:
+    name: Build & Package (linux-x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          IS_PRERELEASE="false"
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=${TAG} version=${VERSION} prerelease=${IS_PRERELEASE}"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Verify tag matches workspace Cargo.toml version
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])' 2>/dev/null || python3 -c 'import re; print(re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", open("Cargo.toml").read()).group(1))')
+          EXPECTED="${{ steps.meta.outputs.version }}"
+          echo "Cargo.toml workspace version: ${CARGO_VER} | Tag version: ${EXPECTED}"
+          if [ "$CARGO_VER" != "$EXPECTED" ]; then
+            echo "ERROR: Cargo.toml workspace version (${CARGO_VER}) does not match tag (${EXPECTED})."
+            exit 1
+          fi
+
+      - name: Ensure libclang-dev is available for libmdbx bindgen
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! dpkg -s libclang-dev >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang libclang-dev
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build release binaries (linux-x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked \
+            --bin antelope-node \
+            --bin antelope-cranelift-compiler \
+            --bin antelope-playground
+
+      - name: Smoke-test built binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/antelope-node --version
+          ./target/release/antelope-playground --version
+          test -x ./target/release/antelope-cranelift-compiler
+          ldd ./target/release/antelope-node || true
+
+      - name: Package release archive and SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          BUNDLE="antelope-rust-${TAG}-linux-x86_64"
+          STAGE="dist/${BUNDLE}"
+          mkdir -p "${STAGE}/specs"
+
+          cp target/release/antelope-node "${STAGE}/"
+          cp target/release/antelope-cranelift-compiler "${STAGE}/"
+          cp target/release/antelope-playground "${STAGE}/"
+          chmod +x "${STAGE}/antelope-node" "${STAGE}/antelope-cranelift-compiler" "${STAGE}/antelope-playground"
+
+          cp specs/*.toml specs/README.md "${STAGE}/specs/"
+          cp docs/examples/node-config.example.toml "${STAGE}/node-config.example.toml"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md "${STAGE}/"
+
+          tar -C dist -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
+          (cd dist && sha256sum "${BUNDLE}.tar.gz" > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Prepare release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
+          BUNDLE="antelope-rust-${TAG}-linux-x86_64"
+          python3 - "$VER" "$TAG" "$BUNDLE" <<'PY' > dist/RELEASE_NOTES.md
+          import re, sys
+          ver, tag, bundle = sys.argv[1], sys.argv[2], sys.argv[3]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"(?ms)^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text)
+          body = m.group(1).strip() if m else f"Release `{tag}`."
+          print(body)
+          print()
+          print("---")
+          print()
+          print("### Quick Install (Ubuntu / Debian `linux-x86_64`, glibc >= 2.35)")
+          print()
+          print("```bash")
+          print(f"curl -fLO https://github.com/eosrio/antelope-rust/releases/download/{tag}/{bundle}.tar.gz")
+          print(f"curl -fLO https://github.com/eosrio/antelope-rust/releases/download/{tag}/SHA256SUMS.txt")
+          print("sha256sum -c SHA256SUMS.txt")
+          print(f"tar -xzf {bundle}.tar.gz && cd {bundle}")
+          print("./antelope-node --version")
+          print("```")
+          print()
+          print("> **Tip:** Keep `antelope-cranelift-compiler` in the same directory as `antelope-node` so `engine = \"tiered\"` automatically promotes hot contracts to verified `.aclr` OOP Cranelift machine code.")
+          PY
+          cat dist/RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          BUNDLE="antelope-rust-${TAG}-linux-x86_64"
+          PRERELEASE_FLAG=""
+          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/${BUNDLE}.tar.gz" \
+              "dist/SHA256SUMS.txt" \
+              --clobber
+            gh release edit "${TAG}" --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "${TAG}" \
+              "dist/${BUNDLE}.tar.gz" \
+              "dist/SHA256SUMS.txt" \
+              --title "antelope-rust ${TAG}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              ${PRERELEASE_FLAG}
+          fi
