@@ -6,6 +6,7 @@
 
 pub mod authority;
 pub mod controller;
+pub mod deep_hooks;
 pub mod exec;
 pub mod features;
 pub mod host_adapter;
@@ -25,6 +26,10 @@ pub use authority::{
     validate_authority_key_types_for_spec, well_known_name,
 };
 pub use controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
+pub use deep_hooks::{
+    DeepActionEvent, DeepBlockEvent, DeepEventSink, action_trace_to_deep_event,
+    extract_block_deep_actions, extract_deep_actions,
+};
 pub use exec::{
     BlockExecutionProfile, DetailedBlockOutcome, ExecutionTier, ProduceBlockRequest,
     ProducedBlockOutcome, RejectedMempoolTransaction, SavannaChainController, WasmCacheStats,

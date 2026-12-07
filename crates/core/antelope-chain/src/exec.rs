@@ -29,7 +29,9 @@ use antelope_state::backend::FinalizedBackend;
 use antelope_state::iterators::ActionIteratorCaches;
 use antelope_state::state::ChainState;
 use antelope_state::types::ChainConfig;
-use antelope_state::{BlockWriteSet, DeltaSink, FinalizedCheckpoint, StateStore, UndoSession};
+use antelope_state::{
+    BlockWriteSet, DeltaSink, FinalizedCheckpoint, StateCommitmentHook, StateStore, UndoSession,
+};
 use antelope_wasm_engine::{ApplyInvocation, ExecutionOutcome, HostContext, WasmEngine};
 use antelope_wasm_frontend::profile::ProfileId;
 use antelope_wasm_frontend::{
@@ -44,6 +46,7 @@ use crate::authority::{
     well_known_name,
 };
 use crate::controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
+use crate::deep_hooks::{DeepBlockEvent, DeepEventSink, extract_block_deep_actions};
 use crate::features::{FeatureSet, ProtocolFeature};
 use crate::host_adapter::{ApplyActionParams, ApplyHostBackend, state_wasm_config_to_frontend};
 use crate::native::{NativeActionCtx, dispatch_native_action_for_spec};
@@ -692,6 +695,10 @@ pub struct SavannaChainController<B: FinalizedBackend> {
     header_state: SavannaBlockHeaderState,
     valid_state: SavannaValidState,
     reversible_history: Vec<ReversibleBlockUndo>,
+    reversible_write_sets: BTreeMap<u32, BlockWriteSet>,
+    commitment_hook: Option<Box<dyn StateCommitmentHook>>,
+    latest_state_commitment: Option<(u32, Checksum256)>,
+    deep_event_sink: Option<Box<dyn DeepEventSink>>,
     wasm_cache: PreparedCache,
     contracts_console: bool,
     validation_deadline_us: u64,
@@ -797,6 +804,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             header_state,
             valid_state,
             reversible_history: Vec::new(),
+            reversible_write_sets: BTreeMap::new(),
+            commitment_hook: None,
+            latest_state_commitment: None,
+            deep_event_sink: None,
             wasm_cache,
             contracts_console: false,
             validation_deadline_us: DEFAULT_VALIDATION_DEADLINE_US,
@@ -835,6 +846,17 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         self.header_state = undo.prev_header_state;
         self.valid_state = undo.prev_valid_state;
         self.features = undo.prev_features;
+        if !self.reversible_write_sets.is_empty() {
+            self.reversible_write_sets.remove(&state_bn);
+        }
+        if let Some(sink) = self.deep_event_sink.as_mut() {
+            sink.on_deep_event(DeepBlockEvent::BlockReverted {
+                block_num: state_bn,
+                block_id: state_id,
+                new_head_block_num: self.header_state.block_num(),
+                new_head_block_id: self.header_state.block_id(),
+            })?;
+        }
         Ok(Some((state_bn, state_id)))
     }
 
@@ -843,6 +865,192 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     #[must_use]
     pub fn reversible_history_len(&self) -> usize {
         self.reversible_history.len()
+    }
+
+    /// Installs or clears the optional post-finality [`StateCommitmentHook`].
+    ///
+    /// When `None` (default), zero write-set buffering or commitment hashing occurs on the
+    /// block execution hot path.
+    pub fn set_commitment_hook(&mut self, hook: Option<Box<dyn StateCommitmentHook>>) {
+        self.commitment_hook = hook;
+        self.latest_state_commitment = None;
+        if self.commitment_hook.is_none() {
+            self.reversible_write_sets.clear();
+        }
+    }
+
+    /// Removes and returns the currently installed [`StateCommitmentHook`], if any.
+    pub fn take_commitment_hook(&mut self) -> Option<Box<dyn StateCommitmentHook>> {
+        let hook = self.commitment_hook.take();
+        self.reversible_write_sets.clear();
+        hook
+    }
+
+    /// Returns the most recent `(block_num, digest)` produced by the installed
+    /// [`StateCommitmentHook`], if any finalized block has returned a commitment.
+    #[must_use]
+    pub const fn latest_state_commitment(&self) -> Option<(u32, Checksum256)> {
+        self.latest_state_commitment
+    }
+
+    /// Installs or clears the optional rollback-aware [`DeepEventSink`].
+    ///
+    /// When `None` (default), zero action-event extraction or block-event cloning occurs on
+    /// the block execution hot path.
+    pub fn set_deep_event_sink(&mut self, sink: Option<Box<dyn DeepEventSink>>) {
+        self.deep_event_sink = sink;
+    }
+
+    /// Removes and returns the currently installed [`DeepEventSink`], if any.
+    pub fn take_deep_event_sink(&mut self) -> Option<Box<dyn DeepEventSink>> {
+        self.deep_event_sink.take()
+    }
+
+    /// Returns the number of reversible block write sets currently buffered awaiting Savanna
+    /// finality delivery to [`StateCommitmentHook`] (`0` whenever no commitment hook is set).
+    #[must_use]
+    pub fn reversible_write_sets_len(&self) -> usize {
+        self.reversible_write_sets.len()
+    }
+
+    fn resolve_block_id_for_lib(&self, lib_block_num: u32) -> Result<Checksum256, ChainError> {
+        if let Some(entry) = self
+            .reversible_history
+            .iter()
+            .rev()
+            .find(|u| u.block_num == lib_block_num)
+        {
+            return Ok(entry.block_id);
+        }
+        if let Ok(r) = self.header_state.core().get_block_reference(lib_block_num) {
+            return Ok(r.block_id);
+        }
+        if let Some(summary) = self
+            .state
+            .get_block_summary((lib_block_num & 0xffff) as u16)?
+        {
+            return Ok(Checksum256::from_bytes(summary.block_id));
+        }
+        Ok(self.header_state.block_id())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_committed_block_hooks(
+        &mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        previous_id: Checksum256,
+        timestamp_us: i64,
+        producer: u64,
+        prev_lib: u32,
+        new_lib: u32,
+        lib_block_id: Option<Checksum256>,
+        write_set: &BlockWriteSet,
+        onblock_trace: Option<&TransactionTrace>,
+        transaction_traces: &[TransactionTrace],
+    ) -> Result<(), ChainError> {
+        let deferred_current_ws = self.commitment_hook.is_some() && block_num > new_lib;
+        if deferred_current_ws {
+            self.reversible_write_sets
+                .insert(block_num, write_set.clone());
+        }
+
+        if let Some(sink) = self.deep_event_sink.as_mut() {
+            let actions = extract_block_deep_actions(onblock_trace, transaction_traces);
+            if let Err(err) = sink.on_deep_event(DeepBlockEvent::BlockApplied {
+                block_num,
+                block_id,
+                previous_id,
+                timestamp_us,
+                producer,
+                lib_block_num: new_lib,
+                write_set: write_set.clone(),
+                actions,
+            }) {
+                if !deferred_current_ws && self.commitment_hook.is_some() && block_num <= new_lib {
+                    self.reversible_write_sets
+                        .insert(block_num, write_set.clone());
+                }
+                return Err(err);
+            }
+        }
+
+        if new_lib > prev_lib {
+            let mut lib_commitment: Option<Checksum256> = None;
+
+            if self.commitment_hook.is_some() {
+                while self
+                    .reversible_write_sets
+                    .first_key_value()
+                    .is_some_and(|(&bn, _)| bn <= new_lib)
+                {
+                    let Some((bn, ws)) = self.reversible_write_sets.pop_first() else {
+                        break;
+                    };
+                    if let Some(hook) = self.commitment_hook.as_mut() {
+                        match hook.on_irreversible_write_set(&ws) {
+                            Ok(commit_opt) => {
+                                if let Some(digest) = commit_opt {
+                                    self.latest_state_commitment = Some((bn, digest));
+                                }
+                                if bn == new_lib {
+                                    lib_commitment = commit_opt;
+                                }
+                            }
+                            Err(err) => {
+                                self.reversible_write_sets.insert(bn, ws);
+                                return Err(err.into());
+                            }
+                        }
+                    }
+                }
+
+                if !deferred_current_ws
+                    && block_num <= new_lib
+                    && let Some(hook) = self.commitment_hook.as_mut()
+                {
+                    match hook.on_irreversible_write_set(write_set) {
+                        Ok(commit_opt) => {
+                            if let Some(digest) = commit_opt {
+                                self.latest_state_commitment = Some((block_num, digest));
+                            }
+                            if block_num == new_lib {
+                                lib_commitment = commit_opt;
+                            }
+                        }
+                        Err(err) => {
+                            self.reversible_write_sets
+                                .insert(block_num, write_set.clone());
+                            return Err(err.into());
+                        }
+                    }
+                }
+            } else if !self.reversible_write_sets.is_empty() {
+                while self
+                    .reversible_write_sets
+                    .first_key_value()
+                    .is_some_and(|(&bn, _)| bn <= new_lib)
+                {
+                    let _ = self.reversible_write_sets.pop_first();
+                }
+            }
+
+            if self.deep_event_sink.is_some() {
+                let resolved_lib_id = match lib_block_id {
+                    Some(id) => id,
+                    None => self.resolve_block_id_for_lib(new_lib)?,
+                };
+                if let Some(sink) = self.deep_event_sink.as_mut() {
+                    sink.on_deep_event(DeepBlockEvent::IrreversibleAdvanced {
+                        lib_block_num: new_lib,
+                        lib_block_id: resolved_lib_id,
+                        state_commitment: lib_commitment,
+                    })?;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Returns the active [`ExecutionTier`] configured on this controller.
@@ -1839,7 +2047,29 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         };
         self.reversible_history.push(undo_entry);
         let new_lib = applied.new_lib;
+        let lib_block_id = if new_lib > prev_lib && self.deep_event_sink.is_some() {
+            Some(self.resolve_block_id_for_lib(new_lib)?)
+        } else {
+            None
+        };
         self.reversible_history.retain(|u| u.block_num > new_lib);
+
+        if self.commitment_hook.is_some() || self.deep_event_sink.is_some() {
+            let producer = self.header_state.header().producer.as_u64();
+            self.dispatch_committed_block_hooks(
+                block_num,
+                applied.block_id,
+                prev_block_id,
+                pending_block_time_us,
+                producer,
+                prev_lib,
+                new_lib,
+                lib_block_id,
+                &write_set,
+                onblock_trace.as_ref(),
+                &transaction_traces,
+            )?;
+        }
 
         let outcome = BlockApplyOutcome {
             block_num,
@@ -2596,7 +2826,29 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             prev_features: std::mem::replace(&mut self.features, next_features),
         };
         self.reversible_history.push(undo_entry);
+        let lib_block_id = if new_lib > prev_lib && self.deep_event_sink.is_some() {
+            Some(self.resolve_block_id_for_lib(new_lib)?)
+        } else {
+            None
+        };
         self.reversible_history.retain(|u| u.block_num > new_lib);
+
+        if self.commitment_hook.is_some() || self.deep_event_sink.is_some() {
+            let producer = self.header_state.header().producer.as_u64();
+            self.dispatch_committed_block_hooks(
+                block_num,
+                applied.block_id,
+                prev_block_id,
+                pending_block_time_us,
+                producer,
+                prev_lib,
+                new_lib,
+                lib_block_id,
+                &write_set,
+                onblock_trace.as_ref(),
+                &transaction_traces,
+            )?;
+        }
 
         let outcome = BlockApplyOutcome {
             block_num,
