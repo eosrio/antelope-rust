@@ -510,6 +510,95 @@
   }
   .copy-btn:hover { color: var(--fg); background: var(--surface-hover); }
 
+  /* Active Producer Schedule grid */
+  .sched-badges {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .sched-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+    gap: 8px;
+  }
+  .bp-tile {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 10px;
+    border-radius: 5px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    min-width: 0;
+  }
+  .bp-tile.bp-producing {
+    border-color: rgba(56, 189, 248, 0.55);
+    background: rgba(56, 189, 248, 0.08);
+  }
+  .bp-tile.bp-healthy {
+    border-color: rgba(34, 197, 94, 0.25);
+  }
+  .bp-tile.bp-degraded {
+    border-color: rgba(245, 158, 11, 0.45);
+    background: rgba(245, 158, 11, 0.07);
+  }
+  .bp-tile.bp-missing {
+    border-color: rgba(239, 68, 68, 0.55);
+    background: rgba(239, 68, 68, 0.1);
+  }
+  .bp-tile.bp-pending {
+    opacity: 0.72;
+  }
+  .bp-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+  }
+  .bp-name-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .bp-idx {
+    font-size: 10px;
+    color: var(--fg-3);
+    min-width: 16px;
+  }
+  .bp-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fg);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .bp-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--fg-3);
+  }
+  .bp-producing .bp-dot { background: var(--accent); box-shadow: 0 0 6px rgba(56, 189, 248, 0.8); }
+  .bp-healthy .bp-dot { background: var(--ok); }
+  .bp-degraded .bp-dot { background: var(--warn); }
+  .bp-missing .bp-dot { background: var(--err); }
+  .bp-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--fg-2);
+  }
+  .bp-missing .bp-meta { color: #fca5a5; }
+  .bp-degraded .bp-meta { color: #fcd34d; }
+  .bp-producing .bp-meta { color: #bae6fd; }
+
   @media (max-width: 1180px) {
     .kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .split-2 { grid-template-columns: 1fr; }
@@ -631,6 +720,21 @@
 
       <div class="panel">
         <div class="panel-hdr">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <h2 class="panel-title">Active Producer Schedule</h2>
+            <span class="panel-subtitle mono" id="sched-meta">—</span>
+          </div>
+          <div class="sched-badges" id="sched-badges"></div>
+        </div>
+        <div class="panel-body">
+          <div class="sched-grid" id="sched-grid">
+            <div class="empty-state" style="grid-column:1/-1;padding:12px;">Waiting for active producer schedule...</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-hdr">
           <h2 class="panel-title">Recent Blocks</h2>
           <span class="panel-subtitle">Click any row to inspect per-block phase timings</span>
         </div>
@@ -698,7 +802,7 @@
       <div class="panel">
         <div class="panel-hdr">
           <h2 class="panel-title">Per-Second Phase Latency History</h2>
-          <span class="panel-subtitle">Average per-block time by consensus pipeline stage</span>
+          <span class="panel-subtitle" id="prof-chart-sub">Average per-block time by consensus pipeline stage</span>
         </div>
         <div class="panel-body">
           <div class="chart-wrap">
@@ -1011,9 +1115,16 @@
       unitFmt = fmtUs;
     }
 
-    legendEl.innerHTML = series
-      .map((s) => `<span class="legend-item"><span class="swatch" style="background:${s.color}"></span>${s.label}</span>`)
-      .join("");
+    const hasMissedGaps = points && points.some((pt) => pt.blocks_per_sec === 0 && pt.missed_producer);
+    const legendItems = series.map(
+      (s) => `<span class="legend-item"><span class="swatch" style="background:${s.color}"></span>${s.label}</span>`
+    );
+    if (hasMissedGaps) {
+      legendItems.push(
+        `<span class="legend-item"><span class="swatch" style="background:rgba(239,68,68,0.75)"></span>Missing BP Gap</span>`
+      );
+    }
+    legendEl.innerHTML = legendItems.join("");
 
     if (!points || points.length === 0) {
       ctx.fillStyle = "#6c7a93";
@@ -1026,7 +1137,24 @@
 
     let maxVal = 1;
     for (const pt of points) {
-      if (stacked) {
+      // Highlight zero-block buckets caused by offline/missing producers
+    if (hasMissedGaps) {
+      const slotW = Math.max(2, cw / Math.max(points.length, 1));
+      for (let i = 0; i < points.length; i++) {
+        const pt = points[i];
+        if (pt.blocks_per_sec === 0 && pt.missed_producer) {
+          const x = stacked
+            ? pad.l + (i / Math.max(points.length, 1)) * cw
+            : pad.l + (points.length === 1 ? cw / 2 : (i / (points.length - 1)) * cw) - slotW / 2;
+          ctx.fillStyle = "rgba(239, 68, 68, 0.12)";
+          ctx.fillRect(Math.max(pad.l, x), pad.t, Math.min(slotW, pad.l + cw - x), ch);
+          ctx.fillStyle = "rgba(239, 68, 68, 0.85)";
+          ctx.fillRect(Math.max(pad.l, x), pad.t + ch - 3, Math.min(slotW, pad.l + cw - x), 3);
+        }
+      }
+    }
+
+    if (stacked) {
         let sum = 0;
         for (const s of series) sum += (pt[s.key] || 0);
         if (sum > maxVal) maxVal = sum;
@@ -1062,6 +1190,23 @@
       const x = pad.l + (points.length === 1 ? cw / 2 : (idx / (points.length - 1)) * cw);
       ctx.textAlign = xMarks === 1 ? "center" : (i === 0 ? "left" : (i === xMarks - 1 ? "right" : "center"));
       ctx.fillText(fmtClock(points[idx].unix_ms), x, h - 6);
+    }
+
+    // Highlight zero-block buckets caused by offline/missing producers
+    if (hasMissedGaps) {
+      const slotW = Math.max(2, cw / Math.max(points.length, 1));
+      for (let i = 0; i < points.length; i++) {
+        const pt = points[i];
+        if (pt.blocks_per_sec === 0 && pt.missed_producer) {
+          const x = stacked
+            ? pad.l + (i / Math.max(points.length, 1)) * cw
+            : pad.l + (points.length === 1 ? cw / 2 : (i / (points.length - 1)) * cw) - slotW / 2;
+          ctx.fillStyle = "rgba(239, 68, 68, 0.12)";
+          ctx.fillRect(Math.max(pad.l, x), pad.t, Math.min(slotW, pad.l + cw - x), ch);
+          ctx.fillStyle = "rgba(239, 68, 68, 0.85)";
+          ctx.fillRect(Math.max(pad.l, x), pad.t + ch - 3, Math.min(slotW, pad.l + cw - x), 3);
+        }
+      }
     }
 
     if (stacked) {
@@ -1108,6 +1253,9 @@
       ctx.stroke();
 
       const lines = [`<strong>${fmtClock(pt.unix_ms)}</strong>`];
+      if (pt.blocks_per_sec === 0 && pt.missed_producer) {
+        lines.push(`<span style="color:#ef4444">▲</span> Missing BP: <strong>${escHtml(pt.missed_producer)}</strong> (0 blk/s)`);
+      }
       for (const s of series) {
         lines.push(`<span style="color:${s.color}">■</span> ${s.label}: ${unitFmt(pt[s.key] || 0)}`);
       }
@@ -1175,6 +1323,85 @@
         return `<div class="phase-row"><span class="phase-name"><span class="swatch" style="background:${it.color}"></span>${it.name}</span><span class="phase-val">${fmtUs(it.us)} <span style="color:var(--fg-3)">(${pct}%)</span></span></div>`;
       })
       .join("");
+  }
+
+  function renderSchedule(s) {
+    const sched = s.schedule;
+    const grid = $("sched-grid");
+    const badges = $("sched-badges");
+    if (!sched || !sched.producers || sched.producers.length === 0) {
+      $("sched-meta").textContent = "schedule not loaded yet";
+      badges.innerHTML = "";
+      grid.innerHTML = '<div class="empty-state" style="grid-column:1/-1;padding:12px;">Waiting for active producer schedule...</div>';
+      return;
+    }
+
+    const roundSec = (sched.round_duration_ms / 1000).toFixed(0);
+    const rotSec = (sched.rotation_duration_ms / 1000).toFixed(0);
+    $("sched-meta").textContent =
+      `v${sched.schedule_version} · ${sched.total_producers} BPs · ${sched.blocks_per_round} blk/${roundSec}s round · ${rotSec}s rotation`;
+
+    const badgeHtml = [];
+    badgeHtml.push(
+      `<span class="pill pill-ok">${sched.healthy_count}/${sched.total_producers} healthy</span>`
+    );
+    if (sched.degraded_count > 0) {
+      badgeHtml.push(`<span class="pill pill-warn">${sched.degraded_count} degraded</span>`);
+    }
+    if (sched.missing_producers && sched.missing_producers.length > 0) {
+      badgeHtml.push(
+        `<span class="pill pill-err">${sched.missing_producers.length} missing: ${escHtml(sched.missing_producers.join(", "))}</span>`
+      );
+    }
+    if (sched.currently_missing_producer) {
+      badgeHtml.push(
+        `<span class="pill pill-err">gap now: ${escHtml(sched.currently_missing_producer)} (${fmtAgeMs(sched.currently_missing_ms)})</span>`
+      );
+    } else if (sched.expected_producer_now) {
+      badgeHtml.push(
+        `<span class="pill pill-info">slot now: ${escHtml(sched.expected_producer_now)}</span>`
+      );
+    }
+    badges.innerHTML = badgeHtml.join("");
+
+    // Also update Profiler latency chart subtitle so missing-BP gaps are explained right next to the chart
+    const profSub = $("prof-chart-sub");
+    if (profSub) {
+      if (sched.missing_producers && sched.missing_producers.length > 0) {
+        const gapSec = ((sched.missing_producers.length * sched.round_duration_ms) / 1000).toFixed(0);
+        profSub.innerHTML =
+          `Average per-block pipeline time · <span class="text-err mono">${sched.missing_producers.length} missing BP(s): ${escHtml(sched.missing_producers.join(", "))} (~${gapSec}s/${rotSec}s)</span>`;
+      } else {
+        profSub.textContent = "Average per-block time by consensus pipeline stage";
+      }
+    }
+
+    grid.innerHTML = sched.producers.map((p) => {
+      const totalSlots = (p.produced_blocks || 0) + (p.missed_blocks || 0);
+      const rel = totalSlots > 0 ? ((p.produced_blocks / totalSlots) * 100).toFixed(0) + "%" : "—";
+      const statusTxt = p.status === "producing"
+        ? "producing"
+        : (p.status === "missing"
+            ? (p.currently_missing_slots > 0 ? `missing now (${p.currently_missing_slots})` : `missing (${p.last_round_missed})`)
+            : (p.status === "degraded"
+                ? `${p.last_round_produced}/${p.last_round_produced + p.last_round_missed} last`
+                : (p.status === "healthy" ? `${fmtInt(p.produced_blocks)} blk` : "pending")));
+      const rightTxt = p.missed_blocks > 0 ? `${fmtInt(p.missed_blocks)} miss` : rel;
+      const tip = `${p.name} (#${p.schedule_index}/${sched.total_producers}) — status: ${p.status}, session: ${p.produced_blocks} produced / ${p.missed_blocks} missed (${rel}), last block: ${p.last_block_num > 0 ? "#" + p.last_block_num : "none"}`;
+      return `<div class="bp-tile bp-${escHtml(p.status)}" title="${escHtml(tip)}">
+        <div class="bp-top">
+          <span class="bp-name-wrap">
+            <span class="bp-idx mono">${p.schedule_index}</span>
+            <span class="bp-name mono">${escHtml(p.name)}</span>
+          </span>
+          <span class="bp-dot" aria-label="${escHtml(p.status)}"></span>
+        </div>
+        <div class="bp-meta mono">
+          <span>${escHtml(statusTxt)}</span>
+          <span>${escHtml(rightTxt)}</span>
+        </div>
+      </div>`;
+    }).join("");
   }
 
   function renderBlocks(s) {
@@ -1377,7 +1604,14 @@
     const ageEl = $("kpi-age");
     ageEl.textContent = fmtAgeMs(s.block_age_ms);
     ageEl.className = "kpi-val " + (s.block_age_ms <= 5000 ? "text-ok" : (s.block_age_ms <= 60000 ? "text-warn" : ""));
-    $("kpi-producer").textContent = s.head_producer || "—";
+    const prodEl = $("kpi-producer");
+    if (s.schedule && s.schedule.currently_missing_producer) {
+      prodEl.textContent = "missing: " + s.schedule.currently_missing_producer;
+      prodEl.className = "kpi-sub mono text-err";
+    } else {
+      prodEl.textContent = s.head_producer || "—";
+      prodEl.className = "kpi-sub mono";
+    }
 
     $("kpi-lat").textContent = fmtUs(s.latency.p50_us);
     $("kpi-lat-sub").textContent = `p95 ${fmtUs(s.latency.p95_us)} · p99 ${fmtUs(s.latency.p99_us)}`;
@@ -1403,6 +1637,7 @@
     $("prof-wasm-total").textContent = "exec " + fmtUs(s.wasm_cache.exec_us_total);
 
     renderPhaseBreakdown(s.latency);
+    renderSchedule(s);
     renderBlocks(s);
     renderActions(s);
     renderNetwork(s);

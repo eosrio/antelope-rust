@@ -1046,7 +1046,7 @@ impl P2pClient {
                         detail: ga.reason.as_str(),
                     });
                 }
-                NetMessage::Time(tm) => {
+                NetMessage::Time(tm) if tm.org == 0 && tm.xmt != 0 => {
                     let _ = self.send_time_reply(&tm, timeout).await;
                 }
                 _ => continue,
@@ -1263,16 +1263,30 @@ impl P2pWriteHalf {
         .await
     }
 
-    /// Replies to an incoming [`TimeMessage`].
+    /// Initiates a Spring-compatible `time_message` keepalive ping (`org = 0, xmt = now_ns`),
+    /// returning the origin nanosecond timestamp so the reader half can measure live RTT on pong.
+    pub async fn send_time_ping(&mut self, timeout: Duration) -> Result<i64, P2pError> {
+        let now_ns = current_unix_ns().max(1);
+        self.send_message(
+            &NetMessage::Time(TimeMessage {
+                org: 0,
+                rec: 0,
+                xmt: now_ns,
+                dst: 0,
+            }),
+            timeout,
+        )
+        .await?;
+        Ok(now_ns)
+    }
+
+    /// Replies to an incoming peer-initiated [`TimeMessage`] (`org == 0`).
     pub async fn send_time_reply(
         &mut self,
         incoming: &TimeMessage,
         timeout: Duration,
     ) -> Result<(), P2pError> {
-        let now_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(0))
-            .unwrap_or(0);
+        let now_ns = current_unix_ns();
         self.send_message(
             &NetMessage::Time(TimeMessage {
                 org: incoming.xmt,
@@ -1284,6 +1298,13 @@ impl P2pWriteHalf {
         )
         .await
     }
+}
+
+fn current_unix_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(0))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1453,5 +1474,67 @@ mod tests {
             }
         ));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn p2p_time_ping_and_reply_round_trip_matches_spring_protocol() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let peer = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut peer_client = P2pClient {
+                stream: sock,
+                peer_addr: "127.0.0.1:0".to_owned(),
+                node_id: Checksum256::from_bytes([0x22; 32]),
+                max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+                handshake_generation: 0,
+            };
+            let msg = peer_client
+                .recv_message(Duration::from_secs(2))
+                .await
+                .expect("receive time ping");
+            match msg {
+                NetMessage::Time(tm) => {
+                    assert_eq!(tm.org, 0, "ping must carry org == 0");
+                    assert!(tm.xmt > 0, "ping must carry non-zero xmt");
+                    peer_client
+                        .send_time_reply(&tm, Duration::from_secs(2))
+                        .await
+                        .expect("send time pong");
+                }
+                other => panic!("expected Time ping, got {other:?}"),
+            }
+        });
+
+        let client = P2pClient::connect(
+            &addr.to_string(),
+            Checksum256::ZERO,
+            Duration::from_secs(2),
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        let (mut rx, mut tx) = client.into_split();
+        let org_ns = tx
+            .send_time_ping(Duration::from_secs(2))
+            .await
+            .expect("send time ping");
+        assert!(org_ns > 0);
+
+        let reply = rx
+            .recv_message_with_raw(Duration::from_secs(2))
+            .await
+            .expect("receive time pong")
+            .0;
+        match reply {
+            NetMessage::Time(pong) => {
+                assert_eq!(pong.org, org_ns, "pong.org must echo ping.xmt");
+                assert!(pong.xmt > 0);
+                assert!(pong.rec > 0);
+            }
+            other => panic!("expected Time pong, got {other:?}"),
+        }
+        peer.await.unwrap();
     }
 }

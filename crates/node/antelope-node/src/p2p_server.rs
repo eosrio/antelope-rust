@@ -750,17 +750,21 @@ async fn handle_peer_connection(
             }
             NetMessage::GoAway(_) => break,
             NetMessage::Time(tm) => {
-                let ts = now_ns();
-                let reply = NetMessage::Time(TimeMessage {
-                    org: tm.xmt,
-                    rec: ts,
-                    xmt: ts,
-                    dst: 0,
-                });
-                if let Some(frame) = encode_net_message_frame(&reply, config.max_frame_bytes)
-                    && out_tx.send(frame).await.is_err()
-                {
-                    break;
+                // Spring `net_plugin.cpp:3481,3503`: only reply to peer-initiated pings
+                // (`org == 0 && xmt != 0`) so two peers never ping-pong endlessly.
+                if tm.org == 0 && tm.xmt != 0 {
+                    let ts = now_ns();
+                    let reply = NetMessage::Time(TimeMessage {
+                        org: tm.xmt,
+                        rec: ts,
+                        xmt: ts,
+                        dst: 0,
+                    });
+                    if let Some(frame) = encode_net_message_frame(&reply, config.max_frame_bytes)
+                        && out_tx.send(frame).await.is_err()
+                    {
+                        break;
+                    }
                 }
             }
             _ if peer_id.is_none() => {
@@ -1203,6 +1207,115 @@ mod tests {
                 Err(P2pError::Timeout(_))
             ),
             "unvalidated inbound block must NOT be blindly amplified to other peers"
+        );
+
+        // Verify Spring-exact TimeMessage handling: org==0 ping gets 1 pong, org!=0 pong never bounces.
+        let ping_frame = encode_net_message_frame(
+            &NetMessage::Time(TimeMessage {
+                org: 0,
+                rec: 0,
+                xmt: 42_000_000,
+                dst: 0,
+            }),
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .unwrap();
+        c2_raw.write_all(&ping_frame).await.unwrap();
+        let pong = read_msg(&mut c2_raw).await;
+        assert!(matches!(pong, NetMessage::Time(tm) if tm.org == 42_000_000 && tm.xmt > 0));
+
+        let pong_frame = encode_net_message_frame(
+            &NetMessage::Time(TimeMessage {
+                org: 99_000_000,
+                rec: 99_000_100,
+                xmt: 99_000_200,
+                dst: 0,
+            }),
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .unwrap();
+        c2_raw.write_all(&pong_frame).await.unwrap();
+        let mut probe_hdr = [0u8; 4];
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(120),
+                c2_raw.read_exact(&mut probe_hdr)
+            )
+            .await
+            .is_err(),
+            "server must NOT bounce back TimeMessage pongs (org != 0)"
+        );
+
+        handle.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn time_message_ping_replies_once_and_pong_does_not_bounce() {
+        let chain_id = Checksum256::from_bytes([0xCC; 32]);
+        let provider = Arc::new(InMemoryBlockProvider::new(chain_id));
+        let mut cfg = P2pServerConfig::for_chain("127.0.0.1:0".parse().unwrap(), chain_id);
+        cfg.io_timeout = Duration::from_secs(2);
+        let (handle, _events) = P2pServer::bind(cfg, provider).await.expect("bind server");
+        let addr = handle.local_addr();
+
+        let mut client = P2pClient::connect(
+            &addr.to_string(),
+            chain_id,
+            Duration::from_secs(2),
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .expect("connect");
+        let _hs = client
+            .handshake(
+                chain_id,
+                0,
+                Checksum256::ZERO,
+                0,
+                Checksum256::ZERO,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("handshake");
+
+        let (mut rx, mut tx) = client.into_split();
+
+        // 1. Client initiates ping (`org == 0, xmt == org_ns`) -> server replies with `org == org_ns`.
+        let org_ns = tx
+            .send_time_ping(Duration::from_secs(2))
+            .await
+            .expect("send ping");
+        assert!(org_ns > 0);
+        let (pong, _) = rx
+            .recv_message_with_raw(Duration::from_secs(2))
+            .await
+            .expect("recv pong");
+        match pong {
+            NetMessage::Time(tm) => {
+                assert_eq!(tm.org, org_ns);
+                assert!(tm.xmt > 0);
+            }
+            other => panic!("expected NetMessage::Time pong, got {other:?}"),
+        }
+
+        // 2. Client sends a pong (`org != 0`) -> server MUST NOT reply (prevents ping-pong loop).
+        tx.send_message(
+            &NetMessage::Time(TimeMessage {
+                org: org_ns,
+                rec: org_ns,
+                xmt: org_ns,
+                dst: 0,
+            }),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("send pong");
+        assert!(
+            matches!(
+                rx.recv_message_with_raw(Duration::from_millis(150)).await,
+                Err(P2pError::Timeout(_))
+            ),
+            "server must not bounce a non-zero org time_message pong"
         );
 
         handle.wait_stopped().await;

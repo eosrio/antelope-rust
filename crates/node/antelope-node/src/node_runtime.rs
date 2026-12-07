@@ -15,7 +15,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, mpsc as std_mpsc};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
@@ -1961,6 +1961,7 @@ struct WriterContext<B: FinalizedBackend> {
     snapshot_dir: PathBuf,
     snapshot_interval_blocks: Option<u64>,
     applied_since_boot: u64,
+    last_telemetry_schedule_version: Option<u32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2119,8 +2120,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             snapshot_dir,
             snapshot_interval_blocks: config.snapshot_interval_blocks,
             applied_since_boot: 0,
+            last_telemetry_schedule_version: None,
         };
 
+        let init_policy = ctx.ctrl.header_state().active_proposer_policy().clone();
+        sync_telemetry_active_schedule(&mut ctx, &init_policy);
         let init_head = ctx.ctrl.head();
         ctx.telemetry.record_initial_head(
             init_head.block_num,
@@ -2413,6 +2417,26 @@ fn perform_snapshot_export<B: FinalizedBackend>(
     ))
 }
 
+/// Publishes the active proposer schedule to [`TelemetryHub`] strictly when `version` changes
+/// so normal block application incurs zero `Vec<String>` allocations on the hot path.
+fn sync_telemetry_active_schedule<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    policy: &antelope_primitives::ProposerPolicy,
+) {
+    let version = policy.proposer_schedule.version;
+    if ctx.last_telemetry_schedule_version == Some(version) {
+        return;
+    }
+    let names: Vec<String> = policy
+        .proposer_schedule
+        .producers
+        .iter()
+        .map(|p| p.producer_name.to_string())
+        .collect();
+    ctx.telemetry.set_active_schedule(version, names);
+    ctx.last_telemetry_schedule_version = Some(version);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_canonical_block_side_effects<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
@@ -2581,6 +2605,7 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     }
 
     // 9. Publish lock-minimal execution & profiler telemetry to the read-only monitor hub.
+    sync_telemetry_active_schedule(ctx, header_state.active_proposer_policy());
     let mut action_samples = Vec::new();
     if let Some(onb) = &detailed.onblock_trace {
         for at in &onb.action_traces {
@@ -3157,6 +3182,15 @@ async fn run_outbound_p2p_peer(
     }
 }
 
+/// Outbound P2P keepalive ping cadence.
+///
+/// Spring `net_plugin` uses a default `p2p-keepalive-interval-ms = 10_000` (`hb_timeout = 20s`).
+/// During missing-producer rounds (e.g. 18s+ with zero blocks), Spring sends a re-handshake at
+/// `hb_timeout / 2` instead of a `time_message` ping and closes peers whose `latest_msg_time`
+/// exceeds `hb_timeout`. Sending our own `time_message` ping (`org = 0`) every 8 seconds keeps
+/// every Spring peer's `latest_msg_time` fresh and yields continuous live RTT telemetry.
+const OUTBOUND_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(8);
+
 enum OutboundControlMsg {
     SyncRequest { start: u32, end: u32 },
     SendHandshake(ChainHeadInfo),
@@ -3234,14 +3268,29 @@ async fn run_outbound_p2p_session(
 
     // Dedicated outbound writer task so `rx_half.recv_message_with_raw` is NEVER cancelled mid-frame;
     // any write error/timeout signals `writer_dead_tx` immediately so the session tears down and
-    // reconnects rather than staying half-dead.
+    // reconnects rather than staying half-dead. Also drives periodic Spring-compatible `time_message`
+    // keepalive pings so peers never drop us with heartbeat EOF during missing-producer gaps.
+    let pending_ping_org = Arc::new(AtomicI64::new(0));
+    let pending_ping_writer = Arc::clone(&pending_ping_org);
     let (writer_dead_tx, mut writer_dead_rx) = oneshot::channel::<()>();
     let writer_task = tokio::spawn(async move {
+        let mut keepalive_tick = tokio::time::interval(OUTBOUND_KEEPALIVE_INTERVAL);
+        keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate 0ms tick; first keepalive fires after `OUTBOUND_KEEPALIVE_INTERVAL`.
+        keepalive_tick.tick().await;
         loop {
             tokio::select! {
                 changed = tx_shutdown.changed() => {
                     if changed.is_err() || *tx_shutdown.borrow() {
                         break;
+                    }
+                }
+                _ = keepalive_tick.tick() => {
+                    match tx_half.send_time_ping(timeout).await {
+                        Ok(org_ns) => {
+                            pending_ping_writer.store(org_ns, Ordering::Relaxed);
+                        }
+                        Err(_) => break,
                     }
                 }
                 ctrl = ctrl_rx.recv() => match ctrl {
@@ -3452,11 +3501,26 @@ async fn run_outbound_p2p_session(
                 }
             }
             NetMessage::Time(tm) => {
-                if matches!(
-                    ctrl_tx.try_send(OutboundControlMsg::TimeReply(tm)),
-                    Err(tokio_mpsc::error::TrySendError::Closed(_))
-                ) {
-                    break Err(anyhow!("outbound peer {peer_addr} control channel closed"));
+                if tm.xmt == 0 {
+                    continue;
+                }
+                if tm.org == 0 {
+                    // Peer-initiated ping -> reply with Spring-exact `time_message`.
+                    if matches!(
+                        ctrl_tx.try_send(OutboundControlMsg::TimeReply(tm)),
+                        Err(tokio_mpsc::error::TrySendError::Closed(_))
+                    ) {
+                        break Err(anyhow!("outbound peer {peer_addr} control channel closed"));
+                    }
+                } else {
+                    // Pong matching our keepalive ping -> record live RTT, do NOT bounce back.
+                    let expected_org = pending_ping_org.load(Ordering::Relaxed);
+                    if expected_org > 0 && tm.org == expected_org {
+                        let now_ns = current_unix_us().saturating_mul(1_000);
+                        let rtt_ms = now_ns.saturating_sub(tm.org).max(0) / 1_000_000;
+                        pending_ping_org.store(0, Ordering::Relaxed);
+                        telemetry.peer_rtt(peer_addr, rtt_ms as u64);
+                    }
                 }
             }
             NetMessage::ChainSize(cs) if cs.last_irreversible_block_num > peer_head => {

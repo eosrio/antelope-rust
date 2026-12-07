@@ -187,6 +187,45 @@ pub struct TimeseriesPoint {
     pub state_commit_avg_us: u64,
     pub lib_flush_avg_us: u64,
     pub finality_lag: u32,
+    /// Scheduled producer whose slots were missed when `blocks_per_sec == 0` while live.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missed_producer: Option<String>,
+}
+
+/// Per-producer schedule & liveness telemetry entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProducerHealthView {
+    pub name: String,
+    pub schedule_index: usize,
+    /// `"producing"`, `"healthy"`, `"degraded"`, `"missing"`, or `"pending"`.
+    pub status: &'static str,
+    pub produced_blocks: u64,
+    pub missed_blocks: u64,
+    pub last_round_produced: u32,
+    pub last_round_missed: u32,
+    pub last_block_num: u32,
+    pub last_seen_ms: i64,
+    pub currently_missing_slots: u32,
+    pub is_expected_now: bool,
+}
+
+/// Active producer schedule health & real-time missing-BP summary.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ScheduleHealthView {
+    pub schedule_version: u32,
+    pub blocks_per_round: u32,
+    pub round_duration_ms: u64,
+    pub rotation_duration_ms: u64,
+    pub total_producers: usize,
+    pub healthy_count: usize,
+    pub degraded_count: usize,
+    pub missing_count: usize,
+    pub pending_count: usize,
+    pub expected_producer_now: Option<String>,
+    pub currently_missing_producer: Option<String>,
+    pub currently_missing_ms: i64,
+    pub missing_producers: Vec<String>,
+    pub producers: Vec<ProducerHealthView>,
 }
 
 /// Live P2P peer telemetry row.
@@ -288,6 +327,7 @@ pub struct MonitorSnapshot {
     pub latency: LatencySummaryView,
     pub wasm_cache: WasmCacheStats,
     pub storage: StorageView,
+    pub schedule: ScheduleHealthView,
     pub peers: Vec<PeerTelemetryView>,
     pub top_actions: Vec<ActionProfileView>,
     pub timeseries: Vec<TimeseriesPoint>,
@@ -325,6 +365,18 @@ struct ActionProfileInternal {
     wasm_calls: u64,
     total_us: u64,
     max_us: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ProducerTrackerInternal {
+    name: String,
+    produced_blocks: u64,
+    missed_blocks: u64,
+    last_round_id: Option<u32>,
+    last_round_produced: u32,
+    last_round_missed: u32,
+    last_block_num: u32,
+    last_seen_ms: i64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -380,6 +432,9 @@ struct TelemetryInner {
     recent_blocks: VecDeque<RecentBlockView>,
     timeseries: VecDeque<TimeseriesPoint>,
     action_profiles: HashMap<(String, String), ActionProfileInternal>,
+    schedule_version: u32,
+    schedule_trackers: Vec<ProducerTrackerInternal>,
+    last_applied_slot: Option<u32>,
     peers: BTreeMap<String, PeerStateInternal>,
     events: VecDeque<NodeEventView>,
     disk_sizes: DiskSizes,
@@ -468,6 +523,9 @@ impl TelemetryHub {
                 recent_blocks: VecDeque::with_capacity(MAX_RECENT_BLOCKS),
                 timeseries: VecDeque::with_capacity(MAX_TIMESERIES_POINTS),
                 action_profiles: HashMap::new(),
+                schedule_version: 0,
+                schedule_trackers: Vec::new(),
+                last_applied_slot: None,
                 peers,
                 events,
                 disk_sizes: DiskSizes::default(),
@@ -496,6 +554,49 @@ impl TelemetryHub {
             p2p: p2p.map(|a| a.to_string()),
             monitor: monitor.map(|a| a.to_string()),
         };
+    }
+
+    /// Updates the active proposer schedule tracked for live missing-producer attribution.
+    ///
+    /// Preserves existing per-producer session counters across schedule updates for any
+    /// producer that remains in the new schedule.
+    pub fn set_active_schedule(&self, version: u32, producers: Vec<String>) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.schedule_version == version
+            && g.schedule_trackers.len() == producers.len()
+            && g.schedule_trackers
+                .iter()
+                .zip(producers.iter())
+                .all(|(t, name)| t.name == *name)
+        {
+            return;
+        }
+        let mut prev_by_name: HashMap<String, ProducerTrackerInternal> = g
+            .schedule_trackers
+            .drain(..)
+            .map(|t| (t.name.clone(), t))
+            .collect();
+        g.schedule_version = version;
+        g.schedule_trackers = producers
+            .into_iter()
+            .map(|name| {
+                prev_by_name
+                    .remove(&name)
+                    .unwrap_or(ProducerTrackerInternal {
+                        name,
+                        produced_blocks: 0,
+                        missed_blocks: 0,
+                        last_round_id: None,
+                        last_round_produced: 0,
+                        last_round_missed: 0,
+                        last_block_num: 0,
+                        last_seen_ms: 0,
+                    })
+            })
+            .collect();
     }
 
     /// Initializes head & finality gauges right after bootstrap or persistent resume.
@@ -632,6 +733,53 @@ impl TelemetryHub {
                     },
                 );
             }
+        }
+
+        // Active schedule produced/missed-slot accounting (strictly bounded O(1) per block).
+        let bpr = self.init.timing.blocks_per_round.max(1);
+        let sched_len = g.schedule_trackers.len();
+        if sched_len > 0 {
+            let cur_slot = input.slot.as_u32();
+            let max_walk = (sched_len as u32).saturating_mul(bpr).saturating_mul(2);
+            if let Some(prev_slot) = g.last_applied_slot
+                && cur_slot > prev_slot.saturating_add(1)
+                && cur_slot.saturating_sub(prev_slot) <= max_walk
+            {
+                for missed_slot in prev_slot.saturating_add(1)..cur_slot {
+                    if let Some(idx) = scheduled_producer_index(missed_slot, bpr, sched_len) {
+                        let round_id = missed_slot / bpr;
+                        let tr = &mut g.schedule_trackers[idx];
+                        if tr.last_round_id != Some(round_id) {
+                            tr.last_round_id = Some(round_id);
+                            tr.last_round_produced = 0;
+                            tr.last_round_missed = 0;
+                        }
+                        tr.missed_blocks = tr.missed_blocks.saturating_add(1);
+                        tr.last_round_missed = tr.last_round_missed.saturating_add(1);
+                    }
+                }
+            }
+            let cur_round = cur_slot / bpr;
+            let prod_idx = scheduled_producer_index(cur_slot, bpr, sched_len)
+                .filter(|&i| g.schedule_trackers[i].name == input.producer)
+                .or_else(|| {
+                    g.schedule_trackers
+                        .iter()
+                        .position(|t| t.name == input.producer)
+                });
+            if let Some(idx) = prod_idx {
+                let tr = &mut g.schedule_trackers[idx];
+                if tr.last_round_id != Some(cur_round) {
+                    tr.last_round_id = Some(cur_round);
+                    tr.last_round_produced = 0;
+                    tr.last_round_missed = 0;
+                }
+                tr.produced_blocks = tr.produced_blocks.saturating_add(1);
+                tr.last_round_produced = tr.last_round_produced.saturating_add(1);
+                tr.last_block_num = input.block_num;
+                tr.last_seen_ms = timestamp_ms;
+            }
+            g.last_applied_slot = Some(cur_slot);
         }
 
         // Recent blocks ring
@@ -804,12 +952,15 @@ impl TelemetryHub {
 
     /// Runs off-thread once per second to finalize the 1 Hz time-series bucket and sample on-disk sizes.
     pub fn sample_1hz_tick(&self) {
+        self.sample_1hz_tick_at(current_unix_ms());
+    }
+
+    fn sample_1hz_tick_at(&self, unix_ms: u64) {
         let disk_sizes = sample_disk_sizes(
             self.init.state_path.as_deref(),
             &self.init.blocks_dir,
             &self.init.fork_db_path,
         );
-        let unix_ms = current_unix_ms();
 
         let mut g = self
             .inner
@@ -830,6 +981,34 @@ impl TelemetryHub {
         let max = sorted.last().copied().unwrap_or(0);
         let finality_lag = g.head_block_num.saturating_sub(g.lib_block_num);
 
+        // When no blocks landed during this live second, attribute the gap to the exact
+        // producer scheduled at `now_slot` so chart gap tooltips explain why zero blocks arrived.
+        let missed_producer =
+            if acc.blocks == 0 && g.head_block_num > 0 && !g.schedule_trackers.is_empty() {
+                let bpr = self.init.timing.blocks_per_round.max(1);
+                let max_live_lag_slots = (g.schedule_trackers.len() as u32)
+                    .saturating_mul(bpr)
+                    .saturating_mul(2);
+                self.init
+                    .timing
+                    .timestamp_ms_to_slot(unix_ms as i64)
+                    .ok()
+                    .and_then(|ns| {
+                        let now_s = ns.as_u32();
+                        let head_s = g.head_slot.as_u32();
+                        if now_s > head_s.saturating_add(1)
+                            && now_s.saturating_sub(head_s) <= max_live_lag_slots
+                        {
+                            scheduled_producer_index(now_s, bpr, g.schedule_trackers.len())
+                                .map(|idx| g.schedule_trackers[idx].name.clone())
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+
         if g.timeseries.len() >= MAX_TIMESERIES_POINTS {
             g.timeseries.pop_front();
         }
@@ -846,6 +1025,7 @@ impl TelemetryHub {
             state_commit_avg_us: acc.state_commit_sum.checked_div(n).unwrap_or(0),
             lib_flush_avg_us: acc.lib_flush_sum.checked_div(n).unwrap_or(0),
             finality_lag,
+            missed_producer,
         });
     }
 
@@ -857,7 +1037,21 @@ impl TelemetryHub {
         block_log_first: u32,
         block_log_last: u32,
     ) -> MonitorSnapshot {
-        let unix_ms = current_unix_ms();
+        self.snapshot_at_unix_ms(
+            current_unix_ms(),
+            inbound_connected_peers,
+            block_log_first,
+            block_log_last,
+        )
+    }
+
+    fn snapshot_at_unix_ms(
+        &self,
+        unix_ms: u64,
+        inbound_connected_peers: usize,
+        block_log_first: u32,
+        block_log_last: u32,
+    ) -> MonitorSnapshot {
         let now_us = (unix_ms as i64).saturating_mul(1_000);
         let g = self
             .inner
@@ -936,6 +1130,7 @@ impl TelemetryHub {
         let recent_blocks: Vec<RecentBlockView> = g.recent_blocks.iter().rev().cloned().collect();
         let timeseries: Vec<TimeseriesPoint> = g.timeseries.iter().cloned().collect();
         let events: Vec<NodeEventView> = g.events.iter().rev().cloned().collect();
+        let schedule = build_schedule_health_view(&g, self.init.timing, unix_ms, block_age_ms);
 
         MonitorSnapshot {
             unix_ms,
@@ -988,6 +1183,7 @@ impl TelemetryHub {
                 peak_live_overlay_bytes: g.peak_live_overlay_bytes,
                 spilled_blocks: g.spilled_blocks,
             },
+            schedule,
             peers,
             top_actions,
             timeseries,
@@ -1248,6 +1444,43 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         "antelope_reversible_overlay_bytes {}",
         s.storage.live_overlay_bytes
     );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_active_producers Total producers in the active proposer schedule."
+    );
+    let _ = writeln!(out, "# TYPE antelope_active_producers gauge");
+    let _ = writeln!(
+        out,
+        "antelope_active_producers {}",
+        s.schedule.total_producers
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_missing_producers Producers currently detected as missing blocks."
+    );
+    let _ = writeln!(out, "# TYPE antelope_missing_producers gauge");
+    let _ = writeln!(
+        out,
+        "antelope_missing_producers {}",
+        s.schedule.missing_count
+    );
+
+    if !s.schedule.producers.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP antelope_producer_missed_blocks_total Missed slots attributed per active producer since boot."
+        );
+        let _ = writeln!(out, "# TYPE antelope_producer_missed_blocks_total counter");
+        for p in &s.schedule.producers {
+            let _ = writeln!(
+                out,
+                "antelope_producer_missed_blocks_total{{producer=\"{}\"}} {}",
+                p.name, p.missed_blocks
+            );
+        }
+    }
 
     out
 }
@@ -1650,6 +1883,153 @@ fn file_len(path: &std::path::Path) -> u64 {
     fs::metadata(path).map_or(0, |m| m.len())
 }
 
+fn scheduled_producer_index(
+    slot: u32,
+    blocks_per_round: u32,
+    schedule_len: usize,
+) -> Option<usize> {
+    if schedule_len == 0 || blocks_per_round == 0 {
+        return None;
+    }
+    Some(((slot / blocks_per_round) as usize) % schedule_len)
+}
+
+fn build_schedule_health_view(
+    g: &TelemetryInner,
+    timing: TimingSpec,
+    unix_ms: u64,
+    block_age_ms: i64,
+) -> ScheduleHealthView {
+    let bpr = timing.blocks_per_round.max(1);
+    let total = g.schedule_trackers.len();
+    let round_duration_ms = u64::from(bpr).saturating_mul(timing.block_interval_ms);
+    let rotation_duration_ms = round_duration_ms.saturating_mul(total as u64);
+
+    if total == 0 {
+        return ScheduleHealthView {
+            schedule_version: g.schedule_version,
+            blocks_per_round: bpr,
+            round_duration_ms,
+            rotation_duration_ms,
+            ..ScheduleHealthView::default()
+        };
+    }
+
+    let now_slot = timing.timestamp_ms_to_slot(unix_ms as i64).ok();
+    let expected_idx_now =
+        now_slot.and_then(|ns| scheduled_producer_index(ns.as_u32(), bpr, total));
+    let expected_producer_now = expected_idx_now.map(|i| g.schedule_trackers[i].name.clone());
+
+    // Attribute in-flight missed slots `(head_slot + 1)..=now_slot` in real time when live,
+    // capped to two full rotations so offline catch-up never exaggerates counts.
+    let mut live_missed_by_idx = vec![0u32; total];
+    let mut live_round_by_idx: Vec<Option<u32>> = vec![None; total];
+    let max_walk = (total as u32).saturating_mul(bpr).saturating_mul(2);
+    let live_window_ms = (rotation_duration_ms.saturating_mul(2)).max(120_000) as i64;
+    if g.head_block_num > 0
+        && block_age_ms < live_window_ms
+        && let Some(ns) = now_slot
+    {
+        let head_s = g.head_slot.as_u32();
+        let now_s = ns.as_u32();
+        if now_s > head_s.saturating_add(1) {
+            let walk_end = now_s.min(head_s.saturating_add(max_walk));
+            for s in head_s.saturating_add(1)..=walk_end {
+                if let Some(idx) = scheduled_producer_index(s, bpr, total) {
+                    let round_id = s / bpr;
+                    if live_round_by_idx[idx] != Some(round_id) {
+                        live_round_by_idx[idx] = Some(round_id);
+                        live_missed_by_idx[idx] = 0;
+                    }
+                    live_missed_by_idx[idx] = live_missed_by_idx[idx].saturating_add(1);
+                }
+            }
+        }
+    }
+
+    let (currently_missing_producer, currently_missing_ms) = expected_idx_now
+        .filter(|&i| live_missed_by_idx[i] >= 2)
+        .map_or((None, 0), |i| {
+            (Some(g.schedule_trackers[i].name.clone()), block_age_ms)
+        });
+
+    let mut healthy_count = 0usize;
+    let mut degraded_count = 0usize;
+    let mut missing_count = 0usize;
+    let mut pending_count = 0usize;
+    let mut missing_producers = Vec::new();
+    let mut producers = Vec::with_capacity(total);
+
+    for (idx, tr) in g.schedule_trackers.iter().enumerate() {
+        let is_expected_now = expected_idx_now == Some(idx);
+        let live_missed = live_missed_by_idx[idx];
+        let live_round = live_round_by_idx[idx];
+
+        let (eff_prod, eff_missed) = match (tr.last_round_id, live_round) {
+            (Some(rec_r), Some(live_r)) if live_r > rec_r => (0, live_missed),
+            (None, Some(_)) => (0, live_missed),
+            (Some(rec_r), Some(live_r)) if live_r == rec_r => (
+                tr.last_round_produced,
+                tr.last_round_missed.saturating_add(live_missed),
+            ),
+            _ => (tr.last_round_produced, tr.last_round_missed),
+        };
+
+        let status = if is_expected_now
+            && live_missed <= 1
+            && g.head_producer == tr.name
+            && block_age_ms <= 2_000
+        {
+            healthy_count += 1;
+            "producing"
+        } else if eff_prod == 0 && eff_missed >= 2 {
+            missing_count += 1;
+            missing_producers.push(tr.name.clone());
+            "missing"
+        } else if eff_prod > 0 && eff_missed > 0 {
+            degraded_count += 1;
+            "degraded"
+        } else if eff_prod > 0 {
+            healthy_count += 1;
+            "healthy"
+        } else {
+            pending_count += 1;
+            "pending"
+        };
+
+        producers.push(ProducerHealthView {
+            name: tr.name.clone(),
+            schedule_index: idx + 1,
+            status,
+            produced_blocks: tr.produced_blocks,
+            missed_blocks: tr.missed_blocks.saturating_add(u64::from(live_missed)),
+            last_round_produced: eff_prod,
+            last_round_missed: eff_missed,
+            last_block_num: tr.last_block_num,
+            last_seen_ms: tr.last_seen_ms,
+            currently_missing_slots: live_missed,
+            is_expected_now,
+        });
+    }
+
+    ScheduleHealthView {
+        schedule_version: g.schedule_version,
+        blocks_per_round: bpr,
+        round_duration_ms,
+        rotation_duration_ms,
+        total_producers: total,
+        healthy_count,
+        degraded_count,
+        missing_count,
+        pending_count,
+        expected_producer_now,
+        currently_missing_producer,
+        currently_missing_ms,
+        missing_producers,
+        producers,
+    }
+}
+
 fn current_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1834,5 +2214,97 @@ mod tests {
         assert!(not_found.starts_with("HTTP/1.1 404 Not Found"));
 
         handle.wait_stopped().await;
+    }
+
+    #[test]
+    fn schedule_tracks_missing_producers_live_gaps_and_recovery() {
+        let init = test_init();
+        let timing = init.timing;
+        let hub = TelemetryHub::new(init);
+        hub.set_active_schedule(
+            7,
+            vec![
+                "bp1".to_owned(),
+                "bp2".to_owned(),
+                "bp3".to_owned(),
+                "bp4".to_owned(),
+            ],
+        );
+
+        let mk_block = |block_num: u32, slot: u32, producer: &str| BlockTelemetryInput {
+            block_num,
+            block_id: Checksum256::from_bytes([block_num as u8; 32]),
+            producer: producer.to_owned(),
+            slot: BlockSlot::new(slot),
+            lib_num: block_num.saturating_sub(2),
+            transactions: 0,
+            actions: 1,
+            qc_verified: true,
+            strong_qc: true,
+            finalizer_policy_gen: 1,
+            reversible_depth: 2,
+            raw_bytes: 128,
+            profile: BlockExecutionProfile::default(),
+            wasm_cache: WasmCacheStats::default(),
+            live_overlay_bytes: 0,
+            peak_live_overlay_bytes: 0,
+            spilled_blocks: 0,
+            fork_db_entries: 2,
+            mempool_len: 0,
+            mempool_bytes: 0,
+            produced_locally: false,
+            action_samples: Vec::new(),
+        };
+
+        // Round 0 (slots 0..30): bp1 produces last slot 29; flush that active 1 Hz bucket.
+        hub.record_block(mk_block(100, 29, "bp1"));
+        let ts_slot_29 = timing.slot_to_timestamp_ms(BlockSlot::new(29)).unwrap() as u64;
+        hub.sample_1hz_tick_at(ts_slot_29);
+
+        // Next silent second mid-gap during bp2's round (slot 35 = 6 slots past slot 29, 0 blocks).
+        let ts_slot_35 = timing.slot_to_timestamp_ms(BlockSlot::new(35)).unwrap() as u64;
+        hub.sample_1hz_tick_at(ts_slot_35);
+        let live_gap = hub.snapshot_at_unix_ms(ts_slot_35, 0, 1, 100);
+        assert_eq!(
+            live_gap.schedule.currently_missing_producer.as_deref(),
+            Some("bp2")
+        );
+        assert_eq!(live_gap.schedule.missing_producers, vec!["bp2"]);
+        assert_eq!(
+            live_gap
+                .timeseries
+                .last()
+                .and_then(|pt| pt.missed_producer.as_deref()),
+            Some("bp2")
+        );
+
+        // bp2 (slots 30..60) AND bp3 (slots 60..90) both miss entirely; bp4 resumes at slot 90!
+        hub.record_block(mk_block(101, 90, "bp4"));
+        let ts_slot_90 = timing.slot_to_timestamp_ms(BlockSlot::new(90)).unwrap() as u64;
+        let after_gap = hub.snapshot_at_unix_ms(ts_slot_90, 0, 1, 101);
+        assert_eq!(after_gap.schedule.currently_missing_producer, None);
+        assert_eq!(after_gap.schedule.missing_producers, vec!["bp2", "bp3"]);
+        assert_eq!(after_gap.schedule.missing_count, 2);
+        assert_eq!(after_gap.schedule.producers[1].missed_blocks, 30);
+        assert_eq!(after_gap.schedule.producers[2].missed_blocks, 30);
+        assert_eq!(after_gap.schedule.producers[3].status, "producing");
+
+        let prom = render_prometheus_metrics(&after_gap);
+        assert!(prom.contains("antelope_active_producers 4"));
+        assert!(prom.contains("antelope_missing_producers 2"));
+        assert!(prom.contains("antelope_producer_missed_blocks_total{producer=\"bp2\"} 30"));
+        assert!(prom.contains("antelope_producer_missed_blocks_total{producer=\"bp3\"} 30"));
+
+        // Next rotation: bp2 comes back online at slot 150 (round 5 = 5 % 4 == 1) -> recovers!
+        hub.record_block(mk_block(102, 150, "bp2"));
+        let ts_slot_150 = timing.slot_to_timestamp_ms(BlockSlot::new(150)).unwrap() as u64;
+        let recovered = hub.snapshot_at_unix_ms(ts_slot_150, 0, 1, 102);
+        assert_eq!(recovered.schedule.producers[1].status, "producing");
+        assert!(
+            !recovered
+                .schedule
+                .missing_producers
+                .contains(&"bp2".to_owned())
+        );
     }
 }
