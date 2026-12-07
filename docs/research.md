@@ -30,4 +30,10 @@ Every major architectural choice in `antelope-rust` was validated with standalon
 | [Phase 3 · Compiled Tiers Benchmark](./research/phase3-compiled-tiers-bench.md) | Wasmtime `Winch` and out-of-process `Cranelift` (`10.9x` FP / `6.5x` memory speedup over `wasmi`) plus `LockstepEngine` parity. |
 | [Phase 4 · Full-Node Shadow Report](./research/phase4-shadow-report.md) | Live `Winch` + `MDBX` shadowing on `telos-testnet` (`550` consecutive Savanna blocks, `99` RPC cross-checks vs. Spring `v1.4.1`, `0` divergences). |
 | [Phase 5 · Production & 4-Node Savanna E2E](./research/phase5-production-report.md) | Block production, dual-policy QC aggregation, `SB-04`/`SB-05` fault recovery, and 4-node live TCP P2P Savanna testnet verification. |
-| [NEAR MPC Integration Study](./research/near-mpc-integration.md) | Companion study for threshold-signing `BlockSigner` integration. |
+
+## Strategic & Post-Equivalence Architecture Studies
+
+| Study | Scope & Key Finding |
+| --- | --- |
+| [Post-Quantum Cryptography (CNSA 2.0) Migration](./research/pqc-cnsa2-migration.md) | Track P1 architecture memo: Dec 2, 2026 CISA/NSA/ONCD advisory response, complete Antelope cryptographic inventory, 4-stage zero-downtime migration blueprint (`rustls` `X25519MLKEM768`, `PQ_SIGNATURES`, `PQ_SAVANNA_FINALITY` with `LMS/HSS`/`XMSS` over `SB-04` `safety.dat` v2 or `ML-DSA-87`), and crate-by-crate implementation plan. |
+| [NEAR MPC Integration Study](./research/near-mpc-integration.md) | Track P5 companion study for threshold-signing `antelope-mpc` over Intel TDX + `antelope-finality` light client and per-BP DVT signing. |

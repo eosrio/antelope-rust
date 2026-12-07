@@ -79,6 +79,21 @@ See [`PLAN.md`](../PLAN.md) for the full design rationale, verification strategy
 
 ---
 
+## Post-Equivalence Priority Tracks
+
+In accordance with [`PLAN.md`](../PLAN.md) **Non-Goal #2**, no consensus rules diverge on existing Antelope chains before Phase 2–5 Spring equivalence gates close. Once production equivalence is verified (and immediately for zero-fork operational hardening such as Stage 1 post-quantum TLS and artifact signing), roadmap execution advances across six prioritized strategic tracks gated cleanly behind `ChainSpec::extensions`, versioned `ProtocolFeature` digests, and Modern Execution Profile `(0, 1)`:
+
+| Priority | Strategic Track | Scope & Key Deliverables | Reference |
+| --- | --- | --- | --- |
+| **Track P1** | **Post-Quantum Crypto-Agility (CNSA 2.0)** | Immediate Stage 1 zero-fork hardening (`rustls` hybrid `X25519MLKEM768`, `ML-DSA-87` release/snapshot signing), followed by `PQ_SIGNATURES` (`PUB_MLDSA_`/`SIG_MLDSA_`, `mldsa_verify`, hybrid `K1 + ML-DSA-87` `updateauth` & 2-of-3 WTMsig BP headers), `PQ_SAVANNA_FINALITY` (CNSA 2.0 `LMS/HSS`/`XMSS` over `SB-04` `safety.dat` v2 or stateless `ML-DSA-87` via zero-pause dual-policy hot-swap), and Stage 4 classical deprecation — driven by the Dec 2, 2026 CISA/NSA/ONCD Joint Statement and NSA Article 4662430 (2027 CNSA 2.0 targets). | [PQC CNSA 2.0 Migration Architecture](./research/pqc-cnsa2-migration.md) |
+| **Track P2** | **Performance & Spring Parity** | Head-to-head bare-metal Linux benchmarking against Spring (`eos-vm-jit`, `eos-vm-oc`, `chainbase`), multi-million-block replay & MDBX commit optimization on `500 ms` and `200 ms` chains, parallel signature/QC verification tuning, and full Spring-compatible RPC error-code fidelity. | [Compiled Tiers Benchmark](./research/phase3-compiled-tiers-bench.md) · [Shadow Report](./research/phase4-shadow-report.md) |
+| **Track P3** | **AI-Native Smart Contract Playground** | Zero-setup deterministic local simulation sandbox (`MemBackend` + instant snapshot fork + `LockstepEngine` trace/RAM diffing + ABI/agent tooling) allowing developers and AI coding workflows to author, fuzz, and verify Antelope WASM contracts in milliseconds without operating a C++ `nodeos` cluster. | [WASM VM & Conformance](./vm-and-conformance.md) |
+| **Track P4** | **WormDB Deep API & `DeltaSink` Pipeline** | High-throughput direct state streaming from Layer 2 `DeltaSink` / `StateCommitmentHook` and pooled `MDBX` MVCC readers into analytical, archival, and Hyperion-class indexing engines without HTTP/JSON serialization bottlenecks. | [Architecture](./architecture.md) · [APIs, SHiP & Monitor](./apis-and-monitoring.md) |
+| **Track P5** | **NEAR MPC / Chain Signatures** | Separate MIT-licensed `antelope-mpc` companion network reusing `near/mpc`'s `threshold-signatures` inside Intel TDX + `dstack` enclaves with Phase 1's `antelope-finality` light client, plus Modern Profile `(0, 1)` verification intrinsics (`ed25519_verify`, `schnorr_bip340_verify`, `p256_verify`) and per-BP DVT threshold signing. | [NEAR MPC Integration Study](./research/near-mpc-integration.md) |
+| **Track P6** | **In-Browser WASM Light Client** | Compiling `antelope-primitives`, `antelope-crypto`, and `antelope-finality` to `wasm32-unknown-unknown` so browser wallets, explorers, and dApps trustlessly verify Savanna QCs (BLS12-381 today and PQ QCs under Track P1) and `action_mroot` inclusion proofs locally with zero trusted RPC assumptions. | [Savanna Light Client Report](./research/phase1-light-client.md) |
+
+---
+
 ## Safety, Privacy & Licensing Rules
 
 - **License & Provenance:** MIT ([`LICENSE`](../LICENSE)). Reference C++ provenance is pinned exclusively to MIT-licensed `AntelopeIO/spring` `main` (`e6a99f68b`) plus MIT-licensed community fork fixes ([`provenance.toml`](../provenance.toml)). Required BSD-3-Clause (Berkeley SoftFloat 3e) and NCSA/Apache-2.0-with-LLVM-exception (`compiler-rt`) notices are preserved in [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
