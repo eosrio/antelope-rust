@@ -1,0 +1,671 @@
+//! FIPS 204 `ML-DSA-87` (CNSA 2.0 Category 5) post-quantum signatures, Proof-of-Possession,
+//! and SHA-256-checksummed Antelope string codecs (`PUB_MLDSA_`, `PVT_MLDSA_`, `SIG_MLDSA_`).
+//!
+//! Security invariants:
+//! - Pure Rust (`ml-dsa 0.1.2`), zero `unsafe` code.
+//! - Secret keys (`MlDsaSecretKey`) implement `ZeroizeOnDrop` and strictly redact `Debug`.
+//! - Non-recoverable wire signatures carry a 32-byte `key_hint = SHA-256(pk_bytes)` alongside
+//!   the 4,627-byte FIPS 204 signature (`4,659` B total, saving `2,560` B vs. embedding `pk`).
+//! - Proof-of-Possession uses FIPS 204 context domain separation (`ANTELOPE_MLDSA87_POP_V1`)
+//!   over the raw 2,592-byte public key so a PoP signature can never be replayed as a normal
+//!   transaction, block-header, or Savanna finality signature.
+
+use antelope_primitives::{
+    WIRE_MLDSA87_PUBLIC_KEY_LEN, WIRE_MLDSA87_SIGNATURE_LEN, WIRE_PQ_KEY_HINT_LEN, WirePublicKey,
+    WireSignature,
+};
+use ml_dsa::{
+    EncodedSignature, EncodedVerifyingKey, Generate, Keypair, MlDsa87, Seed,
+    Signature as RawMlDsaSignature, SigningKey as RawMlDsaSigningKey,
+    VerifyingKey as RawMlDsaVerifyingKey,
+};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::keys::CryptoError;
+use crate::signer::{base58_decode, base58_encode};
+
+/// Raw byte length of a FIPS 204 `ML-DSA-87` public key (`2,592` bytes).
+pub const MLDSA87_PUBLIC_KEY_LEN: usize = WIRE_MLDSA87_PUBLIC_KEY_LEN;
+
+/// Raw byte length of a FIPS 204 `ML-DSA-87` signature (`4,627` bytes).
+pub const MLDSA87_SIGNATURE_LEN: usize = WIRE_MLDSA87_SIGNATURE_LEN;
+
+/// Byte length of a FIPS 204 `ML-DSA-87` seed `xi` (`32` bytes).
+pub const MLDSA87_SEED_LEN: usize = 32;
+
+/// Byte length of a `key_hint = SHA-256(pk_bytes)` (`32` bytes).
+pub const MLDSA87_KEY_HINT_LEN: usize = WIRE_PQ_KEY_HINT_LEN;
+
+/// Combined wire payload length (`key_hint(32) || sig(4627) = 4,659` bytes).
+pub const MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN: usize = MLDSA87_KEY_HINT_LEN + MLDSA87_SIGNATURE_LEN;
+
+/// Antelope string prefix for ML-DSA-87 public keys.
+pub const MLDSA_PUBLIC_KEY_PREFIX: &str = "PUB_MLDSA_";
+
+/// Antelope string prefix for ML-DSA-87 private keys (32-byte FIPS 204 seed).
+pub const MLDSA_PRIVATE_KEY_PREFIX: &str = "PVT_MLDSA_";
+
+/// Antelope string prefix for ML-DSA-87 signatures.
+pub const MLDSA_SIGNATURE_PREFIX: &str = "SIG_MLDSA_";
+
+/// Checksum domain tag appended before SHA-256 truncation for `*_MLDSA_*` Base58 strings.
+pub const MLDSA_CHECKSUM_DOMAIN: &[u8] = b"MLDSA";
+
+/// FIPS 204 context string isolating ML-DSA-87 Proof-of-Possession from all normal signatures.
+pub const ANTELOPE_MLDSA87_POP_CTX: &[u8] = b"ANTELOPE_MLDSA87_POP_V1";
+
+const CHECKSUM_LEN: usize = 4;
+
+fn sha256_domain_checksum(payload: &[u8], domain: &[u8]) -> [u8; CHECKSUM_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(payload);
+    hasher.update(domain);
+    let digest = hasher.finalize();
+    let mut out = [0u8; CHECKSUM_LEN];
+    out.copy_from_slice(&digest[..CHECKSUM_LEN]);
+    out
+}
+
+fn encode_sha256_b58(prefix: &str, payload: &[u8], domain: &[u8]) -> String {
+    let check = sha256_domain_checksum(payload, domain);
+    let mut raw = Zeroizing::new(Vec::with_capacity(payload.len() + CHECKSUM_LEN));
+    raw.extend_from_slice(payload);
+    raw.extend_from_slice(&check);
+    format!("{prefix}{}", base58_encode(&raw))
+}
+
+fn decode_sha256_b58(
+    encoded: &str,
+    domain: &[u8],
+    bad_checksum_reason: &'static str,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let raw = Zeroizing::new(base58_decode(encoded)?);
+    if raw.len() < CHECKSUM_LEN {
+        return Err(CryptoError::InvalidLength {
+            kind: "MLDSA base58 payload",
+            expected: CHECKSUM_LEN,
+            actual: raw.len(),
+        });
+    }
+    let split = raw.len() - CHECKSUM_LEN;
+    let expected = sha256_domain_checksum(&raw[..split], domain);
+    if !ct_eq_slice(&raw[split..], &expected) {
+        return Err(CryptoError::InvalidPublicKey {
+            reason: bad_checksum_reason,
+        });
+    }
+    Ok(Zeroizing::new(raw[..split].to_vec()))
+}
+
+fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// FIPS 204 `ML-DSA-87` public key (`2,592` bytes, heap-boxed to keep stack frames compact).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MlDsaPublicKey(Box<[u8; MLDSA87_PUBLIC_KEY_LEN]>);
+
+impl MlDsaPublicKey {
+    /// Wraps a raw 2,592-byte FIPS 204 `ML-DSA-87` public key.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; MLDSA87_PUBLIC_KEY_LEN]) -> Self {
+        Self(Box::new(bytes))
+    }
+
+    /// Wraps a boxed 2,592-byte `ML-DSA-87` public key without copying.
+    #[must_use]
+    pub const fn from_boxed(bytes: Box<[u8; MLDSA87_PUBLIC_KEY_LEN]>) -> Self {
+        Self(bytes)
+    }
+
+    /// Constructs an [`MlDsaPublicKey`] from a byte slice, enforcing exact 2,592-byte length.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() != MLDSA87_PUBLIC_KEY_LEN {
+            return Err(CryptoError::InvalidLength {
+                kind: "MlDsaPublicKey",
+                expected: MLDSA87_PUBLIC_KEY_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Box::new([0u8; MLDSA87_PUBLIC_KEY_LEN]);
+        out.copy_from_slice(bytes);
+        Ok(Self(out))
+    }
+
+    /// Returns the raw 2,592-byte FIPS 204 public key encoding.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; MLDSA87_PUBLIC_KEY_LEN] {
+        &self.0
+    }
+
+    /// Consumes `self` and returns the boxed 2,592-byte array.
+    #[must_use]
+    pub fn into_boxed(self) -> Box<[u8; MLDSA87_PUBLIC_KEY_LEN]> {
+        self.0
+    }
+
+    /// Computes the canonical 32-byte key identifier `key_hint = SHA-256(pk_bytes)`.
+    #[must_use]
+    pub fn key_hint(&self) -> [u8; MLDSA87_KEY_HINT_LEN] {
+        mldsa_key_hint(self.as_bytes())
+    }
+
+    /// Converts into [`WirePublicKey::MlDsa`].
+    #[must_use]
+    pub fn to_wire(&self) -> WirePublicKey {
+        WirePublicKey::MlDsa(self.0.clone())
+    }
+
+    /// Formats as canonical Antelope `PUB_MLDSA_...` (Base58 + 4-byte SHA-256 checksum).
+    #[must_use]
+    pub fn to_pub_string(&self) -> String {
+        mldsa_public_key_to_str(self)
+    }
+
+    /// Parses a canonical `PUB_MLDSA_...` string, validating checksum and exact 2,592-byte length.
+    pub fn from_pub_str(s: &str) -> Result<Self, CryptoError> {
+        mldsa_public_key_from_str(s)
+    }
+
+    /// Verifies a FIPS 204 `ML-DSA-87` signature over `msg` (empty context string).
+    pub fn verify(&self, msg: &[u8], sig: &MlDsaSignature) -> Result<bool, CryptoError> {
+        mldsa_verify(self, msg, sig)
+    }
+
+    /// Verifies a FIPS 204 `ML-DSA-87` signature over `msg` with explicit FIPS 204 context `ctx`.
+    pub fn verify_with_context(
+        &self,
+        msg: &[u8],
+        ctx: &[u8],
+        sig: &MlDsaSignature,
+    ) -> Result<bool, CryptoError> {
+        mldsa_verify_with_context(self, msg, ctx, sig)
+    }
+
+    /// Verifies a domain-separated Proof-of-Possession signature produced by [`MlDsaSecretKey::sign_pop`].
+    pub fn verify_pop(&self, pop: &MlDsaSignature) -> Result<bool, CryptoError> {
+        mldsa_verify_pop(self, pop)
+    }
+}
+
+impl core::fmt::Debug for MlDsaPublicKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let hint = self.key_hint();
+        write!(
+            f,
+            "MlDsaPublicKey([2592 bytes; hint={:02x}{:02x}{:02x}{:02x}..])",
+            hint[0], hint[1], hint[2], hint[3]
+        )
+    }
+}
+
+impl Serialize for MlDsaPublicKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.as_bytes())
+    }
+}
+
+impl<'de> Deserialize<'de> for MlDsaPublicKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        Self::from_slice(&bytes).map_err(de::Error::custom)
+    }
+}
+
+/// FIPS 204 `ML-DSA-87` signature (`4,627` bytes, heap-boxed).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MlDsaSignature(Box<[u8; MLDSA87_SIGNATURE_LEN]>);
+
+impl MlDsaSignature {
+    /// Wraps a raw 4,627-byte FIPS 204 `ML-DSA-87` signature.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; MLDSA87_SIGNATURE_LEN]) -> Self {
+        Self(Box::new(bytes))
+    }
+
+    /// Wraps a boxed 4,627-byte signature without copying.
+    #[must_use]
+    pub const fn from_boxed(bytes: Box<[u8; MLDSA87_SIGNATURE_LEN]>) -> Self {
+        Self(bytes)
+    }
+
+    /// Constructs an [`MlDsaSignature`] from a byte slice, enforcing exact 4,627-byte length.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() != MLDSA87_SIGNATURE_LEN {
+            return Err(CryptoError::InvalidLength {
+                kind: "MlDsaSignature",
+                expected: MLDSA87_SIGNATURE_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let mut out = Box::new([0u8; MLDSA87_SIGNATURE_LEN]);
+        out.copy_from_slice(bytes);
+        Ok(Self(out))
+    }
+
+    /// Returns the raw 4,627-byte FIPS 204 signature encoding.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; MLDSA87_SIGNATURE_LEN] {
+        &self.0
+    }
+
+    /// Consumes `self` and returns the boxed 4,627-byte array.
+    #[must_use]
+    pub fn into_boxed(self) -> Box<[u8; MLDSA87_SIGNATURE_LEN]> {
+        self.0
+    }
+
+    /// Wraps this signature with `key_hint` into [`WireSignature::MlDsa`].
+    #[must_use]
+    pub fn to_wire(&self, key_hint: [u8; MLDSA87_KEY_HINT_LEN]) -> WireSignature {
+        WireSignature::MlDsa {
+            key_hint,
+            sig: self.0.clone(),
+        }
+    }
+
+    /// Encodes the raw 4,627-byte signature as `SIG_MLDSA_...` (Base58 + SHA-256 checksum).
+    #[must_use]
+    pub fn to_sig_string(&self) -> String {
+        mldsa_signature_to_str(self)
+    }
+
+    /// Parses a raw 4,627-byte `SIG_MLDSA_...` signature string.
+    pub fn from_sig_str(s: &str) -> Result<Self, CryptoError> {
+        mldsa_signature_from_str(s)
+    }
+
+    /// Encodes `key_hint(32) || sig(4627)` (`4,659` B) as `SIG_MLDSA_...`.
+    #[must_use]
+    pub fn to_wire_sig_string(&self, key_hint: &[u8; MLDSA87_KEY_HINT_LEN]) -> String {
+        mldsa_wire_signature_to_str(key_hint, self)
+    }
+}
+
+impl core::fmt::Debug for MlDsaSignature {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "MlDsaSignature([4627 bytes; head={:02x?})]",
+            &self.0[..4]
+        )
+    }
+}
+
+impl Serialize for MlDsaSignature {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.as_bytes())
+    }
+}
+
+impl<'de> Deserialize<'de> for MlDsaSignature {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        Self::from_slice(&bytes).map_err(de::Error::custom)
+    }
+}
+
+/// FIPS 204 `ML-DSA-87` secret signing key.
+///
+/// Stores the 32-byte FIPS 204 seed `xi` alongside the pre-expanded `ml_dsa::SigningKey<MlDsa87>`.
+/// Both the seed and expanded lattice vectors are automatically zeroized on drop, and `Debug`
+/// strictly redacts all secret key material.
+#[derive(Clone)]
+pub struct MlDsaSecretKey {
+    seed: Zeroizing<[u8; MLDSA87_SEED_LEN]>,
+    signing_key: RawMlDsaSigningKey<MlDsa87>,
+}
+
+impl Drop for MlDsaSecretKey {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for MlDsaSecretKey {}
+
+impl PartialEq for MlDsaSecretKey {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq_slice(self.seed.as_slice(), other.seed.as_slice())
+    }
+}
+
+impl Eq for MlDsaSecretKey {}
+
+impl core::fmt::Debug for MlDsaSecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("MlDsaSecretKey(<redacted>)")
+    }
+}
+
+impl MlDsaSecretKey {
+    /// Deterministically derives a FIPS 204 `ML-DSA-87` keypair from a 32-byte seed `xi`
+    /// (`ML-DSA.KeyGen_internal(xi)`).
+    #[must_use]
+    pub fn generate_from_seed(seed: &[u8; MLDSA87_SEED_LEN]) -> Self {
+        let mut seed_arr = Seed::from(*seed);
+        let signing_key = RawMlDsaSigningKey::<MlDsa87>::from_seed(&seed_arr);
+        seed_arr.zeroize();
+        Self {
+            seed: Zeroizing::new(*seed),
+            signing_key,
+        }
+    }
+
+    /// Generates a fresh random FIPS 204 `ML-DSA-87` keypair using the OS CSPRNG.
+    #[must_use]
+    pub fn generate_random() -> Self {
+        let signing_key = RawMlDsaSigningKey::<MlDsa87>::generate();
+        let mut raw_seed = signing_key.to_seed();
+        let mut seed = [0u8; MLDSA87_SEED_LEN];
+        seed.copy_from_slice(raw_seed.as_slice());
+        raw_seed.zeroize();
+        Self {
+            seed: Zeroizing::new(seed),
+            signing_key,
+        }
+    }
+
+    /// Borrows the 32-byte FIPS 204 seed `xi`. Treat as sensitive key material.
+    #[must_use]
+    pub fn seed_bytes(&self) -> &[u8; MLDSA87_SEED_LEN] {
+        &self.seed
+    }
+
+    /// Derives the corresponding 2,592-byte [`MlDsaPublicKey`].
+    #[must_use]
+    pub fn public_key(&self) -> MlDsaPublicKey {
+        let encoded = self.signing_key.verifying_key().encode();
+        let mut out = Box::new([0u8; MLDSA87_PUBLIC_KEY_LEN]);
+        out.copy_from_slice(encoded.as_slice());
+        MlDsaPublicKey::from_boxed(out)
+    }
+
+    /// Returns `SHA-256(public_key_bytes)`.
+    #[must_use]
+    pub fn key_hint(&self) -> [u8; MLDSA87_KEY_HINT_LEN] {
+        self.public_key().key_hint()
+    }
+
+    /// Produces a deterministic FIPS 204 `ML-DSA-87` signature over `msg` (empty context).
+    pub fn sign(&self, msg: &[u8]) -> Result<MlDsaSignature, CryptoError> {
+        self.sign_with_context(msg, &[])
+    }
+
+    /// Produces a deterministic FIPS 204 `ML-DSA-87` signature over `msg` with context `ctx`
+    /// (`ctx.len() <= 255`).
+    pub fn sign_with_context(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsaSignature, CryptoError> {
+        if ctx.len() > 255 {
+            return Err(CryptoError::InvalidSignature {
+                reason: "ML-DSA-87 context exceeds FIPS 204 255-byte limit",
+            });
+        }
+        let sig = self
+            .signing_key
+            .expanded_key()
+            .sign_deterministic(msg, ctx)
+            .map_err(|_| CryptoError::InvalidSignature {
+                reason: "ML-DSA-87 signing failed",
+            })?;
+        let encoded = sig.encode();
+        let mut out = Box::new([0u8; MLDSA87_SIGNATURE_LEN]);
+        out.copy_from_slice(encoded.as_slice());
+        Ok(MlDsaSignature::from_boxed(out))
+    }
+
+    /// Signs `msg` and packages `(key_hint, sig)` directly into [`WireSignature::MlDsa`].
+    pub fn sign_wire(&self, msg: &[u8]) -> Result<WireSignature, CryptoError> {
+        let sig = self.sign(msg)?;
+        Ok(sig.to_wire(self.key_hint()))
+    }
+
+    /// Produces a domain-separated Proof-of-Possession signature over this key's 2,592-byte
+    /// public key using FIPS 204 context [`ANTELOPE_MLDSA87_POP_CTX`].
+    pub fn sign_pop(&self) -> Result<MlDsaSignature, CryptoError> {
+        let pk = self.public_key();
+        self.sign_with_context(pk.as_bytes(), ANTELOPE_MLDSA87_POP_CTX)
+    }
+
+    /// Formats the 32-byte seed as canonical `PVT_MLDSA_...` (Base58 + 4-byte SHA-256 checksum).
+    #[must_use]
+    pub fn to_pvt_string(&self) -> String {
+        mldsa_secret_key_to_str(self)
+    }
+
+    /// Parses a `PVT_MLDSA_...` string, validating checksum and exact 32-byte seed length.
+    pub fn from_pvt_str(s: &str) -> Result<Self, CryptoError> {
+        mldsa_secret_key_from_str(s)
+    }
+}
+
+/// Computes `key_hint = SHA-256(pk_bytes)` for a 2,592-byte ML-DSA-87 public key.
+#[must_use]
+pub fn mldsa_key_hint(pk_bytes: &[u8; MLDSA87_PUBLIC_KEY_LEN]) -> [u8; MLDSA87_KEY_HINT_LEN] {
+    let digest = Sha256::digest(pk_bytes);
+    let mut out = [0u8; MLDSA87_KEY_HINT_LEN];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Signs `msg` using `sk` (FIPS 204 `ML-DSA-87`, empty context).
+pub fn mldsa_sign(sk: &MlDsaSecretKey, msg: &[u8]) -> Result<MlDsaSignature, CryptoError> {
+    sk.sign(msg)
+}
+
+/// Verifies a FIPS 204 `ML-DSA-87` signature over `msg` (empty context).
+pub fn mldsa_verify(
+    pk: &MlDsaPublicKey,
+    msg: &[u8],
+    sig: &MlDsaSignature,
+) -> Result<bool, CryptoError> {
+    mldsa_verify_with_context(pk, msg, &[], sig)
+}
+
+/// Verifies a FIPS 204 `ML-DSA-87` signature over `msg` with explicit FIPS 204 context `ctx`.
+pub fn mldsa_verify_with_context(
+    pk: &MlDsaPublicKey,
+    msg: &[u8],
+    ctx: &[u8],
+    sig: &MlDsaSignature,
+) -> Result<bool, CryptoError> {
+    if ctx.len() > 255 {
+        return Ok(false);
+    }
+    let enc_vk =
+        EncodedVerifyingKey::<MlDsa87>::try_from(pk.as_bytes().as_slice()).map_err(|_| {
+            CryptoError::InvalidPublicKey {
+                reason: "invalid ML-DSA-87 public key byte length",
+            }
+        })?;
+    let enc_sig =
+        EncodedSignature::<MlDsa87>::try_from(sig.as_bytes().as_slice()).map_err(|_| {
+            CryptoError::InvalidSignature {
+                reason: "invalid ML-DSA-87 signature byte length",
+            }
+        })?;
+    let Some(parsed_sig) = RawMlDsaSignature::<MlDsa87>::decode(&enc_sig) else {
+        return Ok(false);
+    };
+    let vk = RawMlDsaVerifyingKey::<MlDsa87>::decode(&enc_vk);
+    Ok(vk.verify_with_context(msg, ctx, &parsed_sig))
+}
+
+/// Verifies raw ML-DSA-87 byte slices, accepting either a raw `4,627`-byte signature OR a
+/// `4,659`-byte wire payload (`key_hint(32) || sig(4627)`). When `key_hint` is present,
+/// a mismatch against `SHA-256(pk_bytes)` immediately fails closed (`Ok(false)`).
+pub fn mldsa_verify_bytes(
+    pk_bytes: &[u8],
+    msg: &[u8],
+    sig_bytes: &[u8],
+) -> Result<bool, CryptoError> {
+    let pk = MlDsaPublicKey::from_slice(pk_bytes)?;
+    match sig_bytes.len() {
+        MLDSA87_SIGNATURE_LEN => {
+            let sig = MlDsaSignature::from_slice(sig_bytes)?;
+            mldsa_verify(&pk, msg, &sig)
+        }
+        MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN => {
+            let expected_hint = pk.key_hint();
+            if !ct_eq_slice(&sig_bytes[..MLDSA87_KEY_HINT_LEN], &expected_hint) {
+                return Ok(false);
+            }
+            let sig = MlDsaSignature::from_slice(&sig_bytes[MLDSA87_KEY_HINT_LEN..])?;
+            mldsa_verify(&pk, msg, &sig)
+        }
+        actual => Err(CryptoError::InvalidLength {
+            kind: "ML-DSA-87 signature",
+            expected: MLDSA87_SIGNATURE_LEN,
+            actual,
+        }),
+    }
+}
+
+/// Produces a domain-separated Proof-of-Possession signature for `sk`.
+pub fn mldsa_sign_pop(sk: &MlDsaSecretKey) -> Result<MlDsaSignature, CryptoError> {
+    sk.sign_pop()
+}
+
+/// Verifies a domain-separated Proof-of-Possession signature against `pk`.
+pub fn mldsa_verify_pop(pk: &MlDsaPublicKey, pop: &MlDsaSignature) -> Result<bool, CryptoError> {
+    mldsa_verify_with_context(pk, pk.as_bytes(), ANTELOPE_MLDSA87_POP_CTX, pop)
+}
+
+/// Encodes an [`MlDsaPublicKey`] as `PUB_MLDSA_...` (Base58 + 4-byte SHA-256 domain checksum).
+#[must_use]
+pub fn mldsa_public_key_to_str(pk: &MlDsaPublicKey) -> String {
+    encode_sha256_b58(
+        MLDSA_PUBLIC_KEY_PREFIX,
+        pk.as_bytes(),
+        MLDSA_CHECKSUM_DOMAIN,
+    )
+}
+
+/// Decodes a `PUB_MLDSA_...` string into an [`MlDsaPublicKey`].
+pub fn mldsa_public_key_from_str(s: &str) -> Result<MlDsaPublicKey, CryptoError> {
+    let trimmed = s.trim();
+    let rest =
+        trimmed
+            .strip_prefix(MLDSA_PUBLIC_KEY_PREFIX)
+            .ok_or(CryptoError::InvalidPublicKey {
+                reason: "ML-DSA-87 public key must start with PUB_MLDSA_",
+            })?;
+    let payload = decode_sha256_b58(
+        rest,
+        MLDSA_CHECKSUM_DOMAIN,
+        "PUB_MLDSA_ SHA-256 checksum mismatch",
+    )?;
+    MlDsaPublicKey::from_slice(&payload)
+}
+
+/// Encodes an [`MlDsaSecretKey`] (32-byte seed) as `PVT_MLDSA_...`.
+#[must_use]
+pub fn mldsa_secret_key_to_str(sk: &MlDsaSecretKey) -> String {
+    encode_sha256_b58(
+        MLDSA_PRIVATE_KEY_PREFIX,
+        sk.seed_bytes(),
+        MLDSA_CHECKSUM_DOMAIN,
+    )
+}
+
+/// Decodes a `PVT_MLDSA_...` string into an [`MlDsaSecretKey`].
+pub fn mldsa_secret_key_from_str(s: &str) -> Result<MlDsaSecretKey, CryptoError> {
+    let trimmed = s.trim();
+    let rest =
+        trimmed
+            .strip_prefix(MLDSA_PRIVATE_KEY_PREFIX)
+            .ok_or(CryptoError::InvalidPublicKey {
+                reason: "ML-DSA-87 private key must start with PVT_MLDSA_",
+            })?;
+    let payload = decode_sha256_b58(
+        rest,
+        MLDSA_CHECKSUM_DOMAIN,
+        "PVT_MLDSA_ SHA-256 checksum mismatch",
+    )?;
+    if payload.len() != MLDSA87_SEED_LEN {
+        return Err(CryptoError::InvalidLength {
+            kind: "PVT_MLDSA_ seed",
+            expected: MLDSA87_SEED_LEN,
+            actual: payload.len(),
+        });
+    }
+    let mut seed = Zeroizing::new([0u8; MLDSA87_SEED_LEN]);
+    seed.copy_from_slice(&payload);
+    Ok(MlDsaSecretKey::generate_from_seed(&seed))
+}
+
+/// Encodes a raw 4,627-byte [`MlDsaSignature`] as `SIG_MLDSA_...`.
+#[must_use]
+pub fn mldsa_signature_to_str(sig: &MlDsaSignature) -> String {
+    encode_sha256_b58(
+        MLDSA_SIGNATURE_PREFIX,
+        sig.as_bytes(),
+        MLDSA_CHECKSUM_DOMAIN,
+    )
+}
+
+/// Decodes a raw 4,627-byte `SIG_MLDSA_...` string into an [`MlDsaSignature`].
+pub fn mldsa_signature_from_str(s: &str) -> Result<MlDsaSignature, CryptoError> {
+    let trimmed = s.trim();
+    let rest =
+        trimmed
+            .strip_prefix(MLDSA_SIGNATURE_PREFIX)
+            .ok_or(CryptoError::InvalidSignature {
+                reason: "ML-DSA-87 signature must start with SIG_MLDSA_",
+            })?;
+    let payload = decode_sha256_b58(
+        rest,
+        MLDSA_CHECKSUM_DOMAIN,
+        "SIG_MLDSA_ SHA-256 checksum mismatch",
+    )?;
+    MlDsaSignature::from_slice(&payload)
+}
+
+/// Encodes a wire ML-DSA-87 signature (`key_hint(32) || sig(4627) = 4,659` B) as `SIG_MLDSA_...`.
+#[must_use]
+pub fn mldsa_wire_signature_to_str(
+    key_hint: &[u8; MLDSA87_KEY_HINT_LEN],
+    sig: &MlDsaSignature,
+) -> String {
+    let mut payload = Vec::with_capacity(MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN);
+    payload.extend_from_slice(key_hint);
+    payload.extend_from_slice(sig.as_bytes());
+    encode_sha256_b58(MLDSA_SIGNATURE_PREFIX, &payload, MLDSA_CHECKSUM_DOMAIN)
+}
+
+/// Decodes a `4,659`-byte wire `SIG_MLDSA_...` string into `(key_hint, MlDsaSignature)`.
+pub fn mldsa_wire_signature_from_str(
+    s: &str,
+) -> Result<([u8; MLDSA87_KEY_HINT_LEN], MlDsaSignature), CryptoError> {
+    let trimmed = s.trim();
+    let rest =
+        trimmed
+            .strip_prefix(MLDSA_SIGNATURE_PREFIX)
+            .ok_or(CryptoError::InvalidSignature {
+                reason: "ML-DSA-87 wire signature must start with SIG_MLDSA_",
+            })?;
+    let payload = decode_sha256_b58(
+        rest,
+        MLDSA_CHECKSUM_DOMAIN,
+        "SIG_MLDSA_ SHA-256 checksum mismatch",
+    )?;
+    if payload.len() != MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN {
+        return Err(CryptoError::InvalidLength {
+            kind: "SIG_MLDSA_ wire payload",
+            expected: MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN,
+            actual: payload.len(),
+        });
+    }
+    let mut hint = [0u8; MLDSA87_KEY_HINT_LEN];
+    hint.copy_from_slice(&payload[..MLDSA87_KEY_HINT_LEN]);
+    let sig = MlDsaSignature::from_slice(&payload[MLDSA87_KEY_HINT_LEN..])?;
+    Ok((hint, sig))
+}

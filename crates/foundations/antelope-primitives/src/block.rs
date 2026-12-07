@@ -390,10 +390,36 @@ impl FcDecode for WireWebAuthnPublicKey {
     }
 }
 
-/// Wire layout of `fc::crypto::public_key` (`std::variant<K1, R1, WebAuthn, Em, Ed>`).
+/// Wire byte length of a FIPS 204 `ML-DSA-87` public key (`2,592` bytes).
+pub const WIRE_MLDSA87_PUBLIC_KEY_LEN: usize = 2592;
+
+/// Wire byte length of a FIPS 204 `ML-DSA-87` signature (`4,627` bytes).
+pub const WIRE_MLDSA87_SIGNATURE_LEN: usize = 4627;
+
+/// Wire byte length of a single-tree RFC 8554 `LMS_SHA256_M32_*` public key (`56` bytes).
+pub const WIRE_LMS_PUBLIC_KEY_LEN: usize = 56;
+
+/// Wire byte length of a non-recoverable PQ signature `key_hint` (`SHA-256(pubkey)`).
+pub const WIRE_PQ_KEY_HINT_LEN: usize = 32;
+
+/// Maximum wire byte length accepted for a serialized LMS / 2-level HSS signature (`32 KiB`).
+pub const MAX_WIRE_LMS_SIGNATURE_LEN: usize = 32 * 1024;
+
+/// Maximum wire byte length accepted for a serialized LMS (`56 B`) or HSS (`60 B`) finalizer key.
+pub const MAX_WIRE_LMS_HSS_PUBLIC_KEY_LEN: usize = 128;
+
+/// Maximum distinct voter signatures permitted in a single [`PqQc`] deduplication table.
+pub const MAX_PQ_QC_SIGNATURES: usize = 64;
+
+/// Maximum serialized byte size permitted for a single [`PqQc`] extension payload (`512 KiB`).
+pub const MAX_PQ_QC_BYTES: usize = 512 * 1024;
+
+/// Wire layout of `fc::crypto::public_key` (`std::variant<K1, R1, WebAuthn, Em, Ed, MlDsa, Lms>`).
 ///
 /// Core Antelope uses tags `0..=2` (`K1`, `R1`, `WebAuthn`); Alcor Chain fork extensions
-/// add tags `3` (`EM`: 33-byte compressed secp256k1) and `4` (`ED`: 32-byte Ed25519).
+/// add tags `3` (`EM`: 33-byte compressed secp256k1) and `4` (`ED`: 32-byte Ed25519);
+/// CNSA 2.0 post-quantum extensions append tags `5` (`MLDSA`: 2,592-byte FIPS 204 ML-DSA-87)
+/// and `6` (`LMS`: 56-byte RFC 8554 LMS public key), gated by `ChainSpec` & `PQ_SIGNATURES`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum WirePublicKey {
     /// Variant index 0: 33-byte compressed secp256k1 key.
@@ -406,10 +432,14 @@ pub enum WirePublicKey {
     Em(#[serde(with = "serde_bytes_33")] [u8; 33]),
     /// Variant index 4 (fork extension): 32-byte Ed25519 Solana/Phantom key (`PUB_ED_`).
     Ed([u8; 32]),
+    /// Variant index 5 (PQ extension): 2,592-byte FIPS 204 ML-DSA-87 public key (`PUB_MLDSA_`).
+    MlDsa(#[serde(with = "serde_boxed_bytes_2592")] Box<[u8; WIRE_MLDSA87_PUBLIC_KEY_LEN]>),
+    /// Variant index 6 (PQ extension): 56-byte RFC 8554 LMS public key (`PUB_LMS_`).
+    Lms(#[serde(with = "serde_boxed_bytes_56")] Box<[u8; WIRE_LMS_PUBLIC_KEY_LEN]>),
 }
 
 impl WirePublicKey {
-    /// Returns the wire `std::variant` index (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED`).
+    /// Returns the wire `std::variant` index (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED, 5=MLDSA, 6=LMS`).
     #[must_use]
     pub const fn key_type_tag(&self) -> u32 {
         match self {
@@ -418,10 +448,13 @@ impl WirePublicKey {
             Self::WebAuthn(_) => 2,
             Self::Em(_) => 3,
             Self::Ed(_) => 4,
+            Self::MlDsa(_) => 5,
+            Self::Lms(_) => 6,
         }
     }
 
-    /// Returns the canonical `ChainSpec.extensions.key_types` name (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`).
+    /// Returns the canonical `ChainSpec.extensions.key_types` name
+    /// (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`, `"MLDSA"`, `"LMS"`).
     #[must_use]
     pub const fn key_type_name(&self) -> &'static str {
         match self {
@@ -430,6 +463,8 @@ impl WirePublicKey {
             Self::WebAuthn(_) => "WA",
             Self::Em(_) => "EM",
             Self::Ed(_) => "ED",
+            Self::MlDsa(_) => "MLDSA",
+            Self::Lms(_) => "LMS",
         }
     }
 
@@ -442,6 +477,8 @@ impl WirePublicKey {
             Self::WebAuthn(wa) => {
                 1 + 33 + 1 + varuint32_encoded_len(wa.rpid.len() as u32) + wa.rpid.len()
             }
+            Self::MlDsa(_) => 1 + WIRE_MLDSA87_PUBLIC_KEY_LEN,
+            Self::Lms(_) => 1 + WIRE_LMS_PUBLIC_KEY_LEN,
         }
     }
 }
@@ -473,6 +510,16 @@ impl FcEncode for WirePublicKey {
                 writer.write_raw(bytes);
                 Ok(())
             }
+            Self::MlDsa(bytes) => {
+                writer.write_varuint32(5);
+                writer.write_raw(bytes.as_slice());
+                Ok(())
+            }
+            Self::Lms(bytes) => {
+                writer.write_varuint32(6);
+                writer.write_raw(bytes.as_slice());
+                Ok(())
+            }
         }
     }
 }
@@ -485,6 +532,12 @@ impl FcDecode for WirePublicKey {
             2 => Ok(Self::WebAuthn(WireWebAuthnPublicKey::fc_decode(reader)?)),
             3 => Ok(Self::Em(reader.read_exact_array::<33>()?)),
             4 => Ok(Self::Ed(reader.read_exact_array::<32>()?)),
+            5 => Ok(Self::MlDsa(Box::new(
+                reader.read_exact_array::<WIRE_MLDSA87_PUBLIC_KEY_LEN>()?,
+            ))),
+            6 => Ok(Self::Lms(Box::new(
+                reader.read_exact_array::<WIRE_LMS_PUBLIC_KEY_LEN>()?,
+            ))),
             tag => Err(CodecError::InvalidVariantTag {
                 kind: "WirePublicKey",
                 tag,
@@ -526,11 +579,13 @@ impl FcDecode for WireWebAuthnSignature {
     }
 }
 
-/// Wire layout of `fc::crypto::signature` (`std::variant<K1, R1, WebAuthn, Em, Ed>`).
+/// Wire layout of `fc::crypto::signature` (`std::variant<K1, R1, WebAuthn, Em, Ed, MlDsa, Lms>`).
 ///
 /// Core Antelope uses tags `0..=2`; Alcor Chain fork extensions add tags `3`
 /// (`EM`: 65-byte Ethereum `r || s || v`, `v ∈ {27, 28}`, low-S) and `4`
-/// (`ED`: 96-byte `ed25519_pubkey(32) || ed25519_sig(64)`).
+/// (`ED`: 96-byte `ed25519_pubkey(32) || ed25519_sig(64)`); CNSA 2.0 post-quantum
+/// extensions append tags `5` (`MLDSA`: `key_hint(32) || ml_dsa_87_sig(4627)`)
+/// and `6` (`LMS`: `key_hint(32) || length-prefixed lms_sig`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum WireSignature {
     /// Variant index 0: 65-byte compact secp256k1 signature.
@@ -543,10 +598,25 @@ pub enum WireSignature {
     Em(#[serde(with = "serde_bytes_65")] [u8; 65]),
     /// Variant index 4 (fork extension): 96-byte `pubkey(32) || ed25519_sig(64)` signature (`SIG_ED_`).
     Ed(#[serde(with = "serde_bytes_96")] [u8; 96]),
+    /// Variant index 5 (PQ extension): non-recoverable FIPS 204 ML-DSA-87 signature (`SIG_MLDSA_`).
+    MlDsa {
+        /// `SHA-256(ml_dsa_87_pubkey)` for O(1) candidate lookup in `AuthorityChecker`.
+        key_hint: [u8; WIRE_PQ_KEY_HINT_LEN],
+        /// Raw 4,627-byte FIPS 204 ML-DSA-87 signature.
+        #[serde(with = "serde_boxed_bytes_4627")]
+        sig: Box<[u8; WIRE_MLDSA87_SIGNATURE_LEN]>,
+    },
+    /// Variant index 6 (PQ extension): non-recoverable RFC 8554 LMS / HSS signature (`SIG_LMS_`).
+    Lms {
+        /// `SHA-256(lms_pubkey)` for O(1) candidate lookup in `AuthorityChecker`.
+        key_hint: [u8; WIRE_PQ_KEY_HINT_LEN],
+        /// Length-prefixed RFC 8554 LMS (or HSS) signature bytes (capped at [`MAX_WIRE_LMS_SIGNATURE_LEN`]).
+        sig: Vec<u8>,
+    },
 }
 
 impl WireSignature {
-    /// Returns the wire `std::variant` index (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED`).
+    /// Returns the wire `std::variant` index (`0=K1, 1=R1, 2=WA, 3=EM, 4=ED, 5=MLDSA, 6=LMS`).
     #[must_use]
     pub const fn key_type_tag(&self) -> u32 {
         match self {
@@ -555,10 +625,13 @@ impl WireSignature {
             Self::WebAuthn(_) => 2,
             Self::Em(_) => 3,
             Self::Ed(_) => 4,
+            Self::MlDsa { .. } => 5,
+            Self::Lms { .. } => 6,
         }
     }
 
-    /// Returns the canonical `ChainSpec.extensions.key_types` name (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`).
+    /// Returns the canonical `ChainSpec.extensions.key_types` name
+    /// (`"K1"`, `"R1"`, `"WA"`, `"EM"`, `"ED"`, `"MLDSA"`, `"LMS"`).
     #[must_use]
     pub const fn key_type_name(&self) -> &'static str {
         match self {
@@ -567,6 +640,8 @@ impl WireSignature {
             Self::WebAuthn(_) => "WA",
             Self::Em(_) => "EM",
             Self::Ed(_) => "ED",
+            Self::MlDsa { .. } => "MLDSA",
+            Self::Lms { .. } => "LMS",
         }
     }
 
@@ -582,6 +657,10 @@ impl WireSignature {
                     + wa.auth_data.len()
                     + varuint32_encoded_len(wa.client_json.len() as u32)
                     + wa.client_json.len()
+            }
+            Self::MlDsa { .. } => 1 + WIRE_PQ_KEY_HINT_LEN + WIRE_MLDSA87_SIGNATURE_LEN,
+            Self::Lms { sig, .. } => {
+                1 + WIRE_PQ_KEY_HINT_LEN + varuint32_encoded_len(sig.len() as u32) + sig.len()
             }
         }
     }
@@ -615,8 +694,32 @@ impl WireSignature {
                 writer.write_raw(bytes);
                 Ok(())
             }
+            Self::MlDsa { key_hint, sig } => {
+                writer.write_varuint32(5);
+                writer.write_raw(key_hint);
+                writer.write_raw(sig.as_slice());
+                Ok(())
+            }
+            Self::Lms { key_hint, sig } => {
+                validate_wire_lms_sig_len(sig.len())?;
+                writer.write_varuint32(6);
+                writer.write_raw(key_hint);
+                writer.write_bytes(sig)
+            }
         }
     }
+}
+
+fn validate_wire_lms_sig_len(len: usize) -> Result<(), CodecError> {
+    if len == 0 {
+        return Err(CodecError::InvalidValue {
+            reason: "LMS signature payload must not be empty",
+        });
+    }
+    if len > MAX_WIRE_LMS_SIGNATURE_LEN {
+        return Err(CodecError::ByteArrayTooLarge { len });
+    }
+    Ok(())
 }
 
 impl FcEncode for WireSignature {
@@ -646,6 +749,18 @@ impl FcEncode for WireSignature {
                 writer.write_raw(bytes);
                 Ok(())
             }
+            Self::MlDsa { key_hint, sig } => {
+                writer.write_varuint32(5);
+                writer.write_raw(key_hint);
+                writer.write_raw(sig.as_slice());
+                Ok(())
+            }
+            Self::Lms { key_hint, sig } => {
+                validate_wire_lms_sig_len(sig.len())?;
+                writer.write_varuint32(6);
+                writer.write_raw(key_hint);
+                writer.write_bytes(sig)
+            }
         }
     }
 }
@@ -658,6 +773,18 @@ impl FcDecode for WireSignature {
             2 => Ok(Self::WebAuthn(WireWebAuthnSignature::fc_decode(reader)?)),
             3 => Ok(Self::Em(reader.read_exact_array::<65>()?)),
             4 => Ok(Self::Ed(reader.read_exact_array::<96>()?)),
+            5 => {
+                let key_hint = reader.read_exact_array::<WIRE_PQ_KEY_HINT_LEN>()?;
+                let sig = Box::new(reader.read_exact_array::<WIRE_MLDSA87_SIGNATURE_LEN>()?);
+                Ok(Self::MlDsa { key_hint, sig })
+            }
+            6 => {
+                let key_hint = reader.read_exact_array::<WIRE_PQ_KEY_HINT_LEN>()?;
+                let sig_len = reader.read_varuint32()? as usize;
+                validate_wire_lms_sig_len(sig_len)?;
+                let sig = reader.read_exact(sig_len)?.to_vec();
+                Ok(Self::Lms { key_hint, sig })
+            }
             tag => Err(CodecError::InvalidVariantTag {
                 kind: "WireSignature",
                 tag,
@@ -1529,6 +1656,459 @@ impl FcDecode for QuorumCertificateExtension {
     }
 }
 
+/// Tagged Savanna finalizer public key supporting classical BLS12-381 alongside
+/// CNSA 2.0 post-quantum finalizer schemes (`ML-DSA-87` and stateful `LMS/HSS`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum WireFinalizerPublicKey {
+    /// Variant index 0: 96-byte uncompressed LE affine BLS12-381 G1 public key.
+    Bls(#[serde(with = "serde_bytes_96")] [u8; 96]),
+    /// Variant index 1: 2,592-byte FIPS 204 ML-DSA-87 public key.
+    MlDsa87(#[serde(with = "serde_boxed_bytes_2592")] Box<[u8; WIRE_MLDSA87_PUBLIC_KEY_LEN]>),
+    /// Variant index 2: 56-byte RFC 8554 LMS or 60-byte HSS public key
+    /// (bounded to `WIRE_LMS_PUBLIC_KEY_LEN..=MAX_WIRE_LMS_HSS_PUBLIC_KEY_LEN`).
+    LmsHss(Vec<u8>),
+}
+
+impl WireFinalizerPublicKey {
+    /// Returns the variant discriminant (`0=Bls, 1=MlDsa87, 2=LmsHss`).
+    #[must_use]
+    pub const fn key_type_tag(&self) -> u32 {
+        match self {
+            Self::Bls(_) => 0,
+            Self::MlDsa87(_) => 1,
+            Self::LmsHss(_) => 2,
+        }
+    }
+
+    /// Returns the canonical `ChainSpec.extensions.key_types` name (`"BLS"`, `"MLDSA"`, `"LMS"`).
+    #[must_use]
+    pub const fn key_type_name(&self) -> &'static str {
+        match self {
+            Self::Bls(_) => "BLS",
+            Self::MlDsa87(_) => "MLDSA",
+            Self::LmsHss(_) => "LMS",
+        }
+    }
+
+    /// Returns the raw key payload bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Bls(bytes) => bytes,
+            Self::MlDsa87(bytes) => bytes.as_slice(),
+            Self::LmsHss(bytes) => bytes.as_slice(),
+        }
+    }
+
+    /// Computes `SHA-256(raw_public_key_bytes)` for cross-policy voter deduplication.
+    #[must_use]
+    pub fn key_hint(&self) -> [u8; WIRE_PQ_KEY_HINT_LEN] {
+        let digest = Sha256::digest(self.as_bytes());
+        let mut out = [0u8; WIRE_PQ_KEY_HINT_LEN];
+        out.copy_from_slice(&digest);
+        out
+    }
+
+    /// Validates BLS G1 curve encoding if this key is [`Self::Bls`]; returns `Ok(())` for PQ keys
+    /// whose length is already bounded.
+    pub fn validate_wire_encoding(&self) -> Result<(), CodecError> {
+        match self {
+            Self::Bls(bytes) => WireBlsPublicKey(*bytes).validate_wire_encoding(),
+            Self::MlDsa87(_) => Ok(()),
+            Self::LmsHss(bytes) => validate_wire_lms_hss_pk_len(bytes.len()),
+        }
+    }
+}
+
+fn validate_wire_lms_hss_pk_len(len: usize) -> Result<(), CodecError> {
+    if len < WIRE_LMS_PUBLIC_KEY_LEN {
+        return Err(CodecError::InvalidValue {
+            reason: "LMS/HSS finalizer public key shorter than 56 bytes",
+        });
+    }
+    if len > MAX_WIRE_LMS_HSS_PUBLIC_KEY_LEN {
+        return Err(CodecError::ByteArrayTooLarge { len });
+    }
+    Ok(())
+}
+
+impl FcEncode for WireFinalizerPublicKey {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        match self {
+            Self::Bls(bytes) => {
+                writer.write_varuint32(0);
+                writer.write_raw(bytes);
+                Ok(())
+            }
+            Self::MlDsa87(bytes) => {
+                writer.write_varuint32(1);
+                writer.write_raw(bytes.as_slice());
+                Ok(())
+            }
+            Self::LmsHss(bytes) => {
+                validate_wire_lms_hss_pk_len(bytes.len())?;
+                writer.write_varuint32(2);
+                writer.write_bytes(bytes)
+            }
+        }
+    }
+}
+
+impl FcDecode for WireFinalizerPublicKey {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        match reader.read_varuint32()? {
+            0 => Ok(Self::Bls(reader.read_exact_array::<96>()?)),
+            1 => Ok(Self::MlDsa87(Box::new(
+                reader.read_exact_array::<WIRE_MLDSA87_PUBLIC_KEY_LEN>()?,
+            ))),
+            2 => {
+                let len = reader.read_varuint32()? as usize;
+                validate_wire_lms_hss_pk_len(len)?;
+                Ok(Self::LmsHss(reader.read_exact(len)?.to_vec()))
+            }
+            tag => Err(CodecError::InvalidVariantTag {
+                kind: "WireFinalizerPublicKey",
+                tag,
+            }),
+        }
+    }
+}
+
+/// Cryptographic signature payload carried by a [`PqQcSignatureEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PqQcVoteSignature {
+    /// Variant index 0: 192-byte BLS12-381 G2 vote signature.
+    Bls(WireBlsSignature),
+    /// Variant index 1: 4,627-byte FIPS 204 ML-DSA-87 vote signature.
+    MlDsa87(#[serde(with = "serde_boxed_bytes_4627")] Box<[u8; WIRE_MLDSA87_SIGNATURE_LEN]>),
+    /// Variant index 2: RFC 8554 LMS or 2-level HSS vote signature.
+    LmsHss(Vec<u8>),
+}
+
+impl FcEncode for PqQcVoteSignature {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        match self {
+            Self::Bls(sig) => {
+                writer.write_varuint32(0);
+                sig.fc_encode(writer)
+            }
+            Self::MlDsa87(sig) => {
+                writer.write_varuint32(1);
+                writer.write_raw(sig.as_slice());
+                Ok(())
+            }
+            Self::LmsHss(sig) => {
+                validate_wire_lms_sig_len(sig.len())?;
+                writer.write_varuint32(2);
+                writer.write_bytes(sig)
+            }
+        }
+    }
+}
+
+impl FcDecode for PqQcVoteSignature {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        match reader.read_varuint32()? {
+            0 => Ok(Self::Bls(WireBlsSignature::fc_decode(reader)?)),
+            1 => Ok(Self::MlDsa87(Box::new(
+                reader.read_exact_array::<WIRE_MLDSA87_SIGNATURE_LEN>()?,
+            ))),
+            2 => {
+                let len = reader.read_varuint32()? as usize;
+                validate_wire_lms_sig_len(len)?;
+                Ok(Self::LmsHss(reader.read_exact(len)?.to_vec()))
+            }
+            tag => Err(CodecError::InvalidVariantTag {
+                kind: "PqQcVoteSignature",
+                tag,
+            }),
+        }
+    }
+}
+
+/// One distinct voter signature in a [`PqQc`] shared voter deduplication table.
+///
+/// During PQ-to-PQ dual-policy transitions, finalizers belonging to both active and
+/// pending policies store their signature once in [`PqQc::signatures`] and are referenced
+/// by table index from both policy vote records.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PqQcSignatureEntry {
+    /// `SHA-256(finalizer_public_key_bytes)` uniquely identifying the signing finalizer.
+    pub key_hint: [u8; WIRE_PQ_KEY_HINT_LEN],
+    /// Post-quantum (or BLS) vote signature payload.
+    pub signature: PqQcVoteSignature,
+}
+
+impl FcEncode for PqQcSignatureEntry {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        writer.write_raw(&self.key_hint);
+        self.signature.fc_encode(writer)
+    }
+}
+
+impl FcDecode for PqQcSignatureEntry {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        let key_hint = reader.read_exact_array::<WIRE_PQ_KEY_HINT_LEN>()?;
+        let signature = PqQcVoteSignature::fc_decode(reader)?;
+        Ok(Self {
+            key_hint,
+            signature,
+        })
+    }
+}
+
+/// Per-policy vote bitsets and signature references inside a [`PqQc`].
+///
+/// Supports both:
+/// - **BLS12-381 leg during BLS->PQ cutover:** `bls_aggregate_sig = Some(...)` and `signature_indices = []`.
+/// - **PQ policy leg (`ML-DSA-87` or `LMS/HSS`):** `bls_aggregate_sig = None` and
+///   `signature_indices` referencing entries in [`PqQc::signatures`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PqQcPolicySig {
+    /// Optional bitset of finalizers casting strong votes.
+    pub strong_votes: Option<DynamicBitset>,
+    /// Optional bitset of finalizers casting weak votes.
+    pub weak_votes: Option<DynamicBitset>,
+    /// Optional BLS12-381 aggregate signature (used only for the active BLS leg during BLS->PQ hot-swap).
+    pub bls_aggregate_sig: Option<WireBlsSignature>,
+    /// Distinct indices into [`PqQc::signatures`] for each participating PQ voter in this policy.
+    pub signature_indices: Vec<u16>,
+}
+
+impl PqQcPolicySig {
+    /// Returns `true` if this policy vote set contains weak votes.
+    #[must_use]
+    pub const fn is_weak(&self) -> bool {
+        self.weak_votes.is_some()
+    }
+
+    /// Returns `true` if this policy vote set is purely strong.
+    #[must_use]
+    pub const fn is_strong(&self) -> bool {
+        self.weak_votes.is_none()
+    }
+}
+
+impl FcEncode for PqQcPolicySig {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        if self.signature_indices.len() > MAX_PQ_QC_SIGNATURES {
+            return Err(CodecError::ArrayTooLarge {
+                len: self.signature_indices.len(),
+            });
+        }
+        self.strong_votes.fc_encode(writer)?;
+        self.weak_votes.fc_encode(writer)?;
+        self.bls_aggregate_sig.fc_encode(writer)?;
+        self.signature_indices.fc_encode(writer)
+    }
+}
+
+impl FcDecode for PqQcPolicySig {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        let strong_votes = Option::<DynamicBitset>::fc_decode(reader)?;
+        let weak_votes = Option::<DynamicBitset>::fc_decode(reader)?;
+        let bls_aggregate_sig = Option::<WireBlsSignature>::fc_decode(reader)?;
+        let idx_len = reader.read_varuint32()? as usize;
+        if idx_len > MAX_PQ_QC_SIGNATURES {
+            return Err(CodecError::ArrayTooLarge { len: idx_len });
+        }
+        let mut signature_indices = Vec::with_capacity(idx_len);
+        for _ in 0..idx_len {
+            signature_indices.push(u16::fc_decode(reader)?);
+        }
+        Ok(Self {
+            strong_votes,
+            weak_votes,
+            bls_aggregate_sig,
+            signature_indices,
+        })
+    }
+}
+
+/// Post-quantum Savanna quorum certificate with shared voter signature deduplication
+/// (`BlockExtension::PqQuorumCertificate`, ID `4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqQc {
+    /// Block number certified by this QC.
+    pub block_num: u32,
+    /// Votes and signature references under the active finalizer policy.
+    pub active_policy_sig: PqQcPolicySig,
+    /// Optional votes and signature references under a pending finalizer policy during transition.
+    pub pending_policy_sig: Option<PqQcPolicySig>,
+    /// Shared voter signature table deduplicating identical votes across active and pending policies.
+    pub signatures: Vec<PqQcSignatureEntry>,
+}
+
+impl PqQc {
+    /// Returns `true` iff active and (if present) pending policy vote sets are strong.
+    #[must_use]
+    pub fn is_strong(&self) -> bool {
+        self.active_policy_sig.is_strong()
+            && self
+                .pending_policy_sig
+                .as_ref()
+                .is_none_or(PqQcPolicySig::is_strong)
+    }
+
+    /// Returns `true` iff this QC is weak.
+    #[must_use]
+    pub fn is_weak(&self) -> bool {
+        !self.is_strong()
+    }
+
+    /// Derives the [`QcClaim`] summarizing this PQ QC.
+    #[must_use]
+    pub fn to_qc_claim(&self) -> QcClaim {
+        QcClaim {
+            block_num: self.block_num,
+            is_strong_qc: self.is_strong(),
+        }
+    }
+
+    /// Looks up a deduplicated signature entry by table index.
+    #[must_use]
+    pub fn signature_for(&self, index: u16) -> Option<&PqQcSignatureEntry> {
+        self.signatures.get(usize::from(index))
+    }
+
+    /// Returns the number of unique voter signatures stored in the deduplication table.
+    #[must_use]
+    pub fn unique_signature_count(&self) -> usize {
+        self.signatures.len()
+    }
+
+    /// Validates structural wire invariants (table cap, distinct `key_hint`s, bounds-checked
+    /// per-policy signature indices, mutual exclusion of BLS aggregate vs. PQ index list, and
+    /// zero unreferenced junk entries in `signatures`).
+    pub fn validate_structure(&self) -> Result<(), CodecError> {
+        if self.signatures.len() > MAX_PQ_QC_SIGNATURES {
+            return Err(CodecError::ArrayTooLarge {
+                len: self.signatures.len(),
+            });
+        }
+        let mut seen_hints = BTreeSet::new();
+        for entry in &self.signatures {
+            if !seen_hints.insert(entry.key_hint) {
+                return Err(CodecError::InvalidValue {
+                    reason: "PqQc signature table contains duplicate key_hint",
+                });
+            }
+        }
+        let mut referenced = vec![false; self.signatures.len()];
+        let check_policy = |policy: &PqQcPolicySig,
+                            referenced: &mut [bool]|
+         -> Result<(), CodecError> {
+            if policy.signature_indices.len() > MAX_PQ_QC_SIGNATURES {
+                return Err(CodecError::ArrayTooLarge {
+                    len: policy.signature_indices.len(),
+                });
+            }
+            if policy.bls_aggregate_sig.is_some() && !policy.signature_indices.is_empty() {
+                return Err(CodecError::InvalidValue {
+                    reason: "PqQcPolicySig cannot mix bls_aggregate_sig with PQ signature_indices",
+                });
+            }
+            let mut seen_in_policy = BTreeSet::new();
+            for &idx in &policy.signature_indices {
+                if !seen_in_policy.insert(idx) {
+                    return Err(CodecError::InvalidValue {
+                        reason: "PqQcPolicySig contains duplicate signature index",
+                    });
+                }
+                let pos = usize::from(idx);
+                if pos >= referenced.len() {
+                    return Err(CodecError::InvalidValue {
+                        reason: "PqQcPolicySig signature index out of bounds",
+                    });
+                }
+                referenced[pos] = true;
+            }
+            Ok(())
+        };
+        check_policy(&self.active_policy_sig, &mut referenced)?;
+        if let Some(pending) = &self.pending_policy_sig {
+            check_policy(pending, &mut referenced)?;
+        }
+        if referenced.iter().any(|&used| !used) {
+            return Err(CodecError::InvalidValue {
+                reason: "PqQc signature table contains unreferenced signature entry",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl FcEncode for PqQc {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.validate_structure()?;
+        let start = writer.as_slice().len();
+        self.block_num.fc_encode(writer)?;
+        self.active_policy_sig.fc_encode(writer)?;
+        self.pending_policy_sig.fc_encode(writer)?;
+        self.signatures.fc_encode(writer)?;
+        let encoded_len = writer.as_slice().len().saturating_sub(start);
+        if encoded_len > MAX_PQ_QC_BYTES {
+            return Err(CodecError::ByteArrayTooLarge { len: encoded_len });
+        }
+        Ok(())
+    }
+}
+
+impl FcDecode for PqQc {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        let start = reader.position();
+        let block_num = u32::fc_decode(reader)?;
+        let active_policy_sig = PqQcPolicySig::fc_decode(reader)?;
+        let pending_policy_sig = Option::<PqQcPolicySig>::fc_decode(reader)?;
+        let sig_count = reader.read_varuint32()? as usize;
+        if sig_count > MAX_PQ_QC_SIGNATURES {
+            return Err(CodecError::ArrayTooLarge { len: sig_count });
+        }
+        let mut signatures = Vec::with_capacity(sig_count);
+        for _ in 0..sig_count {
+            signatures.push(PqQcSignatureEntry::fc_decode(reader)?);
+            let consumed = reader.position().saturating_sub(start);
+            if consumed > MAX_PQ_QC_BYTES {
+                return Err(CodecError::ByteArrayTooLarge { len: consumed });
+            }
+        }
+        let qc = Self {
+            block_num,
+            active_policy_sig,
+            pending_policy_sig,
+            signatures,
+        };
+        qc.validate_structure()?;
+        Ok(qc)
+    }
+}
+
+/// Block extension 4: post-quantum Savanna quorum certificate (gated by `PQ_SAVANNA_FINALITY`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqQuorumCertificateExtension {
+    /// Post-quantum (or BLS->PQ dual-policy) quorum certificate.
+    pub qc: PqQc,
+}
+
+impl PqQuorumCertificateExtension {
+    /// Extension ID `4`.
+    pub const EXTENSION_ID: u16 = 4;
+}
+
+impl FcEncode for PqQuorumCertificateExtension {
+    fn fc_encode(&self, writer: &mut FcWriter) -> Result<(), CodecError> {
+        self.qc.fc_encode(writer)
+    }
+}
+
+impl FcDecode for PqQuorumCertificateExtension {
+    fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            qc: PqQc::fc_decode(reader)?,
+        })
+    }
+}
+
 /// Decoded signed-block extension (`eosio::chain::block_extension`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockExtension {
@@ -1536,15 +2116,18 @@ pub enum BlockExtension {
     AdditionalBlockSignatures(AdditionalBlockSignaturesExtension),
     /// ID 3: Savanna quorum certificate (boxed to keep enum size compact).
     QuorumCertificate(Box<QuorumCertificateExtension>),
+    /// ID 4: Post-quantum Savanna quorum certificate (gated by `PQ_SAVANNA_FINALITY`).
+    PqQuorumCertificate(Box<PqQuorumCertificateExtension>),
 }
 
 impl BlockExtension {
-    /// Returns the wire extension ID.
+    /// Returns the wire extension ID (`2`, `3`, or `4`).
     #[must_use]
     pub const fn extension_id(&self) -> u16 {
         match self {
             Self::AdditionalBlockSignatures(_) => AdditionalBlockSignaturesExtension::EXTENSION_ID,
             Self::QuorumCertificate(_) => QuorumCertificateExtension::EXTENSION_ID,
+            Self::PqQuorumCertificate(_) => PqQuorumCertificateExtension::EXTENSION_ID,
         }
     }
 
@@ -1553,6 +2136,7 @@ impl BlockExtension {
         let data = match self {
             Self::AdditionalBlockSignatures(ext) => ext.to_fc_bytes()?,
             Self::QuorumCertificate(ext) => ext.to_fc_bytes()?,
+            Self::PqQuorumCertificate(ext) => ext.to_fc_bytes()?,
         };
         Ok(Extension {
             kind: self.extension_id(),
@@ -1572,6 +2156,16 @@ impl BlockExtension {
             QuorumCertificateExtension::EXTENSION_ID => Ok(Self::QuorumCertificate(Box::new(
                 QuorumCertificateExtension::from_fc_bytes(&ext.data)?,
             ))),
+            PqQuorumCertificateExtension::EXTENSION_ID => {
+                if ext.data.len() > MAX_PQ_QC_BYTES {
+                    return Err(CodecError::ByteArrayTooLarge {
+                        len: ext.data.len(),
+                    });
+                }
+                Ok(Self::PqQuorumCertificate(Box::new(
+                    PqQuorumCertificateExtension::from_fc_bytes(&ext.data)?,
+                )))
+            }
             _ => Err(CodecError::InvalidExtension {
                 reason: "unsupported signed block extension id",
             }),
@@ -1843,6 +2437,34 @@ mod serde_bytes_96 {
         Ok(out)
     }
 }
+
+macro_rules! define_serde_boxed_bytes {
+    ($mod_name:ident, $len:expr, $expected:literal) => {
+        mod $mod_name {
+            use serde::{Deserialize, Deserializer, Serializer, de};
+
+            pub fn serialize<S: Serializer>(bytes: &[u8; $len], s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_bytes(bytes)
+            }
+
+            pub fn deserialize<'de, D: Deserializer<'de>>(
+                d: D,
+            ) -> Result<Box<[u8; $len]>, D::Error> {
+                let v = Vec::<u8>::deserialize(d)?;
+                if v.len() != $len {
+                    return Err(de::Error::invalid_length(v.len(), &$expected));
+                }
+                let mut out = Box::new([0u8; $len]);
+                out.copy_from_slice(&v);
+                Ok(out)
+            }
+        }
+    };
+}
+
+define_serde_boxed_bytes!(serde_boxed_bytes_56, 56, "56 bytes");
+define_serde_boxed_bytes!(serde_boxed_bytes_2592, 2592, "2592 bytes");
+define_serde_boxed_bytes!(serde_boxed_bytes_4627, 4627, "4627 bytes");
 
 #[cfg(test)]
 mod tests {
@@ -2186,5 +2808,172 @@ mod tests {
         });
         let empty_encoded = empty_wa.to_fc_bytes().expect("encode empty rpid");
         assert!(WirePublicKey::from_fc_bytes_exact(&empty_encoded, "empty_wa").is_err());
+    }
+
+    #[test]
+    fn pq_wire_keys_signatures_finalizer_keys_and_dedup_qc_round_trip() {
+        // ML-DSA-87 (tag 5) and LMS (tag 6) wire keys strictly preserve existing 0..=4 tags.
+        let mldsa_pk = WirePublicKey::MlDsa(Box::new([0x5a; WIRE_MLDSA87_PUBLIC_KEY_LEN]));
+        let mldsa_pk_bytes = mldsa_pk.to_fc_bytes().expect("encode mldsa pk");
+        assert_eq!(mldsa_pk_bytes[0], 5);
+        assert_eq!(mldsa_pk_bytes.len(), mldsa_pk.fc_encoded_len());
+        assert_eq!(mldsa_pk.key_type_tag(), 5);
+        assert_eq!(mldsa_pk.key_type_name(), "MLDSA");
+        assert_eq!(
+            WirePublicKey::from_fc_bytes_exact(&mldsa_pk_bytes, "mldsa_pk").expect("decode"),
+            mldsa_pk
+        );
+
+        let lms_pk = WirePublicKey::Lms(Box::new([0x6b; WIRE_LMS_PUBLIC_KEY_LEN]));
+        let lms_pk_bytes = lms_pk.to_fc_bytes().expect("encode lms pk");
+        assert_eq!(lms_pk_bytes[0], 6);
+        assert_eq!(lms_pk_bytes.len(), lms_pk.fc_encoded_len());
+        assert_eq!(lms_pk.key_type_tag(), 6);
+        assert_eq!(lms_pk.key_type_name(), "LMS");
+        assert_eq!(
+            WirePublicKey::from_fc_bytes_exact(&lms_pk_bytes, "lms_pk").expect("decode"),
+            lms_pk
+        );
+
+        // ML-DSA-87 (tag 5) and LMS (tag 6) wire signatures + streaming SHA-256 parity.
+        let mldsa_sig = WireSignature::MlDsa {
+            key_hint: [0x11; 32],
+            sig: Box::new([0x22; WIRE_MLDSA87_SIGNATURE_LEN]),
+        };
+        let mldsa_sig_bytes = mldsa_sig.to_fc_bytes().expect("encode mldsa sig");
+        assert_eq!(mldsa_sig_bytes[0], 5);
+        assert_eq!(mldsa_sig_bytes.len(), mldsa_sig.fc_encoded_len());
+        let mut h = FcSha256Writer::new();
+        mldsa_sig.write_to_sha256(&mut h).expect("hash mldsa sig");
+        assert_eq!(
+            h.finalize().as_bytes(),
+            Sha256::digest(&mldsa_sig_bytes).as_slice()
+        );
+        assert_eq!(
+            WireSignature::from_fc_bytes_exact(&mldsa_sig_bytes, "mldsa_sig").expect("decode"),
+            mldsa_sig
+        );
+
+        let lms_sig = WireSignature::Lms {
+            key_hint: [0x33; 32],
+            sig: vec![0x44; 1932],
+        };
+        let lms_sig_bytes = lms_sig.to_fc_bytes().expect("encode lms sig");
+        assert_eq!(lms_sig_bytes[0], 6);
+        assert_eq!(lms_sig_bytes.len(), lms_sig.fc_encoded_len());
+        let mut h2 = FcSha256Writer::new();
+        lms_sig.write_to_sha256(&mut h2).expect("hash lms sig");
+        assert_eq!(
+            h2.finalize().as_bytes(),
+            Sha256::digest(&lms_sig_bytes).as_slice()
+        );
+        assert_eq!(
+            WireSignature::from_fc_bytes_exact(&lms_sig_bytes, "lms_sig").expect("decode"),
+            lms_sig
+        );
+
+        // Empty and oversized LMS signatures must be rejected.
+        let empty_lms_sig = WireSignature::Lms {
+            key_hint: [0; 32],
+            sig: Vec::new(),
+        };
+        assert!(empty_lms_sig.to_fc_bytes().is_err());
+        let huge_lms_sig = WireSignature::Lms {
+            key_hint: [0; 32],
+            sig: vec![0xab; MAX_WIRE_LMS_SIGNATURE_LEN + 1],
+        };
+        assert!(huge_lms_sig.to_fc_bytes().is_err());
+
+        // WireFinalizerPublicKey variants (0=Bls, 1=MlDsa87, 2=LmsHss).
+        let fin_keys = [
+            WireFinalizerPublicKey::Bls([0x00; 96]),
+            WireFinalizerPublicKey::MlDsa87(Box::new([0x77; WIRE_MLDSA87_PUBLIC_KEY_LEN])),
+            WireFinalizerPublicKey::LmsHss(vec![0x88; 60]),
+        ];
+        for (expected_tag, fk) in fin_keys.iter().enumerate() {
+            assert_eq!(fk.key_type_tag(), expected_tag as u32);
+            let encoded = fk.to_fc_bytes().expect("encode fin key");
+            assert_eq!(encoded[0], expected_tag as u8);
+            assert_eq!(
+                WireFinalizerPublicKey::from_fc_bytes_exact(&encoded, "fin_key").expect("decode"),
+                *fk
+            );
+        }
+
+        // Dual-policy PqQc with shared voter signature deduplication (ID 4).
+        let mut active_bits = DynamicBitset::new(21);
+        let mut pending_bits = DynamicBitset::new(21);
+        for i in 0..3 {
+            active_bits.set(i, true);
+        }
+        for i in 1..4 {
+            pending_bits.set(i, true);
+        }
+        // Voters 1 & 2 overlap across both policies -> 4 unique signatures instead of 6!
+        let entries: Vec<PqQcSignatureEntry> = (0u8..4)
+            .map(|i| PqQcSignatureEntry {
+                key_hint: [i + 1; 32],
+                signature: PqQcVoteSignature::MlDsa87(Box::new(
+                    [i + 0x10; WIRE_MLDSA87_SIGNATURE_LEN],
+                )),
+            })
+            .collect();
+        let pq_qc = PqQc {
+            block_num: 42,
+            active_policy_sig: PqQcPolicySig {
+                strong_votes: Some(active_bits),
+                weak_votes: None,
+                bls_aggregate_sig: None,
+                signature_indices: vec![0, 1, 2],
+            },
+            pending_policy_sig: Some(PqQcPolicySig {
+                strong_votes: Some(pending_bits),
+                weak_votes: None,
+                bls_aggregate_sig: None,
+                signature_indices: vec![1, 2, 3],
+            }),
+            signatures: entries,
+        };
+        assert!(pq_qc.is_strong());
+        assert_eq!(pq_qc.unique_signature_count(), 4);
+        assert_eq!(
+            pq_qc.to_qc_claim(),
+            QcClaim {
+                block_num: 42,
+                is_strong_qc: true
+            }
+        );
+
+        let ext = BlockExtension::PqQuorumCertificate(Box::new(PqQuorumCertificateExtension {
+            qc: pq_qc.clone(),
+        }))
+        .to_extension()
+        .expect("encode pq qc ext");
+        assert_eq!(ext.kind, PqQuorumCertificateExtension::EXTENSION_ID);
+        assert_eq!(ext.kind, 4);
+        let decoded = BlockExtension::from_extension(&ext).expect("decode pq qc ext");
+        assert_eq!(decoded.extension_id(), 4);
+        assert_eq!(
+            decoded,
+            BlockExtension::PqQuorumCertificate(Box::new(PqQuorumCertificateExtension {
+                qc: pq_qc.clone(),
+            }))
+        );
+
+        // Adversarial: duplicate key_hint, out-of-bounds index, unreferenced entry must fail.
+        let mut bad_dup = pq_qc.clone();
+        bad_dup.signatures[1].key_hint = bad_dup.signatures[0].key_hint;
+        assert!(bad_dup.validate_structure().is_err());
+
+        let mut bad_oob = pq_qc.clone();
+        bad_oob.active_policy_sig.signature_indices.push(99);
+        assert!(bad_oob.validate_structure().is_err());
+
+        let mut bad_unref = pq_qc;
+        bad_unref.signatures.push(PqQcSignatureEntry {
+            key_hint: [0xee; 32],
+            signature: PqQcVoteSignature::LmsHss(vec![0xaa; 64]),
+        });
+        assert!(bad_unref.validate_structure().is_err());
     }
 }

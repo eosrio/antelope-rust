@@ -15,8 +15,11 @@
 pub mod base64url;
 pub mod bls;
 pub mod ecdsa;
+pub mod kem;
 pub mod keys;
+pub mod lms;
 pub mod merkle;
+pub mod mldsa;
 pub mod signer;
 
 pub use bls::{
@@ -38,17 +41,47 @@ pub use ecdsa::{
     sign_em_compact, sign_k1_compact, sign_r1_compact, validate_ed_public_key,
     validate_em_public_key, verify_ed25519, verify_em, verify_k1, verify_r1, verify_webauthn,
 };
+pub use kem::{
+    HybridSharedSecret, MLKEM_SHARED_SECRET_LEN, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
+    MLKEM1024_CT_LEN, MLKEM1024_EK_LEN, MlKem768KeyPair, MlKem1024KeyPair, MlKemSharedSecret,
+    TLS_NAMED_GROUP_X25519MLKEM768, X25519_KEY_LEN, X25519_MLKEM768_CLIENT_SHARE_LEN,
+    X25519_MLKEM768_SERVER_SHARE_LEN, X25519_MLKEM768_SHARED_SECRET_LEN,
+    X25519_MLKEM1024_CLIENT_SHARE_LEN, X25519_MLKEM1024_SERVER_SHARE_LEN,
+    X25519_MLKEM1024_SHARED_SECRET_LEN, X25519MlKem768KeyPair, X25519MlKem1024KeyPair,
+    mlkem768_encapsulate, mlkem1024_encapsulate, x25519_mlkem768_encapsulate,
+    x25519_mlkem1024_encapsulate,
+};
 pub use keys::{
     BLS_PUBLIC_KEY_LEN, BLS_SIGNATURE_LEN, BlsPublicKey, BlsSignature, CanonicalCheckMode,
     CryptoBackend, CryptoError, DefaultCryptoBackend, KeyType, PublicKey, Signature, sha256,
     sha256_pair,
 };
+pub use lms::{
+    ANTELOPE_LMS_POP_DOMAIN, D_INTR, D_LEAF, D_MESG, D_PBLC, HSS_PUBLIC_KEY_LEN, HssPublicKey,
+    HssSecretState, HssSignature, LMS_CHECKSUM_DOMAIN, LMS_HASH_LEN, LMS_ID_LEN,
+    LMS_PRIVATE_KEY_PREFIX, LMS_PRIVATE_STATE_LEN, LMS_PUBLIC_KEY_LEN, LMS_PUBLIC_KEY_PREFIX,
+    LMS_SEED_LEN, LMS_SIGNATURE_PREFIX, LmotsParam, LmsParamSet, LmsPublicKey, LmsSecretState,
+    LmsSignature, LmsTreeParam, MAX_IN_MEMORY_TREE_HEIGHT, build_single_leaf_lms_proof, hss_verify,
+    lms_public_key_from_str, lms_public_key_to_str, lms_secret_state_from_str,
+    lms_secret_state_to_str, lms_signature_from_str, lms_signature_to_str, lms_verify,
+    lms_verify_bytes, lms_verify_pop, lms_wire_signature_from_str, lms_wire_signature_to_str,
+};
 pub use merkle::{
     LegacyMerkle, MerkleMode, MerkleProofStep, MerkleSide, MerkleTree, SavannaMerkle,
     SavannaMerkleProof, savanna_weak_digest,
 };
+pub use mldsa::{
+    ANTELOPE_MLDSA87_POP_CTX, MLDSA_CHECKSUM_DOMAIN, MLDSA_PRIVATE_KEY_PREFIX,
+    MLDSA_PUBLIC_KEY_PREFIX, MLDSA_SIGNATURE_PREFIX, MLDSA87_KEY_HINT_LEN, MLDSA87_PUBLIC_KEY_LEN,
+    MLDSA87_SEED_LEN, MLDSA87_SIGNATURE_LEN, MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN, MlDsaPublicKey,
+    MlDsaSecretKey, MlDsaSignature, mldsa_key_hint, mldsa_public_key_from_str,
+    mldsa_public_key_to_str, mldsa_secret_key_from_str, mldsa_secret_key_to_str, mldsa_sign,
+    mldsa_sign_pop, mldsa_signature_from_str, mldsa_signature_to_str, mldsa_verify,
+    mldsa_verify_bytes, mldsa_verify_pop, mldsa_verify_with_context, mldsa_wire_signature_from_str,
+    mldsa_wire_signature_to_str,
+};
 pub use signer::{
     BlockSigner, LocalKeyStore, PrivateKey, SignatureProviderEntry, base58_decode, base58_encode,
-    format_ecdsa_public_key, parse_ecdsa_public_key_str, parse_signature_provider,
-    parse_signature_provider_lines,
+    format_ecdsa_public_key, format_public_key, parse_ecdsa_public_key_str, parse_public_key_str,
+    parse_signature_provider, parse_signature_provider_lines,
 };

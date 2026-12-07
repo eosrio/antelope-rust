@@ -13,12 +13,16 @@ antelope-primitives.workspace = true
 bls12_381 = { version = "0.9", features = ["experimental", "pairings", "alloc"] }
 ed25519-dalek = "3"
 k256 = { version = "0.14", features = ["ecdsa"] }
+ml-dsa = { version = "0.1.2", features = ["zeroize"] }
+ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
 p256 = { version = "0.14", features = ["ecdsa"] }
 ripemd = "0.2"
 serde.workspace = true
 sha2.workspace = true
 sha3 = "0.10"
 thiserror.workspace = true
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom", "zeroize"] }
+zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
 hex.workspace = true

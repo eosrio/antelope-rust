@@ -68,13 +68,23 @@ pub struct ForkExtensions {
     pub custom_features: Vec<String>,
 }
 
+fn canonical_key_type_alias(key_type: &str) -> Option<&'static str> {
+    match key_type.to_ascii_uppercase().as_str() {
+        "WA" | "WEBAUTHN" => Some("WA"),
+        "MLDSA" | "ML-DSA-87" => Some("MLDSA"),
+        "LMS" | "HSS" => Some("LMS"),
+        _ => None,
+    }
+}
+
 impl ForkExtensions {
-    /// Returns `true` iff `key_type` (e.g. `"K1"`, `"R1"`, `"WA"`, `"BLS"`, `"EM"`, `"ED"`)
-    /// is enabled by this chain specification.
+    /// Returns `true` iff `key_type` (e.g. `"K1"`, `"R1"`, `"WA"`, `"BLS"`, `"EM"`, `"ED"`,
+    /// `"MLDSA"` / `"ML-DSA-87"`, `"LMS"` / `"HSS"`) is enabled by this chain specification.
     ///
     /// When `key_types` is empty (default `[extensions]`), only the 4 core Antelope key types
-    /// (`K1`, `R1`, `WA`, `BLS`) are enabled; fork extensions (`EM`, `ED`) require explicit
-    /// listing in `extensions.key_types` (such as `specs/alcor-testnet.toml`).
+    /// (`K1`, `R1`, `WA`, `BLS`) are enabled; fork extensions (`EM`, `ED`) and post-quantum key
+    /// types (`MLDSA` / `ML-DSA-87`, `LMS` / `HSS`) require explicit listing in
+    /// `extensions.key_types` (preserving Non-Goal #2 for all existing chain specs).
     #[must_use]
     pub fn supports_key_type(&self, key_type: &str) -> bool {
         if self.key_types.is_empty() {
@@ -83,10 +93,13 @@ impl ForkExtensions {
                 "K1" | "R1" | "WA" | "WEBAUTHN" | "BLS"
             )
         } else {
+            let query_alias = canonical_key_type_alias(key_type);
             self.key_types.iter().any(|k| {
                 k.eq_ignore_ascii_case(key_type)
-                    || (key_type.eq_ignore_ascii_case("WA") && k.eq_ignore_ascii_case("WEBAUTHN"))
-                    || (key_type.eq_ignore_ascii_case("WEBAUTHN") && k.eq_ignore_ascii_case("WA"))
+                    || matches!(
+                        (query_alias, canonical_key_type_alias(k)),
+                        (Some(a), Some(b)) if a == b
+                    )
             })
         }
     }
@@ -187,5 +200,52 @@ mod tests {
         assert_eq!(spec.timing.blocks_per_round, 30);
         assert_eq!(spec.identity.system_account.to_string(), "eosio");
         assert_eq!(spec.extensions.key_types.len(), 5);
+    }
+
+    #[test]
+    fn default_fork_extensions_exclude_pq_keys_until_explicitly_listed() {
+        let default_ext = ForkExtensions::default();
+        assert!(default_ext.supports_key_type("K1"));
+        assert!(default_ext.supports_key_type("R1"));
+        assert!(default_ext.supports_key_type("WA"));
+        assert!(default_ext.supports_key_type("WEBAUTHN"));
+        assert!(default_ext.supports_key_type("BLS"));
+        assert!(!default_ext.supports_key_type("EM"));
+        assert!(!default_ext.supports_key_type("ED"));
+        assert!(!default_ext.supports_key_type("MLDSA"));
+        assert!(!default_ext.supports_key_type("ML-DSA-87"));
+        assert!(!default_ext.supports_key_type("LMS"));
+        assert!(!default_ext.supports_key_type("HSS"));
+
+        let pq_ext = ForkExtensions {
+            key_types: vec![
+                "K1".into(),
+                "R1".into(),
+                "WA".into(),
+                "BLS".into(),
+                "MLDSA".into(),
+                "LMS".into(),
+            ],
+            ..ForkExtensions::default()
+        };
+        assert!(pq_ext.supports_key_type("MLDSA"));
+        assert!(pq_ext.supports_key_type("ML-DSA-87"));
+        assert!(pq_ext.supports_key_type("ml-dsa-87"));
+        assert!(pq_ext.supports_key_type("LMS"));
+        assert!(pq_ext.supports_key_type("HSS"));
+        assert!(pq_ext.supports_key_type("hss"));
+        assert!(!pq_ext.supports_key_type("EM"));
+        assert!(!pq_ext.supports_key_type("ED"));
+
+        // Reverse alias direction: spec lists canonical NIST/IETF names directly.
+        let alias_ext = ForkExtensions {
+            key_types: vec!["ML-DSA-87".into(), "HSS".into()],
+            ..ForkExtensions::default()
+        };
+        assert!(alias_ext.supports_key_type("MLDSA"));
+        assert!(alias_ext.supports_key_type("ML-DSA-87"));
+        assert!(alias_ext.supports_key_type("LMS"));
+        assert!(alias_ext.supports_key_type("HSS"));
+        assert!(!alias_ext.supports_key_type("K1"));
     }
 }

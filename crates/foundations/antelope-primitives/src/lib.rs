@@ -20,10 +20,14 @@ pub use block::{
     AdditionalBlockSignaturesExtension, BlockExtension, BlockHeader, BlockSigningAuthority,
     BlockSigningAuthorityV0, Extension, FinalityExtension, FinalizerAuthority, FinalizerPolicy,
     FinalizerPolicyDiff, HeaderExtension, KeyWeight, LegacyProducerKey, LegacyProducerSchedule,
-    OrderedDiff, ProducerAuthority, ProducerAuthoritySchedule, ProducerScheduleChangeExtension,
-    ProposerPolicy, ProposerPolicyDiff, ProtocolFeatureActivation, Qc, QcClaim, QcSig,
-    QuorumCertificateExtension, SignedBlockHeader, WireBlsPublicKey, WireBlsSignature,
-    WirePublicKey, WireSignature, WireWebAuthnPublicKey, WireWebAuthnSignature,
+    MAX_PQ_QC_BYTES, MAX_PQ_QC_SIGNATURES, MAX_WIRE_LMS_HSS_PUBLIC_KEY_LEN,
+    MAX_WIRE_LMS_SIGNATURE_LEN, OrderedDiff, PqQc, PqQcPolicySig, PqQcSignatureEntry,
+    PqQcVoteSignature, PqQuorumCertificateExtension, ProducerAuthority, ProducerAuthoritySchedule,
+    ProducerScheduleChangeExtension, ProposerPolicy, ProposerPolicyDiff, ProtocolFeatureActivation,
+    Qc, QcClaim, QcSig, QuorumCertificateExtension, SignedBlockHeader, WIRE_LMS_PUBLIC_KEY_LEN,
+    WIRE_MLDSA87_PUBLIC_KEY_LEN, WIRE_MLDSA87_SIGNATURE_LEN, WIRE_PQ_KEY_HINT_LEN,
+    WireBlsPublicKey, WireBlsSignature, WireFinalizerPublicKey, WirePublicKey, WireSignature,
+    WireWebAuthnPublicKey, WireWebAuthnSignature,
 };
 pub use checksum::{Checksum256, ChecksumError};
 pub use codec::{

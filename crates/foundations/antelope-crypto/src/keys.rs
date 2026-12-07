@@ -13,6 +13,8 @@ use crate::ecdsa::{
     ED_WIRE_SIGNATURE_LEN, ED25519_SIGNATURE_LEN, recover_ed, recover_em, recover_k1, recover_r1,
     recover_webauthn, verify_ed25519, verify_em, verify_k1, verify_r1, verify_webauthn,
 };
+use crate::lms::{LmsPublicKey, lms_verify_bytes};
+use crate::mldsa::{MlDsaPublicKey, mldsa_verify_bytes};
 
 /// Uncompressed little-endian non-Montgomery affine G1 byte length in Spring (`bls_public_key.cpp:15-20`).
 pub const BLS_PUBLIC_KEY_LEN: usize = 96;
@@ -51,12 +53,26 @@ pub enum CryptoError {
     /// Backend method is not yet implemented by a stub provider.
     #[error("crypto backend operation '{0}' is not implemented")]
     Unimplemented(&'static str),
+    /// Stateful LMS / HSS one-time signature tree has no remaining unused leaves.
+    #[error("LMS/HSS signature tree exhausted; no remaining leaf indices")]
+    LmsExhausted,
+    /// Attempted to sign with a previously used or skipped LMS leaf index.
+    #[error(
+        "refused LMS leaf reuse: requested leaf {requested} < monotonic next_leaf_index {next_leaf_index}"
+    )]
+    LmsLeafReuse {
+        /// Leaf index requested by caller.
+        requested: u64,
+        /// Current strict monotonic next unused leaf index.
+        next_leaf_index: u64,
+    },
 }
 
 /// Antelope signature/key algorithm tag.
 ///
-/// Includes core Antelope types (`K1`, `R1`, `WebAuthn`, `Bls`) plus fork-extension
-/// variants (`Em`, `Ed`, e.g. Alcor's 5-key-type extensions).
+/// Includes core Antelope types (`K1`, `R1`, `WebAuthn`, `Bls`), fork-extension
+/// variants (`Em`, `Ed`, e.g. Alcor's 5-key-type extensions), and CNSA 2.0
+/// post-quantum variants (`MlDsa`, `Lms`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum KeyType {
     /// secp256k1 ECDSA (`PUB_K1_` / legacy `EOS`, variant index 0).
@@ -71,6 +87,10 @@ pub enum KeyType {
     Em,
     /// Fork extension: Ed25519 key type (`ED`).
     Ed,
+    /// CNSA 2.0 post-quantum FIPS 204 `ML-DSA-87` (`PUB_MLDSA_` / `SIG_MLDSA_`, variant index 5).
+    MlDsa,
+    /// CNSA 2.0 post-quantum RFC 8554 stateful `LMS` / `HSS` (`PUB_LMS_` / `SIG_LMS_`, variant index 6).
+    Lms,
 }
 
 impl KeyType {
@@ -80,10 +100,16 @@ impl KeyType {
         matches!(self, Self::K1 | Self::R1 | Self::WebAuthn | Self::Bls)
     }
 
-    /// Returns `true` for fork-only key extensions (`Em`, `Ed`).
+    /// Returns `true` for fork-only or post-quantum key extensions (`Em`, `Ed`, `MlDsa`, `Lms`).
     #[must_use]
     pub const fn is_fork_extension(self) -> bool {
         !self.is_core_antelope()
+    }
+
+    /// Returns `true` for CNSA 2.0 post-quantum key types (`MlDsa`, `Lms`).
+    #[must_use]
+    pub const fn is_post_quantum(self) -> bool {
+        matches!(self, Self::MlDsa | Self::Lms)
     }
 }
 
@@ -249,7 +275,7 @@ impl<'de> Deserialize<'de> for BlsSignature {
     }
 }
 
-/// Typed Antelope public key across core and fork-extension algorithms.
+/// Typed Antelope public key across core, fork-extension, and CNSA 2.0 PQ algorithms.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PublicKey {
     /// 33-byte compressed secp256k1 public key.
@@ -264,6 +290,10 @@ pub enum PublicKey {
     Em(Vec<u8>),
     /// Fork-extension Ed25519 key payload (32 bytes).
     Ed(Vec<u8>),
+    /// CNSA 2.0 FIPS 204 `ML-DSA-87` public key (`2,592` bytes).
+    MlDsa(MlDsaPublicKey),
+    /// CNSA 2.0 RFC 8554 `LMS` public key (`56` bytes).
+    Lms(LmsPublicKey),
 }
 
 impl PublicKey {
@@ -277,6 +307,8 @@ impl PublicKey {
             Self::Bls(_) => KeyType::Bls,
             Self::Em(_) => KeyType::Em,
             Self::Ed(_) => KeyType::Ed,
+            Self::MlDsa(_) => KeyType::MlDsa,
+            Self::Lms(_) => KeyType::Lms,
         }
     }
 }
@@ -291,11 +323,21 @@ impl TryFrom<&WirePublicKey> for PublicKey {
             WirePublicKey::WebAuthn(wa) => Ok(Self::WebAuthn(wa.to_fc_bytes()?)),
             WirePublicKey::Em(bytes) => Ok(Self::Em(bytes.to_vec())),
             WirePublicKey::Ed(bytes) => Ok(Self::Ed(bytes.to_vec())),
+            WirePublicKey::MlDsa(bytes) => {
+                Ok(Self::MlDsa(MlDsaPublicKey::from_boxed(bytes.clone())))
+            }
+            WirePublicKey::Lms(bytes) => {
+                LmsPublicKey::from_bytes(bytes).map(Self::Lms).map_err(|_| {
+                    CodecError::InvalidValue {
+                        reason: "invalid RFC 8554 LMS wire public key typecode",
+                    }
+                })
+            }
         }
     }
 }
 
-/// Typed Antelope signature across core and fork-extension algorithms.
+/// Typed Antelope signature across core, fork-extension, and CNSA 2.0 PQ algorithms.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Signature {
     /// 65-byte compact recoverable secp256k1 signature.
@@ -308,8 +350,12 @@ pub enum Signature {
     Bls(BlsSignature),
     /// Fork-extension Ethereum-style signature payload.
     Em(Vec<u8>),
-    /// Fork-extension Ed25519 signature payload (64 bytes).
+    /// Fork-extension Ed25519 signature payload (64 bytes or 96-byte wire `pk || sig`).
     Ed(Vec<u8>),
+    /// CNSA 2.0 `ML-DSA-87` signature payload (`4,627` B raw or `4,659` B `key_hint || sig`).
+    MlDsa(Vec<u8>),
+    /// CNSA 2.0 `LMS` / 2-level `HSS` signature payload (raw or `key_hint || sig`).
+    Lms(Vec<u8>),
 }
 
 impl Signature {
@@ -323,6 +369,8 @@ impl Signature {
             Self::Bls(_) => KeyType::Bls,
             Self::Em(_) => KeyType::Em,
             Self::Ed(_) => KeyType::Ed,
+            Self::MlDsa(_) => KeyType::MlDsa,
+            Self::Lms(_) => KeyType::Lms,
         }
     }
 }
@@ -337,6 +385,18 @@ impl TryFrom<&WireSignature> for Signature {
             WireSignature::WebAuthn(wa) => Ok(Self::WebAuthn(wa.to_fc_bytes()?)),
             WireSignature::Em(bytes) => Ok(Self::Em(bytes.to_vec())),
             WireSignature::Ed(bytes) => Ok(Self::Ed(bytes.to_vec())),
+            WireSignature::MlDsa { key_hint, sig } => {
+                let mut payload = Vec::with_capacity(key_hint.len() + sig.len());
+                payload.extend_from_slice(key_hint);
+                payload.extend_from_slice(sig.as_slice());
+                Ok(Self::MlDsa(payload))
+            }
+            WireSignature::Lms { key_hint, sig } => {
+                let mut payload = Vec::with_capacity(key_hint.len() + sig.len());
+                payload.extend_from_slice(key_hint);
+                payload.extend_from_slice(sig);
+                Ok(Self::Lms(payload))
+            }
         }
     }
 }
@@ -437,6 +497,8 @@ impl CryptoBackend for DefaultCryptoBackend {
                 }),
             },
             Signature::Bls(_) => Err(CryptoError::UnsupportedKeyType(KeyType::Bls)),
+            Signature::MlDsa(_) => Err(CryptoError::UnsupportedKeyType(KeyType::MlDsa)),
+            Signature::Lms(_) => Err(CryptoError::UnsupportedKeyType(KeyType::Lms)),
         }
     }
 
@@ -473,6 +535,12 @@ impl CryptoBackend for DefaultCryptoBackend {
                 }
             }
             (PublicKey::Bls(pk), Signature::Bls(sig)) => bls_verify(pk, message, sig),
+            (PublicKey::MlDsa(pk), Signature::MlDsa(sig)) => {
+                mldsa_verify_bytes(pk.as_bytes(), message, sig)
+            }
+            (PublicKey::Lms(pk), Signature::Lms(sig)) => {
+                lms_verify_bytes(&pk.to_bytes(), message, sig)
+            }
             _ => Err(CryptoError::InvalidSignature {
                 reason: "public key and signature algorithm mismatch",
             }),

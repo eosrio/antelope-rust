@@ -1,0 +1,20 @@
+# Dedicated Post-Quantum Savanna Devnet — strictly isolated from mainnet specs
+
+[network]
+name = "pq-devnet"
+chain_id = "0000000000000000000000000000000000000000000000000000000000000001"
+
+[timing]
+block_interval_ms = 500
+epoch_ms = 1767225600000
+blocks_per_round = 12
+
+[identity]
+system_account = "eosio"
+system_account_prefix = "eosio."
+default_key_prefix = "PUB_"
+
+[extensions]
+key_types = ["K1", "R1", "WA", "BLS", "MLDSA", "LMS"]
+custom_intrinsics = ["mldsa_verify", "lms_verify"]
+custom_features = ["pq_signatures", "pq_savanna_finality"]

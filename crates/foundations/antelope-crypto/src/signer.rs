@@ -10,11 +10,13 @@
 //! All secret material is redacted from `Debug` output and never logged. Zero `unsafe` code.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use antelope_primitives::{BlockSigningAuthority, Checksum256, WirePublicKey, WireSignature};
 use k256::ecdsa::SigningKey as K1SigningKey;
 use p256::ecdsa::SigningKey as R1SigningKey;
 use ripemd::{Digest as RipemdDigest, Ripemd160};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::bls::{
     BLS_PUBLIC_KEY_PREFIX, bls_public_key_from_secret, bls_public_key_from_str,
@@ -22,6 +24,14 @@ use crate::bls::{
 };
 use crate::ecdsa::{COMPACT_PUBLIC_KEY_LEN, sign_k1_compact, sign_r1_compact};
 use crate::keys::{BlsPublicKey, CryptoError, sha256};
+use crate::lms::{
+    LMS_PRIVATE_KEY_PREFIX, LMS_PUBLIC_KEY_PREFIX, LmsPublicKey, LmsSecretState,
+    lms_public_key_from_str, lms_public_key_to_str, lms_secret_state_from_str,
+};
+use crate::mldsa::{
+    MLDSA_PRIVATE_KEY_PREFIX, MLDSA_PUBLIC_KEY_PREFIX, MlDsaPublicKey, MlDsaSecretKey,
+    mldsa_public_key_from_str, mldsa_public_key_to_str, mldsa_secret_key_from_str,
+};
 
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -192,23 +202,116 @@ pub fn format_ecdsa_public_key(key: &WirePublicKey) -> Result<String, CryptoErro
     }
 }
 
-/// Validated ECDSA block-signing private key (`K1` secp256k1 or `R1` secp256r1).
+/// Parses an Antelope block/account public key string (`PUB_K1_`, `PUB_R1_`, legacy `EOS`,
+/// `PUB_MLDSA_`, or `PUB_LMS_`) into a [`WirePublicKey`].
+pub fn parse_public_key_str(s: &str) -> Result<WirePublicKey, CryptoError> {
+    let trimmed = s.trim();
+    if trimmed.starts_with(MLDSA_PUBLIC_KEY_PREFIX) {
+        Ok(mldsa_public_key_from_str(trimmed)?.to_wire())
+    } else if trimmed.starts_with(LMS_PUBLIC_KEY_PREFIX) {
+        Ok(lms_public_key_from_str(trimmed)?.to_wire())
+    } else {
+        parse_ecdsa_public_key_str(trimmed)
+    }
+}
+
+/// Formats a [`WirePublicKey`] (`K1`, `R1`, `MlDsa`, or `Lms`) into canonical `PUB_*_` notation.
+pub fn format_public_key(key: &WirePublicKey) -> Result<String, CryptoError> {
+    match key {
+        WirePublicKey::K1(_) | WirePublicKey::R1(_) => format_ecdsa_public_key(key),
+        WirePublicKey::MlDsa(raw) => Ok(mldsa_public_key_to_str(&MlDsaPublicKey::from_boxed(
+            raw.clone(),
+        ))),
+        WirePublicKey::Lms(raw) => Ok(lms_public_key_to_str(&LmsPublicKey::from_bytes(raw)?)),
+        _ => Err(CryptoError::InvalidPublicKey {
+            reason: "public key type has no PUB_K1_/PUB_R1_/PUB_MLDSA_/PUB_LMS_ formatting",
+        }),
+    }
+}
+
+/// Validated Antelope block/account signing private key (`K1`, `R1`, `MlDsa`, or stateful `Lms`).
 ///
-/// Wallet-only key types (`EM` / `ED` / `WA`) are intentionally excluded because Antelope
-/// block headers only permit `K1`/`R1` block signing keys.
-#[derive(Clone, PartialEq, Eq)]
+/// Secret key scalars and seeds are zeroized on drop and strictly redacted in `Debug`.
+/// Stateful `Lms` keys share a synchronized monotonic leaf counter across clones so
+/// calling [`BlockSigner::sign_block_id`] or [`PrivateKey::sign_digest`] through `&self`
+/// never reuses a one-time signature leaf.
 pub enum PrivateKey {
     /// secp256k1 (`K1`) 32-byte big-endian private scalar.
     K1([u8; SECRET_KEY_LEN]),
     /// NIST P-256 (`R1`) 32-byte big-endian private scalar.
     R1([u8; SECRET_KEY_LEN]),
+    /// FIPS 204 `ML-DSA-87` post-quantum signing key (boxed to keep enum size compact).
+    MlDsa(Box<MlDsaSecretKey>),
+    /// RFC 8554 stateful `LMS` signing key backed by a synchronized monotonic leaf state.
+    Lms(Arc<Mutex<LmsSecretState>>),
 }
+
+impl Clone for PrivateKey {
+    fn clone(&self) -> Self {
+        match self {
+            Self::K1(s) => Self::K1(*s),
+            Self::R1(s) => Self::R1(*s),
+            Self::MlDsa(sk) => Self::MlDsa(sk.clone()),
+            Self::Lms(state) => Self::Lms(Arc::clone(state)),
+        }
+    }
+}
+
+impl Drop for PrivateKey {
+    fn drop(&mut self) {
+        match self {
+            Self::K1(s) | Self::R1(s) => s.zeroize(),
+            Self::MlDsa(_) | Self::Lms(_) => {
+                // `MlDsaSecretKey` and `LmsSecretState` implement `ZeroizeOnDrop`.
+            }
+        }
+    }
+}
+
+impl ZeroizeOnDrop for PrivateKey {}
+
+impl PartialEq for PrivateKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::K1(a), Self::K1(b)) | (Self::R1(a), Self::R1(b)) => {
+                let mut diff = 0u8;
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    diff |= x ^ y;
+                }
+                diff == 0
+            }
+            (Self::MlDsa(a), Self::MlDsa(b)) => a == b,
+            (Self::Lms(a), Self::Lms(b)) => {
+                if Arc::ptr_eq(a, b) {
+                    return true;
+                }
+                // Acquire locks in canonical pointer address order to avoid ABBA deadlock.
+                let pa = Arc::as_ptr(a) as usize;
+                let pb = Arc::as_ptr(b) as usize;
+                if pa < pb {
+                    let Ok(ga) = a.lock() else { return false };
+                    let Ok(gb) = b.lock() else { return false };
+                    *ga == *gb
+                } else {
+                    let Ok(gb) = b.lock() else { return false };
+                    let Ok(ga) = a.lock() else { return false };
+                    *ga == *gb
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PrivateKey {}
 
 impl core::fmt::Debug for PrivateKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::K1(_) => f.write_str("PrivateKey::K1(<redacted>)"),
             Self::R1(_) => f.write_str("PrivateKey::R1(<redacted>)"),
+            Self::MlDsa(_) => f.write_str("PrivateKey::MlDsa(<redacted>)"),
+            Self::Lms(_) => f.write_str("PrivateKey::Lms(<redacted>)"),
         }
     }
 }
@@ -230,8 +333,20 @@ impl PrivateKey {
         Ok(Self::R1(secret))
     }
 
-    /// Parses a Spring ECDSA private key from legacy WIF (`5...`), `PVT_K1_...`, or `PVT_R1_...`
-    /// (`libraries/libfc/src/crypto/private_key.cpp:76-108`).
+    /// Wraps a FIPS 204 `ML-DSA-87` [`MlDsaSecretKey`].
+    #[must_use]
+    pub fn from_mldsa(secret: MlDsaSecretKey) -> Self {
+        Self::MlDsa(Box::new(secret))
+    }
+
+    /// Wraps a stateful RFC 8554 [`LmsSecretState`].
+    #[must_use]
+    pub fn from_lms(state: LmsSecretState) -> Self {
+        Self::Lms(Arc::new(Mutex::new(state)))
+    }
+
+    /// Parses a private key from legacy WIF (`5...`), `PVT_K1_...`, `PVT_R1_...`,
+    /// `PVT_MLDSA_...`, or `PVT_LMS_...`.
     pub fn parse_str(s: &str) -> Result<Self, CryptoError> {
         let trimmed = s.trim();
         if let Some(rest) = trimmed.strip_prefix("PVT_K1_") {
@@ -248,6 +363,10 @@ impl PrivateKey {
                 "PVT_R1_ RIPEMD-160 checksum mismatch",
             )?;
             Self::from_r1_bytes(raw)
+        } else if trimmed.starts_with(MLDSA_PRIVATE_KEY_PREFIX) {
+            Ok(Self::from_mldsa(mldsa_secret_key_from_str(trimmed)?))
+        } else if trimmed.starts_with(LMS_PRIVATE_KEY_PREFIX) {
+            Ok(Self::from_lms(lms_secret_state_from_str(trimmed)?))
         } else if !trimmed.contains('_') && !trimmed.is_empty() {
             // Legacy Bitcoin-WIF K1 key (`0x80 || sk(32) || check(4)`).
             let raw = base58_decode(trimmed)?;
@@ -279,7 +398,7 @@ impl PrivateKey {
             Self::from_k1_bytes(secret)
         } else {
             Err(CryptoError::InvalidPublicKey {
-                reason: "unsupported private key format (expected WIF, PVT_K1_, or PVT_R1_)",
+                reason: "unsupported private key format (expected WIF, PVT_K1_, PVT_R1_, PVT_MLDSA_, or PVT_LMS_)",
             })
         }
     }
@@ -297,19 +416,26 @@ impl PrivateKey {
         let check1 = sha256(&raw[..1 + SECRET_KEY_LEN]);
         let check2 = sha256(check1.as_bytes());
         raw[1 + SECRET_KEY_LEN..].copy_from_slice(&check2.as_bytes()[..CHECKSUM_LEN]);
-        Ok(base58_encode(&raw))
+        let encoded = base58_encode(&raw);
+        raw.zeroize();
+        Ok(encoded)
     }
 
-    /// Formats this private key as canonical Spring `PVT_K1_...` or `PVT_R1_...`.
+    /// Formats this private key as canonical `PVT_K1_...`, `PVT_R1_...`, `PVT_MLDSA_...`, or `PVT_LMS_...`.
     #[must_use]
     pub fn to_pvt_string(&self) -> String {
         match self {
             Self::K1(secret) => encode_ripemd_b58("PVT_K1_", secret, b"K1"),
             Self::R1(secret) => encode_ripemd_b58("PVT_R1_", secret, b"R1"),
+            Self::MlDsa(sk) => sk.to_pvt_string(),
+            Self::Lms(state) => state
+                .lock()
+                .expect("LMS secret state mutex poisoned")
+                .to_pvt_string(),
         }
     }
 
-    /// Derives the corresponding compressed SEC1 [`WirePublicKey`].
+    /// Derives the corresponding [`WirePublicKey`].
     #[must_use]
     pub fn public_key(&self) -> WirePublicKey {
         match self {
@@ -329,14 +455,29 @@ impl PrivateKey {
                 out.copy_from_slice(encoded.as_bytes());
                 WirePublicKey::R1(out)
             }
+            Self::MlDsa(sk) => sk.public_key().to_wire(),
+            Self::Lms(state) => state
+                .lock()
+                .expect("LMS secret state mutex poisoned")
+                .public_key()
+                .to_wire(),
         }
     }
 
     /// Signs a 32-byte `digest` and returns a canonical Antelope [`WireSignature`].
+    ///
+    /// For stateful `Lms`, advances the monotonic leaf counter atomically before signing.
     pub fn sign_digest(&self, digest: &Checksum256) -> Result<WireSignature, CryptoError> {
         match self {
             Self::K1(secret) => Ok(WireSignature::K1(sign_k1_compact(secret, digest)?)),
             Self::R1(secret) => Ok(WireSignature::R1(sign_r1_compact(secret, digest)?)),
+            Self::MlDsa(sk) => sk.sign_wire(digest.as_bytes()),
+            Self::Lms(state) => {
+                let mut guard = state.lock().map_err(|_| CryptoError::InvalidSignature {
+                    reason: "LMS secret state mutex poisoned",
+                })?;
+                guard.sign_next_wire(digest.as_bytes())
+            }
         }
     }
 }
@@ -367,7 +508,7 @@ impl core::fmt::Debug for SignatureProviderEntry {
                 .debug_struct("SignatureProviderEntry::BlockKey")
                 .field(
                     "public_key",
-                    &format_ecdsa_public_key(public_key).unwrap_or_else(|_| "<invalid>".into()),
+                    &format_public_key(public_key).unwrap_or_else(|_| "<invalid>".into()),
                 )
                 .field("private_key", &"<redacted>")
                 .finish(),
@@ -382,7 +523,8 @@ impl core::fmt::Debug for SignatureProviderEntry {
 
 /// Parses one Spring-compatible `--signature-provider` specification of the form
 /// `PUB_K1_...=KEY:5...`, `PUB_K1_...=KEY:PVT_K1_...`, `EOS...=KEY:5...`,
-/// `PUB_R1_...=KEY:PVT_R1_...`, or `PUB_BLS_...=KEY:PVT_BLS_...`.
+/// `PUB_R1_...=KEY:PVT_R1_...`, `PUB_MLDSA_...=KEY:PVT_MLDSA_...`,
+/// `PUB_LMS_...=KEY:PVT_LMS_...`, or `PUB_BLS_...=KEY:PVT_BLS_...`.
 ///
 /// Strictly verifies that the derived public key matches the declared `PUB` prefix.
 pub fn parse_signature_provider(spec: &str) -> Result<SignatureProviderEntry, CryptoError> {
@@ -415,12 +557,12 @@ pub fn parse_signature_provider(spec: &str) -> Result<SignatureProviderEntry, Cr
             secret_key,
         })
     } else {
-        let declared_pk = parse_ecdsa_public_key_str(pub_str)?;
+        let declared_pk = parse_public_key_str(pub_str)?;
         let private_key = PrivateKey::parse_str(secret_str)?;
         let derived_pk = private_key.public_key();
         if derived_pk != declared_pk {
             return Err(CryptoError::InvalidPublicKey {
-                reason: "ECDSA private key does not match declared public key",
+                reason: "private key does not match declared public key",
             });
         }
         Ok(SignatureProviderEntry::BlockKey {
@@ -479,7 +621,7 @@ impl core::fmt::Debug for LocalKeyStore {
         let block_pubs: Vec<String> = self
             .block_keys
             .keys()
-            .filter_map(|k| format_ecdsa_public_key(k).ok())
+            .filter_map(|k| format_public_key(k).ok())
             .collect();
         let fin_pubs: Vec<String> = self
             .finalizer_keys
