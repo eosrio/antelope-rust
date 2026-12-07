@@ -25,6 +25,8 @@ engine = "tiered"         # "wasmi" | "winch" | "cranelift" | "tiered" (recommen
 # mdbx_path = "data/node-run/state-mdbx"
 timeout_secs = 15
 contracts_console = false
+# Enable opt-in Layer-2 rolling SHA-256 finalized state commitments at LIB (default: false):
+# state_commitment_hook = false
 
 [p2p]
 listen = "127.0.0.1:9876"
@@ -68,3 +70,35 @@ listen = "127.0.0.1:9090"
 # Spring-compatible lead offsets in microseconds (negative leads slot/handoff boundary; >= -450000):
 # produce_time_offset_us = -150000
 # last_block_time_offset_us = -250000
+
+# [deep_api]
+# Opt-in generic ADEP v1 binary TCP server for pinned-LIB MVCC bulk scanning + gapless live delta streaming.
+# Bind to loopback or a private network interface and set `auth_token` before exposing beyond localhost.
+# listen = "127.0.0.1:9091"
+# auth_token = "replace-with-strong-secret"
+# max_clients = 64
+# max_frame_bytes = 16777216
+# retain_blocks = 4096
+# io_timeout_secs = 15
+# max_scan_limit = 10000
+
+# [wormdb]
+# Opt-in non-blocking native WormWire v1 ("WW") binary TCP push sink directly to WormDB.
+# endpoint = "127.0.0.1:6389"
+# auth_token = "replace-with-wormdb-secret"
+# auth_opcode = 12
+# key_prefix = "antelope:"
+# mode = "kv"                  # "kv" | "exec" | "kv_and_exec"
+# exec_proc = "ingest_block"   # Required when mode is "exec" or "kv_and_exec"
+# pub_channel = "antelope:events"
+# tables = ["key_value", "account"]
+# contract_codes = ["eosio.token"]
+# action_filters = ["eosio.token::transfer"]
+# irreversible_only = false
+# set_worm_flag = false
+# queue_capacity = 512
+# connect_timeout_ms = 5000
+# io_timeout_ms = 5000
+# initial_backoff_ms = 100
+# max_backoff_ms = 5000
+# max_frame_bytes = 16777216

@@ -67,6 +67,8 @@ CORE_PAGES: list[DocSpec] = [
             "Keygen, 30/30 handoff lead offsets, zero-spike LIB commits, and SB-04 safety.dat."),
     DocSpec("docs/apis-and-monitoring.md", "apis-and-monitoring.html", "APIs, SHiP & Monitor", "Operations",
             "28 HTTP Chain & Producer routes, SHiP v1 WebSockets, Monitor WebUI, and Prometheus metrics."),
+    DocSpec("docs/deep-api.md", "deep-api.html", "Deep API & WormDB", "Operations",
+            "ADEP v1 binary MVCC LIB bulk scanner, gapless delta streaming, native WormWire v1 push sink, and state commitments."),
     DocSpec("docs/playground.md", "playground.html", "AI Contract Playground", "Operations",
             "Zero-CDT Rust/WAT smart contract studio, stdio MCP server, live RPC fork, invariant fuzzer, and Mission-Control WebUI."),
     DocSpec("docs/architecture.md", "architecture.html", "Architecture", "Internals",
