@@ -10,6 +10,11 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use antelope_chain::{ExecutionTier, ProtocolFeature};
+use antelope_crypto::{
+    PrivateKey, bls_pop_prove, bls_public_key_from_secret, bls_public_key_to_str,
+    bls_secret_key_from_seed, bls_secret_key_to_str, bls_signature_to_str, bls_verify_pop,
+    format_ecdsa_public_key,
+};
 use antelope_finality::QuorumThresholds;
 use antelope_node::config::{
     ConfigBackend, ConfigEngine, NodeConfigFile, ResolvedRunOptions, RunCliOverrides,
@@ -48,6 +53,35 @@ pub enum Commands {
     Run(RunNodeArgs),
     /// Follow a live public Savanna chain over P2P and cross-check live outputs & state against a reference nodeos RPC.
     Shadow(ShadowArgs),
+    /// Generate CSPRNG Antelope block-signing (K1/R1) or Savanna finalizer (BLS12-381 + PoP) keys.
+    Keygen(KeygenArgs),
+}
+
+/// Key type supported by `antelope-node keygen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum KeygenKind {
+    /// BLS12-381 Savanna finalizer keypair (`PUB_BLS_` / `PVT_BLS_`) + Proof of Possession (`SIG_BLS_`).
+    Bls,
+    /// secp256k1 (`K1`) block-signing or account keypair (`PUB_K1_` / `PVT_K1_`).
+    K1,
+    /// NIST P-256 (`R1`) block-signing or account keypair (`PUB_R1_` / `PVT_R1_`).
+    R1,
+}
+
+/// CLI arguments for `antelope-node keygen`.
+#[derive(Debug, Args)]
+pub struct KeygenArgs {
+    /// Key algorithm to generate (`bls`, `k1`, or `r1`).
+    #[arg(long = "type", value_enum, default_value_t = KeygenKind::Bls)]
+    pub kind: KeygenKind,
+
+    /// Optional path to append `PUB=KEY:SECRET` directly (when set, private key is NEVER printed to stdout).
+    #[arg(long, value_name = "PATH")]
+    pub provider_out: Option<PathBuf>,
+
+    /// Emit machine-readable JSON on stdout (private key omitted when `--provider-out` is set).
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 /// CLI selector for finalized storage backend in `antelope-node replay`.
@@ -367,6 +401,14 @@ pub struct RunNodeArgs {
     /// Percentage (`1..=100`) of block interval spent packing transactions (default: 80).
     #[arg(long, value_name = "PCT")]
     pub cpu_effort_percent: Option<u32>,
+
+    /// Block production finish offset in microseconds (negative leads slot boundary; >= -450000).
+    #[arg(long, allow_hyphen_values = true, value_name = "US")]
+    pub produce_time_offset_us: Option<i32>,
+
+    /// Last block of round finish offset in microseconds (negative leads handoff block; >= -450000).
+    #[arg(long, allow_hyphen_values = true, value_name = "US")]
+    pub last_block_time_offset_us: Option<i32>,
 }
 
 impl RunNodeArgs {
@@ -411,6 +453,8 @@ impl RunNodeArgs {
             start_paused: self.start_paused,
             max_mempool_trxs: self.max_mempool_trxs,
             cpu_effort_percent: self.cpu_effort_percent,
+            produce_time_offset_us: self.produce_time_offset_us,
+            last_block_time_offset_us: self.last_block_time_offset_us,
         };
         let resolved = resolve_run_options(file_cfg, overrides)?;
         Ok((config_path, resolved))
@@ -443,6 +487,8 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("start_paused", &self.start_paused)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("cpu_effort_percent", &self.cpu_effort_percent)
+            .field("produce_time_offset_us", &self.produce_time_offset_us)
+            .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .finish()
     }
 }
@@ -970,6 +1016,8 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
     let runtime_options = ProducerRuntimeOptions {
         cpu_effort_percent: opts.cpu_effort_percent,
         last_block_cpu_effort_percent: opts.cpu_effort_percent,
+        produce_time_offset_us: opts.produce_time_offset_us,
+        last_block_time_offset_us: opts.last_block_time_offset_us,
         ..ProducerRuntimeOptions::default()
     };
 
@@ -982,6 +1030,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         enable_producer_api: opts.enable_producer_api,
         start_paused: opts.start_paused,
         enable_production_loop: true,
+        vote_only_when_live: true,
         max_mempool_trxs: opts.max_mempool_trxs,
         runtime_options,
         ..ProducerNodeConfig::default()
@@ -1109,6 +1158,105 @@ async fn wait_for_shutdown_signal() -> Result<&'static str> {
     }
 }
 
+fn run_keygen_cmd(args: KeygenArgs) -> Result<()> {
+    let mut entropy = [0u8; 32];
+    getrandom::fill(&mut entropy).map_err(|e| anyhow::anyhow!("OS CSPRNG error: {e}"))?;
+
+    let (kind_label, public_key, private_key, pop) = match args.kind {
+        KeygenKind::Bls => {
+            let sk = bls_secret_key_from_seed(&entropy)
+                .map_err(|e| anyhow::anyhow!("BLS keygen failed: {e}"))?;
+            let pk = bls_public_key_from_secret(&sk)
+                .map_err(|e| anyhow::anyhow!("BLS public key derivation failed: {e}"))?;
+            let proof = bls_pop_prove(&sk)
+                .map_err(|e| anyhow::anyhow!("BLS PoP generation failed: {e}"))?;
+            let verified = bls_verify_pop(&pk, &proof)
+                .map_err(|e| anyhow::anyhow!("BLS PoP self-verify failed: {e}"))?;
+            anyhow::ensure!(verified, "generated BLS PoP failed self-verification");
+            (
+                "bls",
+                bls_public_key_to_str(&pk),
+                bls_secret_key_to_str(&sk),
+                Some(bls_signature_to_str(&proof)),
+            )
+        }
+        KeygenKind::K1 => {
+            let sk = PrivateKey::from_k1_bytes(entropy)
+                .map_err(|e| anyhow::anyhow!("K1 keygen failed: {e}"))?;
+            let pk = format_ecdsa_public_key(&sk.public_key())
+                .map_err(|e| anyhow::anyhow!("K1 public key format failed: {e}"))?;
+            ("k1", pk, sk.to_pvt_string(), None)
+        }
+        KeygenKind::R1 => {
+            let sk = PrivateKey::from_r1_bytes(entropy)
+                .map_err(|e| anyhow::anyhow!("R1 keygen failed: {e}"))?;
+            let pk = format_ecdsa_public_key(&sk.public_key())
+                .map_err(|e| anyhow::anyhow!("R1 public key format failed: {e}"))?;
+            ("r1", pk, sk.to_pvt_string(), None)
+        }
+    };
+
+    if let Some(path) = &args.provider_out {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed creating directory {}", parent.display()))?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("failed opening provider file {}", path.display()))?;
+        use std::io::Write as _;
+        writeln!(file, "{public_key}=KEY:{private_key}")
+            .with_context(|| format!("failed writing provider entry to {}", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed syncing provider file {}", path.display()))?;
+    }
+
+    if args.json {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "type".to_owned(),
+            serde_json::Value::String(kind_label.to_owned()),
+        );
+        obj.insert(
+            "public_key".to_owned(),
+            serde_json::Value::String(public_key.clone()),
+        );
+        if let Some(p) = &pop {
+            obj.insert(
+                "proof_of_possession".to_owned(),
+                serde_json::Value::String(p.clone()),
+            );
+        }
+        if let Some(path) = &args.provider_out {
+            obj.insert(
+                "provider_out".to_owned(),
+                serde_json::Value::String(path.display().to_string()),
+            );
+        } else {
+            obj.insert(
+                "private_key".to_owned(),
+                serde_json::Value::String(private_key),
+            );
+        }
+        println!("{}", serde_json::to_string_pretty(&obj)?);
+    } else {
+        println!("public_key: {public_key}");
+        if let Some(p) = &pop {
+            println!("proof_of_possession: {p}");
+        }
+        if let Some(path) = &args.provider_out {
+            println!("provider_appended: {}", path.display());
+        } else {
+            println!("private_key: {private_key}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -1117,6 +1265,7 @@ async fn main() -> Result<()> {
         Some(Commands::Replay(args)) => run_replay_cmd(args).await,
         Some(Commands::Run(args)) => run_full_node_cmd(args).await,
         Some(Commands::Shadow(args)) => run_shadow_cmd(args).await,
+        Some(Commands::Keygen(args)) => run_keygen_cmd(args),
         None => run_scaffold(cli),
     }
 }

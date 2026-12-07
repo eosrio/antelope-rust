@@ -781,6 +781,17 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         self.state.set_lib_sync_interval(interval);
     }
 
+    /// Commits any deferred finalized blocks up to the current LIB and syncs the finalized
+    /// backend durably to disk (called on graceful shutdown).
+    pub fn flush_irreversible(&mut self) -> Result<(), ChainError> {
+        let lib = self.header_state.last_final_block_num();
+        if lib > self.state.committed_lib_block_num() {
+            self.state.commit_irreversible_with_sync(lib, true)?;
+        }
+        self.state.sync_backend()?;
+        Ok(())
+    }
+
     /// Flushes any pending finalized state pages durably to disk (called on graceful shutdown).
     pub fn sync_state_backend(&self) -> Result<(), ChainError> {
         self.state.sync_backend().map_err(ChainError::from)
@@ -2275,8 +2286,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 .generation,
         };
 
+        // When coalesced LIB sync is active (`lib_sync_interval > 1`) and reversible depth stays
+        // small (< 64 blocks), defer the MDBX disk flush during our local block-production round
+        // so NTFS/NVMe `FlushViewOfFile` stalls never interrupt a 200 ms slot deadline. The very
+        // next received peer block (or graceful shutdown `flush_irreversible`) commits all
+        // finalized blocks atomically in one batched MDBX transaction.
+        let defer_prod_lib_flush =
+            self.state.lib_sync_interval() > 1 && self.state.reversible_block_count() < 64;
         let lib_t0 = Instant::now();
-        if applied.new_lib > self.state.committed_lib_block_num()
+        if !defer_prod_lib_flush
+            && applied.new_lib > self.state.committed_lib_block_num()
             && let Err(e) = self
                 .state
                 .commit_irreversible_with_sync(applied.new_lib, false)

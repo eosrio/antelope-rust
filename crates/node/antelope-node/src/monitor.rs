@@ -100,6 +100,7 @@ pub struct TelemetryInit {
     pub p2p_listen: Option<SocketAddr>,
     pub monitor_listen: Option<SocketAddr>,
     pub producer_names: Vec<String>,
+    pub finalizer_keys_count: usize,
 }
 
 /// One action timing sample extracted from `ActionTrace`.
@@ -334,6 +335,7 @@ pub struct MonitorSnapshot {
     pub mempool_len: usize,
     pub mempool_bytes: usize,
     pub producer_names: Vec<String>,
+    pub finalizer_keys_count: usize,
     pub outbound_connected_peers: usize,
     pub outbound_configured_peers: usize,
     pub inbound_connected_peers: usize,
@@ -876,6 +878,38 @@ impl TelemetryHub {
         push_event(&mut g.events, level, category, message);
     }
 
+    /// Reverts abandoned canonical blocks popped during a Savanna fork switch from recent-block,
+    /// locally-produced, and active-schedule counters, resetting `last_applied_slot` to
+    /// `common_ancestor_slot` so the winning branch accurately accounts for any skipped slots.
+    pub fn record_fork_switch_rollback(
+        &self,
+        popped_blocks: &[(Checksum256, String, BlockSlot)],
+        common_ancestor_slot: Option<BlockSlot>,
+    ) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bpr = self.init.timing.blocks_per_round.max(1);
+        for (popped_id, producer, slot) in popped_blocks {
+            let id_str = popped_id.to_string();
+            if let Some(pos) = g.recent_blocks.iter().position(|b| b.block_id == id_str)
+                && let Some(removed) = g.recent_blocks.remove(pos)
+                && removed.produced_locally
+            {
+                g.total_blocks_produced = g.total_blocks_produced.saturating_sub(1);
+            }
+            if let Some(tr) = g.schedule_trackers.iter_mut().find(|t| t.name == *producer) {
+                tr.produced_blocks = tr.produced_blocks.saturating_sub(1);
+                let popped_round = slot.as_u32() / bpr;
+                if tr.last_round_id == Some(popped_round) {
+                    tr.last_round_produced = tr.last_round_produced.saturating_sub(1);
+                }
+            }
+        }
+        g.last_applied_slot = common_ancestor_slot.map(|s| s.as_u32());
+    }
+
     /// Records a Savanna fork switch event.
     pub fn record_fork_switch(&self, pop_count: usize, new_head: u32, new_head_id: Checksum256) {
         let mut g = self
@@ -1233,6 +1267,7 @@ impl TelemetryHub {
             mempool_len: g.mempool_len,
             mempool_bytes: g.mempool_bytes,
             producer_names: self.init.producer_names.clone(),
+            finalizer_keys_count: self.init.finalizer_keys_count,
             outbound_connected_peers: outbound_connected,
             outbound_configured_peers: self.init.configured_peers.len(),
             inbound_connected_peers,
@@ -2188,6 +2223,7 @@ mod tests {
             p2p_listen: None,
             monitor_listen: Some("127.0.0.1:9090".parse().unwrap()),
             producer_names: Vec::new(),
+            finalizer_keys_count: 0,
         }
     }
 
@@ -2430,6 +2466,72 @@ mod tests {
                 .schedule
                 .missing_producers
                 .contains(&"bp2".to_owned())
+        );
+    }
+
+    #[test]
+    fn fork_switch_rollback_reverts_popped_block_and_counts_missed_handoff_slot() {
+        let timing = TimingSpec {
+            block_interval_ms: 200,
+            epoch_ms: 946_684_800_000,
+            blocks_per_round: 30,
+        };
+        let mut init = test_init();
+        init.timing = timing;
+        let hub = TelemetryHub::new(init);
+        hub.set_active_schedule(19, vec!["bp1".into(), "bp2".into()]);
+
+        let mk = |bn: u32, slot: u32, prod: &str, local: bool, salt: u8| BlockTelemetryInput {
+            block_num: bn,
+            block_id: Checksum256([salt; 32]),
+            producer: prod.to_owned(),
+            slot: BlockSlot::new(slot),
+            lib_num: bn.saturating_sub(2),
+            transactions: 0,
+            actions: 1,
+            qc_verified: true,
+            strong_qc: true,
+            finalizer_policy_gen: 1,
+            reversible_depth: 2,
+            raw_bytes: 200,
+            profile: BlockExecutionProfile::default(),
+            wasm_cache: WasmCacheStats::default(),
+            live_overlay_bytes: 0,
+            peak_live_overlay_bytes: 0,
+            spilled_blocks: 0,
+            fork_db_entries: 2,
+            mempool_len: 0,
+            mempool_bytes: 0,
+            produced_locally: local,
+            action_samples: Vec::new(),
+        };
+
+        // bp1 produces slots 28 (29th) and 29 (30th, locally)
+        hub.record_block(mk(100, 28, "bp1", true, 0x11));
+        hub.record_block(mk(101, 29, "bp1", true, 0x22));
+        // Fork switch: bp2 forks over slot 29 at slot 30 (common ancestor = slot 28)
+        hub.record_fork_switch_rollback(
+            &[(
+                Checksum256([0x22; 32]),
+                "bp1".to_owned(),
+                BlockSlot::new(29),
+            )],
+            Some(BlockSlot::new(28)),
+        );
+        hub.record_block(mk(101, 30, "bp2", false, 0x33));
+
+        let ts = timing.slot_to_timestamp_ms(BlockSlot::new(30)).unwrap() as u64;
+        let snap = hub.snapshot_at_unix_ms(ts, 0, 1, 101);
+        assert_eq!(snap.total_blocks_produced, 1);
+        assert_eq!(snap.schedule.producers[0].produced_blocks, 1);
+        assert_eq!(snap.schedule.producers[0].missed_blocks, 1);
+        assert_eq!(snap.schedule.producers[0].last_round_produced, 1);
+        assert_eq!(snap.schedule.producers[0].last_round_missed, 1);
+        assert!(
+            !snap
+                .recent_blocks
+                .iter()
+                .any(|b| b.block_id == Checksum256([0x22; 32]).to_string())
         );
     }
 }

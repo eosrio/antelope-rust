@@ -334,6 +334,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.lib_sync_interval = interval.max(1);
     }
 
+    /// Returns the configured periodic durable `fsync` interval for `commit_irreversible`.
+    #[must_use]
+    pub const fn lib_sync_interval(&self) -> u32 {
+        self.lib_sync_interval
+    }
+
     /// Forces an immediate durable filesystem sync on the underlying finalized backend.
     pub fn sync_backend(&self) -> Result<(), StateError> {
         self.backend.sync()

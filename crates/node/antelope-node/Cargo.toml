@@ -23,6 +23,7 @@ antelope-state.workspace = true
 anyhow.workspace = true
 base64 = "0.22"
 clap = { workspace = true, features = ["env"] }
+getrandom = "0.4"
 hex.workspace = true
 rs_abieos = { git = "https://github.com/eosrio/rs-abieos", rev = "ae1249cc77c7f2750d66b8cfb3049eb3ab0a71d9", default-features = false, features = ["rust-backend"] }
 serde.workspace = true

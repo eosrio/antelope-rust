@@ -66,7 +66,7 @@ use crate::producer::{
     BranchInsertOutcome, FinalizerVoterPool, ForkVoteOutcome, PendingTrxPool, ProducerNodeConfig,
     ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate, SavannaForkTree, current_unix_sec,
     current_unix_us, extract_qc_from_signed_block, finality_vote_to_wire, is_last_block_of_round,
-    scheduled_producer_at, unix_us_to_slot, wire_vote_to_finality,
+    next_production_slot, scheduled_producer_at, wire_vote_to_finality,
 };
 use crate::replay::ReplayBackendKind;
 use crate::shadow::export_snapshot_v8_atomic;
@@ -1541,6 +1541,7 @@ impl NodeRuntime {
             ResumeDecision::Resumed => format!("resumed {}", config.backend.as_str()),
             ResumeDecision::BootstrapFromSnapshot { .. } => "snapshot".to_owned(),
         };
+        let finalizer_keys_count = key_store.finalizer_key_count();
         let telemetry = TelemetryHub::new(TelemetryInit {
             network: config.spec.network.name.clone(),
             chain_id: config.chain_id,
@@ -1562,6 +1563,7 @@ impl NodeRuntime {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            finalizer_keys_count,
         });
 
         let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
@@ -1797,9 +1799,9 @@ impl NodeRuntime {
             let prod_telemetry = Arc::clone(&telemetry);
             let prod_timing = config.spec.timing;
             let mut prod_shutdown = shutdown_rx.clone();
-            // Poll at `block_interval / 20` (10 ms on 200 ms Alcor, 25 ms on 500 ms chains)
-            // so produced blocks start immediately at slot boundaries without 50 ms polling jitter.
-            let tick_ms = (prod_timing.block_interval_ms / 20).clamp(10, 25);
+            // Poll at `block_interval / 40` (5 ms on 200 ms Alcor, 12 ms on 500 ms chains)
+            // so produced blocks and negative handoff offsets fire with <= 5 ms precision.
+            let tick_ms = (prod_timing.block_interval_ms / 40).clamp(5, 25);
             let prod_task = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1885,6 +1887,9 @@ impl NodeRuntime {
         }
         if !producer_cfg.producer_names.is_empty() {
             endpoints.push(format!("producers={}", producer_cfg.producer_names.len()));
+        }
+        if finalizer_keys_count > 0 {
+            endpoints.push(format!("finalizers={finalizer_keys_count}"));
         }
         let endpoints_str = if endpoints.is_empty() {
             String::new()
@@ -2001,6 +2006,9 @@ struct WriterContext<B: FinalizedBackend> {
     applied_since_boot: u64,
     finalized_since_durable_sync: u32,
     last_telemetry_schedule_version: Option<u32>,
+    vote_only_when_live: bool,
+    replaying_startup_fork_db: bool,
+    local_votes_emitted_total: u64,
 }
 
 /// Coalesced durable filesystem checkpoint cadence (`fsync` barrier on MDBX, `BlockLog`, and
@@ -2167,6 +2175,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             applied_since_boot: 0,
             finalized_since_durable_sync: 0,
             last_telemetry_schedule_version: None,
+            vote_only_when_live: producer_cfg.vote_only_when_live,
+            replaying_startup_fork_db: false,
+            local_votes_emitted_total: 0,
         };
 
         // Coalesce synchronous disk `fsync` barriers to every 25 finalized blocks (~5 s on 200 ms
@@ -2203,6 +2214,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             candidates.sort_by_key(|(bn, _, _)| *bn);
 
             let mut replayed = 0usize;
+            ctx.replaying_startup_fork_db = true;
             for (_bn, prev_id, raw_blk) in candidates {
                 if !ctx.fork_tree.contains(&prev_id) {
                     continue;
@@ -2213,6 +2225,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     replayed += 1;
                 }
             }
+            ctx.replaying_startup_fork_db = false;
             ctx.applied_since_boot = 0;
             let pruned = ctx
                 .fork_db
@@ -2257,7 +2270,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         match cmd {
             WriterCommand::Shutdown => {
                 let _ = ctx.fork_db.persist();
-                let _ = ctx.ctrl.state().backend().sync();
+                let _ = ctx.ctrl.flush_irreversible();
                 break;
             }
             WriterCommand::HeadState { reply } => {
@@ -2397,7 +2410,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
 
     // Graceful shutdown: durably flush any coalesced MDBX pages, BlockLog buffers, and fork_db.dat
     // so restarts resume cleanly at the exact pre-shutdown head with zero lost reversible blocks.
-    let _ = ctx.ctrl.sync_state_backend();
+    let _ = ctx.ctrl.flush_irreversible();
     let _ = ctx.provider.sync_block_log();
     let _ = ctx.fork_db.persist();
 }
@@ -2636,6 +2649,9 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     }
 
     // 6. Active Savanna finalizer voting (`SB-04` persist-before-vote + local QC aggregation).
+    //    During startup `fork_db.dat` replay or historical catch-up sync (> 15 s behind wall clock
+    //    in live mode), fast-forward FSI via `maybe_update_fsi_from_block_qc` without casting
+    //    stale votes so restarts never burn safety.dat fsyncs or prematurely flip `has_voted`.
     let mut emitted_votes: Vec<WireVoteMessage> =
         drained_votes.iter().map(finality_vote_to_wire).collect();
     if let Some(pool) = ctx.finalizer_pool.as_mut() {
@@ -2644,13 +2660,55 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
                 .find_ancestor_by_num(&block_id, qc.block_num)
                 .cloned()
         });
-        let local_votes = pool
-            .on_block_accepted(header_state, received_qc, qc_target_hs.as_ref())
-            .context("Savanna finalizer vote evaluation/persistence failed")?;
-        ctx.telemetry.record_votes_emitted(local_votes.len() as u64);
-        for v in local_votes {
-            let _ = ctx.fork_tree.ingest_vote(&v);
-            emitted_votes.push(finality_vote_to_wire(&v));
+        let block_too_old_to_vote = ctx.vote_only_when_live
+            && !produced_locally
+            && ctx
+                .timing
+                .slot_to_timestamp_us(header_state.timestamp())
+                .is_ok_and(|slot_us| current_unix_us().saturating_sub(slot_us) > 15_000_000);
+        if ctx.replaying_startup_fork_db || block_too_old_to_vote {
+            if let (Some(qc), Some(target_hs)) = (received_qc, qc_target_hs.as_ref())
+                && qc.is_strong()
+            {
+                let _ = pool
+                    .maybe_update_fsi_from_block_qc(qc, target_hs)
+                    .context("Savanna finalizer FSI fast-forward failed")?;
+            }
+        } else {
+            let local_votes = pool
+                .on_block_accepted(header_state, received_qc, qc_target_hs.as_ref())
+                .context("Savanna finalizer vote evaluation/persistence failed")?;
+            if !local_votes.is_empty() {
+                let prev_total = ctx.local_votes_emitted_total;
+                ctx.local_votes_emitted_total = prev_total.saturating_add(local_votes.len() as u64);
+                ctx.telemetry.record_votes_emitted(local_votes.len() as u64);
+                if prev_total == 0 {
+                    let first = &local_votes[0];
+                    let msg = format!(
+                        "Finalizer active: emitted first Savanna vote on #{block_num} (strong={})",
+                        first.strong
+                    );
+                    eprintln!("VOTE   {msg}");
+                    ctx.telemetry.record_event("info", "finalizer", msg);
+                }
+            }
+            for v in local_votes {
+                if let Ok(outcome) = ctx.fork_tree.ingest_vote(&v)
+                    && matches!(
+                        outcome,
+                        ForkVoteOutcome::Accepted {
+                            quorum_newly_met: true,
+                            ..
+                        } | ForkVoteOutcome::Accepted {
+                            strong_newly_met: true,
+                            ..
+                        }
+                    )
+                {
+                    record_vote_telemetry(&ctx.telemetry, &outcome);
+                }
+                emitted_votes.push(finality_vote_to_wire(&v));
+            }
         }
     }
 
@@ -2865,6 +2923,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
         BranchInsertOutcome::SwitchRequired {
             pop_count,
             apply_branch,
+            common_ancestor_id,
             ..
         } => {
             // Pre-flight check BEFORE mutating `ctx.ctrl` so a missing raw block or irreversible
@@ -2878,8 +2937,14 @@ fn apply_block_in_writer<B: FinalizedBackend>(
             }
             let old_head_id = ctx.ctrl.head().block_id;
             let pre_switch_lib = ctx.ctrl.head().last_irreversible_block_num;
+            let common_ancestor_slot = ctx
+                .fork_tree
+                .header_state(&common_ancestor_id)
+                .map(SavannaBlockHeaderState::timestamp);
             let mut saved_old_branch: Vec<Vec<u8>> = Vec::with_capacity(pop_count);
             let mut saved_old_ids: Vec<Checksum256> = Vec::with_capacity(pop_count);
+            let mut saved_old_meta: Vec<(Checksum256, String, BlockSlot)> =
+                Vec::with_capacity(pop_count);
             {
                 let mut cur_id = old_head_id;
                 for _ in 0..pop_count {
@@ -2892,6 +2957,11 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                         anyhow!("decode canonical block {cur_id} for rollback: {e}")
                     })?;
                     saved_old_ids.push(cur_id);
+                    saved_old_meta.push((
+                        cur_id,
+                        parsed_old.signed_header.header.producer.to_string(),
+                        parsed_old.signed_header.header.timestamp,
+                    ));
                     cur_id = parsed_old.signed_header.header.previous;
                     saved_old_branch.push(raw);
                 }
@@ -2991,6 +3061,8 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                     if removed_any {
                         let _ = ctx.fork_db.persist();
                     }
+                    ctx.telemetry
+                        .record_fork_switch_rollback(&saved_old_meta, common_ancestor_slot);
                     for entry in applied_entries {
                         if let Ok(votes) = record_canonical_block_side_effects(
                             ctx,
@@ -3031,6 +3103,8 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                 let _ = ctx.fork_db.persist();
             }
 
+            ctx.telemetry
+                .record_fork_switch_rollback(&saved_old_meta, common_ancestor_slot);
             let mut last_outcome: Option<BlockApplyOutcome> = None;
             for entry in applied_entries {
                 let outcome = entry.detailed.outcome.clone();
@@ -3082,8 +3156,20 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     }
 
     let head = ctx.ctrl.head();
-    let target_slot =
-        explicit_slot.unwrap_or_else(|| unix_us_to_slot(current_unix_us(), &ctx.timing));
+    let target_slot = match explicit_slot {
+        Some(slot) => slot,
+        None => {
+            let Some(slot) = next_production_slot(
+                current_unix_us(),
+                head.slot,
+                &ctx.timing,
+                &ctx.runtime_options,
+            ) else {
+                return Ok(None);
+            };
+            slot
+        }
+    };
     if target_slot <= head.slot {
         return Ok(None);
     }

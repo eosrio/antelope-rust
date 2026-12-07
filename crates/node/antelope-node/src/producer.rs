@@ -79,6 +79,11 @@ pub struct ProducerNodeConfig {
     /// Set to `false` in deterministic tests that step slots explicitly via
     /// [`crate::node_runtime::NodeRuntimeHandle::produce_block_for_slot`].
     pub enable_production_loop: bool,
+    /// When `true` (used by live `antelope-node run`), skip casting local BLS12-381 finalizer
+    /// votes on historical blocks older than 15 s behind wall clock (e.g. during catch-up P2P
+    /// sync after restart) while still fast-forwarding `safety.dat` via `maybe_update_fsi_from_qc`.
+    /// Default `false` so deterministic synthetic-timestamp tests vote on every block.
+    pub vote_only_when_live: bool,
     /// Maximum pending transactions retained in [`PendingTrxPool`].
     pub max_mempool_trxs: usize,
     /// Maximum total bytes retained in [`PendingTrxPool`].
@@ -104,6 +109,7 @@ impl fmt::Debug for ProducerNodeConfig {
             .field("enable_producer_api", &self.enable_producer_api)
             .field("start_paused", &self.start_paused)
             .field("enable_production_loop", &self.enable_production_loop)
+            .field("vote_only_when_live", &self.vote_only_when_live)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("max_mempool_bytes", &self.max_mempool_bytes)
             .field("runtime_options", &self.runtime_options)
@@ -122,6 +128,7 @@ impl Default for ProducerNodeConfig {
             enable_producer_api: false,
             start_paused: false,
             enable_production_loop: true,
+            vote_only_when_live: false,
             max_mempool_trxs: DEFAULT_MAX_MEMPOOL_TRXS,
             max_mempool_bytes: DEFAULT_MAX_MEMPOOL_BYTES,
             runtime_options: ProducerRuntimeOptions::default(),
@@ -1345,6 +1352,63 @@ pub const fn is_last_block_of_round(slot: BlockSlot, timing: &TimingSpec) -> boo
         .is_multiple_of(timing.blocks_per_round)
 }
 
+/// Maximum negative lead-time allowed before a block's slot timestamp (`-450 ms`), staying
+/// safely inside Spring's `500 ms` future-block acceptance window (`maximum_future_block_time`).
+pub const MAX_EARLY_PRODUCE_OFFSET_US: i32 = -450_000;
+
+/// Computes the next wall-clock [`BlockSlot`] ready to produce given current Unix time `now_us`,
+/// current head slot `head_slot`, chain `timing`, and Spring-compatible
+/// `produce_time_offset_us` / `last_block_time_offset_us`.
+///
+/// Sign convention matches Spring `producer_plugin`: negative offsets lead the slot boundary
+/// (produce early so block #30 reaches the next scheduled BP before its first slot on fast
+/// 200 ms chains); positive offsets delay production past the slot boundary.
+///
+/// Lead-time is applied strictly when advancing directly from `head_slot` to `head_slot + 1`
+/// (within an active round or immediately after receiving the prior producer's final block),
+/// preventing premature production of round block #1 before an online predecessor finishes.
+#[must_use]
+pub fn next_production_slot(
+    now_us: i64,
+    head_slot: BlockSlot,
+    timing: &TimingSpec,
+    opts: &ProducerRuntimeOptions,
+) -> Option<BlockSlot> {
+    let wall_slot = unix_us_to_slot(now_us, timing);
+    let offset_for = |slot: BlockSlot| -> i64 {
+        let raw = if is_last_block_of_round(slot, timing) {
+            opts.last_block_time_offset_us
+        } else {
+            opts.produce_time_offset_us
+        };
+        i64::from(raw.max(MAX_EARLY_PRODUCE_OFFSET_US))
+    };
+
+    if wall_slot > head_slot {
+        let slot_ts = timing.slot_to_timestamp_us(wall_slot).ok()?;
+        let off = offset_for(wall_slot);
+        if off > 0 && now_us < slot_ts.saturating_add(off) {
+            return None;
+        }
+        return Some(wall_slot);
+    }
+
+    let next_slot = BlockSlot::new(head_slot.as_u32().saturating_add(1));
+    if next_slot <= head_slot {
+        return None;
+    }
+    let off = offset_for(next_slot);
+    if off >= 0 {
+        return None;
+    }
+    let next_ts = timing.slot_to_timestamp_us(next_slot).ok()?;
+    if now_us >= next_ts.saturating_add(off) {
+        Some(next_slot)
+    } else {
+        None
+    }
+}
+
 /// Resolves the scheduled producer account name at `slot` for a block extending `head`.
 pub fn scheduled_producer_at(
     head: &SavannaBlockHeaderState,
@@ -1797,5 +1861,84 @@ mod tests {
             BranchInsertOutcome::SwitchRequired { .. }
         ));
         assert!(tree.contains(&hs101b.block_id()));
+    }
+
+    #[test]
+    fn next_production_slot_honors_produce_and_last_block_offsets_safely() {
+        let timing = TimingSpec {
+            block_interval_ms: 200,
+            epoch_ms: 946_684_800_000,
+            blocks_per_round: 30,
+        };
+        let s0 = BlockSlot::new(300_000_000); // exact round start (300_000_000 % 30 == 0)
+        let s28 = BlockSlot::new(s0.as_u32() + 28); // 29th block
+        let s29 = BlockSlot::new(s0.as_u32() + 29); // 30th (last) block of round
+        assert!(is_last_block_of_round(s29, &timing));
+        assert!(!is_last_block_of_round(s28, &timing));
+
+        // 1. Default zero offsets wait strictly for wall-clock slot boundary.
+        let default_opts = ProducerRuntimeOptions::default();
+        let t_s29 = timing.slot_to_timestamp_us(s29).unwrap();
+        assert_eq!(
+            next_production_slot(t_s29 - 1, s28, &timing, &default_opts),
+            None
+        );
+        assert_eq!(
+            next_production_slot(t_s29, s28, &timing, &default_opts),
+            Some(s29)
+        );
+
+        // 2. Negative produce & last-block offsets lead blocks #2..#29 and #30 cleanly.
+        let lead_opts = ProducerRuntimeOptions {
+            produce_time_offset_us: -150_000,
+            last_block_time_offset_us: -250_000,
+            ..ProducerRuntimeOptions::default()
+        };
+        let t_s1 = timing
+            .slot_to_timestamp_us(BlockSlot::new(s0.as_u32() + 1))
+            .unwrap();
+        assert_eq!(
+            next_production_slot(t_s1 - 151_000, s0, &timing, &lead_opts),
+            None
+        );
+        assert_eq!(
+            next_production_slot(t_s1 - 150_000, s0, &timing, &lead_opts),
+            Some(BlockSlot::new(s0.as_u32() + 1))
+        );
+        // 30th block leads by -250ms (even while wall_slot is still at s28 - 1).
+        assert_eq!(
+            next_production_slot(t_s29 - 251_000, s28, &timing, &lead_opts),
+            None
+        );
+        assert_eq!(
+            next_production_slot(t_s29 - 250_000, s28, &timing, &lead_opts),
+            Some(s29)
+        );
+
+        // 3. Coming out of an offline gap (`head_slot << s0`), block #1 NEVER fires before `T(s0)`.
+        let gap_head = BlockSlot::new(s0.as_u32() - 91);
+        let t_s0 = timing.slot_to_timestamp_us(s0).unwrap();
+        assert_eq!(
+            next_production_slot(t_s0 - 50_000, gap_head, &timing, &lead_opts),
+            Some(BlockSlot::new(s0.as_u32() - 1)) // still prior BP's slot, NOT s0!
+        );
+        assert_eq!(
+            next_production_slot(t_s0, gap_head, &timing, &lead_opts),
+            Some(s0)
+        );
+
+        // 4. Extreme negative offsets clamp safely at `-450_000` us (inside Spring's 500ms leeway).
+        let extreme_opts = ProducerRuntimeOptions {
+            last_block_time_offset_us: -900_000,
+            ..ProducerRuntimeOptions::default()
+        };
+        assert_eq!(
+            next_production_slot(t_s29 - 451_000, s28, &timing, &extreme_opts),
+            None
+        );
+        assert_eq!(
+            next_production_slot(t_s29 - 450_000, s28, &timing, &extreme_opts),
+            Some(s29)
+        );
     }
 }

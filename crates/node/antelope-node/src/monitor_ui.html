@@ -1137,24 +1137,7 @@
 
     let maxVal = 1;
     for (const pt of points) {
-      // Highlight zero-block buckets caused by offline/missing producers
-    if (hasMissedGaps) {
-      const slotW = Math.max(2, cw / Math.max(points.length, 1));
-      for (let i = 0; i < points.length; i++) {
-        const pt = points[i];
-        if (pt.blocks_per_sec === 0 && pt.missed_producer) {
-          const x = stacked
-            ? pad.l + (i / Math.max(points.length, 1)) * cw
-            : pad.l + (points.length === 1 ? cw / 2 : (i / (points.length - 1)) * cw) - slotW / 2;
-          ctx.fillStyle = "rgba(239, 68, 68, 0.12)";
-          ctx.fillRect(Math.max(pad.l, x), pad.t, Math.min(slotW, pad.l + cw - x), ch);
-          ctx.fillStyle = "rgba(239, 68, 68, 0.85)";
-          ctx.fillRect(Math.max(pad.l, x), pad.t + ch - 3, Math.min(slotW, pad.l + cw - x), 3);
-        }
-      }
-    }
-
-    if (stacked) {
+      if (stacked) {
         let sum = 0;
         for (const s of series) sum += (pt[s.key] || 0);
         if (sum > maxVal) maxVal = sum;
@@ -1570,6 +1553,7 @@
       ["Inbound P2P Listener", s.endpoints.p2p || "disabled"],
       ["Monitor Listener", s.endpoints.monitor || "active"],
       ["Producers Configured", s.producer_names.length ? s.producer_names.join(", ") : "validating only (0)"],
+      ["Savanna Finalizer Keys", s.finalizer_keys_count > 0 ? `${fmtInt(s.finalizer_keys_count)} active (SB-04 safety.dat)` : "disabled (0)"],
       ["Locally Produced Blocks", fmtInt(s.total_blocks_produced)],
     ];
     $("storage-kv").innerHTML = kv
@@ -1602,9 +1586,14 @@
     const lagEl = $("kpi-lag-badge");
     lagEl.textContent = `lag ${s.finality_lag}`;
     lagEl.className = "mono " + (s.finality_lag <= 6 ? "text-ok" : (s.finality_lag <= 30 ? "text-warn" : "text-err"));
-    const votesSuffix = s.savanna_votes && s.savanna_votes.qcs_formed > 0
-      ? ` · agg ${fmtInt(s.savanna_votes.qcs_formed)}`
-      : "";
+    const votesParts = [];
+    if (s.savanna_votes && s.savanna_votes.emitted > 0) {
+      votesParts.push(`voted ${fmtInt(s.savanna_votes.emitted)}`);
+    }
+    if (s.savanna_votes && s.savanna_votes.qcs_formed > 0) {
+      votesParts.push(`agg ${fmtInt(s.savanna_votes.qcs_formed)}`);
+    }
+    const votesSuffix = votesParts.length ? ` · ${votesParts.join(" · ")}` : "";
     $("kpi-qc-summary").textContent = `strong ${fmtInt(s.total_strong_qcs)} · gen ${s.finalizer_policy_gen}${votesSuffix}`;
 
     $("kpi-interval").textContent = `${s.block_interval_ms}ms target`;

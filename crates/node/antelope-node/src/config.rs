@@ -215,6 +215,12 @@ pub struct ProducerConfigSection {
     pub max_mempool_trxs: Option<usize>,
     /// Percentage (`1..=100`) of block interval spent packing transactions.
     pub cpu_effort_percent: Option<u32>,
+    /// Block production finish offset in microseconds (negative values lead the slot boundary,
+    /// matching Spring `produce-time-offset-us`; clamped to `>= -450_000`).
+    pub produce_time_offset_us: Option<i32>,
+    /// Last block of round finish offset in microseconds (negative values lead the final handoff
+    /// block so the next BP receives block #30 before its first slot; clamped to `>= -450_000`).
+    pub last_block_time_offset_us: Option<i32>,
 }
 
 impl fmt::Debug for ProducerConfigSection {
@@ -234,6 +240,8 @@ impl fmt::Debug for ProducerConfigSection {
             .field("start_paused", &self.start_paused)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("cpu_effort_percent", &self.cpu_effort_percent)
+            .field("produce_time_offset_us", &self.produce_time_offset_us)
+            .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .finish()
     }
 }
@@ -330,6 +338,8 @@ pub struct RunCliOverrides {
     pub start_paused: Option<bool>,
     pub max_mempool_trxs: Option<usize>,
     pub cpu_effort_percent: Option<u32>,
+    pub produce_time_offset_us: Option<i32>,
+    pub last_block_time_offset_us: Option<i32>,
 }
 
 impl fmt::Debug for RunCliOverrides {
@@ -357,6 +367,8 @@ impl fmt::Debug for RunCliOverrides {
             .field("start_paused", &self.start_paused)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("cpu_effort_percent", &self.cpu_effort_percent)
+            .field("produce_time_offset_us", &self.produce_time_offset_us)
+            .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .finish()
     }
 }
@@ -398,6 +410,8 @@ pub struct ResolvedRunOptions {
     pub start_paused: bool,
     pub max_mempool_trxs: usize,
     pub cpu_effort_percent: u32,
+    pub produce_time_offset_us: i32,
+    pub last_block_time_offset_us: i32,
 }
 
 impl fmt::Debug for ResolvedRunOptions {
@@ -438,6 +452,8 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("start_paused", &self.start_paused)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("cpu_effort_percent", &self.cpu_effort_percent)
+            .field("produce_time_offset_us", &self.produce_time_offset_us)
+            .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .finish()
     }
 }
@@ -504,6 +520,25 @@ pub fn resolve_run_options(
     anyhow::ensure!(
         (1..=100).contains(&cpu_effort_percent),
         "cpu_effort_percent must be in 1..=100"
+    );
+
+    let produce_time_offset_us = cli
+        .produce_time_offset_us
+        .or(cfg.producer.produce_time_offset_us)
+        .unwrap_or(0);
+    let last_block_time_offset_us = cli
+        .last_block_time_offset_us
+        .or(cfg.producer.last_block_time_offset_us)
+        .unwrap_or(0);
+    anyhow::ensure!(
+        produce_time_offset_us >= crate::producer::MAX_EARLY_PRODUCE_OFFSET_US,
+        "produce_time_offset_us ({produce_time_offset_us}) must be >= {}",
+        crate::producer::MAX_EARLY_PRODUCE_OFFSET_US
+    );
+    anyhow::ensure!(
+        last_block_time_offset_us >= crate::producer::MAX_EARLY_PRODUCE_OFFSET_US,
+        "last_block_time_offset_us ({last_block_time_offset_us}) must be >= {}",
+        crate::producer::MAX_EARLY_PRODUCE_OFFSET_US
     );
 
     Ok(ResolvedRunOptions {
@@ -581,6 +616,8 @@ pub fn resolve_run_options(
             .or(cfg.producer.max_mempool_trxs)
             .unwrap_or(DEFAULT_MAX_MEMPOOL_TRXS),
         cpu_effort_percent,
+        produce_time_offset_us,
+        last_block_time_offset_us,
     })
 }
 
@@ -659,6 +696,8 @@ allow_non_durable_safety_store = true
 start_paused = true
 max_mempool_trxs = 1024
 cpu_effort_percent = 65
+produce_time_offset_us = -120000
+last_block_time_offset_us = -220000
 "#;
 
         let cfg = NodeConfigFile::from_toml_str(toml_text).expect("valid full TOML config");
@@ -717,6 +756,8 @@ cpu_effort_percent = 65
         assert!(resolved.start_paused);
         assert_eq!(resolved.max_mempool_trxs, 1024);
         assert_eq!(resolved.cpu_effort_percent, 65);
+        assert_eq!(resolved.produce_time_offset_us, -120_000);
+        assert_eq!(resolved.last_block_time_offset_us, -220_000);
 
         let dbg_resolved = format!("{resolved:?}");
         assert!(
