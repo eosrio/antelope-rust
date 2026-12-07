@@ -115,7 +115,7 @@ impl From<ReplayBackendArg> for ConfigBackend {
     }
 }
 
-/// CLI selector for WASM execution tier in `antelope-node replay`.
+/// CLI selector for WASM execution tier in `antelope-node` (`run`, `replay`, `shadow`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ReplayEngineArg {
     /// Reference pure-Rust `wasmi 2.0.5` MVP interpreter (default).
@@ -124,6 +124,8 @@ pub enum ReplayEngineArg {
     Winch,
     /// Out-of-process Wasmtime `51.0` Cranelift optimizing compiler with automatic Winch fallback.
     Cranelift,
+    /// Live Winch baseline with non-blocking background OOP Cranelift promotion & `.aclr` disk cache.
+    Tiered,
     /// Dual-engine lockstep verification (`wasmi == Winch`, hard-fails on any divergence).
     Lockstep,
 }
@@ -134,6 +136,7 @@ impl From<ReplayEngineArg> for ExecutionTier {
             ReplayEngineArg::Wasmi => Self::Wasmi,
             ReplayEngineArg::Winch => Self::Winch,
             ReplayEngineArg::Cranelift => Self::Cranelift,
+            ReplayEngineArg::Tiered => Self::Tiered,
             ReplayEngineArg::Lockstep => Self::Lockstep,
         }
     }
@@ -145,6 +148,7 @@ impl From<ReplayEngineArg> for ConfigEngine {
             ReplayEngineArg::Wasmi => Self::Wasmi,
             ReplayEngineArg::Winch => Self::Winch,
             ReplayEngineArg::Cranelift => Self::Cranelift,
+            ReplayEngineArg::Tiered => Self::Tiered,
             ReplayEngineArg::Lockstep => Self::Lockstep,
         }
     }
@@ -185,7 +189,7 @@ pub struct ReplayArgs {
     #[arg(long, value_name = "DIR")]
     pub mdbx_path: Option<PathBuf>,
 
-    /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, or `lockstep`).
+    /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, `tiered`, or `lockstep`).
     #[arg(long, value_enum, default_value_t = ReplayEngineArg::Wasmi)]
     pub engine: ReplayEngineArg,
 
@@ -302,7 +306,7 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "DIR")]
     pub mdbx_path: Option<PathBuf>,
 
-    /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, or `lockstep`; default: `winch`).
+    /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, `tiered`, or `lockstep`; default: `winch`).
     #[arg(long, value_enum)]
     pub engine: Option<ReplayEngineArg>,
 
@@ -528,7 +532,7 @@ pub struct ShadowArgs {
     #[arg(long, value_name = "DIR")]
     pub mdbx_path: Option<PathBuf>,
 
-    /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, or `lockstep`).
+    /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, `tiered`, or `lockstep`).
     #[arg(long, value_enum, default_value_t = ReplayEngineArg::Wasmi)]
     pub engine: ReplayEngineArg,
 
@@ -1427,6 +1431,7 @@ mod tests {
             ("wasmi", ReplayEngineArg::Wasmi),
             ("winch", ReplayEngineArg::Winch),
             ("cranelift", ReplayEngineArg::Cranelift),
+            ("tiered", ReplayEngineArg::Tiered),
             ("lockstep", ReplayEngineArg::Lockstep),
         ] {
             let cli = Cli::try_parse_from([
@@ -1613,6 +1618,48 @@ mod tests {
                 );
                 assert_eq!(args.export_snapshot, Some(PathBuf::from("post.bin")));
                 assert_eq!(args.json_report, Some(PathBuf::from("shadow.json")));
+            }
+            _ => panic!("expected Shadow subcommand"),
+        }
+
+        // Verify `--engine tiered` parses cleanly across `run` and `shadow` as well.
+        let tiered_run = Cli::try_parse_from([
+            "antelope-node",
+            "run",
+            "--spec",
+            "specs/telos-testnet.toml",
+            "--engine",
+            "tiered",
+        ])
+        .expect("valid run --engine tiered");
+        match tiered_run.command {
+            Some(Commands::Run(args)) => {
+                let (_, resolved) = args.resolve().expect("tiered run resolves");
+                assert_eq!(resolved.engine, ConfigEngine::Tiered);
+                assert_eq!(ExecutionTier::from(resolved.engine), ExecutionTier::Tiered);
+            }
+            _ => panic!("expected Run subcommand"),
+        }
+
+        let tiered_shadow = Cli::try_parse_from([
+            "antelope-node",
+            "shadow",
+            "--spec",
+            "specs/telos-testnet.toml",
+            "--snapshot",
+            "snap.bin.zst",
+            "--engine",
+            "tiered",
+            "--p2p-peer",
+            "peer.example.org:9876",
+            "--reference-rpc",
+            "https://rpc.example.org",
+        ])
+        .expect("valid shadow --engine tiered");
+        match tiered_shadow.command {
+            Some(Commands::Shadow(args)) => {
+                assert_eq!(args.engine, ReplayEngineArg::Tiered);
+                assert_eq!(ExecutionTier::from(args.engine), ExecutionTier::Tiered);
             }
             _ => panic!("expected Shadow subcommand"),
         }

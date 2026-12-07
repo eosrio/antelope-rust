@@ -73,6 +73,8 @@ pub enum ConfigEngine {
     Winch,
     /// Out-of-process Wasmtime Cranelift optimizing compiler with automatic Winch fallback.
     Cranelift,
+    /// Live Winch baseline with non-blocking background OOP Cranelift promotion & `.aclr` disk cache.
+    Tiered,
     /// Dual-engine lockstep verification (`wasmi == Winch`).
     Lockstep,
 }
@@ -83,6 +85,7 @@ impl From<ConfigEngine> for ExecutionTier {
             ConfigEngine::Wasmi => Self::Wasmi,
             ConfigEngine::Winch => Self::Winch,
             ConfigEngine::Cranelift => Self::Cranelift,
+            ConfigEngine::Tiered => Self::Tiered,
             ConfigEngine::Lockstep => Self::Lockstep,
         }
     }
@@ -94,6 +97,7 @@ impl fmt::Display for ConfigEngine {
             Self::Wasmi => f.write_str("wasmi"),
             Self::Winch => f.write_str("winch"),
             Self::Cranelift => f.write_str("cranelift"),
+            Self::Tiered => f.write_str("tiered"),
             Self::Lockstep => f.write_str("lockstep"),
         }
     }
@@ -127,7 +131,7 @@ pub struct NodeConfigSection {
     pub redb_path: Option<PathBuf>,
     /// Optional explicit path to `libmdbx` directory (defaults to `<data_dir>/state-mdbx`).
     pub mdbx_path: Option<PathBuf>,
-    /// WASM contract execution engine (`"wasmi"`, `"winch"`, `"cranelift"`, or `"lockstep"`).
+    /// WASM contract execution engine (`"wasmi"`, `"winch"`, `"cranelift"`, `"tiered"`, or `"lockstep"`).
     pub engine: Option<ConfigEngine>,
     /// Per-socket I/O timeout in seconds (default: 15).
     pub timeout_secs: Option<u64>,
@@ -872,5 +876,47 @@ signature_providers = ["PUB_K1_x=KEY:SUPER_SECRET_NEVER_ECHO"]
         )
         .expect_err("reset-from-snapshot without snapshot must fail");
         assert!(format!("{reset_no_snap:#}").contains("--reset-from-snapshot"));
+    }
+
+    #[test]
+    fn parses_tiered_engine_in_toml_and_cli_override() {
+        let toml_text = r#"
+[chain]
+spec = "specs/alcor-testnet.toml"
+
+[node]
+engine = "tiered"
+"#;
+        let cfg = NodeConfigFile::from_toml_str(toml_text).expect("valid tiered TOML config");
+        let resolved =
+            resolve_run_options(Some(cfg), RunCliOverrides::default()).expect("resolves cleanly");
+        assert_eq!(resolved.engine, ConfigEngine::Tiered);
+        assert_eq!(resolved.engine.to_string(), "tiered");
+        assert_eq!(ExecutionTier::from(resolved.engine), ExecutionTier::Tiered);
+
+        // CLI override to `tiered` supersedes config file `wasmi`.
+        let wasmi_cfg = NodeConfigFile::from_toml_str(
+            r#"
+[chain]
+spec = "specs/alcor-testnet.toml"
+
+[node]
+engine = "wasmi"
+"#,
+        )
+        .expect("valid wasmi TOML config");
+        let overridden = resolve_run_options(
+            Some(wasmi_cfg),
+            RunCliOverrides {
+                engine: Some(ConfigEngine::Tiered),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("CLI override to tiered resolves cleanly");
+        assert_eq!(overridden.engine, ConfigEngine::Tiered);
+        assert_eq!(
+            ExecutionTier::from(overridden.engine),
+            ExecutionTier::Tiered
+        );
     }
 }

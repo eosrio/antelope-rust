@@ -6,12 +6,14 @@
 //! - Layer 4: `antelope-finality` (`SavannaBlockHeaderState` + BLS12-381 QC) + `antelope-chain`
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use antelope_crypto::BlockSigner;
 use antelope_finality::{
     FinalizerPolicy, LIGHT_HEADER_PROTOCOL_VERSION_MAJOR, LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
-    NextHeaderBuildInput, QcClaim, SavannaBlockHeaderState, SavannaBootstrapState, verify_qc,
+    NextHeaderBuildInput, QcClaim, SavannaBlockHeaderState, SavannaBootstrapState, VerifiedQcProof,
+    verify_qc_with_proof,
 };
 use antelope_host::HostRuntime;
 use antelope_primitives::{
@@ -148,6 +150,8 @@ pub enum ExecutionTier {
     Winch,
     /// Out-of-process Cranelift optimizing compiler with automatic Winch fallback.
     Cranelift,
+    /// Live Winch baseline with non-blocking background OOP Cranelift promotion & `.aclr` disk cache.
+    Tiered,
     /// Dual-engine differential lockstep (`wasmi` primary == `Wasmtime Winch` secondary).
     Lockstep,
 }
@@ -160,6 +164,7 @@ impl ExecutionTier {
             Self::Wasmi => "wasmi",
             Self::Winch => "winch",
             Self::Cranelift => "cranelift",
+            Self::Tiered => "tiered",
             Self::Lockstep => "lockstep",
         }
     }
@@ -179,9 +184,10 @@ impl core::str::FromStr for ExecutionTier {
             "wasmi" => Ok(Self::Wasmi),
             "winch" => Ok(Self::Winch),
             "cranelift" => Ok(Self::Cranelift),
+            "tiered" => Ok(Self::Tiered),
             "lockstep" => Ok(Self::Lockstep),
             other => Err(ChainError::Spec(format!(
-                "unknown execution tier '{other}' (expected one of: wasmi, winch, cranelift, lockstep)"
+                "unknown execution tier '{other}' (expected one of: wasmi, winch, cranelift, tiered, lockstep)"
             ))),
         }
     }
@@ -207,7 +213,11 @@ enum EngineBackend {
 }
 
 impl EngineBackend {
-    fn build(tier: ExecutionTier, wasm_cfg: &WasmConfig) -> Result<Self, ChainError> {
+    fn build(
+        tier: ExecutionTier,
+        wasm_cfg: &WasmConfig,
+        cranelift_cache_dir: Option<&Path>,
+    ) -> Result<Self, ChainError> {
         match tier {
             ExecutionTier::Wasmi => {
                 let wasmi_cfg = WasmiEngineConfig {
@@ -236,11 +246,27 @@ impl EngineBackend {
                 })
             }
             ExecutionTier::Cranelift => {
-                let engine = WasmtimeEngine::cranelift(wasm_cfg).map_err(|e| {
+                let mut engine = WasmtimeEngine::cranelift(wasm_cfg).map_err(|e| {
                     ChainError::Spec(format!(
                         "failed initializing Wasmtime OOP Cranelift engine: {e}"
                     ))
                 })?;
+                if let Some(dir) = cranelift_cache_dir {
+                    engine = engine.with_cache_dir(dir.to_path_buf());
+                }
+                Ok(Self::Wasmtime {
+                    frontend: WasmFrontend::for_in_module_softfloat(),
+                    engine,
+                    modules: HashMap::new(),
+                })
+            }
+            ExecutionTier::Tiered => {
+                let mut engine = WasmtimeEngine::tiered(wasm_cfg).map_err(|e| {
+                    ChainError::Spec(format!("failed initializing Wasmtime Tiered engine: {e}"))
+                })?;
+                if let Some(dir) = cranelift_cache_dir {
+                    engine = engine.with_cache_dir(dir.to_path_buf());
+                }
                 Ok(Self::Wasmtime {
                     frontend: WasmFrontend::for_in_module_softfloat(),
                     engine,
@@ -265,6 +291,7 @@ impl EngineBackend {
 struct PreparedCache {
     tier: ExecutionTier,
     active_wasm_cfg: WasmConfig,
+    cranelift_cache_dir: Option<PathBuf>,
     backend: EngineBackend,
     hits: u64,
     misses: u64,
@@ -274,11 +301,16 @@ struct PreparedCache {
 }
 
 impl PreparedCache {
-    fn new(tier: ExecutionTier, wasm_cfg: &WasmConfig) -> Result<Self, ChainError> {
-        let backend = EngineBackend::build(tier, wasm_cfg)?;
+    fn new(
+        tier: ExecutionTier,
+        wasm_cfg: &WasmConfig,
+        cranelift_cache_dir: Option<PathBuf>,
+    ) -> Result<Self, ChainError> {
+        let backend = EngineBackend::build(tier, wasm_cfg, cranelift_cache_dir.as_deref())?;
         Ok(Self {
             tier,
             active_wasm_cfg: *wasm_cfg,
+            cranelift_cache_dir,
             backend,
             hits: 0,
             misses: 0,
@@ -286,6 +318,18 @@ impl PreparedCache {
             exec_calls: 0,
             exec_us_total: 0,
         })
+    }
+
+    fn set_cranelift_cache_dir(&mut self, dir: PathBuf) -> Result<(), ChainError> {
+        if self.cranelift_cache_dir.as_deref() == Some(dir.as_path()) {
+            return Ok(());
+        }
+        if matches!(self.tier, ExecutionTier::Cranelift | ExecutionTier::Tiered) {
+            self.backend =
+                EngineBackend::build(self.tier, &self.active_wasm_cfg, Some(dir.as_path()))?;
+        }
+        self.cranelift_cache_dir = Some(dir);
+        Ok(())
     }
 
     fn stats(&self) -> WasmCacheStats {
@@ -308,7 +352,8 @@ impl PreparedCache {
         if *wasm_cfg != self.active_wasm_cfg {
             // Dynamically resize Wasmtime/wasmi stack limits (e.g. Vaulta max_call_depth = 1,024 ->
             // >= 12 MiB native & async stack) and invalidate cached modules compiled under old params.
-            self.backend = EngineBackend::build(self.tier, wasm_cfg)?;
+            self.backend =
+                EngineBackend::build(self.tier, wasm_cfg, self.cranelift_cache_dir.as_deref())?;
             self.active_wasm_cfg = *wasm_cfg;
         }
         Ok(())
@@ -542,6 +587,11 @@ pub struct ProduceBlockRequest {
     /// Best ancestor QC from the fork tree (`controller.cpp:673-699`), if any.
     /// Embedded in `QuorumCertificateExtension` only when `header_state.is_qc_claim_needed(...)`.
     pub qc: Option<Qc>,
+    /// Optional cryptographically-bound [`VerifiedQcProof`] accompanying `qc`.
+    /// When `Some` and matching all 5 bound consensus inputs, skips redundant BLS12-381
+    /// aggregate pairing verification while still enforcing `verify_qc_basic`; falls back
+    /// fail-closed to full BLS verification on any mismatch.
+    pub qc_proof: Option<VerifiedQcProof>,
     /// Candidate signed [`PackedTransaction`]s from the mempool to attempt in order.
     pub candidate_transactions: Vec<PackedTransaction>,
     /// Optional operator-scheduled protocol feature activations beyond mandatory preactivated
@@ -638,11 +688,23 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
     /// Bootstraps a [`SavannaChainController`] directly from a [`ChainState`] loaded from a
     /// Spring v8 portable Savanna snapshot using the requested [`ExecutionTier`]
-    /// (`Wasmi`, `Winch`, `Cranelift`, or `Lockstep`).
+    /// (`Wasmi`, `Winch`, `Cranelift`, `Tiered`, or `Lockstep`).
     pub fn from_chain_state_with_tier(
+        spec: ChainSpec,
+        state: ChainState<B>,
+        tier: ExecutionTier,
+    ) -> Result<Self, ChainError> {
+        Self::from_chain_state_with_tier_and_cache_dir(spec, state, tier, None)
+    }
+
+    /// Bootstraps a [`SavannaChainController`] directly from a [`ChainState`] loaded from a
+    /// Spring v8 portable Savanna snapshot using the requested [`ExecutionTier`] and optional
+    /// on-disk `.aclr` OOP Cranelift cache directory (used by `Tiered` and `Cranelift`).
+    pub fn from_chain_state_with_tier_and_cache_dir(
         spec: ChainSpec,
         mut state: ChainState<B>,
         tier: ExecutionTier,
+        cranelift_cache_dir: Option<PathBuf>,
     ) -> Result<Self, ChainError> {
         spec.validate()?;
 
@@ -707,7 +769,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             features.enable_custom_feature(custom.clone());
         }
 
-        let wasm_cache = PreparedCache::new(tier, &wasm_cfg)?;
+        let wasm_cache = PreparedCache::new(tier, &wasm_cfg, cranelift_cache_dir)?;
 
         Ok(Self {
             spec,
@@ -769,6 +831,20 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     #[must_use]
     pub const fn execution_tier(&self) -> ExecutionTier {
         self.wasm_cache.tier
+    }
+
+    /// Configures an on-disk directory for verified `.aclr` OOP Cranelift artifacts
+    /// (used by [`ExecutionTier::Tiered`] and [`ExecutionTier::Cranelift`]).
+    ///
+    /// Preserved automatically across dynamic `setwasmparams` engine rebuilds.
+    pub fn set_cranelift_cache_dir(&mut self, dir: PathBuf) -> Result<(), ChainError> {
+        self.wasm_cache.set_cranelift_cache_dir(dir)
+    }
+
+    /// Returns the configured on-disk `.aclr` Cranelift cache directory, if any.
+    #[must_use]
+    pub fn cranelift_cache_dir(&self) -> Option<&Path> {
+        self.wasm_cache.cranelift_cache_dir.as_deref()
     }
 
     /// Enables or disables contract console output capture (`prints*`).
@@ -1182,7 +1258,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         &mut self,
         raw_signed_block: &[u8],
     ) -> Result<DetailedBlockOutcome, ChainError> {
-        self.apply_block_with_sink(raw_signed_block, None)
+        self.apply_block_with_sink_and_verified_qc(raw_signed_block, None, None)
+    }
+
+    /// Validates and applies one raw `fc::raw`-encoded `signed_block` through the full
+    /// 5-layer Antelope consensus pipeline, optionally reusing a cryptographically-bound
+    /// [`VerifiedQcProof`] to avoid redundant BLS12-381 pairing verification when all 5 bound
+    /// consensus inputs match (falling back fail-closed on any mismatch).
+    pub fn apply_block_detailed_with_verified_qc(
+        &mut self,
+        raw_signed_block: &[u8],
+        qc_proof: Option<&VerifiedQcProof>,
+    ) -> Result<DetailedBlockOutcome, ChainError> {
+        self.apply_block_with_sink_and_verified_qc(raw_signed_block, None, qc_proof)
     }
 
     /// Validates and applies one raw `fc::raw`-encoded `signed_block` through the full
@@ -1192,6 +1280,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         &mut self,
         raw_signed_block: &[u8],
         sink: Option<&mut dyn DeltaSink>,
+    ) -> Result<DetailedBlockOutcome, ChainError> {
+        self.apply_block_with_sink_and_verified_qc(raw_signed_block, sink, None)
+    }
+
+    /// Validates and applies one raw `fc::raw`-encoded `signed_block` through the full
+    /// 5-layer Antelope consensus pipeline, combining optional [`DeltaSink`] streaming with an
+    /// optional cryptographically-bound [`VerifiedQcProof`] fast path (fail-closed on any
+    /// mismatch; `verify_qc_basic` always executes synchronously).
+    pub fn apply_block_with_sink_and_verified_qc(
+        &mut self,
+        raw_signed_block: &[u8],
+        sink: Option<&mut dyn DeltaSink>,
+        qc_proof: Option<&VerifiedQcProof>,
     ) -> Result<DetailedBlockOutcome, ChainError> {
         let block_t0 = Instant::now();
         let wasm_before = self.wasm_cache.stats();
@@ -1235,10 +1336,11 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let features_ref = &self.features;
         let applied = self
             .header_state
-            .apply_block_header_with_feature_validator(
+            .apply_block_header_with_feature_validator_and_verified_qc(
                 &block.signed_header,
                 &block.block_extensions,
                 &self.spec.timing,
+                qc_proof,
                 |parent_slot, cur_activated, new_features| {
                     let parent_time_us = timing
                         .slot_to_timestamp_us(parent_slot)
@@ -1841,7 +1943,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 let claim = QcClaim::from(qc.to_qc_claim());
                 if self.header_state.is_qc_claim_needed(claim) {
                     let policies = self.header_state.get_finalizer_policies(qc.block_num)?;
-                    verify_qc(&qc, &policies)?;
+                    verify_qc_with_proof(&qc, &policies, req.qc_proof.as_ref())?;
                     (claim, Some(qc))
                 } else {
                     (self.header_state.latest_qc_claim(), None)
@@ -3462,6 +3564,8 @@ mod tests {
             ("wasmi", ExecutionTier::Wasmi),
             ("WINCH", ExecutionTier::Winch),
             ("  cranelift ", ExecutionTier::Cranelift),
+            ("tiered", ExecutionTier::Tiered),
+            ("  TIERED ", ExecutionTier::Tiered),
             ("Lockstep", ExecutionTier::Lockstep),
         ] {
             let parsed = ExecutionTier::from_str(input).expect("valid tier");
@@ -3478,23 +3582,35 @@ mod tests {
             max_call_depth: 1_024,
             ..WasmConfig::SPRING_DEFAULT
         };
+        let cache_dir = PathBuf::from("test-cranelift-cache-dir");
 
         for tier in [
             ExecutionTier::Wasmi,
             ExecutionTier::Winch,
             ExecutionTier::Cranelift,
+            ExecutionTier::Tiered,
             ExecutionTier::Lockstep,
         ] {
-            let mut cache = PreparedCache::new(tier, &default_cfg).expect("init default tier");
+            let mut cache = PreparedCache::new(tier, &default_cfg, Some(cache_dir.clone()))
+                .expect("init default tier");
             assert_eq!(cache.tier, tier);
             assert_eq!(cache.active_wasm_cfg, default_cfg);
+            assert_eq!(
+                cache.cranelift_cache_dir.as_deref(),
+                Some(cache_dir.as_path())
+            );
 
             // Dynamic on-chain `setwasmparams` raising `max_call_depth` to Vaulta's 1,024 must
-            // cleanly resize Wasmtime's `max_wasm_stack_bytes` & `async_stack_size_bytes`.
+            // cleanly resize Wasmtime's `max_wasm_stack_bytes` & `async_stack_size_bytes` while
+            // preserving `cranelift_cache_dir`.
             cache
                 .ensure_wasm_config(&vaulta_cfg)
                 .expect("dynamic resize to max_call_depth=1024");
             assert_eq!(cache.active_wasm_cfg, vaulta_cfg);
+            assert_eq!(
+                cache.cranelift_cache_dir.as_deref(),
+                Some(cache_dir.as_path())
+            );
         }
     }
 
@@ -3863,6 +3979,7 @@ mod tests {
                     slot: BlockSlot(101),
                     expected_producer: Some(prod_a),
                     qc: None,
+                    qc_proof: None,
                     candidate_transactions: vec![bad_tx, good_tx],
                     additional_protocol_feature_activations: Vec::new(),
                     max_block_cpu_budget_us: None,
@@ -3911,13 +4028,17 @@ mod tests {
                 })
                 .unwrap();
         }
-        let qc101 = agg101.get_best_qc(101).unwrap().expect("strong qc 101");
+        let (qc101, qc101_proof) = agg101
+            .get_best_qc_with_proof(101)
+            .unwrap()
+            .expect("strong qc 101 with proof");
         let prod102 = producer_ctrl
             .produce_block(
                 ProduceBlockRequest {
                     slot: BlockSlot(102),
                     expected_producer: Some(prod_a),
                     qc: Some(qc101),
+                    qc_proof: Some(qc101_proof.clone()),
                     candidate_transactions: Vec::new(),
                     additional_protocol_feature_activations: Vec::new(),
                     max_block_cpu_budget_us: None,
@@ -3930,8 +4051,8 @@ mod tests {
             .expect("produce block 102 with QC");
         assert!(prod102.detailed.qc_verified);
         let peer102 = peer_ctrl
-            .apply_block_detailed(&prod102.raw_signed_block)
-            .expect("peer apply block 102 with QC");
+            .apply_block_detailed_with_verified_qc(&prod102.raw_signed_block, Some(&qc101_proof))
+            .expect("peer apply block 102 with VerifiedQcProof");
         assert!(peer102.qc_verified);
         assert_eq!(peer102.strong_digest, prod102.detailed.strong_digest);
 

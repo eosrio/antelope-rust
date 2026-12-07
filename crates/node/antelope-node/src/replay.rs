@@ -115,7 +115,7 @@ pub struct ReplayConfig {
     pub redb_path: Option<PathBuf>,
     /// Persistent `libmdbx` directory path (required when `backend == ReplayBackendKind::Mdbx`).
     pub mdbx_path: Option<PathBuf>,
-    /// WASM execution tier (`wasmi`, `winch`, `cranelift`, or `lockstep`).
+    /// WASM execution tier (`wasmi`, `winch`, `cranelift`, `tiered`, or `lockstep`).
     pub engine: ExecutionTier,
     /// Block input source (optional only when zero blocks are requested).
     pub source: Option<ReplaySource>,
@@ -234,7 +234,7 @@ pub struct ReplayReport {
     pub chain_id: String,
     /// Finalized state backend (`"mem"`, `"redb"`, or `"mdbx"`).
     pub backend: String,
-    /// Active WASM execution tier (`"wasmi"`, `"winch"`, `"cranelift"`, or `"lockstep"`).
+    /// Active WASM execution tier (`"wasmi"`, `"winch"`, `"cranelift"`, `"tiered"`, or `"lockstep"`).
     pub engine: String,
     /// Block input transport (`"blocks-file"`, `"p2p"`, `"rpc"`, or `"none"`).
     pub source: String,

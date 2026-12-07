@@ -1,6 +1,6 @@
 //! Single-writer full-node runtime (`antelope-node run`) orchestrating:
 //! - Dedicated single-threaded OS chain writer owning [`SavannaChainController`]
-//!   (`Mem` / `Redb` / `Mdbx`, `Wasmi` / `Winch` / `Cranelift` / `Lockstep`),
+//!   (`Mem` / `Redb` / `Mdbx`, `Wasmi` / `Winch` / `Cranelift` / `Tiered` / `Lockstep`),
 //!   [`ForkDbStore`], and durable append-only [`BlockLog`] progression,
 //! - Inbound binary P2P server ([`P2pServer`]) + outbound P2P sync peers ([`P2pClient`]),
 //! - Off-thread HTTP/1.1 Spring `chain_api_plugin` server ([`HttpApiServer`], keeping
@@ -28,7 +28,7 @@ use antelope_chain::{
 };
 use antelope_crypto::{LocalKeyStore, parse_signature_provider_lines};
 use antelope_finality::{
-    BlsSecretKey, FileSafetyStore, SavannaBlockHeaderState, SavannaBootstrapState,
+    BlsSecretKey, FileSafetyStore, SavannaBlockHeaderState, SavannaBootstrapState, VerifiedQcProof,
 };
 use antelope_primitives::{
     BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode, Name, PackedTransaction,
@@ -115,7 +115,7 @@ pub struct NodeRuntimeConfig {
     pub redb_path: Option<PathBuf>,
     /// Optional explicit `libmdbx` directory path (defaults to `<data_dir>/state-mdbx`).
     pub mdbx_path: Option<PathBuf>,
-    /// WASM execution tier (`wasmi`, `winch`, `cranelift`, or `lockstep`).
+    /// WASM execution tier (`wasmi`, `winch`, `cranelift`, `tiered`, or `lockstep`).
     pub engine: ExecutionTier,
     /// Optional local TCP address for inbound binary Antelope P2P server (`--p2p-listen`).
     pub p2p_listen: Option<SocketAddr>,
@@ -2065,10 +2065,24 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
         }
 
-        let mut ctrl = SavannaChainController::from_chain_state_with_tier(
+        let cranelift_cache_dir = matches!(
+            config.engine,
+            ExecutionTier::Tiered | ExecutionTier::Cranelift
+        )
+        .then(|| config.data_dir.join("cranelift-cache"));
+        if let Some(ref cache_dir) = cranelift_cache_dir {
+            fs::create_dir_all(cache_dir).with_context(|| {
+                format!(
+                    "failed creating Cranelift cache directory {}",
+                    cache_dir.display()
+                )
+            })?;
+        }
+        let mut ctrl = SavannaChainController::from_chain_state_with_tier_and_cache_dir(
             config.spec.clone(),
             state,
             config.engine,
+            cranelift_cache_dir,
         )
         .context("failed initializing SavannaChainController from state")?;
         ctrl.set_contracts_console(config.contracts_console);
@@ -2551,6 +2565,7 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     prev_id: Checksum256,
     raw_signed_block: Vec<u8>,
     received_qc: Option<&antelope_primitives::Qc>,
+    received_qc_proof: Option<&VerifiedQcProof>,
     produced_locally: bool,
 ) -> Result<Vec<WireVoteMessage>> {
     let raw_bytes_len = raw_signed_block.len();
@@ -2570,11 +2585,12 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     }
 
     // 1. Update multi-branch SavannaForkTree & drain any early-arriving BLS12-381 votes.
-    let drained_votes = ctx.fork_tree.record_applied_block(
+    let drained_votes = ctx.fork_tree.record_applied_block_with_qc_proof(
         header_state.clone(),
         valid_state.clone(),
         raw_signed_block.clone(),
         received_qc,
+        received_qc_proof,
     )?;
 
     // 2. Mark included transaction IDs in the mempool.
@@ -2870,9 +2886,12 @@ fn apply_block_in_writer<B: FinalizedBackend>(
 
     // Fast path: direct linear extension of current canonical head.
     if prev_id == ctx.ctrl.head().block_id {
+        let qc_proof = received_qc
+            .as_ref()
+            .and_then(|qc| ctx.fork_tree.matching_verified_qc_proof(&prev_id, qc));
         let detailed = ctx
             .ctrl
-            .apply_block_detailed(&raw_signed_block)
+            .apply_block_detailed_with_verified_qc(&raw_signed_block, qc_proof.as_ref())
             .with_context(|| {
                 format!(
                     "consensus validation failed after head #{}",
@@ -2889,6 +2908,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
             prev_id,
             raw_signed_block,
             received_qc.as_ref(),
+            qc_proof.as_ref(),
             false,
         )?;
         return Ok(WriterBlockApplyResult {
@@ -3043,6 +3063,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                 prev_id: Checksum256,
                 raw_signed_block: Vec<u8>,
                 received_qc: Option<antelope_primitives::Qc>,
+                received_qc_proof: Option<VerifiedQcProof>,
             }
             let mut applied_entries: Vec<AppliedBranchBlock> =
                 Vec::with_capacity(apply_branch.len());
@@ -3061,7 +3082,13 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                 let b_id = b_parsed.signed_header.header.block_id().unwrap_or(block_id);
                 let b_prev = b_parsed.signed_header.header.previous;
                 let b_qc = extract_qc_from_signed_block(&b_parsed);
-                match ctx.ctrl.apply_block_detailed(&raw_branch_blk) {
+                let b_qc_proof = b_qc
+                    .as_ref()
+                    .and_then(|qc| ctx.fork_tree.matching_verified_qc_proof(&b_prev, qc));
+                match ctx
+                    .ctrl
+                    .apply_block_detailed_with_verified_qc(&raw_branch_blk, b_qc_proof.as_ref())
+                {
                     Ok(detailed) => {
                         applied_entries.push(AppliedBranchBlock {
                             detailed,
@@ -3070,6 +3097,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                             prev_id: b_prev,
                             raw_signed_block: raw_branch_blk,
                             received_qc: b_qc,
+                            received_qc_proof: b_qc_proof,
                         });
                     }
                     Err(e) => {
@@ -3119,6 +3147,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                             entry.prev_id,
                             entry.raw_signed_block,
                             entry.received_qc.as_ref(),
+                            entry.received_qc_proof.as_ref(),
                             false,
                         ) {
                             emitted_votes.extend(votes);
@@ -3163,6 +3192,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                     entry.prev_id,
                     entry.raw_signed_block,
                     entry.received_qc.as_ref(),
+                    entry.received_qc_proof.as_ref(),
                     false,
                 )?;
                 emitted_votes.extend(votes);
@@ -3239,7 +3269,10 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         }
     }
 
-    let qc = ctx.fork_tree.get_qc_data(&head.block_id)?;
+    let (qc, qc_proof) = match ctx.fork_tree.best_qc_for_parent_with_proof(&head.block_id) {
+        Some((qc, proof)) => (Some(qc), proof),
+        None => (None, None),
+    };
     let slot_sec = (ctx
         .timing
         .slot_to_timestamp_us(target_slot)
@@ -3282,6 +3315,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
             slot: target_slot,
             expected_producer: Some(scheduled),
             qc: qc.clone(),
+            qc_proof: qc_proof.clone(),
             candidate_transactions: candidates,
             additional_protocol_feature_activations: additional_features.clone(),
             max_block_cpu_budget_us,
@@ -3308,6 +3342,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     }
 
     let attached_qc = extract_qc_from_signed_block(&produced.signed_block);
+    let attached_qc_proof = attached_qc.as_ref().and(qc_proof.as_ref());
     let hs_snap = ctx.ctrl.header_state().clone();
     let valid_snap = ctx.ctrl.valid_state().clone();
     let emitted_votes = record_canonical_block_side_effects(
@@ -3318,6 +3353,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         prev_id,
         produced.raw_signed_block.clone(),
         attached_qc.as_ref(),
+        attached_qc_proof,
         true,
     )?;
 

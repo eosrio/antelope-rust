@@ -265,13 +265,15 @@ fn golden_real_blocks_458494129_458494130_mdbx_winch_lockstep_and_cranelift_pari
     assert_eq!(mem_ctrl.execution_tier(), ExecutionTier::Wasmi);
     let mem_wasmi_snap = verify_golden_blocks(&mut mem_ctrl, &raw_129, &raw_130, "Mem+Wasmi");
 
-    // Verify ALL 3 compiled / lockstep tiers on persistent MdbxBackend (`NoMetaSync`)!
+    // Verify ALL 4 compiled / lockstep tiers on persistent MdbxBackend (`NoMetaSync`)!
     for tier in [
         ExecutionTier::Winch,
         ExecutionTier::Lockstep,
         ExecutionTier::Cranelift,
+        ExecutionTier::Tiered,
     ] {
         let dir = TempDirGuard::new(tier.as_str());
+        let cache_dir = dir.path().join("cranelift-cache");
         let mut mdbx_state = ChainState::open_mdbx(
             dir.path(),
             DurabilityMode::NoMetaSync,
@@ -288,6 +290,11 @@ fn golden_real_blocks_458494129_458494130_mdbx_winch_lockstep_and_cranelift_pari
             tier,
         )
         .unwrap_or_else(|e| panic!("construct controller for Mdbx+{tier:?}: {e:?}"));
+        if matches!(tier, ExecutionTier::Cranelift | ExecutionTier::Tiered) {
+            ctrl.set_cranelift_cache_dir(cache_dir.clone())
+                .expect("set cranelift cache dir");
+            assert_eq!(ctrl.cranelift_cache_dir(), Some(cache_dir.as_path()));
+        }
         assert_eq!(ctrl.execution_tier(), tier);
 
         let label = format!("Mdbx+{}", tier.as_str());
@@ -429,6 +436,7 @@ fn execution_tier_parsing_and_display_invariants() {
         ("wasmi", ExecutionTier::Wasmi),
         ("winch", ExecutionTier::Winch),
         ("cranelift", ExecutionTier::Cranelift),
+        ("tiered", ExecutionTier::Tiered),
         ("lockstep", ExecutionTier::Lockstep),
     ] {
         assert_eq!(expected.as_str(), name);

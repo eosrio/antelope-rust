@@ -773,6 +773,7 @@ impl TestChainFixture {
                         slot: target_slot,
                         expected_producer: Some(n("proda")),
                         qc: qc_for_block,
+                        qc_proof: None,
                         candidate_transactions: txs,
                         additional_protocol_feature_activations: vec![],
                         max_block_cpu_budget_us: None,

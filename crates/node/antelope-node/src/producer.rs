@@ -20,8 +20,8 @@ use antelope_chain::verify_block_body_integrity;
 use antelope_crypto::{BlsPublicKey, BlsSignature};
 use antelope_finality::{
     AggregatingQc, BlsSecretKey, FileSafetyStore, FinalityError, QcClaim, SafetyStore,
-    SafetyStoreError, SavannaBlockHeaderState, SavannaFinalityEngine, VoteIngestOutcome,
-    VoteMessage as FinalityVoteMessage,
+    SafetyStoreError, SavannaBlockHeaderState, SavannaFinalityEngine, VerifiedQcProof,
+    VoteIngestOutcome, VoteMessage as FinalityVoteMessage,
 };
 use antelope_primitives::{
     BlockExtension, BlockSlot, Checksum256, FcDecode, FcEncode, Name, PackedTransaction, Qc,
@@ -656,12 +656,33 @@ impl SavannaForkTree {
         raw_signed_block: Vec<u8>,
         received_qc: Option<&Qc>,
     ) -> Result<Vec<FinalityVoteMessage>> {
+        self.record_applied_block_with_qc_proof(
+            header_state,
+            valid_state,
+            raw_signed_block,
+            received_qc,
+            None,
+        )
+    }
+
+    /// Same as [`Self::record_applied_block`], additionally installing a matching
+    /// [`VerifiedQcProof`] on the target ancestor when available so subsequent
+    /// [`Self::best_qc_for_parent_with_proof`] lookups reuse the verified proof without running
+    /// redundant BLS12-381 pairings.
+    pub fn record_applied_block_with_qc_proof(
+        &mut self,
+        header_state: SavannaBlockHeaderState,
+        valid_state: SavannaValidState,
+        raw_signed_block: Vec<u8>,
+        received_qc: Option<&Qc>,
+        received_qc_proof: Option<&VerifiedQcProof>,
+    ) -> Result<Vec<FinalityVoteMessage>> {
         let block_id = header_state.block_id();
         let block_num = header_state.block_num();
         let prev_id = header_state.header().previous;
 
         if let Some(qc) = received_qc {
-            self.record_received_qc_on_branch(&prev_id, qc);
+            self.record_received_qc_on_branch(&prev_id, qc, received_qc_proof);
         }
 
         let new_raw_len = raw_signed_block.len();
@@ -769,17 +790,22 @@ impl SavannaForkTree {
                 )
             })?;
 
+        let received_qc = extract_qc_from_signed_block(&block);
+        let qc_proof = received_qc
+            .as_ref()
+            .and_then(|qc| self.matching_verified_qc_proof(&prev_id, qc));
         let applied = parent_hs
-            .apply_block_header_with_feature_validator(
+            .apply_block_header_with_feature_validator_and_verified_qc(
                 &block.signed_header,
                 &block.block_extensions,
                 timing,
+                qc_proof.as_ref(),
                 validate_features,
             )
             .map_err(|e| anyhow::anyhow!("fork candidate header validation failed: {e}"))?;
 
-        if let Some(qc) = extract_qc_from_signed_block(&block) {
-            self.record_received_qc_on_branch(&prev_id, &qc);
+        if let Some(qc) = received_qc.as_ref() {
+            self.record_received_qc_on_branch(&prev_id, qc, qc_proof.as_ref());
         }
 
         let agg = AggregatingQc::new(
@@ -925,11 +951,22 @@ impl SavannaForkTree {
         }
     }
 
-    fn record_received_qc_on_branch(&mut self, start_id: &Checksum256, qc: &Qc) {
+    fn record_received_qc_on_branch(
+        &mut self,
+        start_id: &Checksum256,
+        qc: &Qc,
+        qc_proof: Option<&VerifiedQcProof>,
+    ) {
         let mut cur = *start_id;
         while let Some(node) = self.nodes.get_mut(&cur) {
             if node.block_num == qc.block_num {
-                let _ = node.aggregating_qc.set_received_qc(qc);
+                if let Some(proof) = qc_proof {
+                    let _ = node
+                        .aggregating_qc
+                        .set_received_qc_with_proof(qc, Some(proof));
+                } else {
+                    let _ = node.aggregating_qc.set_received_qc(qc);
+                }
                 break;
             }
             if node.block_num < qc.block_num || cur == self.root_block_id {
@@ -1021,6 +1058,79 @@ impl SavannaForkTree {
             cur = node.previous_id;
         }
         Ok(None)
+    }
+
+    /// Selects the best ancestor QC for a child of `parent_id` (matching [`Self::get_qc_data`])
+    /// together with an optional cryptographically-bound [`VerifiedQcProof`] obtained via
+    /// [`AggregatingQc::get_best_qc_with_proof`].
+    #[must_use]
+    pub fn best_qc_for_parent_with_proof(
+        &self,
+        parent_id: &Checksum256,
+    ) -> Option<(Qc, Option<VerifiedQcProof>)> {
+        let parent = self.nodes.get(parent_id)?;
+        let mut cur = *parent_id;
+        while let Some(node) = self.nodes.get(&cur) {
+            let best = match node.aggregating_qc.get_best_qc_with_proof(node.block_num) {
+                Ok(Some((qc, proof))) => Some((qc, Some(proof))),
+                Ok(None) => None,
+                Err(_) => node
+                    .aggregating_qc
+                    .get_best_qc(node.block_num)
+                    .ok()
+                    .flatten()
+                    .map(|qc| (qc, None)),
+            };
+            if let Some((qc, proof)) = best {
+                let claim = QcClaim::from(qc.to_qc_claim());
+                if parent.header_state.is_qc_claim_needed(claim) {
+                    return Some((qc, proof));
+                }
+                return None;
+            }
+            if cur == self.root_block_id {
+                break;
+            }
+            cur = node.previous_id;
+        }
+        None
+    }
+
+    /// Walks `parent_id`'s ancestry to `incoming_qc.block_num` and returns a locally-backed
+    /// [`VerifiedQcProof`] iff our local [`AggregatingQc`] already formed an identical [`Qc`]
+    /// (`local_qc == *incoming_qc`).
+    ///
+    /// Returns `None` on any mismatch, missing ancestor, or unverified state so callers fall
+    /// back fail-closed to full BLS12-381 pairing verification.
+    #[must_use]
+    pub fn matching_verified_qc_proof(
+        &self,
+        parent_id: &Checksum256,
+        incoming_qc: &Qc,
+    ) -> Option<VerifiedQcProof> {
+        let mut cur = *parent_id;
+        while let Some(node) = self.nodes.get(&cur) {
+            if node.block_num == incoming_qc.block_num {
+                if !node.aggregating_qc.is_quorum_met()
+                    || node.aggregating_qc.is_strong_met() != incoming_qc.is_strong()
+                {
+                    return None;
+                }
+                let (local_qc, proof) = node
+                    .aggregating_qc
+                    .get_best_qc_with_proof(node.block_num)
+                    .ok()??;
+                if local_qc == *incoming_qc {
+                    return Some(proof);
+                }
+                return None;
+            }
+            if node.block_num < incoming_qc.block_num || cur == self.root_block_id {
+                break;
+            }
+            cur = node.previous_id;
+        }
+        None
     }
 
     /// Advances the fork tree root to the canonical irreversible block at `new_lib` and prunes
@@ -1939,6 +2049,106 @@ mod tests {
         assert_eq!(
             next_production_slot(t_s29 - 450_000, s28, &timing, &extreme_opts),
             Some(s29)
+        );
+    }
+
+    #[test]
+    fn fork_tree_verified_qc_proof_helpers_match_honest_qc_and_reject_tampered_qc() {
+        let timing = TimingSpec::ANTELOPE_500MS;
+        let (gen_hs, gen_valid, fin_sks, sk_a, _) = build_genesis_state();
+        let mut tree = SavannaForkTree::new_from_root(gen_hs.clone(), gen_valid.clone()).unwrap();
+
+        let (hs101, valid101, raw101) =
+            sign_empty_child(&gen_hs, BlockSlot(101), &sk_a, None, &gen_valid, &timing);
+        tree.record_applied_block(hs101.clone(), valid101.clone(), raw101, None)
+            .unwrap();
+
+        // Before quorum is met, no QC/proof is available.
+        assert!(
+            tree.best_qc_for_parent_with_proof(&hs101.block_id())
+                .is_none()
+        );
+
+        // Ingest 2 of 3 strong finalizer votes on #101 -> local Strong QC + VerifiedQcProof ready!
+        for sk in &fin_sks[0..2] {
+            let vote = FinalityVoteMessage {
+                block_id: hs101.block_id(),
+                strong: true,
+                finalizer_key: sk.public_key(),
+                sig: bls_sign_vote(sk, &hs101.strong_digest(), true).unwrap(),
+            };
+            let outcome = tree.ingest_vote(&vote).unwrap();
+            assert!(matches!(outcome, ForkVoteOutcome::Accepted { .. }));
+        }
+
+        let (qc101, maybe_proof) = tree
+            .best_qc_for_parent_with_proof(&hs101.block_id())
+            .expect("best QC with proof for #101");
+        let proof101 = maybe_proof.expect("locally aggregated votes must yield VerifiedQcProof");
+        assert!(qc101.is_strong());
+        assert_eq!(qc101.block_num, 101);
+
+        // Exact match returns Some(proof).
+        let matched = tree
+            .matching_verified_qc_proof(&hs101.block_id(), &qc101)
+            .expect("identical incoming QC must hit VerifiedQcProof fast-path");
+        assert_eq!(matched, proof101);
+
+        // Tampered BLS signature bytes MUST return None (fail-closed!).
+        let mut tampered_sig_qc = qc101.clone();
+        tampered_sig_qc.active_policy_sig.sig.0[0] ^= 0x01;
+        assert!(
+            tree.matching_verified_qc_proof(&hs101.block_id(), &tampered_sig_qc)
+                .is_none(),
+            "tampered QC signature must never match local VerifiedQcProof"
+        );
+
+        // Tampered voter bitset MUST return None (fail-closed!).
+        let mut tampered_bits_qc = qc101.clone();
+        let bits = tampered_bits_qc
+            .active_policy_sig
+            .strong_votes
+            .as_mut()
+            .expect("strong_votes");
+        bits.set(1, false);
+        bits.set(2, true);
+        assert!(
+            tree.matching_verified_qc_proof(&hs101.block_id(), &tampered_bits_qc)
+                .is_none(),
+            "tampered QC voter bitset must never match local VerifiedQcProof"
+        );
+
+        // Recording block #102 with verified proof preserves proof on ancestor #101.
+        let (hs102, valid102, raw102) = sign_empty_child(
+            &hs101,
+            BlockSlot(102),
+            &sk_a,
+            Some(qc101.clone()),
+            &valid101,
+            &timing,
+        );
+        tree.record_applied_block_with_qc_proof(
+            hs102.clone(),
+            valid102,
+            raw102,
+            Some(&qc101),
+            Some(&proof101),
+        )
+        .unwrap();
+
+        // QC #101 is already claimed in #102, so best_qc_for_parent_with_proof(&hs102) returns None,
+        // while matching_verified_qc_proof still matches #101 on #102's ancestry and rejects tamper.
+        assert!(
+            tree.best_qc_for_parent_with_proof(&hs102.block_id())
+                .is_none()
+        );
+        assert_eq!(
+            tree.matching_verified_qc_proof(&hs102.block_id(), &qc101),
+            Some(proof101)
+        );
+        assert!(
+            tree.matching_verified_qc_proof(&hs102.block_id(), &tampered_sig_qc)
+                .is_none()
         );
     }
 }
