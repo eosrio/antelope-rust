@@ -1,0 +1,36 @@
+[package]
+name = "antelope-vm-suite"
+description = "Pure-Rust WebAssembly 1.0 MVP VM test contract generator and live differential test runner against Spring nodeos"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "antelope-vm-suite"
+path = "src/main.rs"
+
+[dependencies]
+antelope-crypto.workspace = true
+antelope-host.workspace = true
+antelope-primitives.workspace = true
+antelope-state.workspace = true
+antelope-wasm-engine.workspace = true
+antelope-wasm-frontend.workspace = true
+antelope-wasm-wasmi.workspace = true
+antelope-wasm-wasmtime.workspace = true
+anyhow.workspace = true
+clap = { workspace = true, features = ["env"] }
+hex.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+wasm-encoder = { version = "0.263.0", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

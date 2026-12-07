@@ -1569,6 +1569,7 @@ impl NodeRuntime {
 
         let writer_thread = std::thread::Builder::new()
             .name("antelope-chain-writer".to_owned())
+            .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 run_writer_thread(
                     writer_cfg,

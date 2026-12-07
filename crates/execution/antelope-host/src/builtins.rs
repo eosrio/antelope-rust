@@ -101,13 +101,15 @@ pub fn try_dispatch_compiler_builtin(
             None
         }
         "__ashrti3" => {
+            // Spring `compiler_builtins.cpp:17-23` executes native C++ `*ret >>= shift` on
+            // `__int128` without an explicit `shift >= 128` branch (unlike `__ashlti3`/`__lshlti3`/
+            // `__lshrti3`, which go through `fc::uint128` and clamp `>= 128` to 0). On x86-64
+            // Linux `nodeos` builds, `(__int128)x >> shift` lowers to `shrd`/`sar` masking the
+            // shift count modulo 128 (`wrapping_shr`). Verified live against Spring v1.2.2 on
+            // Alcor Testnet block #5,418,634 (`antrusttest1::float`).
             let v = u128_from_halves(args[1], args[2]) as i128;
             let shift = args[3] as u32;
-            let shifted = if shift >= 128 {
-                if v < 0 { -1i128 } else { 0i128 }
-            } else {
-                v >> shift
-            };
+            let shifted = v.wrapping_shr(shift);
             write_u128_le(mem, view, args[0] as u32, shifted as u128)?;
             None
         }
@@ -1338,5 +1340,25 @@ mod tests {
             mod_exp_checked(&[2], &[1, 1], &[3], &backend),
             Err(HostError::Crypto { .. })
         ));
+    }
+
+    #[test]
+    fn ashrti3_shift_ge_128_matches_spring_x86_64_wrapping_shr() {
+        let mut mem = [0u8; 64];
+        let view = LinearMemoryView::with_bytes(mem.len() as u32);
+        // i128::MIN (lo=0, hi=0x8000_0000_0000_0000) shifted right by 130 (130 & 127 == 2)
+        // matches Spring v1.2.2 x86-64 `compiler_builtins.cpp:17-23` -> hi = 0xE000_0000_0000_0000.
+        let res = try_dispatch_compiler_builtin(
+            "__ashrti3",
+            &[16, 0, 0x8000_0000_0000_0000, 130],
+            &mut mem,
+            view,
+        )
+        .unwrap();
+        assert_eq!(res, Some(None));
+        let lo = u64::from_le_bytes(mem[16..24].try_into().unwrap());
+        let hi = u64::from_le_bytes(mem[24..32].try_into().unwrap());
+        assert_eq!(lo, 0);
+        assert_eq!(hi, 0xE000_0000_0000_0000);
     }
 }

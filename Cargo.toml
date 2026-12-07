@@ -15,6 +15,7 @@ members = [
     "crates/core/antelope-chain",
     "crates/node/antelope-node",
     "crates/harness/antelope-conformance",
+    "crates/harness/antelope-vm-suite",
     "spikes/bytecode-census",
     "spikes/winch-probe",
     "spikes/softfloat-bench",

@@ -250,6 +250,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "antelope-vm-suite"
+version = "0.1.0"
+dependencies = [
+ "antelope-crypto",
+ "antelope-host",
+ "antelope-primitives",
+ "antelope-state",
+ "antelope-wasm-engine",
+ "antelope-wasm-frontend",
+ "antelope-wasm-wasmi",
+ "antelope-wasm-wasmtime",
+ "anyhow",
+ "clap",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "wasm-encoder",
+]
+
+[[package]]
 name = "antelope-wasm-engine"
 version = "0.1.0"
 dependencies = [
