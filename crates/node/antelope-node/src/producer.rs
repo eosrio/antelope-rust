@@ -15,7 +15,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use antelope_chain::verify_block_body_integrity;
+use antelope_chain::{PreRecoveredTx, packed_transaction_sha256, verify_block_body_integrity};
 
 use antelope_crypto::{BlsPublicKey, BlsSignature};
 use antelope_finality::{
@@ -275,6 +275,7 @@ struct QueuedTrx {
     received_seq: u64,
     byte_len: usize,
     packed: PackedTransaction,
+    pre_recovered: Option<PreRecoveredTx>,
 }
 
 /// Bounded, deduplicated, expiration-pruned transaction mempool feeding block production.
@@ -347,19 +348,39 @@ impl PendingTrxPool {
         packed: PackedTransaction,
         now_sec: u32,
     ) -> Result<Option<Checksum256>> {
+        self.insert_with_pre_recovered(packed, None, now_sec)
+    }
+
+    /// Inserts a validated [`PackedTransaction`] into the mempool alongside an optional off-thread
+    /// [`PreRecoveredTx`] hint so block production can pass cached recovered keys straight into
+    /// `produce_block_with_pre_recovered` without re-running ECDSA recovery.
+    ///
+    /// Fail-closed: if `pre_recovered` does not match `packed_transaction_sha256(&packed)`, the
+    /// hint is discarded and `packed` is unpacked synchronously.
+    pub fn insert_with_pre_recovered(
+        &mut self,
+        packed: PackedTransaction,
+        pre_recovered: Option<PreRecoveredTx>,
+        now_sec: u32,
+    ) -> Result<Option<Checksum256>> {
         self.prune_expired(now_sec);
 
-        let trx = packed
-            .unpack_transaction()
-            .map_err(|e| anyhow::anyhow!("unpack_transaction failed: {e}"))?;
-        let trx_id = trx
-            .id()
-            .map_err(|e| anyhow::anyhow!("compute transaction id failed: {e}"))?;
-        if trx.header.expiration <= now_sec {
-            bail!(
-                "transaction {trx_id} expired (exp={} <= now={now_sec})",
-                trx.header.expiration
-            );
+        let validated_pre = pre_recovered.filter(|pre| {
+            packed_transaction_sha256(&packed).is_ok_and(|digest| digest == pre.packed_trx_sha256())
+        });
+        let (trx_id, expiration_sec) = if let Some(ref pre) = validated_pre {
+            (pre.tx_id(), pre.transaction().header.expiration)
+        } else {
+            let trx = packed
+                .unpack_transaction()
+                .map_err(|e| anyhow::anyhow!("unpack_transaction failed: {e}"))?;
+            let trx_id = trx
+                .id()
+                .map_err(|e| anyhow::anyhow!("compute transaction id failed: {e}"))?;
+            (trx_id, trx.header.expiration)
+        };
+        if expiration_sec <= now_sec {
+            bail!("transaction {trx_id} expired (exp={expiration_sec} <= now={now_sec})");
         }
         if self.by_id.contains_key(&trx_id) || self.recent_included.contains(&trx_id) {
             return Ok(None);
@@ -388,10 +409,11 @@ impl PendingTrxPool {
         self.by_id.insert(
             trx_id,
             QueuedTrx {
-                expiration_sec: trx.header.expiration,
+                expiration_sec,
                 received_seq: seq,
                 byte_len,
                 packed,
+                pre_recovered: validated_pre,
             },
         );
         Ok(Some(trx_id))
@@ -427,6 +449,29 @@ impl PendingTrxPool {
             .take(max_count)
             .map(|q| q.packed.clone())
             .collect()
+    }
+
+    /// Returns up to `max_count` unexpired candidate transactions ordered deterministically by
+    /// arrival sequence (FIFO) together with all cached off-thread [`PreRecoveredTx`] hints for
+    /// those candidates.
+    pub fn snapshot_candidates_with_pre_recovered(
+        &mut self,
+        max_count: usize,
+        now_sec: u32,
+    ) -> (Vec<PackedTransaction>, Vec<PreRecoveredTx>) {
+        self.prune_expired(now_sec);
+        let mut items: Vec<&QueuedTrx> = self.by_id.values().collect();
+        items.sort_by_key(|q| q.received_seq);
+        let take_len = items.len().min(max_count);
+        let mut packed_out = Vec::with_capacity(take_len);
+        let mut pre_out = Vec::new();
+        for q in items.into_iter().take(max_count) {
+            packed_out.push(q.packed.clone());
+            if let Some(ref pre) = q.pre_recovered {
+                pre_out.push(pre.clone());
+            }
+        }
+        (packed_out, pre_out)
     }
 
     /// Removes `trx_ids` that were included in a committed block and remembers them in the bounded
@@ -499,6 +544,17 @@ pub enum ForkVoteOutcome {
     UnknownFinalizer,
     /// BLS12-381 signature verification failed (do NOT gossip).
     InvalidSignature,
+}
+
+/// Classification of how [`SavannaForkTree::matching_verified_qc_proof_with_kind`]
+/// verified an incoming [`Qc`] without executing a full BLS12-381 pairing check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QcProofMatchKind {
+    /// Fast Path 1 (`~0.01 us`): exact match with locally formed or cached verified best QC.
+    Exact,
+    /// Fast Path 2 (`~18 us`): pure in-memory BLS12-381 G2 subset summation over individually
+    /// verified votes already cached in [`AggregatingQc`].
+    SubsetVotes,
 }
 
 /// Outcome of inserting an off-head reversible block into [`SavannaForkTree`].
@@ -1097,33 +1153,43 @@ impl SavannaForkTree {
     }
 
     /// Walks `parent_id`'s ancestry to `incoming_qc.block_num` and returns a locally-backed
-    /// [`VerifiedQcProof`] iff our local [`AggregatingQc`] already formed an identical [`Qc`]
-    /// (`local_qc == *incoming_qc`).
+    /// [`VerifiedQcProof`] together with its [`QcProofMatchKind`]:
     ///
-    /// Returns `None` on any mismatch, missing ancestor, or unverified state so callers fall
-    /// back fail-closed to full BLS12-381 pairing verification.
+    /// 1. **Fast Path 1 (`~0.01 us`):** exact `local_qc == *incoming_qc` match against the
+    ///    ancestor's best verified QC when quorum and strong/weak classification match.
+    /// 2. **Fast Path 2 (`~18 us`):** pure in-memory BLS12-381 G2 subset proof via
+    ///    [`AggregatingQc::try_verify_incoming_qc_from_votes`] over individually verified votes
+    ///    already cached locally (handling differing voter subsets, weak-from-strong subsets,
+    ///    and dual-policy transitions).
+    ///
+    /// Returns `None` on any miss, tamper, missing ancestor, or validation error so callers fall
+    /// back **fail-closed** to full BLS12-381 pairing verification.
     #[must_use]
-    pub fn matching_verified_qc_proof(
+    pub fn matching_verified_qc_proof_with_kind(
         &self,
         parent_id: &Checksum256,
         incoming_qc: &Qc,
-    ) -> Option<VerifiedQcProof> {
+    ) -> Option<(VerifiedQcProof, QcProofMatchKind)> {
         let mut cur = *parent_id;
         while let Some(node) = self.nodes.get(&cur) {
             if node.block_num == incoming_qc.block_num {
-                if !node.aggregating_qc.is_quorum_met()
-                    || node.aggregating_qc.is_strong_met() != incoming_qc.is_strong()
+                // Fast Path 1 (~0.01 us): exact match with local best verified QC.
+                if node.aggregating_qc.is_quorum_met()
+                    && node.aggregating_qc.is_strong_met() == incoming_qc.is_strong()
+                    && let Ok(Some((local_qc, proof))) =
+                        node.aggregating_qc.get_best_qc_with_proof(node.block_num)
+                    && local_qc == *incoming_qc
                 {
-                    return None;
+                    return Some((proof, QcProofMatchKind::Exact));
                 }
-                let (local_qc, proof) = node
+                // Fast Path 2 (~18 us): pure G2 subset proof over individually verified cached
+                // votes (handles differing voter subsets, weak-from-strong, and dual policies).
+                return node
                     .aggregating_qc
-                    .get_best_qc_with_proof(node.block_num)
-                    .ok()??;
-                if local_qc == *incoming_qc {
-                    return Some(proof);
-                }
-                return None;
+                    .try_verify_incoming_qc_from_votes(incoming_qc)
+                    .ok()
+                    .flatten()
+                    .map(|proof| (proof, QcProofMatchKind::SubsetVotes));
             }
             if node.block_num < incoming_qc.block_num || cur == self.root_block_id {
                 break;
@@ -1131,6 +1197,22 @@ impl SavannaForkTree {
             cur = node.previous_id;
         }
         None
+    }
+
+    /// Walks `parent_id`'s ancestry to `incoming_qc.block_num` and returns a locally-backed
+    /// [`VerifiedQcProof`] via exact match (Fast Path 1) or cached-vote BLS12-381 G2 subset proof
+    /// (Fast Path 2).
+    ///
+    /// Returns `None` on any miss, tamper, missing ancestor, or validation error so callers fall
+    /// back **fail-closed** to full BLS12-381 pairing verification.
+    #[must_use]
+    pub fn matching_verified_qc_proof(
+        &self,
+        parent_id: &Checksum256,
+        incoming_qc: &Qc,
+    ) -> Option<VerifiedQcProof> {
+        self.matching_verified_qc_proof_with_kind(parent_id, incoming_qc)
+            .map(|(proof, _)| proof)
     }
 
     /// Advances the fork tree root to the canonical irreversible block at `new_lib` and prunes

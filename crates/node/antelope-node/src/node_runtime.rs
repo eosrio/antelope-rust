@@ -22,9 +22,10 @@ use std::time::{Duration, Instant};
 
 use antelope_chain::{
     AccountQueryInfo, Asset, BlockApplyOutcome, ChainController, ChainError, ChainInfoSnapshot,
-    CurrencyStats, DetailedBlockOutcome, ExecutionTier, HeadState, ProduceBlockRequest,
-    ProducedBlockOutcome, ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi,
-    SavannaChainController, TableRowsRawResult, TableRowsRequest, TransactionTrace,
+    CurrencyStats, DetailedBlockOutcome, ExecutionTier, HeadState, PreRecoveredBlock,
+    PreRecoveredTx, PreRecoveryPool, ProduceBlockRequest, ProducedBlockOutcome,
+    ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi, SavannaChainController,
+    TableRowsRawResult, TableRowsRequest, TransactionTrace,
 };
 use antelope_crypto::{LocalKeyStore, parse_signature_provider_lines};
 use antelope_finality::{
@@ -32,7 +33,7 @@ use antelope_finality::{
 };
 use antelope_primitives::{
     BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode, Name, PackedTransaction,
-    SavannaValidState, SignedBlock, TimingSpec, Transaction, WirePublicKey,
+    SavannaValidState, SignedBlock, TimingSpec, Transaction, TransactionReceiptTrx, WirePublicKey,
 };
 use antelope_state::{
     ChainState, DurabilityMode, FinalizedBackend, MdbxBackend, MemBackend, RedbBackend,
@@ -64,9 +65,9 @@ use crate::p2p_server::{
 };
 use crate::producer::{
     BranchInsertOutcome, FinalizerVoterPool, ForkVoteOutcome, PendingTrxPool, ProducerNodeConfig,
-    ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate, SavannaForkTree, current_unix_sec,
-    current_unix_us, extract_qc_from_signed_block, finality_vote_to_wire, is_last_block_of_round,
-    next_production_slot, scheduled_producer_at, wire_vote_to_finality,
+    ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate, QcProofMatchKind, SavannaForkTree,
+    current_unix_sec, current_unix_us, extract_qc_from_signed_block, finality_vote_to_wire,
+    is_last_block_of_round, next_production_slot, scheduled_producer_at, wire_vote_to_finality,
 };
 use crate::replay::ReplayBackendKind;
 use crate::shadow::export_snapshot_v8_atomic;
@@ -181,6 +182,89 @@ pub struct SnapshotExportSummary {
     pub uncompressed_sha256: Checksum256,
     /// Total chainbase rows serialized into the exported snapshot.
     pub total_rows: u64,
+}
+
+/// Snapshot of Track P2 fast-path hit/miss counters observed by [`NodeRuntimeHandle`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FastPathStats {
+    /// Incoming block QCs verified via Fast Path 1 (`~0.01 us`, exact match with local best QC).
+    pub qc_proof_exact_hits: u64,
+    /// Incoming block QCs verified via Fast Path 2 (`~18 us`, cached-vote BLS12-381 G2 subset
+    /// proof via `try_verify_incoming_qc_from_votes`).
+    pub qc_proof_subset_hits: u64,
+    /// Incoming block QCs that missed both fast paths and fell back to full BLS12-381 pairing.
+    pub qc_proof_misses: u64,
+    /// Non-empty incoming blocks dispatched to the off-thread [`PreRecoveryPool`].
+    pub prerecover_block_dispatches: u64,
+    /// Empty (0 packed-tx) incoming blocks that skipped [`PreRecoveryPool`] dispatch cleanly.
+    pub prerecover_block_empty_skips: u64,
+    /// Individual packed block transactions pre-recovered off-thread across dispatched blocks.
+    pub prerecover_block_txs_recovered: u64,
+    /// Incoming `push_transaction` calls whose signatures pre-recovered off-thread cleanly.
+    pub prerecover_tx_hits: u64,
+    /// Incoming `push_transaction` calls whose off-thread pre-recovery missed/failed (fail-closed
+    /// fallback to canonical writer validation).
+    pub prerecover_tx_misses: u64,
+    /// Cached [`PreRecoveredTx`] mempool hints supplied to `produce_block_with_pre_recovered`.
+    pub prerecover_mempool_hints_supplied: u64,
+}
+
+#[derive(Default)]
+struct FastPathCounters {
+    qc_proof_exact_hits: AtomicU64,
+    qc_proof_subset_hits: AtomicU64,
+    qc_proof_misses: AtomicU64,
+    prerecover_block_dispatches: AtomicU64,
+    prerecover_block_empty_skips: AtomicU64,
+    prerecover_block_txs_recovered: AtomicU64,
+    prerecover_tx_hits: AtomicU64,
+    prerecover_tx_misses: AtomicU64,
+    prerecover_mempool_hints_supplied: AtomicU64,
+}
+
+impl FastPathCounters {
+    fn snapshot(&self) -> FastPathStats {
+        FastPathStats {
+            qc_proof_exact_hits: self.qc_proof_exact_hits.load(Ordering::Relaxed),
+            qc_proof_subset_hits: self.qc_proof_subset_hits.load(Ordering::Relaxed),
+            qc_proof_misses: self.qc_proof_misses.load(Ordering::Relaxed),
+            prerecover_block_dispatches: self.prerecover_block_dispatches.load(Ordering::Relaxed),
+            prerecover_block_empty_skips: self.prerecover_block_empty_skips.load(Ordering::Relaxed),
+            prerecover_block_txs_recovered: self
+                .prerecover_block_txs_recovered
+                .load(Ordering::Relaxed),
+            prerecover_tx_hits: self.prerecover_tx_hits.load(Ordering::Relaxed),
+            prerecover_tx_misses: self.prerecover_tx_misses.load(Ordering::Relaxed),
+            prerecover_mempool_hints_supplied: self
+                .prerecover_mempool_hints_supplied
+                .load(Ordering::Relaxed),
+        }
+    }
+
+    fn record_qc_lookup(&self, block_num: u32, kind: Option<QcProofMatchKind>) {
+        match kind {
+            Some(QcProofMatchKind::Exact) => {
+                self.qc_proof_exact_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(QcProofMatchKind::SubsetVotes) => {
+                self.qc_proof_subset_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                self.qc_proof_misses.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let exact_hits = self.qc_proof_exact_hits.load(Ordering::Relaxed);
+        let subset_hits = self.qc_proof_subset_hits.load(Ordering::Relaxed);
+        let misses = self.qc_proof_misses.load(Ordering::Relaxed);
+        tracing::debug!(
+            block_num,
+            qc_match = ?kind,
+            exact_hits,
+            subset_hits,
+            misses,
+            "Savanna VerifiedQcProof lookup"
+        );
+    }
 }
 
 #[derive(Debug, Default)]
@@ -495,6 +579,7 @@ type ProduceBlockReply =
 enum WriterCommand {
     ApplyRawBlock {
         raw_signed_block: Vec<u8>,
+        pre_recovered: Option<PreRecoveredBlock>,
         reply: oneshot::Sender<Result<WriterBlockApplyResult>>,
     },
     ProduceBlock {
@@ -584,11 +669,13 @@ enum WriterCommand {
     },
     PushTransactionAsync {
         packed_trx: PackedTransaction,
+        pre_recovered: Option<PreRecoveredTx>,
         read_only: bool,
         reply: oneshot::Sender<Result<(TransactionTrace, bool), ChainError>>,
     },
     PushTransactionSync {
         packed_trx: PackedTransaction,
+        pre_recovered: Option<PreRecoveredTx>,
         read_only: bool,
         reply: std_mpsc::SyncSender<Result<(TransactionTrace, bool), ChainError>>,
     },
@@ -601,6 +688,10 @@ enum WriterCommand {
 struct WriterClient {
     tx: std_mpsc::SyncSender<WriterCommand>,
     provider: Arc<RuntimeBlockProvider>,
+    pre_recovery: Arc<PreRecoveryPool>,
+    chain_id: Checksum256,
+    spec: Arc<ChainSpec>,
+    fast_path_counters: Arc<FastPathCounters>,
 }
 
 impl WriterClient {
@@ -625,14 +716,85 @@ impl WriterClient {
     }
 
     async fn apply_raw_block(&self, raw_signed_block: Vec<u8>) -> Result<WriterBlockApplyResult> {
+        self.apply_raw_block_with_parsed(raw_signed_block, None)
+            .await
+    }
+
+    async fn apply_raw_block_with_parsed(
+        &self,
+        raw_signed_block: Vec<u8>,
+        parsed: Option<SignedBlock>,
+    ) -> Result<WriterBlockApplyResult> {
+        let pre_recovered = {
+            let parsed_opt = parsed.or_else(|| SignedBlock::from_fc_bytes(&raw_signed_block).ok());
+            match parsed_opt {
+                Some(sb)
+                    if sb
+                        .transactions
+                        .iter()
+                        .any(|r| matches!(r.trx, TransactionReceiptTrx::Packed(_))) =>
+                {
+                    self.fast_path_counters
+                        .prerecover_block_dispatches
+                        .fetch_add(1, Ordering::Relaxed);
+                    let pool = Arc::clone(&self.pre_recovery);
+                    let chain_id = self.chain_id;
+                    let spec = Arc::clone(&self.spec);
+                    let pre = tokio::task::spawn_blocking(move || {
+                        pool.pre_recover_signed_block(chain_id, &spec, &sb)
+                    })
+                    .await
+                    .ok();
+                    if let Some(ref p) = pre {
+                        self.fast_path_counters
+                            .prerecover_block_txs_recovered
+                            .fetch_add(p.recovered_count() as u64, Ordering::Relaxed);
+                    }
+                    pre.filter(|p| !p.is_empty())
+                }
+                Some(_) => {
+                    self.fast_path_counters
+                        .prerecover_block_empty_skips
+                        .fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+                None => None,
+            }
+        };
+
         let (reply, rx) = oneshot::channel();
         self.send_cmd_async(WriterCommand::ApplyRawBlock {
             raw_signed_block,
+            pre_recovered,
             reply,
         })
         .await?;
         rx.await
             .map_err(|_| anyhow!("chain writer dropped ApplyRawBlock reply"))?
+    }
+
+    fn pre_recover_tx_sync(
+        &self,
+        packed_trx: &PackedTransaction,
+        read_only: bool,
+    ) -> Option<PreRecoveredTx> {
+        if read_only || packed_trx.signatures.is_empty() {
+            return None;
+        }
+        match PreRecoveredTx::recover(self.chain_id, &self.spec, packed_trx) {
+            Ok(pre) => {
+                self.fast_path_counters
+                    .prerecover_tx_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(pre)
+            }
+            Err(_) => {
+                self.fast_path_counters
+                    .prerecover_tx_misses
+                    .fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
     }
 
     async fn produce_block(
@@ -683,9 +845,40 @@ impl WriterClient {
         packed_trx: PackedTransaction,
         read_only: bool,
     ) -> Result<(TransactionTrace, bool), ChainError> {
+        let (packed_trx, pre_recovered) = if !read_only && !packed_trx.signatures.is_empty() {
+            let chain_id = self.chain_id;
+            let spec = Arc::clone(&self.spec);
+            let counters = Arc::clone(&self.fast_path_counters);
+            match tokio::task::spawn_blocking(move || {
+                let pre = PreRecoveredTx::recover(chain_id, &spec, &packed_trx).ok();
+                (packed_trx, pre)
+            })
+            .await
+            {
+                Ok((packed, pre)) => {
+                    if pre.is_some() {
+                        counters.prerecover_tx_hits.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        counters
+                            .prerecover_tx_misses
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    (packed, pre)
+                }
+                Err(_) => {
+                    return Err(ChainError::Spec(
+                        "pre-recovery task cancelled during push_transaction".into(),
+                    ));
+                }
+            }
+        } else {
+            (packed_trx, None)
+        };
+
         let (reply, rx) = oneshot::channel();
         self.send_cmd_async(WriterCommand::PushTransactionAsync {
             packed_trx,
+            pre_recovered,
             read_only,
             reply,
         })
@@ -844,9 +1037,11 @@ impl ChainApiService for RuntimeChainApiService {
         packed_trx: &PackedTransaction,
         read_only: bool,
     ) -> Result<TransactionTrace, ApiError> {
+        let pre_recovered = self.writer.pre_recover_tx_sync(packed_trx, read_only);
         let (trace, newly_queued) = self
             .call_sync(|reply| WriterCommand::PushTransactionSync {
                 packed_trx: packed_trx.clone(),
+                pre_recovered,
                 read_only,
                 reply,
             })?
@@ -981,6 +1176,13 @@ impl NodeRuntimeHandle {
     #[must_use]
     pub const fn boot_mode(&self) -> &BootMode {
         &self.boot_mode
+    }
+
+    /// Snapshot of Track P2 fast-path hit/miss counters (`VerifiedQcProof` exact/subset hits vs
+    /// misses and off-thread `PreRecoveryPool` block/tx/mempool dispatch statistics).
+    #[must_use]
+    pub fn fast_path_stats(&self) -> FastPathStats {
+        self.writer.fast_path_counters.snapshot()
     }
 
     /// Total number of currently handshaked peers (outbound sync peers + inbound P2P peers).
@@ -1304,6 +1506,7 @@ struct WriterStartupState {
     ship_archive: Option<ShipArchive>,
     initial_head: HeadState,
     boot_mode: BootMode,
+    active_chain_id: Checksum256,
 }
 
 enum OpenedChainState {
@@ -1570,6 +1773,7 @@ impl NodeRuntime {
         let (ready_tx, ready_rx) = oneshot::channel::<Result<WriterStartupState>>();
         let p2p_slot: Arc<RwLock<Option<P2pServerHandle>>> = Arc::new(RwLock::new(None));
         let gossip = GossipHub::new(Arc::clone(&p2p_slot), config.max_frame_bytes);
+        let fast_path_counters = Arc::new(FastPathCounters::default());
 
         let writer_cfg = config.clone();
         let writer_prod_cfg = producer_cfg.clone();
@@ -1577,6 +1781,7 @@ impl NodeRuntime {
         let snap_dir_for_thread = default_snapshot_dir.clone();
         let writer_gossip = gossip.clone();
         let writer_telemetry = Arc::clone(&telemetry);
+        let writer_fast_path_counters = Arc::clone(&fast_path_counters);
 
         let writer_thread = std::thread::Builder::new()
             .name("antelope-chain-writer".to_owned())
@@ -1593,6 +1798,7 @@ impl NodeRuntime {
                     snap_dir_for_thread,
                     writer_gossip,
                     writer_telemetry,
+                    writer_fast_path_counters,
                     cmd_rx,
                     ready_tx,
                 );
@@ -1603,9 +1809,14 @@ impl NodeRuntime {
             .await
             .map_err(|_| anyhow!("antelope-chain-writer exited before completing bootstrap"))??;
 
+        let pre_recovery = Arc::new(PreRecoveryPool::with_default_workers());
         let writer_client = WriterClient {
             tx: cmd_tx,
             provider: Arc::clone(&startup.provider),
+            pre_recovery,
+            chain_id: startup.active_chain_id,
+            spec: Arc::new(config.spec.clone()),
+            fast_path_counters,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1670,10 +1881,24 @@ impl NodeRuntime {
                         InboundP2pEvent::SignedBlock {
                             peer_addr,
                             raw_signed_block,
-                            ..
+                            block,
                         } => {
                             let relay = raw_signed_block.clone();
-                            if let Ok(res) = pump_writer.apply_raw_block(raw_signed_block).await {
+                            let crate::p2p::SignedBlock {
+                                header,
+                                transactions,
+                                block_extensions,
+                                ..
+                            } = *block;
+                            let parsed = transactions.map(|transactions| SignedBlock {
+                                signed_header: header,
+                                transactions,
+                                block_extensions,
+                            });
+                            if let Ok(res) = pump_writer
+                                .apply_raw_block_with_parsed(raw_signed_block, parsed)
+                                .await
+                            {
                                 if res.newly_applied {
                                     pump_gossip.broadcast_raw_signed_block_except(
                                         relay,
@@ -1936,6 +2161,7 @@ fn run_writer_thread(
     snapshot_dir: PathBuf,
     gossip: GossipHub,
     telemetry: Arc<TelemetryHub>,
+    fast_path_counters: Arc<FastPathCounters>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
 ) {
@@ -1950,6 +2176,7 @@ fn run_writer_thread(
             snapshot_dir,
             gossip,
             telemetry,
+            fast_path_counters,
             *state,
             cmd_rx,
             ready_tx,
@@ -1964,6 +2191,7 @@ fn run_writer_thread(
             snapshot_dir,
             gossip,
             telemetry,
+            fast_path_counters,
             *state,
             cmd_rx,
             ready_tx,
@@ -1978,6 +2206,7 @@ fn run_writer_thread(
             snapshot_dir,
             gossip,
             telemetry,
+            fast_path_counters,
             *state,
             cmd_rx,
             ready_tx,
@@ -1987,6 +2216,7 @@ fn run_writer_thread(
 
 struct WriterContext<B: FinalizedBackend> {
     ctrl: SavannaChainController<B>,
+    spec: ChainSpec,
     fork_db: ForkDbStore,
     fork_tree: SavannaForkTree,
     mempool: PendingTrxPool,
@@ -2000,6 +2230,7 @@ struct WriterContext<B: FinalizedBackend> {
     provider: Arc<RuntimeBlockProvider>,
     gossip: GossipHub,
     telemetry: Arc<TelemetryHub>,
+    fast_path_counters: Arc<FastPathCounters>,
     ship_archive: Option<ShipArchive>,
     snapshot_dir: PathBuf,
     snapshot_interval_blocks: Option<u64>,
@@ -2028,6 +2259,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     snapshot_dir: PathBuf,
     gossip: GossipHub,
     telemetry: Arc<TelemetryHub>,
+    fast_path_counters: Arc<FastPathCounters>,
     mut state: ChainState<B>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
@@ -2165,8 +2397,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         });
 
         let producer_names: HashSet<Name> = producer_cfg.producer_names.into_iter().collect();
+        let active_chain_id = ctrl.chain_id();
+        let timing = config.spec.timing;
         let mut ctx = WriterContext {
             ctrl,
+            spec: config.spec,
             fork_db,
             fork_tree,
             mempool: PendingTrxPool::new(
@@ -2179,10 +2414,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             runtime_options: producer_cfg.runtime_options,
             paused: producer_cfg.start_paused,
             scheduled_features: Vec::new(),
-            timing: config.spec.timing,
+            timing,
             provider: Arc::clone(&provider),
             gossip,
             telemetry: Arc::clone(&telemetry),
+            fast_path_counters,
             ship_archive: ship_archive.clone(),
             snapshot_dir,
             snapshot_interval_blocks: config.snapshot_interval_blocks,
@@ -2243,7 +2479,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     let Some(raw_blk) = ctx.provider.get_raw_block_by_num(bn) else {
                         break;
                     };
-                    match apply_block_in_writer(&mut ctx, raw_blk) {
+                    match apply_block_in_writer(&mut ctx, raw_blk, None) {
                         Ok(res) => {
                             if res.newly_applied {
                                 replayed += 1;
@@ -2262,7 +2498,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 if !ctx.fork_tree.contains(&prev_id) {
                     continue;
                 }
-                if let Ok(res) = apply_block_in_writer(&mut ctx, raw_blk)
+                if let Ok(res) = apply_block_in_writer(&mut ctx, raw_blk, None)
                     && res.newly_applied
                 {
                     replayed += 1;
@@ -2296,6 +2532,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             ship_archive,
             initial_head,
             boot_mode,
+            active_chain_id,
         };
         Ok((ctx, startup))
     })();
@@ -2357,9 +2594,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             WriterCommand::ApplyRawBlock {
                 raw_signed_block,
+                pre_recovered,
                 reply,
             } => {
-                let res = apply_block_in_writer(&mut ctx, raw_signed_block);
+                let res = apply_block_in_writer(&mut ctx, raw_signed_block, pre_recovered);
                 let _ = reply.send(res);
             }
             WriterCommand::ProduceBlock { slot, reply } => {
@@ -2439,17 +2677,29 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             WriterCommand::PushTransactionAsync {
                 packed_trx,
+                pre_recovered,
                 read_only,
                 reply,
             } => {
-                let _ = reply.send(handle_push_trx_in_writer(&mut ctx, packed_trx, read_only));
+                let _ = reply.send(handle_push_trx_in_writer(
+                    &mut ctx,
+                    packed_trx,
+                    pre_recovered,
+                    read_only,
+                ));
             }
             WriterCommand::PushTransactionSync {
                 packed_trx,
+                pre_recovered,
                 read_only,
                 reply,
             } => {
-                let _ = reply.send(handle_push_trx_in_writer(&mut ctx, packed_trx, read_only));
+                let _ = reply.send(handle_push_trx_in_writer(
+                    &mut ctx,
+                    packed_trx,
+                    pre_recovered,
+                    read_only,
+                ));
             }
         }
     }
@@ -2464,22 +2714,30 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
 fn handle_push_trx_in_writer<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     packed_trx: PackedTransaction,
+    pre_recovered: Option<PreRecoveredTx>,
     read_only: bool,
 ) -> Result<(TransactionTrace, bool), ChainError> {
     // Cheap pre-execution deduplication against mempool & recently included txs so P2P/HTTP
     // duplicate floods never burn single-writer ECDSA + WASM CPU.
     if !read_only {
         let head_bn = ctx.ctrl.head().block_num;
-        let trx = packed_trx
-            .unpack_transaction()
-            .map_err(|e| ChainError::ValidationFailed {
+        let trx_id = if let Some(ref pre) = pre_recovered
+            && pre.matches(&ctx.ctrl.chain_id(), &ctx.spec, &packed_trx)
+        {
+            pre.tx_id()
+        } else {
+            let trx =
+                packed_trx
+                    .unpack_transaction()
+                    .map_err(|e| ChainError::ValidationFailed {
+                        block_num: head_bn,
+                        reason: format!("failed unpacking packed_transaction: {e}"),
+                    })?;
+            trx.id().map_err(|e| ChainError::ValidationFailed {
                 block_num: head_bn,
-                reason: format!("failed unpacking packed_transaction: {e}"),
-            })?;
-        let trx_id = trx.id().map_err(|e| ChainError::ValidationFailed {
-            block_num: head_bn,
-            reason: format!("failed computing transaction id: {e}"),
-        })?;
+                reason: format!("failed computing transaction id: {e}"),
+            })?
+        };
         if ctx.mempool.contains_or_recent(&trx_id) {
             return Err(ChainError::ValidationFailed {
                 block_num: head_bn,
@@ -2487,9 +2745,11 @@ fn handle_push_trx_in_writer<B: FinalizedBackend>(
             });
         }
     }
-    let trace = ctx
-        .ctrl
-        .push_transaction_speculative(&packed_trx, read_only)?;
+    let trace = ctx.ctrl.push_transaction_speculative_pre_recovered(
+        &packed_trx,
+        pre_recovered.as_ref(),
+        read_only,
+    )?;
     let newly_queued = if read_only {
         false
     } else {
@@ -2498,7 +2758,10 @@ fn handle_push_trx_in_writer<B: FinalizedBackend>(
             .slot_to_timestamp_us(ctx.ctrl.head().slot)
             .unwrap_or(0)
             / 1_000_000) as u32;
-        match ctx.mempool.insert(packed_trx, head_slot_sec) {
+        match ctx
+            .mempool
+            .insert_with_pre_recovered(packed_trx, pre_recovered, head_slot_sec)
+        {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(_) => false,
@@ -2851,9 +3114,26 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     Ok(emitted_votes)
 }
 
+fn replay_saved_old_branch_with_qc_proofs<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    saved_old_branch: &[Vec<u8>],
+) {
+    for old_raw in saved_old_branch {
+        let old_qc_proof = SignedBlock::from_fc_bytes(old_raw).ok().and_then(|sb| {
+            let prev_id = sb.signed_header.header.previous;
+            let qc = extract_qc_from_signed_block(&sb)?;
+            ctx.fork_tree.matching_verified_qc_proof(&prev_id, &qc)
+        });
+        let _ = ctx
+            .ctrl
+            .apply_block_detailed_with_verified_qc(old_raw, old_qc_proof.as_ref());
+    }
+}
+
 fn apply_block_in_writer<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     raw_signed_block: Vec<u8>,
+    pre_recovered: Option<PreRecoveredBlock>,
 ) -> Result<WriterBlockApplyResult> {
     let parsed = SignedBlock::from_fc_bytes(&raw_signed_block)
         .map_err(|e| anyhow!("failed decoding SignedBlock: {e}"))?;
@@ -2886,12 +3166,22 @@ fn apply_block_in_writer<B: FinalizedBackend>(
 
     // Fast path: direct linear extension of current canonical head.
     if prev_id == ctx.ctrl.head().block_id {
-        let qc_proof = received_qc
-            .as_ref()
-            .and_then(|qc| ctx.fork_tree.matching_verified_qc_proof(&prev_id, qc));
+        let qc_proof_match = received_qc.as_ref().and_then(|qc| {
+            ctx.fork_tree
+                .matching_verified_qc_proof_with_kind(&prev_id, qc)
+        });
+        if received_qc.is_some() && !ctx.replaying_startup_fork_db {
+            ctx.fast_path_counters
+                .record_qc_lookup(parsed.block_num(), qc_proof_match.as_ref().map(|(_, k)| *k));
+        }
+        let qc_proof = qc_proof_match.map(|(proof, _)| proof);
         let detailed = ctx
             .ctrl
-            .apply_block_detailed_with_verified_qc(&raw_signed_block, qc_proof.as_ref())
+            .apply_block_detailed_with_hints(
+                &raw_signed_block,
+                qc_proof.as_ref(),
+                pre_recovered.as_ref(),
+            )
             .with_context(|| {
                 format!(
                     "consensus validation failed after head #{}",
@@ -3043,9 +3333,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                     Ok(None) | Err(_) => {
                         // Restore any already-popped blocks so `ctx.ctrl` never stays truncated.
                         let start_idx = pop_count.saturating_sub(popped_actual);
-                        for old_raw in &saved_old_branch[start_idx..] {
-                            let _ = ctx.ctrl.apply_block_detailed(old_raw);
-                        }
+                        replay_saved_old_branch_with_qc_proofs(ctx, &saved_old_branch[start_idx..]);
                         ctx.fork_tree.remove_branch(&block_id);
                         bail!("failed popping reversible canonical branch during fork switch");
                     }
@@ -3082,13 +3370,25 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                 let b_id = b_parsed.signed_header.header.block_id().unwrap_or(block_id);
                 let b_prev = b_parsed.signed_header.header.previous;
                 let b_qc = extract_qc_from_signed_block(&b_parsed);
-                let b_qc_proof = b_qc
+                let b_qc_proof_match = b_qc.as_ref().and_then(|qc| {
+                    ctx.fork_tree
+                        .matching_verified_qc_proof_with_kind(&b_prev, qc)
+                });
+                if b_qc.is_some() && !ctx.replaying_startup_fork_db {
+                    ctx.fast_path_counters.record_qc_lookup(
+                        b_parsed.block_num(),
+                        b_qc_proof_match.as_ref().map(|(_, k)| *k),
+                    );
+                }
+                let b_qc_proof = b_qc_proof_match.map(|(proof, _)| proof);
+                let b_pre_recovered = pre_recovered
                     .as_ref()
-                    .and_then(|qc| ctx.fork_tree.matching_verified_qc_proof(&b_prev, qc));
-                match ctx
-                    .ctrl
-                    .apply_block_detailed_with_verified_qc(&raw_branch_blk, b_qc_proof.as_ref())
-                {
+                    .filter(|pre| pre.block_id() == Some(b_id));
+                match ctx.ctrl.apply_block_detailed_with_hints(
+                    &raw_branch_blk,
+                    b_qc_proof.as_ref(),
+                    b_pre_recovered,
+                ) {
                     Ok(detailed) => {
                         applied_entries.push(AppliedBranchBlock {
                             detailed,
@@ -3118,9 +3418,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                     for _ in 0..applied_entries.len() {
                         let _ = ctx.ctrl.pop_head_block();
                     }
-                    for old_raw in &saved_old_branch {
-                        let _ = ctx.ctrl.apply_block_detailed(old_raw);
-                    }
+                    replay_saved_old_branch_with_qc_proofs(ctx, &saved_old_branch);
                     ctx.fork_tree.set_canonical_head_id(old_head_id);
                     ctx.fork_tree.remove_branch(&prune_id);
                 } else {
@@ -3278,7 +3576,14 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         .slot_to_timestamp_us(target_slot)
         .unwrap_or_else(|_| i64::from(current_unix_sec()) * 1_000_000)
         / 1_000_000) as u32;
-    let candidates = ctx.mempool.snapshot_candidates(512, slot_sec);
+    let (candidates, pre_recovered_txs) = ctx
+        .mempool
+        .snapshot_candidates_with_pre_recovered(512, slot_sec);
+    if !pre_recovered_txs.is_empty() {
+        ctx.fast_path_counters
+            .prerecover_mempool_hints_supplied
+            .fetch_add(pre_recovered_txs.len() as u64, Ordering::Relaxed);
+    }
 
     let effort_pct = if is_last_block_of_round(target_slot, &ctx.timing) {
         ctx.runtime_options.last_block_cpu_effort_percent
@@ -3310,7 +3615,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     }
     let additional_features = ctx.scheduled_features.clone();
     let prev_id = head.block_id;
-    let produced = ctx.ctrl.produce_block(
+    let produced = ctx.ctrl.produce_block_with_pre_recovered(
         ProduceBlockRequest {
             slot: target_slot,
             expected_producer: Some(scheduled),
@@ -3322,6 +3627,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
             max_transaction_time_us,
             production_deadline,
         },
+        &pre_recovered_txs,
         &ctx.key_store,
         None,
     )?;
@@ -3649,7 +3955,18 @@ async fn run_outbound_p2p_session(
                 let raw = raw_payload.get(1..).unwrap_or_default().to_vec();
                 telemetry.peer_block_received(peer_addr, bnum, raw.len());
                 let relay = raw.clone();
-                match writer.apply_raw_block(raw).await {
+                let crate::p2p::SignedBlock {
+                    header,
+                    transactions,
+                    block_extensions,
+                    ..
+                } = *sb;
+                let parsed = transactions.map(|transactions| SignedBlock {
+                    signed_header: header,
+                    transactions,
+                    block_extensions,
+                });
+                match writer.apply_raw_block_with_parsed(raw, parsed).await {
                     Ok(res) => {
                         if res.newly_applied {
                             gossip.broadcast_raw_signed_block_except(
