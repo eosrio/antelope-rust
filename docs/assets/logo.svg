@@ -16,103 +16,130 @@
       <stop offset="40%" stop-color="#FB923C"/>
       <stop offset="100%" stop-color="#EA580C"/>
     </linearGradient>
-    <linearGradient id="silverHead" x1="20%" y1="0%" x2="85%" y2="100%">
+    <!-- Unified top-lit titanium gradient flowing seamlessly from crown to chest -->
+    <linearGradient id="bodyLit" x1="28%" y1="8%" x2="72%" y2="96%">
       <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="58%" stop-color="#E2E8F0"/>
+      <stop offset="38%" stop-color="#F1F5F9"/>
+      <stop offset="74%" stop-color="#CBD5E1"/>
       <stop offset="100%" stop-color="#94A3B8"/>
     </linearGradient>
-    <linearGradient id="silverShade" x1="0%" y1="0%" x2="100%" y2="100%">
+    <!-- Smooth sculpted shadow plane curving organically from jaw down neck -->
+    <linearGradient id="bodyShadow" x1="15%" y1="0%" x2="85%" y2="100%">
       <stop offset="0%" stop-color="#CBD5E1"/>
-      <stop offset="100%" stop-color="#64748B"/>
+      <stop offset="48%" stop-color="#94A3B8"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <!-- Deeper neck nape shadow for sculptural volume -->
+    <linearGradient id="napeShadow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#94A3B8"/>
+      <stop offset="100%" stop-color="#475569"/>
     </linearGradient>
     <linearGradient id="cyanEdge" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
       <stop offset="100%" stop-color="#0284C7"/>
     </linearGradient>
     <mask id="gearRingMask">
       <rect width="512" height="512" fill="black"/>
       <path d="M 256.00,75.00 L 275.46,76.05 L 284.91,56.08 L 316.69,63.33 L 316.55,85.43 L 334.53,92.92 L 351.61,102.31 L 368.79,88.42 L 394.28,108.75 L 384.56,128.59 L 397.51,143.15 L 408.82,159.02 L 430.33,153.95 L 444.47,183.33 L 427.11,196.99 L 432.46,215.72 L 435.77,234.93 L 457.34,239.70 L 457.34,272.30 L 435.77,277.07 L 432.46,296.28 L 427.11,315.01 L 444.47,328.67 L 430.33,358.05 L 408.82,352.98 L 397.51,368.85 L 384.56,383.41 L 394.28,403.25 L 368.79,423.58 L 351.61,409.69 L 334.53,419.08 L 316.55,426.57 L 316.69,448.67 L 284.91,455.92 L 275.46,435.95 L 256.00,437.00 L 236.54,435.95 L 227.09,455.92 L 195.31,448.67 L 195.45,426.57 L 177.47,419.08 L 160.39,409.69 L 143.21,423.58 L 117.72,403.25 L 127.44,383.41 L 114.49,368.85 L 103.18,352.98 L 81.67,358.05 L 67.53,328.67 L 84.89,315.01 L 79.54,296.28 L 76.23,277.07 L 54.66,272.30 L 54.66,239.70 L 76.23,234.93 L 79.54,215.72 L 84.89,196.99 L 67.53,183.33 L 81.67,153.95 L 103.18,159.02 L 114.49,143.15 L 127.44,128.59 L 117.72,108.75 L 143.21,88.42 L 160.39,102.31 L 177.47,92.92 L 195.45,85.43 L 195.31,63.33 L 227.09,56.08 L 236.54,76.05 Z" fill="white"/>
       <circle cx="256" cy="256" r="154" fill="black"/>
-      <!-- Clean editorial knockout gap where sweeping horns pierce the gear rim -->
-      <path d="M 294 214 C 268 140, 206 86, 128 74 C 192 100, 244 146, 268 214 Z"
+      <!-- Crisp editorial knockout gap where sweeping horns pierce the gear rim -->
+      <path d="M 296 213 C 268 139, 206 86, 128 74 C 192 100, 244 146, 268 213 Z"
             fill="black" stroke="black" stroke-width="14" stroke-linejoin="round"/>
-      <path d="M 274 206 C 246 150, 196 112, 134 106 C 188 126, 232 162, 256 212 Z"
+      <path d="M 274 205 C 246 150, 196 112, 134 106 C 188 126, 232 162, 256 211 Z"
             fill="black" stroke="black" stroke-width="12" stroke-linejoin="round"/>
     </mask>
     <clipPath id="innerClipA">
       <circle cx="256" cy="256" r="154"/>
     </clipPath>
+    <!-- Unified continuous antelope head + neck silhouette used to clip internal shading planes cleanly -->
+    <clipPath id="antelopeSilhouette">
+      <path d="M 136 424
+               C 148 334, 180 264, 234 218
+               C 256 202, 286 200, 308 212
+               L 383 264
+               C 388 268, 386 277, 377 282
+               L 344 291
+               C 317 293, 294 287, 275 278
+               C 256 312, 248 362, 250 424 Z"/>
+    </clipPath>
   </defs>
 
   <rect width="512" height="512" fill="url(#bgA)"/>
 
-  <!-- Inner medallion backing -->
+  <!-- Dark inner medallion backing -->
   <circle cx="256" cy="256" r="156" fill="#0A1121"/>
 
   <!-- Precision machined Rust gear ring with clean horn knockout -->
   <rect width="512" height="512" fill="url(#rustGear)" mask="url(#gearRingMask)"/>
-  <!-- Subtle inner cyan technical chamfer ring -->
+  <!-- Inner sky-cyan technical chamfer ring -->
   <circle cx="256" cy="256" r="154" fill="none" stroke="url(#cyanEdge)" stroke-width="2.5" opacity="0.85"/>
 
-  <!-- Arched neck clipped cleanly to inner medallion -->
-  <g clip-path="url(#innerClipA)">
-    <path d="M 140 422
-             C 150 338, 178 272, 224 226
-             L 278 264
-             C 254 310, 246 364, 248 424 Z"
-          fill="url(#silverShade)"/>
-    <path d="M 218 258
-             C 242 292, 248 352, 248 424
-             L 210 424
-             C 208 360, 212 308, 228 272 Z"
-          fill="url(#silverHead)" opacity="0.55"/>
-    <path d="M 164 416
-             C 172 346, 198 286, 246 244
-             C 210 292, 192 350, 186 418 Z"
-          fill="url(#cyanEdge)" opacity="0.9"/>
-  </g>
-
   <!-- REAR SWEPT-BACK SCIMITAR HORN -->
-  <path d="M 274 206
+  <path d="M 274 205
            C 246 150, 196 112, 134 106
-           C 188 126, 232 162, 256 212 Z"
+           C 188 126, 232 162, 256 211 Z"
         fill="#C2410C"/>
 
   <!-- FRONT SWEPT-BACK SCIMITAR HORN -->
-  <path d="M 294 214
-           C 268 140, 206 86, 128 74
-           C 192 100, 244 146, 268 214 Z"
+  <path d="M 296 213
+           C 268 139, 206 86, 128 74
+           C 192 100, 244 146, 268 213 Z"
         fill="url(#rustHornA)"/>
-  <path d="M 288 206
-           C 262 140, 206 92, 138 78
-           C 200 96, 250 140, 276 206 Z"
+  <path d="M 290 205
+           C 263 139, 206 92, 138 78
+           C 200 96, 250 140, 277 205 Z"
         fill="#FFF7ED" opacity="0.45"/>
 
-  <!-- SLEEK SWEPT ALERT EAR -->
+  <!-- SLEEK ALERT EAR emerging organically from behind the occiput -->
   <path d="M 244 214
-           C 220 198, 198 190, 182 192
-           C 194 210, 214 224, 240 228 Z"
+           C 218 197, 194 190, 178 193
+           C 190 211, 212 225, 240 229 Z"
         fill="#CBD5E1"/>
-  <path d="M 242 216
-           C 222 204, 204 197, 190 197
-           C 202 208, 218 218, 238 223 Z"
-        fill="#FFFFFF" opacity="0.75"/>
+  <path d="M 240 216
+           C 220 203, 202 197, 188 198
+           C 200 209, 216 219, 236 224 Z"
+        fill="#FFFFFF" opacity="0.72"/>
 
-  <!-- SCULPTURAL ANTELOPE HEAD (crisp chiseled muzzle) -->
-  <path d="M 236 214
-           C 258 204, 286 204, 304 214
-           L 382 266
-           C 387 270, 385 279, 375 284
-           L 342 293
-           C 312 295, 282 286, 254 270
-           C 238 260, 228 242, 236 214 Z"
-        fill="url(#silverHead)"/>
-  <path d="M 254 270
-           C 282 286, 312 295, 342 293
-           L 375 284
-           C 340 280, 304 266, 274 246
-           C 256 238, 242 246, 238 258
-           C 242 264, 248 268, 254 270 Z"
-        fill="url(#silverShade)"/>
-  <path d="M 284 232 L 320 248 L 304 251 L 278 238 Z" fill="#0B1120" opacity="0.78"/>
+  <!-- UNIFIED SCULPTURAL ANTELOPE HEAD & NECK (one continuous seamless form, zero pinched seam!) -->
+  <g clip-path="url(#innerClipA)">
+    <g clip-path="url(#antelopeSilhouette)">
+      <!-- 1. Seamless lit titanium base across entire crown, bridge, cheek & throat -->
+      <rect x="120" y="190" width="290" height="245" fill="url(#bodyLit)"/>
+
+      <!-- 2. Soft dorsal nape volume sweep tapering smoothly to a point behind the ear -->
+      <path d="M 132 426
+               C 146 334, 178 264, 234 218
+               C 206 276, 190 342, 188 426 Z"
+            fill="url(#napeShadow)" opacity="0.55"/>
+
+      <!-- 3. Flowing cyan Savanna crest ribbon tracing the nape contour cleanly -->
+      <path d="M 156 426
+               C 166 346, 192 280, 232 232
+               C 206 282, 186 346, 178 426 Z"
+            fill="url(#cyanEdge)" opacity="0.92"/>
+
+      <!-- 4. Continuous anatomical cheek-jaw-to-throat sculpted shadow plane (flush to throat edge!) -->
+      <path d="M 384 282
+               L 344 296
+               C 316 299, 290 293, 272 282
+               C 262 316, 256 364, 258 428
+               L 208 428
+               C 210 356, 224 298, 250 264
+               C 262 250, 276 248, 294 256
+               C 320 268, 350 276, 384 282 Z"
+            fill="url(#bodyShadow)" opacity="0.76"/>
+
+      <!-- 5. Soft organic cast shadow tucked cleanly beneath the jaw into the upper throat -->
+      <path d="M 332 288
+               C 306 290, 286 282, 272 272
+               C 262 286, 255 304, 250 326
+               C 264 304, 276 292, 292 292
+               C 308 294, 322 293, 332 288 Z"
+            fill="#475569" opacity="0.32"/>
+
+      <!-- 6. Clean minimalist brow shadow facet -->
+      <path d="M 284 232 L 320 247 L 304 250 L 278 238 Z" fill="#0B1120" opacity="0.80"/>
+    </g>
+  </g>
 </svg>
