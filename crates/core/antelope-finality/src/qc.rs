@@ -11,13 +11,15 @@
 //!   when `weak_sum > max_weak_sum_before_weak_final` (`W - T`), never prematurely freezing
 //!   aggregation at `weak_sum == W - T`.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use antelope_crypto::{
-    BlsPublicKey, BlsSignature, bls_aggregate_signatures, bls_verify, bls_verify_qc_sig,
-    savanna_weak_digest,
+use antelope_crypto::bls::{
+    PreparedBlsMessage, bls_verify_prepared_message, bls_verify_qc_sig_refs,
 };
-use antelope_primitives::{Checksum256, DynamicBitset, Qc, QcSig, WireBlsSignature};
+use antelope_crypto::{
+    BlsPublicKey, BlsSignature, bls_aggregate_signatures, savanna_weak_digest, sha256,
+};
+use antelope_primitives::{Checksum256, DynamicBitset, FcEncode, Qc, QcSig, WireBlsSignature};
 
 use crate::engine::FinalityError;
 use crate::quorum::{FinalizerPolicy, QuorumError};
@@ -241,26 +243,28 @@ pub fn verify_qc_sig_crypto(
     policy: &FinalizerPolicy,
     strong_digest: &Checksum256,
 ) -> Result<(), FinalityError> {
-    let mut strong_keys = Vec::new();
+    let mut strong_keys: Vec<&BlsPublicKey> = Vec::new();
     if let Some(strong_bits) = &sig.strong_votes {
+        strong_keys.reserve(policy.finalizers.len());
         for (idx, fin) in policy.finalizers.iter().enumerate() {
             if strong_bits.get(idx) == Some(true) {
-                strong_keys.push(fin.public_key);
+                strong_keys.push(&fin.public_key);
             }
         }
     }
 
-    let mut weak_keys = Vec::new();
+    let mut weak_keys: Vec<&BlsPublicKey> = Vec::new();
     if let Some(weak_bits) = &sig.weak_votes {
+        weak_keys.reserve(policy.finalizers.len());
         for (idx, fin) in policy.finalizers.iter().enumerate() {
             if weak_bits.get(idx) == Some(true) {
-                weak_keys.push(fin.public_key);
+                weak_keys.push(&fin.public_key);
             }
         }
     }
 
     let bls_sig = BlsSignature::from(sig.sig);
-    let ok = bls_verify_qc_sig(&strong_keys, strong_digest, &weak_keys, &bls_sig)
+    let ok = bls_verify_qc_sig_refs(&strong_keys, strong_digest, &weak_keys, &bls_sig)
         .map_err(|_| FinalityError::InvalidQcSignature { block_num })?;
     if !ok {
         return Err(FinalityError::InvalidQcSignature { block_num });
@@ -268,10 +272,10 @@ pub fn verify_qc_sig_crypto(
     Ok(())
 }
 
-/// Runs complete Savanna QC verification: `SB-01` structural/weight/dual checks followed
-/// by pure-Rust BLS12-381 aggregate pairing verification on active (and pending) policies.
-pub fn verify_qc(qc: &Qc, policies: &ResolvedFinalizerPolicies) -> Result<(), FinalityError> {
-    verify_qc_basic(qc, policies)?;
+fn verify_qc_crypto_only(
+    qc: &Qc,
+    policies: &ResolvedFinalizerPolicies,
+) -> Result<(), FinalityError> {
     verify_qc_sig_crypto(
         qc.block_num,
         &qc.active_policy_sig,
@@ -289,6 +293,145 @@ pub fn verify_qc(qc: &Qc, policies: &ResolvedFinalizerPolicies) -> Result<(), Fi
         )?;
     }
     Ok(())
+}
+
+fn compute_qc_digest(qc: &Qc) -> Result<Checksum256, FinalityError> {
+    Ok(sha256(&qc.to_fc_bytes()?))
+}
+
+/// Opaque, cryptographically-bound proof that a specific [`Qc`] passed BLS12-381 signature
+/// verification against an exact `(block_num, active_policy, pending_policy, finality_digest)`
+/// tuple.
+///
+/// All fields are strictly private (and `Serialize`/`Deserialize`/`Default` are deliberately not
+/// implemented) so callers outside `antelope-finality` cannot forge or mutate a proof. A
+/// [`VerifiedQcProof`] can ONLY be obtained via:
+/// 1. [`verify_qc_returning_proof`] (full `verify_qc` including BLS12-381 pairings), or
+/// 2. [`AggregatingQc::get_best_qc_with_proof`] (QC assembled solely from individually
+///    `bls_verify`-validated votes, or backed by a matching verified received QC).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VerifiedQcProof {
+    block_num: u32,
+    active_policy_hash: Checksum256,
+    pending_policy_hash: Option<Checksum256>,
+    finality_digest: Checksum256,
+    qc_digest: Checksum256,
+}
+
+impl VerifiedQcProof {
+    /// Private trusted constructor binding all 5 consensus inputs. MUST only be called after
+    /// cryptographic BLS12-381 verification of the QC or of every constituent vote.
+    fn compute_binding(
+        qc: &Qc,
+        policies: &ResolvedFinalizerPolicies,
+    ) -> Result<Self, FinalityError> {
+        let active_policy_hash = policies.active_policy.digest()?;
+        let pending_policy_hash = match &policies.pending_policy {
+            Some(pending) => Some(pending.digest()?),
+            None => None,
+        };
+        let qc_digest = compute_qc_digest(qc)?;
+        Ok(Self {
+            block_num: qc.block_num,
+            active_policy_hash,
+            pending_policy_hash,
+            finality_digest: policies.finality_digest,
+            qc_digest,
+        })
+    }
+
+    /// Returns `true` iff ALL 5 bound consensus fields match `(qc, policies)` identically.
+    pub fn matches(
+        &self,
+        qc: &Qc,
+        policies: &ResolvedFinalizerPolicies,
+    ) -> Result<bool, FinalityError> {
+        if self.block_num != qc.block_num
+            || self.finality_digest != policies.finality_digest
+            || self.pending_policy_hash.is_some() != policies.pending_policy.is_some()
+        {
+            return Ok(false);
+        }
+        let active_policy_hash = policies.active_policy.digest()?;
+        if self.active_policy_hash != active_policy_hash {
+            return Ok(false);
+        }
+        if let (Some(expected_pending), Some(pending_policy)) =
+            (self.pending_policy_hash, &policies.pending_policy)
+            && expected_pending != pending_policy.digest()?
+        {
+            return Ok(false);
+        }
+        let qc_digest = compute_qc_digest(qc)?;
+        Ok(self.qc_digest == qc_digest)
+    }
+
+    /// Block number certified by this proof.
+    #[must_use]
+    pub const fn block_num(&self) -> u32 {
+        self.block_num
+    }
+
+    /// `SHA-256(fc::raw::pack(active_policy))` bound to this proof.
+    #[must_use]
+    pub const fn active_policy_hash(&self) -> Checksum256 {
+        self.active_policy_hash
+    }
+
+    /// Optional `SHA-256(fc::raw::pack(pending_policy))` bound to this proof.
+    #[must_use]
+    pub const fn pending_policy_hash(&self) -> Option<Checksum256> {
+        self.pending_policy_hash
+    }
+
+    /// Strong finality digest (`strong_digest`) bound to this proof.
+    #[must_use]
+    pub const fn finality_digest(&self) -> Checksum256 {
+        self.finality_digest
+    }
+
+    /// `SHA-256(fc::raw::pack(qc))` bound to this proof.
+    #[must_use]
+    pub const fn qc_digest(&self) -> Checksum256 {
+        self.qc_digest
+    }
+}
+
+/// Runs complete Savanna QC verification: `SB-01` structural/weight/dual checks followed
+/// by pure-Rust BLS12-381 aggregate pairing verification on active (and pending) policies.
+pub fn verify_qc(qc: &Qc, policies: &ResolvedFinalizerPolicies) -> Result<(), FinalityError> {
+    verify_qc_basic(qc, policies)?;
+    verify_qc_crypto_only(qc, policies)
+}
+
+/// Runs complete Savanna QC verification ([`verify_qc`], including BLS12-381 pairing checks)
+/// and returns an opaque [`VerifiedQcProof`] cryptographically bound to all 5 consensus inputs.
+pub fn verify_qc_returning_proof(
+    qc: &Qc,
+    policies: &ResolvedFinalizerPolicies,
+) -> Result<VerifiedQcProof, FinalityError> {
+    verify_qc(qc, policies)?;
+    VerifiedQcProof::compute_binding(qc, policies)
+}
+
+/// Verifies a Savanna [`Qc`] against `policies`, skipping redundant BLS12-381 pairing checks
+/// **only** when `proof` is `Some(p)` and ALL 5 bound consensus fields match `(qc, policies)`.
+///
+/// Always executes [`verify_qc_basic`] synchronously (`SB-01` format, `SB-02` weights, and
+/// dual-finalizer consistency). On `None` or **any** binding mismatch, falls back **fail-closed**
+/// to full [`verify_qc_sig_crypto`].
+pub fn verify_qc_with_proof(
+    qc: &Qc,
+    policies: &ResolvedFinalizerPolicies,
+    proof: Option<&VerifiedQcProof>,
+) -> Result<(), FinalityError> {
+    verify_qc_basic(qc, policies)?;
+    if let Some(p) = proof
+        && p.matches(qc, policies)?
+    {
+        return Ok(());
+    }
+    verify_qc_crypto_only(qc, policies)
 }
 
 /// State machine for [`QcSigAggregator`] (`aggregating_qc_sig_t::state_t`, `qc.hpp:138`).
@@ -641,6 +784,8 @@ pub enum VoteIngestOutcome {
 pub struct AggregatingQc {
     strong_digest: Checksum256,
     weak_digest: [u8; 36],
+    strong_prepared: OnceLock<PreparedBlsMessage>,
+    weak_prepared: OnceLock<PreparedBlsMessage>,
     active_policy: Arc<FinalizerPolicy>,
     active_agg: QcSigAggregator,
     pending_policy: Option<Arc<FinalizerPolicy>>,
@@ -648,6 +793,10 @@ pub struct AggregatingQc {
     /// Verified received QC stored atomically as a consistent `(active, optional pending)` pair
     /// so dual-policy weak QCs from two peers can never mix incompatible dual-voter bitsets.
     received_qc: Option<Qc>,
+    /// Optional cryptographic proof backing `received_qc` when supplied via
+    /// [`Self::set_received_qc_with_proof`]. Always cleared on legacy `set_received_qc` updates so
+    /// unverified received QCs can never produce a fast-path [`VerifiedQcProof`].
+    received_qc_proof: Option<VerifiedQcProof>,
 }
 
 impl AggregatingQc {
@@ -666,12 +815,23 @@ impl AggregatingQc {
         Ok(Self {
             strong_digest,
             weak_digest: savanna_weak_digest(&strong_digest),
+            strong_prepared: OnceLock::new(),
+            weak_prepared: OnceLock::new(),
             active_policy,
             active_agg,
             pending_policy,
             pending_agg,
             received_qc: None,
+            received_qc_proof: None,
         })
+    }
+
+    fn resolved_policies(&self) -> ResolvedFinalizerPolicies {
+        ResolvedFinalizerPolicies {
+            finality_digest: self.strong_digest,
+            active_policy: Arc::clone(&self.active_policy),
+            pending_policy: self.pending_policy.clone(),
+        }
     }
 
     /// Returns the strong finality digest tracked by this aggregator.
@@ -741,11 +901,7 @@ impl AggregatingQc {
     /// upgrading atomically only when no received QC is stored or a Strong QC supersedes a Weak QC.
     /// Returns `true` iff the received QC improved on any previously stored received QC.
     pub fn set_received_qc(&mut self, qc: &Qc) -> Result<bool, FinalityError> {
-        let policies = ResolvedFinalizerPolicies {
-            finality_digest: self.strong_digest,
-            active_policy: Arc::clone(&self.active_policy),
-            pending_policy: self.pending_policy.clone(),
-        };
+        let policies = self.resolved_policies();
         verify_qc_basic(qc, &policies)?;
 
         let replace = match &self.received_qc {
@@ -754,6 +910,38 @@ impl AggregatingQc {
         };
         if replace {
             self.received_qc = Some(qc.clone());
+            self.received_qc_proof = None;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Records a received [`Qc`] together with an optional [`VerifiedQcProof`], upgrading
+    /// atomically when no received QC is stored or a Strong QC supersedes a Weak QC.
+    ///
+    /// Always runs [`verify_qc_basic`]; if `proof` is `None` or does not match `(qc, self.policies)`,
+    /// falls back **fail-closed** to full BLS12-381 verification via [`verify_qc_returning_proof`]
+    /// so stored proofs are guaranteed cryptographically authentic.
+    pub fn set_received_qc_with_proof(
+        &mut self,
+        qc: &Qc,
+        proof: Option<&VerifiedQcProof>,
+    ) -> Result<bool, FinalityError> {
+        let policies = self.resolved_policies();
+        verify_qc_basic(qc, &policies)?;
+        let verified_proof = match proof {
+            Some(p) if p.matches(qc, &policies)? => p.clone(),
+            _ => verify_qc_returning_proof(qc, &policies)?,
+        };
+
+        let replace = match &self.received_qc {
+            None => true,
+            Some(prev) => !prev.is_strong() && qc.is_strong(),
+        };
+        if replace {
+            self.received_qc = Some(qc.clone());
+            self.received_qc_proof = Some(verified_proof);
             Ok(true)
         } else {
             Ok(false)
@@ -787,13 +975,16 @@ impl AggregatingQc {
             return Ok(VoteIngestOutcome::Duplicate);
         }
 
-        // Verify BLS12-381 signature BEFORE mutating any aggregator bitset.
-        let msg: &[u8] = if vote.strong {
-            self.strong_digest.as_bytes()
+        // Verify BLS12-381 signature BEFORE mutating any aggregator bitset, reusing the
+        // lazily prepared G2 message point for this block's strong/weak finality digest.
+        let prepared_msg = if vote.strong {
+            self.strong_prepared
+                .get_or_init(|| PreparedBlsMessage::new(self.strong_digest.as_bytes()))
         } else {
-            &self.weak_digest
+            self.weak_prepared
+                .get_or_init(|| PreparedBlsMessage::new(&self.weak_digest))
         };
-        match bls_verify(&vote.finalizer_key, msg, &vote.sig) {
+        match bls_verify_prepared_message(&vote.finalizer_key, prepared_msg, &vote.sig) {
             Ok(true) => {}
             Ok(false) | Err(_) => return Ok(VoteIngestOutcome::InvalidSignature),
         }
@@ -885,6 +1076,53 @@ impl AggregatingQc {
                 Ok(Some(out))
             }
             (Some(loc), None) => Ok(Some(loc)),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Selects the strongest valid [`Qc`] for `block_num` together with a cryptographically-bound
+    /// [`VerifiedQcProof`].
+    ///
+    /// - When the selected QC is assembled locally from individually `bls_verify`-validated votes
+    ///   (ingested via [`Self::ingest_vote`]), constructs the [`VerifiedQcProof`] directly after
+    ///   [`verify_qc_basic`] without running redundant BLS12-381 aggregate pairings.
+    /// - When the selected QC comes from `received_qc`, reuses its stored proof only if it was
+    ///   installed via [`Self::set_received_qc_with_proof`] and matches `(out, self.policies)`;
+    ///   otherwise falls back **fail-closed** to [`verify_qc_returning_proof`].
+    pub fn get_best_qc_with_proof(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<(Qc, VerifiedQcProof)>, FinalityError> {
+        let policies = self.resolved_policies();
+        let proof_for_received = |rec: &Qc| -> Result<(Qc, VerifiedQcProof), FinalityError> {
+            let mut out = rec.clone();
+            out.block_num = block_num;
+            verify_qc_basic(&out, &policies)?;
+            if let Some(ref p) = self.received_qc_proof
+                && p.matches(&out, &policies)?
+            {
+                return Ok((out, p.clone()));
+            }
+            let proof = verify_qc_returning_proof(&out, &policies)?;
+            Ok((out, proof))
+        };
+        let proof_for_local = |loc: Qc| -> Result<(Qc, VerifiedQcProof), FinalityError> {
+            verify_qc_basic(&loc, &policies)?;
+            let proof = VerifiedQcProof::compute_binding(&loc, &policies)?;
+            Ok((loc, proof))
+        };
+
+        if let Some(rec) = &self.received_qc
+            && rec.is_strong()
+        {
+            return Ok(Some(proof_for_received(rec)?));
+        }
+
+        let local = self.extract_local_qc(block_num)?;
+        match (local, &self.received_qc) {
+            (Some(loc), _) if loc.is_strong() => Ok(Some(proof_for_local(loc)?)),
+            (_, Some(rec)) => Ok(Some(proof_for_received(rec)?)),
+            (Some(loc), None) => Ok(Some(proof_for_local(loc)?)),
             (None, None) => Ok(None),
         }
     }
@@ -1496,5 +1734,133 @@ mod tests {
             .unwrap()
             .expect("valid received QC preserved");
         verify_qc(&best, &dual_policies).expect("preserved received QC must still verify");
+    }
+
+    #[test]
+    fn verified_qc_proof_deterministically_skips_pairing_only_on_exact_5_field_match_and_always_runs_basic()
+     {
+        let digest = Checksum256([0x5au8; 32]);
+        let (sk0, f0) = test_finalizer(70, 1);
+        let (_sk1, f1) = test_finalizer(71, 1);
+        let (_sk2, f2) = test_finalizer(72, 1);
+        let (_sk3, f3) = test_finalizer(73, 1);
+
+        let active = Arc::new(FinalizerPolicy {
+            generation: 1,
+            threshold: 2,
+            finalizers: vec![f0.clone(), f1.clone(), f2.clone()],
+        });
+        let pending = Arc::new(FinalizerPolicy {
+            generation: 2,
+            threshold: 2,
+            finalizers: vec![f1, f2, f3],
+        });
+        let policies = ResolvedFinalizerPolicies {
+            finality_digest: digest,
+            active_policy: Arc::clone(&active),
+            pending_policy: Some(Arc::clone(&pending)),
+        };
+
+        // Construct a structurally valid QC whose signature is intentionally INVALID for the
+        // voted keys (single-signer sig over wrong digest), solely inside crate unit tests, so
+        // `verify_qc_sig_crypto` is guaranteed to return `Err(InvalidQcSignature)` whenever run.
+        let wrong_sig = WireBlsSignature::from(sign_strong(&sk0, &Checksum256([0xffu8; 32])));
+        let mut a_bits = DynamicBitset::new(3);
+        a_bits.set(0, true);
+        a_bits.set(1, true);
+        let mut p_bits = DynamicBitset::new(3);
+        p_bits.set(0, true);
+        p_bits.set(2, true);
+        let probe_qc = Qc {
+            block_num: 300,
+            active_policy_sig: QcSig {
+                strong_votes: Some(a_bits.clone()),
+                weak_votes: None,
+                sig: wrong_sig,
+            },
+            pending_policy_sig: Some(QcSig {
+                strong_votes: Some(p_bits),
+                weak_votes: None,
+                sig: wrong_sig,
+            }),
+        };
+
+        // Without proof, full verification rejects the bogus signature.
+        assert_eq!(
+            verify_qc_with_proof(&probe_qc, &policies, None),
+            Err(FinalityError::InvalidQcSignature { block_num: 300 })
+        );
+
+        // With an exact 5-field matching proof (private internal constructor), pairing is
+        // deterministically proven to be skipped.
+        let exact_proof = VerifiedQcProof::compute_binding(&probe_qc, &policies).unwrap();
+        verify_qc_with_proof(&probe_qc, &policies, Some(&exact_proof))
+            .expect("exact 5-field match must skip verify_qc_sig_crypto");
+
+        // Perturbing ANY ONE of the 5 bound fields forces fail-closed fallback to crypto -> Err!
+        let mut bad_bn = exact_proof.clone();
+        bad_bn.block_num = 301;
+        assert_eq!(
+            verify_qc_with_proof(&probe_qc, &policies, Some(&bad_bn)),
+            Err(FinalityError::InvalidQcSignature { block_num: 300 })
+        );
+
+        let mut bad_active = exact_proof.clone();
+        bad_active.active_policy_hash.0[0] ^= 0x01;
+        assert_eq!(
+            verify_qc_with_proof(&probe_qc, &policies, Some(&bad_active)),
+            Err(FinalityError::InvalidQcSignature { block_num: 300 })
+        );
+
+        let mut bad_pending = exact_proof.clone();
+        bad_pending.pending_policy_hash.as_mut().unwrap().0[31] ^= 0x80;
+        assert_eq!(
+            verify_qc_with_proof(&probe_qc, &policies, Some(&bad_pending)),
+            Err(FinalityError::InvalidQcSignature { block_num: 300 })
+        );
+
+        let mut missing_pending = exact_proof.clone();
+        missing_pending.pending_policy_hash = None;
+        assert_eq!(
+            verify_qc_with_proof(&probe_qc, &policies, Some(&missing_pending)),
+            Err(FinalityError::InvalidQcSignature { block_num: 300 })
+        );
+
+        let mut bad_digest = exact_proof.clone();
+        bad_digest.finality_digest.0[15] ^= 0x40;
+        assert_eq!(
+            verify_qc_with_proof(&probe_qc, &policies, Some(&bad_digest)),
+            Err(FinalityError::InvalidQcSignature { block_num: 300 })
+        );
+
+        let mut bad_qc_digest = exact_proof;
+        bad_qc_digest.qc_digest.0[7] ^= 0x02;
+        assert_eq!(
+            verify_qc_with_proof(&probe_qc, &policies, Some(&bad_qc_digest)),
+            Err(FinalityError::InvalidQcSignature { block_num: 300 })
+        );
+
+        // Even with a 100%-matching proof bound to an SB-01 undersized pending bitset,
+        // `verify_qc_basic` MUST still run unconditionally and reject it!
+        let mut undersized = DynamicBitset::new(1);
+        undersized.set(0, true);
+        let bad_basic_qc = Qc {
+            block_num: 302,
+            active_policy_sig: QcSig {
+                strong_votes: Some(a_bits),
+                weak_votes: None,
+                sig: wrong_sig,
+            },
+            pending_policy_sig: Some(QcSig {
+                strong_votes: Some(undersized),
+                weak_votes: None,
+                sig: wrong_sig,
+            }),
+        };
+        let bad_basic_proof = VerifiedQcProof::compute_binding(&bad_basic_qc, &policies).unwrap();
+        assert!(matches!(
+            verify_qc_with_proof(&bad_basic_qc, &policies, Some(&bad_basic_proof)),
+            Err(FinalityError::InvalidQc { block_num: 302, .. })
+        ));
     }
 }

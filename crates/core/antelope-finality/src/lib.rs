@@ -27,9 +27,10 @@ pub use header_state::{
     NextHeaderBuildInput, SavannaBlockHeaderState, SavannaBootstrapState,
 };
 pub use qc::{
-    AggregatingQc, QcAggregatorState, QcSigAggregator, ResolvedFinalizerPolicies,
+    AggregatingQc, QcAggregatorState, QcSigAggregator, ResolvedFinalizerPolicies, VerifiedQcProof,
     VoteAggregateOutcome, VoteIngestOutcome, verify_dual_finalizers_votes, verify_qc,
-    verify_qc_basic, verify_qc_sig_crypto, verify_qc_sig_format, verify_qc_sig_weights,
+    verify_qc_basic, verify_qc_returning_proof, verify_qc_sig_crypto, verify_qc_sig_format,
+    verify_qc_sig_weights, verify_qc_with_proof,
 };
 pub use quorum::{FinalizerAuthority, FinalizerPolicy, QuorumError, QuorumThresholds};
 pub use safety::{

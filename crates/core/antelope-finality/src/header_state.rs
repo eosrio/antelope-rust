@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::FinalityCore;
 use crate::engine::{FinalityError, QcClaim};
-use crate::qc::{ResolvedFinalizerPolicies, verify_qc};
+use crate::qc::{ResolvedFinalizerPolicies, VerifiedQcProof, verify_qc_with_proof};
 use crate::quorum::FinalizerPolicy;
 use crate::safety::BlockRef;
 
@@ -915,10 +915,32 @@ impl SavannaBlockHeaderState {
         block_extensions: &[Extension],
         timing: &TimingSpec,
     ) -> Result<AppliedHeader, FinalityError> {
-        self.apply_block_header_with_feature_validator(
+        self.apply_block_header_with_feature_validator_and_verified_qc(
             block,
             block_extensions,
             timing,
+            None,
+            |_, _, _| Ok(()),
+        )
+    }
+
+    /// Validates and applies a consecutive Proper Savanna signed block header + block
+    /// extensions against `self`, optionally reusing a cryptographically-bound
+    /// [`VerifiedQcProof`] to avoid redundant BLS12-381 pairing verification when all 5 bound
+    /// consensus inputs match (always running `verify_qc_basic` and falling back fail-closed to
+    /// full BLS verification on any mismatch).
+    pub fn apply_block_header_with_verified_qc(
+        &self,
+        block: &SignedBlockHeader,
+        block_extensions: &[Extension],
+        timing: &TimingSpec,
+        verified_qc: Option<&VerifiedQcProof>,
+    ) -> Result<AppliedHeader, FinalityError> {
+        self.apply_block_header_with_feature_validator_and_verified_qc(
+            block,
+            block_extensions,
+            timing,
+            verified_qc,
             |_, _, _| Ok(()),
         )
     }
@@ -931,6 +953,30 @@ impl SavannaBlockHeaderState {
         block: &SignedBlockHeader,
         block_extensions: &[Extension],
         timing: &TimingSpec,
+        validate_features: F,
+    ) -> Result<AppliedHeader, FinalityError>
+    where
+        F: FnMut(BlockSlot, &BTreeSet<Checksum256>, &[Checksum256]) -> Result<(), String>,
+    {
+        self.apply_block_header_with_feature_validator_and_verified_qc(
+            block,
+            block_extensions,
+            timing,
+            None,
+            validate_features,
+        )
+    }
+
+    /// Validates and applies a consecutive Proper Savanna signed block header + block
+    /// extensions against `self`, combining protocol-feature activation validation with an
+    /// optional cryptographically-bound [`VerifiedQcProof`] fast path (fail-closed on any
+    /// mismatch; [`verify_qc_basic`](crate::verify_qc_basic) always executes synchronously).
+    pub fn apply_block_header_with_feature_validator_and_verified_qc<F>(
+        &self,
+        block: &SignedBlockHeader,
+        block_extensions: &[Extension],
+        timing: &TimingSpec,
+        verified_qc: Option<&VerifiedQcProof>,
         mut validate_features: F,
     ) -> Result<AppliedHeader, FinalityError>
     where
@@ -1148,9 +1194,10 @@ impl SavannaBlockHeaderState {
                 });
             }
 
-            // 5. Real dual-policy BLS12-381 QC verification (`SB-01` & `SB-02`).
+            // 5. Real dual-policy BLS12-381 QC verification (`SB-01` & `SB-02`), reusing an
+            //    optional matching `VerifiedQcProof` and falling back fail-closed on any mismatch.
             let policies = self.get_finalizer_policies(qc_proof.block_num)?;
-            verify_qc(qc_proof, &policies)?;
+            verify_qc_with_proof(qc_proof, &policies, verified_qc)?;
             qc_verified = true;
             verified_qc_claim = Some(QcClaim::from(qc_proof.to_qc_claim()));
         }

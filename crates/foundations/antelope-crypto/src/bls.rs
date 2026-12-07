@@ -10,6 +10,7 @@
 //!   `prefix || base64url(raw_bytes || ripemd160(raw_bytes)[0..4])`.
 
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 use antelope_primitives::Checksum256;
 use bls12_381::hash_to_curve::{ExpandMsgXmd, HashToCurve};
@@ -39,6 +40,34 @@ pub const BLS_SIGNATURE_PREFIX: &str = "SIG_BLS_";
 pub const BLS_PRIVATE_KEY_PREFIX: &str = "PVT_BLS_";
 
 const BLS_SECRET_KEY_LEN: usize = 32;
+
+/// Cached negated BLS12-381 G1 generator (`-G1Affine::generator()`), reused across all pairing
+/// verifications without recomputing point negation per vote or QC.
+static NEG_G1_GENERATOR: LazyLock<G1Affine> = LazyLock::new(|| -G1Affine::generator());
+
+/// Pre-hashed and Miller-loop-prepared BLS12-381 G2 message point under [`SPRING_BLS_SIG_DST`].
+///
+/// Enables vote aggregators verifying multiple finalizer votes over the same finality digest
+/// to run `hash_to_g2` and `G2Prepared::from` once per digest rather than per vote, with
+/// bit-for-bit identical semantics to [`bls_verify`].
+#[derive(Debug, Clone)]
+pub struct PreparedBlsMessage {
+    prepared: Option<G2Prepared>,
+}
+
+impl PreparedBlsMessage {
+    /// Hashes `message` onto G2 using [`SPRING_BLS_SIG_DST`] and prepares Miller-loop lines.
+    #[must_use]
+    pub fn new(message: &[u8]) -> Self {
+        let hashed = hash_to_g2(message, SPRING_BLS_SIG_DST);
+        let prepared = if bool::from(hashed.is_identity()) {
+            None
+        } else {
+            Some(G2Prepared::from(hashed))
+        };
+        Self { prepared }
+    }
+}
 
 /// Reverses a 48-byte field element between Spring little-endian and Zcash/IETF big-endian.
 fn reverse_48(src: &[u8], dst: &mut [u8]) {
@@ -179,7 +208,46 @@ fn hash_to_g2(message: &[u8], dst: &[u8]) -> G2Affine {
 
 /// Evaluates `prod_i e(p_i, q_i) == 1` matching `AntelopeIO/bls12-381::pairing::{add_pair,calculate}`:
 /// skips any pair where either point is at infinity, returning `true` when no non-zero pairs remain.
+///
+/// Uses a zero-allocation stack fast path for `<= 3` pairs (covering 100% of single votes,
+/// Proofs of Possession, and Savanna strong/mixed QCs).
 fn pairing_check(pairs: &[(G1Affine, G2Affine)]) -> bool {
+    if pairs.len() <= 3 {
+        let mut prepared: [Option<(G1Affine, G2Prepared)>; 3] = [None, None, None];
+        let mut count = 0usize;
+        for &(p, q) in pairs {
+            if !bool::from(p.is_identity()) && !bool::from(q.is_identity()) {
+                prepared[count] = Some((p, G2Prepared::from(q)));
+                count += 1;
+            }
+        }
+        return match count {
+            0 => true,
+            1 => {
+                let Some((ref p0, ref q0)) = prepared[0] else {
+                    unreachable!()
+                };
+                multi_miller_loop(&[(p0, q0)]).final_exponentiation() == Gt::identity()
+            }
+            2 => {
+                let (Some((p0, q0)), Some((p1, q1))) = (&prepared[0], &prepared[1]) else {
+                    unreachable!()
+                };
+                multi_miller_loop(&[(p0, q0), (p1, q1)]).final_exponentiation() == Gt::identity()
+            }
+            3 => {
+                let (Some((p0, q0)), Some((p1, q1)), Some((p2, q2))) =
+                    (&prepared[0], &prepared[1], &prepared[2])
+                else {
+                    unreachable!()
+                };
+                multi_miller_loop(&[(p0, q0), (p1, q1), (p2, q2)]).final_exponentiation()
+                    == Gt::identity()
+            }
+            _ => unreachable!(),
+        };
+    }
+
     let filtered: Vec<(G1Affine, G2Prepared)> = pairs
         .iter()
         .filter(|(p, q)| !bool::from(p.is_identity()) && !bool::from(q.is_identity()))
@@ -192,28 +260,127 @@ fn pairing_check(pairs: &[(G1Affine, G2Affine)]) -> bool {
     multi_miller_loop(&refs).final_exponentiation() == Gt::identity()
 }
 
+/// Decodes and aggregates Spring LE affine BLS public keys directly in `G1Projective` -> `G1Affine`
+/// without serializing intermediate points back through 96-byte wire format.
+fn aggregate_g1_points(keys: &[BlsPublicKey]) -> Result<G1Affine, CryptoError> {
+    match keys {
+        [] => Ok(G1Affine::identity()),
+        [single] => bls_public_key_from_spring_le(single.as_bytes()),
+        [first, rest @ ..] => {
+            let mut acc = G1Projective::from(bls_public_key_from_spring_le(first.as_bytes())?);
+            for key in rest {
+                let p = bls_public_key_from_spring_le(key.as_bytes())?;
+                acc += p;
+            }
+            Ok(G1Affine::from(acc))
+        }
+    }
+}
+
+/// Decodes and aggregates references to Spring LE affine BLS public keys directly in memory.
+fn aggregate_g1_point_refs(keys: &[&BlsPublicKey]) -> Result<G1Affine, CryptoError> {
+    match keys {
+        [] => Ok(G1Affine::identity()),
+        [single] => bls_public_key_from_spring_le(single.as_bytes()),
+        [first, rest @ ..] => {
+            let mut acc = G1Projective::from(bls_public_key_from_spring_le(first.as_bytes())?);
+            for key in rest {
+                let p = bls_public_key_from_spring_le(key.as_bytes())?;
+                acc += p;
+            }
+            Ok(G1Affine::from(acc))
+        }
+    }
+}
+
+/// Aggregates pre-parsed `G1Affine` public keys directly in memory.
+fn aggregate_preparsed_g1(keys: &[G1Affine]) -> Option<G1Affine> {
+    match keys {
+        [] => None,
+        [single] => Some(*single),
+        [first, rest @ ..] => {
+            let mut acc = G1Projective::from(*first);
+            for &p in rest {
+                acc += p;
+            }
+            Some(G1Affine::from(acc))
+        }
+    }
+}
+
+/// Core Savanna QC pairing check over already-aggregated in-memory `G1Affine` keys and `G2Affine`
+/// signature, preserving Spring's exact subgroup membership (`is_torsion_free()`) and identity-pair
+/// skipping semantics with zero heap allocations.
+fn verify_qc_aggregated_points(
+    strong_agg: Option<G1Affine>,
+    strong_digest: &Checksum256,
+    weak_agg: Option<G1Affine>,
+    sig_pt: G2Affine,
+) -> bool {
+    if strong_agg.is_none() && weak_agg.is_none() {
+        return false;
+    }
+    if !bool::from(sig_pt.is_torsion_free()) {
+        return false;
+    }
+    if let Some(pk) = strong_agg
+        && !bool::from(pk.is_torsion_free())
+    {
+        return false;
+    }
+    if let Some(pk) = weak_agg
+        && !bool::from(pk.is_torsion_free())
+    {
+        return false;
+    }
+
+    let mut terms = [(G1Affine::identity(), G2Affine::identity()); 3];
+    terms[0] = (*NEG_G1_GENERATOR, sig_pt);
+    let mut len = 1usize;
+
+    if let Some(pk) = strong_agg
+        && !bool::from(pk.is_identity())
+    {
+        terms[len] = (pk, hash_to_g2(strong_digest.as_bytes(), SPRING_BLS_SIG_DST));
+        len += 1;
+    }
+    if let Some(pk) = weak_agg
+        && !bool::from(pk.is_identity())
+    {
+        let weak_digest = savanna_weak_digest(strong_digest);
+        terms[len] = (pk, hash_to_g2(&weak_digest, SPRING_BLS_SIG_DST));
+        len += 1;
+    }
+
+    pairing_check(&terms[..len])
+}
+
 /// Aggregates a slice of BLS12-381 public keys (`G1` point addition), matching
 /// `AntelopeIO/bls12-381::aggregate_public_keys` (accepts empty slices and infinity results).
 pub fn bls_aggregate_public_keys(keys: &[BlsPublicKey]) -> Result<BlsPublicKey, CryptoError> {
-    let mut acc = G1Projective::identity();
-    for key in keys {
-        let p = bls_public_key_from_spring_le(key.as_bytes())?;
-        acc += G1Projective::from(p);
-    }
-    let affine = G1Affine::from(acc);
+    let affine = aggregate_g1_points(keys)?;
     Ok(BlsPublicKey(bls_public_key_to_spring_le(&affine)))
 }
 
 /// Aggregates a slice of BLS12-381 signatures (`G2` point addition).
 pub fn bls_aggregate_signatures(sigs: &[BlsSignature]) -> Result<BlsSignature, CryptoError> {
-    let mut acc = G2Projective::identity();
-    for sig in sigs {
-        let p = bls_signature_from_spring_le(sig.as_bytes())?;
-        acc += G2Projective::from(p);
+    match sigs {
+        [] => Ok(BlsSignature([0u8; BLS_SIGNATURE_LEN])),
+        [single] => {
+            let p = bls_signature_from_spring_le(single.as_bytes())?;
+            Ok(BlsSignature(bls_signature_to_spring_le(&p)))
+        }
+        [first, rest @ ..] => {
+            let mut acc = G2Projective::from(bls_signature_from_spring_le(first.as_bytes())?);
+            for sig in rest {
+                let p = bls_signature_from_spring_le(sig.as_bytes())?;
+                acc += p;
+            }
+            Ok(BlsSignature(bls_signature_to_spring_le(&G2Affine::from(
+                acc,
+            ))))
+        }
     }
-    Ok(BlsSignature(bls_signature_to_spring_le(&G2Affine::from(
-        acc,
-    ))))
 }
 
 /// Verifies a single BLS12-381 signature using Spring's `SPRING_BLS_SIG_DST` (`_NUL_`),
@@ -230,9 +397,52 @@ pub fn bls_verify(
     if !bool::from(pk.is_torsion_free()) || !bool::from(sig_pt.is_torsion_free()) {
         return Ok(false);
     }
+    let neg_g1 = *NEG_G1_GENERATOR;
+    if bool::from(pk.is_identity()) {
+        return Ok(pairing_check(&[(neg_g1, sig_pt)]));
+    }
     let hashed = hash_to_g2(message, SPRING_BLS_SIG_DST);
-    let neg_g1 = -G1Affine::generator();
     Ok(pairing_check(&[(neg_g1, sig_pt), (pk, hashed)]))
+}
+
+/// Verifies a single BLS12-381 signature against a [`PreparedBlsMessage`] pre-hashed under
+/// [`SPRING_BLS_SIG_DST`], preserving bit-for-bit parity with [`bls_verify`].
+pub fn bls_verify_prepared_message(
+    key: &BlsPublicKey,
+    prepared_msg: &PreparedBlsMessage,
+    sig: &BlsSignature,
+) -> Result<bool, CryptoError> {
+    let pk = bls_public_key_from_spring_le(key.as_bytes())?;
+    let sig_pt = bls_signature_from_spring_le(sig.as_bytes())?;
+    if !bool::from(pk.is_torsion_free()) || !bool::from(sig_pt.is_torsion_free()) {
+        return Ok(false);
+    }
+    let neg_g1 = &*NEG_G1_GENERATOR;
+    let sig_is_id = bool::from(sig_pt.is_identity());
+    let pk_pair_present = !bool::from(pk.is_identity()) && prepared_msg.prepared.is_some();
+    match (sig_is_id, pk_pair_present) {
+        (true, false) => Ok(true),
+        (true, true) => {
+            let Some(ref q1) = prepared_msg.prepared else {
+                unreachable!()
+            };
+            Ok(multi_miller_loop(&[(&pk, q1)]).final_exponentiation() == Gt::identity())
+        }
+        (false, false) => {
+            let q0 = G2Prepared::from(sig_pt);
+            Ok(multi_miller_loop(&[(neg_g1, &q0)]).final_exponentiation() == Gt::identity())
+        }
+        (false, true) => {
+            let q0 = G2Prepared::from(sig_pt);
+            let Some(ref q1) = prepared_msg.prepared else {
+                unreachable!()
+            };
+            Ok(
+                multi_miller_loop(&[(neg_g1, &q0), (&pk, q1)]).final_exponentiation()
+                    == Gt::identity(),
+            )
+        }
+    }
 }
 
 /// Verifies an aggregated BLS12-381 signature from multiple finalizers over a single `message`
@@ -245,8 +455,17 @@ pub fn bls_verify_aggregate(
     if keys.is_empty() {
         return Ok(false);
     }
-    let agg_pk = bls_aggregate_public_keys(keys)?;
-    bls_verify(&agg_pk, message, sig)
+    let agg_pk = aggregate_g1_points(keys)?;
+    let sig_pt = bls_signature_from_spring_le(sig.as_bytes())?;
+    if !bool::from(agg_pk.is_torsion_free()) || !bool::from(sig_pt.is_torsion_free()) {
+        return Ok(false);
+    }
+    let neg_g1 = *NEG_G1_GENERATOR;
+    if bool::from(agg_pk.is_identity()) {
+        return Ok(pairing_check(&[(neg_g1, sig_pt)]));
+    }
+    let hashed = hash_to_g2(message, SPRING_BLS_SIG_DST);
+    Ok(pairing_check(&[(neg_g1, sig_pt), (agg_pk, hashed)]))
 }
 
 /// Verifies an aggregated BLS12-381 signature over multiple `(public_key, message)` pairs
@@ -262,22 +481,52 @@ pub fn bls_verify_aggregate_messages(
     }
 
     if check_distinct_messages {
-        let mut unique = BTreeSet::new();
-        for &(_, msg) in pairs {
-            if !unique.insert(msg) {
-                return Ok(false);
+        match pairs {
+            [] | [_] => {}
+            [a, b] => {
+                if a.1 == b.1 {
+                    return Ok(false);
+                }
+            }
+            _ => {
+                let mut unique = BTreeSet::new();
+                for &(_, msg) in pairs {
+                    if !unique.insert(msg) {
+                        return Ok(false);
+                    }
+                }
             }
         }
     }
 
+    let neg_g1 = *NEG_G1_GENERATOR;
+    if pairs.len() <= 2 {
+        let mut terms = [(G1Affine::identity(), G2Affine::identity()); 3];
+        terms[0] = (neg_g1, sig_pt);
+        let mut len = 1usize;
+        for &(pk, msg) in pairs {
+            let pk_pt = bls_public_key_from_spring_le(pk.as_bytes())?;
+            if !bool::from(pk_pt.is_torsion_free()) {
+                return Ok(false);
+            }
+            if !bool::from(pk_pt.is_identity()) {
+                terms[len] = (pk_pt, hash_to_g2(msg, SPRING_BLS_SIG_DST));
+                len += 1;
+            }
+        }
+        return Ok(pairing_check(&terms[..len]));
+    }
+
     let mut pairing_terms = Vec::with_capacity(pairs.len() + 1);
-    pairing_terms.push((-G1Affine::generator(), sig_pt));
+    pairing_terms.push((neg_g1, sig_pt));
     for &(pk, msg) in pairs {
         let pk_pt = bls_public_key_from_spring_le(pk.as_bytes())?;
         if !bool::from(pk_pt.is_torsion_free()) {
             return Ok(false);
         }
-        pairing_terms.push((pk_pt, hash_to_g2(msg, SPRING_BLS_SIG_DST)));
+        if !bool::from(pk_pt.is_identity()) {
+            pairing_terms.push((pk_pt, hash_to_g2(msg, SPRING_BLS_SIG_DST)));
+        }
     }
 
     Ok(pairing_check(&pairing_terms))
@@ -294,26 +543,71 @@ pub fn bls_verify_qc_sig(
     if strong_keys.is_empty() && weak_keys.is_empty() {
         return Ok(false);
     }
-    let weak_digest = savanna_weak_digest(strong_digest);
     let strong_agg = if strong_keys.is_empty() {
         None
     } else {
-        Some(bls_aggregate_public_keys(strong_keys)?)
+        Some(aggregate_g1_points(strong_keys)?)
     };
     let weak_agg = if weak_keys.is_empty() {
         None
     } else {
-        Some(bls_aggregate_public_keys(weak_keys)?)
+        Some(aggregate_g1_points(weak_keys)?)
     };
+    let sig_pt = bls_signature_from_spring_le(sig.as_bytes())?;
+    Ok(verify_qc_aggregated_points(
+        strong_agg,
+        strong_digest,
+        weak_agg,
+        sig_pt,
+    ))
+}
 
-    let mut pairs: Vec<(&BlsPublicKey, &[u8])> = Vec::with_capacity(2);
-    if let Some(ref pk) = strong_agg {
-        pairs.push((pk, strong_digest.as_bytes()));
+/// Zero-copy-key variant of [`bls_verify_qc_sig`] accepting slices of public-key references,
+/// avoiding copying 96-byte keys into temporary vectors when reading from a `FinalizerPolicy`.
+pub fn bls_verify_qc_sig_refs(
+    strong_keys: &[&BlsPublicKey],
+    strong_digest: &Checksum256,
+    weak_keys: &[&BlsPublicKey],
+    sig: &BlsSignature,
+) -> Result<bool, CryptoError> {
+    if strong_keys.is_empty() && weak_keys.is_empty() {
+        return Ok(false);
     }
-    if let Some(ref pk) = weak_agg {
-        pairs.push((pk, &weak_digest));
+    let strong_agg = if strong_keys.is_empty() {
+        None
+    } else {
+        Some(aggregate_g1_point_refs(strong_keys)?)
+    };
+    let weak_agg = if weak_keys.is_empty() {
+        None
+    } else {
+        Some(aggregate_g1_point_refs(weak_keys)?)
+    };
+    let sig_pt = bls_signature_from_spring_le(sig.as_bytes())?;
+    Ok(verify_qc_aggregated_points(
+        strong_agg,
+        strong_digest,
+        weak_agg,
+        sig_pt,
+    ))
+}
+
+/// Pre-parsed variant of [`bls_verify_qc_sig`] operating directly on in-memory `G1Affine` public
+/// keys and a `G2Affine` signature with zero wire decoding, zero re-serialization, and zero heap
+/// allocations while enforcing full prime-order subgroup (`is_torsion_free()`) checks.
+#[must_use]
+pub fn bls_verify_qc_sig_preparsed(
+    strong_keys: &[G1Affine],
+    strong_digest: &Checksum256,
+    weak_keys: &[G1Affine],
+    sig: G2Affine,
+) -> bool {
+    if strong_keys.is_empty() && weak_keys.is_empty() {
+        return false;
     }
-    bls_verify_aggregate_messages(&pairs, sig, true)
+    let strong_agg = aggregate_preparsed_g1(strong_keys);
+    let weak_agg = aggregate_preparsed_g1(weak_keys);
+    verify_qc_aggregated_points(strong_agg, strong_digest, weak_agg, sig)
 }
 
 /// Verifies a Spring BLS12-381 Proof of Possession (`AntelopeIO/bls12-381::pop_verify`),
@@ -324,8 +618,11 @@ pub fn bls_verify_pop(key: &BlsPublicKey, proof: &BlsSignature) -> Result<bool, 
     if !bool::from(pk.is_torsion_free()) || !bool::from(proof_pt.is_torsion_free()) {
         return Ok(false);
     }
+    let neg_g1 = *NEG_G1_GENERATOR;
+    if bool::from(pk.is_identity()) {
+        return Ok(pairing_check(&[(neg_g1, proof_pt)]));
+    }
     let hashed_pk = hash_to_g2(key.as_bytes(), SPRING_BLS_POP_DST);
-    let neg_g1 = -G1Affine::generator();
     Ok(pairing_check(&[(neg_g1, proof_pt), (pk, hashed_pk)]))
 }
 
