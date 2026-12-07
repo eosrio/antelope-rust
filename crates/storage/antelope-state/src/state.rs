@@ -323,13 +323,13 @@ impl<B: FinalizedBackend> ChainState<B> {
         }
     }
 
-    /// Configures how often `commit_irreversible` forces an explicit synchronous `Durable`
-    /// filesystem barrier (`fsync`) when the backend is opened in `NoMetaSync` / `Deferred` mode.
+    /// Configures the batched LIB commit and durable `fsync` cadence (in finalized blocks)
+    /// when the backend is opened in `NoMetaSync` / `Deferred` mode.
     ///
-    /// Default is `1` (sync on every LIB commit). Setting e.g. `25` keeps every MDBX transaction
-    /// atomic and Copy-on-Write consistent in kernel page cache while coalescing expensive disk
-    /// `FlushFileBuffers` / `fdatasync` calls to once every 25 finalized blocks (plus explicit
-    /// `sync_backend()` on graceful shutdown).
+    /// Default is `1` (commit and sync on every LIB advance). Setting e.g. `25` batches up to
+    /// 25 finalized blocks into one deduplicated Copy-on-Write backend write transaction and
+    /// coalesces expensive disk `FlushFileBuffers` / `fdatasync` calls to once every 25
+    /// finalized blocks (plus explicit `sync_backend()` on graceful shutdown and snapshot export).
     pub fn set_lib_sync_interval(&mut self, interval: u32) {
         self.lib_sync_interval = interval.max(1);
     }
@@ -903,8 +903,9 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// 2. Invokes `StateCommitmentHook` **strictly BEFORE** mutating the durable backend,
     ///    so a hook failure leaves the backend completely untouched (allowing either clean
     ///    retry or `pop_reversible_block()` with zero leaked backend writes).
-    /// 3. Commits to `backend.apply_batch` with explicit `Some(DurabilityMode::Durable)`
-    ///    on every `lib_sync_interval`-th commit (default `1` = every LIB commit).
+    /// 3. Deduplicates repeated `(slot, key)` mutations across batched finalized blocks and
+    ///    commits to `backend.apply_batch` with explicit `Some(DurabilityMode::Durable)` once
+    ///    every `lib_sync_interval` finalized blocks (default `1` = every LIB commit).
     /// 4. Prunes reversible/WAL metadata (resetting WAL before popping metadata), then
     ///    compacts `live_overlay` and advances `committed_lib`.
     pub fn commit_irreversible_with_hook(
@@ -964,23 +965,43 @@ impl<B: FinalizedBackend> ChainState<B> {
             }
         }
 
-        // Step 2: Atomic finalized backend commit. Force an explicit `DurabilityMode::Durable`
-        // barrier every `lib_sync_interval` commits (default 1 = every LIB commit) unless the
-        // caller deferred periodic sync during an active local block production round.
-        let total_ops: usize = blocks.iter().map(|b| b.forward_ops.len()).sum();
-        let mut combined_ops = Vec::with_capacity(total_ops);
-        for blk in &blocks {
-            combined_ops.extend(blk.forward_ops.iter().cloned());
-        }
-        let next_since_sync = self.lib_commits_since_sync.saturating_add(1);
+        // Step 2: Atomic finalized backend commit. Deduplicate repeated `(slot, key)` mutations
+        // across multi-block batches (keeping the final write per key in ascending block order)
+        // so singletons (`BlockState`, `DynamicGlobalProperty`, `ResourceLimitsState`, `ckpt:v1`)
+        // are written once per batch. Force an explicit `DurabilityMode::Durable` barrier every
+        // `lib_sync_interval` finalized blocks (default 1 = every LIB commit) unless the caller
+        // deferred periodic sync during an active local block production round.
+        let combined_ops: Vec<StorageWriteOp> = if blocks.len() == 1 {
+            blocks[0].forward_ops.clone()
+        } else {
+            let mut latest: BTreeMap<(StorageSlot, &[u8]), &StorageWriteOp> = BTreeMap::new();
+            for blk in &blocks {
+                for op in &blk.forward_ops {
+                    let (slot, key) = match op {
+                        StorageWriteOp::Put { slot, key, .. }
+                        | StorageWriteOp::Delete { slot, key } => (*slot, key.as_slice()),
+                    };
+                    latest.insert((slot, key), op);
+                }
+            }
+            latest.into_values().cloned().collect()
+        };
+        let finalized_blocks = u32::try_from(blocks.len()).unwrap_or(u32::MAX);
+        let next_since_sync = self.lib_commits_since_sync.saturating_add(finalized_blocks);
         let force_durable = if self.lib_sync_interval <= 1 {
             true
         } else {
             allow_periodic_sync && next_since_sync >= self.lib_sync_interval
         };
         let durability_override = force_durable.then_some(DurabilityMode::Durable);
-        self.backend
-            .apply_batch(&combined_ops, durability_override)?;
+        if combined_ops.is_empty() {
+            if force_durable && self.lib_commits_since_sync > 0 {
+                self.backend.sync()?;
+            }
+        } else {
+            self.backend
+                .apply_batch(&combined_ops, durability_override)?;
+        }
         if force_durable {
             self.lib_commits_since_sync = 0;
         } else {
@@ -1347,6 +1368,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.clear_dirty_tracking();
         self.reversible.clear()?;
         self.committed_lib = 0;
+        self.lib_commits_since_sync = 0;
         self.last_write_set = None;
         Ok(())
     }
@@ -4531,5 +4553,277 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batched_commit_irreversible_deduplicates_writes_and_tracks_block_sync_cadence() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::backend::SlotVisitor;
+
+        struct CountingBackend {
+            inner: MemBackend,
+            batches: Mutex<Vec<(usize, Option<DurabilityMode>)>>,
+            syncs: AtomicUsize,
+        }
+
+        impl CountingBackend {
+            fn new() -> Self {
+                Self {
+                    inner: MemBackend::new(),
+                    batches: Mutex::new(Vec::new()),
+                    syncs: AtomicUsize::new(0),
+                }
+            }
+
+            fn batches(&self) -> Vec<(usize, Option<DurabilityMode>)> {
+                self.batches.lock().unwrap().clone()
+            }
+
+            fn sync_count(&self) -> usize {
+                self.syncs.load(Ordering::Relaxed)
+            }
+        }
+
+        impl FinalizedBackend for CountingBackend {
+            fn get(&self, slot: StorageSlot, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+                self.inner.get(slot, key)
+            }
+            fn lower_bound(
+                &self,
+                slot: StorageSlot,
+                target: &[u8],
+            ) -> Result<Option<KeyValuePair>, StateError> {
+                self.inner.lower_bound(slot, target)
+            }
+            fn upper_bound(
+                &self,
+                slot: StorageSlot,
+                target: &[u8],
+            ) -> Result<Option<KeyValuePair>, StateError> {
+                self.inner.upper_bound(slot, target)
+            }
+            fn prev_before(
+                &self,
+                slot: StorageSlot,
+                target: &[u8],
+            ) -> Result<Option<KeyValuePair>, StateError> {
+                self.inner.prev_before(slot, target)
+            }
+            fn prev_le(
+                &self,
+                slot: StorageSlot,
+                target: &[u8],
+            ) -> Result<Option<KeyValuePair>, StateError> {
+                self.inner.prev_le(slot, target)
+            }
+            fn slot_len(&self, slot: StorageSlot) -> Result<u64, StateError> {
+                self.inner.slot_len(slot)
+            }
+            fn for_each_in_slot(
+                &self,
+                slot: StorageSlot,
+                f: SlotVisitor<'_>,
+            ) -> Result<(), StateError> {
+                self.inner.for_each_in_slot(slot, f)
+            }
+            fn apply_batch(
+                &self,
+                ops: &[StorageWriteOp],
+                durability_override: Option<DurabilityMode>,
+            ) -> Result<(), StateError> {
+                self.batches
+                    .lock()
+                    .unwrap()
+                    .push((ops.len(), durability_override));
+                self.inner.apply_batch(ops, durability_override)
+            }
+            fn clear_all(&self) -> Result<(), StateError> {
+                self.inner.clear_all()
+            }
+            fn sync(&self) -> Result<(), StateError> {
+                self.syncs.fetch_add(1, Ordering::Relaxed);
+                self.inner.sync()
+            }
+            fn disk_bytes(&self) -> u64 {
+                self.inner.disk_bytes()
+            }
+        }
+
+        // Pre-seed key 900 in backend so deleting it inside a multi-block batch is verified.
+        let mut state =
+            ChainState::with_backend(CountingBackend::new(), ReversibleLimits::default());
+        {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(ChainbaseTable::Account, &encode_u64_key(900), b"seed_900")
+                .unwrap();
+            blk.commit_block(0, Checksum256::from([0u8; 32])).unwrap();
+        }
+        state.commit_irreversible(0).unwrap();
+        // Default interval = 1 -> durable override on every commit.
+        assert_eq!(
+            state.backend().batches(),
+            vec![(1, Some(DurabilityMode::Durable))]
+        );
+
+        // Configure 10-block batch sync cadence and accumulate 10 blocks overwriting singletons.
+        state.set_lib_sync_interval(10);
+        for bn in 1u32..=10 {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put_block_state_raw_staged(vec![bn as u8; 16]).unwrap();
+            blk.put_checkpoint_staged(FinalizedCheckpoint {
+                block_num: bn,
+                block_id: [bn as u8; 32],
+            })
+            .unwrap();
+            blk.put_slot(
+                StorageSlot::DynamicGlobalProperty,
+                SINGLETON_KEY.to_vec(),
+                bn.to_le_bytes().to_vec(),
+            )
+            .unwrap();
+            blk.put(
+                ChainbaseTable::Account,
+                &encode_u64_key(42),
+                format!("shared-{bn}").as_bytes(),
+            )
+            .unwrap();
+            blk.put(
+                ChainbaseTable::Account,
+                &encode_u64_key(u64::from(bn)),
+                &bn.to_le_bytes(),
+            )
+            .unwrap();
+            if bn == 2 {
+                blk.put(
+                    ChainbaseTable::Account,
+                    &encode_u64_key(900),
+                    b"updated_900",
+                )
+                .unwrap();
+            }
+            if bn == 5 {
+                blk.put(ChainbaseTable::Account, &encode_u64_key(901), b"temp_901")
+                    .unwrap();
+            }
+            if bn == 8 {
+                assert!(
+                    blk.delete(ChainbaseTable::Account, &encode_u64_key(901))
+                        .unwrap()
+                );
+            }
+            if bn == 9 {
+                assert!(
+                    blk.delete(ChainbaseTable::Account, &encode_u64_key(900))
+                        .unwrap()
+                );
+            }
+            blk.commit_block(bn, Checksum256::from([bn as u8; 32]))
+                .unwrap();
+        }
+        assert_eq!(state.reversible_block_count(), 10);
+        assert_eq!(state.backend().batches().len(), 1);
+
+        // Commit all 10 finalized blocks in ONE batched backend apply_batch call!
+        state.commit_irreversible(10).unwrap();
+        let batches = state.backend().batches();
+        assert_eq!(batches.len(), 2, "10 blocks must coalesce into 1 batch");
+        // 3 singletons + 1 shared key(42) + 10 unique keys(1..=10) + 2 tombstones(900, 901) = 16 ops
+        // (down from 54 raw forward_ops across the 10 blocks).
+        assert_eq!(
+            batches[1],
+            (16, Some(DurabilityMode::Durable)),
+            "10-block batch must deduplicate writes to 16 unique ops and trigger Durable sync"
+        );
+        assert_eq!(state.committed_lib_block_num(), 10);
+        assert_eq!(state.reversible_block_count(), 0);
+        assert_eq!(state.live_overlay_bytes(), 0);
+
+        // Verify exact final last-writer-wins values in backend.
+        assert_eq!(
+            state
+                .backend()
+                .get(StorageSlot::BlockState, &SINGLETON_KEY)
+                .unwrap(),
+            Some(vec![10u8; 16])
+        );
+        assert_eq!(
+            state.get_finalized_checkpoint().unwrap(),
+            Some(FinalizedCheckpoint {
+                block_num: 10,
+                block_id: [10u8; 32],
+            })
+        );
+        assert_eq!(
+            state
+                .backend()
+                .get(StorageSlot::Account, &encode_u64_key(42))
+                .unwrap(),
+            Some(b"shared-10".to_vec())
+        );
+        assert_eq!(
+            state
+                .backend()
+                .get(StorageSlot::Account, &encode_u64_key(900))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            state
+                .backend()
+                .get(StorageSlot::Account, &encode_u64_key(901))
+                .unwrap(),
+            None
+        );
+        for bn in 1u32..=10 {
+            assert_eq!(
+                state
+                    .backend()
+                    .get(StorageSlot::Account, &encode_u64_key(u64::from(bn)))
+                    .unwrap(),
+                Some(bn.to_le_bytes().to_vec())
+            );
+        }
+
+        // Sub-interval batch (3 < 10) commits in NoMetaSync (None override) and preserves tail
+        // reversible blocks cleanly for fork rollback!
+        for bn in 11u32..=15 {
+            let mut blk = state.open_block_session().unwrap();
+            blk.put(
+                ChainbaseTable::Account,
+                &encode_u64_key(42),
+                format!("shared-{bn}").as_bytes(),
+            )
+            .unwrap();
+            blk.commit_block(bn, Checksum256::from([bn as u8; 32]))
+                .unwrap();
+        }
+        state.commit_irreversible(13).unwrap();
+        assert_eq!(state.backend().batches().len(), 3);
+        assert_eq!(state.backend().batches()[2], (1, None));
+        assert_eq!(state.committed_lib_block_num(), 13);
+        assert_eq!(state.reversible_block_count(), 2);
+
+        // Roll back reversible blocks 15 and 14 -> falls back cleanly to block 13 in backend.
+        assert_eq!(
+            state.pop_reversible_block().unwrap(),
+            Some((15, Checksum256::from([15u8; 32])))
+        );
+        assert_eq!(
+            state.pop_reversible_block().unwrap(),
+            Some((14, Checksum256::from([14u8; 32])))
+        );
+        assert_eq!(state.reversible_block_count(), 0);
+        assert_eq!(state.live_overlay_bytes(), 0);
+        assert_eq!(
+            state
+                .get(ChainbaseTable::Account, &encode_u64_key(42))
+                .unwrap(),
+            Some(b"shared-13".to_vec())
+        );
+
+        state.sync_backend().unwrap();
+        assert_eq!(state.backend().sync_count(), 1);
     }
 }

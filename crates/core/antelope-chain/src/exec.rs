@@ -782,7 +782,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     }
 
     /// Commits any deferred finalized blocks up to the current LIB and syncs the finalized
-    /// backend durably to disk (called on graceful shutdown).
+    /// backend durably to disk (called on graceful shutdown and prior to snapshot exports).
     pub fn flush_irreversible(&mut self) -> Result<(), ChainError> {
         let lib = self.header_state.last_final_block_num();
         if lib > self.state.committed_lib_block_num() {
@@ -1602,12 +1602,22 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         };
 
         // 12. Persist irreversible blocks into finalized backend up to `applied.new_lib`.
+        //     When `lib_sync_interval > 1`, defer `commit_irreversible` while
+        //     `pending_finalized < lib_sync_interval && reversible_block_count() < 64` so
+        //     multiple finalized blocks coalesce into one deduplicated batched backend txn.
+        //     When `lib_sync_interval <= 1` (tests/replays), commit on every block unchanged.
         //     If `commit_irreversible` fails (e.g., disk full), pop the just-committed reversible
         //     block so `self.state` never desynchronizes from `self.header_state`.
         let lib_t0 = Instant::now();
-        if applied.new_lib > self.state.committed_lib_block_num()
-            && let Err(e) = self.state.commit_irreversible(applied.new_lib)
-        {
+        let lib_sync_interval = self.state.lib_sync_interval();
+        let pending_finalized = applied
+            .new_lib
+            .saturating_sub(self.state.committed_lib_block_num());
+        let should_commit_lib = pending_finalized > 0
+            && (lib_sync_interval <= 1
+                || pending_finalized >= lib_sync_interval
+                || self.state.reversible_block_count() >= 64);
+        if should_commit_lib && let Err(e) = self.state.commit_irreversible(applied.new_lib) {
             let _ = self.state.pop_reversible_block();
             return Err(e.into());
         }

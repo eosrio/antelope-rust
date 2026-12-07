@@ -1,0 +1,1480 @@
+//! End-to-end tests for batched MDBX LIB commits, reversible depth capping, snapshot LIB flushing,
+//! and crash-safe startup recovery from `BlockLog` + `fork_db.dat` after an ungraceful mid-batch
+//! kill.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use antelope_chain::{
+    ACCOUNT_FLAG_PRIVILEGED, Authority, ChainController, ChainPermissionRow, EOSIO_ACCOUNT,
+    ExecutionTier, ProduceBlockRequest, ProtocolFeature, SavannaChainController,
+    put_chain_permission, well_known_name,
+};
+use antelope_crypto::{LocalKeyStore, PrivateKey};
+use antelope_finality::{
+    AggregatingQc, BlsSecretKey, FinalityCore, FinalizerAuthority, FinalizerPolicy,
+    SavannaBootstrapState, VoteIngestOutcome, VoteMessage, bls_sign_vote, verify_qc,
+};
+use antelope_node::block_log::{BlockLog, ForkDbEntry, ForkDbStore};
+use antelope_node::node_runtime::{BootMode, NodeRuntime, NodeRuntimeConfig};
+use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
+use antelope_node::replay::ReplayBackendKind;
+use antelope_primitives::codec::{FcEncode, FcWriter};
+use antelope_primitives::{
+    Action, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec,
+    Checksum256, CompressionType, FinalityExtension, FinalityLeafNode, ForkExtensions,
+    HeaderExtension, IdentitySpec, IncrementalMerkleTree, KeyWeight, Name, NetworkSpec,
+    PackedTransaction, PermissionLevel, ProducerAuthority, ProducerAuthoritySchedule,
+    ProposerPolicy, Qc, QcClaim, SignedTransaction, TimingSpec, Transaction, TransactionHeader,
+    VarUint32, WireBlsPublicKey, WirePublicKey, WireSignature,
+};
+use antelope_state::types::{
+    AccountMetadataRow, AccountRow, ActivatedProtocolFeature, BlockSummaryRow, ChainConfig,
+    DynamicGlobalPropertyRow, ElasticLimitParameters, GlobalPropertyRow, ProtocolStateRow, Ratio,
+    ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow,
+    UsageAccumulator, WasmConfig as StateWasmConfig,
+};
+use antelope_state::{
+    ChainState, DurabilityMode, FinalizedBackend, KeyValuePair, MemBackend, ReversibleLimits,
+    SINGLETON_KEY, SlotVisitor, SnapshotInput, StateError, StorageSlot, StorageWriteOp,
+};
+use tempfile::TempDir;
+
+const PROPER_SVNN_SCHEDULE_VERSION: u32 = 1u32 << 31;
+
+// =============================================================================
+// Counting Backend Wrapper (records exact `apply_batch` calls, ops, & syncs)
+// =============================================================================
+
+struct CountingBackend {
+    inner: MemBackend,
+    batches: Mutex<Vec<(usize, Option<DurabilityMode>)>>,
+    syncs: AtomicUsize,
+}
+
+impl CountingBackend {
+    fn new() -> Self {
+        Self {
+            inner: MemBackend::new(),
+            batches: Mutex::new(Vec::new()),
+            syncs: AtomicUsize::new(0),
+        }
+    }
+
+    fn reset_metrics(&self) {
+        self.batches.lock().unwrap().clear();
+        self.syncs.store(0, Ordering::Relaxed);
+    }
+
+    fn batches(&self) -> Vec<(usize, Option<DurabilityMode>)> {
+        self.batches.lock().unwrap().clone()
+    }
+
+    fn sync_count(&self) -> usize {
+        self.syncs.load(Ordering::Relaxed)
+    }
+}
+
+impl FinalizedBackend for CountingBackend {
+    fn get(&self, slot: StorageSlot, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+        self.inner.get(slot, key)
+    }
+    fn lower_bound(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+    ) -> Result<Option<KeyValuePair>, StateError> {
+        self.inner.lower_bound(slot, target)
+    }
+    fn upper_bound(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+    ) -> Result<Option<KeyValuePair>, StateError> {
+        self.inner.upper_bound(slot, target)
+    }
+    fn prev_before(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+    ) -> Result<Option<KeyValuePair>, StateError> {
+        self.inner.prev_before(slot, target)
+    }
+    fn prev_le(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+    ) -> Result<Option<KeyValuePair>, StateError> {
+        self.inner.prev_le(slot, target)
+    }
+    fn slot_len(&self, slot: StorageSlot) -> Result<u64, StateError> {
+        self.inner.slot_len(slot)
+    }
+    fn for_each_in_slot(&self, slot: StorageSlot, f: SlotVisitor<'_>) -> Result<(), StateError> {
+        self.inner.for_each_in_slot(slot, f)
+    }
+    fn apply_batch(
+        &self,
+        ops: &[StorageWriteOp],
+        durability_override: Option<DurabilityMode>,
+    ) -> Result<(), StateError> {
+        self.batches
+            .lock()
+            .unwrap()
+            .push((ops.len(), durability_override));
+        self.inner.apply_batch(ops, durability_override)
+    }
+    fn clear_all(&self) -> Result<(), StateError> {
+        self.inner.clear_all()
+    }
+    fn sync(&self) -> Result<(), StateError> {
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        self.inner.sync()
+    }
+    fn disk_bytes(&self) -> u64 {
+        self.inner.disk_bytes()
+    }
+}
+
+// =============================================================================
+// Deterministic Savanna Genesis & Block Sequence Helpers
+// =============================================================================
+
+fn n(s: &str) -> Name {
+    Name::from_str(s).expect("valid antelope name")
+}
+
+/// Deterministic valid Antelope account name (only `a-z` / `1-5`) for a block height `>= 100`.
+fn acct_for_block(prefix: &str, bn: u32) -> Name {
+    let idx = bn.saturating_sub(100);
+    let hi = (b'a' + ((idx / 26) % 26) as u8) as char;
+    let lo = (b'a' + (idx % 26) as u8) as char;
+    n(&format!("{prefix}{hi}{lo}"))
+}
+
+fn deterministic_scalar(tag: u8) -> [u8; 32] {
+    let mut s = [0u8; 32];
+    for (i, b) in s.iter_mut().enumerate() {
+        *b = tag
+            .wrapping_mul(19)
+            .wrapping_add((i as u8).wrapping_mul(37))
+            .wrapping_add(3);
+    }
+    s[0] &= 0x3F;
+    s[31] |= 1;
+    s
+}
+
+fn deterministic_bls(tag: &str) -> BlsSecretKey {
+    let seed = format!("antelope-rust-perf-storage-bls-{tag:0<32}");
+    BlsSecretKey::from_seed(seed.as_bytes()).expect("valid deterministic BLS secret key")
+}
+
+fn make_spec(chain_tag: u8) -> ChainSpec {
+    ChainSpec {
+        network: NetworkSpec {
+            name: "perf-storage-test".to_string(),
+            chain_id: Checksum256::from_bytes([chain_tag; 32]),
+        },
+        timing: TimingSpec {
+            block_interval_ms: 500,
+            epoch_ms: 946_684_800_000,
+            blocks_per_round: 12,
+        },
+        identity: IdentitySpec {
+            system_account: EOSIO_ACCOUNT,
+            system_account_prefix: "eosio.".to_string(),
+            default_key_prefix: "EOS".to_string(),
+        },
+        extensions: ForkExtensions::default(),
+    }
+}
+
+fn default_chain_config() -> ChainConfig {
+    ChainConfig {
+        max_block_net_usage: 1_048_576,
+        target_block_net_usage_pct: 1000,
+        max_transaction_net_usage: 524_288,
+        base_per_transaction_net_usage: 12,
+        net_usage_leeway: 500,
+        context_free_discount_net_usage_num: 20,
+        context_free_discount_net_usage_den: 100,
+        max_block_cpu_usage: 200_000,
+        target_block_cpu_usage_pct: 1000,
+        max_transaction_cpu_usage: 150_000,
+        min_transaction_cpu_usage: 100,
+        max_transaction_lifetime: 3600,
+        deferred_trx_expiration_window: 600,
+        max_transaction_delay: 45 * 86_400,
+        max_inline_action_size: 524_288,
+        max_inline_action_depth: 6,
+        max_authority_depth: 6,
+        max_action_return_value_size: 256,
+    }
+}
+
+fn single_key_auth(pk: WirePublicKey) -> Authority {
+    Authority {
+        threshold: 1,
+        keys: vec![KeyWeight { key: pk, weight: 1 }],
+        accounts: vec![],
+        waits: vec![],
+    }
+}
+
+fn seed_account<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    name: Name,
+    pk: &WirePublicKey,
+    privileged: bool,
+) {
+    state
+        .put_account(&AccountRow {
+            name: name.as_u64(),
+            creation_date: 1000,
+            abi: vec![],
+        })
+        .unwrap();
+    state
+        .put_account_metadata(&AccountMetadataRow {
+            name: name.as_u64(),
+            recv_sequence: 0,
+            auth_sequence: 0,
+            code_sequence: 0,
+            abi_sequence: 0,
+            code_hash: [0u8; 32],
+            last_code_update: 0,
+            flags: if privileged {
+                ACCOUNT_FLAG_PRIVILEGED
+            } else {
+                0
+            },
+            vm_type: 0,
+            vm_version: 0,
+        })
+        .unwrap();
+    put_chain_permission(
+        state,
+        &ChainPermissionRow {
+            owner: name.as_u64(),
+            name: well_known_name("owner").as_u64(),
+            parent: 0,
+            last_updated: 0,
+            last_used: 0,
+            auth: single_key_auth(pk.clone()),
+        },
+    )
+    .unwrap();
+    state
+        .put_permission_usage(name.as_u64(), well_known_name("owner").as_u64(), 0)
+        .unwrap();
+    put_chain_permission(
+        state,
+        &ChainPermissionRow {
+            owner: name.as_u64(),
+            name: well_known_name("active").as_u64(),
+            parent: well_known_name("owner").as_u64(),
+            last_updated: 0,
+            last_used: 0,
+            auth: single_key_auth(pk.clone()),
+        },
+    )
+    .unwrap();
+    state
+        .put_permission_usage(name.as_u64(), well_known_name("active").as_u64(), 0)
+        .unwrap();
+    state
+        .put_resource_limits(&ResourceLimitsRow {
+            owner: name.as_u64(),
+            net_weight: -1,
+            cpu_weight: -1,
+            ram_bytes: -1,
+        })
+        .unwrap();
+    state
+        .put_resource_usage(&ResourceUsageRow {
+            owner: name.as_u64(),
+            net_usage: UsageAccumulator {
+                last_ordinal: 0,
+                value_ex: 0,
+                consumed: 0,
+            },
+            cpu_usage: UsageAccumulator {
+                last_ordinal: 0,
+                value_ex: 0,
+                consumed: 0,
+            },
+            ram_usage: 0,
+        })
+        .unwrap();
+}
+
+fn encode_v8_savanna_state_bytes(
+    bootstrap: &SavannaBootstrapState,
+    genesis_block_num: u32,
+) -> Vec<u8> {
+    let mut bs = FcWriter::new();
+    bs.write_u8(0); // bs_l: None
+    bs.write_u8(1); // bs: Some
+    bootstrap.block_id.fc_encode(&mut bs).unwrap();
+    bootstrap.header.fc_encode(&mut bs).unwrap();
+    bs.write_u8(1); // activated_protocol_features
+    bs.write_varuint32(u32::try_from(bootstrap.activated_protocol_features.len()).unwrap());
+    for d in &bootstrap.activated_protocol_features {
+        d.fc_encode(&mut bs).unwrap();
+    }
+    let links = bootstrap.core.links().to_vec();
+    bs.write_varuint32(u32::try_from(links.len()).unwrap());
+    for l in &links {
+        bs.write_raw(&l.source_block_num.to_le_bytes());
+        bs.write_raw(&l.target_block_num.to_le_bytes());
+        bs.write_u8(u8::from(l.is_strong));
+    }
+    let refs = bootstrap.core.refs().to_vec();
+    bs.write_varuint32(u32::try_from(refs.len()).unwrap());
+    for r in &refs {
+        r.block_id.fc_encode(&mut bs).unwrap();
+        r.timestamp.fc_encode(&mut bs).unwrap();
+        r.finality_digest.fc_encode(&mut bs).unwrap();
+        bs.write_raw(&r.active_policy_generation.to_le_bytes());
+        bs.write_raw(&r.pending_policy_generation.to_le_bytes());
+    }
+    bootstrap
+        .core
+        .genesis_timestamp()
+        .fc_encode(&mut bs)
+        .unwrap();
+
+    bs.write_u8(1); // active_finalizer_policy
+    bs.write_raw(&bootstrap.active_finalizer_policy.generation.to_le_bytes());
+    bs.write_raw(&bootstrap.active_finalizer_policy.threshold.to_le_bytes());
+    bs.write_varuint32(u32::try_from(bootstrap.active_finalizer_policy.finalizers.len()).unwrap());
+    for f in &bootstrap.active_finalizer_policy.finalizers {
+        bs.write_str(&f.description).unwrap();
+        bs.write_raw(&f.weight.to_le_bytes());
+        WireBlsPublicKey(*f.public_key.as_bytes())
+            .fc_encode(&mut bs)
+            .unwrap();
+    }
+    bs.write_u8(1); // active_proposer_policy
+    bootstrap.active_proposer_policy.fc_encode(&mut bs).unwrap();
+    bs.write_u8(0); // latest_proposed_proposer_policy
+    bs.write_u8(0); // latest_pending_proposer_policy
+    bs.write_varuint32(0); // proposed_finalizer_policies
+    bs.write_u8(0); // pending_finalizer_policy
+    bs.write_u8(0); // latest_qc_claim_block_active_finalizer_policy
+    bs.write_raw(&bootstrap.finalizer_policy_generation.to_le_bytes());
+    bootstrap
+        .last_pending_finalizer_policy_digest
+        .fc_encode(&mut bs)
+        .unwrap();
+    bootstrap
+        .last_pending_finalizer_policy_start_timestamp
+        .fc_encode(&mut bs)
+        .unwrap();
+
+    let mut tree = IncrementalMerkleTree::default();
+    let genesis_leaf = FinalityLeafNode::new(
+        genesis_block_num,
+        bootstrap.header.timestamp,
+        BlockSlot::new(0),
+        Checksum256::ZERO,
+        Checksum256::ZERO,
+    );
+    tree.append(genesis_leaf.digest().unwrap());
+    let root = tree.root();
+    bs.write_u8(1); // valid: Some
+    tree.fc_encode(&mut bs).unwrap();
+    bs.write_varuint32(1);
+    root.fc_encode(&mut bs).unwrap();
+    bs.into_bytes()
+}
+
+fn mk_newaccount_tx(
+    spec: &ChainSpec,
+    ref_block_id: Checksum256,
+    ref_slot: BlockSlot,
+    creator: Name,
+    new_account: Name,
+    new_pk: WirePublicKey,
+    signer: &PrivateKey,
+) -> PackedTransaction {
+    let head_sec =
+        u32::try_from(spec.timing.slot_to_timestamp_ms(ref_slot).unwrap() / 1000).unwrap();
+    let mut header = TransactionHeader {
+        expiration: head_sec + 300,
+        ref_block_num: 0,
+        ref_block_prefix: 0,
+        max_net_usage_words: VarUint32(0),
+        max_cpu_usage_ms: 0,
+        delay_sec: VarUint32(0),
+    };
+    header.set_reference_block(&ref_block_id);
+    let mut w = FcWriter::new();
+    creator.fc_encode(&mut w).unwrap();
+    new_account.fc_encode(&mut w).unwrap();
+    single_key_auth(new_pk.clone()).fc_encode(&mut w).unwrap();
+    single_key_auth(new_pk).fc_encode(&mut w).unwrap();
+    let trx = Transaction {
+        header,
+        context_free_actions: vec![],
+        actions: vec![Action {
+            account: EOSIO_ACCOUNT,
+            name: well_known_name("newaccount"),
+            authorization: vec![PermissionLevel {
+                actor: creator,
+                permission: well_known_name("active"),
+            }],
+            data: w.into_bytes(),
+        }],
+        transaction_extensions: vec![],
+    };
+    let digest = trx.sig_digest(&spec.network.chain_id, &[]).unwrap();
+    let sig: WireSignature = signer.sign_digest(&digest).expect("sign tx");
+    PackedTransaction::from_signed_transaction(
+        &SignedTransaction {
+            transaction: trx,
+            signatures: vec![sig],
+            context_free_data: vec![],
+        },
+        CompressionType::None,
+    )
+    .expect("pack signed tx")
+}
+
+struct GeneratedBlock {
+    block_num: u32,
+    block_id: Checksum256,
+    previous_id: Checksum256,
+    lib_num: u32,
+    raw_bytes: Vec<u8>,
+}
+
+struct TestChainFixture {
+    spec: ChainSpec,
+    snapshot_path: PathBuf,
+    eosio_sk: PrivateKey,
+    prod_sk: PrivateKey,
+    fin_sk: BlsSecretKey,
+    genesis_slot: BlockSlot,
+}
+
+impl TestChainFixture {
+    fn create(tmp_dir: &Path, chain_tag: u8) -> Self {
+        let spec = make_spec(chain_tag);
+        let eosio_sk = PrivateKey::from_k1_bytes(deterministic_scalar(0x11)).unwrap();
+        let prod_sk = PrivateKey::from_k1_bytes(deterministic_scalar(0x12)).unwrap();
+        let fin_sk = deterministic_bls("single-fin");
+        let genesis_block_num = 100u32;
+        let genesis_slot = BlockSlot::new(1_000_000);
+
+        let producers = vec![ProducerAuthority {
+            producer_name: n("proda"),
+            authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                threshold: 1,
+                keys: vec![KeyWeight {
+                    key: prod_sk.public_key(),
+                    weight: 1,
+                }],
+            }),
+        }];
+        let active_finalizer_policy = FinalizerPolicy {
+            generation: 1,
+            threshold: 1,
+            finalizers: vec![FinalizerAuthority {
+                description: "fin-1".to_string(),
+                weight: 1,
+                public_key: fin_sk.public_key(),
+            }],
+        };
+        let fin_policy_digest = active_finalizer_policy.digest().unwrap();
+        let active_proposer_policy = ProposerPolicy {
+            proposal_time: genesis_slot,
+            proposer_schedule: ProducerAuthoritySchedule {
+                version: 1,
+                producers,
+            },
+        };
+        let mut prev_99 = [0u8; 32];
+        prev_99[0..4].copy_from_slice(&99u32.to_be_bytes());
+        let genesis_header = BlockHeader {
+            timestamp: genesis_slot,
+            producer: n("proda"),
+            confirmed: 0,
+            previous: Checksum256::from_bytes(prev_99),
+            transaction_mroot: Checksum256::ZERO,
+            action_mroot: Checksum256::ZERO,
+            schedule_version: PROPER_SVNN_SCHEDULE_VERSION,
+            new_producers: None,
+            header_extensions: vec![
+                HeaderExtension::Finality(FinalityExtension {
+                    qc_claim: QcClaim {
+                        block_num: genesis_block_num,
+                        is_strong_qc: false,
+                    },
+                    new_finalizer_policy_diff: None,
+                    new_proposer_policy_diff: None,
+                })
+                .to_extension()
+                .unwrap(),
+            ],
+        };
+        let genesis_id = genesis_header.block_id().unwrap();
+        let core = FinalityCore::create_for_genesis_block(genesis_id, genesis_slot);
+        let activated_set: BTreeSet<Checksum256> = ProtocolFeature::ALL
+            .iter()
+            .map(|f| f.default_digest())
+            .collect();
+        let bootstrap = SavannaBootstrapState {
+            block_id: genesis_id,
+            header: genesis_header,
+            activated_protocol_features: activated_set,
+            core,
+            active_finalizer_policy,
+            active_proposer_policy,
+            latest_proposed_proposer_policy: None,
+            latest_pending_proposer_policy: None,
+            proposed_finalizer_policies: vec![],
+            pending_finalizer_policy: None,
+            latest_qc_claim_block_active_finalizer_policy: None,
+            finalizer_policy_generation: 1,
+            last_pending_finalizer_policy_digest: fin_policy_digest,
+            last_pending_finalizer_policy_start_timestamp: genesis_slot,
+        };
+
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let raw_bs = encode_v8_savanna_state_bytes(&bootstrap, genesis_block_num);
+        state
+            .put_slot(StorageSlot::BlockState, SINGLETON_KEY.to_vec(), raw_bs)
+            .unwrap();
+        state
+            .put_global_property(&GlobalPropertyRow {
+                proposed_schedule_block_num: None,
+                proposed_schedule: antelope_state::types::ProducerAuthoritySchedule {
+                    version: 1,
+                    producers: vec![],
+                },
+                configuration: default_chain_config(),
+                chain_id: *spec.network.chain_id.as_bytes(),
+                wasm_configuration: StateWasmConfig {
+                    max_mutable_global_bytes: 1024,
+                    max_table_elements: 1024,
+                    max_section_elements: 8192,
+                    max_linear_memory_init: 65_536,
+                    max_func_local_bytes: 8192,
+                    max_nested_structures: 1024,
+                    max_symbol_bytes: 8192,
+                    max_module_bytes: 20 * 1024 * 1024,
+                    max_code_bytes: 20 * 1024 * 1024,
+                    max_pages: 528,
+                    max_call_depth: 251,
+                },
+            })
+            .unwrap();
+        state
+            .put_protocol_state(&ProtocolStateRow {
+                activated_protocol_features: ProtocolFeature::ALL
+                    .iter()
+                    .map(|f| ActivatedProtocolFeature {
+                        feature_digest: *f.default_digest().as_bytes(),
+                        activation_block_num: genesis_block_num,
+                    })
+                    .collect(),
+                preactivated_protocol_features: vec![],
+                whitelisted_intrinsics: vec![],
+                num_supported_key_types: 3,
+            })
+            .unwrap();
+        state
+            .put_dynamic_global_property(&DynamicGlobalPropertyRow {
+                global_action_sequence: 1,
+            })
+            .unwrap();
+        state
+            .put_resource_limits_config(&ResourceLimitsConfigRow {
+                cpu_limit_parameters: ElasticLimitParameters {
+                    target: 20_000 * 172_800,
+                    max: 200_000 * 172_800,
+                    periods: 172_800,
+                    max_multiplier: 1000,
+                    contract_rate: Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: Ratio {
+                        numerator: 1000,
+                        denominator: 999,
+                    },
+                },
+                net_limit_parameters: ElasticLimitParameters {
+                    target: 104_857 * 172_800,
+                    max: 1_048_576 * 172_800,
+                    periods: 172_800,
+                    max_multiplier: 1000,
+                    contract_rate: Ratio {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    expand_rate: Ratio {
+                        numerator: 1000,
+                        denominator: 999,
+                    },
+                },
+                account_cpu_usage_average_window: 172_800,
+                account_net_usage_average_window: 172_800,
+            })
+            .unwrap();
+        state
+            .put_resource_limits_state(&ResourceLimitsStateRow {
+                average_block_net_usage: UsageAccumulator {
+                    last_ordinal: genesis_block_num,
+                    value_ex: 0,
+                    consumed: 0,
+                },
+                average_block_cpu_usage: UsageAccumulator {
+                    last_ordinal: genesis_block_num,
+                    value_ex: 0,
+                    consumed: 0,
+                },
+                pending_net_usage: 0,
+                pending_cpu_usage: 0,
+                total_net_weight: 1_000_000,
+                total_cpu_weight: 1_000_000,
+                total_ram_bytes: 64 * 1024 * 1024,
+                virtual_net_limit: 1_048_576 * 172_800,
+                virtual_cpu_limit: 200_000 * 172_800,
+            })
+            .unwrap();
+        state
+            .put_block_summary(
+                genesis_block_num as u16,
+                &BlockSummaryRow {
+                    block_id: *genesis_id.as_bytes(),
+                },
+            )
+            .unwrap();
+        seed_account(&mut state, EOSIO_ACCOUNT, &eosio_sk.public_key(), true);
+        seed_account(&mut state, n("proda"), &prod_sk.public_key(), false);
+
+        let mut ctrl =
+            SavannaChainController::from_chain_state(spec.clone(), state).expect("init ctrl");
+        let bs = ctrl
+            .encode_v8_block_state_bytes()
+            .expect("encode block_state");
+        ctrl.state_mut()
+            .set_block_state_raw(bs)
+            .expect("set block_state");
+
+        let snapshot_path = tmp_dir.join("savanna-genesis-v8.bin");
+        ctrl.state()
+            .export_to_v8_snapshot_file(&snapshot_path)
+            .expect("export genesis snapshot");
+
+        Self {
+            spec,
+            snapshot_path,
+            eosio_sk,
+            prod_sk,
+            fin_sk,
+            genesis_slot,
+        }
+    }
+
+    fn build_counting_controller(&self) -> SavannaChainController<CountingBackend> {
+        let mut state =
+            ChainState::with_backend(CountingBackend::new(), ReversibleLimits::default());
+        state
+            .load_from_v8_snapshot(SnapshotInput::Path(&self.snapshot_path))
+            .expect("load genesis snapshot into CountingBackend");
+        state.backend().reset_metrics();
+        SavannaChainController::from_chain_state(self.spec.clone(), state)
+            .expect("init counting controller")
+    }
+
+    fn make_strong_qc(&self, ctrl: &SavannaChainController<MemBackend>) -> Qc {
+        let hs = ctrl.header_state();
+        let bn = hs.block_num();
+        let bid = hs.block_id();
+        let policies = hs.get_finalizer_policies(bn).unwrap();
+        let mut agg = AggregatingQc::new(
+            policies.finality_digest,
+            Arc::clone(&policies.active_policy),
+            policies.pending_policy.clone(),
+        )
+        .unwrap();
+        let sig = bls_sign_vote(&self.fin_sk, &policies.finality_digest, true).unwrap();
+        let out = agg
+            .ingest_vote(&VoteMessage {
+                block_id: bid,
+                strong: true,
+                finalizer_key: self.fin_sk.public_key(),
+                sig,
+            })
+            .unwrap();
+        assert!(matches!(out, VoteIngestOutcome::Accepted { .. }));
+        let qc = agg.get_best_qc(bn).unwrap().expect("QC quorum met");
+        verify_qc(&qc, &policies).unwrap();
+        qc
+    }
+
+    /// Produces `count` consecutive valid Savanna blocks (`101..=100+count`).
+    ///
+    /// `attach_qc_fn(block_num)` decides whether to attach a Strong QC on the prior block,
+    /// and `new_account_fn(block_num)` optionally injects a real signed `eosio::newaccount`
+    /// transaction into that block.
+    fn produce_blocks(
+        &self,
+        count: u32,
+        attach_qc_fn: impl Fn(u32) -> bool,
+        new_account_fn: impl Fn(u32) -> Option<Name>,
+    ) -> Vec<GeneratedBlock> {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        state
+            .load_from_v8_snapshot(SnapshotInput::Path(&self.snapshot_path))
+            .unwrap();
+        let mut ctrl = SavannaChainController::from_chain_state(self.spec.clone(), state).unwrap();
+        let mut key_store = LocalKeyStore::new();
+        key_store.insert_block_key(self.prod_sk.clone());
+
+        let mut blocks = Vec::with_capacity(count as usize);
+        let mut pending_qc: Option<Qc> = None;
+
+        for idx in 1..=count {
+            let target_bn = 100 + idx;
+            let target_slot = BlockSlot::new(self.genesis_slot.as_u32() + idx);
+            let prev_head = ctrl.head();
+
+            let mut txs = Vec::new();
+            if let Some(acct_name) = new_account_fn(target_bn) {
+                txs.push(mk_newaccount_tx(
+                    &self.spec,
+                    prev_head.block_id,
+                    prev_head.slot,
+                    EOSIO_ACCOUNT,
+                    acct_name,
+                    self.eosio_sk.public_key(),
+                    &self.eosio_sk,
+                ));
+            }
+
+            let qc_for_block = if attach_qc_fn(target_bn) {
+                pending_qc.take()
+            } else {
+                None
+            };
+
+            let produced = ctrl
+                .produce_block(
+                    ProduceBlockRequest {
+                        slot: target_slot,
+                        expected_producer: Some(n("proda")),
+                        qc: qc_for_block,
+                        candidate_transactions: txs,
+                        additional_protocol_feature_activations: vec![],
+                        max_block_cpu_budget_us: None,
+                        max_transaction_time_us: None,
+                        production_deadline: None,
+                    },
+                    &key_store,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("produce block #{target_bn} failed: {e}"));
+
+            let out = &produced.detailed.outcome;
+            assert_eq!(out.block_num, target_bn);
+
+            if attach_qc_fn(target_bn + 1) {
+                pending_qc = Some(self.make_strong_qc(&ctrl));
+            }
+
+            blocks.push(GeneratedBlock {
+                block_num: out.block_num,
+                block_id: out.block_id,
+                previous_id: prev_head.block_id,
+                lib_num: out.last_irreversible_block_num,
+                raw_bytes: produced.raw_signed_block,
+            });
+        }
+
+        blocks
+    }
+
+    fn mdbx_runtime_config(
+        &self,
+        data_dir: PathBuf,
+        snapshot: Option<String>,
+        snapshot_dir: Option<PathBuf>,
+        snapshot_interval_blocks: Option<u64>,
+    ) -> NodeRuntimeConfig {
+        NodeRuntimeConfig {
+            spec: self.spec.clone(),
+            chain_id: self.spec.network.chain_id,
+            allow_chain_id_override: false,
+            snapshot,
+            reset_from_snapshot: false,
+            snapshot_sha256: None,
+            allow_insecure_http: false,
+            backend: ReplayBackendKind::Mdbx,
+            data_dir,
+            redb_path: None,
+            mdbx_path: None,
+            engine: ExecutionTier::Wasmi,
+            p2p_listen: None,
+            p2p_peers: Vec::new(),
+            http_listen: None,
+            ship_listen: None,
+            monitor_listen: None,
+            finality_data_history: false,
+            ship_retain_blocks: 64,
+            snapshot_dir,
+            snapshot_interval_blocks,
+            enable_admin_snapshot_api: false,
+            io_timeout: Duration::from_secs(10),
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            sync_batch_size: 32,
+            contracts_console: false,
+        }
+    }
+}
+
+// =============================================================================
+// 1. Batched LIB Commit Coalescing, Interval=1 Parity & Reversible Depth Cap (<64)
+// =============================================================================
+
+#[test]
+fn batched_lib_commit_coalesces_apply_batch_and_caps_reversible_block_count() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x71);
+
+    // Produce 30 real Savanna blocks (#101..=#130) with Strong QCs advancing LIB every block
+    // (after the 2-chain Savanna ramp-up: #103 finalizes #101 .. #130 finalizes #128).
+    let blocks_30 = fixture.produce_blocks(
+        30,
+        |bn| bn >= 102,
+        |bn| matches!(bn, 102 | 108 | 115 | 124 | 129).then(|| acct_for_block("acct", bn)),
+    );
+    assert_eq!(blocks_30.last().unwrap().block_num, 130);
+    assert_eq!(blocks_30.last().unwrap().lib_num, 128);
+
+    // Part A: `lib_sync_interval == 1` (default) MUST commit on EVERY block where LIB advances.
+    let mut ctrl_immediate = fixture.build_counting_controller();
+    assert_eq!(ctrl_immediate.state().lib_sync_interval(), 1);
+    let mut prev_lib = ctrl_immediate.state().committed_lib_block_num();
+    let mut expected_immediate_commits = 0usize;
+    for blk in &blocks_30 {
+        let out = ctrl_immediate
+            .apply_block_detailed(&blk.raw_bytes)
+            .expect("apply immediate");
+        if out.outcome.last_irreversible_block_num > prev_lib {
+            expected_immediate_commits += 1;
+            prev_lib = out.outcome.last_irreversible_block_num;
+            assert_eq!(
+                ctrl_immediate.state().committed_lib_block_num(),
+                out.outcome.last_irreversible_block_num,
+                "lib_sync_interval=1 must commit every LIB advance immediately"
+            );
+        }
+    }
+    let immediate_batches = ctrl_immediate.state().backend().batches();
+    assert_eq!(expected_immediate_commits, 28);
+    assert_eq!(
+        immediate_batches.len(),
+        28,
+        "lib_sync_interval=1 must perform 28 separate apply_batch commits"
+    );
+    assert!(
+        immediate_batches
+            .iter()
+            .all(|(_, dur)| *dur == Some(DurabilityMode::Durable)),
+        "lib_sync_interval=1 must request Durable on every commit"
+    );
+    let immediate_total_ops: usize = immediate_batches.iter().map(|(ops, _)| *ops).sum();
+
+    // Part B: `lib_sync_interval == 25` MUST coalesce blocks 101..=125 into ONE batched txn!
+    let mut ctrl_batched = fixture.build_counting_controller();
+    ctrl_batched.set_lib_sync_interval(25);
+
+    for blk in &blocks_30 {
+        let out = ctrl_batched
+            .apply_block_detailed(&blk.raw_bytes)
+            .expect("apply batched");
+        let calls = ctrl_batched.state().backend().batches().len();
+        if out.outcome.last_irreversible_block_num < 125 {
+            assert_eq!(
+                calls, 0,
+                "LIB #{} (< 125) must stay deferred mid-batch",
+                out.outcome.last_irreversible_block_num
+            );
+            assert_eq!(ctrl_batched.state().committed_lib_block_num(), 100);
+        } else {
+            assert_eq!(
+                calls, 1,
+                "LIB #125..=#128 must have fired exactly ONE batched apply_batch call"
+            );
+            assert_eq!(ctrl_batched.state().committed_lib_block_num(), 125);
+        }
+    }
+
+    let batched_before_flush = ctrl_batched.state().backend().batches();
+    assert_eq!(batched_before_flush.len(), 1);
+    assert_eq!(
+        batched_before_flush[0].1,
+        Some(DurabilityMode::Durable),
+        "25-block batch must trigger Durable barrier in the single commit"
+    );
+    // Deduplication MUST strictly reduce total backend write ops vs 25 separate commits!
+    let immediate_first_25_ops: usize = immediate_batches[..25].iter().map(|(ops, _)| *ops).sum();
+    assert!(
+        batched_before_flush[0].0 < immediate_first_25_ops,
+        "batched deduplication must write fewer ops ({}) than 25 individual commits ({immediate_first_25_ops})",
+        batched_before_flush[0].0
+    );
+
+    // `flush_irreversible()` MUST flush deferred blocks #126..=#128 and call backend.sync()!
+    ctrl_batched
+        .flush_irreversible()
+        .expect("flush_irreversible");
+    assert_eq!(ctrl_batched.state().committed_lib_block_num(), 128);
+    assert_eq!(ctrl_batched.state().backend().batches().len(), 2);
+    assert_eq!(ctrl_batched.state().backend().sync_count(), 1);
+    assert!(
+        ctrl_batched
+            .state()
+            .backend()
+            .batches()
+            .iter()
+            .map(|(n, _)| *n)
+            .sum::<usize>()
+            < immediate_total_ops
+    );
+
+    // Export v8 snapshots from BOTH controllers and assert bit-exact state parity!
+    let snap_a = tmp.path().join("snap_immediate.bin");
+    let snap_b = tmp.path().join("snap_batched.bin");
+    let sum_a = ctrl_immediate
+        .state()
+        .export_to_v8_snapshot_file(&snap_a)
+        .expect("export immediate snapshot");
+    let sum_b = ctrl_batched
+        .state()
+        .export_to_v8_snapshot_file(&snap_b)
+        .expect("export batched snapshot");
+    assert_eq!(
+        sum_a.uncompressed_sha256, sum_b.uncompressed_sha256,
+        "batched LIB commits must produce bit-exact identical v8 state snapshot"
+    );
+    assert_eq!(sum_a.total_rows_written, sum_b.total_rows_written);
+
+    // Part C: `reversible_block_count() >= 64` MUST force a batched LIB commit even when
+    // `pending_finalized < lib_sync_interval` (capping reversible depth < 64).
+    // Finalize only #101..=#103 (`pending_finalized == 3 < 25`), then stall finality through #164:
+    // blocks #101..=#163 stay deferred (`reversible_block_count == 63`, 0 commits), and block #164
+    // hits `reversible_block_count == 64` with `pending_finalized == 3 > 0`, forcing immediate
+    // commit of #101..=#103 and dropping `reversible_block_count` back to 61 (< 64)!
+    let finalize_then_stall = fixture.produce_blocks(64, |bn| (102..=105).contains(&bn), |_| None);
+    let mut ctrl_cap = fixture.build_counting_controller();
+    ctrl_cap.set_lib_sync_interval(25);
+
+    for blk in &finalize_then_stall {
+        let out = ctrl_cap
+            .apply_block_detailed(&blk.raw_bytes)
+            .expect("apply finalize/stall block");
+        if blk.block_num < 164 {
+            assert_eq!(
+                ctrl_cap.state().backend().batches().len(),
+                0,
+                "block #{} (rev_count={}, pending_finalized={}) must remain deferred before 64-block cap",
+                blk.block_num,
+                ctrl_cap.state().reversible_block_count(),
+                out.outcome
+                    .last_irreversible_block_num
+                    .saturating_sub(ctrl_cap.state().committed_lib_block_num())
+            );
+            assert_eq!(ctrl_cap.state().committed_lib_block_num(), 100);
+        } else {
+            assert_eq!(blk.block_num, 164);
+            assert_eq!(out.outcome.last_irreversible_block_num, 103);
+            assert_eq!(
+                ctrl_cap.state().backend().batches().len(),
+                1,
+                "hitting reversible_block_count == 64 with pending_finalized == 3 must trigger batched commit"
+            );
+            assert_eq!(
+                ctrl_cap.state().backend().batches()[0].1,
+                None,
+                "3-block cap flush (< 25) must use NoMetaSync (None override)"
+            );
+            assert_eq!(ctrl_cap.state().committed_lib_block_num(), 103);
+            assert_eq!(
+                ctrl_cap.state().reversible_block_count(),
+                61,
+                "reversible_block_count must drop from 64 to 61 (< 64) after flushing #101..=#103"
+            );
+        }
+    }
+}
+
+// =============================================================================
+// 2. Ungraceful Kill Mid-Batch Crash Simulation & Startup Recovery Parity
+// =============================================================================
+
+#[tokio::test]
+async fn ungraceful_crash_mid_batch_resumes_from_block_log_and_fork_db_with_exact_parity() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x72);
+
+    // Produce 20 real Savanna blocks (#101..=#120) with real state-mutating `newaccount` txs
+    // spread across both finalized-in-BlockLog (#102, #105, #110) and reversible-in-fork_db
+    // (#114, #115) and post-resume (#118) heights!
+    let blocks_20 = fixture.produce_blocks(
+        20,
+        |bn| bn >= 102,
+        |bn| matches!(bn, 102 | 105 | 110 | 114 | 115 | 118).then(|| acct_for_block("usr", bn)),
+    );
+    assert_eq!(blocks_20[14].block_num, 115);
+    assert_eq!(blocks_20[14].lib_num, 113);
+    assert_eq!(blocks_20[19].block_num, 120);
+    assert_eq!(blocks_20[19].lib_num, 118);
+
+    // Ground-truth uninterrupted reference node through #101..=#120.
+    let ref_dir = tmp.path().join("ref-node");
+    let ref_cfg = fixture.mdbx_runtime_config(
+        ref_dir,
+        Some(fixture.snapshot_path.to_string_lossy().into_owned()),
+        None,
+        None,
+    );
+    let ref_handle = NodeRuntime::start(ref_cfg)
+        .await
+        .expect("start reference node");
+    for blk in &blocks_20 {
+        ref_handle
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply ref block");
+    }
+    let ref_head = ref_handle.head_state().await.expect("ref head");
+    assert_eq!(ref_head.block_num, 120);
+    assert_eq!(ref_head.last_irreversible_block_num, 118);
+    let ref_snap_path = tmp.path().join("ref-120.bin");
+    let ref_snap = ref_handle
+        .export_snapshot_now(Some(ref_snap_path))
+        .await
+        .expect("export ref snapshot");
+    ref_handle
+        .wait_stopped()
+        .await
+        .expect("stop reference node");
+
+    // Helper: create a crashed data_dir where MDBX is durably committed ONLY at L0 = #100
+    // (closed cleanly so MDBX file lock is free), while `BlockLog` holds finalized blocks
+    // `101..=block_log_end` and `fork_db.dat` holds `fork_db_start..=115`.
+    let prepare_crash_dir = |name: &str, block_log_end: usize, fork_db_start: usize| -> PathBuf {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 1. Seed MDBX strictly at L0 = #100 (exact pre-batch checkpoint).
+        {
+            let mut st = ChainState::open_mdbx(
+                dir.join("state-mdbx"),
+                DurabilityMode::NoMetaSync,
+                ReversibleLimits::default(),
+            )
+            .expect("open crash mdbx");
+            st.load_from_v8_snapshot(SnapshotInput::Path(&fixture.snapshot_path))
+                .expect("load genesis into crash mdbx");
+            st.sync_backend().expect("sync genesis mdbx");
+        }
+        // 2. Write finalized blocks #101..=block_log_end into BlockLog.
+        {
+            let mut log = BlockLog::open(dir.join("blocks")).expect("open crash BlockLog");
+            for blk in &blocks_20[..block_log_end] {
+                log.append_raw(blk.block_num, blk.block_id, &blk.raw_bytes)
+                    .expect("append to crash BlockLog");
+            }
+        }
+        // 3. Write fork_db.dat entries from fork_db_start..=115.
+        {
+            let mut fdb = ForkDbStore::open(dir.join("fork_db.dat")).expect("open crash fork_db");
+            for blk in &blocks_20[fork_db_start..15] {
+                fdb.insert(ForkDbEntry {
+                    block_num: blk.block_num,
+                    block_id: blk.block_id,
+                    previous_id: blk.previous_id,
+                    raw_signed_block: blk.raw_bytes.clone(),
+                })
+                .expect("insert crash fork_db entry");
+            }
+            fdb.persist().expect("persist crash fork_db");
+        }
+        dir
+    };
+
+    // Scenario A: MDBX at #100, BlockLog holds #101..=#113, fork_db.dat holds #101..=#115
+    // (overlapping BlockLog + fork_db.dat mid-batch crash).
+    let crash_dir_a = prepare_crash_dir("crash-overlap", 13, 0);
+    let resume_cfg_a = fixture.mdbx_runtime_config(crash_dir_a, None, None, None);
+    let resumed_a = NodeRuntime::start(resume_cfg_a)
+        .await
+        .expect("resume from mid-batch crash (overlapping)");
+    assert_eq!(
+        resumed_a.boot_mode(),
+        &BootMode::Resumed {
+            backend: "mdbx",
+            checkpoint_block_num: 100,
+            replayed_fork_db_blocks: 15,
+        }
+    );
+    let head_a = resumed_a.head_state().await.expect("resumed_a head");
+    assert_eq!(head_a.block_num, 115);
+    assert_eq!(head_a.block_id, blocks_20[14].block_id);
+    assert_eq!(head_a.last_irreversible_block_num, 113);
+
+    for blk in &blocks_20[15..] {
+        resumed_a
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply post-resume block A");
+    }
+    let final_head_a = resumed_a.head_state().await.expect("final head A");
+    assert_eq!(final_head_a.block_num, ref_head.block_num);
+    assert_eq!(final_head_a.block_id, ref_head.block_id);
+    assert_eq!(
+        final_head_a.last_irreversible_block_num,
+        ref_head.last_irreversible_block_num
+    );
+    let snap_a_path = tmp.path().join("resumed-a-120.bin");
+    let snap_a = resumed_a
+        .export_snapshot_now(Some(snap_a_path.clone()))
+        .await
+        .expect("export resumed_a snapshot");
+    assert_eq!(
+        snap_a.uncompressed_sha256, ref_snap.uncompressed_sha256,
+        "resumed node (overlapping BlockLog + fork_db) must achieve bit-exact state parity"
+    );
+    assert_eq!(snap_a.total_rows, ref_snap.total_rows);
+    resumed_a.wait_stopped().await.expect("stop resumed_a");
+
+    // Verify all 6 created accounts (finalized + reversible + post-resume) exist in reloaded state!
+    let mut check_state = ChainState::new_in_memory(ReversibleLimits::default());
+    check_state
+        .load_from_v8_snapshot(SnapshotInput::Path(&snap_a_path))
+        .expect("reload resumed_a snapshot");
+    for bn in [102u32, 105, 110, 114, 115, 118] {
+        let acct = acct_for_block("usr", bn);
+        assert!(
+            check_state.get_account(acct.as_u64()).unwrap().is_some(),
+            "account {acct} created at block #{bn} must survive mid-batch crash recovery"
+        );
+    }
+
+    // Scenario B: MDBX at #100, BlockLog holds #101..=#113, fork_db.dat holds ONLY reversible tip
+    // #114..=#115 — proves startup MUST replay contiguous BlockLog (#101..=#113) FIRST so #114
+    // links cleanly into `fork_tree`!
+    let crash_dir_b = prepare_crash_dir("crash-disjoint", 13, 13);
+    let resume_cfg_b = fixture.mdbx_runtime_config(crash_dir_b, None, None, None);
+    let resumed_b = NodeRuntime::start(resume_cfg_b)
+        .await
+        .expect("resume from mid-batch crash (disjoint BlockLog + fork_db)");
+    assert_eq!(
+        resumed_b.boot_mode(),
+        &BootMode::Resumed {
+            backend: "mdbx",
+            checkpoint_block_num: 100,
+            replayed_fork_db_blocks: 15,
+        }
+    );
+    let head_b = resumed_b.head_state().await.expect("resumed_b head");
+    assert_eq!(head_b.block_num, 115);
+    assert_eq!(head_b.block_id, blocks_20[14].block_id);
+    assert_eq!(head_b.last_irreversible_block_num, 113);
+
+    for blk in &blocks_20[15..] {
+        resumed_b
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply post-resume block B");
+    }
+    let snap_b_path = tmp.path().join("resumed-b-120.bin");
+    let snap_b = resumed_b
+        .export_snapshot_now(Some(snap_b_path))
+        .await
+        .expect("export resumed_b snapshot");
+    assert_eq!(
+        snap_b.uncompressed_sha256, ref_snap.uncompressed_sha256,
+        "resumed node (disjoint BlockLog -> fork_db) must achieve bit-exact state parity"
+    );
+    assert_eq!(snap_b.total_rows, ref_snap.total_rows);
+    resumed_b.wait_stopped().await.expect("stop resumed_b");
+
+    // Scenario C: MDBX at #100, BlockLog holds #101..=#113, and `fork_db.dat` is completely absent
+    // (simulating `kill -9` before the first durable checkpoint ever persisted `fork_db.dat`).
+    // Startup MUST recover all 13 finalized blocks directly from `BlockLog` and resume cleanly.
+    let crash_dir_c = tmp.path().join("crash-blocklog-only");
+    std::fs::create_dir_all(&crash_dir_c).unwrap();
+    {
+        let mut st = ChainState::open_mdbx(
+            crash_dir_c.join("state-mdbx"),
+            DurabilityMode::NoMetaSync,
+            ReversibleLimits::default(),
+        )
+        .expect("open crash mdbx C");
+        st.load_from_v8_snapshot(SnapshotInput::Path(&fixture.snapshot_path))
+            .expect("load genesis into crash mdbx C");
+        st.sync_backend().expect("sync genesis mdbx C");
+    }
+    {
+        let mut log = BlockLog::open(crash_dir_c.join("blocks")).expect("open crash BlockLog C");
+        for blk in &blocks_20[..13] {
+            log.append_raw(blk.block_num, blk.block_id, &blk.raw_bytes)
+                .expect("append to crash BlockLog C");
+        }
+    }
+    assert!(!crash_dir_c.join("fork_db.dat").exists());
+    let resume_cfg_c = fixture.mdbx_runtime_config(crash_dir_c, None, None, None);
+    let resumed_c = NodeRuntime::start(resume_cfg_c)
+        .await
+        .expect("resume from mid-batch crash (BlockLog only)");
+    assert_eq!(
+        resumed_c.boot_mode(),
+        &BootMode::Resumed {
+            backend: "mdbx",
+            checkpoint_block_num: 100,
+            replayed_fork_db_blocks: 13,
+        }
+    );
+    let head_c = resumed_c.head_state().await.expect("resumed_c head");
+    assert_eq!(head_c.block_num, 113);
+    assert_eq!(head_c.block_id, blocks_20[12].block_id);
+    assert_eq!(head_c.last_irreversible_block_num, 111);
+    for blk in &blocks_20[13..] {
+        resumed_c
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply post-resume block C");
+    }
+    let snap_c_path = tmp.path().join("resumed-c-120.bin");
+    let snap_c = resumed_c
+        .export_snapshot_now(Some(snap_c_path))
+        .await
+        .expect("export resumed_c snapshot");
+    assert_eq!(
+        snap_c.uncompressed_sha256, ref_snap.uncompressed_sha256,
+        "resumed node (BlockLog-only crash) must achieve bit-exact state parity"
+    );
+    assert_eq!(snap_c.total_rows, ref_snap.total_rows);
+    resumed_c.wait_stopped().await.expect("stop resumed_c");
+}
+
+// =============================================================================
+// 3. Live Runtime `fork_db` Pruning Bound & Snapshot Export LIB Flush
+// =============================================================================
+
+#[tokio::test]
+async fn runtime_fork_db_pruning_respects_committed_lib_and_snapshot_export_flushes_lib() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x73);
+
+    // Produce 27 blocks (#101..=#127) so LIB reaches #125 (crossing the 25-block batch boundary).
+    let blocks_27 = fixture.produce_blocks(
+        27,
+        |bn| bn >= 102,
+        |bn| matches!(bn, 105 | 112 | 125 | 127).then(|| acct_for_block("live", bn)),
+    );
+    assert_eq!(blocks_27.last().unwrap().block_num, 127);
+    assert_eq!(blocks_27.last().unwrap().lib_num, 125);
+
+    // Part A: Live batch boundary persistence & fork_db pruning invariants (no periodic snapshots).
+    let live_dir = tmp.path().join("live-batch-node");
+    let live_cfg = fixture.mdbx_runtime_config(
+        live_dir.clone(),
+        Some(fixture.snapshot_path.to_string_lossy().into_owned()),
+        None,
+        None,
+    );
+    let handle = NodeRuntime::start(live_cfg)
+        .await
+        .expect("start live mdbx node");
+
+    // Apply #101..=#115 (15 blocks, LIB = #113 < 125 -> mid-batch).
+    for blk in &blocks_27[..15] {
+        handle
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block <= 115");
+    }
+    let head_115 = handle.head_state().await.expect("head at 115");
+    assert_eq!(head_115.block_num, 115);
+    assert_eq!(head_115.last_irreversible_block_num, 113);
+
+    // Apply #116..=#127 -> LIB hits #125 (pending_finalized == 25) -> batched MDBX commit fires,
+    // `fork_db` prunes strictly up to `committed_lib == 125` and persists to disk immediately!
+    for blk in &blocks_27[15..] {
+        handle
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block 116..=127");
+    }
+    let head_127 = handle.head_state().await.expect("head at 127");
+    assert_eq!(head_127.block_num, 127);
+    assert_eq!(head_127.last_irreversible_block_num, 125);
+
+    // Inspect persisted `fork_db.dat` on disk BEFORE stopping the node!
+    let disk_fork_db =
+        ForkDbStore::open(live_dir.join("fork_db.dat")).expect("read persisted fork_db.dat");
+    let mut disk_nums: Vec<u32> = disk_fork_db.entries().map(|e| e.block_num).collect();
+    disk_nums.sort_unstable();
+    assert_eq!(
+        disk_nums,
+        vec![126, 127],
+        "after 25-block batch commit to LIB #125, fork_db.dat must be persisted with strictly blocks > 125"
+    );
+
+    handle.wait_stopped().await.expect("stop live batch node");
+
+    // Reopen MDBX directly and confirm persisted checkpoint reached #125!
+    {
+        let mdbx_state = ChainState::open_mdbx(
+            live_dir.join("state-mdbx"),
+            DurabilityMode::NoMetaSync,
+            ReversibleLimits::default(),
+        )
+        .expect("reopen mdbx");
+        let ckpt = mdbx_state
+            .get_finalized_checkpoint()
+            .expect("read ckpt")
+            .expect("ckpt present");
+        assert_eq!(ckpt.block_num, 125);
+        assert_eq!(ckpt.block_id, *blocks_27[24].block_id.as_bytes());
+    }
+
+    // Part B: Verify BOTH on-demand (`perform_snapshot_export`) and periodic snapshot exports
+    // call `flush_irreversible()` BEFORE `export_snapshot_v8_atomic` even mid-batch (< 25 blocks)!
+    // First test on-demand `perform_snapshot_export` in isolation (`snapshot_interval_blocks: None`):
+    // apply #101..=#109 (LIB=#107 < 25), call `export_snapshot_now` (flushes committed_lib -> #107),
+    // then apply #110 (LIB=#108, pending_finalized=1 < 25) -> `fork_db` prunes #101..=#107 and
+    // persists `[108, 109, 110]` on disk, proving `perform_snapshot_export` flushed MDBX to #107!
+    let manual_node_dir = tmp.path().join("manual-snap-flush-node");
+    let manual_snap_dir = tmp.path().join("manual-snap-exports");
+    let manual_cfg = fixture.mdbx_runtime_config(
+        manual_node_dir.clone(),
+        Some(fixture.snapshot_path.to_string_lossy().into_owned()),
+        Some(manual_snap_dir.clone()),
+        None,
+    );
+    let manual_handle = NodeRuntime::start(manual_cfg)
+        .await
+        .expect("start manual snapshot flush node");
+    for blk in &blocks_27[..9] {
+        manual_handle
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block <= 109 (manual)");
+    }
+    assert!(
+        !manual_node_dir.join("fork_db.dat").exists(),
+        "mid-batch before snapshot flush, fork_db.dat must not be prematurely pruned/persisted"
+    );
+    let manual_snap_path = manual_snap_dir.join("manual-h109.bin");
+    let manual_sum = manual_handle
+        .export_snapshot_now(Some(manual_snap_path.clone()))
+        .await
+        .expect("manual snapshot export mid-batch");
+    assert_eq!(manual_sum.block_num, 109);
+    assert!(manual_snap_path.exists());
+
+    // Reload exported mid-batch snapshot to verify valid v8 state at #109.
+    let mut reload_109 = ChainState::new_in_memory(ReversibleLimits::default());
+    let loaded_109 = reload_109
+        .load_from_v8_snapshot(SnapshotInput::Path(&manual_snap_path))
+        .expect("reload manual mid-batch snapshot");
+    assert_eq!(loaded_109.head_block_num, Some(109));
+    assert!(
+        reload_109
+            .get_account(acct_for_block("live", 105).as_u64())
+            .unwrap()
+            .is_some()
+    );
+
+    // Apply #110 (still < 25 blocks total): because `perform_snapshot_export` flushed MDBX
+    // `committed_lib` to #107, `fork_db` prunes #101..=#107 and persists `[108, 109, 110]`!
+    manual_handle
+        .apply_raw_block(blocks_27[9].raw_bytes.clone())
+        .await
+        .expect("apply block #110 after manual snapshot");
+    let post_manual_fdb = ForkDbStore::open(manual_node_dir.join("fork_db.dat"))
+        .expect("read fork_db.dat after manual snapshot flush");
+    let mut post_manual_nums: Vec<u32> = post_manual_fdb.entries().map(|e| e.block_num).collect();
+    post_manual_nums.sort_unstable();
+    assert_eq!(
+        post_manual_nums,
+        vec![108, 109, 110],
+        "perform_snapshot_export must flush committed_lib to #107 so subsequent pruning keeps #108..=#110"
+    );
+    manual_handle
+        .wait_stopped()
+        .await
+        .expect("stop manual snapshot node");
+
+    // Now test periodic snapshot export (`snapshot_interval_blocks: Some(10)`) mid-batch!
+    let snap_node_dir = tmp.path().join("periodic-snap-flush-node");
+    let snap_out_dir = tmp.path().join("periodic-snap-exports");
+    let snap_cfg = fixture.mdbx_runtime_config(
+        snap_node_dir.clone(),
+        Some(fixture.snapshot_path.to_string_lossy().into_owned()),
+        Some(snap_out_dir.clone()),
+        Some(10),
+    );
+    let snap_handle = NodeRuntime::start(snap_cfg)
+        .await
+        .expect("start periodic snapshot flush node");
+
+    // Apply #101..=#110 (block #110 triggers periodic snapshot export at `applied_since_boot == 10`)!
+    for blk in &blocks_27[..10] {
+        snap_handle
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block <= 110 (periodic)");
+    }
+
+    // Verify periodic snapshot at #110 exists and reloads cleanly, AND `fork_db.dat` was pruned
+    // and persisted at flushed LIB #108 (`[109, 110]`).
+    let periodic_snaps: Vec<PathBuf> = std::fs::read_dir(&snap_out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|d| d.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with("snapshot-h110-"))
+        })
+        .collect();
+    assert_eq!(
+        periodic_snaps.len(),
+        1,
+        "periodic snapshot at #110 must be written"
+    );
+    let mut reload_110 = ChainState::new_in_memory(ReversibleLimits::default());
+    let loaded_110 = reload_110
+        .load_from_v8_snapshot(SnapshotInput::Path(&periodic_snaps[0]))
+        .expect("reload periodic snapshot at #110");
+    assert_eq!(loaded_110.head_block_num, Some(110));
+
+    let post_periodic_fdb = ForkDbStore::open(snap_node_dir.join("fork_db.dat"))
+        .expect("read fork_db.dat after periodic snapshot flush");
+    let mut post_periodic_nums: Vec<u32> =
+        post_periodic_fdb.entries().map(|e| e.block_num).collect();
+    post_periodic_nums.sort_unstable();
+    assert_eq!(
+        post_periodic_nums,
+        vec![109, 110],
+        "periodic snapshot flush_irreversible must advance committed_lib to #108 and persist fork_db with #109..=#110"
+    );
+
+    snap_handle
+        .wait_stopped()
+        .await
+        .expect("stop snapshot node");
+}

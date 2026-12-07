@@ -2201,21 +2201,50 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             ctx.fork_db.len(),
         );
 
-        // When resuming from persistent MDBX/Redb finalized state, replay any linked reversible
-        // blocks saved in `fork_db.dat` so restart returns directly to pre-shutdown head with
-        // zero lost reversible blocks.
+        // When resuming from persistent MDBX/Redb finalized state, replay any contiguous finalized
+        // blocks in `BlockLog` above `ckpt.block_num` first (recovering any mid-batch deferred LIB
+        // blocks after an ungraceful crash), then replay any linked reversible blocks saved in
+        // `fork_db.dat` so restart returns directly to pre-crash head with zero lost blocks.
         let boot_mode = if let Some(ckpt) = resumed_checkpoint {
-            let mut candidates: Vec<(u32, Checksum256, Vec<u8>)> = ctx
+            let mut candidates: Vec<(u32, Checksum256, Checksum256, Vec<u8>)> = ctx
                 .fork_db
                 .entries()
                 .filter(|e| e.block_num > ckpt.block_num)
-                .map(|e| (e.block_num, e.previous_id, e.raw_signed_block.clone()))
+                .map(|e| {
+                    (
+                        e.block_num,
+                        e.block_id,
+                        e.previous_id,
+                        e.raw_signed_block.clone(),
+                    )
+                })
                 .collect();
-            candidates.sort_by_key(|(bn, _, _)| *bn);
+            candidates.sort_by_key(|(bn, _, _, _)| *bn);
 
             let mut replayed = 0usize;
             ctx.replaying_startup_fork_db = true;
-            for (_bn, prev_id, raw_blk) in candidates {
+            let block_log_last = ctx.provider.block_log_last_num();
+            if block_log_last > ckpt.block_num {
+                for bn in ckpt.block_num.saturating_add(1)..=block_log_last {
+                    let Some(raw_blk) = ctx.provider.get_raw_block_by_num(bn) else {
+                        break;
+                    };
+                    match apply_block_in_writer(&mut ctx, raw_blk) {
+                        Ok(res) => {
+                            if res.newly_applied {
+                                replayed += 1;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            for (bn, blk_id, prev_id, raw_blk) in candidates {
+                if bn <= ctx.ctrl.head().last_irreversible_block_num
+                    || ctx.fork_tree.contains(&blk_id)
+                {
+                    continue;
+                }
                 if !ctx.fork_tree.contains(&prev_id) {
                     continue;
                 }
@@ -2227,9 +2256,12 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             ctx.replaying_startup_fork_db = false;
             ctx.applied_since_boot = 0;
-            let pruned = ctx
-                .fork_db
-                .prune_irreversible(ctx.ctrl.head().last_irreversible_block_num);
+            if ctx.finalized_since_durable_sync > 0 {
+                let _ = ctx.provider.sync_block_log();
+                ctx.finalized_since_durable_sync = 0;
+            }
+            let committed_lib = ctx.ctrl.state().committed_lib_block_num();
+            let pruned = ctx.fork_db.prune_irreversible(committed_lib);
             if pruned > 0 {
                 let _ = ctx.fork_db.persist();
             }
@@ -2466,6 +2498,8 @@ fn perform_snapshot_export<B: FinalizedBackend>(
     snapshot_dir: &Path,
     output_path: Option<PathBuf>,
 ) -> Result<(SnapshotExportSummary, i64)> {
+    ctrl.flush_irreversible()
+        .context("failed flushing deferred irreversible blocks prior to snapshot export")?;
     let head = ctrl.head();
     let head_time_us = ctrl
         .chain_info_snapshot(head.block_num)
@@ -2582,9 +2616,6 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     let next_since_sync = ctx
         .finalized_since_durable_sync
         .saturating_add(flushed_count);
-    let do_durable_checkpoint = !produced_locally
-        && flushed_count > 0
-        && next_since_sync >= RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS;
     for (num, id, bytes) in ready_finalized {
         if next_log_num == 0 || num == next_log_num.saturating_add(1) {
             let _ = ctx
@@ -2593,15 +2624,23 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
             next_log_num = num;
         }
     }
-    let pruned = ctx.fork_db.prune_irreversible(lib_num);
+    // Never prune `fork_db` past the durable MDBX/Redb committed LIB watermark so an ungraceful
+    // crash mid-batch never loses blocks above the persisted backend checkpoint.
+    let committed_lib = ctx.ctrl.state().committed_lib_block_num();
+    let pruned = ctx.fork_db.prune_irreversible(committed_lib);
+    let do_durable_checkpoint =
+        !produced_locally && next_since_sync >= RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS;
     if do_durable_checkpoint {
         let _ = ctx.provider.sync_block_log();
+        let _ = ctx.fork_db.persist();
+        ctx.finalized_since_durable_sync = 0;
+    } else {
+        if flushed_count > 0 {
+            ctx.finalized_since_durable_sync = next_since_sync;
+        }
         if pruned > 0 {
             let _ = ctx.fork_db.persist();
         }
-        ctx.finalized_since_durable_sync = 0;
-    } else if flushed_count > 0 {
-        ctx.finalized_since_durable_sync = next_since_sync;
     }
 
     // 4. Publish block to lock-minimal P2P/HTTP BlockProvider cache.
@@ -2717,11 +2756,19 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
 
     // 8. Optional periodic atomic Spring v8 snapshot export (only when `ctx.ctrl` is at `block_id`).
     ctx.applied_since_boot = ctx.applied_since_boot.saturating_add(1);
-    if let Some(interval) = ctx.snapshot_interval_blocks
+    if !ctx.replaying_startup_fork_db
+        && let Some(interval) = ctx.snapshot_interval_blocks
         && interval > 0
         && ctx.applied_since_boot.is_multiple_of(interval)
         && ctx.ctrl.head().block_id == block_id
     {
+        ctx.ctrl.flush_irreversible().context(
+            "failed flushing deferred irreversible blocks prior to periodic snapshot export",
+        )?;
+        let committed_lib = ctx.ctrl.state().committed_lib_block_num();
+        if ctx.fork_db.prune_irreversible(committed_lib) > 0 {
+            let _ = ctx.fork_db.persist();
+        }
         let id_hex = block_id.to_string();
         let short = &id_hex[..id_hex.len().min(12)];
         let snap_path = ctx
