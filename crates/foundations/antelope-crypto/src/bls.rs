@@ -69,6 +69,182 @@ impl PreparedBlsMessage {
     }
 }
 
+/// Prime-order-subgroup-checked (`is_torsion_free()`) BLS12-381 `G2Affine` vote point cached in
+/// memory for fast subset summation without repeated 192-byte wire decoding or subgroup checks.
+///
+/// The inner `G2Affine` is private so external callers cannot construct a point that bypasses
+/// canonical field, on-curve, and prime-order subgroup validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlsVerifiedG2Vote {
+    point: G2Affine,
+}
+
+impl BlsVerifiedG2Vote {
+    /// Decodes a 192-byte Spring LE affine [`BlsSignature`] and enforces canonical `< p`,
+    /// `is_on_curve()`, and prime-order subgroup membership (`is_torsion_free()`).
+    pub fn from_signature(sig: &BlsSignature) -> Result<Self, CryptoError> {
+        bls_decompress_g2_verified(sig)
+    }
+
+    /// Encodes this cached `G2Affine` point back into Spring's canonical 192-byte LE affine
+    /// wire format.
+    #[must_use]
+    pub fn to_signature(&self) -> BlsSignature {
+        BlsSignature(bls_signature_to_spring_le(&self.point))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum G2VoteAccState {
+    Empty,
+    Single(G2Affine),
+    Multi(G2Projective),
+}
+
+/// Zero-allocation incremental `G2Projective` accumulator over already-subgroup-checked
+/// [`BlsVerifiedG2Vote`] points.
+///
+/// Uses direct mixed projective+affine additions (`G2Projective += G2Affine`) with a single
+/// final affine normalization and canonical 192-byte Spring LE serialization.
+#[derive(Debug, Clone, Copy)]
+pub struct BlsG2VoteAccumulator {
+    state: G2VoteAccState,
+    count: usize,
+}
+
+impl BlsG2VoteAccumulator {
+    /// Creates an empty G2 vote accumulator.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: G2VoteAccState::Empty,
+            count: 0,
+        }
+    }
+
+    /// Adds a subgroup-checked [`BlsVerifiedG2Vote`] into the running `G2Projective` sum.
+    pub fn add(&mut self, vote: &BlsVerifiedG2Vote) {
+        self.state = match self.state {
+            G2VoteAccState::Empty => G2VoteAccState::Single(vote.point),
+            G2VoteAccState::Single(first) => {
+                let mut acc = G2Projective::from(first);
+                acc += vote.point;
+                G2VoteAccState::Multi(acc)
+            }
+            G2VoteAccState::Multi(mut acc) => {
+                acc += vote.point;
+                G2VoteAccState::Multi(acc)
+            }
+        };
+        self.count += 1;
+    }
+
+    /// Subtracts a subgroup-checked [`BlsVerifiedG2Vote`] from the running `G2Projective` sum
+    /// via mixed addition of the negated affine point (`-G2Affine`).
+    pub fn sub(&mut self, vote: &BlsVerifiedG2Vote) {
+        let neg = -vote.point;
+        self.state = match self.state {
+            G2VoteAccState::Empty => G2VoteAccState::Single(neg),
+            G2VoteAccState::Single(first) => {
+                let mut acc = G2Projective::from(first);
+                acc += neg;
+                G2VoteAccState::Multi(acc)
+            }
+            G2VoteAccState::Multi(mut acc) => {
+                acc += neg;
+                G2VoteAccState::Multi(acc)
+            }
+        };
+        self.count = self.count.saturating_sub(1);
+    }
+
+    /// Merges all votes accumulated in `other` into `self` in `O(1)` curve operations.
+    pub fn add_accumulator(&mut self, other: &Self) {
+        match other.state {
+            G2VoteAccState::Empty => return,
+            G2VoteAccState::Single(pt) => {
+                self.state = match self.state {
+                    G2VoteAccState::Empty => G2VoteAccState::Single(pt),
+                    G2VoteAccState::Single(first) => {
+                        let mut acc = G2Projective::from(first);
+                        acc += pt;
+                        G2VoteAccState::Multi(acc)
+                    }
+                    G2VoteAccState::Multi(mut acc) => {
+                        acc += pt;
+                        G2VoteAccState::Multi(acc)
+                    }
+                };
+            }
+            G2VoteAccState::Multi(other_proj) => {
+                self.state = match self.state {
+                    G2VoteAccState::Empty => G2VoteAccState::Multi(other_proj),
+                    G2VoteAccState::Single(first) => {
+                        let mut acc = other_proj;
+                        acc += first;
+                        G2VoteAccState::Multi(acc)
+                    }
+                    G2VoteAccState::Multi(mut acc) => {
+                        acc += other_proj;
+                        G2VoteAccState::Multi(acc)
+                    }
+                };
+            }
+        }
+        self.count += other.count;
+    }
+
+    /// Returns the number of votes accumulated so far.
+    #[must_use]
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Finalizes the accumulated `G2` sum into Spring's canonical 192-byte LE [`BlsSignature`].
+    ///
+    /// Returns the all-zero identity signature when empty, matching [`bls_aggregate_signatures`].
+    #[must_use]
+    pub fn finalize(self) -> BlsSignature {
+        match self.state {
+            G2VoteAccState::Empty => BlsSignature([0u8; BLS_SIGNATURE_LEN]),
+            G2VoteAccState::Single(pt) => BlsSignature(bls_signature_to_spring_le(&pt)),
+            G2VoteAccState::Multi(acc) => {
+                BlsSignature(bls_signature_to_spring_le(&G2Affine::from(acc)))
+            }
+        }
+    }
+}
+
+impl Default for BlsG2VoteAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Decodes a 192-byte Spring LE affine [`BlsSignature`] into an in-memory [`BlsVerifiedG2Vote`],
+/// verifying canonical coordinates (`< p`), curve membership (`is_on_curve()`), and prime-order
+/// subgroup membership (`is_torsion_free()`).
+pub fn bls_decompress_g2_verified(sig: &BlsSignature) -> Result<BlsVerifiedG2Vote, CryptoError> {
+    let point = bls_signature_from_spring_le(sig.as_bytes())?;
+    if !bool::from(point.is_torsion_free()) {
+        return Err(CryptoError::InvalidSignature {
+            reason: "BLS G2 point is not in prime-order subgroup",
+        });
+    }
+    Ok(BlsVerifiedG2Vote { point })
+}
+
+/// Sums already-subgroup-checked [`BlsVerifiedG2Vote`] points directly in `G2Projective` with
+/// zero wire deserialization and returns the canonical Spring LE [`BlsSignature`].
+#[must_use]
+pub fn bls_sum_g2_votes(votes: &[&BlsVerifiedG2Vote]) -> BlsSignature {
+    let mut acc = BlsG2VoteAccumulator::new();
+    for &vote in votes {
+        acc.add(vote);
+    }
+    acc.finalize()
+}
+
 /// Reverses a 48-byte field element between Spring little-endian and Zcash/IETF big-endian.
 fn reverse_48(src: &[u8], dst: &mut [u8]) {
     for i in 0..48 {
@@ -406,43 +582,53 @@ pub fn bls_verify(
 }
 
 /// Verifies a single BLS12-381 signature against a [`PreparedBlsMessage`] pre-hashed under
-/// [`SPRING_BLS_SIG_DST`], preserving bit-for-bit parity with [`bls_verify`].
-pub fn bls_verify_prepared_message(
+/// [`SPRING_BLS_SIG_DST`], returning the already-decoded, subgroup-checked [`BlsVerifiedG2Vote`]
+/// on success so vote aggregators can cache the in-memory `G2Affine` point without repeating
+/// 192-byte deserialization or `is_torsion_free()`.
+pub fn bls_verify_prepared_message_returning_vote(
     key: &BlsPublicKey,
     prepared_msg: &PreparedBlsMessage,
     sig: &BlsSignature,
-) -> Result<bool, CryptoError> {
+) -> Result<Option<BlsVerifiedG2Vote>, CryptoError> {
     let pk = bls_public_key_from_spring_le(key.as_bytes())?;
     let sig_pt = bls_signature_from_spring_le(sig.as_bytes())?;
     if !bool::from(pk.is_torsion_free()) || !bool::from(sig_pt.is_torsion_free()) {
-        return Ok(false);
+        return Ok(None);
     }
     let neg_g1 = &*NEG_G1_GENERATOR;
     let sig_is_id = bool::from(sig_pt.is_identity());
     let pk_pair_present = !bool::from(pk.is_identity()) && prepared_msg.prepared.is_some();
-    match (sig_is_id, pk_pair_present) {
-        (true, false) => Ok(true),
+    let valid = match (sig_is_id, pk_pair_present) {
+        (true, false) => true,
         (true, true) => {
             let Some(ref q1) = prepared_msg.prepared else {
                 unreachable!()
             };
-            Ok(multi_miller_loop(&[(&pk, q1)]).final_exponentiation() == Gt::identity())
+            multi_miller_loop(&[(&pk, q1)]).final_exponentiation() == Gt::identity()
         }
         (false, false) => {
             let q0 = G2Prepared::from(sig_pt);
-            Ok(multi_miller_loop(&[(neg_g1, &q0)]).final_exponentiation() == Gt::identity())
+            multi_miller_loop(&[(neg_g1, &q0)]).final_exponentiation() == Gt::identity()
         }
         (false, true) => {
             let q0 = G2Prepared::from(sig_pt);
             let Some(ref q1) = prepared_msg.prepared else {
                 unreachable!()
             };
-            Ok(
-                multi_miller_loop(&[(neg_g1, &q0), (&pk, q1)]).final_exponentiation()
-                    == Gt::identity(),
-            )
+            multi_miller_loop(&[(neg_g1, &q0), (&pk, q1)]).final_exponentiation() == Gt::identity()
         }
-    }
+    };
+    Ok(valid.then_some(BlsVerifiedG2Vote { point: sig_pt }))
+}
+
+/// Verifies a single BLS12-381 signature against a [`PreparedBlsMessage`] pre-hashed under
+/// [`SPRING_BLS_SIG_DST`], preserving bit-for-bit parity with [`bls_verify`].
+pub fn bls_verify_prepared_message(
+    key: &BlsPublicKey,
+    prepared_msg: &PreparedBlsMessage,
+    sig: &BlsSignature,
+) -> Result<bool, CryptoError> {
+    Ok(bls_verify_prepared_message_returning_vote(key, prepared_msg, sig)?.is_some())
 }
 
 /// Verifies an aggregated BLS12-381 signature from multiple finalizers over a single `message`
@@ -830,4 +1016,120 @@ pub fn bls_secret_key_from_str(s: &str) -> Result<[u8; BLS_SECRET_KEY_LEN], Cryp
 #[must_use]
 pub fn bls_secret_key_to_str(sk_le: &[u8; BLS_SECRET_KEY_LEN]) -> String {
     encode_bls_string(BLS_PRIVATE_KEY_PREFIX, sk_le)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On-curve BLS12-381 G2 point at `x = (2, 0)` that is NOT in the prime-order `r`-subgroup.
+    const BLS_G2_ON_CURVE_NON_SUBGROUP_LE_HEX: &str = concat!(
+        "020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "38ecfc5bb965a3a16b47cd20048373414a28162737387424757ceb6abca725643066b9efff0342a69ddc17ae64b8c618",
+        "5c3dbff3fbfcd0d6b05de624191a29fe2c0ac4b7064001caab1931064a0f2fdae05d6f6b1b07d5a700844a76db932e17"
+    );
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    fn make_keypair(idx: u8) -> ([u8; 32], BlsPublicKey) {
+        let mut seed = [0u8; 32];
+        seed[0] = idx.wrapping_add(1);
+        seed[17] = idx.wrapping_mul(29).wrapping_add(7);
+        seed[31] = idx.wrapping_mul(11).wrapping_add(3);
+        let sk = bls_secret_key_from_seed(&seed).expect("seed");
+        let pk = bls_public_key_from_secret(&sk).expect("pk");
+        (sk, pk)
+    }
+
+    #[test]
+    fn verified_g2_vote_summation_matches_aggregate_signatures_and_rejects_torsion() {
+        assert_send_sync::<BlsVerifiedG2Vote>();
+        assert_send_sync::<BlsG2VoteAccumulator>();
+
+        let msg = b"savanna-g2-subset-summation-unit-test";
+        let prepared = PreparedBlsMessage::new(msg);
+
+        let mut sigs = Vec::new();
+        let mut votes = Vec::new();
+        for i in 0..15u8 {
+            let (sk, pk) = make_keypair(i);
+            let sig = bls_sign(&sk, msg).expect("sign");
+            let v_from_verify = bls_verify_prepared_message_returning_vote(&pk, &prepared, &sig)
+                .expect("verify ok")
+                .expect("valid vote");
+            let v_from_decompress = bls_decompress_g2_verified(&sig).expect("decompress ok");
+            assert_eq!(v_from_verify, v_from_decompress);
+            assert_eq!(v_from_verify.to_signature(), sig);
+            sigs.push(sig);
+            votes.push(v_from_verify);
+        }
+
+        // Empty, single, pair, and 15-vote summation match `bls_aggregate_signatures` bit-for-bit.
+        assert_eq!(
+            bls_sum_g2_votes(&[]),
+            bls_aggregate_signatures(&[]).unwrap()
+        );
+        assert_eq!(
+            bls_sum_g2_votes(&[&votes[0]]),
+            bls_aggregate_signatures(&sigs[..1]).unwrap()
+        );
+        assert_eq!(
+            bls_sum_g2_votes(&[&votes[0], &votes[1]]),
+            bls_aggregate_signatures(&sigs[..2]).unwrap()
+        );
+        let refs_fwd: Vec<&BlsVerifiedG2Vote> = votes.iter().collect();
+        let refs_rev: Vec<&BlsVerifiedG2Vote> = votes.iter().rev().collect();
+        let expected_15 = bls_aggregate_signatures(&sigs).unwrap();
+        assert_eq!(bls_sum_g2_votes(&refs_fwd), expected_15);
+        assert_eq!(bls_sum_g2_votes(&refs_rev), expected_15);
+
+        // Complement subtraction (`total_15 - votes[12..15] == sum(votes[0..12])`) parity.
+        let mut total_acc = BlsG2VoteAccumulator::new();
+        for v in &votes {
+            total_acc.add(v);
+        }
+        assert_eq!(total_acc.count(), 15);
+        assert_eq!(total_acc.finalize(), expected_15);
+        let mut subset_via_sub = BlsG2VoteAccumulator::new();
+        subset_via_sub.add_accumulator(&total_acc);
+        for v in &votes[12..15] {
+            subset_via_sub.sub(v);
+        }
+        assert_eq!(subset_via_sub.count(), 12);
+        assert_eq!(
+            subset_via_sub.finalize(),
+            bls_aggregate_signatures(&sigs[..12]).unwrap()
+        );
+
+        // Identity point and additive inverse cancellation (`v + (-v) == O`).
+        let zero_sig = BlsSignature([0u8; BLS_SIGNATURE_LEN]);
+        let zero_vote = bls_decompress_g2_verified(&zero_sig).expect("identity accepted");
+        assert_eq!(zero_vote.to_signature(), zero_sig);
+        let neg_sig0 = BlsSignature(bls_signature_to_spring_le(&(-votes[0].point)));
+        let neg_vote0 = bls_decompress_g2_verified(&neg_sig0).expect("negated valid");
+        assert_eq!(bls_sum_g2_votes(&[&votes[0], &neg_vote0]), zero_sig);
+
+        // On-curve non-subgroup torsion G2 point MUST be rejected!
+        let torsion_bytes: [u8; BLS_SIGNATURE_LEN] =
+            hex::decode(BLS_G2_ON_CURVE_NON_SUBGROUP_LE_HEX)
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let torsion_sig = BlsSignature(torsion_bytes);
+        assert!(bls_decompress_g2_verified(&torsion_sig).is_err());
+        let (_, pk0) = make_keypair(0);
+        assert_eq!(
+            bls_verify_prepared_message_returning_vote(&pk0, &prepared, &torsion_sig).unwrap(),
+            None
+        );
+
+        // Off-curve and non-canonical (`>= p`) bytes MUST return Err.
+        let mut off_curve = sigs[0];
+        off_curve.0[0] ^= 0x01;
+        assert!(bls_decompress_g2_verified(&off_curve).is_err());
+        let mut non_canon = sigs[0];
+        non_canon.0[47] |= 0x80;
+        assert!(bls_decompress_g2_verified(&non_canon).is_err());
+    }
 }

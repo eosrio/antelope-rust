@@ -15,7 +15,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use antelope_crypto::bls::{
-    PreparedBlsMessage, bls_verify_prepared_message, bls_verify_qc_sig_refs,
+    BlsG2VoteAccumulator, BlsVerifiedG2Vote, PreparedBlsMessage, bls_decompress_g2_verified,
+    bls_verify_prepared_message_returning_vote, bls_verify_qc_sig_refs,
 };
 use antelope_crypto::{
     BlsPublicKey, BlsSignature, HssSecretState, LmsSecretState, MlDsaSecretKey,
@@ -312,9 +313,12 @@ fn compute_qc_digest(qc: &Qc) -> Result<Checksum256, FinalityError> {
 /// All fields are strictly private (and `Serialize`/`Deserialize`/`Default` are deliberately not
 /// implemented) so callers outside `antelope-finality` cannot forge or mutate a proof. A
 /// [`VerifiedQcProof`] can ONLY be obtained via:
-/// 1. [`verify_qc_returning_proof`] (full `verify_qc` including BLS12-381 pairings), or
+/// 1. [`verify_qc_returning_proof`] (full `verify_qc` including BLS12-381 pairings),
 /// 2. [`AggregatingQc::get_best_qc_with_proof`] (QC assembled solely from individually
-///    `bls_verify`-validated votes, or backed by a matching verified received QC).
+///    `bls_verify`-validated votes, or backed by a matching verified received QC), or
+/// 3. [`AggregatingQc::try_verify_incoming_qc_from_votes`] (incoming remote QC whose active and
+///    optional pending aggregate signatures match bit-for-bit the exact G2 point sum of
+///    individually `bls_verify`-validated votes already cached in [`AggregatingQc`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VerifiedQcProof {
     block_num: u32,
@@ -336,12 +340,29 @@ impl VerifiedQcProof {
             Some(pending) => Some(pending.digest()?),
             None => None,
         };
+        Self::from_policy_hashes(
+            qc,
+            active_policy_hash,
+            pending_policy_hash,
+            policies.finality_digest,
+        )
+    }
+
+    /// Private trusted constructor reusing precomputed policy digests bound to an immutable
+    /// [`AggregatingQc`]. MUST only be called after full BLS12-381 verification or bit-for-bit
+    /// subset G2 vote summation verification.
+    fn from_policy_hashes(
+        qc: &Qc,
+        active_policy_hash: Checksum256,
+        pending_policy_hash: Option<Checksum256>,
+        finality_digest: Checksum256,
+    ) -> Result<Self, FinalityError> {
         let qc_digest = compute_qc_digest(qc)?;
         Ok(Self {
             block_num: qc.block_num,
             active_policy_hash,
             pending_policy_hash,
-            finality_digest: policies.finality_digest,
+            finality_digest,
             qc_digest,
         })
     }
@@ -464,6 +485,63 @@ pub enum VoteAggregateOutcome {
     Duplicate,
 }
 
+fn bitset_is_subset(subset: &DynamicBitset, superset: &DynamicBitset) -> bool {
+    if subset.len() != superset.len() {
+        return false;
+    }
+    subset
+        .as_bytes()
+        .iter()
+        .zip(superset.as_bytes().iter())
+        .all(|(&s, &sup)| (s & !sup) == 0)
+}
+
+fn iter_set_bits(bitset: &DynamicBitset) -> impl Iterator<Item = usize> + '_ {
+    let len = bitset.len();
+    bitset
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .flat_map(move |(byte_idx, &byte)| {
+            let mut remaining = byte;
+            let base = byte_idx * 8;
+            std::iter::from_fn(move || {
+                if remaining == 0 {
+                    return None;
+                }
+                let tz = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let bit_idx = base + tz;
+                (bit_idx < len).then_some(bit_idx)
+            })
+        })
+}
+
+fn iter_diff_bits<'a>(
+    superset: &'a DynamicBitset,
+    subset: &'a DynamicBitset,
+) -> impl Iterator<Item = usize> + 'a {
+    let len = superset.len();
+    superset
+        .as_bytes()
+        .iter()
+        .zip(subset.as_bytes().iter())
+        .enumerate()
+        .flat_map(move |(byte_idx, (&sup, &sub))| {
+            let mut remaining = sup & !sub;
+            let base = byte_idx * 8;
+            std::iter::from_fn(move || {
+                if remaining == 0 {
+                    return None;
+                }
+                let tz = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let bit_idx = base + tz;
+                (bit_idx < len).then_some(bit_idx)
+            })
+        })
+}
+
 /// Clean-room Savanna per-policy BLS vote aggregator with **`SB-02`** fixes:
 /// - Checked 64-bit weight totals (`u64::checked_add`).
 /// - Strict `weak_sum > max_weak_sum_before_weak_final` (`W - T`) transition across **all**
@@ -481,6 +559,16 @@ pub struct QcSigAggregator {
     weak_bits: DynamicBitset,
     strong_sigs: Vec<BlsSignature>,
     weak_sigs: Vec<BlsSignature>,
+    /// Individually subgroup-checked strong `G2Affine` vote points keyed by voter index
+    /// (`index < weights.len()`, strictly disjoint from `weak_g2_votes`).
+    strong_g2_votes: BTreeMap<usize, BlsVerifiedG2Vote>,
+    /// Running `G2Projective` sum of every entry currently in `strong_g2_votes`.
+    strong_g2_sum: BlsG2VoteAccumulator,
+    /// Individually subgroup-checked weak `G2Affine` vote points keyed by voter index
+    /// (`index < weights.len()`, strictly disjoint from `strong_g2_votes`).
+    weak_g2_votes: BTreeMap<usize, BlsVerifiedG2Vote>,
+    /// Running `G2Projective` sum of every entry currently in `weak_g2_votes`.
+    weak_g2_sum: BlsG2VoteAccumulator,
 }
 
 impl QcSigAggregator {
@@ -513,6 +601,10 @@ impl QcSigAggregator {
             weak_bits: DynamicBitset::new(num_finalizers),
             strong_sigs: Vec::new(),
             weak_sigs: Vec::new(),
+            strong_g2_votes: BTreeMap::new(),
+            strong_g2_sum: BlsG2VoteAccumulator::new(),
+            weak_g2_votes: BTreeMap::new(),
+            weak_g2_sum: BlsG2VoteAccumulator::new(),
         }
     }
 
@@ -551,14 +643,37 @@ impl QcSigAggregator {
         self.strong_bits.get(index) == Some(true) || self.weak_bits.get(index) == Some(true)
     }
 
-    /// Aggregates a validated finalizer vote at `index`.
+    /// Aggregates a validated finalizer vote at `index`, caching its subgroup-checked in-memory
+    /// `G2Affine` vote point when valid.
     pub fn add_vote(
         &mut self,
         index: usize,
         strong: bool,
         sig: BlsSignature,
     ) -> Result<VoteAggregateOutcome, FinalityError> {
-        self.add_vote_inner(index, strong, Some(sig))
+        if index >= self.weights.len() {
+            return Err(FinalityError::InvalidTransition {
+                reason: "finalizer index out of bounds in QcSigAggregator",
+            });
+        }
+        if self.has_voted(index) {
+            return Ok(VoteAggregateOutcome::Duplicate);
+        }
+        let verified_g2 = bls_decompress_g2_verified(&sig).ok();
+        self.add_vote_inner(index, strong, Some(sig), verified_g2)
+    }
+
+    /// Aggregates an individually pairing-verified finalizer vote together with its already
+    /// decoded and subgroup-checked [`BlsVerifiedG2Vote`], avoiding redundant 192-byte decoding
+    /// or `is_torsion_free()` checks during [`AggregatingQc::ingest_vote`].
+    pub(crate) fn add_verified_vote(
+        &mut self,
+        index: usize,
+        strong: bool,
+        sig: BlsSignature,
+        verified_g2: BlsVerifiedG2Vote,
+    ) -> Result<VoteAggregateOutcome, FinalityError> {
+        self.add_vote_inner(index, strong, Some(sig), Some(verified_g2))
     }
 
     /// Aggregates a vote through the exact `SB-02` weight/state machine without buffering a
@@ -568,7 +683,7 @@ impl QcSigAggregator {
         index: usize,
         strong: bool,
     ) -> Result<VoteAggregateOutcome, FinalityError> {
-        self.add_vote_inner(index, strong, None)
+        self.add_vote_inner(index, strong, None, None)
     }
 
     fn add_vote_inner(
@@ -576,6 +691,7 @@ impl QcSigAggregator {
         index: usize,
         strong: bool,
         sig: Option<BlsSignature>,
+        verified_g2: Option<BlsVerifiedG2Vote>,
     ) -> Result<VoteAggregateOutcome, FinalityError> {
         let weight = *self
             .weights
@@ -592,6 +708,10 @@ impl QcSigAggregator {
             self.strong_bits.set(index, true);
             if let Some(s) = sig {
                 self.strong_sigs.push(s);
+            }
+            if let Some(g2) = verified_g2 {
+                self.strong_g2_votes.insert(index, g2);
+                self.strong_g2_sum.add(&g2);
             }
             self.strong_sum = self
                 .strong_sum
@@ -627,6 +747,10 @@ impl QcSigAggregator {
             self.weak_bits.set(index, true);
             if let Some(s) = sig {
                 self.weak_sigs.push(s);
+            }
+            if let Some(g2) = verified_g2 {
+                self.weak_g2_votes.insert(index, g2);
+                self.weak_g2_sum.add(&g2);
             }
             self.weak_sum = self
                 .weak_sum
@@ -665,6 +789,124 @@ impl QcSigAggregator {
         Ok(VoteAggregateOutcome::Accepted)
     }
 
+    fn aggregate_cached_or_wire(&self, include_weak: bool) -> Result<BlsSignature, FinalityError> {
+        if !include_weak {
+            if self.strong_g2_votes.len() == self.strong_sigs.len() {
+                return Ok(self.strong_g2_sum.finalize());
+            }
+            return bls_aggregate_signatures(&self.strong_sigs)
+                .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 });
+        }
+
+        if self.strong_g2_votes.len() == self.strong_sigs.len()
+            && self.weak_g2_votes.len() == self.weak_sigs.len()
+        {
+            let mut acc = self.strong_g2_sum;
+            acc.add_accumulator(&self.weak_g2_sum);
+            return Ok(acc.finalize());
+        }
+
+        let mut all_sigs = Vec::with_capacity(self.strong_sigs.len() + self.weak_sigs.len());
+        all_sigs.extend_from_slice(&self.strong_sigs);
+        all_sigs.extend_from_slice(&self.weak_sigs);
+        bls_aggregate_signatures(&all_sigs)
+            .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })
+    }
+
+    fn accumulate_leg_from_cache(
+        incoming_bits: &DynamicBitset,
+        cached_bits: &DynamicBitset,
+        cached_votes: &BTreeMap<usize, BlsVerifiedG2Vote>,
+        cached_sum: &BlsG2VoteAccumulator,
+        other_kind_votes: &BTreeMap<usize, BlsVerifiedG2Vote>,
+        acc: &mut BlsG2VoteAccumulator,
+    ) -> Option<usize> {
+        let incoming_count = incoming_bits.count_ones();
+        if incoming_count == 0 {
+            return Some(0);
+        }
+
+        let cached_count = cached_votes.len();
+        if cached_count == cached_bits.count_ones()
+            && cached_sum.count() == cached_count
+            && cached_count.saturating_sub(incoming_count) < incoming_count
+        {
+            // Complement fast-path: `sum(subset) = total - sum(cached \ subset)` uses
+            // `cached_count - incoming_count` mixed G2 subtractions (e.g., 3 ops for 15-of-18!).
+            acc.add_accumulator(cached_sum);
+            for idx in iter_diff_bits(cached_bits, incoming_bits) {
+                let vote = cached_votes.get(&idx)?;
+                acc.sub(vote);
+            }
+            return Some(incoming_count);
+        }
+
+        for idx in iter_set_bits(incoming_bits) {
+            if other_kind_votes.contains_key(&idx) {
+                return None;
+            }
+            let vote = cached_votes.get(&idx)?;
+            acc.add(vote);
+        }
+        Some(incoming_count)
+    }
+
+    /// Checks whether every strong bit in `incoming_sig.strong_votes` exists in `strong_g2_votes`
+    /// and every weak bit in `incoming_sig.weak_votes` exists in `weak_g2_votes` (strictly never
+    /// mixing strong and weak votes), sums those exact cached `G2Affine` points in `G2Projective`,
+    /// and returns `true` **iff** the canonical 192-byte result matches `incoming_sig.sig`
+    /// bit-for-bit.
+    pub(crate) fn verify_sig_from_cached_votes(&self, incoming_sig: &QcSig) -> bool {
+        if let Some(strong_bits) = &incoming_sig.strong_votes
+            && !bitset_is_subset(strong_bits, &self.strong_bits)
+        {
+            return false;
+        }
+        if let Some(weak_bits) = &incoming_sig.weak_votes
+            && !bitset_is_subset(weak_bits, &self.weak_bits)
+        {
+            return false;
+        }
+
+        let mut acc = BlsG2VoteAccumulator::new();
+        let mut expected_count = 0usize;
+
+        if let Some(strong_bits) = &incoming_sig.strong_votes {
+            let Some(n) = Self::accumulate_leg_from_cache(
+                strong_bits,
+                &self.strong_bits,
+                &self.strong_g2_votes,
+                &self.strong_g2_sum,
+                &self.weak_g2_votes,
+                &mut acc,
+            ) else {
+                return false;
+            };
+            expected_count += n;
+        }
+
+        if let Some(weak_bits) = &incoming_sig.weak_votes {
+            let Some(n) = Self::accumulate_leg_from_cache(
+                weak_bits,
+                &self.weak_bits,
+                &self.weak_g2_votes,
+                &self.weak_g2_sum,
+                &self.strong_g2_votes,
+                &mut acc,
+            ) else {
+                return false;
+            };
+            expected_count += n;
+        }
+
+        if expected_count == 0 || acc.count() != expected_count {
+            return false;
+        }
+
+        let expected_sig = acc.finalize();
+        expected_sig.as_bytes() == &incoming_sig.sig.0
+    }
+
     /// Extracts an aggregated [`QcSig`] once quorum is met, returning `None` if quorum is not yet met.
     pub fn extract_qc_sig(&self) -> Result<Option<QcSig>, FinalityError> {
         if !self.is_quorum_met() {
@@ -672,8 +914,7 @@ impl QcSigAggregator {
         }
 
         if self.state == QcAggregatorState::Strong {
-            let agg = bls_aggregate_signatures(&self.strong_sigs)
-                .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
+            let agg = self.aggregate_cached_or_wire(false)?;
             return Ok(Some(QcSig {
                 strong_votes: Some(self.strong_bits.clone()),
                 weak_votes: None,
@@ -681,11 +922,7 @@ impl QcSigAggregator {
             }));
         }
 
-        let mut all_sigs = Vec::with_capacity(self.strong_sigs.len() + self.weak_sigs.len());
-        all_sigs.extend_from_slice(&self.strong_sigs);
-        all_sigs.extend_from_slice(&self.weak_sigs);
-        let agg = bls_aggregate_signatures(&all_sigs)
-            .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
+        let agg = self.aggregate_cached_or_wire(true)?;
 
         let strong_votes = if self.strong_bits.as_bytes().iter().all(|&b| b == 0) {
             None
@@ -712,11 +949,7 @@ impl QcSigAggregator {
         if self.weak_sigs.is_empty() {
             return self.extract_qc_sig();
         }
-        let mut all_sigs = Vec::with_capacity(self.strong_sigs.len() + self.weak_sigs.len());
-        all_sigs.extend_from_slice(&self.strong_sigs);
-        all_sigs.extend_from_slice(&self.weak_sigs);
-        let agg = bls_aggregate_signatures(&all_sigs)
-            .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
+        let agg = self.aggregate_cached_or_wire(true)?;
         let strong_votes = if self.strong_bits.as_bytes().iter().all(|&b| b == 0) {
             None
         } else {
@@ -793,8 +1026,10 @@ pub struct AggregatingQc {
     strong_prepared: OnceLock<PreparedBlsMessage>,
     weak_prepared: OnceLock<PreparedBlsMessage>,
     active_policy: Arc<FinalizerPolicy>,
+    active_policy_hash: OnceLock<Checksum256>,
     active_agg: QcSigAggregator,
     pending_policy: Option<Arc<FinalizerPolicy>>,
+    pending_policy_hash: OnceLock<Option<Checksum256>>,
     pending_agg: Option<QcSigAggregator>,
     /// Verified received QC stored atomically as a consistent `(active, optional pending)` pair
     /// so dual-policy weak QCs from two peers can never mix incompatible dual-voter bitsets.
@@ -824,8 +1059,10 @@ impl AggregatingQc {
             strong_prepared: OnceLock::new(),
             weak_prepared: OnceLock::new(),
             active_policy,
+            active_policy_hash: OnceLock::new(),
             active_agg,
             pending_policy,
+            pending_policy_hash: OnceLock::new(),
             pending_agg,
             received_qc: None,
             received_qc_proof: None,
@@ -838,6 +1075,36 @@ impl AggregatingQc {
             active_policy: Arc::clone(&self.active_policy),
             pending_policy: self.pending_policy.clone(),
         }
+    }
+
+    fn active_policy_hash(&self) -> Result<Checksum256, FinalityError> {
+        if let Some(&h) = self.active_policy_hash.get() {
+            return Ok(h);
+        }
+        let h = self.active_policy.digest()?;
+        let _ = self.active_policy_hash.set(h);
+        Ok(h)
+    }
+
+    fn pending_policy_hash(&self) -> Result<Option<Checksum256>, FinalityError> {
+        if let Some(&h) = self.pending_policy_hash.get() {
+            return Ok(h);
+        }
+        let h = match &self.pending_policy {
+            Some(pending) => Some(pending.digest()?),
+            None => None,
+        };
+        let _ = self.pending_policy_hash.set(h);
+        Ok(h)
+    }
+
+    fn mint_verified_proof(&self, qc: &Qc) -> Result<VerifiedQcProof, FinalityError> {
+        VerifiedQcProof::from_policy_hashes(
+            qc,
+            self.active_policy_hash()?,
+            self.pending_policy_hash()?,
+            self.strong_digest,
+        )
     }
 
     /// Returns the strong finality digest tracked by this aggregator.
@@ -982,7 +1249,8 @@ impl AggregatingQc {
         }
 
         // Verify BLS12-381 signature BEFORE mutating any aggregator bitset, reusing the
-        // lazily prepared G2 message point for this block's strong/weak finality digest.
+        // lazily prepared G2 message point for this block's strong/weak finality digest and
+        // retaining the already-subgroup-checked `G2Affine` vote point for subset QC proofs.
         let prepared_msg = if vote.strong {
             self.strong_prepared
                 .get_or_init(|| PreparedBlsMessage::new(self.strong_digest.as_bytes()))
@@ -990,25 +1258,80 @@ impl AggregatingQc {
             self.weak_prepared
                 .get_or_init(|| PreparedBlsMessage::new(&self.weak_digest))
         };
-        match bls_verify_prepared_message(&vote.finalizer_key, prepared_msg, &vote.sig) {
-            Ok(true) => {}
-            Ok(false) | Err(_) => return Ok(VoteIngestOutcome::InvalidSignature),
-        }
+        let verified_g2 = match bls_verify_prepared_message_returning_vote(
+            &vote.finalizer_key,
+            prepared_msg,
+            &vote.sig,
+        ) {
+            Ok(Some(pt)) => pt,
+            Ok(None) | Err(_) => return Ok(VoteIngestOutcome::InvalidSignature),
+        };
 
         let was_quorum = self.is_quorum_met();
         let was_strong = self.is_strong_met();
 
         if need_active && let Some(i) = active_idx {
-            let _ = self.active_agg.add_vote(i, vote.strong, vote.sig)?;
+            let _ = self
+                .active_agg
+                .add_verified_vote(i, vote.strong, vote.sig, verified_g2)?;
         }
         if need_pending && let (Some(i), Some(agg)) = (pending_idx, self.pending_agg.as_mut()) {
-            let _ = agg.add_vote(i, vote.strong, vote.sig)?;
+            let _ = agg.add_verified_vote(i, vote.strong, vote.sig, verified_g2)?;
         }
 
         Ok(VoteIngestOutcome::Accepted {
             quorum_newly_met: !was_quorum && self.is_quorum_met(),
             strong_newly_met: !was_strong && self.is_strong_met(),
         })
+    }
+
+    /// Attempts to verify an incoming remote [`Qc`] via pure in-memory BLS12-381 G2 point
+    /// summation over individually verified votes already cached in this [`AggregatingQc`],
+    /// lifting remote QC fast-path hits even when the remote producer selected a different
+    /// quorum subset of votes than our local aggregator.
+    ///
+    /// # Soundness & Fail-Closed Guarantees
+    /// 1. Executes [`verify_qc_basic`] **first**, returning `Err(...)` on any `SB-01` or `SB-02`
+    ///    structural, bitset-length, mutual-exclusivity, weight-quorum, or dual-finalizer
+    ///    violation.
+    /// 2. For `active_policy_sig` (and `pending_policy_sig` if present), verifies every bit set
+    ///    in `strong_votes` exists in our individually-verified strong G2 cache and every bit set
+    ///    in `weak_votes` exists in our individually-verified weak G2 cache (never mixing strong
+    ///    and weak votes).
+    /// 3. Sums those exact cached subgroup-checked `G2Affine` points in `G2Projective` (zero
+    ///    pairings, zero 192-byte deserialization) and compares the canonical result
+    ///    **bit-for-bit** against the incoming signature.
+    /// 4. Mints and returns `Ok(Some(VerifiedQcProof))` bound to all 5 consensus fields
+    ///    (`block_num`, `active_policy_hash`, `pending_policy_hash`, `finality_digest`,
+    ///    `qc_digest`) **only** when every present policy matches bit-for-bit.
+    /// 5. On any missing voter, extra bit, strong/weak mismatch, or 1-bit signature difference,
+    ///    returns `Ok(None)` so the caller falls back **fail-closed** to full [`verify_qc`].
+    pub fn try_verify_incoming_qc_from_votes(
+        &self,
+        incoming_qc: &Qc,
+    ) -> Result<Option<VerifiedQcProof>, FinalityError> {
+        let policies = self.resolved_policies();
+        verify_qc_basic(incoming_qc, &policies)?;
+
+        if !self
+            .active_agg
+            .verify_sig_from_cached_votes(&incoming_qc.active_policy_sig)
+        {
+            return Ok(None);
+        }
+
+        match (&incoming_qc.pending_policy_sig, &self.pending_agg) {
+            (Some(pending_sig), Some(pending_agg)) => {
+                if !pending_agg.verify_sig_from_cached_votes(pending_sig) {
+                    return Ok(None);
+                }
+            }
+            (None, None) => {}
+            _ => return Ok(None),
+        }
+
+        let proof = self.mint_verified_proof(incoming_qc)?;
+        Ok(Some(proof))
     }
 
     fn extract_local_qc(&self, block_num: u32) -> Result<Option<Qc>, FinalityError> {
@@ -1114,7 +1437,7 @@ impl AggregatingQc {
         };
         let proof_for_local = |loc: Qc| -> Result<(Qc, VerifiedQcProof), FinalityError> {
             verify_qc_basic(&loc, &policies)?;
-            let proof = VerifiedQcProof::compute_binding(&loc, &policies)?;
+            let proof = self.mint_verified_proof(&loc)?;
             Ok((loc, proof))
         };
 
