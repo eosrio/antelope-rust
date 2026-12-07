@@ -1401,12 +1401,15 @@ impl PlaygroundHub {
                     ),
                     proposed_by: Some("audit-agent".to_owned()),
                     target_account: "dev".to_owned(),
-                    actions: vec![ActionRequest::json(
-                        "dev",
-                        "withdraw",
-                        "alice",
-                        json!({ "owner": "alice", "amount": 50 }),
-                    )],
+                    actions: vec![
+                        ActionRequest::json(
+                            "dev",
+                            "withdraw",
+                            "alice",
+                            json!({ "owner": "alice", "amount": 50 }),
+                        )
+                        .with_lockstep(),
+                    ],
                     dry_run_report: None,
                     auto_dry_run: true,
                     fuzz_summary: Some(json!({

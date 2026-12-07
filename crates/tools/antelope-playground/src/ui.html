@@ -468,12 +468,14 @@
   }
   .kpi-val {
     font-family: var(--mono);
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 600;
     color: var(--fg);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    line-height: 1.3;
   }
 
   /* Code / Console / Diffs */
@@ -834,7 +836,7 @@
                 <div class="field-group">
                   <label class="field-label" for="studio-frontend">Frontend</label>
                   <select id="studio-frontend" class="input mono">
-                    <option value="rust">rust (#![no_std] antelope_sdk)</option>
+                    <option value="rust">rust (no_std SDK)</option>
                     <option value="wat">wat (WebAssembly Text)</option>
                     <option value="cpp_cdt">cpp_cdt (Antelope CDT)</option>
                     <option value="raw_wasm">raw_wasm (base64 / hex)</option>
@@ -905,7 +907,7 @@
                 <h2 class="panel-title">Live RPC Account Forker</h2>
                 <div class="row-flex">
                   <button type="button" class="btn btn-sm" data-rpc="http://127.0.0.1:18888">Localhost</button>
-                  <button type="button" class="btn btn-sm" data-rpc="https://api.acc.alcor.exchange">Alcor Mainnet</button>
+                  <button type="button" class="btn btn-sm" data-rpc="https://api.acc.alcor.exchange">Alcor Testnet</button>
                 </div>
               </div>
               <div class="panel-body" style="display:flex;flex-direction:column;gap:10px;">
@@ -1436,9 +1438,23 @@
       const actions = abi.actions || [];
       dl.innerHTML = actions.map((a) => '<option value="' + esc(a.name) + '"></option>').join("");
       const curAction = $("act-name").value.trim();
-      const matched = actions.find((a) => a.name === curAction) || actions[0];
+      const exactMatch = actions.find((a) => a.name === curAction);
+      const matched = exactMatch || actions[0];
       if (matched) {
         const st = (abi.structs || []).find((s) => s.name === matched.type);
+        if (!exactMatch) {
+          $("act-name").value = matched.name;
+          if (st && Array.isArray(st.fields)) {
+            const sampleObj = {};
+            for (const f of st.fields) {
+              if (f.type === "name") sampleObj[f.name] = "alice";
+              else if (/^(u?int\d+|varu?int32)$/.test(f.type)) sampleObj[f.name] = 10;
+              else if (f.type === "bool") sampleObj[f.name] = false;
+              else sampleObj[f.name] = "";
+            }
+            $("act-args").value = JSON.stringify(sampleObj, null, 2);
+          }
+        }
         const fieldsDesc = st ? (st.fields || []).map((f) => f.name + ":" + f.type).join(", ") : "";
         hints.textContent = "ABI actions: " + actions.map((a) => a.name).join(", ") + (fieldsDesc ? " · " + matched.name + "(" + fieldsDesc + ")" : "");
       }
@@ -1938,7 +1954,7 @@
       if (res.ok) {
         const d = res.data;
         renderExecutionInspector(d.deposit_report, null);
-        renderFuzzReport(d.vulnerable_fuzz);
+        renderFuzzReport(d.patched_fuzz);
         $("tbl-code").value = "dev";
         $("tbl-scope").value = "dev";
         $("tbl-name").value = "balances";
