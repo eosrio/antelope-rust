@@ -11,11 +11,12 @@ use antelope_primitives::{
     FcEncode, FcReader, FcWriter, KeyWeight, Name, PermissionLevel, ProducerAuthority, TimingSpec,
     Transaction, VarUint32, WireBlsPublicKey, WirePublicKey,
 };
+use antelope_state::StateError;
 use antelope_state::backend::FinalizedBackend;
-use antelope_state::iterators::{ActionDbContext, ActionIteratorCaches};
-use antelope_state::keys::Key256;
+use antelope_state::iterators::{ActionIteratorCaches, TableIteratorCache};
+use antelope_state::keys::{Float64Key, Float128Key, Key256};
 use antelope_state::ram::RamDeltaList;
-use antelope_state::state::ChainState;
+use antelope_state::state::{ChainState, KvProbeResult, StackRamDeltas};
 use antelope_state::types::{ResourceLimitsRow, WasmConfig as StateWasmConfig};
 
 use crate::authority::{
@@ -55,6 +56,231 @@ pub const MAX_FINALIZERS: usize = 64 * 1024;
 /// Maximum byte length of a finalizer description in `set_finalizers` (`config.hpp:142`).
 pub const MAX_FINALIZER_DESCRIPTION_SIZE: usize = 256;
 
+const INLINE_TABLE_CACHE_SLOTS: usize = 8;
+const INLINE_SEC_KEY_CACHE_SLOTS: usize = 8;
+
+const FAMILY_KV: usize = 0;
+const FAMILY_IDX64: usize = 1;
+const FAMILY_IDX128: usize = 2;
+const FAMILY_IDX256: usize = 3;
+const FAMILY_IDX_DOUBLE: usize = 4;
+const FAMILY_IDX_LONG_DOUBLE: usize = 5;
+
+#[inline]
+const fn sec_kind_family(kind: DbSecondaryKind) -> usize {
+    match kind {
+        DbSecondaryKind::Idx64 => FAMILY_IDX64,
+        DbSecondaryKind::Idx128 => FAMILY_IDX128,
+        DbSecondaryKind::Idx256 => FAMILY_IDX256,
+        DbSecondaryKind::IdxDouble => FAMILY_IDX_DOUBLE,
+        DbSecondaryKind::IdxLongDouble => FAMILY_IDX_LONG_DOUBLE,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TableCacheSlot {
+    key: (u64, u64, u64),
+    /// `Some((payer, count))` when `table_id_object` exists; `None` when verified absent.
+    info: Option<(u64, u32)>,
+    /// Cached negative end iterators (`<= -2`) per index family, or `0` if not yet populated.
+    end_itrs: [i32; 6],
+}
+
+impl TableCacheSlot {
+    const EMPTY: Self = Self {
+        key: (0, 0, 0),
+        info: None,
+        end_itrs: [0; 6],
+    };
+}
+
+/// Zero-heap-allocation per-action inline cache for `table_id_object` `(code, scope, table) ->
+/// Option<(payer, count)>` plus per-family end iterators.
+///
+/// Strictly scoped to one [`ApplyHostBackend`] lifetime (exclusive `&mut ChainState`), updated
+/// on every primary/secondary store or remove that creates, increments, decrements, or erases
+/// a `table_id_object`, and dropped before any `UndoSession` rollback or notified/inline action.
+#[derive(Debug)]
+struct InlineTableCache {
+    slots: [TableCacheSlot; INLINE_TABLE_CACHE_SLOTS],
+    len: u8,
+    next_evict: u8,
+}
+
+impl InlineTableCache {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            slots: [TableCacheSlot::EMPTY; INLINE_TABLE_CACHE_SLOTS],
+            len: 0,
+            next_evict: 0,
+        }
+    }
+
+    #[inline]
+    fn find_idx(&self, key: (u64, u64, u64)) -> Option<usize> {
+        let count = usize::from(self.len);
+        self.slots[..count].iter().position(|slot| slot.key == key)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: (u64, u64, u64)) -> Option<&mut TableCacheSlot> {
+        let idx = self.find_idx(key)?;
+        Some(&mut self.slots[idx])
+    }
+
+    #[inline]
+    fn put_and_get_mut(
+        &mut self,
+        key: (u64, u64, u64),
+        info: Option<(u64, u32)>,
+    ) -> &mut TableCacheSlot {
+        if let Some(idx) = self.find_idx(key) {
+            self.slots[idx].info = info;
+            return &mut self.slots[idx];
+        }
+        let idx = if usize::from(self.len) < INLINE_TABLE_CACHE_SLOTS {
+            let i = usize::from(self.len);
+            self.len += 1;
+            i
+        } else {
+            let i = usize::from(self.next_evict);
+            self.next_evict = (self.next_evict + 1) & ((INLINE_TABLE_CACHE_SLOTS as u8) - 1);
+            i
+        };
+        self.slots[idx] = TableCacheSlot {
+            key,
+            info,
+            end_itrs: [0; 6],
+        };
+        &mut self.slots[idx]
+    }
+
+    #[inline]
+    fn put(&mut self, key: (u64, u64, u64), info: Option<(u64, u32)>) {
+        let _ = self.put_and_get_mut(key, info);
+    }
+
+    #[inline]
+    fn invalidate(&mut self, key: (u64, u64, u64)) {
+        if let Some(idx) = self.find_idx(key) {
+            let last = usize::from(self.len) - 1;
+            self.slots[idx] = self.slots[last];
+            self.len -= 1;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SecKeyCacheSlot {
+    kind: DbSecondaryKind,
+    row: (u64, u64, u64, u64),
+    secondary: DbSecondaryKey,
+}
+
+impl SecKeyCacheSlot {
+    const EMPTY: Self = Self {
+        kind: DbSecondaryKind::Idx64,
+        row: (0, 0, 0, 0),
+        secondary: DbSecondaryKey::Idx64(0),
+    };
+}
+
+/// Zero-heap-allocation per-action inline cache mapping recently visited secondary-index
+/// rows `(kind, (code, scope, table, pk)) -> DbSecondaryKey` so `db_idx*_next` and
+/// `db_idx*_previous` skip redundant `idx*_find_primary` B+tree lookups.
+///
+/// Strictly invalidated before every `db_sec_update` and `db_sec_remove`.
+#[derive(Debug)]
+struct InlineSecKeyCache {
+    slots: [SecKeyCacheSlot; INLINE_SEC_KEY_CACHE_SLOTS],
+    len: u8,
+    next_evict: u8,
+}
+
+impl InlineSecKeyCache {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            slots: [SecKeyCacheSlot::EMPTY; INLINE_SEC_KEY_CACHE_SLOTS],
+            len: 0,
+            next_evict: 0,
+        }
+    }
+
+    #[inline]
+    fn get(&self, kind: DbSecondaryKind, row: (u64, u64, u64, u64)) -> Option<DbSecondaryKey> {
+        let count = usize::from(self.len);
+        self.slots[..count]
+            .iter()
+            .find(|slot| slot.kind == kind && slot.row == row)
+            .map(|slot| slot.secondary)
+    }
+
+    #[inline]
+    fn put(&mut self, kind: DbSecondaryKind, row: (u64, u64, u64, u64), secondary: DbSecondaryKey) {
+        let count = usize::from(self.len);
+        for slot in &mut self.slots[..count] {
+            if slot.kind == kind && slot.row == row {
+                slot.secondary = secondary;
+                return;
+            }
+        }
+        let idx = if count < INLINE_SEC_KEY_CACHE_SLOTS {
+            self.len += 1;
+            count
+        } else {
+            let i = usize::from(self.next_evict);
+            self.next_evict = (self.next_evict + 1) & ((INLINE_SEC_KEY_CACHE_SLOTS as u8) - 1);
+            i
+        };
+        self.slots[idx] = SecKeyCacheSlot {
+            kind,
+            row,
+            secondary,
+        };
+    }
+
+    #[inline]
+    fn invalidate(&mut self, kind: DbSecondaryKind, row: (u64, u64, u64, u64)) {
+        let count = usize::from(self.len);
+        for idx in 0..count {
+            if self.slots[idx].kind == kind && self.slots[idx].row == row {
+                let last = count - 1;
+                self.slots[idx] = self.slots[last];
+                self.len -= 1;
+                return;
+            }
+        }
+    }
+}
+
+#[inline]
+fn family_cache_ref(caches: &ActionIteratorCaches, family: usize) -> &TableIteratorCache {
+    match family {
+        FAMILY_KV => &caches.kv,
+        FAMILY_IDX64 => &caches.idx64,
+        FAMILY_IDX128 => &caches.idx128,
+        FAMILY_IDX256 => &caches.idx256,
+        FAMILY_IDX_DOUBLE => &caches.idx_double,
+        FAMILY_IDX_LONG_DOUBLE => &caches.idx_long_double,
+        _ => unreachable!("invalid iterator family"),
+    }
+}
+
+#[inline]
+fn family_cache_mut(caches: &mut ActionIteratorCaches, family: usize) -> &mut TableIteratorCache {
+    match family {
+        FAMILY_KV => &mut caches.kv,
+        FAMILY_IDX64 => &mut caches.idx64,
+        FAMILY_IDX128 => &mut caches.idx128,
+        FAMILY_IDX256 => &mut caches.idx256,
+        FAMILY_IDX_DOUBLE => &mut caches.idx_double,
+        FAMILY_IDX_LONG_DOUBLE => &mut caches.idx_long_double,
+        _ => unreachable!("invalid iterator family"),
+    }
+}
+
 enum CacheBacking<'a> {
     Owned(Box<ActionIteratorCaches>),
     Borrowed(&'a mut ActionIteratorCaches),
@@ -75,6 +301,9 @@ impl CacheBacking<'_> {
         }
     }
 }
+
+type KvRowKey = (u64, u64, u64, u64);
+type CachedKvRaw = (KvRowKey, Vec<u8>);
 
 /// Per-action execution context implementing [`HostBackend`] over live [`ChainState`].
 pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
@@ -113,6 +342,10 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     validate_ram_usage: BTreeSet<Name>,
     proposed_schedule: Option<Vec<ProducerAuthority>>,
     proposed_finalizers: Option<FinalizerPolicy>,
+    // Per-action zero-allocation DB hot-path caches (dropped before undo/notify/inline):
+    table_cache: InlineTableCache,
+    last_kv_raw: Option<CachedKvRaw>,
+    sec_key_cache: InlineSecKeyCache,
 }
 
 /// Immutable per-action parameters for [`ApplyHostBackend::new`].
@@ -263,6 +496,9 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             validate_ram_usage: BTreeSet::new(),
             proposed_schedule: None,
             proposed_finalizers: None,
+            table_cache: InlineTableCache::new(),
+            last_kv_raw: None,
+            sec_key_cache: InlineSecKeyCache::new(),
         }
     }
 
@@ -282,8 +518,34 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         }
     }
 
-    fn record_db_ram_deltas(&mut self, deltas: RamDeltaList) -> Result<(), HostError> {
-        for entry in deltas.as_slice() {
+    fn record_stack_ram_deltas(&mut self, deltas: StackRamDeltas) -> Result<(), HostError> {
+        let slice = deltas.as_slice();
+        if slice.is_empty() {
+            return Ok(());
+        }
+        // Coalesce `add_pending_ram_usage` when both deltas apply to the exact same account
+        // (same-sign table create or table erase), while preserving both individual events in
+        // `self.ram_deltas`.
+        if slice.len() == 2
+            && slice[0].account == slice[1].account
+            && (slice[0].delta > 0) == (slice[1].delta > 0)
+            && let Some(combined) = slice[0].delta.checked_add(slice[1].delta)
+        {
+            let acct = Name::from_raw(slice[0].account);
+            add_pending_ram_usage(self.state, acct, combined, self.block_num).map_err(|e| {
+                HostError::Execution {
+                    reason: e.to_string(),
+                }
+            })?;
+            if slice[0].delta > 0 || slice[1].delta > 0 {
+                self.validate_ram_usage.insert(acct);
+            }
+            for entry in slice {
+                self.ram_deltas.push(entry.account, entry.delta);
+            }
+            return Ok(());
+        }
+        for entry in slice {
             let acct = Name::from_raw(entry.account);
             add_pending_ram_usage(self.state, acct, entry.delta, self.block_num).map_err(|e| {
                 HostError::Execution {
@@ -293,8 +555,8 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             if entry.delta > 0 {
                 self.validate_ram_usage.insert(acct);
             }
+            self.ram_deltas.push(entry.account, entry.delta);
         }
-        self.ram_deltas.extend_from(&deltas);
         Ok(())
     }
 
@@ -305,17 +567,60 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         Ok(())
     }
 
-    fn with_db<T>(
-        &mut self,
-        f: impl FnOnce(&mut ActionDbContext<'_, B>) -> Result<T, antelope_state::StateError>,
-    ) -> Result<T, HostError> {
-        let mut db = ActionDbContext::new(self.state, self.caches.as_mut(), self.receiver.as_u64());
-        let out = f(&mut db).map_err(state_err)?;
-        let deltas = db.into_ram_deltas();
-        if !deltas.is_empty() {
-            self.record_db_ram_deltas(deltas)?;
+    #[inline]
+    fn check_table_owner(&self, table_code: u64) -> Result<(), HostError> {
+        let receiver = self.receiver.as_u64();
+        if table_code != receiver {
+            return Err(state_err(StateError::TableAccessViolation {
+                table_code,
+                receiver,
+            }));
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// Resolves `(code, scope, table)` existence via the per-action inline cache,
+    /// returning `Ok(Some(end_itr))` for `family` if the table exists or `Ok(None)` if absent.
+    #[inline]
+    fn table_end_itr_if_exists(
+        &mut self,
+        tab: (u64, u64, u64),
+        family: usize,
+    ) -> Result<Option<i32>, HostError> {
+        if let Some(slot) = self.table_cache.get_mut(tab) {
+            if slot.info.is_none() {
+                return Ok(None);
+            }
+            let cached_ei = slot.end_itrs[family];
+            if cached_ei < -1 {
+                return Ok(Some(cached_ei));
+            }
+            let ei = family_cache_mut(self.caches.as_mut(), family).cache_table(tab);
+            slot.end_itrs[family] = ei;
+            return Ok(Some(ei));
+        }
+
+        let info = self
+            .state
+            .get_table_id(tab.0, tab.1, tab.2)
+            .map_err(state_err)?
+            .map(|r| (r.payer, r.count));
+        if info.is_none() {
+            self.table_cache.put(tab, None);
+            return Ok(None);
+        }
+        let ei = family_cache_mut(self.caches.as_mut(), family).cache_table(tab);
+        let slot = self.table_cache.put_and_get_mut(tab, info);
+        slot.end_itrs[family] = ei;
+        Ok(Some(ei))
+    }
+
+    #[inline]
+    fn on_table_store(&mut self, tab: (u64, u64, u64), family: usize, payer: u64, count: u32) {
+        let slot = self.table_cache.put_and_get_mut(tab, Some((payer, count)));
+        if slot.end_itrs[family] == 0 {
+            slot.end_itrs[family] = family_cache_mut(self.caches.as_mut(), family).cache_table(tab);
+        }
     }
 }
 
@@ -1321,7 +1626,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     // =========================================================================
-    // Database Primary Index API (10 ops)
+    // Database Primary Index API (10 ops — zero-alloc stack-key fast path)
     // =========================================================================
 
     fn db_store_i64(
@@ -1333,37 +1638,135 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         data: &[u8],
     ) -> Result<i32, HostError> {
         self.require_writable("db_store_i64")?;
-        self.with_db(|db| db.db_store_i64(scope.as_u64(), table.as_u64(), payer.as_u64(), id, data))
+        self.last_kv_raw = None;
+        let code = self.receiver.as_u64();
+        let s = scope.as_u64();
+        let t = table.as_u64();
+        let (deltas, tab) = self
+            .state
+            .kv_store_fast(code, s, t, payer.as_u64(), id, data)
+            .map_err(state_err)?;
+        self.on_table_store((code, s, t), FAMILY_KV, tab.payer, tab.count);
+        let itr = self.caches.as_mut().kv.add((code, s, t, id));
+        self.record_stack_ram_deltas(deltas)?;
+        Ok(itr)
     }
 
     fn db_update_i64(&mut self, iterator: i32, payer: Name, data: &[u8]) -> Result<(), HostError> {
         self.require_writable("db_update_i64")?;
-        self.with_db(|db| db.db_update_i64(iterator, payer.as_u64(), data))
+        self.last_kv_raw = None;
+        let (code, scope, table, pk) = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
+        self.check_table_owner(code)?;
+        let deltas = self
+            .state
+            .kv_update_fast(code, scope, table, pk, payer.as_u64(), data)
+            .map_err(state_err)?;
+        self.record_stack_ram_deltas(deltas)
     }
 
     fn db_remove_i64(&mut self, iterator: i32) -> Result<(), HostError> {
         self.require_writable("db_remove_i64")?;
-        self.with_db(|db| db.db_remove_i64(iterator))
+        self.last_kv_raw = None;
+        let (code, scope, table, pk) = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
+        self.check_table_owner(code)?;
+        let (deltas, remaining_tab) = match self.state.kv_remove_fast(code, scope, table, pk) {
+            Ok(out) => out,
+            Err(err) => {
+                self.table_cache.invalidate((code, scope, table));
+                return Err(state_err(err));
+            }
+        };
+        self.table_cache.put(
+            (code, scope, table),
+            remaining_tab.map(|t| (t.payer, t.count)),
+        );
+        self.caches
+            .as_mut()
+            .kv
+            .remove(iterator)
+            .map_err(state_err)?;
+        self.record_stack_ram_deltas(deltas)
     }
 
     fn db_get_i64(&self, iterator: i32) -> Result<Vec<u8>, HostError> {
-        let (code, scope, table, pk) = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
-        let rec = self
-            .state
-            .kv_get(code, scope, table, pk)
+        let row_key = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
+        if let Some((cached_key, ref raw)) = self.last_kv_raw
+            && cached_key == row_key
+        {
+            return Ok(raw[8..].to_vec());
+        }
+        self.state
+            .kv_get_value(row_key.0, row_key.1, row_key.2, row_key.3)
             .map_err(state_err)?
             .ok_or_else(|| HostError::Database {
                 reason: "cached key_value row missing".into(),
-            })?;
-        Ok(rec.value)
+            })
     }
 
     fn db_next_i64(&mut self, iterator: i32) -> Result<(i32, Option<u64>), HostError> {
-        self.with_db(|db| db.db_next_i64(iterator))
+        if iterator < -1 {
+            return Ok((-1, None));
+        }
+        let (code, scope, table, pk) = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
+        let Some((next_pk, maybe_raw)) = self
+            .state
+            .kv_upperbound_pk_and_raw(code, scope, table, pk)
+            .map_err(state_err)?
+        else {
+            let ei = self
+                .caches
+                .as_ref()
+                .kv
+                .end_iterator_for((code, scope, table))
+                .map_err(state_err)?;
+            return Ok((ei, None));
+        };
+        if let Some(raw) = maybe_raw {
+            self.last_kv_raw = Some(((code, scope, table, next_pk), raw));
+        }
+        let itr = self.caches.as_mut().kv.add((code, scope, table, next_pk));
+        Ok((itr, Some(next_pk)))
     }
 
     fn db_previous_i64(&mut self, iterator: i32) -> Result<(i32, Option<u64>), HostError> {
-        self.with_db(|db| db.db_previous_i64(iterator))
+        if iterator < -1 {
+            let tab = self
+                .caches
+                .as_ref()
+                .kv
+                .find_table_by_end_iterator(iterator)
+                .map_err(state_err)?
+                .ok_or_else(|| {
+                    state_err(StateError::InvalidIterator(
+                        "not a valid end iterator".to_owned(),
+                    ))
+                })?;
+            let Some((last_pk, maybe_raw)) = self
+                .state
+                .kv_last_pk_and_raw(tab.0, tab.1, tab.2)
+                .map_err(state_err)?
+            else {
+                return Ok((-1, None));
+            };
+            if let Some(raw) = maybe_raw {
+                self.last_kv_raw = Some(((tab.0, tab.1, tab.2, last_pk), raw));
+            }
+            let itr = self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, last_pk));
+            return Ok((itr, Some(last_pk)));
+        }
+        let (code, scope, table, pk) = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
+        let Some((prev_pk, maybe_raw)) = self
+            .state
+            .kv_previous_pk_and_raw(code, scope, table, pk)
+            .map_err(state_err)?
+        else {
+            return Ok((-1, None));
+        };
+        if let Some(raw) = maybe_raw {
+            self.last_kv_raw = Some(((code, scope, table, prev_pk), raw));
+        }
+        let itr = self.caches.as_mut().kv.add((code, scope, table, prev_pk));
+        Ok((itr, Some(prev_pk)))
     }
 
     fn db_find_i64(
@@ -1373,7 +1776,24 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         table: Name,
         id: u64,
     ) -> Result<i32, HostError> {
-        self.with_db(|db| db.db_find_i64(code.as_u64(), scope.as_u64(), table.as_u64(), id))
+        let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        let Some(end_itr) = self.table_end_itr_if_exists(tab, FAMILY_KV)? else {
+            return Ok(-1);
+        };
+        match self
+            .state
+            .kv_probe_raw(tab.0, tab.1, tab.2, id)
+            .map_err(state_err)?
+        {
+            KvProbeResult::Missing => Ok(end_itr),
+            KvProbeResult::OverlayPresent => {
+                Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, id)))
+            }
+            KvProbeResult::BackendRaw(raw) => {
+                self.last_kv_raw = Some(((tab.0, tab.1, tab.2, id), raw));
+                Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, id)))
+            }
+        }
     }
 
     fn db_lowerbound_i64(
@@ -1383,7 +1803,21 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         table: Name,
         id: u64,
     ) -> Result<i32, HostError> {
-        self.with_db(|db| db.db_lowerbound_i64(code.as_u64(), scope.as_u64(), table.as_u64(), id))
+        let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        let Some(end_itr) = self.table_end_itr_if_exists(tab, FAMILY_KV)? else {
+            return Ok(-1);
+        };
+        let Some((pk, maybe_raw)) = self
+            .state
+            .kv_lowerbound_pk_and_raw(tab.0, tab.1, tab.2, id)
+            .map_err(state_err)?
+        else {
+            return Ok(end_itr);
+        };
+        if let Some(raw) = maybe_raw {
+            self.last_kv_raw = Some(((tab.0, tab.1, tab.2, pk), raw));
+        }
+        Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, pk)))
     }
 
     fn db_upperbound_i64(
@@ -1393,11 +1827,26 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         table: Name,
         id: u64,
     ) -> Result<i32, HostError> {
-        self.with_db(|db| db.db_upperbound_i64(code.as_u64(), scope.as_u64(), table.as_u64(), id))
+        let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        let Some(end_itr) = self.table_end_itr_if_exists(tab, FAMILY_KV)? else {
+            return Ok(-1);
+        };
+        let Some((pk, maybe_raw)) = self
+            .state
+            .kv_upperbound_pk_and_raw(tab.0, tab.1, tab.2, id)
+            .map_err(state_err)?
+        else {
+            return Ok(end_itr);
+        };
+        if let Some(raw) = maybe_raw {
+            self.last_kv_raw = Some(((tab.0, tab.1, tab.2, pk), raw));
+        }
+        Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, pk)))
     }
 
     fn db_end_i64(&mut self, code: Name, scope: Name, table: Name) -> Result<i32, HostError> {
-        self.with_db(|db| db.db_end_i64(code.as_u64(), scope.as_u64(), table.as_u64()))
+        let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        Ok(self.table_end_itr_if_exists(tab, FAMILY_KV)?.unwrap_or(-1))
     }
 
     // =========================================================================
@@ -1413,31 +1862,47 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         secondary: DbSecondaryKey,
     ) -> Result<i32, HostError> {
         self.require_writable("db_sec_store")?;
-        self.with_db(|db| match secondary {
-            DbSecondaryKey::Idx64(v) => {
-                db.db_idx64_store(scope.as_u64(), table.as_u64(), payer.as_u64(), id, v)
-            }
-            DbSecondaryKey::Idx128(v) => {
-                db.db_idx128_store(scope.as_u64(), table.as_u64(), payer.as_u64(), id, v)
-            }
-            DbSecondaryKey::Idx256(v) => db.db_idx256_store(
-                scope.as_u64(),
-                table.as_u64(),
-                payer.as_u64(),
-                id,
-                Key256(v),
-            ),
+        let code = self.receiver.as_u64();
+        let s = scope.as_u64();
+        let t = table.as_u64();
+        let p = payer.as_u64();
+        let kind = secondary.kind();
+        let family = sec_kind_family(kind);
+        let (deltas, tab) = match secondary {
+            DbSecondaryKey::Idx64(v) => self
+                .state
+                .idx64_store_fast(code, s, t, p, id, v)
+                .map_err(state_err)?,
+            DbSecondaryKey::Idx128(v) => self
+                .state
+                .idx128_store_fast(code, s, t, p, id, v)
+                .map_err(state_err)?,
+            DbSecondaryKey::Idx256(v) => self
+                .state
+                .idx256_store_fast(code, s, t, p, id, Key256(v))
+                .map_err(state_err)?,
             DbSecondaryKey::IdxDouble(bits) => {
-                db.db_idx_double_store(scope.as_u64(), table.as_u64(), payer.as_u64(), id, bits)
+                let sec = Float64Key::from_bits(bits)
+                    .map_err(StateError::from)
+                    .map_err(state_err)?;
+                self.state
+                    .idx_double_store_fast(code, s, t, p, id, sec)
+                    .map_err(state_err)?
             }
-            DbSecondaryKey::IdxLongDouble(words) => db.db_idx_long_double_store(
-                scope.as_u64(),
-                table.as_u64(),
-                payer.as_u64(),
-                id,
-                f128_words_to_bytes(words),
-            ),
-        })
+            DbSecondaryKey::IdxLongDouble(words) => {
+                let sec = Float128Key::from_bytes(f128_words_to_bytes(words))
+                    .map_err(StateError::from)
+                    .map_err(state_err)?;
+                self.state
+                    .idx_long_double_store_fast(code, s, t, p, id, sec)
+                    .map_err(state_err)?
+            }
+        };
+        self.on_table_store((code, s, t), family, tab.payer, tab.count);
+        self.sec_key_cache.put(kind, (code, s, t, id), secondary);
+        let itr = family_cache_mut(self.caches.as_mut(), family).add((code, s, t, id));
+        self.record_stack_ram_deltas(deltas)?;
+        Ok(itr)
     }
 
     fn db_sec_update(
@@ -1453,28 +1918,105 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: "secondary index kind mismatch on update".into(),
             });
         }
-        self.with_db(|db| match secondary {
-            DbSecondaryKey::Idx64(v) => db.db_idx64_update(iterator, payer.as_u64(), v),
-            DbSecondaryKey::Idx128(v) => db.db_idx128_update(iterator, payer.as_u64(), v),
-            DbSecondaryKey::Idx256(v) => db.db_idx256_update(iterator, payer.as_u64(), Key256(v)),
-            DbSecondaryKey::IdxDouble(bits) => {
-                db.db_idx_double_update(iterator, payer.as_u64(), bits)
-            }
-            DbSecondaryKey::IdxLongDouble(words) => {
-                db.db_idx_long_double_update(iterator, payer.as_u64(), f128_words_to_bytes(words))
-            }
-        })
+        // Validate NaN BEFORE iterator lookup (exact Spring precondition order).
+        let validated_f64 = match secondary {
+            DbSecondaryKey::IdxDouble(bits) => Some(
+                Float64Key::from_bits(bits)
+                    .map_err(StateError::from)
+                    .map_err(state_err)?,
+            ),
+            _ => None,
+        };
+        let validated_f128 = match secondary {
+            DbSecondaryKey::IdxLongDouble(words) => Some(
+                Float128Key::from_bytes(f128_words_to_bytes(words))
+                    .map_err(StateError::from)
+                    .map_err(state_err)?,
+            ),
+            _ => None,
+        };
+
+        let family = sec_kind_family(kind);
+        let row = family_cache_ref(self.caches.as_ref(), family)
+            .get(iterator)
+            .map_err(state_err)?;
+        self.check_table_owner(row.0)?;
+        self.sec_key_cache.invalidate(kind, row);
+        let p = payer.as_u64();
+        let deltas = match secondary {
+            DbSecondaryKey::Idx64(v) => self
+                .state
+                .idx64_update_fast(row.0, row.1, row.2, row.3, p, v)
+                .map_err(state_err)?,
+            DbSecondaryKey::Idx128(v) => self
+                .state
+                .idx128_update_fast(row.0, row.1, row.2, row.3, p, v)
+                .map_err(state_err)?,
+            DbSecondaryKey::Idx256(v) => self
+                .state
+                .idx256_update_fast(row.0, row.1, row.2, row.3, p, Key256(v))
+                .map_err(state_err)?,
+            DbSecondaryKey::IdxDouble(_) => self
+                .state
+                .idx_double_update_fast(
+                    row.0,
+                    row.1,
+                    row.2,
+                    row.3,
+                    p,
+                    validated_f64.expect("validated above"),
+                )
+                .map_err(state_err)?,
+            DbSecondaryKey::IdxLongDouble(_) => self
+                .state
+                .idx_long_double_update_fast(
+                    row.0,
+                    row.1,
+                    row.2,
+                    row.3,
+                    p,
+                    validated_f128.expect("validated above"),
+                )
+                .map_err(state_err)?,
+        };
+        self.sec_key_cache.put(kind, row, secondary);
+        self.record_stack_ram_deltas(deltas)
     }
 
     fn db_sec_remove(&mut self, kind: DbSecondaryKind, iterator: i32) -> Result<(), HostError> {
         self.require_writable("db_sec_remove")?;
-        self.with_db(|db| match kind {
-            DbSecondaryKind::Idx64 => db.db_idx64_remove(iterator),
-            DbSecondaryKind::Idx128 => db.db_idx128_remove(iterator),
-            DbSecondaryKind::Idx256 => db.db_idx256_remove(iterator),
-            DbSecondaryKind::IdxDouble => db.db_idx_double_remove(iterator),
-            DbSecondaryKind::IdxLongDouble => db.db_idx_long_double_remove(iterator),
-        })
+        let family = sec_kind_family(kind);
+        let row = family_cache_ref(self.caches.as_ref(), family)
+            .get(iterator)
+            .map_err(state_err)?;
+        self.check_table_owner(row.0)?;
+        self.sec_key_cache.invalidate(kind, row);
+        let res = match kind {
+            DbSecondaryKind::Idx64 => self.state.idx64_remove_fast(row.0, row.1, row.2, row.3),
+            DbSecondaryKind::Idx128 => self.state.idx128_remove_fast(row.0, row.1, row.2, row.3),
+            DbSecondaryKind::Idx256 => self.state.idx256_remove_fast(row.0, row.1, row.2, row.3),
+            DbSecondaryKind::IdxDouble => self
+                .state
+                .idx_double_remove_fast(row.0, row.1, row.2, row.3),
+            DbSecondaryKind::IdxLongDouble => self
+                .state
+                .idx_long_double_remove_fast(row.0, row.1, row.2, row.3),
+        };
+        let (deltas, remaining_tab) = match res {
+            Ok(out) => out,
+            Err(err) => {
+                self.table_cache.invalidate((row.0, row.1, row.2));
+                return Err(state_err(err));
+            }
+        };
+        self.table_cache.put(
+            (row.0, row.1, row.2),
+            remaining_tab.map(|t| (t.payer, t.count)),
+        );
+        family_cache_mut(self.caches.as_mut(), family)
+            .remove(iterator)
+            .map_err(state_err)?;
+        self.record_stack_ram_deltas(deltas)
     }
 
     fn db_sec_find_primary(
@@ -1485,34 +2027,48 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         table: Name,
         primary: u64,
     ) -> Result<(i32, Option<DbSecondaryKey>), HostError> {
-        self.with_db(|db| {
-            let (c, s, t) = (code.as_u64(), scope.as_u64(), table.as_u64());
-            match kind {
-                DbSecondaryKind::Idx64 => {
-                    let (itr, v) = db.db_idx64_find_primary(c, s, t, primary)?;
-                    Ok((itr, v.map(DbSecondaryKey::Idx64)))
-                }
-                DbSecondaryKind::Idx128 => {
-                    let (itr, v) = db.db_idx128_find_primary(c, s, t, primary)?;
-                    Ok((itr, v.map(DbSecondaryKey::Idx128)))
-                }
-                DbSecondaryKind::Idx256 => {
-                    let (itr, v) = db.db_idx256_find_primary(c, s, t, primary)?;
-                    Ok((itr, v.map(|k| DbSecondaryKey::Idx256(k.0))))
-                }
-                DbSecondaryKind::IdxDouble => {
-                    let (itr, v) = db.db_idx_double_find_primary(c, s, t, primary)?;
-                    Ok((itr, v.map(DbSecondaryKey::IdxDouble)))
-                }
-                DbSecondaryKind::IdxLongDouble => {
-                    let (itr, v) = db.db_idx_long_double_find_primary(c, s, t, primary)?;
-                    Ok((
-                        itr,
-                        v.map(|b| DbSecondaryKey::IdxLongDouble(f128_bytes_to_words(b))),
-                    ))
-                }
-            }
-        })
+        let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        let family = sec_kind_family(kind);
+        let Some(end_itr) = self.table_end_itr_if_exists(tab, family)? else {
+            return Ok((-1, None));
+        };
+        let found: Option<DbSecondaryKey> = match kind {
+            DbSecondaryKind::Idx64 => self
+                .state
+                .idx64_find_primary(tab.0, tab.1, tab.2, primary)
+                .map_err(state_err)?
+                .map(|r| DbSecondaryKey::Idx64(r.secondary_key)),
+            DbSecondaryKind::Idx128 => self
+                .state
+                .idx128_find_primary(tab.0, tab.1, tab.2, primary)
+                .map_err(state_err)?
+                .map(|r| DbSecondaryKey::Idx128(r.secondary_key)),
+            DbSecondaryKind::Idx256 => self
+                .state
+                .idx256_find_primary(tab.0, tab.1, tab.2, primary)
+                .map_err(state_err)?
+                .map(|r| DbSecondaryKey::Idx256(r.secondary_key.0)),
+            DbSecondaryKind::IdxDouble => self
+                .state
+                .idx_double_find_primary(tab.0, tab.1, tab.2, primary)
+                .map_err(state_err)?
+                .map(|r| DbSecondaryKey::IdxDouble(r.secondary_key.to_bits())),
+            DbSecondaryKind::IdxLongDouble => self
+                .state
+                .idx_long_double_find_primary(tab.0, tab.1, tab.2, primary)
+                .map_err(state_err)?
+                .map(|r| {
+                    DbSecondaryKey::IdxLongDouble(f128_bytes_to_words(r.secondary_key.to_bytes()))
+                }),
+        };
+        let Some(sec) = found else {
+            return Ok((end_itr, None));
+        };
+        self.sec_key_cache
+            .put(kind, (tab.0, tab.1, tab.2, primary), sec);
+        let itr =
+            family_cache_mut(self.caches.as_mut(), family).add((tab.0, tab.1, tab.2, primary));
+        Ok((itr, Some(sec)))
     }
 
     fn db_sec_find_secondary(
@@ -1522,18 +2078,78 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         table: Name,
         secondary: DbSecondaryKey,
     ) -> Result<(i32, Option<u64>), HostError> {
-        self.with_db(|db| {
-            let (c, s, t) = (code.as_u64(), scope.as_u64(), table.as_u64());
-            match secondary {
-                DbSecondaryKey::Idx64(v) => db.db_idx64_find_secondary(c, s, t, v),
-                DbSecondaryKey::Idx128(v) => db.db_idx128_find_secondary(c, s, t, v),
-                DbSecondaryKey::Idx256(v) => db.db_idx256_find_secondary(c, s, t, Key256(v)),
-                DbSecondaryKey::IdxDouble(bits) => db.db_idx_double_find_secondary(c, s, t, bits),
-                DbSecondaryKey::IdxLongDouble(words) => {
-                    db.db_idx_long_double_find_secondary(c, s, t, f128_words_to_bytes(words))
-                }
-            }
-        })
+        let kind = secondary.kind();
+        let family = sec_kind_family(kind);
+        // Validate NaN BEFORE checking table existence (exact Spring precondition order).
+        let validated_f64 = match secondary {
+            DbSecondaryKey::IdxDouble(bits) => Some(
+                Float64Key::from_bits(bits)
+                    .map_err(StateError::from)
+                    .map_err(state_err)?,
+            ),
+            _ => None,
+        };
+        let validated_f128 = match secondary {
+            DbSecondaryKey::IdxLongDouble(words) => Some(
+                Float128Key::from_bytes(f128_words_to_bytes(words))
+                    .map_err(StateError::from)
+                    .map_err(state_err)?,
+            ),
+            _ => None,
+        };
+        let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        let Some(end_itr) = self.table_end_itr_if_exists(tab, family)? else {
+            return Ok((-1, None));
+        };
+        let found: Option<(u64, DbSecondaryKey)> = match secondary {
+            DbSecondaryKey::Idx64(v) => self
+                .state
+                .idx64_find_secondary(tab.0, tab.1, tab.2, v)
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx64(s))),
+            DbSecondaryKey::Idx128(v) => self
+                .state
+                .idx128_find_secondary(tab.0, tab.1, tab.2, v)
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx128(s))),
+            DbSecondaryKey::Idx256(v) => self
+                .state
+                .idx256_find_secondary(tab.0, tab.1, tab.2, Key256(v))
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx256(s.0))),
+            DbSecondaryKey::IdxDouble(_) => self
+                .state
+                .idx_double_find_secondary(
+                    tab.0,
+                    tab.1,
+                    tab.2,
+                    validated_f64.expect("validated above"),
+                )
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::IdxDouble(s.to_bits()))),
+            DbSecondaryKey::IdxLongDouble(_) => self
+                .state
+                .idx_long_double_find_secondary(
+                    tab.0,
+                    tab.1,
+                    tab.2,
+                    validated_f128.expect("validated above"),
+                )
+                .map_err(state_err)?
+                .map(|(pk, s)| {
+                    (
+                        pk,
+                        DbSecondaryKey::IdxLongDouble(f128_bytes_to_words(s.to_bytes())),
+                    )
+                }),
+        };
+        let Some((pk, found_sec)) = found else {
+            return Ok((end_itr, None));
+        };
+        self.sec_key_cache
+            .put(kind, (tab.0, tab.1, tab.2, pk), found_sec);
+        let itr = family_cache_mut(self.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
+        Ok((itr, Some(pk)))
     }
 
     fn db_sec_lowerbound(
@@ -1543,37 +2159,72 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         table: Name,
         secondary: DbSecondaryKey,
     ) -> Result<(i32, Option<(u64, DbSecondaryKey)>), HostError> {
-        self.with_db(|db| {
-            let (c, s, t) = (code.as_u64(), scope.as_u64(), table.as_u64());
-            match secondary {
-                DbSecondaryKey::Idx64(v) => {
-                    let (itr, res) = db.db_idx64_lowerbound(c, s, t, v)?;
-                    Ok((itr, res.map(|(pk, k)| (pk, DbSecondaryKey::Idx64(k)))))
-                }
-                DbSecondaryKey::Idx128(v) => {
-                    let (itr, res) = db.db_idx128_lowerbound(c, s, t, v)?;
-                    Ok((itr, res.map(|(pk, k)| (pk, DbSecondaryKey::Idx128(k)))))
-                }
-                DbSecondaryKey::Idx256(v) => {
-                    let (itr, res) = db.db_idx256_lowerbound(c, s, t, Key256(v))?;
-                    Ok((itr, res.map(|(pk, k)| (pk, DbSecondaryKey::Idx256(k.0)))))
-                }
-                DbSecondaryKey::IdxDouble(bits) => {
-                    let (itr, res) = db.db_idx_double_lowerbound(c, s, t, bits)?;
-                    Ok((itr, res.map(|(pk, k)| (pk, DbSecondaryKey::IdxDouble(k)))))
-                }
-                DbSecondaryKey::IdxLongDouble(words) => {
-                    let (itr, res) =
-                        db.db_idx_long_double_lowerbound(c, s, t, f128_words_to_bytes(words))?;
-                    Ok((
-                        itr,
-                        res.map(|(pk, b)| {
-                            (pk, DbSecondaryKey::IdxLongDouble(f128_bytes_to_words(b)))
-                        }),
-                    ))
-                }
-            }
-        })
+        let kind = secondary.kind();
+        let family = sec_kind_family(kind);
+        let validated_f64 = match secondary {
+            DbSecondaryKey::IdxDouble(bits) => Some(
+                Float64Key::from_bits(bits)
+                    .map_err(StateError::from)
+                    .map_err(state_err)?,
+            ),
+            _ => None,
+        };
+        let validated_f128 = match secondary {
+            DbSecondaryKey::IdxLongDouble(words) => Some(
+                Float128Key::from_bytes(f128_words_to_bytes(words))
+                    .map_err(StateError::from)
+                    .map_err(state_err)?,
+            ),
+            _ => None,
+        };
+        let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        let Some(end_itr) = self.table_end_itr_if_exists(tab, family)? else {
+            return Ok((-1, None));
+        };
+        let found: Option<(u64, DbSecondaryKey)> = match secondary {
+            DbSecondaryKey::Idx64(v) => self
+                .state
+                .idx64_lowerbound(tab.0, tab.1, tab.2, v)
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx64(s))),
+            DbSecondaryKey::Idx128(v) => self
+                .state
+                .idx128_lowerbound(tab.0, tab.1, tab.2, v)
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx128(s))),
+            DbSecondaryKey::Idx256(v) => self
+                .state
+                .idx256_lowerbound(tab.0, tab.1, tab.2, Key256(v))
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx256(s.0))),
+            DbSecondaryKey::IdxDouble(_) => self
+                .state
+                .idx_double_lowerbound(tab.0, tab.1, tab.2, validated_f64.expect("validated above"))
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::IdxDouble(s.to_bits()))),
+            DbSecondaryKey::IdxLongDouble(_) => self
+                .state
+                .idx_long_double_lowerbound(
+                    tab.0,
+                    tab.1,
+                    tab.2,
+                    validated_f128.expect("validated above"),
+                )
+                .map_err(state_err)?
+                .map(|(pk, s)| {
+                    (
+                        pk,
+                        DbSecondaryKey::IdxLongDouble(f128_bytes_to_words(s.to_bytes())),
+                    )
+                }),
+        };
+        let Some((pk, found_sec)) = found else {
+            return Ok((end_itr, None));
+        };
+        self.sec_key_cache
+            .put(kind, (tab.0, tab.1, tab.2, pk), found_sec);
+        let itr = family_cache_mut(self.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
+        Ok((itr, Some((pk, found_sec))))
     }
 
     fn db_sec_upperbound(
@@ -1583,37 +2234,72 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         table: Name,
         secondary: DbSecondaryKey,
     ) -> Result<(i32, Option<(u64, DbSecondaryKey)>), HostError> {
-        self.with_db(|db| {
-            let (c, s, t) = (code.as_u64(), scope.as_u64(), table.as_u64());
-            match secondary {
-                DbSecondaryKey::Idx64(v) => {
-                    let (itr, res) = db.db_idx64_upperbound(c, s, t, v)?;
-                    Ok((itr, res.map(|(pk, k)| (pk, DbSecondaryKey::Idx64(k)))))
-                }
-                DbSecondaryKey::Idx128(v) => {
-                    let (itr, res) = db.db_idx128_upperbound(c, s, t, v)?;
-                    Ok((itr, res.map(|(pk, k)| (pk, DbSecondaryKey::Idx128(k)))))
-                }
-                DbSecondaryKey::Idx256(v) => {
-                    let (itr, res) = db.db_idx256_upperbound(c, s, t, Key256(v))?;
-                    Ok((itr, res.map(|(pk, k)| (pk, DbSecondaryKey::Idx256(k.0)))))
-                }
-                DbSecondaryKey::IdxDouble(bits) => {
-                    let (itr, res) = db.db_idx_double_upperbound(c, s, t, bits)?;
-                    Ok((itr, res.map(|(pk, k)| (pk, DbSecondaryKey::IdxDouble(k)))))
-                }
-                DbSecondaryKey::IdxLongDouble(words) => {
-                    let (itr, res) =
-                        db.db_idx_long_double_upperbound(c, s, t, f128_words_to_bytes(words))?;
-                    Ok((
-                        itr,
-                        res.map(|(pk, b)| {
-                            (pk, DbSecondaryKey::IdxLongDouble(f128_bytes_to_words(b)))
-                        }),
-                    ))
-                }
-            }
-        })
+        let kind = secondary.kind();
+        let family = sec_kind_family(kind);
+        let validated_f64 = match secondary {
+            DbSecondaryKey::IdxDouble(bits) => Some(
+                Float64Key::from_bits(bits)
+                    .map_err(StateError::from)
+                    .map_err(state_err)?,
+            ),
+            _ => None,
+        };
+        let validated_f128 = match secondary {
+            DbSecondaryKey::IdxLongDouble(words) => Some(
+                Float128Key::from_bytes(f128_words_to_bytes(words))
+                    .map_err(StateError::from)
+                    .map_err(state_err)?,
+            ),
+            _ => None,
+        };
+        let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        let Some(end_itr) = self.table_end_itr_if_exists(tab, family)? else {
+            return Ok((-1, None));
+        };
+        let found: Option<(u64, DbSecondaryKey)> = match secondary {
+            DbSecondaryKey::Idx64(v) => self
+                .state
+                .idx64_upperbound(tab.0, tab.1, tab.2, v)
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx64(s))),
+            DbSecondaryKey::Idx128(v) => self
+                .state
+                .idx128_upperbound(tab.0, tab.1, tab.2, v)
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx128(s))),
+            DbSecondaryKey::Idx256(v) => self
+                .state
+                .idx256_upperbound(tab.0, tab.1, tab.2, Key256(v))
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx256(s.0))),
+            DbSecondaryKey::IdxDouble(_) => self
+                .state
+                .idx_double_upperbound(tab.0, tab.1, tab.2, validated_f64.expect("validated above"))
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::IdxDouble(s.to_bits()))),
+            DbSecondaryKey::IdxLongDouble(_) => self
+                .state
+                .idx_long_double_upperbound(
+                    tab.0,
+                    tab.1,
+                    tab.2,
+                    validated_f128.expect("validated above"),
+                )
+                .map_err(state_err)?
+                .map(|(pk, s)| {
+                    (
+                        pk,
+                        DbSecondaryKey::IdxLongDouble(f128_bytes_to_words(s.to_bytes())),
+                    )
+                }),
+        };
+        let Some((pk, found_sec)) = found else {
+            return Ok((end_itr, None));
+        };
+        self.sec_key_cache
+            .put(kind, (tab.0, tab.1, tab.2, pk), found_sec);
+        let itr = family_cache_mut(self.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
+        Ok((itr, Some((pk, found_sec))))
     }
 
     fn db_sec_end(
@@ -1623,16 +2309,10 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         scope: Name,
         table: Name,
     ) -> Result<i32, HostError> {
-        self.with_db(|db| {
-            let (c, s, t) = (code.as_u64(), scope.as_u64(), table.as_u64());
-            match kind {
-                DbSecondaryKind::Idx64 => db.db_idx64_end(c, s, t),
-                DbSecondaryKind::Idx128 => db.db_idx128_end(c, s, t),
-                DbSecondaryKind::Idx256 => db.db_idx256_end(c, s, t),
-                DbSecondaryKind::IdxDouble => db.db_idx_double_end(c, s, t),
-                DbSecondaryKind::IdxLongDouble => db.db_idx_long_double_end(c, s, t),
-            }
-        })
+        let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        Ok(self
+            .table_end_itr_if_exists(tab, sec_kind_family(kind))?
+            .unwrap_or(-1))
     }
 
     fn db_sec_next(
@@ -1640,13 +2320,65 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         kind: DbSecondaryKind,
         iterator: i32,
     ) -> Result<(i32, Option<u64>), HostError> {
-        self.with_db(|db| match kind {
-            DbSecondaryKind::Idx64 => db.db_idx64_next(iterator),
-            DbSecondaryKind::Idx128 => db.db_idx128_next(iterator),
-            DbSecondaryKind::Idx256 => db.db_idx256_next(iterator),
-            DbSecondaryKind::IdxDouble => db.db_idx_double_next(iterator),
-            DbSecondaryKind::IdxLongDouble => db.db_idx_long_double_next(iterator),
-        })
+        if iterator < -1 {
+            return Ok((-1, None));
+        }
+        let family = sec_kind_family(kind);
+        let row = family_cache_ref(self.caches.as_ref(), family)
+            .get(iterator)
+            .map_err(state_err)?;
+        let cur_sec = self.resolve_secondary_key(kind, row)?;
+        let next: Option<(u64, DbSecondaryKey)> = match cur_sec {
+            DbSecondaryKey::Idx64(v) => self
+                .state
+                .idx64_next(row.0, row.1, row.2, v, row.3)
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx64(s))),
+            DbSecondaryKey::Idx128(v) => self
+                .state
+                .idx128_next(row.0, row.1, row.2, v, row.3)
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx128(s))),
+            DbSecondaryKey::Idx256(v) => self
+                .state
+                .idx256_next(row.0, row.1, row.2, Key256(v), row.3)
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx256(s.0))),
+            DbSecondaryKey::IdxDouble(bits) => {
+                let sec = Float64Key::from_bits(bits)
+                    .map_err(StateError::from)
+                    .map_err(state_err)?;
+                self.state
+                    .idx_double_next(row.0, row.1, row.2, sec, row.3)
+                    .map_err(state_err)?
+                    .map(|(pk, s)| (pk, DbSecondaryKey::IdxDouble(s.to_bits())))
+            }
+            DbSecondaryKey::IdxLongDouble(words) => {
+                let sec = Float128Key::from_bytes(f128_words_to_bytes(words))
+                    .map_err(StateError::from)
+                    .map_err(state_err)?;
+                self.state
+                    .idx_long_double_next(row.0, row.1, row.2, sec, row.3)
+                    .map_err(state_err)?
+                    .map(|(pk, s)| {
+                        (
+                            pk,
+                            DbSecondaryKey::IdxLongDouble(f128_bytes_to_words(s.to_bytes())),
+                        )
+                    })
+            }
+        };
+        let Some((next_pk, next_sec)) = next else {
+            let ei = family_cache_ref(self.caches.as_ref(), family)
+                .end_iterator_for((row.0, row.1, row.2))
+                .map_err(state_err)?;
+            return Ok((ei, None));
+        };
+        self.sec_key_cache
+            .put(kind, (row.0, row.1, row.2, next_pk), next_sec);
+        let itr =
+            family_cache_mut(self.caches.as_mut(), family).add((row.0, row.1, row.2, next_pk));
+        Ok((itr, Some(next_pk)))
     }
 
     fn db_sec_previous(
@@ -1654,17 +2386,179 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         kind: DbSecondaryKind,
         iterator: i32,
     ) -> Result<(i32, Option<u64>), HostError> {
-        self.with_db(|db| match kind {
-            DbSecondaryKind::Idx64 => db.db_idx64_previous(iterator),
-            DbSecondaryKind::Idx128 => db.db_idx128_previous(iterator),
-            DbSecondaryKind::Idx256 => db.db_idx256_previous(iterator),
-            DbSecondaryKind::IdxDouble => db.db_idx_double_previous(iterator),
-            DbSecondaryKind::IdxLongDouble => db.db_idx_long_double_previous(iterator),
-        })
+        let family = sec_kind_family(kind);
+        if iterator < -1 {
+            let tab = family_cache_ref(self.caches.as_ref(), family)
+                .find_table_by_end_iterator(iterator)
+                .map_err(state_err)?
+                .ok_or_else(|| {
+                    state_err(StateError::InvalidIterator(
+                        "not a valid end iterator".to_owned(),
+                    ))
+                })?;
+            let last: Option<(u64, DbSecondaryKey)> = match kind {
+                DbSecondaryKind::Idx64 => self
+                    .state
+                    .idx64_last(tab.0, tab.1, tab.2)
+                    .map_err(state_err)?
+                    .map(|(pk, s)| (pk, DbSecondaryKey::Idx64(s))),
+                DbSecondaryKind::Idx128 => self
+                    .state
+                    .idx128_last(tab.0, tab.1, tab.2)
+                    .map_err(state_err)?
+                    .map(|(pk, s)| (pk, DbSecondaryKey::Idx128(s))),
+                DbSecondaryKind::Idx256 => self
+                    .state
+                    .idx256_last(tab.0, tab.1, tab.2)
+                    .map_err(state_err)?
+                    .map(|(pk, s)| (pk, DbSecondaryKey::Idx256(s.0))),
+                DbSecondaryKind::IdxDouble => self
+                    .state
+                    .idx_double_last(tab.0, tab.1, tab.2)
+                    .map_err(state_err)?
+                    .map(|(pk, s)| (pk, DbSecondaryKey::IdxDouble(s.to_bits()))),
+                DbSecondaryKind::IdxLongDouble => self
+                    .state
+                    .idx_long_double_last(tab.0, tab.1, tab.2)
+                    .map_err(state_err)?
+                    .map(|(pk, s)| {
+                        (
+                            pk,
+                            DbSecondaryKey::IdxLongDouble(f128_bytes_to_words(s.to_bytes())),
+                        )
+                    }),
+            };
+            let Some((pk, sec)) = last else {
+                return Ok((-1, None));
+            };
+            self.sec_key_cache.put(kind, (tab.0, tab.1, tab.2, pk), sec);
+            let itr = family_cache_mut(self.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
+            return Ok((itr, Some(pk)));
+        }
+
+        let row = family_cache_ref(self.caches.as_ref(), family)
+            .get(iterator)
+            .map_err(state_err)?;
+        let cur_sec = self.resolve_secondary_key(kind, row)?;
+        let prev: Option<(u64, DbSecondaryKey)> = match cur_sec {
+            DbSecondaryKey::Idx64(v) => self
+                .state
+                .idx64_previous(row.0, row.1, row.2, v, row.3)
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx64(s))),
+            DbSecondaryKey::Idx128(v) => self
+                .state
+                .idx128_previous(row.0, row.1, row.2, v, row.3)
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx128(s))),
+            DbSecondaryKey::Idx256(v) => self
+                .state
+                .idx256_previous(row.0, row.1, row.2, Key256(v), row.3)
+                .map_err(state_err)?
+                .map(|(pk, s)| (pk, DbSecondaryKey::Idx256(s.0))),
+            DbSecondaryKey::IdxDouble(bits) => {
+                let sec = Float64Key::from_bits(bits)
+                    .map_err(StateError::from)
+                    .map_err(state_err)?;
+                self.state
+                    .idx_double_previous(row.0, row.1, row.2, sec, row.3)
+                    .map_err(state_err)?
+                    .map(|(pk, s)| (pk, DbSecondaryKey::IdxDouble(s.to_bits())))
+            }
+            DbSecondaryKey::IdxLongDouble(words) => {
+                let sec = Float128Key::from_bytes(f128_words_to_bytes(words))
+                    .map_err(StateError::from)
+                    .map_err(state_err)?;
+                self.state
+                    .idx_long_double_previous(row.0, row.1, row.2, sec, row.3)
+                    .map_err(state_err)?
+                    .map(|(pk, s)| {
+                        (
+                            pk,
+                            DbSecondaryKey::IdxLongDouble(f128_bytes_to_words(s.to_bytes())),
+                        )
+                    })
+            }
+        };
+        let Some((prev_pk, prev_sec)) = prev else {
+            return Ok((-1, None));
+        };
+        self.sec_key_cache
+            .put(kind, (row.0, row.1, row.2, prev_pk), prev_sec);
+        let itr =
+            family_cache_mut(self.caches.as_mut(), family).add((row.0, row.1, row.2, prev_pk));
+        Ok((itr, Some(prev_pk)))
     }
 }
 
 impl<B: FinalizedBackend> ApplyHostBackend<'_, B> {
+    #[inline]
+    fn resolve_secondary_key(
+        &mut self,
+        kind: DbSecondaryKind,
+        row: (u64, u64, u64, u64),
+    ) -> Result<DbSecondaryKey, HostError> {
+        if let Some(sec) = self.sec_key_cache.get(kind, row) {
+            return Ok(sec);
+        }
+        let sec = match kind {
+            DbSecondaryKind::Idx64 => self
+                .state
+                .idx64_find_primary(row.0, row.1, row.2, row.3)
+                .map_err(state_err)?
+                .map(|r| DbSecondaryKey::Idx64(r.secondary_key))
+                .ok_or_else(|| {
+                    state_err(StateError::InvalidIterator(
+                        "cached idx64 row missing".to_owned(),
+                    ))
+                })?,
+            DbSecondaryKind::Idx128 => self
+                .state
+                .idx128_find_primary(row.0, row.1, row.2, row.3)
+                .map_err(state_err)?
+                .map(|r| DbSecondaryKey::Idx128(r.secondary_key))
+                .ok_or_else(|| {
+                    state_err(StateError::InvalidIterator(
+                        "cached idx128 row missing".to_owned(),
+                    ))
+                })?,
+            DbSecondaryKind::Idx256 => self
+                .state
+                .idx256_find_primary(row.0, row.1, row.2, row.3)
+                .map_err(state_err)?
+                .map(|r| DbSecondaryKey::Idx256(r.secondary_key.0))
+                .ok_or_else(|| {
+                    state_err(StateError::InvalidIterator(
+                        "cached idx256 row missing".to_owned(),
+                    ))
+                })?,
+            DbSecondaryKind::IdxDouble => self
+                .state
+                .idx_double_find_primary(row.0, row.1, row.2, row.3)
+                .map_err(state_err)?
+                .map(|r| DbSecondaryKey::IdxDouble(r.secondary_key.to_bits()))
+                .ok_or_else(|| {
+                    state_err(StateError::InvalidIterator(
+                        "cached idx_double row missing".to_owned(),
+                    ))
+                })?,
+            DbSecondaryKind::IdxLongDouble => self
+                .state
+                .idx_long_double_find_primary(row.0, row.1, row.2, row.3)
+                .map_err(state_err)?
+                .map(|r| {
+                    DbSecondaryKey::IdxLongDouble(f128_bytes_to_words(r.secondary_key.to_bytes()))
+                })
+                .ok_or_else(|| {
+                    state_err(StateError::InvalidIterator(
+                        "cached idx_long_double row missing".to_owned(),
+                    ))
+                })?,
+        };
+        self.sec_key_cache.put(kind, row, sec);
+        Ok(sec)
+    }
+
     fn set_proposed_producers_common(
         &mut self,
         producers: Vec<ProducerAuthority>,

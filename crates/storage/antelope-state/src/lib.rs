@@ -40,12 +40,18 @@ pub use iterators::{
     ActionDbContext, ActionIteratorCaches, SecondaryBoundResult, TableIteratorCache,
 };
 pub use keys::{
-    Float64Key, Float128Key, Key256, SINGLETON_KEY, SecondaryKeyError, decode_primary_row_key,
-    decode_table_key, decode_u64_key, encode_block_summary_key, encode_code_key,
-    encode_gen_tx_sender_key, encode_idx_double_secondary_key,
-    encode_idx_long_double_secondary_key, encode_idx64_secondary_key, encode_idx128_secondary_key,
-    encode_idx256_secondary_key, encode_permission_key, encode_permission_link_key,
-    encode_primary_row_key, encode_table_key, encode_tx_expiration_key, encode_u64_key,
+    Float64Key, Float128Key, INLINE_KEY_MAX_LEN, Key256, SINGLETON_KEY, SecondaryKeyError,
+    StackKey, decode_primary_row_key, decode_table_key, decode_u64_key, encode_block_summary_key,
+    encode_code_key, encode_gen_tx_sender_key, encode_idx_double_secondary_key,
+    encode_idx_double_secondary_key_with_prefix, encode_idx_long_double_secondary_key,
+    encode_idx_long_double_secondary_key_with_prefix, encode_idx64_secondary_key,
+    encode_idx64_secondary_key_with_prefix, encode_idx128_secondary_key,
+    encode_idx128_secondary_key_with_prefix, encode_idx256_secondary_key,
+    encode_idx256_secondary_key_with_prefix, encode_permission_key, encode_permission_link_key,
+    encode_primary_row_key, encode_primary_row_key_with_prefix, encode_table_key,
+    encode_tid_idx_double_key, encode_tid_idx_long_double_key, encode_tid_idx64_key,
+    encode_tid_idx128_key, encode_tid_idx256_key, encode_tid_primary_key, encode_tx_expiration_key,
+    encode_u64_key,
 };
 pub use mdbx_backend::{MdbxBackend, MdbxOptions, MdbxRoPoolStats};
 pub use ram::{
@@ -66,8 +72,8 @@ pub use reversible::{
 };
 pub use snapshot_io::{SnapshotExportSummary, SnapshotInput, SnapshotLoadSummary};
 pub use state::{
-    BlockSession, ChainState, ContractKvRecord, FinalizedCheckpoint, META_CHECKPOINT_KEY,
-    OrderedTableDiff, SecondaryIndexRecord, StateUndoSession,
+    BlockSession, ChainState, ContractKvRecord, FinalizedCheckpoint, KvProbeResult, KvScanMatch,
+    META_CHECKPOINT_KEY, OrderedTableDiff, SecondaryIndexRecord, StackRamDeltas, StateUndoSession,
 };
 pub use store::{
     BlockWriteSet, DeltaSink, KeyValuePair, NoopCommitmentHook, ReversibleLimits,

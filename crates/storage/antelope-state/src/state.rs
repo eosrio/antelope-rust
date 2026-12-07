@@ -13,23 +13,23 @@ use hyperion_snapshot::types::{
     CodeRow, DynamicGlobalPropertyRow, GeneratedTransactionRow, GlobalPropertyRow,
     PermissionLinkRow, PermissionRow, PermissionUsageRow, ProtocolStateRow,
     ResourceLimitsConfigRow, ResourceLimitsRow, ResourceLimitsStateRow, ResourceUsageRow,
-    TableIdRow, TransactionRow,
+    TableIdRow, TransactionRow, UsageAccumulator,
 };
 use hyperion_snapshot::{BinReader, BinWriter};
 
 use crate::backend::{DurabilityMode, FinalizedBackend, MemBackend, RedbBackend, StorageWriteOp};
 use crate::keys::{
-    Float64Key, Float128Key, Key256, SINGLETON_KEY, decode_primary_row_key,
+    Float64Key, Float128Key, Key256, SINGLETON_KEY, StackKey, decode_primary_row_key,
     encode_block_summary_key, encode_code_key, encode_gen_tx_sender_key,
-    encode_idx_double_secondary_key, encode_idx_long_double_secondary_key,
-    encode_idx64_secondary_key, encode_idx128_secondary_key, encode_idx256_secondary_key,
-    encode_permission_key, encode_permission_link_key, encode_primary_row_key, encode_table_key,
+    encode_idx_double_secondary_key_with_prefix, encode_idx_long_double_secondary_key_with_prefix,
+    encode_idx64_secondary_key_with_prefix, encode_idx128_secondary_key_with_prefix,
+    encode_idx256_secondary_key_with_prefix, encode_permission_key, encode_permission_link_key,
+    encode_primary_row_key, encode_primary_row_key_with_prefix, encode_table_key,
     encode_tx_expiration_key, encode_u64_key,
 };
 use crate::mdbx_backend::{MdbxBackend, MdbxOptions};
 use crate::ram::{
-    RamDeltaList, SecondaryIndexKind, kv_remove_deltas, kv_store_deltas, kv_update_deltas,
-    secondary_remove_deltas, secondary_store_deltas, secondary_update_deltas,
+    BILLABLE_SIZE_KEY_VALUE, BILLABLE_SIZE_TABLE_ID, RamDelta, RamDeltaList, SecondaryIndexKind,
 };
 use crate::reversible::{
     BlockReverseOp, OverlayEntry, ReversibleBlock, ReversibleOverlay, SpilloverStats,
@@ -117,6 +117,102 @@ pub struct SecondaryIndexRecord<K> {
     pub secondary_key: K,
 }
 
+/// Zero-allocation stack buffer holding up to 2 [`RamDelta`] events produced by a single
+/// contract database mutation (`kv_*` or `idx*_*`).
+///
+/// Mirrors [`RamDeltaList`] event ordering verbatim while avoiding per-op `Vec` allocations
+/// on the WASM host execution hot path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackRamDeltas {
+    entries: [RamDelta; 2],
+    len: u8,
+}
+
+impl Default for StackRamDeltas {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StackRamDeltas {
+    const EMPTY_DELTA: RamDelta = RamDelta {
+        account: 0,
+        delta: 0,
+    };
+
+    /// Creates an empty stack-allocated RAM delta pair.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: [Self::EMPTY_DELTA; 2],
+            len: 0,
+        }
+    }
+
+    /// Appends a non-zero signed RAM delta event (matching [`RamDeltaList::push`]).
+    #[inline]
+    pub fn push(&mut self, account: u64, delta: i64) {
+        if delta != 0 {
+            let idx = usize::from(self.len);
+            debug_assert!(idx < self.entries.len());
+            self.entries[idx] = RamDelta { account, delta };
+            self.len += 1;
+        }
+    }
+
+    /// Borrows the recorded RAM delta events in exact emission order.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[RamDelta] {
+        &self.entries[..usize::from(self.len)]
+    }
+
+    /// Returns `true` if no non-zero RAM deltas were recorded.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Materializes these deltas into a heap-backed [`RamDeltaList`].
+    #[inline]
+    #[must_use]
+    pub fn to_delta_list(self) -> RamDeltaList {
+        let mut list = RamDeltaList::new();
+        for entry in self.as_slice() {
+            list.push(entry.account, entry.delta);
+        }
+        list
+    }
+}
+
+/// Outcome of probing a primary contract row (`key_value_object`) during `db_find_i64`.
+///
+/// Avoids cloning payload bytes when the row resides in `live_overlay` while preserving
+/// already-fetched finalized backend bytes (`[payer: 8B LE][payload...]`) so an immediately
+/// following `db_get_i64` can serve the row without a duplicate backend B+tree probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KvProbeResult {
+    /// Row does not exist in either `live_overlay` or finalized `backend`.
+    Missing,
+    /// Row exists in `live_overlay` (cheap in-RAM read, zero clone on probe).
+    OverlayPresent,
+    /// Row was loaded from finalized `backend` (`raw.len() >= 8`, prefixed with 8-byte LE payer).
+    BackendRaw(Vec<u8>),
+}
+
+/// Primary-key scan hit returned by [`ChainState::kv_lowerbound_pk_and_raw`],
+/// [`ChainState::kv_upperbound_pk_and_raw`], [`ChainState::kv_previous_pk_and_raw`], and
+/// [`ChainState::kv_last_pk_and_raw`]: `(primary_key, optional_backend_raw_bytes)`.
+pub type KvScanMatch = (u64, Option<Vec<u8>>);
+
+enum SlotBoundMatch<'a> {
+    Overlay(&'a [u8], &'a [u8]),
+    Backend(Vec<u8>, Vec<u8>),
+}
+
 /// Initial pre-allocated capacity for the reusable flat undo journal across transactions/blocks.
 const INITIAL_UNDO_JOURNAL_CAP: usize = 256;
 
@@ -148,10 +244,11 @@ pub struct OrderedTableDiff {
 #[derive(Debug, Clone)]
 struct UndoEntry {
     slot: StorageSlot,
-    key: Vec<u8>,
+    key: StackKey,
     prev_overlay: Option<OverlayEntry>,
     prev_first_modify_seq: Option<u64>,
     prev_remove_seq: Option<u64>,
+    prev_last_undo_id: u64,
 }
 
 /// Watermark marking one nested undo session frame inside `undo_journal` and `dirty_entries`.
@@ -160,6 +257,7 @@ struct UndoFrameMark {
     level: UndoLevel,
     journal_start: usize,
     dirty_start: usize,
+    start_undo_id: u64,
 }
 
 /// Per-block unique dirty key entry recording the pre-block `live_overlay` entry and
@@ -167,10 +265,11 @@ struct UndoFrameMark {
 #[derive(Debug, Clone)]
 struct DirtyEntry {
     slot: StorageSlot,
-    key: Vec<u8>,
+    key: StackKey,
     prev_at_start: Option<OverlayEntry>,
     first_modify_seq: Option<u64>,
     remove_seq: Option<u64>,
+    last_undo_id: u64,
 }
 
 /// Complete 25-table Antelope state store combining:
@@ -180,15 +279,16 @@ struct DirtyEntry {
 /// - A bounded-RAM [`ReversibleOverlay`] with checksummed disk WAL spillover.
 pub struct ChainState<B: FinalizedBackend> {
     pub(crate) backend: B,
-    pub(crate) live_overlay: [BTreeMap<Vec<u8>, OverlayEntry>; NUM_STORAGE_SLOTS],
+    pub(crate) live_overlay: [BTreeMap<StackKey, OverlayEntry>; NUM_STORAGE_SLOTS],
     live_overlay_bytes: usize,
     peak_live_overlay_bytes: usize,
     undo_frames: Vec<UndoFrameMark>,
     undo_journal: Vec<UndoEntry>,
     dirty_entries: Vec<DirtyEntry>,
-    dirty_index: [HashMap<Vec<u8>, usize>; NUM_STORAGE_SLOTS],
+    dirty_index: [HashMap<StackKey, usize>; NUM_STORAGE_SLOTS],
     dirty_slot_mask: u64,
     dirty_op_seq: u64,
+    next_undo_id: u64,
     pub(crate) reversible: ReversibleOverlay,
     pub(crate) committed_lib: u32,
     lib_sync_interval: u32,
@@ -205,17 +305,18 @@ fn overlay_kv_bytes(key: &[u8], entry: &OverlayEntry) -> usize {
 }
 
 fn overlay_insert_tracked(
-    live_overlay: &mut [BTreeMap<Vec<u8>, OverlayEntry>; NUM_STORAGE_SLOTS],
+    live_overlay: &mut [BTreeMap<StackKey, OverlayEntry>; NUM_STORAGE_SLOTS],
     live_overlay_bytes: &mut usize,
     peak_live_overlay_bytes: &mut usize,
     slot: StorageSlot,
-    key: Vec<u8>,
+    key: StackKey,
     entry: OverlayEntry,
 ) -> Option<OverlayEntry> {
-    let added = overlay_kv_bytes(&key, &entry);
+    let key_slice = key.as_slice();
+    let added = overlay_kv_bytes(key_slice, &entry);
     let map = &mut live_overlay[slot as usize];
-    let prev = if let Some(existing) = map.get_mut(&key) {
-        let removed = overlay_kv_bytes(&key, existing);
+    let prev = if let Some(existing) = map.get_mut(key_slice) {
+        let removed = overlay_kv_bytes(key_slice, existing);
         *live_overlay_bytes = live_overlay_bytes
             .saturating_sub(removed)
             .saturating_add(added);
@@ -232,7 +333,7 @@ fn overlay_insert_tracked(
 }
 
 fn overlay_remove_tracked(
-    live_overlay: &mut [BTreeMap<Vec<u8>, OverlayEntry>; NUM_STORAGE_SLOTS],
+    live_overlay: &mut [BTreeMap<StackKey, OverlayEntry>; NUM_STORAGE_SLOTS],
     live_overlay_bytes: &mut usize,
     slot: StorageSlot,
     key: &[u8],
@@ -314,6 +415,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             dirty_index: std::array::from_fn(|_| HashMap::new()),
             dirty_slot_mask: 0,
             dirty_op_seq: 0,
+            next_undo_id: 1,
             reversible: ReversibleOverlay::new(limits),
             committed_lib: 0,
             lib_sync_interval: 1,
@@ -461,16 +563,16 @@ impl<B: FinalizedBackend> ChainState<B> {
             };
             let pre_val = match &entry.prev_at_start {
                 Some(ov) => ov.value.clone(),
-                None => self.backend.get(entry.slot, &entry.key)?,
+                None => self.backend.get(entry.slot, entry.key.as_slice())?,
             };
-            let post_val = match self.live_overlay[entry.slot as usize].get(&entry.key) {
+            let post_val = match self.live_overlay[entry.slot as usize].get(entry.key.as_slice()) {
                 Some(ov) => ov.value.clone(),
-                None => self.backend.get(entry.slot, &entry.key)?,
+                None => self.backend.get(entry.slot, entry.key.as_slice())?,
             };
             if pre_val == post_val {
                 continue;
             }
-            diffs.push((table, entry.key.clone(), pre_val, post_val));
+            diffs.push((table, entry.key.as_slice().to_vec(), pre_val, post_val));
         }
         diffs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         Ok(diffs)
@@ -488,18 +590,19 @@ impl<B: FinalizedBackend> ChainState<B> {
             };
             let pre_value = match &entry.prev_at_start {
                 Some(ov) => ov.value.clone(),
-                None => self.backend.get(entry.slot, &entry.key)?,
+                None => self.backend.get(entry.slot, entry.key.as_slice())?,
             };
-            let post_value = match self.live_overlay[entry.slot as usize].get(&entry.key) {
+            let post_value = match self.live_overlay[entry.slot as usize].get(entry.key.as_slice())
+            {
                 Some(ov) => ov.value.clone(),
-                None => self.backend.get(entry.slot, &entry.key)?,
+                None => self.backend.get(entry.slot, entry.key.as_slice())?,
             };
             if pre_value == post_value {
                 continue;
             }
             diffs.push(OrderedTableDiff {
                 table,
-                key: entry.key.clone(),
+                key: entry.key.as_slice().to_vec(),
                 pre_value,
                 post_value,
                 first_modify_seq: entry.first_modify_seq,
@@ -539,6 +642,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             level,
             journal_start: self.undo_journal.len(),
             dirty_start: self.dirty_entries.len(),
+            start_undo_id: self.next_undo_id,
         });
         self.undo_frames.len()
     }
@@ -564,12 +668,13 @@ impl<B: FinalizedBackend> ChainState<B> {
             return Err(StateError::NoActiveUndoSession);
         };
         for rec in self.undo_journal.drain(mark.journal_start..).rev() {
-            if let Some(&dirty_idx) = self.dirty_index[rec.slot as usize].get(&rec.key)
+            if let Some(&dirty_idx) = self.dirty_index[rec.slot as usize].get(rec.key.as_slice())
                 && dirty_idx < mark.dirty_start
             {
                 let d = &mut self.dirty_entries[dirty_idx];
                 d.first_modify_seq = rec.prev_first_modify_seq;
                 d.remove_seq = rec.prev_remove_seq;
+                d.last_undo_id = rec.prev_last_undo_id;
             }
             match rec.prev_overlay {
                 Some(prev) => {
@@ -587,7 +692,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                         &mut self.live_overlay,
                         &mut self.live_overlay_bytes,
                         rec.slot,
-                        &rec.key,
+                        rec.key.as_slice(),
                     );
                 }
             }
@@ -595,7 +700,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         for dirty in self.dirty_entries.drain(mark.dirty_start..) {
             let slot_idx = dirty.slot as usize;
             let idx_map = &mut self.dirty_index[slot_idx];
-            idx_map.remove(&dirty.key);
+            idx_map.remove(dirty.key.as_slice());
             if idx_map.is_empty() {
                 self.dirty_slot_mask &= !(1u64 << slot_idx);
             }
@@ -713,7 +818,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         for idx in order {
             let entry = &self.dirty_entries[idx];
             let slot = entry.slot;
-            let cur_opt = self.live_overlay[slot as usize].get(&entry.key);
+            let cur_opt = self.live_overlay[slot as usize].get(entry.key.as_slice());
             if cur_opt == entry.prev_at_start.as_ref() {
                 continue;
             }
@@ -721,18 +826,19 @@ impl<B: FinalizedBackend> ChainState<B> {
                 continue;
             };
             committed_indices.push(idx);
+            let key_vec = entry.key.as_slice().to_vec();
 
             match &cur_entry.value {
                 Some(val) => {
                     forward_ops.push(StorageWriteOp::Put {
                         slot,
-                        key: entry.key.clone(),
+                        key: key_vec.clone(),
                         value: val.clone(),
                     });
                     if let Some(table) = slot.as_chainbase_table() {
                         mutations.push(TableMutation::Upsert {
                             table,
-                            key: entry.key.clone(),
+                            key: key_vec.clone(),
                             value: val.clone(),
                         });
                     }
@@ -740,12 +846,12 @@ impl<B: FinalizedBackend> ChainState<B> {
                 None => {
                     forward_ops.push(StorageWriteOp::Delete {
                         slot,
-                        key: entry.key.clone(),
+                        key: key_vec.clone(),
                     });
                     if let Some(table) = slot.as_chainbase_table() {
                         mutations.push(TableMutation::Delete {
                             table,
-                            key: entry.key.clone(),
+                            key: key_vec.clone(),
                         });
                     }
                 }
@@ -753,7 +859,7 @@ impl<B: FinalizedBackend> ChainState<B> {
 
             reverse_ops.push(BlockReverseOp {
                 slot,
-                key: entry.key.clone(),
+                key: key_vec,
                 prev_entry: entry.prev_at_start.clone(),
             });
         }
@@ -788,7 +894,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                                 &mut self.live_overlay,
                                 &mut self.live_overlay_bytes,
                                 slot,
-                                &key,
+                                key.as_slice(),
                             );
                         }
                     }
@@ -804,7 +910,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         // Point of no return for reversible state: stamp `modified_at_block` & finalize session.
         for idx in committed_indices {
             let entry = &self.dirty_entries[idx];
-            if let Some(cur_entry) = self.live_overlay[entry.slot as usize].get_mut(&entry.key) {
+            if let Some(cur_entry) =
+                self.live_overlay[entry.slot as usize].get_mut(entry.key.as_slice())
+            {
                 cur_entry.modified_at_block = Some(block_num);
             }
         }
@@ -872,7 +980,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                             &mut self.live_overlay_bytes,
                             &mut self.peak_live_overlay_bytes,
                             rec.slot,
-                            rec.key,
+                            StackKey::from_vec(rec.key),
                             prev,
                         );
                     }
@@ -1019,14 +1127,14 @@ impl<B: FinalizedBackend> ChainState<B> {
                     | StorageWriteOp::Delete { slot, key } => (*slot, key),
                 };
                 if self.live_overlay[slot as usize]
-                    .get(key)
+                    .get(key.as_slice())
                     .is_some_and(|entry| entry.modified_at_block == Some(blk.block_num))
                 {
                     overlay_remove_tracked(
                         &mut self.live_overlay,
                         &mut self.live_overlay_bytes,
                         slot,
-                        key,
+                        key.as_slice(),
                     );
                 }
             }
@@ -1045,18 +1153,156 @@ impl<B: FinalizedBackend> ChainState<B> {
     // ========================================================================
 
     /// Reads `(slot, key)` checking `live_overlay` first, then finalized `backend`.
+    #[inline]
     pub fn get_slot(&self, slot: StorageSlot, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
-        if let Some(entry) = self.live_overlay[slot as usize].get(key) {
+        let ov_map = &self.live_overlay[slot as usize];
+        if !ov_map.is_empty()
+            && let Some(entry) = ov_map.get(key)
+        {
             return Ok(entry.value.clone());
         }
         self.backend.get(slot, key)
     }
 
+    /// Returns `true` iff a live entry exists for `(slot, key)` across `(live_overlay ∪ backend)`
+    /// without cloning value bytes when satisfied from `live_overlay`.
+    #[inline]
+    pub fn slot_exists(&self, slot: StorageSlot, key: &[u8]) -> Result<bool, StateError> {
+        let ov_map = &self.live_overlay[slot as usize];
+        if !ov_map.is_empty()
+            && let Some(entry) = ov_map.get(key)
+        {
+            return Ok(entry.value.is_some());
+        }
+        Ok(self.backend.get(slot, key)?.is_some())
+    }
+
+    /// Reads `(slot, key)` and passes the raw value bytes directly to `f` without cloning
+    /// when satisfied from `live_overlay`.
+    #[inline]
+    pub fn with_slot_bytes<R>(
+        &self,
+        slot: StorageSlot,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> Result<R, StateError>,
+    ) -> Result<Option<R>, StateError> {
+        let ov_map = &self.live_overlay[slot as usize];
+        if !ov_map.is_empty()
+            && let Some(entry) = ov_map.get(key)
+        {
+            return match entry.value.as_deref() {
+                Some(bytes) => Ok(Some(f(bytes)?)),
+                None => Ok(None),
+            };
+        }
+        match self.backend.get(slot, key)? {
+            Some(bytes) => Ok(Some(f(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Inserts or updates `(slot, key) -> value` in `live_overlay` from a borrowed value slice,
+    /// reusing the existing `live_overlay` buffer in place (zero heap allocation and zero
+    /// duplicate undo journal entries) when `(slot, key)` is already live-upserted in the
+    /// current innermost undo frame.
+    #[inline]
+    pub fn put_slot_bytes(
+        &mut self,
+        slot: StorageSlot,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), StateError> {
+        let slot_idx = slot as usize;
+        if let Some(&entry_idx) = self.dirty_index[slot_idx].get(key) {
+            let entry = &self.dirty_entries[entry_idx];
+            let same_frame_live = entry.first_modify_seq.is_some()
+                && entry.remove_seq.is_none()
+                && self
+                    .undo_frames
+                    .last()
+                    .is_none_or(|top| entry.last_undo_id >= top.start_undo_id);
+            if same_frame_live
+                && let Some(ov) = self.live_overlay[slot_idx].get_mut(key)
+                && let Some(ref mut existing_vec) = ov.value
+            {
+                let old_len = existing_vec.len();
+                let new_len = value.len();
+                existing_vec.clear();
+                existing_vec.extend_from_slice(value);
+                ov.modified_at_block = None;
+                if new_len >= old_len {
+                    self.live_overlay_bytes =
+                        self.live_overlay_bytes.saturating_add(new_len - old_len);
+                    if self.live_overlay_bytes > self.peak_live_overlay_bytes {
+                        self.peak_live_overlay_bytes = self.live_overlay_bytes;
+                    }
+                } else {
+                    self.live_overlay_bytes =
+                        self.live_overlay_bytes.saturating_sub(old_len - new_len);
+                }
+                return Ok(());
+            }
+        }
+        self.put_slot_key(slot, StackKey::from_slice(key), value.to_vec())
+    }
+
+    /// Inserts or updates `(slot, key) -> value` in `live_overlay` using a stack-borrowed key
+    /// slice (zero key heap allocation for all keys `<= 64` bytes), recording undo metadata.
+    #[inline]
+    pub fn put_slot_slice(
+        &mut self,
+        slot: StorageSlot,
+        key: &[u8],
+        value: Vec<u8>,
+    ) -> Result<(), StateError> {
+        let slot_idx = slot as usize;
+        if let Some(&entry_idx) = self.dirty_index[slot_idx].get(key) {
+            let entry = &self.dirty_entries[entry_idx];
+            let same_frame_live = entry.first_modify_seq.is_some()
+                && entry.remove_seq.is_none()
+                && self
+                    .undo_frames
+                    .last()
+                    .is_none_or(|top| entry.last_undo_id >= top.start_undo_id);
+            if same_frame_live
+                && let Some(ov) = self.live_overlay[slot_idx].get_mut(key)
+                && let Some(ref mut existing_vec) = ov.value
+            {
+                let old_len = existing_vec.len();
+                let new_len = value.len();
+                *existing_vec = value;
+                ov.modified_at_block = None;
+                if new_len >= old_len {
+                    self.live_overlay_bytes =
+                        self.live_overlay_bytes.saturating_add(new_len - old_len);
+                    if self.live_overlay_bytes > self.peak_live_overlay_bytes {
+                        self.peak_live_overlay_bytes = self.live_overlay_bytes;
+                    }
+                } else {
+                    self.live_overlay_bytes =
+                        self.live_overlay_bytes.saturating_sub(old_len - new_len);
+                }
+                return Ok(());
+            }
+        }
+        self.put_slot_key(slot, StackKey::from_slice(key), value)
+    }
+
     /// Inserts or updates `(slot, key) -> value` in `live_overlay`, recording undo metadata.
+    #[inline]
     pub fn put_slot(
         &mut self,
         slot: StorageSlot,
         key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<(), StateError> {
+        self.put_slot_key(slot, StackKey::from_vec(key), value)
+    }
+
+    fn put_slot_key(
+        &mut self,
+        slot: StorageSlot,
+        key: StackKey,
         value: Vec<u8>,
     ) -> Result<(), StateError> {
         let new_entry = OverlayEntry {
@@ -1078,31 +1324,35 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// Deletes `(slot, key)` if present across `(live_overlay ∪ backend)`, returning `true`
     /// if an entry existed before deletion.
     pub fn delete_slot(&mut self, slot: StorageSlot, key: &[u8]) -> Result<bool, StateError> {
-        let existed = self.get_slot(slot, key)?.is_some();
-        if !existed {
+        if !self.slot_exists(slot, key)? {
             return Ok(false);
         }
+        self.delete_slot_known_present(slot, key);
+        Ok(true)
+    }
+
+    #[inline]
+    fn delete_slot_known_present(&mut self, slot: StorageSlot, key: &[u8]) {
         let tombstone = OverlayEntry {
             value: None,
             modified_at_block: None,
         };
-        let key_vec = key.to_vec();
+        let stack_key = StackKey::from_slice(key);
         let prev = overlay_insert_tracked(
             &mut self.live_overlay,
             &mut self.live_overlay_bytes,
             &mut self.peak_live_overlay_bytes,
             slot,
-            key_vec.clone(),
+            stack_key.clone(),
             tombstone,
         );
-        self.record_mutation(slot, key_vec, prev, true);
-        Ok(true)
+        self.record_mutation(slot, stack_key, prev, true);
     }
 
     fn record_mutation(
         &mut self,
         slot: StorageSlot,
-        key: Vec<u8>,
+        key: StackKey,
         prev: Option<OverlayEntry>,
         is_delete: bool,
     ) {
@@ -1114,6 +1364,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             let entry = &mut self.dirty_entries[entry_idx];
             let prev_first_modify_seq = entry.first_modify_seq;
             let prev_remove_seq = entry.remove_seq;
+            let prev_last_undo_id = entry.last_undo_id;
             if is_delete {
                 entry.remove_seq = Some(seq);
             } else {
@@ -1123,12 +1374,16 @@ impl<B: FinalizedBackend> ChainState<B> {
                 entry.remove_seq = None;
             }
             if !self.undo_frames.is_empty() {
+                let uid = self.next_undo_id;
+                self.next_undo_id = self.next_undo_id.wrapping_add(1);
+                entry.last_undo_id = uid;
                 self.undo_journal.push(UndoEntry {
                     slot,
                     key,
                     prev_overlay: prev,
                     prev_first_modify_seq,
                     prev_remove_seq,
+                    prev_last_undo_id,
                 });
             }
             return;
@@ -1149,14 +1404,18 @@ impl<B: FinalizedBackend> ChainState<B> {
                 prev_at_start: prev,
                 first_modify_seq,
                 remove_seq,
+                last_undo_id: 0,
             });
         } else {
+            let uid = self.next_undo_id;
+            self.next_undo_id = self.next_undo_id.wrapping_add(1);
             self.dirty_entries.push(DirtyEntry {
                 slot,
                 key: key.clone(),
                 prev_at_start: prev.clone(),
                 first_modify_seq,
                 remove_seq,
+                last_undo_id: uid,
             });
             self.undo_journal.push(UndoEntry {
                 slot,
@@ -1164,7 +1423,254 @@ impl<B: FinalizedBackend> ChainState<B> {
                 prev_overlay: prev,
                 prev_first_modify_seq: None,
                 prev_remove_seq: None,
+                prev_last_undo_id: 0,
             });
+        }
+    }
+
+    fn find_lower_bound_slot(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+    ) -> Result<Option<SlotBoundMatch<'_>>, StateError> {
+        let ov_map = &self.live_overlay[slot as usize];
+        if ov_map.is_empty() {
+            return Ok(self
+                .backend
+                .lower_bound(slot, target)?
+                .map(|(bk, bv)| SlotBoundMatch::Backend(bk, bv)));
+        }
+        let ov_live = ov_map
+            .range::<[u8], _>((Bound::Included(target), Bound::Unbounded))
+            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
+
+        if let Some((ok, ov)) = ov_live
+            && ok == target
+        {
+            return Ok(Some(SlotBoundMatch::Overlay(ok, ov)));
+        }
+
+        let mut be_entry = self.backend.lower_bound(slot, target)?;
+        loop {
+            match (ov_live, be_entry) {
+                (Some((ok, ov)), Some((bk, bv))) => {
+                    if ok <= bk.as_slice() {
+                        return Ok(Some(SlotBoundMatch::Overlay(ok, ov)));
+                    }
+                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
+                        be_entry = self.backend.upper_bound(slot, &bk)?;
+                        continue;
+                    }
+                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
+                }
+                (Some((ok, ov)), None) => return Ok(Some(SlotBoundMatch::Overlay(ok, ov))),
+                (None, Some((bk, bv))) => {
+                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
+                        be_entry = self.backend.upper_bound(slot, &bk)?;
+                        continue;
+                    }
+                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
+                }
+                (None, None) => return Ok(None),
+            }
+        }
+    }
+
+    fn find_upper_bound_slot(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+    ) -> Result<Option<SlotBoundMatch<'_>>, StateError> {
+        let ov_map = &self.live_overlay[slot as usize];
+        if ov_map.is_empty() {
+            return Ok(self
+                .backend
+                .upper_bound(slot, target)?
+                .map(|(bk, bv)| SlotBoundMatch::Backend(bk, bv)));
+        }
+        let ov_live = ov_map
+            .range::<[u8], _>((Bound::Excluded(target), Bound::Unbounded))
+            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
+
+        let mut be_entry = self.backend.upper_bound(slot, target)?;
+        loop {
+            match (ov_live, be_entry) {
+                (Some((ok, ov)), Some((bk, bv))) => {
+                    if ok <= bk.as_slice() {
+                        return Ok(Some(SlotBoundMatch::Overlay(ok, ov)));
+                    }
+                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
+                        be_entry = self.backend.upper_bound(slot, &bk)?;
+                        continue;
+                    }
+                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
+                }
+                (Some((ok, ov)), None) => return Ok(Some(SlotBoundMatch::Overlay(ok, ov))),
+                (None, Some((bk, bv))) => {
+                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
+                        be_entry = self.backend.upper_bound(slot, &bk)?;
+                        continue;
+                    }
+                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
+                }
+                (None, None) => return Ok(None),
+            }
+        }
+    }
+
+    fn find_prev_before_slot(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+    ) -> Result<Option<SlotBoundMatch<'_>>, StateError> {
+        let ov_map = &self.live_overlay[slot as usize];
+        if ov_map.is_empty() {
+            return Ok(self
+                .backend
+                .prev_before(slot, target)?
+                .map(|(bk, bv)| SlotBoundMatch::Backend(bk, bv)));
+        }
+        let ov_live = ov_map
+            .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(target)))
+            .rev()
+            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
+
+        let mut be_entry = self.backend.prev_before(slot, target)?;
+        loop {
+            match (ov_live, be_entry) {
+                (Some((ok, ov)), Some((bk, bv))) => {
+                    if ok >= bk.as_slice() {
+                        return Ok(Some(SlotBoundMatch::Overlay(ok, ov)));
+                    }
+                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
+                        be_entry = self.backend.prev_before(slot, &bk)?;
+                        continue;
+                    }
+                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
+                }
+                (Some((ok, ov)), None) => return Ok(Some(SlotBoundMatch::Overlay(ok, ov))),
+                (None, Some((bk, bv))) => {
+                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
+                        be_entry = self.backend.prev_before(slot, &bk)?;
+                        continue;
+                    }
+                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
+                }
+                (None, None) => return Ok(None),
+            }
+        }
+    }
+
+    fn find_prev_le_slot(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+    ) -> Result<Option<SlotBoundMatch<'_>>, StateError> {
+        let ov_map = &self.live_overlay[slot as usize];
+        if ov_map.is_empty() {
+            return Ok(self
+                .backend
+                .prev_le(slot, target)?
+                .map(|(bk, bv)| SlotBoundMatch::Backend(bk, bv)));
+        }
+        let ov_live = ov_map
+            .range::<[u8], _>((Bound::Unbounded, Bound::Included(target)))
+            .rev()
+            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
+
+        if let Some((ok, ov)) = ov_live
+            && ok == target
+        {
+            return Ok(Some(SlotBoundMatch::Overlay(ok, ov)));
+        }
+
+        let mut be_entry = self.backend.prev_le(slot, target)?;
+        loop {
+            match (ov_live, be_entry) {
+                (Some((ok, ov)), Some((bk, bv))) => {
+                    if ok >= bk.as_slice() {
+                        return Ok(Some(SlotBoundMatch::Overlay(ok, ov)));
+                    }
+                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
+                        be_entry = self.backend.prev_before(slot, &bk)?;
+                        continue;
+                    }
+                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
+                }
+                (Some((ok, ov)), None) => return Ok(Some(SlotBoundMatch::Overlay(ok, ov))),
+                (None, Some((bk, bv))) => {
+                    if ov_map.get(bk.as_slice()).is_some_and(|e| e.value.is_none()) {
+                        be_entry = self.backend.prev_before(slot, &bk)?;
+                        continue;
+                    }
+                    return Ok(Some(SlotBoundMatch::Backend(bk, bv)));
+                }
+                (None, None) => return Ok(None),
+            }
+        }
+    }
+
+    /// First live `(key, value)` with `key >= target` across `(live_overlay ∪ backend)`,
+    /// borrowing slices directly into `f` without cloning overlay keys or values.
+    #[inline]
+    pub fn with_lower_bound_slot<R>(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
+    ) -> Result<Option<R>, StateError> {
+        match self.find_lower_bound_slot(slot, target)? {
+            Some(SlotBoundMatch::Overlay(k, v)) => Ok(Some(f(k, v)?)),
+            Some(SlotBoundMatch::Backend(k, v)) => Ok(Some(f(&k, &v)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// First live `(key, value)` with `key > target` across `(live_overlay ∪ backend)`,
+    /// borrowing slices directly into `f` without cloning overlay keys or values.
+    #[inline]
+    pub fn with_upper_bound_slot<R>(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
+    ) -> Result<Option<R>, StateError> {
+        match self.find_upper_bound_slot(slot, target)? {
+            Some(SlotBoundMatch::Overlay(k, v)) => Ok(Some(f(k, v)?)),
+            Some(SlotBoundMatch::Backend(k, v)) => Ok(Some(f(&k, &v)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Largest live `(key, value)` with `key < target` across `(live_overlay ∪ backend)`,
+    /// borrowing slices directly into `f` without cloning overlay keys or values.
+    #[inline]
+    pub fn with_prev_before_slot<R>(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
+    ) -> Result<Option<R>, StateError> {
+        match self.find_prev_before_slot(slot, target)? {
+            Some(SlotBoundMatch::Overlay(k, v)) => Ok(Some(f(k, v)?)),
+            Some(SlotBoundMatch::Backend(k, v)) => Ok(Some(f(&k, &v)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Largest live `(key, value)` with `key <= target` across `(live_overlay ∪ backend)`,
+    /// borrowing slices directly into `f` without cloning overlay keys or values.
+    #[inline]
+    pub fn with_prev_le_slot<R>(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
+    ) -> Result<Option<R>, StateError> {
+        match self.find_prev_le_slot(slot, target)? {
+            Some(SlotBoundMatch::Overlay(k, v)) => Ok(Some(f(k, v)?)),
+            Some(SlotBoundMatch::Backend(k, v)) => Ok(Some(f(&k, &v)?)),
+            None => Ok(None),
         }
     }
 
@@ -1174,35 +1680,10 @@ impl<B: FinalizedBackend> ChainState<B> {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
-        let ov_map = &self.live_overlay[slot as usize];
-        let ov_live = ov_map
-            .range::<[u8], _>((Bound::Included(target), Bound::Unbounded))
-            .find_map(|(k, e)| e.value.as_ref().map(|v| (k.clone(), v.clone())));
-
-        let mut be_entry = self.backend.lower_bound(slot, target)?;
-        loop {
-            match (&ov_live, be_entry) {
-                (Some((ok, ov)), Some((bk, bv))) => {
-                    if ok.as_slice() <= bk.as_slice() {
-                        return Ok(Some((ok.clone(), ov.clone())));
-                    }
-                    if ov_map.get(&bk).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.upper_bound(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some((bk, bv)));
-                }
-                (Some(ov), None) => return Ok(Some(ov.clone())),
-                (None, Some((bk, bv))) => {
-                    if ov_map.get(&bk).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.upper_bound(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some((bk, bv)));
-                }
-                (None, None) => return Ok(None),
-            }
-        }
+        Ok(self.find_lower_bound_slot(slot, target)?.map(|m| match m {
+            SlotBoundMatch::Overlay(k, v) => (k.to_vec(), v.to_vec()),
+            SlotBoundMatch::Backend(k, v) => (k, v),
+        }))
     }
 
     /// First live `(key, value)` with `key > target` across `(live_overlay ∪ backend)`.
@@ -1211,35 +1692,10 @@ impl<B: FinalizedBackend> ChainState<B> {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
-        let ov_map = &self.live_overlay[slot as usize];
-        let ov_live = ov_map
-            .range::<[u8], _>((Bound::Excluded(target), Bound::Unbounded))
-            .find_map(|(k, e)| e.value.as_ref().map(|v| (k.clone(), v.clone())));
-
-        let mut be_entry = self.backend.upper_bound(slot, target)?;
-        loop {
-            match (&ov_live, be_entry) {
-                (Some((ok, ov)), Some((bk, bv))) => {
-                    if ok.as_slice() <= bk.as_slice() {
-                        return Ok(Some((ok.clone(), ov.clone())));
-                    }
-                    if ov_map.get(&bk).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.upper_bound(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some((bk, bv)));
-                }
-                (Some(ov), None) => return Ok(Some(ov.clone())),
-                (None, Some((bk, bv))) => {
-                    if ov_map.get(&bk).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.upper_bound(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some((bk, bv)));
-                }
-                (None, None) => return Ok(None),
-            }
-        }
+        Ok(self.find_upper_bound_slot(slot, target)?.map(|m| match m {
+            SlotBoundMatch::Overlay(k, v) => (k.to_vec(), v.to_vec()),
+            SlotBoundMatch::Backend(k, v) => (k, v),
+        }))
     }
 
     /// Largest live `(key, value)` with `key < target` across `(live_overlay ∪ backend)`.
@@ -1248,36 +1704,10 @@ impl<B: FinalizedBackend> ChainState<B> {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
-        let ov_map = &self.live_overlay[slot as usize];
-        let ov_live = ov_map
-            .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(target)))
-            .rev()
-            .find_map(|(k, e)| e.value.as_ref().map(|v| (k.clone(), v.clone())));
-
-        let mut be_entry = self.backend.prev_before(slot, target)?;
-        loop {
-            match (&ov_live, be_entry) {
-                (Some((ok, ov)), Some((bk, bv))) => {
-                    if ok.as_slice() >= bk.as_slice() {
-                        return Ok(Some((ok.clone(), ov.clone())));
-                    }
-                    if ov_map.get(&bk).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.prev_before(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some((bk, bv)));
-                }
-                (Some(ov), None) => return Ok(Some(ov.clone())),
-                (None, Some((bk, bv))) => {
-                    if ov_map.get(&bk).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.prev_before(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some((bk, bv)));
-                }
-                (None, None) => return Ok(None),
-            }
-        }
+        Ok(self.find_prev_before_slot(slot, target)?.map(|m| match m {
+            SlotBoundMatch::Overlay(k, v) => (k.to_vec(), v.to_vec()),
+            SlotBoundMatch::Backend(k, v) => (k, v),
+        }))
     }
 
     /// Largest live `(key, value)` with `key <= target` across `(live_overlay ∪ backend)`.
@@ -1286,36 +1716,10 @@ impl<B: FinalizedBackend> ChainState<B> {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
-        let ov_map = &self.live_overlay[slot as usize];
-        let ov_live = ov_map
-            .range::<[u8], _>((Bound::Unbounded, Bound::Included(target)))
-            .rev()
-            .find_map(|(k, e)| e.value.as_ref().map(|v| (k.clone(), v.clone())));
-
-        let mut be_entry = self.backend.prev_le(slot, target)?;
-        loop {
-            match (&ov_live, be_entry) {
-                (Some((ok, ov)), Some((bk, bv))) => {
-                    if ok.as_slice() >= bk.as_slice() {
-                        return Ok(Some((ok.clone(), ov.clone())));
-                    }
-                    if ov_map.get(&bk).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.prev_before(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some((bk, bv)));
-                }
-                (Some(ov), None) => return Ok(Some(ov.clone())),
-                (None, Some((bk, bv))) => {
-                    if ov_map.get(&bk).is_some_and(|e| e.value.is_none()) {
-                        be_entry = self.backend.prev_before(slot, &bk)?;
-                        continue;
-                    }
-                    return Ok(Some((bk, bv)));
-                }
-                (None, None) => return Ok(None),
-            }
-        }
+        Ok(self.find_prev_le_slot(slot, target)?.map(|m| match m {
+            SlotBoundMatch::Overlay(k, v) => (k.to_vec(), v.to_vec()),
+            SlotBoundMatch::Backend(k, v) => (k, v),
+        }))
     }
 
     /// Streams every live `(key, value)` pair in `slot` in ascending key order across
@@ -1377,10 +1781,25 @@ impl<B: FinalizedBackend> ChainState<B> {
     // Typed 25-Table API (controller, auth, resource, & block_state tables)
     // ========================================================================
 
+    #[inline]
+    fn decode_slot<T>(
+        &self,
+        slot: StorageSlot,
+        key: &[u8],
+        decode: fn(&mut BinReader<'_>) -> Result<T, hyperion_snapshot::SnapshotError>,
+    ) -> Result<Option<T>, StateError> {
+        self.with_slot_bytes(slot, key, |buf| {
+            let mut reader = BinReader::new(buf);
+            decode(&mut reader)
+                .map_err(|e| StateError::InvalidOperation(format!("decode state row: {e}")))
+        })
+    }
+
     /// Reads `account_object` by account `name`.
     pub fn get_account(&self, name: u64) -> Result<Option<AccountRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::Account, &encode_u64_key(name))?,
+        self.decode_slot(
+            StorageSlot::Account,
+            &encode_u64_key(name),
             AccountRow::decode,
         )
     }
@@ -1389,9 +1808,9 @@ impl<B: FinalizedBackend> ChainState<B> {
     pub fn put_account(&mut self, row: &AccountRow) -> Result<(), StateError> {
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::Account,
-            encode_u64_key(row.name).to_vec(),
+            &encode_u64_key(row.name),
             w.into_bytes(),
         )
     }
@@ -1401,8 +1820,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         &self,
         name: u64,
     ) -> Result<Option<AccountMetadataRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::AccountMetadata, &encode_u64_key(name))?,
+        self.decode_slot(
+            StorageSlot::AccountMetadata,
+            &encode_u64_key(name),
             AccountMetadataRow::decode,
         )
     }
@@ -1411,9 +1831,9 @@ impl<B: FinalizedBackend> ChainState<B> {
     pub fn put_account_metadata(&mut self, row: &AccountMetadataRow) -> Result<(), StateError> {
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::AccountMetadata,
-            encode_u64_key(row.name).to_vec(),
+            &encode_u64_key(row.name),
             w.into_bytes(),
         )
     }
@@ -1447,8 +1867,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         &self,
         name: u64,
     ) -> Result<Option<AccountRamCorrectionRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::AccountRamCorrection, &encode_u64_key(name))?,
+        self.decode_slot(
+            StorageSlot::AccountRamCorrection,
+            &encode_u64_key(name),
             AccountRamCorrectionRow::decode,
         )
     }
@@ -1460,17 +1881,18 @@ impl<B: FinalizedBackend> ChainState<B> {
     ) -> Result<(), StateError> {
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::AccountRamCorrection,
-            encode_u64_key(row.name).to_vec(),
+            &encode_u64_key(row.name),
             w.into_bytes(),
         )
     }
 
     /// Reads the singleton `global_property_object`.
     pub fn get_global_property(&self) -> Result<Option<GlobalPropertyRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::GlobalProperty, &SINGLETON_KEY)?,
+        self.decode_slot(
+            StorageSlot::GlobalProperty,
+            &SINGLETON_KEY,
             GlobalPropertyRow::decode,
         )
     }
@@ -1479,17 +1901,14 @@ impl<B: FinalizedBackend> ChainState<B> {
     pub fn put_global_property(&mut self, row: &GlobalPropertyRow) -> Result<(), StateError> {
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
-            StorageSlot::GlobalProperty,
-            SINGLETON_KEY.to_vec(),
-            w.into_bytes(),
-        )
+        self.put_slot_slice(StorageSlot::GlobalProperty, &SINGLETON_KEY, w.into_bytes())
     }
 
     /// Reads the singleton `protocol_state_object`.
     pub fn get_protocol_state(&self) -> Result<Option<ProtocolStateRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::ProtocolState, &SINGLETON_KEY)?,
+        self.decode_slot(
+            StorageSlot::ProtocolState,
+            &SINGLETON_KEY,
             ProtocolStateRow::decode,
         )
     }
@@ -1498,11 +1917,7 @@ impl<B: FinalizedBackend> ChainState<B> {
     pub fn put_protocol_state(&mut self, row: &ProtocolStateRow) -> Result<(), StateError> {
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
-            StorageSlot::ProtocolState,
-            SINGLETON_KEY.to_vec(),
-            w.into_bytes(),
-        )
+        self.put_slot_slice(StorageSlot::ProtocolState, &SINGLETON_KEY, w.into_bytes())
     }
 
     /// Checks whether a protocol feature digest is currently activated in `protocol_state_object`.
@@ -1518,8 +1933,9 @@ impl<B: FinalizedBackend> ChainState<B> {
     pub fn get_dynamic_global_property(
         &self,
     ) -> Result<Option<DynamicGlobalPropertyRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::DynamicGlobalProperty, &SINGLETON_KEY)?,
+        self.decode_slot(
+            StorageSlot::DynamicGlobalProperty,
+            &SINGLETON_KEY,
             DynamicGlobalPropertyRow::decode,
         )
     }
@@ -1531,9 +1947,9 @@ impl<B: FinalizedBackend> ChainState<B> {
     ) -> Result<(), StateError> {
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::DynamicGlobalProperty,
-            SINGLETON_KEY.to_vec(),
+            &SINGLETON_KEY,
             w.into_bytes(),
         )
     }
@@ -1548,8 +1964,9 @@ impl<B: FinalizedBackend> ChainState<B> {
 
     /// Reads `block_summary_object` for `slot = block_num & 0xffff`.
     pub fn get_block_summary(&self, slot: u16) -> Result<Option<BlockSummaryRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::BlockSummary, &encode_block_summary_key(slot))?,
+        self.decode_slot(
+            StorageSlot::BlockSummary,
+            &encode_block_summary_key(slot),
             BlockSummaryRow::decode,
         )
     }
@@ -1562,9 +1979,9 @@ impl<B: FinalizedBackend> ChainState<B> {
     ) -> Result<(), StateError> {
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::BlockSummary,
-            encode_block_summary_key(slot).to_vec(),
+            &encode_block_summary_key(slot),
             w.into_bytes(),
         )
     }
@@ -1580,10 +1997,7 @@ impl<B: FinalizedBackend> ChainState<B> {
 
     /// Reads `transaction_object` (dedup table) by `trx_id`.
     pub fn get_transaction(&self, trx_id: &[u8; 32]) -> Result<Option<TransactionRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::Transaction, trx_id)?,
-            TransactionRow::decode,
-        )
+        self.decode_slot(StorageSlot::Transaction, trx_id, TransactionRow::decode)
     }
 
     /// Inserts a `transaction_object` and maintains `TransactionByExpiration`.
@@ -1596,14 +2010,10 @@ impl<B: FinalizedBackend> ChainState<B> {
         }
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
-            StorageSlot::Transaction,
-            row.trx_id.to_vec(),
-            w.into_bytes(),
-        )?;
-        self.put_slot(
+        self.put_slot_slice(StorageSlot::Transaction, &row.trx_id, w.into_bytes())?;
+        self.put_slot_slice(
             StorageSlot::TransactionByExpiration,
-            encode_tx_expiration_key(row.expiration, &row.trx_id).to_vec(),
+            &encode_tx_expiration_key(row.expiration, &row.trx_id),
             Vec::new(),
         )
     }
@@ -1653,8 +2063,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         &self,
         trx_id: &[u8; 32],
     ) -> Result<Option<GeneratedTransactionRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::GeneratedTransaction, trx_id)?,
+        self.decode_slot(
+            StorageSlot::GeneratedTransaction,
+            trx_id,
             GeneratedTransactionRow::decode,
         )
     }
@@ -1665,16 +2076,21 @@ impl<B: FinalizedBackend> ChainState<B> {
         sender: u64,
         sender_id: u128,
     ) -> Result<Option<GeneratedTransactionRow>, StateError> {
-        let Some(trx_id_bytes) = self.get_slot(
+        let Some(trx_id) = self.with_slot_bytes(
             StorageSlot::GeneratedTransactionBySenderId,
             &encode_gen_tx_sender_key(sender, sender_id),
+            |bytes| {
+                let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                    StateError::InvalidOperation(
+                        "corrupt GeneratedTransactionBySenderId value".to_owned(),
+                    )
+                })?;
+                Ok(arr)
+            },
         )?
         else {
             return Ok(None);
         };
-        let trx_id: [u8; 32] = trx_id_bytes.try_into().map_err(|_| {
-            StateError::InvalidOperation("corrupt GeneratedTransactionBySenderId value".to_owned())
-        })?;
         self.get_generated_transaction(&trx_id)
     }
 
@@ -1691,14 +2107,14 @@ impl<B: FinalizedBackend> ChainState<B> {
         }
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::GeneratedTransaction,
-            row.trx_id.to_vec(),
+            &row.trx_id,
             w.into_bytes(),
         )?;
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::GeneratedTransactionBySenderId,
-            encode_gen_tx_sender_key(row.sender, row.sender_id).to_vec(),
+            &encode_gen_tx_sender_key(row.sender, row.sender_id),
             row.trx_id.to_vec(),
         )
     }
@@ -1722,11 +2138,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         vm_type: u8,
         vm_version: u8,
     ) -> Result<Option<CodeRow>, StateError> {
-        decode_opt(
-            self.get_slot(
-                StorageSlot::Code,
-                &encode_code_key(code_hash, vm_type, vm_version),
-            )?,
+        self.decode_slot(
+            StorageSlot::Code,
+            &encode_code_key(code_hash, vm_type, vm_version),
             CodeRow::decode,
         )
     }
@@ -1735,9 +2149,9 @@ impl<B: FinalizedBackend> ChainState<B> {
     pub fn put_code(&mut self, row: &CodeRow) -> Result<(), StateError> {
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::Code,
-            encode_code_key(&row.code_hash, row.vm_type, row.vm_version).to_vec(),
+            &encode_code_key(&row.code_hash, row.vm_type, row.vm_version),
             w.into_bytes(),
         )
     }
@@ -1759,7 +2173,7 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// (supports core `K1`/`R1`/`WebAuthn` as well as Alcor fork `EM`/`ED` keys).
     pub fn has_permission(&self, owner: u64, name: u64) -> Result<bool, StateError> {
         let key = encode_permission_key(owner, name);
-        Ok(self.get_slot(StorageSlot::Permission, &key)?.is_some())
+        self.slot_exists(StorageSlot::Permission, &key)
     }
 
     /// Reads raw `fc::raw` `permission_object` bytes for `(owner, name)` with `last_used`
@@ -1797,7 +2211,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         }
         raw[32..40].copy_from_slice(&last_used.to_le_bytes());
         let key = encode_permission_key(owner, name);
-        self.put_slot(StorageSlot::Permission, key.to_vec(), raw)?;
+        self.put_slot_slice(StorageSlot::Permission, &key, raw)?;
         self.put_permission_usage(owner, name, last_used)
     }
 
@@ -1809,10 +2223,8 @@ impl<B: FinalizedBackend> ChainState<B> {
         name: u64,
     ) -> Result<Option<PermissionRow>, StateError> {
         let key = encode_permission_key(owner, name);
-        let Some(mut perm) = decode_opt(
-            self.get_slot(StorageSlot::Permission, &key)?,
-            PermissionRow::decode,
-        )?
+        let Some(mut perm) =
+            self.decode_slot(StorageSlot::Permission, &key, PermissionRow::decode)?
         else {
             return Ok(None);
         };
@@ -1827,7 +2239,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         let key = encode_permission_key(row.owner, row.name);
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(StorageSlot::Permission, key.to_vec(), w.into_bytes())?;
+        self.put_slot_slice(StorageSlot::Permission, &key, w.into_bytes())?;
         self.put_permission_usage(row.owner, row.name, row.last_used)
     }
 
@@ -1844,19 +2256,18 @@ impl<B: FinalizedBackend> ChainState<B> {
         owner: u64,
         name: u64,
     ) -> Result<Option<PermissionUsageRow>, StateError> {
-        let Some(bytes) = self.get_slot(
+        self.with_slot_bytes(
             StorageSlot::PermissionUsage,
             &encode_permission_key(owner, name),
-        )?
-        else {
-            return Ok(None);
-        };
-        let arr: [u8; 8] = bytes.try_into().map_err(|_| {
-            StateError::InvalidOperation("corrupt permission_usage_object bytes".to_owned())
-        })?;
-        Ok(Some(PermissionUsageRow {
-            last_used: i64::from_le_bytes(arr),
-        }))
+            |bytes| {
+                let arr: [u8; 8] = bytes.try_into().map_err(|_| {
+                    StateError::InvalidOperation("corrupt permission_usage_object bytes".to_owned())
+                })?;
+                Ok(PermissionUsageRow {
+                    last_used: i64::from_le_bytes(arr),
+                })
+            },
+        )
     }
 
     /// Updates `permission_usage_object::last_used` for `(owner, name)`.
@@ -1866,9 +2277,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         name: u64,
         last_used: i64,
     ) -> Result<(), StateError> {
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::PermissionUsage,
-            encode_permission_key(owner, name).to_vec(),
+            &encode_permission_key(owner, name),
             last_used.to_le_bytes().to_vec(),
         )
     }
@@ -1880,11 +2291,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         code: u64,
         message_type: u64,
     ) -> Result<Option<PermissionLinkRow>, StateError> {
-        decode_opt(
-            self.get_slot(
-                StorageSlot::PermissionLink,
-                &encode_permission_link_key(account, code, message_type),
-            )?,
+        self.decode_slot(
+            StorageSlot::PermissionLink,
+            &encode_permission_link_key(account, code, message_type),
             PermissionLinkRow::decode,
         )
     }
@@ -1893,9 +2302,9 @@ impl<B: FinalizedBackend> ChainState<B> {
     pub fn put_permission_link(&mut self, row: &PermissionLinkRow) -> Result<(), StateError> {
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::PermissionLink,
-            encode_permission_link_key(row.account, row.code, row.message_type).to_vec(),
+            &encode_permission_link_key(row.account, row.code, row.message_type),
             w.into_bytes(),
         )
     }
@@ -1915,8 +2324,9 @@ impl<B: FinalizedBackend> ChainState<B> {
 
     /// Reads `resource_limits_object` by `owner`.
     pub fn get_resource_limits(&self, owner: u64) -> Result<Option<ResourceLimitsRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::ResourceLimits, &encode_u64_key(owner))?,
+        self.decode_slot(
+            StorageSlot::ResourceLimits,
+            &encode_u64_key(owner),
             ResourceLimitsRow::decode,
         )
     }
@@ -1925,29 +2335,31 @@ impl<B: FinalizedBackend> ChainState<B> {
     pub fn put_resource_limits(&mut self, row: &ResourceLimitsRow) -> Result<(), StateError> {
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::ResourceLimits,
-            encode_u64_key(row.owner).to_vec(),
+            &encode_u64_key(row.owner),
             w.into_bytes(),
         )
     }
 
     /// Reads `resource_usage_object` by `owner`.
+    #[inline]
     pub fn get_resource_usage(&self, owner: u64) -> Result<Option<ResourceUsageRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::ResourceUsage, &encode_u64_key(owner))?,
-            ResourceUsageRow::decode,
+        self.with_slot_bytes(
+            StorageSlot::ResourceUsage,
+            &encode_u64_key(owner),
+            decode_resource_usage_row,
         )
     }
 
     /// Upserts a `resource_usage_object`.
+    #[inline]
     pub fn put_resource_usage(&mut self, row: &ResourceUsageRow) -> Result<(), StateError> {
-        let mut w = BinWriter::new();
-        row.encode(&mut w);
-        self.put_slot(
+        let encoded = encode_resource_usage_row(row);
+        self.put_slot_bytes(
             StorageSlot::ResourceUsage,
-            encode_u64_key(row.owner).to_vec(),
-            w.into_bytes(),
+            &encode_u64_key(row.owner),
+            &encoded,
         )
     }
 
@@ -1972,8 +2384,9 @@ impl<B: FinalizedBackend> ChainState<B> {
 
     /// Reads the singleton `resource_limits_state_object`.
     pub fn get_resource_limits_state(&self) -> Result<Option<ResourceLimitsStateRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::ResourceLimitsState, &SINGLETON_KEY)?,
+        self.decode_slot(
+            StorageSlot::ResourceLimitsState,
+            &SINGLETON_KEY,
             ResourceLimitsStateRow::decode,
         )
     }
@@ -1985,9 +2398,9 @@ impl<B: FinalizedBackend> ChainState<B> {
     ) -> Result<(), StateError> {
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::ResourceLimitsState,
-            SINGLETON_KEY.to_vec(),
+            &SINGLETON_KEY,
             w.into_bytes(),
         )
     }
@@ -1996,8 +2409,9 @@ impl<B: FinalizedBackend> ChainState<B> {
     pub fn get_resource_limits_config(
         &self,
     ) -> Result<Option<ResourceLimitsConfigRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::ResourceLimitsConfig, &SINGLETON_KEY)?,
+        self.decode_slot(
+            StorageSlot::ResourceLimitsConfig,
+            &SINGLETON_KEY,
             ResourceLimitsConfigRow::decode,
         )
     }
@@ -2009,9 +2423,9 @@ impl<B: FinalizedBackend> ChainState<B> {
     ) -> Result<(), StateError> {
         let mut w = BinWriter::new();
         row.encode(&mut w);
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::ResourceLimitsConfig,
-            SINGLETON_KEY.to_vec(),
+            &SINGLETON_KEY,
             w.into_bytes(),
         )
     }
@@ -2023,13 +2437,14 @@ impl<B: FinalizedBackend> ChainState<B> {
 
     /// Writes local non-consensus `database_header_object` bytes.
     pub fn put_database_header(&mut self, bytes: Vec<u8>) -> Result<(), StateError> {
-        self.put_slot(StorageSlot::DatabaseHeader, SINGLETON_KEY.to_vec(), bytes)
+        self.put_slot_slice(StorageSlot::DatabaseHeader, &SINGLETON_KEY, bytes)
     }
 
     /// Reads non-chainbase v8 `eosio::chain::block_state` (`BlockStateDataV8`).
     pub fn get_block_state(&self) -> Result<Option<BlockStateDataV8>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::BlockState, &SINGLETON_KEY)?,
+        self.decode_slot(
+            StorageSlot::BlockState,
+            &SINGLETON_KEY,
             BlockStateDataV8::decode,
         )
     }
@@ -2063,7 +2478,7 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// active block/undo session so reversible rollbacks revert it and `commit_irreversible`
     /// flushes it atomically in the exact same backend transaction as all finalized tables.
     pub fn put_block_state_raw_staged(&mut self, bytes: Vec<u8>) -> Result<(), StateError> {
-        self.put_slot(StorageSlot::BlockState, SINGLETON_KEY.to_vec(), bytes)
+        self.put_slot_slice(StorageSlot::BlockState, &SINGLETON_KEY, bytes)
     }
 
     /// Stages an atomic [`FinalizedCheckpoint`] marker inside the active block/undo session so
@@ -2073,9 +2488,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         &mut self,
         checkpoint: FinalizedCheckpoint,
     ) -> Result<(), StateError> {
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::SnapshotMeta,
-            META_CHECKPOINT_KEY.to_vec(),
+            META_CHECKPOINT_KEY,
             checkpoint.encode().to_vec(),
         )
     }
@@ -2096,23 +2511,17 @@ impl<B: FinalizedBackend> ChainState<B> {
 
     /// Reads the current merged (`live_overlay ∪ backend`) [`FinalizedCheckpoint`].
     pub fn get_checkpoint(&self) -> Result<Option<FinalizedCheckpoint>, StateError> {
-        let Some(raw) = self.get_slot(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)? else {
-            return Ok(None);
-        };
-        FinalizedCheckpoint::decode(&raw)
-            .map(Some)
-            .ok_or_else(|| StateError::Snapshot("corrupt checkpoint metadata".to_owned()))
+        self.with_slot_bytes(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY, |raw| {
+            FinalizedCheckpoint::decode(raw)
+                .ok_or_else(|| StateError::Snapshot("corrupt checkpoint metadata".to_owned()))
+        })
     }
 
     /// Writes non-chainbase v8 `eosio::chain::block_state` (`BlockStateDataV8`).
     pub fn put_block_state(&mut self, state: &BlockStateDataV8) -> Result<(), StateError> {
         let mut w = BinWriter::new();
         state.encode(&mut w);
-        self.put_slot(
-            StorageSlot::BlockState,
-            SINGLETON_KEY.to_vec(),
-            w.into_bytes(),
-        )
+        self.put_slot_slice(StorageSlot::BlockState, &SINGLETON_KEY, w.into_bytes())
     }
 
     // ========================================================================
@@ -2120,69 +2529,116 @@ impl<B: FinalizedBackend> ChainState<B> {
     // ========================================================================
 
     /// Reads `table_id_object` by `(code, scope, table)`.
+    #[inline]
     pub fn get_table_id(
         &self,
         code: u64,
         scope: u64,
         table: u64,
     ) -> Result<Option<TableIdRow>, StateError> {
-        decode_opt(
-            self.get_slot(StorageSlot::TableId, &encode_table_key(code, scope, table))?,
-            TableIdRow::decode,
+        self.with_slot_bytes(
+            StorageSlot::TableId,
+            &encode_table_key(code, scope, table),
+            decode_table_id_row,
         )
+    }
+
+    /// Returns `true` iff `table_id_object` exists for `(code, scope, table)` without
+    /// cloning or decoding its row payload when satisfied from `live_overlay`.
+    #[inline]
+    pub fn table_id_exists(&self, code: u64, scope: u64, table: u64) -> Result<bool, StateError> {
+        self.slot_exists(StorageSlot::TableId, &encode_table_key(code, scope, table))
     }
 
     /// Upserts a `table_id_object`.
+    #[inline]
     pub fn put_table_id(&mut self, row: &TableIdRow) -> Result<(), StateError> {
-        let mut w = BinWriter::new();
-        row.encode(&mut w);
-        self.put_slot(
+        let encoded = encode_table_id_row(row);
+        self.put_slot_bytes(
             StorageSlot::TableId,
-            encode_table_key(row.code, row.scope, row.table).to_vec(),
-            w.into_bytes(),
+            &encode_table_key(row.code, row.scope, row.table),
+            &encoded,
         )
     }
 
-    fn find_or_create_table_id(
+    fn increment_table_count(
         &mut self,
         code: u64,
         scope: u64,
         table: u64,
         payer: u64,
     ) -> Result<(TableIdRow, bool), StateError> {
-        if let Some(existing) = self.get_table_id(code, scope, table)? {
-            return Ok((existing, false));
-        }
-        let created = TableIdRow {
-            code,
-            scope,
-            table,
-            payer,
-            count: 0,
+        let key = encode_table_key(code, scope, table);
+        let (tab, created) = if let Some(mut existing) =
+            self.with_slot_bytes(StorageSlot::TableId, &key, decode_table_id_row)?
+        {
+            existing.count = existing.count.checked_add(1).ok_or_else(|| {
+                StateError::InvalidOperation("table_id_object.count overflow".to_owned())
+            })?;
+            (existing, false)
+        } else {
+            (
+                TableIdRow {
+                    code,
+                    scope,
+                    table,
+                    payer,
+                    count: 1,
+                },
+                true,
+            )
         };
-        self.put_table_id(&created)?;
-        Ok((created, true))
+        let encoded = encode_table_id_row(&tab);
+        self.put_slot_bytes(StorageSlot::TableId, &key, &encoded)?;
+        Ok((tab, created))
     }
 
-    fn decrement_table_count(
+    fn decrement_table_count_row(
         &mut self,
         code: u64,
         scope: u64,
         table: u64,
-    ) -> Result<Option<u64>, StateError> {
+    ) -> Result<(Option<TableIdRow>, Option<u64>), StateError> {
+        let key = encode_table_key(code, scope, table);
         let mut tab = self
-            .get_table_id(code, scope, table)?
+            .with_slot_bytes(StorageSlot::TableId, &key, decode_table_id_row)?
             .ok_or(StateError::NotFound {
                 table: ChainbaseTable::TableId,
             })?;
         tab.count = tab.count.saturating_sub(1);
         if tab.count == 0 {
-            self.delete_slot(StorageSlot::TableId, &encode_table_key(code, scope, table))?;
-            Ok(Some(tab.payer))
+            self.delete_slot_known_present(StorageSlot::TableId, &key);
+            Ok((None, Some(tab.payer)))
         } else {
-            self.put_table_id(&tab)?;
-            Ok(None)
+            let encoded = encode_table_id_row(&tab);
+            self.put_slot_bytes(StorageSlot::TableId, &key, &encoded)?;
+            Ok((Some(tab), None))
         }
+    }
+
+    /// Zero-allocation fast-path variant of [`Self::kv_store`], returning stack-allocated
+    /// RAM deltas and the updated [`TableIdRow`] (for inline per-action table caching).
+    pub fn kv_store_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        payer: u64,
+        primary_key: u64,
+        value: &[u8],
+    ) -> Result<(StackRamDeltas, TableIdRow), StateError> {
+        if payer == 0 {
+            return Err(StateError::InvalidPayer);
+        }
+        let key = encode_primary_row_key(code, scope, table, primary_key);
+        if self.slot_exists(StorageSlot::KeyValue, &key)? {
+            return Err(StateError::DuplicateKey {
+                table: ChainbaseTable::KeyValue,
+            });
+        }
+        let (tab, created) = self.increment_table_count(code, scope, table, payer)?;
+        self.put_slot_slice(StorageSlot::KeyValue, &key, encode_kv_value(payer, value))?;
+        Ok((stack_kv_store_deltas(payer, value.len(), created), tab))
     }
 
     /// Stores a new primary contract row (`key_value_object`), auto-creating `table_id_object`,
@@ -2196,26 +2652,35 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
         value: &[u8],
     ) -> Result<RamDeltaList, StateError> {
-        if payer == 0 {
-            return Err(StateError::InvalidPayer);
-        }
+        let (deltas, _) = self.kv_store_fast(code, scope, table, payer, primary_key, value)?;
+        Ok(deltas.to_delta_list())
+    }
+
+    /// Zero-allocation fast-path variant of [`Self::kv_update`], avoiding cloning the prior
+    /// row bytes when satisfied from `live_overlay` and returning stack-allocated RAM deltas.
+    pub fn kv_update_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+        new_payer: u64,
+        value: &[u8],
+    ) -> Result<StackRamDeltas, StateError> {
         let key = encode_primary_row_key(code, scope, table, primary_key);
-        if self.get_slot(StorageSlot::KeyValue, &key)?.is_some() {
-            return Err(StateError::DuplicateKey {
+        let (old_payer, old_val_len) = self
+            .with_slot_bytes(StorageSlot::KeyValue, &key, decode_kv_payer_and_len)?
+            .ok_or(StateError::NotFound {
                 table: ChainbaseTable::KeyValue,
-            });
-        }
-        let (mut tab, created) = self.find_or_create_table_id(code, scope, table, payer)?;
-        tab.count = tab.count.checked_add(1).ok_or_else(|| {
-            StateError::InvalidOperation("table_id_object.count overflow".to_owned())
-        })?;
-        self.put_table_id(&tab)?;
-        self.put_slot(
+            })?;
+        let effective_payer = if new_payer == 0 { old_payer } else { new_payer };
+        let deltas = stack_kv_update_deltas(old_payer, old_val_len, effective_payer, value.len());
+        self.put_slot_slice(
             StorageSlot::KeyValue,
-            key.to_vec(),
-            encode_kv_value(payer, value),
+            &key,
+            encode_kv_value(effective_payer, value),
         )?;
-        Ok(kv_store_deltas(payer, value.len(), created))
+        Ok(deltas)
     }
 
     /// Updates an existing primary contract row (`key_value_object`), returning exact Spring
@@ -2229,21 +2694,34 @@ impl<B: FinalizedBackend> ChainState<B> {
         new_payer: u64,
         value: &[u8],
     ) -> Result<RamDeltaList, StateError> {
+        Ok(self
+            .kv_update_fast(code, scope, table, primary_key, new_payer, value)?
+            .to_delta_list())
+    }
+
+    /// Zero-allocation fast-path variant of [`Self::kv_remove`], returning stack-allocated
+    /// RAM deltas and the remaining [`TableIdRow`] (`None` when `count` dropped to `0` and
+    /// `table_id_object` was deleted).
+    pub fn kv_remove_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+    ) -> Result<(StackRamDeltas, Option<TableIdRow>), StateError> {
         let key = encode_primary_row_key(code, scope, table, primary_key);
-        let existing = self
-            .get_slot(StorageSlot::KeyValue, &key)?
+        let (old_payer, old_val_len) = self
+            .with_slot_bytes(StorageSlot::KeyValue, &key, decode_kv_payer_and_len)?
             .ok_or(StateError::NotFound {
                 table: ChainbaseTable::KeyValue,
             })?;
-        let (old_payer, old_val) = decode_kv_value(&existing)?;
-        let effective_payer = if new_payer == 0 { old_payer } else { new_payer };
-        let deltas = kv_update_deltas(old_payer, old_val.len(), effective_payer, value.len());
-        self.put_slot(
-            StorageSlot::KeyValue,
-            key.to_vec(),
-            encode_kv_value(effective_payer, value),
-        )?;
-        Ok(deltas)
+        self.delete_slot_known_present(StorageSlot::KeyValue, &key);
+        let (remaining_tab, removed_table_payer) =
+            self.decrement_table_count_row(code, scope, table)?;
+        Ok((
+            stack_kv_remove_deltas(old_payer, old_val_len, removed_table_payer),
+            remaining_tab,
+        ))
     }
 
     /// Removes an existing primary contract row (`key_value_object`), decrementing `table.count`
@@ -2255,20 +2733,97 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
         primary_key: u64,
     ) -> Result<RamDeltaList, StateError> {
+        let (deltas, _) = self.kv_remove_fast(code, scope, table, primary_key)?;
+        Ok(deltas.to_delta_list())
+    }
+
+    /// Returns `true` iff `(code, scope, table, primary_key)` exists in `key_value_object`
+    /// without cloning payload bytes from `live_overlay`.
+    #[inline]
+    pub fn kv_exists(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+    ) -> Result<bool, StateError> {
         let key = encode_primary_row_key(code, scope, table, primary_key);
-        let existing = self
-            .get_slot(StorageSlot::KeyValue, &key)?
-            .ok_or(StateError::NotFound {
-                table: ChainbaseTable::KeyValue,
-            })?;
-        let (old_payer, old_val) = decode_kv_value(&existing)?;
-        self.delete_slot(StorageSlot::KeyValue, &key)?;
-        let removed_table_payer = self.decrement_table_count(code, scope, table)?;
-        Ok(kv_remove_deltas(
-            old_payer,
-            old_val.len(),
-            removed_table_payer,
-        ))
+        self.slot_exists(StorageSlot::KeyValue, &key)
+    }
+
+    /// Probes `(code, scope, table, primary_key)` in `key_value_object` without cloning
+    /// `live_overlay` bytes, returning finalized backend raw bytes (`[payer: 8B LE][payload...]`)
+    /// when loaded from `backend` so an immediately following `db_get_i64` avoids a duplicate
+    /// backend B+tree lookup.
+    #[inline]
+    pub fn kv_probe_raw(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+    ) -> Result<KvProbeResult, StateError> {
+        let key = encode_primary_row_key(code, scope, table, primary_key);
+        let ov_map = &self.live_overlay[StorageSlot::KeyValue as usize];
+        if !ov_map.is_empty()
+            && let Some(entry) = ov_map.get(key.as_slice())
+        {
+            return match entry.value.as_deref() {
+                Some(raw) => {
+                    if raw.len() < 8 {
+                        return Err(StateError::InvalidOperation(
+                            "corrupt key_value_object payload (< 8 bytes)".to_owned(),
+                        ));
+                    }
+                    Ok(KvProbeResult::OverlayPresent)
+                }
+                None => Ok(KvProbeResult::Missing),
+            };
+        }
+        match self.backend.get(StorageSlot::KeyValue, &key)? {
+            Some(raw) => {
+                if raw.len() < 8 {
+                    return Err(StateError::InvalidOperation(
+                        "corrupt key_value_object payload (< 8 bytes)".to_owned(),
+                    ));
+                }
+                Ok(KvProbeResult::BackendRaw(raw))
+            }
+            None => Ok(KvProbeResult::Missing),
+        }
+    }
+
+    /// Reads ONLY the raw contract payload bytes for `(code, scope, table, primary_key)`,
+    /// avoiding double allocation on both `live_overlay` (1 slice-to-Vec copy) and finalized
+    /// `backend` (in-place 8-byte header strip on the returned `Vec`).
+    #[inline]
+    pub fn kv_get_value(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+    ) -> Result<Option<Vec<u8>>, StateError> {
+        let key = encode_primary_row_key(code, scope, table, primary_key);
+        let ov_map = &self.live_overlay[StorageSlot::KeyValue as usize];
+        if !ov_map.is_empty()
+            && let Some(entry) = ov_map.get(key.as_slice())
+        {
+            return match entry.value.as_deref() {
+                Some(raw) => {
+                    let (_, value) = decode_kv_value(raw)?;
+                    Ok(Some(value.to_vec()))
+                }
+                None => Ok(None),
+            };
+        }
+        let Some(mut raw) = self.backend.get(StorageSlot::KeyValue, &key)? else {
+            return Ok(None);
+        };
+        let payload_len = decode_kv_value(&raw)?.1.len();
+        raw.copy_within(8.., 0);
+        raw.truncate(payload_len);
+        Ok(Some(raw))
     }
 
     /// Exact primary lookup in `key_value_object`.
@@ -2280,18 +2835,106 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
     ) -> Result<Option<ContractKvRecord>, StateError> {
         let key = encode_primary_row_key(code, scope, table, primary_key);
-        let Some(raw) = self.get_slot(StorageSlot::KeyValue, &key)? else {
+        let ov_map = &self.live_overlay[StorageSlot::KeyValue as usize];
+        if !ov_map.is_empty()
+            && let Some(entry) = ov_map.get(key.as_slice())
+        {
+            return match entry.value.as_deref() {
+                Some(raw) => {
+                    let (payer, value) = decode_kv_value(raw)?;
+                    Ok(Some(ContractKvRecord {
+                        code,
+                        scope,
+                        table,
+                        primary_key,
+                        payer,
+                        value: value.to_vec(),
+                    }))
+                }
+                None => Ok(None),
+            };
+        }
+        let Some(mut raw) = self.backend.get(StorageSlot::KeyValue, &key)? else {
             return Ok(None);
         };
-        let (payer, value) = decode_kv_value(&raw)?;
+        let (payer, payload_len) = decode_kv_payer_and_len(&raw)?;
+        raw.copy_within(8.., 0);
+        raw.truncate(payload_len);
         Ok(Some(ContractKvRecord {
             code,
             scope,
             table,
             primary_key,
             payer,
-            value: value.to_vec(),
+            value: raw,
         }))
+    }
+
+    /// First `primary_key >= target` inside `(code, scope, table)`, avoiding value cloning on
+    /// `live_overlay` and returning `Some(raw)` when fetched from `backend`.
+    pub fn kv_lowerbound_pk_and_raw(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        target: u64,
+    ) -> Result<Option<KvScanMatch>, StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let seek = encode_primary_row_key_with_prefix(&prefix, target);
+        decode_kv_pk_and_raw_if_prefix(
+            self.find_lower_bound_slot(StorageSlot::KeyValue, &seek)?,
+            &prefix,
+        )
+    }
+
+    /// First `primary_key > target` inside `(code, scope, table)`, avoiding value cloning on
+    /// `live_overlay` and returning `Some(raw)` when fetched from `backend`.
+    pub fn kv_upperbound_pk_and_raw(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        target: u64,
+    ) -> Result<Option<KvScanMatch>, StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let seek = encode_primary_row_key_with_prefix(&prefix, target);
+        decode_kv_pk_and_raw_if_prefix(
+            self.find_upper_bound_slot(StorageSlot::KeyValue, &seek)?,
+            &prefix,
+        )
+    }
+
+    /// Largest `primary_key < target` inside `(code, scope, table)`, avoiding value cloning on
+    /// `live_overlay` and returning `Some(raw)` when fetched from `backend`.
+    pub fn kv_previous_pk_and_raw(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        target: u64,
+    ) -> Result<Option<KvScanMatch>, StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let seek = encode_primary_row_key_with_prefix(&prefix, target);
+        decode_kv_pk_and_raw_if_prefix(
+            self.find_prev_before_slot(StorageSlot::KeyValue, &seek)?,
+            &prefix,
+        )
+    }
+
+    /// Largest `primary_key` in `(code, scope, table)`, avoiding value cloning on `live_overlay`
+    /// and returning `Some(raw)` when fetched from `backend`.
+    pub fn kv_last_pk_and_raw(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+    ) -> Result<Option<KvScanMatch>, StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let max_key = encode_primary_row_key_with_prefix(&prefix, u64::MAX);
+        decode_kv_pk_and_raw_if_prefix(
+            self.find_prev_le_slot(StorageSlot::KeyValue, &max_key)?,
+            &prefix,
+        )
     }
 
     /// First row with `primary_key >= target` inside `(code, scope, table)`.
@@ -2303,9 +2946,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: u64,
     ) -> Result<Option<ContractKvRecord>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_primary_row_key(code, scope, table, target);
-        decode_kv_if_prefix(
-            self.lower_bound_slot(StorageSlot::KeyValue, &seek)?,
+        let seek = encode_primary_row_key_with_prefix(&prefix, target);
+        decode_kv_match_if_prefix(
+            self.find_lower_bound_slot(StorageSlot::KeyValue, &seek)?,
             &prefix,
         )
     }
@@ -2319,9 +2962,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: u64,
     ) -> Result<Option<ContractKvRecord>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_primary_row_key(code, scope, table, target);
-        decode_kv_if_prefix(
-            self.upper_bound_slot(StorageSlot::KeyValue, &seek)?,
+        let seek = encode_primary_row_key_with_prefix(&prefix, target);
+        decode_kv_match_if_prefix(
+            self.find_upper_bound_slot(StorageSlot::KeyValue, &seek)?,
             &prefix,
         )
     }
@@ -2335,9 +2978,9 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: u64,
     ) -> Result<Option<ContractKvRecord>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_primary_row_key(code, scope, table, target);
-        decode_kv_if_prefix(
-            self.prev_before_slot(StorageSlot::KeyValue, &seek)?,
+        let seek = encode_primary_row_key_with_prefix(&prefix, target);
+        decode_kv_match_if_prefix(
+            self.find_prev_before_slot(StorageSlot::KeyValue, &seek)?,
             &prefix,
         )
     }
@@ -2350,11 +2993,52 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
     ) -> Result<Option<ContractKvRecord>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let max_key = encode_primary_row_key(code, scope, table, u64::MAX);
-        decode_kv_if_prefix(self.prev_le_slot(StorageSlot::KeyValue, &max_key)?, &prefix)
+        let max_key = encode_primary_row_key_with_prefix(&prefix, u64::MAX);
+        decode_kv_match_if_prefix(
+            self.find_prev_le_slot(StorageSlot::KeyValue, &max_key)?,
+            &prefix,
+        )
     }
 
     // ---- Secondary Index 1: index64_object (u64) ----
+
+    /// Zero-allocation fast-path variant of [`Self::idx64_store`], returning stack RAM deltas
+    /// and the updated [`TableIdRow`].
+    pub fn idx64_store_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        payer: u64,
+        primary_key: u64,
+        secondary: u64,
+    ) -> Result<(StackRamDeltas, TableIdRow), StateError> {
+        if payer == 0 {
+            return Err(StateError::InvalidPayer);
+        }
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        if self.slot_exists(StorageSlot::Index64, &pk_key)? {
+            return Err(StateError::DuplicateKey {
+                table: ChainbaseTable::Index64,
+            });
+        }
+        let (tab, created) = self.increment_table_count(code, scope, table, payer)?;
+
+        let mut val = [0u8; 16];
+        val[..8].copy_from_slice(&payer.to_le_bytes());
+        val[8..16].copy_from_slice(&secondary.to_le_bytes());
+        self.put_slot_slice(StorageSlot::Index64, &pk_key, val.to_vec())?;
+        self.put_slot_slice(
+            StorageSlot::Index64BySecondary,
+            &encode_idx64_secondary_key_with_prefix(&prefix, secondary, primary_key),
+            Vec::new(),
+        )?;
+        Ok((
+            stack_secondary_store_deltas(SecondaryIndexKind::I64, payer, created),
+            tab,
+        ))
+    }
 
     /// Stores a new `index64_object` entry, returning exact Spring RAM deltas (`128` B + optional `112` B table).
     pub fn idx64_store(
@@ -2366,34 +3050,48 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
         secondary: u64,
     ) -> Result<RamDeltaList, StateError> {
-        if payer == 0 {
-            return Err(StateError::InvalidPayer);
-        }
-        let pk_key = encode_primary_row_key(code, scope, table, primary_key);
-        if self.get_slot(StorageSlot::Index64, &pk_key)?.is_some() {
-            return Err(StateError::DuplicateKey {
-                table: ChainbaseTable::Index64,
-            });
-        }
-        let (mut tab, created) = self.find_or_create_table_id(code, scope, table, payer)?;
-        tab.count = tab.count.checked_add(1).ok_or_else(|| {
-            StateError::InvalidOperation("table_id_object.count overflow".to_owned())
-        })?;
-        self.put_table_id(&tab)?;
+        let (deltas, _) =
+            self.idx64_store_fast(code, scope, table, payer, primary_key, secondary)?;
+        Ok(deltas.to_delta_list())
+    }
 
+    /// Zero-allocation fast-path variant of [`Self::idx64_update`].
+    pub fn idx64_update_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+        new_payer: u64,
+        new_secondary: u64,
+    ) -> Result<StackRamDeltas, StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        let (old_payer, old_secondary) = self
+            .with_slot_bytes(StorageSlot::Index64, &pk_key, decode_idx64_primary_raw)?
+            .ok_or(StateError::NotFound {
+                table: ChainbaseTable::Index64,
+            })?;
+        let effective_payer = if new_payer == 0 { old_payer } else { new_payer };
+        if old_secondary != new_secondary {
+            self.delete_slot(
+                StorageSlot::Index64BySecondary,
+                &encode_idx64_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
+            )?;
+            self.put_slot_slice(
+                StorageSlot::Index64BySecondary,
+                &encode_idx64_secondary_key_with_prefix(&prefix, new_secondary, primary_key),
+                Vec::new(),
+            )?;
+        }
         let mut val = [0u8; 16];
-        val[..8].copy_from_slice(&payer.to_le_bytes());
-        val[8..16].copy_from_slice(&secondary.to_le_bytes());
-        self.put_slot(StorageSlot::Index64, pk_key.to_vec(), val.to_vec())?;
-        self.put_slot(
-            StorageSlot::Index64BySecondary,
-            encode_idx64_secondary_key(code, scope, table, secondary, primary_key).to_vec(),
-            Vec::new(),
-        )?;
-        Ok(secondary_store_deltas(
+        val[..8].copy_from_slice(&effective_payer.to_le_bytes());
+        val[8..16].copy_from_slice(&new_secondary.to_le_bytes());
+        self.put_slot_slice(StorageSlot::Index64, &pk_key, val.to_vec())?;
+        Ok(stack_secondary_update_deltas(
             SecondaryIndexKind::I64,
-            payer,
-            created,
+            old_payer,
+            effective_payer,
         ))
     }
 
@@ -2407,35 +3105,37 @@ impl<B: FinalizedBackend> ChainState<B> {
         new_payer: u64,
         new_secondary: u64,
     ) -> Result<RamDeltaList, StateError> {
-        let old = self
-            .idx64_find_primary(code, scope, table, primary_key)?
+        Ok(self
+            .idx64_update_fast(code, scope, table, primary_key, new_payer, new_secondary)?
+            .to_delta_list())
+    }
+
+    /// Zero-allocation fast-path variant of [`Self::idx64_remove`], returning stack RAM deltas
+    /// and the remaining [`TableIdRow`] (`None` when the table was erased).
+    pub fn idx64_remove_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+    ) -> Result<(StackRamDeltas, Option<TableIdRow>), StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        let (old_payer, old_secondary) = self
+            .with_slot_bytes(StorageSlot::Index64, &pk_key, decode_idx64_primary_raw)?
             .ok_or(StateError::NotFound {
                 table: ChainbaseTable::Index64,
             })?;
-        let effective_payer = if new_payer == 0 { old.payer } else { new_payer };
-        if old.secondary_key != new_secondary {
-            self.delete_slot(
-                StorageSlot::Index64BySecondary,
-                &encode_idx64_secondary_key(code, scope, table, old.secondary_key, primary_key),
-            )?;
-            self.put_slot(
-                StorageSlot::Index64BySecondary,
-                encode_idx64_secondary_key(code, scope, table, new_secondary, primary_key).to_vec(),
-                Vec::new(),
-            )?;
-        }
-        let mut val = [0u8; 16];
-        val[..8].copy_from_slice(&effective_payer.to_le_bytes());
-        val[8..16].copy_from_slice(&new_secondary.to_le_bytes());
-        self.put_slot(
-            StorageSlot::Index64,
-            encode_primary_row_key(code, scope, table, primary_key).to_vec(),
-            val.to_vec(),
+        self.delete_slot_known_present(StorageSlot::Index64, &pk_key);
+        self.delete_slot(
+            StorageSlot::Index64BySecondary,
+            &encode_idx64_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
         )?;
-        Ok(secondary_update_deltas(
-            SecondaryIndexKind::I64,
-            old.payer,
-            effective_payer,
+        let (remaining_tab, removed_table_payer) =
+            self.decrement_table_count_row(code, scope, table)?;
+        Ok((
+            stack_secondary_remove_deltas(SecondaryIndexKind::I64, old_payer, removed_table_payer),
+            remaining_tab,
         ))
     }
 
@@ -2447,25 +3147,8 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
         primary_key: u64,
     ) -> Result<RamDeltaList, StateError> {
-        let old = self
-            .idx64_find_primary(code, scope, table, primary_key)?
-            .ok_or(StateError::NotFound {
-                table: ChainbaseTable::Index64,
-            })?;
-        self.delete_slot(
-            StorageSlot::Index64,
-            &encode_primary_row_key(code, scope, table, primary_key),
-        )?;
-        self.delete_slot(
-            StorageSlot::Index64BySecondary,
-            &encode_idx64_secondary_key(code, scope, table, old.secondary_key, primary_key),
-        )?;
-        let removed_table_payer = self.decrement_table_count(code, scope, table)?;
-        Ok(secondary_remove_deltas(
-            SecondaryIndexKind::I64,
-            old.payer,
-            removed_table_payer,
-        ))
+        let (deltas, _) = self.idx64_remove_fast(code, scope, table, primary_key)?;
+        Ok(deltas.to_delta_list())
     }
 
     /// Looks up `index64_object` by primary key.
@@ -2476,20 +3159,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
         primary_key: u64,
     ) -> Result<Option<SecondaryIndexRecord<u64>>, StateError> {
-        let Some(raw) = self.get_slot(
-            StorageSlot::Index64,
-            &encode_primary_row_key(code, scope, table, primary_key),
-        )?
+        let pk_key = encode_primary_row_key(code, scope, table, primary_key);
+        let Some((payer, secondary_key)) =
+            self.with_slot_bytes(StorageSlot::Index64, &pk_key, decode_idx64_primary_raw)?
         else {
             return Ok(None);
         };
-        if raw.len() != 16 {
-            return Err(StateError::InvalidOperation(
-                "corrupt index64 primary row".to_owned(),
-            ));
-        }
-        let payer = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
-        let secondary_key = u64::from_le_bytes(raw[8..16].try_into().expect("8 bytes"));
         Ok(Some(SecondaryIndexRecord {
             code,
             scope,
@@ -2523,11 +3198,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: u64,
     ) -> Result<Option<(u64, u64)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx64_secondary_key(code, scope, table, target, 0);
-        decode_idx64_sec(
-            self.lower_bound_slot(StorageSlot::Index64BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx64_secondary_key_with_prefix(&prefix, target, 0);
+        Ok(self
+            .with_lower_bound_slot(StorageSlot::Index64BySecondary, &seek, |k, _| {
+                decode_idx64_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     /// First `(primary_key, secondary_key)` with `secondary_key > target` in `index64_object`.
@@ -2539,11 +3215,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: u64,
     ) -> Result<Option<(u64, u64)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx64_secondary_key(code, scope, table, target, u64::MAX);
-        decode_idx64_sec(
-            self.upper_bound_slot(StorageSlot::Index64BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx64_secondary_key_with_prefix(&prefix, target, u64::MAX);
+        Ok(self
+            .with_upper_bound_slot(StorageSlot::Index64BySecondary, &seek, |k, _| {
+                decode_idx64_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     /// Next `(primary_key, secondary_key)` after `(secondary, primary_key)` in `index64_object`.
@@ -2556,11 +3233,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
     ) -> Result<Option<(u64, u64)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx64_secondary_key(code, scope, table, secondary, primary_key);
-        decode_idx64_sec(
-            self.upper_bound_slot(StorageSlot::Index64BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx64_secondary_key_with_prefix(&prefix, secondary, primary_key);
+        Ok(self
+            .with_upper_bound_slot(StorageSlot::Index64BySecondary, &seek, |k, _| {
+                decode_idx64_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     /// Previous `(primary_key, secondary_key)` before `(secondary, primary_key)` in `index64_object`.
@@ -2573,11 +3251,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
     ) -> Result<Option<(u64, u64)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx64_secondary_key(code, scope, table, secondary, primary_key);
-        decode_idx64_sec(
-            self.prev_before_slot(StorageSlot::Index64BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx64_secondary_key_with_prefix(&prefix, secondary, primary_key);
+        Ok(self
+            .with_prev_before_slot(StorageSlot::Index64BySecondary, &seek, |k, _| {
+                decode_idx64_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     /// Last `(primary_key, secondary_key)` in `index64_object` for `(code, scope, table)`.
@@ -2588,14 +3267,52 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
     ) -> Result<Option<(u64, u64)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx64_secondary_key(code, scope, table, u64::MAX, u64::MAX);
-        decode_idx64_sec(
-            self.prev_le_slot(StorageSlot::Index64BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx64_secondary_key_with_prefix(&prefix, u64::MAX, u64::MAX);
+        Ok(self
+            .with_prev_le_slot(StorageSlot::Index64BySecondary, &seek, |k, _| {
+                decode_idx64_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     // ---- Secondary Index 2: index128_object (u128) ----
+
+    /// Zero-allocation fast-path variant of [`Self::idx128_store`].
+    pub fn idx128_store_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        payer: u64,
+        primary_key: u64,
+        secondary: u128,
+    ) -> Result<(StackRamDeltas, TableIdRow), StateError> {
+        if payer == 0 {
+            return Err(StateError::InvalidPayer);
+        }
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        if self.slot_exists(StorageSlot::Index128, &pk_key)? {
+            return Err(StateError::DuplicateKey {
+                table: ChainbaseTable::Index128,
+            });
+        }
+        let (tab, created) = self.increment_table_count(code, scope, table, payer)?;
+
+        let mut val = [0u8; 24];
+        val[..8].copy_from_slice(&payer.to_le_bytes());
+        val[8..24].copy_from_slice(&secondary.to_le_bytes());
+        self.put_slot_slice(StorageSlot::Index128, &pk_key, val.to_vec())?;
+        self.put_slot_slice(
+            StorageSlot::Index128BySecondary,
+            &encode_idx128_secondary_key_with_prefix(&prefix, secondary, primary_key),
+            Vec::new(),
+        )?;
+        Ok((
+            stack_secondary_store_deltas(SecondaryIndexKind::I128, payer, created),
+            tab,
+        ))
+    }
 
     /// Stores a new `index128_object` entry (`144` B).
     pub fn idx128_store(
@@ -2607,34 +3324,48 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
         secondary: u128,
     ) -> Result<RamDeltaList, StateError> {
-        if payer == 0 {
-            return Err(StateError::InvalidPayer);
-        }
-        let pk_key = encode_primary_row_key(code, scope, table, primary_key);
-        if self.get_slot(StorageSlot::Index128, &pk_key)?.is_some() {
-            return Err(StateError::DuplicateKey {
-                table: ChainbaseTable::Index128,
-            });
-        }
-        let (mut tab, created) = self.find_or_create_table_id(code, scope, table, payer)?;
-        tab.count = tab.count.checked_add(1).ok_or_else(|| {
-            StateError::InvalidOperation("table_id_object.count overflow".to_owned())
-        })?;
-        self.put_table_id(&tab)?;
+        let (deltas, _) =
+            self.idx128_store_fast(code, scope, table, payer, primary_key, secondary)?;
+        Ok(deltas.to_delta_list())
+    }
 
+    /// Zero-allocation fast-path variant of [`Self::idx128_update`].
+    pub fn idx128_update_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+        new_payer: u64,
+        new_secondary: u128,
+    ) -> Result<StackRamDeltas, StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        let (old_payer, old_secondary) = self
+            .with_slot_bytes(StorageSlot::Index128, &pk_key, decode_idx128_primary_raw)?
+            .ok_or(StateError::NotFound {
+                table: ChainbaseTable::Index128,
+            })?;
+        let effective_payer = if new_payer == 0 { old_payer } else { new_payer };
+        if old_secondary != new_secondary {
+            self.delete_slot(
+                StorageSlot::Index128BySecondary,
+                &encode_idx128_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
+            )?;
+            self.put_slot_slice(
+                StorageSlot::Index128BySecondary,
+                &encode_idx128_secondary_key_with_prefix(&prefix, new_secondary, primary_key),
+                Vec::new(),
+            )?;
+        }
         let mut val = [0u8; 24];
-        val[..8].copy_from_slice(&payer.to_le_bytes());
-        val[8..24].copy_from_slice(&secondary.to_le_bytes());
-        self.put_slot(StorageSlot::Index128, pk_key.to_vec(), val.to_vec())?;
-        self.put_slot(
-            StorageSlot::Index128BySecondary,
-            encode_idx128_secondary_key(code, scope, table, secondary, primary_key).to_vec(),
-            Vec::new(),
-        )?;
-        Ok(secondary_store_deltas(
+        val[..8].copy_from_slice(&effective_payer.to_le_bytes());
+        val[8..24].copy_from_slice(&new_secondary.to_le_bytes());
+        self.put_slot_slice(StorageSlot::Index128, &pk_key, val.to_vec())?;
+        Ok(stack_secondary_update_deltas(
             SecondaryIndexKind::I128,
-            payer,
-            created,
+            old_payer,
+            effective_payer,
         ))
     }
 
@@ -2648,36 +3379,36 @@ impl<B: FinalizedBackend> ChainState<B> {
         new_payer: u64,
         new_secondary: u128,
     ) -> Result<RamDeltaList, StateError> {
-        let old = self
-            .idx128_find_primary(code, scope, table, primary_key)?
+        Ok(self
+            .idx128_update_fast(code, scope, table, primary_key, new_payer, new_secondary)?
+            .to_delta_list())
+    }
+
+    /// Zero-allocation fast-path variant of [`Self::idx128_remove`].
+    pub fn idx128_remove_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+    ) -> Result<(StackRamDeltas, Option<TableIdRow>), StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        let (old_payer, old_secondary) = self
+            .with_slot_bytes(StorageSlot::Index128, &pk_key, decode_idx128_primary_raw)?
             .ok_or(StateError::NotFound {
                 table: ChainbaseTable::Index128,
             })?;
-        let effective_payer = if new_payer == 0 { old.payer } else { new_payer };
-        if old.secondary_key != new_secondary {
-            self.delete_slot(
-                StorageSlot::Index128BySecondary,
-                &encode_idx128_secondary_key(code, scope, table, old.secondary_key, primary_key),
-            )?;
-            self.put_slot(
-                StorageSlot::Index128BySecondary,
-                encode_idx128_secondary_key(code, scope, table, new_secondary, primary_key)
-                    .to_vec(),
-                Vec::new(),
-            )?;
-        }
-        let mut val = [0u8; 24];
-        val[..8].copy_from_slice(&effective_payer.to_le_bytes());
-        val[8..24].copy_from_slice(&new_secondary.to_le_bytes());
-        self.put_slot(
-            StorageSlot::Index128,
-            encode_primary_row_key(code, scope, table, primary_key).to_vec(),
-            val.to_vec(),
+        self.delete_slot_known_present(StorageSlot::Index128, &pk_key);
+        self.delete_slot(
+            StorageSlot::Index128BySecondary,
+            &encode_idx128_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
         )?;
-        Ok(secondary_update_deltas(
-            SecondaryIndexKind::I128,
-            old.payer,
-            effective_payer,
+        let (remaining_tab, removed_table_payer) =
+            self.decrement_table_count_row(code, scope, table)?;
+        Ok((
+            stack_secondary_remove_deltas(SecondaryIndexKind::I128, old_payer, removed_table_payer),
+            remaining_tab,
         ))
     }
 
@@ -2689,25 +3420,8 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
         primary_key: u64,
     ) -> Result<RamDeltaList, StateError> {
-        let old = self
-            .idx128_find_primary(code, scope, table, primary_key)?
-            .ok_or(StateError::NotFound {
-                table: ChainbaseTable::Index128,
-            })?;
-        self.delete_slot(
-            StorageSlot::Index128,
-            &encode_primary_row_key(code, scope, table, primary_key),
-        )?;
-        self.delete_slot(
-            StorageSlot::Index128BySecondary,
-            &encode_idx128_secondary_key(code, scope, table, old.secondary_key, primary_key),
-        )?;
-        let removed_table_payer = self.decrement_table_count(code, scope, table)?;
-        Ok(secondary_remove_deltas(
-            SecondaryIndexKind::I128,
-            old.payer,
-            removed_table_payer,
-        ))
+        let (deltas, _) = self.idx128_remove_fast(code, scope, table, primary_key)?;
+        Ok(deltas.to_delta_list())
     }
 
     /// Looks up `index128_object` by primary key.
@@ -2718,20 +3432,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
         primary_key: u64,
     ) -> Result<Option<SecondaryIndexRecord<u128>>, StateError> {
-        let Some(raw) = self.get_slot(
-            StorageSlot::Index128,
-            &encode_primary_row_key(code, scope, table, primary_key),
-        )?
+        let pk_key = encode_primary_row_key(code, scope, table, primary_key);
+        let Some((payer, secondary_key)) =
+            self.with_slot_bytes(StorageSlot::Index128, &pk_key, decode_idx128_primary_raw)?
         else {
             return Ok(None);
         };
-        if raw.len() != 24 {
-            return Err(StateError::InvalidOperation(
-                "corrupt index128 primary row".to_owned(),
-            ));
-        }
-        let payer = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
-        let secondary_key = u128::from_le_bytes(raw[8..24].try_into().expect("16 bytes"));
         Ok(Some(SecondaryIndexRecord {
             code,
             scope,
@@ -2765,11 +3471,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: u128,
     ) -> Result<Option<(u64, u128)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx128_secondary_key(code, scope, table, target, 0);
-        decode_idx128_sec(
-            self.lower_bound_slot(StorageSlot::Index128BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx128_secondary_key_with_prefix(&prefix, target, 0);
+        Ok(self
+            .with_lower_bound_slot(StorageSlot::Index128BySecondary, &seek, |k, _| {
+                decode_idx128_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     /// First `(primary_key, secondary_key)` with `secondary_key > target` in `index128_object`.
@@ -2781,11 +3488,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: u128,
     ) -> Result<Option<(u64, u128)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx128_secondary_key(code, scope, table, target, u64::MAX);
-        decode_idx128_sec(
-            self.upper_bound_slot(StorageSlot::Index128BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx128_secondary_key_with_prefix(&prefix, target, u64::MAX);
+        Ok(self
+            .with_upper_bound_slot(StorageSlot::Index128BySecondary, &seek, |k, _| {
+                decode_idx128_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     /// Next `(primary_key, secondary_key)` after `(secondary, primary_key)` in `index128_object`.
@@ -2798,11 +3506,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
     ) -> Result<Option<(u64, u128)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx128_secondary_key(code, scope, table, secondary, primary_key);
-        decode_idx128_sec(
-            self.upper_bound_slot(StorageSlot::Index128BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx128_secondary_key_with_prefix(&prefix, secondary, primary_key);
+        Ok(self
+            .with_upper_bound_slot(StorageSlot::Index128BySecondary, &seek, |k, _| {
+                decode_idx128_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     /// Previous `(primary_key, secondary_key)` before `(secondary, primary_key)` in `index128_object`.
@@ -2815,11 +3524,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
     ) -> Result<Option<(u64, u128)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx128_secondary_key(code, scope, table, secondary, primary_key);
-        decode_idx128_sec(
-            self.prev_before_slot(StorageSlot::Index128BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx128_secondary_key_with_prefix(&prefix, secondary, primary_key);
+        Ok(self
+            .with_prev_before_slot(StorageSlot::Index128BySecondary, &seek, |k, _| {
+                decode_idx128_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     /// Last `(primary_key, secondary_key)` in `index128_object` for `(code, scope, table)`.
@@ -2830,14 +3540,52 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
     ) -> Result<Option<(u64, u128)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx128_secondary_key(code, scope, table, u128::MAX, u64::MAX);
-        decode_idx128_sec(
-            self.prev_le_slot(StorageSlot::Index128BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx128_secondary_key_with_prefix(&prefix, u128::MAX, u64::MAX);
+        Ok(self
+            .with_prev_le_slot(StorageSlot::Index128BySecondary, &seek, |k, _| {
+                decode_idx128_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     // ---- Secondary Index 3: index256_object (Key256) ----
+
+    /// Zero-allocation fast-path variant of [`Self::idx256_store`].
+    pub fn idx256_store_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        payer: u64,
+        primary_key: u64,
+        secondary: Key256,
+    ) -> Result<(StackRamDeltas, TableIdRow), StateError> {
+        if payer == 0 {
+            return Err(StateError::InvalidPayer);
+        }
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        if self.slot_exists(StorageSlot::Index256, &pk_key)? {
+            return Err(StateError::DuplicateKey {
+                table: ChainbaseTable::Index256,
+            });
+        }
+        let (tab, created) = self.increment_table_count(code, scope, table, payer)?;
+
+        let mut val = [0u8; 40];
+        val[..8].copy_from_slice(&payer.to_le_bytes());
+        val[8..40].copy_from_slice(&secondary.to_le_bytes());
+        self.put_slot_slice(StorageSlot::Index256, &pk_key, val.to_vec())?;
+        self.put_slot_slice(
+            StorageSlot::Index256BySecondary,
+            &encode_idx256_secondary_key_with_prefix(&prefix, secondary, primary_key),
+            Vec::new(),
+        )?;
+        Ok((
+            stack_secondary_store_deltas(SecondaryIndexKind::I256, payer, created),
+            tab,
+        ))
+    }
 
     /// Stores a new `index256_object` entry (`160` B).
     pub fn idx256_store(
@@ -2849,34 +3597,48 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
         secondary: Key256,
     ) -> Result<RamDeltaList, StateError> {
-        if payer == 0 {
-            return Err(StateError::InvalidPayer);
-        }
-        let pk_key = encode_primary_row_key(code, scope, table, primary_key);
-        if self.get_slot(StorageSlot::Index256, &pk_key)?.is_some() {
-            return Err(StateError::DuplicateKey {
-                table: ChainbaseTable::Index256,
-            });
-        }
-        let (mut tab, created) = self.find_or_create_table_id(code, scope, table, payer)?;
-        tab.count = tab.count.checked_add(1).ok_or_else(|| {
-            StateError::InvalidOperation("table_id_object.count overflow".to_owned())
-        })?;
-        self.put_table_id(&tab)?;
+        let (deltas, _) =
+            self.idx256_store_fast(code, scope, table, payer, primary_key, secondary)?;
+        Ok(deltas.to_delta_list())
+    }
 
+    /// Zero-allocation fast-path variant of [`Self::idx256_update`].
+    pub fn idx256_update_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+        new_payer: u64,
+        new_secondary: Key256,
+    ) -> Result<StackRamDeltas, StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        let (old_payer, old_secondary) = self
+            .with_slot_bytes(StorageSlot::Index256, &pk_key, decode_idx256_primary_raw)?
+            .ok_or(StateError::NotFound {
+                table: ChainbaseTable::Index256,
+            })?;
+        let effective_payer = if new_payer == 0 { old_payer } else { new_payer };
+        if old_secondary != new_secondary {
+            self.delete_slot(
+                StorageSlot::Index256BySecondary,
+                &encode_idx256_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
+            )?;
+            self.put_slot_slice(
+                StorageSlot::Index256BySecondary,
+                &encode_idx256_secondary_key_with_prefix(&prefix, new_secondary, primary_key),
+                Vec::new(),
+            )?;
+        }
         let mut val = [0u8; 40];
-        val[..8].copy_from_slice(&payer.to_le_bytes());
-        val[8..40].copy_from_slice(&secondary.to_le_bytes());
-        self.put_slot(StorageSlot::Index256, pk_key.to_vec(), val.to_vec())?;
-        self.put_slot(
-            StorageSlot::Index256BySecondary,
-            encode_idx256_secondary_key(code, scope, table, secondary, primary_key).to_vec(),
-            Vec::new(),
-        )?;
-        Ok(secondary_store_deltas(
+        val[..8].copy_from_slice(&effective_payer.to_le_bytes());
+        val[8..40].copy_from_slice(&new_secondary.to_le_bytes());
+        self.put_slot_slice(StorageSlot::Index256, &pk_key, val.to_vec())?;
+        Ok(stack_secondary_update_deltas(
             SecondaryIndexKind::I256,
-            payer,
-            created,
+            old_payer,
+            effective_payer,
         ))
     }
 
@@ -2890,36 +3652,36 @@ impl<B: FinalizedBackend> ChainState<B> {
         new_payer: u64,
         new_secondary: Key256,
     ) -> Result<RamDeltaList, StateError> {
-        let old = self
-            .idx256_find_primary(code, scope, table, primary_key)?
+        Ok(self
+            .idx256_update_fast(code, scope, table, primary_key, new_payer, new_secondary)?
+            .to_delta_list())
+    }
+
+    /// Zero-allocation fast-path variant of [`Self::idx256_remove`].
+    pub fn idx256_remove_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+    ) -> Result<(StackRamDeltas, Option<TableIdRow>), StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        let (old_payer, old_secondary) = self
+            .with_slot_bytes(StorageSlot::Index256, &pk_key, decode_idx256_primary_raw)?
             .ok_or(StateError::NotFound {
                 table: ChainbaseTable::Index256,
             })?;
-        let effective_payer = if new_payer == 0 { old.payer } else { new_payer };
-        if old.secondary_key != new_secondary {
-            self.delete_slot(
-                StorageSlot::Index256BySecondary,
-                &encode_idx256_secondary_key(code, scope, table, old.secondary_key, primary_key),
-            )?;
-            self.put_slot(
-                StorageSlot::Index256BySecondary,
-                encode_idx256_secondary_key(code, scope, table, new_secondary, primary_key)
-                    .to_vec(),
-                Vec::new(),
-            )?;
-        }
-        let mut val = [0u8; 40];
-        val[..8].copy_from_slice(&effective_payer.to_le_bytes());
-        val[8..40].copy_from_slice(&new_secondary.to_le_bytes());
-        self.put_slot(
-            StorageSlot::Index256,
-            encode_primary_row_key(code, scope, table, primary_key).to_vec(),
-            val.to_vec(),
+        self.delete_slot_known_present(StorageSlot::Index256, &pk_key);
+        self.delete_slot(
+            StorageSlot::Index256BySecondary,
+            &encode_idx256_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
         )?;
-        Ok(secondary_update_deltas(
-            SecondaryIndexKind::I256,
-            old.payer,
-            effective_payer,
+        let (remaining_tab, removed_table_payer) =
+            self.decrement_table_count_row(code, scope, table)?;
+        Ok((
+            stack_secondary_remove_deltas(SecondaryIndexKind::I256, old_payer, removed_table_payer),
+            remaining_tab,
         ))
     }
 
@@ -2931,25 +3693,8 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
         primary_key: u64,
     ) -> Result<RamDeltaList, StateError> {
-        let old = self
-            .idx256_find_primary(code, scope, table, primary_key)?
-            .ok_or(StateError::NotFound {
-                table: ChainbaseTable::Index256,
-            })?;
-        self.delete_slot(
-            StorageSlot::Index256,
-            &encode_primary_row_key(code, scope, table, primary_key),
-        )?;
-        self.delete_slot(
-            StorageSlot::Index256BySecondary,
-            &encode_idx256_secondary_key(code, scope, table, old.secondary_key, primary_key),
-        )?;
-        let removed_table_payer = self.decrement_table_count(code, scope, table)?;
-        Ok(secondary_remove_deltas(
-            SecondaryIndexKind::I256,
-            old.payer,
-            removed_table_payer,
-        ))
+        let (deltas, _) = self.idx256_remove_fast(code, scope, table, primary_key)?;
+        Ok(deltas.to_delta_list())
     }
 
     /// Looks up `index256_object` by primary key.
@@ -2960,27 +3705,19 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
         primary_key: u64,
     ) -> Result<Option<SecondaryIndexRecord<Key256>>, StateError> {
-        let Some(raw) = self.get_slot(
-            StorageSlot::Index256,
-            &encode_primary_row_key(code, scope, table, primary_key),
-        )?
+        let pk_key = encode_primary_row_key(code, scope, table, primary_key);
+        let Some((payer, secondary_key)) =
+            self.with_slot_bytes(StorageSlot::Index256, &pk_key, decode_idx256_primary_raw)?
         else {
             return Ok(None);
         };
-        if raw.len() != 40 {
-            return Err(StateError::InvalidOperation(
-                "corrupt index256 primary row".to_owned(),
-            ));
-        }
-        let payer = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
-        let sec = Key256::from_le_bytes(raw[8..40].try_into().expect("32 bytes"));
         Ok(Some(SecondaryIndexRecord {
             code,
             scope,
             table,
             primary_key,
             payer,
-            secondary_key: sec,
+            secondary_key,
         }))
     }
 
@@ -3007,11 +3744,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: Key256,
     ) -> Result<Option<(u64, Key256)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx256_secondary_key(code, scope, table, target, 0);
-        decode_idx256_sec(
-            self.lower_bound_slot(StorageSlot::Index256BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx256_secondary_key_with_prefix(&prefix, target, 0);
+        Ok(self
+            .with_lower_bound_slot(StorageSlot::Index256BySecondary, &seek, |k, _| {
+                decode_idx256_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     /// First `(primary_key, Key256)` with `secondary_key > target` in `index256_object`.
@@ -3023,11 +3761,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: Key256,
     ) -> Result<Option<(u64, Key256)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx256_secondary_key(code, scope, table, target, u64::MAX);
-        decode_idx256_sec(
-            self.upper_bound_slot(StorageSlot::Index256BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx256_secondary_key_with_prefix(&prefix, target, u64::MAX);
+        Ok(self
+            .with_upper_bound_slot(StorageSlot::Index256BySecondary, &seek, |k, _| {
+                decode_idx256_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     /// Next `(primary_key, Key256)` after `(secondary, primary_key)` in `index256_object`.
@@ -3040,11 +3779,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
     ) -> Result<Option<(u64, Key256)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx256_secondary_key(code, scope, table, secondary, primary_key);
-        decode_idx256_sec(
-            self.upper_bound_slot(StorageSlot::Index256BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx256_secondary_key_with_prefix(&prefix, secondary, primary_key);
+        Ok(self
+            .with_upper_bound_slot(StorageSlot::Index256BySecondary, &seek, |k, _| {
+                decode_idx256_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     /// Previous `(primary_key, Key256)` before `(secondary, primary_key)` in `index256_object`.
@@ -3057,11 +3797,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
     ) -> Result<Option<(u64, Key256)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx256_secondary_key(code, scope, table, secondary, primary_key);
-        decode_idx256_sec(
-            self.prev_before_slot(StorageSlot::Index256BySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx256_secondary_key_with_prefix(&prefix, secondary, primary_key);
+        Ok(self
+            .with_prev_before_slot(StorageSlot::Index256BySecondary, &seek, |k, _| {
+                decode_idx256_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     /// Last `(primary_key, Key256)` in `index256_object` for `(code, scope, table)`.
@@ -3072,20 +3813,56 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
     ) -> Result<Option<(u64, Key256)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx256_secondary_key(
-            code,
-            scope,
-            table,
+        let seek = encode_idx256_secondary_key_with_prefix(
+            &prefix,
             Key256([u128::MAX, u128::MAX]),
             u64::MAX,
         );
-        decode_idx256_sec(
-            self.prev_le_slot(StorageSlot::Index256BySecondary, &seek)?,
-            &prefix,
-        )
+        Ok(self
+            .with_prev_le_slot(StorageSlot::Index256BySecondary, &seek, |k, _| {
+                decode_idx256_sec_slice(k, &prefix)
+            })?
+            .flatten())
     }
 
     // ---- Secondary Index 4: index_double_object (Float64Key, exact -0.0 == +0.0) ----
+
+    /// Zero-allocation fast-path variant of [`Self::idx_double_store`].
+    pub fn idx_double_store_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        payer: u64,
+        primary_key: u64,
+        secondary: Float64Key,
+    ) -> Result<(StackRamDeltas, TableIdRow), StateError> {
+        if payer == 0 {
+            return Err(StateError::InvalidPayer);
+        }
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        if self.slot_exists(StorageSlot::IndexDouble, &pk_key)? {
+            return Err(StateError::DuplicateKey {
+                table: ChainbaseTable::IndexDouble,
+            });
+        }
+        let (tab, created) = self.increment_table_count(code, scope, table, payer)?;
+
+        let mut val = [0u8; 16];
+        val[..8].copy_from_slice(&payer.to_le_bytes());
+        val[8..16].copy_from_slice(&secondary.to_bits().to_le_bytes());
+        self.put_slot_slice(StorageSlot::IndexDouble, &pk_key, val.to_vec())?;
+        self.put_slot_slice(
+            StorageSlot::IndexDoubleBySecondary,
+            &encode_idx_double_secondary_key_with_prefix(&prefix, secondary, primary_key),
+            secondary.to_bits().to_le_bytes().to_vec(),
+        )?;
+        Ok((
+            stack_secondary_store_deltas(SecondaryIndexKind::Double, payer, created),
+            tab,
+        ))
+    }
 
     /// Stores a new `index_double_object` entry (`128` B), preserving exact IEEE-754 bits
     /// while ordering `-0.0 == +0.0` with tie-breaking by `primary_key`.
@@ -3098,34 +3875,53 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
         secondary: Float64Key,
     ) -> Result<RamDeltaList, StateError> {
-        if payer == 0 {
-            return Err(StateError::InvalidPayer);
-        }
-        let pk_key = encode_primary_row_key(code, scope, table, primary_key);
-        if self.get_slot(StorageSlot::IndexDouble, &pk_key)?.is_some() {
-            return Err(StateError::DuplicateKey {
-                table: ChainbaseTable::IndexDouble,
-            });
-        }
-        let (mut tab, created) = self.find_or_create_table_id(code, scope, table, payer)?;
-        tab.count = tab.count.checked_add(1).ok_or_else(|| {
-            StateError::InvalidOperation("table_id_object.count overflow".to_owned())
-        })?;
-        self.put_table_id(&tab)?;
+        let (deltas, _) =
+            self.idx_double_store_fast(code, scope, table, payer, primary_key, secondary)?;
+        Ok(deltas.to_delta_list())
+    }
 
-        let mut val = [0u8; 16];
-        val[..8].copy_from_slice(&payer.to_le_bytes());
-        val[8..16].copy_from_slice(&secondary.to_bits().to_le_bytes());
-        self.put_slot(StorageSlot::IndexDouble, pk_key.to_vec(), val.to_vec())?;
-        self.put_slot(
+    /// Zero-allocation fast-path variant of [`Self::idx_double_update`].
+    pub fn idx_double_update_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+        new_payer: u64,
+        new_secondary: Float64Key,
+    ) -> Result<StackRamDeltas, StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        let (old_payer, old_secondary) = self
+            .with_slot_bytes(
+                StorageSlot::IndexDouble,
+                &pk_key,
+                decode_idx_double_primary_raw,
+            )?
+            .ok_or(StateError::NotFound {
+                table: ChainbaseTable::IndexDouble,
+            })?;
+        let effective_payer = if new_payer == 0 { old_payer } else { new_payer };
+        let old_sec_key =
+            encode_idx_double_secondary_key_with_prefix(&prefix, old_secondary, primary_key);
+        let new_sec_key =
+            encode_idx_double_secondary_key_with_prefix(&prefix, new_secondary, primary_key);
+        if old_sec_key != new_sec_key {
+            self.delete_slot(StorageSlot::IndexDoubleBySecondary, &old_sec_key)?;
+        }
+        self.put_slot_slice(
             StorageSlot::IndexDoubleBySecondary,
-            encode_idx_double_secondary_key(code, scope, table, secondary, primary_key).to_vec(),
-            secondary.to_bits().to_le_bytes().to_vec(),
+            &new_sec_key,
+            new_secondary.to_bits().to_le_bytes().to_vec(),
         )?;
-        Ok(secondary_store_deltas(
+        let mut val = [0u8; 16];
+        val[..8].copy_from_slice(&effective_payer.to_le_bytes());
+        val[8..16].copy_from_slice(&new_secondary.to_bits().to_le_bytes());
+        self.put_slot_slice(StorageSlot::IndexDouble, &pk_key, val.to_vec())?;
+        Ok(stack_secondary_update_deltas(
             SecondaryIndexKind::Double,
-            payer,
-            created,
+            old_payer,
+            effective_payer,
         ))
     }
 
@@ -3139,36 +3935,44 @@ impl<B: FinalizedBackend> ChainState<B> {
         new_payer: u64,
         new_secondary: Float64Key,
     ) -> Result<RamDeltaList, StateError> {
-        let old = self
-            .idx_double_find_primary(code, scope, table, primary_key)?
+        Ok(self
+            .idx_double_update_fast(code, scope, table, primary_key, new_payer, new_secondary)?
+            .to_delta_list())
+    }
+
+    /// Zero-allocation fast-path variant of [`Self::idx_double_remove`].
+    pub fn idx_double_remove_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+    ) -> Result<(StackRamDeltas, Option<TableIdRow>), StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        let (old_payer, old_secondary) = self
+            .with_slot_bytes(
+                StorageSlot::IndexDouble,
+                &pk_key,
+                decode_idx_double_primary_raw,
+            )?
             .ok_or(StateError::NotFound {
                 table: ChainbaseTable::IndexDouble,
             })?;
-        let effective_payer = if new_payer == 0 { old.payer } else { new_payer };
-        let old_sec_key =
-            encode_idx_double_secondary_key(code, scope, table, old.secondary_key, primary_key);
-        let new_sec_key =
-            encode_idx_double_secondary_key(code, scope, table, new_secondary, primary_key);
-        if old_sec_key != new_sec_key {
-            self.delete_slot(StorageSlot::IndexDoubleBySecondary, &old_sec_key)?;
-        }
-        self.put_slot(
+        self.delete_slot_known_present(StorageSlot::IndexDouble, &pk_key);
+        self.delete_slot(
             StorageSlot::IndexDoubleBySecondary,
-            new_sec_key.to_vec(),
-            new_secondary.to_bits().to_le_bytes().to_vec(),
+            &encode_idx_double_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
         )?;
-        let mut val = [0u8; 16];
-        val[..8].copy_from_slice(&effective_payer.to_le_bytes());
-        val[8..16].copy_from_slice(&new_secondary.to_bits().to_le_bytes());
-        self.put_slot(
-            StorageSlot::IndexDouble,
-            encode_primary_row_key(code, scope, table, primary_key).to_vec(),
-            val.to_vec(),
-        )?;
-        Ok(secondary_update_deltas(
-            SecondaryIndexKind::Double,
-            old.payer,
-            effective_payer,
+        let (remaining_tab, removed_table_payer) =
+            self.decrement_table_count_row(code, scope, table)?;
+        Ok((
+            stack_secondary_remove_deltas(
+                SecondaryIndexKind::Double,
+                old_payer,
+                removed_table_payer,
+            ),
+            remaining_tab,
         ))
     }
 
@@ -3180,25 +3984,8 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
         primary_key: u64,
     ) -> Result<RamDeltaList, StateError> {
-        let old = self
-            .idx_double_find_primary(code, scope, table, primary_key)?
-            .ok_or(StateError::NotFound {
-                table: ChainbaseTable::IndexDouble,
-            })?;
-        self.delete_slot(
-            StorageSlot::IndexDouble,
-            &encode_primary_row_key(code, scope, table, primary_key),
-        )?;
-        self.delete_slot(
-            StorageSlot::IndexDoubleBySecondary,
-            &encode_idx_double_secondary_key(code, scope, table, old.secondary_key, primary_key),
-        )?;
-        let removed_table_payer = self.decrement_table_count(code, scope, table)?;
-        Ok(secondary_remove_deltas(
-            SecondaryIndexKind::Double,
-            old.payer,
-            removed_table_payer,
-        ))
+        let (deltas, _) = self.idx_double_remove_fast(code, scope, table, primary_key)?;
+        Ok(deltas.to_delta_list())
     }
 
     /// Looks up `index_double_object` by primary key, preserving exact IEEE-754 sign bits.
@@ -3209,21 +3996,15 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
         primary_key: u64,
     ) -> Result<Option<SecondaryIndexRecord<Float64Key>>, StateError> {
-        let Some(raw) = self.get_slot(
+        let pk_key = encode_primary_row_key(code, scope, table, primary_key);
+        let Some((payer, secondary_key)) = self.with_slot_bytes(
             StorageSlot::IndexDouble,
-            &encode_primary_row_key(code, scope, table, primary_key),
+            &pk_key,
+            decode_idx_double_primary_raw,
         )?
         else {
             return Ok(None);
         };
-        if raw.len() != 16 {
-            return Err(StateError::InvalidOperation(
-                "corrupt index_double primary row".to_owned(),
-            ));
-        }
-        let payer = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
-        let bits = u64::from_le_bytes(raw[8..16].try_into().expect("8 bytes"));
-        let secondary_key = Float64Key::from_bits(bits)?;
         Ok(Some(SecondaryIndexRecord {
             code,
             scope,
@@ -3257,11 +4038,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: Float64Key,
     ) -> Result<Option<(u64, Float64Key)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx_double_secondary_key(code, scope, table, target, 0);
-        decode_idx_double_sec(
-            self.lower_bound_slot(StorageSlot::IndexDoubleBySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx_double_secondary_key_with_prefix(&prefix, target, 0);
+        Ok(self
+            .with_lower_bound_slot(StorageSlot::IndexDoubleBySecondary, &seek, |k, v| {
+                decode_idx_double_sec_slice(k, v, &prefix)
+            })?
+            .flatten())
     }
 
     /// First `(primary_key, Float64Key)` with `secondary_key > target` (under `f64_lt`).
@@ -3273,11 +4055,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: Float64Key,
     ) -> Result<Option<(u64, Float64Key)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx_double_secondary_key(code, scope, table, target, u64::MAX);
-        decode_idx_double_sec(
-            self.upper_bound_slot(StorageSlot::IndexDoubleBySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx_double_secondary_key_with_prefix(&prefix, target, u64::MAX);
+        Ok(self
+            .with_upper_bound_slot(StorageSlot::IndexDoubleBySecondary, &seek, |k, v| {
+                decode_idx_double_sec_slice(k, v, &prefix)
+            })?
+            .flatten())
     }
 
     /// Next `(primary_key, Float64Key)` after `(secondary, primary_key)`.
@@ -3290,11 +4073,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
     ) -> Result<Option<(u64, Float64Key)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx_double_secondary_key(code, scope, table, secondary, primary_key);
-        decode_idx_double_sec(
-            self.upper_bound_slot(StorageSlot::IndexDoubleBySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx_double_secondary_key_with_prefix(&prefix, secondary, primary_key);
+        Ok(self
+            .with_upper_bound_slot(StorageSlot::IndexDoubleBySecondary, &seek, |k, v| {
+                decode_idx_double_sec_slice(k, v, &prefix)
+            })?
+            .flatten())
     }
 
     /// Previous `(primary_key, Float64Key)` before `(secondary, primary_key)`.
@@ -3307,11 +4091,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
     ) -> Result<Option<(u64, Float64Key)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx_double_secondary_key(code, scope, table, secondary, primary_key);
-        decode_idx_double_sec(
-            self.prev_before_slot(StorageSlot::IndexDoubleBySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx_double_secondary_key_with_prefix(&prefix, secondary, primary_key);
+        Ok(self
+            .with_prev_before_slot(StorageSlot::IndexDoubleBySecondary, &seek, |k, v| {
+                decode_idx_double_sec_slice(k, v, &prefix)
+            })?
+            .flatten())
     }
 
     /// Last `(primary_key, Float64Key)` in `index_double_object` for `(code, scope, table)`.
@@ -3324,13 +4109,51 @@ impl<B: FinalizedBackend> ChainState<B> {
         let prefix = encode_table_key(code, scope, table);
         let mut seek = [0xFFu8; 40];
         seek[..24].copy_from_slice(&prefix);
-        decode_idx_double_sec(
-            self.prev_le_slot(StorageSlot::IndexDoubleBySecondary, &seek)?,
-            &prefix,
-        )
+        Ok(self
+            .with_prev_le_slot(StorageSlot::IndexDoubleBySecondary, &seek, |k, v| {
+                decode_idx_double_sec_slice(k, v, &prefix)
+            })?
+            .flatten())
     }
 
     // ---- Secondary Index 5: index_long_double_object (Float128Key, exact f128_lt) ----
+
+    /// Zero-allocation fast-path variant of [`Self::idx_long_double_store`].
+    pub fn idx_long_double_store_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        payer: u64,
+        primary_key: u64,
+        secondary: Float128Key,
+    ) -> Result<(StackRamDeltas, TableIdRow), StateError> {
+        if payer == 0 {
+            return Err(StateError::InvalidPayer);
+        }
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        if self.slot_exists(StorageSlot::IndexLongDouble, &pk_key)? {
+            return Err(StateError::DuplicateKey {
+                table: ChainbaseTable::IndexLongDouble,
+            });
+        }
+        let (tab, created) = self.increment_table_count(code, scope, table, payer)?;
+
+        let mut val = [0u8; 24];
+        val[..8].copy_from_slice(&payer.to_le_bytes());
+        val[8..24].copy_from_slice(&secondary.to_bytes());
+        self.put_slot_slice(StorageSlot::IndexLongDouble, &pk_key, val.to_vec())?;
+        self.put_slot_slice(
+            StorageSlot::IndexLongDoubleBySecondary,
+            &encode_idx_long_double_secondary_key_with_prefix(&prefix, secondary, primary_key),
+            secondary.to_bytes().to_vec(),
+        )?;
+        Ok((
+            stack_secondary_store_deltas(SecondaryIndexKind::LongDouble, payer, created),
+            tab,
+        ))
+    }
 
     /// Stores a new `index_long_double_object` entry (`144` B), preserving exact 16-byte
     /// IEEE-754 binary128 bits while ordering `-0.0 == +0.0` via `f128_lt`.
@@ -3343,38 +4166,53 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
         secondary: Float128Key,
     ) -> Result<RamDeltaList, StateError> {
-        if payer == 0 {
-            return Err(StateError::InvalidPayer);
-        }
-        let pk_key = encode_primary_row_key(code, scope, table, primary_key);
-        if self
-            .get_slot(StorageSlot::IndexLongDouble, &pk_key)?
-            .is_some()
-        {
-            return Err(StateError::DuplicateKey {
-                table: ChainbaseTable::IndexLongDouble,
-            });
-        }
-        let (mut tab, created) = self.find_or_create_table_id(code, scope, table, payer)?;
-        tab.count = tab.count.checked_add(1).ok_or_else(|| {
-            StateError::InvalidOperation("table_id_object.count overflow".to_owned())
-        })?;
-        self.put_table_id(&tab)?;
+        let (deltas, _) =
+            self.idx_long_double_store_fast(code, scope, table, payer, primary_key, secondary)?;
+        Ok(deltas.to_delta_list())
+    }
 
-        let mut val = [0u8; 24];
-        val[..8].copy_from_slice(&payer.to_le_bytes());
-        val[8..24].copy_from_slice(&secondary.to_bytes());
-        self.put_slot(StorageSlot::IndexLongDouble, pk_key.to_vec(), val.to_vec())?;
-        self.put_slot(
+    /// Zero-allocation fast-path variant of [`Self::idx_long_double_update`].
+    pub fn idx_long_double_update_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+        new_payer: u64,
+        new_secondary: Float128Key,
+    ) -> Result<StackRamDeltas, StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        let (old_payer, old_secondary) = self
+            .with_slot_bytes(
+                StorageSlot::IndexLongDouble,
+                &pk_key,
+                decode_idx_long_double_primary_raw,
+            )?
+            .ok_or(StateError::NotFound {
+                table: ChainbaseTable::IndexLongDouble,
+            })?;
+        let effective_payer = if new_payer == 0 { old_payer } else { new_payer };
+        let old_sec_key =
+            encode_idx_long_double_secondary_key_with_prefix(&prefix, old_secondary, primary_key);
+        let new_sec_key =
+            encode_idx_long_double_secondary_key_with_prefix(&prefix, new_secondary, primary_key);
+        if old_sec_key != new_sec_key {
+            self.delete_slot(StorageSlot::IndexLongDoubleBySecondary, &old_sec_key)?;
+        }
+        self.put_slot_slice(
             StorageSlot::IndexLongDoubleBySecondary,
-            encode_idx_long_double_secondary_key(code, scope, table, secondary, primary_key)
-                .to_vec(),
-            secondary.to_bytes().to_vec(),
+            &new_sec_key,
+            new_secondary.to_bytes().to_vec(),
         )?;
-        Ok(secondary_store_deltas(
+        let mut val = [0u8; 24];
+        val[..8].copy_from_slice(&effective_payer.to_le_bytes());
+        val[8..24].copy_from_slice(&new_secondary.to_bytes());
+        self.put_slot_slice(StorageSlot::IndexLongDouble, &pk_key, val.to_vec())?;
+        Ok(stack_secondary_update_deltas(
             SecondaryIndexKind::LongDouble,
-            payer,
-            created,
+            old_payer,
+            effective_payer,
         ))
     }
 
@@ -3388,41 +4226,44 @@ impl<B: FinalizedBackend> ChainState<B> {
         new_payer: u64,
         new_secondary: Float128Key,
     ) -> Result<RamDeltaList, StateError> {
-        let old = self
-            .idx_long_double_find_primary(code, scope, table, primary_key)?
+        Ok(self
+            .idx_long_double_update_fast(code, scope, table, primary_key, new_payer, new_secondary)?
+            .to_delta_list())
+    }
+
+    /// Zero-allocation fast-path variant of [`Self::idx_long_double_remove`].
+    pub fn idx_long_double_remove_fast(
+        &mut self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+    ) -> Result<(StackRamDeltas, Option<TableIdRow>), StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let pk_key = encode_primary_row_key_with_prefix(&prefix, primary_key);
+        let (old_payer, old_secondary) = self
+            .with_slot_bytes(
+                StorageSlot::IndexLongDouble,
+                &pk_key,
+                decode_idx_long_double_primary_raw,
+            )?
             .ok_or(StateError::NotFound {
                 table: ChainbaseTable::IndexLongDouble,
             })?;
-        let effective_payer = if new_payer == 0 { old.payer } else { new_payer };
-        let old_sec_key = encode_idx_long_double_secondary_key(
-            code,
-            scope,
-            table,
-            old.secondary_key,
-            primary_key,
-        );
-        let new_sec_key =
-            encode_idx_long_double_secondary_key(code, scope, table, new_secondary, primary_key);
-        if old_sec_key != new_sec_key {
-            self.delete_slot(StorageSlot::IndexLongDoubleBySecondary, &old_sec_key)?;
-        }
-        self.put_slot(
+        self.delete_slot_known_present(StorageSlot::IndexLongDouble, &pk_key);
+        self.delete_slot(
             StorageSlot::IndexLongDoubleBySecondary,
-            new_sec_key.to_vec(),
-            new_secondary.to_bytes().to_vec(),
+            &encode_idx_long_double_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
         )?;
-        let mut val = [0u8; 24];
-        val[..8].copy_from_slice(&effective_payer.to_le_bytes());
-        val[8..24].copy_from_slice(&new_secondary.to_bytes());
-        self.put_slot(
-            StorageSlot::IndexLongDouble,
-            encode_primary_row_key(code, scope, table, primary_key).to_vec(),
-            val.to_vec(),
-        )?;
-        Ok(secondary_update_deltas(
-            SecondaryIndexKind::LongDouble,
-            old.payer,
-            effective_payer,
+        let (remaining_tab, removed_table_payer) =
+            self.decrement_table_count_row(code, scope, table)?;
+        Ok((
+            stack_secondary_remove_deltas(
+                SecondaryIndexKind::LongDouble,
+                old_payer,
+                removed_table_payer,
+            ),
+            remaining_tab,
         ))
     }
 
@@ -3434,31 +4275,8 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
         primary_key: u64,
     ) -> Result<RamDeltaList, StateError> {
-        let old = self
-            .idx_long_double_find_primary(code, scope, table, primary_key)?
-            .ok_or(StateError::NotFound {
-                table: ChainbaseTable::IndexLongDouble,
-            })?;
-        self.delete_slot(
-            StorageSlot::IndexLongDouble,
-            &encode_primary_row_key(code, scope, table, primary_key),
-        )?;
-        self.delete_slot(
-            StorageSlot::IndexLongDoubleBySecondary,
-            &encode_idx_long_double_secondary_key(
-                code,
-                scope,
-                table,
-                old.secondary_key,
-                primary_key,
-            ),
-        )?;
-        let removed_table_payer = self.decrement_table_count(code, scope, table)?;
-        Ok(secondary_remove_deltas(
-            SecondaryIndexKind::LongDouble,
-            old.payer,
-            removed_table_payer,
-        ))
+        let (deltas, _) = self.idx_long_double_remove_fast(code, scope, table, primary_key)?;
+        Ok(deltas.to_delta_list())
     }
 
     /// Looks up `index_long_double_object` by primary key.
@@ -3469,21 +4287,15 @@ impl<B: FinalizedBackend> ChainState<B> {
         table: u64,
         primary_key: u64,
     ) -> Result<Option<SecondaryIndexRecord<Float128Key>>, StateError> {
-        let Some(raw) = self.get_slot(
+        let pk_key = encode_primary_row_key(code, scope, table, primary_key);
+        let Some((payer, secondary_key)) = self.with_slot_bytes(
             StorageSlot::IndexLongDouble,
-            &encode_primary_row_key(code, scope, table, primary_key),
+            &pk_key,
+            decode_idx_long_double_primary_raw,
         )?
         else {
             return Ok(None);
         };
-        if raw.len() != 24 {
-            return Err(StateError::InvalidOperation(
-                "corrupt index_long_double primary row".to_owned(),
-            ));
-        }
-        let payer = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
-        let bits: [u8; 16] = raw[8..24].try_into().expect("16 bytes");
-        let secondary_key = Float128Key::from_bytes(bits)?;
         Ok(Some(SecondaryIndexRecord {
             code,
             scope,
@@ -3518,11 +4330,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: Float128Key,
     ) -> Result<Option<(u64, Float128Key)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx_long_double_secondary_key(code, scope, table, target, 0);
-        decode_idx_long_double_sec(
-            self.lower_bound_slot(StorageSlot::IndexLongDoubleBySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx_long_double_secondary_key_with_prefix(&prefix, target, 0);
+        Ok(self
+            .with_lower_bound_slot(StorageSlot::IndexLongDoubleBySecondary, &seek, |k, v| {
+                decode_idx_long_double_sec_slice(k, v, &prefix)
+            })?
+            .flatten())
     }
 
     /// First `(primary_key, Float128Key)` with `secondary_key > target` (under `f128_lt`).
@@ -3534,11 +4347,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: Float128Key,
     ) -> Result<Option<(u64, Float128Key)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx_long_double_secondary_key(code, scope, table, target, u64::MAX);
-        decode_idx_long_double_sec(
-            self.upper_bound_slot(StorageSlot::IndexLongDoubleBySecondary, &seek)?,
-            &prefix,
-        )
+        let seek = encode_idx_long_double_secondary_key_with_prefix(&prefix, target, u64::MAX);
+        Ok(self
+            .with_upper_bound_slot(StorageSlot::IndexLongDoubleBySecondary, &seek, |k, v| {
+                decode_idx_long_double_sec_slice(k, v, &prefix)
+            })?
+            .flatten())
     }
 
     /// Next `(primary_key, Float128Key)` after `(secondary, primary_key)`.
@@ -3551,11 +4365,13 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
     ) -> Result<Option<(u64, Float128Key)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx_long_double_secondary_key(code, scope, table, secondary, primary_key);
-        decode_idx_long_double_sec(
-            self.upper_bound_slot(StorageSlot::IndexLongDoubleBySecondary, &seek)?,
-            &prefix,
-        )
+        let seek =
+            encode_idx_long_double_secondary_key_with_prefix(&prefix, secondary, primary_key);
+        Ok(self
+            .with_upper_bound_slot(StorageSlot::IndexLongDoubleBySecondary, &seek, |k, v| {
+                decode_idx_long_double_sec_slice(k, v, &prefix)
+            })?
+            .flatten())
     }
 
     /// Previous `(primary_key, Float128Key)` before `(secondary, primary_key)`.
@@ -3568,11 +4384,13 @@ impl<B: FinalizedBackend> ChainState<B> {
         primary_key: u64,
     ) -> Result<Option<(u64, Float128Key)>, StateError> {
         let prefix = encode_table_key(code, scope, table);
-        let seek = encode_idx_long_double_secondary_key(code, scope, table, secondary, primary_key);
-        decode_idx_long_double_sec(
-            self.prev_before_slot(StorageSlot::IndexLongDoubleBySecondary, &seek)?,
-            &prefix,
-        )
+        let seek =
+            encode_idx_long_double_secondary_key_with_prefix(&prefix, secondary, primary_key);
+        Ok(self
+            .with_prev_before_slot(StorageSlot::IndexLongDoubleBySecondary, &seek, |k, v| {
+                decode_idx_long_double_sec_slice(k, v, &prefix)
+            })?
+            .flatten())
     }
 
     /// Last `(primary_key, Float128Key)` in `index_long_double_object` for `(code, scope, table)`.
@@ -3585,10 +4403,11 @@ impl<B: FinalizedBackend> ChainState<B> {
         let prefix = encode_table_key(code, scope, table);
         let mut seek = [0xFFu8; 48];
         seek[..24].copy_from_slice(&prefix);
-        decode_idx_long_double_sec(
-            self.prev_le_slot(StorageSlot::IndexLongDoubleBySecondary, &seek)?,
-            &prefix,
-        )
+        Ok(self
+            .with_prev_le_slot(StorageSlot::IndexLongDoubleBySecondary, &seek, |k, v| {
+                decode_idx_long_double_sec_slice(k, v, &prefix)
+            })?
+            .flatten())
     }
 }
 
@@ -3676,9 +4495,9 @@ impl<B: FinalizedBackend> StateStore for ChainState<B> {
     }
 
     fn put(&mut self, table: ChainbaseTable, key: &[u8], value: &[u8]) -> Result<(), StateError> {
-        self.put_slot(
+        self.put_slot_slice(
             StorageSlot::from_chainbase_table(table),
-            key.to_vec(),
+            key,
             value.to_vec(),
         )
     }
@@ -3798,17 +4617,159 @@ impl<B: FinalizedBackend> Drop for BlockSession<'_, B> {
 // Internal row encoding helpers
 // ============================================================================
 
-fn decode_opt<T>(
-    bytes: Option<Vec<u8>>,
-    decode: fn(&mut BinReader<'_>) -> Result<T, hyperion_snapshot::SnapshotError>,
-) -> Result<Option<T>, StateError> {
-    let Some(buf) = bytes else {
-        return Ok(None);
-    };
-    let mut reader = BinReader::new(&buf);
-    let val = decode(&mut reader)
-        .map_err(|e| StateError::InvalidOperation(format!("decode state row: {e}")))?;
-    Ok(Some(val))
+#[inline]
+fn encode_table_id_row(row: &TableIdRow) -> [u8; 36] {
+    let mut out = [0u8; 36];
+    out[0..8].copy_from_slice(&row.code.to_le_bytes());
+    out[8..16].copy_from_slice(&row.scope.to_le_bytes());
+    out[16..24].copy_from_slice(&row.table.to_le_bytes());
+    out[24..32].copy_from_slice(&row.payer.to_le_bytes());
+    out[32..36].copy_from_slice(&row.count.to_le_bytes());
+    out
+}
+
+#[inline]
+fn decode_table_id_row(raw: &[u8]) -> Result<TableIdRow, StateError> {
+    if raw.len() < 36 {
+        return Err(StateError::InvalidOperation(
+            "decode state row: unexpected EOF decoding table_id_object".to_owned(),
+        ));
+    }
+    Ok(TableIdRow {
+        code: u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes")),
+        scope: u64::from_le_bytes(raw[8..16].try_into().expect("8 bytes")),
+        table: u64::from_le_bytes(raw[16..24].try_into().expect("8 bytes")),
+        payer: u64::from_le_bytes(raw[24..32].try_into().expect("8 bytes")),
+        count: u32::from_le_bytes(raw[32..36].try_into().expect("4 bytes")),
+    })
+}
+
+#[inline]
+fn encode_resource_usage_row(row: &ResourceUsageRow) -> [u8; 56] {
+    let mut out = [0u8; 56];
+    out[0..8].copy_from_slice(&row.owner.to_le_bytes());
+    out[8..12].copy_from_slice(&row.net_usage.last_ordinal.to_le_bytes());
+    out[12..20].copy_from_slice(&row.net_usage.value_ex.to_le_bytes());
+    out[20..28].copy_from_slice(&row.net_usage.consumed.to_le_bytes());
+    out[28..32].copy_from_slice(&row.cpu_usage.last_ordinal.to_le_bytes());
+    out[32..40].copy_from_slice(&row.cpu_usage.value_ex.to_le_bytes());
+    out[40..48].copy_from_slice(&row.cpu_usage.consumed.to_le_bytes());
+    out[48..56].copy_from_slice(&row.ram_usage.to_le_bytes());
+    out
+}
+
+#[inline]
+fn decode_resource_usage_row(raw: &[u8]) -> Result<ResourceUsageRow, StateError> {
+    if raw.len() < 56 {
+        return Err(StateError::InvalidOperation(
+            "decode state row: unexpected EOF decoding resource_usage_object".to_owned(),
+        ));
+    }
+    Ok(ResourceUsageRow {
+        owner: u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes")),
+        net_usage: UsageAccumulator {
+            last_ordinal: u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes")),
+            value_ex: u64::from_le_bytes(raw[12..20].try_into().expect("8 bytes")),
+            consumed: u64::from_le_bytes(raw[20..28].try_into().expect("8 bytes")),
+        },
+        cpu_usage: UsageAccumulator {
+            last_ordinal: u32::from_le_bytes(raw[28..32].try_into().expect("4 bytes")),
+            value_ex: u64::from_le_bytes(raw[32..40].try_into().expect("8 bytes")),
+            consumed: u64::from_le_bytes(raw[40..48].try_into().expect("8 bytes")),
+        },
+        ram_usage: u64::from_le_bytes(raw[48..56].try_into().expect("8 bytes")),
+    })
+}
+
+#[inline]
+fn stack_kv_store_deltas(payer: u64, value_len: usize, table_created: bool) -> StackRamDeltas {
+    let mut deltas = StackRamDeltas::new();
+    if table_created {
+        deltas.push(payer, BILLABLE_SIZE_TABLE_ID as i64);
+    }
+    deltas.push(payer, (BILLABLE_SIZE_KEY_VALUE + value_len as u64) as i64);
+    deltas
+}
+
+#[inline]
+fn stack_kv_update_deltas(
+    old_payer: u64,
+    old_len: usize,
+    new_payer: u64,
+    new_len: usize,
+) -> StackRamDeltas {
+    let effective_payer = if new_payer == 0 { old_payer } else { new_payer };
+    let old_size = (old_len as i64) + (BILLABLE_SIZE_KEY_VALUE as i64);
+    let new_size = (new_len as i64) + (BILLABLE_SIZE_KEY_VALUE as i64);
+    let mut deltas = StackRamDeltas::new();
+    if old_payer != effective_payer {
+        deltas.push(old_payer, -old_size);
+        deltas.push(effective_payer, new_size);
+    } else if old_size != new_size {
+        deltas.push(old_payer, new_size - old_size);
+    }
+    deltas
+}
+
+#[inline]
+fn stack_kv_remove_deltas(
+    row_payer: u64,
+    value_len: usize,
+    removed_table_payer: Option<u64>,
+) -> StackRamDeltas {
+    let mut deltas = StackRamDeltas::new();
+    deltas.push(
+        row_payer,
+        -((BILLABLE_SIZE_KEY_VALUE + value_len as u64) as i64),
+    );
+    if let Some(tp) = removed_table_payer {
+        deltas.push(tp, -(BILLABLE_SIZE_TABLE_ID as i64));
+    }
+    deltas
+}
+
+#[inline]
+fn stack_secondary_store_deltas(
+    kind: SecondaryIndexKind,
+    payer: u64,
+    table_created: bool,
+) -> StackRamDeltas {
+    let mut deltas = StackRamDeltas::new();
+    if table_created {
+        deltas.push(payer, BILLABLE_SIZE_TABLE_ID as i64);
+    }
+    deltas.push(payer, kind.billable_size() as i64);
+    deltas
+}
+
+#[inline]
+fn stack_secondary_update_deltas(
+    kind: SecondaryIndexKind,
+    old_payer: u64,
+    new_payer: u64,
+) -> StackRamDeltas {
+    let effective_payer = if new_payer == 0 { old_payer } else { new_payer };
+    let mut deltas = StackRamDeltas::new();
+    if old_payer != effective_payer {
+        let size = kind.billable_size() as i64;
+        deltas.push(old_payer, -size);
+        deltas.push(effective_payer, size);
+    }
+    deltas
+}
+
+#[inline]
+fn stack_secondary_remove_deltas(
+    kind: SecondaryIndexKind,
+    row_payer: u64,
+    removed_table_payer: Option<u64>,
+) -> StackRamDeltas {
+    let mut deltas = StackRamDeltas::new();
+    deltas.push(row_payer, -(kind.billable_size() as i64));
+    if let Some(tp) = removed_table_payer {
+        deltas.push(tp, -(BILLABLE_SIZE_TABLE_ID as i64));
+    }
+    deltas
 }
 
 fn apply_signed_u64_delta(current: u64, delta: i64) -> Result<u64, StateError> {
@@ -3840,37 +4801,168 @@ pub(crate) fn decode_kv_value(raw: &[u8]) -> Result<(u64, &[u8]), StateError> {
     Ok((payer, &raw[8..]))
 }
 
-fn decode_kv_if_prefix(
-    pair: Option<KeyValuePair>,
+#[inline]
+fn decode_kv_payer_and_len(raw: &[u8]) -> Result<(u64, usize), StateError> {
+    let (payer, payload) = decode_kv_value(raw)?;
+    Ok((payer, payload.len()))
+}
+
+fn decode_kv_pk_and_raw_if_prefix(
+    matched: Option<SlotBoundMatch<'_>>,
     prefix: &[u8; 24],
-) -> Result<Option<ContractKvRecord>, StateError> {
-    let Some((k, v)) = pair else {
+) -> Result<Option<KvScanMatch>, StateError> {
+    let Some(m) = matched else {
         return Ok(None);
+    };
+    let (k, v_slice, backend_raw) = match m {
+        SlotBoundMatch::Overlay(k, v) => (k, v, None),
+        SlotBoundMatch::Backend(k, v) => {
+            if !k.starts_with(prefix) {
+                return Ok(None);
+            }
+            if k.len() != 32 {
+                return Err(StateError::InvalidOperation(
+                    "corrupt key_value_object key length".to_owned(),
+                ));
+            }
+            if v.len() < 8 {
+                return Err(StateError::InvalidOperation(
+                    "corrupt key_value_object payload (< 8 bytes)".to_owned(),
+                ));
+            }
+            let pk = u64::from_be_bytes(k[24..32].try_into().expect("8 bytes"));
+            return Ok(Some((pk, Some(v))));
+        }
     };
     if !k.starts_with(prefix) {
         return Ok(None);
     }
-    let (code, scope, table, primary_key) = decode_primary_row_key(&k).ok_or_else(|| {
-        StateError::InvalidOperation("corrupt key_value_object key length".to_owned())
-    })?;
-    let (payer, value) = decode_kv_value(&v)?;
-    Ok(Some(ContractKvRecord {
-        code,
-        scope,
-        table,
-        primary_key,
-        payer,
-        value: value.to_vec(),
-    }))
+    if k.len() != 32 {
+        return Err(StateError::InvalidOperation(
+            "corrupt key_value_object key length".to_owned(),
+        ));
+    }
+    if v_slice.len() < 8 {
+        return Err(StateError::InvalidOperation(
+            "corrupt key_value_object payload (< 8 bytes)".to_owned(),
+        ));
+    }
+    let pk = u64::from_be_bytes(k[24..32].try_into().expect("8 bytes"));
+    Ok(Some((pk, backend_raw)))
 }
 
-fn decode_idx64_sec(
-    pair: Option<KeyValuePair>,
+fn decode_kv_match_if_prefix(
+    matched: Option<SlotBoundMatch<'_>>,
     prefix: &[u8; 24],
-) -> Result<Option<(u64, u64)>, StateError> {
-    let Some((k, _)) = pair else {
+) -> Result<Option<ContractKvRecord>, StateError> {
+    let Some(m) = matched else {
         return Ok(None);
     };
+    match m {
+        SlotBoundMatch::Overlay(k, v) => {
+            if !k.starts_with(prefix) {
+                return Ok(None);
+            }
+            let (code, scope, table, primary_key) = decode_primary_row_key(k).ok_or_else(|| {
+                StateError::InvalidOperation("corrupt key_value_object key length".to_owned())
+            })?;
+            let (payer, value) = decode_kv_value(v)?;
+            Ok(Some(ContractKvRecord {
+                code,
+                scope,
+                table,
+                primary_key,
+                payer,
+                value: value.to_vec(),
+            }))
+        }
+        SlotBoundMatch::Backend(k, mut v) => {
+            if !k.starts_with(prefix) {
+                return Ok(None);
+            }
+            let (code, scope, table, primary_key) =
+                decode_primary_row_key(&k).ok_or_else(|| {
+                    StateError::InvalidOperation("corrupt key_value_object key length".to_owned())
+                })?;
+            let (payer, payload_len) = decode_kv_payer_and_len(&v)?;
+            v.copy_within(8.., 0);
+            v.truncate(payload_len);
+            Ok(Some(ContractKvRecord {
+                code,
+                scope,
+                table,
+                primary_key,
+                payer,
+                value: v,
+            }))
+        }
+    }
+}
+
+#[inline]
+fn decode_idx64_primary_raw(raw: &[u8]) -> Result<(u64, u64), StateError> {
+    if raw.len() != 16 {
+        return Err(StateError::InvalidOperation(
+            "corrupt index64 primary row".to_owned(),
+        ));
+    }
+    let payer = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+    let sec = u64::from_le_bytes(raw[8..16].try_into().expect("8 bytes"));
+    Ok((payer, sec))
+}
+
+#[inline]
+fn decode_idx128_primary_raw(raw: &[u8]) -> Result<(u64, u128), StateError> {
+    if raw.len() != 24 {
+        return Err(StateError::InvalidOperation(
+            "corrupt index128 primary row".to_owned(),
+        ));
+    }
+    let payer = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+    let sec = u128::from_le_bytes(raw[8..24].try_into().expect("16 bytes"));
+    Ok((payer, sec))
+}
+
+#[inline]
+fn decode_idx256_primary_raw(raw: &[u8]) -> Result<(u64, Key256), StateError> {
+    if raw.len() != 40 {
+        return Err(StateError::InvalidOperation(
+            "corrupt index256 primary row".to_owned(),
+        ));
+    }
+    let payer = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+    let sec = Key256::from_le_bytes(raw[8..40].try_into().expect("32 bytes"));
+    Ok((payer, sec))
+}
+
+#[inline]
+fn decode_idx_double_primary_raw(raw: &[u8]) -> Result<(u64, Float64Key), StateError> {
+    if raw.len() != 16 {
+        return Err(StateError::InvalidOperation(
+            "corrupt index_double primary row".to_owned(),
+        ));
+    }
+    let payer = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+    let bits = u64::from_le_bytes(raw[8..16].try_into().expect("8 bytes"));
+    let sec = Float64Key::from_bits(bits)?;
+    Ok((payer, sec))
+}
+
+#[inline]
+fn decode_idx_long_double_primary_raw(raw: &[u8]) -> Result<(u64, Float128Key), StateError> {
+    if raw.len() != 24 {
+        return Err(StateError::InvalidOperation(
+            "corrupt index_long_double primary row".to_owned(),
+        ));
+    }
+    let payer = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+    let bits: [u8; 16] = raw[8..24].try_into().expect("16 bytes");
+    let sec = Float128Key::from_bytes(bits)?;
+    Ok((payer, sec))
+}
+
+#[inline]
+fn decode_idx64_sec_slice(k: &[u8], prefix: &[u8; 24]) -> Result<Option<(u64, u64)>, StateError> {
     if !k.starts_with(prefix) {
         return Ok(None);
     }
@@ -3884,13 +4976,8 @@ fn decode_idx64_sec(
     Ok(Some((pk, sec)))
 }
 
-fn decode_idx128_sec(
-    pair: Option<KeyValuePair>,
-    prefix: &[u8; 24],
-) -> Result<Option<(u64, u128)>, StateError> {
-    let Some((k, _)) = pair else {
-        return Ok(None);
-    };
+#[inline]
+fn decode_idx128_sec_slice(k: &[u8], prefix: &[u8; 24]) -> Result<Option<(u64, u128)>, StateError> {
     if !k.starts_with(prefix) {
         return Ok(None);
     }
@@ -3904,13 +4991,11 @@ fn decode_idx128_sec(
     Ok(Some((pk, sec)))
 }
 
-fn decode_idx256_sec(
-    pair: Option<KeyValuePair>,
+#[inline]
+fn decode_idx256_sec_slice(
+    k: &[u8],
     prefix: &[u8; 24],
 ) -> Result<Option<(u64, Key256)>, StateError> {
-    let Some((k, _)) = pair else {
-        return Ok(None);
-    };
     if !k.starts_with(prefix) {
         return Ok(None);
     }
@@ -3925,13 +5010,12 @@ fn decode_idx256_sec(
     Ok(Some((pk, Key256([lo, hi]))))
 }
 
-fn decode_idx_double_sec(
-    pair: Option<KeyValuePair>,
+#[inline]
+fn decode_idx_double_sec_slice(
+    k: &[u8],
+    v: &[u8],
     prefix: &[u8; 24],
 ) -> Result<Option<(u64, Float64Key)>, StateError> {
-    let Some((k, v)) = pair else {
-        return Ok(None);
-    };
     if !k.starts_with(prefix) {
         return Ok(None);
     }
@@ -3945,13 +5029,12 @@ fn decode_idx_double_sec(
     Ok(Some((pk, Float64Key::from_bits(raw_bits)?)))
 }
 
-fn decode_idx_long_double_sec(
-    pair: Option<KeyValuePair>,
+#[inline]
+fn decode_idx_long_double_sec_slice(
+    k: &[u8],
+    v: &[u8],
     prefix: &[u8; 24],
 ) -> Result<Option<(u64, Float128Key)>, StateError> {
-    let Some((k, v)) = pair else {
-        return Ok(None);
-    };
     if !k.starts_with(prefix) {
         return Ok(None);
     }
@@ -4825,5 +5908,104 @@ mod tests {
 
         state.sync_backend().unwrap();
         assert_eq!(state.backend().sync_count(), 1);
+    }
+
+    #[test]
+    fn fast_fixed_row_codecs_and_stack_ram_deltas_match_canonical_wire_format_bit_exact() {
+        use crate::ram::{
+            kv_remove_deltas, kv_store_deltas, kv_update_deltas, secondary_remove_deltas,
+            secondary_store_deltas, secondary_update_deltas,
+        };
+
+        let tab = TableIdRow {
+            code: 0x1122_3344_5566_7788,
+            scope: 0x99aa_bbcc_ddee_ff00,
+            table: 0x0102_0304_0506_0708,
+            payer: 0xfedc_ba98_7654_3210,
+            count: 0x1234_5678,
+        };
+        let mut w_tab = BinWriter::new();
+        tab.encode(&mut w_tab);
+        let fast_tab = encode_table_id_row(&tab);
+        assert_eq!(fast_tab.as_slice(), w_tab.as_slice());
+        assert_eq!(decode_table_id_row(&fast_tab).unwrap(), tab);
+
+        let ru = ResourceUsageRow {
+            owner: 0xabcd_ef01_2345_6789,
+            net_usage: UsageAccumulator {
+                last_ordinal: 123_456,
+                value_ex: 9_876_543_210,
+                consumed: 42_000,
+            },
+            cpu_usage: UsageAccumulator {
+                last_ordinal: 654_321,
+                value_ex: 1_234_567_890,
+                consumed: 84_000,
+            },
+            ram_usage: 999_999_111,
+        };
+        let mut w_ru = BinWriter::new();
+        ru.encode(&mut w_ru);
+        let fast_ru = encode_resource_usage_row(&ru);
+        assert_eq!(fast_ru.as_slice(), w_ru.as_slice());
+        assert_eq!(decode_resource_usage_row(&fast_ru).unwrap(), ru);
+
+        // Verify StackRamDeltas matches RamDeltaList helpers bit-for-bit across all cases.
+        for created in [false, true] {
+            assert_eq!(
+                stack_kv_store_deltas(10, 77, created).to_delta_list(),
+                kv_store_deltas(10, 77, created)
+            );
+            for kind in [
+                SecondaryIndexKind::I64,
+                SecondaryIndexKind::I128,
+                SecondaryIndexKind::I256,
+                SecondaryIndexKind::Double,
+                SecondaryIndexKind::LongDouble,
+            ] {
+                assert_eq!(
+                    stack_secondary_store_deltas(kind, 10, created).to_delta_list(),
+                    secondary_store_deltas(kind, 10, created)
+                );
+            }
+        }
+        for (old_p, old_l, new_p, new_l) in [
+            (10, 50, 0, 50),
+            (10, 50, 10, 80),
+            (10, 50, 10, 20),
+            (10, 50, 20, 50),
+            (10, 50, 20, 90),
+        ] {
+            assert_eq!(
+                stack_kv_update_deltas(old_p, old_l, new_p, new_l).to_delta_list(),
+                kv_update_deltas(old_p, old_l, new_p, new_l)
+            );
+        }
+        for removed_tab_payer in [None, Some(10), Some(20)] {
+            assert_eq!(
+                stack_kv_remove_deltas(10, 64, removed_tab_payer).to_delta_list(),
+                kv_remove_deltas(10, 64, removed_tab_payer)
+            );
+            for kind in [
+                SecondaryIndexKind::I64,
+                SecondaryIndexKind::I128,
+                SecondaryIndexKind::I256,
+                SecondaryIndexKind::Double,
+                SecondaryIndexKind::LongDouble,
+            ] {
+                assert_eq!(
+                    stack_secondary_remove_deltas(kind, 10, removed_tab_payer).to_delta_list(),
+                    secondary_remove_deltas(kind, 10, removed_tab_payer)
+                );
+                assert_eq!(
+                    stack_secondary_update_deltas(kind, 10, 20).to_delta_list(),
+                    secondary_update_deltas(kind, 10, 20)
+                );
+                assert_eq!(
+                    stack_secondary_update_deltas(kind, 10, 0).to_delta_list(),
+                    secondary_update_deltas(kind, 10, 0)
+                );
+            }
+        }
     }
 }

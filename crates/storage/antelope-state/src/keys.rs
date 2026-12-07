@@ -9,7 +9,10 @@
 //! - [`Key256`]: compares as `(u128, u128)` matching `std::array<uint128_t, 2>`, with
 //!   explicit SHiP per-half 16-byte reversal normalization (`serialization.hpp:263-271`).
 
+use core::borrow::Borrow;
 use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::ops::Deref;
 
 use antelope_softfloat::{F128Bits, f128_lt};
 use serde::{Deserialize, Serialize};
@@ -285,6 +288,184 @@ impl Key256 {
 }
 
 // ============================================================================
+// Zero-allocation inline stack key buffer (covers 100% of Antelope consensus keys)
+// ============================================================================
+
+/// Maximum byte length stored inline on the stack inside [`StackKey`] without heap
+/// allocation (`64` bytes covers every Antelope chainbase table and secondary index,
+/// up to `Index256BySecondary` at 64 bytes).
+pub const INLINE_KEY_MAX_LEN: usize = 64;
+
+/// Zero-heap-allocation inline key buffer (`<= 64` bytes inline) with transparent heap
+/// spillover for oversized non-consensus metadata keys (`> 64` bytes).
+///
+/// Implements [`Borrow<[u8]>`], [`Ord`], [`Eq`], and [`Hash`] identically to `[u8]`, so
+/// `BTreeMap<StackKey, _>` and `HashMap<StackKey, _>` support zero-allocation `&[u8]`
+/// lookups and zero-allocation inserts/clones for all consensus table keys.
+#[derive(Debug, Clone)]
+pub enum StackKey {
+    /// Stack-resident inline byte buffer (`len <= 64`).
+    Inline {
+        /// Active key length in `0..=64`.
+        len: u8,
+        /// Fixed 64-byte inline backing array (unused tail bytes are zeroed).
+        buf: [u8; INLINE_KEY_MAX_LEN],
+    },
+    /// Heap fallback for rare metadata keys exceeding `64` bytes.
+    Heap(Vec<u8>),
+}
+
+impl StackKey {
+    /// Constructs a [`StackKey`] by copying `bytes` into an inline stack buffer when
+    /// `bytes.len() <= 64` (zero heap allocation), or spilling to the heap otherwise.
+    #[inline]
+    #[must_use]
+    pub fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() <= INLINE_KEY_MAX_LEN {
+            let mut buf = [0u8; INLINE_KEY_MAX_LEN];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(bytes.to_vec())
+        }
+    }
+
+    /// Constructs a [`StackKey`] from an owned `Vec<u8>`, folding keys `<= 64` bytes into
+    /// inline storage so subsequent clones across overlay/undo/dirty buffers do zero
+    /// heap allocations.
+    #[inline]
+    #[must_use]
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        if bytes.len() <= INLINE_KEY_MAX_LEN {
+            Self::from_slice(&bytes)
+        } else {
+            Self::Heap(bytes)
+        }
+    }
+
+    /// Borrows the key bytes as a slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    /// Converts this key into an owned `Vec<u8>`.
+    #[inline]
+    #[must_use]
+    pub fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Inline { len, buf } => buf[..usize::from(len)].to_vec(),
+            Self::Heap(v) => v,
+        }
+    }
+
+    /// Returns the byte length of this key.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    /// Returns `true` if this key has zero bytes.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns `true` if this key is stored inline without heap allocation.
+    #[inline]
+    #[must_use]
+    pub const fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+}
+
+impl PartialEq for StackKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for StackKey {}
+
+impl Ord for StackKey {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl PartialOrd for StackKey {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for StackKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Hash::hash(self.as_slice(), state);
+    }
+}
+
+impl Borrow<[u8]> for StackKey {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for StackKey {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Deref for StackKey {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl From<&[u8]> for StackKey {
+    #[inline]
+    fn from(bytes: &[u8]) -> Self {
+        Self::from_slice(bytes)
+    }
+}
+
+impl From<Vec<u8>> for StackKey {
+    #[inline]
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::from_vec(bytes)
+    }
+}
+
+impl<const N: usize> From<[u8; N]> for StackKey {
+    #[inline]
+    fn from(bytes: [u8; N]) -> Self {
+        Self::from_slice(&bytes)
+    }
+}
+
+// ============================================================================
 // Canonical B+tree byte-order key encoders for all 25 tables + aux indexes
 // ============================================================================
 
@@ -371,14 +552,23 @@ pub fn decode_table_key(bytes: &[u8]) -> Option<(u64, u64, u64)> {
     Some((code, scope, table))
 }
 
+/// Encodes a primary contract table key `(code, scope, table, primary_key)` (`32` bytes)
+/// from a pre-encoded 24-byte table prefix (zero heap allocation).
+#[inline]
+#[must_use]
+pub fn encode_primary_row_key_with_prefix(prefix: &[u8; 24], primary_key: u64) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[..24].copy_from_slice(prefix);
+    out[24..32].copy_from_slice(&primary_key.to_be_bytes());
+    out
+}
+
 /// Encodes a primary contract table key `(code, scope, table, primary_key)` (`32` bytes).
 #[inline]
 #[must_use]
 pub fn encode_primary_row_key(code: u64, scope: u64, table: u64, primary_key: u64) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out[..24].copy_from_slice(&encode_table_key(code, scope, table));
-    out[24..32].copy_from_slice(&primary_key.to_be_bytes());
-    out
+    let prefix = encode_table_key(code, scope, table);
+    encode_primary_row_key_with_prefix(&prefix, primary_key)
 }
 
 /// Decodes a 32-byte primary contract table key `(code, scope, table, primary_key)`.
@@ -393,6 +583,21 @@ pub fn decode_primary_row_key(bytes: &[u8]) -> Option<(u64, u64, u64, u64)> {
     Some((code, scope, table, pk))
 }
 
+/// Encodes an `index64` secondary lookup key from a pre-encoded 24-byte table prefix (`40` bytes).
+#[inline]
+#[must_use]
+pub fn encode_idx64_secondary_key_with_prefix(
+    prefix: &[u8; 24],
+    secondary: u64,
+    primary_key: u64,
+) -> [u8; 40] {
+    let mut out = [0u8; 40];
+    out[..24].copy_from_slice(prefix);
+    out[24..32].copy_from_slice(&secondary.to_be_bytes());
+    out[32..40].copy_from_slice(&primary_key.to_be_bytes());
+    out
+}
+
 /// Encodes an `index64` secondary lookup key `(code, scope, table, secondary: u64, primary_key)`.
 #[inline]
 #[must_use]
@@ -403,10 +608,22 @@ pub fn encode_idx64_secondary_key(
     secondary: u64,
     primary_key: u64,
 ) -> [u8; 40] {
-    let mut out = [0u8; 40];
-    out[..24].copy_from_slice(&encode_table_key(code, scope, table));
-    out[24..32].copy_from_slice(&secondary.to_be_bytes());
-    out[32..40].copy_from_slice(&primary_key.to_be_bytes());
+    let prefix = encode_table_key(code, scope, table);
+    encode_idx64_secondary_key_with_prefix(&prefix, secondary, primary_key)
+}
+
+/// Encodes an `index128` secondary lookup key from a pre-encoded 24-byte table prefix (`48` bytes).
+#[inline]
+#[must_use]
+pub fn encode_idx128_secondary_key_with_prefix(
+    prefix: &[u8; 24],
+    secondary: u128,
+    primary_key: u64,
+) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    out[..24].copy_from_slice(prefix);
+    out[24..40].copy_from_slice(&secondary.to_be_bytes());
+    out[40..48].copy_from_slice(&primary_key.to_be_bytes());
     out
 }
 
@@ -420,10 +637,22 @@ pub fn encode_idx128_secondary_key(
     secondary: u128,
     primary_key: u64,
 ) -> [u8; 48] {
-    let mut out = [0u8; 48];
-    out[..24].copy_from_slice(&encode_table_key(code, scope, table));
-    out[24..40].copy_from_slice(&secondary.to_be_bytes());
-    out[40..48].copy_from_slice(&primary_key.to_be_bytes());
+    let prefix = encode_table_key(code, scope, table);
+    encode_idx128_secondary_key_with_prefix(&prefix, secondary, primary_key)
+}
+
+/// Encodes an `index256` secondary lookup key from a pre-encoded 24-byte table prefix (`64` bytes).
+#[inline]
+#[must_use]
+pub fn encode_idx256_secondary_key_with_prefix(
+    prefix: &[u8; 24],
+    secondary: Key256,
+    primary_key: u64,
+) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    out[..24].copy_from_slice(prefix);
+    out[24..56].copy_from_slice(&secondary.to_sortable_bytes());
+    out[56..64].copy_from_slice(&primary_key.to_be_bytes());
     out
 }
 
@@ -437,10 +666,22 @@ pub fn encode_idx256_secondary_key(
     secondary: Key256,
     primary_key: u64,
 ) -> [u8; 64] {
-    let mut out = [0u8; 64];
-    out[..24].copy_from_slice(&encode_table_key(code, scope, table));
-    out[24..56].copy_from_slice(&secondary.to_sortable_bytes());
-    out[56..64].copy_from_slice(&primary_key.to_be_bytes());
+    let prefix = encode_table_key(code, scope, table);
+    encode_idx256_secondary_key_with_prefix(&prefix, secondary, primary_key)
+}
+
+/// Encodes an `index_double` secondary lookup key from a pre-encoded 24-byte table prefix (`40` bytes).
+#[inline]
+#[must_use]
+pub fn encode_idx_double_secondary_key_with_prefix(
+    prefix: &[u8; 24],
+    secondary: Float64Key,
+    primary_key: u64,
+) -> [u8; 40] {
+    let mut out = [0u8; 40];
+    out[..24].copy_from_slice(prefix);
+    out[24..32].copy_from_slice(&secondary.to_sortable_bytes());
+    out[32..40].copy_from_slice(&primary_key.to_be_bytes());
     out
 }
 
@@ -454,10 +695,22 @@ pub fn encode_idx_double_secondary_key(
     secondary: Float64Key,
     primary_key: u64,
 ) -> [u8; 40] {
-    let mut out = [0u8; 40];
-    out[..24].copy_from_slice(&encode_table_key(code, scope, table));
-    out[24..32].copy_from_slice(&secondary.to_sortable_bytes());
-    out[32..40].copy_from_slice(&primary_key.to_be_bytes());
+    let prefix = encode_table_key(code, scope, table);
+    encode_idx_double_secondary_key_with_prefix(&prefix, secondary, primary_key)
+}
+
+/// Encodes an `index_long_double` secondary lookup key from a pre-encoded 24-byte table prefix (`48` bytes).
+#[inline]
+#[must_use]
+pub fn encode_idx_long_double_secondary_key_with_prefix(
+    prefix: &[u8; 24],
+    secondary: Float128Key,
+    primary_key: u64,
+) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    out[..24].copy_from_slice(prefix);
+    out[24..40].copy_from_slice(&secondary.to_sortable_bytes());
+    out[40..48].copy_from_slice(&primary_key.to_be_bytes());
     out
 }
 
@@ -471,10 +724,76 @@ pub fn encode_idx_long_double_secondary_key(
     secondary: Float128Key,
     primary_key: u64,
 ) -> [u8; 48] {
+    let prefix = encode_table_key(code, scope, table);
+    encode_idx_long_double_secondary_key_with_prefix(&prefix, secondary, primary_key)
+}
+
+/// Encodes a compact 16-byte stack key `(t_id, primary_key)` in big-endian ascending order.
+#[inline]
+#[must_use]
+pub fn encode_tid_primary_key(t_id: u64, primary_key: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&t_id.to_be_bytes());
+    out[8..16].copy_from_slice(&primary_key.to_be_bytes());
+    out
+}
+
+/// Encodes a compact 24-byte stack key `(t_id, secondary: u64, primary_key)`.
+#[inline]
+#[must_use]
+pub fn encode_tid_idx64_key(t_id: u64, secondary: u64, primary_key: u64) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    out[..8].copy_from_slice(&t_id.to_be_bytes());
+    out[8..16].copy_from_slice(&secondary.to_be_bytes());
+    out[16..24].copy_from_slice(&primary_key.to_be_bytes());
+    out
+}
+
+/// Encodes a compact 32-byte stack key `(t_id, secondary: u128, primary_key)`.
+#[inline]
+#[must_use]
+pub fn encode_tid_idx128_key(t_id: u64, secondary: u128, primary_key: u64) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[..8].copy_from_slice(&t_id.to_be_bytes());
+    out[8..24].copy_from_slice(&secondary.to_be_bytes());
+    out[24..32].copy_from_slice(&primary_key.to_be_bytes());
+    out
+}
+
+/// Encodes a compact 48-byte stack key `(t_id, Key256, primary_key)`.
+#[inline]
+#[must_use]
+pub fn encode_tid_idx256_key(t_id: u64, secondary: Key256, primary_key: u64) -> [u8; 48] {
     let mut out = [0u8; 48];
-    out[..24].copy_from_slice(&encode_table_key(code, scope, table));
-    out[24..40].copy_from_slice(&secondary.to_sortable_bytes());
+    out[..8].copy_from_slice(&t_id.to_be_bytes());
+    out[8..40].copy_from_slice(&secondary.to_sortable_bytes());
     out[40..48].copy_from_slice(&primary_key.to_be_bytes());
+    out
+}
+
+/// Encodes a compact 24-byte stack key `(t_id, Float64Key, primary_key)` (`-0.0 == +0.0`).
+#[inline]
+#[must_use]
+pub fn encode_tid_idx_double_key(t_id: u64, secondary: Float64Key, primary_key: u64) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    out[..8].copy_from_slice(&t_id.to_be_bytes());
+    out[8..16].copy_from_slice(&secondary.to_sortable_bytes());
+    out[16..24].copy_from_slice(&primary_key.to_be_bytes());
+    out
+}
+
+/// Encodes a compact 32-byte stack key `(t_id, Float128Key, primary_key)` (`-0.0 == +0.0`).
+#[inline]
+#[must_use]
+pub fn encode_tid_idx_long_double_key(
+    t_id: u64,
+    secondary: Float128Key,
+    primary_key: u64,
+) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[..8].copy_from_slice(&t_id.to_be_bytes());
+    out[8..24].copy_from_slice(&secondary.to_sortable_bytes());
+    out[24..32].copy_from_slice(&primary_key.to_be_bytes());
     out
 }
 
@@ -591,5 +910,53 @@ mod tests {
         let k1 = Key256([1, u128::MAX]);
         let k2 = Key256([2, 0]);
         assert!(k1.to_sortable_bytes() < k2.to_sortable_bytes());
+    }
+
+    #[test]
+    fn stack_key_inline_and_heap_agree_with_slice_borrow_in_maps() {
+        use std::collections::HashMap;
+
+        let k24 = encode_table_key(1, 2, 3);
+        let k32 = encode_primary_row_key(1, 2, 3, 42);
+        let k64 = encode_idx256_secondary_key(1, 2, 3, Key256([7, 9]), 42);
+        let k_big = vec![0xABu8; 96];
+
+        let sk24 = StackKey::from_slice(&k24);
+        let sk32 = StackKey::from(k32);
+        let sk64 = StackKey::from_vec(k64.to_vec());
+        let sk_big = StackKey::from_slice(&k_big);
+
+        assert!(sk24.is_inline());
+        assert!(sk32.is_inline());
+        assert!(sk64.is_inline());
+        assert!(!sk_big.is_inline());
+        assert_eq!(sk64.len(), 64);
+        assert_eq!(sk_big.len(), 96);
+
+        let mut btree = BTreeMap::new();
+        btree.insert(sk24.clone(), 1usize);
+        btree.insert(sk32.clone(), 2usize);
+        btree.insert(sk64.clone(), 3usize);
+        btree.insert(sk_big.clone(), 4usize);
+        assert_eq!(btree.get(k24.as_slice()), Some(&1));
+        assert_eq!(btree.get(k32.as_slice()), Some(&2));
+        assert_eq!(btree.get(k64.as_slice()), Some(&3));
+        assert_eq!(btree.get(k_big.as_slice()), Some(&4));
+
+        let mut hmap = HashMap::new();
+        hmap.insert(sk24, 10usize);
+        hmap.insert(sk64, 30usize);
+        hmap.insert(sk_big, 40usize);
+        assert_eq!(hmap.get(k24.as_slice()), Some(&10));
+        assert_eq!(hmap.get(k64.as_slice()), Some(&30));
+        assert_eq!(hmap.get(k_big.as_slice()), Some(&40));
+
+        // Compact tid stack-key helpers tie-break -0.0 == +0.0 by primary key.
+        let neg_zero = Float64Key::from_bits(Float64Key::NEG_ZERO_BITS).unwrap();
+        let pos_zero = Float64Key::from_bits(Float64Key::POS_ZERO_BITS).unwrap();
+        assert!(
+            encode_tid_idx_double_key(5, pos_zero, 1) < encode_tid_idx_double_key(5, neg_zero, 2)
+        );
+        assert!(encode_tid_primary_key(5, 1) < encode_tid_primary_key(5, 2));
     }
 }
