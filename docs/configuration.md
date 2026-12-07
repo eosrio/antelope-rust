@@ -43,6 +43,9 @@
 | `peers` | Array of String | `[]` | Outbound Antelope P2P peers (`"host:port"`) to sync and follow. |
 | `max_frame_bytes` | Integer | `33554432` | Maximum accepted incoming P2P message frame in bytes (`SB-06`). |
 | `sync_batch_size` | Integer | `50` | Maximum consecutive blocks requested per P2P `sync_request_message` batch. |
+| `pq_tls` | Bool | `false` | Enable opt-in Stage 0 hybrid post-quantum TLS 1.3 (`X25519MLKEM768`) on P2P transport. |
+| `tls_cert` | Path | None | PEM certificate chain path when `pq_tls = true` (must be paired with `tls_key`). |
+| `tls_key` | Path | None | PEM private key path when `pq_tls = true` (must be paired with `tls_cert`). |
 
 ### `[http]`
 
@@ -99,5 +102,6 @@ Timing, identity, and compiled-in fork extensions are loaded at runtime from TOM
 | `specs/telos-testnet.toml` | Telos Testnet | 500 ms | 12 | `2000-01-01` | Standard Savanna public testnet |
 | `specs/jungle4.toml` | Jungle4 Public Testnet | 500 ms | 12 | `2000-01-01` | Standard Savanna testing & upgrade drills |
 | `specs/alcor-testnet.toml` | Alcor Testnet | 200 ms | 30 | `2025-01-01` | `EM`/`ED` keys, 200 ms timing, priority actions |
+| `specs/pq-devnet.toml` | Post-Quantum Savanna Devnet | 500 ms | 12 | `2026-01-01` | Isolated CNSA 2.0 devnet (`MLDSA`, `LMS`, `mldsa_verify`, `lms_verify`, `pq_signatures`, `pq_savanna_finality`) |
 
 Never place private peer endpoints, RFC1918/Tailscale IPs, internal ports, or signing keys inside `specs/`.
