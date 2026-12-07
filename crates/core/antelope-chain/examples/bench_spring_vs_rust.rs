@@ -36,13 +36,14 @@ use std::time::Instant;
 
 use antelope_chain::{
     ACCOUNT_FLAG_PRIVILEGED, Authority, ChainController, ChainPermissionRow, EOSIO_ACCOUNT,
-    ExecutionTier, ProduceBlockRequest, ProtocolFeature, SavannaChainController,
+    ExecutionTier, PreRecoveryPool, ProduceBlockRequest, ProtocolFeature, SavannaChainController,
     put_chain_permission, recover_transaction_keys_for_spec, well_known_name,
 };
 use antelope_crypto::{LocalKeyStore, PrivateKey, sha256, sign_k1_compact};
 use antelope_finality::{
     AggregatingQc, BlsSecretKey, FinalityCore, FinalizerAuthority, FinalizerPolicy,
-    SavannaBootstrapState, VoteIngestOutcome, VoteMessage, bls_sign_vote, verify_qc,
+    SavannaBootstrapState, VerifiedQcProof, VoteIngestOutcome, VoteMessage, bls_sign_vote,
+    verify_qc, verify_qc_returning_proof,
 };
 use antelope_host::{DbSecondaryKey, HostBackend, HostRuntime, InMemoryHostBackend};
 use antelope_primitives::{
@@ -1591,10 +1592,10 @@ fn build_packed_tx<B: FinalizedBackend>(
     .expect("pack tx")
 }
 
-fn build_strong_qc_for_head<B: FinalizedBackend>(
+fn build_strong_qc_for_head_with_proof<B: FinalizedBackend>(
     ctrl: &SavannaChainController<B>,
     keys: &BenchKeys,
-) -> Qc {
+) -> (Qc, VerifiedQcProof) {
     let hs = ctrl.header_state();
     let block_num = hs.block_num();
     let block_id = hs.block_id();
@@ -1626,8 +1627,15 @@ fn build_strong_qc_for_head<B: FinalizedBackend>(
         .get_best_qc(block_num)
         .expect("get_best_qc")
         .expect("quorum met");
-    verify_qc(&qc, &policies).expect("verify assembled QC");
-    qc
+    let proof = verify_qc_returning_proof(&qc, &policies).expect("verify assembled QC");
+    (qc, proof)
+}
+
+fn build_strong_qc_for_head<B: FinalizedBackend>(
+    ctrl: &SavannaChainController<B>,
+    keys: &BenchKeys,
+) -> Qc {
+    build_strong_qc_for_head_with_proof(ctrl, keys).0
 }
 
 // =============================================================================
@@ -1669,6 +1677,10 @@ struct FullBenchResult {
     // MdbxBackend (`NoMetaSync`) `trx_exec_us / N` on Winch & Cranelift
     mdbx_winch_us: f64,
     mdbx_cl_us: f64,
+    // Full SavannaChainController::apply_block_detailed_with_hints (off-thread PreRecoveryPool)
+    hints_cl_trx_us: f64,
+    hints_cl_total_us: f64,
+    prerecover_pool_us_per_tx: f64,
     // Bare-metal Spring v1.2.2 reference baselines (`phase0-cpu-profile-targets.md`)
     spring_oc_us: f64,
     spring_jit_us: f64,
@@ -2085,27 +2097,36 @@ fn produce_setup_blocks(
     raw_blocks
 }
 
-fn produce_workload_blocks(
+struct ProducedWorkloadBatch {
+    raw_blocks: Vec<Vec<u8>>,
+    expected_mroots: Vec<Checksum256>,
+    qc_proofs: Vec<Option<VerifiedQcProof>>,
+    produce_ms: Vec<f64>,
+}
+
+fn produce_workload_blocks_with_proofs(
     producer: &mut SavannaChainController<MemBackend>,
     spec: &ChainSpec,
     keys: &BenchKeys,
     wl: &WorkloadDef,
     seq_counter: &mut u64,
     include_qc: bool,
-) -> (Vec<Vec<u8>>, Vec<Checksum256>, Vec<f64>) {
+) -> ProducedWorkloadBatch {
     let signer = keys.block_signer();
     // 1 warmup block + `wl.block_samples` timed blocks
     let total_blocks = 1 + wl.block_samples;
     let mut raw_blocks = Vec::with_capacity(total_blocks);
     let mut expected_action_mroots = Vec::with_capacity(total_blocks);
+    let mut qc_proofs = Vec::with_capacity(total_blocks);
     let mut produce_ms = Vec::with_capacity(wl.block_samples);
 
     for blk_idx in 0..total_blocks {
         let next_slot = BlockSlot::new(producer.header_state().timestamp().as_u32() + 1);
-        let qc = if include_qc {
-            Some(build_strong_qc_for_head(producer, keys))
+        let (qc, qc_proof) = if include_qc {
+            let (q, p) = build_strong_qc_for_head_with_proof(producer, keys);
+            (Some(q), Some(p))
         } else {
-            None
+            (None, None)
         };
         let mut txs = Vec::with_capacity(wl.txs_per_block);
         for _ in 0..wl.txs_per_block {
@@ -2160,10 +2181,29 @@ fn produce_workload_blocks(
             produce_ms.push(dt_ms);
         }
         expected_action_mroots.push(produced.detailed.outcome.action_mroot);
+        qc_proofs.push(qc_proof);
         raw_blocks.push(produced.raw_signed_block);
     }
 
-    (raw_blocks, expected_action_mroots, produce_ms)
+    ProducedWorkloadBatch {
+        raw_blocks,
+        expected_mroots: expected_action_mroots,
+        qc_proofs,
+        produce_ms,
+    }
+}
+
+fn produce_workload_blocks(
+    producer: &mut SavannaChainController<MemBackend>,
+    spec: &ChainSpec,
+    keys: &BenchKeys,
+    wl: &WorkloadDef,
+    seq_counter: &mut u64,
+    include_qc: bool,
+) -> (Vec<Vec<u8>>, Vec<Checksum256>, Vec<f64>) {
+    let batch =
+        produce_workload_blocks_with_proofs(producer, spec, keys, wl, seq_counter, include_qc);
+    (batch.raw_blocks, batch.expected_mroots, batch.produce_ms)
 }
 
 struct ReplayTimings {
@@ -2220,6 +2260,84 @@ fn replay_workload_blocks<B: FinalizedBackend + Send>(
     }
 }
 
+struct HintsReplayTimings {
+    trx_exec_us_per_tx: f64,
+    total_us_per_tx: f64,
+    block_total_ms: f64,
+    prerecover_block_ms: f64,
+    prerecover_us_per_tx: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_workload_blocks_with_hints<B: FinalizedBackend + Send>(
+    ctrl: &mut SavannaChainController<B>,
+    pool: &PreRecoveryPool,
+    spec: &ChainSpec,
+    raw_blocks: &[Vec<u8>],
+    expected_mroots: &[Checksum256],
+    qc_proofs: Option<&[Option<VerifiedQcProof>]>,
+    txs_per_block: usize,
+    label: &str,
+) -> HintsReplayTimings {
+    let chain_id = ctrl.chain_id();
+    let mut trx_samples = Vec::with_capacity(raw_blocks.len().saturating_sub(1));
+    let mut total_samples = Vec::with_capacity(raw_blocks.len().saturating_sub(1));
+    let mut blk_ms_samples = Vec::with_capacity(raw_blocks.len().saturating_sub(1));
+    let mut prerecover_ms_samples = Vec::with_capacity(raw_blocks.len().saturating_sub(1));
+    let mut prerecover_us_samples = Vec::with_capacity(raw_blocks.len().saturating_sub(1));
+
+    for (idx, (raw, expected_mroot)) in raw_blocks.iter().zip(expected_mroots.iter()).enumerate() {
+        let p_t0 = Instant::now();
+        let pre_block = pool
+            .pre_recover_block_raw(chain_id, spec, raw)
+            .unwrap_or_else(|e| {
+                panic!("{label}: pre_recover_block_raw failed at blk {idx}: {e:?}")
+            });
+        let pre_us = p_t0.elapsed().as_secs_f64() * 1_000_000.0;
+        assert_eq!(
+            pre_block.recovered_count(),
+            txs_per_block,
+            "{label}: expected 100% pre-recovery hit rate at blk {idx}"
+        );
+        let qc_proof = qc_proofs.and_then(|ps| ps[idx].as_ref());
+
+        let t0 = Instant::now();
+        let res = ctrl
+            .apply_block_detailed_with_hints(raw, qc_proof, Some(&pre_block))
+            .unwrap_or_else(|e| {
+                panic!("{label}: apply_block_detailed_with_hints failed at blk {idx}: {e:?}")
+            });
+        let wall_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        assert_eq!(
+            res.outcome.transactions_applied as usize, txs_per_block,
+            "{label}: tx count mismatch"
+        );
+        assert_eq!(
+            res.outcome.action_mroot, *expected_mroot,
+            "{label}: PreRecoveredBlock action_mroot divergence vs sync at block {idx}!"
+        );
+        if idx > 0 {
+            assert_eq!(
+                res.profile.wasm_cache_misses, 0,
+                "{label}: expected 100% WASM cache hit on warm block {idx}"
+            );
+            trx_samples.push(res.profile.trx_exec_us as f64 / (txs_per_block as f64));
+            total_samples.push(wall_us / (txs_per_block as f64));
+            blk_ms_samples.push(wall_us / 1_000.0);
+            prerecover_ms_samples.push(pre_us / 1_000.0);
+            prerecover_us_samples.push(pre_us / (txs_per_block as f64));
+        }
+    }
+
+    HintsReplayTimings {
+        trx_exec_us_per_tx: median(&mut trx_samples),
+        total_us_per_tx: median(&mut total_samples),
+        block_total_ms: median(&mut blk_ms_samples),
+        prerecover_block_ms: median(&mut prerecover_ms_samples),
+        prerecover_us_per_tx: median(&mut prerecover_us_samples),
+    }
+}
+
 fn main() {
     let skip_mdbx = std::env::args().any(|a| a == "--skip-mdbx");
     let spec = bench_chain_spec();
@@ -2262,6 +2380,9 @@ fn main() {
         build_mem_controller(&spec, &keys, &contract_accounts, ExecutionTier::Winch);
     let mut val_cl =
         build_mem_controller(&spec, &keys, &contract_accounts, ExecutionTier::Cranelift);
+    let mut val_cl_hints =
+        build_mem_controller(&spec, &keys, &contract_accounts, ExecutionTier::Cranelift);
+    let pre_pool = PreRecoveryPool::with_default_workers();
 
     let mdbx_winch_dir = TempDirGuard::new("winch");
     let mdbx_cl_dir = TempDirGuard::new("cranelift");
@@ -2290,8 +2411,18 @@ fn main() {
         let r_wasmi = val_wasmi.apply_block_detailed(raw).expect("setup wasmi");
         let r_winch = val_winch.apply_block_detailed(raw).expect("setup winch");
         let r_cl = val_cl.apply_block_detailed(raw).expect("setup cranelift");
+        let pre_setup = pre_pool
+            .pre_recover_block_raw(val_cl_hints.chain_id(), &spec, raw)
+            .expect("setup pre_recover");
+        let r_cl_hints = val_cl_hints
+            .apply_block_detailed_with_hints(raw, None, Some(&pre_setup))
+            .expect("setup cranelift hints");
         assert_eq!(r_wasmi.outcome.action_mroot, r_winch.outcome.action_mroot);
         assert_eq!(r_wasmi.outcome.action_mroot, r_cl.outcome.action_mroot);
+        assert_eq!(
+            r_wasmi.outcome.action_mroot,
+            r_cl_hints.outcome.action_mroot
+        );
         if let Some(c) = val_mdbx_winch.as_mut() {
             let r = c.apply_block_detailed(raw).expect("setup mdbx winch");
             assert_eq!(r.outcome.action_mroot, r_wasmi.outcome.action_mroot);
@@ -2383,6 +2514,16 @@ fn main() {
             wl.txs_per_block,
             &format!("Mem+Cranelift/{}", wl.name),
         );
+        let r_cl_hints = replay_workload_blocks_with_hints(
+            &mut val_cl_hints,
+            &pre_pool,
+            &spec,
+            &raw_blocks,
+            &expected_mroots,
+            None,
+            wl.txs_per_block,
+            &format!("Mem+Cranelift+PreRecover/{}", wl.name),
+        );
         let mdbx_winch_us = match val_mdbx_winch.as_mut() {
             Some(c) => {
                 replay_workload_blocks(
@@ -2423,6 +2564,9 @@ fn main() {
             total_cl_us: r_cl.total_us_per_tx,
             mdbx_winch_us,
             mdbx_cl_us,
+            hints_cl_trx_us: r_cl_hints.trx_exec_us_per_tx,
+            hints_cl_total_us: r_cl_hints.total_us_per_tx,
+            prerecover_pool_us_per_tx: r_cl_hints.prerecover_us_per_tx,
             spring_oc_us: wl.spring_oc_us,
             spring_jit_us: wl.spring_jit_us,
             spring_interp_us: wl.spring_interp_us,
@@ -2676,6 +2820,18 @@ fn main() {
         ("fpu (10 tx, no QC)", 9, 10, false),
     ];
 
+    struct HintsThroughputRow {
+        label: String,
+        txs_per_blk: usize,
+        sync_ms: f64,
+        sync_tx_s: f64,
+        hints_ms: f64,
+        hints_blk_s: f64,
+        hints_tx_s: f64,
+        prerecover_ms: f64,
+    }
+    let mut hints_tp_rows = Vec::with_capacity(tp_scenarios.len());
+
     for (label, wl_idx, txs_per_blk, with_qc) in tp_scenarios {
         let base_wl = &workloads[wl_idx];
         let custom_wl = WorkloadDef {
@@ -2694,7 +2850,12 @@ fn main() {
             spring_jit_us: base_wl.spring_jit_us,
             spring_interp_us: base_wl.spring_interp_us,
         };
-        let (raw_blocks, expected_mroots, mut prod_ms_list) = produce_workload_blocks(
+        let ProducedWorkloadBatch {
+            raw_blocks,
+            expected_mroots,
+            qc_proofs,
+            produce_ms: mut prod_ms_list,
+        } = produce_workload_blocks_with_proofs(
             &mut producer,
             &spec,
             &keys,
@@ -2728,6 +2889,34 @@ fn main() {
         );
         let mem_blk_s = 1_000.0 / mem_cl.block_total_ms;
         let mem_tx_s = mem_blk_s * (txs_per_blk as f64);
+
+        let hints_cl = replay_workload_blocks_with_hints(
+            &mut val_cl_hints,
+            &pre_pool,
+            &spec,
+            &raw_blocks,
+            &expected_mroots,
+            if with_qc { Some(&qc_proofs) } else { None },
+            txs_per_blk,
+            &format!("TP-MemCL-Hints/{label}"),
+        );
+        let hints_blk_s = 1_000.0 / hints_cl.block_total_ms;
+        let hints_tx_s = hints_blk_s * (txs_per_blk as f64);
+        let hints_label = if with_qc {
+            format!("{label} + QcProof")
+        } else {
+            label.to_string()
+        };
+        hints_tp_rows.push(HintsThroughputRow {
+            label: hints_label,
+            txs_per_blk,
+            sync_ms: mem_cl.block_total_ms,
+            sync_tx_s: mem_tx_s,
+            hints_ms: hints_cl.block_total_ms,
+            hints_blk_s,
+            hints_tx_s,
+            prerecover_ms: hints_cl.prerecover_block_ms,
+        });
 
         if let Some(c) = val_mdbx_winch.as_mut() {
             let _ = replay_workload_blocks(
@@ -2782,7 +2971,88 @@ fn main() {
     }
 
     // =========================================================================
-    // 7. Crypto Micro-Breakdown & Cache/Pool Telemetry Summary
+    // 7. Off-Thread `PreRecoveryPool` + `apply_block_detailed_with_hints` Fast Path
+    // =========================================================================
+    println!();
+    println!(
+        "TABLE 6A — Off-Thread PreRecoveryPool ({} workers) + `apply_block_detailed_with_hints` Latency (Cranelift, MemBackend, median us/tx)",
+        pre_pool.worker_count()
+    );
+    println!(
+        "  Matches Spring's off-thread `transaction_metadata::recover_keys` scope directly (bit-exact `action_mroot` asserted vs. sync)."
+    );
+    println!();
+    println!(
+        "{:<11} | {:>4} | {:>10} | {:>10} | {:>10} | {:>9} | {:>10} | {:>10} | {:>8}",
+        "Workload",
+        "Tx/B",
+        "Sync(us)",
+        "Hints(us)",
+        "BlkTot(us)",
+        "Speedup",
+        "PreRec/tx",
+        "Spring OC",
+        "Hints/OC"
+    );
+    println!("{}", "-".repeat(106));
+    let focus_workloads = ["noop", "noop50", "db-ins", "db-get", "db-iget", "fpu"];
+    for r in &results {
+        if !focus_workloads.contains(&r.name) {
+            continue;
+        }
+        let speedup = r.ctrl_cl_us / r.hints_cl_trx_us.max(0.001);
+        let ratio_oc = r.hints_cl_trx_us / r.spring_oc_us;
+        println!(
+            "{:<11} | {:>4} | {:>10.1} | {:>10.1} | {:>10.1} | {:>8.2}x | {:>10.1} | {:>10.1} | {:>7.2}x",
+            r.name,
+            r.txs_per_block,
+            r.ctrl_cl_us,
+            r.hints_cl_trx_us,
+            r.hints_cl_total_us,
+            speedup,
+            r.prerecover_pool_us_per_tx,
+            r.spring_oc_us,
+            ratio_oc
+        );
+    }
+
+    println!();
+    println!(
+        "TABLE 6B — Off-Thread PreRecoveryPool ({} workers) Block-Apply Throughput (`apply_block_detailed` vs. `apply_block_detailed_with_hints`)",
+        pre_pool.worker_count()
+    );
+    println!();
+    println!(
+        "{:<32} | {:>4} | {:>8} | {:>9} | {:>9} | {:>9} | {:>9} | {:>8} | {:>9}",
+        "Scenario",
+        "Tx/B",
+        "Sync(ms)",
+        "Sync tx/s",
+        "Hints(ms)",
+        "Hnt blk/s",
+        "Hnt tx/s",
+        "Speedup",
+        "PreRec ms"
+    );
+    println!("{}", "-".repeat(119));
+    for row in &hints_tp_rows {
+        let speedup = row.hints_tx_s / row.sync_tx_s.max(0.001);
+        println!(
+            "{:<32} | {:>4} | {:>8.2} | {:>9.0} | {:>9.2} | {:>9.1} | {:>9.0} | {:>7.2}x | {:>9.2}",
+            row.label,
+            row.txs_per_blk,
+            row.sync_ms,
+            row.sync_tx_s,
+            row.hints_ms,
+            row.hints_blk_s,
+            row.hints_tx_s,
+            speedup,
+            row.prerecover_ms
+        );
+    }
+
+    // =========================================================================
+    // 8. Crypto Micro-Breakdown & Cache/Pool Telemetry Summary
     // =========================================================================
     println!();
     println!("TABLE 5 — Pure-Rust Crypto Primitives on Benchmark Host (median us/op)");

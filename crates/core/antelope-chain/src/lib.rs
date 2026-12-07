@@ -10,6 +10,7 @@ pub mod exec;
 pub mod features;
 pub mod host_adapter;
 pub mod native;
+pub mod prerecover;
 pub mod query;
 pub mod ship;
 pub mod state_adapter;
@@ -40,6 +41,10 @@ pub use host_adapter::{
 pub use native::{
     NativeActionCtx, NativeDispatchOutcome, WasmValidatorFn, dispatch_native_action,
     dispatch_native_action_for_spec, validate_authority,
+};
+pub use prerecover::{
+    DEFAULT_MAX_PRE_RECOVERY_WORKERS, MAX_PRE_RECOVERY_WORKERS, PreRecoveredBlock, PreRecoveredTx,
+    PreRecoveryPool, packed_transaction_sha256,
 };
 pub use query::{
     AccountPermissionInfo, AccountQueryInfo, AccountResourceLimit, Asset, ChainInfoSnapshot,

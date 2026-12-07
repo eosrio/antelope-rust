@@ -22,7 +22,8 @@ use antelope_primitives::{
     HeaderExtension, Name, PackedTransaction, ProducerAuthority, ProducerAuthoritySchedule,
     ProposerPolicy, Qc, QuorumCertificateExtension, SavannaValidState, SignedBlock,
     SignedBlockHeader, Transaction, TransactionReceipt, TransactionReceiptHeader,
-    TransactionReceiptTrx, TransactionStatus, VarUint32, WireSignature, savanna_merkle_root,
+    TransactionReceiptTrx, TransactionStatus, VarUint32, WirePublicKey, WireSignature,
+    savanna_merkle_root,
 };
 use antelope_state::backend::FinalizedBackend;
 use antelope_state::iterators::ActionIteratorCaches;
@@ -46,6 +47,9 @@ use crate::controller::{BlockApplyOutcome, ChainController, ChainError, HeadStat
 use crate::features::{FeatureSet, ProtocolFeature};
 use crate::host_adapter::{ApplyActionParams, ApplyHostBackend, state_wasm_config_to_frontend};
 use crate::native::{NativeActionCtx, dispatch_native_action_for_spec};
+use crate::prerecover::{
+    PreRecoveredBlock, PreRecoveredTx, packed_transaction_sha256, spec_key_types_mask,
+};
 use crate::query::{
     AccountQueryInfo, Asset, ChainInfoSnapshot, CurrencyStats, ProducersQueryRequest,
     ProducersQueryResult, RawCodeAndAbi, TableRowsRawResult, TableRowsRequest,
@@ -1094,6 +1098,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         packed_trx: &PackedTransaction,
         read_only: bool,
     ) -> Result<TransactionTrace, ChainError> {
+        self.push_transaction_speculative_pre_recovered(packed_trx, None, read_only)
+    }
+
+    /// Executes a [`PackedTransaction`] speculatively against the current head state inside a
+    /// nested RAII undo session, optionally reusing an opaque off-thread [`PreRecoveredTx`] hint
+    /// when `(chain_id, spec, packed_trx_sha256)` match 100% identically (falling back
+    /// fail-closed to synchronous unpacking and key resolution on any mismatch or `None`).
+    pub fn push_transaction_speculative_pre_recovered(
+        &mut self,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        read_only: bool,
+    ) -> Result<TransactionTrace, ChainError> {
         let block_num = self.header_state.block_num().saturating_add(1);
         let pending_slot = BlockSlot::new(self.header_state.timestamp().as_u32().saturating_add(1));
         let pending_block_time_us = self
@@ -1144,23 +1161,35 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let mut blk = self.state.open_block_session()?;
         let mut tx_session = blk.begin_transaction()?;
 
-        let trx = packed_trx
-            .unpack_transaction()
-            .map_err(|e| ChainError::ValidationFailed {
-                block_num,
-                reason: format!("failed unpacking packed_transaction: {e}"),
-            })?;
-        let context_free_data =
-            packed_trx
-                .unpack_context_free_data()
-                .map_err(|e| ChainError::ValidationFailed {
+        let matched_pre =
+            pre_recovered.filter(|pre| pre.matches(&self.chain_id, &self.spec, packed_trx));
+        let sync_unpacked = if matched_pre.is_none() {
+            let trx =
+                packed_trx
+                    .unpack_transaction()
+                    .map_err(|e| ChainError::ValidationFailed {
+                        block_num,
+                        reason: format!("failed unpacking packed_transaction: {e}"),
+                    })?;
+            let context_free_data = packed_trx.unpack_context_free_data().map_err(|e| {
+                ChainError::ValidationFailed {
                     block_num,
                     reason: format!("failed unpacking packed_context_free_data: {e}"),
-                })?;
-        let trx_id = trx.id().map_err(|e| ChainError::ValidationFailed {
-            block_num,
-            reason: format!("failed computing transaction id: {e}"),
-        })?;
+                }
+            })?;
+            let trx_id = trx.id().map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("failed computing transaction id: {e}"),
+            })?;
+            Some((trx, context_free_data, trx_id))
+        } else {
+            None
+        };
+        let (trx, context_free_data, trx_id) = match (matched_pre, &sync_unpacked) {
+            (Some(pre), _) => (pre.transaction(), pre.context_free_data(), pre.tx_id()),
+            (None, Some((trx, cfd, trx_id))) => (trx, cfd.as_slice(), *trx_id),
+            (None, None) => unreachable!("sync_unpacked populated whenever matched_pre is None"),
+        };
 
         if !trx.transaction_extensions.is_empty() {
             return Err(ChainError::ValidationFailed {
@@ -1171,7 +1200,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         let cfg = load_chain_config(&tx_session)?;
         let initial_net_usage = if read_only {
-            validate_referenced_accounts(&tx_session, &trx, true, block_num)?;
+            validate_referenced_accounts(&tx_session, trx, true, block_num)?;
             0
         } else {
             if self
@@ -1187,27 +1216,33 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 });
             }
             validate_transaction_expiration(
-                &trx,
+                trx,
                 pending_block_time_us,
                 cfg.max_transaction_lifetime,
                 block_num,
             )?;
-            validate_transaction_tapos(&tx_session, &trx, block_num)?;
+            validate_transaction_tapos(&tx_session, trx, block_num)?;
             record_input_transaction(&mut tx_session, &trx_id, trx.header.expiration, block_num)?;
-            validate_referenced_accounts(&tx_session, &trx, false, block_num)?;
+            validate_referenced_accounts(&tx_session, trx, false, block_num)?;
 
             let lookup = StatePermissionLookup(&tx_session);
-            let recovered_keys = resolve_transaction_keys_for_spec(
-                &lookup,
-                &trx,
-                &packed_trx.signatures,
-                &self.chain_id,
-                &context_free_data,
-                false,
-                cfg.max_authority_depth,
-                &self.spec,
-                block_num,
-            )?;
+            let sync_recovered_keys;
+            let recovered_keys: &BTreeSet<WirePublicKey> = if let Some(pre) = matched_pre {
+                pre.recovered_keys()
+            } else {
+                sync_recovered_keys = resolve_transaction_keys_for_spec(
+                    &lookup,
+                    trx,
+                    &packed_trx.signatures,
+                    &self.chain_id,
+                    context_free_data,
+                    false,
+                    cfg.max_authority_depth,
+                    &self.spec,
+                    block_num,
+                )?;
+                &sync_recovered_keys
+            };
             let auth_cfg = AuthCheckConfig {
                 max_authority_depth: cfg.max_authority_depth,
                 max_transaction_delay_sec: cfg.max_transaction_delay,
@@ -1221,7 +1256,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             check_actions_authorization(
                 &lookup,
                 &trx.actions,
-                &recovered_keys,
+                recovered_keys,
                 &BTreeSet::new(),
                 &BTreeSet::new(),
                 &auth_cfg,
@@ -1232,15 +1267,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 context_free_discount_net_usage_num: cfg.context_free_discount_net_usage_num,
                 context_free_discount_net_usage_den: cfg.context_free_discount_net_usage_den,
             };
-            calculate_initial_net_usage(packed_trx, &trx, &net_cfg, block_num)?
+            calculate_initial_net_usage(packed_trx, trx, &net_cfg, block_num)?
         };
 
         let (trace, _digests, _proposals) = execute_transaction_body(
             &mut tx_session,
             &mut self.wasm_cache,
             &exec_env,
-            &trx,
-            &context_free_data,
+            trx,
+            context_free_data,
+            Some(trx_id),
             false,
             false,
             read_only,
@@ -1274,7 +1310,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         &mut self,
         raw_signed_block: &[u8],
     ) -> Result<DetailedBlockOutcome, ChainError> {
-        self.apply_block_with_sink_and_verified_qc(raw_signed_block, None, None)
+        self.apply_block_with_sink_and_hints(raw_signed_block, None, None, None)
     }
 
     /// Validates and applies one raw `fc::raw`-encoded `signed_block` through the full
@@ -1286,7 +1322,22 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         raw_signed_block: &[u8],
         qc_proof: Option<&VerifiedQcProof>,
     ) -> Result<DetailedBlockOutcome, ChainError> {
-        self.apply_block_with_sink_and_verified_qc(raw_signed_block, None, qc_proof)
+        self.apply_block_with_sink_and_hints(raw_signed_block, None, qc_proof, None)
+    }
+
+    /// Validates and applies one raw `fc::raw`-encoded `signed_block` through the full
+    /// 5-layer Antelope consensus pipeline, combining an optional cryptographically-bound
+    /// [`VerifiedQcProof`] with an optional off-thread [`PreRecoveredBlock`] fast path.
+    ///
+    /// Both hints are strictly fail-closed: any mismatch, tampering, or missing transaction slot
+    /// falls back cleanly to synchronous BLS12-381 / ECDSA verification with bit-exact parity.
+    pub fn apply_block_detailed_with_hints(
+        &mut self,
+        raw_signed_block: &[u8],
+        qc_proof: Option<&VerifiedQcProof>,
+        pre_recovered: Option<&PreRecoveredBlock>,
+    ) -> Result<DetailedBlockOutcome, ChainError> {
+        self.apply_block_with_sink_and_hints(raw_signed_block, None, qc_proof, pre_recovered)
     }
 
     /// Validates and applies one raw `fc::raw`-encoded `signed_block` through the full
@@ -1297,7 +1348,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         raw_signed_block: &[u8],
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<DetailedBlockOutcome, ChainError> {
-        self.apply_block_with_sink_and_verified_qc(raw_signed_block, sink, None)
+        self.apply_block_with_sink_and_hints(raw_signed_block, sink, None, None)
     }
 
     /// Validates and applies one raw `fc::raw`-encoded `signed_block` through the full
@@ -1309,6 +1360,20 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         raw_signed_block: &[u8],
         sink: Option<&mut dyn DeltaSink>,
         qc_proof: Option<&VerifiedQcProof>,
+    ) -> Result<DetailedBlockOutcome, ChainError> {
+        self.apply_block_with_sink_and_hints(raw_signed_block, sink, qc_proof, None)
+    }
+
+    /// Validates and applies one raw `fc::raw`-encoded `signed_block` through the full
+    /// 5-layer Antelope consensus pipeline, combining optional [`DeltaSink`] streaming,
+    /// an optional cryptographically-bound [`VerifiedQcProof`], and an optional off-thread
+    /// [`PreRecoveredBlock`] fast path (both fail-closed on any mismatch or missing entry).
+    pub fn apply_block_with_sink_and_hints(
+        &mut self,
+        raw_signed_block: &[u8],
+        sink: Option<&mut dyn DeltaSink>,
+        qc_proof: Option<&VerifiedQcProof>,
+        pre_recovered: Option<&PreRecoveredBlock>,
     ) -> Result<DetailedBlockOutcome, ChainError> {
         let block_t0 = Instant::now();
         let wasm_before = self.wasm_cache.stats();
@@ -1477,6 +1542,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 &exec_env,
                 &onblock_trx,
                 &[],
+                None,
                 true,  // implicit
                 false, // scheduled
                 false, // read_only
@@ -1506,7 +1572,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         // 7. Execute every transaction in `block.transactions` inside nested Level 2/3 undo sessions.
         let mut transaction_traces = Vec::with_capacity(block.transactions.len());
-        for receipt in &block.transactions {
+        for (tx_idx, receipt) in block.transactions.iter().enumerate() {
             match &receipt.trx {
                 TransactionReceiptTrx::Packed(packed) => {
                     let mut tx_session = blk.begin_transaction()?;
@@ -1516,6 +1582,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         &exec_env,
                         &self.chain_id,
                         packed,
+                        tx_idx,
+                        pre_recovered,
                         &receipt.header,
                     )?;
                     tx_session.squash()?;
@@ -1550,6 +1618,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         &exec_env,
                         &trx,
                         &[],
+                        None,
                         false,
                         true,
                         false,
@@ -1909,6 +1978,23 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         signer: &dyn BlockSigner,
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<ProducedBlockOutcome, ChainError> {
+        self.produce_block_with_pre_recovered(req, &[], signer, sink)
+    }
+
+    /// Produces, signs, and commits one Proper Savanna Block at `req.slot` extending the current
+    /// controller head, optionally reusing off-thread [`PreRecoveredTx`] hints for candidate
+    /// transactions whose `(chain_id, spec, packed_trx_sha256)` match 100% identically.
+    ///
+    /// Keeps [`ProduceBlockRequest`] unchanged for 100% downstream API compatibility and falls
+    /// back fail-closed to synchronous unpacking and key resolution on any missing or mismatched
+    /// candidate hint.
+    pub fn produce_block_with_pre_recovered(
+        &mut self,
+        req: ProduceBlockRequest,
+        pre_recovered_txs: &[PreRecoveredTx],
+        signer: &dyn BlockSigner,
+        sink: Option<&mut dyn DeltaSink>,
+    ) -> Result<ProducedBlockOutcome, ChainError> {
         let block_t0 = Instant::now();
         let wasm_before = self.wasm_cache.stats();
         let block_num = self
@@ -2090,6 +2176,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 &exec_env,
                 &onblock_trx,
                 &[],
+                None,
                 true,  // implicit
                 false, // scheduled
                 false, // read_only
@@ -2134,27 +2221,69 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             Vec::with_capacity(req.candidate_transactions.len());
         let mut rejected_transactions: Vec<RejectedMempoolTransaction> = Vec::new();
 
-        for packed in req.candidate_transactions {
-            let trx = match packed.unpack_transaction() {
-                Ok(t) => t,
-                Err(e) => {
-                    rejected_transactions.push(RejectedMempoolTransaction {
-                        trx_id: Checksum256::ZERO,
-                        reason: format!("failed unpacking packed_transaction: {e}"),
-                        permanent: true,
-                    });
-                    continue;
+        let spec_mask = spec_key_types_mask(&self.spec);
+        let pre_by_digest: HashMap<Checksum256, usize> = if pre_recovered_txs.is_empty() {
+            HashMap::new()
+        } else {
+            let mut map = HashMap::with_capacity(pre_recovered_txs.len());
+            for (idx, pre) in pre_recovered_txs.iter().enumerate() {
+                if pre.chain_id() == self.chain_id {
+                    map.entry(pre.packed_trx_sha256()).or_insert(idx);
                 }
+            }
+            map
+        };
+
+        for (tx_idx, packed) in req.candidate_transactions.into_iter().enumerate() {
+            let pre_digest = if pre_recovered_txs.is_empty() {
+                None
+            } else {
+                packed_transaction_sha256(&packed).ok()
             };
-            let trx_id = match trx.id() {
-                Ok(id) => id,
-                Err(e) => {
-                    rejected_transactions.push(RejectedMempoolTransaction {
-                        trx_id: Checksum256::ZERO,
-                        reason: format!("failed computing transaction id: {e}"),
-                        permanent: true,
-                    });
-                    continue;
+            let matched_pre = pre_digest.and_then(|digest| {
+                pre_recovered_txs
+                    .get(tx_idx)
+                    .filter(|pre| pre.matches_prehashed(&self.chain_id, spec_mask, &digest))
+                    .or_else(|| {
+                        pre_by_digest
+                            .get(&digest)
+                            .and_then(|&idx| pre_recovered_txs.get(idx))
+                            .filter(|pre| pre.matches_prehashed(&self.chain_id, spec_mask, &digest))
+                    })
+            });
+
+            let sync_unpacked = if matched_pre.is_none() {
+                let trx = match packed.unpack_transaction() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        rejected_transactions.push(RejectedMempoolTransaction {
+                            trx_id: Checksum256::ZERO,
+                            reason: format!("failed unpacking packed_transaction: {e}"),
+                            permanent: true,
+                        });
+                        continue;
+                    }
+                };
+                let trx_id = match trx.id() {
+                    Ok(id) => id,
+                    Err(e) => {
+                        rejected_transactions.push(RejectedMempoolTransaction {
+                            trx_id: Checksum256::ZERO,
+                            reason: format!("failed computing transaction id: {e}"),
+                            permanent: true,
+                        });
+                        continue;
+                    }
+                };
+                Some((trx, trx_id))
+            } else {
+                None
+            };
+            let (trx, trx_id) = match (matched_pre, &sync_unpacked) {
+                (Some(pre), _) => (pre.transaction(), pre.tx_id()),
+                (None, Some((trx, trx_id))) => (trx, *trx_id),
+                (None, None) => {
+                    unreachable!("sync_unpacked populated whenever matched_pre is None")
                 }
             };
 
@@ -2175,8 +2304,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 context_free_discount_net_usage_num: cfg.context_free_discount_net_usage_num,
                 context_free_discount_net_usage_den: cfg.context_free_discount_net_usage_den,
             };
-            let initial_net = match calculate_initial_net_usage(&packed, &trx, &net_cfg, block_num)
-            {
+            let initial_net = match calculate_initial_net_usage(&packed, trx, &net_cfg, block_num) {
                 Ok(n) => n,
                 Err(e) => {
                     rejected_transactions.push(RejectedMempoolTransaction {
@@ -2215,8 +2343,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 &exec_env,
                 &self.chain_id,
                 &packed,
-                &trx,
+                trx,
                 trx_id,
+                matched_pre,
+                pre_digest,
                 initial_net,
                 remaining_block_cpu,
             ) {
@@ -2789,31 +2919,48 @@ fn peek_setcode_profile(act: &Action) -> ProfileId {
     ProfileId::LEGACY
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_packed_input_transaction<B: FinalizedBackend>(
     state: &mut ChainState<B>,
     wasm_cache: &mut PreparedCache,
     env: &BlockExecEnv<'_>,
     chain_id: &Checksum256,
     packed: &PackedTransaction,
+    tx_index: usize,
+    pre_recovered: Option<&PreRecoveredBlock>,
     expected_receipt: &TransactionReceiptHeader,
 ) -> Result<(TransactionTrace, Vec<Checksum256>, TxPolicyProposals), ChainError> {
-    let trx = packed
-        .unpack_transaction()
-        .map_err(|e| ChainError::ValidationFailed {
-            block_num: env.block_num,
-            reason: format!("failed unpacking packed_transaction: {e}"),
-        })?;
-    let context_free_data =
-        packed
-            .unpack_context_free_data()
+    // Cryptographically verify any supplied `PreRecoveredTx` against `(chain_id, spec, packed_trx_sha256)`.
+    // On `None` or ANY mismatch/missing entry, fall back fail-closed to synchronous unpack & recovery.
+    let matched_pre =
+        pre_recovered.and_then(|pb| pb.lookup_verified(tx_index, chain_id, env.spec, packed));
+    let sync_unpacked = if matched_pre.is_none() {
+        let trx = packed
+            .unpack_transaction()
             .map_err(|e| ChainError::ValidationFailed {
                 block_num: env.block_num,
-                reason: format!("failed unpacking packed_context_free_data: {e}"),
+                reason: format!("failed unpacking packed_transaction: {e}"),
             })?;
-    let trx_id = trx.id().map_err(|e| ChainError::ValidationFailed {
-        block_num: env.block_num,
-        reason: format!("failed computing transaction id: {e}"),
-    })?;
+        let context_free_data =
+            packed
+                .unpack_context_free_data()
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num: env.block_num,
+                    reason: format!("failed unpacking packed_context_free_data: {e}"),
+                })?;
+        let trx_id = trx.id().map_err(|e| ChainError::ValidationFailed {
+            block_num: env.block_num,
+            reason: format!("failed computing transaction id: {e}"),
+        })?;
+        Some((trx, context_free_data, trx_id))
+    } else {
+        None
+    };
+    let (trx, context_free_data, trx_id) = match (matched_pre, &sync_unpacked) {
+        (Some(pre), _) => (pre.transaction(), pre.context_free_data(), pre.tx_id()),
+        (None, Some((trx, cfd, trx_id))) => (trx, cfd.as_slice(), *trx_id),
+        (None, None) => unreachable!("sync_unpacked populated whenever matched_pre is None"),
+    };
 
     if env
         .features
@@ -2836,29 +2983,35 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
 
     let cfg = load_chain_config(state)?;
     validate_transaction_expiration(
-        &trx,
+        trx,
         env.pending_block_time_us,
         cfg.max_transaction_lifetime,
         env.block_num,
     )?;
-    validate_transaction_tapos(state, &trx, env.block_num)?;
+    validate_transaction_tapos(state, trx, env.block_num)?;
     record_input_transaction(state, &trx_id, trx.header.expiration, env.block_num)?;
-    validate_referenced_accounts(state, &trx, false, env.block_num)?;
+    validate_referenced_accounts(state, trx, false, env.block_num)?;
 
     // Recover/verify signing keys (strictly gated by `ChainSpec.extensions.key_types`) and
     // verify all action authorizations (`SB-08`: explicit gate!).
     let lookup = StatePermissionLookup(state);
-    let recovered_keys = resolve_transaction_keys_for_spec(
-        &lookup,
-        &trx,
-        &packed.signatures,
-        chain_id,
-        &context_free_data,
-        false,
-        cfg.max_authority_depth,
-        env.spec,
-        env.block_num,
-    )?;
+    let sync_recovered_keys;
+    let recovered_keys: &BTreeSet<WirePublicKey> = if let Some(pre) = matched_pre {
+        pre.recovered_keys()
+    } else {
+        sync_recovered_keys = resolve_transaction_keys_for_spec(
+            &lookup,
+            trx,
+            &packed.signatures,
+            chain_id,
+            context_free_data,
+            false,
+            cfg.max_authority_depth,
+            env.spec,
+            env.block_num,
+        )?;
+        &sync_recovered_keys
+    };
     let auth_cfg = AuthCheckConfig {
         max_authority_depth: cfg.max_authority_depth,
         max_transaction_delay_sec: cfg.max_transaction_delay,
@@ -2872,7 +3025,7 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
     check_actions_authorization(
         &lookup,
         &trx.actions,
-        &recovered_keys,
+        recovered_keys,
         &BTreeSet::new(),
         &BTreeSet::new(),
         &auth_cfg,
@@ -2885,14 +3038,15 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
         context_free_discount_net_usage_num: cfg.context_free_discount_net_usage_num,
         context_free_discount_net_usage_den: cfg.context_free_discount_net_usage_den,
     };
-    let initial_net_usage = calculate_initial_net_usage(packed, &trx, &net_cfg, env.block_num)?;
+    let initial_net_usage = calculate_initial_net_usage(packed, trx, &net_cfg, env.block_num)?;
 
     execute_transaction_body(
         state,
         wasm_cache,
         env,
-        &trx,
-        &context_free_data,
+        trx,
+        context_free_data,
+        Some(trx_id),
         false, // not implicit
         false, // not scheduled
         false, // not read-only
@@ -2914,19 +3068,34 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     packed: &PackedTransaction,
     trx: &Transaction,
     trx_id: Checksum256,
+    pre_recovered: Option<&PreRecoveredTx>,
+    pre_digest: Option<Checksum256>,
     initial_net_usage: u64,
     remaining_block_cpu_us: u64,
 ) -> Result<(TransactionTrace, Vec<Checksum256>, TxPolicyProposals), (ChainError, bool)> {
     let tx_start = Instant::now();
-    let context_free_data = packed.unpack_context_free_data().map_err(|e| {
-        (
-            ChainError::ValidationFailed {
-                block_num: env.block_num,
-                reason: format!("failed unpacking packed_context_free_data: {e}"),
-            },
-            false,
-        )
-    })?;
+    let verified_pre = pre_recovered.filter(|pre| match pre_digest {
+        Some(digest) => pre.matches_prehashed(chain_id, spec_key_types_mask(env.spec), &digest),
+        None => pre.matches(chain_id, env.spec, packed),
+    });
+    let sync_cfd = if verified_pre.is_none() {
+        Some(packed.unpack_context_free_data().map_err(|e| {
+            (
+                ChainError::ValidationFailed {
+                    block_num: env.block_num,
+                    reason: format!("failed unpacking packed_context_free_data: {e}"),
+                },
+                false,
+            )
+        })?)
+    } else {
+        None
+    };
+    let context_free_data: &[Vec<u8>] = match (verified_pre, &sync_cfd) {
+        (Some(pre), _) => pre.context_free_data(),
+        (None, Some(cfd)) => cfd.as_slice(),
+        (None, None) => unreachable!("sync_cfd populated whenever verified_pre is None"),
+    };
     if env
         .features
         .is_activated(ProtocolFeature::DisableDeferredTrxsStage1)
@@ -2966,18 +3135,24 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     validate_referenced_accounts(state, trx, false, env.block_num).map_err(|e| (e, false))?;
 
     let lookup = StatePermissionLookup(state);
-    let recovered_keys = resolve_transaction_keys_for_spec(
-        &lookup,
-        trx,
-        &packed.signatures,
-        chain_id,
-        &context_free_data,
-        false,
-        cfg.max_authority_depth,
-        env.spec,
-        env.block_num,
-    )
-    .map_err(|e| (e, false))?;
+    let sync_recovered_keys;
+    let recovered_keys: &BTreeSet<WirePublicKey> = if let Some(pre) = verified_pre {
+        pre.recovered_keys()
+    } else {
+        sync_recovered_keys = resolve_transaction_keys_for_spec(
+            &lookup,
+            trx,
+            &packed.signatures,
+            chain_id,
+            context_free_data,
+            false,
+            cfg.max_authority_depth,
+            env.spec,
+            env.block_num,
+        )
+        .map_err(|e| (e, false))?;
+        &sync_recovered_keys
+    };
     let auth_cfg = AuthCheckConfig {
         max_authority_depth: cfg.max_authority_depth,
         max_transaction_delay_sec: cfg.max_transaction_delay,
@@ -2991,7 +3166,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     check_actions_authorization(
         &lookup,
         &trx.actions,
-        &recovered_keys,
+        recovered_keys,
         &BTreeSet::new(),
         &BTreeSet::new(),
         &auth_cfg,
@@ -3017,7 +3192,8 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         wasm_cache,
         env,
         trx,
-        &context_free_data,
+        context_free_data,
+        Some(trx_id),
         false,
         false,
         false,
@@ -3044,6 +3220,7 @@ fn execute_transaction_body<B: FinalizedBackend>(
     env: &BlockExecEnv<'_>,
     trx: &Transaction,
     context_free_data: &[Vec<u8>],
+    precomputed_trx_id: Option<Checksum256>,
     is_implicit: bool,
     is_scheduled: bool,
     read_only: bool,
@@ -3051,10 +3228,13 @@ fn execute_transaction_body<B: FinalizedBackend>(
     expected_receipt: Option<&TransactionReceiptHeader>,
     producing_cpu_timer: Option<(Instant, u32, u64)>,
 ) -> Result<(TransactionTrace, Vec<Checksum256>, TxPolicyProposals), ChainError> {
-    let trx_id = trx.id().map_err(|e| ChainError::ValidationFailed {
-        block_num: env.block_num,
-        reason: format!("compute trx id: {e}"),
-    })?;
+    let trx_id = match precomputed_trx_id {
+        Some(id) => id,
+        None => trx.id().map_err(|e| ChainError::ValidationFailed {
+            block_num: env.block_num,
+            reason: format!("compute trx id: {e}"),
+        })?,
+    };
 
     let mut action_traces = Vec::new();
     let mut receipt_digests = Vec::new();
