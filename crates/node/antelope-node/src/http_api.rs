@@ -16,6 +16,7 @@
 //! consensus/state-writer thread.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -37,6 +38,7 @@ use antelope_primitives::{
     WirePublicKey, WireSignature,
 };
 use antelope_state::keys::Key256;
+use antelope_state::{ChainbaseTable, StateError};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rs_abieos::{AbiHandle, Abieos};
@@ -195,7 +197,7 @@ pub enum HttpApiError {
 pub struct SpringErrorDetail {
     /// Diagnostic detail message.
     pub message: String,
-    /// Source file tag.
+    /// Source file tag (`"antelope_node"`).
     pub file: String,
     /// Source line number.
     pub line_number: u32,
@@ -219,16 +221,16 @@ pub struct SpringErrorBody {
 /// Exact Spring `http_plugin::error_results` JSON envelope (`http_plugin.hpp:144-166`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpringErrorResponse {
-    /// HTTP status code (e.g. `400`, `403`, `404`, `408`, `413`, `500`).
+    /// HTTP status code (e.g. `400`, `401`, `403`, `404`, `405`, `408`, `409`, `413`, `431`, `500`).
     pub code: u16,
-    /// HTTP status phrase matching Spring `http_plugin` (`"Bad Request"`, `"Unknown Block"`, ...).
+    /// HTTP status phrase matching Spring `http_plugin` (`"Bad Request"`, `"Internal Service Error"`, ...).
     pub message: String,
     /// Nested FC exception object.
     pub error: SpringErrorBody,
 }
 
 impl SpringErrorResponse {
-    /// Constructs a [`SpringErrorResponse`] with one detail entry.
+    /// Constructs a [`SpringErrorResponse`] with one detail entry tagged with `"antelope_node"`.
     #[must_use]
     pub fn new(
         http_code: u16,
@@ -248,13 +250,643 @@ impl SpringErrorResponse {
                 what: what.into(),
                 details: vec![SpringErrorDetail {
                     message: detail.into(),
-                    file: "http_api.rs".to_owned(),
+                    file: "antelope_node".to_owned(),
                     line_number: 0,
                     method: method.into(),
                 }],
             },
         }
     }
+}
+
+/// Canonical Spring `fc::exception` RPC error classification matching
+/// `AntelopeIO/spring` `libraries/chain/include/eosio/chain/exceptions.hpp` and
+/// `plugins/http_plugin/http_plugin.cpp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpringRpcError {
+    /// `3000000` (`chain_exception`, HTTP `500`) — unexpected internal chain exception.
+    ChainException(String),
+    /// `3010000` (`chain_type_exception`, HTTP `400`) — malformed JSON, missing field, or invalid parameter.
+    ChainTypeException(String),
+    /// `3010001` (`name_type_exception`, HTTP `400`) — invalid Antelope name syntax.
+    NameTypeException(String),
+    /// `3010002` (`public_key_type_exception`, HTTP `400`) — invalid Antelope public key encoding.
+    PublicKeyTypeException(String),
+    /// `3010008` (`block_id_type_exception`, HTTP `400`) — invalid block height or 64-char hex block ID.
+    BlockIdTypeException(String),
+    /// `3010010` (`packed_transaction_type_exception`, HTTP `400`) — invalid packed transaction, compression, or signature encoding.
+    PackedTransactionTypeException(String),
+    /// `3010014` (`symbol_code_type_exception`, HTTP `400`) — invalid Antelope token symbol code.
+    SymbolCodeTypeException(String),
+    /// `3015000` (`abi_exception`, HTTP `500`) — ABI parse, lookup, or JSON/binary serialization error.
+    AbiException(String),
+    /// `3040000` (`transaction_exception`, HTTP `500`) — general transaction validation failure.
+    TransactionException(String),
+    /// `3040003` (`tx_no_auths`, HTTP `500`) — transaction declares zero required authorities.
+    TxNoAuths(String),
+    /// `3040004` (`cfa_irrelevant_auth`, HTTP `500`) — context-free action declares an authorization.
+    CfaIrrelevantAuth(String),
+    /// `3040005` (`expired_tx_exception`, HTTP `500`) — transaction expiration timestamp is in the past.
+    ExpiredTxException(String),
+    /// `3040006` (`tx_exp_too_far_exception`, HTTP `500`) — transaction expiration exceeds `max_transaction_lifetime`.
+    TxExpTooFarException(String),
+    /// `3040007` (`invalid_ref_block_exception`, HTTP `500`) — invalid TaPoS reference block number/prefix.
+    InvalidRefBlockException(String),
+    /// `3040008` (`tx_duplicate`, HTTP `409`) — duplicate transaction ID already recorded/applied.
+    TxDuplicate(String),
+    /// `3040011` (`tx_not_found`, HTTP `500`) — requested transaction could not be found.
+    TxNotFound(String),
+    /// `3050000` (`action_validate_exception`, HTTP `500`) — general action/contract execution validation error.
+    ActionValidateException(String),
+    /// `3050001` (`account_name_exists_exception`, HTTP `500`) — account name already exists.
+    AccountNameExistsException(String),
+    /// `3050003` (`eosio_assert_message_exception`, HTTP `500`) — `eosio_assert` / `eosio_assert_message` failure.
+    EosioAssertMessageException(String),
+    /// `3050004` (`eosio_assert_code_exception`, HTTP `500`) — `eosio_assert_code` numeric assertion failure.
+    EosioAssertCodeException(String),
+    /// `3050008` (`abort_called`, HTTP `500`) — contract invoked `abort()`.
+    AbortCalled(String),
+    /// `3050009` (`inline_action_too_big`, HTTP `500`) — inline action exceeded maximum size limit.
+    InlineActionTooBig(String),
+    /// `3050010` (`unauthorized_ram_usage_increase`, HTTP `500`) — action attempted to increase RAM without authorization.
+    UnauthorizedRamUsageIncrease(String),
+    /// `3060002` (`account_query_exception`, HTTP `400`) — unknown account in `get_account`/`get_abi`/`get_raw_abi`/`get_code_hash`/`get_raw_code_and_abi`.
+    AccountQueryException(String),
+    /// `3060003` (`contract_table_query_exception`, HTTP `500`) — invalid contract table or secondary index query.
+    ContractTableQueryException(String),
+    /// `3070000` (`wasm_exception`, HTTP `500`) — WASM validation, compilation, instantiation, or runtime trap.
+    WasmException(String),
+    /// `3080001` (`ram_usage_exceeded`, HTTP `500`) — account exceeded allotted RAM usage quota.
+    RamUsageExceeded(String),
+    /// `3080002` (`tx_net_usage_exceeded`, HTTP `500`) — transaction exceeded current NET usage limit.
+    TxNetUsageExceeded(String),
+    /// `3080004` (`tx_cpu_usage_exceeded`, HTTP `500`) — transaction exceeded current CPU usage limit.
+    TxCpuUsageExceeded(String),
+    /// `3080006` (`deadline_exception`, HTTP `408`) — HTTP request or transaction execution deadline exceeded.
+    DeadlineException(String),
+    /// `3090001` (`tx_duplicate_sig`, HTTP `500`) — duplicate signature included in transaction.
+    TxDuplicateSig(String),
+    /// `3090002` (`tx_irrelevant_sig`, HTTP `500`) — irrelevant unused signature included in transaction.
+    TxIrrelevantSig(String),
+    /// `3090003` (`unsatisfied_authorization`, HTTP `401`) — missing or unsatisfied required authorization.
+    UnsatisfiedAuthorization(String),
+    /// `3090005` (`irrelevant_auth_exception`, HTTP `500`) — irrelevant authority declared on action.
+    IrrelevantAuthException(String),
+    /// `3100002` (`unknown_block_exception`, HTTP `400`) — requested block height or ID does not exist.
+    UnknownBlockException(String),
+    /// `3110000` (`plugin_exception`, HTTP `403`) — disabled or forbidden admin/producer API route.
+    PluginException(String),
+    /// `3200006` (`invalid_http_request`, HTTP `400`/`404`/`405`/`413`/`431`) — HTTP framing, unknown route, wrong method, or size limit error.
+    InvalidHttpRequest {
+        /// Exact HTTP status code (`400`, `404`, `405`, `413`, `431`).
+        http_code: u16,
+        /// Detailed diagnostic message.
+        detail: String,
+    },
+    /// `3000000` (`chain_exception`, HTTP `503`) — HTTP API server shutting down / temporarily unavailable.
+    ServiceUnavailable(String),
+}
+
+impl SpringRpcError {
+    /// Returns the exact canonical `AntelopeIO/spring` `exceptions.hpp` numeric FC exception code.
+    #[must_use]
+    pub const fn fc_code(&self) -> i64 {
+        match self {
+            Self::ChainException(_) | Self::ServiceUnavailable(_) => 3_000_000,
+            Self::ChainTypeException(_) => 3_010_000,
+            Self::NameTypeException(_) => 3_010_001,
+            Self::PublicKeyTypeException(_) => 3_010_002,
+            Self::BlockIdTypeException(_) => 3_010_008,
+            Self::PackedTransactionTypeException(_) => 3_010_010,
+            Self::SymbolCodeTypeException(_) => 3_010_014,
+            Self::AbiException(_) => 3_015_000,
+            Self::TransactionException(_) => 3_040_000,
+            Self::TxNoAuths(_) => 3_040_003,
+            Self::CfaIrrelevantAuth(_) => 3_040_004,
+            Self::ExpiredTxException(_) => 3_040_005,
+            Self::TxExpTooFarException(_) => 3_040_006,
+            Self::InvalidRefBlockException(_) => 3_040_007,
+            Self::TxDuplicate(_) => 3_040_008,
+            Self::TxNotFound(_) => 3_040_011,
+            Self::ActionValidateException(_) => 3_050_000,
+            Self::AccountNameExistsException(_) => 3_050_001,
+            Self::EosioAssertMessageException(_) => 3_050_003,
+            Self::EosioAssertCodeException(_) => 3_050_004,
+            Self::AbortCalled(_) => 3_050_008,
+            Self::InlineActionTooBig(_) => 3_050_009,
+            Self::UnauthorizedRamUsageIncrease(_) => 3_050_010,
+            Self::AccountQueryException(_) => 3_060_002,
+            Self::ContractTableQueryException(_) => 3_060_003,
+            Self::WasmException(_) => 3_070_000,
+            Self::RamUsageExceeded(_) => 3_080_001,
+            Self::TxNetUsageExceeded(_) => 3_080_002,
+            Self::TxCpuUsageExceeded(_) => 3_080_004,
+            Self::DeadlineException(_) => 3_080_006,
+            Self::TxDuplicateSig(_) => 3_090_001,
+            Self::TxIrrelevantSig(_) => 3_090_002,
+            Self::UnsatisfiedAuthorization(_) => 3_090_003,
+            Self::IrrelevantAuthException(_) => 3_090_005,
+            Self::UnknownBlockException(_) => 3_100_002,
+            Self::PluginException(_) => 3_110_000,
+            Self::InvalidHttpRequest { .. } => 3_200_006,
+        }
+    }
+
+    /// Returns the exact canonical `AntelopeIO/spring` `exceptions.hpp` symbolic exception name.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::ChainException(_) | Self::ServiceUnavailable(_) => "chain_exception",
+            Self::ChainTypeException(_) => "chain_type_exception",
+            Self::NameTypeException(_) => "name_type_exception",
+            Self::PublicKeyTypeException(_) => "public_key_type_exception",
+            Self::BlockIdTypeException(_) => "block_id_type_exception",
+            Self::PackedTransactionTypeException(_) => "packed_transaction_type_exception",
+            Self::SymbolCodeTypeException(_) => "symbol_code_type_exception",
+            Self::AbiException(_) => "abi_exception",
+            Self::TransactionException(_) => "transaction_exception",
+            Self::TxNoAuths(_) => "tx_no_auths",
+            Self::CfaIrrelevantAuth(_) => "cfa_irrelevant_auth",
+            Self::ExpiredTxException(_) => "expired_tx_exception",
+            Self::TxExpTooFarException(_) => "tx_exp_too_far_exception",
+            Self::InvalidRefBlockException(_) => "invalid_ref_block_exception",
+            Self::TxDuplicate(_) => "tx_duplicate",
+            Self::TxNotFound(_) => "tx_not_found",
+            Self::ActionValidateException(_) => "action_validate_exception",
+            Self::AccountNameExistsException(_) => "account_name_exists_exception",
+            Self::EosioAssertMessageException(_) => "eosio_assert_message_exception",
+            Self::EosioAssertCodeException(_) => "eosio_assert_code_exception",
+            Self::AbortCalled(_) => "abort_called",
+            Self::InlineActionTooBig(_) => "inline_action_too_big",
+            Self::UnauthorizedRamUsageIncrease(_) => "unauthorized_ram_usage_increase",
+            Self::AccountQueryException(_) => "account_query_exception",
+            Self::ContractTableQueryException(_) => "contract_table_query_exception",
+            Self::WasmException(_) => "wasm_exception",
+            Self::RamUsageExceeded(_) => "ram_usage_exceeded",
+            Self::TxNetUsageExceeded(_) => "tx_net_usage_exceeded",
+            Self::TxCpuUsageExceeded(_) => "tx_cpu_usage_exceeded",
+            Self::DeadlineException(_) => "deadline_exception",
+            Self::TxDuplicateSig(_) => "tx_duplicate_sig",
+            Self::TxIrrelevantSig(_) => "tx_irrelevant_sig",
+            Self::UnsatisfiedAuthorization(_) => "unsatisfied_authorization",
+            Self::IrrelevantAuthException(_) => "irrelevant_auth_exception",
+            Self::UnknownBlockException(_) => "unknown_block_exception",
+            Self::PluginException(_) => "plugin_exception",
+            Self::InvalidHttpRequest { .. } => "invalid_http_request",
+        }
+    }
+
+    /// Returns the exact canonical `AntelopeIO/spring` `exceptions.hpp` `what()` summary.
+    #[must_use]
+    pub const fn what(&self) -> &'static str {
+        match self {
+            Self::ChainException(_) | Self::ServiceUnavailable(_) => "Blockchain Exception",
+            Self::ChainTypeException(_) => "Chain type exception",
+            Self::NameTypeException(_) => "Invalid name",
+            Self::PublicKeyTypeException(_) => "Invalid public key",
+            Self::BlockIdTypeException(_) => "Invalid block ID",
+            Self::PackedTransactionTypeException(_) => "Invalid packed transaction",
+            Self::SymbolCodeTypeException(_) => "Invalid symbol code",
+            Self::AbiException(_) => "ABI exception",
+            Self::TransactionException(_) => "Transaction exception",
+            Self::TxNoAuths(_) => "Transaction should have at least one required authority",
+            Self::CfaIrrelevantAuth(_) => "Context-free action should have no required authority",
+            Self::ExpiredTxException(_) => "Expired Transaction",
+            Self::TxExpTooFarException(_) => "Transaction Expiration Too Far",
+            Self::InvalidRefBlockException(_) => "Invalid Reference Block",
+            Self::TxDuplicate(_) => "Duplicate transaction",
+            Self::TxNotFound(_) => "The transaction can not be found",
+            Self::ActionValidateException(_) => "Action validate exception",
+            Self::AccountNameExistsException(_) => "Account name already exists",
+            Self::EosioAssertMessageException(_) => "eosio_assert_message assertion failure",
+            Self::EosioAssertCodeException(_) => "eosio_assert_code assertion failure",
+            Self::AbortCalled(_) => "Abort Called",
+            Self::InlineActionTooBig(_) => "Inline Action exceeds maximum size limit",
+            Self::UnauthorizedRamUsageIncrease(_) => {
+                "Action attempts to increase RAM usage of account without authorization"
+            }
+            Self::AccountQueryException(_) => "Account Query Exception",
+            Self::ContractTableQueryException(_) => "Contract Table Query Exception",
+            Self::WasmException(_) => "WASM Exception",
+            Self::RamUsageExceeded(_) => "Account using more than allotted RAM usage",
+            Self::TxNetUsageExceeded(_) => {
+                "Transaction exceeded the current network usage limit imposed on the transaction"
+            }
+            Self::TxCpuUsageExceeded(_) => {
+                "Transaction exceeded the current CPU usage limit imposed on the transaction"
+            }
+            Self::DeadlineException(_) => "Transaction took too long",
+            Self::TxDuplicateSig(_) => "Duplicate signature included",
+            Self::TxIrrelevantSig(_) => "Irrelevant signature included",
+            Self::UnsatisfiedAuthorization(_) => {
+                "Provided keys, permissions, and delays do not satisfy declared authorizations"
+            }
+            Self::IrrelevantAuthException(_) => "Irrelevant authority included",
+            Self::UnknownBlockException(_) => "Unknown block",
+            Self::PluginException(_) => "Plugin exception",
+            Self::InvalidHttpRequest { .. } => "invalid http request",
+        }
+    }
+
+    /// Returns the Spring `http_plugin` HTTP status code for this error.
+    #[must_use]
+    pub const fn http_status(&self) -> u16 {
+        match self {
+            Self::ChainTypeException(_)
+            | Self::NameTypeException(_)
+            | Self::PublicKeyTypeException(_)
+            | Self::BlockIdTypeException(_)
+            | Self::PackedTransactionTypeException(_)
+            | Self::SymbolCodeTypeException(_)
+            | Self::AccountQueryException(_)
+            | Self::UnknownBlockException(_) => 400,
+            Self::UnsatisfiedAuthorization(_) => 401,
+            Self::PluginException(_) => 403,
+            Self::DeadlineException(_) => 408,
+            Self::TxDuplicate(_) => 409,
+            Self::InvalidHttpRequest { http_code, .. } => *http_code,
+            Self::ServiceUnavailable(_) => 503,
+            Self::ChainException(_)
+            | Self::AbiException(_)
+            | Self::TransactionException(_)
+            | Self::TxNoAuths(_)
+            | Self::CfaIrrelevantAuth(_)
+            | Self::ExpiredTxException(_)
+            | Self::TxExpTooFarException(_)
+            | Self::InvalidRefBlockException(_)
+            | Self::TxNotFound(_)
+            | Self::ActionValidateException(_)
+            | Self::AccountNameExistsException(_)
+            | Self::EosioAssertMessageException(_)
+            | Self::EosioAssertCodeException(_)
+            | Self::AbortCalled(_)
+            | Self::InlineActionTooBig(_)
+            | Self::UnauthorizedRamUsageIncrease(_)
+            | Self::ContractTableQueryException(_)
+            | Self::WasmException(_)
+            | Self::RamUsageExceeded(_)
+            | Self::TxNetUsageExceeded(_)
+            | Self::TxCpuUsageExceeded(_)
+            | Self::TxDuplicateSig(_)
+            | Self::TxIrrelevantSig(_)
+            | Self::IrrelevantAuthException(_) => 500,
+        }
+    }
+
+    /// Returns the HTTP status phrase emitted in [`SpringErrorResponse::message`].
+    #[must_use]
+    pub const fn http_message(&self) -> &'static str {
+        match self.http_status() {
+            401 => "UnAuthorized",
+            other => http_reason_phrase(other),
+        }
+    }
+
+    /// Returns the diagnostic detail string attached to this error.
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::ChainException(m)
+            | Self::ChainTypeException(m)
+            | Self::NameTypeException(m)
+            | Self::PublicKeyTypeException(m)
+            | Self::BlockIdTypeException(m)
+            | Self::PackedTransactionTypeException(m)
+            | Self::SymbolCodeTypeException(m)
+            | Self::AbiException(m)
+            | Self::TransactionException(m)
+            | Self::TxNoAuths(m)
+            | Self::CfaIrrelevantAuth(m)
+            | Self::ExpiredTxException(m)
+            | Self::TxExpTooFarException(m)
+            | Self::InvalidRefBlockException(m)
+            | Self::TxDuplicate(m)
+            | Self::TxNotFound(m)
+            | Self::ActionValidateException(m)
+            | Self::AccountNameExistsException(m)
+            | Self::EosioAssertMessageException(m)
+            | Self::EosioAssertCodeException(m)
+            | Self::AbortCalled(m)
+            | Self::InlineActionTooBig(m)
+            | Self::UnauthorizedRamUsageIncrease(m)
+            | Self::AccountQueryException(m)
+            | Self::ContractTableQueryException(m)
+            | Self::WasmException(m)
+            | Self::RamUsageExceeded(m)
+            | Self::TxNetUsageExceeded(m)
+            | Self::TxCpuUsageExceeded(m)
+            | Self::DeadlineException(m)
+            | Self::TxDuplicateSig(m)
+            | Self::TxIrrelevantSig(m)
+            | Self::UnsatisfiedAuthorization(m)
+            | Self::IrrelevantAuthException(m)
+            | Self::UnknownBlockException(m)
+            | Self::PluginException(m)
+            | Self::InvalidHttpRequest { detail: m, .. }
+            | Self::ServiceUnavailable(m) => m.as_str(),
+        }
+    }
+
+    /// Renders this error into its `(HTTP status, SpringErrorResponse)` pair.
+    #[must_use]
+    pub fn to_spring_response(&self, method: &str) -> (u16, SpringErrorResponse) {
+        let http_code = self.http_status();
+        (
+            http_code,
+            SpringErrorResponse::new(
+                http_code,
+                self.http_message(),
+                self.fc_code(),
+                self.name(),
+                self.what(),
+                self.detail(),
+                method,
+            ),
+        )
+    }
+
+    /// Classifies an [`antelope_chain::ChainError`] into its canonical [`SpringRpcError`].
+    #[must_use]
+    pub fn from_chain_error(err: &ChainError) -> Self {
+        match err {
+            ChainError::Spec(msg) => classify_chain_spec_error(msg),
+            ChainError::ValidationFailed { reason, .. } => classify_chain_validation_error(reason),
+            ChainError::UnknownParent {
+                block_num,
+                previous,
+            } => Self::UnknownBlockException(format!(
+                "block {block_num} has unknown parent {previous}"
+            )),
+            ChainError::State(state_err) => classify_state_error(state_err),
+            other => Self::ChainException(other.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for SpringRpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.detail())
+    }
+}
+
+fn classify_state_error(err: &StateError) -> SpringRpcError {
+    match err {
+        StateError::NotFound {
+            table: ChainbaseTable::Account | ChainbaseTable::AccountMetadata,
+        } => SpringRpcError::AccountQueryException(err.to_string()),
+        StateError::SecondaryKey(_) | StateError::InvalidIterator(_) => {
+            SpringRpcError::ContractTableQueryException(err.to_string())
+        }
+        StateError::TableAccessViolation { .. }
+        | StateError::DuplicateKey { .. }
+        | StateError::InvalidPayer => SpringRpcError::ActionValidateException(err.to_string()),
+        other => SpringRpcError::ChainException(other.to_string()),
+    }
+}
+
+fn classify_chain_spec_error(msg: &str) -> SpringRpcError {
+    let lower = msg.to_ascii_lowercase();
+    let owned = msg.to_owned();
+    if lower.contains("index_position")
+        || lower.contains("table key_type")
+        || lower.contains("secondary index query")
+        || lower.contains("bound key")
+        || lower.contains("contract table")
+    {
+        return SpringRpcError::ContractTableQueryException(owned);
+    }
+    if lower.contains("symbol code") {
+        return SpringRpcError::SymbolCodeTypeException(owned);
+    }
+    if lower.contains("invalid name") || lower.contains("antelope name") {
+        return SpringRpcError::NameTypeException(owned);
+    }
+    if lower.contains("public key") {
+        return SpringRpcError::PublicKeyTypeException(owned);
+    }
+    if lower.contains("block_num_or_id") || lower.contains("block id") {
+        return SpringRpcError::BlockIdTypeException(owned);
+    }
+    SpringRpcError::ChainTypeException(owned)
+}
+
+/// Strips the outer `"block validation failed at height N: "` Display prefix if present so
+/// errors wrapped via `ChainError::to_string()` classify identically to raw `reason` strings.
+fn strip_validation_failed_prefix(raw: &str) -> &str {
+    const PREFIX: &str = "block validation failed at height ";
+    if let Some(rest) = raw.strip_prefix(PREFIX)
+        && let Some((digits, tail)) = rest.split_once(": ")
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return tail;
+    }
+    raw
+}
+
+/// Extracts the inner `HostError` message from `exec.rs`'s formatted
+/// `WASM trap on <recv> <= <code>::<act>: HostAbort { message: "<msg>" }` string.
+fn extract_host_abort_message(s: &str) -> Option<&str> {
+    const MARKER: &str = "HostAbort { message: \"";
+    let start = s.find(MARKER)? + MARKER.len();
+    let rest = &s[start..];
+    Some(rest.strip_suffix("\" }").unwrap_or(rest))
+}
+
+/// Classifies a `ChainError::ValidationFailed` reason (or `ApiError::TransactionFailed` message)
+/// into its canonical Spring `fc::exception`.
+///
+/// Security ordering: contract-originated `HostAbort` messages are classified first by their
+/// exact host-intrinsic prefix so an adversarial contract calling `eosio_assert(false, "...")`
+/// cannot spoof outer transaction/authorization error codes (`tx_duplicate`, `expired_tx_exception`,
+/// `unsatisfied_authorization`).
+fn classify_chain_validation_error(raw: &str) -> SpringRpcError {
+    let trimmed = strip_validation_failed_prefix(raw);
+    let owned = raw.to_owned();
+
+    // 1. Contract host-abort traps (`HostError` -> `TrapKind::HostAbort`) MUST run before generic
+    //    substring checks so contract assertion payloads cannot spoof outer transaction errors.
+    if let Some(host_msg) = extract_host_abort_message(trimmed) {
+        let lower_host = host_msg.to_ascii_lowercase();
+        if lower_host.starts_with("assertion failure with error code:") {
+            return SpringRpcError::EosioAssertCodeException(owned);
+        }
+        if lower_host.starts_with("assertion failure with message:") {
+            return SpringRpcError::EosioAssertMessageException(owned);
+        }
+        if lower_host.starts_with("missing authority of ") {
+            return SpringRpcError::UnsatisfiedAuthorization(owned);
+        }
+        if lower_host.starts_with("abort() called") {
+            return SpringRpcError::AbortCalled(owned);
+        }
+        if lower_host.starts_with("transaction execution deadline exceeded") {
+            return SpringRpcError::DeadlineException(owned);
+        }
+        if lower_host.starts_with("unimplemented host intrinsic")
+            || lower_host.starts_with("unknown host intrinsic")
+            || lower_host.starts_with("pointer validation error")
+            || lower_host.starts_with("arithmetic error")
+        {
+            return SpringRpcError::WasmException(owned);
+        }
+        if lower_host.contains("inline action") && lower_host.contains("exceeds") {
+            return SpringRpcError::InlineActionTooBig(owned);
+        }
+        return SpringRpcError::ActionValidateException(owned);
+    }
+
+    // 2. Non-HostAbort WASM traps emitted by `exec.rs` (`Unreachable`, `CallDepthExceeded`,
+    //    `MemoryOutOfBounds`, `DeadlineExceeded`, etc.).
+    if trimmed.starts_with("WASM trap on ") {
+        if trimmed.ends_with(": DeadlineExceeded") {
+            return SpringRpcError::DeadlineException(owned);
+        }
+        return SpringRpcError::WasmException(owned);
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+
+    // 3. Direct (unwrapped) contract assertion / abort diagnostics.
+    if lower.contains("assertion failure with error code:") || lower.contains("eosio_assert_code") {
+        return SpringRpcError::EosioAssertCodeException(owned);
+    }
+    if lower.contains("assertion failure with message:")
+        || lower.contains("eosio_assert_message")
+        || lower.contains("eosio_assert")
+    {
+        return SpringRpcError::EosioAssertMessageException(owned);
+    }
+    if lower.contains("abort() called") {
+        return SpringRpcError::AbortCalled(owned);
+    }
+
+    // 4. WASM compilation, validation, VM profile, or engine runtime errors (`3070000`).
+    if lower.contains("wasm frontend")
+        || lower.contains("wasm engine")
+        || lower.contains("wasmi module")
+        || lower.contains("wasmtime")
+        || lower.contains("wasm validation")
+        || lower.contains("wasm trap")
+        || lower.contains("wasm execution")
+        || lower.contains("wasm_exception")
+        || lower.contains("unsupported contract vm profile")
+    {
+        return SpringRpcError::WasmException(owned);
+    }
+
+    // 5. Packed transaction wire-unpack failures (`3010010`).
+    if lower.contains("failed unpacking packed_transaction")
+        || lower.contains("failed unpacking packed_context_free_data")
+    {
+        return SpringRpcError::PackedTransactionTypeException(owned);
+    }
+
+    // 6. Transaction-level consensus checks (`3040000` series).
+    // Check `duplicate transaction signature` (`3090001`) before `duplicate transaction` (`3040008`)
+    // because the signature error shares the `"duplicate transaction"` prefix.
+    if lower.contains("duplicate transaction signature")
+        || lower.contains("duplicate pq transaction signature")
+        || lower.contains("tx_duplicate_sig")
+    {
+        return SpringRpcError::TxDuplicateSig(owned);
+    }
+    if lower.contains("duplicate transaction") || lower.contains("tx_duplicate") {
+        return SpringRpcError::TxDuplicate(owned);
+    }
+    if lower.contains("transaction expired")
+        || lower.contains("expired transaction")
+        || lower.contains("expired_tx_exception")
+    {
+        return SpringRpcError::ExpiredTxException(owned);
+    }
+    if lower.contains("transaction expiration too far") || lower.contains("tx_exp_too_far") {
+        return SpringRpcError::TxExpTooFarException(owned);
+    }
+    if lower.contains("tapos")
+        || lower.contains("missing block_summary_object")
+        || lower.contains("invalid reference block")
+        || lower.contains("invalid_ref_block")
+    {
+        return SpringRpcError::InvalidRefBlockException(owned);
+    }
+    if lower.contains("context-free actions cannot have authorizations") {
+        return SpringRpcError::CfaIrrelevantAuth(owned);
+    }
+    if (lower.contains("read-only action") && lower.contains("cannot have authorizations"))
+        || lower.contains("not allowed in read-only transaction")
+    {
+        return SpringRpcError::ActionValidateException(owned);
+    }
+    if lower.contains("transaction must have at least one authorization") {
+        return SpringRpcError::TxNoAuths(owned);
+    }
+
+    // 7. Resource exhaustion & RAM authorization rules (`3050010`, `3080001..3080006`).
+    if lower.contains("cannot increase ram of") || lower.contains("unauthorized_ram_usage_increase")
+    {
+        return SpringRpcError::UnauthorizedRamUsageIncrease(owned);
+    }
+    if lower.contains("insufficient ram")
+        || lower.contains("ram usage overflow")
+        || lower.contains("ram_usage_exceeded")
+        || lower.contains("allotted ram")
+    {
+        return SpringRpcError::RamUsageExceeded(owned);
+    }
+    if (lower.contains("transaction net usage") && lower.contains("exceeds"))
+        || lower.contains("tx_net_usage_exceeded")
+        || lower.contains("network usage limit")
+    {
+        return SpringRpcError::TxNetUsageExceeded(owned);
+    }
+    if (lower.contains("billed cpu time") && lower.contains("exceeds"))
+        || lower.contains("exceeded remaining block cpu")
+        || lower.contains("tx_cpu_usage_exceeded")
+        || lower.contains("cpu usage limit")
+    {
+        return SpringRpcError::TxCpuUsageExceeded(owned);
+    }
+    if lower.contains("deadline exceeded") || lower.contains("deadline_exception") {
+        return SpringRpcError::DeadlineException(owned);
+    }
+
+    // 8. Signature and authorization verification (`3090002..3090005`; `3090001` handled above).
+    if lower.contains("irrelevant unused signature") || lower.contains("tx_irrelevant_sig") {
+        return SpringRpcError::TxIrrelevantSig(owned);
+    }
+    if lower.contains("declares irrelevant authority")
+        || lower.contains("irrelevant_auth_exception")
+    {
+        return SpringRpcError::IrrelevantAuthException(owned);
+    }
+    if lower.contains("missing authority")
+        || lower.contains("unsatisfied authorization")
+        || lower.contains("unsatisfied_authorization")
+        || lower.contains("available_keys")
+        || lower.contains("authorization")
+        || lower.contains("declared permission")
+        || lower.contains("minimum permission")
+        || lower.contains("non-existent permission")
+        || lower.contains("failed cryptographic verification")
+        || lower.contains("key_hint does not match")
+    {
+        return SpringRpcError::UnsatisfiedAuthorization(owned);
+    }
+
+    // 9. Action / account / table diagnostics (`3050001`, `3050009`, `3060003`).
+    if lower.contains("already exists") && lower.contains("account") {
+        return SpringRpcError::AccountNameExistsException(owned);
+    }
+    if lower.contains("inline action") && lower.contains("exceeds") {
+        return SpringRpcError::InlineActionTooBig(owned);
+    }
+    if lower.contains("contract table") || lower.contains("table query") {
+        return SpringRpcError::ContractTableQueryException(owned);
+    }
+
+    // 10. Canonical Spring fallback for chain action/execution validation errors (`3050000`).
+    SpringRpcError::ActionValidateException(owned)
 }
 
 /// Typed application-level API error returned by [`ChainApiService`] and endpoint handlers.
@@ -293,170 +925,51 @@ pub enum ApiError {
     /// Unexpected internal error (`HTTP 500`, `chain_exception`).
     #[error("{0}")]
     Internal(String),
+    /// Explicit canonical Spring RPC exception (`3000000`..`3200006`).
+    #[error("{0}")]
+    Spring(SpringRpcError),
 }
 
 impl ApiError {
+    /// Maps this API error into its canonical [`SpringRpcError`] classification.
+    #[must_use]
+    pub fn to_spring_rpc_error(&self) -> SpringRpcError {
+        match self {
+            Self::Spring(err) => err.clone(),
+            Self::BadRequest(msg) => SpringRpcError::ChainTypeException(msg.clone()),
+            Self::Unauthorized(msg) => SpringRpcError::UnsatisfiedAuthorization(msg.clone()),
+            Self::Forbidden(msg) => SpringRpcError::PluginException(msg.clone()),
+            Self::NotFound(msg) => SpringRpcError::InvalidHttpRequest {
+                http_code: 404,
+                detail: msg.clone(),
+            },
+            Self::UnknownBlock(msg) => SpringRpcError::UnknownBlockException(msg.clone()),
+            Self::UnknownAccount(msg) => SpringRpcError::AccountQueryException(msg.clone()),
+            Self::Conflict(msg) => SpringRpcError::TxDuplicate(msg.clone()),
+            Self::AbiError(msg) => SpringRpcError::AbiException(msg.clone()),
+            Self::TransactionFailed(msg) => classify_chain_validation_error(msg),
+            Self::Timeout(msg) => SpringRpcError::DeadlineException(msg.clone()),
+            Self::Internal(msg) => SpringRpcError::ChainException(msg.clone()),
+        }
+    }
+
     /// Converts this error into its `(HTTP status code, SpringErrorResponse)` pair matching
     /// Spring `http_plugin::handle_exception` (`http_plugin.cpp:546-600`).
     #[must_use]
     pub fn to_spring_response(&self, method: &str) -> (u16, SpringErrorResponse) {
-        match self {
-            Self::BadRequest(msg) => (
-                400,
-                SpringErrorResponse::new(
-                    400,
-                    "Bad Request",
-                    3_010_000,
-                    "chain_type_exception",
-                    "Invalid request parameters",
-                    msg.clone(),
-                    method,
-                ),
-            ),
-            Self::Unauthorized(msg) => (
-                401,
-                SpringErrorResponse::new(
-                    401,
-                    "UnAuthorized",
-                    3_090_003,
-                    "unsatisfied_authorization",
-                    "Provided keys, permissions, and delays do not satisfy declared authorizations",
-                    msg.clone(),
-                    method,
-                ),
-            ),
-            Self::Forbidden(msg) => (
-                403,
-                SpringErrorResponse::new(
-                    403,
-                    "Forbidden",
-                    3_110_000,
-                    "plugin_exception",
-                    "Forbidden",
-                    msg.clone(),
-                    method,
-                ),
-            ),
-            Self::NotFound(msg) => (
-                404,
-                SpringErrorResponse::new(
-                    404,
-                    "Not Found",
-                    3_060_002,
-                    "not_found_exception",
-                    "Not Found",
-                    msg.clone(),
-                    method,
-                ),
-            ),
-            Self::UnknownBlock(msg) => (
-                400,
-                SpringErrorResponse::new(
-                    400,
-                    "Unknown Block",
-                    3_100_002,
-                    "unknown_block_exception",
-                    "Could not find block",
-                    msg.clone(),
-                    method,
-                ),
-            ),
-            Self::UnknownAccount(msg) => (
-                400,
-                SpringErrorResponse::new(
-                    400,
-                    "Account lookup",
-                    3_060_002,
-                    "account_query_exception",
-                    "Account Query Exception",
-                    msg.clone(),
-                    method,
-                ),
-            ),
-            Self::Conflict(msg) => (
-                409,
-                SpringErrorResponse::new(
-                    409,
-                    "Conflict",
-                    3_040_008,
-                    "tx_duplicate",
-                    "Duplicate transaction",
-                    msg.clone(),
-                    method,
-                ),
-            ),
-            Self::AbiError(msg) => (
-                500,
-                SpringErrorResponse::new(
-                    500,
-                    "Internal Service Error",
-                    3_015_000,
-                    "abi_exception",
-                    "ABI serialization/deserialization error",
-                    msg.clone(),
-                    method,
-                ),
-            ),
-            Self::TransactionFailed(msg) => (
-                500,
-                SpringErrorResponse::new(
-                    500,
-                    "Internal Service Error",
-                    3_050_003,
-                    "eosio_assert_message_exception",
-                    "Transaction execution failed",
-                    msg.clone(),
-                    method,
-                ),
-            ),
-            Self::Timeout(msg) => (
-                408,
-                SpringErrorResponse::new(
-                    408,
-                    "Request Timeout",
-                    3_080_004,
-                    "deadline_exception",
-                    "Transaction or request exceeded deadline",
-                    msg.clone(),
-                    method,
-                ),
-            ),
-            Self::Internal(msg) => (
-                500,
-                SpringErrorResponse::new(
-                    500,
-                    "Internal Service Error",
-                    3_000_000,
-                    "chain_exception",
-                    "Internal Service Error",
-                    msg.clone(),
-                    method,
-                ),
-            ),
-        }
+        self.to_spring_rpc_error().to_spring_response(method)
+    }
+}
+
+impl From<SpringRpcError> for ApiError {
+    fn from(err: SpringRpcError) -> Self {
+        Self::Spring(err)
     }
 }
 
 impl From<ChainError> for ApiError {
     fn from(err: ChainError) -> Self {
-        match err {
-            ChainError::Spec(msg) => Self::BadRequest(msg),
-            ChainError::ValidationFailed { reason, .. } => {
-                let lower = reason.to_ascii_lowercase();
-                if lower.contains("duplicate transaction") {
-                    Self::Conflict(reason)
-                } else if lower.contains("authorization") || lower.contains("available_keys") {
-                    Self::Unauthorized(reason)
-                } else {
-                    Self::TransactionFailed(reason)
-                }
-            }
-            ChainError::UnknownParent {
-                block_num,
-                previous,
-            } => Self::UnknownBlock(format!("block {block_num} has unknown parent {previous}")),
-            other => Self::Internal(other.to_string()),
-        }
+        Self::Spring(SpringRpcError::from_chain_error(&err))
     }
 }
 
@@ -1288,69 +1801,54 @@ async fn handle_connection(
                 break;
             }
             Err(ReadRequestError::HeadersTooLarge) => {
-                let err = SpringErrorResponse::new(
-                    431,
-                    "Request Header Fields Too Large",
-                    3_010_000,
-                    "invalid_http_request",
-                    "HTTP headers exceeded max_header_bytes",
-                    format!(
+                let (status, err) = SpringRpcError::InvalidHttpRequest {
+                    http_code: 431,
+                    detail: format!(
                         "HTTP request headers exceeded limit of {} bytes",
                         state.config.max_header_bytes
                     ),
-                    "http_parse",
-                );
-                let bytes = serde_json::to_vec(&err).unwrap_or_default();
-                let _ = write_http_response(&mut conn.stream, 431, &bytes, false, cors.as_deref())
-                    .await;
+                }
+                .to_spring_response("http_parse");
+                let bytes = encode_json_bytes(&err);
+                let _ =
+                    write_http_response(&mut conn.stream, status, &bytes, false, cors.as_deref())
+                        .await;
                 break;
             }
             Err(ReadRequestError::PayloadTooLarge { max_bytes }) => {
-                let err = SpringErrorResponse::new(
-                    413,
-                    "Payload Too Large",
-                    3_010_000,
-                    "invalid_http_request",
-                    "Request body exceeded max_body_bytes",
-                    format!("HTTP request body exceeded hard limit of {max_bytes} bytes"),
-                    "http_parse",
-                );
-                let bytes = serde_json::to_vec(&err).unwrap_or_default();
-                let _ = write_http_response(&mut conn.stream, 413, &bytes, false, cors.as_deref())
-                    .await;
+                let (status, err) = SpringRpcError::InvalidHttpRequest {
+                    http_code: 413,
+                    detail: format!("HTTP request body exceeded hard limit of {max_bytes} bytes"),
+                }
+                .to_spring_response("http_parse");
+                let bytes = encode_json_bytes(&err);
+                let _ =
+                    write_http_response(&mut conn.stream, status, &bytes, false, cors.as_deref())
+                        .await;
                 break;
             }
             Err(ReadRequestError::RequestTimeout) => {
-                let err = SpringErrorResponse::new(
-                    408,
-                    "Request Timeout",
-                    3_080_004,
-                    "deadline_exception",
-                    "HTTP request timed out while reading body",
-                    format!(
-                        "HTTP request exceeded timeout of {:?}",
-                        state.config.request_timeout
-                    ),
-                    "http_parse",
-                );
-                let bytes = serde_json::to_vec(&err).unwrap_or_default();
-                let _ = write_http_response(&mut conn.stream, 408, &bytes, false, cors.as_deref())
-                    .await;
+                let (status, err) = SpringRpcError::DeadlineException(format!(
+                    "HTTP request exceeded timeout of {:?}",
+                    state.config.request_timeout
+                ))
+                .to_spring_response("http_parse");
+                let bytes = encode_json_bytes(&err);
+                let _ =
+                    write_http_response(&mut conn.stream, status, &bytes, false, cors.as_deref())
+                        .await;
                 break;
             }
             Err(ReadRequestError::BadRequest(msg)) => {
-                let err = SpringErrorResponse::new(
-                    400,
-                    "Bad Request",
-                    3_010_000,
-                    "invalid_http_request",
-                    "Malformed HTTP request",
-                    msg,
-                    "http_parse",
-                );
-                let bytes = serde_json::to_vec(&err).unwrap_or_default();
-                let _ = write_http_response(&mut conn.stream, 400, &bytes, false, cors.as_deref())
-                    .await;
+                let (status, err) = SpringRpcError::InvalidHttpRequest {
+                    http_code: 400,
+                    detail: msg,
+                }
+                .to_spring_response("http_parse");
+                let bytes = encode_json_bytes(&err);
+                let _ =
+                    write_http_response(&mut conn.stream, status, &bytes, false, cors.as_deref())
+                        .await;
                 break;
             }
         };
@@ -1368,21 +1866,14 @@ async fn handle_connection(
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let err = SpringErrorResponse::new(
-                408,
-                "Request Timeout",
-                3_080_004,
-                "deadline_exception",
-                "HTTP request exceeded configured timeout",
-                format!(
-                    "HTTP request {} exceeded {:?}",
-                    req.path, state.config.request_timeout
-                ),
-                &req.path,
-            );
-            let bytes = serde_json::to_vec(&err).unwrap_or_default();
+            let (status, err) = SpringRpcError::DeadlineException(format!(
+                "HTTP request {} exceeded {:?}",
+                req.path, state.config.request_timeout
+            ))
+            .to_spring_response(&req.path);
+            let bytes = encode_json_bytes(&err);
             let _ =
-                write_http_response(&mut conn.stream, 408, &bytes, false, cors.as_deref()).await;
+                write_http_response(&mut conn.stream, status, &bytes, false, cors.as_deref()).await;
             break;
         }
 
@@ -1393,38 +1884,36 @@ async fn handle_connection(
             {
                 Ok(Ok(p)) => p,
                 Ok(Err(_)) => {
-                    let err = SpringErrorResponse::new(
-                        503,
-                        "Service Unavailable",
-                        3_000_000,
-                        "chain_exception",
-                        "HTTP server shutting down",
-                        "HTTP API server is shutting down",
-                        &req.path,
-                    );
-                    let bytes = serde_json::to_vec(&err).unwrap_or_default();
-                    let _ =
-                        write_http_response(&mut conn.stream, 503, &bytes, false, cors.as_deref())
-                            .await;
+                    let (status, err) = SpringRpcError::ServiceUnavailable(
+                        "HTTP API server is shutting down".into(),
+                    )
+                    .to_spring_response(&req.path);
+                    let bytes = encode_json_bytes(&err);
+                    let _ = write_http_response(
+                        &mut conn.stream,
+                        status,
+                        &bytes,
+                        false,
+                        cors.as_deref(),
+                    )
+                    .await;
                     break;
                 }
                 Err(_) => {
-                    let err = SpringErrorResponse::new(
-                        408,
-                        "Request Timeout",
-                        3_080_004,
-                        "deadline_exception",
-                        "Timed out waiting for HTTP worker slot",
-                        format!(
-                            "concurrency limit ({}) saturated past {:?}",
-                            state.config.max_concurrent_requests, state.config.request_timeout
-                        ),
-                        &req.path,
-                    );
-                    let bytes = serde_json::to_vec(&err).unwrap_or_default();
-                    let _ =
-                        write_http_response(&mut conn.stream, 408, &bytes, false, cors.as_deref())
-                            .await;
+                    let (status, err) = SpringRpcError::DeadlineException(format!(
+                        "concurrency limit ({}) saturated past {:?}",
+                        state.config.max_concurrent_requests, state.config.request_timeout
+                    ))
+                    .to_spring_response(&req.path);
+                    let bytes = encode_json_bytes(&err);
+                    let _ = write_http_response(
+                        &mut conn.stream,
+                        status,
+                        &bytes,
+                        false,
+                        cors.as_deref(),
+                    )
+                    .await;
                     break;
                 }
             };
@@ -1455,31 +1944,19 @@ async fn handle_connection(
             match tokio::time::timeout(rem_exec, blocking_fut).await {
                 Ok(Ok((status, bytes))) => (status, bytes, false),
                 Ok(Err(join_err)) => {
-                    let err = SpringErrorResponse::new(
-                        500,
-                        "Internal Service Error",
-                        3_000_000,
-                        "chain_exception",
-                        "HTTP worker task panicked",
-                        join_err.to_string(),
-                        &path_for_err,
-                    );
-                    (500, serde_json::to_vec(&err).unwrap_or_default(), true)
+                    let (status, err) = SpringRpcError::ChainException(format!(
+                        "HTTP worker task panicked: {join_err}"
+                    ))
+                    .to_spring_response(&path_for_err);
+                    (status, encode_json_bytes(&err), true)
                 }
                 Err(_) => {
-                    let err = SpringErrorResponse::new(
-                        408,
-                        "Request Timeout",
-                        3_080_004,
-                        "deadline_exception",
-                        "HTTP request timed out",
-                        format!(
-                            "request {} exceeded deadline of {:?}",
-                            path_for_err, state.config.request_timeout
-                        ),
-                        &path_for_err,
-                    );
-                    (408, serde_json::to_vec(&err).unwrap_or_default(), true)
+                    let (status, err) = SpringRpcError::DeadlineException(format!(
+                        "request {} exceeded deadline of {:?}",
+                        path_for_err, state.config.request_timeout
+                    ))
+                    .to_spring_response(&path_for_err);
+                    (status, encode_json_bytes(&err), true)
                 }
             };
 
@@ -1531,73 +2008,64 @@ fn dispatch_http_request(
     body: &[u8],
 ) -> (u16, Vec<u8>) {
     let normalized = path.trim_end_matches('/');
+    let method_tag = if normalized.is_empty() {
+        "/"
+    } else {
+        normalized
+    };
     let is_get = method.eq_ignore_ascii_case("GET");
     let is_post = method.eq_ignore_ascii_case("POST");
 
     if !is_get && !is_post {
-        let err = SpringErrorResponse::new(
-            405,
-            "Method Not Allowed",
-            3_010_000,
-            "invalid_http_request",
-            "Unsupported HTTP method",
-            format!("HTTP method '{method}' is not supported for '{normalized}'"),
-            normalized,
-        );
-        return (405, encode_json_bytes(&err));
+        let (status, err) = SpringRpcError::InvalidHttpRequest {
+            http_code: 405,
+            detail: format!("HTTP method '{method}' is not supported for '{method_tag}'"),
+        }
+        .to_spring_response(method_tag);
+        return (status, encode_json_bytes(&err));
     }
 
     let result: Result<(u16, Value), ApiError> = match normalized {
         "/v1/chain/get_info" => handle_get_info(config, service).map(|v| (200, v)),
         "/v1/node/get_supported_apis" => Ok((200, handle_get_supported_apis(config))),
-        "/v1/chain/get_block" => {
-            require_post(is_post, normalized).and_then(|()| handle_get_block(service, body, false))
-        }
-        "/v1/chain/get_raw_block" => {
-            require_post(is_post, normalized).and_then(|()| handle_get_block(service, body, true))
-        }
-        "/v1/chain/get_block_info" => {
-            require_post(is_post, normalized).and_then(|()| handle_get_block_info(service, body))
-        }
-        "/v1/chain/get_block_header_state" => require_post(is_post, normalized)
+        "/v1/chain/get_block" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_block(service, body, false)),
+        "/v1/chain/get_raw_block" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_block(service, body, true)),
+        "/v1/chain/get_block_info" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_block_info(service, body)),
+        "/v1/chain/get_block_header_state" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_block_header_state(service, body)),
-        "/v1/chain/get_account" => {
-            require_post(is_post, normalized).and_then(|()| handle_get_account(service, body))
-        }
+        "/v1/chain/get_account" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_account(service, body)),
         "/v1/chain/get_abi" => {
-            require_post(is_post, normalized).and_then(|()| handle_get_abi(service, body))
+            require_post(is_post, method, method_tag).and_then(|()| handle_get_abi(service, body))
         }
-        "/v1/chain/get_raw_abi" => {
-            require_post(is_post, normalized).and_then(|()| handle_get_raw_abi(service, body))
-        }
-        "/v1/chain/get_code_hash" => {
-            require_post(is_post, normalized).and_then(|()| handle_get_code_hash(service, body))
-        }
-        "/v1/chain/get_raw_code_and_abi" => require_post(is_post, normalized)
+        "/v1/chain/get_raw_abi" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_raw_abi(service, body)),
+        "/v1/chain/get_code_hash" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_code_hash(service, body)),
+        "/v1/chain/get_raw_code_and_abi" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_raw_code_and_abi(service, body)),
-        "/v1/chain/abi_json_to_bin" => {
-            require_post(is_post, normalized).and_then(|()| handle_abi_json_to_bin(service, body))
-        }
-        "/v1/chain/abi_bin_to_json" => {
-            require_post(is_post, normalized).and_then(|()| handle_abi_bin_to_json(service, body))
-        }
-        "/v1/chain/get_table_rows" => require_post(is_post, normalized)
+        "/v1/chain/abi_json_to_bin" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_abi_json_to_bin(service, body)),
+        "/v1/chain/abi_bin_to_json" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_abi_bin_to_json(service, body)),
+        "/v1/chain/get_table_rows" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_table_rows(config, service, body)),
-        "/v1/chain/get_currency_balance" => require_post(is_post, normalized)
+        "/v1/chain/get_currency_balance" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_currency_balance(service, body)),
-        "/v1/chain/get_currency_stats" => require_post(is_post, normalized)
+        "/v1/chain/get_currency_stats" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_currency_stats(service, body)),
-        "/v1/chain/get_producers" => {
-            require_post(is_post, normalized).and_then(|()| handle_get_producers(service, body))
-        }
-        "/v1/chain/get_required_keys" => {
-            require_post(is_post, normalized).and_then(|()| handle_get_required_keys(service, body))
-        }
+        "/v1/chain/get_producers" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_producers(service, body)),
+        "/v1/chain/get_required_keys" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_required_keys(service, body)),
         "/v1/chain/push_transaction" | "/v1/chain/send_transaction" => {
-            require_post(is_post, normalized)
+            require_post(is_post, method, method_tag)
                 .and_then(|()| handle_push_transaction(service, body, false, 202))
         }
-        "/v1/chain/send_read_only_transaction" => require_post(is_post, normalized)
+        "/v1/chain/send_read_only_transaction" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_push_transaction(service, body, true, 200)),
         "/v1/producer/create_snapshot" => {
             if !is_post {
@@ -1692,37 +2160,31 @@ fn dispatch_http_request(
 
     match result {
         Ok((status, val)) => (status, encode_json_bytes(&val)),
-        Err(ApiError::BadRequest(msg)) if msg.starts_with("__METHOD_NOT_ALLOWED__:") => {
-            method_not_allowed(method, normalized)
-        }
         Err(err) => {
-            let (status, spring_err) = err.to_spring_response(normalized);
+            let (status, spring_err) = err.to_spring_response(method_tag);
             (status, encode_json_bytes(&spring_err))
         }
     }
 }
 
-fn require_post(is_post: bool, route: &str) -> Result<(), ApiError> {
+fn require_post(is_post: bool, method: &str, route: &str) -> Result<(), ApiError> {
     if is_post {
         Ok(())
     } else {
-        Err(ApiError::BadRequest(format!(
-            "__METHOD_NOT_ALLOWED__:{route}"
-        )))
+        Err(ApiError::Spring(SpringRpcError::InvalidHttpRequest {
+            http_code: 405,
+            detail: format!("endpoint '{route}' requires POST, got '{method}'"),
+        }))
     }
 }
 
 fn method_not_allowed(method: &str, route: &str) -> (u16, Vec<u8>) {
-    let err = SpringErrorResponse::new(
-        405,
-        "Method Not Allowed",
-        3_010_000,
-        "invalid_http_request",
-        "Method Not Allowed",
-        format!("endpoint '{route}' requires POST, got '{method}'"),
-        route,
-    );
-    (405, encode_json_bytes(&err))
+    let (status, err) = SpringRpcError::InvalidHttpRequest {
+        http_code: 405,
+        detail: format!("endpoint '{route}' requires POST, got '{method}'"),
+    }
+    .to_spring_response(route);
+    (status, encode_json_bytes(&err))
 }
 
 fn encode_json_bytes<T: Serialize>(val: &T) -> Vec<u8> {
@@ -1733,20 +2195,28 @@ fn parse_json_object(body: &[u8]) -> Result<Map<String, Value>, ApiError> {
     if body.is_empty() {
         return Ok(Map::new());
     }
-    let val: Value = serde_json::from_slice(body)
-        .map_err(|e| ApiError::BadRequest(format!("malformed JSON request body: {e}")))?;
-    val.as_object()
-        .cloned()
-        .ok_or_else(|| ApiError::BadRequest("expected JSON object request body".into()))
+    let val: Value = serde_json::from_slice(body).map_err(|e| {
+        ApiError::Spring(SpringRpcError::ChainTypeException(format!(
+            "malformed JSON request body: {e}"
+        )))
+    })?;
+    val.as_object().cloned().ok_or_else(|| {
+        ApiError::Spring(SpringRpcError::ChainTypeException(
+            "expected JSON object request body".into(),
+        ))
+    })
 }
 
 fn parse_required_name(obj: &Map<String, Value>, field: &str) -> Result<Name, ApiError> {
-    let raw = obj
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::BadRequest(format!("missing required string field '{field}'")))?;
+    let raw = obj.get(field).and_then(Value::as_str).ok_or_else(|| {
+        ApiError::Spring(SpringRpcError::ChainTypeException(format!(
+            "missing required string field '{field}'"
+        )))
+    })?;
     Name::from_str(raw).map_err(|e| {
-        ApiError::BadRequest(format!("invalid Antelope name '{raw}' in '{field}': {e}"))
+        ApiError::Spring(SpringRpcError::NameTypeException(format!(
+            "invalid Antelope name '{raw}' in '{field}': {e}"
+        )))
     })
 }
 
@@ -1755,39 +2225,44 @@ fn parse_optional_name(obj: &Map<String, Value>, field: &str) -> Result<Option<N
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s.is_empty() => Ok(None),
         Some(Value::String(s)) => Name::from_str(s).map(Some).map_err(|e| {
-            ApiError::BadRequest(format!("invalid Antelope name '{s}' in '{field}': {e}"))
+            ApiError::Spring(SpringRpcError::NameTypeException(format!(
+                "invalid Antelope name '{s}' in '{field}': {e}"
+            )))
         }),
-        Some(_) => Err(ApiError::BadRequest(format!(
-            "expected string for field '{field}'"
+        Some(_) => Err(ApiError::Spring(SpringRpcError::ChainTypeException(
+            format!("expected string for field '{field}'"),
         ))),
     }
 }
 
 fn parse_block_lookup(val: &Value, field: &str) -> Result<BlockLookup, ApiError> {
     if let Some(n) = val.as_u64() {
-        let num = u32::try_from(n)
-            .map_err(|_| ApiError::BadRequest(format!("'{field}' {n} overflows u32")))?;
+        let num = u32::try_from(n).map_err(|_| {
+            ApiError::Spring(SpringRpcError::BlockIdTypeException(format!(
+                "'{field}' {n} overflows u32"
+            )))
+        })?;
         return Ok(BlockLookup::Num(num));
     }
     if let Some(s) = val.as_str() {
         let trimmed = s.trim();
         if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
             let id = Checksum256::from_str(trimmed).map_err(|e| {
-                ApiError::BadRequest(format!(
+                ApiError::Spring(SpringRpcError::BlockIdTypeException(format!(
                     "invalid hex block id '{trimmed}' in '{field}': {e}"
-                ))
+                )))
             })?;
             return Ok(BlockLookup::Id(id));
         }
         let num = trimmed.parse::<u32>().map_err(|_| {
-            ApiError::BadRequest(format!(
+            ApiError::Spring(SpringRpcError::BlockIdTypeException(format!(
                 "invalid block_num_or_id '{trimmed}' in '{field}' (expected u32 or 64-char hex id)"
-            ))
+            )))
         })?;
         return Ok(BlockLookup::Num(num));
     }
-    Err(ApiError::BadRequest(format!(
-        "'{field}' must be an integer block number or string"
+    Err(ApiError::Spring(SpringRpcError::BlockIdTypeException(
+        format!("'{field}' must be an integer block number or string"),
     )))
 }
 
@@ -2242,8 +2717,10 @@ fn handle_get_table_rows(
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
         Some(_) => {
-            return Err(ApiError::BadRequest(
-                "'index_position' must be a string or integer".into(),
+            return Err(ApiError::Spring(
+                SpringRpcError::ContractTableQueryException(
+                    "'index_position' must be a string or integer".into(),
+                ),
             ));
         }
     };
@@ -2326,7 +2803,12 @@ fn handle_get_table_rows(
         reverse,
         show_payer,
     };
-    let raw = service.get_table_rows_raw(&req)?;
+    let raw = service.get_table_rows_raw(&req).map_err(|err| match err {
+        ApiError::BadRequest(msg) | ApiError::Spring(SpringRpcError::ChainTypeException(msg)) => {
+            ApiError::Spring(SpringRpcError::ContractTableQueryException(msg))
+        }
+        other => other,
+    })?;
 
     // Decode table rows strictly off-thread via `rs_abieos` when `json == true`.
     let mut abi_handle = if want_json {
@@ -2403,6 +2885,7 @@ fn handle_get_currency_stats(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::BadRequest("missing required string field 'symbol'".into()))?;
+    let _ = symbol_code_to_u64(symbol)?;
 
     let stats = service.get_currency_stats(code, symbol)?;
     let mut out = Map::new();
@@ -3041,8 +3524,10 @@ fn parse_table_scope(val: &Value) -> Result<u64, ApiError> {
         return Ok(n);
     }
     let Some(s) = val.as_str() else {
-        return Err(ApiError::BadRequest(
-            "'scope' must be an Antelope name string or unsigned integer".into(),
+        return Err(ApiError::Spring(
+            SpringRpcError::ContractTableQueryException(
+                "'scope' must be an Antelope name string or unsigned integer".into(),
+            ),
         ));
     };
     let trimmed = s.trim();
@@ -3053,8 +3538,11 @@ fn parse_table_scope(val: &Value) -> Result<u64, ApiError> {
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
     {
-        return u64::from_str_radix(hex_body, 16)
-            .map_err(|_| ApiError::BadRequest(format!("invalid hex scope '{trimmed}'")));
+        return u64::from_str_radix(hex_body, 16).map_err(|_| {
+            ApiError::Spring(SpringRpcError::ContractTableQueryException(format!(
+                "invalid hex scope '{trimmed}'"
+            )))
+        });
     }
     if trimmed.bytes().all(|b| b.is_ascii_digit())
         && let Ok(n) = trimmed.parse::<u64>()
@@ -3067,9 +3555,11 @@ fn parse_table_scope(val: &Value) -> Result<u64, ApiError> {
     if let Ok(sym) = symbol_code_to_u64(trimmed) {
         return Ok(sym);
     }
-    Err(ApiError::BadRequest(format!(
-        "invalid table scope '{trimmed}' (expected name, u64, 0x-hex, or symbol code)"
-    )))
+    Err(ApiError::Spring(
+        SpringRpcError::ContractTableQueryException(format!(
+            "invalid table scope '{trimmed}' (expected name, u64, 0x-hex, or symbol code)"
+        )),
+    ))
 }
 
 fn parse_table_bound_key(
@@ -3078,6 +3568,8 @@ fn parse_table_bound_key(
     key_type: &str,
     encode_type: &str,
 ) -> Result<TableBoundKey, ApiError> {
+    let table_err =
+        |msg: String| ApiError::Spring(SpringRpcError::ContractTableQueryException(msg));
     let kt = key_type.to_ascii_lowercase();
     match kind {
         TableIndexKind::Primary | TableIndexKind::SecondaryI64 => {
@@ -3085,7 +3577,7 @@ fn parse_table_bound_key(
                 return Ok(TableBoundKey::U64(n));
             }
             let Some(s) = val.as_str() else {
-                return Err(ApiError::BadRequest(
+                return Err(table_err(
                     "bound key must be a string or unsigned integer".into(),
                 ));
             };
@@ -3094,15 +3586,17 @@ fn parse_table_bound_key(
                 let n = Name::from_str(t)
                     .map(|n| n.as_u64())
                     .or_else(|_| t.parse::<u64>())
-                    .map_err(|_| ApiError::BadRequest(format!("invalid name bound '{t}'")))?;
+                    .map_err(|_| table_err(format!("invalid name bound '{t}'")))?;
                 return Ok(TableBoundKey::U64(n));
             }
             if kt == "symbol_code" {
-                return Ok(TableBoundKey::U64(symbol_code_to_u64(t)?));
+                return Ok(TableBoundKey::U64(
+                    symbol_code_to_u64(t).map_err(|e| table_err(e.to_string()))?,
+                ));
             }
             if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
                 let n = u64::from_str_radix(h, 16)
-                    .map_err(|_| ApiError::BadRequest(format!("invalid hex u64 bound '{t}'")))?;
+                    .map_err(|_| table_err(format!("invalid hex u64 bound '{t}'")))?;
                 return Ok(TableBoundKey::U64(n));
             }
             if let Ok(n) = t.parse::<u64>() {
@@ -3114,49 +3608,46 @@ fn parse_table_bound_key(
             if let Ok(sym) = symbol_code_to_u64(t) {
                 return Ok(TableBoundKey::U64(sym));
             }
-            Err(ApiError::BadRequest(format!(
-                "invalid u64/name bound key '{t}'"
-            )))
+            Err(table_err(format!("invalid u64/name bound key '{t}'")))
         }
         TableIndexKind::SecondaryI128 => {
             if let Some(n) = val.as_u64() {
                 return Ok(TableBoundKey::U128(u128::from(n)));
             }
-            let s = val.as_str().ok_or_else(|| {
-                ApiError::BadRequest("i128 bound key must be a string or integer".into())
-            })?;
+            let s = val
+                .as_str()
+                .ok_or_else(|| table_err("i128 bound key must be a string or integer".into()))?;
             let t = s.trim();
             let v = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
                 u128::from_str_radix(h, 16)
-                    .map_err(|_| ApiError::BadRequest(format!("invalid hex i128 bound '{t}'")))?
+                    .map_err(|_| table_err(format!("invalid hex i128 bound '{t}'")))?
             } else if encode_type == "hex" {
                 u128::from_str_radix(t, 16)
-                    .map_err(|_| ApiError::BadRequest(format!("invalid hex i128 bound '{t}'")))?
+                    .map_err(|_| table_err(format!("invalid hex i128 bound '{t}'")))?
             } else {
-                t.parse::<u128>().map_err(|_| {
-                    ApiError::BadRequest(format!("invalid decimal i128 bound '{t}'"))
-                })?
+                t.parse::<u128>()
+                    .map_err(|_| table_err(format!("invalid decimal i128 bound '{t}'")))?
             };
             Ok(TableBoundKey::U128(v))
         }
         TableIndexKind::SecondaryI256 => {
-            let s = val.as_str().ok_or_else(|| {
-                ApiError::BadRequest("i256/sha256 bound key must be a hex string".into())
-            })?;
+            let s = val
+                .as_str()
+                .ok_or_else(|| table_err("i256/sha256 bound key must be a hex string".into()))?;
             let raw_hex = s
                 .trim()
                 .strip_prefix("0x")
                 .or_else(|| s.trim().strip_prefix("0X"))
                 .unwrap_or_else(|| s.trim());
             let decoded = hex::decode(raw_hex)
-                .map_err(|e| ApiError::BadRequest(format!("invalid hex i256 bound '{s}': {e}")))?;
+                .map_err(|e| table_err(format!("invalid hex i256 bound '{s}': {e}")))?;
             let mut buf = [0u8; 32];
             if decoded.len() == 32 {
                 buf.copy_from_slice(&decoded);
             } else if kt == "ripemd160" && decoded.len() == 20 {
                 buf[..20].copy_from_slice(&decoded);
             } else {
-                return Err(ApiError::BadRequest(format!(
+                return Err(table_err(format!(
                     "i256/sha256 bound key must be 32 bytes (64 hex chars), got {} bytes",
                     decoded.len()
                 )));
@@ -3169,33 +3660,30 @@ fn parse_table_bound_key(
             } else if let Some(s) = val.as_str() {
                 s.trim()
                     .parse::<f64>()
-                    .map_err(|_| ApiError::BadRequest(format!("invalid float64 bound '{s}'")))?
+                    .map_err(|_| table_err(format!("invalid float64 bound '{s}'")))?
             } else {
-                return Err(ApiError::BadRequest(
+                return Err(table_err(
                     "float64 bound key must be a number or numeric string".into(),
                 ));
             };
             if f.is_nan() {
-                return Err(ApiError::BadRequest(
-                    "NaN is not a valid float64 table bound".into(),
-                ));
+                return Err(table_err("NaN is not a valid float64 table bound".into()));
             }
             Ok(TableBoundKey::Float64Bits(f.to_bits()))
         }
         TableIndexKind::SecondaryFloat128 => {
             let s = val.as_str().ok_or_else(|| {
-                ApiError::BadRequest("float128 bound key must be a 16-byte hex string".into())
+                table_err("float128 bound key must be a 16-byte hex string".into())
             })?;
             let raw_hex = s
                 .trim()
                 .strip_prefix("0x")
                 .or_else(|| s.trim().strip_prefix("0X"))
                 .unwrap_or_else(|| s.trim());
-            let decoded = hex::decode(raw_hex).map_err(|e| {
-                ApiError::BadRequest(format!("invalid hex float128 bound '{s}': {e}"))
-            })?;
+            let decoded = hex::decode(raw_hex)
+                .map_err(|e| table_err(format!("invalid hex float128 bound '{s}': {e}")))?;
             let arr: [u8; 16] = decoded.try_into().map_err(|_| {
-                ApiError::BadRequest(format!(
+                table_err(format!(
                     "float128 bound key must be exactly 16 bytes (32 hex chars): '{s}'"
                 ))
             })?;
@@ -3209,6 +3697,8 @@ fn parse_packed_transaction_params(
     read_only: bool,
     abi_cache: &mut AbiCache<'_>,
 ) -> Result<PackedTransaction, ApiError> {
+    let packed_err =
+        |msg: String| ApiError::Spring(SpringRpcError::PackedTransactionTypeException(msg));
     // Support both bare `packed_transaction` and Spring `send_transaction` / `send_read_only_transaction`
     // wrapper `{ "transaction": { ... } }`.
     let target = if params.contains_key("packed_trx") {
@@ -3219,9 +3709,9 @@ fn parse_packed_transaction_params(
         } else {
             // Unpacked JSON transaction nested inside `{ "signatures": [...], "transaction": { actions: ... } }`.
             let trx = parse_transaction_json(&Value::Object(inner.clone()), abi_cache)?;
-            let packed_trx = trx.to_fc_bytes().map_err(|e| {
-                ApiError::BadRequest(format!("failed packing JSON transaction: {e}"))
-            })?;
+            let packed_trx = trx
+                .to_fc_bytes()
+                .map_err(|e| packed_err(format!("failed packing JSON transaction: {e}")))?;
             let signatures = parse_signatures_field(params, read_only)?;
             return Ok(PackedTransaction {
                 signatures,
@@ -3235,7 +3725,7 @@ fn parse_packed_transaction_params(
         let trx = parse_transaction_json(&Value::Object(params.clone()), abi_cache)?;
         let packed_trx = trx
             .to_fc_bytes()
-            .map_err(|e| ApiError::BadRequest(format!("failed packing JSON transaction: {e}")))?;
+            .map_err(|e| packed_err(format!("failed packing JSON transaction: {e}")))?;
         let signatures = parse_signatures_field(params, read_only)?;
         return Ok(PackedTransaction {
             signatures,
@@ -3244,7 +3734,7 @@ fn parse_packed_transaction_params(
             packed_trx,
         });
     } else {
-        return Err(ApiError::BadRequest(
+        return Err(packed_err(
             "expected 'packed_trx' or 'transaction' in request body".into(),
         ));
     };
@@ -3256,7 +3746,7 @@ fn parse_packed_transaction_params(
             "" | "none" | "0" => CompressionType::None,
             "zlib" | "1" => CompressionType::Zlib,
             other => {
-                return Err(ApiError::BadRequest(format!(
+                return Err(packed_err(format!(
                     "unsupported packed_transaction compression '{other}'"
                 )));
             }
@@ -3265,30 +3755,25 @@ fn parse_packed_transaction_params(
             Some(0) => CompressionType::None,
             Some(1) => CompressionType::Zlib,
             _ => {
-                return Err(ApiError::BadRequest(format!(
-                    "unsupported numeric compression '{n}'"
-                )));
+                return Err(packed_err(format!("unsupported numeric compression '{n}'")));
             }
         },
         Some(_) => {
-            return Err(ApiError::BadRequest(
-                "'compression' must be string or integer".into(),
-            ));
+            return Err(packed_err("'compression' must be string or integer".into()));
         }
     };
     let cfd_hex = target
         .get("packed_context_free_data")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let packed_context_free_data = hex::decode(cfd_hex.trim()).map_err(|e| {
-        ApiError::BadRequest(format!("invalid hex in 'packed_context_free_data': {e}"))
-    })?;
+    let packed_context_free_data = hex::decode(cfd_hex.trim())
+        .map_err(|e| packed_err(format!("invalid hex in 'packed_context_free_data': {e}")))?;
     let trx_hex = target
         .get("packed_trx")
         .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::BadRequest("missing string field 'packed_trx'".into()))?;
+        .ok_or_else(|| packed_err("missing string field 'packed_trx'".into()))?;
     let packed_trx = hex::decode(trx_hex.trim())
-        .map_err(|e| ApiError::BadRequest(format!("invalid hex in 'packed_trx': {e}")))?;
+        .map_err(|e| packed_err(format!("invalid hex in 'packed_trx': {e}")))?;
 
     Ok(PackedTransaction {
         signatures,
@@ -3302,22 +3787,24 @@ fn parse_signatures_field(
     obj: &Map<String, Value>,
     allow_missing: bool,
 ) -> Result<Vec<WireSignature>, ApiError> {
+    let packed_err =
+        |msg: String| ApiError::Spring(SpringRpcError::PackedTransactionTypeException(msg));
     match obj.get("signatures") {
         None | Some(Value::Null) if allow_missing => Ok(Vec::new()),
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(arr)) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
-                let s = item.as_str().ok_or_else(|| {
-                    ApiError::BadRequest("signature entry must be a string".into())
-                })?;
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| packed_err("signature entry must be a string".into()))?;
                 let sig = parse_antelope_signature_str(s)
-                    .map_err(|e| ApiError::BadRequest(format!("invalid signature '{s}': {e}")))?;
+                    .map_err(|e| packed_err(format!("invalid signature '{s}': {e}")))?;
                 out.push(sig);
             }
             Ok(out)
         }
-        Some(_) => Err(ApiError::BadRequest("'signatures' must be an array".into())),
+        Some(_) => Err(packed_err("'signatures' must be an array".into())),
     }
 }
 
@@ -3624,16 +4111,17 @@ pub fn format_wire_public_key(key: &WirePublicKey) -> Result<String, ApiError> {
 /// Parses a Spring public key string (`PUB_K1_...`, `PUB_R1_...`, `PUB_WA_...`, or legacy `EOS...`)
 /// into [`WirePublicKey`] using `rs_abieos::AbiHandle::builtin_only()`.
 pub fn parse_wire_public_key(s: &str) -> Result<WirePublicKey, ApiError> {
+    let key_err = |msg: String| ApiError::Spring(SpringRpcError::PublicKeyTypeException(msg));
     let trimmed = s.trim();
     if let Some(hex_body) = trimmed.strip_prefix("PUB_EM_")
         && hex_body.len() == 66
         && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
     {
         let raw = hex::decode(hex_body)
-            .map_err(|e| ApiError::BadRequest(format!("invalid PUB_EM key '{trimmed}': {e}")))?;
+            .map_err(|e| key_err(format!("invalid PUB_EM key '{trimmed}': {e}")))?;
         let arr: [u8; 33] = raw
             .try_into()
-            .map_err(|_| ApiError::BadRequest("PUB_EM key must be 33 bytes".into()))?;
+            .map_err(|_| key_err("PUB_EM key must be 33 bytes".into()))?;
         return Ok(WirePublicKey::Em(arr));
     }
     if let Some(hex_body) = trimmed.strip_prefix("PUB_ED_")
@@ -3641,23 +4129,22 @@ pub fn parse_wire_public_key(s: &str) -> Result<WirePublicKey, ApiError> {
         && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
     {
         let raw = hex::decode(hex_body)
-            .map_err(|e| ApiError::BadRequest(format!("invalid PUB_ED key '{trimmed}': {e}")))?;
+            .map_err(|e| key_err(format!("invalid PUB_ED key '{trimmed}': {e}")))?;
         let arr: [u8; 32] = raw
             .try_into()
-            .map_err(|_| ApiError::BadRequest("PUB_ED key must be 32 bytes".into()))?;
+            .map_err(|_| key_err("PUB_ED key must be 32 bytes".into()))?;
         return Ok(WirePublicKey::Ed(arr));
     }
 
     let quoted = serde_json::to_string(trimmed)
-        .map_err(|e| ApiError::BadRequest(format!("invalid public key string: {e}")))?;
+        .map_err(|e| key_err(format!("invalid public key string: {e}")))?;
     let mut handle = AbiHandle::builtin_only();
-    let fc_bytes = handle.json_to_bin("public_key", &quoted).map_err(|e| {
-        ApiError::BadRequest(format!("invalid Antelope public key '{trimmed}': {e}"))
-    })?;
+    let fc_bytes = handle
+        .json_to_bin("public_key", &quoted)
+        .map_err(|e| key_err(format!("invalid Antelope public key '{trimmed}': {e}")))?;
     let mut reader = FcReader::new(&fc_bytes);
-    WirePublicKey::fc_decode(&mut reader).map_err(|e| {
-        ApiError::BadRequest(format!("failed decoding WirePublicKey '{trimmed}': {e}"))
-    })
+    WirePublicKey::fc_decode(&mut reader)
+        .map_err(|e| key_err(format!("failed decoding WirePublicKey '{trimmed}': {e}")))
 }
 
 /// Formats a [`WireSignature`] into canonical Spring `SIG_K1_`/`SIG_R1_`/`SIG_WA_` notation
