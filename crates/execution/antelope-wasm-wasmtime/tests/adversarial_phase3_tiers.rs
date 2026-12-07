@@ -1431,12 +1431,13 @@ fn tiers_signed_negative_memory_grow_fallback_parity_all_three_tiers() {
     );
     let prepared = lockstep.prepare(&rewritten).unwrap();
 
-    // Under default `MemoryShrinkStrategy::InterpreterFallback`, modules containing `memory.grow`
-    // must report `may_shrink_memory() == true` and route through interpreter fallback cleanly!
+    // Under default `MemoryShrinkStrategy::SoftwareBoundsGuard`, modules containing `memory.grow`
+    // report `may_shrink_memory() == true` and execute natively on Winch + Cranelift via
+    // clean-room software bounds guards (no forced wasmi interpreter fallback!).
     assert!(prepared.winch().may_shrink_memory());
-    assert!(prepared.winch().uses_interpreter_fallback());
+    assert!(!prepared.winch().uses_interpreter_fallback());
     assert!(prepared.cranelift().unwrap().may_shrink_memory());
-    assert!(prepared.cranelift().unwrap().uses_interpreter_fallback());
+    assert!(!prepared.cranelift().unwrap().uses_interpreter_fallback());
 
     // Action 1: shrink -> re-grow zero-fill bit-exact across ALL 3 tiers!
     let mut h1 = RecordingHost::default();

@@ -29,7 +29,7 @@
 | --- | --- | --- | --- |
 | `data_dir` | Path | `node-data` | Root directory for `blocks/`, `fork_db.dat`, default state DB, `safety.dat`, and snapshots. |
 | `backend` | String | `mdbx` | Finalized state backend: `"mem"`, `"redb"`, or `"mdbx"`. |
-| `engine` | String | `winch` | WASM execution tier: `"wasmi"`, `"winch"`, `"cranelift"`, or `"lockstep"`. |
+| `engine` | String | `winch` | WASM execution tier: `"wasmi"`, `"winch"`, `"cranelift"`, `"tiered"` (Winch cold start + background OOP Cranelift promotion cached in `<data_dir>/cranelift-cache`), or `"lockstep"`. |
 | `redb_path` | Path | `<data_dir>/state.redb` | Explicit file path when `backend = "redb"`. |
 | `mdbx_path` | Path | `<data_dir>/state-mdbx` | Explicit directory path when `backend = "mdbx"`. |
 | `timeout_secs` | Integer | `15` | Per-socket network I/O timeout in seconds. |

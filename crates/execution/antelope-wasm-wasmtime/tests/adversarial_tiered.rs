@@ -447,7 +447,7 @@ fn tiered_config_validation_and_engine_metadata() {
     assert_eq!(tiered.config().tier, WasmtimeTier::Tiered);
     assert_eq!(
         tiered.memory_shrink_strategy(),
-        MemoryShrinkStrategy::InterpreterFallback
+        MemoryShrinkStrategy::SoftwareBoundsGuard
     );
     assert_eq!(tiered.tiered_stats(), TieredCompileStats::default());
 
@@ -1050,8 +1050,38 @@ fn tiered_may_shrink_memory_routes_to_interpreter_fallback_without_queueing() {
     let rewritten = rewrite_approach_b(&module.finish(), &cfg);
     assert!(rewritten.may_shrink_memory);
 
-    let tiered = WasmtimeEngine::tiered(&cfg)
-        .expect("tiered engine")
+    // 1. Under default `SoftwareBoundsGuard`, `memory.grow` contracts execute natively on Winch,
+    //    promote to Cranelift in the background, and still enforce exact `ShrunkPageAccess`!
+    let mut native_cfg = WasmtimeEngineConfig::tiered_for(&cfg);
+    native_cfg.cranelift.compile_timeout_ms = 30_000;
+    let tiered_native = WasmtimeEngine::new(native_cfg, &cfg)
+        .expect("tiered native engine")
+        .with_compiler_bin(compiler_bin_path());
+    let prepared_native = tiered_native
+        .prepare(&rewritten)
+        .expect("prepare shrink module natively");
+    assert!(!prepared_native.uses_interpreter_fallback());
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            prepared_native.is_cranelift_promoted()
+        }),
+        "SoftwareBoundsGuard memory.grow modules should promote to Cranelift cleanly"
+    );
+    let inv = make_invocation(1, &cfg, 5_000_000);
+    let mut host_native = RecordingHost::default();
+    assert_eq!(
+        tiered_native
+            .execute(&prepared_native, &inv, &mut host_native)
+            .expect("execute promoted shrink module"),
+        ExecutionOutcome::Trapped(TrapKind::ShrunkPageAccess { page: 1 })
+    );
+
+    // 2. Under opt-in `InterpreterFallback`, `may_shrink_memory` modules still bypass Winch/Cranelift
+    //    and enqueue zero background compile jobs.
+    let mut fb_cfg = WasmtimeEngineConfig::tiered_for(&cfg);
+    fb_cfg.winch.memory_shrink_strategy = MemoryShrinkStrategy::InterpreterFallback;
+    let tiered = WasmtimeEngine::new(fb_cfg, &cfg)
+        .expect("tiered fallback engine")
         .with_compiler_bin(compiler_bin_path());
     let prepared = tiered.prepare(&rewritten).expect("prepare shrink module");
 
@@ -1060,10 +1090,9 @@ fn tiered_may_shrink_memory_routes_to_interpreter_fallback_without_queueing() {
     assert_eq!(
         tiered.tiered_stats(),
         TieredCompileStats::default(),
-        "may_shrink_memory contracts MUST NOT enqueue background Cranelift jobs"
+        "InterpreterFallback memory.grow contracts MUST NOT enqueue background Cranelift jobs"
     );
 
-    let inv = make_invocation(1, &cfg, 5_000_000);
     let mut host = RecordingHost::default();
     let out = tiered
         .execute(&prepared, &inv, &mut host)

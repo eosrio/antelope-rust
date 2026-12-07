@@ -30,6 +30,7 @@ Every major architectural choice in `antelope-rust` was validated with standalon
 | [Phase 3 · Compiled Tiers Benchmark](./research/phase3-compiled-tiers-bench.md) | Wasmtime `Winch` and out-of-process `Cranelift` (`10.9x` FP / `6.5x` memory speedup over `wasmi`) plus `LockstepEngine` parity. |
 | [Phase 4 · Full-Node Shadow Report](./research/phase4-shadow-report.md) | Live `Winch` + `MDBX` shadowing on `telos-testnet` (`550` consecutive Savanna blocks, `99` RPC cross-checks vs. Spring `v1.4.1`, `0` divergences). |
 | [Phase 5 · Production & 4-Node Savanna E2E](./research/phase5-production-report.md) | Block production, dual-policy QC aggregation, `SB-04`/`SB-05` fault recovery, and 4-node live TCP P2P Savanna testnet verification. |
+| [Head-to-Head vs. Spring v1.2.2](./research/spring-vs-rust-performance.md) | End-to-end `SavannaChainController` latency, throughput, storage, and live 200 ms Alcor Testnet telemetry benchmarked directly against `AntelopeIO/spring` `v1.2.2`. |
 
 ## Strategic & Post-Equivalence Architecture Studies
 

@@ -24,6 +24,11 @@ pub enum EngineKind {
 /// linear memory shrinking rule (`unittests/wasm_tests.cpp:2250`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum MemoryShrinkStrategy {
+    /// Enforce Antelope's signed-negative `memory.grow` shrinking semantics directly inside
+    /// compiled tiers (`Winch` / `Cranelift` / `Tiered`) via clean-room bytecode rewriting
+    /// (`mem_bytes_global` logical bounds checks + `eosio_injection._eosio_memory_grow` zero-fill),
+    /// with zero `unsafe` code and zero `mprotect` syscalls.
+    SoftwareBoundsGuard,
     /// Supply a custom linear memory implementation to the compiled engine that
     /// removes read/write page protections (`mprotect`) on shrunk pages and zeros
     /// them upon subsequent re-growth.

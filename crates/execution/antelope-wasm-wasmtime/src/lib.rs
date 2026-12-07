@@ -242,7 +242,7 @@ impl Default for WinchConfig {
             // 4 MiB exceeds default 251 * (8192 + 1024) = 2,313,216 B with generous headroom.
             max_wasm_stack_bytes: 4 * 1024 * 1024,
             async_stack_size_bytes: 4 * 1024 * 1024,
-            memory_shrink_strategy: MemoryShrinkStrategy::InterpreterFallback,
+            memory_shrink_strategy: MemoryShrinkStrategy::SoftwareBoundsGuard,
             reuse_instances: true,
         }
     }
@@ -307,6 +307,14 @@ pub struct WasmtimeEngineConfig {
     pub cranelift: CraneliftFallbackConfig,
 }
 
+/// Default background OOP Cranelift compile timeout (15 seconds) for [`WasmtimeTier::Tiered`].
+///
+/// Because `Tiered` executes cold contracts immediately on Winch with zero consensus-thread stall,
+/// a 15 s background budget allows large production system and DeFi contracts (`380 KiB–1 MiB`,
+/// e.g. `eosio.system` with in-module SoftFloat + `Inlining::Yes`) to finish Cranelift optimization
+/// and persist verified `.aclr` artifacts while still aborting adversarial CFG compile bombs cleanly.
+pub const DEFAULT_TIERED_COMPILE_TIMEOUT_MS: u64 = 15_000;
+
 impl WasmtimeEngineConfig {
     /// Default Winch baseline configuration (for `WasmConfig::SPRING_DEFAULT`).
     #[must_use]
@@ -354,7 +362,10 @@ impl WasmtimeEngineConfig {
         Self {
             tier: WasmtimeTier::Tiered,
             winch: WinchConfig::default(),
-            cranelift: CraneliftFallbackConfig::default(),
+            cranelift: CraneliftFallbackConfig {
+                compile_timeout_ms: DEFAULT_TIERED_COMPILE_TIMEOUT_MS,
+                ..CraneliftFallbackConfig::default()
+            },
         }
     }
 
@@ -365,7 +376,10 @@ impl WasmtimeEngineConfig {
         Self {
             tier: WasmtimeTier::Tiered,
             winch: WinchConfig::for_wasm_config(wasm_cfg),
-            cranelift: CraneliftFallbackConfig::default(),
+            cranelift: CraneliftFallbackConfig {
+                compile_timeout_ms: DEFAULT_TIERED_COMPILE_TIMEOUT_MS,
+                ..CraneliftFallbackConfig::default()
+            },
         }
     }
 
@@ -1001,16 +1015,14 @@ impl WasmEngine for WasmtimeEngine {
                 // Fast path: if a verified in-memory or on-disk `.aclr` OOP Cranelift
                 // artifact already exists for `(code_hash, rewritten_sha256, wasmtime_version,
                 // config_fingerprint)`, deserialize and return it immediately as Cranelift!
-                if !module.may_shrink_memory
-                    && let Some(cached_cl) = lookup_cached_cwasm(
-                        cl_engine,
-                        &self.oop_cache,
-                        self.config_fingerprint,
-                        module.code_hash,
-                        &module.wasm_bytes,
-                        self.cache_dir.as_deref(),
-                    )
-                {
+                if let Some(cached_cl) = lookup_cached_cwasm(
+                    cl_engine,
+                    &self.oop_cache,
+                    self.config_fingerprint,
+                    module.code_hash,
+                    &module.wasm_bytes,
+                    self.cache_dir.as_deref(),
+                ) {
                     let backend = build_compiled_backend(
                         cl_engine,
                         cached_cl,
@@ -1050,7 +1062,7 @@ impl WasmEngine for WasmtimeEngine {
                     Arc::clone(&initial_data),
                 )?;
 
-                let promotion_slot = if !module.may_shrink_memory {
+                let promotion_slot = {
                     let slot = Arc::new(OnceLock::new());
                     let winch_pool = Arc::clone(&winch_backend.instance_pool);
                     worker.enqueue(TieredCompileJob {
@@ -1067,8 +1079,6 @@ impl WasmEngine for WasmtimeEngine {
                         winch_pool,
                     });
                     Some(slot)
-                } else {
-                    None
                 };
 
                 Ok(WasmtimePreparedModule {
@@ -1264,7 +1274,7 @@ mod tests {
         assert_eq!(winch.engine_id(), WINCH_ENGINE_ID);
         assert_eq!(
             winch.memory_shrink_strategy(),
-            MemoryShrinkStrategy::InterpreterFallback
+            MemoryShrinkStrategy::SoftwareBoundsGuard
         );
         assert_eq!(winch.config().winch.async_stack_size_bytes, 4 * 1024 * 1024);
 
@@ -1825,13 +1835,29 @@ mod tests {
 
         let lockstep = LockstepEngine::new_wasmi_winch(&cfg).expect("lockstep");
         let prep = lockstep.prepare(&rewritten).expect("prepare");
-        assert!(prep.winch().uses_interpreter_fallback());
+        assert!(!prep.winch().uses_interpreter_fallback());
 
         let inv = test_invocation("alice", "shrink", &cfg);
         let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
         let out = lockstep.execute(&prep, &inv, &mut rt).expect("execute");
         assert_eq!(
             out,
+            ExecutionOutcome::Trapped(TrapKind::ShrunkPageAccess { page: 1 })
+        );
+
+        // Opt-in `MemoryShrinkStrategy::InterpreterFallback` continues to route via wasmi.
+        let mut fallback_cfg = WasmtimeEngineConfig::winch_for(&cfg);
+        fallback_cfg.winch.memory_shrink_strategy = MemoryShrinkStrategy::InterpreterFallback;
+        let fallback_winch = WasmtimeEngine::new(fallback_cfg, &cfg).expect("fallback winch");
+        let fallback_prep = fallback_winch
+            .prepare(&rewritten)
+            .expect("prepare fallback");
+        assert!(fallback_prep.uses_interpreter_fallback());
+        let mut rt_fb = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+        assert_eq!(
+            fallback_winch
+                .execute(&fallback_prep, &inv, &mut rt_fb)
+                .expect("execute fallback"),
             ExecutionOutcome::Trapped(TrapKind::ShrunkPageAccess { page: 1 })
         );
     }

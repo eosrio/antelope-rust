@@ -17,8 +17,9 @@ Select the execution tier via `[node].engine` or `--engine`:
 | Tier | Crate | Characteristics |
 | --- | --- | --- |
 | `wasmi` | `antelope-wasm-wasmi` | Pure-Rust `wasmi 2.0.5` reference interpreter with pooled `Store` reuse (`24-70x` VM-entry speedup), fuel-slice deadlines, and zero `unsafe` code. |
-| `winch` *(default for `run`)* | `antelope-wasm-wasmtime` | Wasmtime `51.0` Winch single-pass baseline compiler (Approach B in-module `antelope-softfloat`, statically typed `Linker::func_wrap`, per-thread epoch interruption, transparent `wasmi` fallback on signed negative `memory.grow`). Compile-DoS immune (`173 KiB` adversarial bombs compile in single-digit ms). |
+| `winch` *(default for `run`)* | `antelope-wasm-wasmtime` | Wasmtime `51.0` Winch single-pass baseline compiler (Approach B in-module `antelope-softfloat`, statically typed `Linker::func_wrap`, per-thread epoch interruption, clean-room zero-`unsafe` `SoftwareBoundsGuard` for signed-negative `memory.grow` shrinking with opt-in `InterpreterFallback`). Compile-DoS immune (`173 KiB` adversarial bombs compile in single-digit ms). |
 | `cranelift` | `antelope-wasm-wasmtime` | Out-of-process `antelope-cranelift-compiler` worker (`Inlining::Yes`, compile timeout + automatic Winch fallback, SHA-256/version-keyed `.aclr` disk cache). Up to `10.9x` faster on FP workloads and `6.5x` faster on memory workloads vs `wasmi`. |
+| `tiered` | `antelope-wasm-wasmtime` | Non-blocking hybrid tier combining instant linear-time `Winch` cold execution (`< 15 ms`, compile-DoS immune) with asynchronous background OOP `Cranelift` promotion (`15 s` off-thread compile budget, `SoftwareBoundsGuard` native CDT support) and lock-free `OnceLock` hot-swap, persisting verified `.aclr` artifacts under `<data_dir>/cranelift-cache`. |
 | `lockstep` | `antelope-wasm-wasmtime` | Runs `wasmi` and `Winch` side-by-side on every action and halts immediately on any outcome, memory, or host-call divergence. Verified bit-for-bit over `2,050` consecutive live `telos-testnet` blocks (`2,149` real actions, `0` divergences). |
 
 ## Pure-Rust SoftFloat 3e (`antelope-softfloat`)
