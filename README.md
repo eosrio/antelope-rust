@@ -2,7 +2,7 @@
 
 An independent, MIT-licensed **Antelope (Spring / Savanna)** node implementation in Rust.
 
-**Documentation:** [Browse Docs (`docs/`)](./docs/getting-started.md) · [GitHub Pages Site](https://eosrio.github.io/antelope-rust/) · [Engineering Plan (`PLAN.md`)](./PLAN.md) · [Architecture Rules](./docs/ARCHITECTURE-RULES.md)
+**Documentation:** [Browse Docs (`docs/`)](./docs/getting-started.md) · [Engineering Plan (`PLAN.md`)](./PLAN.md) · [Architecture Rules](./docs/ARCHITECTURE-RULES.md)
 
 ---
 
