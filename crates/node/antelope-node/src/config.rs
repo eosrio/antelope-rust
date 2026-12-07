@@ -12,15 +12,29 @@ use std::fmt;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
 
 use antelope_chain::ExecutionTier;
+use antelope_primitives::Name;
+use antelope_state::{ChainbaseTable, StorageSlot};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::deep_api::{
+    DEFAULT_DEEP_ARCHIVE_CAPACITY, DEFAULT_DEEP_IO_TIMEOUT_SECS, DEFAULT_DEEP_MAX_CLIENTS,
+    DEFAULT_DEEP_MAX_FRAME_BYTES, DEFAULT_DEEP_MAX_SCAN_LIMIT, DEFAULT_DEEP_SEND_QUEUE_CAPACITY,
+    DeepApiConfig,
+};
 use crate::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
 use crate::producer::DEFAULT_MAX_MEMPOOL_TRXS;
 use crate::replay::ReplayBackendKind;
 use crate::ship_server::DEFAULT_SHIP_ARCHIVE_CAPACITY;
+use crate::wormwire::{
+    CMD_AUTH, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_INITIAL_BACKOFF_MS, DEFAULT_IO_TIMEOUT_MS,
+    DEFAULT_MAX_BACKOFF_MS, DEFAULT_QUEUE_CAPACITY, DEFAULT_WORMDB_KEY_PREFIX,
+    MAX_WORMWIRE_FRAME_BYTES, WormDbPushConfig, WormDbPushMode,
+};
 
 /// Default node data directory when neither CLI nor config specifies one.
 pub const DEFAULT_DATA_DIR: &str = "node-data";
@@ -137,6 +151,8 @@ pub struct NodeConfigSection {
     pub timeout_secs: Option<u64>,
     /// Enable WASM contract console output capture (`prints*`).
     pub contracts_console: Option<bool>,
+    /// Enable rolling SHA-256 finalized state commitment hook (`RollingSha256CommitmentHook`).
+    pub state_commitment_hook: Option<bool>,
 }
 
 /// `[p2p]` section of an `antelope-node` TOML configuration file.
@@ -191,6 +207,146 @@ pub struct MonitorConfigSection {
     /// SSE stream (`/api/stream`), JSON snapshot (`/api/snapshot`), and Prometheus `/metrics`
     /// (e.g. `"127.0.0.1:9090"`). Disabled by default.
     pub listen: Option<SocketAddr>,
+}
+
+/// `[deep_api]` section of an `antelope-node` TOML configuration file (`ADEP` v1 binary TCP server).
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeepApiConfigSection {
+    /// Optional local TCP address for the `ADEP` v1 Deep API server (e.g. `"127.0.0.1:9091"`).
+    pub listen: Option<SocketAddr>,
+    /// Optional bearer token required in the initial `AUTH` frame (redacted in `Debug`).
+    pub auth_token: Option<String>,
+    /// Maximum simultaneous connected Deep API clients (default: 64).
+    pub max_clients: Option<usize>,
+    /// Maximum accepted/emitted frame payload size in bytes (default: 16 MiB).
+    pub max_frame_bytes: Option<usize>,
+    /// Maximum canonical blocks retained in memory by the Deep delta archive (default: 4096).
+    pub retain_blocks: Option<usize>,
+    /// Handshake and per-frame I/O timeout in seconds (default: 15).
+    pub io_timeout_secs: Option<u64>,
+    /// Server-side upper bound on rows returned per scan page (default: 10000).
+    pub max_scan_limit: Option<usize>,
+}
+
+impl fmt::Debug for DeepApiConfigSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeepApiConfigSection")
+            .field("listen", &self.listen)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("max_clients", &self.max_clients)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("retain_blocks", &self.retain_blocks)
+            .field("io_timeout_secs", &self.io_timeout_secs)
+            .field("max_scan_limit", &self.max_scan_limit)
+            .finish()
+    }
+}
+
+/// Resolved runtime configuration for the opt-in `ADEP` v1 Deep API server (`[deep_api]`).
+#[derive(Debug, Clone)]
+pub struct DeepApiRuntimeConfig {
+    /// Core `ADEP` v1 TCP listener, auth token (redacted in `Debug`), and framing limits.
+    pub server: DeepApiConfig,
+    /// Bounded number of canonical blocks retained by [`crate::deep_api::DeepDeltaArchive`].
+    pub retain_blocks: usize,
+}
+
+impl DeepApiRuntimeConfig {
+    /// Builds a hardened default [`DeepApiRuntimeConfig`] bound to `listen_addr`.
+    #[must_use]
+    pub fn new(listen_addr: SocketAddr) -> Self {
+        Self {
+            server: DeepApiConfig::new(listen_addr),
+            retain_blocks: DEFAULT_DEEP_ARCHIVE_CAPACITY,
+        }
+    }
+}
+
+/// Push delivery mode selector accepted in `[wormdb].mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigWormDbMode {
+    /// Direct key-value writes (`SET`/`DEL`), watermark keys (`meta:head`, `meta:lib`), and optional `PUB`.
+    #[default]
+    Kv,
+    /// Stored procedure invocation (`EXEC <exec_proc>`) with canonical binary arguments.
+    Exec,
+    /// Both direct KV writes (plus optional `PUB`) and `EXEC <exec_proc>`.
+    KvAndExec,
+}
+
+/// `[wormdb]` section of an `antelope-node` TOML configuration file (native WormWire v1 push sink).
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WormDbConfigSection {
+    /// WormDB TCP endpoint (`"HOST:PORT"`). When set, enables the non-blocking WormDB push worker.
+    pub endpoint: Option<String>,
+    /// Optional WormWire authentication token (redacted in `Debug`).
+    pub auth_token: Option<String>,
+    /// Optional WormWire `AUTH` command opcode override (default: `0x0C`).
+    pub auth_opcode: Option<u8>,
+    /// Key namespace prefix for KV mode (default: `"antelope:"`).
+    pub key_prefix: Option<String>,
+    /// Delivery mode (`"kv"`, `"exec"`, or `"kv_and_exec"`, default: `"kv"`).
+    pub mode: Option<ConfigWormDbMode>,
+    /// Stored procedure name used when `mode` is `"exec"` or `"kv_and_exec"`.
+    pub exec_proc: Option<String>,
+    /// Optional WormWire `PUB` channel for lifecycle notifications in KV / KvAndExec modes.
+    pub pub_channel: Option<String>,
+    /// Optional table allowlist (canonical snake_case chainbase names, e.g. `"key_value"`, `"account"`).
+    pub tables: Vec<String>,
+    /// Optional contract code account allowlist (Antelope names, e.g. `"eosio.token"`).
+    pub contract_codes: Vec<String>,
+    /// Optional action filter allowlist (`"account::action"`, `"account::*"`, or `"*::action"`).
+    pub action_filters: Vec<String>,
+    /// Hold reversible blocks until confirmed irreversible before pushing (default: `false`).
+    pub irreversible_only: Option<bool>,
+    /// Set the WORM immutable flag (`0x01`) on row and action `SET` commands (default: `false`).
+    pub set_worm_flag: Option<bool>,
+    /// Bounded async push queue capacity in blocks (default: 512).
+    pub queue_capacity: Option<usize>,
+    /// TCP connect + `"WW"` handshake timeout in milliseconds (default: 5000).
+    pub connect_timeout_ms: Option<u64>,
+    /// Per-frame socket read/write timeout in milliseconds (default: 5000).
+    pub io_timeout_ms: Option<u64>,
+    /// Initial exponential reconnect backoff in milliseconds (default: 100).
+    pub initial_backoff_ms: Option<u64>,
+    /// Maximum capped exponential reconnect backoff in milliseconds (default: 5000).
+    pub max_backoff_ms: Option<u64>,
+    /// Maximum WormWire frame payload size in bytes (default: 16 MiB).
+    pub max_frame_bytes: Option<usize>,
+}
+
+impl fmt::Debug for WormDbConfigSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WormDbConfigSection")
+            .field("endpoint", &self.endpoint)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("auth_opcode", &self.auth_opcode)
+            .field("key_prefix", &self.key_prefix)
+            .field("mode", &self.mode)
+            .field("exec_proc", &self.exec_proc)
+            .field("pub_channel", &self.pub_channel)
+            .field("tables", &self.tables)
+            .field("contract_codes", &self.contract_codes)
+            .field("action_filters", &self.action_filters)
+            .field("irreversible_only", &self.irreversible_only)
+            .field("set_worm_flag", &self.set_worm_flag)
+            .field("queue_capacity", &self.queue_capacity)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("io_timeout_ms", &self.io_timeout_ms)
+            .field("initial_backoff_ms", &self.initial_backoff_ms)
+            .field("max_backoff_ms", &self.max_backoff_ms)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .finish()
+    }
 }
 
 /// `[snapshots]` section of an `antelope-node` TOML configuration file.
@@ -272,6 +428,10 @@ pub struct NodeConfigFile {
     pub ship: ShipConfigSection,
     /// Isolated read-only monitoring & profiling WebUI / SSE / Prometheus configuration.
     pub monitor: MonitorConfigSection,
+    /// Opt-in `ADEP` v1 Deep API binary TCP server configuration.
+    pub deep_api: DeepApiConfigSection,
+    /// Opt-in native WormWire v1 asynchronous WormDB push sink configuration.
+    pub wormdb: WormDbConfigSection,
     /// Periodic & on-demand atomic v8 snapshot export configuration.
     pub snapshots: SnapshotsConfigSection,
     /// Block producer and active Savanna finalizer configuration.
@@ -333,6 +493,9 @@ pub struct RunCliOverrides {
     pub http_listen: Option<SocketAddr>,
     pub ship_listen: Option<SocketAddr>,
     pub monitor_listen: Option<SocketAddr>,
+    pub deep_api_listen: Option<SocketAddr>,
+    pub wormdb_endpoint: Option<String>,
+    pub state_commitment_hook: Option<bool>,
     pub finality_data_history: Option<bool>,
     pub ship_retain_blocks: Option<usize>,
     pub snapshot_dir: Option<PathBuf>,
@@ -372,6 +535,9 @@ impl fmt::Debug for RunCliOverrides {
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
             .field("monitor_listen", &self.monitor_listen)
+            .field("deep_api_listen", &self.deep_api_listen)
+            .field("wormdb_endpoint", &self.wormdb_endpoint)
+            .field("state_commitment_hook", &self.state_commitment_hook)
             .field("producer_names", &self.producer_names)
             .field(
                 "signature_providers",
@@ -411,6 +577,9 @@ pub struct ResolvedRunOptions {
     pub http_listen: Option<SocketAddr>,
     pub ship_listen: Option<SocketAddr>,
     pub monitor_listen: Option<SocketAddr>,
+    pub deep_api: Option<DeepApiRuntimeConfig>,
+    pub wormdb: Option<WormDbPushConfig>,
+    pub state_commitment_hook: bool,
     pub finality_data_history: bool,
     pub ship_retain_blocks: usize,
     pub snapshot_dir: Option<PathBuf>,
@@ -450,6 +619,9 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
             .field("monitor_listen", &self.monitor_listen)
+            .field("deep_api", &self.deep_api)
+            .field("wormdb", &self.wormdb)
+            .field("state_commitment_hook", &self.state_commitment_hook)
             .field("finality_data_history", &self.finality_data_history)
             .field("ship_retain_blocks", &self.ship_retain_blocks)
             .field("snapshot_dir", &self.snapshot_dir)
@@ -571,6 +743,13 @@ pub fn resolve_run_options(
         crate::producer::MAX_EARLY_PRODUCE_OFFSET_US
     );
 
+    let deep_api = resolve_deep_api_config(cfg.deep_api, cli.deep_api_listen)?;
+    let wormdb = resolve_wormdb_config(cfg.wormdb, cli.wormdb_endpoint)?;
+    let state_commitment_hook = cli
+        .state_commitment_hook
+        .or(cfg.node.state_commitment_hook)
+        .unwrap_or(false);
+
     Ok(ResolvedRunOptions {
         spec,
         chain_id: cli.chain_id.or(cfg.chain.chain_id),
@@ -603,6 +782,9 @@ pub fn resolve_run_options(
         http_listen: cli.http_listen.or(cfg.http.listen),
         ship_listen: cli.ship_listen.or(cfg.ship.listen),
         monitor_listen: cli.monitor_listen.or(cfg.monitor.listen),
+        deep_api,
+        wormdb,
+        state_commitment_hook,
         finality_data_history: cli
             .finality_data_history
             .or(cfg.ship.finality_data_history)
@@ -652,6 +834,241 @@ pub fn resolve_run_options(
         produce_time_offset_us,
         last_block_time_offset_us,
     })
+}
+
+fn resolve_deep_api_config(
+    sec: DeepApiConfigSection,
+    cli_listen: Option<SocketAddr>,
+) -> Result<Option<DeepApiRuntimeConfig>> {
+    if let Some(ref tok) = sec.auth_token
+        && tok.is_empty()
+    {
+        bail!("[deep_api].auth_token cannot be an empty string (omit to disable auth)");
+    }
+    let Some(listen_addr) = cli_listen.or(sec.listen) else {
+        return Ok(None);
+    };
+
+    let max_clients = sec.max_clients.unwrap_or(DEFAULT_DEEP_MAX_CLIENTS);
+    anyhow::ensure!(max_clients >= 1, "[deep_api].max_clients must be >= 1");
+
+    let max_frame_bytes = sec.max_frame_bytes.unwrap_or(DEFAULT_DEEP_MAX_FRAME_BYTES);
+    anyhow::ensure!(
+        max_frame_bytes >= 1,
+        "[deep_api].max_frame_bytes must be >= 1"
+    );
+
+    let retain_blocks = sec.retain_blocks.unwrap_or(DEFAULT_DEEP_ARCHIVE_CAPACITY);
+    anyhow::ensure!(retain_blocks >= 1, "[deep_api].retain_blocks must be >= 1");
+
+    let io_timeout_secs = sec.io_timeout_secs.unwrap_or(DEFAULT_DEEP_IO_TIMEOUT_SECS);
+    anyhow::ensure!(
+        io_timeout_secs >= 1,
+        "[deep_api].io_timeout_secs must be >= 1"
+    );
+
+    let max_scan_limit = sec.max_scan_limit.unwrap_or(DEFAULT_DEEP_MAX_SCAN_LIMIT);
+    anyhow::ensure!(
+        max_scan_limit >= 1,
+        "[deep_api].max_scan_limit must be >= 1"
+    );
+
+    Ok(Some(DeepApiRuntimeConfig {
+        server: DeepApiConfig {
+            listen_addr,
+            auth_token: sec.auth_token,
+            max_frame_bytes,
+            max_clients,
+            io_timeout: Duration::from_secs(io_timeout_secs),
+            send_queue_capacity: DEFAULT_DEEP_SEND_QUEUE_CAPACITY,
+            max_scan_limit,
+        },
+        retain_blocks,
+    }))
+}
+
+/// Parses a canonical chainbase table name (or SHiP alias) into its numeric [`StorageSlot`] ID.
+pub fn parse_chainbase_table_slot_id(raw: &str) -> Result<u8> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        bail!("empty table name in [wormdb].tables");
+    }
+    for table in ChainbaseTable::ALL {
+        let slot = StorageSlot::from_chainbase_table(table);
+        if slot.table_name() == norm || table.ship_table_name() == Some(norm.as_str()) {
+            return Ok(slot as u8);
+        }
+    }
+    let valid: Vec<&str> = ChainbaseTable::ALL
+        .iter()
+        .map(|t| StorageSlot::from_chainbase_table(*t).table_name())
+        .collect();
+    bail!(
+        "unknown table name '{raw}' in [wormdb].tables (expected one of: {})",
+        valid.join(", ")
+    );
+}
+
+/// Parses an action filter expression (`"account::action"`, `"account::*"`, `"*::action"`, or `"*::*"`)
+/// into `(account_u64, action_u64)` where `0` acts as wildcard.
+pub fn parse_action_filter_spec(raw: &str) -> Result<(u64, u64)> {
+    let trimmed = raw.trim();
+    let Some((acct_raw, act_raw)) = trimmed.split_once("::") else {
+        bail!(
+            "invalid action filter '{raw}' in [wormdb].action_filters: expected 'account::action', 'account::*', or '*::action'"
+        );
+    };
+    if act_raw.contains("::") {
+        bail!(
+            "invalid action filter '{raw}' in [wormdb].action_filters: unexpected extra '::' separator"
+        );
+    }
+    let acct_part = acct_raw.trim();
+    let act_part = act_raw.trim();
+    if acct_part.is_empty() || act_part.is_empty() {
+        bail!(
+            "invalid action filter '{raw}' in [wormdb].action_filters: account and action must be non-empty (use '*' as wildcard)"
+        );
+    }
+    let acct = if acct_part == "*" {
+        0u64
+    } else {
+        Name::from_str(acct_part)
+            .with_context(|| {
+                format!("invalid account name '{acct_part}' in [wormdb].action_filters '{raw}'")
+            })?
+            .as_u64()
+    };
+    let act = if act_part == "*" {
+        0u64
+    } else {
+        Name::from_str(act_part)
+            .with_context(|| {
+                format!("invalid action name '{act_part}' in [wormdb].action_filters '{raw}'")
+            })?
+            .as_u64()
+    };
+    Ok((acct, act))
+}
+
+fn resolve_wormdb_config(
+    sec: WormDbConfigSection,
+    cli_endpoint: Option<String>,
+) -> Result<Option<WormDbPushConfig>> {
+    if let Some(ref tok) = sec.auth_token
+        && tok.is_empty()
+    {
+        bail!("[wormdb].auth_token cannot be an empty string (omit to disable auth)");
+    }
+
+    let mut tables = Vec::with_capacity(sec.tables.len());
+    let mut seen_tables = HashSet::new();
+    for raw in &sec.tables {
+        let slot_id = parse_chainbase_table_slot_id(raw)?;
+        if seen_tables.insert(slot_id) {
+            tables.push(slot_id);
+        }
+    }
+
+    let mut contract_codes = Vec::with_capacity(sec.contract_codes.len());
+    let mut seen_codes = HashSet::new();
+    for raw in &sec.contract_codes {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("empty contract name in [wormdb].contract_codes");
+        }
+        let code = Name::from_str(trimmed)
+            .with_context(|| format!("invalid contract name '{raw}' in [wormdb].contract_codes"))?
+            .as_u64();
+        if seen_codes.insert(code) {
+            contract_codes.push(code);
+        }
+    }
+
+    let mut action_filters = Vec::with_capacity(sec.action_filters.len());
+    let mut seen_filters = HashSet::new();
+    for raw in &sec.action_filters {
+        let pair = parse_action_filter_spec(raw)?;
+        if seen_filters.insert(pair) {
+            action_filters.push(pair);
+        }
+    }
+
+    let Some(raw_endpoint) = cli_endpoint.or(sec.endpoint) else {
+        return Ok(None);
+    };
+    let endpoint = raw_endpoint.trim().to_owned();
+    if endpoint.is_empty() {
+        bail!("[wormdb].endpoint must not be empty");
+    }
+
+    let mode = match sec.mode.unwrap_or_default() {
+        ConfigWormDbMode::Kv => WormDbPushMode::Kv,
+        ConfigWormDbMode::Exec => {
+            let procedure = sec
+                .exec_proc
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "[wormdb].exec_proc is required and must be non-empty when mode = \"exec\""
+                    )
+                })?
+                .to_owned();
+            WormDbPushMode::Exec { procedure }
+        }
+        ConfigWormDbMode::KvAndExec => {
+            let procedure = sec
+                .exec_proc
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "[wormdb].exec_proc is required and must be non-empty when mode = \"kv_and_exec\""
+                    )
+                })?
+                .to_owned();
+            WormDbPushMode::KvAndExec { procedure }
+        }
+    };
+
+    let pub_channel = match sec.pub_channel {
+        Some(ch) => {
+            let trimmed = ch.trim().to_owned();
+            if trimmed.is_empty() {
+                bail!("[wormdb].pub_channel must not be empty (omit to disable PUB)");
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    let cfg = WormDbPushConfig {
+        endpoint,
+        auth_token: sec.auth_token,
+        auth_opcode: sec.auth_opcode.unwrap_or(CMD_AUTH),
+        key_prefix: sec
+            .key_prefix
+            .unwrap_or_else(|| DEFAULT_WORMDB_KEY_PREFIX.to_owned()),
+        connect_timeout_ms: sec.connect_timeout_ms.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS),
+        io_timeout_ms: sec.io_timeout_ms.unwrap_or(DEFAULT_IO_TIMEOUT_MS),
+        queue_capacity: sec.queue_capacity.unwrap_or(DEFAULT_QUEUE_CAPACITY),
+        irreversible_only: sec.irreversible_only.unwrap_or(false),
+        set_worm_flag: sec.set_worm_flag.unwrap_or(false),
+        tables,
+        contract_codes,
+        action_filters,
+        mode,
+        pub_channel,
+        max_frame_bytes: sec.max_frame_bytes.unwrap_or(MAX_WORMWIRE_FRAME_BYTES),
+        initial_backoff_ms: sec.initial_backoff_ms.unwrap_or(DEFAULT_INITIAL_BACKOFF_MS),
+        max_backoff_ms: sec.max_backoff_ms.unwrap_or(DEFAULT_MAX_BACKOFF_MS),
+    };
+    cfg.validate()
+        .map_err(|e| anyhow::anyhow!("invalid [wormdb] config: {e}"))?;
+    Ok(Some(cfg))
 }
 
 fn merge_trimmed_dedup(
@@ -946,6 +1363,215 @@ engine = "wasmi"
         assert_eq!(
             ExecutionTier::from(overridden.engine),
             ExecutionTier::Tiered
+        );
+    }
+
+    #[test]
+    fn parses_deep_api_wormdb_and_commitment_config_and_redacts_auth_tokens() {
+        let toml_text = r#"
+[chain]
+spec = "specs/alcor-testnet.toml"
+
+[node]
+state_commitment_hook = true
+
+[deep_api]
+listen = "127.0.0.1:9091"
+auth_token = "DEEP_API_SUPER_SECRET_TOKEN_123"
+max_clients = 32
+max_frame_bytes = 8388608
+retain_blocks = 2048
+io_timeout_secs = 20
+max_scan_limit = 5000
+
+[wormdb]
+endpoint = "127.0.0.1:6389"
+auth_token = "WORMDB_SUPER_SECRET_TOKEN_456"
+auth_opcode = 12
+key_prefix = "chain1:"
+mode = "kv_and_exec"
+exec_proc = "apply_antelope_delta"
+pub_channel = "antelope.events"
+tables = ["key_value", "account", "contract_row", "index64"]
+contract_codes = ["eosio.token", "mycontract", "eosio.token"]
+action_filters = ["eosio.token::transfer", "mycontract::*", "*::onblock"]
+irreversible_only = true
+set_worm_flag = true
+queue_capacity = 256
+connect_timeout_ms = 2500
+io_timeout_ms = 3000
+initial_backoff_ms = 50
+max_backoff_ms = 2000
+"#;
+
+        let cfg = NodeConfigFile::from_toml_str(toml_text).expect("valid P4 TOML config");
+        let dbg_file = format!("{cfg:?}");
+        assert!(
+            !dbg_file.contains("DEEP_API_SUPER_SECRET_TOKEN_123"),
+            "NodeConfigFile Debug must redact [deep_api].auth_token"
+        );
+        assert!(
+            !dbg_file.contains("WORMDB_SUPER_SECRET_TOKEN_456"),
+            "NodeConfigFile Debug must redact [wormdb].auth_token"
+        );
+        assert!(dbg_file.contains("[REDACTED]"));
+
+        let dbg_deep = format!("{:?}", cfg.deep_api);
+        assert!(!dbg_deep.contains("DEEP_API_SUPER_SECRET_TOKEN_123"));
+        assert!(dbg_deep.contains("[REDACTED]"));
+
+        let dbg_worm = format!("{:?}", cfg.wormdb);
+        assert!(!dbg_worm.contains("WORMDB_SUPER_SECRET_TOKEN_456"));
+        assert!(dbg_worm.contains("[REDACTED]"));
+
+        let resolved =
+            resolve_run_options(Some(cfg), RunCliOverrides::default()).expect("resolves cleanly");
+        assert!(resolved.state_commitment_hook);
+
+        let deep = resolved.deep_api.as_ref().expect("deep_api enabled");
+        assert_eq!(deep.server.listen_addr, "127.0.0.1:9091".parse().unwrap());
+        assert_eq!(
+            deep.server.auth_token.as_deref(),
+            Some("DEEP_API_SUPER_SECRET_TOKEN_123")
+        );
+        assert_eq!(deep.server.max_clients, 32);
+        assert_eq!(deep.server.max_frame_bytes, 8_388_608);
+        assert_eq!(deep.retain_blocks, 2048);
+        assert_eq!(deep.server.io_timeout, Duration::from_secs(20));
+        assert_eq!(deep.server.max_scan_limit, 5000);
+
+        let worm = resolved.wormdb.as_ref().expect("wormdb enabled");
+        assert_eq!(worm.endpoint, "127.0.0.1:6389");
+        assert_eq!(
+            worm.auth_token.as_deref(),
+            Some("WORMDB_SUPER_SECRET_TOKEN_456")
+        );
+        assert_eq!(worm.auth_opcode, 12);
+        assert_eq!(worm.key_prefix, "chain1:");
+        assert_eq!(
+            worm.mode,
+            WormDbPushMode::KvAndExec {
+                procedure: "apply_antelope_delta".to_owned(),
+            }
+        );
+        assert_eq!(worm.pub_channel.as_deref(), Some("antelope.events"));
+        assert_eq!(
+            worm.tables,
+            vec![
+                StorageSlot::KeyValue as u8,
+                StorageSlot::Account as u8,
+                StorageSlot::Index64 as u8,
+            ]
+        );
+        assert_eq!(
+            worm.contract_codes,
+            vec![
+                Name::from_str("eosio.token").unwrap().as_u64(),
+                Name::from_str("mycontract").unwrap().as_u64(),
+            ]
+        );
+        assert_eq!(
+            worm.action_filters,
+            vec![
+                (
+                    Name::from_str("eosio.token").unwrap().as_u64(),
+                    Name::from_str("transfer").unwrap().as_u64(),
+                ),
+                (Name::from_str("mycontract").unwrap().as_u64(), 0),
+                (0, Name::from_str("onblock").unwrap().as_u64()),
+            ]
+        );
+        assert!(worm.irreversible_only);
+        assert!(worm.set_worm_flag);
+        assert_eq!(worm.queue_capacity, 256);
+        assert_eq!(worm.connect_timeout_ms, 2500);
+        assert_eq!(worm.io_timeout_ms, 3000);
+        assert_eq!(worm.initial_backoff_ms, 50);
+        assert_eq!(worm.max_backoff_ms, 2000);
+
+        let dbg_resolved = format!("{resolved:?}");
+        assert!(
+            !dbg_resolved.contains("DEEP_API_SUPER_SECRET_TOKEN_123"),
+            "ResolvedRunOptions Debug must never leak deep_api auth_token"
+        );
+        assert!(
+            !dbg_resolved.contains("WORMDB_SUPER_SECRET_TOKEN_456"),
+            "ResolvedRunOptions Debug must never leak wormdb auth_token"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_wormdb_tables_action_filters_and_exec_proc() {
+        let base_spec = |extra: &str| {
+            format!(
+                "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[wormdb]\nendpoint = \"127.0.0.1:6389\"\n{extra}"
+            )
+        };
+
+        let bad_table = NodeConfigFile::from_toml_str(&base_spec(r#"tables = ["not_a_table"]"#))
+            .expect("parses TOML");
+        let err = resolve_run_options(Some(bad_table), RunCliOverrides::default())
+            .expect_err("unknown table must fail fast");
+        assert!(format!("{err:#}").contains("unknown table name"));
+
+        let bad_filter =
+            NodeConfigFile::from_toml_str(&base_spec(r#"action_filters = ["missing_sep"]"#))
+                .expect("parses TOML");
+        let err = resolve_run_options(Some(bad_filter), RunCliOverrides::default())
+            .expect_err("missing :: separator must fail fast");
+        assert!(format!("{err:#}").contains("invalid action filter"));
+
+        let bad_filter_empty =
+            NodeConfigFile::from_toml_str(&base_spec(r#"action_filters = ["::transfer"]"#))
+                .expect("parses TOML");
+        assert!(resolve_run_options(Some(bad_filter_empty), RunCliOverrides::default()).is_err());
+
+        let missing_exec_proc =
+            NodeConfigFile::from_toml_str(&base_spec(r#"mode = "exec""#)).expect("parses TOML");
+        let err = resolve_run_options(Some(missing_exec_proc), RunCliOverrides::default())
+            .expect_err("exec mode without exec_proc must fail fast");
+        assert!(format!("{err:#}").contains("exec_proc"));
+
+        let unknown_deep_field = NodeConfigFile::from_toml_str(
+            r#"
+[deep_api]
+auth_token = "DO_NOT_LEAK_ON_PARSE_ERR"
+bad_typo = true
+"#,
+        )
+        .expect_err("deny_unknown_fields must reject unknown [deep_api] field");
+        assert!(!format!("{unknown_deep_field:#}").contains("DO_NOT_LEAK_ON_PARSE_ERR"));
+    }
+
+    #[test]
+    fn cli_flags_enable_and_override_deep_api_wormdb_and_commitment_hook() {
+        let cfg = NodeConfigFile::from_toml_str(
+            r#"
+[chain]
+spec = "specs/alcor-testnet.toml"
+"#,
+        )
+        .expect("valid minimal config");
+
+        let resolved = resolve_run_options(
+            Some(cfg),
+            RunCliOverrides {
+                deep_api_listen: Some("127.0.0.1:19091".parse().unwrap()),
+                wormdb_endpoint: Some("127.0.0.1:16389".to_owned()),
+                state_commitment_hook: Some(true),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("CLI overrides resolve cleanly");
+
+        assert!(resolved.state_commitment_hook);
+        assert_eq!(
+            resolved.deep_api.as_ref().unwrap().server.listen_addr,
+            "127.0.0.1:19091".parse().unwrap()
+        );
+        assert_eq!(
+            resolved.wormdb.as_ref().unwrap().endpoint,
+            "127.0.0.1:16389"
         );
     }
 }

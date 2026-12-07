@@ -36,7 +36,7 @@ pub mod types {
 
 pub use backend::{
     DurabilityMode, FinalizedBackend, MemBackend, MvccScanPage, MvccWatermark, RedbBackend,
-    SlotVisitor, StorageWriteOp, scan_contract_kv_at_watermark,
+    SlotVisitor, StorageWriteOp, get_finalized_account_abi, scan_contract_kv_at_watermark,
 };
 pub use deep_pipeline::{
     DeltaFilter, FanoutDeltaSink, RollingSha256CommitmentHook, STATE_COMMITMENT_DOMAIN_V1,

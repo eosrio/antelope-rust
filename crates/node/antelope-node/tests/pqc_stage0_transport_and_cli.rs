@@ -989,6 +989,8 @@ async fn monitor_prometheus_exposes_hybrid_pq_tls_and_finalizer_leaf_gauges() {
         ship_listen: None,
         p2p_listen: None,
         monitor_listen: None,
+        deep_api_listen: None,
+        wormdb_endpoint: None,
         producer_names: Vec::new(),
         finalizer_keys_count: 1,
     });

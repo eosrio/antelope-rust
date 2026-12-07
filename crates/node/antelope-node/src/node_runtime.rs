@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use antelope_chain::{
     AccountQueryInfo, Asset, BlockApplyOutcome, ChainController, ChainError, ChainInfoSnapshot,
-    CurrencyStats, DetailedBlockOutcome, ExecutionTier, HeadState, PreRecoveredBlock,
-    PreRecoveredTx, PreRecoveryPool, ProduceBlockRequest, ProducedBlockOutcome,
+    CurrencyStats, DeepBlockEvent, DeepEventSink, DetailedBlockOutcome, ExecutionTier, HeadState,
+    PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool, ProduceBlockRequest, ProducedBlockOutcome,
     ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi, SavannaChainController,
     TableRowsRawResult, TableRowsRequest, TransactionTrace,
 };
@@ -36,8 +36,9 @@ use antelope_primitives::{
     SavannaValidState, SignedBlock, TimingSpec, Transaction, TransactionReceiptTrx, WirePublicKey,
 };
 use antelope_state::{
-    ChainState, DurabilityMode, FinalizedBackend, MdbxBackend, MemBackend, RedbBackend,
-    ReversibleLimits, SnapshotInput,
+    BlockWriteSet, ChainState, DurabilityMode, FinalizedBackend, MdbxBackend, MemBackend,
+    RedbBackend, ReversibleLimits, RollingSha256CommitmentHook, SnapshotInput, StateCommitmentHook,
+    StateError, StorageSlot, get_finalized_account_abi, scan_contract_kv_at_watermark,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Client;
@@ -47,13 +48,19 @@ use tokio::sync::{broadcast, mpsc as tokio_mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::block_log::{BlockLog, ForkDbEntry, ForkDbStore};
+pub use crate::config::DeepApiRuntimeConfig;
+use crate::deep_api::{
+    DeepActionRecord, DeepApiError, DeepApiServer, DeepApiStats, DeepApiStatsSnapshot,
+    DeepApiStatus, DeepDeltaArchive, DeepMutationRecord, DeepScanResult, DeepScanRow,
+    DeepStateSource, DeepStreamEvent, ERR_BAD_REQUEST,
+};
 use crate::http_api::{
     ApiError, BlockLookup, ChainApiService, HttpApiConfig, HttpApiHandle, HttpApiServer,
     SnapshotCreatedInfo,
 };
 use crate::monitor::{
     ActionSample, BlockLogBoundsFn, BlockTelemetryInput, MonitorConfig, MonitorServer,
-    MonitorServerHandle, TelemetryHub, TelemetryInit,
+    MonitorServerHandle, SharedStateCommitment, TelemetryHub, TelemetryInit,
 };
 use crate::p2p::{
     DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError, TimeMessage,
@@ -74,6 +81,10 @@ use crate::shadow::export_snapshot_v8_atomic;
 use crate::ship_server::{
     BlockPosition, DEFAULT_SHIP_ARCHIVE_CAPACITY, ShipArchive, ShipBlockRecord, ShipServer,
     ShipServerConfig, ShipServerHandle, pack_ship_traces,
+};
+use crate::wormwire::{
+    WormDbActionRecord, WormDbMutationRecord, WormDbPushConfig, WormDbPushEvent, WormDbPushHandle,
+    WormDbPushSender, WormDbPushWorker, WormDbSinkStats, WormDbSinkStatsSnapshot,
 };
 
 /// Bounded command channel depth between async networking/API tasks and the single chain writer.
@@ -129,6 +140,15 @@ pub struct NodeRuntimeConfig {
     /// Optional isolated local TCP address for read-only operator WebUI, SSE, and Prometheus
     /// `/metrics` server (`--monitor-listen`).
     pub monitor_listen: Option<SocketAddr>,
+    /// Optional opt-in `ADEP` v1 Deep API binary TCP server configuration (`[deep_api]`).
+    /// When `None` (default), zero delta archive or deep-event work runs on the hot path.
+    pub deep_api: Option<DeepApiRuntimeConfig>,
+    /// Optional opt-in native WormWire v1 asynchronous push sink configuration (`[wormdb]`).
+    /// When `None` (default), zero WormWire push work runs on the hot path.
+    pub wormdb: Option<WormDbPushConfig>,
+    /// Enable deterministic rolling SHA-256 finalized state commitment hook (`[node].state_commitment_hook`).
+    /// When `false` (default), zero write-set buffering or commitment hashing occurs.
+    pub state_commitment_hook: bool,
     /// Enable Savanna `finality_data` history on SHiP v1 (`--finality-data-history`).
     pub finality_data_history: bool,
     /// Maximum recent blocks retained in the SHiP archive ring.
@@ -1147,6 +1167,286 @@ impl ChainApiService for RuntimeChainApiService {
     }
 }
 
+/// Zero-contention MVCC [`DeepStateSource`] backed directly by the shared `Arc<dyn FinalizedBackend>`
+/// for lock-free MDBX/Redb/Mem watermark scans, with writer fallback ONLY for newly deployed
+/// reversible ABIs not yet flushed to finalized state.
+struct RuntimeDeepStateSource {
+    backend: Arc<dyn FinalizedBackend>,
+    provider: Arc<RuntimeBlockProvider>,
+    archive: Arc<DeepDeltaArchive>,
+    latest_commitment: SharedStateCommitment,
+    writer_tx: std_mpsc::SyncSender<WriterCommand>,
+}
+
+impl DeepStateSource for RuntimeDeepStateSource {
+    fn status(&self) -> DeepApiStatus {
+        let head = self.provider.head_info();
+        let latest_state_commitment = self
+            .latest_commitment
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|(_, digest)| digest);
+        let (delta_begin_block, delta_end_block) = self.archive.delta_bounds();
+        DeepApiStatus {
+            chain_id: self.provider.chain_id(),
+            head_block_num: head.head_block_num,
+            head_block_id: head.head_block_id,
+            lib_block_num: head.lib_block_num,
+            lib_block_id: head.lib_block_id,
+            latest_state_commitment,
+            delta_begin_block,
+            delta_end_block,
+        }
+    }
+
+    fn scan_prefix(
+        &self,
+        slot_id: u8,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<DeepScanResult, DeepApiError> {
+        let slot = StorageSlot::from_u8(slot_id).ok_or_else(|| DeepApiError::ServerError {
+            code: ERR_BAD_REQUEST,
+            message: format!("unknown storage slot_id {slot_id}"),
+        })?;
+        let page = self
+            .backend
+            .scan_prefix_at_watermark(slot, prefix, after_key, limit)?;
+        Ok(DeepScanResult {
+            lib_block_num: page.watermark.lib_block_num,
+            lib_block_id: page.watermark.lib_block_id,
+            rows: page
+                .rows
+                .into_iter()
+                .map(|(key, value)| DeepScanRow {
+                    key,
+                    value,
+                    decoded_json: None,
+                })
+                .collect(),
+            next_cursor: page.next_cursor,
+            has_more: page.has_more,
+        })
+    }
+
+    fn scan_contract_rows(
+        &self,
+        code: u64,
+        scope: Option<u64>,
+        table: Option<u64>,
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<DeepScanResult, DeepApiError> {
+        let page =
+            scan_contract_kv_at_watermark(&*self.backend, code, scope, table, after_key, limit)?;
+        Ok(DeepScanResult {
+            lib_block_num: page.watermark.lib_block_num,
+            lib_block_id: page.watermark.lib_block_id,
+            rows: page
+                .rows
+                .into_iter()
+                .map(|(key, value)| DeepScanRow {
+                    key,
+                    value,
+                    decoded_json: None,
+                })
+                .collect(),
+            next_cursor: page.next_cursor,
+            has_more: page.has_more,
+        })
+    }
+
+    fn raw_abi(&self, account: u64) -> Option<Vec<u8>> {
+        if let Ok(Some(abi)) = get_finalized_account_abi(&*self.backend, account) {
+            return Some(abi);
+        }
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        if self
+            .writer_tx
+            .send(WriterCommand::GetAbiSync {
+                account: Name(account),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        match reply_rx.recv() {
+            Ok(Ok(Some(abi))) if !abi.is_empty() => Some(abi),
+            _ => None,
+        }
+    }
+}
+
+/// Thin wrapper publishing every [`RollingSha256CommitmentHook`] finalized digest to lock-minimal
+/// shared runtime/telemetry state without requiring a [`DeepEventSink`] to be installed.
+struct PublishedCommitmentHook {
+    inner: RollingSha256CommitmentHook,
+    latest: SharedStateCommitment,
+    blocks_committed: Arc<AtomicU64>,
+}
+
+impl StateCommitmentHook for PublishedCommitmentHook {
+    fn on_irreversible_write_set(
+        &mut self,
+        write_set: &BlockWriteSet,
+    ) -> Result<Option<Checksum256>, StateError> {
+        let commit_opt = self.inner.on_irreversible_write_set(write_set)?;
+        if let Some(digest) = commit_opt {
+            let mut guard = self
+                .latest
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some((write_set.block_num, digest));
+            self.blocks_committed
+                .store(self.inner.blocks_committed(), Ordering::Relaxed);
+        }
+        Ok(commit_opt)
+    }
+}
+
+/// Non-blocking [`DeepEventSink`] fanning rollback-aware [`DeepBlockEvent`]s into the optional
+/// [`DeepDeltaArchive`] and/or [`WormDbPushSender`] without ever stalling consensus execution.
+struct NodeDeepEventSink {
+    deep_archive: Option<Arc<DeepDeltaArchive>>,
+    wormdb_sender: Option<WormDbPushSender>,
+    latest_commitment: SharedStateCommitment,
+}
+
+impl DeepEventSink for NodeDeepEventSink {
+    fn on_deep_event(&mut self, event: DeepBlockEvent) -> Result<(), ChainError> {
+        match event {
+            DeepBlockEvent::BlockApplied {
+                block_num,
+                block_id,
+                previous_id,
+                timestamp_us,
+                producer,
+                lib_block_num,
+                write_set,
+                actions,
+            } => {
+                if let Some(archive) = self.deep_archive.as_ref() {
+                    let mutations = write_set
+                        .mutations
+                        .iter()
+                        .map(DeepMutationRecord::from_table_mutation)
+                        .collect();
+                    let deep_actions = actions
+                        .iter()
+                        .map(|a| DeepActionRecord {
+                            global_sequence: a.global_sequence,
+                            recv_sequence: a.recv_sequence,
+                            account: a.account,
+                            receiver: a.receiver,
+                            name: a.name,
+                            data: a.data.clone(),
+                            return_value: a.return_value.clone(),
+                            decoded_json: None,
+                            trx_id: a.trx_id,
+                        })
+                        .collect();
+                    archive.push(DeepStreamEvent::BlockApplied {
+                        block_num,
+                        block_id,
+                        previous_id,
+                        timestamp_us,
+                        producer,
+                        lib_block_num,
+                        mutations,
+                        actions: deep_actions,
+                    });
+                }
+                if let Some(sender) = self.wormdb_sender.as_ref() {
+                    let mutations = write_set
+                        .mutations
+                        .into_iter()
+                        .map(WormDbMutationRecord::from)
+                        .collect();
+                    let worm_actions = actions
+                        .into_iter()
+                        .map(|a| WormDbActionRecord {
+                            global_sequence: a.global_sequence,
+                            recv_sequence: a.recv_sequence,
+                            account: a.account,
+                            receiver: a.receiver,
+                            name: a.name,
+                            authorization: a.authorization,
+                            data: a.data,
+                            return_value: a.return_value,
+                            console: a.console,
+                            trx_id: a.trx_id,
+                        })
+                        .collect();
+                    let _ = sender.try_enqueue(WormDbPushEvent::BlockApplied {
+                        block_num,
+                        block_id,
+                        previous_id,
+                        timestamp_us,
+                        producer,
+                        lib_block_num,
+                        is_irreversible: block_num <= lib_block_num,
+                        mutations,
+                        actions: worm_actions,
+                    });
+                }
+            }
+            DeepBlockEvent::BlockReverted {
+                block_num,
+                block_id,
+                new_head_block_num,
+                new_head_block_id,
+            } => {
+                if let Some(archive) = self.deep_archive.as_ref() {
+                    archive.push(DeepStreamEvent::BlockReverted {
+                        block_num,
+                        block_id,
+                        new_head_block_num,
+                        new_head_block_id,
+                    });
+                }
+                if let Some(sender) = self.wormdb_sender.as_ref() {
+                    let _ = sender.try_enqueue(WormDbPushEvent::BlockReverted {
+                        block_num,
+                        block_id,
+                        new_head_block_num,
+                        new_head_block_id,
+                    });
+                }
+            }
+            DeepBlockEvent::IrreversibleAdvanced {
+                lib_block_num,
+                lib_block_id,
+                state_commitment,
+            } => {
+                if let Some(digest) = state_commitment {
+                    let mut guard = self
+                        .latest_commitment
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *guard = Some((lib_block_num, digest));
+                }
+                if let Some(archive) = self.deep_archive.as_ref() {
+                    archive.push(DeepStreamEvent::LibAdvanced {
+                        lib_block_num,
+                        lib_block_id,
+                        state_commitment,
+                    });
+                }
+                if let Some(sender) = self.wormdb_sender.as_ref() {
+                    let _ = sender.try_enqueue(WormDbPushEvent::IrreversibleAdvanced {
+                        lib_block_num,
+                        lib_block_id,
+                        state_commitment,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Top-level orchestrator for `antelope-node run`.
 pub struct NodeRuntime;
 
@@ -1164,6 +1464,12 @@ pub struct NodeRuntimeHandle {
     ship_archive: Option<ShipArchive>,
     monitor_handle: Option<MonitorServerHandle>,
     monitor_local_addr: Option<SocketAddr>,
+    deep_api_server: Option<DeepApiServer>,
+    deep_api_local_addr: Option<SocketAddr>,
+    deep_api_stats: Option<Arc<DeepApiStats>>,
+    wormdb_handle: Option<WormDbPushHandle>,
+    wormdb_stats: Option<Arc<WormDbSinkStats>>,
+    latest_commitment: Option<SharedStateCommitment>,
     boot_mode: BootMode,
     outbound_connected_peers: Arc<AtomicUsize>,
     shutdown_tx: watch::Sender<bool>,
@@ -1219,6 +1525,35 @@ impl NodeRuntimeHandle {
     #[must_use]
     pub const fn monitor_local_addr(&self) -> Option<SocketAddr> {
         self.monitor_local_addr
+    }
+
+    /// Bound local address of the `ADEP` v1 Deep API binary TCP server, if enabled.
+    #[must_use]
+    pub const fn deep_api_addr(&self) -> Option<SocketAddr> {
+        self.deep_api_local_addr
+    }
+
+    /// Point-in-time telemetry snapshot for the `ADEP` v1 Deep API server, if enabled.
+    #[must_use]
+    pub fn deep_api_stats(&self) -> Option<DeepApiStatsSnapshot> {
+        self.deep_api_stats.as_ref().map(|s| s.snapshot())
+    }
+
+    /// Point-in-time telemetry snapshot for the asynchronous WormDB push worker, if enabled.
+    #[must_use]
+    pub fn wormdb_stats(&self) -> Option<WormDbSinkStatsSnapshot> {
+        self.wormdb_stats.as_ref().map(|s| s.snapshot())
+    }
+
+    /// Most recent finalized `(block_num, digest)` computed by the rolling state commitment hook,
+    /// if `state_commitment_hook` is enabled and at least one block has finalized.
+    #[must_use]
+    pub fn latest_state_commitment(&self) -> Option<(u32, Checksum256)> {
+        self.latest_commitment.as_ref().and_then(|lock| {
+            *lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
     }
 
     /// Reference to the live [`ShipArchive`], if SHiP serving is enabled.
@@ -1366,6 +1701,9 @@ impl NodeRuntimeHandle {
         if let Some(monitor) = &self.monitor_handle {
             monitor.shutdown();
         }
+        if let Some(deep_api) = &self.deep_api_server {
+            deep_api.signal_shutdown();
+        }
         let _ = self.writer.tx.try_send(WriterCommand::Shutdown);
     }
 
@@ -1397,8 +1735,14 @@ impl NodeRuntimeHandle {
         if let Some(ship) = self.ship_handle.take() {
             ship.wait_stopped().await;
         }
+        if let Some(deep_api) = self.deep_api_server.take() {
+            let _ = deep_api.shutdown().await;
+        }
         if let Some(thread) = self.writer_thread.take() {
             let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        }
+        if let Some(wormdb) = self.wormdb_handle.take() {
+            wormdb.shutdown().await;
         }
         Ok(())
     }
@@ -1510,9 +1854,28 @@ struct WriterStartupState {
 }
 
 enum OpenedChainState {
-    Mem(Box<ChainState<MemBackend>>),
-    Redb(Box<ChainState<RedbBackend>>),
-    Mdbx(Box<ChainState<MdbxBackend>>),
+    Mem {
+        state: Box<ChainState<Arc<MemBackend>>>,
+        shared_backend: Arc<dyn FinalizedBackend>,
+    },
+    Redb {
+        state: Box<ChainState<Arc<RedbBackend>>>,
+        shared_backend: Arc<dyn FinalizedBackend>,
+    },
+    Mdbx {
+        state: Box<ChainState<Arc<MdbxBackend>>>,
+        shared_backend: Arc<dyn FinalizedBackend>,
+    },
+}
+
+impl OpenedChainState {
+    fn shared_backend(&self) -> Arc<dyn FinalizedBackend> {
+        match self {
+            Self::Mem { shared_backend, .. }
+            | Self::Redb { shared_backend, .. }
+            | Self::Mdbx { shared_backend, .. } => Arc::clone(shared_backend),
+        }
+    }
 }
 
 enum ResumeDecision {
@@ -1573,9 +1936,15 @@ fn inspect_persisted_state<B: FinalizedBackend>(
 fn open_and_probe_state(config: &NodeRuntimeConfig) -> Result<(OpenedChainState, ResumeDecision)> {
     match config.backend {
         ReplayBackendKind::Mem => {
-            let state = ChainState::new_in_memory(ReversibleLimits::default());
+            let backend = Arc::new(MemBackend::new());
+            let shared_backend: Arc<dyn FinalizedBackend> =
+                Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
+            let state = ChainState::with_backend(backend, ReversibleLimits::default());
             Ok((
-                OpenedChainState::Mem(Box::new(state)),
+                OpenedChainState::Mem {
+                    state: Box::new(state),
+                    shared_backend,
+                },
                 ResumeDecision::BootstrapFromSnapshot {
                     legacy_upgrade: false,
                 },
@@ -1586,9 +1955,13 @@ fn open_and_probe_state(config: &NodeRuntimeConfig) -> Result<(OpenedChainState,
                 .redb_path
                 .clone()
                 .unwrap_or_else(|| config.data_dir.join("state.redb"));
-            let state =
-                ChainState::open_redb(&path, DurabilityMode::Deferred, ReversibleLimits::default())
-                    .with_context(|| format!("failed opening redb state at {}", path.display()))?;
+            let backend = Arc::new(
+                RedbBackend::open_or_create(&path, DurabilityMode::Deferred)
+                    .with_context(|| format!("failed opening redb state at {}", path.display()))?,
+            );
+            let shared_backend: Arc<dyn FinalizedBackend> =
+                Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
+            let state = ChainState::with_backend(backend, ReversibleLimits::default());
             let decision = inspect_persisted_state(
                 &state,
                 config.chain_id,
@@ -1596,19 +1969,26 @@ fn open_and_probe_state(config: &NodeRuntimeConfig) -> Result<(OpenedChainState,
                 config.reset_from_snapshot,
                 &path.display().to_string(),
             )?;
-            Ok((OpenedChainState::Redb(Box::new(state)), decision))
+            Ok((
+                OpenedChainState::Redb {
+                    state: Box::new(state),
+                    shared_backend,
+                },
+                decision,
+            ))
         }
         ReplayBackendKind::Mdbx => {
             let path = config
                 .mdbx_path
                 .clone()
                 .unwrap_or_else(|| config.data_dir.join("state-mdbx"));
-            let state = ChainState::open_mdbx(
-                &path,
-                DurabilityMode::NoMetaSync,
-                ReversibleLimits::default(),
-            )
-            .with_context(|| format!("failed opening mdbx state at {}", path.display()))?;
+            let backend = Arc::new(
+                MdbxBackend::open_or_create(&path, DurabilityMode::NoMetaSync)
+                    .with_context(|| format!("failed opening mdbx state at {}", path.display()))?,
+            );
+            let shared_backend: Arc<dyn FinalizedBackend> =
+                Arc::clone(&backend) as Arc<dyn FinalizedBackend>;
+            let state = ChainState::with_backend(backend, ReversibleLimits::default());
             let decision = inspect_persisted_state(
                 &state,
                 config.chain_id,
@@ -1616,7 +1996,13 @@ fn open_and_probe_state(config: &NodeRuntimeConfig) -> Result<(OpenedChainState,
                 config.reset_from_snapshot,
                 &path.display().to_string(),
             )?;
-            Ok((OpenedChainState::Mdbx(Box::new(state)), decision))
+            Ok((
+                OpenedChainState::Mdbx {
+                    state: Box::new(state),
+                    shared_backend,
+                },
+                decision,
+            ))
         }
     }
 }
@@ -1691,6 +2077,7 @@ impl NodeRuntime {
             tokio::task::spawn_blocking(move || open_and_probe_state(&probe_cfg))
                 .await
                 .map_err(|e| anyhow!("state open task panicked: {e}"))??;
+        let shared_backend = opened_state.shared_backend();
 
         let (snapshot_path, _tmp_snap_guard) = match resume_decision {
             ResumeDecision::Resumed => (None, None),
@@ -1745,6 +2132,7 @@ impl NodeRuntime {
             ResumeDecision::BootstrapFromSnapshot { .. } => "snapshot".to_owned(),
         };
         let finalizer_keys_count = key_store.finalizer_key_count();
+        let wormdb_endpoint_label = config.wormdb.as_ref().map(|w| w.endpoint.clone());
         let telemetry = TelemetryHub::new(TelemetryInit {
             network: config.spec.network.name.clone(),
             chain_id: config.chain_id,
@@ -1761,6 +2149,8 @@ impl NodeRuntime {
             ship_listen: config.ship_listen,
             p2p_listen: config.p2p_listen,
             monitor_listen: config.monitor_listen,
+            deep_api_listen: config.deep_api.as_ref().map(|d| d.server.listen_addr),
+            wormdb_endpoint: wormdb_endpoint_label.clone(),
             producer_names: producer_cfg
                 .producer_names
                 .iter()
@@ -1768,6 +2158,23 @@ impl NodeRuntime {
                 .collect(),
             finalizer_keys_count,
         });
+
+        let deep_archive: Option<Arc<DeepDeltaArchive>> = config
+            .deep_api
+            .as_ref()
+            .map(|d| Arc::new(DeepDeltaArchive::new(d.retain_blocks)));
+        let wormdb_handle: Option<WormDbPushHandle> = match config.wormdb.clone() {
+            Some(worm_cfg) => Some(
+                WormDbPushWorker::spawn(worm_cfg)
+                    .context("failed spawning asynchronous WormDB push worker")?,
+            ),
+            None => None,
+        };
+        let wormdb_sender = wormdb_handle.as_ref().and_then(WormDbPushHandle::sender);
+        let wormdb_stats = wormdb_handle.as_ref().map(WormDbPushHandle::stats);
+        let latest_commitment: Arc<RwLock<Option<(u32, Checksum256)>>> =
+            Arc::new(RwLock::new(None));
+        let commitment_blocks_committed = Arc::new(AtomicU64::new(0));
 
         let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<WriterStartupState>>();
@@ -1782,6 +2189,9 @@ impl NodeRuntime {
         let writer_gossip = gossip.clone();
         let writer_telemetry = Arc::clone(&telemetry);
         let writer_fast_path_counters = Arc::clone(&fast_path_counters);
+        let writer_deep_archive = deep_archive.clone();
+        let writer_latest_commitment = Arc::clone(&latest_commitment);
+        let writer_commitment_blocks = Arc::clone(&commitment_blocks_committed);
 
         let writer_thread = std::thread::Builder::new()
             .name("antelope-chain-writer".to_owned())
@@ -1799,6 +2209,10 @@ impl NodeRuntime {
                     writer_gossip,
                     writer_telemetry,
                     writer_fast_path_counters,
+                    writer_deep_archive,
+                    wormdb_sender,
+                    writer_latest_commitment,
+                    writer_commitment_blocks,
                     cmd_rx,
                     ready_tx,
                 );
@@ -1966,7 +2380,41 @@ impl NodeRuntime {
             (None, None)
         };
 
-        // 3b. Bind isolated read-only monitoring & profiling WebUI / SSE / Prometheus server if requested.
+        // 3b. Bind opt-in `ADEP` v1 Deep API binary TCP server if requested.
+        let (deep_api_server, deep_api_local_addr, deep_api_stats) =
+            if let Some(deep_cfg) = config.deep_api.clone() {
+                let archive = deep_archive
+                    .clone()
+                    .expect("deep_archive initialized when deep_api is Some");
+                let state_source: Arc<dyn DeepStateSource> = Arc::new(RuntimeDeepStateSource {
+                    backend: shared_backend,
+                    provider: Arc::clone(&startup.provider),
+                    archive: Arc::clone(&archive),
+                    latest_commitment: Arc::clone(&latest_commitment),
+                    writer_tx: writer_client.tx.clone(),
+                });
+                let listen_addr = deep_cfg.server.listen_addr;
+                let server = DeepApiServer::bind(deep_cfg.server, state_source, archive)
+                    .await
+                    .with_context(|| format!("failed binding Deep API server on {listen_addr}"))?;
+                let addr = server.local_addr();
+                let stats = server.stats();
+                (Some(server), Some(addr), Some(stats))
+            } else {
+                drop(shared_backend);
+                (None, None, None)
+            };
+
+        let commitment_handle = config
+            .state_commitment_hook
+            .then(|| Arc::clone(&latest_commitment));
+        telemetry.attach_deep_telemetry(
+            deep_api_stats.clone(),
+            wormdb_stats.clone(),
+            commitment_handle.clone(),
+        );
+
+        // 3c. Bind isolated read-only monitoring & profiling WebUI / SSE / Prometheus server if requested.
         let (monitor_handle, monitor_local_addr) = if let Some(listen_addr) = config.monitor_listen
         {
             let provider_for_bounds = Arc::clone(&startup.provider);
@@ -2096,6 +2544,8 @@ impl NodeRuntime {
             ship_local_addr,
             p2p_local_addr,
             monitor_local_addr,
+            deep_api_local_addr,
+            wormdb_endpoint_label.clone(),
         );
         let mut endpoints = Vec::new();
         if let Some(addr) = http_local_addr {
@@ -2109,6 +2559,15 @@ impl NodeRuntime {
         }
         if let Some(addr) = monitor_local_addr {
             endpoints.push(format!("ui=http://{addr}"));
+        }
+        if let Some(addr) = deep_api_local_addr {
+            endpoints.push(format!("deep_api={addr}"));
+        }
+        if let Some(ref ep) = wormdb_endpoint_label {
+            endpoints.push(format!("wormdb={ep}"));
+        }
+        if config.state_commitment_hook {
+            endpoints.push("state_commit=on".to_owned());
         }
         if !producer_cfg.producer_names.is_empty() {
             endpoints.push(format!("producers={}", producer_cfg.producer_names.len()));
@@ -2140,6 +2599,12 @@ impl NodeRuntime {
             ship_archive: startup.ship_archive,
             monitor_handle,
             monitor_local_addr,
+            deep_api_server,
+            deep_api_local_addr,
+            deep_api_stats,
+            wormdb_handle,
+            wormdb_stats,
+            latest_commitment: commitment_handle,
             boot_mode: startup.boot_mode,
             outbound_connected_peers,
             shutdown_tx,
@@ -2162,11 +2627,15 @@ fn run_writer_thread(
     gossip: GossipHub,
     telemetry: Arc<TelemetryHub>,
     fast_path_counters: Arc<FastPathCounters>,
+    deep_archive: Option<Arc<DeepDeltaArchive>>,
+    wormdb_sender: Option<WormDbPushSender>,
+    latest_commitment: Arc<RwLock<Option<(u32, Checksum256)>>>,
+    commitment_blocks_committed: Arc<AtomicU64>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
 ) {
     match opened_state {
-        OpenedChainState::Mem(state) => run_writer_loop(
+        OpenedChainState::Mem { state, .. } => run_writer_loop(
             config,
             producer_cfg,
             key_store,
@@ -2177,11 +2646,15 @@ fn run_writer_thread(
             gossip,
             telemetry,
             fast_path_counters,
+            deep_archive,
+            wormdb_sender,
+            latest_commitment,
+            commitment_blocks_committed,
             *state,
             cmd_rx,
             ready_tx,
         ),
-        OpenedChainState::Redb(state) => run_writer_loop(
+        OpenedChainState::Redb { state, .. } => run_writer_loop(
             config,
             producer_cfg,
             key_store,
@@ -2192,11 +2665,15 @@ fn run_writer_thread(
             gossip,
             telemetry,
             fast_path_counters,
+            deep_archive,
+            wormdb_sender,
+            latest_commitment,
+            commitment_blocks_committed,
             *state,
             cmd_rx,
             ready_tx,
         ),
-        OpenedChainState::Mdbx(state) => run_writer_loop(
+        OpenedChainState::Mdbx { state, .. } => run_writer_loop(
             config,
             producer_cfg,
             key_store,
@@ -2207,6 +2684,10 @@ fn run_writer_thread(
             gossip,
             telemetry,
             fast_path_counters,
+            deep_archive,
+            wormdb_sender,
+            latest_commitment,
+            commitment_blocks_committed,
             *state,
             cmd_rx,
             ready_tx,
@@ -2260,6 +2741,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     gossip: GossipHub,
     telemetry: Arc<TelemetryHub>,
     fast_path_counters: Arc<FastPathCounters>,
+    deep_archive: Option<Arc<DeepDeltaArchive>>,
+    wormdb_sender: Option<WormDbPushSender>,
+    latest_commitment: Arc<RwLock<Option<(u32, Checksum256)>>>,
+    commitment_blocks_committed: Arc<AtomicU64>,
     mut state: ChainState<B>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
@@ -2318,6 +2803,22 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         )
         .context("failed initializing SavannaChainController from state")?;
         ctrl.set_contracts_console(config.contracts_console);
+
+        // Zero-overhead conditional Track P4 hooks: ONLY installed when explicitly enabled.
+        if config.state_commitment_hook {
+            ctrl.set_commitment_hook(Some(Box::new(PublishedCommitmentHook {
+                inner: RollingSha256CommitmentHook::new(),
+                latest: Arc::clone(&latest_commitment),
+                blocks_committed: commitment_blocks_committed,
+            })));
+        }
+        if deep_archive.is_some() || wormdb_sender.is_some() {
+            ctrl.set_deep_event_sink(Some(Box::new(NodeDeepEventSink {
+                deep_archive,
+                wormdb_sender,
+                latest_commitment,
+            })));
+        }
 
         let block_log = BlockLog::open(&blocks_dir)
             .with_context(|| format!("failed opening BlockLog at {}", blocks_dir.display()))?;
@@ -4190,6 +4691,9 @@ mod tests {
             http_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
             ship_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
             monitor_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            deep_api: None,
+            wormdb: None,
+            state_commitment_hook: false,
             finality_data_history: true,
             ship_retain_blocks: 64,
             snapshot_dir: Some(tmp.path().join("snapshots")),
@@ -4441,6 +4945,9 @@ mod tests {
             http_listen: None,
             ship_listen: None,
             monitor_listen: None,
+            deep_api: None,
+            wormdb: None,
+            state_commitment_hook: false,
             finality_data_history: true,
             ship_retain_blocks: 64,
             snapshot_dir: None,

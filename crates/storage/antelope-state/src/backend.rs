@@ -7,9 +7,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use antelope_primitives::Checksum256;
+use hyperion_snapshot::BinReader;
+use hyperion_snapshot::types::AccountRow;
 use redb::{
     Builder as RedbBuilder, Database as RedbDatabase, Durability as RedbDurability,
     ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
@@ -243,6 +245,82 @@ pub trait FinalizedBackend: Send + Sync {
 
     /// Current total on-disk bytes occupied by the backend (`0` for [`MemBackend`]).
     fn disk_bytes(&self) -> u64;
+}
+
+impl<B: FinalizedBackend + ?Sized> FinalizedBackend for Arc<B> {
+    fn get(&self, slot: StorageSlot, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+        (**self).get(slot, key)
+    }
+
+    fn lower_bound(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+    ) -> Result<Option<KeyValuePair>, StateError> {
+        (**self).lower_bound(slot, target)
+    }
+
+    fn upper_bound(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+    ) -> Result<Option<KeyValuePair>, StateError> {
+        (**self).upper_bound(slot, target)
+    }
+
+    fn prev_before(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+    ) -> Result<Option<KeyValuePair>, StateError> {
+        (**self).prev_before(slot, target)
+    }
+
+    fn prev_le(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+    ) -> Result<Option<KeyValuePair>, StateError> {
+        (**self).prev_le(slot, target)
+    }
+
+    fn slot_len(&self, slot: StorageSlot) -> Result<u64, StateError> {
+        (**self).slot_len(slot)
+    }
+
+    fn for_each_in_slot(&self, slot: StorageSlot, f: SlotVisitor<'_>) -> Result<(), StateError> {
+        (**self).for_each_in_slot(slot, f)
+    }
+
+    fn scan_prefix_at_watermark(
+        &self,
+        slot: StorageSlot,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<MvccScanPage, StateError> {
+        (**self).scan_prefix_at_watermark(slot, prefix, after_key, limit)
+    }
+
+    fn apply_batch(
+        &self,
+        ops: &[StorageWriteOp],
+        durability_override: Option<DurabilityMode>,
+    ) -> Result<(), StateError> {
+        (**self).apply_batch(ops, durability_override)
+    }
+
+    fn clear_all(&self) -> Result<(), StateError> {
+        (**self).clear_all()
+    }
+
+    fn sync(&self) -> Result<(), StateError> {
+        (**self).sync()
+    }
+
+    fn disk_bytes(&self) -> u64 {
+        (**self).disk_bytes()
+    }
 }
 
 // ============================================================================
@@ -885,4 +963,143 @@ pub fn scan_contract_kv_at_watermark<B: FinalizedBackend + ?Sized>(
         after_key,
         limit,
     )
+}
+
+/// Reads the finalized raw binary ABI (`fc::raw`-encoded `abi_def`) for `account` directly
+/// from `StorageSlot::Account` without locking any reversible state writer.
+///
+/// Returns `Ok(Some(abi))` when the finalized account exists and carries a non-empty ABI,
+/// or `Ok(None)` when the account does not exist or has an empty ABI.
+pub fn get_finalized_account_abi<B: FinalizedBackend + ?Sized>(
+    backend: &B,
+    account: u64,
+) -> Result<Option<Vec<u8>>, StateError> {
+    let Some(raw) = backend.get(StorageSlot::Account, &encode_u64_key(account))? else {
+        return Ok(None);
+    };
+    let mut reader = BinReader::new(&raw);
+    let row = AccountRow::decode(&mut reader)
+        .map_err(|e| StateError::InvalidOperation(format!("decode finalized account row: {e}")))?;
+    if row.abi.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(row.abi))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyperion_snapshot::BinWriter;
+
+    fn encode_account_row(name: u64, abi: Vec<u8>) -> Vec<u8> {
+        let row = AccountRow {
+            name,
+            creation_date: 0,
+            abi,
+        };
+        let mut w = BinWriter::new();
+        row.encode(&mut w);
+        w.into_bytes()
+    }
+
+    #[test]
+    fn arc_finalized_backend_forwards_all_methods_and_reads_finalized_abi() {
+        let mem = Arc::new(MemBackend::new());
+        let shared: Arc<dyn FinalizedBackend> = Arc::clone(&mem) as Arc<dyn FinalizedBackend>;
+
+        let ckpt = FinalizedCheckpoint {
+            block_num: 42,
+            block_id: [0xAB; 32],
+        };
+        let acct_with_abi = 0x1111_2222_3333_4444u64;
+        let acct_empty_abi = 0x2222_3333_4444_5555u64;
+        let acct_missing = 0x3333_4444_5555_6666u64;
+        let expected_abi = vec![0x01, 0x02, 0x03, 0x04];
+
+        mem.apply_batch(
+            &[
+                StorageWriteOp::Put {
+                    slot: StorageSlot::SnapshotMeta,
+                    key: META_CHECKPOINT_KEY.to_vec(),
+                    value: ckpt.encode().to_vec(),
+                },
+                StorageWriteOp::Put {
+                    slot: StorageSlot::Account,
+                    key: encode_u64_key(acct_with_abi).to_vec(),
+                    value: encode_account_row(acct_with_abi, expected_abi.clone()),
+                },
+                StorageWriteOp::Put {
+                    slot: StorageSlot::Account,
+                    key: encode_u64_key(acct_empty_abi).to_vec(),
+                    value: encode_account_row(acct_empty_abi, Vec::new()),
+                },
+            ],
+            None,
+        )
+        .expect("apply_batch via Arc<MemBackend>");
+
+        // Verify forwarding through both `Arc<MemBackend>` and `Arc<dyn FinalizedBackend>`.
+        assert_eq!(shared.slot_len(StorageSlot::Account).unwrap(), 2);
+        let page = shared
+            .scan_prefix_at_watermark(StorageSlot::Account, &[], None, 10)
+            .expect("scan_prefix_at_watermark via Arc<dyn FinalizedBackend>");
+        assert_eq!(page.watermark.lib_block_num, 42);
+        assert_eq!(
+            page.watermark.lib_block_id,
+            Checksum256::from_bytes([0xAB; 32])
+        );
+        assert_eq!(page.rows.len(), 2);
+        assert!(!page.has_more);
+
+        assert_eq!(
+            get_finalized_account_abi(&*shared, acct_with_abi).unwrap(),
+            Some(expected_abi)
+        );
+        assert_eq!(
+            get_finalized_account_abi(&*shared, acct_empty_abi).unwrap(),
+            None
+        );
+        assert_eq!(
+            get_finalized_account_abi(&*shared, acct_missing).unwrap(),
+            None
+        );
+
+        let mut visited = 0usize;
+        shared
+            .for_each_in_slot(StorageSlot::Account, &mut |_, _| {
+                visited += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visited, 2);
+        assert!(
+            shared
+                .lower_bound(StorageSlot::Account, &[])
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            shared
+                .upper_bound(StorageSlot::Account, &[])
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            shared
+                .prev_before(StorageSlot::Account, &[0xFF; 8])
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            shared
+                .prev_le(StorageSlot::Account, &[0xFF; 8])
+                .unwrap()
+                .is_some()
+        );
+        shared.sync().unwrap();
+        assert_eq!(shared.disk_bytes(), 0);
+        shared.clear_all().unwrap();
+        assert_eq!(shared.slot_len(StorageSlot::Account).unwrap(), 0);
+    }
 }

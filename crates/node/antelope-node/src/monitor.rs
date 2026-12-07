@@ -30,7 +30,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
+use crate::deep_api::{DeepApiStats, DeepApiStatsSnapshot};
 use crate::p2p_server::P2pServerHandle;
+use crate::wormwire::{WormDbSinkStats, WormDbSinkStatsSnapshot};
+
+/// Lock-minimal shared `(lib_block_num, commitment_digest)` slot updated on finalized commitments.
+pub type SharedStateCommitment = Arc<RwLock<Option<(u32, Checksum256)>>>;
 
 /// Embedded zero-dependency operator WebUI (`GET /`).
 const MONITOR_UI_HTML: &str = include_str!("monitor_ui.html");
@@ -99,6 +104,8 @@ pub struct TelemetryInit {
     pub ship_listen: Option<SocketAddr>,
     pub p2p_listen: Option<SocketAddr>,
     pub monitor_listen: Option<SocketAddr>,
+    pub deep_api_listen: Option<SocketAddr>,
+    pub wormdb_endpoint: Option<String>,
     pub producer_names: Vec<String>,
     pub finalizer_keys_count: usize,
 }
@@ -349,6 +356,14 @@ pub struct MonitorSnapshot {
     pub storage: StorageView,
     pub schedule: ScheduleHealthView,
     pub savanna_votes: SavannaVotesView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deep_api: Option<DeepApiStatsSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wormdb: Option<WormDbSinkStatsSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_commitment_lib_block: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_commitment_digest: Option<String>,
     pub peers: Vec<PeerTelemetryView>,
     pub top_actions: Vec<ActionProfileView>,
     pub timeseries: Vec<TimeseriesPoint>,
@@ -363,6 +378,10 @@ pub struct EndpointsView {
     pub ship: Option<String>,
     pub p2p: Option<String>,
     pub monitor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deep_api: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wormdb: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -464,6 +483,9 @@ struct TelemetryInner {
     tls_hybrid_pq_enabled: bool,
     finalizer_pq_leaves_remaining: Option<u64>,
     finalizer_pq_leaves_max: Option<u64>,
+    deep_api_stats: Option<Arc<DeepApiStats>>,
+    wormdb_stats: Option<Arc<WormDbSinkStats>>,
+    state_commitment: Option<SharedStateCommitment>,
 }
 
 /// Lock-minimal shared node telemetry & profiling hub.
@@ -512,6 +534,8 @@ impl TelemetryHub {
             ship: init.ship_listen.map(|a| a.to_string()),
             p2p: init.p2p_listen.map(|a| a.to_string()),
             monitor: init.monitor_listen.map(|a| a.to_string()),
+            deep_api: init.deep_api_listen.map(|a| a.to_string()),
+            wormdb: init.wormdb_endpoint.clone(),
         };
         Arc::new(Self {
             init,
@@ -559,6 +583,9 @@ impl TelemetryHub {
                 tls_hybrid_pq_enabled: crate::pq_tls::is_hybrid_pq_tls_active(),
                 finalizer_pq_leaves_remaining: None,
                 finalizer_pq_leaves_max: None,
+                deep_api_stats: None,
+                wormdb_stats: None,
+                state_commitment: None,
             }),
         })
     }
@@ -593,7 +620,25 @@ impl TelemetryHub {
         g.finalizer_pq_leaves_max = None;
     }
 
+    /// Attaches optional lock-free Deep API, WormDB push sink, and state-commitment
+    /// telemetry handles for `/api/snapshot` and Prometheus `/metrics` (never exposes tokens).
+    pub fn attach_deep_telemetry(
+        &self,
+        deep_api_stats: Option<Arc<DeepApiStats>>,
+        wormdb_stats: Option<Arc<WormDbSinkStats>>,
+        state_commitment: Option<SharedStateCommitment>,
+    ) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.deep_api_stats = deep_api_stats;
+        g.wormdb_stats = wormdb_stats;
+        g.state_commitment = state_commitment;
+    }
+
     /// Updates boot description and resolved bound listener addresses once startup finishes.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_runtime_metadata(
         &self,
         boot_mode_label: String,
@@ -601,6 +646,8 @@ impl TelemetryHub {
         ship: Option<SocketAddr>,
         p2p: Option<SocketAddr>,
         monitor: Option<SocketAddr>,
+        deep_api: Option<SocketAddr>,
+        wormdb: Option<String>,
     ) {
         let mut g = self
             .inner
@@ -612,6 +659,8 @@ impl TelemetryHub {
             ship: ship.map(|a| a.to_string()),
             p2p: p2p.map(|a| a.to_string()),
             monitor: monitor.map(|a| a.to_string()),
+            deep_api: deep_api.map(|a| a.to_string()),
+            wormdb,
         };
     }
 
@@ -1275,6 +1324,21 @@ impl TelemetryHub {
         let timeseries: Vec<TimeseriesPoint> = g.timeseries.iter().cloned().collect();
         let events: Vec<NodeEventView> = g.events.iter().rev().cloned().collect();
         let schedule = build_schedule_health_view(&g, self.init.timing, unix_ms, block_age_ms);
+        let deep_api = g.deep_api_stats.as_ref().map(|stats| stats.snapshot());
+        let wormdb = g.wormdb_stats.as_ref().map(|stats| stats.snapshot());
+        let (state_commitment_lib_block, state_commitment_digest) =
+            match g.state_commitment.as_ref() {
+                Some(handle) => {
+                    let latest = *handle
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match latest {
+                        Some((bn, digest)) => (Some(bn), Some(digest.to_string())),
+                        None => (Some(0), None),
+                    }
+                }
+                None => (None, None),
+            };
 
         MonitorSnapshot {
             unix_ms,
@@ -1333,6 +1397,10 @@ impl TelemetryHub {
             },
             schedule,
             savanna_votes: g.savanna_votes,
+            deep_api,
+            wormdb,
+            state_commitment_lib_block,
+            state_commitment_digest,
             peers,
             top_actions,
             timeseries,
@@ -1714,6 +1782,146 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
             );
         }
     }
+
+    let deep = s.deep_api.unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_active_clients Currently connected ADEP v1 Deep API TCP clients."
+    );
+    let _ = writeln!(out, "# TYPE antelope_deep_api_active_clients gauge");
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_active_clients {}",
+        deep.active_clients
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_scans_total Total MVCC watermark scan requests served by Deep API."
+    );
+    let _ = writeln!(out, "# TYPE antelope_deep_api_scans_total counter");
+    let _ = writeln!(out, "antelope_deep_api_scans_total {}", deep.total_scans);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_events_sent_total Total live delta stream events dispatched by Deep API."
+    );
+    let _ = writeln!(out, "# TYPE antelope_deep_api_events_sent_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_events_sent_total {}",
+        deep.total_events_sent
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_auth_failures_total Total rejected Deep API authentication attempts."
+    );
+    let _ = writeln!(out, "# TYPE antelope_deep_api_auth_failures_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_auth_failures_total {}",
+        deep.auth_failures
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_lagged_disconnects_total Total Deep API subscriptions rejected or aborted due to archive eviction."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_deep_api_lagged_disconnects_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_lagged_disconnects_total {}",
+        deep.lagged_disconnects
+    );
+
+    let worm = s.wormdb.unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_connected Whether the WormWire v1 push worker holds an active session (1 = connected, 0 = disconnected)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_connected gauge");
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_connected {}",
+        u8::from(worm.connected)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_blocks_pushed_total Total blocks pushed to WormDB via WormWire v1."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_blocks_pushed_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_blocks_pushed_total {}",
+        worm.blocks_pushed
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_ops_pushed_total Total WormWire v1 commands transmitted to WormDB."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_ops_pushed_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_ops_pushed_total {}",
+        worm.commands_sent
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_events_dropped_total Total WormDB push events dropped due to queue backpressure."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_events_dropped_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_events_dropped_total {}",
+        worm.events_dropped
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_reconnects_total Total successful WormDB push worker reconnects."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_reconnects_total counter");
+    let _ = writeln!(out, "antelope_wormdb_reconnects_total {}", worm.reconnects);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_errors_total Total transport, auth, or server errors observed by the WormDB push worker."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_errors_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_errors_total {}",
+        worm.last_error_count
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_last_pushed_block Most recent block height pushed to WormDB."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_last_pushed_block gauge");
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_last_pushed_block {}",
+        worm.last_pushed_block
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_state_commitment_lib_block Most recent finalized LIB block height committed by the rolling state commitment hook."
+    );
+    let _ = writeln!(out, "# TYPE antelope_state_commitment_lib_block gauge");
+    let _ = writeln!(
+        out,
+        "antelope_state_commitment_lib_block {}",
+        s.state_commitment_lib_block.unwrap_or(0)
+    );
 
     out
 }
@@ -2295,6 +2503,8 @@ mod tests {
             ship_listen: None,
             p2p_listen: None,
             monitor_listen: Some("127.0.0.1:9090".parse().unwrap()),
+            deep_api_listen: None,
+            wormdb_endpoint: None,
             producer_names: Vec::new(),
             finalizer_keys_count: 0,
         }

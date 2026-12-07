@@ -1,24 +1,22 @@
 //! Loopback integration tests for the pure-Rust, zero-`unsafe` `ADEP` v1 Deep API server,
 //! bounded [`DeepDeltaArchive`], and async [`DeepApiClient`] SDK.
 
-#[path = "../src/deep_api.rs"]
-mod deep_api;
-
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use antelope_node::deep_api::{
+    ADEP_HANDSHAKE_V1, DEFAULT_DEEP_MAX_FRAME_BYTES, DeepActionRecord, DeepApiClient,
+    DeepApiConfig, DeepApiError, DeepApiServer, DeepApiStatus, DeepDeltaArchive,
+    DeepMutationRecord, DeepScanResult, DeepScanRow, DeepStateSource, DeepStreamEvent,
+    DeepSubscriptionFilter, ERR_BAD_REQUEST, ERR_FRAME_TOO_LARGE, ERR_LAGGED, ERR_UNAUTHORIZED,
+    MSG_ERROR, MSG_PING, MSG_PONG, constant_time_eq,
+};
 use antelope_primitives::{Checksum256, Name};
 use antelope_state::keys::{encode_primary_row_key, encode_table_key};
 use antelope_state::{ChainbaseTable, StorageSlot, TableMutation};
-use deep_api::{
-    ADEP_HANDSHAKE_V1, DeepActionRecord, DeepApiClient, DeepApiConfig, DeepApiError, DeepApiServer,
-    DeepApiStatus, DeepDeltaArchive, DeepMutationRecord, DeepScanResult, DeepScanRow,
-    DeepStateSource, DeepStreamEvent, DeepSubscriptionFilter, ERR_BAD_REQUEST, ERR_FRAME_TOO_LARGE,
-    ERR_LAGGED, ERR_UNAUTHORIZED, MSG_ERROR, MSG_PING, MSG_PONG, constant_time_eq,
-};
 use rs_abieos::{AbiHandle, Abieos};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1649,7 +1647,7 @@ async fn unauthenticated_slowloris_times_out_and_releases_semaphore_permit() {
     let mut legit = DeepApiClient::connect_with_options(
         addr,
         Some(secret),
-        deep_api::DEFAULT_DEEP_MAX_FRAME_BYTES,
+        DEFAULT_DEEP_MAX_FRAME_BYTES,
         Duration::from_secs(2),
     )
     .await

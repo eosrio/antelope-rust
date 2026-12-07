@@ -1141,6 +1141,8 @@ pub struct DeepApiStatsSnapshot {
     pub total_events_sent: u64,
     /// Total failed or missing `AUTH` attempts rejected.
     pub auth_failures: u64,
+    /// Total subscriptions rejected or aborted due to falling behind the bounded delta archive.
+    pub lagged_disconnects: u64,
 }
 
 /// Lock-free atomic telemetry counters for [`DeepApiServer`].
@@ -1151,6 +1153,7 @@ pub struct DeepApiStats {
     total_scans: AtomicU64,
     total_events_sent: AtomicU64,
     auth_failures: AtomicU64,
+    lagged_disconnects: AtomicU64,
 }
 
 impl DeepApiStats {
@@ -1163,6 +1166,7 @@ impl DeepApiStats {
             total_scans: self.total_scans.load(Ordering::Relaxed),
             total_events_sent: self.total_events_sent.load(Ordering::Relaxed),
             auth_failures: self.auth_failures.load(Ordering::Relaxed),
+            lagged_disconnects: self.lagged_disconnects.load(Ordering::Relaxed),
         }
     }
 
@@ -1188,6 +1192,12 @@ impl DeepApiStats {
     #[must_use]
     pub fn auth_failures(&self) -> u64 {
         self.auth_failures.load(Ordering::Relaxed)
+    }
+
+    /// Returns total lagged subscriber rejections/disconnects (`ERR_LAGGED`).
+    #[must_use]
+    pub fn lagged_disconnects(&self) -> u64 {
+        self.lagged_disconnects.load(Ordering::Relaxed)
     }
 }
 
@@ -2168,6 +2178,11 @@ impl DeepApiServer {
         &self.archive
     }
 
+    /// Non-blocking signal notifying the accept loop and active connections to begin shutdown.
+    pub fn signal_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
     /// Signals graceful shutdown to the accept loop and all active connections, then awaits exit.
     pub async fn shutdown(self) -> Result<(), DeepApiError> {
         let _ = self.shutdown_tx.send(true);
@@ -2294,6 +2309,7 @@ async fn handle_deep_connection(
                 let next_raw = match next_res {
                     Ok(ev) => ev,
                     Err(SubscriberLagged) => {
+                        stats.lagged_disconnects.fetch_add(1, Ordering::Relaxed);
                         active_sub = None;
                         control_queue.push_back(RawFrame {
                             msg_type: MSG_ERROR,
@@ -2601,6 +2617,12 @@ async fn handle_deep_connection(
                                     }
                                 }
                             }
+                            Ok(Err(DeepApiError::ServerError { code, message })) => {
+                                control_queue.push_back(RawFrame {
+                                    msg_type: MSG_ERROR,
+                                    payload: encode_error_payload(code, &message),
+                                });
+                            }
                             Ok(Err(e)) => {
                                 control_queue.push_back(RawFrame {
                                     msg_type: MSG_ERROR,
@@ -2696,6 +2718,12 @@ async fn handle_deep_connection(
                                     }
                                 }
                             }
+                            Ok(Err(DeepApiError::ServerError { code, message })) => {
+                                control_queue.push_back(RawFrame {
+                                    msg_type: MSG_ERROR,
+                                    payload: encode_error_payload(code, &message),
+                                });
+                            }
                             Ok(Err(e)) => {
                                 control_queue.push_back(RawFrame {
                                     msg_type: MSG_ERROR,
@@ -2725,6 +2753,7 @@ async fn handle_deep_connection(
 
                         let next_seq = if filter.irreversible_only {
                             if archive.is_block_evicted(filter.start_block_num) {
+                                stats.lagged_disconnects.fetch_add(1, Ordering::Relaxed);
                                 control_queue.push_back(RawFrame {
                                     msg_type: MSG_ERROR,
                                     payload: encode_error_payload(
@@ -2742,6 +2771,7 @@ async fn handle_deep_connection(
                             match archive.initial_live_cursor(filter.start_block_num) {
                                 Ok(seq) => seq,
                                 Err(SubscriberLagged) => {
+                                    stats.lagged_disconnects.fetch_add(1, Ordering::Relaxed);
                                     control_queue.push_back(RawFrame {
                                         msg_type: MSG_ERROR,
                                         payload: encode_error_payload(

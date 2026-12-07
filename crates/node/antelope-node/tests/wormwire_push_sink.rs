@@ -1,25 +1,12 @@
 //! Integration tests for native WormWire v1 (`"WW"` `0x57 0x57`) binary TCP client
 //! and non-blocking async [`WormDbPushWorker`].
 
-#[path = "../src/wormwire.rs"]
-mod wormwire;
-
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use antelope_primitives::Checksum256;
-use antelope_state::{
-    BlockWriteSet, ChainbaseTable, StorageSlot, TableMutation, encode_primary_row_key,
-    encode_table_key, encode_u64_key,
-};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
-use tokio::task::JoinHandle;
-
-use wormwire::{
+use antelope_node::wormwire::{
     CMD_AUTH, CMD_DEL, CMD_EXEC, CMD_GET, CMD_PUB, CMD_SAVE, CMD_SET, CMD_STATUS,
     EXEC_EVENT_KIND_BLOCK_APPLIED, EXEC_EVENT_KIND_BLOCK_REVERTED, EXEC_EVENT_KIND_LIB_ADVANCED,
     EXEC_FLAG_IRREVERSIBLE, EXEC_FLAG_WORM, MAX_WORMWIRE_FRAME_BYTES, RESP_ERR, RESP_EVENT,
@@ -30,6 +17,15 @@ use wormwire::{
     decode_action_record_binary, decode_exec_block_applied, decode_exec_block_reverted,
     decode_exec_lib_advanced, is_contract_table_slot,
 };
+use antelope_primitives::Checksum256;
+use antelope_state::{
+    BlockWriteSet, ChainbaseTable, StorageSlot, TableMutation, encode_primary_row_key,
+    encode_table_key, encode_u64_key,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 
 // ============================================================================
 // Loopback Mock WormWire v1 Server

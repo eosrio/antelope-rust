@@ -432,6 +432,18 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "ADDR:PORT")]
     pub monitor_listen: Option<SocketAddr>,
 
+    /// Optional local TCP address for the `ADEP` v1 Deep API binary server (e.g. `127.0.0.1:9091`).
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub deep_api_listen: Option<SocketAddr>,
+
+    /// Optional WormDB WormWire v1 TCP endpoint (`HOST:PORT`, e.g. `127.0.0.1:6389`) for async push.
+    #[arg(long, value_name = "HOST:PORT")]
+    pub wormdb_endpoint: Option<String>,
+
+    /// Enable deterministic rolling SHA-256 finalized state commitments (default: false).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub state_commitment_hook: Option<bool>,
+
     /// Serve Savanna `finality_data` on SHiP v1 `get_blocks_request_v1` (default: true).
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub finality_data_history: Option<bool>,
@@ -543,6 +555,9 @@ impl RunNodeArgs {
             http_listen: self.http_listen,
             ship_listen: self.ship_listen,
             monitor_listen: self.monitor_listen,
+            deep_api_listen: self.deep_api_listen,
+            wormdb_endpoint: self.wormdb_endpoint,
+            state_commitment_hook: self.state_commitment_hook,
             finality_data_history: self.finality_data_history,
             ship_retain_blocks: self.ship_retain_blocks,
             snapshot_dir: self.snapshot_dir,
@@ -587,6 +602,9 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
             .field("monitor_listen", &self.monitor_listen)
+            .field("deep_api_listen", &self.deep_api_listen)
+            .field("wormdb_endpoint", &self.wormdb_endpoint)
+            .field("state_commitment_hook", &self.state_commitment_hook)
             .field("producer_names", &self.producer_names)
             .field(
                 "signature_providers",
@@ -1102,6 +1120,9 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         http_listen: opts.http_listen,
         ship_listen: opts.ship_listen,
         monitor_listen: opts.monitor_listen,
+        deep_api: opts.deep_api,
+        wormdb: opts.wormdb,
+        state_commitment_hook: opts.state_commitment_hook,
         finality_data_history: opts.finality_data_history,
         ship_retain_blocks: opts.ship_retain_blocks,
         snapshot_dir: opts.snapshot_dir,
@@ -2026,6 +2047,35 @@ finality_data_history = false
             .expect("checked-in example node config must resolve cleanly");
         assert_eq!(resolved_example.p2p_peers.len(), 2);
         assert_eq!(resolved_example.backend, ConfigBackend::Mdbx);
-        assert_eq!(resolved_example.engine, ConfigEngine::Winch);
+        assert_eq!(resolved_example.engine, ConfigEngine::Tiered);
+    }
+
+    #[test]
+    fn parses_deep_api_wormdb_and_state_commitment_cli_flags() {
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "run",
+            "--spec",
+            "specs/alcor-testnet.toml",
+            "--deep-api-listen",
+            "127.0.0.1:9091",
+            "--wormdb-endpoint",
+            "127.0.0.1:6389",
+            "--state-commitment-hook",
+        ])
+        .expect("P4 CLI flags must parse");
+
+        match cli.command {
+            Some(Commands::Run(args)) => {
+                let (_, resolved) = (*args).resolve().expect("P4 CLI options resolve");
+                assert_eq!(
+                    resolved.deep_api.as_ref().unwrap().server.listen_addr,
+                    "127.0.0.1:9091".parse().unwrap()
+                );
+                assert_eq!(resolved.wormdb.as_ref().unwrap().endpoint, "127.0.0.1:6389");
+                assert!(resolved.state_commitment_hook);
+            }
+            _ => panic!("expected Run subcommand"),
+        }
     }
 }

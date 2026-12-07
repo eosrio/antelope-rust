@@ -7,6 +7,7 @@
 pub mod block_log;
 pub mod bootstrap;
 pub mod config;
+pub mod deep_api;
 pub mod http_api;
 pub mod light_client;
 pub mod manifest;
@@ -20,3 +21,4 @@ pub mod replay;
 pub mod rpc;
 pub mod shadow;
 pub mod ship_server;
+pub mod wormwire;
