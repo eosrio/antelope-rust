@@ -4,6 +4,7 @@
 //! and in-memory backends, and streaming Spring v8 portable snapshot load & export.
 
 pub mod backend;
+pub mod deep_pipeline;
 pub mod iterators;
 pub mod keys;
 pub mod mdbx_backend;
@@ -34,7 +35,12 @@ pub mod types {
 }
 
 pub use backend::{
-    DurabilityMode, FinalizedBackend, MemBackend, RedbBackend, SlotVisitor, StorageWriteOp,
+    DurabilityMode, FinalizedBackend, MemBackend, MvccScanPage, MvccWatermark, RedbBackend,
+    SlotVisitor, StorageWriteOp, scan_contract_kv_at_watermark,
+};
+pub use deep_pipeline::{
+    DeltaFilter, FanoutDeltaSink, RollingSha256CommitmentHook, STATE_COMMITMENT_DOMAIN_V1,
+    decode_contract_mutation_key, is_contract_table,
 };
 pub use iterators::{
     ActionDbContext, ActionIteratorCaches, SecondaryBoundResult, TableIteratorCache,

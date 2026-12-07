@@ -9,12 +9,15 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+use antelope_primitives::Checksum256;
 use redb::{
     Builder as RedbBuilder, Database as RedbDatabase, Durability as RedbDurability,
     ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::keys::{encode_table_key, encode_u64_key};
+use crate::state::{FinalizedCheckpoint, META_CHECKPOINT_KEY};
 use crate::store::{KeyValuePair, StateError};
 use crate::tables::{NUM_STORAGE_SLOTS, StorageSlot};
 
@@ -70,6 +73,61 @@ impl StorageWriteOp {
 /// Streaming visitor callback invoked for each `(key, value)` entry in a [`StorageSlot`].
 pub type SlotVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<(), StateError>;
 
+/// Finalized point-in-time checkpoint watermark observed atomically inside an MVCC read transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MvccWatermark {
+    /// Finalized (LIB) block number persisted in `StorageSlot::SnapshotMeta` (`0` if absent).
+    pub lib_block_num: u32,
+    /// Finalized (LIB) block ID corresponding to `lib_block_num` (`Checksum256::ZERO` if absent).
+    pub lib_block_id: Checksum256,
+}
+
+impl MvccWatermark {
+    /// Returns `true` when no finalized checkpoint has been persisted yet (`block_num == 0` and zero ID).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lib_block_num == 0 && self.lib_block_id.is_zero()
+    }
+}
+
+impl From<FinalizedCheckpoint> for MvccWatermark {
+    fn from(ckpt: FinalizedCheckpoint) -> Self {
+        Self {
+            lib_block_num: ckpt.block_num,
+            lib_block_id: Checksum256::from_bytes(ckpt.block_id),
+        }
+    }
+}
+
+/// Consistent point-in-time paginated prefix scan page paired with the exact finalized
+/// [`MvccWatermark`] observed inside the same MVCC read transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MvccScanPage {
+    /// Finalized checkpoint watermark observed atomically with `rows`.
+    pub watermark: MvccWatermark,
+    /// Ordered `(key, value)` pairs strictly matching the requested prefix (`rows.len() <= limit`).
+    pub rows: Vec<KeyValuePair>,
+    /// Inclusive key of the last returned row when `has_more == true`, ready to pass as
+    /// `after_key` on the next paginated request (`None` when `has_more == false`).
+    pub next_cursor: Option<Vec<u8>>,
+    /// `true` iff at least one additional row matching `prefix` exists strictly after `rows`.
+    pub has_more: bool,
+}
+
+/// Decodes raw `META_CHECKPOINT_KEY` bytes from `StorageSlot::SnapshotMeta` into an [`MvccWatermark`].
+pub(crate) fn decode_watermark(raw: Option<&[u8]>) -> Result<MvccWatermark, StateError> {
+    let Some(bytes) = raw else {
+        return Ok(MvccWatermark::default());
+    };
+    FinalizedCheckpoint::decode(bytes)
+        .map(MvccWatermark::from)
+        .ok_or_else(|| StateError::Snapshot("corrupt finalized checkpoint metadata".to_owned()))
+}
+
+/// Maximum initial `Vec` preallocation for a single [`MvccScanPage`] so callers passing a very
+/// large `limit` (e.g. `usize::MAX`) never trigger an OOM reservation before scanning.
+pub(crate) const SCAN_PAGE_INITIAL_CAP_MAX: usize = 1024;
+
 /// Ordered key-value storage backend holding finalized (irreversible) Antelope state
 /// across all [`NUM_STORAGE_SLOTS`] physical tables.
 pub trait FinalizedBackend: Send + Sync {
@@ -107,6 +165,65 @@ pub trait FinalizedBackend: Send + Sync {
     /// Streams every `(key, value)` pair in `slot` in ascending key order without
     /// buffering the entire table in memory.
     fn for_each_in_slot(&self, slot: StorageSlot, f: SlotVisitor<'_>) -> Result<(), StateError>;
+
+    /// Atomically reads the finalized [`MvccWatermark`] and scans up to `limit` ascending
+    /// `(key, value)` pairs strictly matching `prefix` inside a single MVCC read snapshot
+    /// (starting strictly `> after_key` when provided, or `>= prefix` otherwise).
+    ///
+    /// When `limit == 0`, returns the observed [`MvccWatermark`] with empty `rows`,
+    /// `next_cursor = None`, and `has_more = false`.
+    ///
+    /// Production backends ([`MemBackend`], [`RedbBackend`], [`crate::MdbxBackend`]) override
+    /// this with a single atomic read lock / MVCC read transaction and release the snapshot
+    /// immediately before returning.
+    fn scan_prefix_at_watermark(
+        &self,
+        slot: StorageSlot,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<MvccScanPage, StateError> {
+        let ckpt_raw = self.get(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)?;
+        let watermark = decode_watermark(ckpt_raw.as_deref())?;
+        if limit == 0 {
+            return Ok(MvccScanPage {
+                watermark,
+                rows: Vec::new(),
+                next_cursor: None,
+                has_more: false,
+            });
+        }
+
+        let mut current = match after_key {
+            Some(ak) if ak >= prefix => self.upper_bound(slot, ak)?,
+            _ => self.lower_bound(slot, prefix)?,
+        };
+        let mut rows = Vec::with_capacity(limit.min(SCAN_PAGE_INITIAL_CAP_MAX));
+        let mut has_more = false;
+        while let Some((k, v)) = current {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            if rows.len() == limit {
+                has_more = true;
+                break;
+            }
+            let next = self.upper_bound(slot, &k)?;
+            rows.push((k, v));
+            current = next;
+        }
+        let next_cursor = if has_more {
+            rows.last().map(|(k, _)| k.clone())
+        } else {
+            None
+        };
+        Ok(MvccScanPage {
+            watermark,
+            rows,
+            next_cursor,
+            has_more,
+        })
+    }
 
     /// Atomically applies `ops` in a single write transaction.
     ///
@@ -240,6 +357,60 @@ impl FinalizedBackend for MemBackend {
             f(k.as_slice(), v.as_slice())?;
         }
         Ok(())
+    }
+
+    fn scan_prefix_at_watermark(
+        &self,
+        slot: StorageSlot,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<MvccScanPage, StateError> {
+        let guard = self
+            .slots
+            .read()
+            .map_err(|e| StateError::Backend(format!("MemBackend read lock poisoned: {e}")))?;
+        let watermark = decode_watermark(
+            guard[StorageSlot::SnapshotMeta as usize]
+                .get(META_CHECKPOINT_KEY)
+                .map(Vec::as_slice),
+        )?;
+        if limit == 0 {
+            return Ok(MvccScanPage {
+                watermark,
+                rows: Vec::new(),
+                next_cursor: None,
+                has_more: false,
+            });
+        }
+
+        let start_bound = match after_key {
+            Some(ak) if ak >= prefix => Bound::Excluded(ak),
+            _ => Bound::Included(prefix),
+        };
+        let mut rows = Vec::with_capacity(limit.min(SCAN_PAGE_INITIAL_CAP_MAX));
+        let mut has_more = false;
+        for (k, v) in guard[slot as usize].range::<[u8], _>((start_bound, Bound::Unbounded)) {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            if rows.len() == limit {
+                has_more = true;
+                break;
+            }
+            rows.push((k.clone(), v.clone()));
+        }
+        let next_cursor = if has_more {
+            rows.last().map(|(k, _)| k.clone())
+        } else {
+            None
+        };
+        Ok(MvccScanPage {
+            watermark,
+            rows,
+            next_cursor,
+            has_more,
+        })
     }
 
     fn apply_batch(
@@ -507,6 +678,72 @@ impl FinalizedBackend for RedbBackend {
         Ok(())
     }
 
+    fn scan_prefix_at_watermark(
+        &self,
+        slot: StorageSlot,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<MvccScanPage, StateError> {
+        let txn = self
+            .db
+            .begin_read()
+            .map_err(|e| map_redb_err("scan_prefix begin_read", e))?;
+        let meta_tbl = txn
+            .open_table(redb_table_def(StorageSlot::SnapshotMeta))
+            .map_err(|e| map_redb_err("scan_prefix open meta_table", e))?;
+        let ckpt_guard = meta_tbl
+            .get(META_CHECKPOINT_KEY)
+            .map_err(|e| map_redb_err("scan_prefix watermark get", e))?;
+        let watermark = decode_watermark(ckpt_guard.as_ref().map(|g| g.value()))?;
+        drop(ckpt_guard);
+        drop(meta_tbl);
+
+        if limit == 0 {
+            return Ok(MvccScanPage {
+                watermark,
+                rows: Vec::new(),
+                next_cursor: None,
+                has_more: false,
+            });
+        }
+
+        let tbl = txn
+            .open_table(redb_table_def(slot))
+            .map_err(|e| map_redb_err("scan_prefix open_table", e))?;
+        let start_bound = match after_key {
+            Some(ak) if ak >= prefix => Bound::Excluded(ak),
+            _ => Bound::Included(prefix),
+        };
+        let mut rows = Vec::with_capacity(limit.min(SCAN_PAGE_INITIAL_CAP_MAX));
+        let mut has_more = false;
+        for entry in tbl
+            .range((start_bound, Bound::Unbounded))
+            .map_err(|e| map_redb_err("scan_prefix range", e))?
+        {
+            let (k, v) = entry.map_err(|e| map_redb_err("scan_prefix next", e))?;
+            if !k.value().starts_with(prefix) {
+                break;
+            }
+            if rows.len() == limit {
+                has_more = true;
+                break;
+            }
+            rows.push((k.value().to_vec(), v.value().to_vec()));
+        }
+        let next_cursor = if has_more {
+            rows.last().map(|(k, _)| k.clone())
+        } else {
+            None
+        };
+        Ok(MvccScanPage {
+            watermark,
+            rows,
+            next_cursor,
+            has_more,
+        })
+    }
+
     fn apply_batch(
         &self,
         ops: &[StorageWriteOp],
@@ -599,4 +836,53 @@ impl FinalizedBackend for RedbBackend {
     fn disk_bytes(&self) -> u64 {
         fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0)
     }
+}
+
+/// Scans finalized contract primary key-value rows (`StorageSlot::KeyValue`) atomically at the
+/// backend's current MVCC [`MvccWatermark`], building the exact canonical big-endian prefix
+/// matching [`crate::keys::encode_table_key`] / [`crate::keys::encode_primary_row_key`]:
+/// - `(code, None, None)` -> 8-byte prefix `[code]` (all scopes & tables of `code`),
+/// - `(code, Some(scope), None)` -> 16-byte prefix `[code, scope]` (all tables of `(code, scope)`),
+/// - `(code, Some(scope), Some(table))` -> 24-byte prefix `[code, scope, table]`.
+///
+/// Returns [`StateError::InvalidOperation`] if `table` is `Some` while `scope` is `None`,
+/// because `KeyValue` keys are ordered lexicographically by `(code, scope, table, primary_key)`
+/// and `(code, *, table)` is not a contiguous byte prefix.
+pub fn scan_contract_kv_at_watermark<B: FinalizedBackend + ?Sized>(
+    backend: &B,
+    code: u64,
+    scope: Option<u64>,
+    table: Option<u64>,
+    after_key: Option<&[u8]>,
+    limit: usize,
+) -> Result<MvccScanPage, StateError> {
+    let mut prefix = [0u8; 24];
+    let prefix_len = match (scope, table) {
+        (None, None) => {
+            prefix[0..8].copy_from_slice(&encode_u64_key(code));
+            8
+        }
+        (Some(s), None) => {
+            prefix[0..8].copy_from_slice(&encode_u64_key(code));
+            prefix[8..16].copy_from_slice(&encode_u64_key(s));
+            16
+        }
+        (Some(s), Some(t)) => {
+            prefix.copy_from_slice(&encode_table_key(code, s, t));
+            24
+        }
+        (None, Some(_)) => {
+            return Err(StateError::InvalidOperation(
+                "scan_contract_kv_at_watermark requires `scope` when `table` is specified \
+                 because KeyValue keys are ordered by (code, scope, table, primary_key)"
+                    .to_owned(),
+            ));
+        }
+    };
+    backend.scan_prefix_at_watermark(
+        StorageSlot::KeyValue,
+        &prefix[..prefix_len],
+        after_key,
+        limit,
+    )
 }

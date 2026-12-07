@@ -20,7 +20,11 @@ use std::path::{Path, PathBuf};
 
 use libmdbx::{DatabaseOptions, Mode, ReadWriteOptions, SyncMode, WriteFlags};
 
-use crate::backend::{DurabilityMode, FinalizedBackend, SlotVisitor, StorageWriteOp};
+use crate::backend::{
+    DurabilityMode, FinalizedBackend, MvccScanPage, SCAN_PAGE_INITIAL_CAP_MAX, SlotVisitor,
+    StorageWriteOp, decode_watermark,
+};
+use crate::state::META_CHECKPOINT_KEY;
 use crate::store::{KeyValuePair, StateError};
 use crate::tables::{NUM_STORAGE_SLOTS, StorageSlot};
 
@@ -600,6 +604,102 @@ impl FinalizedBackend for MdbxBackend {
             }
         }
         Ok(())
+    }
+
+    fn scan_prefix_at_watermark(
+        &self,
+        slot: StorageSlot,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<MvccScanPage, StateError> {
+        // Acquire ONE pooled MVCC RO transaction (`RoTxnGuard`); both the finalized checkpoint
+        // watermark and the prefix scan execute inside this exact snapshot, and `RoTxnGuard::drop`
+        // unconditionally runs `mdbx_txn_reset` on return so freelist pages never remain pinned.
+        let ro = self.env.acquire_ro_txn()?;
+        let ckpt_raw: Option<Cow<'_, [u8]>> = ro
+            .txn()
+            .get(
+                self.env.table_for(StorageSlot::SnapshotMeta),
+                META_CHECKPOINT_KEY,
+            )
+            .map_err(|e| map_mdbx_err("scan_prefix watermark get", e))?;
+        let watermark = decode_watermark(ckpt_raw.as_deref())?;
+
+        if limit == 0 {
+            return Ok(MvccScanPage {
+                watermark,
+                rows: Vec::new(),
+                next_cursor: None,
+                has_more: false,
+            });
+        }
+
+        let mut cursor = ro
+            .txn()
+            .cursor(self.env.table_for(slot))
+            .map_err(|e| map_mdbx_err("scan_prefix cursor", e))?;
+
+        let mut current: Option<MdbxPair<'_>> = match after_key {
+            Some(ak) if ak >= prefix => {
+                let first: Option<MdbxPair<'_>> = if ak.is_empty() {
+                    cursor
+                        .first()
+                        .map_err(|e| map_mdbx_err("scan_prefix first", e))?
+                } else {
+                    cursor
+                        .set_range(ak)
+                        .map_err(|e| map_mdbx_err("scan_prefix set_range", e))?
+                };
+                match first {
+                    Some((k, v)) if k.as_ref() > ak => Some((k, v)),
+                    Some(_) => cursor
+                        .next()
+                        .map_err(|e| map_mdbx_err("scan_prefix skip after_key", e))?,
+                    None => None,
+                }
+            }
+            _ => {
+                if prefix.is_empty() {
+                    cursor
+                        .first()
+                        .map_err(|e| map_mdbx_err("scan_prefix first", e))?
+                } else {
+                    cursor
+                        .set_range(prefix)
+                        .map_err(|e| map_mdbx_err("scan_prefix set_range", e))?
+                }
+            }
+        };
+
+        let mut rows = Vec::with_capacity(limit.min(SCAN_PAGE_INITIAL_CAP_MAX));
+        let mut has_more = false;
+        while let Some((k, v)) = current {
+            if !k.as_ref().starts_with(prefix) {
+                break;
+            }
+            if rows.len() == limit {
+                has_more = true;
+                break;
+            }
+            rows.push((k.into_owned(), v.into_owned()));
+            current = cursor
+                .next()
+                .map_err(|e| map_mdbx_err("scan_prefix next", e))?;
+        }
+
+        let next_cursor = if has_more {
+            rows.last().map(|(k, _)| k.clone())
+        } else {
+            None
+        };
+
+        Ok(MvccScanPage {
+            watermark,
+            rows,
+            next_cursor,
+            has_more,
+        })
     }
 
     fn apply_batch(
