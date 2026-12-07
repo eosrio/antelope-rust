@@ -104,3 +104,24 @@ pub extern "C" fn apply(receiver: u64, code: u64, action: u64) {
     }
 }
 ```
+
+## Recording Demos & Automated Visual QA
+
+Two reproducible Playwright scripts under `tools/` drive a pristine ephemeral `antelope-playground` instance for video demos and headless UI regression checks:
+
+```bash
+# Prerequisites: Playwright Chromium (and ffmpeg/ffprobe for MP4 recording)
+pip install playwright && playwright install chromium
+cargo build --release -p antelope-playground
+
+# Record a 6-chapter 1440x954 H.264 MP4 walkthrough with non-overlapping chapter bar
+# (auto-probes --rpc-url for live RPC state forking; falls back cleanly to Rust compile if offline)
+python tools/record-playground-demo.py \
+  --out antelope-playground-demo.mp4 \
+  --rpc-url http://127.0.0.1:18888 \
+  --keyframes-dir /tmp/playground-keyframes
+
+# Run headless desktop (1440x900) + mobile (390x844) visual & DOM QA across all 4 tabs
+python tools/qa-playground-ui.py --out-dir /tmp/playground-qa
+```
+
