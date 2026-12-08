@@ -1,0 +1,4 @@
+# Generated WebAssembly bundle (rebuilt on demand via build-demo-wasm.py and in Pages CI)
+wasm/
+__pycache__/
+*.pyc

@@ -66,7 +66,9 @@ CORE_PAGES: list[DocSpec] = [
     DocSpec("docs/block-production.md", "block-production.html", "Block Production & Finalizer", "Operations",
             "Keygen, 30/30 handoff lead offsets, zero-spike LIB commits, and SB-04 safety.dat."),
     DocSpec("docs/apis-and-monitoring.md", "apis-and-monitoring.html", "APIs, SHiP & Monitor", "Operations",
-            "28 HTTP Chain & Producer routes, SHiP v1 WebSockets, Monitor WebUI, and Prometheus metrics."),
+            "38 HTTP Chain, Light-Proof & Producer routes, SHiP v1 WebSockets, Monitor WebUI, and Prometheus metrics."),
+    DocSpec("docs/light-client.md", "light-client.html", "WASM Light Client", "Operations",
+            "In-browser WebAssembly Savanna BFT & Post-Quantum light client, TypeScript SDK, action proofs, and live interactive verifier."),
     DocSpec("docs/deep-api.md", "deep-api.html", "Deep API & WormDB", "Operations",
             "ADEP v1 binary MVCC LIB bulk scanner, gapless delta streaming, native WormWire v1 push sink, and state commitments."),
     DocSpec("docs/playground.md", "playground.html", "AI Contract Playground", "Operations",
@@ -224,6 +226,18 @@ class MarkdownRenderer:
 
         path_part, frag = (href.split("#", 1) + [""])[:2]
         frag_suffix = f"#{frag}" if frag else ""
+
+        # Site-bundled interactive demos (e.g. light-client-demo/index.html)
+        clean_part = path_part.lstrip("./")
+        if clean_part == "light-client-demo" or clean_part.startswith("light-client-demo/"):
+            target_out = (
+                "light-client-demo/index.html"
+                if clean_part.rstrip("/") == "light-client-demo"
+                else posixpath.normpath(clean_part)
+            )
+            rel_out = posixpath.relpath(target_out, self.out_dir or ".")
+            self.internal_links.append(target_out)
+            return f"{rel_out}{frag_suffix}", False
 
         norm_src = posixpath.normpath(posixpath.join(self.src_dir, path_part))
         if norm_src in self.src_to_out:
@@ -979,6 +993,19 @@ tr:last-child td { border-bottom: 0; }
 .primary-btn:hover { background: var(--accent-hover); color: #ffffff; text-decoration: none; }
 [data-theme="dark"] .primary-btn { color: #06131f; }
 [data-theme="dark"] .primary-btn:hover { color: #06131f; }
+.secondary-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 9px 16px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-alt);
+  color: var(--ink);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.secondary-btn:hover { border-color: var(--accent); color: var(--accent); text-decoration: none; }
 
 .arch-explorer {
   margin: 16px 0 28px;
@@ -2146,6 +2173,7 @@ def build_home_body(pages: list[DocSpec]) -> tuple[str, list[Heading]]:
 <p>Independent, MIT-licensed Antelope (Spring and Savanna) node implementation in Rust. Built with a clean-room WebAssembly 1.0 MVP frontend, pure-Rust SoftFloat 3e, 197 host intrinsics, MDBX storage, and active Savanna BLS12-381 finality.</p>
 <div class="home-actions">
   <a class="primary-btn" href="getting-started.html">Get started with antelope-node</a>
+  <a class="secondary-btn" href="light-client-demo/index.html">Launch WASM Light Client Demo</a>
 </div>
 
 <h2 id="architecture-layers">Interactive Five-Layer Architecture<a class="anchor" href="#architecture-layers" aria-label="Link to section">#</a></h2>
@@ -2677,6 +2705,24 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
             if asset.is_file():
                 shutil.copy2(asset, out_dir / "assets" / asset.name)
 
+    # Copy interactive in-browser WASM light client demo (including compiled wasm/ when built)
+    static_site_files: set[str] = set()
+    demo_src = repo_root / "tools" / "light-client-demo"
+    if demo_src.is_dir():
+        demo_dst = out_dir / "light-client-demo"
+        ignored_names = {".gitignore", "build-demo-wasm.py", "__pycache__"}
+        for root, dirs, files in os.walk(demo_src):
+            dirs[:] = [d for d in dirs if d not in ignored_names]
+            rel_root = Path(root).relative_to(demo_src)
+            for fname in files:
+                if fname in ignored_names or fname.endswith(".pyc"):
+                    continue
+                src_file = Path(root) / fname
+                dst_file = demo_dst / rel_root / fname
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
+                static_site_files.add(dst_file.relative_to(out_dir).as_posix())
+
     rendered: list[RenderedPage] = []
     search_index: list[dict[str, object]] = []
 
@@ -2763,7 +2809,7 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
 
     if check_links:
         missing: list[str] = []
-        valid_outputs = {"index.html"} | {p.out for p in pages}
+        valid_outputs = {"index.html"} | {p.out for p in pages} | static_site_files
         for rp in rendered:
             for target in rp.internal_links:
                 if target not in valid_outputs or not (out_dir / target).is_file():

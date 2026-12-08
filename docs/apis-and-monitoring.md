@@ -13,8 +13,11 @@ Powered off-thread by `rs_abieos` with concurrent pooled `MDBX` read-only transa
 | `/v1/chain/get_info` | Chain ID, head block, LIB, head producer, fork DB / timing metadata. |
 | `/v1/chain/get_block` | Decoded block with transactions, actions, and Savanna QC metadata. |
 | `/v1/chain/get_raw_block` | Raw serialized `signed_block` payload. |
+| `/v1/chain/get_block_header` | Compact `signed_block_header` for light clients; pass `"include_extensions": true` to include `block_extensions` (Savanna BLS12-381 QC) with zero transaction body overhead. |
 | `/v1/chain/get_block_info` | Compact block summary without full transaction body expansion. |
 | `/v1/chain/get_block_header_state` | Active/pending schedule and finality header state for a block. |
+| `/v1/chain/get_light_bootstrap` | (`GET` / `POST`) Lock-minimal portable Savanna light-client bootstrap (`LightBootstrapResponse`) from `LightProofCache` (defaults to latest cached LIB else head; also accepts `block_num_or_id` or `blocks_behind_head`). |
+| `/v1/chain/get_action_proof` | (`POST`) Lock-minimal two-step Savanna action inclusion proof (`ActionProofResponse`) for `block_num_or_id` by `action_index` (default `0`) or `receipt_digest` (mutually exclusive), verifiable directly in `antelope-light-wasm`. |
 | `/v1/chain/get_account` | Account permissions, RAM quota/usage, CPU/NET limits, and core balance. |
 | `/v1/chain/get_abi` / `get_raw_abi` | JSON or raw base64 contract ABI. |
 | `/v1/chain/get_raw_code_and_abi` / `get_code_hash` | Contract WASM/ABI bytes and SHA-256 code digest. |
@@ -51,7 +54,7 @@ Pure-Rust RFC 6455 WebSocket implementation streaming State History Protocol v1 
 
 - Serves `get_status_request_v0` / `get_status_request_v1` and `get_blocks_request_v0` / `get_blocks_request_v1` with credit-based `max_messages_in_flight` backpressure and `have_positions` fork reconciliation.
 - Emits all `19` SHiP tables in exact Spring 3-phase delta order (`modified` LIFO, `removed` LIFO, `created` ascending) including `index256` 16-byte half-reversal.
-- Supports `finality_data_history` (`[ship].finality_data_history = true`), bounded in-memory block ring retention, and optional crash-safe indexed on-disk persistence (`[ship].dir` / `--ship-dir`, writing IEEE CRC-32-protected `ship_history.log` + fixed-record `ship_history.index` with automatic torn-tail recovery, index rebuild, and fork truncation; `[ship].retain_blocks = 0` retains unlimited history on disk).
+- Supports `finality_data_history` (`[ship].finality_data_history = true`), bounded in-memory block ring retention, and optional crash-safe indexed on-disk persistence (`[ship].dir` / `--ship-dir`, writing IEEE CRC-32-protected `ship_history.log` + fixed-record `ship_history.index` with automatic torn-tail recovery, index rebuild, and fork truncation). Set `[ship].retain_blocks = "unlimited"` (or `"all"`, `-1`, or `--ship-retain-blocks unlimited|-1|<N>`) for unbounded disk history; omitting `retain_blocks` when `[ship].dir` is set defaults to unlimited on disk, and numeric `0` remains accepted for backwards compatibility.
 
 ## Embedded Operator Monitor (`[monitor].listen`)
 
