@@ -1,0 +1,64 @@
+{
+  "name": "@eosrio/antelope-light-client",
+  "version": "0.1.0-beta.4",
+  "description": "Zero-trust WebAssembly Savanna BFT & Post-Quantum finality light client and action_mroot Merkle proof verifier for Antelope blockchains.",
+  "license": "MIT",
+  "author": "EOS Rio",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/eosrio/antelope-rust.git",
+    "directory": "packages/antelope-light-client"
+  },
+  "keywords": [
+    "antelope",
+    "savanna",
+    "light-client",
+    "wasm",
+    "webassembly",
+    "bls12-381",
+    "post-quantum",
+    "ml-dsa-87",
+    "lms",
+    "merkle-proof",
+    "vaulta",
+    "telos",
+    "eos"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "browser": "./dist/index.js",
+      "node": "./dist/index.js",
+      "bun": "./src/index.ts",
+      "default": "./dist/index.js"
+    },
+    "./wasm/web": {
+      "types": "./dist/web/antelope_light_wasm.d.ts",
+      "default": "./dist/web/antelope_light_wasm.js"
+    },
+    "./wasm/node": {
+      "types": "./dist/node/antelope_light_wasm.d.ts",
+      "default": "./dist/node/antelope_light_wasm.js"
+    },
+    "./wasm/antelope_light_wasm_bg.wasm": "./dist/web/antelope_light_wasm_bg.wasm"
+  },
+  "files": [
+    "dist",
+    "src",
+    "scripts/build-wasm.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:wasm": "node ./scripts/build-wasm.mjs",
+    "build:ts": "tsc -p tsconfig.build.json",
+    "build": "node ./scripts/build-wasm.mjs && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test ./tests/light-client.test.ts"
+  }
+}
