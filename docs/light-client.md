@@ -85,7 +85,6 @@ bun test ./tests/light-client.test.ts
 import {
   initLightClientWasm,
   AntelopeRpcLightSync,
-  verifyPqQc,
 } from "@eosrio/antelope-light-client";
 
 // 1. Initialize the compiled pure-Rust WASM verifier once
@@ -98,13 +97,14 @@ const sync = await AntelopeRpcLightSync.bootstrapFromNode({
 });
 
 // 3. Verify every header, producer ECDSA sig, and BLS12-381 QC locally up to head
-const summaries = await sync.syncToHead();
-console.log("Verified head:", sync.client.status().head_block_num);
-console.log("Verified LIB:", sync.client.status().last_irreversible_block_num);
+const result = await sync.syncToHead();
+console.log("Verified blocks:", result.applied.length);
+console.log("Verified head:", result.status.head_block_num);
+console.log("Verified LIB:", result.status.last_irreversible_block_num);
 
 // 4. Fetch & cryptographically verify a finalized action receipt proof
 const verified = await sync.verifyActionProof({
-  blockNumOrId: sync.client.status().last_irreversible_block_num,
+  blockNumOrId: result.status.last_irreversible_block_num,
   actionIndex: 0,
   requireFinalized: true,
 });
