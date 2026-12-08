@@ -3,6 +3,25 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-beta.4] - 2026-12-08
+
+Mainnet Hardening Sprint beta release of **`antelope-rust`**, adding crash-safe persistent on-disk SHiP v1 history storage, P2P priority queuing & duplicate-peer deduplication, NAT-friendly `[ha_mesh]` fallback dialing, and Spring-exact paginated `get_accounts_by_authorizers` RPC parity.
+
+### Highlights
+
+- **Persistent On-Disk SHiP v1 Archive (`[ship].dir` / `--ship-dir`):**
+  - Introduces zero-`unsafe`, crash-safe `ShipDiskStore` (`ship_history.log` + fixed 80-byte `ship_history.index`, per-record IEEE CRC-32) with automatic startup torn-tail truncation, missing-index rebuild, atomic fork-rewind `truncate_from`, optional `retain_blocks` sliding-window pruning, and O(1) disk reads keeping historical payloads out of RAM.
+  - Fails fast on startup with actionable guidance if an existing `ship_dir` has a non-contiguous gap behind the committed chain head (`--reset-from-snapshot` or a fresh `--ship-dir`).
+- **P2P Networking Hardening (`[p2p].suppress_tx_gossip` / `tx_isolated_peers`):**
+  - Shared inbound+outbound `PeerRegistry` `node_id` deduplication returning `GoAway(Duplicate)` (distinct from `SelfConnect`) and enforcing re-handshake identity/policy checks.
+  - Biased priority P2P queues separating consensus frames (blocks, Savanna votes, sync/control) from bounded transaction traffic so transaction bursts never delay or drop blocks or votes.
+  - Configurable BP peer transaction isolation via listener-wide `suppress_tx_gossip`, IP/CIDR allowlists (`tx_isolated_peers`), `node_id`, and `:blk` handshake hints.
+- **NAT/Firewall-Friendly `[ha_mesh]` Bidirectional Dial Fallback:**
+  - Adds fallback dialing for larger-`node_id` peers (`1.5 s` grace + exponential backoff) with symmetric deterministic duplicate-link tie-breaking and stale zombie-socket healing, automatically closing full 3-node meshes even when a peer sits behind an inbound firewall or NAT.
+- **Paginated `POST /v1/chain/get_accounts_by_authorizers` & HTTP Abuse Hardening:**
+  - Implements Layer-4 + HTTP Spring-exact `get_accounts_by_authorizers` supporting `{actor, permission}`, `"actor"`, `"actor@perm"`, and `PUB_K1_`/`PUB_R1_`/`PUB_WA_`/legacy `EOS` keys with deterministic sorting and lossless cursor pagination (`limit`, `lower_bound`, `more`).
+  - Hardens HTTP request concurrency (keeping semaphore permits scoped to `spawn_blocking` across timeouts), framing (`413`/`431`/`400`/smuggling rejection), and `403` isolation on disabled `/v1/producer/*` and `/v1/ha/*` endpoints.
+
 ## [0.1.0-beta.3] - 2026-12-08
 
 Patch beta release of **`antelope-rust`** hardening P2P fork recovery and live block-producer sync gating based on Alcor Testnet high-load testing.

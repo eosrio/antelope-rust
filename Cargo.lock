@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-chain"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-crypto",
  "antelope-finality",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-conformance"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-primitives",
  "antelope-softfloat",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-crypto"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-primitives",
  "bls12_381",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-finality"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-crypto",
  "antelope-primitives",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-host"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-crypto",
  "antelope-primitives",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-node"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-chain",
  "antelope-crypto",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-playground"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-chain",
  "antelope-crypto",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-primitives"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "flate2",
  "hex",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-snapshot"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-primitives",
  "antelope-state",
@@ -271,11 +271,11 @@ dependencies = [
 
 [[package]]
 name = "antelope-softfloat"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 
 [[package]]
 name = "antelope-state"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-primitives",
  "antelope-snapshot",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-vm-suite"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-crypto",
  "antelope-host",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-wasm-engine"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-primitives",
  "antelope-wasm-frontend",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-wasm-frontend"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-conformance",
  "antelope-primitives",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-wasm-wasmi"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-crypto",
  "antelope-host",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "antelope-wasm-wasmtime"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-crypto",
  "antelope-host",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "bytecode-census"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-snapshot",
  "anyhow",
@@ -2816,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "softfloat-bench"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-softfloat",
  "antelope-wasm-frontend",
@@ -2866,7 +2866,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "storage-bench"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-state",
  "anyhow",
@@ -3669,7 +3669,7 @@ dependencies = [
 
 [[package]]
 name = "winch-probe"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "antelope-wasm-frontend",
  "antelope-wasm-wasmtime",
