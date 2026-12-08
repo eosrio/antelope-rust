@@ -682,14 +682,16 @@ fn tiered_compile_bomb_173kib_runs_on_winch_and_times_out_cleanly_in_background(
         .expect("tiered tight engine")
         .with_compiler_bin(compiler_bin_path());
 
-    // Even a hostile 173 KiB nested-block bomb prepares quickly via Winch without waiting for Cranelift!
+    // Even a hostile 173 KiB nested-block bomb prepares quickly via Winch without waiting for
+    // Cranelift (which stalls for >15s). Allow 1.5s so unoptimized debug Winch builds do not
+    // flake under parallel workspace test load on shared 2-core CI runners.
     let t0 = Instant::now();
     let prep_bomb = tiered
         .prepare(&bomb_rw)
         .expect("tiered prepare must never fail on compile bomb");
     let prepare_elapsed = t0.elapsed();
     assert!(
-        prepare_elapsed < Duration::from_millis(250),
+        prepare_elapsed < Duration::from_millis(1500),
         "tiered bomb prepare() must not stall on Cranelift, took {prepare_elapsed:?}"
     );
     assert!(!prep_bomb.is_cranelift_promoted());

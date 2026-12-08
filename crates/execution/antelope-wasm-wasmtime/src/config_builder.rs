@@ -161,15 +161,6 @@ pub fn build_cranelift_config(settings: SharedCompilerSettings) -> Config {
     let mut cfg = Config::new();
     cfg.strategy(Strategy::Cranelift);
     configure_antelope_mvp_base(&mut cfg, settings);
-    // Disable hardware signal traps and virtual guard pages on Cranelift (Winch retains
-    // `signals_based_traps(true)` via `configure_antelope_mvp_base`). With dynamic inline bounds
-    // checks and zero guard pages, Wasmtime's pooling `MemoryImageSlot` keeps grown linear memory
-    // mapped and resident across calls (`pbench::mem` / CDT `sbrk`) instead of issuing Linux
-    // `mprotect(PROT_NONE)` cross-core TLB shootdown IPIs on every instantiate and
-    // `mprotect(PROT_READ|PROT_WRITE)` + minor page faults on every `memory.grow`, while
-    // preserving 100% WebAssembly/Spring trap semantics.
-    cfg.signals_based_traps(false);
-    cfg.memory_guard_size(0);
     cfg.cranelift_opt_level(OptLevel::Speed);
     // All NaN-producing float ops in `antelope-wasm-frontend` guard hardware execution with an
     // explicit `r == r` check and fall back to exact Berkeley SoftFloat 3e `8086-SSE` on any NaN,
