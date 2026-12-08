@@ -6,9 +6,10 @@
 
 **An independent, MIT-licensed Antelope (Spring / Savanna) full node, block producer, and BLS12-381 finalizer written in Rust.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-f97316.svg)](./LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-2024%20Edition-ea580c.svg)](https://www.rust-lang.org/)
-[![Consensus](https://img.shields.io/badge/Consensus-Savanna%20200ms%20BLS12--381-38bdf8.svg)](./docs/getting-started.md)
+[![CI](https://github.com/eosrio/antelope-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/eosrio/antelope-rust/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/static/v1?label=License&message=MIT&color=f97316)](./LICENSE)
+[![Rust](https://img.shields.io/static/v1?label=Rust&message=2024+Edition&color=ea580c)](https://www.rust-lang.org/)
+[![Consensus](https://img.shields.io/static/v1?label=Consensus&message=Savanna+200ms+BLS12-381&color=38bdf8)](./docs/getting-started.md)
 
 [Documentation (`docs/`)](./docs/getting-started.md) · [Deep API & WormDB](./docs/deep-api.md) · [Engineering Plan](./PLAN.md) · [Architecture Rules](./docs/ARCHITECTURE-RULES.md) · [Roadmap](./docs/roadmap.md)
 
