@@ -98,8 +98,10 @@ impl IpCidr {
                 (u128::from(addr) & ipv6_mask(self.prefix_len)) == u128::from(net)
             }
             (IpAddr::V6(net), IpAddr::V4(addr)) => {
-                let mapped = addr.to_ipv6_mapped();
-                (u128::from(mapped) & ipv6_mask(self.prefix_len)) == u128::from(net)
+                self.prefix_len >= 96
+                    && net.to_ipv4_mapped().is_some()
+                    && (u128::from(addr.to_ipv6_mapped()) & ipv6_mask(self.prefix_len))
+                        == u128::from(net)
             }
         }
     }
@@ -540,13 +542,21 @@ impl PeerRegistry {
             .store(state.peers.len(), Ordering::Release);
     }
 
-    fn rebind_inbound_node(&self, id: u64, new_node_id: Checksum256) -> bool {
+    fn rebind_inbound_node(
+        &self,
+        id: u64,
+        new_node_id: Checksum256,
+        new_policy: PeerGossipPolicy,
+    ) -> bool {
         let mut state = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(&owner) = state.active_node_ids.get(&new_node_id) {
             if owner == id {
+                if let Some(entry) = state.peers.get_mut(&id) {
+                    entry.policy = new_policy;
+                }
                 return true;
             }
             self.duplicate_rejections.fetch_add(1, Ordering::Relaxed);
@@ -560,8 +570,19 @@ impl PeerRegistry {
         state.active_node_ids.insert(new_node_id, id);
         if let Some(entry) = state.peers.get_mut(&id) {
             entry.node_id = new_node_id;
+            entry.policy = new_policy;
         }
         true
+    }
+
+    fn tighten_inbound_tx_suppression(&self, id: u64) {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = state.peers.get_mut(&id) {
+            entry.policy.suppress_tx_gossip = true;
+        }
     }
 
     fn unregister(&self, id: u64) {
@@ -1278,7 +1299,12 @@ async fn handle_peer_connection(
 
                 if let Some(id) = peer_id {
                     if peer_node_id != Some(hs.node_id) {
-                        if !registry.rebind_inbound_node(id, hs.node_id) {
+                        let new_policy = config.resolve_peer_gossip_policy(
+                            peer_addr,
+                            hs.node_id,
+                            &hs.p2p_address,
+                        );
+                        if !registry.rebind_inbound_node(id, hs.node_id, new_policy) {
                             send_go_away_best_effort(
                                 &consensus_tx,
                                 GoAwayReason::Duplicate,
@@ -1290,6 +1316,10 @@ async fn handle_peer_connection(
                             break;
                         }
                         peer_node_id = Some(hs.node_id);
+                    } else if hs.p2p_address.contains(":blk") {
+                        // Tighten tx suppression if the peer switches to `:blk` on re-handshake
+                        // without clobbering dynamic `set_peer_gossip_policy` overrides.
+                        registry.tighten_inbound_tx_suppression(id);
                     }
                     handshake_gen = handshake_gen.saturating_add(1);
                     let reply = build_server_handshake(&config, provider.as_ref(), handshake_gen);
@@ -1953,6 +1983,25 @@ mod tests {
 
         let all_v6: IpCidr = "::/0".parse().expect("::/0 valid");
         assert!(all_v6.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        // Native IPv6 CIDRs outside `::ffff:0:0/96` MUST NOT falsely match native IPv4 addresses.
+        let sample_v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        assert!(!all_v6.contains(sample_v4));
+        assert!(!all_v6.contains(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let v6_zero_64: IpCidr = "::/64".parse().expect("::/64 valid");
+        assert!(!v6_zero_64.contains(sample_v4));
+        let v6_zero_80: IpCidr = "::/80".parse().expect("::/80 valid");
+        assert!(!v6_zero_80.contains(sample_v4));
+        let v6_zero_96: IpCidr = "::/96".parse().expect("::/96 valid");
+        assert!(!v6_zero_96.contains(sample_v4));
+
+        // Explicit IPv4-mapped IPv6 CIDRs (`::ffff:0:0/96` and sub-prefixes) DO match IPv4.
+        let v4_mapped_cidr: IpCidr = "::ffff:198.51.100.0/120"
+            .parse()
+            .expect("valid v4-mapped v6 cidr");
+        assert!(v4_mapped_cidr.contains(sample_v4));
+        assert!(!v4_mapped_cidr.contains(IpAddr::V4(Ipv4Addr::new(198, 51, 101, 7))));
+        let all_v4_mapped: IpCidr = "::ffff:0:0/96".parse().expect("valid ::ffff:0:0/96 cidr");
+        assert!(all_v4_mapped.contains(sample_v4));
 
         assert!("198.51.100.1/33".parse::<IpCidr>().is_err());
         assert!("2001:db8::1/129".parse::<IpCidr>().is_err());

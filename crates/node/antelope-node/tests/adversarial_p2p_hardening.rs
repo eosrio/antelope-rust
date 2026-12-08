@@ -883,8 +883,124 @@ async fn bp_peer_gossip_isolation_suppresses_tx_while_delivering_blocks_and_vote
             "bp_peer must stay isolated when public_peer re-enables tx gossip"
         );
 
+        // Dynamic isolation must survive a routine same-node_id re-handshake (without `:blk`).
+        assert!(handle.set_peer_gossip_policy(&public_node_id, PeerGossipPolicy::tx_isolated()));
+        let routine_re_hs =
+            make_handshake(chain_id, public_node_id, "127.0.0.1:9411 - public-peer", 2);
+        write_net_msg(&mut public_peer, &routine_re_hs).await;
+        assert!(matches!(
+            read_net_msg(&mut public_peer, IO_TIMEOUT).await,
+            Some(NetMessage::Handshake(ref h)) if h.generation == 2
+        ));
+        assert_eq!(
+            handle.peer_gossip_policy(&public_node_id),
+            Some(PeerGossipPolicy::tx_isolated()),
+            "routine same-node_id re-handshake must preserve dynamic isolation override"
+        );
+
+        // Re-enable tx gossip, then add `:blk` on same-node_id re-handshake -> tightens to isolated!
+        assert!(handle.set_peer_gossip_policy(&public_node_id, PeerGossipPolicy::full()));
+        let blk_re_hs = make_handshake(
+            chain_id,
+            public_node_id,
+            "127.0.0.1:9411 - public-peer:blk",
+            3,
+        );
+        write_net_msg(&mut public_peer, &blk_re_hs).await;
+        assert!(matches!(
+            read_net_msg(&mut public_peer, IO_TIMEOUT).await,
+            Some(NetMessage::Handshake(ref h)) if h.generation == 3
+        ));
+        assert_eq!(
+            handle.peer_gossip_policy(&public_node_id),
+            Some(PeerGossipPolicy::tx_isolated()),
+            "adding :blk on same-node_id re-handshake must tighten suppress_tx_gossip = true"
+        );
+        assert_eq!(handle.broadcast_packed_transaction(vec![0xBB, 0xCC]), 0);
+
+        // Re-handshake policy bypass guard: a peer handshaking first with a non-isolated node_id
+        // and then re-handshaking into an isolated `tx_isolated_node_ids` identity MUST NOT bypass
+        // `PeerGossipPolicy::tx_isolated()`!
         drop(bp_peer);
+        wait_for_peer_count(&handle, 1, IO_TIMEOUT).await;
+        let transient_node_id = Checksum256::from_bytes([0xC6; 32]);
+        let (mut rebind_peer, hs_rebind_init) = connect_and_handshake(
+            addr,
+            chain_id,
+            transient_node_id,
+            "127.0.0.1:9412 - rebind-peer",
+        )
+        .await;
+        assert!(matches!(hs_rebind_init, NetMessage::Handshake(_)));
+        wait_for_peer_count(&handle, 2, IO_TIMEOUT).await;
+        assert_eq!(
+            handle.peer_gossip_policy(&transient_node_id),
+            Some(PeerGossipPolicy::full())
+        );
+
+        // Re-handshake into `bp_node_id` (listed in `cfg.tx_isolated_node_ids`):
+        let rebind_to_isolated =
+            make_handshake(chain_id, bp_node_id, "127.0.0.1:9412 - rebind-peer", 2);
+        write_net_msg(&mut rebind_peer, &rebind_to_isolated).await;
+        assert!(matches!(
+            read_net_msg(&mut rebind_peer, IO_TIMEOUT).await,
+            Some(NetMessage::Handshake(ref h)) if h.generation == 2
+        ));
+        assert!(!handle.is_node_connected(&transient_node_id));
+        assert!(handle.is_node_connected(&bp_node_id));
+        assert_eq!(
+            handle.peer_gossip_policy(&bp_node_id),
+            Some(PeerGossipPolicy::tx_isolated()),
+            "re-handshaking into an isolated node_id MUST enforce tx_isolated policy"
+        );
+        assert_eq!(handle.broadcast_packed_transaction(vec![0xDD, 0xEE]), 0);
+        assert_eq!(handle.broadcast_raw_signed_block(raw5.clone()), 2);
+        assert!(matches!(
+            read_net_msg(&mut rebind_peer, IO_TIMEOUT).await,
+            Some(NetMessage::SignedBlock(b)) if b.block_num() == *bn5
+        ));
+        assert!(
+            read_net_msg(&mut rebind_peer, Duration::from_millis(120))
+                .await
+                .is_none(),
+            "rebound isolated peer must receive zero transactions"
+        );
+
+        drop(rebind_peer);
         drop(public_peer);
+        handle.wait_stopped().await;
+    }
+
+    // -------------------------------------------------------------------------
+    // Case D: IPv6 `::/0` and `::/64` in `tx_isolated_cidrs` must NOT falsely isolate IPv4 peers
+    // -------------------------------------------------------------------------
+    {
+        let provider = Arc::new(InMemoryBlockProvider::new(chain_id));
+        let mut cfg = P2pServerConfig::for_chain(loopback_ephemeral(), chain_id);
+        cfg.tx_isolated_cidrs = vec![
+            "::/0".parse::<IpCidr>().expect("valid ::/0"),
+            "::/64".parse::<IpCidr>().expect("valid ::/64"),
+        ];
+        let (handle, _events) = P2pServer::bind(cfg, provider).await.expect("bind Case D");
+        let addr = handle.local_addr();
+
+        let v4_node = Checksum256::from_bytes([0xC7; 32]);
+        let (mut v4_peer, hs) =
+            connect_and_handshake(addr, chain_id, v4_node, "127.0.0.1:9420 - v4-full").await;
+        assert!(matches!(hs, NetMessage::Handshake(_)));
+        wait_for_peer_count(&handle, 1, IO_TIMEOUT).await;
+        assert_eq!(
+            handle.peer_gossip_policy(&v4_node),
+            Some(PeerGossipPolicy::full()),
+            "IPv6 ::/0 and ::/64 CIDRs MUST NOT isolate native IPv4 127.0.0.1 peers"
+        );
+        assert_eq!(handle.broadcast_packed_transaction(vec![0x12, 0x34]), 1);
+        assert!(matches!(
+            read_net_msg(&mut v4_peer, IO_TIMEOUT).await,
+            Some(NetMessage::PackedTransaction { .. })
+        ));
+
+        drop(v4_peer);
         handle.wait_stopped().await;
     }
 }
