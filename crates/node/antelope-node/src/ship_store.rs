@@ -7,41 +7,55 @@
 //!   - Contiguous records:
 //!     - 128-byte fixed header:
 //!       - `[0..4]`: `u32 LE block_num` (`>= 1`)
-//!       - `[4..8]`: `u32 LE flags` (`HAS_PREV_BLOCK_ID | HAS_RAW_BLOCK | HAS_TRACES | HAS_DELTAS | HAS_FINALITY_DATA`)
+//!       - `[4..8]`: `u32 LE flags` (`HAS_PREV_BLOCK_ID | HAS_RAW_BLOCK | HAS_TRACES | HAS_DELTAS | HAS_FINALITY_DATA | COMPRESSED_ZLIB`)
 //!       - `[8..40]`: `32B block_id`
 //!       - `[40..72]`: `32B prev_block_id` (zeroed when `HAS_PREV_BLOCK_ID` is unset)
 //!       - `[72..76]`: `u32 LE lib_block_num` (`0` if unset)
 //!       - `[76..108]`: `32B lib_block_id` (zeroed if unset)
-//!       - `[108..112]`: `u32 LE raw_block_len`
-//!       - `[112..116]`: `u32 LE traces_len`
-//!       - `[116..120]`: `u32 LE deltas_len`
-//!       - `[120..124]`: `u32 LE finality_data_len`
-//!       - `[124..128]`: `u32 LE reserved` (`0`)
-//!     - Concatenated payload bytes: `[raw_block][traces][deltas][finality_data]`
-//!     - 4-byte trailer: `[u32 LE ieee_crc32]` covering the 128-byte record header + all payload bytes.
+//!       - `[108..112]`: `u32 LE raw_block_len` (uncompressed length)
+//!       - `[112..116]`: `u32 LE traces_len` (uncompressed length)
+//!       - `[116..120]`: `u32 LE deltas_len` (uncompressed length)
+//!       - `[120..124]`: `u32 LE finality_data_len` (uncompressed length)
+//!       - `[124..128]`: `u32 LE compressed_payload_len` (`0` when `COMPRESSED_ZLIB` is unset;
+//!         exact on-disk zlib payload byte length when `COMPRESSED_ZLIB` is set)
+//!     - Concatenated payload bytes: either raw `[raw_block][traces][deltas][finality_data]`
+//!       (legacy v1 / incompressible records) or RFC 1950 zlib-compressed bytes of that
+//!       concatenation when `COMPRESSED_ZLIB` is set (`compressed.len() < raw.len()`).
+//!     - 4-byte trailer: `[u32 LE ieee_crc32]` covering the 128-byte record header + all on-disk
+//!       payload bytes.
 //! - **`ship_history.index`** (fixed-size binary index):
 //!   - Fixed 80-byte entries indexed at `(block_num - first_block_num) * 80`:
 //!     `[u64 LE log_offset][u32 LE record_len][u32 LE flags][32B block_id][32B prev_block_id]`
 //!   - Enables `O(1)` lookup by `block_num` and `O(1)` block-ID/range queries without retaining
 //!     historical payloads in RAM.
 //!
-//! # Crash Recovery & Fork Rewinds
-//! - On [`ShipDiskStore::open`] / [`ShipDiskStore::open_with_config`], every record in
-//!   `ship_history.log` is validated end-to-end against its IEEE 802.3 CRC-32; any incomplete
-//!   or corrupted tail left by an abrupt power cut is truncated cleanly and `ship_history.index`
-//!   is rebuilt automatically if missing or out of sync.
+//! # Crash Recovery, Fork Rewinds & Physical Compaction
+//! - On [`ShipDiskStore::open`] / [`ShipDiskStore::open_with_config`], any stale
+//!   `*.compact.tmp` files left by an interrupted compaction are cleaned up safely, every record
+//!   in `ship_history.log` is validated end-to-end against its IEEE 802.3 CRC-32 in `O(1)` per
+//!   record without decompressing payloads, any incomplete or corrupted tail left by an abrupt
+//!   power cut is truncated cleanly, and `ship_history.index` is rebuilt automatically if missing
+//!   or out of sync.
 //! - [`ShipDiskStore::truncate_from`] cleanly truncates reversible tail blocks on fork rewinds
 //!   (truncating `ship_history.log` first, then `ship_history.index`, both durably synced) and
 //!   restores `head`, `last_irreversible`, and per-stream block ranges from the surviving tip.
+//! - When `retain_blocks` is set and expired physical records accumulate past the compaction
+//!   slack threshold (`max(retain_blocks / 4, 2048)` by default), [`ShipDiskStore`] atomically
+//!   compacts `ship_history.log` and `ship_history.index` via `*.compact.tmp` staging, durable
+//!   `sync_all()`, and crash-safe replacement (log first, then index) without re-compressing
+//!   existing record payloads.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 #[cfg(not(unix))]
 use std::sync::Mutex;
 
 use antelope_finality::crc32_ieee;
 use antelope_primitives::Checksum256;
+use flate2::Compression;
+use flate2::bufread::ZlibDecoder;
+use flate2::write::ZlibEncoder;
 use thiserror::Error;
 
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
@@ -57,6 +71,19 @@ pub const SHIP_LOG_FILENAME: &str = "ship_history.log";
 
 /// Filename of the fixed-size binary SHiP history index.
 pub const SHIP_INDEX_FILENAME: &str = "ship_history.index";
+
+/// Staging filename used during crash-safe log compaction.
+const SHIP_LOG_COMPACT_TMP_FILENAME: &str = "ship_history.log.compact.tmp";
+
+/// Staging filename used during crash-safe index compaction.
+const SHIP_INDEX_COMPACT_TMP_FILENAME: &str = "ship_history.index.compact.tmp";
+
+/// Minimum extra expired blocks tolerated before automatic physical compaction when
+/// `retain_blocks` is active (adaptive slack is `max(retain_blocks / 4, 2048)`).
+const DEFAULT_COMPACTION_MIN_SLACK_BLOCKS: u64 = 2_048;
+
+/// Fixed streaming copy buffer size (`64 KiB`) used during physical log compaction.
+const COMPACTION_COPY_BUF_BYTES: usize = 64 * 1024;
 
 const SHIP_LOG_HEADER_BYTES: u64 = 16;
 const RECORD_HEADER_BYTES: usize = 128;
@@ -81,11 +108,13 @@ const FLAG_HAS_RAW_BLOCK: u32 = 1 << 1;
 const FLAG_HAS_TRACES: u32 = 1 << 2;
 const FLAG_HAS_DELTAS: u32 = 1 << 3;
 const FLAG_HAS_FINALITY_DATA: u32 = 1 << 4;
+const FLAG_COMPRESSED_ZLIB: u32 = 1 << 5;
 const ALL_KNOWN_FLAGS: u32 = FLAG_HAS_PREV_BLOCK_ID
     | FLAG_HAS_RAW_BLOCK
     | FLAG_HAS_TRACES
     | FLAG_HAS_DELTAS
-    | FLAG_HAS_FINALITY_DATA;
+    | FLAG_HAS_FINALITY_DATA
+    | FLAG_COMPRESSED_ZLIB;
 
 /// Errors raised by [`ShipDiskStore`].
 #[derive(Debug, Error)]
@@ -200,6 +229,14 @@ impl ShipIndexEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ValidatedPayloadSizes {
+    /// Total uncompressed `[raw_block][traces][deltas][finality_data]` byte length.
+    uncompressed: usize,
+    /// Exact on-disk payload byte length stored between the 128-byte header and 4-byte CRC-32.
+    on_disk: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DecodedRecordHeader {
     block_num: u32,
@@ -211,7 +248,7 @@ struct DecodedRecordHeader {
     traces_len: u32,
     deltas_len: u32,
     finality_data_len: u32,
-    reserved: u32,
+    compressed_payload_len: u32,
 }
 
 impl DecodedRecordHeader {
@@ -226,7 +263,7 @@ impl DecodedRecordHeader {
         let traces_len = u32::from_le_bytes(hdr[112..116].try_into().expect("4 bytes"));
         let deltas_len = u32::from_le_bytes(hdr[116..120].try_into().expect("4 bytes"));
         let finality_data_len = u32::from_le_bytes(hdr[120..124].try_into().expect("4 bytes"));
-        let reserved = u32::from_le_bytes(hdr[124..128].try_into().expect("4 bytes"));
+        let compressed_payload_len = u32::from_le_bytes(hdr[124..128].try_into().expect("4 bytes"));
         Self {
             block_num,
             flags,
@@ -240,12 +277,12 @@ impl DecodedRecordHeader {
             traces_len,
             deltas_len,
             finality_data_len,
-            reserved,
+            compressed_payload_len,
         }
     }
 
-    fn validated_payload_total(&self) -> Option<usize> {
-        if self.block_num == 0 || self.reserved != 0 || (self.flags & !ALL_KNOWN_FLAGS) != 0 {
+    fn validated_payload_sizes(&self) -> Option<ValidatedPayloadSizes> {
+        if self.block_num == 0 || (self.flags & !ALL_KNOWN_FLAGS) != 0 {
             return None;
         }
         if (self.flags & FLAG_HAS_RAW_BLOCK) == 0 && self.raw_block_len != 0 {
@@ -264,11 +301,31 @@ impl DecodedRecordHeader {
             .checked_add(u64::from(self.traces_len))?
             .checked_add(u64::from(self.deltas_len))?
             .checked_add(u64::from(self.finality_data_len))?;
-        let total_usize = usize::try_from(total).ok()?;
-        if total_usize > MAX_SHIP_RECORD_PAYLOAD_BYTES {
+        let uncompressed = usize::try_from(total).ok()?;
+        if uncompressed > MAX_SHIP_RECORD_PAYLOAD_BYTES {
             return None;
         }
-        Some(total_usize)
+        if (self.flags & FLAG_COMPRESSED_ZLIB) != 0 {
+            if self.compressed_payload_len == 0 {
+                return None;
+            }
+            let on_disk = usize::try_from(self.compressed_payload_len).ok()?;
+            if on_disk > MAX_SHIP_RECORD_PAYLOAD_BYTES {
+                return None;
+            }
+            Some(ValidatedPayloadSizes {
+                uncompressed,
+                on_disk,
+            })
+        } else {
+            if self.compressed_payload_len != 0 {
+                return None;
+            }
+            Some(ValidatedPayloadSizes {
+                uncompressed,
+                on_disk: uncompressed,
+            })
+        }
     }
 }
 
@@ -281,14 +338,15 @@ impl DecodedRecordHeader {
 #[derive(Debug)]
 pub struct ShipDiskStore {
     dir: PathBuf,
-    log_file: File,
-    index_file: File,
+    log_file: Option<File>,
+    index_file: Option<File>,
     #[cfg(not(unix))]
     read_lock: Mutex<()>,
     first_block_num: u32,
     block_count: u64,
     log_bytes: u64,
     retain_blocks: Option<u32>,
+    compaction_slack_override: Option<u64>,
     sync_on_append: bool,
     head: BlockPosition,
     last_irreversible: BlockPosition,
@@ -326,31 +384,24 @@ impl ShipDiskStore {
 
     /// Opens or creates a [`ShipDiskStore`] with explicit [`ShipDiskStoreConfig`].
     ///
-    /// Automatically verifies trailing IEEE CRC-32 checksums on startup, truncates any torn
-    /// tail left by an abrupt crash, and rebuilds `ship_history.index` if missing or out of sync.
+    /// Automatically cleans up any stale `*.compact.tmp` files left by an interrupted compaction,
+    /// verifies trailing IEEE CRC-32 checksums on startup without decompressing payloads,
+    /// truncates any torn tail left by an abrupt crash, and rebuilds `ship_history.index` if
+    /// missing or out of sync.
     pub fn open_with_config(
         dir: impl AsRef<Path>,
         config: ShipDiskStoreConfig,
     ) -> Result<Self, ShipStoreError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
+        cleanup_compact_tmp_files(&dir)?;
 
         let retain_blocks = config.retain_blocks.filter(|&n| n > 0);
         let log_path = dir.join(SHIP_LOG_FILENAME);
         let index_path = dir.join(SHIP_INDEX_FILENAME);
 
-        let mut log_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&log_path)?;
-        let mut index_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&index_path)?;
+        let mut log_file = open_rw_file(&log_path)?;
+        let mut index_file = open_rw_file(&index_path)?;
 
         let orig_log_len = log_file.metadata()?.len();
         let orig_index_len = index_file.metadata()?.len();
@@ -407,7 +458,8 @@ impl ShipDiskStore {
         }
         let mut first_block_num = u32::from_le_bytes(hdr[12..16].try_into().expect("4 bytes"));
 
-        // Sequentially verify every record in `ship_history.log` without retaining payloads in RAM.
+        // Sequentially verify every record in `ship_history.log` without retaining or
+        // decompressing payloads in RAM.
         let mut valid_entries: Vec<ShipIndexEntry> = Vec::new();
         let mut scratch: Vec<u8> = Vec::new();
         let mut cursor = SHIP_LOG_HEADER_BYTES;
@@ -426,11 +478,11 @@ impl ShipDiskStore {
                 break;
             }
             let rec_hdr = DecodedRecordHeader::decode(&rec_hdr_bytes);
-            let Some(payload_total) = rec_hdr.validated_payload_total() else {
+            let Some(payload_sizes) = rec_hdr.validated_payload_sizes() else {
                 break;
             };
             let Some(rec_total_usize) = RECORD_HEADER_BYTES
-                .checked_add(payload_total)
+                .checked_add(payload_sizes.on_disk)
                 .and_then(|v| v.checked_add(RECORD_TRAILER_BYTES))
             else {
                 break;
@@ -473,7 +525,7 @@ impl ShipDiskStore {
             {
                 break;
             }
-            let body_end = RECORD_HEADER_BYTES + payload_total;
+            let body_end = RECORD_HEADER_BYTES + payload_sizes.on_disk;
             let stored_crc = u32::from_le_bytes(
                 scratch[body_end..rec_total_usize]
                     .try_into()
@@ -555,16 +607,17 @@ impl ShipDiskStore {
         let block_count = valid_entries.len() as u64;
         let ranges = compute_ranges_from_entries(&valid_entries, first_block_num, retain_blocks);
 
-        Ok(Self {
+        let mut store = Self {
             dir,
-            log_file,
-            index_file,
+            log_file: Some(log_file),
+            index_file: Some(index_file),
             #[cfg(not(unix))]
             read_lock: Mutex::new(()),
             first_block_num,
             block_count,
             log_bytes: cursor,
             retain_blocks,
+            compaction_slack_override: None,
             sync_on_append: config.sync_on_append,
             head,
             last_irreversible,
@@ -573,7 +626,9 @@ impl ShipDiskStore {
             finality_range: ranges.finality,
             truncated_tail_bytes,
             index_rebuilt,
-        })
+        };
+        store.maybe_compact_retained()?;
+        Ok(store)
     }
 
     fn empty(
@@ -587,14 +642,15 @@ impl ShipDiskStore {
     ) -> Self {
         Self {
             dir,
-            log_file,
-            index_file,
+            log_file: Some(log_file),
+            index_file: Some(index_file),
             #[cfg(not(unix))]
             read_lock: Mutex::new(()),
             first_block_num: 0,
             block_count: 0,
             log_bytes: SHIP_LOG_HEADER_BYTES,
             retain_blocks,
+            compaction_slack_override: None,
             sync_on_append,
             head: BlockPosition::default(),
             last_irreversible: BlockPosition::default(),
@@ -681,11 +737,78 @@ impl ShipDiskStore {
         self.retain_blocks
     }
 
-    /// Updates the sliding `retain_blocks` window (`None` or `Some(0)` = unlimited) and
-    /// recomputes per-stream block ranges from `ship_history.index`.
+    /// Updates the sliding `retain_blocks` window (`None` or `Some(0)` = unlimited),
+    /// recomputes per-stream block ranges from `ship_history.index`, and triggers physical
+    /// disk compaction if expired blocks already exceed the compaction threshold.
     pub fn set_retain_blocks(&mut self, retain_blocks: Option<u32>) -> Result<(), ShipStoreError> {
         self.retain_blocks = retain_blocks.filter(|&n| n > 0);
-        self.recompute_all_ranges_from_index()
+        self.recompute_all_ranges_from_index()?;
+        self.maybe_compact_retained()?;
+        Ok(())
+    }
+
+    /// Configures an explicit compaction slack threshold (extra expired blocks above
+    /// `retain_blocks` before physical compaction runs automatically), returning `self`
+    /// for ergonomic builder-style configuration and testing.
+    #[must_use]
+    pub fn with_compaction_slack(mut self, slack_blocks: u64) -> Self {
+        self.compaction_slack_override = Some(slack_blocks.max(1));
+        self
+    }
+
+    /// Updates or resets the compaction slack override (`None` restores the default adaptive
+    /// slack `max(retain_blocks / 4, 2048)`).
+    pub fn set_compaction_slack(&mut self, slack_blocks: Option<u64>) {
+        self.compaction_slack_override = slack_blocks.map(|s| s.max(1));
+    }
+
+    /// Physically compacts `ship_history.log` and `ship_history.index` to discard blocks
+    /// older than [`Self::begin_block`], reclaiming disk space atomically without
+    /// re-compressing existing payloads.
+    ///
+    /// Returns the number of expired physical blocks reclaimed (`0` when no expired blocks exist).
+    pub fn compact_retained(&mut self) -> Result<u64, ShipStoreError> {
+        if self.block_count == 0 {
+            return Ok(0);
+        }
+        let begin = self.begin_block();
+        if begin <= self.first_block_num {
+            return Ok(0);
+        }
+        let skip_count = u64::from(begin - self.first_block_num);
+        if skip_count >= self.block_count {
+            return Ok(0);
+        }
+        let keep_count = self.block_count - skip_count;
+
+        let tmp_log_path = self.dir.join(SHIP_LOG_COMPACT_TMP_FILENAME);
+        let tmp_index_path = self.dir.join(SHIP_INDEX_COMPACT_TMP_FILENAME);
+
+        let build_result = self.write_compacted_temp_files(
+            &tmp_log_path,
+            &tmp_index_path,
+            begin,
+            skip_count,
+            keep_count,
+        );
+        let (new_log_bytes, new_ranges) = match build_result {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = cleanup_compact_tmp_files(&self.dir);
+                return Err(err);
+            }
+        };
+
+        self.swap_compacted_files(&tmp_log_path, &tmp_index_path)?;
+
+        self.first_block_num = begin;
+        self.block_count = keep_count;
+        self.log_bytes = new_log_bytes;
+        self.trace_range = new_ranges.trace;
+        self.delta_range = new_ranges.delta;
+        self.finality_range = new_ranges.finality;
+
+        Ok(skip_count)
     }
 
     /// Returns the current head [`BlockPosition`] (default zero position when empty).
@@ -833,8 +956,11 @@ impl ShipDiskStore {
 
     /// Appends a contiguous [`ShipBlockRecord`] with explicit `last_irreversible` and `sync` control.
     ///
-    /// Every record is protected by an IEEE 802.3 CRC-32 trailer. Even with `sync = false`,
-    /// crash consistency is guaranteed by torn-tail truncation + index rebuild on [`ShipDiskStore::open`].
+    /// Every record is compressed with RFC 1950 zlib (`Compression::fast()`) whenever doing so
+    /// reduces payload bytes, and protected by an IEEE 802.3 CRC-32 trailer. Even with
+    /// `sync = false`, crash consistency is guaranteed by torn-tail truncation + index rebuild on
+    /// [`ShipDiskStore::open`]. When `retain_blocks` is set and expired blocks cross the
+    /// compaction slack threshold, physical compaction runs automatically.
     pub fn append_with_sync(
         &mut self,
         record: &ShipBlockRecord,
@@ -842,6 +968,8 @@ impl ShipDiskStore {
         sync: bool,
     ) -> Result<(), ShipStoreError> {
         Self::validate_record(record)?;
+        let _ = self.log_file_ref()?;
+        let _ = self.index_file_ref()?;
         let block_num = record.block_num;
 
         let raw_block = record.raw_block.as_deref();
@@ -860,7 +988,8 @@ impl ShipDiskStore {
 
         if self.block_count == 0 {
             self.first_block_num = block_num;
-            write_log_header(&mut self.log_file, block_num)?;
+            let log_file = self.log_file_mut()?;
+            write_log_header(log_file, block_num)?;
         } else {
             let offset_u32 = u32::try_from(self.block_count)
                 .map_err(|_| ShipStoreError::Corrupt("block_count exceeds u32".into()))?;
@@ -895,7 +1024,22 @@ impl ShipDiskStore {
 
         let prev_block_id = record.prev_block_id.unwrap_or_default();
         let payload_total = payload_total_u64 as usize;
-        let record_len_usize = RECORD_HEADER_BYTES + payload_total + RECORD_TRAILER_BYTES;
+
+        let mut compressed_payload: Option<Vec<u8>> = None;
+        let mut compressed_payload_len = 0u32;
+        if payload_total > 0 {
+            let compressed = zlib_compress_parts(raw_block, traces, deltas, finality_data)?;
+            if !compressed.is_empty() && compressed.len() < payload_total {
+                compressed_payload_len = u32::try_from(compressed.len()).map_err(|_| {
+                    ShipStoreError::Corrupt("compressed payload length exceeds u32".into())
+                })?;
+                flags |= FLAG_COMPRESSED_ZLIB;
+                compressed_payload = Some(compressed);
+            }
+        }
+        let on_disk_payload_len = compressed_payload.as_ref().map_or(payload_total, Vec::len);
+
+        let record_len_usize = RECORD_HEADER_BYTES + on_disk_payload_len + RECORD_TRAILER_BYTES;
         let record_len = u32::try_from(record_len_usize)
             .map_err(|_| ShipStoreError::Corrupt("record length exceeds u32".into()))?;
 
@@ -910,20 +1054,24 @@ impl ShipDiskStore {
         buf.extend_from_slice(&traces_len.to_le_bytes());
         buf.extend_from_slice(&deltas_len.to_le_bytes());
         buf.extend_from_slice(&finality_len.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        buf.extend_from_slice(&compressed_payload_len.to_le_bytes());
         debug_assert_eq!(buf.len(), RECORD_HEADER_BYTES);
 
-        if let Some(b) = raw_block {
-            buf.extend_from_slice(b);
-        }
-        if let Some(b) = traces {
-            buf.extend_from_slice(b);
-        }
-        if let Some(b) = deltas {
-            buf.extend_from_slice(b);
-        }
-        if let Some(b) = finality_data {
-            buf.extend_from_slice(b);
+        if let Some(compressed) = compressed_payload.as_deref() {
+            buf.extend_from_slice(compressed);
+        } else {
+            if let Some(b) = raw_block {
+                buf.extend_from_slice(b);
+            }
+            if let Some(b) = traces {
+                buf.extend_from_slice(b);
+            }
+            if let Some(b) = deltas {
+                buf.extend_from_slice(b);
+            }
+            if let Some(b) = finality_data {
+                buf.extend_from_slice(b);
+            }
         }
 
         let checksum = crc32_ieee(&buf);
@@ -931,10 +1079,13 @@ impl ShipDiskStore {
         debug_assert_eq!(buf.len(), record_len_usize);
 
         let log_offset = self.log_bytes;
-        self.log_file.seek(SeekFrom::Start(log_offset))?;
-        self.log_file.write_all(&buf)?;
-        if sync {
-            self.log_file.sync_data()?;
+        {
+            let log_file = self.log_file_mut()?;
+            log_file.seek(SeekFrom::Start(log_offset))?;
+            log_file.write_all(&buf)?;
+            if sync {
+                log_file.sync_data()?;
+            }
         }
 
         let entry = ShipIndexEntry {
@@ -945,10 +1096,13 @@ impl ShipDiskStore {
             prev_block_id,
         };
         let idx_offset = self.block_count * (INDEX_ENTRY_BYTES as u64);
-        self.index_file.seek(SeekFrom::Start(idx_offset))?;
-        self.index_file.write_all(&entry.encode())?;
-        if sync {
-            self.index_file.sync_data()?;
+        {
+            let index_file = self.index_file_mut()?;
+            index_file.seek(SeekFrom::Start(idx_offset))?;
+            index_file.write_all(&entry.encode())?;
+            if sync {
+                index_file.sync_data()?;
+            }
         }
 
         self.log_bytes = log_offset + u64::from(record_len);
@@ -979,6 +1133,7 @@ impl ShipDiskStore {
             });
         }
         self.advance_ranges_for_retention()?;
+        self.maybe_compact_retained()?;
 
         Ok(())
     }
@@ -1000,10 +1155,16 @@ impl ShipDiskStore {
 
         if from_block_num <= self.first_block_num {
             let removed = self.block_count;
-            self.log_file.set_len(SHIP_LOG_HEADER_BYTES)?;
-            write_log_header(&mut self.log_file, 0)?;
-            self.index_file.set_len(0)?;
-            self.index_file.sync_all()?;
+            {
+                let log_file = self.log_file_mut()?;
+                log_file.set_len(SHIP_LOG_HEADER_BYTES)?;
+                write_log_header(log_file, 0)?;
+            }
+            {
+                let index_file = self.index_file_mut()?;
+                index_file.set_len(0)?;
+                index_file.sync_all()?;
+            }
 
             self.first_block_num = 0;
             self.block_count = 0;
@@ -1034,7 +1195,11 @@ impl ShipDiskStore {
 
         // Read surviving tip's LIB from its 128-byte record header before updating metadata.
         let mut tip_hdr_bytes = [0u8; RECORD_HEADER_BYTES];
-        self.read_exact_at_offset(&self.log_file, prev_entry.log_offset, &mut tip_hdr_bytes)?;
+        self.read_exact_at_offset(
+            self.log_file_ref()?,
+            prev_entry.log_offset,
+            &mut tip_hdr_bytes,
+        )?;
         let tip_hdr = DecodedRecordHeader::decode(&tip_hdr_bytes);
         let new_last_block = from_block_num - 1;
         if tip_hdr.block_num != new_last_block || tip_hdr.block_id != prev_entry.block_id {
@@ -1044,11 +1209,16 @@ impl ShipDiskStore {
         }
 
         // Crash-safe truncation order: log first (source of truth), then index.
-        self.log_file.set_len(cut_entry.log_offset)?;
-        self.log_file.sync_all()?;
-        self.index_file
-            .set_len(keep_count * (INDEX_ENTRY_BYTES as u64))?;
-        self.index_file.sync_all()?;
+        {
+            let log_file = self.log_file_mut()?;
+            log_file.set_len(cut_entry.log_offset)?;
+            log_file.sync_all()?;
+        }
+        {
+            let index_file = self.index_file_mut()?;
+            index_file.set_len(keep_count * (INDEX_ENTRY_BYTES as u64))?;
+            index_file.sync_all()?;
+        }
 
         self.block_count = keep_count;
         self.log_bytes = cut_entry.log_offset;
@@ -1064,8 +1234,8 @@ impl ShipDiskStore {
 
     /// Durably flushes both `ship_history.log` and `ship_history.index` to disk.
     pub fn sync_all(&self) -> Result<(), ShipStoreError> {
-        self.log_file.sync_data()?;
-        self.index_file.sync_data()?;
+        self.log_file_ref()?.sync_data()?;
+        self.index_file_ref()?.sync_data()?;
         Ok(())
     }
 
@@ -1125,7 +1295,7 @@ impl ShipDiskStore {
         }
 
         let mut buf = vec![0u8; total_len];
-        self.read_exact_at_offset(&self.log_file, entry.log_offset, &mut buf)?;
+        self.read_exact_at_offset(self.log_file_ref()?, entry.log_offset, &mut buf)?;
 
         let body_end = total_len - RECORD_TRAILER_BYTES;
         let stored_crc = u32::from_le_bytes(buf[body_end..].try_into().expect("4 bytes"));
@@ -1138,14 +1308,14 @@ impl ShipDiskStore {
         let hdr_bytes: &[u8; RECORD_HEADER_BYTES] =
             buf[..RECORD_HEADER_BYTES].try_into().expect("128 bytes");
         let hdr = DecodedRecordHeader::decode(hdr_bytes);
-        let Some(payload_total) = hdr.validated_payload_total() else {
+        let Some(payload_sizes) = hdr.validated_payload_sizes() else {
             return Err(ShipStoreError::Corrupt(format!(
                 "invalid record header at block {block_num}"
             )));
         };
         if hdr.block_num != block_num
             || hdr.flags != entry.flags
-            || RECORD_HEADER_BYTES + payload_total + RECORD_TRAILER_BYTES != total_len
+            || RECORD_HEADER_BYTES + payload_sizes.on_disk + RECORD_TRAILER_BYTES != total_len
         {
             return Err(ShipStoreError::Corrupt(format!(
                 "index/log header mismatch at block {block_num}"
@@ -1163,10 +1333,22 @@ impl ShipDiskStore {
             )));
         }
 
-        let mut pos = RECORD_HEADER_BYTES;
+        let decompressed_buf: Vec<u8>;
+        let payload: &[u8] = if (hdr.flags & FLAG_COMPRESSED_ZLIB) != 0 {
+            decompressed_buf = zlib_decompress_exact(
+                &buf[RECORD_HEADER_BYTES..body_end],
+                payload_sizes.uncompressed,
+                block_num,
+            )?;
+            &decompressed_buf
+        } else {
+            &buf[RECORD_HEADER_BYTES..body_end]
+        };
+
+        let mut pos = 0usize;
         let raw_block = if (hdr.flags & FLAG_HAS_RAW_BLOCK) != 0 {
             let end = pos + hdr.raw_block_len as usize;
-            let v = buf[pos..end].to_vec();
+            let v = payload[pos..end].to_vec();
             pos = end;
             Some(v)
         } else {
@@ -1174,7 +1356,7 @@ impl ShipDiskStore {
         };
         let traces = if (hdr.flags & FLAG_HAS_TRACES) != 0 {
             let end = pos + hdr.traces_len as usize;
-            let v = buf[pos..end].to_vec();
+            let v = payload[pos..end].to_vec();
             pos = end;
             Some(v)
         } else {
@@ -1182,7 +1364,7 @@ impl ShipDiskStore {
         };
         let deltas = if (hdr.flags & FLAG_HAS_DELTAS) != 0 {
             let end = pos + hdr.deltas_len as usize;
-            let v = buf[pos..end].to_vec();
+            let v = payload[pos..end].to_vec();
             pos = end;
             Some(v)
         } else {
@@ -1190,13 +1372,13 @@ impl ShipDiskStore {
         };
         let finality_data = if (hdr.flags & FLAG_HAS_FINALITY_DATA) != 0 {
             let end = pos + hdr.finality_data_len as usize;
-            let v = buf[pos..end].to_vec();
+            let v = payload[pos..end].to_vec();
             pos = end;
             Some(v)
         } else {
             None
         };
-        debug_assert_eq!(pos, body_end);
+        debug_assert_eq!(pos, payload.len());
 
         Ok(Some(ShipBlockRecord {
             block_num,
@@ -1207,6 +1389,254 @@ impl ShipDiskStore {
             deltas,
             finality_data,
         }))
+    }
+
+    fn log_file_ref(&self) -> Result<&File, ShipStoreError> {
+        self.log_file
+            .as_ref()
+            .ok_or_else(|| ShipStoreError::Io(std::io::Error::other("SHiP log file is closed")))
+    }
+
+    fn log_file_mut(&mut self) -> Result<&mut File, ShipStoreError> {
+        self.log_file
+            .as_mut()
+            .ok_or_else(|| ShipStoreError::Io(std::io::Error::other("SHiP log file is closed")))
+    }
+
+    fn index_file_ref(&self) -> Result<&File, ShipStoreError> {
+        self.index_file
+            .as_ref()
+            .ok_or_else(|| ShipStoreError::Io(std::io::Error::other("SHiP index file is closed")))
+    }
+
+    fn index_file_mut(&mut self) -> Result<&mut File, ShipStoreError> {
+        self.index_file
+            .as_mut()
+            .ok_or_else(|| ShipStoreError::Io(std::io::Error::other("SHiP index file is closed")))
+    }
+
+    fn compaction_slack_for(&self, window: u32) -> u64 {
+        self.compaction_slack_override
+            .unwrap_or_else(|| default_compaction_slack(window))
+            .max(1)
+    }
+
+    fn should_compact_retained(&self) -> bool {
+        let Some(window) = self.retain_blocks else {
+            return false;
+        };
+        if window == 0 || self.block_count == 0 {
+            return false;
+        }
+        let threshold = u64::from(window).saturating_add(self.compaction_slack_for(window));
+        self.block_count >= threshold && self.begin_block() > self.first_block_num
+    }
+
+    fn maybe_compact_retained(&mut self) -> Result<u64, ShipStoreError> {
+        if self.should_compact_retained() {
+            self.compact_retained()
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn write_compacted_temp_files(
+        &self,
+        tmp_log_path: &Path,
+        tmp_index_path: &Path,
+        begin: u32,
+        skip_count: u64,
+        keep_count: u64,
+    ) -> Result<(u64, StreamRanges), ShipStoreError> {
+        cleanup_compact_tmp_files(&self.dir)?;
+
+        let mut tmp_log = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(tmp_log_path)?;
+        let tmp_index = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(tmp_index_path)?;
+
+        let mut file_hdr = [0u8; 16];
+        file_hdr[0..8].copy_from_slice(&SHIP_LOG_MAGIC);
+        file_hdr[8..12].copy_from_slice(&SHIP_LOG_VERSION.to_le_bytes());
+        file_hdr[12..16].copy_from_slice(&begin.to_le_bytes());
+        tmp_log.write_all(&file_hdr)?;
+
+        let mut log_writer = BufWriter::with_capacity(256 * 1024, tmp_log);
+        let mut index_writer = BufWriter::with_capacity(64 * 1024, tmp_index);
+
+        let log_file = self.log_file_ref()?;
+        let mut copy_buf = vec![0u8; COMPACTION_COPY_BUF_BYTES];
+        let mut new_log_offset = SHIP_LOG_HEADER_BYTES;
+        let mut expected_old_offset: Option<u64> = None;
+        let mut ranges = StreamRanges::default();
+
+        for rel_new in 0..keep_count {
+            let rel_old = skip_count + rel_new;
+            let rel_new_u32 = u32::try_from(rel_new)
+                .map_err(|_| ShipStoreError::Corrupt("compacted block count exceeds u32".into()))?;
+            let block_num = begin.checked_add(rel_new_u32).ok_or_else(|| {
+                ShipStoreError::Corrupt("block_num overflow during compaction".into())
+            })?;
+
+            let entry = self.read_raw_index_entry(rel_old)?;
+            let rec_len_usize = entry.record_len as usize;
+            if !(MIN_RECORD_BYTES..=MAX_RECORD_BYTES).contains(&rec_len_usize) {
+                return Err(ShipStoreError::Corrupt(format!(
+                    "invalid index record_len {rec_len_usize} at block {block_num} during compaction"
+                )));
+            }
+            if let Some(exp_off) = expected_old_offset
+                && entry.log_offset != exp_off
+            {
+                return Err(ShipStoreError::Corrupt(format!(
+                    "index continuity mismatch at block {block_num} during compaction: expected offset {exp_off}, got {}",
+                    entry.log_offset
+                )));
+            }
+            let rec_end = entry
+                .log_offset
+                .checked_add(u64::from(entry.record_len))
+                .ok_or_else(|| {
+                    ShipStoreError::Corrupt("log offset overflow during compaction".into())
+                })?;
+            if rec_end > self.log_bytes {
+                return Err(ShipStoreError::Corrupt(format!(
+                    "index entry for block {block_num} points past end of ship_history.log during compaction"
+                )));
+            }
+            expected_old_offset = Some(rec_end);
+
+            // Stream the exact on-disk record bytes verbatim (preserving compressed payloads
+            // without decompressing or re-compressing) in bounded 64 KiB chunks.
+            let mut remaining = rec_len_usize;
+            let mut src_offset = entry.log_offset;
+            let mut checked_header = false;
+            while remaining > 0 {
+                let chunk_len = remaining.min(copy_buf.len());
+                self.read_exact_at_offset(log_file, src_offset, &mut copy_buf[..chunk_len])?;
+                if !checked_header {
+                    let hdr_block_num =
+                        u32::from_le_bytes(copy_buf[0..4].try_into().expect("4 bytes"));
+                    if hdr_block_num != block_num || &copy_buf[8..40] != entry.block_id.as_bytes() {
+                        return Err(ShipStoreError::Corrupt(format!(
+                            "record header mismatch during compaction at block {block_num}"
+                        )));
+                    }
+                    checked_header = true;
+                }
+                log_writer.write_all(&copy_buf[..chunk_len])?;
+                src_offset += chunk_len as u64;
+                remaining -= chunk_len;
+            }
+
+            let new_entry = ShipIndexEntry {
+                log_offset: new_log_offset,
+                record_len: entry.record_len,
+                flags: entry.flags,
+                block_id: entry.block_id,
+                prev_block_id: entry.prev_block_id,
+            };
+            index_writer.write_all(&new_entry.encode())?;
+            new_log_offset = new_log_offset
+                .checked_add(u64::from(entry.record_len))
+                .ok_or_else(|| ShipStoreError::Corrupt("compacted log offset overflow".into()))?;
+
+            if new_entry.has_flag(FLAG_HAS_TRACES) {
+                ranges.trace = Some(match ranges.trace {
+                    Some((first, _)) => (first, block_num),
+                    None => (block_num, block_num),
+                });
+            }
+            if new_entry.has_flag(FLAG_HAS_DELTAS) {
+                ranges.delta = Some(match ranges.delta {
+                    Some((first, _)) => (first, block_num),
+                    None => (block_num, block_num),
+                });
+            }
+            if new_entry.has_flag(FLAG_HAS_FINALITY_DATA) {
+                ranges.finality = Some(match ranges.finality {
+                    Some((first, _)) => (first, block_num),
+                    None => (block_num, block_num),
+                });
+            }
+        }
+
+        let tmp_log = log_writer
+            .into_inner()
+            .map_err(|e| ShipStoreError::Io(e.into_error()))?;
+        tmp_log.sync_all()?;
+        drop(tmp_log);
+
+        let tmp_index = index_writer
+            .into_inner()
+            .map_err(|e| ShipStoreError::Io(e.into_error()))?;
+        tmp_index.sync_all()?;
+        drop(tmp_index);
+
+        Ok((new_log_offset, ranges))
+    }
+
+    fn swap_compacted_files(
+        &mut self,
+        tmp_log_path: &Path,
+        tmp_index_path: &Path,
+    ) -> Result<(), ShipStoreError> {
+        let log_path = self.dir.join(SHIP_LOG_FILENAME);
+        let index_path = self.dir.join(SHIP_INDEX_FILENAME);
+
+        #[cfg(unix)]
+        {
+            // Crash-safe rename order: log first (source of truth), then index.
+            // If a crash happens between the two renames, `open` cleans up the leftover
+            // `index.compact.tmp` and rebuilds `ship_history.index` from the compacted log.
+            fs::rename(tmp_log_path, &log_path)?;
+            fs::rename(tmp_index_path, &index_path)?;
+            sync_dir(&self.dir)?;
+            let new_log = open_rw_file(&log_path)?;
+            let new_index = open_rw_file(&index_path)?;
+            self.log_file = Some(new_log);
+            self.index_file = Some(new_index);
+            Ok(())
+        }
+
+        #[cfg(not(unix))]
+        {
+            // Windows requires open handles to the target files to be closed before atomic rename.
+            self.log_file = None;
+            self.index_file = None;
+
+            let swap_res = (|| -> std::io::Result<()> {
+                fs::rename(tmp_log_path, &log_path)?;
+                fs::rename(tmp_index_path, &index_path)?;
+                Ok(())
+            })();
+
+            match swap_res {
+                Ok(()) => {
+                    self.log_file = Some(open_rw_file(&log_path)?);
+                    self.index_file = Some(open_rw_file(&index_path)?);
+                    Ok(())
+                }
+                Err(err) => {
+                    if let Ok(f) = open_rw_file(&log_path) {
+                        self.log_file = Some(f);
+                    }
+                    if let Ok(f) = open_rw_file(&index_path) {
+                        self.index_file = Some(f);
+                    }
+                    let _ = cleanup_compact_tmp_files(&self.dir);
+                    Err(ShipStoreError::Io(err))
+                }
+            }
+        }
     }
 
     fn read_exact_at_offset(
@@ -1242,7 +1672,11 @@ impl ShipDiskStore {
             )));
         }
         let mut buf = [0u8; INDEX_ENTRY_BYTES];
-        self.read_exact_at_offset(&self.index_file, rel * (INDEX_ENTRY_BYTES as u64), &mut buf)?;
+        self.read_exact_at_offset(
+            self.index_file_ref()?,
+            rel * (INDEX_ENTRY_BYTES as u64),
+            &mut buf,
+        )?;
         Ok(ShipIndexEntry::decode(&buf))
     }
 
@@ -1413,6 +1847,116 @@ fn write_log_header(file: &mut File, first_block_num: u32) -> Result<(), ShipSto
     file.write_all(&hdr)?;
     file.sync_all()?;
     Ok(())
+}
+
+fn open_rw_file(path: &Path) -> Result<File, ShipStoreError> {
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?)
+}
+
+fn cleanup_compact_tmp_files(dir: &Path) -> Result<(), ShipStoreError> {
+    for name in [
+        SHIP_LOG_COMPACT_TMP_FILENAME,
+        SHIP_INDEX_COMPACT_TMP_FILENAME,
+    ] {
+        let path = dir.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(ShipStoreError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<(), ShipStoreError> {
+    let dir_file = File::open(dir)?;
+    dir_file.sync_all()?;
+    Ok(())
+}
+
+const fn default_compaction_slack(window: u32) -> u64 {
+    let quarter = (window / 4) as u64;
+    if quarter > DEFAULT_COMPACTION_MIN_SLACK_BLOCKS {
+        quarter
+    } else {
+        DEFAULT_COMPACTION_MIN_SLACK_BLOCKS
+    }
+}
+
+fn zlib_compress_parts(
+    raw_block: Option<&[u8]>,
+    traces: Option<&[u8]>,
+    deltas: Option<&[u8]>,
+    finality_data: Option<&[u8]>,
+) -> Result<Vec<u8>, ShipStoreError> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    if let Some(b) = raw_block {
+        encoder.write_all(b)?;
+    }
+    if let Some(b) = traces {
+        encoder.write_all(b)?;
+    }
+    if let Some(b) = deltas {
+        encoder.write_all(b)?;
+    }
+    if let Some(b) = finality_data {
+        encoder.write_all(b)?;
+    }
+    Ok(encoder.finish()?)
+}
+
+fn zlib_decompress_exact(
+    compressed: &[u8],
+    expected_len: usize,
+    block_num: u32,
+) -> Result<Vec<u8>, ShipStoreError> {
+    if expected_len > MAX_SHIP_RECORD_PAYLOAD_BYTES {
+        return Err(ShipStoreError::Corrupt(format!(
+            "decompressed payload length {expected_len} exceeds ceiling at block {block_num}"
+        )));
+    }
+    let decoder = ZlibDecoder::new(compressed);
+    let limit = u64::try_from(expected_len)
+        .ok()
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| {
+            ShipStoreError::Corrupt(format!(
+                "decompressed payload limit overflow at block {block_num}"
+            ))
+        })?;
+    let mut limited = decoder.take(limit);
+    let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
+    limited.read_to_end(&mut out).map_err(|err| {
+        ShipStoreError::Corrupt(format!(
+            "zlib decompression failed at block {block_num}: {err}"
+        ))
+    })?;
+    if out.len() > expected_len {
+        return Err(ShipStoreError::Corrupt(format!(
+            "zlib decompressed payload exceeded expected {expected_len} bytes at block {block_num}"
+        )));
+    }
+    if out.len() != expected_len {
+        return Err(ShipStoreError::Corrupt(format!(
+            "zlib decompressed payload length mismatch at block {block_num}: expected {expected_len}, got {}",
+            out.len()
+        )));
+    }
+    let inner = limited.into_inner();
+    if inner.total_in() != compressed.len() as u64 {
+        return Err(ShipStoreError::Corrupt(format!(
+            "trailing bytes after zlib stream at block {block_num}: consumed {} of {} bytes",
+            inner.total_in(),
+            compressed.len()
+        )));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1660,5 +2204,655 @@ mod tests {
         assert_eq!(reopened.trace_block_range(), (0, 0));
         assert_eq!(reopened.delta_block_range(), (1, 2));
         assert_eq!(reopened.finality_data_block_range(), (0, 0));
+    }
+
+    fn make_realistic_ship_record(num: u32, salt: u8) -> ShipBlockRecord {
+        let mut raw_block = Vec::with_capacity(1024);
+        raw_block.extend_from_slice(&num.to_le_bytes());
+        raw_block.extend_from_slice(fake_id(num, salt).as_bytes());
+        for i in 0..30u32 {
+            raw_block.extend_from_slice(b"eosio.token\0transfer\0\0\0\0");
+            raw_block.extend_from_slice(&(num + i).to_le_bytes());
+            raw_block.extend_from_slice(&[0u8; 8]);
+        }
+
+        let mut traces = Vec::with_capacity(3072);
+        for i in 0..64u32 {
+            traces.extend_from_slice(b"action_trace_v1\0eosio\0onblock\0\0\0");
+            traces.extend_from_slice(&num.to_le_bytes());
+            traces.extend_from_slice(&i.to_le_bytes());
+            traces.extend_from_slice(&[0u8; 8]);
+        }
+
+        let mut deltas = Vec::with_capacity(3072);
+        for i in 0..64u32 {
+            deltas.extend_from_slice(b"table_delta_v0\0global_property\0\0");
+            deltas.extend_from_slice(&num.to_le_bytes());
+            deltas.extend_from_slice(&(i % 4).to_le_bytes());
+            deltas.extend_from_slice(&[0u8; 8]);
+        }
+
+        let mut finality_data = Vec::with_capacity(1024);
+        finality_data.extend_from_slice(b"savanna_finality_v1\0");
+        finality_data.extend_from_slice(&num.to_le_bytes());
+        for _ in 0..32 {
+            finality_data.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x00, 0x00]);
+            finality_data.extend_from_slice(&[0x55, 0x66, 0x77, 0x88, 0x00, 0x00, 0x00, 0x00]);
+            finality_data.extend_from_slice(&[0x00; 16]);
+        }
+
+        ShipBlockRecord {
+            block_num: num,
+            block_id: fake_id(num, salt),
+            prev_block_id: (num > 1).then(|| fake_id(num - 1, salt)),
+            raw_block: Some(raw_block),
+            traces: Some(traces),
+            deltas: Some(deltas),
+            finality_data: Some(finality_data),
+        }
+    }
+
+    fn encode_manual_record(
+        block_num: u32,
+        flags: u32,
+        block_id: Checksum256,
+        prev_block_id: Checksum256,
+        last_irreversible: BlockPosition,
+        lens: [u32; 5],
+        on_disk_payload: &[u8],
+    ) -> Vec<u8> {
+        let mut rec =
+            Vec::with_capacity(RECORD_HEADER_BYTES + on_disk_payload.len() + RECORD_TRAILER_BYTES);
+        rec.extend_from_slice(&block_num.to_le_bytes());
+        rec.extend_from_slice(&flags.to_le_bytes());
+        rec.extend_from_slice(block_id.as_bytes());
+        rec.extend_from_slice(prev_block_id.as_bytes());
+        rec.extend_from_slice(&last_irreversible.block_num.to_le_bytes());
+        rec.extend_from_slice(last_irreversible.block_id.as_bytes());
+        for len in lens {
+            rec.extend_from_slice(&len.to_le_bytes());
+        }
+        assert_eq!(rec.len(), RECORD_HEADER_BYTES);
+        rec.extend_from_slice(on_disk_payload);
+        let crc = crc32_ieee(&rec);
+        rec.extend_from_slice(&crc.to_le_bytes());
+        rec
+    }
+
+    fn write_single_crafted_log(dir: &Path, block_num: u32, record_bytes: &[u8]) {
+        let mut log = Vec::with_capacity(16 + record_bytes.len());
+        log.extend_from_slice(&SHIP_LOG_MAGIC);
+        log.extend_from_slice(&SHIP_LOG_VERSION.to_le_bytes());
+        log.extend_from_slice(&block_num.to_le_bytes());
+        log.extend_from_slice(record_bytes);
+        fs::write(dir.join(SHIP_LOG_FILENAME), log).unwrap();
+    }
+
+    #[test]
+    fn ship_store_zlib_compression_ratio_roundtrip_and_incompressible_fallback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut expected_records = Vec::new();
+        let mut total_uncompressed_payload = 0usize;
+
+        {
+            let mut store = ShipDiskStore::open(tmp.path()).unwrap();
+            for bn in 1_000u32..1_020 {
+                let rec = make_realistic_ship_record(bn, 0x42);
+                total_uncompressed_payload += rec.raw_block.as_ref().unwrap().len()
+                    + rec.traces.as_ref().unwrap().len()
+                    + rec.deltas.as_ref().unwrap().len()
+                    + rec.finality_data.as_ref().unwrap().len();
+                store
+                    .append_with_lib(
+                        &rec,
+                        BlockPosition {
+                            block_num: bn - 2,
+                            block_id: fake_id(bn - 2, 0x42),
+                        },
+                    )
+                    .unwrap();
+                let entry = store.read_raw_index_entry(u64::from(bn - 1_000)).unwrap();
+                assert!(
+                    entry.has_flag(FLAG_COMPRESSED_ZLIB),
+                    "repetitive block {bn} should be zlib-compressed on disk"
+                );
+                expected_records.push(rec);
+            }
+
+            let compressed_log_bytes = store.stats().log_bytes as usize;
+            assert!(
+                total_uncompressed_payload >= compressed_log_bytes * 3,
+                "expected >= 3x disk savings: uncompressed={total_uncompressed_payload}, on_disk_log={compressed_log_bytes}"
+            );
+
+            // Append a tiny high-entropy incompressible record -> must stay uncompressed.
+            let mut state = 0x9E37_79B9_7F4A_7C15u64;
+            let mut random_bytes = [0u8; 24];
+            for b in &mut random_bytes {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *b = state as u8;
+            }
+            let tiny_rec = ShipBlockRecord {
+                block_num: 1_020,
+                block_id: fake_id(1_020, 0x99),
+                prev_block_id: Some(fake_id(1_019, 0x42)),
+                raw_block: Some(random_bytes.to_vec()),
+                traces: None,
+                deltas: None,
+                finality_data: None,
+            };
+            store.append(&tiny_rec).unwrap();
+            let tiny_entry = store.read_raw_index_entry(20).unwrap();
+            assert!(
+                !tiny_entry.has_flag(FLAG_COMPRESSED_ZLIB),
+                "incompressible tiny record must not inflate with FLAG_COMPRESSED_ZLIB"
+            );
+            expected_records.push(tiny_rec);
+        }
+
+        // Delete index and reopen to prove sequential CRC-32 scan handles mixed compressed +
+        // uncompressed records in O(1) without decompressing during open!
+        fs::remove_file(tmp.path().join(SHIP_INDEX_FILENAME)).unwrap();
+        let reopened = ShipDiskStore::open(tmp.path()).unwrap();
+        assert!(reopened.stats().index_rebuilt);
+        assert_eq!(reopened.stats().truncated_tail_bytes, 0);
+        assert_eq!(reopened.block_count(), 21);
+        for rec in &expected_records {
+            assert_eq!(
+                reopened.get_block(rec.block_num).unwrap().as_ref(),
+                Some(rec)
+            );
+        }
+    }
+
+    #[test]
+    fn ship_store_reads_mixed_uncompressed_v1_and_compressed_records() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Hand-craft two legacy v1 uncompressed records (FLAG_COMPRESSED_ZLIB = 0, reserved = 0),
+        // even though their payloads are repetitive and compressible.
+        let legacy_100 = make_realistic_ship_record(100, 0x10);
+        let legacy_101 = make_realistic_ship_record(101, 0x10);
+        let mut log_bytes = Vec::new();
+        log_bytes.extend_from_slice(&SHIP_LOG_MAGIC);
+        log_bytes.extend_from_slice(&SHIP_LOG_VERSION.to_le_bytes());
+        log_bytes.extend_from_slice(&100u32.to_le_bytes());
+
+        for rec in [&legacy_100, &legacy_101] {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(rec.raw_block.as_deref().unwrap());
+            payload.extend_from_slice(rec.traces.as_deref().unwrap());
+            payload.extend_from_slice(rec.deltas.as_deref().unwrap());
+            payload.extend_from_slice(rec.finality_data.as_deref().unwrap());
+            let flags = FLAG_HAS_PREV_BLOCK_ID
+                | FLAG_HAS_RAW_BLOCK
+                | FLAG_HAS_TRACES
+                | FLAG_HAS_DELTAS
+                | FLAG_HAS_FINALITY_DATA;
+            let raw_rec = encode_manual_record(
+                rec.block_num,
+                flags,
+                rec.block_id,
+                rec.prev_block_id.unwrap(),
+                BlockPosition {
+                    block_num: rec.block_num - 1,
+                    block_id: rec.prev_block_id.unwrap(),
+                },
+                [
+                    rec.raw_block.as_ref().unwrap().len() as u32,
+                    rec.traces.as_ref().unwrap().len() as u32,
+                    rec.deltas.as_ref().unwrap().len() as u32,
+                    rec.finality_data.as_ref().unwrap().len() as u32,
+                    0, // legacy reserved = 0
+                ],
+                &payload,
+            );
+            log_bytes.extend_from_slice(&raw_rec);
+        }
+        fs::write(tmp.path().join(SHIP_LOG_FILENAME), log_bytes).unwrap();
+
+        let comp_102 = make_realistic_ship_record(102, 0x10);
+        let comp_103 = make_realistic_ship_record(103, 0x10);
+
+        {
+            let mut store = ShipDiskStore::open(tmp.path()).unwrap();
+            assert!(store.stats().index_rebuilt);
+            assert_eq!(store.block_count(), 2);
+            assert!(
+                !store
+                    .read_raw_index_entry(0)
+                    .unwrap()
+                    .has_flag(FLAG_COMPRESSED_ZLIB)
+            );
+            assert!(
+                !store
+                    .read_raw_index_entry(1)
+                    .unwrap()
+                    .has_flag(FLAG_COMPRESSED_ZLIB)
+            );
+
+            store.append(&comp_102).unwrap();
+            store.append(&comp_103).unwrap();
+            assert!(
+                store
+                    .read_raw_index_entry(2)
+                    .unwrap()
+                    .has_flag(FLAG_COMPRESSED_ZLIB)
+            );
+            assert!(
+                store
+                    .read_raw_index_entry(3)
+                    .unwrap()
+                    .has_flag(FLAG_COMPRESSED_ZLIB)
+            );
+        }
+
+        // Reopen cleanly and after deleting index: all 4 mixed records must round-trip identically.
+        let reopened = ShipDiskStore::open(tmp.path()).unwrap();
+        assert!(!reopened.stats().index_rebuilt);
+        assert_eq!(reopened.get_block(100).unwrap(), Some(legacy_100.clone()));
+        assert_eq!(reopened.get_block(101).unwrap(), Some(legacy_101.clone()));
+        assert_eq!(reopened.get_block(102).unwrap(), Some(comp_102.clone()));
+        assert_eq!(reopened.get_block(103).unwrap(), Some(comp_103.clone()));
+        drop(reopened);
+
+        fs::remove_file(tmp.path().join(SHIP_INDEX_FILENAME)).unwrap();
+        let rebuilt = ShipDiskStore::open(tmp.path()).unwrap();
+        assert!(rebuilt.stats().index_rebuilt);
+        assert_eq!(rebuilt.get_block(100).unwrap(), Some(legacy_100));
+        assert_eq!(rebuilt.get_block(101).unwrap(), Some(legacy_101));
+        assert_eq!(rebuilt.get_block(102).unwrap(), Some(comp_102));
+        assert_eq!(rebuilt.get_block(103).unwrap(), Some(comp_103));
+    }
+
+    #[test]
+    fn ship_store_rejects_decompression_bomb_corrupt_zlib_and_length_mismatch() {
+        let base_flags = FLAG_HAS_RAW_BLOCK | FLAG_COMPRESSED_ZLIB;
+
+        // 1. Decompression bomb: 4 MiB of zeros claiming uncompressed length of only 64 bytes.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let bomb_compressed =
+                zlib_compress_parts(Some(&vec![0u8; 4 * 1024 * 1024]), None, None, None).unwrap();
+            assert!(bomb_compressed.len() < 32 * 1024);
+            let rec = encode_manual_record(
+                10,
+                base_flags,
+                fake_id(10, 0xAA),
+                Checksum256::ZERO,
+                BlockPosition::default(),
+                [64, 0, 0, 0, bomb_compressed.len() as u32],
+                &bomb_compressed,
+            );
+            write_single_crafted_log(tmp.path(), 10, &rec);
+
+            let store = ShipDiskStore::open(tmp.path()).unwrap();
+            assert_eq!(store.block_count(), 1);
+            let err = store.get_block(10);
+            assert!(
+                matches!(err, Err(ShipStoreError::Corrupt(_))),
+                "decompression bomb must be rejected with Corrupt, got {err:?}"
+            );
+        }
+
+        // 2. Short decompressed output (length mismatch: stream produces 32B, header claims 128B).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let short_compressed =
+                zlib_compress_parts(Some(&[0x5Au8; 32]), None, None, None).unwrap();
+            let rec = encode_manual_record(
+                11,
+                base_flags,
+                fake_id(11, 0xBB),
+                Checksum256::ZERO,
+                BlockPosition::default(),
+                [128, 0, 0, 0, short_compressed.len() as u32],
+                &short_compressed,
+            );
+            write_single_crafted_log(tmp.path(), 11, &rec);
+
+            let store = ShipDiskStore::open(tmp.path()).unwrap();
+            let err = store.get_block(11);
+            assert!(
+                matches!(err, Err(ShipStoreError::Corrupt(_))),
+                "short zlib output must be rejected with Corrupt, got {err:?}"
+            );
+        }
+
+        // 3. Corrupt zlib bytes with valid outer CRC-32.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let bad_zlib = [0x78u8, 0x9C, 0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x11, 0x22];
+            let rec = encode_manual_record(
+                12,
+                base_flags,
+                fake_id(12, 0xCC),
+                Checksum256::ZERO,
+                BlockPosition::default(),
+                [64, 0, 0, 0, bad_zlib.len() as u32],
+                &bad_zlib,
+            );
+            write_single_crafted_log(tmp.path(), 12, &rec);
+
+            let store = ShipDiskStore::open(tmp.path()).unwrap();
+            let err = store.get_block(12);
+            assert!(
+                matches!(err, Err(ShipStoreError::Corrupt(_))),
+                "corrupt zlib payload must return Corrupt, got {err:?}"
+            );
+        }
+
+        // 4. Corrupted Adler-32 trailer inside zlib stream with valid outer CRC-32.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut compressed =
+                zlib_compress_parts(Some(&[0x33u8; 256]), None, None, None).unwrap();
+            let last = compressed.len() - 1;
+            compressed[last] ^= 0x01;
+            let rec = encode_manual_record(
+                13,
+                base_flags,
+                fake_id(13, 0xDD),
+                Checksum256::ZERO,
+                BlockPosition::default(),
+                [256, 0, 0, 0, compressed.len() as u32],
+                &compressed,
+            );
+            write_single_crafted_log(tmp.path(), 13, &rec);
+
+            let store = ShipDiskStore::open(tmp.path()).unwrap();
+            let err = store.get_block(13);
+            assert!(
+                matches!(err, Err(ShipStoreError::Corrupt(_))),
+                "bad Adler-32 checksum must return Corrupt, got {err:?}"
+            );
+        }
+
+        // 5. Trailing junk bytes appended after valid zlib stream with valid outer CRC-32.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut compressed =
+                zlib_compress_parts(Some(&[0x44u8; 256]), None, None, None).unwrap();
+            compressed.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+            let rec = encode_manual_record(
+                14,
+                base_flags,
+                fake_id(14, 0xEE),
+                Checksum256::ZERO,
+                BlockPosition::default(),
+                [256, 0, 0, 0, compressed.len() as u32],
+                &compressed,
+            );
+            write_single_crafted_log(tmp.path(), 14, &rec);
+
+            let store = ShipDiskStore::open(tmp.path()).unwrap();
+            let err = store.get_block(14);
+            assert!(
+                matches!(err, Err(ShipStoreError::Corrupt(_))),
+                "trailing bytes after zlib stream must return Corrupt, got {err:?}"
+            );
+        }
+
+        // 6. Inflated header uncompressed length (200 MiB) with tiny invalid zlib payload -> no OOM.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let tiny_bad = [0x78u8, 0x9C, 0x00, 0xFF, 0xFF, 0x00];
+            let rec = encode_manual_record(
+                15,
+                base_flags,
+                fake_id(15, 0xEF),
+                Checksum256::ZERO,
+                BlockPosition::default(),
+                [200 * 1024 * 1024, 0, 0, 0, tiny_bad.len() as u32],
+                &tiny_bad,
+            );
+            write_single_crafted_log(tmp.path(), 15, &rec);
+
+            let store = ShipDiskStore::open(tmp.path()).unwrap();
+            let err = store.get_block(15);
+            assert!(
+                matches!(err, Err(ShipStoreError::Corrupt(_))),
+                "inflated uncompressed length with corrupt zlib must fail fast without OOM, got {err:?}"
+            );
+        }
+
+        // 7. Header flag/length contradictions:
+        //    (a) FLAG_COMPRESSED_ZLIB set with compressed_payload_len == 0
+        //    (b) FLAG_COMPRESSED_ZLIB unset with compressed_payload_len != 0
+        {
+            let hdr_a = DecodedRecordHeader {
+                block_num: 1,
+                flags: FLAG_HAS_RAW_BLOCK | FLAG_COMPRESSED_ZLIB,
+                block_id: fake_id(1, 1),
+                prev_block_id: Checksum256::ZERO,
+                last_irreversible: BlockPosition::default(),
+                raw_block_len: 100,
+                traces_len: 0,
+                deltas_len: 0,
+                finality_data_len: 0,
+                compressed_payload_len: 0,
+            };
+            assert!(hdr_a.validated_payload_sizes().is_none());
+
+            let hdr_b = DecodedRecordHeader {
+                block_num: 1,
+                flags: FLAG_HAS_RAW_BLOCK,
+                block_id: fake_id(1, 1),
+                prev_block_id: Checksum256::ZERO,
+                last_irreversible: BlockPosition::default(),
+                raw_block_len: 100,
+                traces_len: 0,
+                deltas_len: 0,
+                finality_data_len: 0,
+                compressed_payload_len: 20,
+            };
+            assert!(hdr_b.validated_payload_sizes().is_none());
+        }
+    }
+
+    #[test]
+    fn ship_store_physical_compaction_reclaims_disk_preserves_ranges_and_reopens() {
+        for sync_on_append in [true, false] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let mut store = ShipDiskStore::open_with_config(
+                tmp.path(),
+                ShipDiskStoreConfig {
+                    retain_blocks: Some(6),
+                    sync_on_append,
+                },
+            )
+            .unwrap()
+            .with_compaction_slack(4); // triggers compaction when block_count >= 6 + 4 = 10
+
+            let build_sparse = |bn: u32| -> ShipBlockRecord {
+                let mut rec = make_realistic_ship_record(bn, 0x55);
+                // Sparse stream availability to verify ranges stay exact across compaction.
+                if !bn.is_multiple_of(2) {
+                    rec.deltas = None;
+                }
+                if !bn.is_multiple_of(3) {
+                    rec.finality_data = None;
+                }
+                rec
+            };
+
+            // Append 9 blocks (100..=108): below threshold (10), so no compaction yet.
+            for bn in 100u32..=108 {
+                let rec = build_sparse(bn);
+                store
+                    .append_with_lib(
+                        &rec,
+                        BlockPosition {
+                            block_num: bn - 1,
+                            block_id: fake_id(bn - 1, 0x55),
+                        },
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.first_block_num(), Some(100));
+            assert_eq!(store.block_count(), 9);
+            assert_eq!(store.retained_block_count(), 6);
+            let pre_log_bytes = fs::metadata(tmp.path().join(SHIP_LOG_FILENAME))
+                .unwrap()
+                .len();
+            let pre_idx_bytes = fs::metadata(tmp.path().join(SHIP_INDEX_FILENAME))
+                .unwrap()
+                .len();
+            assert_eq!(pre_log_bytes, store.stats().log_bytes);
+            assert_eq!(pre_idx_bytes, 9 * INDEX_ENTRY_BYTES as u64);
+
+            // Append block 109 (10th physical block -> triggers automatic physical compaction!).
+            store
+                .append_with_lib(
+                    &build_sparse(109),
+                    BlockPosition {
+                        block_num: 108,
+                        block_id: fake_id(108, 0x55),
+                    },
+                )
+                .unwrap();
+
+            assert_eq!(store.first_block_num(), Some(104));
+            assert_eq!(store.begin_block(), 104);
+            assert_eq!(store.last_block_num(), Some(109));
+            assert_eq!(store.block_count(), 6);
+            assert_eq!(store.retained_block_count(), 6);
+
+            let post_log_bytes = fs::metadata(tmp.path().join(SHIP_LOG_FILENAME))
+                .unwrap()
+                .len();
+            let post_idx_bytes = fs::metadata(tmp.path().join(SHIP_INDEX_FILENAME))
+                .unwrap()
+                .len();
+            assert_eq!(post_log_bytes, store.stats().log_bytes);
+            assert_eq!(post_idx_bytes, 6 * INDEX_ENTRY_BYTES as u64);
+            assert!(
+                post_log_bytes < pre_log_bytes,
+                "compacted log ({post_log_bytes}) must be physically smaller than pre-compaction log ({pre_log_bytes})"
+            );
+            assert!(post_idx_bytes < pre_idx_bytes);
+            assert!(!tmp.path().join(SHIP_LOG_COMPACT_TMP_FILENAME).exists());
+            assert!(!tmp.path().join(SHIP_INDEX_COMPACT_TMP_FILENAME).exists());
+
+            // Verify retained blocks 104..=109, boundary prev_block_id(103), and sparse ranges:
+            // traces: 104..=109 -> (104, 110)
+            // deltas (even): 104, 106, 108 -> (104, 109)
+            // finality_data (divisible by 3): 105, 108 -> (105, 109)
+            assert!(store.get_block(103).unwrap().is_none());
+            assert_eq!(store.get_block_id(103).unwrap(), Some(fake_id(103, 0x55)));
+            assert_eq!(store.get_block_id(102).unwrap(), None);
+            assert_eq!(store.trace_block_range(), (104, 110));
+            assert_eq!(store.delta_block_range(), (104, 109));
+            assert_eq!(store.finality_data_block_range(), (105, 109));
+            for bn in 104u32..=109 {
+                assert_eq!(store.get_block(bn).unwrap(), Some(build_sparse(bn)));
+            }
+
+            // Trigger a second automatic compaction cycle (110..=117 -> compacts at 113 and 117).
+            for bn in 110u32..=117 {
+                store
+                    .append_with_lib(
+                        &build_sparse(bn),
+                        BlockPosition {
+                            block_num: bn - 1,
+                            block_id: fake_id(bn - 1, 0x55),
+                        },
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.first_block_num(), Some(112));
+            assert_eq!(store.last_block_num(), Some(117));
+            assert_eq!(store.block_count(), 6);
+            // In [112, 118): traces=(112, 118), deltas even={112,114,116}=(112, 117),
+            // finality div3={114, 117}=(114, 118).
+            assert_eq!(store.trace_block_range(), (112, 118));
+            assert_eq!(store.delta_block_range(), (112, 117));
+            assert_eq!(store.finality_data_block_range(), (114, 118));
+
+            // Fork rewind after compaction works cleanly.
+            assert_eq!(store.truncate_from(116).unwrap(), 2);
+            assert_eq!(store.last_block_num(), Some(115));
+            assert_eq!(store.block_count(), 4);
+            drop(store);
+
+            // Reopen from disk cleanly on Windows & Unix.
+            let reopened = ShipDiskStore::open_with_retention(tmp.path(), Some(6)).unwrap();
+            assert_eq!(reopened.stats().truncated_tail_bytes, 0);
+            assert!(!reopened.stats().index_rebuilt);
+            assert_eq!(reopened.first_block_num(), Some(112));
+            assert_eq!(reopened.last_block_num(), Some(115));
+            assert_eq!(reopened.block_count(), 4);
+            assert_eq!(reopened.head().block_num, 115);
+            assert_eq!(reopened.last_irreversible().block_num, 114);
+            assert_eq!(reopened.trace_block_range(), (112, 116));
+            assert_eq!(reopened.delta_block_range(), (112, 115));
+            assert_eq!(reopened.finality_data_block_range(), (114, 115));
+            for bn in 112u32..=115 {
+                assert_eq!(reopened.get_block(bn).unwrap(), Some(build_sparse(bn)));
+            }
+        }
+    }
+
+    #[test]
+    fn ship_store_open_cleans_stale_compact_tmp_files_and_recovers_mid_swap_crash() {
+        // Case A: Crash left stale `*.compact.tmp` files while live files remained intact.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        {
+            let mut store = ShipDiskStore::open_with_retention(tmp.path(), Some(5)).unwrap();
+            for bn in 50u32..=59 {
+                store.append(&make_realistic_ship_record(bn, 0x61)).unwrap();
+            }
+        }
+        let tmp_log = tmp.path().join(SHIP_LOG_COMPACT_TMP_FILENAME);
+        let tmp_idx = tmp.path().join(SHIP_INDEX_COMPACT_TMP_FILENAME);
+        fs::write(&tmp_log, b"partial-corrupt-compact-log").unwrap();
+        fs::write(&tmp_idx, b"partial-corrupt-compact-idx").unwrap();
+
+        let reopened = ShipDiskStore::open_with_retention(tmp.path(), Some(5)).unwrap();
+        assert!(!tmp_log.exists(), "open must remove stale log.compact.tmp");
+        assert!(
+            !tmp_idx.exists(),
+            "open must remove stale index.compact.tmp"
+        );
+        assert_eq!(reopened.stats().truncated_tail_bytes, 0);
+        assert!(!reopened.stats().index_rebuilt);
+        assert_eq!(reopened.block_count(), 10);
+        for bn in 55u32..=59 {
+            assert_eq!(
+                reopened.get_block(bn).unwrap(),
+                Some(make_realistic_ship_record(bn, 0x61))
+            );
+        }
+        drop(reopened);
+
+        // Case B: Simulate crash right AFTER renaming `log.compact.tmp -> ship_history.log`
+        // and BEFORE renaming `index.compact.tmp -> ship_history.index`.
+        let old_index_bytes = fs::read(tmp.path().join(SHIP_INDEX_FILENAME)).unwrap();
+        {
+            let mut store = ShipDiskStore::open_with_retention(tmp.path(), Some(5)).unwrap();
+            let reclaimed = store.compact_retained().unwrap();
+            assert_eq!(reclaimed, 5);
+        }
+        let compacted_index_bytes = fs::read(tmp.path().join(SHIP_INDEX_FILENAME)).unwrap();
+        // Restore stale pre-compaction index + leftover `index.compact.tmp` alongside the
+        // already-swapped compacted `ship_history.log`.
+        fs::write(tmp.path().join(SHIP_INDEX_FILENAME), &old_index_bytes).unwrap();
+        fs::write(&tmp_idx, &compacted_index_bytes).unwrap();
+
+        let recovered = ShipDiskStore::open_with_retention(tmp.path(), Some(5)).unwrap();
+        assert!(!tmp_idx.exists());
+        assert!(recovered.stats().index_rebuilt);
+        assert_eq!(recovered.stats().truncated_tail_bytes, 0);
+        assert_eq!(recovered.first_block_num(), Some(55));
+        assert_eq!(recovered.last_block_num(), Some(59));
+        assert_eq!(recovered.block_count(), 5);
+        for bn in 55u32..=59 {
+            assert_eq!(
+                recovered.get_block(bn).unwrap(),
+                Some(make_realistic_ship_record(bn, 0x61))
+            );
+        }
     }
 }

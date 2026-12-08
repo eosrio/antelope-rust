@@ -23,6 +23,7 @@ antelope-state.workspace = true
 anyhow.workspace = true
 base64 = "0.22"
 clap = { workspace = true, features = ["env"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 getrandom = "0.4"
 hex.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
