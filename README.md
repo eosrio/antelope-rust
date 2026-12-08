@@ -1,21 +1,27 @@
-<p align="left">
-  <img src="./docs/assets/logo.svg" alt="antelope-rust logo" width="84" height="84">
-</p>
+<div align="center">
+
+<img src="./docs/assets/logo-alpha.svg" alt="antelope-rust logo" width="120" height="120">
 
 # antelope-rust
 
-An independent, MIT-licensed **Antelope (Spring / Savanna)** node implementation in Rust.
+**An independent, MIT-licensed Antelope (Spring / Savanna) full node, block producer, and BLS12-381 finalizer written in Rust.**
 
-**Documentation:** [Browse Docs (`docs/`)](./docs/getting-started.md) · [Engineering Plan (`PLAN.md`)](./PLAN.md) · [Architecture Rules](./docs/ARCHITECTURE-RULES.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-f97316.svg)](./LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-2024%20Edition-ea580c.svg)](https://www.rust-lang.org/)
+[![Consensus](https://img.shields.io/badge/Consensus-Savanna%20200ms%20BLS12--381-38bdf8.svg)](./docs/getting-started.md)
+
+[Documentation (`docs/`)](./docs/getting-started.md) · [Deep API & WormDB](./docs/deep-api.md) · [Engineering Plan](./PLAN.md) · [Architecture Rules](./docs/ARCHITECTURE-RULES.md) · [Roadmap](./docs/roadmap.md)
+
+</div>
 
 ---
 
 ## Current Status
 
-- **Live Testnet Verified:** Continuously syncing, finalizing, and producing **30/30 consecutive rounds** (`0` fork switches, `0.6–2.1 ms` block build latency) on **Alcor Testnet (200 ms Savanna)** alongside Spring `v1.2.2`, with **36/36** live VM differential checks matching Spring bit-for-bit (`action_mroot`, multi-index tables, exact single-byte `ram_usage`, runtime traps, and invalid-WASM rejections).
+- **Live Testnet Verified:** Continuously syncing, finalizing, and producing **30/30 consecutive rounds** (`0` fork switches, `~0.56 ms` p50 apply latency) on **Alcor Testnet (200 ms Savanna)** alongside Spring `v1.2.2`, with **36/36** live VM differential checks matching Spring bit-for-bit (`action_mroot`, multi-index tables, exact single-byte `ram_usage`, runtime traps, and invalid-WASM rejections).
 - **Deterministic Multi-Tier WASM VM:** Clean-room WebAssembly 1.0 MVP frontend (`0` `eos-vm` code), pure-Rust `#![forbid(unsafe_code)]` SoftFloat 3e (`92/92` ops, `1,534,565` C SoftFloat & Berkeley TestFloat checks, `0` divergences), `197/197` pure-Rust `env.*` host intrinsics, and pluggable `wasmi`, Wasmtime `Winch`, out-of-process `Cranelift`, and `lockstep` tiers.
-- **Full Operator Node:** Persistent `MDBX` / `redb` state with instant restart (`fork_db.dat`), full-duplex Antelope P2P client & server, off-thread `rs_abieos` HTTP/1.1 Chain & Producer API (28 endpoints), pure-Rust RFC 6455 SHiP v1 WebSocket server (`finality_data_history`), Savanna BLS12-381 finalizer (`SB-04` `safety.dat` + `antelope-node keygen`), and an embedded Monitor WebUI (`/` + SSE + JSON + 28 Prometheus metrics).
-- **CI & Verification:** `476` passing workspace tests on Windows / `475` on Linux across `56` suites · **7/7 CI jobs** (`fmt`, `clippy -D warnings`, `test --workspace`, `wasm32-softfloat`, `SoftFloat C Oracle & Berkeley TestFloat`, `cargo-deny` with `0` advisory ignores, `privacy-scan`).
+- **Full Operator Node & Binary Deep API:** Persistent `MDBX` / `redb` state with instant restart (`fork_db.dat`), full-duplex Antelope P2P client & server, off-thread `rs_abieos` HTTP/1.1 Chain & Producer API (with zero-missed-blocks `antelope-node drain` graceful upgrade & finalizer pause), pure-Rust RFC 6455 SHiP v1 WebSocket server (`finality_data_history`), binary `ADEP v1` Deep API (zero-contention MDBX MVCC scans + credit-paced delta streams), pipelined native `WormWire v1` push sink, Savanna BLS12-381 finalizer (`SB-04` `safety.dat` + `antelope-node keygen`), and an embedded Monitor WebUI (`/` + SSE + JSON + 41 Prometheus metrics).
+- **CI & Verification:** `650+` passing workspace tests across `20` crates · **7/7 CI jobs** (`fmt`, `clippy -D warnings`, `test --workspace`, `wasm32-softfloat`, `SoftFloat C Oracle & Berkeley TestFloat`, `cargo-deny` with `0` advisory ignores, `privacy-scan`).
 
 ---
 
