@@ -679,15 +679,28 @@ impl<B: FinalizedBackend> ChainState<B> {
         self.undo_frames.len()
     }
 
+    /// Returns `true` iff the only active undo session is a root block session opened from a clean
+    /// dirty-entry table (`dirty_start == 0`), where `dirty_entries[..].prev_at_start` already
+    /// preserves every modified key's exact pre-block overlay state.
+    #[inline]
+    fn is_root_block_frame(&self) -> bool {
+        self.undo_frames.len() == 1
+            && self.undo_frames[0].level == UndoLevel::Block
+            && self.undo_frames[0].dirty_start == 0
+    }
+
     /// Squashes the top undo session into its parent session (or uncommitted block staging at depth 1)
     /// in `O(1)` time without moving records or freeing journal capacity.
     pub fn squash_session(&mut self) -> Result<(), StateError> {
         let Some(_mark) = self.undo_frames.pop() else {
             return Err(StateError::NoActiveUndoSession);
         };
-        if self.undo_frames.is_empty() {
-            // Outermost block session squashed into uncommitted block staging; clear journal
-            // while retaining its backing heap capacity for the next block.
+        if self.undo_frames.is_empty() || self.is_root_block_frame() {
+            // Outermost block session squashed into uncommitted block staging, OR a child
+            // transaction squashed back into a clean root `BlockSession` (whose rollback restores
+            // directly from `dirty_entries.prev_at_start`): clear journal immediately while
+            // retaining backing heap capacity so `undo_journal` stays L1-hot across hundreds of
+            // transactions per block instead of accumulating thousands of per-tx `UndoEntry` clones.
             self.undo_journal.clear();
         }
         Ok(())
@@ -699,6 +712,43 @@ impl<B: FinalizedBackend> ChainState<B> {
         let Some(mark) = self.undo_frames.pop() else {
             return Err(StateError::NoActiveUndoSession);
         };
+        if mark.level == UndoLevel::Block && mark.dirty_start == 0 && self.undo_frames.is_empty() {
+            // Clean root block session rolled back: restore every key modified during the block
+            // directly from `dirty_entries[..].prev_at_start`.
+            for DirtyEntry {
+                slot,
+                key,
+                prev_at_start,
+                ..
+            } in self.dirty_entries.drain(..)
+            {
+                match prev_at_start {
+                    Some(prev) => {
+                        overlay_insert_tracked(
+                            &mut self.live_overlay,
+                            &mut self.live_overlay_tombstones,
+                            &mut self.live_overlay_bytes,
+                            &mut self.peak_live_overlay_bytes,
+                            slot,
+                            key,
+                            prev,
+                        );
+                    }
+                    None => {
+                        overlay_remove_tracked(
+                            &mut self.live_overlay,
+                            &mut self.live_overlay_tombstones,
+                            &mut self.live_overlay_bytes,
+                            slot,
+                            key.as_slice(),
+                        );
+                    }
+                }
+            }
+            self.clear_dirty_tracking();
+            self.undo_journal.clear();
+            return Ok(());
+        }
         for rec in self.undo_journal.drain(mark.journal_start..).rev() {
             if let Some(&dirty_idx) = self.dirty_index[rec.slot as usize].get(rec.key.as_slice())
                 && dirty_idx < mark.dirty_start
@@ -856,6 +906,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         };
         let mut committed_indices = Vec::with_capacity(dirty_len);
 
+        let is_root_block = from_open_block_session && self.is_root_block_frame();
         for idx in order {
             let entry = &mut self.dirty_entries[idx];
             let slot = entry.slot;
@@ -898,10 +949,10 @@ impl<B: FinalizedBackend> ChainState<B> {
                 }
             }
 
-            // When called from `BlockSession` (`from_open_block_session == true`), any failure of
-            // `push_block_with_overlay_bytes` rolls back via `undo_journal` on `BlockSession::drop`,
-            // so moving `prev_at_start` avoids cloning every overwritten `OverlayEntry`.
-            let prev_entry = if from_open_block_session {
+            // Preserve `entry.prev_at_start` for clean root `BlockSession` commits (where
+            // `undo_journal` was cleared on child tx squashes so `BlockSession::drop` rolls back
+            // directly from `dirty_entries.prev_at_start` if `push_block_with_overlay_bytes` fails).
+            let prev_entry = if from_open_block_session && !is_root_block {
                 entry.prev_at_start.take()
             } else {
                 entry.prev_at_start.clone()
@@ -1557,6 +1608,8 @@ impl<B: FinalizedBackend> ChainState<B> {
         let seq = self.dirty_op_seq;
         let slot_idx = slot as usize;
 
+        let bypass_journal = self.undo_frames.is_empty() || self.is_root_block_frame();
+
         if let Some(&entry_idx) = self.dirty_index[slot_idx].get(key.as_slice()) {
             let entry = &mut self.dirty_entries[entry_idx];
             let prev_first_modify_seq = entry.first_modify_seq;
@@ -1574,14 +1627,16 @@ impl<B: FinalizedBackend> ChainState<B> {
                 let uid = self.next_undo_id;
                 self.next_undo_id = self.next_undo_id.wrapping_add(1);
                 entry.last_undo_id = uid;
-                self.undo_journal.push(UndoEntry {
-                    slot,
-                    key,
-                    prev_overlay: prev,
-                    prev_first_modify_seq,
-                    prev_remove_seq,
-                    prev_last_undo_id,
-                });
+                if !bypass_journal {
+                    self.undo_journal.push(UndoEntry {
+                        slot,
+                        key,
+                        prev_overlay: prev,
+                        prev_first_modify_seq,
+                        prev_remove_seq,
+                        prev_last_undo_id,
+                    });
+                }
             }
             return;
         }
@@ -1594,14 +1649,21 @@ impl<B: FinalizedBackend> ChainState<B> {
         } else {
             (Some(seq), None)
         };
-        if self.undo_frames.is_empty() {
+        if bypass_journal {
+            let uid = if self.undo_frames.is_empty() {
+                0
+            } else {
+                let uid = self.next_undo_id;
+                self.next_undo_id = self.next_undo_id.wrapping_add(1);
+                uid
+            };
             self.dirty_entries.push(DirtyEntry {
                 slot,
                 key,
                 prev_at_start: prev,
                 first_modify_seq,
                 remove_seq,
-                last_undo_id: 0,
+                last_undo_id: uid,
             });
         } else {
             let uid = self.next_undo_id;
@@ -6952,5 +7014,142 @@ mod tests {
             .unwrap();
         mdbx.commit_irreversible(2).unwrap();
         mem.commit_irreversible(2).unwrap();
+    }
+
+    #[test]
+    fn root_block_session_clears_undo_journal_on_tx_squash_and_rolls_back_cleanly() {
+        let mut st = ChainState::new_in_memory(ReversibleLimits::default());
+
+        // Commit block 1 so `live_overlay` holds pre-block reversible keys.
+        {
+            let mut b1 = st.open_block_session().unwrap();
+            b1.put_slot_bytes(StorageSlot::KeyValue, b"k_existing", b"v1")
+                .unwrap();
+            b1.put_slot_bytes(StorageSlot::KeyValue, b"k_delete", b"del_me")
+                .unwrap();
+            b1.commit_block(1, Checksum256([1; 32])).unwrap();
+        }
+        assert_eq!(
+            st.get_slot(StorageSlot::KeyValue, b"k_existing").unwrap(),
+            Some(b"v1".to_vec())
+        );
+
+        // Open clean root BlockSession for block 2: depth-1 writes bypass undo_journal,
+        // squashed child transactions immediately clear undo_journal, child tx undo still works,
+        // and dropping the BlockSession rolls back every key cleanly from `dirty_entries`.
+        {
+            let mut b2 = st.open_block_session().unwrap();
+            b2.put_slot_bytes(StorageSlot::KeyValue, b"k_depth1", b"d1")
+                .unwrap();
+            assert!(
+                b2.undo_journal.is_empty(),
+                "depth-1 write on root BlockSession should bypass undo_journal"
+            );
+
+            {
+                let mut tx1 = b2.begin_transaction().unwrap();
+                tx1.put_slot_bytes(StorageSlot::KeyValue, b"k_existing", b"v2_tx1")
+                    .unwrap();
+                tx1.put_slot_bytes(StorageSlot::KeyValue, b"k_new_tx1", b"new1")
+                    .unwrap();
+                assert!(tx1.delete_slot(StorageSlot::KeyValue, b"k_delete").unwrap());
+                assert!(!tx1.undo_journal.is_empty());
+                tx1.squash().unwrap();
+            }
+            assert!(
+                b2.undo_journal.is_empty(),
+                "squashing child tx back into clean root BlockSession must clear undo_journal"
+            );
+
+            // Second child tx mutates existing + depth-1 + tx1 keys and rolls back cleanly!
+            {
+                let mut tx2 = b2.begin_transaction().unwrap();
+                tx2.put_slot_bytes(StorageSlot::KeyValue, b"k_existing", b"v2_tx2_aborted")
+                    .unwrap();
+                tx2.put_slot_bytes(StorageSlot::KeyValue, b"k_depth1", b"d1_aborted")
+                    .unwrap();
+                tx2.put_slot_bytes(StorageSlot::KeyValue, b"k_tx2_only", b"gone")
+                    .unwrap();
+                tx2.undo().unwrap();
+            }
+            assert_eq!(
+                b2.get_slot(StorageSlot::KeyValue, b"k_existing").unwrap(),
+                Some(b"v2_tx1".to_vec())
+            );
+            assert_eq!(
+                b2.get_slot(StorageSlot::KeyValue, b"k_depth1").unwrap(),
+                Some(b"d1".to_vec())
+            );
+            assert_eq!(
+                b2.get_slot(StorageSlot::KeyValue, b"k_tx2_only").unwrap(),
+                None
+            );
+            assert_eq!(
+                b2.get_slot(StorageSlot::KeyValue, b"k_delete").unwrap(),
+                None
+            );
+            // Drop `b2` uncommitted -> must roll back EVERY mutation to exact post-block-1 state!
+        }
+
+        assert_eq!(
+            st.get_slot(StorageSlot::KeyValue, b"k_existing").unwrap(),
+            Some(b"v1".to_vec())
+        );
+        assert_eq!(
+            st.get_slot(StorageSlot::KeyValue, b"k_delete").unwrap(),
+            Some(b"del_me".to_vec())
+        );
+        assert_eq!(
+            st.get_slot(StorageSlot::KeyValue, b"k_depth1").unwrap(),
+            None
+        );
+        assert_eq!(
+            st.get_slot(StorageSlot::KeyValue, b"k_new_tx1").unwrap(),
+            None
+        );
+        assert!(st.dirty_entries.is_empty());
+        assert!(st.undo_journal.is_empty());
+
+        // Commit-failure path (`ReversibleLimitExceeded`): `BlockSession::drop` must still roll
+        // back every mutation atomically via `dirty_entries.prev_at_start`.
+        let mut limited = ChainState::new_in_memory(ReversibleLimits {
+            max_in_memory_blocks: 1,
+            max_resident_bytes: 1024,
+            ..ReversibleLimits::default()
+        });
+        {
+            let mut b1 = limited.open_block_session().unwrap();
+            b1.put_slot_bytes(StorageSlot::KeyValue, b"k_keep", b"orig")
+                .unwrap();
+            b1.commit_block(1, Checksum256([1; 32])).unwrap();
+        }
+        {
+            let mut b2 = limited.open_block_session().unwrap();
+            {
+                let mut tx = b2.begin_transaction().unwrap();
+                tx.put_slot_bytes(StorageSlot::KeyValue, b"k_keep", b"mutated")
+                    .unwrap();
+                tx.put_slot_bytes(StorageSlot::KeyValue, b"k_ephemeral", b"tmp")
+                    .unwrap();
+                tx.squash().unwrap();
+            }
+            let err = b2.commit_block(2, Checksum256([2; 32])).unwrap_err();
+            assert!(
+                matches!(err, StateError::ReversibleLimitExceeded { .. }),
+                "expected ReversibleLimitExceeded, got {err:?}"
+            );
+            // `b2` drops here and must restore `k_keep` -> `orig` and remove `k_ephemeral`!
+        }
+        assert_eq!(
+            limited.get_slot(StorageSlot::KeyValue, b"k_keep").unwrap(),
+            Some(b"orig".to_vec())
+        );
+        assert_eq!(
+            limited
+                .get_slot(StorageSlot::KeyValue, b"k_ephemeral")
+                .unwrap(),
+            None
+        );
+        assert!(limited.dirty_entries.is_empty());
     }
 }

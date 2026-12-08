@@ -6,32 +6,37 @@ See [`docs/ARCHITECTURE-RULES.md`](./ARCHITECTURE-RULES.md) for the full enforce
 
 ## Five-Layer Workspace Map
 
-| Layer | Crates | Responsibility |
+<!-- ARCH_DIAGRAM_LAYERS -->
+
+| Layer | Crates | Key Responsibilities |
 | --- | --- | --- |
-| **5 · Node Shell** | `crates/node/antelope-node` | CLI (`run`, `light-client`, `replay`, `shadow`, `keygen`), strict TOML `--config`, instant persistent resume, pure-Rust `rustls` HTTPS + full-duplex binary Antelope P2P client & server, `BlockLog` + `ForkDbStore`, bounded mempool, multi-branch `SavannaForkTree` + active BLS12-381 `FinalizerVoterPool`, off-thread `rs_abieos` HTTP/1.1 Chain & opt-in Producer API, pure-Rust RFC 6455 SHiP v1 WebSocket server, embedded read-only Monitor WebUI, atomic v8 snapshot export. |
-| **4 · Chain Core** | `crates/core/antelope-finality`, `crates/core/antelope-chain` | Savanna `FinalityCore`, crash-safe `safety.dat` voting store (`SB-04`), dual-policy BLS12-381 QC aggregation & verification, `SavannaChainController`, `AuthorityChecker`, native system actions, and 23 Spring protocol features. |
-| **3 · Contract Execution** | `crates/execution/antelope-wasm-frontend`, `antelope-wasm-engine`, `antelope-wasm-wasmi`, `antelope-wasm-wasmtime`, `antelope-host` | Clean-room `(0,0)` WebAssembly 1.0 MVP validator & collision-free SoftFloat/`call_depth` rewriter, engine-agnostic execution traits, `wasmi 2.0.5` reference interpreter, Wasmtime `51.0` Winch / OOP Cranelift / Lockstep tiers, and all `197` pure-Rust `env.*` host functions. |
-| **2 · State & Storage** | `crates/storage/antelope-state`, `antelope-snapshot` | 25 chainbase tables with 3-level nested RAII undo journal, bounded-RAM WAL reversible overlay, `MemBackend` + `redb 5.0` + `libmdbx 0.9` (`MdbxBackend`), strict 25-section Spring v8 snapshot comparator & streaming writer. |
-| **1 · Foundations** | `crates/foundations/antelope-primitives`, `antelope-crypto`, `antelope-softfloat` | `Name`, `Checksum256`, spec-parameterized `BlockSlot`, `ChainSpec`, Spring `fc::raw` binary codecs, ECDSA K1/R1/WebAuthn/Ed25519 + BLS12-381 (`_NUL_`), `#![no_std]` zero-dep SoftFloat 3e (`8086-SSE`, `92` ops, native + `wasm32`). |
-| **Harnesses** | `crates/harness/antelope-conformance`, `crates/harness/antelope-vm-suite` | Out-of-process `ANCR` v1 conformance protocol (`antelope-conformance`) and pure-Rust `wasm-encoder` VM differential suite (`antelope-vm-suite`). |
-| **CI Oracle (non-workspace)** | `tools/softfloat-c-oracle` | Standalone Linux CI differential runner linking pinned BSD-3 `berkeley-softfloat-3` (`8086-SSE`) + `berkeley-testfloat-3` with zero workspace C dependencies. |
+| **5 · Node Shell** | `antelope-node` | CLI (`run`, `drain`, `light-client`, `replay`, `shadow`, `keygen`), full-duplex P2P, `BlockLog` + `fork_db.dat`, Savanna finalizer pool, off-thread `rs-abieos` HTTP/1.1 API, SHiP v1 WS, Deep API (`ADEP v1`) + WormWire push, Monitor WebUI. |
+| **4 · Chain Core** | `antelope-finality`, `antelope-chain` | Savanna `FinalityCore` + `safety.dat` (`SB-04`), dual-policy BLS12-381 QC verification, `SavannaChainController`, `PreRecoveryPool`, `AuthorityChecker`, native actions, and 23 Spring protocol features. |
+| **3 · Execution** | `antelope-wasm-frontend`, `antelope-wasm-engine`, `antelope-wasm-wasmi`, `antelope-wasm-wasmtime`, `antelope-host` | Clean-room `(0,0)` WebAssembly 1.0 MVP validator & SoftFloat/`call_depth` rewriter, `wasmi` interpreter, Wasmtime Winch / OOP Cranelift / Pooling / Lockstep tiers, and `197+2` pure-Rust `env.*` host intrinsics via `IntrinsicId` (`u16`). |
+| **2 · Storage** | `antelope-state`, `antelope-snapshot` | 25 chainbase tables with 3-level RAII undo journal, bounded-RAM WAL reversible overlay, `MdbxBackend` / `RedbBackend` / `MemBackend`, and Spring v8 streaming comparator & topological snapshot exporter. |
+| **1 · Foundations** | `antelope-primitives`, `antelope-crypto`, `antelope-softfloat` | `Name`, `Checksum256`, `BlockSlot`, `ChainSpec`, `fc::raw` codecs, `libsecp256k1` K1 + R1/WA/Ed25519 + BLS12-381 (`_NUL_`), and `#![no_std]` SoftFloat 3e (`8086-SSE`, `92` ops). |
+| **Harnesses & Oracle** | `antelope-conformance`, `antelope-vm-suite`, `tools/softfloat-c-oracle` | Out-of-process `ANCR` v1 conformance runner, pure-Rust VM differential test suite, and standalone Linux CI C SoftFloat / Berkeley TestFloat oracle. |
 
 ## Single-Writer Runtime & Concurrency Model
 
-`antelope-node run` runs a **single-writer consensus loop** on a dedicated OS thread (with a 16 MiB stack to accommodate deep contract execution on Windows) isolated from async network and RPC tasks:
+`antelope-node run` isolates a **single-writer consensus loop** on a dedicated OS thread (16 MiB stack on Windows) from async networking and concurrent read APIs:
 
-- **Inbound & outbound P2P** tasks (`p2p.rs`, `p2p_server.rs`) parse length-prefixed frames under `SB-06` size caps, validate signatures/headers before relaying via the source-excluding `GossipHub`, and forward blocks, transactions, and BLS votes into bounded writer channels.
-- **Off-thread HTTP/1.1 API** (`http_api.rs`) serves read queries concurrently against pooled `MDBX` read-only transactions (`32`-shard `reset`/`renew` pool) and performs ABI JSON/binary serialization off-thread via `rs_abieos` under strict body, concurrency, and deadline caps.
-- **SHiP v1 WebSocket server** (`ship_server.rs`) streams finalized and reversible blocks, traces, Spring 3-phase LIFO table deltas, and `finality_data_history` from an in-memory archive ring.
-- **Embedded Monitor** (`monitor.rs`) maintains lock-free / short-locked telemetry snapshots pushed over SSE (`/api/stream`) and Prometheus (`/metrics`) without ever blocking block application or production.
+<!-- ARCH_DIAGRAM_RUNTIME -->
+
+- **Inbound & outbound P2P** (`p2p.rs`, `p2p_server.rs`) enforce `SB-06` frame caps, pipeline blocks through the bounded FIFO `PreRecoveryPool` (pre-recovering ECDSA keys, `transaction_mroot`, and Savanna BLS12-381 QC pairings off-thread), and relay validated traffic via `GossipHub`.
+- **Off-thread HTTP/1.1 API** (`http_api.rs`) serves queries concurrently against `MDBX`'s 32-shard pooled RO MVCC transactions and runs `rs-abieos` JSON/binary encoding off-thread under strict body, concurrency, and deadline caps.
+- **SHiP v1 & Deep API (`ADEP v1`)** (`ship_server.rs`, `deep_api.rs`, `wormwire.rs`) stream gapless blocks, traces, Spring 3-phase LIFO table deltas, `finality_data_history`, and direct WormWire push events with zero writer-thread blocking.
+- **Embedded Monitor** (`monitor.rs`) publishes lock-free / short-locked telemetry over SSE (`/api/stream`) and Prometheus (`/metrics`).
 
 ## State Store & Reversible Overlay (`antelope-state`)
 
-- **25 chainbase tables** matching Spring v8 portable snapshot layouts bit-for-bit (`diffs = 0` on `1.36 GiB` / `17.99M`-row mainnet snapshot round-trips at `16.8 MiB` peak RSS).
-- **Three-level nested RAII undo journal:** Action-level rollback, transaction-level rollback, and block-level fork pop compose cleanly via flat reusable undo buffers.
-- **Bounded-RAM reversible overlay:** Unfinalized blocks sit in an in-memory overlay with automatic WAL spillover under `max_resident_bytes` and atomic short-write recovery.
+<!-- ARCH_DIAGRAM_STATE -->
+
+- **25 chainbase tables** matching Spring v8 portable snapshot layouts bit-for-bit (`diffs = 0` on `1.36 GiB` / `17.99M`-row mainnet snapshot round-trips at `16.8 MiB` peak RSS, with parent-before-child topological `permission_object` export).
+- **Three-level nested RAII undo journal:** Action-level rollback, transaction-level rollback, and block-level fork pop compose via flat reusable undo buffers (with root `BlockSession` journal bypass and gated per-action savepoints).
+- **Bounded-RAM reversible overlay:** Unfinalized blocks live in memory with automatic WAL spillover under `max_resident_bytes` and atomic short-write recovery.
 - **Finalized backends:**
-  - `MdbxBackend` (`libmdbx 0.9`, default for `run`): `prime_for_permaopen`, pooled RO transactions, coalesced durable LIB syncs, and deferred LIB commit during local block production (`2.54x` faster load, `4.14x` faster export, and `24.5%` smaller on disk than `redb`).
+  - `MdbxBackend` (`libmdbx 0.9`, default for `run`): 34 perma-opened DBI slots, 32-shard pooled RO transactions, platform-tuned `WriteMap` (Linux) / `NoWriteMap` (Windows) + sorted per-slot cursor LIB flush.
   - `RedbBackend` (`redb 5.0`): pure-Rust persistent alternative.
   - `MemBackend`: fast in-memory `BTreeMap` backend for tests and ephemeral replays.
 

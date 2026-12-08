@@ -1784,11 +1784,15 @@ pub(crate) fn instantiate_fresh(
         .as_ref()
         .and_then(|idx| instance.get_module_export(&mut store, idx))
         .and_then(Extern::into_memory);
-    let depth_cur_global = exports
-        .depth_cur_global
-        .as_ref()
-        .and_then(|idx| instance.get_module_export(&mut store, idx))
-        .and_then(Extern::into_global);
+    let depth_cur_global = if count_env_host_calls {
+        exports
+            .depth_cur_global
+            .as_ref()
+            .and_then(|idx| instance.get_module_export(&mut store, idx))
+            .and_then(Extern::into_global)
+    } else {
+        None
+    };
     let depth_max_global = exports
         .depth_max_global
         .as_ref()
@@ -1911,6 +1915,7 @@ pub(crate) fn execute_on_instance(
 
     // Mark dirty BEFORE entering contract bytecode so even an early trap triggers full
     // clean-slate reset on the next action.
+    let was_dirty = inst.dirty;
     inst.dirty = true;
 
     // 3. Apply dynamic `max_call_depth` per invocation (Q7) — skipped when unchanged!
@@ -1923,8 +1928,20 @@ pub(crate) fn execute_on_instance(
                 .map_err(|err| EngineError::InstantiationFailed {
                     reason: format!("failed to initialize dynamic max_call_depth global: {err}"),
                 })?;
-            if let Some(depth_cur_glob) = inst.store.data().cached_depth_cur {
-                let _ = depth_cur_glob.set(&mut inst.store, Val::I32(0));
+            if was_dirty && inst.reset_globals_fn.is_none() {
+                let depth_cur_glob = inst.store.data().cached_depth_cur.or_else(|| {
+                    let g = inst
+                        .exports
+                        .depth_cur_global
+                        .as_ref()
+                        .and_then(|idx| inst.instance.get_module_export(&mut inst.store, idx))
+                        .and_then(Extern::into_global);
+                    inst.store.data_mut().cached_depth_cur = g;
+                    g
+                });
+                if let Some(depth_cur_glob) = depth_cur_glob {
+                    let _ = depth_cur_glob.set(&mut inst.store, Val::I32(0));
+                }
             }
             inst.applied_max_call_depth = Some(invocation.max_call_depth);
         } else {

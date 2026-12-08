@@ -25,7 +25,7 @@ use antelope_chain::{
     CurrencyStats, DeepBlockEvent, DeepEventSink, DetailedBlockOutcome, ExecutionTier, HeadState,
     PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool, ProduceBlockRequest, ProducedBlockOutcome,
     ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi, SavannaChainController,
-    TableRowsRawResult, TableRowsRequest, TransactionTrace,
+    TableRowsRawResult, TableRowsRequest, TransactionTrace, speculative_advance_header_state,
 };
 use antelope_crypto::{LocalKeyStore, parse_signature_provider_lines};
 use antelope_finality::{
@@ -732,6 +732,7 @@ struct WriterClient {
     chain_id: Checksum256,
     spec: Arc<ChainSpec>,
     fast_path_counters: Arc<FastPathCounters>,
+    latest_header_state: Arc<RwLock<SavannaBlockHeaderState>>,
 }
 
 /// Maximum in-flight P2P blocks pipelined through off-thread `PreRecoveryPool` ahead of the
@@ -774,7 +775,9 @@ impl PreRecoverPending {
                     counters
                         .prerecover_block_txs_recovered
                         .fetch_add(p.recovered_count() as u64, Ordering::Relaxed);
-                    let pre = (!p.is_empty() || p.total_transactions() > 0).then_some(p);
+                    let pre =
+                        (!p.is_empty() || p.total_transactions() > 0 || p.verified_qc().is_some())
+                            .then_some(p);
                     (raw_signed_block, Some(sb), pre)
                 }
                 Err(_) => (raw_signed_block, None, None),
@@ -809,45 +812,99 @@ impl WriterClient {
             .await
     }
 
-    /// Launches off-thread `PreRecoveryPool` signature recovery & `transaction_mroot` computation
-    /// immediately on block arrival without blocking on the single-threaded chain writer.
+    /// Launches off-thread `PreRecoveryPool` signature recovery, `transaction_mroot`, and Savanna
+    /// BLS12-381 QC pre-verification immediately on block arrival without blocking on the
+    /// single-threaded chain writer.
     fn spawn_pre_recover_block(
         &self,
         raw_signed_block: Vec<u8>,
         parsed: Option<SignedBlock>,
     ) -> PreRecoverPending {
+        self.spawn_pre_recover_block_with_cursor(raw_signed_block, parsed, None)
+    }
+
+    /// Pipeline-aware variant of [`Self::spawn_pre_recover_block`] that advances a non-authoritative
+    /// speculative header cursor across contiguous in-flight P2P blocks (`N+1..N+8`) so BOTH loaded
+    /// and empty blocks offload BLS12-381 QC pairing verification off the writer thread fail-closed.
+    fn spawn_pre_recover_block_with_cursor(
+        &self,
+        raw_signed_block: Vec<u8>,
+        parsed: Option<SignedBlock>,
+        speculative_head: Option<&mut Option<SavannaBlockHeaderState>>,
+    ) -> PreRecoverPending {
         let parsed_opt = parsed.or_else(|| SignedBlock::from_fc_bytes(&raw_signed_block).ok());
         match parsed_opt {
-            Some(sb)
-                if sb
+            Some(sb) => {
+                let prev_id = sb.signed_header.header.previous;
+                let parent_header_state = match speculative_head.as_deref() {
+                    Some(Some(hs)) if hs.block_id() == prev_id => Some(hs.clone()),
+                    _ => self
+                        .latest_header_state
+                        .read()
+                        .ok()
+                        .and_then(|guard| (guard.block_id() == prev_id).then(|| guard.clone())),
+                };
+                if let Some(cursor) = speculative_head {
+                    *cursor = parent_header_state.as_ref().and_then(|parent| {
+                        speculative_advance_header_state(parent, &sb, &self.spec.timing)
+                    });
+                }
+
+                let has_packed_txs = sb
                     .transactions
                     .iter()
-                    .any(|r| matches!(r.trx, TransactionReceiptTrx::Packed(_))) =>
-            {
-                self.fast_path_counters
-                    .prerecover_block_dispatches
-                    .fetch_add(1, Ordering::Relaxed);
-                let pool = Arc::clone(&self.pre_recovery);
-                let chain_id = self.chain_id;
-                let spec = Arc::clone(&self.spec);
-                let handle = tokio::task::spawn_blocking(move || {
-                    let pre = pool.pre_recover_signed_block(chain_id, &spec, &sb);
-                    (sb, pre)
-                });
-                PreRecoverPending::Running {
-                    raw_signed_block,
-                    counters: Arc::clone(&self.fast_path_counters),
-                    handle,
-                }
-            }
-            Some(sb) => {
-                self.fast_path_counters
-                    .prerecover_block_empty_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                PreRecoverPending::Ready {
-                    raw_signed_block,
-                    parsed_block: Some(Box::new(sb)),
-                    pre_recovered: None,
+                    .any(|r| matches!(r.trx, TransactionReceiptTrx::Packed(_)));
+                if has_packed_txs {
+                    self.fast_path_counters
+                        .prerecover_block_dispatches
+                        .fetch_add(1, Ordering::Relaxed);
+                    let pool = Arc::clone(&self.pre_recovery);
+                    let chain_id = self.chain_id;
+                    let spec = Arc::clone(&self.spec);
+                    let handle = tokio::task::spawn_blocking(move || {
+                        let pre = pool.pre_recover_signed_block_with_header(
+                            chain_id,
+                            &spec,
+                            &sb,
+                            parent_header_state.as_ref(),
+                        );
+                        (sb, pre)
+                    });
+                    PreRecoverPending::Running {
+                        raw_signed_block,
+                        counters: Arc::clone(&self.fast_path_counters),
+                        handle,
+                    }
+                } else {
+                    self.fast_path_counters
+                        .prerecover_block_empty_skips
+                        .fetch_add(1, Ordering::Relaxed);
+                    if parent_header_state.is_some() && extract_qc_from_signed_block(&sb).is_some()
+                    {
+                        let pool = Arc::clone(&self.pre_recovery);
+                        let chain_id = self.chain_id;
+                        let spec = Arc::clone(&self.spec);
+                        let handle = tokio::task::spawn_blocking(move || {
+                            let pre = pool.pre_recover_signed_block_with_header(
+                                chain_id,
+                                &spec,
+                                &sb,
+                                parent_header_state.as_ref(),
+                            );
+                            (sb, pre)
+                        });
+                        PreRecoverPending::Running {
+                            raw_signed_block,
+                            counters: Arc::clone(&self.fast_path_counters),
+                            handle,
+                        }
+                    } else {
+                        PreRecoverPending::Ready {
+                            raw_signed_block,
+                            parsed_block: Some(Box::new(sb)),
+                            pre_recovered: None,
+                        }
+                    }
                 }
             }
             None => PreRecoverPending::Ready {
@@ -2058,6 +2115,7 @@ struct WriterStartupState {
     initial_head: HeadState,
     boot_mode: BootMode,
     active_chain_id: Checksum256,
+    latest_header_state: Arc<RwLock<SavannaBlockHeaderState>>,
 }
 
 enum OpenedChainState {
@@ -2441,6 +2499,7 @@ impl NodeRuntime {
             chain_id: startup.active_chain_id,
             spec: Arc::new(config.spec.clone()),
             fast_path_counters,
+            latest_header_state: Arc::clone(&startup.latest_header_state),
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2569,6 +2628,7 @@ impl NodeRuntime {
                         }
                     }
                 });
+                let mut inbound_speculative_head: Option<SavannaBlockHeaderState> = None;
                 loop {
                     let event = tokio::select! {
                         changed = pump_shutdown.changed() => {
@@ -2600,8 +2660,11 @@ impl NodeRuntime {
                                 transactions,
                                 block_extensions,
                             });
-                            let pre_pending =
-                                pump_writer.spawn_pre_recover_block(raw_signed_block, parsed);
+                            let pre_pending = pump_writer.spawn_pre_recover_block_with_cursor(
+                                raw_signed_block,
+                                parsed,
+                                Some(&mut inbound_speculative_head),
+                            );
                             if in_blk_tx
                                 .send((peer_addr, relay, pre_pending))
                                 .await
@@ -3019,6 +3082,7 @@ struct WriterContext<B: FinalizedBackend> {
     vote_only_when_live: bool,
     replaying_startup_fork_db: bool,
     local_votes_emitted_total: u64,
+    latest_header_state: Arc<RwLock<SavannaBlockHeaderState>>,
 }
 
 /// Coalesced durable filesystem checkpoint cadence (`fsync` barrier on MDBX, `BlockLog`, and
@@ -3208,6 +3272,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
 
         let producer_names: HashSet<Name> = producer_cfg.producer_names.into_iter().collect();
         let active_chain_id = ctrl.chain_id();
+        let latest_header_state = Arc::new(RwLock::new(ctrl.header_state().clone()));
         let timing = config.spec.timing;
         let mut ctx = WriterContext {
             ctrl,
@@ -3243,6 +3308,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             vote_only_when_live: producer_cfg.vote_only_when_live,
             replaying_startup_fork_db: false,
             local_votes_emitted_total: 0,
+            latest_header_state: Arc::clone(&latest_header_state),
         };
 
         // Coalesce disk `fsync` barriers to every 25 finalized blocks (~5 s on 200 ms chains)
@@ -3351,6 +3417,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             initial_head,
             boot_mode,
             active_chain_id,
+            latest_header_state,
         };
         Ok((ctx, startup))
     })();
@@ -3682,6 +3749,9 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     produced_locally: bool,
 ) -> Result<Vec<WireVoteMessage>> {
     let raw_bytes_len = raw_signed_block.len();
+    if let Ok(mut guard) = ctx.latest_header_state.write() {
+        *guard = header_state.clone();
+    }
     let block_num = detailed.outcome.block_num;
     let block_id = detailed.outcome.block_id;
     let lib_num = header_state.last_final_block_num();
@@ -4049,6 +4119,11 @@ fn apply_block_in_writer<B: FinalizedBackend>(
             })?;
         let hs_snap = ctx.ctrl.header_state().clone();
         let valid_snap = ctx.ctrl.valid_state().clone();
+        let effective_qc_proof = qc_proof.as_ref().or_else(|| {
+            pre_recovered
+                .as_ref()
+                .and_then(PreRecoveredBlock::verified_qc)
+        });
         let emitted_votes = record_canonical_block_side_effects(
             ctx,
             &detailed,
@@ -4057,7 +4132,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
             prev_id,
             raw_signed_block,
             received_qc.as_ref(),
-            qc_proof.as_ref(),
+            effective_qc_proof,
             false,
         )?;
         return Ok(WriterBlockApplyResult {
@@ -4280,6 +4355,9 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                         let _ = ctx.ctrl.pop_head_block();
                     }
                     replay_saved_old_branch_with_qc_proofs(ctx, &saved_old_branch);
+                    if let Ok(mut guard) = ctx.latest_header_state.write() {
+                        *guard = ctx.ctrl.header_state().clone();
+                    }
                     ctx.fork_tree.set_canonical_head_id(old_head_id);
                     ctx.fork_tree.remove_branch(&prune_id);
                 } else {
@@ -5122,6 +5200,7 @@ async fn run_outbound_p2p_session(
         }
     });
 
+    let mut outbound_speculative_head: Option<SavannaBlockHeaderState> = None;
     let read_res: Result<()> = loop {
         let (msg, raw_payload) = tokio::select! {
             changed = shutdown_rx.changed() => {
@@ -5170,7 +5249,11 @@ async fn run_outbound_p2p_session(
                 });
                 // Launch off-thread `PreRecoveryPool` immediately before handing off to the
                 // FIFO apply consumer so block `N+1..N+8` overlap with writer applying block `N`.
-                let pre_pending = Box::new(writer.spawn_pre_recover_block(raw, parsed));
+                let pre_pending = Box::new(writer.spawn_pre_recover_block_with_cursor(
+                    raw,
+                    parsed,
+                    Some(&mut outbound_speculative_head),
+                ));
                 if apply_tx
                     .send(OutboundApplyItem::Block {
                         bnum,

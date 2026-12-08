@@ -49,7 +49,7 @@ pub use native::{
 };
 pub use prerecover::{
     DEFAULT_MAX_PRE_RECOVERY_WORKERS, MAX_PRE_RECOVERY_WORKERS, PreRecoveredBlock, PreRecoveredTx,
-    PreRecoveryPool, packed_transaction_sha256,
+    PreRecoveryPool, packed_transaction_sha256, speculative_advance_header_state,
 };
 pub use query::{
     AccountPermissionInfo, AccountQueryInfo, AccountResourceLimit, Asset, ChainInfoSnapshot,

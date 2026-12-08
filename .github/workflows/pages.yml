@@ -1,16 +1,14 @@
 name: Deploy Documentation Site
 
 on:
-  # Manual trigger while the repository is private.
-  # Uncomment the `push` trigger below once the repository is public and GitHub Pages is enabled.
-  # push:
-  #   branches: [main]
-  #   paths:
-  #     - "docs/**"
-  #     - "specs/**"
-  #     - "README.md"
-  #     - "tools/build-docs.py"
-  #     - ".github/workflows/pages.yml"
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "specs/**"
+      - "README.md"
+      - "tools/build-docs.py"
+      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:

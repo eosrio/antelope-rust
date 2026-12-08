@@ -2504,37 +2504,42 @@ fn mempool_failure_isolation_budget_deferrals_and_reversible_pop_head_block() {
             None,
         )
         .expect("produce Block 103 with tight max_block_cpu_budget_us");
-    // Whether tx A consumed >= 100us (so tx A ran & tx B was deferred) or even if tx A itself
-    // tripped the 100us ceiling, every CPU-budget rejection MUST have `permanent == false`!
+    // With `min_transaction_cpu_usage = 100us` and `max_block_cpu_budget_us = 100us`, at most
+    // ONE transaction can fit in the block: either tx A fits (100us) and tx B is deferred, or
+    // under host CPU jitter tx A trips the 100us ceiling and is deferred (leaving tx B to either
+    // fit or also defer). In every case: <= 1 tx included, >= 1 tx deferred with `permanent = false`,
+    // and on-chain state strictly matches included vs deferred!
+    assert!(
+        out103.included_trx_ids.len() <= 1,
+        "at most one tx (min 100us each) may fit under 100us block CPU budget, got {:?}",
+        out103.included_trx_ids
+    );
     assert!(
         !out103.rejected_transactions.is_empty(),
         "tight 100us CPU budget with 2 transactions (min 100us each) MUST defer at least one tx"
     );
-    let deferred_b = out103
-        .rejected_transactions
-        .iter()
-        .find(|r| r.trx_id == id_103_b)
-        .expect("second tx must be deferred under 100us block CPU budget");
-    assert!(
-        !deferred_b.permanent,
-        "budget-deferred tx MUST have permanent = false, got {deferred_b:?}"
+    for rej in &out103.rejected_transactions {
+        assert!(
+            !rej.permanent,
+            "budget-deferred tx MUST have permanent = false, got {rej:?}"
+        );
+    }
+    assert_eq!(
+        producer
+            .state()
+            .get_account(n("acctba").as_u64())
+            .unwrap()
+            .is_some(),
+        out103.included_trx_ids.contains(&id_103_a),
     );
-    assert!(
+    assert_eq!(
         producer
             .state()
             .get_account(n("acctbb").as_u64())
             .unwrap()
-            .is_none()
+            .is_some(),
+        out103.included_trx_ids.contains(&id_103_b),
     );
-    if out103.included_trx_ids.contains(&id_103_a) {
-        assert!(
-            producer
-                .state()
-                .get_account(n("acctba").as_u64())
-                .unwrap()
-                .is_some()
-        );
-    }
 
     // --- Part C: Reversible Rollback (`pop_head_block`) & LIB Floor ---
     assert_eq!(producer.head().block_num, 103);

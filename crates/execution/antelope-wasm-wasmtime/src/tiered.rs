@@ -93,7 +93,7 @@ impl TieredStatsAtomic {
 pub(crate) enum PromotionOutcome {
     /// Background OOP Cranelift compilation and verification succeeded; subsequent `execute()`
     /// calls transparently run on this Cranelift backend and its dedicated `Store` pool.
-    Promoted(CompiledBackend),
+    Promoted(Box<CompiledBackend>),
     /// Background OOP Cranelift compilation failed, timed out, or was skipped; module remains
     /// permanently on Winch with zero execution stall or error.
     Failed(Arc<str>),
@@ -294,7 +294,7 @@ fn worker_loop(
                 Ok(cl_backend) => {
                     if job
                         .promotion_slot
-                        .set(PromotionOutcome::Promoted(cl_backend))
+                        .set(PromotionOutcome::Promoted(Box::new(cl_backend)))
                         .is_ok()
                     {
                         // Drain obsolete pooled Winch instances now that Cranelift is live.

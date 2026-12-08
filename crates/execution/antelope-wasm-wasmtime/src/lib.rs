@@ -31,7 +31,7 @@ mod tiered;
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use antelope_softfloat::INJECTED_MODULE_NAME;
@@ -531,6 +531,12 @@ impl EnginePoolRegistry {
     }
 }
 
+/// Maximum distinct memory-growing action names tracked per compiled module so actions that
+/// grow backing linear memory beyond `declared_initial_pages` (e.g. `pbench::mem`) instantiate
+/// directly from Wasmtime's `MemoryPool` instead of popping and destroying the warm 1-page
+/// `CachedInstance` needed by all non-growing actions on the same contract.
+const MAX_TRACKED_GROW_ACTIONS: usize = 4;
+
 pub(crate) struct CompiledBackend {
     pub engine: Engine,
     pub pool_registry: Arc<EnginePoolRegistry>,
@@ -540,6 +546,38 @@ pub(crate) struct CompiledBackend {
     pub declared_max_pages: Option<u32>,
     pub initial_data: Arc<Vec<PreparedDataSegment>>,
     pub instance_pool: ModuleInstancePool,
+    pub non_reusable_grow_actions: [AtomicU64; MAX_TRACKED_GROW_ACTIONS],
+}
+
+impl CompiledBackend {
+    #[inline]
+    fn is_known_grow_action(&self, action: u64) -> bool {
+        action != 0
+            && self
+                .non_reusable_grow_actions
+                .iter()
+                .any(|slot| slot.load(Ordering::Relaxed) == action)
+    }
+
+    #[inline]
+    fn record_grow_action(&self, action: u64) {
+        if action == 0 {
+            return;
+        }
+        for slot in &self.non_reusable_grow_actions {
+            let cur = slot.load(Ordering::Relaxed);
+            if cur == action {
+                return;
+            }
+            if cur == 0
+                && slot
+                    .compare_exchange(0, action, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return;
+            }
+        }
+    }
 }
 
 pub(crate) fn build_compiled_backend(
@@ -615,6 +653,7 @@ pub(crate) fn build_compiled_backend(
         declared_max_pages,
         initial_data,
         instance_pool,
+        non_reusable_grow_actions: std::array::from_fn(|_| AtomicU64::new(0)),
     })
 }
 
@@ -1284,7 +1323,7 @@ impl WasmEngine for WasmtimeEngine {
             PreparedBackend::Compiled(primary_compiled) => {
                 let (active, running_pre_promotion_winch) = match &module.promotion_slot {
                     Some(slot) => match slot.get() {
-                        Some(PromotionOutcome::Promoted(promoted)) => (promoted, false),
+                        Some(PromotionOutcome::Promoted(promoted)) => (promoted.as_ref(), false),
                         _ => (primary_compiled, true),
                     },
                     None => (primary_compiled, false),
@@ -1303,7 +1342,11 @@ impl WasmEngine for WasmtimeEngine {
                 let can_reuse = self.config.winch.reuse_instances && !module.has_start;
                 let count_host_q7 =
                     module.call_depth_policy.count_env_host_calls && module.env_import_in_table;
-                let cached = if can_reuse {
+                let has_native_mem_bounds = module.internal_exports.mem_bytes_global.is_none();
+                let action_raw = invocation.action.as_u64();
+                let skip_pool_pop =
+                    has_native_mem_bounds && active.is_known_grow_action(action_raw);
+                let cached = if can_reuse && !skip_pool_pop {
                     active
                         .instance_pool
                         .lock()
@@ -1360,20 +1403,25 @@ impl WasmEngine for WasmtimeEngine {
                 );
 
                 let obsolete_winch = running_pre_promotion_winch && module.is_cranelift_promoted();
-                if can_reuse
-                    && !obsolete_winch
-                    && result.is_ok()
-                    && inst.is_reusable(active.declared_initial_pages, module.may_shrink_memory)
-                {
-                    active.pool_registry.evict_to_budget(&active.instance_pool);
-                    if let Ok(mut pool) = active.instance_pool.lock()
-                        && pool.len() < MAX_CACHED_INSTANCES_PER_MODULE
+                if can_reuse && !obsolete_winch && result.is_ok() {
+                    if inst.is_reusable(active.declared_initial_pages, module.may_shrink_memory) {
+                        active.pool_registry.evict_to_budget(&active.instance_pool);
+                        if let Ok(mut pool) = active.instance_pool.lock()
+                            && pool.len() < MAX_CACHED_INSTANCES_PER_MODULE
+                        {
+                            let lease = active.pool_registry.acquire_lease();
+                            pool.push(PooledInstance {
+                                inst,
+                                _lease: lease,
+                            });
+                        }
+                    } else if has_native_mem_bounds
+                        && inst.memory.is_some_and(|mem| {
+                            mem.size(&inst.store) as u32
+                                > active.declared_initial_pages.unwrap_or(0)
+                        })
                     {
-                        let lease = active.pool_registry.acquire_lease();
-                        pool.push(PooledInstance {
-                            inst,
-                            _lease: lease,
-                        });
+                        active.record_grow_action(action_raw);
                     }
                 }
 

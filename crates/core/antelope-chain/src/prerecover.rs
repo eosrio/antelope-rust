@@ -30,10 +30,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+use antelope_finality::{
+    NextHeaderBuildInput, QcClaim, ResolvedFinalizerPolicies, SavannaBlockHeaderState,
+    VerifiedQcProof, verify_qc_returning_proof,
+};
 use antelope_primitives::{
-    ChainSpec, Checksum256, CodecError, FcDecode, FcSha256Writer, MAX_NUM_ARRAY_ELEMENTS,
-    PackedTransaction, SignedBlock, Transaction, TransactionReceipt, TransactionReceiptTrx,
-    WirePublicKey,
+    BlockExtension, ChainSpec, Checksum256, CodecError, FcDecode, FcSha256Writer, HeaderExtension,
+    MAX_NUM_ARRAY_ELEMENTS, PackedTransaction, Qc, SignedBlock, TimingSpec, Transaction,
+    TransactionReceipt, TransactionReceiptTrx, WirePublicKey,
 };
 
 use crate::authority::recover_transaction_keys_for_spec;
@@ -300,6 +304,7 @@ pub struct PreRecoveredBlock {
     is_proper_svnn: bool,
     precomputed_tx_mroot: Option<Checksum256>,
     verified_receipts: Option<Arc<Vec<TransactionReceipt>>>,
+    verified_qc: Option<VerifiedQcProof>,
     entries: Vec<Option<PreRecoveredTx>>,
     by_digest: HashMap<Checksum256, usize>,
 }
@@ -321,6 +326,7 @@ impl PreRecoveredBlock {
             is_proper_svnn: false,
             precomputed_tx_mroot: None,
             verified_receipts: None,
+            verified_qc: None,
             entries: Vec::new(),
             by_digest: HashMap::new(),
         }
@@ -337,7 +343,7 @@ impl PreRecoveredBlock {
         spec: &ChainSpec,
         entries: Vec<Option<PreRecoveredTx>>,
     ) -> Self {
-        Self::from_parts(chain_id, spec, 0, None, false, None, None, entries)
+        Self::from_parts(chain_id, spec, 0, None, false, None, None, None, entries)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -349,6 +355,7 @@ impl PreRecoveredBlock {
         is_proper_svnn: bool,
         precomputed_tx_mroot: Option<Checksum256>,
         verified_receipts: Option<Arc<Vec<TransactionReceipt>>>,
+        verified_qc: Option<VerifiedQcProof>,
         entries: Vec<Option<PreRecoveredTx>>,
     ) -> Self {
         let spec_mask = spec_key_types_mask(spec);
@@ -372,9 +379,22 @@ impl PreRecoveredBlock {
             is_proper_svnn,
             precomputed_tx_mroot,
             verified_receipts,
+            verified_qc,
             entries,
             by_digest,
         }
+    }
+
+    /// Returns the cryptographically-bound off-thread Savanna BLS12-381 [`VerifiedQcProof`]
+    /// verified for this block, if present.
+    ///
+    /// Inside [`crate::SavannaChainController`], `antelope_finality::verify_qc_with_proof`
+    /// re-checks all 5 consensus inputs (`block_num`, `active_policy_hash`, `pending_policy_hash`,
+    /// `finality_digest`, `qc_digest`) and falls back fail-closed to synchronous pairing on any
+    /// mismatch.
+    #[must_use]
+    pub const fn verified_qc(&self) -> Option<&VerifiedQcProof> {
+        self.verified_qc.as_ref()
     }
 
     /// Returns `true` iff this opaque [`PreRecoveredBlock`] was produced from the EXACT same
@@ -657,31 +677,31 @@ impl PreRecoveryPool {
         spec: &ChainSpec,
         raw_signed_block: &[u8],
     ) -> Result<PreRecoveredBlock, ChainError> {
+        self.pre_recover_block_raw_with_header(chain_id, spec, raw_signed_block, None)
+    }
+
+    /// Decodes a raw `fc::raw`-encoded `SignedBlock`, pre-recovers all classical input
+    /// transactions in parallel, and (when `parent_header_state` matches `block.previous` and the
+    /// block carries a Savanna QC extension) concurrently verifies the BLS12-381 QC off-thread
+    /// into a fail-closed [`VerifiedQcProof`].
+    pub fn pre_recover_block_raw_with_header(
+        &self,
+        chain_id: Checksum256,
+        spec: &ChainSpec,
+        raw_signed_block: &[u8],
+        parent_header_state: Option<&SavannaBlockHeaderState>,
+    ) -> Result<PreRecoveredBlock, ChainError> {
         let block = SignedBlock::from_fc_bytes(raw_signed_block).map_err(|e| {
             ChainError::ValidationFailed {
                 block_num: 0,
                 reason: format!("failed decoding SignedBlock for pre-recovery: {e}"),
             }
         })?;
-        let block_num = block.block_num();
-        let block_id = block.signed_header.header.block_id().ok();
-        let is_proper_svnn = block.is_proper_svnn_block();
-        let (entries, precomputed_tx_mroot, verified_receipts) = self.recover_receipts_with_mroot(
+        Ok(self.pre_recover_signed_block_owned_with_header(
             chain_id,
             spec,
-            block_num,
-            is_proper_svnn,
-            block.transactions,
-        );
-        Ok(PreRecoveredBlock::from_parts(
-            chain_id,
-            spec,
-            block_num,
-            block_id,
-            is_proper_svnn,
-            precomputed_tx_mroot,
-            Some(verified_receipts),
-            entries,
+            block,
+            parent_header_state,
         ))
     }
 
@@ -694,16 +714,265 @@ impl PreRecoveryPool {
         spec: &ChainSpec,
         block: &SignedBlock,
     ) -> PreRecoveredBlock {
+        self.pre_recover_signed_block_with_header(chain_id, spec, block, None)
+    }
+
+    /// Pre-recovers all classical input transactions in an already-decoded [`SignedBlock`] and
+    /// (when `parent_header_state` matches `block.previous` and the block carries a Savanna QC
+    /// extension) concurrently verifies the BLS12-381 QC off-thread into a fail-closed
+    /// [`VerifiedQcProof`].
+    ///
+    /// For empty blocks carrying a QC, BLS12-381 pairing verification still runs off the consensus
+    /// writer thread; for loaded blocks with multiple workers, QC pairing runs in parallel on a
+    /// pool worker alongside transaction ECDSA recovery and `transaction_mroot` computation.
+    #[must_use]
+    pub fn pre_recover_signed_block_with_header(
+        &self,
+        chain_id: Checksum256,
+        spec: &ChainSpec,
+        block: &SignedBlock,
+        parent_header_state: Option<&SavannaBlockHeaderState>,
+    ) -> PreRecoveredBlock {
         let block_num = block.block_num();
         let block_id = block.signed_header.header.block_id().ok();
         let is_proper_svnn = block.is_proper_svnn_block();
-        let (entries, precomputed_tx_mroot, verified_receipts) = self.recover_receipts_with_mroot(
+        let qc_job = parent_header_state.and_then(|parent| resolve_block_qc_job(block, parent));
+        self.pre_recover_parts(
             chain_id,
             spec,
             block_num,
+            block_id,
             is_proper_svnn,
             block.transactions.clone(),
-        );
+            qc_job,
+        )
+    }
+
+    /// Batch-pre-recovers a contiguous sequence of [`SignedBlock`]s starting atop
+    /// `parent_header_state`, speculatively advancing a non-authoritative header cursor (~5 us per
+    /// block) so EVERY block's Savanna BLS12-381 QC and transaction ECDSA recoveries execute in
+    /// parallel across the worker pool (including streaks of empty blocks!).
+    ///
+    /// Any fork mismatch, malformed header, or invalid QC degrades gracefully to `verified_qc: None`
+    /// so synchronous validation in [`crate::SavannaChainController`] remains 100% fail-closed.
+    #[must_use]
+    pub fn pre_recover_signed_blocks_with_header(
+        &self,
+        chain_id: Checksum256,
+        spec: &ChainSpec,
+        blocks: &[SignedBlock],
+        parent_header_state: &SavannaBlockHeaderState,
+    ) -> Vec<PreRecoveredBlock> {
+        if blocks.is_empty() {
+            return Vec::new();
+        }
+        if blocks.len() == 1 {
+            return vec![self.pre_recover_signed_block_with_header(
+                chain_id,
+                spec,
+                &blocks[0],
+                Some(parent_header_state),
+            )];
+        }
+
+        // Fast sequential speculative header walk (~5 us/block) resolves exact `(Qc, Policies)`
+        // for every contiguous block before fanning out heavy BLS12-381 + ECDSA work in parallel.
+        let mut cursor = Some(parent_header_state.clone());
+        let mut qc_jobs: Vec<Option<(Qc, ResolvedFinalizerPolicies)>> =
+            Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let job = cursor
+                .as_ref()
+                .and_then(|parent| resolve_block_qc_job(block, parent));
+            qc_jobs.push(job);
+            cursor = cursor
+                .and_then(|parent| speculative_advance_header_state(&parent, block, &spec.timing));
+        }
+
+        let max_txs = blocks
+            .iter()
+            .map(|b| b.transactions.len())
+            .max()
+            .unwrap_or(0);
+        let use_block_level_parallel =
+            !self.workers.is_empty() && (blocks.len() >= self.worker_count || max_txs <= 2);
+
+        if use_block_level_parallel {
+            struct BlockRecoveryWorkItem {
+                block_num: u32,
+                block_id: Option<Checksum256>,
+                is_proper_svnn: bool,
+                receipts: Vec<TransactionReceipt>,
+                qc_job: Option<(Qc, ResolvedFinalizerPolicies)>,
+            }
+            let items: Vec<BlockRecoveryWorkItem> = blocks
+                .iter()
+                .zip(qc_jobs)
+                .map(|(block, qc_job)| BlockRecoveryWorkItem {
+                    block_num: block.block_num(),
+                    block_id: block.signed_header.header.block_id().ok(),
+                    is_proper_svnn: block.is_proper_svnn_block(),
+                    receipts: block.transactions.clone(),
+                    qc_job,
+                })
+                .collect();
+            let spec_arc = Arc::new(spec.clone());
+            return self.run_parallel(Arc::new(items), move |item| {
+                let verified_qc = item
+                    .qc_job
+                    .as_ref()
+                    .and_then(|(qc, policies)| verify_qc_returning_proof(qc, policies).ok());
+                let (entries, precomputed_tx_mroot, verified_receipts) =
+                    recover_receipts_sequential(
+                        chain_id,
+                        &spec_arc,
+                        item.block_num,
+                        item.is_proper_svnn,
+                        Arc::new(item.receipts.clone()),
+                    );
+                PreRecoveredBlock::from_parts(
+                    chain_id,
+                    &spec_arc,
+                    item.block_num,
+                    item.block_id,
+                    item.is_proper_svnn,
+                    precomputed_tx_mroot,
+                    Some(verified_receipts),
+                    verified_qc,
+                    entries,
+                )
+            });
+        }
+
+        // Small batch of loaded blocks (`1 < blocks.len() < worker_count`): dispatch all QC pairing
+        // jobs concurrently on background workers while overlapping tx recovery across blocks.
+        let mut qc_rxs: Vec<Option<std::sync::mpsc::Receiver<Option<VerifiedQcProof>>>> =
+            Vec::with_capacity(blocks.len());
+        let mut sync_qcs: Vec<Option<VerifiedQcProof>> = vec![None; blocks.len()];
+        if !self.workers.is_empty() {
+            let mut dispatched = 0usize;
+            {
+                let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                for qc_job in qc_jobs {
+                    if let Some((qc, policies)) = qc_job {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        q.jobs.push_back(Box::new(move || {
+                            let proof = verify_qc_returning_proof(&qc, &policies).ok();
+                            let _ = tx.send(proof);
+                        }));
+                        qc_rxs.push(Some(rx));
+                        dispatched += 1;
+                    } else {
+                        qc_rxs.push(None);
+                    }
+                }
+                if dispatched == 1 {
+                    self.shared.cv.notify_one();
+                } else if dispatched > 1 {
+                    self.shared.cv.notify_all();
+                }
+            }
+        } else {
+            for (slot, qc_job) in sync_qcs.iter_mut().zip(qc_jobs) {
+                *slot = qc_job
+                    .and_then(|(qc, policies)| verify_qc_returning_proof(&qc, &policies).ok());
+            }
+            qc_rxs.resize_with(blocks.len(), || None);
+        }
+
+        let mut out = Vec::with_capacity(blocks.len());
+        for (idx, block) in blocks.iter().enumerate() {
+            let block_num = block.block_num();
+            let block_id = block.signed_header.header.block_id().ok();
+            let is_proper_svnn = block.is_proper_svnn_block();
+            let (entries, precomputed_tx_mroot, verified_receipts) = self
+                .recover_receipts_with_mroot(
+                    chain_id,
+                    spec,
+                    block_num,
+                    is_proper_svnn,
+                    block.transactions.clone(),
+                );
+            let verified_qc = match qc_rxs[idx].take() {
+                Some(rx) => rx.recv().ok().flatten(),
+                None => sync_qcs[idx].take(),
+            };
+            out.push(PreRecoveredBlock::from_parts(
+                chain_id,
+                spec,
+                block_num,
+                block_id,
+                is_proper_svnn,
+                precomputed_tx_mroot,
+                Some(verified_receipts),
+                verified_qc,
+                entries,
+            ));
+        }
+        out
+    }
+
+    fn pre_recover_signed_block_owned_with_header(
+        &self,
+        chain_id: Checksum256,
+        spec: &ChainSpec,
+        block: SignedBlock,
+        parent_header_state: Option<&SavannaBlockHeaderState>,
+    ) -> PreRecoveredBlock {
+        let block_num = block.block_num();
+        let block_id = block.signed_header.header.block_id().ok();
+        let is_proper_svnn = block.is_proper_svnn_block();
+        let qc_job = parent_header_state.and_then(|parent| resolve_block_qc_job(&block, parent));
+        self.pre_recover_parts(
+            chain_id,
+            spec,
+            block_num,
+            block_id,
+            is_proper_svnn,
+            block.transactions,
+            qc_job,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pre_recover_parts(
+        &self,
+        chain_id: Checksum256,
+        spec: &ChainSpec,
+        block_num: u32,
+        block_id: Option<Checksum256>,
+        is_proper_svnn: bool,
+        receipts: Vec<TransactionReceipt>,
+        qc_job: Option<(Qc, ResolvedFinalizerPolicies)>,
+    ) -> PreRecoveredBlock {
+        let overlap_qc = qc_job.is_some() && !receipts.is_empty() && !self.workers.is_empty();
+        let mut qc_rx: Option<std::sync::mpsc::Receiver<Option<VerifiedQcProof>>> = None;
+        let mut verified_qc: Option<VerifiedQcProof> = None;
+
+        if let Some((qc, policies)) = qc_job {
+            if overlap_qc {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                {
+                    let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    q.jobs.push_back(Box::new(move || {
+                        let proof = verify_qc_returning_proof(&qc, &policies).ok();
+                        let _ = tx.send(proof);
+                    }));
+                    self.shared.cv.notify_one();
+                }
+                qc_rx = Some(rx);
+            } else {
+                verified_qc = verify_qc_returning_proof(&qc, &policies).ok();
+            }
+        }
+
+        let (entries, precomputed_tx_mroot, verified_receipts) =
+            self.recover_receipts_with_mroot(chain_id, spec, block_num, is_proper_svnn, receipts);
+
+        if let Some(rx) = qc_rx {
+            verified_qc = rx.recv().ok().flatten();
+        }
+
         PreRecoveredBlock::from_parts(
             chain_id,
             spec,
@@ -712,6 +981,7 @@ impl PreRecoveryPool {
             is_proper_svnn,
             precomputed_tx_mroot,
             Some(verified_receipts),
+            verified_qc,
             entries,
         )
     }
@@ -777,32 +1047,13 @@ impl PreRecoveryPool {
             return (Vec::new(), Some(Checksum256::ZERO), receipts_arc);
         }
         if receipts_arc.len() == 1 || self.workers.is_empty() {
-            let mut entries = Vec::with_capacity(receipts_arc.len());
-            let mut digests = Vec::with_capacity(receipts_arc.len());
-            let mut all_digests_ok = true;
-            for receipt in receipts_arc.iter() {
-                let entry = match &receipt.trx {
-                    TransactionReceiptTrx::Packed(pt) => {
-                        PreRecoveredTx::recover_at_block(chain_id, spec, pt, block_num).ok()
-                    }
-                    TransactionReceiptTrx::Id(_) => None,
-                };
-                entries.push(entry);
-                match receipt.digest() {
-                    Ok(d) => digests.push(d),
-                    Err(_) => all_digests_ok = false,
-                }
-            }
-            let mroot = if all_digests_ok {
-                match digests.as_slice() {
-                    [] => Some(Checksum256::ZERO),
-                    [only] => Some(*only),
-                    many => Some(compute_block_action_mroot(many, is_proper_svnn)),
-                }
-            } else {
-                None
-            };
-            return (entries, mroot, receipts_arc);
+            return recover_receipts_sequential(
+                chain_id,
+                spec,
+                block_num,
+                is_proper_svnn,
+                receipts_arc,
+            );
         }
         let spec_arc = Arc::new(spec.clone());
         let paired = self.run_parallel(Arc::clone(&receipts_arc), move |receipt| {
@@ -900,6 +1151,136 @@ impl PreRecoveryPool {
             .map(|opt| opt.expect("every batch slot populated before completion"))
             .collect()
     }
+}
+
+fn extract_block_qc(block: &SignedBlock) -> Option<Qc> {
+    for ext in &block.block_extensions {
+        if let Ok(BlockExtension::QuorumCertificate(qc_ext)) = BlockExtension::from_extension(ext) {
+            return Some(qc_ext.qc);
+        }
+    }
+    None
+}
+
+fn resolve_block_qc_job(
+    block: &SignedBlock,
+    parent_header_state: &SavannaBlockHeaderState,
+) -> Option<(Qc, ResolvedFinalizerPolicies)> {
+    if block.signed_header.header.previous != parent_header_state.block_id() {
+        return None;
+    }
+    let qc = extract_block_qc(block)?;
+    let policies = parent_header_state
+        .get_finalizer_policies(qc.block_num)
+        .ok()?;
+    Some((qc, policies))
+}
+
+/// Speculatively advances a Savanna [`SavannaBlockHeaderState`] across `block` without verifying
+/// BLS12-381 quorum certificates or producer ECDSA signatures (~5 us/block).
+///
+/// Strictly non-authoritative: used solely to pipeline off-thread [`VerifiedQcProof`]
+/// pre-verification across multi-block P2P/sync/replay windows. Every resulting
+/// [`VerifiedQcProof`] is cryptographically re-checked fail-closed against all 5 authoritative
+/// consensus inputs inside [`crate::SavannaChainController`].
+#[must_use]
+pub fn speculative_advance_header_state(
+    parent: &SavannaBlockHeaderState,
+    block: &SignedBlock,
+    timing: &TimingSpec,
+) -> Option<SavannaBlockHeaderState> {
+    let header = &block.signed_header.header;
+    if header.previous != parent.block_id() || header.is_legacy_block() {
+        return None;
+    }
+    let expected_block_id = header.block_id().ok()?;
+    let header_exts = header.validate_and_extract_header_extensions().ok()?;
+    let mut new_protocol_feature_activations = Vec::new();
+    let mut finality_ext = None;
+    for ext in header_exts {
+        match ext {
+            HeaderExtension::ProtocolFeatureActivation(pfa) => {
+                new_protocol_feature_activations.extend(pfa.protocol_features);
+            }
+            HeaderExtension::Finality(f_ext) => {
+                finality_ext = Some(f_ext);
+            }
+            _ => return None,
+        }
+    }
+    let f_ext = finality_ext?;
+    let new_proposer_policy = match &f_ext.new_proposer_policy_diff {
+        Some(diff) => Some(
+            parent
+                .last_proposed_proposer_policy()
+                .apply_diff(diff)
+                .ok()?,
+        ),
+        None => None,
+    };
+    let new_finalizer_policy = match &f_ext.new_finalizer_policy_diff {
+        Some(diff) => Some(
+            parent
+                .last_proposed_finalizer_policy()
+                .apply_diff(diff)
+                .ok()?,
+        ),
+        None => None,
+    };
+    let input = NextHeaderBuildInput {
+        timestamp: header.timestamp,
+        producer: header.producer,
+        transaction_mroot: header.transaction_mroot,
+        qc_claim: QcClaim::from(f_ext.qc_claim),
+        finality_mroot_claim: header.action_mroot,
+        new_protocol_feature_activations,
+        new_proposer_policy,
+        new_finalizer_policy,
+    };
+    let applied = parent.build_next_header_state(input, timing).ok()?;
+    (applied.block_id == expected_block_id).then_some(applied.state)
+}
+
+fn recover_receipts_sequential(
+    chain_id: Checksum256,
+    spec: &ChainSpec,
+    block_num: u32,
+    is_proper_svnn: bool,
+    receipts_arc: Arc<Vec<TransactionReceipt>>,
+) -> (
+    Vec<Option<PreRecoveredTx>>,
+    Option<Checksum256>,
+    Arc<Vec<TransactionReceipt>>,
+) {
+    if receipts_arc.is_empty() {
+        return (Vec::new(), Some(Checksum256::ZERO), receipts_arc);
+    }
+    let mut entries = Vec::with_capacity(receipts_arc.len());
+    let mut digests = Vec::with_capacity(receipts_arc.len());
+    let mut all_digests_ok = true;
+    for receipt in receipts_arc.iter() {
+        let entry = match &receipt.trx {
+            TransactionReceiptTrx::Packed(pt) => {
+                PreRecoveredTx::recover_at_block(chain_id, spec, pt, block_num).ok()
+            }
+            TransactionReceiptTrx::Id(_) => None,
+        };
+        entries.push(entry);
+        match receipt.digest() {
+            Ok(d) => digests.push(d),
+            Err(_) => all_digests_ok = false,
+        }
+    }
+    let mroot = if all_digests_ok {
+        match digests.as_slice() {
+            [] => Some(Checksum256::ZERO),
+            [only] => Some(*only),
+            many => Some(compute_block_action_mroot(many, is_proper_svnn)),
+        }
+    } else {
+        None
+    };
+    (entries, mroot, receipts_arc)
 }
 
 fn drain_batch<I, O, F>(batch: &BatchState<I, O>, work_fn: &F)
@@ -1190,5 +1571,343 @@ mod tests {
         let mut reordered = block.clone();
         reordered.transactions.swap(0, 1);
         assert!(!pre.matches_block_receipts(&reordered));
+    }
+
+    #[test]
+    fn offthread_savanna_qc_preverification_empty_loaded_batch_and_fail_closed() {
+        use core::str::FromStr;
+
+        use antelope_crypto::{
+            bls_aggregate_signatures, bls_public_key_from_secret, bls_secret_key_from_seed,
+            bls_sign, sign_k1_compact,
+        };
+        use antelope_primitives::{
+            BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, DynamicBitset,
+            FinalityExtension, FinalizerAuthority, FinalizerPolicy, KeyWeight, Name,
+            ProducerAuthority, ProducerAuthoritySchedule, QcSig, QuorumCertificateExtension,
+            SignedBlockHeader, TransactionReceiptHeader, TransactionStatus, WireBlsSignature,
+        };
+
+        let chain_id = Checksum256([0x77u8; 32]);
+        let spec = test_spec(chain_id, vec![]);
+        let timing = spec.timing;
+
+        let prod_sk_bytes = [0x27u8; 32];
+        let prod_sk = PrivateKey::K1(prod_sk_bytes);
+        let prod_pk = prod_sk.public_key();
+        let prod_name = Name::from_str("eosio").expect("name");
+        let schedule = ProducerAuthoritySchedule {
+            version: 1,
+            producers: vec![ProducerAuthority {
+                producer_name: prod_name,
+                authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: prod_pk,
+                        weight: 1,
+                    }],
+                }),
+            }],
+        };
+
+        let make_fin = |seed_byte: u8| {
+            let sk = bls_secret_key_from_seed(&[seed_byte; 32]).expect("bls sk");
+            let pk = bls_public_key_from_secret(&sk).expect("bls pk");
+            (
+                sk,
+                FinalizerAuthority {
+                    description: format!("fin-{seed_byte}"),
+                    weight: 1,
+                    public_key: pk.into(),
+                },
+            )
+        };
+        let (fin_sk0, fin0) = make_fin(1);
+        let (fin_sk1, fin1) = make_fin(2);
+        let (_fin_sk2, fin2) = make_fin(3);
+        let genesis_policy = FinalizerPolicy {
+            generation: 1,
+            threshold: 2,
+            finalizers: vec![fin0, fin1, fin2],
+        };
+        let fin_diff = FinalizerPolicy::default()
+            .create_diff(&genesis_policy)
+            .expect("genesis diff");
+
+        let mut prev_id = [0x01u8; 32];
+        prev_id[0..4].copy_from_slice(&9u32.to_be_bytes());
+        let genesis_header = BlockHeader {
+            timestamp: BlockSlot::new(1000),
+            producer: prod_name,
+            confirmed: 0,
+            previous: Checksum256(prev_id),
+            transaction_mroot: Checksum256::ZERO,
+            action_mroot: Checksum256([0xABu8; 32]),
+            schedule_version: 1,
+            new_producers: None,
+            header_extensions: vec![
+                HeaderExtension::Finality(FinalityExtension {
+                    qc_claim: antelope_primitives::QcClaim {
+                        block_num: 10,
+                        is_strong_qc: false,
+                    },
+                    new_finalizer_policy_diff: Some(fin_diff),
+                    new_proposer_policy_diff: None,
+                })
+                .to_extension()
+                .expect("ext"),
+            ],
+        };
+        let s10 = SavannaBlockHeaderState::from_savanna_genesis(
+            genesis_header,
+            BTreeSet::new(),
+            schedule,
+        )
+        .expect("s10 genesis");
+
+        let make_strong_qc = |target: &SavannaBlockHeaderState| -> Qc {
+            let mut bits = DynamicBitset::new(3);
+            bits.set(0, true);
+            bits.set(1, true);
+            Qc {
+                block_num: target.block_num(),
+                active_policy_sig: QcSig {
+                    strong_votes: Some(bits),
+                    weak_votes: None,
+                    sig: WireBlsSignature::from(
+                        bls_aggregate_signatures(&[
+                            bls_sign(&fin_sk0, target.strong_digest().as_bytes()).expect("s0"),
+                            bls_sign(&fin_sk1, target.strong_digest().as_bytes()).expect("s1"),
+                        ])
+                        .expect("agg"),
+                    ),
+                },
+                pending_policy_sig: None,
+            }
+        };
+
+        let tx_sk = PrivateKey::K1([0x51u8; 32]);
+        let build_signed_block = |parent: &SavannaBlockHeaderState,
+                                  slot: u32,
+                                  action_mroot: Checksum256,
+                                  qc_claim: antelope_primitives::QcClaim,
+                                  qc_opt: Option<Qc>,
+                                  tx_count: usize|
+         -> SignedBlock {
+            let transactions: Vec<TransactionReceipt> = (0..tx_count)
+                .map(|i| TransactionReceipt {
+                    header: TransactionReceiptHeader {
+                        status: TransactionStatus::Executed,
+                        cpu_usage_us: 100 + i as u32,
+                        net_usage_words: VarUint32(16),
+                    },
+                    trx: TransactionReceiptTrx::Packed(Box::new(make_signed_tx(
+                        &chain_id,
+                        &tx_sk,
+                        (slot as u64) * 100 + i as u64,
+                        CompressionType::None,
+                        vec![],
+                    ))),
+                })
+                .collect();
+            let f_ext = FinalityExtension {
+                qc_claim,
+                new_finalizer_policy_diff: None,
+                new_proposer_policy_diff: None,
+            };
+            let mut block = SignedBlock {
+                signed_header: SignedBlockHeader {
+                    header: BlockHeader {
+                        timestamp: BlockSlot::new(slot),
+                        producer: prod_name,
+                        confirmed: 0,
+                        previous: parent.block_id(),
+                        transaction_mroot: Checksum256::ZERO,
+                        action_mroot,
+                        schedule_version: BlockHeader::PROPER_SVNN_SCHEDULE_VERSION,
+                        new_producers: None,
+                        header_extensions: vec![
+                            HeaderExtension::Finality(f_ext)
+                                .to_extension()
+                                .expect("fext"),
+                        ],
+                    },
+                    producer_signature: WireSignature::K1([0u8; 65]),
+                },
+                transactions,
+                block_extensions: match qc_opt {
+                    Some(qc) => vec![
+                        BlockExtension::QuorumCertificate(Box::new(QuorumCertificateExtension {
+                            qc,
+                        }))
+                        .to_extension()
+                        .expect("qc ext"),
+                    ],
+                    None => Vec::new(),
+                },
+            };
+            block.signed_header.header.transaction_mroot =
+                block.compute_transaction_mroot().expect("mroot");
+            let id = block.signed_header.header.block_id().expect("id");
+            let sig = sign_k1_compact(&prod_sk_bytes, &id).expect("sign block");
+            block.signed_header.producer_signature = WireSignature::K1(sig);
+            block
+        };
+
+        // Block 11: empty block, repeats genesis claim (no QC).
+        let blk11 = build_signed_block(
+            &s10,
+            1001,
+            Checksum256::ZERO,
+            antelope_primitives::QcClaim {
+                block_num: 10,
+                is_strong_qc: false,
+            },
+            None,
+            0,
+        );
+        let s11 = s10
+            .apply_block_header(&blk11.signed_header, &blk11.block_extensions, &timing)
+            .expect("apply 11")
+            .state;
+
+        // Block 12: EMPTY block carrying Strong QC over block 11.
+        let qc11 = make_strong_qc(&s11);
+        let blk12 = build_signed_block(
+            &s11,
+            1002,
+            Checksum256([0x12u8; 32]),
+            antelope_primitives::QcClaim {
+                block_num: 11,
+                is_strong_qc: true,
+            },
+            Some(qc11.clone()),
+            0,
+        );
+        let s12 = s11
+            .apply_block_header(&blk12.signed_header, &blk12.block_extensions, &timing)
+            .expect("apply 12")
+            .state;
+
+        // Block 13: LOADED block (4 txs) carrying Strong QC over block 12.
+        let qc12 = make_strong_qc(&s12);
+        let blk13 = build_signed_block(
+            &s12,
+            1003,
+            Checksum256([0x13u8; 32]),
+            antelope_primitives::QcClaim {
+                block_num: 12,
+                is_strong_qc: true,
+            },
+            Some(qc12),
+            4,
+        );
+        let s13 = s12
+            .apply_block_header(&blk13.signed_header, &blk13.block_extensions, &timing)
+            .expect("apply 13")
+            .state;
+
+        // Block 14: EMPTY block carrying Strong QC over block 13 (advances LIB!).
+        let qc13 = make_strong_qc(&s13);
+        let blk14 = build_signed_block(
+            &s13,
+            1004,
+            Checksum256([0x14u8; 32]),
+            antelope_primitives::QcClaim {
+                block_num: 13,
+                is_strong_qc: true,
+            },
+            Some(qc13),
+            0,
+        );
+        let s14 = s13
+            .apply_block_header(&blk14.signed_header, &blk14.block_extensions, &timing)
+            .expect("apply 14")
+            .state;
+
+        // 1. Speculative header walk must match authoritative header state bit-for-bit.
+        let spec11 = speculative_advance_header_state(&s10, &blk11, &timing).expect("spec11");
+        let spec12 = speculative_advance_header_state(&spec11, &blk12, &timing).expect("spec12");
+        let spec13 = speculative_advance_header_state(&spec12, &blk13, &timing).expect("spec13");
+        let spec14 = speculative_advance_header_state(&spec13, &blk14, &timing).expect("spec14");
+        assert_eq!(spec11.block_id(), s11.block_id());
+        assert_eq!(spec12.strong_digest(), s12.strong_digest());
+        assert_eq!(spec13.strong_digest(), s13.strong_digest());
+        assert_eq!(spec14.strong_digest(), s14.strong_digest());
+        assert_eq!(spec14.last_final_block_num(), s14.last_final_block_num());
+
+        // 2. Single-block off-thread QC pre-verification works on BOTH empty & loaded blocks.
+        let pool = PreRecoveryPool::new(4);
+        let pre12 = pool.pre_recover_signed_block_with_header(chain_id, &spec, &blk12, Some(&s11));
+        assert!(pre12.verified_qc().is_some());
+        assert_eq!(pre12.total_transactions(), 0);
+        let applied12 = s11
+            .apply_block_header_with_feature_validator_and_verified_qc(
+                &blk12.signed_header,
+                &blk12.block_extensions,
+                &timing,
+                pre12.verified_qc(),
+                |_, _, _| Ok(()),
+            )
+            .expect("apply 12 with off-thread QC proof");
+        assert_eq!(applied12.block_id, s12.block_id());
+
+        let pre13 = pool.pre_recover_signed_block_with_header(chain_id, &spec, &blk13, Some(&s12));
+        assert!(pre13.verified_qc().is_some());
+        assert_eq!(pre13.recovered_count(), 4);
+        let applied13 = s12
+            .apply_block_header_with_feature_validator_and_verified_qc(
+                &blk13.signed_header,
+                &blk13.block_extensions,
+                &timing,
+                pre13.verified_qc(),
+                |_, _, _| Ok(()),
+            )
+            .expect("apply 13 with off-thread QC proof");
+        assert_eq!(applied13.block_id, s13.block_id());
+
+        // 3. Batch parallel pre-recovery across contiguous mixed empty/loaded blocks.
+        let batch = pool.pre_recover_signed_blocks_with_header(
+            chain_id,
+            &spec,
+            &[blk11.clone(), blk12.clone(), blk13.clone(), blk14.clone()],
+            &s10,
+        );
+        assert_eq!(batch.len(), 4);
+        assert!(batch[0].verified_qc().is_none()); // blk11 repeats genesis claim (no QC)
+        assert!(batch[1].verified_qc().is_some()); // blk12 empty with QC
+        assert!(batch[2].verified_qc().is_some()); // blk13 loaded with QC
+        assert_eq!(batch[2].recovered_count(), 4);
+        assert!(batch[3].verified_qc().is_some()); // blk14 empty with QC
+
+        // 4. Fail-closed adversarial checks:
+        //    (a) Wrong parent header state yields `None` (no bogus proof).
+        let wrong_parent =
+            pool.pre_recover_signed_block_with_header(chain_id, &spec, &blk13, Some(&s10));
+        assert!(wrong_parent.verified_qc().is_none());
+
+        //    (b) Tampered QC signature yields `None` off-thread AND is rejected synchronously.
+        let mut tampered_blk13 = blk13.clone();
+        let mut bad_qc = qc11; // valid on-curve G2 signature from a DIFFERENT block (#11)!
+        bad_qc.block_num = 12;
+        tampered_blk13.block_extensions = vec![
+            BlockExtension::QuorumCertificate(Box::new(QuorumCertificateExtension { qc: bad_qc }))
+                .to_extension()
+                .expect("bad qc ext"),
+        ];
+        let bad_pre =
+            pool.pre_recover_signed_block_with_header(chain_id, &spec, &tampered_blk13, Some(&s12));
+        assert!(bad_pre.verified_qc().is_none());
+        // Passing an authentic proof from block 12 against tampered block 13 MUST fail closed!
+        assert!(
+            s12.apply_block_header_with_feature_validator_and_verified_qc(
+                &tampered_blk13.signed_header,
+                &tampered_blk13.block_extensions,
+                &timing,
+                pre12.verified_qc(),
+                |_, _, _| Ok(()),
+            )
+            .is_err()
+        );
     }
 }

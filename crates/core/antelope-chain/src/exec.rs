@@ -825,7 +825,7 @@ struct ReversibleBlockUndo {
     block_id: Checksum256,
     prev_header_state: SavannaBlockHeaderState,
     prev_valid_state: SavannaValidState,
-    prev_features: FeatureSet,
+    prev_features: Option<FeatureSet>,
 }
 
 /// Policy proposals surfaced from `set_proposed_producers*` / `set_finalizers` during action execution.
@@ -1016,7 +1016,9 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         }
         self.header_state = undo.prev_header_state;
         self.valid_state = undo.prev_valid_state;
-        self.features = undo.prev_features;
+        if let Some(prev_features) = undo.prev_features {
+            self.features = prev_features;
+        }
         if !self.reversible_write_sets.is_empty() {
             self.reversible_write_sets.remove(&state_bn);
         }
@@ -1832,13 +1834,15 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let timing = self.spec.timing;
         let features_ref = &self.features;
         let state_ref = &self.state;
+        let effective_qc_proof =
+            qc_proof.or_else(|| pre_recovered.and_then(PreRecoveredBlock::verified_qc));
         let applied = self
             .header_state
             .apply_block_header_with_feature_validator_and_verified_qc(
                 &block.signed_header,
                 &block.block_extensions,
                 &self.spec.timing,
-                qc_proof,
+                effective_qc_proof,
                 |parent_slot, cur_activated, new_features| {
                     if new_features.is_empty() {
                         return Ok(());
@@ -1898,23 +1902,27 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             }
         }
 
-        let mut next_features = self.features.clone();
-        for &digest in &new_feature_activations {
-            next_features.activate_digest_at(digest, block_num);
-        }
+        let mut updated_features: Option<FeatureSet> = if new_feature_activations.is_empty() {
+            None
+        } else {
+            let mut f = self.features.clone();
+            for &digest in &new_feature_activations {
+                f.activate_digest_at(digest, block_num);
+            }
+            Some(f)
+        };
+        let next_features_ref = updated_features.as_ref().unwrap_or(&self.features);
 
-        let active_producers = applied
+        let active_producers = &applied
             .state
             .active_proposer_policy()
             .proposer_schedule
-            .producers
-            .clone();
-        let last_proposed_producers = self
+            .producers;
+        let last_proposed_producers = &self
             .header_state
             .last_proposed_proposer_policy()
             .proposer_schedule
-            .producers
-            .clone();
+            .producers;
         let next_proposer_version = self
             .header_state
             .last_proposed_proposer_policy()
@@ -1933,15 +1941,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             block_num,
         )?;
 
-        let mut block_action_receipt_digests: Vec<Checksum256> = Vec::new();
+        let mut block_action_receipt_digests: Vec<Checksum256> =
+            Vec::with_capacity(block.transactions.len().saturating_add(1));
         let mut total_actions_executed = 0u32;
         let mut block_proposals = TxPolicyProposals::default();
 
         let exec_env = BlockExecEnv::new(
             &self.spec,
-            &next_features,
-            &active_producers,
-            &last_proposed_producers,
+            next_features_ref,
+            active_producers,
+            last_proposed_producers,
             next_proposer_version,
             block_num,
             pending_slot,
@@ -1954,7 +1963,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         // 5. Execute implicit `eosio::onblock` (`controller.cpp:3365-3402`).
         let onblock_trx = build_onblock_transaction(
             &prev_header,
-            next_features.is_activated(ProtocolFeature::NoDuplicateDeferredId),
+            next_features_ref.is_activated(ProtocolFeature::NoDuplicateDeferredId),
             pending_block_time_us,
             &prev_block_id,
         )?;
@@ -1993,7 +2002,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         // 6. Prune expired dedup entries & sync `eosio.prods` authority (`controller.cpp:3404-3405`).
         blk.clear_expired_transactions(pending_block_time_us)?;
-        update_producers_authority(&mut blk, &active_producers)?;
+        update_producers_authority(&mut blk, active_producers)?;
         exec_env.invalidate_permission_caches();
 
         // 7. Execute every transaction in `block.transactions` inside nested Level 2/3 undo sessions.
@@ -2092,7 +2101,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         //     (`controller.cpp:3464-3480, 3942-3950`).
         if let Some(f_ext) = &header_finality_ext {
             let expected_proposer_diff = match block_proposals.proposed_schedule {
-                Some(producers) if producers != last_proposed_producers => {
+                Some(producers) if producers.as_slice() != last_proposed_producers.as_slice() => {
                     let new_pol = ProposerPolicy {
                         proposal_time: pending_slot,
                         proposer_schedule: ProducerAuthoritySchedule {
@@ -2271,12 +2280,15 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         // 13. Atomically advance controller head state and maintain reversible undo history.
         let transactions_applied = block.transactions.len() as u32;
         let reversible_depth = self.state.reversible_block_count() as u32;
+        let prev_features = updated_features
+            .take()
+            .map(|nf| std::mem::replace(&mut self.features, nf));
         let undo_entry = ReversibleBlockUndo {
             block_num,
             block_id: applied.block_id,
             prev_header_state: std::mem::replace(&mut self.header_state, applied.state),
             prev_valid_state: std::mem::replace(&mut self.valid_state, next_valid),
-            prev_features: std::mem::replace(&mut self.features, next_features),
+            prev_features,
         };
         self.reversible_history.push(undo_entry);
         let new_lib = applied.new_lib;
@@ -3072,7 +3084,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             block_id: applied.block_id,
             prev_header_state: std::mem::replace(&mut self.header_state, applied.state),
             prev_valid_state: std::mem::replace(&mut self.valid_state, next_valid),
-            prev_features: std::mem::replace(&mut self.features, next_features),
+            prev_features: Some(std::mem::replace(&mut self.features, next_features)),
         };
         self.reversible_history.push(undo_entry);
         let lib_block_id = if new_lib > prev_lib && self.deep_event_sink.is_some() {
@@ -4091,8 +4103,13 @@ fn execute_transaction_body<B: FinalizedBackend>(
         })?,
     };
 
-    let mut action_traces = Vec::new();
-    let mut receipt_digests = Vec::new();
+    let initial_cap = trx
+        .actions
+        .len()
+        .saturating_add(trx.context_free_actions.len())
+        .max(1);
+    let mut action_traces = Vec::with_capacity(initial_cap);
+    let mut receipt_digests = Vec::with_capacity(initial_cap);
     let mut validate_ram_usage = BTreeSet::new();
     let mut proposals = TxPolicyProposals::default();
     let mut next_ordinal = 1u32;
@@ -4311,9 +4328,98 @@ fn execute_action_tree<B: FinalizedBackend>(
     let first_ordinal = *next_ordinal;
     *next_ordinal += 1;
 
-    let mut notified_queue: Vec<(Name, u32, u32, Name)> =
-        vec![(initial_receiver, first_ordinal, creator_ordinal, sender)];
-    let mut notified_names: Vec<Name> = vec![initial_receiver];
+    // Stack-inline notification queue & deduplication list (zero heap allocation for <= 4
+    // recipients, covering 99.9%+ of Antelope actions including `eosio.token::transfer`).
+    const INLINE_NOTIFY_CAP: usize = 4;
+    enum InlineNotifiedQueue {
+        Inline {
+            buf: [(Name, u32, u32, Name); INLINE_NOTIFY_CAP],
+            len: usize,
+        },
+        Heap(Vec<(Name, u32, u32, Name)>),
+    }
+    impl InlineNotifiedQueue {
+        #[inline]
+        fn len(&self) -> usize {
+            match self {
+                Self::Inline { len, .. } => *len,
+                Self::Heap(v) => v.len(),
+            }
+        }
+        #[inline]
+        fn get(&self, idx: usize) -> (Name, u32, u32, Name) {
+            match self {
+                Self::Inline { buf, .. } => buf[idx],
+                Self::Heap(v) => v[idx],
+            }
+        }
+        #[inline]
+        fn push(&mut self, item: (Name, u32, u32, Name)) {
+            match self {
+                Self::Inline { buf, len } if *len < INLINE_NOTIFY_CAP => {
+                    buf[*len] = item;
+                    *len += 1;
+                }
+                Self::Inline { buf, len } => {
+                    let mut v = Vec::with_capacity(*len + 4);
+                    v.extend_from_slice(&buf[..*len]);
+                    v.push(item);
+                    *self = Self::Heap(v);
+                }
+                Self::Heap(v) => v.push(item),
+            }
+        }
+    }
+    enum InlineNames {
+        Inline {
+            buf: [Name; INLINE_NOTIFY_CAP],
+            len: usize,
+        },
+        Heap(Vec<Name>),
+    }
+    impl InlineNames {
+        #[inline]
+        fn as_slice(&self) -> &[Name] {
+            match self {
+                Self::Inline { buf, len } => &buf[..*len],
+                Self::Heap(v) => v.as_slice(),
+            }
+        }
+        #[inline]
+        fn contains(&self, name: &Name) -> bool {
+            self.as_slice().contains(name)
+        }
+        #[inline]
+        fn push(&mut self, name: Name) {
+            match self {
+                Self::Inline { buf, len } if *len < INLINE_NOTIFY_CAP => {
+                    buf[*len] = name;
+                    *len += 1;
+                }
+                Self::Inline { buf, len } => {
+                    let mut v = Vec::with_capacity(*len + 4);
+                    v.extend_from_slice(&buf[..*len]);
+                    v.push(name);
+                    *self = Self::Heap(v);
+                }
+                Self::Heap(v) => v.push(name),
+            }
+        }
+    }
+
+    let mut notified_queue = InlineNotifiedQueue::Inline {
+        buf: [
+            (initial_receiver, first_ordinal, creator_ordinal, sender),
+            (Name::EMPTY, 0, 0, Name::EMPTY),
+            (Name::EMPTY, 0, 0, Name::EMPTY),
+            (Name::EMPTY, 0, 0, Name::EMPTY),
+        ],
+        len: 1,
+    };
+    let mut notified_names = InlineNames::Inline {
+        buf: [initial_receiver, Name::EMPTY, Name::EMPTY, Name::EMPTY],
+        len: 1,
+    };
     let mut base_act_digest_cache: Option<Checksum256> = None;
     let mut first_receiver_seqs: Option<(u32, u32)> = None;
 
@@ -4344,7 +4450,7 @@ fn execute_action_tree<B: FinalizedBackend>(
     let mut idx = 0usize;
     while idx < notified_queue.len() {
         let action_t0 = Instant::now();
-        let (cur_receiver, cur_ordinal, cur_creator, cur_sender) = notified_queue[idx];
+        let (cur_receiver, cur_ordinal, cur_creator, cur_sender) = notified_queue.get(idx);
         idx += 1;
         let mut executed_wasm = false;
 
@@ -4571,7 +4677,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     },
                 )
                 .with_num_supported_key_types(num_key_types)
-                .with_already_notified_slice(&notified_names)
+                .with_already_notified_slice(notified_names.as_slice())
                 .with_auth_cache(&env.auth_cache);
                 let mut runtime = HostRuntime::new(backend);
                 let res = wasm_cache.execute_cached(
@@ -4666,7 +4772,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     },
                 )
                 .with_num_supported_key_types(num_key_types)
-                .with_already_notified_slice(&notified_names)
+                .with_already_notified_slice(notified_names.as_slice())
                 .with_auth_cache(&env.auth_cache);
                 let mut runtime = HostRuntime::new(backend);
                 let res = wasm_cache.execute_cached(

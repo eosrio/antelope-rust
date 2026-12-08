@@ -313,6 +313,16 @@ class MarkdownRenderer:
                 if i < n:
                     i += 1
                 code_str = "\n".join(code_lines)
+                if lang.strip().lower() == "mermaid":
+                    escaped_src = html.escape(code_str)
+                    out.append(
+                        f'<div class="mermaid-card">'
+                        f'<div class="mermaid-head"><span class="code-lang">diagram</span></div>'
+                        f'<div class="mermaid-stage">'
+                        f'<pre class="mermaid" data-mermaid-src="{escaped_src}">{escaped_src}</pre>'
+                        f'</div></div>'
+                    )
+                    continue
                 highlighted = highlight_code(code_str, lang)
                 lang_label = html.escape(lang)
                 out.append(
@@ -321,6 +331,12 @@ class MarkdownRenderer:
                     f'<button type="button" class="copy-btn" aria-label="Copy code">Copy</button></div>'
                     f'<pre><code>{highlighted}</code></pre></div>'
                 )
+                continue
+
+            # HTML marker comment (e.g. bespoke diagram placeholder)
+            if stripped.startswith("<!--") and stripped.endswith("-->"):
+                out.append(stripped)
+                i += 1
                 continue
 
             # Horizontal rule
@@ -554,8 +570,8 @@ CSS = r"""
   --text-sm: 0.84375rem;
 
   --header-h: 56px;
-  --sidebar-w: 256px;
-  --toc-w: 220px;
+  --sidebar-w: 228px;
+  --toc-w: 192px;
 }
 
 [data-theme="dark"] {
@@ -714,7 +730,7 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 
 /* Three-column docs shell */
 .shell {
-  max-width: 1440px;
+  max-width: 1560px;
   margin: 0 auto;
   display: grid;
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--toc-w);
@@ -779,10 +795,10 @@ a:focus-visible, button:focus-visible, input:focus-visible {
 /* Main article sheet */
 .content {
   min-width: 0;
-  padding: 36px 48px 72px;
+  padding: 32px 26px 68px;
 }
 .doc-article {
-  max-width: 760px;
+  max-width: 980px;
   margin: 0 auto;
 }
 .doc-article h1 {
@@ -827,7 +843,7 @@ h2:hover .anchor, h3:hover .anchor, .anchor:focus { opacity: 1; text-decoration:
 .doc-article p, .doc-article li {
   font-size: var(--text-body);
   color: var(--ink-soft);
-  max-width: 68ch;
+  max-width: 74ch;
 }
 .doc-article p { margin: 0 0 14px; }
 .doc-article ul, .doc-article ol { margin: 0 0 16px; padding-left: 22px; }
@@ -905,21 +921,22 @@ h2:hover .anchor, h3:hover .anchor, .anchor:focus { opacity: 1; text-decoration:
 
 /* Tables */
 .table-wrap {
-  margin: 16px 0 22px;
+  margin: 18px 0 26px;
   overflow-x: auto;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--surface);
 }
 table {
   width: 100%;
   border-collapse: collapse;
-  font-size: var(--text-sm);
+  font-size: 0.875rem;
+  line-height: 1.52;
   font-variant-numeric: tabular-nums;
 }
 th, td {
   text-align: left;
-  padding: 10px 14px;
+  padding: 11px 14px;
   border-bottom: 1px solid var(--border);
   vertical-align: top;
 }
@@ -928,8 +945,16 @@ th {
   color: var(--ink);
   font-weight: 600;
   white-space: nowrap;
+  font-size: 0.8125rem;
+  letter-spacing: 0.01em;
 }
 td { color: var(--ink-soft); }
+td:first-child { white-space: nowrap; }
+td code {
+  white-space: nowrap;
+  display: inline-block;
+  margin: 1px 0;
+}
 tr:last-child td { border-bottom: 0; }
 
 /* Home page interactive 5-layer explorer & guide directory */
@@ -1134,6 +1159,401 @@ tr:last-child td { border-bottom: 0; }
   height: 100%;
   border-radius: 99px;
   background: var(--ok);
+}
+
+.mermaid-card {
+  margin: 22px 0 28px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.mermaid-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+.mermaid-stage {
+  padding: 20px 16px;
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+}
+.mermaid-stage pre.mermaid {
+  margin: 0;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  font-family: var(--font-sans);
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.mermaid-stage svg {
+  max-width: 100%;
+  height: auto;
+}
+
+/* Bespoke Architecture Diagrams */
+.arch-blueprint {
+  margin: 22px 0 30px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.arch-bp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+.arch-bp-title {
+  font-size: 0.8125rem;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+.arch-bp-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.arch-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+.arch-dot-safe { background: var(--ok); }
+.arch-dot-audited { background: #f59e0b; }
+.arch-dot-accent { background: var(--accent); }
+.arch-bp-body {
+  padding: 18px;
+}
+
+/* Diagram 1: Five-Layer Stack */
+.arch-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.arch-tier {
+  display: grid;
+  grid-template-columns: 136px minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--tier-color, var(--accent));
+  border-radius: 9px;
+  background: var(--surface-alt);
+  align-items: center;
+}
+.arch-tier-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.arch-tier-num {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--tier-color, var(--accent));
+}
+.arch-tier-name {
+  font-size: 0.9375rem;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+}
+.arch-tier-sub {
+  font-size: 0.76rem;
+  color: var(--muted);
+  line-height: 1.3;
+}
+.arch-crates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(228px, 1fr));
+  gap: 9px;
+}
+.arch-crate {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.arch-crate-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.arch-crate-name {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 650;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.arch-crate-desc {
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.arch-pill {
+  font-family: var(--font-mono);
+  font-size: 0.67rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 99px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.arch-pill-safe {
+  color: var(--ok);
+  background: rgba(34, 197, 94, 0.12);
+}
+.arch-pill-audited {
+  color: #d97706;
+  background: rgba(245, 158, 11, 0.14);
+}
+[data-theme="dark"] .arch-pill-audited {
+  color: #fbbf24;
+}
+.arch-flow-sep {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+  padding: 1px 0;
+}
+.arch-rail-grid {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border-strong);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.arch-rail-box {
+  padding: 10px 13px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+.arch-rail-title {
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.arch-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.arch-chip {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-soft);
+}
+
+/* Diagram 2: Single-Writer Runtime Flow */
+.arch-lanes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 26px minmax(0, 1.25fr) 26px minmax(0, 1fr);
+  gap: 0;
+  align-items: stretch;
+}
+.arch-lane {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-alt);
+  padding: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.arch-lane-hot {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-soft);
+}
+.arch-lane-hdr {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--border);
+}
+.arch-lane-title {
+  font-size: 0.83rem;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+}
+.arch-lane-tag {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--muted);
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.arch-lane-hot .arch-lane-tag {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.arch-node {
+  padding: 9px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.arch-node-title {
+  font-size: 0.82rem;
+  font-weight: 650;
+  color: var(--ink);
+  margin-bottom: 2px;
+}
+.arch-node-sub {
+  font-size: 0.75rem;
+  color: var(--muted);
+  line-height: 1.38;
+}
+.arch-connector {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+}
+.arch-mini-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.arch-lane .arch-mini-grid {
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+.arch-mini {
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.arch-lane .arch-mini {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.arch-mini strong {
+  display: block;
+  font-size: 0.78rem;
+  color: var(--ink);
+}
+.arch-mini span {
+  display: block;
+  font-size: 0.72rem;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+/* Diagram 3: Undo & MVCC Lifecycle */
+.arch-pipeline {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.arch-step {
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-alt);
+  position: relative;
+}
+.arch-step-badge {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: var(--accent);
+  margin-bottom: 3px;
+}
+.arch-step-title {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--ink);
+  margin-bottom: 3px;
+}
+.arch-step-desc {
+  font-size: 0.77rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.arch-branches {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr);
+  gap: 10px;
+}
+.arch-branch {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+.arch-branch-fork { border-left: 3px solid #f59e0b; }
+.arch-branch-lib { border-left: 3px solid var(--ok); }
+.arch-branch-label {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 6px;
+}
+.arch-branch-fork .arch-branch-label { color: #d97706; }
+[data-theme="dark"] .arch-branch-fork .arch-branch-label { color: #fbbf24; }
+.arch-branch-lib .arch-branch-label { color: var(--ok); }
+
+@media (max-width: 960px) {
+  .arch-tier { grid-template-columns: 1fr; }
+  .arch-lanes { grid-template-columns: 1fr; gap: 10px; }
+  .arch-connector { transform: rotate(90deg); height: 22px; }
+  .arch-pipeline, .arch-branches, .arch-rail-grid { grid-template-columns: 1fr; }
 }
 
 /* Prev / Next pager & Footer */
@@ -1810,6 +2230,70 @@ def render_shell(
 
     page_title = "antelope-rust Documentation" if current_out == "index.html" else f"{title} | antelope-rust Docs"
 
+    mermaid_script = ""
+    if 'class="mermaid"' in body_html:
+        mermaid_script = """  <script type="module">
+    import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+
+    async function renderMermaidDiagrams() {
+      const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: 'strict',
+        theme: 'base',
+        themeVariables: dark ? {
+          darkMode: true,
+          background: '#11161d',
+          primaryColor: '#1b2430',
+          primaryTextColor: '#e6edf3',
+          primaryBorderColor: '#3b4a5e',
+          lineColor: '#7d92ad',
+          secondaryColor: '#16202a',
+          tertiaryColor: '#1f2937',
+          clusterBkg: '#0f141b',
+          clusterBorder: '#2d3a4b',
+          edgeLabelBackground: '#11161d',
+          fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, sans-serif',
+          fontSize: '13px'
+        } : {
+          darkMode: false,
+          background: '#ffffff',
+          primaryColor: '#f4f7fb',
+          primaryTextColor: '#111827',
+          primaryBorderColor: '#cbd5e1',
+          lineColor: '#475569',
+          secondaryColor: '#eff6ff',
+          tertiaryColor: '#f8fafc',
+          clusterBkg: '#f8fafc',
+          clusterBorder: '#cbd5e1',
+          edgeLabelBackground: '#ffffff',
+          fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, sans-serif',
+          fontSize: '13px'
+        }
+      });
+      const nodes = document.querySelectorAll('pre.mermaid');
+      for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i];
+        const src = el.getAttribute('data-mermaid-src');
+        if (!src) continue;
+        try {
+          const { svg } = await mermaid.render('mermaid-svg-' + i + '-' + (dark ? 'd' : 'l') + '-' + Date.now(), src);
+          el.innerHTML = svg;
+          el.removeAttribute('data-processed');
+        } catch (err) {
+          console.error('Mermaid render failed:', err);
+        }
+      }
+    }
+
+    renderMermaidDiagrams();
+    new MutationObserver(() => renderMermaidDiagrams()).observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme']
+    });
+  </script>
+"""
+
     return f"""<!DOCTYPE html>
 <html lang="en" data-theme="light" data-root="{root_prefix}">
 <head>
@@ -1891,9 +2375,288 @@ def render_shell(
   </div>
 
   <script src="{root_prefix}assets/app.js"></script>
-</body>
+{mermaid_script}</body>
 </html>
 """
+
+
+def inject_architecture_diagrams(body_html: str) -> str:
+    """Replace bespoke architecture placeholders on architecture.html with crisp, zero-dep diagrams."""
+    arrow_svg = (
+        '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>'
+    )
+    down_svg = (
+        '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M10 4v12"/><path d="m5 11 5 5 5-5"/></svg>'
+    )
+
+    layers_html = f"""
+<div class="arch-blueprint" role="region" aria-label="Five-Layer Workspace Architecture">
+  <div class="arch-bp-head">
+    <span class="arch-bp-title">Five-Layer Crate Dependency Stack</span>
+    <div class="arch-bp-legend">
+      <span><i class="arch-dot arch-dot-safe"></i>0 unsafe</span>
+      <span><i class="arch-dot arch-dot-audited"></i>Audited Phase 3 boundary (3 total)</span>
+    </div>
+  </div>
+  <div class="arch-bp-body">
+    <div class="arch-stack">
+      <div class="arch-tier" style="--tier-color:#ea580c">
+        <div class="arch-tier-meta">
+          <span class="arch-tier-num">Layer 5</span>
+          <span class="arch-tier-name">Node Shell</span>
+          <span class="arch-tier-sub">Networking, APIs &amp; CLI</span>
+        </div>
+        <div class="arch-crates">
+          <div class="arch-crate">
+            <div class="arch-crate-top"><span class="arch-crate-name">antelope-node</span><span class="arch-pill arch-pill-safe">0 unsafe</span></div>
+            <div class="arch-crate-desc">P2P client/server, BlockLog &amp; fork_db, HTTP/1.1 API (28 routes), SHiP v1 WS, Deep API (ADEP v1) + WormWire push, Monitor WebUI, graceful <code>drain</code>.</div>
+          </div>
+        </div>
+      </div>
+      <div class="arch-flow-sep">{down_svg}<span>strict downward dependencies only</span>{down_svg}</div>
+
+      <div class="arch-tier" style="--tier-color:#d97706">
+        <div class="arch-tier-meta">
+          <span class="arch-tier-num">Layer 4</span>
+          <span class="arch-tier-name">Chain Core</span>
+          <span class="arch-tier-sub">Consensus &amp; Finality</span>
+        </div>
+        <div class="arch-crates">
+          <div class="arch-crate">
+            <div class="arch-crate-top"><span class="arch-crate-name">antelope-chain</span><span class="arch-pill arch-pill-safe">0 unsafe</span></div>
+            <div class="arch-crate-desc">SavannaChainController, parallel PreRecoveryPool (ECDSA, tx_mroot, BLS QC), AuthorityChecker, native actions, 23 Spring features.</div>
+          </div>
+          <div class="arch-crate">
+            <div class="arch-crate-top"><span class="arch-crate-name">antelope-finality</span><span class="arch-pill arch-pill-safe">0 unsafe</span></div>
+            <div class="arch-crate-desc">Savanna FinalityCore, multi-branch ForkTree, dual-policy BLS12-381 QC verification, crash-safe <code>safety.dat</code> (SB-04).</div>
+          </div>
+        </div>
+      </div>
+      <div class="arch-flow-sep">{down_svg}<span>executes contracts &amp; applies deterministic state</span>{down_svg}</div>
+
+      <div class="arch-tier" style="--tier-color:#0284c7">
+        <div class="arch-tier-meta">
+          <span class="arch-tier-num">Layer 3</span>
+          <span class="arch-tier-name">Execution</span>
+          <span class="arch-tier-sub">Multi-Tier WASM VM</span>
+        </div>
+        <div class="arch-crates">
+          <div class="arch-crate">
+            <div class="arch-crate-top"><span class="arch-crate-name">antelope-wasm-wasmtime</span><span class="arch-pill arch-pill-audited">2 audited</span></div>
+            <div class="arch-crate-desc">Winch baseline, OOP Cranelift (.aclr), Pooling allocator, Lockstep verifier.</div>
+          </div>
+          <div class="arch-crate">
+            <div class="arch-crate-top"><span class="arch-crate-name">antelope-wasm-wasmi</span><span class="arch-pill arch-pill-safe">0 unsafe</span></div>
+            <div class="arch-crate-desc">Deterministic reference interpreter &amp; lockstep oracle.</div>
+          </div>
+          <div class="arch-crate">
+            <div class="arch-crate-top"><span class="arch-crate-name">antelope-host</span><span class="arch-pill arch-pill-safe">0 unsafe</span></div>
+            <div class="arch-crate-desc">197+2 env.* intrinsics via link-time IntrinsicId (u16).</div>
+          </div>
+          <div class="arch-crate">
+            <div class="arch-crate-top"><span class="arch-crate-name">antelope-wasm-frontend</span><span class="arch-pill arch-pill-safe">0 unsafe</span></div>
+            <div class="arch-crate-desc">Clean-room MVP (0,0) validator, SoftFloat &amp; Q7 rewriter.</div>
+          </div>
+          <div class="arch-crate">
+            <div class="arch-crate-top"><span class="arch-crate-name">antelope-wasm-engine</span><span class="arch-pill arch-pill-safe">0 unsafe</span></div>
+            <div class="arch-crate-desc">Engine-agnostic traits &amp; IntrinsicId registry.</div>
+          </div>
+        </div>
+      </div>
+      <div class="arch-flow-sep">{down_svg}<span>reads &amp; mutates chainbase state</span>{down_svg}</div>
+
+      <div class="arch-tier" style="--tier-color:#16a34a">
+        <div class="arch-tier-meta">
+          <span class="arch-tier-num">Layer 2</span>
+          <span class="arch-tier-name">Storage</span>
+          <span class="arch-tier-sub">Undo Overlay &amp; MVCC</span>
+        </div>
+        <div class="arch-crates">
+          <div class="arch-crate">
+            <div class="arch-crate-top"><span class="arch-crate-name">antelope-state</span><span class="arch-pill arch-pill-audited">1 audited</span></div>
+            <div class="arch-crate-desc">25 chainbase tables, 3-level nested RAII undo journal, WAL reversible overlay, MDBX / redb / Mem backends.</div>
+          </div>
+          <div class="arch-crate">
+            <div class="arch-crate-top"><span class="arch-crate-name">antelope-snapshot</span><span class="arch-pill arch-pill-safe">0 unsafe</span></div>
+            <div class="arch-crate-desc">Spring v8 streaming comparator &amp; parent-first topological snapshot exporter.</div>
+          </div>
+        </div>
+      </div>
+      <div class="arch-flow-sep">{down_svg}<span>wire codecs, crypto &amp; bit-exact floats</span>{down_svg}</div>
+
+      <div class="arch-tier" style="--tier-color:#7c3aed">
+        <div class="arch-tier-meta">
+          <span class="arch-tier-num">Layer 1</span>
+          <span class="arch-tier-name">Foundations</span>
+          <span class="arch-tier-sub">Zero-Inverted Core</span>
+        </div>
+        <div class="arch-crates">
+          <div class="arch-crate">
+            <div class="arch-crate-top"><span class="arch-crate-name">antelope-primitives</span><span class="arch-pill arch-pill-safe">0 unsafe</span></div>
+            <div class="arch-crate-desc">Name, Checksum256, BlockSlot, ChainSpec, Spring fc::raw codecs.</div>
+          </div>
+          <div class="arch-crate">
+            <div class="arch-crate-top"><span class="arch-crate-name">antelope-crypto</span><span class="arch-pill arch-pill-safe">0 unsafe</span></div>
+            <div class="arch-crate-desc">libsecp256k1 K1, R1, WebAuthn, Ed25519, BLS12-381 (_NUL_).</div>
+          </div>
+          <div class="arch-crate">
+            <div class="arch-crate-top"><span class="arch-crate-name">antelope-softfloat</span><span class="arch-pill arch-pill-safe">0 unsafe</span></div>
+            <div class="arch-crate-desc">#![no_std] SoftFloat 3e (8086-SSE, 92 ops, native + wasm32).</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="arch-rail-grid">
+      <div class="arch-rail-box">
+        <div class="arch-rail-title">Upstream EOS Rio Libraries (Node Edges)</div>
+        <div class="arch-chip-row">
+          <span class="arch-chip">rs-abieos</span>
+          <span class="arch-chip">hyperion-tools</span>
+          <span class="arch-chip">fleet-router</span>
+        </div>
+      </div>
+      <div class="arch-rail-box">
+        <div class="arch-rail-title">Verification Harnesses &amp; CI Oracle</div>
+        <div class="arch-chip-row">
+          <span class="arch-chip">antelope-conformance</span>
+          <span class="arch-chip">antelope-vm-suite</span>
+          <span class="arch-chip">tools/softfloat-c-oracle</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+"""
+
+    runtime_html = f"""
+<div class="arch-blueprint" role="region" aria-label="Single-Writer Pipelined Runtime Architecture">
+  <div class="arch-bp-head">
+    <span class="arch-bp-title">Single-Writer Consensus &amp; Pipelined Pre-Recovery Flow</span>
+    <div class="arch-bp-legend">
+      <span><i class="arch-dot arch-dot-accent"></i>Single-writer hot path</span>
+      <span><i class="arch-dot arch-dot-safe"></i>Zero-contention MVCC readers</span>
+    </div>
+  </div>
+  <div class="arch-bp-body">
+    <div class="arch-lanes">
+      <div class="arch-lane">
+        <div class="arch-lane-hdr">
+          <span class="arch-lane-title">1 · Async Edge &amp; Pre-Recovery</span>
+          <span class="arch-lane-tag">Tokio + Pool</span>
+        </div>
+        <div class="arch-node">
+          <div class="arch-node-title">Inbound &amp; Outbound P2P</div>
+          <div class="arch-node-sub">SB-06 frame caps, rate limits, source-excluding GossipHub relay.</div>
+        </div>
+        <div class="arch-node">
+          <div class="arch-node-title">PreRecoveryPool (FIFO Depth 8)</div>
+          <div class="arch-node-sub">Off-thread parallel ECDSA key recovery, <code>transaction_mroot</code>, and Savanna BLS12-381 QC pairing while writer applies block N.</div>
+        </div>
+      </div>
+
+      <div class="arch-connector">{arrow_svg}</div>
+
+      <div class="arch-lane arch-lane-hot">
+        <div class="arch-lane-hdr">
+          <span class="arch-lane-title">2 · Dedicated Consensus Writer</span>
+          <span class="arch-lane-tag">1 OS Thread</span>
+        </div>
+        <div class="arch-node">
+          <div class="arch-node-title">SavannaChainController</div>
+          <div class="arch-node-sub">Fail-closed QC &amp; header binding check, authority/resource caches, native system actions.</div>
+        </div>
+        <div class="arch-node">
+          <div class="arch-node-title">Tiered WASM VM + IntrinsicId (u16)</div>
+          <div class="arch-node-sub">Instant Winch cold start &rarr; background OOP Cranelift (.aclr), Wasmtime Pooling allocator, bit-exact HW float + SoftFloat 3e fallback.</div>
+        </div>
+        <div class="arch-node">
+          <div class="arch-node-title">Reversible Overlay &amp; FinalizerVoterPool</div>
+          <div class="arch-node-sub">In-memory 3-level undo journal + persist-before-vote <code>safety.dat</code> (SB-04) &amp; BlockLog append.</div>
+        </div>
+      </div>
+
+      <div class="arch-connector">{arrow_svg}</div>
+
+      <div class="arch-lane">
+        <div class="arch-lane-hdr">
+          <span class="arch-lane-title">3 · Storage &amp; Concurrent Readers</span>
+          <span class="arch-lane-tag">Lock-Free MVCC</span>
+        </div>
+        <div class="arch-node">
+          <div class="arch-node-title">MDBX CoW B+tree (34 Slots)</div>
+          <div class="arch-node-sub">Per-slot sorted LIB flush (WriteMap Linux / NoWriteMap Windows) + 32-shard pooled RO snapshots.</div>
+        </div>
+        <div class="arch-mini-grid">
+          <div class="arch-mini"><strong>HTTP/1.1 API</strong><span>28 routes · off-thread rs-abieos</span></div>
+          <div class="arch-mini"><strong>SHiP v1 WS</strong><span>LIFO deltas &amp; finality history</span></div>
+          <div class="arch-mini"><strong>Deep API &amp; WormWire</strong><span>ADEP v1 MVCC scan + push</span></div>
+          <div class="arch-mini"><strong>Monitor WebUI</strong><span>SSE stream &amp; Prometheus</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+"""
+
+    state_html = f"""
+<div class="arch-blueprint" role="region" aria-label="Three-Level Nested Undo Journal and MDBX MVCC Lifecycle">
+  <div class="arch-bp-head">
+    <span class="arch-bp-title">Three-Level Nested Undo Journal &amp; MDBX MVCC Lifecycle</span>
+    <div class="arch-bp-legend">
+      <span><i class="arch-dot arch-dot-audited"></i>Reversible fork path</span>
+      <span><i class="arch-dot arch-dot-safe"></i>Irreversible LIB path</span>
+    </div>
+  </div>
+  <div class="arch-bp-body">
+    <div class="arch-pipeline">
+      <div class="arch-step">
+        <div class="arch-step-badge">LEVEL 3 · ACTION</div>
+        <div class="arch-step-title">Action Savepoint (Gated)</div>
+        <div class="arch-step-desc">Inline/receiver scope; skipped when contract cannot trigger negative <code>memory.grow</code> rollback.</div>
+      </div>
+      <div class="arch-step">
+        <div class="arch-step-badge">LEVEL 2 · TRANSACTION</div>
+        <div class="arch-step-title">Transaction Session</div>
+        <div class="arch-step-desc">Flat reusable undo buffer; failed mempool txs roll back atomically without polluting the block.</div>
+      </div>
+      <div class="arch-step">
+        <div class="arch-step-badge">LEVEL 1 · BLOCK</div>
+        <div class="arch-step-title">Reversible Overlay + WAL</div>
+        <div class="arch-step-desc">Bounded-RAM live overlay with automatic WAL spillover under <code>max_resident_bytes</code>.</div>
+      </div>
+    </div>
+
+    <div class="arch-branches">
+      <div class="arch-branch arch-branch-fork">
+        <div class="arch-branch-label">On Fork Switch (SB-05)</div>
+        <div class="arch-node">
+          <div class="arch-node-title">Atomic O(&Delta;) Block Pop</div>
+          <div class="arch-node-sub">Replays block reverse-ops in memory and drops uncommitted overlay entries; finalized MDBX backend stays untouched.</div>
+        </div>
+      </div>
+      <div class="arch-branch arch-branch-lib">
+        <div class="arch-branch-label">On Savanna LIB Advancement</div>
+        <div class="arch-mini-grid">
+          <div class="arch-mini"><strong>Sorted Per-Slot LIB Flush</strong><span>Deduplicates multi-block writes into one CoW MDBX cursor batch</span></div>
+          <div class="arch-mini"><strong>32-Shard RO MVCC &amp; v8 Export</strong><span>Zero-contention HTTP/ADEP scans &amp; parent-first Spring v8 snapshots</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+"""
+
+    return (
+        body_html
+        .replace("<!-- ARCH_DIAGRAM_LAYERS -->", layers_html)
+        .replace("<!-- ARCH_DIAGRAM_RUNTIME -->", runtime_html)
+        .replace("<!-- ARCH_DIAGRAM_STATE -->", state_html)
+    )
 
 
 def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
@@ -1958,6 +2721,8 @@ def build_site(repo_root: Path, out_dir: Path, check_links: bool) -> int:
             body_html = md.render(raw_text)
             if spec.out == "roadmap.html":
                 body_html = inject_roadmap_progress_track(body_html, md.headings)
+            elif spec.out == "architecture.html":
+                body_html = inject_architecture_diagrams(body_html)
             headings = md.headings
             internal_links = md.internal_links
 

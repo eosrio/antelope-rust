@@ -1352,35 +1352,71 @@ impl<B: FinalizedBackend> ChainState<B> {
         Ok(65_536)
     }
 
-    fn write_permissions_seekable<W: Write + Seek>(
-        &self,
-        sink: &mut SeekableV8Sink<W>,
-    ) -> Result<u64, StateError> {
-        let mut sec = sink.begin_section(SEC_PERMISSION)?;
+    fn for_each_permission_topo<F>(&self, mut emit: F) -> Result<u64, StateError>
+    where
+        F: FnMut(&[u8]) -> Result<(), StateError>,
+    {
+        let mut scratch = PermissionTopoScratch::default();
+        let mut cur_owner: Option<u64> = None;
         let mut rows = 0u64;
-        let mut patched = Vec::new();
+
         self.for_each_merged_in_slot(StorageSlot::Permission, |k, v| {
+            if k.len() != 16 {
+                return Err(StateError::Snapshot(format!(
+                    "corrupt permission_object key length {} (expected 16)",
+                    k.len()
+                )));
+            }
             if v.len() < 40 {
                 return Err(StateError::Snapshot(
                     "stored permission_object payload shorter than 40-byte header".to_owned(),
                 ));
             }
+            let parent = u64::from_le_bytes(v[0..8].try_into().expect("8 bytes"));
+            let owner = u64::from_le_bytes(v[8..16].try_into().expect("8 bytes"));
+            let name = u64::from_le_bytes(v[16..24].try_into().expect("8 bytes"));
+            let key_owner = u64::from_be_bytes(k[0..8].try_into().expect("8 bytes"));
+            if key_owner != owner {
+                return Err(StateError::Snapshot(
+                    "corrupt permission_object key/payload owner mismatch".to_owned(),
+                ));
+            }
+
+            if cur_owner != Some(owner) {
+                rows += scratch.flush_owner(&mut emit)?;
+                cur_owner = Some(owner);
+            }
+
+            let start = scratch.arena.len();
+            scratch.arena.extend_from_slice(v);
             if let Some(usage_bytes) = self.get_slot(StorageSlot::PermissionUsage, k)?
                 && usage_bytes.len() == 8
             {
-                patched.clear();
-                patched.extend_from_slice(v);
                 // Fixed-offset `permission_object.last_used` sits at bytes `32..40`
                 // (`parent:8 | owner:8 | name:8 | last_updated:8 | last_used:8 | auth:...`),
                 // preserving all core + fork (`EM`/`ED`) authority key types verbatim.
-                patched[32..40].copy_from_slice(&usage_bytes);
-                sec.write_bytes(&patched)?;
-            } else {
-                sec.write_bytes(v)?;
+                scratch.arena[start + 32..start + 40].copy_from_slice(&usage_bytes);
             }
-            rows += 1;
+            let end = scratch.arena.len();
+            scratch.rows.push(BufferedPermission {
+                parent,
+                name,
+                start,
+                end,
+            });
             Ok(())
         })?;
+
+        rows += scratch.flush_owner(&mut emit)?;
+        Ok(rows)
+    }
+
+    fn write_permissions_seekable<W: Write + Seek>(
+        &self,
+        sink: &mut SeekableV8Sink<W>,
+    ) -> Result<u64, StateError> {
+        let mut sec = sink.begin_section(SEC_PERMISSION)?;
+        let rows = self.for_each_permission_topo(|payload| sec.write_bytes(payload))?;
         sec.finish(rows)?;
         Ok(rows)
     }
@@ -1598,25 +1634,8 @@ impl<B: FinalizedBackend> ChainState<B> {
             StorageSlot::DynamicGlobalProperty,
         )?;
 
-        // block_summary_object (always 65,536 * 32 bytes)
-        sink.write_section_header(SEC_BLOCK_SUMMARY, 65_536, 65_536 * 32)?;
-        let zero = [0u8; 32];
-        let mut next_slot = 0u32;
-        self.for_each_merged_in_slot(StorageSlot::BlockSummary, |k, v| {
-            let slot = u32::from(u16::from_be_bytes([k[0], k[1]]));
-            while next_slot < slot {
-                sink.write_payload(&zero)?;
-                next_slot += 1;
-            }
-            sink.write_payload(v)?;
-            next_slot += 1;
-            Ok(())
-        })?;
-        while next_slot < 65_536 {
-            sink.write_payload(&zero)?;
-            next_slot += 1;
-        }
-        total_rows += 65_536;
+        // block_summary_object (always 65,536 slots * 32 bytes in 0..65536 order)
+        total_rows += self.write_block_summary_streaming(sink)?;
 
         total_rows +=
             self.write_flat_slot_streaming(sink, SEC_TRANSACTION, StorageSlot::Transaction)?;
@@ -1731,38 +1750,68 @@ impl<B: FinalizedBackend> ChainState<B> {
         Ok(rows)
     }
 
+    fn write_block_summary_streaming<W: Write>(
+        &self,
+        sink: &mut StreamingV8Sink<W>,
+    ) -> Result<u64, StateError> {
+        // Validate every stored entry before emitting the fixed 65,536-slot header so a corrupt
+        // row can never panic or produce a mismatched payload byte count.
+        self.for_each_merged_in_slot(StorageSlot::BlockSummary, |k, v| {
+            if k.len() != 2 || v.len() != 32 {
+                return Err(StateError::Snapshot(
+                    "corrupt block_summary_object entry".to_owned(),
+                ));
+            }
+            Ok(())
+        })?;
+        sink.write_section_header(SEC_BLOCK_SUMMARY, 65_536, 65_536 * 32)?;
+        let zero = [0u8; 32];
+        let mut next_slot = 0u32;
+        self.for_each_merged_in_slot(StorageSlot::BlockSummary, |k, v| {
+            let slot = u32::from(u16::from_be_bytes([k[0], k[1]]));
+            while next_slot < slot {
+                sink.write_payload(&zero)?;
+                next_slot += 1;
+            }
+            sink.write_payload(v)?;
+            next_slot += 1;
+            Ok(())
+        })?;
+        while next_slot < 65_536 {
+            sink.write_payload(&zero)?;
+            next_slot += 1;
+        }
+        Ok(65_536)
+    }
+
     fn write_permissions_streaming<W: Write>(
         &self,
         sink: &mut StreamingV8Sink<W>,
     ) -> Result<u64, StateError> {
-        // PermissionRow wire length is invariant with respect to last_used (fixed 8 bytes at offset 32..40)!
+        // PermissionRow wire length is invariant with respect to per-owner topological reordering
+        // and last_used patching (fixed 8 bytes at offset 32..40)!
         let mut rows = 0u64;
         let mut payload_len = 0u64;
-        self.for_each_merged_in_slot(StorageSlot::Permission, |_, v| {
-            rows += 1;
-            payload_len += v.len() as u64;
-            Ok(())
-        })?;
-        sink.write_section_header(SEC_PERMISSION, rows, payload_len)?;
-        let mut patched = Vec::new();
         self.for_each_merged_in_slot(StorageSlot::Permission, |k, v| {
+            if k.len() != 16 {
+                return Err(StateError::Snapshot(format!(
+                    "corrupt permission_object key length {} (expected 16)",
+                    k.len()
+                )));
+            }
             if v.len() < 40 {
                 return Err(StateError::Snapshot(
                     "stored permission_object payload shorter than 40-byte header".to_owned(),
                 ));
             }
-            if let Some(usage_bytes) = self.get_slot(StorageSlot::PermissionUsage, k)?
-                && usage_bytes.len() == 8
-            {
-                patched.clear();
-                patched.extend_from_slice(v);
-                patched[32..40].copy_from_slice(&usage_bytes);
-                sink.write_payload(&patched)
-            } else {
-                sink.write_payload(v)
-            }
+            rows += 1;
+            payload_len += v.len() as u64;
+            Ok(())
         })?;
-        Ok(rows)
+        sink.write_section_header(SEC_PERMISSION, rows, payload_len)?;
+        let emitted = self.for_each_permission_topo(|payload| sink.write_payload(payload))?;
+        debug_assert_eq!(emitted, rows);
+        Ok(emitted)
     }
 
     fn write_chunked_kv_streaming<W: Write>(
@@ -1858,7 +1907,13 @@ impl<B: FinalizedBackend> ChainState<B> {
         let mut payload_len = 0u64;
         let mut cur_tid: Option<i64> = None;
         let mut chunk_count = 0u32;
-        self.for_each_merged_in_slot(slot, |k, _| {
+        self.for_each_merged_in_slot(slot, |k, v| {
+            if v.len() != expected_val_len {
+                return Err(StateError::Snapshot(format!(
+                    "corrupt {sec_name} value len {} (expected {expected_val_len})",
+                    v.len()
+                )));
+            }
             let (code, scope, table, _) = decode_primary_row_key(k)
                 .ok_or_else(|| StateError::Snapshot(format!("corrupt {sec_name} key")))?;
             let tid = *tid_map
@@ -1888,6 +1943,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         let mut chunk_buf: Vec<u8> = Vec::with_capacity(4096);
 
         self.for_each_merged_in_slot(slot, |k, v| {
+            if v.len() != expected_val_len {
+                return Err(StateError::Snapshot(format!(
+                    "corrupt {sec_name} value len {} (expected {expected_val_len})",
+                    v.len()
+                )));
+            }
             let (code, scope, table, pk) = decode_primary_row_key(k)
                 .ok_or_else(|| StateError::Snapshot(format!("corrupt {sec_name} key")))?;
             let tid = *tid_map
@@ -2680,5 +2741,658 @@ impl<W: Write> StreamingV8Sink<W> {
             self.hasher.finalize().into(),
             self.sections_written,
         ))
+    }
+}
+
+// ---- Per-owner permission topological ordering scratch (O(1) RAM per owner) ----
+
+struct BufferedPermission {
+    parent: u64,
+    name: u64,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Default)]
+struct PermissionTopoScratch {
+    arena: Vec<u8>,
+    rows: Vec<BufferedPermission>,
+    by_parent: Vec<usize>,
+    emitted: Vec<bool>,
+    frontier: Vec<usize>,
+    next_frontier: Vec<usize>,
+}
+
+impl PermissionTopoScratch {
+    fn clear(&mut self) {
+        self.arena.clear();
+        self.rows.clear();
+        self.by_parent.clear();
+        self.emitted.clear();
+        self.frontier.clear();
+        self.next_frontier.clear();
+    }
+
+    /// Emits all buffered permissions for a single `owner` in deterministic topological order:
+    /// 1. Roots (`parent == 0`) first, ordered by `name` ascending.
+    /// 2. Breadth-first depth-by-depth: unemitted children whose `parent` was emitted in the
+    ///    previous level, ordered by `name` ascending within each depth level.
+    /// 3. Deterministic fallback for orphaned or cyclic test-fixture rows (emitting orphan roots
+    ///    first, then breaking pure cycles at the smallest unemitted `name`, running BFS after
+    ///    each seed) so export never drops a row, duplicates a row, or infinite-loops.
+    fn flush_owner<F>(&mut self, emit: &mut F) -> Result<u64, StateError>
+    where
+        F: FnMut(&[u8]) -> Result<(), StateError>,
+    {
+        let n = self.rows.len();
+        if n == 0 {
+            return Ok(0);
+        }
+        if n == 1 {
+            let r = &self.rows[0];
+            emit(&self.arena[r.start..r.end])?;
+            self.clear();
+            return Ok(1);
+        }
+
+        // Ensure deterministic ascending `name` order (`StorageSlot::Permission` already yields
+        // rows sorted by `(owner, name)`, so driftsort verifies this in O(n)).
+        self.rows.sort_by_key(|r| r.name);
+
+        // Stable sort by `parent` preserves ascending `name` order within each parent group.
+        self.by_parent.clear();
+        self.by_parent.extend(0..n);
+        self.by_parent.sort_by_key(|&idx| self.rows[idx].parent);
+
+        self.emitted.clear();
+        self.emitted.resize(n, false);
+        let mut emitted_count = 0usize;
+
+        // Depth 0: roots (`parent == 0`), already in ascending `name` order.
+        self.frontier.clear();
+        let roots_end = self
+            .by_parent
+            .partition_point(|&idx| self.rows[idx].parent == 0);
+        for &idx in &self.by_parent[..roots_end] {
+            self.emitted[idx] = true;
+            emitted_count += 1;
+            let r = &self.rows[idx];
+            emit(&self.arena[r.start..r.end])?;
+            self.frontier.push(idx);
+        }
+
+        self.drain_bfs(&mut emitted_count, emit)?;
+
+        // Safe deterministic fallback for orphaned or cyclic test fixtures.
+        while emitted_count < n {
+            self.frontier.clear();
+            for idx in 0..n {
+                if self.emitted[idx] {
+                    continue;
+                }
+                let parent = self.rows[idx].parent;
+                let lo = self.rows.partition_point(|r| r.name < parent);
+                let parent_still_unemitted = self.rows[lo..]
+                    .iter()
+                    .enumerate()
+                    .take_while(|(_, r)| r.name == parent)
+                    .any(|(off, _)| !self.emitted[lo + off]);
+                if !parent_still_unemitted {
+                    self.frontier.push(idx);
+                }
+            }
+            if self.frontier.is_empty()
+                && let Some(first_unemitted) = self.emitted.iter().position(|&e| !e)
+            {
+                self.frontier.push(first_unemitted);
+            }
+            debug_assert!(!self.frontier.is_empty());
+            for &idx in &self.frontier {
+                self.emitted[idx] = true;
+                emitted_count += 1;
+                let r = &self.rows[idx];
+                emit(&self.arena[r.start..r.end])?;
+            }
+            self.drain_bfs(&mut emitted_count, emit)?;
+        }
+
+        debug_assert_eq!(emitted_count, n);
+        self.clear();
+        Ok(n as u64)
+    }
+
+    fn drain_bfs<F>(&mut self, emitted_count: &mut usize, emit: &mut F) -> Result<(), StateError>
+    where
+        F: FnMut(&[u8]) -> Result<(), StateError>,
+    {
+        while !self.frontier.is_empty() {
+            self.next_frontier.clear();
+            for &parent_idx in &self.frontier {
+                let parent_name = self.rows[parent_idx].name;
+                let lo = self
+                    .by_parent
+                    .partition_point(|&idx| self.rows[idx].parent < parent_name);
+                for &child_idx in &self.by_parent[lo..] {
+                    if self.rows[child_idx].parent != parent_name {
+                        break;
+                    }
+                    if !self.emitted[child_idx] {
+                        self.emitted[child_idx] = true;
+                        *emitted_count += 1;
+                        self.next_frontier.push(child_idx);
+                    }
+                }
+            }
+            // `self.rows` is sorted by `name` ascending, so sorting indices orders the full
+            // depth level deterministically by `name`.
+            self.next_frontier.sort_unstable();
+            for &idx in &self.next_frontier {
+                let r = &self.rows[idx];
+                emit(&self.arena[r.start..r.end])?;
+            }
+            std::mem::swap(&mut self.frontier, &mut self.next_frontier);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use antelope_primitives::Name;
+    use hyperion_snapshot::types::{
+        Authority, BlockHeader, BlockRef, BlockStateV8, ChainConfig, FinalityCore,
+        FinalizerAuthority, FinalizerPolicy, KeyWeight, PermissionRow, ProposerPolicy, PublicKey,
+        QcLink, WasmConfig,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::store::ReversibleLimits;
+
+    fn n(s: &str) -> u64 {
+        Name::from_str(s).expect("valid antelope name").as_u64()
+    }
+
+    fn sample_authority(seed: u8) -> Authority {
+        Authority {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: PublicKey::K1([seed; 33]),
+                weight: 1,
+            }],
+            accounts: vec![],
+            waits: vec![],
+        }
+    }
+
+    fn minimal_state_with_singletons() -> ChainState<crate::backend::MemBackend> {
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let mut block_id = [0u8; 32];
+        block_id[..4].copy_from_slice(&5_752_577u32.to_be_bytes());
+
+        let bs = BlockStateDataV8 {
+            legacy: None,
+            savanna: Some(BlockStateV8 {
+                block_id,
+                header: BlockHeader {
+                    timestamp: 1_500_000,
+                    producer: n("eosio"),
+                    confirmed: 0,
+                    previous: [0x11u8; 32],
+                    transaction_mroot: [0x22u8; 32],
+                    action_mroot: [0x33u8; 32],
+                    schedule_version: 1,
+                    new_producers: None,
+                    header_extensions: vec![],
+                },
+                activated_protocol_features: Some(vec![[0xABu8; 32]]),
+                core: FinalityCore {
+                    links: vec![QcLink {
+                        source_block_num: 5_752_577,
+                        target_block_num: 5_752_576,
+                        is_link_strong: true,
+                    }],
+                    refs: vec![BlockRef {
+                        block_id,
+                        timestamp: 1_500_000,
+                        finality_digest: [0x44u8; 32],
+                        active_policy_generation: 1,
+                        pending_policy_generation: 1,
+                    }],
+                    genesis_timestamp: 1_000_000,
+                },
+                active_finalizer_policy: Some(FinalizerPolicy {
+                    generation: 1,
+                    threshold: 1,
+                    finalizers: vec![FinalizerAuthority {
+                        description: "fin1".to_owned(),
+                        weight: 1,
+                        public_key: [0x55u8; 96],
+                    }],
+                }),
+                active_proposer_policy: Some(ProposerPolicy::default()),
+                latest_proposed_proposer_policy: None,
+                latest_pending_proposer_policy: None,
+                proposed_finalizer_policies: vec![],
+                pending_finalizer_policy: None,
+                latest_qc_claim_block_active_finalizer_policy: Some(FinalizerPolicy {
+                    generation: 1,
+                    threshold: 1,
+                    finalizers: vec![FinalizerAuthority {
+                        description: "fin1".to_owned(),
+                        weight: 1,
+                        public_key: [0x55u8; 96],
+                    }],
+                }),
+                finalizer_policy_generation: 1,
+                last_pending_finalizer_policy_digest: [0u8; 32],
+                last_pending_finalizer_policy_start_timestamp: 0,
+                valid: None,
+            }),
+        };
+        let mut bs_w = BinWriter::new();
+        bs.encode(&mut bs_w);
+        state
+            .put_slot_slice(StorageSlot::BlockState, &SINGLETON_KEY, bs_w.into_bytes())
+            .unwrap();
+
+        state
+            .put_global_property(&GlobalPropertyRow {
+                proposed_schedule_block_num: None,
+                proposed_schedule: Default::default(),
+                configuration: ChainConfig::default(),
+                chain_id: [0xCCu8; 32],
+                wasm_configuration: WasmConfig::default(),
+            })
+            .unwrap();
+        state
+            .put_protocol_state(&ProtocolStateRow::default())
+            .unwrap();
+        state
+            .put_dynamic_global_property(&DynamicGlobalPropertyRow {
+                global_action_sequence: 123,
+            })
+            .unwrap();
+        state
+            .put_resource_limits_state(&ResourceLimitsStateRow::default())
+            .unwrap();
+        state
+            .put_resource_limits_config(&ResourceLimitsConfigRow::default())
+            .unwrap();
+        state
+    }
+
+    struct InspectedSnapshot {
+        sections: Vec<(String, u64)>,
+        permissions: Vec<(u64, u64, u64, i64)>,
+    }
+
+    /// Parses a raw uncompressed v8 snapshot stream and returns:
+    /// - all section names with declared row counts in wire order
+    /// - all emitted permission rows as `(parent, owner, name, last_used)` in exact wire order
+    fn inspect_v8_snapshot_sections_and_permissions(bytes: &[u8]) -> InspectedSnapshot {
+        let mut reader = Cursor::new(bytes);
+        assert_eq!(read_u32_io(&mut reader, "magic").unwrap(), MAGIC);
+        assert_eq!(
+            read_u32_io(&mut reader, "fmt_ver").unwrap(),
+            FILE_FORMAT_VERSION
+        );
+
+        let mut sections = Vec::new();
+        let mut permissions = Vec::new();
+        while let Some((name, rows, mut sec)) = read_next_section(&mut reader).unwrap() {
+            sections.push((name.clone(), rows));
+            if name == SEC_PERMISSION {
+                for _ in 0..rows {
+                    let (owner, perm_name, last_used, raw) = sec.read_permission_row_raw().unwrap();
+                    let parent = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                    permissions.push((parent, owner, perm_name, last_used));
+                }
+                sec.ensure_eof().unwrap();
+            } else {
+                let _ = sec.read_all_bounded(MAX_SIZE_OF_BYTE_ARRAYS).unwrap();
+            }
+        }
+        InspectedSnapshot {
+            sections,
+            permissions,
+        }
+    }
+
+    #[test]
+    fn permission_export_topologically_orders_multi_level_hierarchy_seekable_and_streaming() {
+        let mut state = minimal_state_with_singletons();
+
+        let alcor = n("alcor");
+        let eosio = n("eosio");
+        let p_owner = n("owner");
+        let p_active = n("active");
+        let p_aaa = n("aaa");
+        let p_zzz = n("zzz");
+        let p_bbb = n("bbb");
+        let p_a1 = n("a1");
+
+        // Confirm storage key order would violate Spring parent-before-child without topo sort!
+        assert!(p_a1 < p_aaa);
+        assert!(p_aaa < p_active);
+        assert!(p_active < p_bbb);
+        assert!(p_bbb < p_owner);
+        assert!(p_owner < p_zzz);
+
+        for acct in [alcor, eosio] {
+            state
+                .put_account(&AccountRow {
+                    name: acct,
+                    creation_date: 100,
+                    abi: vec![],
+                })
+                .unwrap();
+            state
+                .put_account_metadata(&AccountMetadataRow {
+                    name: acct,
+                    recv_sequence: 1,
+                    auth_sequence: 1,
+                    code_sequence: 0,
+                    abi_sequence: 0,
+                    code_hash: [0u8; 32],
+                    last_code_update: 0,
+                    flags: 0,
+                    vm_type: 0,
+                    vm_version: 0,
+                })
+                .unwrap();
+            state
+                .put_resource_limits(&ResourceLimitsRow {
+                    owner: acct,
+                    net_weight: 10,
+                    cpu_weight: 10,
+                    ram_bytes: 1024,
+                })
+                .unwrap();
+            state
+                .put_resource_usage(&ResourceUsageRow {
+                    owner: acct,
+                    net_usage: UsageAccumulator::default(),
+                    cpu_usage: UsageAccumulator::default(),
+                    ram_usage: 512,
+                })
+                .unwrap();
+        }
+
+        // Seed table_id + key_value + permission_link to exercise all section ordering invariants.
+        state
+            .kv_store(alcor, alcor, n("orders"), alcor, 1, b"row1")
+            .unwrap();
+        state
+            .put_permission_link(&PermissionLinkRow {
+                account: alcor,
+                code: eosio,
+                message_type: n("transfer"),
+                required_permission: p_zzz,
+            })
+            .unwrap();
+
+        // Insert alcor's 4-level + branched permission tree in deliberately scrambled order:
+        //   owner (depth 0)
+        //   ├── active (depth 1) -> aaa (depth 2) -> zzz (depth 3)
+        //   └── bbb    (depth 1) -> a1  (depth 2)
+        for (parent, name, seed, last_used) in [
+            (p_aaa, p_zzz, 4u8, 4_000i64),
+            (p_active, p_aaa, 3u8, 3_000i64),
+            (p_owner, p_active, 2u8, 2_000i64),
+            (0u64, p_owner, 1u8, 1_000i64),
+            (p_bbb, p_a1, 6u8, 6_000i64),
+            (p_owner, p_bbb, 5u8, 5_000i64),
+        ] {
+            state
+                .put_permission(&PermissionRow {
+                    parent,
+                    owner: alcor,
+                    name,
+                    last_updated: 500,
+                    last_used,
+                    auth: sample_authority(seed),
+                })
+                .unwrap();
+        }
+        // Mutate PermissionUsage independently of Permission payload to verify bytes 32..40 join!
+        state
+            .put_permission_usage(alcor, p_active, 222_222)
+            .unwrap();
+        state.put_permission_usage(alcor, p_zzz, 444_444).unwrap();
+
+        // Second account (`eosio`) with standard `owner -> active`, plus Alcor fork EM key (variant=3)
+        // on `active` to verify raw authority bytes + last_used join stay lossless.
+        state
+            .put_permission(&PermissionRow {
+                parent: 0,
+                owner: eosio,
+                name: p_owner,
+                last_updated: 600,
+                last_used: 700,
+                auth: sample_authority(7),
+            })
+            .unwrap();
+        let mut em_perm = BinWriter::new();
+        em_perm.write_u64(p_owner); // parent
+        em_perm.write_u64(eosio); // owner
+        em_perm.write_u64(p_active); // name
+        em_perm.write_i64(601); // last_updated
+        em_perm.write_i64(800); // last_used (overridden below via PermissionUsage)
+        em_perm.write_u32(1); // threshold
+        em_perm.write_varuint32(1); // 1 key
+        em_perm.write_varuint32(3); // variant 3 = Alcor EM 33-byte key
+        em_perm.write_raw(&[0x03u8; 33]);
+        em_perm.write_u16(1); // weight
+        em_perm.write_varuint32(0); // accounts
+        em_perm.write_varuint32(0); // waits
+        state
+            .put_permission_raw(eosio, p_active, 800, em_perm.into_bytes())
+            .unwrap();
+        state
+            .put_permission_usage(eosio, p_active, 888_888)
+            .unwrap();
+
+        // 1. Seekable export (.bin file)
+        let tmp = TempDir::new().unwrap();
+        let bin_path = tmp.path().join("topo_seekable.bin");
+        let seek_sum = state.export_to_v8_snapshot_file(&bin_path).unwrap();
+        let seek_bytes = std::fs::read(&bin_path).unwrap();
+
+        // 2. Streaming export (Write sink)
+        let mut stream_bytes = Vec::new();
+        let stream_sum = state
+            .export_to_v8_snapshot_writer(&mut stream_bytes)
+            .unwrap();
+
+        // 3. Streaming gzip export (.bin.gz file)
+        let gz_path = tmp.path().join("topo_stream.bin.gz");
+        let gz_sum = state.export_to_v8_snapshot_file(&gz_path).unwrap();
+
+        // Seekable and streaming exports MUST be byte-for-byte identical!
+        assert_eq!(seek_bytes, stream_bytes);
+        assert_eq!(seek_sum.uncompressed_sha256, stream_sum.uncompressed_sha256);
+        assert_eq!(seek_sum.uncompressed_sha256, gz_sum.uncompressed_sha256);
+        assert_eq!(seek_sum.total_rows_written, stream_sum.total_rows_written);
+
+        // Verify all Spring v8 section-level ordering & FK invariants AND exact permission order.
+        for label_and_bytes in [("seekable", &seek_bytes), ("streaming", &stream_bytes)] {
+            let inspected = inspect_v8_snapshot_sections_and_permissions(label_and_bytes.1);
+            let sections = &inspected.sections;
+            let perms = &inspected.permissions;
+            let pos = |sec: &str| {
+                sections
+                    .iter()
+                    .position(|(n, _)| n == sec)
+                    .unwrap_or_else(|| panic!("missing section {sec} in {}", label_and_bytes.0))
+            };
+            assert!(pos(SEC_ACCOUNT) < pos(SEC_ACCOUNT_META));
+            assert!(pos(SEC_ACCOUNT) < pos(SEC_PERMISSION));
+            assert!(pos(SEC_ACCOUNT) < pos(SEC_RESOURCE_LIMITS));
+            assert!(pos(SEC_TABLE_ID) < pos(SEC_KEY_VALUE));
+            assert!(pos(SEC_TABLE_ID) < pos(SEC_INDEX64));
+            assert!(pos(SEC_TABLE_ID) < pos(SEC_INDEX128));
+            assert!(pos(SEC_TABLE_ID) < pos(SEC_INDEX256));
+            assert!(pos(SEC_TABLE_ID) < pos(SEC_INDEX_DOUBLE));
+            assert!(pos(SEC_TABLE_ID) < pos(SEC_INDEX_LONG_DOUBLE));
+            assert!(pos(SEC_PERMISSION) < pos(SEC_PERMISSION_LINK));
+            assert_eq!(sections[pos(SEC_BLOCK_SUMMARY)].1, 65_536);
+
+            // Simulate Spring `authorization_manager::read_from_snapshot`:
+            // every non-zero parent MUST already exist in `(owner, parent)` before child insert!
+            let mut seen = BTreeSet::new();
+            for &(parent, owner, name, _) in perms {
+                if parent != 0 {
+                    assert!(
+                        seen.contains(&(owner, parent)),
+                        "{}: parent ({owner:#x}, {parent:#x}) was NOT emitted before child ({owner:#x}, {name:#x})",
+                        label_and_bytes.0
+                    );
+                }
+                assert!(
+                    seen.insert((owner, name)),
+                    "{}: duplicate permission ({owner:#x}, {name:#x})",
+                    label_and_bytes.0
+                );
+            }
+
+            // Exact deterministic BFS depth-by-depth order per owner + exact PermissionUsage join!
+            let expected = vec![
+                // `alcor` (`0x34...` < `eosio` `0x55...`)
+                (0, alcor, p_owner, 1_000),
+                (p_owner, alcor, p_active, 222_222),
+                (p_owner, alcor, p_bbb, 5_000),
+                (p_bbb, alcor, p_a1, 6_000),
+                (p_active, alcor, p_aaa, 3_000),
+                (p_aaa, alcor, p_zzz, 444_444),
+                // `eosio`
+                (0, eosio, p_owner, 700),
+                (p_owner, eosio, p_active, 888_888),
+            ];
+            assert_eq!(*perms, expected, "mismatch in {}", label_and_bytes.0);
+        }
+
+        // Round-trip BOTH seekable and streaming snapshots cleanly into fresh states and re-export.
+        for src in [
+            SnapshotInput::Path(&bin_path),
+            SnapshotInput::Bytes(&stream_bytes),
+            SnapshotInput::Path(&gz_path),
+        ] {
+            let mut reloaded = ChainState::new_in_memory(ReversibleLimits::default());
+            let load_sum = reloaded.load_from_v8_snapshot(src).unwrap();
+            assert_eq!(load_sum.version, 8);
+            assert_eq!(load_sum.standard_sections_loaded, 25);
+            assert_eq!(
+                reloaded
+                    .get_permission(alcor, p_active)
+                    .unwrap()
+                    .unwrap()
+                    .last_used,
+                222_222
+            );
+            assert_eq!(
+                reloaded
+                    .get_permission(alcor, p_zzz)
+                    .unwrap()
+                    .unwrap()
+                    .last_used,
+                444_444
+            );
+            let em_reloaded = reloaded
+                .get_permission_raw(eosio, p_active)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                i64::from_le_bytes(em_reloaded[32..40].try_into().unwrap()),
+                888_888
+            );
+
+            let mut reexported = Vec::new();
+            let reexp_sum = reloaded
+                .export_to_v8_snapshot_writer(&mut reexported)
+                .unwrap();
+            assert_eq!(reexp_sum.uncompressed_sha256, seek_sum.uncompressed_sha256);
+            assert_eq!(reexported, seek_bytes);
+        }
+    }
+
+    #[test]
+    fn permission_topo_fallback_handles_orphans_and_cycles_without_dropping_or_looping() {
+        let mut state = minimal_state_with_singletons();
+        let acct = n("alcor");
+        let p_owner = n("owner");
+        let p_missing = n("missing");
+        let p_z_orphan = n("zorphan");
+        let p_a_child = n("achild");
+        let p_cyc_a = n("cyca");
+        let p_cyc_b = n("cycb");
+        let p_cyc_leaf = n("cycleaf");
+        let p_self = n("selfloop");
+
+        // Mix a normal root, an orphaned 2-level subtree (`zorphan -> achild` where `achild < zorphan`),
+        // a 2-node cycle (`cyca <-> cycb`) with a child (`cycleaf -> cycb`), and a self-loop.
+        let rows = [
+            (0, p_owner),
+            (p_missing, p_z_orphan),
+            (p_z_orphan, p_a_child),
+            (p_cyc_b, p_cyc_a),
+            (p_cyc_a, p_cyc_b),
+            (p_cyc_b, p_cyc_leaf),
+            (p_self, p_self),
+        ];
+        for (i, &(parent, name)) in rows.iter().enumerate() {
+            state
+                .put_permission(&PermissionRow {
+                    parent,
+                    owner: acct,
+                    name,
+                    last_updated: 100,
+                    last_used: (i as i64 + 1) * 10,
+                    auth: sample_authority(i as u8 + 1),
+                })
+                .unwrap();
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let bin_path = tmp.path().join("orphan_cycle_seekable.bin");
+        let seek_sum = state.export_to_v8_snapshot_file(&bin_path).unwrap();
+        let seek_bytes = std::fs::read(&bin_path).unwrap();
+
+        let mut stream_bytes = Vec::new();
+        let stream_sum = state
+            .export_to_v8_snapshot_writer(&mut stream_bytes)
+            .unwrap();
+
+        assert_eq!(seek_bytes, stream_bytes);
+        assert_eq!(seek_sum.uncompressed_sha256, stream_sum.uncompressed_sha256);
+
+        let inspected = inspect_v8_snapshot_sections_and_permissions(&stream_bytes);
+        let perms = inspected.permissions;
+        assert_eq!(
+            perms.len(),
+            rows.len(),
+            "no rows may be dropped or duplicated"
+        );
+
+        let emitted_names: Vec<u64> = perms.iter().map(|&(_, _, name, _)| name).collect();
+        // Root first, then orphan subtree in topological order (`zorphan` before `achild`),
+        // then deterministic cycle breaking (`cyca` -> `cycb` -> `cycleaf`), then `selfloop`.
+        assert_eq!(
+            emitted_names,
+            vec![
+                p_owner, p_z_orphan, p_a_child, p_cyc_a, p_cyc_b, p_cyc_leaf, p_self,
+            ]
+        );
+
+        // Ensure orphaned/cyclic snapshot still round-trips cleanly back into ChainState.
+        let mut reloaded = ChainState::new_in_memory(ReversibleLimits::default());
+        reloaded
+            .load_from_v8_snapshot(SnapshotInput::Bytes(&stream_bytes))
+            .unwrap();
+        for &(_, name) in &rows {
+            assert!(reloaded.has_permission(acct, name).unwrap());
+        }
     }
 }
