@@ -25,14 +25,16 @@ pub use backend::{
     CodeHashInfo, DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST, DbSecondaryKey, DbSecondaryKind,
     HostBackend, HostError, InMemoryHostBackend,
 };
+pub use builtins::MAX_MODERN_CRYPTO_MESSAGE_LEN;
 pub use dispatch::HostRuntime;
 pub use memory::{GuardPageSemantics, LinearMemoryView, PointerError};
 pub use registry::{
     ALL_INTRINSIC_IDS, ActivationGate, FEATURE_INTRINSIC_COUNT, GENESIS_INTRINSIC_COUNT,
     HOST_INTRINSICS, HostIntrinsic, INTRINSIC_ID_COUNT, IntrinsicCategory, IntrinsicId,
-    PQ_HOST_INTRINSICS, PQ_INTRINSIC_COUNT, TOTAL_INTRINSIC_COUNT, UNKNOWN_INTRINSIC_ID,
-    feature_gated_intrinsics, genesis_intrinsics, intrinsics_for_gate, lookup_intrinsic,
-    lookup_intrinsic_by_id, lookup_intrinsic_id, pq_intrinsics,
+    MODERN_CRYPTO_HOST_INTRINSICS, MODERN_CRYPTO_INTRINSIC_COUNT, PQ_HOST_INTRINSICS,
+    PQ_INTRINSIC_COUNT, TOTAL_INTRINSIC_COUNT, UNKNOWN_INTRINSIC_ID, feature_gated_intrinsics,
+    genesis_intrinsics, intrinsics_for_gate, lookup_intrinsic, lookup_intrinsic_by_id,
+    lookup_intrinsic_id, lookup_modern_crypto_intrinsic, modern_crypto_intrinsics, pq_intrinsics,
 };
 
 /// Legacy Phase 0 bridge exposing chain state and cryptography services to `env.*` host functions.

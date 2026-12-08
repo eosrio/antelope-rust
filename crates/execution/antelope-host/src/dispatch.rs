@@ -11,10 +11,12 @@ use crate::backend::{
 };
 use crate::builtins::{
     check_no_aliasing, try_dispatch_compiler_builtin_id, try_dispatch_crypto_id,
+    try_dispatch_modern_crypto,
 };
 use crate::memory::{GuardPageSemantics, LinearMemoryView};
 use crate::registry::{
-    FLAG_CF_ALLOWED, FLAG_PRIVILEGED, INTRINSIC_FLAGS, IntrinsicId, lookup_intrinsic_id,
+    FLAG_CF_ALLOWED, FLAG_PRIVILEGED, HostIntrinsic, INTRINSIC_FLAGS, IntrinsicId,
+    lookup_intrinsic_id, lookup_modern_crypto_intrinsic,
 };
 
 /// Maximum message length extracted by `eosio_assert` / `eosio_assert_message` (`cf_system.cpp:5`).
@@ -24,6 +26,7 @@ const MAX_ASSERT_MESSAGE: usize = 1024;
 pub struct HostRuntime<B: HostBackend> {
     backend: B,
     exit_code: Option<i32>,
+    modern_crypto_v1_override: Option<bool>,
 }
 
 impl<B: HostBackend> HostRuntime<B> {
@@ -32,7 +35,27 @@ impl<B: HostBackend> HostRuntime<B> {
         Self {
             backend,
             exit_code: None,
+            modern_crypto_v1_override: None,
         }
+    }
+
+    /// Explicitly enables or disables [`crate::ActivationGate::ModernCryptoV1`]
+    /// (`ed25519_verify`, `schnorr_bip340_verify`, `p256_verify`) for this runtime instance.
+    pub const fn with_modern_crypto_v1(mut self, enabled: bool) -> Self {
+        self.modern_crypto_v1_override = Some(enabled);
+        self
+    }
+
+    /// Updates the [`crate::ActivationGate::ModernCryptoV1`] activation override on this runtime.
+    pub fn set_modern_crypto_v1(&mut self, enabled: bool) {
+        self.modern_crypto_v1_override = Some(enabled);
+    }
+
+    /// Returns `true` iff [`crate::ActivationGate::ModernCryptoV1`] is active for this runtime.
+    #[inline]
+    pub fn is_modern_crypto_v1_active(&self) -> bool {
+        self.modern_crypto_v1_override
+            .unwrap_or_else(|| self.backend.is_modern_crypto_v1_active())
     }
 
     /// Returns a shared reference to the underlying [`HostBackend`].
@@ -59,12 +82,58 @@ impl<B: HostBackend> HostRuntime<B> {
         args: &[u64],
         linear_memory: Option<&mut [u8]>,
     ) -> Result<Option<u64>, HostError> {
-        let Some(id) = lookup_intrinsic_id(symbol) else {
-            return Err(HostError::UnknownIntrinsic {
-                symbol: symbol.to_owned(),
+        if let Some(id) = lookup_intrinsic_id(symbol) {
+            return self.dispatch_id(id, args, linear_memory);
+        }
+        if let Some(meta) = lookup_modern_crypto_intrinsic(symbol) {
+            return self.dispatch_modern_crypto(meta, args, linear_memory);
+        }
+        Err(HostError::UnknownIntrinsic {
+            symbol: symbol.to_owned(),
+        })
+    }
+
+    #[inline(never)]
+    fn dispatch_modern_crypto(
+        &mut self,
+        meta: &'static HostIntrinsic,
+        args: &[u64],
+        linear_memory: Option<&mut [u8]>,
+    ) -> Result<Option<u64>, HostError> {
+        // Precondition 1: check wall-clock transaction deadline.
+        self.backend
+            .check_deadline()
+            .map_err(|_| HostError::DeadlineExceeded)?;
+
+        // Precondition 2: enforce Modern Profile `(0, 1)` `ModernCryptoV1` activation gate.
+        if !self.is_modern_crypto_v1_active() {
+            return Err(HostError::FeatureGateInactive {
+                gate: meta.gate,
+                name: meta.name,
             });
+        }
+
+        // Precondition 3: context-free / privileged guards.
+        if self.backend.is_context_free() && !meta.context_free_allowed {
+            return Err(HostError::ContextFreeViolation { name: meta.name });
+        }
+        if meta.privileged_only && !self.backend.is_privileged_receiver() {
+            return Err(HostError::PrivilegedRequired {
+                receiver: self.backend.receiver(),
+                name: meta.name,
+            });
+        }
+
+        let (view, mem): (LinearMemoryView, &[u8]) = match linear_memory {
+            Some(slice) => (
+                LinearMemoryView::with_bytes(u32::try_from(slice.len()).unwrap_or(u32::MAX)),
+                slice,
+            ),
+            None => (LinearMemoryView::no_memory(), &[]),
         };
-        self.dispatch_id(id, args, linear_memory)
+
+        try_dispatch_modern_crypto(meta.name, args, mem, view, &self.backend)?
+            .ok_or(HostError::UnimplementedIntrinsic { name: meta.name })
     }
 
     /// Dispatches a single link-time-resolved `env.*` host call by compact [`IntrinsicId`],
@@ -2123,5 +2192,424 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn modern_crypto_v1_gate_blocks_when_inactive_and_verifies_all_three_when_active() {
+        use antelope_crypto::sha256;
+
+        use crate::builtins::MAX_MODERN_CRYPTO_MESSAGE_LEN;
+        use crate::registry::{ActivationGate, UNKNOWN_INTRINSIC_ID};
+
+        let alice = Name::from_str("alice").unwrap();
+        let mut mem = vec![0u8; 65_536];
+
+        // -----------------------------------------------------------------
+        // 1. Default Legacy (0, 0) runtime (ModernCryptoV1 INACTIVE) MUST trap
+        //    on all 3 intrinsics via both `dispatch` and `HostContext::call_host_id`.
+        // -----------------------------------------------------------------
+        let mut legacy_rt = HostRuntime::new(InMemoryHostBackend::new(alice));
+        assert!(!legacy_rt.is_modern_crypto_v1_active());
+        for name in ["ed25519_verify", "schnorr_bip340_verify", "p256_verify"] {
+            let err = legacy_rt
+                .dispatch(name, &[0, 0, 0, 0, 0, 0], Some(&mut mem))
+                .expect_err("inactive ModernCryptoV1 must reject");
+            assert_eq!(
+                err,
+                HostError::FeatureGateInactive {
+                    gate: ActivationGate::ModernCryptoV1,
+                    name,
+                }
+            );
+            let trap = legacy_rt
+                .call_host_id(
+                    UNKNOWN_INTRINSIC_ID,
+                    name,
+                    &[0, 0, 0, 0, 0, 0],
+                    Some(&mut mem),
+                )
+                .expect_err("HostContext must trap when ModernCryptoV1 is inactive");
+            assert!(
+                matches!(trap, TrapKind::HostAbort { .. }),
+                "expected TrapKind::HostAbort for inactive {name}, got {trap:?}"
+            );
+        }
+
+        // -----------------------------------------------------------------
+        // 2. Modern Profile (0, 1) runtime with ModernCryptoV1 ACTIVE
+        // -----------------------------------------------------------------
+        let mut backend = InMemoryHostBackend::new(alice);
+        backend.modern_crypto_v1_active = true;
+        backend.context_free = true; // Verify all 3 are permitted in context-free actions.
+        let mut rt = HostRuntime::new(backend);
+        assert!(rt.is_modern_crypto_v1_active());
+
+        // 2a. Ed25519 (RFC 8032 Section 7.1 TEST 2: msg = [0x72])
+        let ed_pub =
+            hex::decode("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+                .unwrap();
+        let ed_msg = [0x72u8];
+        let ed_sig = hex::decode(
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da\
+             085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+        )
+        .unwrap();
+        mem[64..65].copy_from_slice(&ed_msg);
+        mem[128..192].copy_from_slice(&ed_sig);
+        mem[256..288].copy_from_slice(&ed_pub);
+
+        assert_eq!(
+            rt.call_host_id(
+                UNKNOWN_INTRINSIC_ID,
+                "ed25519_verify",
+                &[64, 1, 128, 64, 256, 32],
+                Some(&mut mem),
+            )
+            .unwrap(),
+            Some(1)
+        );
+        // Tampered sig -> 0
+        mem[130] ^= 0x01;
+        assert_eq!(
+            rt.dispatch("ed25519_verify", &[64, 1, 128, 64, 256, 32], Some(&mut mem))
+                .unwrap(),
+            Some(0)
+        );
+        mem[130] ^= 0x01;
+        // Wrong sig len / wrong pub len -> 0
+        assert_eq!(
+            rt.dispatch("ed25519_verify", &[64, 1, 128, 63, 256, 32], Some(&mut mem))
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            rt.dispatch("ed25519_verify", &[64, 1, 128, 64, 256, 31], Some(&mut mem))
+                .unwrap(),
+            Some(0)
+        );
+        // Small-order identity key -> 0
+        mem[320..352].fill(0);
+        mem[320] = 0x01;
+        assert_eq!(
+            rt.dispatch("ed25519_verify", &[64, 1, 128, 64, 320, 32], Some(&mut mem))
+                .unwrap(),
+            Some(0)
+        );
+        // OOB pointer -> clean TrapKind::MemoryOutOfBounds
+        assert!(matches!(
+            rt.call_host_id(
+                UNKNOWN_INTRINSIC_ID,
+                "ed25519_verify",
+                &[65_530, 16, 128, 64, 256, 32],
+                Some(&mut mem),
+            ),
+            Err(TrapKind::MemoryOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            rt.call_host_id(
+                UNKNOWN_INTRINSIC_ID,
+                "ed25519_verify",
+                &[64, 1, 128, 64, 256, 32],
+                None,
+            ),
+            Err(TrapKind::MemoryOutOfBounds { .. })
+        ));
+
+        // 2b. BIP-340 Schnorr (Official Bitcoin Taproot Vector 1)
+        let bip_pub =
+            hex::decode("DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659")
+                .unwrap();
+        let bip_msg =
+            hex::decode("243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89")
+                .unwrap();
+        let bip_sig = hex::decode(
+            "6896BD60EEAE296DB48A229FF71DFE071BDE413E6D43F917DC8DCF8C78DE3341\
+             8906D11AC976ABCCB20B091292BFF4EA897EFCB639EA871CFA95F6DE339E4B0A",
+        )
+        .unwrap();
+        mem[512..544].copy_from_slice(&bip_msg);
+        mem[576..640].copy_from_slice(&bip_sig);
+        mem[640..672].copy_from_slice(&bip_pub);
+
+        assert_eq!(
+            rt.call_host_id(
+                UNKNOWN_INTRINSIC_ID,
+                "schnorr_bip340_verify",
+                &[512, 32, 576, 64, 640, 32],
+                Some(&mut mem),
+            )
+            .unwrap(),
+            Some(1)
+        );
+        // Wrong message -> 0
+        mem[512] ^= 0x01;
+        assert_eq!(
+            rt.dispatch(
+                "schnorr_bip340_verify",
+                &[512, 32, 576, 64, 640, 32],
+                Some(&mut mem),
+            )
+            .unwrap(),
+            Some(0)
+        );
+        mem[512] ^= 0x01;
+        // Invalid s == n (BIP-340 vector 13) -> 0
+        let bip_sig_s_ge_n = hex::decode(
+            "6CFF5C3BA86C69EA4B7376F31A9BCB4F74C1976089B2D9963DA2E5543E177769\
+             FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141",
+        )
+        .unwrap();
+        mem[704..768].copy_from_slice(&bip_sig_s_ge_n);
+        assert_eq!(
+            rt.dispatch(
+                "schnorr_bip340_verify",
+                &[512, 32, 704, 64, 640, 32],
+                Some(&mut mem),
+            )
+            .unwrap(),
+            Some(0)
+        );
+        // Wrong lengths -> 0
+        assert_eq!(
+            rt.dispatch(
+                "schnorr_bip340_verify",
+                &[512, 32, 576, 63, 640, 32],
+                Some(&mut mem),
+            )
+            .unwrap(),
+            Some(0)
+        );
+        // OOB pointer -> clean TrapKind::MemoryOutOfBounds
+        assert!(matches!(
+            rt.call_host_id(
+                UNKNOWN_INTRINSIC_ID,
+                "schnorr_bip340_verify",
+                &[512, 32, 65_500, 64, 640, 32],
+                Some(&mut mem),
+            ),
+            Err(TrapKind::MemoryOutOfBounds { .. })
+        ));
+
+        // 2c. NIST P-256 ECDSA (RFC 6979 Appendix A.2.5: 33B compressed & 65B uncompressed + high-S reject)
+        let p256_pub_uncomp = hex::decode(
+            "04\
+             60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6\
+             7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+        )
+        .unwrap();
+        let p256_pub_comp =
+            hex::decode("0360fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6")
+                .unwrap();
+        let p256_digest_test = sha256(b"test");
+        let p256_sig_low_s = hex::decode(
+            "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367\
+             019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083",
+        )
+        .unwrap();
+        let p256_digest_sample = sha256(b"sample");
+        let p256_sig_high_s = hex::decode(
+            "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716\
+             f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+        )
+        .unwrap();
+        mem[1024..1056].copy_from_slice(p256_digest_test.as_bytes());
+        mem[1088..1152].copy_from_slice(&p256_sig_low_s);
+        mem[1152..1185].copy_from_slice(&p256_pub_comp);
+        mem[1216..1281].copy_from_slice(&p256_pub_uncomp);
+        mem[1312..1344].copy_from_slice(p256_digest_sample.as_bytes());
+        mem[1344..1408].copy_from_slice(&p256_sig_high_s);
+
+        // 33-byte compressed pubkey -> 1
+        assert_eq!(
+            rt.call_host_id(
+                UNKNOWN_INTRINSIC_ID,
+                "p256_verify",
+                &[1024, 32, 1088, 64, 1152, 33],
+                Some(&mut mem),
+            )
+            .unwrap(),
+            Some(1)
+        );
+        // 65-byte uncompressed pubkey -> 1
+        assert_eq!(
+            rt.call_host_id(
+                UNKNOWN_INTRINSIC_ID,
+                "p256_verify",
+                &[1024, 32, 1088, 64, 1216, 65],
+                Some(&mut mem),
+            )
+            .unwrap(),
+            Some(1)
+        );
+        // High-S malleable signature -> 0 (fail-closed)
+        assert_eq!(
+            rt.dispatch(
+                "p256_verify",
+                &[1312, 32, 1344, 64, 1152, 33],
+                Some(&mut mem),
+            )
+            .unwrap(),
+            Some(0)
+        );
+        // Tampered digest -> 0
+        mem[1024] ^= 0x01;
+        assert_eq!(
+            rt.dispatch(
+                "p256_verify",
+                &[1024, 32, 1088, 64, 1152, 33],
+                Some(&mut mem),
+            )
+            .unwrap(),
+            Some(0)
+        );
+        mem[1024] ^= 0x01;
+        // Wrong digest / pub lengths -> 0
+        assert_eq!(
+            rt.dispatch(
+                "p256_verify",
+                &[1024, 31, 1088, 64, 1152, 33],
+                Some(&mut mem),
+            )
+            .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            rt.dispatch(
+                "p256_verify",
+                &[1024, 32, 1088, 64, 1216, 64],
+                Some(&mut mem),
+            )
+            .unwrap(),
+            Some(0)
+        );
+        // OOB pointer -> clean TrapKind::MemoryOutOfBounds
+        assert!(matches!(
+            rt.call_host_id(
+                UNKNOWN_INTRINSIC_ID,
+                "p256_verify",
+                &[1024, 32, 1088, 64, 65_520, 33],
+                Some(&mut mem),
+            ),
+            Err(TrapKind::MemoryOutOfBounds { .. })
+        ));
+
+        // 3. Oversized message buffer cap (> 64 KiB) traps cleanly with HostError::Crypto.
+        let mut big_mem = vec![0u8; 131_072];
+        assert!(matches!(
+            rt.dispatch(
+                "ed25519_verify",
+                &[0, (MAX_MODERN_CRYPTO_MESSAGE_LEN + 1) as u64, 0, 64, 0, 32],
+                Some(&mut big_mem),
+            ),
+            Err(HostError::Crypto { .. })
+        ));
+        assert!(matches!(
+            rt.dispatch(
+                "schnorr_bip340_verify",
+                &[0, (MAX_MODERN_CRYPTO_MESSAGE_LEN + 1) as u64, 0, 64, 0, 32],
+                Some(&mut big_mem),
+            ),
+            Err(HostError::Crypto { .. })
+        ));
+
+        // 4. Empty-message vectors (RFC 8032 TEST 1 & BIP-340 Vector 15), u32::MAX wraparound
+        //    OOB traps, deadline trap, short args slice, and runtime override toggle.
+        let ed_empty_pub =
+            hex::decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+                .unwrap();
+        let ed_empty_sig = hex::decode(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+             5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        )
+        .unwrap();
+        mem[2048..2112].copy_from_slice(&ed_empty_sig);
+        mem[2112..2144].copy_from_slice(&ed_empty_pub);
+        assert_eq!(
+            rt.dispatch(
+                "ed25519_verify",
+                &[0, 0, 2048, 64, 2112, 32],
+                Some(&mut mem)
+            )
+            .unwrap(),
+            Some(1)
+        );
+
+        let bip_v15_pub =
+            hex::decode("778CAA53B4393AC467774D09497A87224BF9FAB6F6E68B23086497324D6FD117")
+                .unwrap();
+        let bip_v15_sig = hex::decode(
+            "71535DB165ECD9FBBC046E5FFAEA61186BB6AD436732FCCC25291A55895464CF\
+             6069CE26BF03466228F19A3A62DB8A649F2D560FAC652827D1AF0574E427AB63",
+        )
+        .unwrap();
+        mem[2200..2264].copy_from_slice(&bip_v15_sig);
+        mem[2264..2296].copy_from_slice(&bip_v15_pub);
+        assert_eq!(
+            rt.dispatch(
+                "schnorr_bip340_verify",
+                &[0, 0, 2200, 64, 2264, 32],
+                Some(&mut mem),
+            )
+            .unwrap(),
+            Some(1)
+        );
+
+        // u32::MAX wraparound pointers trap cleanly across all 3 intrinsics (zero panics).
+        for name in ["ed25519_verify", "schnorr_bip340_verify", "p256_verify"] {
+            assert!(matches!(
+                rt.call_host_id(
+                    UNKNOWN_INTRINSIC_ID,
+                    name,
+                    &[u64::from(u32::MAX), 1, 128, 64, 256, 32],
+                    Some(&mut mem),
+                ),
+                Err(TrapKind::MemoryOutOfBounds { .. })
+            ));
+        }
+
+        // Deadline exceeded traps cleanly with TrapKind::DeadlineExceeded.
+        rt.backend_mut().deadline_exceeded = true;
+        assert!(matches!(
+            rt.call_host_id(
+                UNKNOWN_INTRINSIC_ID,
+                "p256_verify",
+                &[1024, 32, 1088, 64, 1152, 33],
+                Some(&mut mem),
+            ),
+            Err(TrapKind::DeadlineExceeded)
+        ));
+        rt.backend_mut().deadline_exceeded = false;
+
+        // Short args slice never panics; runtime override can force-disable cleanly.
+        assert!(matches!(
+            rt.dispatch("ed25519_verify", &[0, 1, 2], Some(&mut mem)),
+            Err(HostError::Execution { .. })
+        ));
+        rt.set_modern_crypto_v1(false);
+        assert!(!rt.is_modern_crypto_v1_active());
+        assert!(matches!(
+            rt.dispatch(
+                "p256_verify",
+                &[1024, 32, 1088, 64, 1152, 33],
+                Some(&mut mem)
+            ),
+            Err(HostError::FeatureGateInactive {
+                gate: ActivationGate::ModernCryptoV1,
+                name: "p256_verify",
+            })
+        ));
+        // Builder `with_modern_crypto_v1(true)` enables even on a default legacy backend.
+        let mut builder_rt =
+            HostRuntime::new(InMemoryHostBackend::new(alice)).with_modern_crypto_v1(true);
+        assert_eq!(
+            builder_rt
+                .dispatch(
+                    "p256_verify",
+                    &[1024, 32, 1088, 64, 1152, 33],
+                    Some(&mut mem)
+                )
+                .unwrap(),
+            Some(1)
+        );
     }
 }

@@ -9,9 +9,12 @@
 use core::ops::Range;
 
 use antelope_crypto::{
-    CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, MLDSA87_PUBLIC_KEY_LEN,
-    MLDSA87_SIGNATURE_LEN, MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN, PublicKey, Signature,
+    BIP340_PUBLIC_KEY_LEN, BIP340_SIGNATURE_LEN, CanonicalCheckMode, CryptoBackend,
+    DefaultCryptoBackend, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, MLDSA87_PUBLIC_KEY_LEN,
+    MLDSA87_SIGNATURE_LEN, MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN, P256_COMPRESSED_PUBLIC_KEY_LEN,
+    P256_DIGEST_LEN, P256_SIGNATURE_LEN, P256_UNCOMPRESSED_PUBLIC_KEY_LEN, PublicKey, Signature,
     lms_verify_bytes, mldsa_verify_bytes, recover_k1, recover_k1_uncompressed, recover_r1,
+    verify_ed25519, verify_p256_ecdsa, verify_schnorr_bip340,
 };
 use antelope_primitives::{
     Checksum256, FcDecode, FcEncode, FcReader, FcWriter, MAX_WIRE_LMS_HSS_PUBLIC_KEY_LEN,
@@ -58,6 +61,11 @@ const HASH_CHECKTIME_CHUNK: usize = 1024;
 /// Maximum message byte length accepted by `env.mldsa_verify` and `env.lms_verify` (`64 KiB`)
 /// to bound per-call hashing and verification CPU against memory-flooding DoS.
 pub const MAX_PQ_VERIFY_MESSAGE_LEN: usize = 64 * 1024;
+
+/// Maximum message byte length accepted by Modern Profile `(0, 1)` cross-chain verification
+/// intrinsics `env.ed25519_verify` and `env.schnorr_bip340_verify` (`64 KiB`) to bound
+/// per-call hashing CPU against linear-memory DoS.
+pub const MAX_MODERN_CRYPTO_MESSAGE_LEN: usize = 64 * 1024;
 
 #[inline]
 fn write_u128_le(
@@ -1170,6 +1178,98 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
         _ => return Ok(None),
     };
     Ok(Some(res))
+}
+
+/// Dispatches Modern Execution Profile `(0, 1)` cross-chain cryptographic verification intrinsics
+/// (`ed25519_verify`, `schnorr_bip340_verify`, `p256_verify`).
+///
+/// Callers MUST verify [`crate::ActivationGate::ModernCryptoV1`] is active before invoking this
+/// dispatcher (enforced by [`crate::HostRuntime`]).
+///
+/// Semantics:
+/// - Returns `Ok(Some(Some(1)))` on a valid signature.
+/// - Returns `Ok(Some(Some(0)))` on a cryptographically invalid, tampered, wrong-length,
+///   high-S (P-256), off-curve, or small-order key/signature.
+/// - Returns `Err(HostError::Pointer(_))` on out-of-bounds linear memory pointers or missing
+///   memory section, and `Err(HostError::Crypto { .. })` on oversized message buffer cap breach.
+#[inline(never)]
+pub fn try_dispatch_modern_crypto<B: HostBackend>(
+    symbol: &str,
+    args: &[u64],
+    mem: &[u8],
+    view: LinearMemoryView,
+    backend: &B,
+) -> Result<Option<Option<u64>>, HostError> {
+    if !matches!(
+        symbol,
+        "ed25519_verify" | "schnorr_bip340_verify" | "p256_verify"
+    ) {
+        return Ok(None);
+    }
+    if args.len() < 6 {
+        return Err(HostError::Execution {
+            reason: format!("{symbol} requires 6 arguments, got {}", args.len()),
+        });
+    }
+
+    let first_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+    let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+    let pub_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+
+    let ok = match symbol {
+        "ed25519_verify" => {
+            if first_r.len() > MAX_MODERN_CRYPTO_MESSAGE_LEN {
+                return Err(HostError::Crypto {
+                    reason: format!(
+                        "ed25519_verify message length {} exceeds cap {MAX_MODERN_CRYPTO_MESSAGE_LEN}",
+                        first_r.len()
+                    ),
+                });
+            }
+            backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+            if sig_r.len() != ED25519_SIGNATURE_LEN || pub_r.len() != ED25519_PUBLIC_KEY_LEN {
+                false
+            } else {
+                verify_ed25519(&mem[pub_r], &mem[first_r], &mem[sig_r]).unwrap_or(false)
+            }
+        }
+        "schnorr_bip340_verify" => {
+            if first_r.len() > MAX_MODERN_CRYPTO_MESSAGE_LEN {
+                return Err(HostError::Crypto {
+                    reason: format!(
+                        "schnorr_bip340_verify message length {} exceeds cap {MAX_MODERN_CRYPTO_MESSAGE_LEN}",
+                        first_r.len()
+                    ),
+                });
+            }
+            backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+            if sig_r.len() != BIP340_SIGNATURE_LEN || pub_r.len() != BIP340_PUBLIC_KEY_LEN {
+                false
+            } else {
+                verify_schnorr_bip340(&mem[pub_r], &mem[first_r], &mem[sig_r]).unwrap_or(false)
+            }
+        }
+        "p256_verify" => {
+            backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+            if first_r.len() != P256_DIGEST_LEN
+                || sig_r.len() != P256_SIGNATURE_LEN
+                || (pub_r.len() != P256_COMPRESSED_PUBLIC_KEY_LEN
+                    && pub_r.len() != P256_UNCOMPRESSED_PUBLIC_KEY_LEN)
+            {
+                false
+            } else {
+                verify_p256_ecdsa(&mem[pub_r], &mem[first_r], &mem[sig_r]).unwrap_or(false)
+            }
+        }
+        _ => unreachable!(),
+    };
+    Ok(Some(Some(u64::from(ok))))
 }
 
 // =============================================================================
