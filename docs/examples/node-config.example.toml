@@ -51,8 +51,10 @@ listen = "127.0.0.1:8080"
 # Optional persistent crash-safe on-disk SHiP v1 archive (`ship_history.log` + `ship_history.index`):
 # dir = "data/node-run/ship"
 finality_data_history = true
-# Maximum blocks retained (defaults to 4096 in-memory, or 0 = unlimited on disk when `dir` is set):
-# retain_blocks = 10000
+# Maximum blocks retained: numeric limit, or "unlimited" / "all" / -1 for unbounded history on disk.
+# Omitting `retain_blocks` when `dir` is set defaults to unlimited on disk (default 4096 in-memory);
+# numeric `0` remains accepted for backwards compatibility.
+# retain_blocks = "unlimited"
 
 [monitor]
 # Isolated read-only operator WebUI (`/`), live SSE stream (`/api/stream`),

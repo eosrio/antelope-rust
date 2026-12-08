@@ -8,6 +8,8 @@ on:
       - "specs/**"
       - "README.md"
       - "tools/build-docs.py"
+      - "tools/light-client-demo/**"
+      - "crates/tools/antelope-light-wasm/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -22,15 +24,49 @@ concurrency:
 
 jobs:
   build:
-    name: Build Static Docs
+    name: Build Static Docs & WASM Light Client Demo
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install wasm-bindgen-cli matching Cargo.lock (0.2.130)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WBG_VER="$(python3 -c 'import re; m=re.search(r"\[\[package\]\]\s+name\s*=\s*\"wasm-bindgen\"\s+version\s*=\s*\"([^\"]+)\"", open("Cargo.lock", encoding="utf-8").read()); print(m.group(1) if m else "0.2.130")')"
+          echo "Target wasm-bindgen-cli version: ${WBG_VER}"
+          mkdir -p "${HOME}/.cargo/bin"
+          ARCHIVE_URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WBG_VER}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl.tar.gz"
+          TMP_DIR="${RUNNER_TEMP}/wasm-bindgen-cli"
+          mkdir -p "${TMP_DIR}"
+          if curl -fsSL "${ARCHIVE_URL}" -o "${TMP_DIR}/wbg.tar.gz"; then
+            tar -xzf "${TMP_DIR}/wbg.tar.gz" -C "${TMP_DIR}"
+            install -m 0755 "${TMP_DIR}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl/wasm-bindgen" "${HOME}/.cargo/bin/wasm-bindgen"
+          else
+            echo "Prebuilt tarball unavailable; falling back to cargo install --locked..."
+            cargo install --locked wasm-bindgen-cli --version "${WBG_VER}"
+          fi
+          wasm-bindgen --version
+      - name: Build browser light-client WebAssembly bundle
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/antelope-light-demo-wasm
+        run: python3 tools/light-client-demo/build-demo-wasm.py
       - name: Generate and link-check static docs site
         run: python3 tools/build-docs.py --out _site --check
+      - name: Verify live WASM demo artifacts are present in _site
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f _site/light-client-demo/index.html
+          test -f _site/light-client-demo/wasm/antelope_light_wasm.js
+          test -f _site/light-client-demo/wasm/antelope_light_wasm_bg.wasm
+          test -f _site/light-client-demo/fixtures/telos_savanna_v8.json
+          test -f _site/light-client-demo/fixtures/pq_and_action_proofs.json
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site

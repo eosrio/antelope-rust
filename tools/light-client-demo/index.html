@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Savanna WASM Light Client | antelope-rust</title>
+  <meta name="description" content="Zero-trust in-browser WebAssembly Antelope Savanna BFT & Post-Quantum finality light client, 21-finalizer quorum matrix, tamper lab, and action proof verifier.">
+  <link rel="icon" type="image/svg+xml" href="./logo.svg">
+  <link rel="stylesheet" href="./styles.css">
+  <script>
+    (function () {
+      var saved = localStorage.getItem('antelope-docs-theme');
+      var theme = saved || (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+      document.documentElement.setAttribute('data-theme', theme);
+    })();
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="brand" href="../index.html">
+        <img class="brand-logo" src="./logo.svg" width="28" height="28" alt="" aria-hidden="true">
+        <span>antelope-rust</span>
+        <span class="brand-sep">/</span>
+        <span class="brand-sub">Savanna WASM Light Client</span>
+      </a>
+      <span class="wasm-badge" id="wasm-badge" aria-live="polite">
+        <span class="dot"></span>
+        <span id="wasm-badge-text">Loading antelope-light-wasm…</span>
+      </span>
+    </div>
+    <div class="topbar-right">
+      <a class="header-link" href="../light-client.html">&larr; Track P7 Docs</a>
+      <a class="header-link" href="https://github.com/eosrio/antelope-rust" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Color theme">
+        <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-choice="dark" aria-pressed="true">Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="alert-banner" id="wasm-error-banner" hidden role="alert">
+    <span id="wasm-error-msg"></span>
+    <span>Build locally with <code>python3 tools/light-client-demo/build-demo-wasm.py</code> and serve over HTTP.</span>
+  </div>
+
+  <!-- Live Hairline Telemetry Rail -->
+  <section class="telemetry-rail" aria-label="Active light client cryptographic state">
+    <div class="metric-cell">
+      <div class="metric-head">
+        <span>Verified Head</span>
+        <span class="pill pill-accent" id="tel-mode-pill">OFFLINE FIXTURE</span>
+      </div>
+      <div class="metric-val">
+        <span id="tel-head-num">#—</span>
+        <span class="pill pill-muted" id="tel-head-prod">—</span>
+      </div>
+      <div class="metric-sub" id="tel-head-id">block_id: —</div>
+    </div>
+
+    <div class="metric-cell">
+      <div class="metric-head">
+        <span>Last Irreversible (LIB)</span>
+        <span class="pill pill-ok" id="tel-lib-lag">Δ —</span>
+      </div>
+      <div class="metric-val">
+        <span id="tel-lib-num">#—</span>
+        <span class="pill pill-ok" id="tel-lib-adv">+0 adv</span>
+      </div>
+      <div class="metric-sub" id="tel-lib-sub">Two-chain Savanna BFT finality</div>
+    </div>
+
+    <div class="metric-cell">
+      <div class="metric-head">
+        <span>BLS12-381 QCs Verified</span>
+        <span class="mono" id="tel-last-ms">— ms</span>
+      </div>
+      <div class="metric-val">
+        <span id="tel-qc-total">0</span>
+        <span class="pill pill-ok" id="tel-qc-strong">0 strong</span>
+        <span class="pill pill-warn" id="tel-qc-weak" hidden>0 weak</span>
+      </div>
+      <div class="metric-sub" id="tel-avg-ms">Avg pairing + ECDSA verify: —</div>
+    </div>
+
+    <div class="metric-cell">
+      <div class="metric-head">
+        <span>Finalizer Quorum Policy</span>
+        <span class="mono" id="tel-timing">500 ms</span>
+      </div>
+      <div class="metric-val">
+        <span id="tel-quorum">— / —</span>
+        <span class="pill pill-muted" id="tel-gen">Gen #—</span>
+      </div>
+      <div class="metric-sub" id="tel-sched">Proposer sched v— · 0 unsafe Rust in WASM</div>
+    </div>
+  </section>
+
+  <!-- 4-View Primary Navigation -->
+  <div class="tabbar-wrap">
+    <nav class="tabbar" role="tablist" aria-label="Light client workspace views">
+      <button type="button" class="tab-btn" role="tab" id="tab-replay" aria-controls="view-replay" aria-selected="true">
+        <span class="tab-idx">1</span>
+        <span>Savanna Replay &amp; 21-Finalizer Quorum</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" id="tab-tamper" aria-controls="view-tamper" aria-selected="false">
+        <span class="tab-idx">2</span>
+        <span>Adversarial Tamper Lab</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" id="tab-pq" aria-controls="view-pq" aria-selected="false">
+        <span class="tab-idx">3</span>
+        <span>Action Proofs &amp; Post-Quantum (P1)</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" id="tab-rpc" aria-controls="view-rpc" aria-selected="false">
+        <span class="tab-idx">4</span>
+        <span>Live CORS RPC</span>
+      </button>
+    </nav>
+  </div>
+
+  <main class="main-wrap">
+    <!-- ════════════════════════════════════════════════════════════
+         VIEW 1: OFFLINE SAVANNA REPLAY & 21-FINALIZER QUORUM MATRIX
+         ════════════════════════════════════════════════════════════ -->
+    <section id="view-replay" class="view-panel" role="tabpanel" aria-labelledby="tab-replay">
+      <div class="toolbar">
+        <div class="btn-group">
+          <button type="button" class="btn btn-primary" id="btn-step" disabled>Step Block (+1)</button>
+          <button type="button" class="btn" id="btn-play" disabled>Play All</button>
+          <button type="button" class="btn" id="btn-instant" disabled>Verify All 16 Instant</button>
+          <button type="button" class="btn" id="btn-reset" disabled>Reset</button>
+          <button type="button" class="btn" id="btn-export" disabled>Export Checkpoint JSON</button>
+        </div>
+        <div class="btn-group">
+          <span class="pill pill-brand">Telos Testnet Spring v8</span>
+          <span class="pill pill-muted mono" id="replay-progress-pill">0 / 16 blocks verified</span>
+        </div>
+      </div>
+
+      <!-- Two-Chain LIB Progress Strip -->
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Two-Chain Savanna Finality Progression</h2>
+          <div class="legend-row">
+            <span class="legend-item"><i class="swatch swatch-boot"></i>v8 Snapshot Anchor</span>
+            <span class="legend-item"><i class="swatch swatch-lib"></i>Finalized (&le; LIB)</span>
+            <span class="legend-item"><i class="swatch swatch-qc"></i>Strong QC Verified</span>
+            <span class="legend-item"><i class="swatch swatch-pend"></i>Queued</span>
+          </div>
+        </div>
+        <div class="panel-body lib-track-wrap">
+          <div class="lib-track-meta">
+            <span id="lib-track-summary">Bootstrapped from real Spring v8 <code>block_state</code> at #458,493,547 (LIB #458,493,545). Step or play blocks to verify real 21-finalizer BLS12-381 QCs in browser WASM.</span>
+            <span class="mono" id="lib-track-range">LIB: #458,493,545 &rarr; target #458,493,561</span>
+          </div>
+          <div class="block-strip" id="block-strip" aria-label="Savanna block progression timeline"></div>
+        </div>
+      </div>
+
+      <!-- Quorum Matrix + Per-Block Latency & Cryptographic Inspector -->
+      <div class="split-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">21-Finalizer BLS12-381 Quorum Matrix</h2>
+            <span class="mono panel-sub" id="quorum-block-label">Bootstrap policy · Gen #—</span>
+          </div>
+          <div class="panel-body">
+            <div class="quorum-bar-wrap">
+              <div class="quorum-bar-labels">
+                <span id="quorum-tally-text">Awaiting first verified QC (threshold 15 / 21)</span>
+                <span class="mono" id="quorum-ratio-text">0 / 21</span>
+              </div>
+              <div class="quorum-bar" aria-label="Quorum vote ratio">
+                <div class="quorum-fill-strong" id="quorum-fill-strong" style="width:0%"></div>
+                <div class="quorum-fill-weak" id="quorum-fill-weak" style="left:0%;width:0%"></div>
+                <div class="quorum-threshold-mark" id="quorum-threshold-mark" style="left:71.4%" title="Quorum threshold (15/21)"></div>
+              </div>
+            </div>
+            <div class="finalizer-grid" id="finalizer-grid"></div>
+            <div class="fin-detail-box" id="fin-detail-box">
+              Click any finalizer tile above to inspect its active <code>PUB_BLS_...</code> key and voting weight.
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">In-Browser BLS12-381 + ECDSA Verification Latency</h2>
+            <span class="mono panel-sub">performance.now() · real WASM</span>
+          </div>
+          <div class="panel-body">
+            <div class="chart-stage" id="latency-chart-stage">
+              <span class="panel-sub">Step or play blocks to measure per-block WASM pairing latency.</span>
+            </div>
+            <div class="chart-stats">
+              <div class="stat-mini">
+                <div class="stat-mini-label">Mean / Block</div>
+                <div class="stat-mini-val" id="lat-mean">—</div>
+              </div>
+              <div class="stat-mini">
+                <div class="stat-mini-label">Min / Max</div>
+                <div class="stat-mini-val" id="lat-minmax">—</div>
+              </div>
+              <div class="stat-mini">
+                <div class="stat-mini-label">Total Replay</div>
+                <div class="stat-mini-val" id="lat-total">—</div>
+              </div>
+            </div>
+            <div class="kv-list" id="block-inspector-kv">
+              <div class="kv-k">Inspected Block</div>
+              <div class="kv-v" id="insp-block">Snapshot #458,493,547 (bootstrap)</div>
+              <div class="kv-k">Block ID</div>
+              <div class="kv-v" id="insp-id">—</div>
+              <div class="kv-k">Strong Digest</div>
+              <div class="kv-v" id="insp-strong">—</div>
+              <div class="kv-k">Finality Mroot Claim</div>
+              <div class="kv-v" id="insp-mroot">—</div>
+              <div class="kv-k">QC Certification</div>
+              <div class="kv-v" id="insp-qc">—</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Verified Block Ledger -->
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Verified Block Ledger</h2>
+          <span class="panel-sub">Click any row to inspect its 21-finalizer bitset &amp; cryptographic digests</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Block #</th>
+                <th>Producer</th>
+                <th>QC Type</th>
+                <th>Signers</th>
+                <th>QC Target</th>
+                <th>LIB Transition</th>
+                <th>WASM Verify</th>
+                <th>Block ID</th>
+              </tr>
+            </thead>
+            <tbody id="block-ledger-body">
+              <tr>
+                <td colspan="8" class="panel-sub" style="text-align:center;padding:20px;">
+                  Click <strong>Step Block (+1)</strong> or <strong>Play All</strong> to verify real Telos Testnet Savanna blocks in WASM.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ════════════════════════════════════════════════════════════
+         VIEW 2: ADVERSARIAL TAMPER LAB
+         ════════════════════════════════════════════════════════════ -->
+    <section id="view-tamper" class="view-panel" role="tabpanel" aria-labelledby="tab-tamper" hidden>
+      <div class="toolbar">
+        <div>
+          <strong>Live In-WASM Cryptographic Tamper Lab</strong>
+          <span class="panel-sub" style="margin-left:8px;">Mutates real Telos Testnet blocks, BLS12-381 QCs, ECDSA signatures, and action proofs directly in browser WASM.</span>
+        </div>
+        <div class="btn-group">
+          <button type="button" class="btn btn-danger" id="btn-run-all-attacks" disabled>Run All 6 Attacks Live</button>
+          <button type="button" class="btn" id="btn-clear-attacks">Reset Results</button>
+        </div>
+      </div>
+
+      <div class="integrity-strip" id="tamper-integrity-strip">
+        <div>
+          <strong style="color:var(--ok);">Atomic State Integrity Proof</strong>
+          <span class="mono" id="tamper-integrity-text" style="margin-left:10px;font-size:12px;">
+            Client head=#458,493,547 · LIB=#458,493,545 · verified=0 · 0 state mutations on rejected attacks
+          </span>
+        </div>
+        <span class="pill pill-ok" id="tamper-integrity-badge">STATE UNCORRUPTED</span>
+      </div>
+
+      <div class="attack-grid">
+        <article class="attack-card" id="attack-card-bls">
+          <div class="attack-head">
+            <h3 class="attack-title">1. Flip 1 Bit in BLS12-381 QC</h3>
+            <span class="pill pill-muted" id="attack-status-bls">IDLE</span>
+          </div>
+          <p class="attack-desc">XORs 1 bit inside the real 192-byte BLS12-381 G2 aggregated quorum signature on Telos block <code>#458,493,548</code> and submits it to <code>applyHeaderAndExtensionsBytes</code>.</p>
+          <div class="btn-group">
+            <button type="button" class="btn btn-danger btn-sm" data-attack="bls">Launch Attack</button>
+          </div>
+          <div class="diag-box" id="attack-diag-bls">Ready — will mutate byte offset in QuorumCertificateExtension G2 signature.</div>
+        </article>
+
+        <article class="attack-card" id="attack-card-swap">
+          <div class="attack-head">
+            <h3 class="attack-title">2. Swap QC From Another Block</h3>
+            <span class="pill pill-muted" id="attack-status-swap">IDLE</span>
+          </div>
+          <p class="attack-desc">Pairs real header <code>#458,493,548</code> with the genuinely valid BLS12-381 QC extension taken from real block <code>#458,493,549</code> (cross-block replay attack).</p>
+          <div class="btn-group">
+            <button type="button" class="btn btn-danger btn-sm" data-attack="swap">Launch Attack</button>
+          </div>
+          <div class="diag-box" id="attack-diag-swap">Ready — tests Savanna QC claim-to-extension block binding.</div>
+        </article>
+
+        <article class="attack-card" id="attack-card-ecdsa">
+          <div class="attack-head">
+            <h3 class="attack-title">3. Forge Producer ECDSA Sig</h3>
+            <span class="pill pill-muted" id="attack-status-ecdsa">IDLE</span>
+          </div>
+          <p class="attack-desc">Flips 1 bit inside the secp256k1 <code>SIG_K1</code> producer signature of block <code>#458,493,548</code> (while leaving the valid BLS12-381 QC intact).</p>
+          <div class="btn-group">
+            <button type="button" class="btn btn-danger btn-sm" data-attack="ecdsa">Launch Attack</button>
+          </div>
+          <div class="diag-box" id="attack-diag-ecdsa">Ready — tests secp256k1 recovery &amp; scheduled proposer authority check.</div>
+        </article>
+
+        <article class="attack-card" id="attack-card-timing">
+          <div class="attack-head">
+            <h3 class="attack-title">4. Wrong Timing Spec (200ms vs 500ms)</h3>
+            <span class="pill pill-muted" id="attack-status-timing">IDLE</span>
+          </div>
+          <p class="attack-desc">Bootstraps a client configured for Alcor <code>200ms</code> (30 blocks/round) and feeds it a genuine Telos <code>500ms</code> (12 blocks/round) block.</p>
+          <div class="btn-group">
+            <button type="button" class="btn btn-danger btn-sm" data-attack="timing">Launch Attack</button>
+          </div>
+          <div class="diag-box" id="attack-diag-timing">Ready — proves proposer-round schedule mismatch fails closed.</div>
+        </article>
+
+        <article class="attack-card" id="attack-card-receipt">
+          <div class="attack-head">
+            <h3 class="attack-title">5. Tamper Action Receipt Digest</h3>
+            <span class="pill pill-muted" id="attack-status-receipt">IDLE</span>
+          </div>
+          <p class="attack-desc">Flips 1 bit in the proven <code>receipt_digest</code> of the two-step <code>SavannaActionProof</code> and invokes <code>verifySavannaActionProofStandaloneJson</code>.</p>
+          <div class="btn-group">
+            <button type="button" class="btn btn-danger btn-sm" data-attack="receipt">Launch Attack</button>
+          </div>
+          <div class="diag-box" id="attack-diag-receipt">Ready — proves Savanna bit_floor Merkle root mismatch fails closed.</div>
+        </article>
+
+        <article class="attack-card" id="attack-card-v7">
+          <div class="attack-head">
+            <h3 class="attack-title">6. Reject Legacy Spring v7 Snapshot</h3>
+            <span class="pill pill-muted" id="attack-status-v7">IDLE</span>
+          </div>
+          <p class="attack-desc">Frames a snapshot prefix with valid Spring magic (<code>0x30510550</code>) but legacy schema version <code>v7</code> and feeds it to <code>extractSnapshotV8BlockStateSection</code>.</p>
+          <div class="btn-group">
+            <button type="button" class="btn btn-danger btn-sm" data-attack="v7">Launch Attack</button>
+          </div>
+          <div class="diag-box" id="attack-diag-v7">Ready — proves pre-Savanna snapshots are rejected before parsing.</div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ════════════════════════════════════════════════════════════
+         VIEW 3: ACTION INCLUSION & TRACK P1 POST-QUANTUM (ML-DSA-87 + LMS)
+         ════════════════════════════════════════════════════════════ -->
+    <section id="view-pq" class="view-panel" role="tabpanel" aria-labelledby="tab-pq" hidden>
+      <!-- Two-Step Savanna Action Inclusion Proof -->
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Two-Step Zero-Trust <code>SavannaActionProof</code> Verifier</h2>
+          <span class="pill pill-accent mono" id="ap-block-pill">Block #458,493,600 · 5 receipts</span>
+        </div>
+        <div class="panel-body">
+          <div class="proof-pipeline" id="proof-pipeline">
+            <div class="pipe-step" data-step="0">
+              <div class="pipe-num">Step 1 · Receipt</div>
+              <div class="pipe-label">Action Receipt Digest</div>
+              <div class="pipe-val" id="pipe-receipt">—</div>
+            </div>
+            <div class="pipe-step" data-step="1">
+              <div class="pipe-num">Step 2 · Inclusion</div>
+              <div class="pipe-label">Savanna bit_floor Tree</div>
+              <div class="pipe-val" id="pipe-merkle">—</div>
+            </div>
+            <div class="pipe-step" data-step="2">
+              <div class="pipe-num">Step 3 · Block Root</div>
+              <div class="pipe-label">action_mroot</div>
+              <div class="pipe-val" id="pipe-amroot">—</div>
+            </div>
+            <div class="pipe-step" data-step="3">
+              <div class="pipe-num">Step 4 · Leaf Anchor</div>
+              <div class="pipe-label">FinalityLeafNode + Frontier</div>
+              <div class="pipe-val" id="pipe-leaf">—</div>
+            </div>
+            <div class="pipe-step" data-step="4">
+              <div class="pipe-num">Step 5 · BLS Cert</div>
+              <div class="pipe-label">Certified finality_mroot</div>
+              <div class="pipe-val" id="pipe-fmroot">—</div>
+            </div>
+          </div>
+
+          <div class="panel-sub" style="margin-bottom:8px;">
+            Select any of the 5 actions below — WASM generates its live <code>SavannaMerkleProof</code> via <code>generateActionInclusionProofJson</code> and verifies the complete two-step proof chain:
+          </div>
+          <div class="action-list" id="ap-action-list"></div>
+
+          <div class="btn-group" style="margin-bottom:12px;">
+            <button type="button" class="btn btn-primary" id="btn-ap-verify" disabled>Verify Full Two-Step Proof (WASM)</button>
+            <button type="button" class="btn btn-danger btn-sm" id="btn-ap-tamper-rcpt" disabled>Tamper Receipt Digest (1 bit)</button>
+            <button type="button" class="btn btn-danger btn-sm" id="btn-ap-tamper-leaf" disabled>Tamper FinalityLeaf action_mroot</button>
+            <button type="button" class="btn btn-danger btn-sm" id="btn-ap-tamper-tree" disabled>Tamper pre_validation_tree</button>
+          </div>
+
+          <div class="diag-box" id="ap-diag-box">Select an action and click Verify to run two-step verification in WASM.</div>
+
+          <details class="code-details">
+            <summary>Inspect raw SavannaActionProof &amp; SavannaActionProofContext JSON</summary>
+            <pre id="ap-raw-json">Loading…</pre>
+          </details>
+        </div>
+      </div>
+
+      <!-- Track P1 Post-Quantum Finality Cards -->
+      <div class="pq-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Track P1 · FIPS 204 <code>ML-DSA-87</code> Quorum</h2>
+            <span class="pill pill-pq" id="mldsa-status-pill">READY</span>
+          </div>
+          <div class="panel-body">
+            <div class="pq-spec-row">
+              <span class="pill pill-pq">NIST Level 5 (Dilithium5)</span>
+              <span class="pill pill-muted mono">3 / 4 finalizers</span>
+              <span class="pill pill-muted mono">2,592 B pubkey</span>
+              <span class="pill pill-muted mono">4,627 B sig</span>
+            </div>
+            <p class="attack-desc" style="margin-bottom:12px;">
+              Verifies a real FIPS 204 <code>ML-DSA-87</code> post-quantum Savanna QC (<code>verifyPqQcJson</code>) and replays a 4-block stateful PQ Savanna chain (<code>PqSavannaLightClient</code>) advancing LIB from <code>#10 &rarr; #11</code> inside browser WASM.
+            </p>
+            <div class="btn-group" style="margin-bottom:12px;">
+              <button type="button" class="btn btn-pq" id="btn-mldsa-verify" disabled>Verify ML-DSA-87 QC</button>
+              <button type="button" class="btn btn-danger btn-sm" id="btn-mldsa-tamper" disabled>Flip 1 Bit in Sig #0</button>
+              <button type="button" class="btn btn-sm" id="btn-mldsa-replay" disabled>Replay 4-Block Chain (LIB 10&rarr;11)</button>
+            </div>
+            <div class="diag-box" id="mldsa-diag-box">Click Verify to execute FIPS 204 ML-DSA-87 verification in browser WASM.</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Track P1 · RFC 8554 <code>LMS</code> (SHA-256) Quorum</h2>
+            <span class="pill pill-pq" id="lms-status-pill">READY</span>
+          </div>
+          <div class="panel-body">
+            <div class="pq-spec-row">
+              <span class="pill pill-pq">Pure SHA-256 Hash-Based</span>
+              <span class="pill pill-muted mono">2 / 3 finalizers</span>
+              <span class="pill pill-muted mono">H5_W4 (RFC 8554)</span>
+              <span class="pill pill-muted mono" id="lms-sizes-pill">zero lattice assumptions</span>
+            </div>
+            <p class="attack-desc" style="margin-bottom:12px;">
+              Verifies a CNSA 2.0 stateful hash-based <code>LMS</code> Quorum Certificate inside browser WASM relying solely on SHA-256 Merkle/LMOTS proofs (zero elliptic curves, zero lattice assumptions).
+            </p>
+            <div class="btn-group" style="margin-bottom:12px;">
+              <button type="button" class="btn btn-pq" id="btn-lms-verify" disabled>Verify LMS QC</button>
+              <button type="button" class="btn btn-danger btn-sm" id="btn-lms-tamper-sig" disabled>Flip 1 Bit in LMS Sig #0</button>
+              <button type="button" class="btn btn-danger btn-sm" id="btn-lms-tamper-digest" disabled>Tamper Target Digest</button>
+            </div>
+            <div class="diag-box" id="lms-diag-box">Click Verify to execute RFC 8554 SHA-256 LMS verification in browser WASM.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ════════════════════════════════════════════════════════════
+         VIEW 4: LIVE CORS RPC MODE
+         ════════════════════════════════════════════════════════════ -->
+    <section id="view-rpc" class="view-panel" role="tabpanel" aria-labelledby="tab-rpc" hidden>
+      <div class="toolbar">
+        <div class="btn-group">
+          <div class="mode-switch" role="group" aria-label="Live RPC target backend">
+            <button type="button" id="rpc-mode-antelope" aria-pressed="true">antelope-node (Auto-Bootstrap &amp; Proofs)</button>
+            <button type="button" id="rpc-mode-nodeos" aria-pressed="false">Stock Spring nodeos (Snapshot / JSON)</button>
+          </div>
+        </div>
+        <div class="btn-group">
+          <span class="pill pill-muted mono" id="rpc-conn-pill">DISCONNECTED</span>
+          <span class="pill pill-muted mono" id="rpc-transport-pill">header route: auto</span>
+        </div>
+      </div>
+
+      <div class="split-grid">
+        <!-- Left: Connection, Bootstrap, and Action Proof Controls -->
+        <div style="display:flex;flex-direction:column;gap:16px;">
+          <div class="panel">
+            <div class="panel-head">
+              <h2 class="panel-title">RPC Connection &amp; Zero-Trust Bootstrap</h2>
+              <span class="panel-sub">All verification runs locally inside browser WASM</span>
+            </div>
+            <div class="panel-body">
+              <div class="field-grid">
+                <div class="field full">
+                  <label for="rpc-url">CORS-Enabled Node RPC Base URL</label>
+                  <input type="url" class="input" id="rpc-url" value="http://127.0.0.1:8888" placeholder="http://127.0.0.1:8888">
+                </div>
+                <div class="field" id="rpc-behind-field">
+                  <label for="rpc-behind">Blocks Behind Head (<code>blocks_behind_head</code>)</label>
+                  <input type="number" class="input" id="rpc-behind" value="12" min="0" max="500">
+                </div>
+                <div class="field">
+                  <label for="rpc-timing">Chain Timing Spec</label>
+                  <select class="select" id="rpc-timing">
+                    <option value="auto">Auto (from light bootstrap / 500ms)</option>
+                    <option value="500ms">500ms · 12 blocks/round (Vaulta / Telos / Jungle4)</option>
+                    <option value="200ms">200ms · 30 blocks/round (Alcor)</option>
+                  </select>
+                </div>
+              </div>
+
+              <!-- Stock nodeos manual bootstrap inputs -->
+              <div id="nodeos-bootstrap-box" hidden style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:12px;">
+                <div class="field">
+                  <label for="rpc-snapshot-file">Option A — Upload Spring v8 Snapshot Prefix (<code>.bin</code>, reads first 2 MiB only)</label>
+                  <input type="file" class="input" id="rpc-snapshot-file" accept=".bin,.snapshot">
+                </div>
+                <div class="field">
+                  <label for="rpc-bootstrap-json">Option B — Paste Portable Bootstrap JSON (from View 1 Export or <code>get_light_bootstrap</code>)</label>
+                  <textarea class="textarea" id="rpc-bootstrap-json" placeholder='{"header": ...} or {"bootstrap": ...}'></textarea>
+                </div>
+              </div>
+
+              <div class="btn-group" style="margin-top:14px;">
+                <button type="button" class="btn btn-primary" id="btn-rpc-connect" disabled>Connect &amp; Bootstrap</button>
+                <button type="button" class="btn" id="btn-rpc-sync" disabled>Sync To Head</button>
+                <button type="button" class="btn" id="btn-rpc-follow" disabled>Start Live Follow</button>
+                <button type="button" class="btn" id="btn-rpc-disconnect" disabled>Disconnect</button>
+              </div>
+
+              <div class="cors-note">
+                <strong>Zero-Trust Header Transport:</strong> Fetches <code>POST /v1/chain/get_block_header</code> with <code>{"include_extensions": true}</code> (no transaction bodies) and falls back automatically to <code>POST /v1/chain/get_raw_block</code> on older Spring nodes. Browser requests require CORS headers (e.g. <code>Access-Control-Allow-Origin: *</code>) on your target node or local reverse proxy.
+              </div>
+            </div>
+          </div>
+
+          <!-- On-Demand Action Proof over Live RPC -->
+          <div class="panel" id="rpc-action-proof-panel">
+            <div class="panel-head">
+              <h2 class="panel-title">On-Demand Finalized Action Proof (<code>/v1/chain/get_action_proof</code>)</h2>
+              <span class="pill pill-accent mono">antelope-node</span>
+            </div>
+            <div class="panel-body">
+              <div class="field-grid">
+                <div class="field">
+                  <label for="rpc-ap-block">Block # or ID</label>
+                  <input type="text" class="input" id="rpc-ap-block" placeholder="e.g. latest finalized block #">
+                </div>
+                <div class="field">
+                  <label for="rpc-ap-index">Action Index (default 0)</label>
+                  <input type="number" class="input" id="rpc-ap-index" value="0" min="0">
+                </div>
+                <div class="field full">
+                  <label for="rpc-ap-digest">Or Action Receipt Digest (64-char hex, overrides index)</label>
+                  <input type="text" class="input" id="rpc-ap-digest" placeholder="Leave blank to query by action_index">
+                </div>
+              </div>
+              <div class="btn-group" style="margin-top:12px;justify-content:space-between;">
+                <label class="checkbox-row">
+                  <input type="checkbox" id="rpc-ap-require-lib" checked>
+                  <span>Require finalized (<code>block_num &le; LIB</code>)</span>
+                </label>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-rpc-fetch-proof" disabled>Fetch &amp; Verify in WASM</button>
+              </div>
+              <div class="diag-box" id="rpc-ap-diag" style="margin-top:12px;">
+                Connect to an <code>antelope-node</code> instance and sync past a block to verify its action receipts directly against your local BLS-certified <code>finality_mroot_claim</code> cache.
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Live RPC State & Telemetry Log -->
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Live WASM Verifier Stream &amp; Session State</h2>
+            <button type="button" class="btn btn-sm" id="btn-rpc-clear-log">Clear Log</button>
+          </div>
+          <div class="panel-body">
+            <div class="chart-stats" style="margin-top:0;margin-bottom:14px;">
+              <div class="stat-mini">
+                <div class="stat-mini-label">RPC Verified Head</div>
+                <div class="stat-mini-val" id="rpc-stat-head">—</div>
+              </div>
+              <div class="stat-mini">
+                <div class="stat-mini-label">RPC Verified LIB</div>
+                <div class="stat-mini-val" id="rpc-stat-lib">—</div>
+              </div>
+              <div class="stat-mini">
+                <div class="stat-mini-label">Certified Mroots</div>
+                <div class="stat-mini-val" id="rpc-stat-mroots">0</div>
+              </div>
+            </div>
+            <div class="rpc-log" id="rpc-log" aria-live="polite">
+              <div class="log-line">
+                <span class="log-ts">[ready]</span>
+                <span class="log-info">Idle. Enter a CORS-enabled antelope-node or Spring nodeos endpoint (default http://127.0.0.1:8888) and click Connect &amp; Bootstrap.</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Checkpoint Export & Live Resume Modal -->
+  <div class="modal-backdrop" id="export-modal" hidden role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
+    <div class="modal-card">
+      <div class="panel-head">
+        <h2 class="panel-title" id="export-modal-title">Portable Savanna Bootstrap Checkpoint (<code>exportBootstrapJson</code>)</h2>
+        <button type="button" class="btn btn-sm" id="btn-export-close">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="panel-sub" id="export-meta">Compact JSON checkpoint containing verified head header, active/pending finalizer policies, and Savanna finality core.</div>
+        <pre class="modal-pre" id="export-json-pre"></pre>
+        <div class="btn-group">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-export-copy">Copy JSON</button>
+          <button type="button" class="btn btn-sm" id="btn-export-download">Download .json</button>
+          <button type="button" class="btn btn-sm" id="btn-export-resume">Prove Live Resume in Fresh WASM Client</button>
+        </div>
+        <div class="diag-box" id="export-resume-diag" hidden></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
