@@ -11,17 +11,47 @@ See [`PLAN.md`](../PLAN.md) for the full design rationale, verification strategy
 | **Phase 2** | Validating Node & WASM VM | Core Complete · Corpus Open | `197/197` intrinsics, `174/174` vs. `eos-vm`, `5,000` live blocks replayed (`0` errors) |
 | **Phase 3** | Compiled Tiers & DST | Stage 1 Complete | Wasmtime `Winch` + OOP `Cranelift` (`10.9x`), `MDBX`, `10,000/10,000` Savanna DST runs |
 | **Phase 4** | Full Node, SHiP & Monitor | Live on Testnets | Live Alcor 200 ms & Telos shadowing (`550` blocks, `99` RPC checks, `0` diffs) |
-| **Phase 5** | Block Production & Finalizer | Live 30/30 on Alcor | `30/30` consecutive rounds (`0` fork switches, `0.6–2.1 ms` build), 4-node Savanna E2E |
+| **Phase 5** | Block Production & Finalizer | Live 30/30 on Alcor | `30/30` consecutive rounds (`6,980+` produced blocks, `0` fork switches, `0.6–2.1 ms` build), live zero-missed-blocks hot-swap via `antelope-node drain`, 4-node Savanna E2E |
 
 ## Current Verification Snapshot
 
-- **Live 200 ms Alcor Testnet:** Continuously syncing, finalizing, and producing **30/30 rounds** (`145,000+` applied blocks, `0.61 ms` avg local block production, **`0.67 ms` (`666 µs`) Track P2 remote block apply `p50`**, `4.66 MiB` live OOP Cranelift `.aclr` `eosio` contract) alongside Spring `v1.2.2`, plus **36/36** live VM differential checks matching Spring bit-for-bit (`action_mroot`, tables, single-byte `ram_usage`, runtime traps, and invalid-WASM rejections) and proven `0.5s` dirty-kill / torn-file crash recovery with zero snapshot repair.
-- **Workspace Test Suite:** `636` passing tests across `100` suites in the `20`-crate workspace (`0` failures), including Track P4 MVCC watermark scanning, `RollingSha256CommitmentHook`, `ADEP` v1 `[deep_api]` server/client, native `[wormdb]` `WormWire v1` push sink, and `MdbxBackend` E2E suites, Track P2 DB fast-path, off-thread `PreRecoveryPool`, BLS12-381 G2 subset proof, Spring RPC error parity, and `ForkDbStore` crash-recovery suites, CNSA 2.0 PQC crypto/transport/finality/authority suites, `23` `antelope-playground` E2E tests, and `33`-case triple-tier local VM lockstep (`Wasmi == Winch == Cranelift`).
+- **Live 200 ms Alcor Testnet:** Continuously syncing, finalizing, and producing **30/30 consecutive rounds** (`6,980+` locally produced blocks, `87,300+` strong QCs, `0.61 ms` avg local block production, **`0.67 ms` (`666 µs`) Track P2 remote block apply `p50`**, `4.66 MiB` live OOP Cranelift `.aclr` `eosio` contract) alongside Spring `v1.2.2`, plus **36/36** live VM differential checks matching Spring bit-for-bit (`action_mroot`, tables, single-byte `ram_usage`, runtime traps, and invalid-WASM rejections), verified `0.5s` dirty-kill / torn-file crash recovery, and live zero-missed-blocks binary hot-swap via `antelope-node drain`.
+- **Workspace Test Suite:** `650+` passing tests across `100+` suites in the `20`-crate workspace (`0` failures), including Track P4 MVCC watermark scanning, `RollingSha256CommitmentHook`, `ADEP` v1 `[deep_api]` server/client, pipelined native `[wormdb]` `WormWire v1` push sink, graceful producer drain & finalizer pause E2E, Track P2 DB fast-path, off-thread `PreRecoveryPool`, BLS12-381 G2 subset proof, Spring RPC error parity, `ForkDbStore` crash-recovery suites, CNSA 2.0 PQC crypto/transport/finality/authority suites, `23` `antelope-playground` E2E tests, and `33`-case triple-tier local VM lockstep (`Wasmi == Winch == Cranelift`).
 - **CI Gates (7/7):** `fmt`, `clippy -D warnings`, `test --workspace`, `wasm32-softfloat`, `SoftFloat C Oracle & Berkeley TestFloat`, `cargo-deny` (`0` advisory ignores, `eos-vm`/`wasmer`/`openssl-sys` banned), and `privacy-scan`.
 
 ---
 
-## Phase 0 · Oracle & Viability Spikes
+## Strategic Feature Tracks
+
+In accordance with [`PLAN.md`](../PLAN.md) **Non-Goal #2**, no consensus rules diverge on existing Antelope chains before Phase 2–5 Spring equivalence gates close. Non-fork operational features ship immediately; chain-level protocol extensions remain cleanly gated behind `ChainSpec::extensions`, versioned `ProtocolFeature` digests, and Modern Execution Profile `(0, 1)`.
+
+| Track | Strategic Track | Status | Scope & Key Deliverables | Reference |
+| --- | --- | --- | --- | --- |
+| **Track P1** | **Post-Quantum Crypto-Agility (CNSA 2.0)** | **Shipped** *(on `pq-devnet`)* | Stage 0 zero-fork pure-Rust `rustls` hybrid `X25519MLKEM768` TLS 1.3 + `ML-DSA-87` signed artifact manifests (`antelope-node snapshot sign\|verify`) + `keygen --type mldsa\|lms`; Stage 1 `PUB_MLDSA_`/`PUB_LMS_` primitives, `PQ_SIGNATURES` hybrid `K1 + ML-DSA-87` & 2-of-3 WTMsig authorities, and gated `mldsa_verify`/`lms_verify` host intrinsics; Stage 2 `PQ_SAVANNA_FINALITY` (`SB-04` `safety.dat` v2 monotonic LMS leaf tracking, `PqQc` `SB-01`/`SB-02` verification, BLS→ML-DSA-87 & BLS→LMS dual-policy hot-swap + 21-finalizer DST on isolated `specs/pq-devnet.toml`). | [PQC CNSA 2.0 Migration Architecture](./research/pqc-cnsa2-migration.md) |
+| **Track P2** | **Performance & Spring Parity** | **Shipped** | Batched/deduped `MDBX` LIB commits (`-94%` flush), `engine = "tiered"` + `SoftwareBoundsGuard`, zero-alloc stack-key `ChainState` + `ApplyHostBackend` (`45.8 µs` `db-ins` parity / `41.4 µs` `db-iget` `20%` faster vs. Spring OC), off-thread `PreRecoveryPool` (**`38,411–38,542 tx/s`**), BLS12-381 G2 subset proof (**`17.7 µs`**, **`69.7×`** speedup, live Alcor remote `p50` **`1.89 → 0.67 ms`** & `header_qc` **`976 → 284 µs`**), canonical Spring `exceptions.hpp` RPC error codes (`3000000`–`3200006`), and self-healing dirty-kill / torn-file crash recovery (`ForkDbStore::open_or_recover`). | [Head-to-Head vs. Spring v1.2.2](./research/spring-vs-rust-performance.md) · [Compiled Tiers Benchmark](./research/phase3-compiled-tiers-bench.md) |
+| **Track P3** | **AI-Native Smart Contract Playground** | **Shipped** | Zero-CDT `#![no_std]` Rust SDK + `//@abi` ABI 1.2 synthesizer + `.wat` / C++ CDT / raw WASM compiler, deterministic Savanna sandbox with instant time-travel snapshots, ABI-decoded before→after state diffs, lazy live RPC state forking, in-process invariant fuzzer with counterexample shrinking, 15-tool stdio MCP server, and embedded Human Mission-Control WebUI (`serve`, `mcp`, `compile`, `demo`). | [AI Contract Playground Guide](./playground.md) · [WASM VM & Conformance](./vm-and-conformance.md) |
+| **Track P4** | **WormDB Deep API & `DeltaSink` Pipeline** | **Shipped** | Zero-contention single-RO-txn MVCC watermark bulk scanning (`scan_prefix_at_watermark` / `scan_contract_kv_at_watermark` on `MdbxBackend`/`RedbBackend`/`MemBackend` via `Arc<B>`), composable Layer-2 `DeltaFilter` / `FanoutDeltaSink` / `RollingSha256CommitmentHook`, rollback-aware Layer-4 `DeepBlockEvent` hooks with zero hot-path overhead when disabled, generic `ADEP` v1 binary TCP server + async `DeepApiClient` SDK (`[deep_api]` with gapless LIB → `lib + 1` handoff, credit backpressure, and optional `rs_abieos` ABI decoding), pipelined native non-blocking `WormWire v1` (`"WW"`) push sink (`[wormdb]` in `kv`/`exec`/`kv_and_exec` modes), live browser showcase console, and 13 Prometheus `/metrics` series. | [Deep API & WormDB Guide](./deep-api.md) · [Architecture](./architecture.md) |
+| **Track P4.5** | **Zero-Missed-Blocks Graceful Drain & Finalizer Pause** | **Shipped & Live** | Schedule-aware `/v1/producer/{drain,drain_status,pause_finalizer,resume_finalizer}` HTTP endpoints and `antelope-node drain` CLI enabling clean round-end draining, quiet-window detection, live BLS finalizer vote suppression with FSI QC fast-forward, and zero-missed-blocks rolling upgrades. | [Block Production & Finalizer Guide](./block-production.md) |
+| **Track P5** | **Native `[ha_mesh]` Producer/Finalizer Failover & Threshold BLS (DVT)** | **Next (Active)** | **Phase 1:** Protocol-native authenticated private mesh (`[ha_mesh]`) connecting same-account nodes (`2` producers + `1` lightweight stateless `antelope-node witness`, or `3` producers) with monotonic epoch-fenced quorum leases (zero split-brain under partitions), synchronous `safety.dat` (`FSI`) replication before every BLS vote, automatic sub-second failover, and zero-downtime `antelope-node ha handoff`. **Phase 2:** Horcrux-style Threshold BLS12-381 (`t-of-n`, e.g. `2-of-3` shares) over `[ha_mesh]` exposing one standard on-chain `PUB_BLS_...` key where each share enforces local `safety.dat` monotonicity—making single-node equivocation cryptographically impossible. | [Block Production & Finalizer Guide](./block-production.md) |
+| **Track P6** | **NEAR MPC / Chain Signatures** | **Pending** | Separate MIT-licensed `antelope-mpc` companion network reusing `near/mpc`'s `threshold-signatures` inside Intel TDX + `dstack` enclaves with Phase 1's `antelope-finality` light client, plus Modern Profile `(0, 1)` verification intrinsics (`ed25519_verify`, `schnorr_bip340_verify`, `p256_verify`) for cross-chain signing. | [NEAR MPC Integration Study](./research/near-mpc-integration.md) |
+| **Track P7** | **In-Browser WASM Light Client** | **Pending** | Compiling `antelope-primitives`, `antelope-crypto`, and `antelope-finality` to `wasm32-unknown-unknown` + TypeScript/NPM package so browser wallets, explorers, and dApps trustlessly verify Savanna QCs (BLS12-381 today and PQ QCs under Track P1) and `action_mroot` inclusion proofs locally with zero trusted RPC assumptions. | [Savanna Light Client Report](./research/phase1-light-client.md) |
+
+---
+
+## Pending Mainnet-Readiness & Verification Gates
+
+Before staged `< 7/21` mainnet rollout, remaining verification, bare-metal hardening, and audit gates are grouped into four workstreams:
+
+1. **Cross-Chain Equivalence & Replay Corpus:** Live `nodeos` snapshot-to-snapshot ($S_1 \to \text{replay} \to S_2'$ vs. `nodeos` $S_2$) and live SHiP stream byte comparison across Vaulta, Telos, and Alcor (paired with `eosrio/fleet-router` dual-client shadow hooks in [`UPSTREAM-BACKLOG.md`](./UPSTREAM-BACKLOG.md)); project-hosted `--finality-data-history` multi-million-block historical replay corpus & triple-tier lockstep (`wasmi == Winch == Cranelift`) gate; multi-week continuous tip & finalizer-policy-rotation soak across 2+ public chains.
+2. **Bare-Metal Linux & Network Hardening:** Bare-metal Linux `x86_64` & `aarch64` Winch/Cranelift + mainnet-scale MDBX profiling (`200 ms` / `500 ms`); sustained HTTP/P2P/SHiP load and abuse stress testing; upstream Spring watch-queue networking items (duplicate-peer deduplication, BP peer gossip isolation, separate P2P transaction queue, paginated `get_accounts_by_authorizers`).
+3. **High-Availability Signing & Rollout:** Track P5 `[ha_mesh]` quorum failover + Threshold BLS12-381 (`2-of-3`) / KMS `BlockSigner` integration, followed by staged `< 7/21` mainnet producer rollout.
+4. **Security & Governance Sign-Off:** Human review of the 3 narrowly scoped Phase 3 `unsafe` boundaries (`oop_compiler.rs`, `scoped_host.rs`, `mdbx_backend.rs`), formal trait-freeze sign-off, and external independent security & cryptography audit.
+
+---
+
+## Detailed Phase Checklists
+
+### Phase 0 · Oracle & Viability Spikes
 
 - [x] Mainnet bytecode census across 6 public chains (`8,807` contracts, `258.5M` instructions; [census report](./research/phase0-mainnet-bytecode-census.md))
 - [x] Wasmtime Winch viability probe (`1,200/1,200` epoch interrupts across Linux, Windows & macOS `aarch64`; [probe report](./research/spike-02-winch-probe.md))
@@ -30,7 +60,7 @@ See [`PLAN.md`](../PLAN.md) for the full design rationale, verification strategy
 - [ ] Formal human Phase 0.5 trait-freeze sign-off and Linux `aarch64` bare-metal Winch run
 - [ ] Project-hosted replay corpus archive with `--finality-data-history`
 
-## Phase 1 · Finality Light Client
+### Phase 1 · Finality Light Client
 
 - [x] Spring-exact `fc::raw` codecs, ECDSA K1/R1/WebAuthn/Ed25519 + BLS12-381 `_NUL_` cryptography
 - [x] $O(N)$ `FinalityCore`, dual-policy QC verifier (`SB-01`/`SB-02`/`SB-05`), and crash-safe `FileSafetyStore` (`SB-04`)
@@ -38,7 +68,7 @@ See [`PLAN.md`](../PLAN.md) for the full design rationale, verification strategy
 - [x] Pure-Rust `rustls` fork-aware P2P `light-client` (`4,900` live blocks / `4,841` real BLS12-381 QCs across Vaulta, Telos & Telos Testnet, `0` errors; [light-client report](./research/phase1-light-client.md))
 - [ ] Multi-week continuous tip soak across 2+ public chains covering live finalizer policy rotations
 
-## Phase 2 · Validating Node & Deterministic VM
+### Phase 2 · Validating Node & Deterministic VM
 
 - [x] 25-table `ChainState` (`MemBackend`, `RedbBackend`, `MdbxBackend`) with flat 3-level nested RAII undo, bounded WAL spillover, exact Spring RAM billing, and `diffs = 0` live snapshot load/export
 - [x] Clean-room `(0,0)` WebAssembly 1.0 MVP validator (`0` `eos-vm` code, `174/174` vs. out-of-process `eos-vm` over `ANCR` v1), collision-free rewriter, and pooled `wasmi 2.0.5` (`24–70x` VM-entry speedup; [perf report](./research/phase2-stage2-perf-report.md))
@@ -47,7 +77,7 @@ See [`PLAN.md`](../PLAN.md) for the full design rationale, verification strategy
 - [ ] Live `nodeos` snapshot-to-snapshot ($S_1 \to \text{replay} \to S_2'$ vs. `nodeos` $S_2$) and live SHiP stream byte comparison across Vaulta, Telos, and Alcor
 - [ ] Multi-million-block historical corpus replay gate
 
-## Phase 3 · Compiled Tiers, MDBX & Savanna DST
+### Phase 3 · Compiled Tiers, MDBX & Savanna DST
 
 - [x] Wasmtime `51.0` Winch baseline (Approach B in-module `antelope-softfloat`, pooled `Store`, per-thread epoch interruption, `wasmi` `memory.grow(-1)` fallback)
 - [x] Out-of-process Cranelift optimizing compiler (`antelope-cranelift-compiler`, `.aclr` cache, automatic Winch fallback; `10.9x` FP / `6.5x` memory speedup over `wasmi`; [bench report](./research/phase3-compiled-tiers-bench.md))
@@ -57,41 +87,26 @@ See [`PLAN.md`](../PLAN.md) for the full design rationale, verification strategy
 - [ ] Multi-million-block lockstep corpus replay and bare-metal Linux 200 ms / 500 ms mainnet-scale MDBX profiling
 - [ ] Human security review of the 3 narrowly scoped Phase 3 `unsafe` boundaries (`oop_compiler.rs`, `scoped_host.rs`, `mdbx_backend.rs`)
 
-## Phase 4 · Full Node, SHiP v1 & Operator Monitor
+### Phase 4 · Full Node, SHiP v1 & Operator Monitor
 
 - [x] Crash-safe indexed `BlockLog` + `ForkDbStore` with instant persistent resume and strict TOML `--config`
 - [x] Rate-limited `SB-06`-capped Antelope binary P2P server + full-duplex sync-to-live handshake
-- [x] Off-thread `rs_abieos` HTTP/1.1 Chain & Producer API (28 endpoints) and pure-Rust RFC 6455 SHiP v1 WebSocket server (`finality_data_history`)
-- [x] Embedded read-only Monitor WebUI (`/` + SSE + `/api/snapshot` + 28 Prometheus `/metrics` series)
+- [x] Off-thread `rs_abieos` HTTP/1.1 Chain & Producer API (32 endpoints including graceful drain & finalizer pause) and pure-Rust RFC 6455 SHiP v1 WebSocket server (`finality_data_history`)
+- [x] Embedded read-only Monitor WebUI (`/` + SSE + `/api/snapshot` + 41 Prometheus `/metrics` series)
 - [x] Live verification on `telos-testnet` (`shadow`: `550` consecutive Savanna blocks, `99` RPC cross-checks vs. Spring `v1.4.1`, `0` divergences; [shadow report](./research/phase4-shadow-report.md)) and continuous live Alcor Testnet (`200 ms`) operation
-- [ ] Multi-month continuous tip shadowing beside `nodeos` across multiple public chains with daily snapshot & SHiP byte comparison
 - [x] Full Spring-compatible RPC error-code fidelity (`3000000`–`3200006` `fc::exception` parity) and empirical dirty-kill / torn-write crash recovery (`ForkDbStore::open_or_recover` + `BlockLog` + atomic CoW `MDBX`)
+- [ ] Multi-month continuous tip shadowing beside `nodeos` across multiple public chains with daily snapshot & SHiP byte comparison
 - [ ] HTTP/P2P sustained load & abuse testing
 
-## Phase 5 · Production & Staged Rollout
+### Phase 5 · Production & Staged Rollout
 
 - [x] Trait-based `BlockSigner`, redacted `LocalKeyStore` (`WIF`, `PVT_K1_`, `PVT_R1_`, `PVT_BLS_`, WTMsig multi-sig), and pure-Rust CSPRNG `antelope-node keygen`
 - [x] Dual-policy `AggregatingQc`, `SavannaChainController::produce_block` with zero-spike deferred LIB commits, and Spring-exact `produce_time_offset_us` / `last_block_time_offset_us` (`5 ms` scheduler tick)
-- [x] Multi-branch `SavannaForkTree` (`SB-05`), `FinalizerVoterPool<FileSafetyStore>` with live-only voting guard (`SB-04`), source-excluding `GossipHub`, and opt-in `/v1/producer/*` control APIs
-- [x] 4-node live loopback TCP P2P Savanna testnet E2E ([production report](./research/phase5-production-report.md)) and live Alcor Testnet (`200 ms`) block production achieving **30/30 consecutive rounds** alongside Spring `v1.2.2` with `0` fork switches
-- [ ] Live mixed Rust/Spring Savanna finalizer voting & QC aggregation soak on public testnet
+- [x] Multi-branch `SavannaForkTree` (`SB-05`), `FinalizerVoterPool<FileSafetyStore>` with live-only voting guard (`SB-04`), source-excluding `GossipHub`, opt-in `/v1/producer/*` control APIs, and zero-missed-blocks `antelope-node drain` graceful upgrade
+- [x] 4-node live loopback TCP P2P Savanna testnet E2E ([production report](./research/phase5-production-report.md)) and live mixed Rust/Spring Alcor Testnet (`200 ms`) block production & Savanna BLS finalizer voting achieving **30/30 consecutive rounds** (`6,980+` blocks produced, `0` fork switches)
+- [ ] Multi-week mixed Rust/Spring Savanna finalizer voting & policy-rotation soak across 2+ public testnets
 - [ ] External independent security & cryptography audit
-- [ ] KMS / MPC `BlockSigner` integration and staged `< 7/21` mainnet rollout
-
----
-
-## Post-Equivalence Priority Tracks
-
-In accordance with [`PLAN.md`](../PLAN.md) **Non-Goal #2**, no consensus rules diverge on existing Antelope chains before Phase 2–5 Spring equivalence gates close. Once production equivalence is verified (and immediately for zero-fork operational hardening such as Stage 1 post-quantum TLS and artifact signing), roadmap execution advances across six prioritized strategic tracks gated cleanly behind `ChainSpec::extensions`, versioned `ProtocolFeature` digests, and Modern Execution Profile `(0, 1)`:
-
-| Priority | Strategic Track | Scope & Key Deliverables | Reference |
-| --- | --- | --- | --- |
-| **Track P1** | **Post-Quantum Crypto-Agility (CNSA 2.0)** · *Implemented on `pq-devnet`* | Shipped Stage 0 zero-fork pure-Rust `rustls` hybrid `X25519MLKEM768` TLS 1.3 + `ML-DSA-87` signed artifact manifests (`antelope-node snapshot sign\|verify`) + `keygen --type mldsa\|lms`; Stage 1 `PUB_MLDSA_`/`PUB_LMS_` primitives, `PQ_SIGNATURES` hybrid `K1 + ML-DSA-87` & 2-of-3 WTMsig authorities, and gated `mldsa_verify`/`lms_verify` host intrinsics; Stage 2 `PQ_SAVANNA_FINALITY` (`SB-04` `safety.dat` v2 monotonic LMS leaf tracking, `PqQc` `SB-01`/`SB-02` verification, BLS→ML-DSA-87 & BLS→LMS dual-policy hot-swap + 21-finalizer DST on isolated `specs/pq-devnet.toml`). | [PQC CNSA 2.0 Migration Architecture](./research/pqc-cnsa2-migration.md) |
-| **Track P2** | **Performance & Spring Parity** · *Shipped (`38.5k tx/s`, `0.67 ms` Live Alcor)* | Shipped batched/deduped `MDBX` LIB commits (`-94%` flush), `engine = "tiered"` + `SoftwareBoundsGuard`, zero-alloc stack-key `ChainState` + `ApplyHostBackend` (`45.8 µs` `db-ins` parity / `41.4 µs` `db-iget` `20%` faster vs. Spring OC), off-thread `PreRecoveryPool` (**`38,411–38,542 tx/s`**), BLS12-381 G2 subset proof (**`17.7 µs`**, **`69.7×`** speedup, live Alcor remote `p50` **`1.89 → 0.67 ms`** & `header_qc` **`976 → 284 µs`**), canonical Spring `exceptions.hpp` RPC error codes (`3000000`–`3200006`), and self-healing dirty-kill / torn-file crash recovery (`ForkDbStore::open_or_recover`). | [Head-to-Head vs. Spring v1.2.2](./research/spring-vs-rust-performance.md) · [Compiled Tiers Benchmark](./research/phase3-compiled-tiers-bench.md) |
-| **Track P3** | **AI-Native Smart Contract Playground** · *Shipped (`antelope-playground`)* | Shipped zero-CDT `#![no_std]` Rust SDK + `//@abi` ABI 1.2 synthesizer + `.wat` / C++ CDT / raw WASM compiler, deterministic Savanna sandbox with instant time-travel snapshots, ABI-decoded before→after state diffs, lazy live RPC state forking, in-process invariant fuzzer with counterexample shrinking, 15-tool stdio MCP server, and embedded Human Mission-Control WebUI (`serve`, `mcp`, `compile`, `demo`). | [AI Contract Playground Guide](./playground.md) · [WASM VM & Conformance](./vm-and-conformance.md) |
-| **Track P4** | **WormDB Deep API & `DeltaSink` Pipeline** · *Shipped (`[deep_api]` + `[wormdb]`)* | Shipped zero-contention single-RO-txn MVCC watermark bulk scanning (`scan_prefix_at_watermark` / `scan_contract_kv_at_watermark` on `MdbxBackend`/`RedbBackend`/`MemBackend` via `Arc<B>`), composable Layer-2 `DeltaFilter` / `FanoutDeltaSink` / `RollingSha256CommitmentHook`, rollback-aware Layer-4 `DeepBlockEvent` hooks with zero hot-path overhead when disabled, generic `ADEP` v1 binary TCP server + async `DeepApiClient` SDK (`[deep_api]` with gapless LIB → `lib + 1` handoff, credit backpressure, and optional `rs_abieos` ABI decoding), native non-blocking `WormWire v1` (`"WW"`) push sink (`[wormdb]` in `kv`/`exec`/`kv_and_exec` modes), and 13 Prometheus `/metrics` series. | [Deep API & WormDB Guide](./deep-api.md) · [Architecture](./architecture.md) |
-| **Track P5** | **NEAR MPC / Chain Signatures** | Separate MIT-licensed `antelope-mpc` companion network reusing `near/mpc`'s `threshold-signatures` inside Intel TDX + `dstack` enclaves with Phase 1's `antelope-finality` light client, plus Modern Profile `(0, 1)` verification intrinsics (`ed25519_verify`, `schnorr_bip340_verify`, `p256_verify`) and per-BP DVT threshold signing. | [NEAR MPC Integration Study](./research/near-mpc-integration.md) |
-| **Track P6** | **In-Browser WASM Light Client** | Compiling `antelope-primitives`, `antelope-crypto`, and `antelope-finality` to `wasm32-unknown-unknown` so browser wallets, explorers, and dApps trustlessly verify Savanna QCs (BLS12-381 today and PQ QCs under Track P1) and `action_mroot` inclusion proofs locally with zero trusted RPC assumptions. | [Savanna Light Client Report](./research/phase1-light-client.md) |
+- [ ] Track P5 `[ha_mesh]` DVT / KMS `BlockSigner` integration and staged `< 7/21` mainnet rollout
 
 ---
 
