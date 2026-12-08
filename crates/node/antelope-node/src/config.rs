@@ -179,7 +179,7 @@ pub struct P2pConfigSection {
     /// while blocks and Savanna votes continue flowing at full priority (default: `false`).
     pub suppress_tx_gossip: Option<bool>,
     /// Peer IPv4/IPv6 addresses or CIDR ranges isolated from outbound `packed_transaction` gossip
-    /// (e.g. `["10.0.0.0/8", "203.0.113.10"]`).
+    /// (e.g. `["198.51.100.0/24", "203.0.113.10"]`).
     pub tx_isolated_peers: Vec<String>,
 }
 
@@ -1150,7 +1150,7 @@ fn resolve_wormdb_config(
 }
 
 /// Parses a `[p2p].tx_isolated_peers` entry (bare IPv4/IPv6 address or CIDR prefix such as
-/// `"10.0.0.0/8"`, `"203.0.113.10"`, or `"2001:db8::/32"`) into a normalized [`IpCidr`].
+/// `"198.51.100.0/24"`, `"203.0.113.10"`, or `"2001:db8::/32"`) into a normalized [`IpCidr`].
 pub fn parse_p2p_tx_isolated_peer(raw: &str) -> Result<IpCidr> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

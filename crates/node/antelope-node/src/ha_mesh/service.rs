@@ -1400,19 +1400,21 @@ mod tests {
     use antelope_finality::{BlockRef, SafetyStore};
     use antelope_primitives::{BlockSlot, Checksum256};
 
-    async fn free_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+    fn reserve_tcp_port() -> (tokio::net::TcpSocket, u16) {
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = sock.local_addr().unwrap().port();
+        (sock, port)
     }
 
     #[tokio::test]
     async fn live_three_node_tcp_mesh_failover_sync_fsi_and_coordinated_handoff() {
         let tmp = tempfile::tempdir().unwrap();
-        let ports = [free_port().await, free_port().await, free_port().await];
+        let (r0, p0) = reserve_tcp_port();
+        let (r1, p1) = reserve_tcp_port();
+        let (r2, p2) = reserve_tcp_port();
+        let ports = [p0, p1, p2];
+        let mut reservations = [Some(r0), Some(r1), Some(r2)];
         let ids = ["prod-1", "prod-2", "witness-1"];
         let roles = [
             HaNodeRole::Producer,
@@ -1472,6 +1474,7 @@ mod tests {
                 tmp.path().join(format!("{id}_safety.dat")),
             )
             .unwrap();
+            drop(reservations[i].take());
             let (h, _rx) = HaMeshService::start(cfg, sf).await.unwrap();
             handles.push(h);
         }
@@ -1622,8 +1625,8 @@ mod tests {
     #[tokio::test]
     async fn simultaneous_duplicate_connection_dedup_preserves_surviving_link_without_flapping() {
         let tmp = tempfile::tempdir().unwrap();
-        let port_a = free_port().await;
-        let port_b = free_port().await;
+        let (reserve_a, port_a) = reserve_tcp_port();
+        let (reserve_b, port_b) = reserve_tcp_port();
 
         let sk_a = MeshIdentitySecret::generate().unwrap();
         let sk_b = MeshIdentitySecret::generate().unwrap();
@@ -1676,6 +1679,7 @@ mod tests {
             FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("p1_a_s.dat")).unwrap();
         let sf_b =
             FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("p1_b_s.dat")).unwrap();
+        drop(reserve_b);
         let (hb, _rxb) = HaMeshService::start(
             make_two_node_cfg(
                 "beta",
@@ -1691,6 +1695,7 @@ mod tests {
         )
         .await
         .unwrap();
+        drop(reserve_a);
         let (ha, _rxa) = HaMeshService::start(
             make_two_node_cfg(
                 "alpha",
@@ -1763,12 +1768,13 @@ mod tests {
         // primary-dials). When a racing primary connection (`alpha` -> `beta`) completes, `beta`
         // must deterministically promote primary, close the old fallback socket, ignore the old
         // fallback socket's Disconnected event, and auto-reconnect via fallback once primary drops.
-        let port_a2 = free_port().await;
-        let port_b2 = free_port().await;
+        let (reserve_a2, port_a2) = reserve_tcp_port();
+        let (reserve_b2, port_b2) = reserve_tcp_port();
         let sf_a2 =
             FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("p2_a_s.dat")).unwrap();
         let sf_b2 =
             FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("p2_b_s.dat")).unwrap();
+        drop(reserve_a2);
         let (ha2, _rxa2) = HaMeshService::start(
             make_two_node_cfg(
                 "alpha",
@@ -1784,6 +1790,7 @@ mod tests {
         )
         .await
         .unwrap();
+        drop(reserve_b2);
         let (hb2, _rxb2) = HaMeshService::start(
             make_two_node_cfg(
                 "beta",
@@ -1875,8 +1882,8 @@ mod tests {
     #[tokio::test]
     async fn simultaneous_bidirectional_startup_dial_converges_without_flapping() {
         let tmp = tempfile::tempdir().unwrap();
-        let port_a = free_port().await;
-        let port_b = free_port().await;
+        let (reserve_a, port_a) = reserve_tcp_port();
+        let (reserve_b, port_b) = reserve_tcp_port();
 
         let sk_a = MeshIdentitySecret::generate().unwrap();
         let sk_b = MeshIdentitySecret::generate().unwrap();
@@ -1941,14 +1948,18 @@ mod tests {
         };
 
         // Start `beta` first and wait until its fallback grace expires so both `beta` (fallback)
-        // and `alpha` (primary) dial concurrently as soon as `alpha` starts.
+        // and `alpha` (primary) dial concurrently as soon as `alpha` starts. Keep `reserve_a`
+        // bound (non-listening) during the sleep so parallel tests cannot steal `port_a` while
+        // `beta`'s early fallback dials still receive immediate `ECONNREFUSED`.
         let sf_b =
             FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("b_s.dat")).unwrap();
+        drop(reserve_b);
         let (hb, _rxb) = HaMeshService::start(cfg_b, sf_b).await.unwrap();
         tokio::time::sleep(FALLBACK_INITIAL_GRACE + Duration::from_millis(50)).await;
 
         let sf_a =
             FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("a_s.dat")).unwrap();
+        drop(reserve_a);
         let (ha, _rxa) = HaMeshService::start(cfg_a, sf_a).await.unwrap();
 
         let mut converged = false;
