@@ -635,6 +635,10 @@ pub struct RunNodeArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub start_paused: Option<bool>,
 
+    /// Allow block production even when head is stale or trailing peers (default: false).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub enable_stale_production: Option<bool>,
+
     /// Maximum pending transactions retained in the mempool.
     #[arg(long, value_name = "N")]
     pub max_mempool_trxs: Option<usize>,
@@ -698,6 +702,7 @@ impl RunNodeArgs {
             allow_non_durable_safety_store: self.allow_non_durable_safety_store,
             enable_producer_api: self.enable_producer_api,
             start_paused: self.start_paused,
+            enable_stale_production: self.enable_stale_production,
             max_mempool_trxs: self.max_mempool_trxs,
             cpu_effort_percent: self.cpu_effort_percent,
             produce_time_offset_us: self.produce_time_offset_us,
@@ -738,6 +743,7 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("safety_file", &self.safety_file)
             .field("enable_producer_api", &self.enable_producer_api)
             .field("start_paused", &self.start_paused)
+            .field("enable_stale_production", &self.enable_stale_production)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("cpu_effort_percent", &self.cpu_effort_percent)
             .field("produce_time_offset_us", &self.produce_time_offset_us)
@@ -1285,6 +1291,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         allow_non_durable_safety_store: opts.allow_non_durable_safety_store,
         enable_producer_api: opts.enable_producer_api,
         start_paused: opts.start_paused,
+        enable_stale_production: opts.enable_stale_production,
         enable_production_loop: true,
         vote_only_when_live: true,
         max_mempool_trxs: opts.max_mempool_trxs,

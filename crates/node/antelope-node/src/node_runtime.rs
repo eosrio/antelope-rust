@@ -3302,6 +3302,9 @@ struct WriterContext<B: FinalizedBackend> {
     finalized_since_durable_sync: u32,
     last_telemetry_schedule_version: Option<u32>,
     vote_only_when_live: bool,
+    enable_stale_production: bool,
+    synced_to_live: bool,
+    last_stale_prod_warn: Option<Instant>,
     replaying_startup_fork_db: bool,
     local_votes_emitted_total: u64,
     latest_header_state: Arc<RwLock<SavannaBlockHeaderState>>,
@@ -3557,6 +3560,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             finalized_since_durable_sync: 0,
             last_telemetry_schedule_version: None,
             vote_only_when_live: producer_cfg.vote_only_when_live,
+            enable_stale_production: producer_cfg.enable_stale_production,
+            synced_to_live: producer_cfg.enable_stale_production,
+            last_stale_prod_warn: None,
             replaying_startup_fork_db: false,
             local_votes_emitted_total: 0,
             latest_header_state: Arc::clone(&latest_header_state),
@@ -4190,6 +4196,22 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         );
     }
 
+    // 5b. Latch `synced_to_live` as soon as we accept a fresh canonical block while caught up
+    //     with connected peers, so a freshly synced producer survives multi-BP missing rounds.
+    if !ctx.synced_to_live
+        && !ctx.replaying_startup_fork_db
+        && ctx
+            .timing
+            .slot_to_timestamp_us(header_state.timestamp())
+            .is_ok_and(|slot_us| {
+                current_unix_us().saturating_sub(slot_us) <= STARTUP_LIVE_HEAD_MAX_AGE_US
+            })
+        && ctx.telemetry.max_connected_peer_head()
+            <= block_num.saturating_add(STALE_PRODUCTION_MAX_PEER_LAG_BLOCKS)
+    {
+        ctx.synced_to_live = true;
+    }
+
     // 6. Active Savanna finalizer voting (`SB-04` persist-before-vote + local QC aggregation).
     //    During startup `fork_db.dat` replay or historical catch-up sync (> 15 s behind wall clock
     //    in live mode), fast-forward FSI via `maybe_update_fsi_from_block_qc` without casting
@@ -4769,6 +4791,198 @@ fn apply_block_in_writer<B: FinalizedBackend>(
     }
 }
 
+/// Maximum blocks a producer may trail any connected P2P peer before suppressing local
+/// wall-clock block production (prevents forking onto a stale head during catch-up or load lag).
+const STALE_PRODUCTION_MAX_PEER_LAG_BLOCKS: u32 = 2;
+
+/// Maximum head age (µs) required before cold-start production enables on a live chain (`15 s`,
+/// matching `vote_only_when_live`).
+const STARTUP_LIVE_HEAD_MAX_AGE_US: i64 = 15_000_000;
+
+/// Hard maximum head age (µs) even after a node previously reached live sync (`30 s`, tolerating
+/// up to 4–5 consecutive offline BPs while blocking stale-fork production if stalled/partitioned).
+const STALE_PRODUCTION_HARD_MAX_HEAD_AGE_US: i64 = 30_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaleProductionBlockReason {
+    ReplayingForkDb,
+    BehindPeers {
+        head_block_num: u32,
+        max_peer_head: u32,
+    },
+    AwaitingInitialLiveSync {
+        head_age_ms: i64,
+    },
+    HeadTooOld {
+        head_age_ms: i64,
+    },
+}
+
+fn evaluate_stale_production_gate(
+    enable_stale_production: bool,
+    replaying_startup_fork_db: bool,
+    synced_to_live: &mut bool,
+    head_block_num: u32,
+    head_slot_us: i64,
+    now_us: i64,
+    max_connected_peer_head: u32,
+) -> Option<StaleProductionBlockReason> {
+    if enable_stale_production {
+        *synced_to_live = true;
+        return None;
+    }
+    if replaying_startup_fork_db {
+        return Some(StaleProductionBlockReason::ReplayingForkDb);
+    }
+    if max_connected_peer_head > head_block_num.saturating_add(STALE_PRODUCTION_MAX_PEER_LAG_BLOCKS)
+    {
+        return Some(StaleProductionBlockReason::BehindPeers {
+            head_block_num,
+            max_peer_head: max_connected_peer_head,
+        });
+    }
+    let head_age_us = now_us.saturating_sub(head_slot_us);
+    if !*synced_to_live {
+        if head_age_us > STARTUP_LIVE_HEAD_MAX_AGE_US {
+            return Some(StaleProductionBlockReason::AwaitingInitialLiveSync {
+                head_age_ms: head_age_us / 1_000,
+            });
+        }
+        *synced_to_live = true;
+    } else if head_age_us > STALE_PRODUCTION_HARD_MAX_HEAD_AGE_US {
+        return Some(StaleProductionBlockReason::HeadTooOld {
+            head_age_ms: head_age_us / 1_000,
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod stale_production_gate_tests {
+    use super::{
+        STALE_PRODUCTION_HARD_MAX_HEAD_AGE_US, STARTUP_LIVE_HEAD_MAX_AGE_US,
+        StaleProductionBlockReason, evaluate_stale_production_gate,
+    };
+
+    #[test]
+    fn blocks_production_on_40_min_stale_head_and_when_trailing_peers() {
+        let now_us = 1_800_000_000_000_000i64;
+        let stale_40m = now_us - 40 * 60 * 1_000_000;
+        let mut synced = false;
+
+        // Cold-start 40m behind with peer far ahead -> BehindPeers.
+        assert_eq!(
+            evaluate_stale_production_gate(
+                false,
+                false,
+                &mut synced,
+                1_000,
+                stale_40m,
+                now_us,
+                13_000
+            ),
+            Some(StaleProductionBlockReason::BehindPeers {
+                head_block_num: 1_000,
+                max_peer_head: 13_000,
+            })
+        );
+        assert!(!synced);
+
+        // Cold-start 40m behind with no peers -> AwaitingInitialLiveSync.
+        assert_eq!(
+            evaluate_stale_production_gate(false, false, &mut synced, 1_000, stale_40m, now_us, 0),
+            Some(StaleProductionBlockReason::AwaitingInitialLiveSync {
+                head_age_ms: 40 * 60 * 1_000,
+            })
+        );
+        assert!(!synced);
+    }
+
+    #[test]
+    fn latches_live_sync_tolerates_offline_bps_and_blocks_load_lag() {
+        let now_us = 1_800_000_000_000_000i64;
+        let mut synced = false;
+
+        // Caught up within 1s and within 2-block gossip tolerance -> latches synced & allows production.
+        assert_eq!(
+            evaluate_stale_production_gate(
+                false,
+                false,
+                &mut synced,
+                5_000,
+                now_us - 1_000_000,
+                now_us,
+                5_002,
+            ),
+            None
+        );
+        assert!(synced);
+
+        // 4 consecutive offline BPs (24s gap, no peer ahead) -> allowed once synced_to_live.
+        assert_eq!(
+            evaluate_stale_production_gate(
+                false,
+                false,
+                &mut synced,
+                5_000,
+                now_us - 24_000_000,
+                now_us,
+                5_000,
+            ),
+            None
+        );
+
+        // Fell 3 blocks behind peer under load -> immediately suppressed!
+        assert_eq!(
+            evaluate_stale_production_gate(
+                false,
+                false,
+                &mut synced,
+                5_000,
+                now_us - 1_000_000,
+                now_us,
+                5_003,
+            ),
+            Some(StaleProductionBlockReason::BehindPeers {
+                head_block_num: 5_000,
+                max_peer_head: 5_003,
+            })
+        );
+
+        // Partitioned/stalled beyond 30s hard cap -> HeadTooOld.
+        assert_eq!(
+            evaluate_stale_production_gate(
+                false,
+                false,
+                &mut synced,
+                5_000,
+                now_us - (STALE_PRODUCTION_HARD_MAX_HEAD_AGE_US + 1_000_000),
+                now_us,
+                5_000,
+            ),
+            Some(StaleProductionBlockReason::HeadTooOld {
+                head_age_ms: 31_000
+            })
+        );
+
+        // Explicit enable_stale_production=true overrides all stale/lag checks.
+        let mut dev_synced = false;
+        assert_eq!(
+            evaluate_stale_production_gate(
+                true,
+                false,
+                &mut dev_synced,
+                10,
+                now_us - (STARTUP_LIVE_HEAD_MAX_AGE_US * 100),
+                now_us,
+                99_999,
+            ),
+            None
+        );
+        assert!(dev_synced);
+    }
+}
+
 fn produce_block_in_writer<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     explicit_slot: Option<BlockSlot>,
@@ -4806,15 +5020,43 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         return Ok(None);
     }
 
-    // Honor `max_irreversible_block_age` safeguard in wall-clock production mode.
-    if explicit_slot.is_none() && ctx.runtime_options.max_irreversible_block_age >= 0 {
-        let lib_ts_us = ctx
-            .timing
-            .slot_to_timestamp_us(ctx.ctrl.header_state().core().last_final_block_timestamp())
-            .unwrap_or(0);
-        let age_sec = (current_unix_us().saturating_sub(lib_ts_us)) / 1_000_000;
-        if age_sec > i64::from(ctx.runtime_options.max_irreversible_block_age) {
+    // Honor `max_irreversible_block_age` and stale-head sync gate in wall-clock production mode.
+    if explicit_slot.is_none() {
+        let now_us = current_unix_us();
+        let head_slot_us = ctx.timing.slot_to_timestamp_us(head.slot).unwrap_or(0);
+        let max_peer_head = ctx.telemetry.max_connected_peer_head();
+        if let Some(reason) = evaluate_stale_production_gate(
+            ctx.enable_stale_production,
+            ctx.replaying_startup_fork_db,
+            &mut ctx.synced_to_live,
+            head.block_num,
+            head_slot_us,
+            now_us,
+            max_peer_head,
+        ) {
+            let should_log = ctx
+                .last_stale_prod_warn
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            if should_log {
+                ctx.last_stale_prod_warn = Some(Instant::now());
+                tracing::warn!(
+                    "PROD   suppressed stale-head production for {scheduled} at head #{}: {reason:?} (set [producer].enable_stale_production = true to override)",
+                    head.block_num
+                );
+            }
+            maybe_finish_armed_drain_on_idle(ctx, None);
             return Ok(None);
+        }
+        if ctx.runtime_options.max_irreversible_block_age >= 0 {
+            let lib_ts_us = ctx
+                .timing
+                .slot_to_timestamp_us(ctx.ctrl.header_state().core().last_final_block_timestamp())
+                .unwrap_or(0);
+            let age_sec = (now_us.saturating_sub(lib_ts_us)) / 1_000_000;
+            if age_sec > i64::from(ctx.runtime_options.max_irreversible_block_age) {
+                maybe_finish_armed_drain_on_idle(ctx, None);
+                return Ok(None);
+            }
         }
     }
 

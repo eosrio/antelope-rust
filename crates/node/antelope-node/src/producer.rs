@@ -75,6 +75,10 @@ pub struct ProducerNodeConfig {
     pub enable_producer_api: bool,
     /// Start block production paused (can be resumed via `/v1/producer/resume` or handle).
     pub start_paused: bool,
+    /// Allow block production even when the local chain head is stale or trailing peers
+    /// (matching Spring `--enable-stale-production`). Default `false` so live producers never
+    /// fork onto a stale head while catching up or lagging behind P2P peers.
+    pub enable_stale_production: bool,
     /// Spawn the automatic wall-clock slot production loop when `producer_names` is non-empty.
     /// Set to `false` in deterministic tests that step slots explicitly via
     /// [`crate::node_runtime::NodeRuntimeHandle::produce_block_for_slot`].
@@ -110,6 +114,7 @@ impl fmt::Debug for ProducerNodeConfig {
             )
             .field("enable_producer_api", &self.enable_producer_api)
             .field("start_paused", &self.start_paused)
+            .field("enable_stale_production", &self.enable_stale_production)
             .field("enable_production_loop", &self.enable_production_loop)
             .field("vote_only_when_live", &self.vote_only_when_live)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
@@ -130,6 +135,7 @@ impl Default for ProducerNodeConfig {
             allow_non_durable_safety_store: false,
             enable_producer_api: false,
             start_paused: false,
+            enable_stale_production: false,
             enable_production_loop: true,
             vote_only_when_live: false,
             max_mempool_trxs: DEFAULT_MAX_MEMPOOL_TRXS,
