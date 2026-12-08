@@ -22,4 +22,5 @@ pub mod replay;
 pub mod rpc;
 pub mod shadow;
 pub mod ship_server;
+pub mod ship_store;
 pub mod wormwire;

@@ -29,6 +29,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::ship_store::{ShipDiskStore, ShipStoreError, ShipStoreStats};
+
 /// Default maximum accepted incoming client WebSocket frame/message size (`4 MiB`).
 pub const DEFAULT_SHIP_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
@@ -1514,9 +1516,18 @@ struct ShipArchiveInner {
     /// Preserves block IDs for recently observed blocks (including bootstrap head/prev)
     /// so `prev_block` and `have_positions` reconciliation work seamlessly.
     block_ids: BTreeMap<u32, Checksum256>,
+    /// Optional persistent on-disk SHiP archive backing historical lookups across restarts.
+    disk: Option<ShipDiskStore>,
 }
 
-/// Bounded in-memory SHiP block ring + real-time tip broadcast feed.
+#[derive(Debug, Clone, Copy)]
+struct ShipBlockEvent {
+    block_num: u32,
+    is_rewind: bool,
+}
+
+/// Bounded in-memory SHiP block ring (with optional persistent [`ShipDiskStore`] backing)
+/// + real-time tip broadcast feed.
 ///
 /// Thread-safe and lock-minimal so `SavannaChainController` (writer) and arbitrary
 /// concurrent WebSocket subscriber tasks never block one another.
@@ -1524,10 +1535,21 @@ struct ShipArchiveInner {
 pub struct ShipArchive {
     inner: Arc<RwLock<ShipArchiveInner>>,
     block_tx: broadcast::Sender<u32>,
+    event_tx: broadcast::Sender<ShipBlockEvent>,
+}
+
+const fn merge_half_open_ranges(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
+    match (a, b) {
+        ((0, 0), other) | (other, (0, 0)) => other,
+        ((a_begin, a_end), (b_begin, b_end)) => (
+            if a_begin < b_begin { a_begin } else { b_begin },
+            if a_end > b_end { a_end } else { b_end },
+        ),
+    }
 }
 
 impl ShipArchive {
-    /// Creates a new bounded [`ShipArchive`] with capacity `max_retained_blocks`.
+    /// Creates a new bounded in-memory [`ShipArchive`] with capacity `max_retained_blocks`.
     #[must_use]
     pub fn new(
         chain_id: Checksum256,
@@ -1537,6 +1559,7 @@ impl ShipArchive {
         enable_finality_data: bool,
     ) -> Self {
         let (block_tx, _) = broadcast::channel(1_024);
+        let (event_tx, _) = broadcast::channel(1_024);
         Self {
             inner: Arc::new(RwLock::new(ShipArchiveInner {
                 chain_id,
@@ -1548,8 +1571,56 @@ impl ShipArchive {
                 last_irreversible: BlockPosition::default(),
                 blocks: BTreeMap::new(),
                 block_ids: BTreeMap::new(),
+                disk: None,
             })),
             block_tx,
+            event_tx,
+        }
+    }
+
+    /// Creates a [`ShipArchive`] backed by a persistent on-disk [`ShipDiskStore`].
+    ///
+    /// `max_in_memory_blocks` bounds the hot in-memory tip cache (`0` disables in-memory
+    /// payload caching so all reads serve directly from `disk_store` in `O(1)` time).
+    ///
+    /// Restores `head`, `last_irreversible`, and stream block ranges automatically from
+    /// `disk_store` so `get_status_result_v{0,1}` and `get_blocks_request_v{0,1}` work
+    /// seamlessly across node restarts.
+    #[must_use]
+    pub fn with_disk_store(
+        chain_id: Checksum256,
+        max_in_memory_blocks: usize,
+        enable_traces: bool,
+        enable_deltas: bool,
+        enable_finality_data: bool,
+        disk_store: ShipDiskStore,
+    ) -> Self {
+        let (block_tx, _) = broadcast::channel(1_024);
+        let (event_tx, _) = broadcast::channel(1_024);
+        let head = disk_store.head();
+        let last_irreversible = disk_store.last_irreversible();
+        let mut block_ids = BTreeMap::new();
+        if head.block_num > 0 {
+            block_ids.insert(head.block_num, head.block_id);
+        }
+        if last_irreversible.block_num > 0 {
+            block_ids.insert(last_irreversible.block_num, last_irreversible.block_id);
+        }
+        Self {
+            inner: Arc::new(RwLock::new(ShipArchiveInner {
+                chain_id,
+                max_retained_blocks: max_in_memory_blocks,
+                enable_traces,
+                enable_deltas,
+                enable_finality_data,
+                head,
+                last_irreversible,
+                blocks: BTreeMap::new(),
+                block_ids,
+                disk: Some(disk_store),
+            })),
+            block_tx,
+            event_tx,
         }
     }
 
@@ -1571,8 +1642,12 @@ impl ShipArchive {
         }
     }
 
-    /// Records a newly applied block, updates head/LIB, handles fork rewinds, enforces
-    /// bounded retention, and wakes all live SHiP tip subscribers.
+    /// Records a newly applied block, persists it to the backing [`ShipDiskStore`] when present,
+    /// updates head/LIB, handles fork rewinds, enforces bounded retention, and wakes all live
+    /// SHiP tip subscribers.
+    ///
+    /// Logs a warning if an underlying disk write fails; callers that require explicit disk
+    /// error propagation may use [`ShipArchive::try_record_block`].
     pub fn record_block(
         &self,
         record: ShipBlockRecord,
@@ -1580,14 +1655,55 @@ impl ShipArchive {
         last_irreversible: BlockPosition,
     ) {
         let block_num = record.block_num;
-        {
+        if let Err(err) = self.try_record_block(record, head, last_irreversible) {
+            tracing::warn!(
+                block_num,
+                error = %err,
+                "failed to persist SHiP block record to disk store"
+            );
+        }
+    }
+
+    /// Fallible variant of [`ShipArchive::record_block`] that propagates [`ShipStoreError`]
+    /// from the optional backing [`ShipDiskStore`] without mutating in-memory state on error.
+    pub fn try_record_block(
+        &self,
+        record: ShipBlockRecord,
+        head: BlockPosition,
+        last_irreversible: BlockPosition,
+    ) -> Result<(), ShipStoreError> {
+        let block_num = record.block_num;
+        let is_rewind = {
             let mut guard = self
                 .inner
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-            // Fork rewind: discard any previously archived entries >= `block_num`.
-            if block_num <= guard.head.block_num {
+            let disk_rewind = guard
+                .disk
+                .as_ref()
+                .and_then(ShipDiskStore::last_block_num)
+                .is_some_and(|last| block_num <= last);
+            let ram_rewind = block_num <= guard.head.block_num
+                || guard
+                    .blocks
+                    .keys()
+                    .next_back()
+                    .is_some_and(|&last| block_num <= last);
+
+            // Persist to disk first (truncating any reversible fork suffix) so an error
+            // leaves RAM and disk mutually consistent.
+            let mut disk_begin = 0u32;
+            if let Some(disk) = guard.disk.as_mut() {
+                if disk_rewind {
+                    disk.truncate_from(block_num)?;
+                }
+                disk.append_with_lib(&record, last_irreversible)?;
+                disk_begin = disk.begin_block();
+            }
+
+            // Fork rewind: discard any previously archived in-memory entries >= `block_num`.
+            if ram_rewind {
                 let stale_keys: Vec<u32> =
                     guard.blocks.range(block_num..).map(|(&k, _)| k).collect();
                 for k in stale_keys {
@@ -1609,16 +1725,37 @@ impl ShipArchive {
             {
                 guard.block_ids.entry(block_num - 1).or_insert(prev_id);
             }
-            guard.blocks.insert(block_num, record);
+            if guard.max_retained_blocks > 0 {
+                guard.blocks.insert(block_num, record);
+            }
             guard.head = head;
             guard.last_irreversible = last_irreversible;
 
-            // Enforce bounded retention on both block payloads and block_id index.
+            // Enforce bounded retention on in-memory block cache and disk retention window.
             while guard.blocks.len() > guard.max_retained_blocks {
                 let Some(oldest) = guard.blocks.keys().next().copied() else {
                     break;
                 };
                 guard.blocks.remove(&oldest);
+            }
+            if disk_begin > 0 {
+                let expired_blocks: Vec<u32> =
+                    guard.blocks.range(..disk_begin).map(|(&k, _)| k).collect();
+                for k in expired_blocks {
+                    guard.blocks.remove(&k);
+                }
+                let id_floor = disk_begin.saturating_sub(1);
+                let head_bn = guard.head.block_num;
+                let lib_bn = guard.last_irreversible.block_num;
+                let expired_ids: Vec<u32> = guard
+                    .block_ids
+                    .range(..id_floor)
+                    .map(|(&k, _)| k)
+                    .filter(|&k| k != head_bn && k != lib_bn)
+                    .collect();
+                for k in expired_ids {
+                    guard.block_ids.remove(&k);
+                }
             }
             let max_ids = guard.max_retained_blocks.saturating_add(64);
             while guard.block_ids.len() > max_ids {
@@ -1630,10 +1767,113 @@ impl ShipArchive {
                 }
                 guard.block_ids.remove(&oldest);
             }
-        }
+
+            disk_rewind || ram_rewind
+        };
 
         // Notify live subscribers (ignore error when zero active subscribers).
         let _ = self.block_tx.send(block_num);
+        let _ = self.event_tx.send(ShipBlockEvent {
+            block_num,
+            is_rewind,
+        });
+        Ok(())
+    }
+
+    /// Cleanly truncates all archived blocks `>= from_block_num` in both RAM and the optional
+    /// backing [`ShipDiskStore`], restoring `head` and `last_irreversible` from the surviving tip
+    /// and notifying live subscribers to rewind their cursors.
+    ///
+    /// Returns the number of blocks removed from disk (or from RAM when no disk store is attached).
+    pub fn truncate_from(&self, from_block_num: u32) -> Result<u64, ShipStoreError> {
+        let removed = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            let disk_removed = if let Some(disk) = guard.disk.as_mut() {
+                Some(disk.truncate_from(from_block_num)?)
+            } else {
+                None
+            };
+
+            let stale_keys: Vec<u32> = guard
+                .blocks
+                .range(from_block_num..)
+                .map(|(&k, _)| k)
+                .collect();
+            let ram_removed = stale_keys.len() as u64;
+            for k in stale_keys {
+                guard.blocks.remove(&k);
+            }
+            let stale_ids: Vec<u32> = guard
+                .block_ids
+                .range(from_block_num..)
+                .map(|(&k, _)| k)
+                .collect();
+            for k in stale_ids {
+                guard.block_ids.remove(&k);
+            }
+
+            if let Some((disk_head, disk_lib)) = guard
+                .disk
+                .as_ref()
+                .map(|disk| (disk.head(), disk.last_irreversible()))
+            {
+                guard.head = disk_head;
+                guard.last_irreversible = disk_lib;
+            } else {
+                if guard.head.block_num >= from_block_num {
+                    guard.head = guard
+                        .blocks
+                        .iter()
+                        .next_back()
+                        .map(|(&bn, rec)| BlockPosition {
+                            block_num: bn,
+                            block_id: rec.block_id,
+                        })
+                        .unwrap_or_default();
+                }
+                if guard.last_irreversible.block_num >= from_block_num {
+                    guard.last_irreversible = guard.head;
+                }
+            }
+
+            disk_removed.unwrap_or(ram_removed)
+        };
+
+        if removed > 0 {
+            let _ = self.block_tx.send(from_block_num);
+            let _ = self.event_tx.send(ShipBlockEvent {
+                block_num: from_block_num,
+                is_rewind: true,
+            });
+        }
+        Ok(removed)
+    }
+
+    /// Durably flushes the backing [`ShipDiskStore`] if one is configured.
+    pub fn sync_disk(&self) -> Result<(), ShipStoreError> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(disk) = guard.disk.as_ref() {
+            disk.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Returns statistics for the backing [`ShipDiskStore`], or `None` if this archive is
+    /// in-memory only.
+    #[must_use]
+    pub fn disk_stats(&self) -> Option<ShipStoreStats> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.disk.as_ref().map(ShipDiskStore::stats)
     }
 
     /// Returns the current Spring SHiP `get_status_result_v1` snapshot.
@@ -1643,10 +1883,7 @@ impl ShipArchive {
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let range = |enabled: bool, has_payload: fn(&ShipBlockRecord) -> bool| -> (u32, u32) {
-            if !enabled {
-                return (0, 0);
-            }
+        let mem_range = |has_payload: fn(&ShipBlockRecord) -> bool| -> (u32, u32) {
             let first = guard
                 .blocks
                 .iter()
@@ -1664,12 +1901,33 @@ impl ShipArchive {
             }
         };
 
-        let (trace_begin_block, trace_end_block) =
-            range(guard.enable_traces, |r| r.traces.is_some());
-        let (chain_state_begin_block, chain_state_end_block) =
-            range(guard.enable_deltas, |r| r.deltas.is_some());
-        let (finality_data_begin_block, finality_data_end_block) =
-            range(guard.enable_finality_data, |r| r.finality_data.is_some());
+        let (trace_begin_block, trace_end_block) = if !guard.enable_traces {
+            (0, 0)
+        } else {
+            let disk_r = guard
+                .disk
+                .as_ref()
+                .map_or((0, 0), ShipDiskStore::trace_block_range);
+            merge_half_open_ranges(disk_r, mem_range(|r| r.traces.is_some()))
+        };
+        let (chain_state_begin_block, chain_state_end_block) = if !guard.enable_deltas {
+            (0, 0)
+        } else {
+            let disk_r = guard
+                .disk
+                .as_ref()
+                .map_or((0, 0), ShipDiskStore::delta_block_range);
+            merge_half_open_ranges(disk_r, mem_range(|r| r.deltas.is_some()))
+        };
+        let (finality_data_begin_block, finality_data_end_block) = if !guard.enable_finality_data {
+            (0, 0)
+        } else {
+            let disk_r = guard
+                .disk
+                .as_ref()
+                .map_or((0, 0), ShipDiskStore::finality_data_block_range);
+            merge_half_open_ranges(disk_r, mem_range(|r| r.finality_data.is_some()))
+        };
 
         GetStatusResultV1 {
             base: GetStatusResultV0 {
@@ -1692,34 +1950,71 @@ impl ShipArchive {
         self.status_v1().base
     }
 
-    /// Fetches the archived [`ShipBlockRecord`] for `block_num`, if retained.
+    /// Fetches the archived [`ShipBlockRecord`] for `block_num` from the hot in-memory cache
+    /// or, on cache miss, directly from the optional backing [`ShipDiskStore`] in `O(1)` time.
     #[must_use]
     pub fn get_block(&self, block_num: u32) -> Option<ShipBlockRecord> {
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.blocks.get(&block_num).cloned()
+        if let Some(rec) = guard.blocks.get(&block_num) {
+            return Some(rec.clone());
+        }
+        if let Some(disk) = guard.disk.as_ref() {
+            match disk.get_block(block_num) {
+                Ok(Some(rec)) => return Some(rec),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        block_num,
+                        error = %err,
+                        "SHiP disk store read failed"
+                    );
+                }
+            }
+        }
+        None
     }
 
-    /// Fetches the canonical `block_id` for `block_num`, if known.
+    /// Fetches the canonical `block_id` for `block_num`, checking RAM and the optional
+    /// backing [`ShipDiskStore`] index.
     #[must_use]
     pub fn get_block_id(&self, block_num: u32) -> Option<Checksum256> {
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .blocks
-            .get(&block_num)
-            .map(|r| r.block_id)
-            .or_else(|| guard.block_ids.get(&block_num).copied())
+        if let Some(rec) = guard.blocks.get(&block_num) {
+            return Some(rec.block_id);
+        }
+        if let Some(&id) = guard.block_ids.get(&block_num) {
+            return Some(id);
+        }
+        if let Some(disk) = guard.disk.as_ref() {
+            match disk.get_block_id(block_num) {
+                Ok(Some(id)) => return Some(id),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        block_num,
+                        error = %err,
+                        "SHiP disk store block_id lookup failed"
+                    );
+                }
+            }
+        }
+        None
     }
 
     /// Subscribes to live block-applied notifications (emitting each applied `block_num`).
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<u32> {
         self.block_tx.subscribe()
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<ShipBlockEvent> {
+        self.event_tx.subscribe()
     }
 
     /// Number of block records currently retained in memory.
@@ -1964,6 +2259,10 @@ struct ActiveBlocksRequest {
     fetch_deltas: bool,
     is_v1: bool,
     fetch_finality_data: bool,
+    /// Tracks reversible `(block_num -> block_id)` already sent on this stream so burst
+    /// notifications never re-emit an already-sent canonical block while real fork switches
+    /// always rewind accurately.
+    sent_reversible: BTreeMap<u32, Checksum256>,
 }
 
 async fn write_ws_frame<W: AsyncWrite + Unpin>(
@@ -2360,7 +2659,7 @@ async fn handle_ship_connection(
         }
     });
 
-    let mut block_rx = archive.subscribe();
+    let mut event_rx = archive.subscribe_events();
     let mut active_req: Option<ActiveBlocksRequest> = None;
     let mut control_queue: VecDeque<WsOutboundFrame> = VecDeque::new();
     let mut close_code: Option<u16> = None;
@@ -2395,12 +2694,24 @@ async fn handle_ship_connection(
                 }
                 let result =
                     build_blocks_result(&archive, &status, req, config.finality_data_history);
+                let emitted_pos = match &result {
+                    ShipResult::GetBlocksV0(r) => r.this_block,
+                    ShipResult::GetBlocksV1(r) => r.base.this_block,
+                    _ => None,
+                };
                 let payload = match result.encode_fc() {
                     Ok(bytes) => bytes,
                     Err(_e) => break, // unreachable for valid archive payloads
                 };
                 if out_tx.try_send(WsOutboundFrame::Binary(payload)).is_err() {
                     break;
+                }
+                let lib_num = status.base.last_irreversible.block_num;
+                req.sent_reversible.retain(|&bn, _| bn > lib_num);
+                if let Some(pos) = emitted_pos
+                    && pos.block_num > lib_num
+                {
+                    req.sent_reversible.insert(pos.block_num, pos.block_id);
                 }
                 req.next_block_cursor = req.next_block_cursor.saturating_add(1);
                 req.send_credits -= 1;
@@ -2422,18 +2733,34 @@ async fn handle_ship_connection(
             Ok(_permit) = out_tx.reserve(), if has_ready_outbound => {
                 // Outbound channel has space again; top of loop drains immediately.
             }
-            notify = block_rx.recv() => {
+            notify = event_rx.recv() => {
                 match notify {
-                    Ok(applied_block_num) => {
+                    Ok(ev) => {
                         if let Some(req) = active_req.as_mut()
-                            && applied_block_num < req.next_block_cursor
+                            && ev.is_rewind
+                            && ev.block_num < req.next_block_cursor
                         {
-                            // Exact Spring fork cursor rewind (`session.hpp:53-54`).
-                            req.next_block_cursor = applied_block_num;
+                            let current_id = archive.get_block_id(ev.block_num);
+                            let sent_id = req.sent_reversible.get(&ev.block_num).copied();
+                            if !(current_id.is_some() && current_id == sent_id) {
+                                // Exact Spring fork cursor rewind (`session.hpp:53-54`).
+                                req.next_block_cursor = ev.block_num;
+                                req.sent_reversible.retain(|&bn, _| bn < ev.block_num);
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Archive retains latest state; top of loop re-checks cursor.
+                        // Reconcile sent reversible blocks against archive in case a fork occurred
+                        // while notifications lagged.
+                        if let Some(req) = active_req.as_mut()
+                            && let Some((&diverged_bn, _)) = req
+                                .sent_reversible
+                                .iter()
+                                .find(|&(&bn, &sent_id)| archive.get_block_id(bn) != Some(sent_id))
+                        {
+                            req.next_block_cursor = req.next_block_cursor.min(diverged_bn);
+                            req.sent_reversible.retain(|&bn, _| bn < diverged_bn);
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break Ok(()),
                 }
@@ -2506,6 +2833,7 @@ async fn handle_ship_connection(
                                     fetch_deltas: gbr.fetch_deltas,
                                     is_v1: false,
                                     fetch_finality_data: false,
+                                    sent_reversible: BTreeMap::new(),
                                 });
                             }
                             ShipRequest::GetBlocksV1(mut gbr1) => {
@@ -2520,6 +2848,7 @@ async fn handle_ship_connection(
                                     fetch_deltas: gbr1.base.fetch_deltas,
                                     is_v1: true,
                                     fetch_finality_data: gbr1.fetch_finality_data,
+                                    sent_reversible: BTreeMap::new(),
                                 });
                             }
                             ShipRequest::GetBlocksAckV0 { num_messages } => {
