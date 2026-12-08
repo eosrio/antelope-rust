@@ -19,7 +19,7 @@ use antelope_chain::ExecutionTier;
 use antelope_primitives::Name;
 use antelope_state::{ChainbaseTable, StorageSlot};
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 
 use crate::deep_api::{
     DEFAULT_DEEP_ARCHIVE_CAPACITY, DEFAULT_DEEP_IO_TIMEOUT_SECS, DEFAULT_DEEP_MAX_CLIENTS,
@@ -195,6 +195,130 @@ pub struct HttpConfigSection {
     pub enable_producer_api: Option<bool>,
 }
 
+/// Retention setting accepted in `[ship].retain_blocks` (TOML) and `--ship-retain-blocks` (CLI).
+///
+/// Accepts `"unlimited"`, `"all"`, `-1`, legacy `0` (all meaning unlimited on disk), or any
+/// positive integer block window `N`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShipRetainBlocks {
+    /// Retain full SHiP history without sliding eviction (`0` internally).
+    Unlimited,
+    /// Retain at most `N` recent blocks (`N >= 1`).
+    Blocks(usize),
+}
+
+impl ShipRetainBlocks {
+    /// Converts to the internal numeric `usize` representation (`0` = unlimited).
+    #[must_use]
+    pub const fn to_raw(self) -> usize {
+        match self {
+            Self::Unlimited => 0,
+            Self::Blocks(n) => n,
+        }
+    }
+}
+
+impl fmt::Display for ShipRetainBlocks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unlimited => f.write_str("unlimited"),
+            Self::Blocks(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl FromStr for ShipRetainBlocks {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("unlimited")
+            || trimmed.eq_ignore_ascii_case("all")
+            || trimmed == "-1"
+        {
+            return Ok(Self::Unlimited);
+        }
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            let n = trimmed.parse::<usize>().map_err(|_| {
+                format!(
+                    "invalid retain_blocks value '{s}': integer overflows usize (expected \"unlimited\", \"all\", -1, 0, or a positive integer)"
+                )
+            })?;
+            return Ok(if n == 0 {
+                Self::Unlimited
+            } else {
+                Self::Blocks(n)
+            });
+        }
+        Err(format!(
+            "invalid retain_blocks value '{s}': expected \"unlimited\", \"all\", -1, 0, or a positive integer"
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for ShipRetainBlocks {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ShipRetainBlocksVisitor;
+
+        impl de::Visitor<'_> for ShipRetainBlocksVisitor {
+            type Value = ShipRetainBlocks;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("\"unlimited\", \"all\", -1, 0, or a positive integer")
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if v == -1 || v == 0 {
+                    return Ok(ShipRetainBlocks::Unlimited);
+                }
+                if v < -1 {
+                    return Err(E::custom(format!(
+                        "invalid retain_blocks {v}: expected \"unlimited\", \"all\", -1, 0, or a positive integer"
+                    )));
+                }
+                usize::try_from(v)
+                    .map(ShipRetainBlocks::Blocks)
+                    .map_err(|_| E::custom(format!("retain_blocks {v} overflows usize")))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if v == 0 {
+                    return Ok(ShipRetainBlocks::Unlimited);
+                }
+                usize::try_from(v)
+                    .map(ShipRetainBlocks::Blocks)
+                    .map_err(|_| E::custom(format!("retain_blocks {v} overflows usize")))
+            }
+
+            fn visit_str<E>(self, s: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let trimmed = s.trim();
+                if trimmed.eq_ignore_ascii_case("unlimited") || trimmed.eq_ignore_ascii_case("all")
+                {
+                    Ok(ShipRetainBlocks::Unlimited)
+                } else {
+                    Err(E::custom(format!(
+                        "invalid retain_blocks string '{s}': expected \"unlimited\", \"all\", -1, 0, or a positive integer"
+                    )))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(ShipRetainBlocksVisitor)
+    }
+}
+
 /// `[ship]` section of an `antelope-node` TOML configuration file.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -206,9 +330,10 @@ pub struct ShipConfigSection {
     pub dir: Option<PathBuf>,
     /// Serve Savanna `finality_data` on SHiP v1 `get_blocks_request_v1` (default: `true`).
     pub finality_data_history: Option<bool>,
-    /// Maximum recent blocks retained by SHiP (`0` = unlimited on disk when `dir` is set;
-    /// defaults to `4096` in memory-only mode).
-    pub retain_blocks: Option<usize>,
+    /// Maximum recent blocks retained by SHiP (`"unlimited"`, `"all"`, `-1`, or legacy `0` =
+    /// unlimited on disk when `dir` is set; defaults to unlimited on disk when `dir` is set,
+    /// or `4096` in memory-only mode).
+    pub retain_blocks: Option<ShipRetainBlocks>,
 }
 
 /// `[monitor]` section of an `antelope-node` TOML configuration file.
@@ -518,7 +643,7 @@ pub struct RunCliOverrides {
     pub wormdb_endpoint: Option<String>,
     pub state_commitment_hook: Option<bool>,
     pub finality_data_history: Option<bool>,
-    pub ship_retain_blocks: Option<usize>,
+    pub ship_retain_blocks: Option<ShipRetainBlocks>,
     pub snapshot_dir: Option<PathBuf>,
     pub snapshot_interval_blocks: Option<u64>,
     pub enable_admin_snapshot_api: Option<bool>,
@@ -767,6 +892,7 @@ pub fn resolve_run_options(
     let ship_retain_blocks = cli
         .ship_retain_blocks
         .or(cfg.ship.retain_blocks)
+        .map(ShipRetainBlocks::to_raw)
         .unwrap_or_else(|| {
             if ship_dir.is_some() {
                 0
@@ -1713,7 +1839,7 @@ finality_data_history = true
             p2p_suppress_tx_gossip: Some(false),
             p2p_tx_isolated_peers: vec!["198.51.100.0/24".to_owned(), "2001:db8::1".to_owned()],
             ship_dir: Some(PathBuf::from("data/ship-cli")),
-            ship_retain_blocks: Some(50_000),
+            ship_retain_blocks: Some(ShipRetainBlocks::Blocks(50_000)),
             ..RunCliOverrides::default()
         };
         let overridden = resolve_run_options(Some(cfg), cli).expect("CLI overrides resolve");
@@ -1747,6 +1873,126 @@ finality_data_history = true
             assert!(
                 resolve_run_options(Some(cfg), RunCliOverrides::default()).is_err(),
                 "expected invalid tx_isolated_peers entry '{bad}' to fail validation"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_ship_retain_blocks_unlimited_all_minus_one_zero_numeric_and_rejects_invalid() {
+        // 1. `"unlimited"` (case-insensitive) in TOML -> unlimited (`0`).
+        for raw in [
+            r#""unlimited""#,
+            r#""UNLIMITED""#,
+            r#""all""#,
+            r#""ALL""#,
+            "-1",
+            "0",
+        ] {
+            let toml_text = format!(
+                "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[ship]\ndir = \"data/ship\"\nretain_blocks = {raw}\n"
+            );
+            let cfg = NodeConfigFile::from_toml_str(&toml_text)
+                .unwrap_or_else(|e| panic!("expected retain_blocks = {raw} to parse: {e:#}"));
+            assert_eq!(cfg.ship.retain_blocks, Some(ShipRetainBlocks::Unlimited));
+            let resolved = resolve_run_options(Some(cfg), RunCliOverrides::default())
+                .expect("unlimited retain_blocks resolves");
+            assert_eq!(
+                resolved.ship_retain_blocks, 0,
+                "retain_blocks = {raw} must resolve to 0 (unlimited)"
+            );
+        }
+
+        // 2. Omitted `retain_blocks` with `[ship].dir` set -> defaults to unlimited (`0`) on disk.
+        let omitted_with_dir = NodeConfigFile::from_toml_str(
+            "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[ship]\ndir = \"data/ship\"\n",
+        )
+        .expect("valid TOML");
+        let resolved_disk = resolve_run_options(Some(omitted_with_dir), RunCliOverrides::default())
+            .expect("omitted with dir resolves");
+        assert_eq!(resolved_disk.ship_retain_blocks, 0);
+
+        // 3. Omitted `retain_blocks` WITHOUT `[ship].dir` -> defaults to DEFAULT_SHIP_ARCHIVE_CAPACITY (4096).
+        let omitted_mem = NodeConfigFile::from_toml_str(
+            "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[ship]\nlisten = \"127.0.0.1:8080\"\n",
+        )
+        .expect("valid TOML");
+        let resolved_mem = resolve_run_options(Some(omitted_mem), RunCliOverrides::default())
+            .expect("omitted without dir resolves");
+        assert_eq!(
+            resolved_mem.ship_retain_blocks,
+            DEFAULT_SHIP_ARCHIVE_CAPACITY
+        );
+
+        // 4. Positive numeric `N` in TOML.
+        let numeric = NodeConfigFile::from_toml_str(
+            "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[ship]\ndir = \"data/ship\"\nretain_blocks = 25000\n",
+        )
+        .expect("valid numeric retain_blocks");
+        assert_eq!(
+            numeric.ship.retain_blocks,
+            Some(ShipRetainBlocks::Blocks(25_000))
+        );
+        let resolved_num = resolve_run_options(Some(numeric.clone()), RunCliOverrides::default())
+            .expect("numeric resolves");
+        assert_eq!(resolved_num.ship_retain_blocks, 25_000);
+
+        // 5. CLI `--ship-retain-blocks unlimited|all|-1|0|<N>` via `FromStr` overrides TOML.
+        assert_eq!(
+            ShipRetainBlocks::from_str("unlimited").unwrap(),
+            ShipRetainBlocks::Unlimited
+        );
+        assert_eq!(
+            ShipRetainBlocks::from_str("ALL").unwrap(),
+            ShipRetainBlocks::Unlimited
+        );
+        assert_eq!(
+            ShipRetainBlocks::from_str("-1").unwrap(),
+            ShipRetainBlocks::Unlimited
+        );
+        assert_eq!(
+            ShipRetainBlocks::from_str("0").unwrap(),
+            ShipRetainBlocks::Unlimited
+        );
+        assert_eq!(
+            ShipRetainBlocks::from_str("12345").unwrap(),
+            ShipRetainBlocks::Blocks(12_345)
+        );
+        assert_eq!(ShipRetainBlocks::Unlimited.to_string(), "unlimited");
+        assert_eq!(ShipRetainBlocks::Blocks(42).to_string(), "42");
+
+        let cli_unlimited = resolve_run_options(
+            Some(numeric),
+            RunCliOverrides {
+                ship_retain_blocks: Some(ShipRetainBlocks::from_str("unlimited").unwrap()),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("CLI unlimited overrides TOML numeric");
+        assert_eq!(cli_unlimited.ship_retain_blocks, 0);
+
+        // 6. Reject invalid strings and invalid negative integers in TOML & FromStr.
+        for bad_str in [
+            "forever", "infinite", "none", "", "abc", "-2", "12.5", "10_000",
+        ] {
+            assert!(
+                ShipRetainBlocks::from_str(bad_str).is_err(),
+                "FromStr must reject invalid '{bad_str}'"
+            );
+            let bad_toml = format!(
+                "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[ship]\nretain_blocks = \"{bad_str}\"\n"
+            );
+            assert!(
+                NodeConfigFile::from_toml_str(&bad_toml).is_err(),
+                "TOML must reject invalid retain_blocks string '{bad_str}'"
+            );
+        }
+        for bad_int in ["-2", "-100"] {
+            let bad_toml = format!(
+                "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[ship]\nretain_blocks = {bad_int}\n"
+            );
+            assert!(
+                NodeConfigFile::from_toml_str(&bad_toml).is_err(),
+                "TOML must reject negative retain_blocks integer {bad_int}"
             );
         }
     }

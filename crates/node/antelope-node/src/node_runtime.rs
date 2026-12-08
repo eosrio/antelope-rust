@@ -28,13 +28,14 @@ use antelope_chain::{
     ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi, SavannaChainController,
     TableRowsRawResult, TableRowsRequest, TransactionTrace, speculative_advance_header_state,
 };
-use antelope_crypto::{LocalKeyStore, parse_signature_provider_lines};
+use antelope_crypto::{LocalKeyStore, SavannaMerkle, parse_signature_provider_lines};
 use antelope_finality::{
     BlsSecretKey, FileSafetyStore, SavannaBlockHeaderState, SavannaBootstrapState, VerifiedQcProof,
 };
 use antelope_primitives::{
-    BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode, Name, PackedTransaction,
-    SavannaValidState, SignedBlock, TimingSpec, Transaction, TransactionReceiptTrx, WirePublicKey,
+    BlockSlot, ChainSpec, Checksum256, FcDecode, FcEncode, FinalityLeafNode, IncrementalMerkleTree,
+    Name, PackedTransaction, SavannaValidState, SignedBlock, TimingSpec, Transaction,
+    TransactionReceiptTrx, WirePublicKey,
 };
 use antelope_state::{
     BlockWriteSet, ChainState, DurabilityMode, FinalizedBackend, MdbxBackend, MemBackend,
@@ -61,8 +62,8 @@ use crate::ha_mesh::{
     HaRoleEvent, HaSafetyStore, HaSigningGate,
 };
 use crate::http_api::{
-    ApiError, BlockLookup, ChainApiService, HttpApiConfig, HttpApiHandle, HttpApiServer,
-    SnapshotCreatedInfo,
+    ActionProofResponse, ApiError, BlockLookup, ChainApiService, HttpApiConfig, HttpApiHandle,
+    HttpApiServer, LightBootstrapLookup, LightBootstrapResponse, SnapshotCreatedInfo,
 };
 use crate::monitor::{
     ActionSample, BlockLogBoundsFn, BlockTelemetryInput, MonitorConfig, MonitorServer,
@@ -105,6 +106,10 @@ const MAX_OUTBOUND_PENDING_BLOCKS: usize = 1_024;
 
 /// Maximum consecutive reversible blocks kept in the lock-minimal P2P/HTTP read cache.
 const MAX_REVERSIBLE_CACHE_BLOCKS: usize = 2_048;
+
+/// Maximum recent canonical blocks kept in the lock-minimal Savanna light-client bootstrap &
+/// action-proof cache (`GET/POST /v1/chain/get_light_bootstrap`, `POST /v1/chain/get_action_proof`).
+const MAX_LIGHT_PROOF_CACHE_BLOCKS: usize = 512;
 
 /// Monotonic counter for temporary snapshot download paths.
 static TMP_DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -313,19 +318,216 @@ struct ReversibleBlockCache {
     by_id: HashMap<Checksum256, Vec<u8>>,
 }
 
+/// Per-block Savanna action-proof inputs cached in [`LightProofCache`] so
+/// `POST /v1/chain/get_action_proof` serves complete two-step proofs off-thread with zero
+/// consensus-writer roundtrips.
+#[derive(Debug, Clone)]
+struct BlockActionProofRecord {
+    block_num: u32,
+    block_id: Checksum256,
+    action_mroot: Checksum256,
+    finality_mroot: Checksum256,
+    finality_leaf: FinalityLeafNode,
+    pre_validation_tree: IncrementalMerkleTree,
+    action_receipt_digests: Vec<Checksum256>,
+}
+
+/// Bounded, fork-switch-safe cache of recent Savanna light-client bootstrap checkpoints and
+/// per-block action-receipt proof records (`MAX_LIGHT_PROOF_CACHE_BLOCKS = 512`).
+#[derive(Debug, Default)]
+struct LightProofCache {
+    head_block_num: u32,
+    lib_block_num: u32,
+    bootstraps: BTreeMap<u32, (Checksum256, SavannaBootstrapState)>,
+    bootstrap_ids: HashMap<Checksum256, u32>,
+    action_proofs: BTreeMap<u32, BlockActionProofRecord>,
+    action_proof_ids: HashMap<Checksum256, u32>,
+}
+
+impl LightProofCache {
+    fn seed_bootstrap(
+        &mut self,
+        head: ChainHeadInfo,
+        block_num: u32,
+        block_id: Checksum256,
+        bootstrap: SavannaBootstrapState,
+    ) {
+        self.head_block_num = head.head_block_num;
+        self.lib_block_num = head.lib_block_num;
+        if let Some(next_num) = block_num.checked_add(1) {
+            for (_, (old_id, _)) in self.bootstraps.split_off(&next_num) {
+                self.bootstrap_ids.remove(&old_id);
+            }
+        }
+        if let Some((old_id, _)) = self.bootstraps.insert(block_num, (block_id, bootstrap))
+            && old_id != block_id
+        {
+            self.bootstrap_ids.remove(&old_id);
+        }
+        self.bootstrap_ids.insert(block_id, block_num);
+        while self.bootstraps.len() > MAX_LIGHT_PROOF_CACHE_BLOCKS {
+            let Some((_, (old_id, _))) = self.bootstraps.pop_first() else {
+                break;
+            };
+            self.bootstrap_ids.remove(&old_id);
+        }
+    }
+
+    fn record_block(
+        &mut self,
+        new_head: ChainHeadInfo,
+        bootstrap: SavannaBootstrapState,
+        proof_record: BlockActionProofRecord,
+    ) {
+        let block_num = proof_record.block_num;
+        let block_id = proof_record.block_id;
+        self.head_block_num = new_head.head_block_num;
+        self.lib_block_num = new_head.lib_block_num;
+
+        // On fork switch, evict any stale higher heights from abandoned branches across both maps.
+        if let Some(next_num) = block_num.checked_add(1) {
+            for (_, (old_id, _)) in self.bootstraps.split_off(&next_num) {
+                self.bootstrap_ids.remove(&old_id);
+            }
+            for (_, old_rec) in self.action_proofs.split_off(&next_num) {
+                self.action_proof_ids.remove(&old_rec.block_id);
+            }
+        }
+
+        if let Some((old_id, _)) = self.bootstraps.insert(block_num, (block_id, bootstrap))
+            && old_id != block_id
+        {
+            self.bootstrap_ids.remove(&old_id);
+        }
+        self.bootstrap_ids.insert(block_id, block_num);
+
+        if let Some(old_rec) = self.action_proofs.insert(block_num, proof_record)
+            && old_rec.block_id != block_id
+        {
+            self.action_proof_ids.remove(&old_rec.block_id);
+        }
+        self.action_proof_ids.insert(block_id, block_num);
+
+        while self.bootstraps.len() > MAX_LIGHT_PROOF_CACHE_BLOCKS {
+            let Some((_, (old_id, _))) = self.bootstraps.pop_first() else {
+                break;
+            };
+            self.bootstrap_ids.remove(&old_id);
+        }
+        while self.action_proofs.len() > MAX_LIGHT_PROOF_CACHE_BLOCKS {
+            let Some((_, old_rec)) = self.action_proofs.pop_first() else {
+                break;
+            };
+            self.action_proof_ids.remove(&old_rec.block_id);
+        }
+    }
+
+    fn lookup_bootstrap(
+        &self,
+        lookup: LightBootstrapLookup,
+    ) -> Result<(u32, Checksum256, &SavannaBootstrapState), ApiError> {
+        match lookup {
+            LightBootstrapLookup::Default => {
+                if let Some((id, bs)) = self.bootstraps.get(&self.lib_block_num) {
+                    return Ok((self.lib_block_num, *id, bs));
+                }
+                if let Some((id, bs)) = self.bootstraps.get(&self.head_block_num) {
+                    return Ok((self.head_block_num, *id, bs));
+                }
+                self.bootstraps
+                    .last_key_value()
+                    .map(|(&bn, (id, bs))| (bn, *id, bs))
+                    .ok_or_else(|| {
+                        ApiError::UnknownBlock("no light-client bootstrap state cached yet".into())
+                    })
+            }
+            LightBootstrapLookup::Block(BlockLookup::Num(n)) => self
+                .bootstraps
+                .get(&n)
+                .map(|(id, bs)| (n, *id, bs))
+                .ok_or_else(|| {
+                    ApiError::UnknownBlock(format!(
+                        "light-client bootstrap for block #{n} not found in cache"
+                    ))
+                }),
+            LightBootstrapLookup::Block(BlockLookup::Id(id)) => self
+                .bootstrap_ids
+                .get(&id)
+                .and_then(|bn| {
+                    self.bootstraps
+                        .get(bn)
+                        .filter(|(stored_id, _)| *stored_id == id)
+                        .map(|(stored_id, bs)| (*bn, *stored_id, bs))
+                })
+                .ok_or_else(|| {
+                    ApiError::UnknownBlock(format!(
+                        "light-client bootstrap for block {id} not found in cache"
+                    ))
+                }),
+            LightBootstrapLookup::BlocksBehindHead(behind) => {
+                let latest_bn = self.bootstraps.keys().next_back().copied().ok_or_else(|| {
+                    ApiError::UnknownBlock("no light-client bootstrap state cached yet".into())
+                })?;
+                let target = latest_bn.saturating_sub(behind);
+                self.bootstraps
+                    .range(..=target)
+                    .next_back()
+                    .or_else(|| self.bootstraps.first_key_value())
+                    .map(|(&bn, (id, bs))| (bn, *id, bs))
+                    .ok_or_else(|| {
+                        ApiError::UnknownBlock("no light-client bootstrap state cached yet".into())
+                    })
+            }
+        }
+    }
+
+    fn lookup_action_proof(
+        &self,
+        lookup: BlockLookup,
+    ) -> Result<&BlockActionProofRecord, ApiError> {
+        match lookup {
+            BlockLookup::Num(n) => self.action_proofs.get(&n).ok_or_else(|| {
+                ApiError::UnknownBlock(format!(
+                    "action proof record for block #{n} not found in cache"
+                ))
+            }),
+            BlockLookup::Id(id) => self
+                .action_proof_ids
+                .get(&id)
+                .and_then(|bn| self.action_proofs.get(bn).filter(|rec| rec.block_id == id))
+                .ok_or_else(|| {
+                    ApiError::UnknownBlock(format!(
+                        "action proof record for block {id} not found in cache"
+                    ))
+                }),
+        }
+    }
+}
+
 /// Lock-minimal [`BlockProvider`] shared across `P2pServer`, `HttpApiServer`, and the
 /// dedicated chain writer thread.
 ///
-/// Serves reversible tip blocks from an in-memory bounded cache and finalized historical
-/// blocks from the crash-safe [`BlockLog`], never blocking on consensus execution.
+/// Serves reversible tip blocks from an in-memory bounded cache, Savanna light-client
+/// bootstraps and action proofs from a dedicated bounded [`LightProofCache`], and finalized
+/// historical blocks from the crash-safe [`BlockLog`], never blocking on consensus execution.
 pub(crate) struct RuntimeBlockProvider {
     chain_id: Checksum256,
     cache: RwLock<ReversibleBlockCache>,
+    light_cache: RwLock<LightProofCache>,
     block_log: RwLock<BlockLog>,
 }
 
 impl RuntimeBlockProvider {
-    fn new(chain_id: Checksum256, block_log: BlockLog, initial_head: ChainHeadInfo) -> Self {
+    fn new(
+        chain_id: Checksum256,
+        block_log: BlockLog,
+        initial_head: ChainHeadInfo,
+        initial_bootstrap: SavannaBootstrapState,
+    ) -> Self {
+        let mut light_cache = LightProofCache::default();
+        let seed_num = initial_bootstrap.header.block_num();
+        let seed_id = initial_bootstrap.block_id;
+        light_cache.seed_bootstrap(initial_head, seed_num, seed_id, initial_bootstrap);
         Self {
             chain_id,
             cache: RwLock::new(ReversibleBlockCache {
@@ -333,6 +535,7 @@ impl RuntimeBlockProvider {
                 by_num: BTreeMap::new(),
                 by_id: HashMap::new(),
             }),
+            light_cache: RwLock::new(light_cache),
             block_log: RwLock::new(block_log),
         }
     }
@@ -350,29 +553,129 @@ impl RuntimeBlockProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.head = new_head;
         // On fork switch, remove any stale higher block numbers from the abandoned branch.
-        let stale_nums: Vec<u32> = guard
-            .by_num
-            .range((block_num.saturating_add(1))..)
-            .map(|(n, _)| *n)
-            .collect();
-        for n in stale_nums {
-            if let Some((old_id, _)) = guard.by_num.remove(&n) {
+        if let Some(next_num) = block_num.checked_add(1) {
+            for (_, (old_id, _)) in guard.by_num.split_off(&next_num) {
                 guard.by_id.remove(&old_id);
             }
         }
-        guard
+        if let Some((old_id, _)) = guard
             .by_num
-            .insert(block_num, (block_id, raw_signed_block.clone()));
+            .insert(block_num, (block_id, raw_signed_block.clone()))
+            && old_id != block_id
+        {
+            guard.by_id.remove(&old_id);
+        }
         guard.by_id.insert(block_id, raw_signed_block);
 
         while guard.by_num.len() > MAX_REVERSIBLE_CACHE_BLOCKS {
-            let Some(oldest) = guard.by_num.keys().next().copied() else {
+            let Some((_, (old_id, _))) = guard.by_num.pop_first() else {
                 break;
             };
-            if let Some((old_id, _)) = guard.by_num.remove(&oldest) {
-                guard.by_id.remove(&old_id);
-            }
+            guard.by_id.remove(&old_id);
         }
+    }
+
+    fn record_light_proof(
+        &self,
+        new_head: ChainHeadInfo,
+        bootstrap: SavannaBootstrapState,
+        proof_record: BlockActionProofRecord,
+    ) {
+        let mut guard = self
+            .light_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.record_block(new_head, bootstrap, proof_record);
+    }
+
+    fn get_light_bootstrap(
+        &self,
+        lookup: LightBootstrapLookup,
+        timing_spec: TimingSpec,
+    ) -> Result<LightBootstrapResponse, ApiError> {
+        let guard = self
+            .light_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (block_num, block_id, bs) = guard.lookup_bootstrap(lookup)?;
+        Ok(LightBootstrapResponse {
+            chain_id: self.chain_id,
+            block_num,
+            block_id,
+            last_irreversible_block_num: bs.core.last_final_block_num(),
+            timing_spec,
+            bootstrap: bs.clone(),
+        })
+    }
+
+    fn get_action_proof(
+        &self,
+        lookup: BlockLookup,
+        action_index: Option<usize>,
+        receipt_digest: Option<Checksum256>,
+    ) -> Result<ActionProofResponse, ApiError> {
+        if action_index.is_some() && receipt_digest.is_some() {
+            return Err(ApiError::BadRequest(
+                "provide either 'action_index' or 'receipt_digest', not both".into(),
+            ));
+        }
+        let guard = self
+            .light_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = guard.lookup_action_proof(lookup)?;
+        let leaf_count = rec.action_receipt_digests.len();
+        if leaf_count == 0 {
+            return Err(ApiError::BadRequest(format!(
+                "block #{} contains 0 action receipts",
+                rec.block_num
+            )));
+        }
+        let (leaf_index, target_digest) = match receipt_digest {
+            Some(digest) => {
+                let idx = rec
+                    .action_receipt_digests
+                    .iter()
+                    .position(|d| *d == digest)
+                    .ok_or_else(|| {
+                        ApiError::BadRequest(format!(
+                            "receipt_digest {digest} not found in block #{}",
+                            rec.block_num
+                        ))
+                    })?;
+                (idx, digest)
+            }
+            None => {
+                let idx = action_index.unwrap_or(0);
+                if idx >= leaf_count {
+                    return Err(ApiError::BadRequest(format!(
+                        "action_index {idx} out of range for block #{} (leaf_count={leaf_count})",
+                        rec.block_num
+                    )));
+                }
+                (idx, rec.action_receipt_digests[idx])
+            }
+        };
+        let action_proof =
+            SavannaMerkle::generate_inclusion_proof(&rec.action_receipt_digests, leaf_index)
+                .ok_or_else(|| {
+                    ApiError::Internal(format!(
+                        "failed generating SavannaMerkleProof for block #{} index {leaf_index}",
+                        rec.block_num
+                    ))
+                })?;
+        Ok(ActionProofResponse {
+            block_num: rec.block_num,
+            block_id: rec.block_id,
+            action_mroot: rec.action_mroot,
+            finality_mroot: rec.finality_mroot,
+            finality_leaf: rec.finality_leaf,
+            pre_validation_tree: rec.pre_validation_tree.clone(),
+            receipt_digest: target_digest,
+            leaf_index,
+            leaf_count,
+            action_proof,
+        })
     }
 
     fn append_finalized_to_log_with_sync(
@@ -1151,6 +1454,26 @@ impl ChainApiService for RuntimeChainApiService {
         };
         SignedBlock::from_fc_bytes(&raw)
             .map_err(|e| ApiError::Internal(format!("failed decoding stored block: {e}")))
+    }
+
+    fn get_light_bootstrap(
+        &self,
+        lookup: LightBootstrapLookup,
+    ) -> Result<LightBootstrapResponse, ApiError> {
+        self.writer
+            .provider
+            .get_light_bootstrap(lookup, self.timing)
+    }
+
+    fn get_action_proof(
+        &self,
+        lookup: BlockLookup,
+        action_index: Option<usize>,
+        receipt_digest: Option<Checksum256>,
+    ) -> Result<ActionProofResponse, ApiError> {
+        self.writer
+            .provider
+            .get_action_proof(lookup, action_index, receipt_digest)
     }
 
     fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
@@ -3576,6 +3899,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             config.chain_id,
             block_log,
             head_info,
+            ctrl.header_state().to_bootstrap(),
         ));
 
         let ship_archive = if config.ship_listen.is_some() || config.ship_dir.is_some() {
@@ -4340,16 +4664,26 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         }
     }
 
-    // 4. Publish block to lock-minimal P2P/HTTP BlockProvider cache.
-    ctx.provider.record_applied_block(
-        block_num,
-        block_id,
-        raw_signed_block.clone(),
-        ChainHeadInfo {
-            lib_block_num: lib_num,
-            lib_block_id: lib_id,
-            head_block_num: block_num,
-            head_block_id: block_id,
+    // 4. Publish block to lock-minimal P2P/HTTP BlockProvider and Savanna light-proof caches.
+    let new_head_info = ChainHeadInfo {
+        lib_block_num: lib_num,
+        lib_block_id: lib_id,
+        head_block_num: block_num,
+        head_block_id: block_id,
+    };
+    ctx.provider
+        .record_applied_block(block_num, block_id, raw_signed_block.clone(), new_head_info);
+    ctx.provider.record_light_proof(
+        new_head_info,
+        header_state.to_bootstrap(),
+        BlockActionProofRecord {
+            block_num,
+            block_id,
+            action_mroot: detailed.finality_leaf.action_mroot,
+            finality_mroot: detailed.validation_mroot,
+            finality_leaf: detailed.finality_leaf,
+            pre_validation_tree: detailed.pre_validation_tree.clone(),
+            action_receipt_digests: detailed.action_receipt_digests.clone(),
         },
     );
 
@@ -7219,5 +7553,294 @@ mod tests {
             .wait_stopped()
             .await
             .expect("shutdown recovered node");
+    }
+
+    #[test]
+    fn light_proof_cache_bounds_fork_switch_and_lookup_semantics() {
+        use antelope_crypto::{MerkleTree, sha256};
+        use antelope_finality::{FinalityCore, FinalizerPolicy};
+        use antelope_primitives::{BlockHeader, ProducerAuthoritySchedule, ProposerPolicy};
+        use std::collections::BTreeSet;
+
+        fn synthetic_id(block_num: u32, branch_tag: u8) -> Checksum256 {
+            let mut bytes = [branch_tag; 32];
+            bytes[0..4].copy_from_slice(&block_num.to_be_bytes());
+            Checksum256::from_bytes(bytes)
+        }
+
+        fn synthetic_bootstrap(block_num: u32, branch_tag: u8) -> SavannaBootstrapState {
+            let prev = synthetic_id(block_num.saturating_sub(1), branch_tag);
+            let id = synthetic_id(block_num, branch_tag);
+            let slot = BlockSlot::new(block_num);
+            let header = BlockHeader {
+                timestamp: slot,
+                producer: Name::from_raw(0),
+                confirmed: 0,
+                previous: prev,
+                transaction_mroot: Checksum256::ZERO,
+                action_mroot: Checksum256::ZERO,
+                schedule_version: 1,
+                new_producers: None,
+                header_extensions: Vec::new(),
+            };
+            SavannaBootstrapState {
+                block_id: id,
+                header,
+                activated_protocol_features: BTreeSet::new(),
+                core: FinalityCore::create_for_genesis_block(id, slot),
+                active_finalizer_policy: FinalizerPolicy {
+                    generation: 1,
+                    threshold: 1,
+                    finalizers: Vec::new(),
+                },
+                active_proposer_policy: ProposerPolicy {
+                    proposal_time: slot,
+                    proposer_schedule: ProducerAuthoritySchedule {
+                        version: 1,
+                        producers: Vec::new(),
+                    },
+                },
+                latest_proposed_proposer_policy: None,
+                latest_pending_proposer_policy: None,
+                proposed_finalizer_policies: Vec::new(),
+                pending_finalizer_policy: None,
+                latest_qc_claim_block_active_finalizer_policy: None,
+                finalizer_policy_generation: 1,
+                last_pending_finalizer_policy_digest: Checksum256::ZERO,
+                last_pending_finalizer_policy_start_timestamp: slot,
+            }
+        }
+
+        fn synthetic_record(block_num: u32, branch_tag: u8) -> BlockActionProofRecord {
+            let receipts = vec![
+                sha256(&[b"r0", &block_num.to_le_bytes()[..], &[branch_tag]].concat()),
+                sha256(&[b"r1", &block_num.to_le_bytes()[..], &[branch_tag]].concat()),
+            ];
+            let action_mroot = SavannaMerkle.root(&receipts);
+            let leaf = FinalityLeafNode::new(
+                block_num,
+                BlockSlot::new(block_num),
+                BlockSlot::new(block_num.saturating_sub(1)),
+                sha256(&[b"fd", &block_num.to_le_bytes()[..], &[branch_tag]].concat()),
+                action_mroot,
+            );
+            let mut tree = IncrementalMerkleTree::default();
+            let pre_tree = tree.clone();
+            tree.append(leaf.digest().expect("leaf digest"));
+            BlockActionProofRecord {
+                block_num,
+                block_id: synthetic_id(block_num, branch_tag),
+                action_mroot,
+                finality_mroot: tree.root(),
+                finality_leaf: leaf,
+                pre_validation_tree: pre_tree,
+                action_receipt_digests: receipts,
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let block_log = BlockLog::open(tmp.path().join("blocks")).expect("open block_log");
+        let chain_id = Checksum256::from_bytes([0x42; 32]);
+        let seed_head = ChainHeadInfo {
+            lib_block_num: 98,
+            lib_block_id: synthetic_id(98, 0x0A),
+            head_block_num: 100,
+            head_block_id: synthetic_id(100, 0x0A),
+        };
+        let provider = RuntimeBlockProvider::new(
+            chain_id,
+            block_log,
+            seed_head,
+            synthetic_bootstrap(100, 0x0A),
+        );
+
+        // Startup seed: LIB #98 is not cached, so Default falls back to head #100.
+        let def0 = provider
+            .get_light_bootstrap(LightBootstrapLookup::Default, TimingSpec::ANTELOPE_500MS)
+            .expect("default bootstrap falls back to head");
+        assert_eq!(def0.block_num, 100);
+        assert_eq!(def0.block_id, synthetic_id(100, 0x0A));
+        assert_eq!(def0.chain_id, chain_id);
+
+        // Record branch A: #101..=#104 with LIB advancing to #102.
+        for bn in 101..=104u32 {
+            let lib = bn.saturating_sub(2);
+            provider.record_light_proof(
+                ChainHeadInfo {
+                    lib_block_num: lib,
+                    lib_block_id: synthetic_id(lib, 0x0A),
+                    head_block_num: bn,
+                    head_block_id: synthetic_id(bn, 0x0A),
+                },
+                synthetic_bootstrap(bn, 0x0A),
+                synthetic_record(bn, 0x0A),
+            );
+        }
+
+        // Default prefers cached LIB (#102) over head (#104).
+        let def_lib = provider
+            .get_light_bootstrap(LightBootstrapLookup::Default, TimingSpec::ANTELOPE_500MS)
+            .expect("default prefers LIB");
+        assert_eq!(def_lib.block_num, 102);
+
+        // BlocksBehindHead(3) -> 104 - 3 = 101; BlocksBehindHead(999) clamps to earliest (#100).
+        let behind3 = provider
+            .get_light_bootstrap(
+                LightBootstrapLookup::BlocksBehindHead(3),
+                TimingSpec::ANTELOPE_500MS,
+            )
+            .expect("behind 3");
+        assert_eq!(behind3.block_num, 101);
+        let clamped = provider
+            .get_light_bootstrap(
+                LightBootstrapLookup::BlocksBehindHead(999),
+                TimingSpec::ANTELOPE_500MS,
+            )
+            .expect("clamped to earliest");
+        assert_eq!(clamped.block_num, 100);
+
+        // Action proof by default index 0, explicit index 1, receipt_digest, and rejections.
+        let p0 = provider
+            .get_action_proof(BlockLookup::Num(103), None, None)
+            .expect("default index 0");
+        assert_eq!(p0.leaf_index, 0);
+        assert_eq!(p0.leaf_count, 2);
+        assert!(SavannaMerkle::verify_inclusion(
+            &p0.action_mroot,
+            &p0.receipt_digest,
+            &p0.action_proof
+        ));
+        let p1 = provider
+            .get_action_proof(BlockLookup::Id(synthetic_id(103, 0x0A)), Some(1), None)
+            .expect("index 1 by block id");
+        assert_eq!(p1.leaf_index, 1);
+        let p1_by_digest = provider
+            .get_action_proof(BlockLookup::Num(103), None, Some(p1.receipt_digest))
+            .expect("lookup by receipt_digest");
+        assert_eq!(p1_by_digest, p1);
+        assert!(
+            provider
+                .get_action_proof(BlockLookup::Num(103), Some(2), None)
+                .is_err()
+        );
+        assert!(
+            provider
+                .get_action_proof(BlockLookup::Num(103), Some(0), Some(p0.receipt_digest))
+                .is_err()
+        );
+
+        // Record a block with 0 action receipts and verify clean BadRequest (no panic).
+        let mut empty_rec = synthetic_record(105, 0x0A);
+        empty_rec.action_receipt_digests.clear();
+        provider.record_light_proof(
+            ChainHeadInfo {
+                lib_block_num: 102,
+                lib_block_id: synthetic_id(102, 0x0A),
+                head_block_num: 105,
+                head_block_id: synthetic_id(105, 0x0A),
+            },
+            synthetic_bootstrap(105, 0x0A),
+            empty_rec,
+        );
+        assert!(matches!(
+            provider.get_action_proof(BlockLookup::Num(105), Some(0), None),
+            Err(ApiError::BadRequest(_))
+        ));
+
+        // Fork switch to shorter branch B at #103b: must evict BOTH higher #104a AND replaced #103a!
+        provider.record_light_proof(
+            ChainHeadInfo {
+                lib_block_num: 102,
+                lib_block_id: synthetic_id(102, 0x0A),
+                head_block_num: 103,
+                head_block_id: synthetic_id(103, 0x0B),
+            },
+            synthetic_bootstrap(103, 0x0B),
+            synthetic_record(103, 0x0B),
+        );
+        assert!(
+            provider
+                .get_light_bootstrap(
+                    LightBootstrapLookup::Block(BlockLookup::Num(104)),
+                    TimingSpec::ANTELOPE_500MS,
+                )
+                .is_err(),
+            "stale higher height #104a must be evicted on fork switch"
+        );
+        assert!(
+            provider
+                .get_light_bootstrap(
+                    LightBootstrapLookup::Block(BlockLookup::Id(synthetic_id(104, 0x0A))),
+                    TimingSpec::ANTELOPE_500MS,
+                )
+                .is_err(),
+            "stale higher block_id #104a must be evicted on fork switch"
+        );
+        assert!(
+            provider
+                .get_light_bootstrap(
+                    LightBootstrapLookup::Block(BlockLookup::Id(synthetic_id(103, 0x0A))),
+                    TimingSpec::ANTELOPE_500MS,
+                )
+                .is_err(),
+            "replaced same-height block_id #103a must be evicted on fork switch"
+        );
+        assert!(
+            provider
+                .get_action_proof(BlockLookup::Id(synthetic_id(103, 0x0A)), Some(0), None)
+                .is_err(),
+            "replaced same-height action proof #103a must be evicted on fork switch"
+        );
+        assert!(
+            provider
+                .get_action_proof(BlockLookup::Num(104), Some(0), None)
+                .is_err(),
+            "stale higher action proof #104a must be evicted on fork switch"
+        );
+        let b103 = provider
+            .get_light_bootstrap(
+                LightBootstrapLookup::Block(BlockLookup::Num(103)),
+                TimingSpec::ANTELOPE_500MS,
+            )
+            .expect("#103b present");
+        assert_eq!(b103.block_id, synthetic_id(103, 0x0B));
+
+        // Bounded capacity check: push > MAX_LIGHT_PROOF_CACHE_BLOCKS blocks and verify exact bound.
+        let end_bn = 104 + (MAX_LIGHT_PROOF_CACHE_BLOCKS as u32) + 20;
+        for bn in 104..=end_bn {
+            provider.record_light_proof(
+                ChainHeadInfo {
+                    lib_block_num: bn.saturating_sub(2),
+                    lib_block_id: synthetic_id(bn.saturating_sub(2), 0x0B),
+                    head_block_num: bn,
+                    head_block_id: synthetic_id(bn, 0x0B),
+                },
+                synthetic_bootstrap(bn, 0x0B),
+                synthetic_record(bn, 0x0B),
+            );
+        }
+        let guard = provider.light_cache.read().expect("light_cache read");
+        assert_eq!(guard.bootstraps.len(), MAX_LIGHT_PROOF_CACHE_BLOCKS);
+        assert_eq!(guard.bootstrap_ids.len(), MAX_LIGHT_PROOF_CACHE_BLOCKS);
+        assert_eq!(guard.action_proofs.len(), MAX_LIGHT_PROOF_CACHE_BLOCKS);
+        assert_eq!(guard.action_proof_ids.len(), MAX_LIGHT_PROOF_CACHE_BLOCKS);
+        let earliest = *guard.bootstraps.keys().next().unwrap();
+        assert_eq!(earliest, end_bn - (MAX_LIGHT_PROOF_CACHE_BLOCKS as u32) + 1);
+        drop(guard);
+        assert!(
+            provider
+                .get_light_bootstrap(
+                    LightBootstrapLookup::Block(BlockLookup::Num(100)),
+                    TimingSpec::ANTELOPE_500MS,
+                )
+                .is_err()
+        );
+        let oldest_clamped = provider
+            .get_light_bootstrap(
+                LightBootstrapLookup::BlocksBehindHead(10_000),
+                TimingSpec::ANTELOPE_500MS,
+            )
+            .expect("clamped after eviction");
+        assert_eq!(oldest_clamped.block_num, earliest);
     }
 }

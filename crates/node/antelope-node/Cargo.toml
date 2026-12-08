@@ -42,6 +42,7 @@ tracing.workspace = true
 zeroize = "1"
 
 [dev-dependencies]
+antelope-light-wasm = { path = "../../tools/antelope-light-wasm" }
 tempfile = "3"
 
 [lints]

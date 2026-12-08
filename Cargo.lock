@@ -198,6 +198,7 @@ dependencies = [
  "antelope-chain",
  "antelope-crypto",
  "antelope-finality",
+ "antelope-light-wasm",
  "antelope-primitives",
  "antelope-snapshot",
  "antelope-state",
