@@ -19,7 +19,7 @@ use antelope_crypto::{
 use antelope_finality::QuorumThresholds;
 use antelope_node::config::{
     ConfigBackend, ConfigEngine, NodeConfigFile, ResolvedRunOptions, RunCliOverrides,
-    resolve_run_options,
+    ShipRetainBlocks, resolve_run_options,
 };
 use antelope_node::light_client::{self, LightClientConfig, LightClientRunOptions};
 use antelope_node::manifest::{
@@ -584,9 +584,9 @@ pub struct RunNodeArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub finality_data_history: Option<bool>,
 
-    /// Maximum recent blocks retained in memory by the SHiP archive ring.
-    #[arg(long, value_name = "N")]
-    pub ship_retain_blocks: Option<usize>,
+    /// Maximum recent blocks retained by SHiP (`unlimited`, `all`, `-1`, `0`, or `<N>`).
+    #[arg(long, allow_hyphen_values = true, value_name = "unlimited|N")]
+    pub ship_retain_blocks: Option<ShipRetainBlocks>,
 
     /// Directory for periodic and on-demand atomic v8 snapshot exports.
     #[arg(long, value_name = "DIR")]
@@ -2556,6 +2556,51 @@ finality_data_history = false
                 assert!(resolved.state_commitment_hook);
             }
             _ => panic!("expected Run subcommand"),
+        }
+    }
+
+    #[test]
+    fn parses_ship_retain_blocks_cli_flag_variants() {
+        for (raw, expected) in [
+            ("unlimited", 0usize),
+            ("all", 0usize),
+            ("-1", 0usize),
+            ("0", 0usize),
+            ("50000", 50_000usize),
+        ] {
+            let cli = Cli::try_parse_from([
+                "antelope-node",
+                "run",
+                "--spec",
+                "specs/alcor-testnet.toml",
+                "--ship-dir",
+                "data/ship",
+                "--ship-retain-blocks",
+                raw,
+            ])
+            .unwrap_or_else(|e| panic!("expected --ship-retain-blocks {raw} to parse: {e}"));
+            match cli.command {
+                Some(Commands::Run(args)) => {
+                    let (_, resolved) = (*args).resolve().expect("resolves cleanly");
+                    assert_eq!(resolved.ship_retain_blocks, expected);
+                }
+                _ => panic!("expected Run subcommand"),
+            }
+        }
+
+        for bad in ["forever", "-2", ""] {
+            assert!(
+                Cli::try_parse_from([
+                    "antelope-node",
+                    "run",
+                    "--spec",
+                    "specs/alcor-testnet.toml",
+                    "--ship-retain-blocks",
+                    bad,
+                ])
+                .is_err(),
+                "expected --ship-retain-blocks {bad} to be rejected"
+            );
         }
     }
 }
