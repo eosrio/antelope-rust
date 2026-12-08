@@ -8,6 +8,7 @@ pub mod block_log;
 pub mod bootstrap;
 pub mod config;
 pub mod deep_api;
+pub mod ha_mesh;
 pub mod http_api;
 pub mod light_client;
 pub mod manifest;

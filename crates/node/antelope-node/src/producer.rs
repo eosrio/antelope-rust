@@ -90,6 +90,8 @@ pub struct ProducerNodeConfig {
     pub max_mempool_bytes: usize,
     /// Initial Spring-compatible producer runtime options.
     pub runtime_options: ProducerRuntimeOptions,
+    /// Optional Track P5 `[ha_mesh]` active/standby quorum failover & `safety.dat` replication config.
+    pub ha_mesh: Option<crate::ha_mesh::HaMeshConfig>,
 }
 
 impl fmt::Debug for ProducerNodeConfig {
@@ -113,6 +115,7 @@ impl fmt::Debug for ProducerNodeConfig {
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("max_mempool_bytes", &self.max_mempool_bytes)
             .field("runtime_options", &self.runtime_options)
+            .field("ha_mesh", &self.ha_mesh)
             .finish()
     }
 }
@@ -132,6 +135,7 @@ impl Default for ProducerNodeConfig {
             max_mempool_trxs: DEFAULT_MAX_MEMPOOL_TRXS,
             max_mempool_bytes: DEFAULT_MAX_MEMPOOL_BYTES,
             runtime_options: ProducerRuntimeOptions::default(),
+            ha_mesh: None,
         }
     }
 }
@@ -1422,6 +1426,17 @@ impl<S: SafetyStore> FinalizerVoterPool<S> {
     #[must_use]
     pub const fn shared_store(&self) -> &SharedSafetyStore<S> {
         &self.shared_store
+    }
+
+    /// Monotonically reloads every local finalizer engine's in-memory [`FinalizerSafetyInfo`]
+    /// from the shared [`SafetyStore`] (used by `[ha_mesh]` after receiving replicated
+    /// `safety.dat` bytes or upon promotion to Active).
+    pub fn reload_safety_from_store(&mut self) -> Result<bool, FinalityError> {
+        let mut any = false;
+        for eng in &mut self.engines {
+            any |= eng.reload_safety_from_store()?;
+        }
+        Ok(any)
     }
 
     /// Fast-forwards finalizer safety info (`fsi.{lock, last_vote}`) from an incoming verified

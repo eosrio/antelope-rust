@@ -54,6 +54,10 @@ use crate::deep_api::{
     DeepApiStatus, DeepDeltaArchive, DeepMutationRecord, DeepScanResult, DeepScanRow,
     DeepStateSource, DeepStreamEvent, ERR_BAD_REQUEST,
 };
+use crate::ha_mesh::{
+    HaChainHealth, HaHandoffRequest, HaHandoffResponse, HaMeshHandle, HaMeshService, HaMeshStatus,
+    HaRoleEvent, HaSafetyStore, HaSigningGate,
+};
 use crate::http_api::{
     ApiError, BlockLookup, ChainApiService, HttpApiConfig, HttpApiHandle, HttpApiServer,
     SnapshotCreatedInfo,
@@ -719,6 +723,15 @@ enum WriterCommand {
         read_only: bool,
         reply: std_mpsc::SyncSender<Result<(TransactionTrace, bool), ChainError>>,
     },
+    HaApplyRole {
+        active: bool,
+        reason: String,
+    },
+    HaReloadSafety,
+    HaArmHandoff {
+        target_id: String,
+        min_quiet_seconds: u32,
+    },
     Shutdown,
 }
 
@@ -1072,6 +1085,8 @@ struct RuntimeChainApiService {
     gossip: GossipHub,
     allow_snapshot_api: bool,
     allow_producer_api: bool,
+    ha_mesh: Option<HaMeshHandle>,
+    rt_handle: tokio::runtime::Handle,
 }
 
 impl RuntimeChainApiService {
@@ -1362,6 +1377,38 @@ impl ChainApiService for RuntimeChainApiService {
             now_slot: None,
             reply,
         })
+    }
+
+    fn ha_status(&self) -> Result<HaMeshStatus, ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        let Some(ha) = &self.ha_mesh else {
+            return Err(ApiError::Forbidden(
+                "ha_mesh is not enabled on this node".into(),
+            ));
+        };
+        self.rt_handle
+            .block_on(ha.status())
+            .map_err(|e| ApiError::Internal(e.to_string()))
+    }
+
+    fn ha_handoff(&self, req: &HaHandoffRequest) -> Result<HaHandoffResponse, ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        let Some(ha) = &self.ha_mesh else {
+            return Err(ApiError::Forbidden(
+                "ha_mesh is not enabled on this node".into(),
+            ));
+        };
+        self.rt_handle
+            .block_on(ha.request_handoff(req.clone()))
+            .map_err(|e| ApiError::BadRequest(e.to_string()))
     }
 }
 
@@ -1667,6 +1714,7 @@ pub struct NodeRuntimeHandle {
     deep_api_stats: Option<Arc<DeepApiStats>>,
     wormdb_handle: Option<WormDbPushHandle>,
     wormdb_stats: Option<Arc<WormDbSinkStats>>,
+    ha_mesh: Option<HaMeshHandle>,
     latest_commitment: Option<SharedStateCommitment>,
     boot_mode: BootMode,
     outbound_connected_peers: Arc<AtomicUsize>,
@@ -1807,6 +1855,12 @@ impl NodeRuntimeHandle {
     #[must_use]
     pub fn wormdb_stats(&self) -> Option<WormDbSinkStatsSnapshot> {
         self.wormdb_stats.as_ref().map(|s| s.snapshot())
+    }
+
+    /// Reference to the running `[ha_mesh]` quorum handle, if HA mesh mode is enabled.
+    #[must_use]
+    pub const fn ha_mesh(&self) -> Option<&HaMeshHandle> {
+        self.ha_mesh.as_ref()
     }
 
     /// Most recent finalized `(block_num, digest)` computed by the rolling state commitment hook,
@@ -1967,6 +2021,9 @@ impl NodeRuntimeHandle {
         }
         if let Some(deep_api) = &self.deep_api_server {
             deep_api.signal_shutdown();
+        }
+        if let Some(ha) = &self.ha_mesh {
+            ha.shutdown();
         }
         let _ = self.writer.tx.try_send(WriterCommand::Shutdown);
     }
@@ -2445,9 +2502,44 @@ impl NodeRuntime {
         let (ready_tx, ready_rx) = oneshot::channel::<Result<WriterStartupState>>();
         let (drain_trigger_tx, mut drain_trigger_rx) = watch::channel::<Option<Duration>>(None);
         let (drain_exit_tx, drain_exit_rx) = watch::channel(false);
+        let (ha_handoff_ready_tx, mut ha_handoff_ready_rx) = watch::channel::<Option<String>>(None);
         let p2p_slot: Arc<RwLock<Option<P2pServerHandle>>> = Arc::new(RwLock::new(None));
         let gossip = GossipHub::new(Arc::clone(&p2p_slot), config.max_frame_bytes);
         let fast_path_counters = Arc::new(FastPathCounters::default());
+
+        // Start optional Track P5 `[ha_mesh]` service BEFORE spawning the chain writer so
+        // `FinalizerVoterPool<HaSafetyStore>` shares the exact same `FileSafetyStore` and
+        // lock-free `HaSigningGate`.
+        let (ha_mesh_handle, ha_role_rx, ha_gate, ha_safety_store) =
+            match producer_cfg.ha_mesh.clone() {
+                Some(ha_cfg) if ha_cfg.enabled => {
+                    let safety_path = producer_cfg
+                        .safety_file
+                        .clone()
+                        .unwrap_or_else(|| config.data_dir.join("safety.dat"));
+                    let safety_file = if producer_cfg.allow_non_durable_safety_store
+                        || ha_cfg.allow_non_durable_state
+                    {
+                        FileSafetyStore::open_without_dir_sync_for_dev(&safety_path)
+                    } else {
+                        FileSafetyStore::open(&safety_path)
+                    }
+                    .with_context(|| {
+                        format!(
+                            "failed opening ha_mesh Savanna safety store at {}",
+                            safety_path.display()
+                        )
+                    })?;
+                    let (ha_handle, role_rx) = HaMeshService::start(ha_cfg, safety_file)
+                        .await
+                        .context("failed starting [ha_mesh] service")?;
+                    let gate = ha_handle.signing_gate();
+                    let store = ha_handle.safety_store();
+                    telemetry.set_ha_handle(Some(ha_handle.clone()));
+                    (Some(ha_handle), Some(role_rx), gate, Some(store))
+                }
+                _ => (None, None, HaSigningGate::standalone_always_open(), None),
+            };
 
         let writer_cfg = config.clone();
         let writer_prod_cfg = producer_cfg.clone();
@@ -2459,6 +2551,7 @@ impl NodeRuntime {
         let writer_deep_archive = deep_archive.clone();
         let writer_latest_commitment = Arc::clone(&latest_commitment);
         let writer_commitment_blocks = Arc::clone(&commitment_blocks_committed);
+        let writer_ha_gate = ha_gate.clone();
 
         let writer_thread = std::thread::Builder::new()
             .name("antelope-chain-writer".to_owned())
@@ -2481,6 +2574,9 @@ impl NodeRuntime {
                     writer_latest_commitment,
                     writer_commitment_blocks,
                     drain_trigger_tx,
+                    writer_ha_gate,
+                    ha_safety_store,
+                    ha_handoff_ready_tx,
                     cmd_rx,
                     ready_tx,
                 );
@@ -2537,6 +2633,93 @@ impl NodeRuntime {
                 }
             });
             background_tasks.push(drain_task);
+        }
+
+        // Track P5 `[ha_mesh]` role-bridge + chain-health + coordinated handoff task.
+        if let (Some(ha_handle), Some(mut role_rx)) = (ha_mesh_handle.clone(), ha_role_rx) {
+            let ha_writer = writer_client.clone();
+            let ha_timing = config.spec.timing;
+            let ha_header_state = Arc::clone(&startup.latest_header_state);
+            let mut ha_shutdown = shutdown_rx.clone();
+            let ha_bridge = tokio::spawn(async move {
+                let mut health_tick = tokio::time::interval(Duration::from_millis(250));
+                health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        changed = ha_shutdown.changed() => {
+                            if changed.is_err() || *ha_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = health_tick.tick() => {
+                            if let Ok(hs) = ha_header_state.read() {
+                                let head_num = hs.block_num();
+                                let slot_us = ha_timing
+                                    .slot_to_timestamp_us(hs.timestamp())
+                                    .unwrap_or(0);
+                                let age_ms = u64::try_from(
+                                    current_unix_us().saturating_sub(slot_us).max(0) / 1_000,
+                                )
+                                .unwrap_or(0);
+                                ha_handle.update_chain_health(HaChainHealth {
+                                    head_block_num: head_num,
+                                    head_age_ms: age_ms,
+                                });
+                            }
+                        }
+                        changed = ha_handoff_ready_rx.changed() => {
+                            if changed.is_ok() {
+                                let target_ready = ha_handoff_ready_rx.borrow_and_update().clone();
+                                if let Some(target_id) = target_ready {
+                                    if let Err(err) = ha_handle.complete_handoff_drain().await {
+                                        eprintln!("HA     handoff transfer to '{target_id}' failed: {err}");
+                                    } else {
+                                        eprintln!("HA     transferred active lease & safety.dat to '{target_id}' (now hot standby)");
+                                    }
+                                }
+                            }
+                        }
+                        maybe_ev = role_rx.recv() => {
+                            let Some(ev) = maybe_ev else { break; };
+                            match ev {
+                                HaRoleEvent::Promoted { epoch } => {
+                                    let _ = ha_writer
+                                        .send_cmd_async(WriterCommand::HaApplyRole {
+                                            active: true,
+                                            reason: format!("promoted to ACTIVE in epoch {epoch}"),
+                                        })
+                                        .await;
+                                }
+                                HaRoleEvent::SteppedDown { epoch, new_state, reason } => {
+                                    let _ = ha_writer
+                                        .send_cmd_async(WriterCommand::HaApplyRole {
+                                            active: false,
+                                            reason: format!(
+                                                "stepped down -> {} (epoch {epoch}): {reason}",
+                                                new_state.as_str()
+                                            ),
+                                        })
+                                        .await;
+                                }
+                                HaRoleEvent::SafetyUpdated { .. } => {
+                                    let _ = ha_writer
+                                        .send_cmd_async(WriterCommand::HaReloadSafety)
+                                        .await;
+                                }
+                                HaRoleEvent::HandoffDrainRequested { target_id, min_quiet_seconds } => {
+                                    let _ = ha_writer
+                                        .send_cmd_async(WriterCommand::HaArmHandoff {
+                                            target_id,
+                                            min_quiet_seconds: u32::try_from(min_quiet_seconds).unwrap_or(10),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            background_tasks.push(ha_bridge);
         }
 
         // 1. Bind pure-Rust RFC 6455 SHiP v1 WebSocket server if requested.
@@ -2721,6 +2904,8 @@ impl NodeRuntime {
                 gossip: gossip.clone(),
                 allow_snapshot_api,
                 allow_producer_api,
+                ha_mesh: ha_mesh_handle.clone(),
+                rt_handle: tokio::runtime::Handle::current(),
             });
             let handle = HttpApiServer::bind(http_cfg, api_service)
                 .await
@@ -2926,6 +3111,9 @@ impl NodeRuntime {
         if finalizer_keys_count > 0 {
             endpoints.push(format!("finalizers={finalizer_keys_count}"));
         }
+        if let Some(ref ha) = ha_mesh_handle {
+            endpoints.push(format!("ha_mesh={}", ha.local_addr()));
+        }
         let endpoints_str = if endpoints.is_empty() {
             String::new()
         } else {
@@ -2955,6 +3143,7 @@ impl NodeRuntime {
             deep_api_stats,
             wormdb_handle,
             wormdb_stats,
+            ha_mesh: ha_mesh_handle,
             latest_commitment: commitment_handle,
             boot_mode: startup.boot_mode,
             outbound_connected_peers,
@@ -2984,6 +3173,9 @@ fn run_writer_thread(
     latest_commitment: Arc<RwLock<Option<(u32, Checksum256)>>>,
     commitment_blocks_committed: Arc<AtomicU64>,
     drain_trigger_tx: watch::Sender<Option<Duration>>,
+    ha_gate: HaSigningGate,
+    ha_safety_store: Option<HaSafetyStore>,
+    ha_handoff_ready_tx: watch::Sender<Option<String>>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
 ) {
@@ -3004,6 +3196,9 @@ fn run_writer_thread(
             latest_commitment,
             commitment_blocks_committed,
             drain_trigger_tx,
+            ha_gate,
+            ha_safety_store,
+            ha_handoff_ready_tx,
             *state,
             cmd_rx,
             ready_tx,
@@ -3024,6 +3219,9 @@ fn run_writer_thread(
             latest_commitment,
             commitment_blocks_committed,
             drain_trigger_tx,
+            ha_gate,
+            ha_safety_store,
+            ha_handoff_ready_tx,
             *state,
             cmd_rx,
             ready_tx,
@@ -3044,6 +3242,9 @@ fn run_writer_thread(
             latest_commitment,
             commitment_blocks_committed,
             drain_trigger_tx,
+            ha_gate,
+            ha_safety_store,
+            ha_handoff_ready_tx,
             *state,
             cmd_rx,
             ready_tx,
@@ -3057,7 +3258,7 @@ struct WriterContext<B: FinalizedBackend> {
     fork_db: ForkDbStore,
     fork_tree: SavannaForkTree,
     mempool: PendingTrxPool,
-    finalizer_pool: Option<FinalizerVoterPool<FileSafetyStore>>,
+    finalizer_pool: Option<FinalizerVoterPool<HaSafetyStore>>,
     key_store: LocalKeyStore,
     producer_names: HashSet<Name>,
     runtime_options: ProducerRuntimeOptions,
@@ -3066,6 +3267,9 @@ struct WriterContext<B: FinalizedBackend> {
     drain_state: ProducerDrainState,
     drain_min_quiet_seconds: u32,
     drain_trigger_tx: watch::Sender<Option<Duration>>,
+    ha_gate: HaSigningGate,
+    ha_handoff_armed: Option<(String, u32)>,
+    ha_handoff_ready_tx: watch::Sender<Option<String>>,
     scheduled_features: Vec<Checksum256>,
     timing: TimingSpec,
     provider: Arc<RuntimeBlockProvider>,
@@ -3108,6 +3312,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     latest_commitment: Arc<RwLock<Option<(u32, Checksum256)>>>,
     commitment_blocks_committed: Arc<AtomicU64>,
     drain_trigger_tx: watch::Sender<Option<Duration>>,
+    ha_gate: HaSigningGate,
+    ha_safety_store: Option<HaSafetyStore>,
+    ha_handoff_ready_tx: watch::Sender<Option<String>>,
     mut state: ChainState<B>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
@@ -3203,10 +3410,6 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         )?;
 
         let finalizer_pool = if key_store.finalizer_key_count() > 0 {
-            let safety_path = producer_cfg
-                .safety_file
-                .clone()
-                .unwrap_or_else(|| config.data_dir.join("safety.dat"));
             let mut bls_keys = Vec::with_capacity(key_store.finalizer_key_count());
             for (_, sk_bytes) in key_store.finalizer_bls_keys() {
                 bls_keys.push(
@@ -3214,12 +3417,31 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         .map_err(|e| anyhow!("invalid BLS finalizer secret key: {e}"))?,
                 );
             }
-            Some(FinalizerVoterPool::open_file_backed(
-                &safety_path,
-                producer_cfg.allow_non_durable_safety_store,
-                ctrl.header_state(),
-                bls_keys,
-            )?)
+            let ha_store = match ha_safety_store {
+                Some(store) => store,
+                None => {
+                    let safety_path = producer_cfg
+                        .safety_file
+                        .clone()
+                        .unwrap_or_else(|| config.data_dir.join("safety.dat"));
+                    let file_store = if producer_cfg.allow_non_durable_safety_store {
+                        FileSafetyStore::open_without_dir_sync_for_dev(&safety_path)
+                    } else {
+                        FileSafetyStore::open(&safety_path)
+                    }
+                    .with_context(|| {
+                        format!(
+                            "failed opening Savanna finalizer safety store at {}",
+                            safety_path.display()
+                        )
+                    })?;
+                    HaSafetyStore::standalone(file_store)
+                }
+            };
+            Some(
+                FinalizerVoterPool::new_with_store(ha_store, ctrl.header_state(), bls_keys)
+                    .context("failed initializing SavannaFinalityEngine pool")?,
+            )
         } else {
             None
         };
@@ -3287,11 +3509,14 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             key_store,
             producer_names,
             runtime_options: producer_cfg.runtime_options,
-            paused: producer_cfg.start_paused,
-            finalizer_paused: false,
+            paused: producer_cfg.start_paused || ha_gate.is_managed(),
+            finalizer_paused: ha_gate.is_managed(),
             drain_state: ProducerDrainState::Idle,
             drain_min_quiet_seconds: DEFAULT_DRAIN_MIN_QUIET_SECONDS,
             drain_trigger_tx,
+            ha_gate,
+            ha_handoff_armed: None,
+            ha_handoff_ready_tx,
             scheduled_features: Vec::new(),
             timing,
             provider: Arc::clone(&provider),
@@ -3502,6 +3727,59 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             WriterCommand::ProducerDrainStatusSync { now_slot, reply } => {
                 let status = build_producer_drain_status(&ctx, now_slot);
                 let _ = reply.send(status);
+            }
+            WriterCommand::HaApplyRole { active, reason } => {
+                if active {
+                    if let Some(pool) = ctx.finalizer_pool.as_mut()
+                        && let Err(err) = pool.reload_safety_from_store()
+                    {
+                        eprintln!("HA     failed reloading safety.dat before promotion: {err}");
+                        ctx.paused = true;
+                        ctx.finalizer_paused = true;
+                        ctx.ha_gate.revoke();
+                        continue;
+                    }
+                    ctx.ha_handoff_armed = None;
+                    ctx.paused = false;
+                    ctx.finalizer_paused = false;
+                    eprintln!("HA     {reason}");
+                    ctx.telemetry.record_event("info", "ha_mesh", reason);
+                } else {
+                    ctx.paused = true;
+                    ctx.finalizer_paused = true;
+                    ctx.ha_handoff_armed = None;
+                    eprintln!("HA     {reason}");
+                    ctx.telemetry.record_event("warn", "ha_mesh", reason);
+                }
+            }
+            WriterCommand::HaReloadSafety => {
+                if let Some(pool) = ctx.finalizer_pool.as_mut() {
+                    let _ = pool.reload_safety_from_store();
+                }
+            }
+            WriterCommand::HaArmHandoff {
+                target_id,
+                min_quiet_seconds,
+            } => {
+                let now_slot = unix_us_to_slot(current_unix_us(), &ctx.timing);
+                let window = compute_producer_window(
+                    ctx.ctrl.header_state(),
+                    &ctx.producer_names,
+                    now_slot,
+                    &ctx.timing,
+                );
+                if is_safe_to_drain_now(ctx.paused, &window, min_quiet_seconds, &ctx.timing) {
+                    ctx.paused = true;
+                    ctx.finalizer_paused = true;
+                    ctx.ha_gate.revoke();
+                    ctx.ha_handoff_armed = None;
+                    let _ = ctx.ha_handoff_ready_tx.send(Some(target_id));
+                } else {
+                    eprintln!(
+                        "HA     coordinated handoff armed for '{target_id}'; finishing current round safely"
+                    );
+                    ctx.ha_handoff_armed = Some((target_id, min_quiet_seconds));
+                }
             }
             WriterCommand::IngestVote { vote, reply } => {
                 let fin_vote = wire_vote_to_finality(&vote);
@@ -3904,7 +4182,11 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
                 .timing
                 .slot_to_timestamp_us(header_state.timestamp())
                 .is_ok_and(|slot_us| current_unix_us().saturating_sub(slot_us) > 15_000_000);
-        if ctx.replaying_startup_fork_db || block_too_old_to_vote || ctx.finalizer_paused {
+        if ctx.replaying_startup_fork_db
+            || block_too_old_to_vote
+            || ctx.finalizer_paused
+            || !ctx.ha_gate.is_signing_allowed_now()
+        {
             if let (Some(qc), Some(target_hs)) = (received_qc, qc_target_hs.as_ref())
                 && qc.is_strong()
             {
@@ -4465,7 +4747,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     explicit_slot: Option<BlockSlot>,
 ) -> Result<Option<(ProducedBlockOutcome, Vec<WireVoteMessage>)>> {
-    if ctx.paused || ctx.producer_names.is_empty() {
+    if ctx.paused || ctx.producer_names.is_empty() || !ctx.ha_gate.is_signing_allowed_now() {
         maybe_finish_armed_drain_on_idle(ctx, explicit_slot);
         return Ok(None);
     }
@@ -4619,6 +4901,15 @@ fn produce_block_in_writer<B: FinalizedBackend>(
             ),
         );
     }
+    if ctx.ha_handoff_armed.is_some()
+        && is_last_block_of_round(target_slot, &ctx.timing)
+        && let Some((target_id, _)) = ctx.ha_handoff_armed.take()
+    {
+        ctx.paused = true;
+        ctx.finalizer_paused = true;
+        ctx.ha_gate.revoke();
+        let _ = ctx.ha_handoff_ready_tx.send(Some(target_id));
+    }
 
     Ok(Some((produced, emitted_votes)))
 }
@@ -4739,6 +5030,24 @@ fn maybe_finish_armed_drain_on_idle<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     explicit_now_slot: Option<BlockSlot>,
 ) {
+    if let Some((ref target_id, min_quiet_seconds)) = ctx.ha_handoff_armed {
+        let now_slot =
+            explicit_now_slot.unwrap_or_else(|| unix_us_to_slot(current_unix_us(), &ctx.timing));
+        let window = compute_producer_window(
+            ctx.ctrl.header_state(),
+            &ctx.producer_names,
+            now_slot,
+            &ctx.timing,
+        );
+        if is_safe_to_drain_now(ctx.paused, &window, min_quiet_seconds, &ctx.timing) {
+            let tid = target_id.clone();
+            ctx.ha_handoff_armed = None;
+            ctx.paused = true;
+            ctx.finalizer_paused = true;
+            ctx.ha_gate.revoke();
+            let _ = ctx.ha_handoff_ready_tx.send(Some(tid));
+        }
+    }
     if ctx.drain_state != ProducerDrainState::Armed {
         return;
     }

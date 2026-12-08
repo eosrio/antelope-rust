@@ -363,6 +363,24 @@ impl<S: SafetyStore> SavannaFinalityEngine<S> {
         &self.fsi
     }
 
+    /// Monotonically reloads this engine's in-memory [`FinalizerSafetyInfo`] from its backing
+    /// [`SafetyStore`] (used by `[ha_mesh]` when a standby receives replicated `safety.dat`
+    /// watermarks or is promoted to active). Never regresses watermarks and resets `has_voted`
+    /// to `false` on advancement so incoming strong QCs can also fast-forward safely.
+    pub fn reload_safety_from_store(&mut self) -> Result<bool, FinalityError> {
+        let Some(pk) = self.local_public_key else {
+            return Ok(false);
+        };
+        let Some(persisted) = self.safety_store.load(&pk)? else {
+            return Ok(false);
+        };
+        let advanced = crate::safety::merge_safety_info_monotonic(&mut self.fsi, &persisted);
+        if advanced {
+            self.has_voted = false;
+        }
+        Ok(advanced)
+    }
+
     /// Returns the local finalizer's BLS12-381 public key, if configured as an active finalizer.
     #[must_use]
     pub const fn local_public_key(&self) -> Option<BlsPublicKey> {

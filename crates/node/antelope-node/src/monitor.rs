@@ -31,6 +31,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use crate::deep_api::{DeepApiStats, DeepApiStatsSnapshot};
+use crate::ha_mesh::{HaMeshHandle, HaMetricsSnapshot};
 use crate::p2p_server::P2pServerHandle;
 use crate::wormwire::{WormDbSinkStats, WormDbSinkStatsSnapshot};
 
@@ -364,6 +365,8 @@ pub struct MonitorSnapshot {
     pub state_commitment_lib_block: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_commitment_digest: Option<String>,
+    #[serde(skip_serializing)]
+    pub ha_metrics: Option<HaMetricsSnapshot>,
     pub peers: Vec<PeerTelemetryView>,
     pub top_actions: Vec<ActionProfileView>,
     pub timeseries: Vec<TimeseriesPoint>,
@@ -486,6 +489,7 @@ struct TelemetryInner {
     deep_api_stats: Option<Arc<DeepApiStats>>,
     wormdb_stats: Option<Arc<WormDbSinkStats>>,
     state_commitment: Option<SharedStateCommitment>,
+    ha_handle: Option<HaMeshHandle>,
 }
 
 /// Lock-minimal shared node telemetry & profiling hub.
@@ -586,6 +590,7 @@ impl TelemetryHub {
                 deep_api_stats: None,
                 wormdb_stats: None,
                 state_commitment: None,
+                ha_handle: None,
             }),
         })
     }
@@ -635,6 +640,15 @@ impl TelemetryHub {
         g.deep_api_stats = deep_api_stats;
         g.wormdb_stats = wormdb_stats;
         g.state_commitment = state_commitment;
+    }
+
+    /// Attaches the live `[ha_mesh]` handle so Prometheus `/metrics` exports HA lease/quorum series.
+    pub fn set_ha_handle(&self, ha_handle: Option<HaMeshHandle>) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.ha_handle = ha_handle;
     }
 
     /// Updates boot description and resolved bound listener addresses once startup finishes.
@@ -1401,6 +1415,7 @@ impl TelemetryHub {
             wormdb,
             state_commitment_lib_block,
             state_commitment_digest,
+            ha_metrics: g.ha_handle.as_ref().map(HaMeshHandle::metrics_snapshot),
             peers,
             top_actions,
             timeseries,
@@ -1922,6 +1937,57 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         "antelope_state_commitment_lib_block {}",
         s.state_commitment_lib_block.unwrap_or(0)
     );
+
+    if let Some(ha) = s.ha_metrics {
+        let _ = writeln!(
+            out,
+            "# HELP antelope_ha_role Current [ha_mesh] role (2=active, 3=draining, 1=candidate, 0=standby, -1=fenced)."
+        );
+        let _ = writeln!(out, "# TYPE antelope_ha_role gauge");
+        let _ = writeln!(out, "antelope_ha_role {}", ha.role_code);
+        let _ = writeln!(
+            out,
+            "# HELP antelope_ha_epoch Current monotonic [ha_mesh] lease epoch."
+        );
+        let _ = writeln!(out, "# TYPE antelope_ha_epoch gauge");
+        let _ = writeln!(out, "antelope_ha_epoch {}", ha.epoch);
+        let _ = writeln!(
+            out,
+            "# HELP antelope_ha_connected_voting_nodes Connected voting nodes including self."
+        );
+        let _ = writeln!(out, "# TYPE antelope_ha_connected_voting_nodes gauge");
+        let _ = writeln!(
+            out,
+            "antelope_ha_connected_voting_nodes {}",
+            ha.connected_voting_nodes
+        );
+        let _ = writeln!(
+            out,
+            "# HELP antelope_ha_signing_allowed Whether local hardware-clock signing lease gate allows signing (1=yes, 0=fenced)."
+        );
+        let _ = writeln!(out, "# TYPE antelope_ha_signing_allowed gauge");
+        let _ = writeln!(
+            out,
+            "antelope_ha_signing_allowed {}",
+            u8::from(ha.signing_allowed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP antelope_ha_lease_remaining_ms Remaining milliseconds on active signing lease."
+        );
+        let _ = writeln!(out, "# TYPE antelope_ha_lease_remaining_ms gauge");
+        let _ = writeln!(
+            out,
+            "antelope_ha_lease_remaining_ms {}",
+            ha.lease_remaining_ms
+        );
+        let _ = writeln!(
+            out,
+            "# HELP antelope_ha_fsi_seq Monotonic replicated safety.dat sequence counter."
+        );
+        let _ = writeln!(out, "# TYPE antelope_ha_fsi_seq counter");
+        let _ = writeln!(out, "antelope_ha_fsi_seq {}", ha.fsi_seq);
+    }
 
     out
 }

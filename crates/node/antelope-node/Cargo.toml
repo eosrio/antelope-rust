@@ -26,6 +26,7 @@ clap = { workspace = true, features = ["env"] }
 getrandom = "0.4"
 hex.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+ring = "0.17"
 rs_abieos = { git = "https://github.com/eosrio/rs-abieos", rev = "ae1249cc77c7f2750d66b8cfb3049eb3ab0a71d9", default-features = false, features = ["rust-backend"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
@@ -41,7 +42,6 @@ tracing.workspace = true
 zeroize = "1"
 
 [dev-dependencies]
-ring = "0.17"
 tempfile = "3"
 
 [lints]

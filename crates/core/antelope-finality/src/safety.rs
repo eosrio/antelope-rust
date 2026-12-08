@@ -614,6 +614,46 @@ pub(crate) fn validate_monotonicity(
     Ok(())
 }
 
+/// Monotonically merges `incoming` into `local` without ever regressing `last_vote`, `lock`, or
+/// `other_branch_latest_time` (`SB-04` replication safety invariant).
+///
+/// Returns `true` iff any watermark in `local` strictly advanced.
+pub fn merge_safety_info_monotonic(
+    local: &mut FinalizerSafetyInfo,
+    incoming: &FinalizerSafetyInfo,
+) -> bool {
+    let mut changed = false;
+
+    if let Some(inc_vote) = &incoming.last_vote {
+        let should_advance = match &local.last_vote {
+            None => true,
+            Some(cur) => inc_vote.timestamp > cur.timestamp,
+        };
+        if should_advance {
+            local.last_vote = Some(inc_vote.clone());
+            changed = true;
+        }
+    }
+
+    if let Some(inc_lock) = &incoming.lock {
+        let should_advance = match &local.lock {
+            None => true,
+            Some(cur) => inc_lock.timestamp > cur.timestamp,
+        };
+        if should_advance {
+            local.lock = Some(inc_lock.clone());
+            changed = true;
+        }
+    }
+
+    if incoming.other_branch_latest_time > local.other_branch_latest_time {
+        local.other_branch_latest_time = incoming.other_branch_latest_time;
+        changed = true;
+    }
+
+    changed
+}
+
 /// Deterministic in-memory [`SafetyStore`] + [`PqSafetyStore`] for unit tests and simulation harnesses.
 ///
 /// Enforces the same monotonicity invariants as the on-disk atomic-fsync store.
@@ -838,6 +878,74 @@ impl FileSafetyStore {
     #[must_use]
     pub fn leaves_remaining(&self, key_id: &PqFinalizerKeyId) -> Option<(u64, u64)> {
         <Self as PqSafetyStore>::leaves_remaining(self, key_id)
+    }
+
+    /// Serializes the current persisted records into canonical CRC-32-protected `safety.dat`
+    /// bytes (v1 when no PQ records exist; v2 otherwise) for `[ha_mesh]` replication.
+    pub fn export_bytes(&self) -> Result<Vec<u8>, SafetyStoreError> {
+        if self.pq_records.is_empty() {
+            encode_safety_file_v1(&self.records)
+        } else {
+            encode_safety_file_v2(&self.records, &self.pq_records)
+        }
+    }
+
+    /// Monotonically merges CRC-32-verified `safety.dat` bytes received from a peer (or witness)
+    /// into this store, persisting atomically with `fsync` iff any watermark advanced.
+    ///
+    /// Never regresses `last_vote`, `lock`, `other_branch_latest_time`, or PQ `next_leaf_index`.
+    /// Returns `Ok(true)` if the on-disk state advanced, or `Ok(false)` if incoming bytes were
+    /// already superseded or equal.
+    pub fn merge_monotonic_from_bytes(&mut self, bytes: &[u8]) -> Result<bool, SafetyStoreError> {
+        let decoded = decode_safety_file_v2(bytes)?;
+        let mut candidate_bls = self.records.clone();
+        let mut candidate_pq = self.pq_records.clone();
+        let mut changed = false;
+
+        for (pk, inc) in decoded.bls_records {
+            match candidate_bls.get_mut(&pk) {
+                Some(local) => {
+                    changed |= merge_safety_info_monotonic(local, &inc);
+                }
+                None => {
+                    candidate_bls.insert(pk, inc);
+                    changed = true;
+                }
+            }
+        }
+
+        for (key_id, inc) in decoded.pq_records {
+            match candidate_pq.get_mut(&key_id) {
+                Some(local) => {
+                    let s_chg = merge_safety_info_monotonic(&mut local.safety, &inc.safety);
+                    let l_chg = inc.leaf_state.next_leaf_index > local.leaf_state.next_leaf_index
+                        && inc.leaf_state.max_leaves == local.leaf_state.max_leaves;
+                    if l_chg {
+                        local.leaf_state.next_leaf_index = inc.leaf_state.next_leaf_index;
+                    }
+                    changed |= s_chg || l_chg;
+                }
+                None => {
+                    candidate_pq.insert(key_id, inc);
+                    changed = true;
+                }
+            }
+        }
+
+        if !changed {
+            return Ok(false);
+        }
+
+        let encoded = if candidate_pq.is_empty() {
+            encode_safety_file_v1(&candidate_bls)?
+        } else {
+            encode_safety_file_v2(&candidate_bls, &candidate_pq)?
+        };
+        self.write_atomic(&encoded)?;
+        self.records = candidate_bls;
+        self.pq_records = candidate_pq;
+        self.persist_count = self.persist_count.saturating_add(1);
+        Ok(true)
     }
 
     fn write_atomic(&self, payload: &[u8]) -> Result<(), SafetyStoreError> {

@@ -26,6 +26,7 @@ use crate::deep_api::{
     DEFAULT_DEEP_MAX_FRAME_BYTES, DEFAULT_DEEP_MAX_SCAN_LIMIT, DEFAULT_DEEP_SEND_QUEUE_CAPACITY,
     DeepApiConfig,
 };
+use crate::ha_mesh::HaMeshConfig;
 use crate::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
 use crate::producer::DEFAULT_MAX_MEMPOOL_TRXS;
 use crate::replay::ReplayBackendKind;
@@ -436,6 +437,8 @@ pub struct NodeConfigFile {
     pub snapshots: SnapshotsConfigSection,
     /// Block producer and active Savanna finalizer configuration.
     pub producer: ProducerConfigSection,
+    /// Optional Track P5 `[ha_mesh]` active/standby failover & witness configuration.
+    pub ha_mesh: Option<HaMeshConfig>,
 }
 
 impl NodeConfigFile {
@@ -600,6 +603,7 @@ pub struct ResolvedRunOptions {
     pub cpu_effort_percent: u32,
     pub produce_time_offset_us: i32,
     pub last_block_time_offset_us: i32,
+    pub ha_mesh: Option<HaMeshConfig>,
 }
 
 impl fmt::Debug for ResolvedRunOptions {
@@ -621,6 +625,7 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("monitor_listen", &self.monitor_listen)
             .field("deep_api", &self.deep_api)
             .field("wormdb", &self.wormdb)
+            .field("ha_mesh", &self.ha_mesh)
             .field("state_commitment_hook", &self.state_commitment_hook)
             .field("finality_data_history", &self.finality_data_history)
             .field("ship_retain_blocks", &self.ship_retain_blocks)
@@ -745,6 +750,13 @@ pub fn resolve_run_options(
 
     let deep_api = resolve_deep_api_config(cfg.deep_api, cli.deep_api_listen)?;
     let wormdb = resolve_wormdb_config(cfg.wormdb, cli.wormdb_endpoint)?;
+    let ha_mesh = match cfg.ha_mesh {
+        Some(hm) if hm.enabled => {
+            hm.validate()?;
+            Some(hm)
+        }
+        _ => None,
+    };
     let state_commitment_hook = cli
         .state_commitment_hook
         .or(cfg.node.state_commitment_hook)
@@ -833,6 +845,7 @@ pub fn resolve_run_options(
         cpu_effort_percent,
         produce_time_offset_us,
         last_block_time_offset_us,
+        ha_mesh,
     })
 }
 

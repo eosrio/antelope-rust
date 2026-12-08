@@ -68,6 +68,71 @@ pub enum Commands {
     Snapshot(SnapshotArgs),
     /// Trigger or inspect a zero-missed-blocks graceful producer drain before upgrading a running node.
     Drain(DrainArgs),
+    /// Run a lightweight stateless-chain `[ha_mesh]` quorum witness daemon (~8 MiB RAM).
+    Witness(WitnessArgs),
+    /// Manage `[ha_mesh]` identities, cluster quorum status, and zero-missed-blocks leadership handoff.
+    Ha(HaArgs),
+}
+
+/// CLI arguments for `antelope-node witness`.
+#[derive(Debug, Args)]
+pub struct WitnessArgs {
+    /// Path to TOML witness configuration file (containing `[ha_mesh]` or flat HaMeshConfig keys).
+    #[arg(long, value_name = "PATH")]
+    pub config: PathBuf,
+
+    /// Optional override for the encrypted `[ha_mesh]` TCP listen address.
+    #[arg(long, value_name = "HOST:PORT")]
+    pub listen: Option<String>,
+
+    /// Optional read-only HTTP status bind address serving `GET /v1/ha/status` and `/health`.
+    #[arg(long, value_name = "HOST:PORT")]
+    pub http_status_listen: Option<String>,
+}
+
+/// CLI arguments for `antelope-node ha`.
+#[derive(Debug, Args)]
+pub struct HaArgs {
+    #[command(subcommand)]
+    pub action: HaCommand,
+}
+
+/// Subcommands under `antelope-node ha`.
+#[derive(Debug, Subcommand)]
+pub enum HaCommand {
+    /// Generate a fresh Ed25519 `[ha_mesh]` peer identity keypair (`chmod 600` on Unix).
+    Keygen {
+        /// Optional path to write the private key file (`ed25519-priv:...`).
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+    },
+    /// Query live `[ha_mesh]` quorum, epoch, lease, and peer status from a node or witness.
+    Status {
+        /// Running node or witness HTTP base URL (e.g. `http://127.0.0.1:58381`).
+        #[arg(long, value_name = "URL", default_value = "http://127.0.0.1:18888")]
+        endpoint: String,
+        /// Emit raw JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Perform a zero-missed-blocks coordinated leadership handoff to a standby producer.
+    Handoff {
+        /// Current Active leader HTTP base URL.
+        #[arg(long, value_name = "URL", default_value = "http://127.0.0.1:18888")]
+        endpoint: String,
+        /// Target standby producer `node_id` in `[ha_mesh.peers]`.
+        #[arg(long, value_name = "NODE_ID")]
+        target: String,
+        /// Minimum quiet window (seconds before own next round) before stepping down.
+        #[arg(long, value_name = "SECONDS", default_value_t = 10)]
+        min_quiet_seconds: u64,
+        /// Poll until this node cleanly steps down to Standby.
+        #[arg(long, default_value_t = false)]
+        wait: bool,
+        /// Maximum seconds to wait when `--wait` is passed.
+        #[arg(long, value_name = "SECONDS", default_value_t = 120)]
+        timeout_secs: u64,
+    },
 }
 
 /// CLI arguments for `antelope-node drain`.
@@ -1202,6 +1267,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         vote_only_when_live: true,
         max_mempool_trxs: opts.max_mempool_trxs,
         runtime_options,
+        ha_mesh: opts.ha_mesh,
         ..ProducerNodeConfig::default()
     };
 
@@ -1578,7 +1644,157 @@ async fn main() -> Result<()> {
         Some(Commands::Keygen(args)) => run_keygen_cmd(args),
         Some(Commands::Snapshot(args)) => run_snapshot_cmd(args),
         Some(Commands::Drain(args)) => run_drain_cmd(args).await,
+        Some(Commands::Witness(args)) => run_witness_cmd(args).await,
+        Some(Commands::Ha(args)) => run_ha_cmd(args).await,
         None => run_scaffold(cli),
+    }
+}
+
+async fn run_witness_cmd(args: WitnessArgs) -> Result<()> {
+    let mut cfg = antelope_node::ha_mesh::witness::load_witness_config_file(&args.config)?;
+    if let Some(listen) = args.listen {
+        cfg.listen = listen;
+    }
+    antelope_node::ha_mesh::run_witness_daemon(cfg, args.http_status_listen).await
+}
+
+async fn run_ha_cmd(args: HaArgs) -> Result<()> {
+    match args.action {
+        HaCommand::Keygen { out } => {
+            let sk = antelope_crypto::MeshIdentitySecret::generate()?;
+            let pk = sk.public_key();
+            if let Some(path) = out {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&path, format!("{}\n", sk.to_prefixed_hex()))
+                    .with_context(|| format!("failed writing mesh key to '{}'", path.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
+                println!("public_key: {}", pk.to_prefixed_hex());
+                println!("identity_key_file: {}", path.display());
+            } else {
+                println!("public_key:  {}", pk.to_prefixed_hex());
+                println!("private_key: {}", sk.to_prefixed_hex());
+            }
+            Ok(())
+        }
+        HaCommand::Status { endpoint, json } => {
+            let base = endpoint.trim_end_matches('/');
+            let url = format!("{base}/v1/ha/status");
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()?;
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .with_context(|| format!("GET {url} failed"))?;
+            if !resp.status().is_success() {
+                let code = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!("GET {url} returned HTTP {code}: {body}");
+            }
+            let st: antelope_node::ha_mesh::HaMeshStatus = resp.json().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!(
+                    "HA     cluster={} node={} role={} state={} epoch={} leader={} quorum={}/{} signing={} lease={}ms fsi_seq={}",
+                    st.cluster_id,
+                    st.node_id,
+                    st.static_role.as_str(),
+                    st.state.as_str(),
+                    st.epoch,
+                    st.leader_id.as_deref().unwrap_or("-"),
+                    st.connected_voting_nodes,
+                    st.quorum_size,
+                    st.signing_allowed,
+                    st.lease_remaining_ms,
+                    st.fsi_seq
+                );
+                for p in &st.peers {
+                    println!(
+                        "  peer {:<16} role={:<8} connected={:<5} rtt={}ms fsi_seq={} addr={}",
+                        p.id,
+                        p.role.as_str(),
+                        p.connected,
+                        p.last_rtt_ms
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".to_owned()),
+                        p.last_fsi_seq,
+                        p.address
+                    );
+                }
+            }
+            Ok(())
+        }
+        HaCommand::Handoff {
+            endpoint,
+            target,
+            min_quiet_seconds,
+            wait,
+            timeout_secs,
+        } => {
+            let base = endpoint.trim_end_matches('/');
+            let url = format!("{base}/v1/ha/handoff");
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()?;
+            let req = antelope_node::ha_mesh::HaHandoffRequest {
+                target: target.clone(),
+                min_quiet_seconds,
+            };
+            let resp = client
+                .post(&url)
+                .json(&req)
+                .send()
+                .await
+                .with_context(|| format!("POST {url} failed"))?;
+            if !resp.status().is_success() {
+                let code = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!("POST {url} returned HTTP {code}: {body}");
+            }
+            let out: antelope_node::ha_mesh::HaHandoffResponse = resp.json().await?;
+            println!(
+                "HA     handoff accepted={} from={} target={} epoch={} state={} ({})",
+                out.accepted,
+                out.from_node,
+                out.target_node,
+                out.current_epoch,
+                out.state.as_str(),
+                out.message
+            );
+            if wait {
+                let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+                let status_url = format!("{base}/v1/ha/status");
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if std::time::Instant::now() >= deadline {
+                        anyhow::bail!(
+                            "timed out after {timeout_secs}s waiting for handoff to complete"
+                        );
+                    }
+                    if let Ok(r) = client.get(&status_url).send().await
+                        && let Ok(st) = r.json::<antelope_node::ha_mesh::HaMeshStatus>().await
+                        && st.state == antelope_node::ha_mesh::HaRoleState::Standby
+                        && !st.signing_allowed
+                        && st.leader_id.as_deref() == Some(target.as_str())
+                    {
+                        println!(
+                            "HA     handoff complete: leader={} epoch={} (this node is now hot standby)",
+                            target, st.epoch
+                        );
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 }
 

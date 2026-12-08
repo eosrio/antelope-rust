@@ -19,6 +19,7 @@ pub mod kem;
 pub mod keys;
 pub mod lms;
 pub mod merkle;
+pub mod mesh_auth;
 pub mod mldsa;
 pub mod signer;
 
@@ -69,6 +70,11 @@ pub use lms::{
 pub use merkle::{
     LegacyMerkle, MerkleMode, MerkleProofStep, MerkleSide, MerkleTree, SavannaMerkle,
     SavannaMerkleProof, savanna_weak_digest,
+};
+pub use mesh_auth::{
+    MESH_IDENTITY_PUBLIC_LEN, MESH_IDENTITY_SECRET_LEN, MESH_PUBLIC_PREFIX, MESH_SECRET_PREFIX,
+    MESH_SIGNATURE_LEN, MESH_X25519_LEN, MeshEphemeralKeyPair, MeshIdentityPublic,
+    MeshIdentitySecret,
 };
 pub use mldsa::{
     ANTELOPE_MLDSA87_POP_CTX, MLDSA_CHECKSUM_DOMAIN, MLDSA_PRIVATE_KEY_PREFIX,

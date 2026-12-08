@@ -50,6 +50,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
+use crate::ha_mesh::{HaHandoffRequest, HaHandoffResponse, HaMeshStatus};
 use crate::producer::{
     ProducerDrainRequest, ProducerDrainState, ProducerDrainStatus, ProducerRuntimeOptions,
     ProducerRuntimeOptionsUpdate,
@@ -1195,6 +1196,20 @@ pub trait ChainApiService: Send + Sync + 'static {
             "producer API is not supported by this service".into(),
         ))
     }
+
+    /// Inspects live `[ha_mesh]` quorum, role, lease, and FSI replication status (`GET /v1/ha/status`).
+    fn ha_status(&self) -> Result<HaMeshStatus, ApiError> {
+        Err(ApiError::Forbidden(
+            "ha_mesh is not enabled on this node".into(),
+        ))
+    }
+
+    /// Requests a zero-missed-blocks coordinated `[ha_mesh]` leadership handoff (`POST /v1/ha/handoff`).
+    fn ha_handoff(&self, _req: &HaHandoffRequest) -> Result<HaHandoffResponse, ApiError> {
+        Err(ApiError::Forbidden(
+            "ha_mesh is not enabled on this node".into(),
+        ))
+    }
 }
 
 /// Pure-Rust, zero-`unsafe` async HTTP/1.1 Spring `chain_api_plugin` server.
@@ -2240,6 +2255,37 @@ fn dispatch_http_request(
                 })
             }
         }
+        "/v1/ha/status" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/ha/status is disabled (enable_producer_api = false)".into(),
+                ))
+            } else {
+                service.ha_status().and_then(|st| {
+                    serde_json::to_value(st)
+                        .map(|v| (200, v))
+                        .map_err(|e| ApiError::Internal(e.to_string()))
+                })
+            }
+        }
+        "/v1/ha/handoff" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/ha/handoff is disabled (enable_producer_api = false)".into(),
+                ))
+            } else if !is_post {
+                return method_not_allowed(method, normalized);
+            } else {
+                serde_json::from_slice::<HaHandoffRequest>(body)
+                    .map_err(|e| ApiError::BadRequest(format!("invalid ha handoff request: {e}")))
+                    .and_then(|req| service.ha_handoff(&req))
+                    .and_then(|resp| {
+                        serde_json::to_value(resp)
+                            .map(|v| (200, v))
+                            .map_err(|e| ApiError::Internal(e.to_string()))
+                    })
+            }
+        }
         _ => Err(ApiError::NotFound(format!("unknown API route '{path}'"))),
     };
 
@@ -2438,6 +2484,8 @@ fn handle_get_supported_apis(config: &HttpApiConfig) -> Value {
             "/v1/producer/resume_finalizer",
             "/v1/producer/drain",
             "/v1/producer/drain_status",
+            "/v1/ha/status",
+            "/v1/ha/handoff",
         ]);
     }
     json!({ "apis": apis })

@@ -46,7 +46,8 @@ pub use safety::{
     PqLeafAlertLevel, PqLeafState, PqSafetyRecord, PqSafetyStore, SAFETY_FILE_MAGIC,
     SAFETY_FILE_VERSION_0, SAFETY_FILE_VERSION_1, SAFETY_FILE_VERSION_2, SafetyFileContents,
     SafetyStore, SafetyStoreError, crc32_ieee, decode_safety_file, decode_safety_file_v2,
-    encode_safety_file_v1, encode_safety_file_v2, validate_pq_monotonicity,
+    encode_safety_file_v1, encode_safety_file_v2, merge_safety_info_monotonic,
+    validate_pq_monotonicity,
 };
 pub use voting::{
     BlsSecretKey, SavannaFinalityEngine, VoteEvaluation, VoteMessage, bls_sign_vote,
