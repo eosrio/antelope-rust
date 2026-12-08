@@ -22,7 +22,7 @@ Powered off-thread by `rs_abieos` with concurrent pooled `MDBX` read-only transa
 | `/v1/chain/get_producers` | Active producer list sorted by vote weight. |
 | `/v1/chain/get_currency_balance` / `get_currency_stats` | Token balance and supply queries. |
 | `/v1/chain/get_required_keys` | Minimal signing key subset for a transaction given available public keys. |
-| `/v1/chain/get_accounts_by_authorizers` | Reverse-lookup of account permissions authorized by specified accounts and/or public keys with deterministic sorting and cursor pagination (`limit`, `cursor`, `next_cursor`, `more`). |
+| `/v1/chain/get_accounts_by_authorizers` | Reverse-lookup of account permissions authorized by specified accounts and/or public keys with deterministic sorting and cursor pagination (`limit`, `lower_bound`, `more`). |
 | `/v1/chain/abi_json_to_bin` / `abi_bin_to_json` | Off-thread ABI action packing and unpacking. |
 | `/v1/node/get_supported_apis` | Enumerates enabled HTTP API paths on this instance. |
 

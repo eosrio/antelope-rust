@@ -3613,6 +3613,18 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         .truncate_from(1)
                         .context("failed resetting SHiP disk store on --reset-from-snapshot")?;
                 }
+                if let Some(st) = archive.disk_stats()
+                    && st.total_block_count > 0
+                    && st.last_block_num < base_head.block_num
+                {
+                    bail!(
+                        "SHiP disk archive at {} ends at block #{} which is behind committed chain state #{} (non-contiguous gap would block appending #{}); point --ship-dir at a fresh directory or pass --reset-from-snapshot",
+                        ship_dir.display(),
+                        st.last_block_num,
+                        base_head.block_num,
+                        base_head.block_num.saturating_add(1),
+                    );
+                }
                 if archive.status_v1().base.head.block_num < base_head.block_num {
                     archive.set_initial_head(
                         BlockPosition {
@@ -6612,12 +6624,38 @@ mod tests {
             .expect("get_account unknown");
         assert_eq!(unknown_acct_resp.status(), reqwest::StatusCode::BAD_REQUEST);
 
-        // Verify live `/v1/chain/get_accounts_by_authorizers` queries real chain state with pagination.
+        // Verify live `/v1/chain/get_accounts_by_authorizers` queries real chain state across
+        // both account and public-key authorizers with deterministic `limit` / `lower_bound` /
+        // `more` cursor pagination.
+        let bp_alcor_acct: Value = http
+            .post(format!("{base_url}/v1/chain/get_account"))
+            .json(&json!({ "account_name": "bp.alcor" }))
+            .send()
+            .await
+            .expect("get_account bp.alcor")
+            .json()
+            .await
+            .expect("get_account bp.alcor json");
+        let bp_alcor_key = bp_alcor_acct["permissions"]
+            .as_array()
+            .expect("bp.alcor permissions")
+            .iter()
+            .find_map(|p| {
+                p["required_auth"]["keys"]
+                    .as_array()?
+                    .first()?
+                    .get("key")?
+                    .as_str()
+            })
+            .expect("bp.alcor has at least one authorizing public key")
+            .to_owned();
+
         let auth_page1: Value = http
             .post(format!("{base_url}/v1/chain/get_accounts_by_authorizers"))
             .json(&json!({
                 "accounts": [{ "actor": "eosio" }],
-                "limit": 2
+                "keys": [bp_alcor_key],
+                "limit": 1
             }))
             .send()
             .await
@@ -6626,31 +6664,37 @@ mod tests {
             .await
             .expect("get_accounts_by_authorizers page 1 json");
         let rows1 = auth_page1["accounts"].as_array().expect("accounts array");
-        assert!(
-            !rows1.is_empty(),
-            "live chain state must return accounts authorized by eosio: {auth_page1}"
+        assert_eq!(
+            rows1.len(),
+            1,
+            "expected full first page of 1 entry for eosio + bp.alcor key authorizers: {auth_page1}"
         );
-        if auth_page1["more"].as_bool() == Some(true) {
-            let cursor = auth_page1["next_cursor"].clone();
-            assert!(!cursor.is_null(), "more=true must return next_cursor");
-            let auth_page2: Value = http
-                .post(format!("{base_url}/v1/chain/get_accounts_by_authorizers"))
-                .json(&json!({
-                    "accounts": [{ "actor": "eosio" }],
-                    "limit": 2,
-                    "cursor": cursor
-                }))
-                .send()
-                .await
-                .expect("get_accounts_by_authorizers page 2")
-                .json()
-                .await
-                .expect("get_accounts_by_authorizers page 2 json");
-            let rows2 = auth_page2["accounts"]
-                .as_array()
-                .expect("accounts page 2 array");
-            assert!(!rows2.is_empty());
-            assert_ne!(rows1[0], rows2[0], "cursor must advance to subsequent page");
+        let cursor = auth_page1["more"]
+            .as_str()
+            .expect("more cursor string must be present when >1 permissions match");
+        let auth_page2: Value = http
+            .post(format!("{base_url}/v1/chain/get_accounts_by_authorizers"))
+            .json(&json!({
+                "accounts": [{ "actor": "eosio" }],
+                "keys": [bp_alcor_key],
+                "limit": 1,
+                "lower_bound": cursor
+            }))
+            .send()
+            .await
+            .expect("get_accounts_by_authorizers page 2")
+            .json()
+            .await
+            .expect("get_accounts_by_authorizers page 2 json");
+        let rows2 = auth_page2["accounts"]
+            .as_array()
+            .expect("accounts page 2 array");
+        assert_eq!(rows2.len(), 1, "expected non-empty page 2: {auth_page2}");
+        for row in rows2 {
+            assert!(
+                !rows1.contains(row),
+                "page 2 must not overlap page 1: row={row}, page1={rows1:?}"
+            );
         }
 
         let snap_resp = http
@@ -6990,10 +7034,20 @@ mod tests {
             )
             .await
             .expect("handshake succeeds after outbound guard drops");
-        assert!(
-            registry
+        // Poll briefly so `P2pServer::activate_inbound_peer` completes after writing its handshake.
+        let mut isolated_policy_seen = false;
+        for _ in 0..50 {
+            if registry
                 .peer_gossip_policy(&peer_node_id)
-                .is_some_and(|p| p.suppress_tx_gossip),
+                .is_some_and(|p| p.suppress_tx_gossip)
+            {
+                isolated_policy_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            isolated_policy_seen,
             "127.0.0.1 in p2p_tx_isolated_peers must suppress outbound tx gossip"
         );
         drop(ok_client);
@@ -7081,5 +7135,89 @@ mod tests {
         }
         ship_client.close().await.expect("ship close");
         resumed.wait_stopped().await.expect("second clean shutdown");
+
+        // Verify a non-contiguous older `ship_dir` (last_block_num < committed base_head)
+        // fails startup fast with an actionable error instead of silently bricking SHiP,
+        // and recovers cleanly when `reset_from_snapshot = true`.
+        let gapped_ship_dir = tmp.path().join("ship-gapped");
+        {
+            let mut stale_store =
+                ShipDiskStore::open(&gapped_ship_dir).expect("open stale ship store");
+            stale_store
+                .append(&ShipBlockRecord {
+                    block_num: 458_494_100,
+                    block_id: Checksum256::from_bytes([0x44; 32]),
+                    prev_block_id: Some(Checksum256::from_bytes([0x43; 32])),
+                    raw_block: Some(vec![1, 2, 3]),
+                    traces: None,
+                    deltas: None,
+                    finality_data: None,
+                })
+                .expect("append stale block");
+        }
+        let gapped_cfg = NodeRuntimeConfig {
+            chain_id: spec.network.chain_id,
+            spec: spec.clone(),
+            allow_chain_id_override: false,
+            snapshot: Some(snap_path.display().to_string()),
+            reset_from_snapshot: false,
+            snapshot_sha256: None,
+            allow_insecure_http: false,
+            backend: ReplayBackendKind::Mdbx,
+            data_dir: tmp.path().join("gapped-node-data"),
+            redb_path: None,
+            mdbx_path: None,
+            engine: ExecutionTier::Wasmi,
+            p2p_listen: None,
+            p2p_peers: Vec::new(),
+            p2p_suppress_tx_gossip: false,
+            p2p_tx_isolated_peers: Vec::new(),
+            http_listen: None,
+            ship_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            ship_dir: Some(gapped_ship_dir.clone()),
+            monitor_listen: None,
+            deep_api: None,
+            wormdb: None,
+            state_commitment_hook: false,
+            finality_data_history: true,
+            ship_retain_blocks: 0,
+            snapshot_dir: None,
+            snapshot_interval_blocks: None,
+            enable_admin_snapshot_api: false,
+            io_timeout: Duration::from_secs(10),
+            max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            sync_batch_size: 16,
+            contracts_console: false,
+        };
+        let gap_err = match NodeRuntime::start(gapped_cfg.clone()).await {
+            Ok(_) => panic!("non-contiguous ship_dir behind base_head must fail startup"),
+            Err(err) => err,
+        };
+        let gap_msg = format!("{gap_err:#}");
+        assert!(
+            gap_msg.contains("non-contiguous gap") && gap_msg.contains("--reset-from-snapshot"),
+            "unexpected gapped ship_dir error: {gap_msg}"
+        );
+
+        let mut reset_gapped_cfg = gapped_cfg;
+        reset_gapped_cfg.reset_from_snapshot = true;
+        let recovered = NodeRuntime::start(reset_gapped_cfg)
+            .await
+            .expect("reset_from_snapshot must reset stale gapped ship_dir cleanly");
+        recovered
+            .apply_raw_block(raw_blocks[0].clone())
+            .await
+            .expect("apply block #458494129 after resetting gapped ship_dir");
+        let st = recovered
+            .ship_archive()
+            .expect("ship archive")
+            .disk_stats()
+            .expect("disk stats");
+        assert_eq!(st.total_block_count, 1);
+        assert_eq!(st.last_block_num, 458_494_129);
+        recovered
+            .wait_stopped()
+            .await
+            .expect("shutdown recovered node");
     }
 }
