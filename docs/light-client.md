@@ -124,9 +124,9 @@ Stock Spring `nodeos` endpoints are also supported by bootstrapping from a Sprin
 
 | Route | Method | Request Body | Purpose |
 | --- | --- | --- | --- |
-| `/v1/chain/get_block_header` | `POST` | `{"block_num_or_id": <u32\|hex>, "include_extensions": true}` | Compact `signed_block_header` + `block_extensions` (carrying the BLS12-381 QC) without transaction bodies. |
+| `/v1/chain/get_block_header` | `POST` | `{"block_num_or_id": "<num-or-id>", "include_extensions": true}` | Compact `signed_block_header` + `block_extensions` (carrying the BLS12-381 QC) without transaction bodies. |
 | `/v1/chain/get_light_bootstrap` | `GET` / `POST` | Empty (latest finalized LIB if cached else head), `{"block_num_or_id": ...}`, or `{"blocks_behind_head": 12}` | Returns `LightBootstrapResponse` (`chain_id`, `block_num`, `block_id`, `last_irreversible_block_num`, `timing_spec`, and `bootstrap`) directly consumable by `SavannaLightClient.fromBootstrapJson`. |
-| `/v1/chain/get_action_proof` | `POST` | `{"block_num_or_id": <u32\|hex>, "action_index": 0}` **or** `{"block_num_or_id": <u32\|hex>, "receipt_digest": "<64-hex>"}` | Returns `ActionProofResponse` (`finality_leaf`, `pre_validation_tree`, `receipt_digest`, `action_proof`, `action_mroot`, `finality_mroot`) directly verifiable by `verifyFinalizedActionProofJson`. |
+| `/v1/chain/get_action_proof` | `POST` | `{"block_num_or_id": "<num-or-id>", "action_index": 0}` or `{"block_num_or_id": "<num-or-id>", "receipt_digest": "<64-hex>"}` | Returns `ActionProofResponse` (`finality_leaf`, `pre_validation_tree`, `receipt_digest`, `action_proof`, `action_mroot`, `finality_mroot`) directly verifiable by `verifyFinalizedActionProofJson`. |
 
 See [APIs, SHiP v1 & Operator Monitor](./apis-and-monitoring.md) for the full Chain API route table.
 
