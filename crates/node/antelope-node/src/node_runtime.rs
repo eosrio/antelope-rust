@@ -2984,9 +2984,27 @@ impl NodeRuntime {
             })
             .context("failed spawning dedicated antelope-chain-writer OS thread")?;
 
-        let startup = ready_rx
-            .await
-            .map_err(|_| anyhow!("antelope-chain-writer exited before completing bootstrap"))??;
+        let startup = match ready_rx.await {
+            Ok(Ok(startup)) => startup,
+            Ok(Err(err)) => {
+                drop(shared_backend);
+                if let Some(ha) = ha_mesh_handle {
+                    ha.shutdown();
+                }
+                let _ = tokio::task::spawn_blocking(move || writer_thread.join()).await;
+                return Err(err);
+            }
+            Err(_) => {
+                drop(shared_backend);
+                if let Some(ha) = ha_mesh_handle {
+                    ha.shutdown();
+                }
+                let _ = tokio::task::spawn_blocking(move || writer_thread.join()).await;
+                return Err(anyhow!(
+                    "antelope-chain-writer exited before completing bootstrap"
+                ));
+            }
+        };
 
         let pre_recovery = Arc::new(PreRecoveryPool::with_default_workers());
         let writer_client = WriterClient {
@@ -3600,78 +3618,96 @@ fn run_writer_thread(
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
 ) {
     match opened_state {
-        OpenedChainState::Mem { state, .. } => run_writer_loop(
-            config,
-            producer_cfg,
-            key_store,
-            snapshot_path,
-            blocks_dir,
-            fork_db_path,
-            snapshot_dir,
-            gossip,
-            telemetry,
-            fast_path_counters,
-            deep_archive,
-            wormdb_sender,
-            latest_commitment,
-            commitment_blocks_committed,
-            drain_trigger_tx,
-            ha_gate,
-            ha_safety_store,
-            ha_threshold_signer,
-            ha_handoff_ready_tx,
-            *state,
-            cmd_rx,
-            ready_tx,
-        ),
-        OpenedChainState::Redb { state, .. } => run_writer_loop(
-            config,
-            producer_cfg,
-            key_store,
-            snapshot_path,
-            blocks_dir,
-            fork_db_path,
-            snapshot_dir,
-            gossip,
-            telemetry,
-            fast_path_counters,
-            deep_archive,
-            wormdb_sender,
-            latest_commitment,
-            commitment_blocks_committed,
-            drain_trigger_tx,
-            ha_gate,
-            ha_safety_store,
-            ha_threshold_signer,
-            ha_handoff_ready_tx,
-            *state,
-            cmd_rx,
-            ready_tx,
-        ),
-        OpenedChainState::Mdbx { state, .. } => run_writer_loop(
-            config,
-            producer_cfg,
-            key_store,
-            snapshot_path,
-            blocks_dir,
-            fork_db_path,
-            snapshot_dir,
-            gossip,
-            telemetry,
-            fast_path_counters,
-            deep_archive,
-            wormdb_sender,
-            latest_commitment,
-            commitment_blocks_committed,
-            drain_trigger_tx,
-            ha_gate,
-            ha_safety_store,
-            ha_threshold_signer,
-            ha_handoff_ready_tx,
-            *state,
-            cmd_rx,
-            ready_tx,
-        ),
+        OpenedChainState::Mem {
+            state,
+            shared_backend,
+        } => {
+            drop(shared_backend);
+            run_writer_loop(
+                config,
+                producer_cfg,
+                key_store,
+                snapshot_path,
+                blocks_dir,
+                fork_db_path,
+                snapshot_dir,
+                gossip,
+                telemetry,
+                fast_path_counters,
+                deep_archive,
+                wormdb_sender,
+                latest_commitment,
+                commitment_blocks_committed,
+                drain_trigger_tx,
+                ha_gate,
+                ha_safety_store,
+                ha_threshold_signer,
+                ha_handoff_ready_tx,
+                *state,
+                cmd_rx,
+                ready_tx,
+            );
+        }
+        OpenedChainState::Redb {
+            state,
+            shared_backend,
+        } => {
+            drop(shared_backend);
+            run_writer_loop(
+                config,
+                producer_cfg,
+                key_store,
+                snapshot_path,
+                blocks_dir,
+                fork_db_path,
+                snapshot_dir,
+                gossip,
+                telemetry,
+                fast_path_counters,
+                deep_archive,
+                wormdb_sender,
+                latest_commitment,
+                commitment_blocks_committed,
+                drain_trigger_tx,
+                ha_gate,
+                ha_safety_store,
+                ha_threshold_signer,
+                ha_handoff_ready_tx,
+                *state,
+                cmd_rx,
+                ready_tx,
+            );
+        }
+        OpenedChainState::Mdbx {
+            state,
+            shared_backend,
+        } => {
+            drop(shared_backend);
+            run_writer_loop(
+                config,
+                producer_cfg,
+                key_store,
+                snapshot_path,
+                blocks_dir,
+                fork_db_path,
+                snapshot_dir,
+                gossip,
+                telemetry,
+                fast_path_counters,
+                deep_archive,
+                wormdb_sender,
+                latest_commitment,
+                commitment_blocks_committed,
+                drain_trigger_tx,
+                ha_gate,
+                ha_safety_store,
+                ha_threshold_signer,
+                ha_handoff_ready_tx,
+                *state,
+                cmd_rx,
+                ready_tx,
+            );
+        }
     }
 }
 
