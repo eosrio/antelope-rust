@@ -29,8 +29,26 @@ use super::{
 
 /// Tick interval driving lease heartbeats, self-fencing, and standby election checks.
 const MESH_TICK_INTERVAL: Duration = Duration::from_millis(50);
-/// Base reconnect delay for outbound peer connectors.
+/// Base reconnect delay for primary outbound peer connectors (`local_node_id < peer.id`).
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
+/// TCP connect timeout for outbound primary and fallback peer dials.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Initial grace period before a larger-`node_id` peer initiates fallback outbound dialing,
+/// giving the smaller-`node_id` primary dialer first shot on open networks.
+const FALLBACK_INITIAL_GRACE: Duration = Duration::from_millis(1_500);
+/// Base exponential backoff delay for fallback outbound retries while disconnected.
+const FALLBACK_RETRY_BASE: Duration = Duration::from_millis(500);
+/// Maximum exponential backoff delay for fallback outbound retries while disconnected.
+const FALLBACK_RETRY_MAX: Duration = Duration::from_millis(4_000);
+/// Polling cadence while a link is healthy (or within the fallback grace window) so disconnects
+/// are detected promptly without busy-waiting.
+const FALLBACK_LINK_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+/// Window during which an existing primary-initiated link beats a concurrent fallback-initiated
+/// link so simultaneous inbound+outbound dials converge deterministically onto the same socket.
+/// Once an existing primary link is older than this window, a freshly authenticated fallback
+/// dial can only arrive if the remote peer no longer holds the primary link (e.g. restarted
+/// behind NAT leaving a half-open socket), so replacing it heals connectivity cleanly.
+const SIMULTANEOUS_DIAL_TIEBREAK_WINDOW: Duration = super::transport::HANDSHAKE_TIMEOUT;
 
 /// Local chain health published from `NodeRuntime` to `[ha_mesh]` for chain-aware elections.
 #[derive(Debug, Clone, Copy, Default)]
@@ -73,6 +91,76 @@ enum ServiceControl {
     UpdateChainHealth(HaChainHealth),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkDirection {
+    Inbound,
+    Outbound,
+}
+
+/// Returns `true` iff this socket was initiated by the lexicographically smaller `node_id`
+/// (the primary dialer). Both endpoints independently compute the exact same boolean for any
+/// given TCP connection without extra wire framing.
+fn is_primary_initiated(local_id: &str, peer_id: &str, dir: LinkDirection) -> bool {
+    match dir {
+        LinkDirection::Outbound => local_id < peer_id,
+        LinkDirection::Inbound => peer_id < local_id,
+    }
+}
+
+/// Deterministic tie-breaker when a newly authenticated link arrives for a peer that already
+/// has an active link in `peer_senders`.
+fn should_replace_existing_link(
+    existing_primary: bool,
+    existing_age: Duration,
+    incoming_primary: bool,
+) -> bool {
+    match (existing_primary, incoming_primary) {
+        (true, true) | (false, false) => true,
+        (false, true) => true,
+        (true, false) => existing_age >= SIMULTANEOUS_DIAL_TIEBREAK_WINDOW,
+    }
+}
+
+fn is_peer_active(links: &Mutex<BTreeSet<String>>, peer_id: &str) -> bool {
+    links.lock().is_ok_and(|g| g.contains(peer_id))
+}
+
+async fn wait_shutdown(sd: &mut watch::Receiver<bool>) {
+    let _ = sd.wait_for(|&v| v).await;
+}
+
+struct ActivePeerLink {
+    conn_id: u64,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// Dropping this sender immediately cancels the link's reader/writer tasks.
+    _close_tx: oneshot::Sender<()>,
+    /// `true` iff initiated by the lexicographically smaller `node_id`.
+    primary_initiated: bool,
+    /// Monotonic instant when this connection became the active link for the peer.
+    connected_at: tokio::time::Instant,
+}
+
+struct OutboundConnectorCtx {
+    cluster_id: String,
+    local_id: String,
+    secret: Arc<MeshIdentitySecret>,
+    peer_id: String,
+    peer_addr: String,
+    peer_pub: MeshIdentityPublic,
+    inbound_tx: mpsc::UnboundedSender<PeerInbound>,
+    conn_ids: Arc<std::sync::atomic::AtomicU64>,
+    links: Arc<Mutex<BTreeSet<String>>>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialOutcome {
+    Shutdown,
+    AlreadyConnected,
+    RanConnection,
+    Failed,
+}
+
 struct PeerInbound {
     peer_id: String,
     conn_id: u64,
@@ -80,7 +168,11 @@ struct PeerInbound {
 }
 
 enum PeerInboundEvent {
-    Connected(mpsc::UnboundedSender<Vec<u8>>),
+    Connected {
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        close_tx: oneshot::Sender<()>,
+        primary_initiated: bool,
+    },
     Message(Box<HaWireMessage>),
     Disconnected,
 }
@@ -333,105 +425,90 @@ impl HaMeshService {
             let mut sd = shutdown_rx.clone();
             tokio::spawn(async move {
                 loop {
-                    tokio::select! {
-                        _ = sd.changed() => {
-                            if *sd.borrow() { break; }
-                        }
-                        res = listener.accept() => {
-                            let Ok((stream, _peer_addr)) = res else { continue; };
-                            let cluster_id = cluster_id.clone();
-                            let local_id = local_id.clone();
-                            let secret = Arc::clone(&secret);
-                            let pinned = Arc::clone(&pinned);
-                            let inbound_tx = inbound_tx.clone();
-                            let conn_id = conn_ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let sd_conn = sd.clone();
-                            tokio::spawn(async move {
-                                match accept_authenticated(stream, &cluster_id, &local_id, &secret, &pinned).await {
-                                    Ok(conn) => {
-                                        run_peer_connection(conn.peer_id, conn_id, conn.reader, conn.writer, inbound_tx, sd_conn).await;
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!("ha_mesh rejected inbound connection: {err}");
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-            });
-        }
-
-        // 2. Spawn persistent outbound connector for peers where our node_id < peer.id
-        //    (deterministic initiator tie-breaker avoids duplicate competing sockets; if a peer
-        //    address has port 0 in tests, skip outbound and rely on the peer connecting to us).
-        let active_peer_links: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
-        for peer in &config.peers {
-            if config.node_id < peer.id && !peer.address.ends_with(":0") {
-                let cluster_id = config.cluster_id.clone();
-                let local_id = config.node_id.clone();
-                let secret = Arc::clone(&local_secret);
-                let peer_id = peer.id.clone();
-                let peer_addr = peer.address.clone();
-                let peer_pub = *pinned_peers.get(&peer.id).expect("validated peer pk");
-                let inbound_tx = inbound_tx.clone();
-                let conn_ids = Arc::clone(&next_conn_id);
-                let links = Arc::clone(&active_peer_links);
-                let mut sd = shutdown_rx.clone();
-
-                tokio::spawn(async move {
-                    loop {
-                        if *sd.borrow() {
-                            break;
-                        }
-                        let already_up = links.lock().is_ok_and(|g| g.contains(&peer_id));
-                        if !already_up
-                            && let Ok(Ok(stream)) = tokio::time::timeout(
-                                Duration::from_secs(2),
-                                TcpStream::connect(&peer_addr),
-                            )
-                            .await
-                        {
-                            match connect_authenticated(
+                    let accepted = tokio::select! {
+                        _ = wait_shutdown(&mut sd) => None,
+                        res = listener.accept() => Some(res),
+                    };
+                    let Some(res) = accepted else {
+                        break;
+                    };
+                    let Ok((stream, _peer_addr)) = res else {
+                        continue;
+                    };
+                    let cluster_id = cluster_id.clone();
+                    let local_id = local_id.clone();
+                    let secret = Arc::clone(&secret);
+                    let pinned = Arc::clone(&pinned);
+                    let inbound_tx = inbound_tx.clone();
+                    let conn_id = conn_ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let mut sd_conn = sd.clone();
+                    tokio::spawn(async move {
+                        let auth_res = tokio::select! {
+                            _ = wait_shutdown(&mut sd_conn) => return,
+                            res = accept_authenticated(
                                 stream,
                                 &cluster_id,
                                 &local_id,
                                 &secret,
-                                &peer_id,
-                                &peer_pub,
-                            )
-                            .await
-                            {
-                                Ok(conn) => {
-                                    let conn_id =
-                                        conn_ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    run_peer_connection(
-                                        conn.peer_id,
-                                        conn_id,
-                                        conn.reader,
-                                        conn.writer,
-                                        inbound_tx.clone(),
-                                        sd.clone(),
-                                    )
-                                    .await;
-                                }
-                                Err(err) => {
-                                    tracing::debug!(
-                                        "ha_mesh outbound auth to '{}' ({}) failed: {err}",
-                                        peer_id,
-                                        peer_addr
-                                    );
-                                }
+                                &pinned,
+                            ) => res,
+                        };
+                        match auth_res {
+                            Ok(conn) => {
+                                let primary_initiated = is_primary_initiated(
+                                    &local_id,
+                                    &conn.peer_id,
+                                    LinkDirection::Inbound,
+                                );
+                                run_peer_connection(
+                                    conn.peer_id,
+                                    conn_id,
+                                    primary_initiated,
+                                    conn.reader,
+                                    conn.writer,
+                                    inbound_tx,
+                                    sd_conn,
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                tracing::warn!("ha_mesh rejected inbound connection: {err}");
                             }
                         }
-                        tokio::select! {
-                            _ = sd.changed() => {
-                                if *sd.borrow() { break; }
-                            }
-                            _ = tokio::time::sleep(RECONNECT_DELAY) => {}
-                        }
-                    }
-                });
+                    });
+                }
+            });
+        }
+
+        // 2. Spawn persistent outbound connectors for all configured peers (skipping `:0`
+        //    test-only listen placeholders):
+        //    - Smaller `node_id` (`local_id < peer.id`) dials immediately as the primary dialer,
+        //      preserving fast collision-free connect when both sides are open.
+        //    - Larger `node_id` (`local_id > peer.id`) runs a fallback dialer after an initial
+        //      grace period (`FALLBACK_INITIAL_GRACE`) with exponential backoff while disconnected,
+        //      so NAT/firewall-isolated peers that block inbound TCP still achieve full pairwise
+        //      mesh connectivity.
+        let active_peer_links: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+        for peer in &config.peers {
+            if peer.address.trim().ends_with(":0") {
+                continue;
+            }
+            let ctx = OutboundConnectorCtx {
+                cluster_id: config.cluster_id.clone(),
+                local_id: config.node_id.clone(),
+                secret: Arc::clone(&local_secret),
+                peer_id: peer.id.clone(),
+                peer_addr: peer.address.clone(),
+                peer_pub: *pinned_peers.get(&peer.id).expect("validated peer pk"),
+                inbound_tx: inbound_tx.clone(),
+                conn_ids: Arc::clone(&next_conn_id),
+                links: Arc::clone(&active_peer_links),
+                shutdown_rx: shutdown_rx.clone(),
+            };
+            if config.node_id < peer.id {
+                tokio::spawn(run_primary_dialer(ctx));
+            } else if config.node_id > peer.id {
+                tokio::spawn(run_fallback_dialer(ctx));
             }
         }
 
@@ -474,29 +551,190 @@ impl HaMeshService {
     }
 }
 
+async fn dial_once_if_disconnected(ctx: &mut OutboundConnectorCtx) -> DialOutcome {
+    if *ctx.shutdown_rx.borrow() {
+        return DialOutcome::Shutdown;
+    }
+    if is_peer_active(&ctx.links, &ctx.peer_id) {
+        return DialOutcome::AlreadyConnected;
+    }
+
+    let connect_res = tokio::select! {
+        _ = wait_shutdown(&mut ctx.shutdown_rx) => return DialOutcome::Shutdown,
+        res = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&ctx.peer_addr)) => res,
+    };
+
+    let Ok(Ok(stream)) = connect_res else {
+        return DialOutcome::Failed;
+    };
+
+    // Re-check after TCP connect so an inbound link that authenticated while our outbound SYN
+    // was in flight is not disturbed by an unnecessary second handshake.
+    if is_peer_active(&ctx.links, &ctx.peer_id) {
+        return DialOutcome::AlreadyConnected;
+    }
+
+    let auth_res = tokio::select! {
+        _ = wait_shutdown(&mut ctx.shutdown_rx) => return DialOutcome::Shutdown,
+        res = connect_authenticated(
+            stream,
+            &ctx.cluster_id,
+            &ctx.local_id,
+            &ctx.secret,
+            &ctx.peer_id,
+            &ctx.peer_pub,
+        ) => res,
+    };
+
+    let primary_initiated =
+        is_primary_initiated(&ctx.local_id, &ctx.peer_id, LinkDirection::Outbound);
+    match auth_res {
+        Ok(conn) => {
+            if !primary_initiated {
+                tracing::info!(
+                    "ha_mesh fallback outbound connected to '{}' ({})",
+                    ctx.peer_id,
+                    ctx.peer_addr
+                );
+            }
+            let conn_id = ctx
+                .conn_ids
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            run_peer_connection(
+                conn.peer_id,
+                conn_id,
+                primary_initiated,
+                conn.reader,
+                conn.writer,
+                ctx.inbound_tx.clone(),
+                ctx.shutdown_rx.clone(),
+            )
+            .await;
+            DialOutcome::RanConnection
+        }
+        Err(err) => {
+            tracing::debug!(
+                "ha_mesh {} outbound auth to '{}' ({}) failed: {err}",
+                if primary_initiated {
+                    "primary"
+                } else {
+                    "fallback"
+                },
+                ctx.peer_id,
+                ctx.peer_addr
+            );
+            DialOutcome::Failed
+        }
+    }
+}
+
+async fn run_primary_dialer(mut ctx: OutboundConnectorCtx) {
+    loop {
+        match dial_once_if_disconnected(&mut ctx).await {
+            DialOutcome::Shutdown => break,
+            DialOutcome::AlreadyConnected | DialOutcome::RanConnection | DialOutcome::Failed => {}
+        }
+        tokio::select! {
+            _ = wait_shutdown(&mut ctx.shutdown_rx) => break,
+            _ = tokio::time::sleep(RECONNECT_DELAY) => {}
+        }
+    }
+}
+
+async fn run_fallback_dialer(mut ctx: OutboundConnectorCtx) {
+    let mut disconnected_since: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
+    let mut retry_delay = FALLBACK_RETRY_BASE;
+
+    loop {
+        if *ctx.shutdown_rx.borrow() {
+            break;
+        }
+
+        if is_peer_active(&ctx.links, &ctx.peer_id) {
+            disconnected_since = None;
+            retry_delay = FALLBACK_RETRY_BASE;
+            tokio::select! {
+                _ = wait_shutdown(&mut ctx.shutdown_rx) => break,
+                _ = tokio::time::sleep(FALLBACK_LINK_CHECK_INTERVAL) => {}
+            }
+            continue;
+        }
+
+        let since = *disconnected_since.get_or_insert_with(tokio::time::Instant::now);
+        let elapsed = since.elapsed();
+        if elapsed < FALLBACK_INITIAL_GRACE {
+            let wait = FALLBACK_INITIAL_GRACE
+                .saturating_sub(elapsed)
+                .min(FALLBACK_LINK_CHECK_INTERVAL);
+            tokio::select! {
+                _ = wait_shutdown(&mut ctx.shutdown_rx) => break,
+                _ = tokio::time::sleep(wait) => {}
+            }
+            continue;
+        }
+
+        match dial_once_if_disconnected(&mut ctx).await {
+            DialOutcome::Shutdown => break,
+            DialOutcome::AlreadyConnected => {
+                disconnected_since = None;
+                retry_delay = FALLBACK_RETRY_BASE;
+            }
+            DialOutcome::RanConnection => {
+                retry_delay = FALLBACK_RETRY_BASE;
+                if is_peer_active(&ctx.links, &ctx.peer_id) {
+                    disconnected_since = None;
+                } else {
+                    disconnected_since = Some(tokio::time::Instant::now());
+                }
+            }
+            DialOutcome::Failed => {
+                if is_peer_active(&ctx.links, &ctx.peer_id) {
+                    disconnected_since = None;
+                    retry_delay = FALLBACK_RETRY_BASE;
+                    continue;
+                }
+                let sleep_dur = retry_delay;
+                retry_delay = retry_delay.saturating_mul(2).min(FALLBACK_RETRY_MAX);
+                tokio::select! {
+                    _ = wait_shutdown(&mut ctx.shutdown_rx) => break,
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                }
+            }
+        }
+    }
+}
+
 async fn run_peer_connection(
     peer_id: String,
     conn_id: u64,
+    primary_initiated: bool,
     mut reader: MeshReader,
     mut writer: MeshWriter,
     inbound_tx: mpsc::UnboundedSender<PeerInbound>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (close_tx, mut close_rx) = oneshot::channel::<()>();
     if inbound_tx
         .send(PeerInbound {
             peer_id: peer_id.clone(),
             conn_id,
-            event: PeerInboundEvent::Connected(out_tx),
+            event: PeerInboundEvent::Connected {
+                tx: out_tx,
+                close_tx,
+                primary_initiated,
+            },
         })
         .is_err()
     {
         return;
     }
 
+    let (write_err_tx, mut write_err_rx) = oneshot::channel::<()>();
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
             if writer.write_frame(&frame).await.is_err() {
+                let _ = write_err_tx.send(());
                 break;
             }
         }
@@ -504,8 +742,17 @@ async fn run_peer_connection(
 
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() { break; }
+            biased;
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                break;
+            }
+            _ = &mut close_rx => {
+                // Superseded or rejected by deterministic connection deduplication.
+                break;
+            }
+            _ = &mut write_err_rx => {
+                // Outbound write failed or sender channel dropped; tear down reader promptly.
+                break;
             }
             res = reader.read_frame() => {
                 match res {
@@ -533,6 +780,8 @@ async fn run_peer_connection(
     }
 
     writer_task.abort();
+    let _ = writer_task.await;
+    drop(reader);
     let _ = inbound_tx.send(PeerInbound {
         peer_id,
         conn_id,
@@ -555,7 +804,7 @@ async fn run_quorum_loop(
     metrics_tx: watch::Sender<HaMetricsSnapshot>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut peer_senders: HashMap<String, (u64, mpsc::UnboundedSender<Vec<u8>>)> = HashMap::new();
+    let mut peer_senders: HashMap<String, ActivePeerLink> = HashMap::new();
     let mut pending_fsi: Vec<PendingFsiWaiter> = Vec::new();
     let mut pending_thresh: Vec<PendingThresholdWaiter> = Vec::new();
     let mut next_thresh_req_id: u64 = 1;
@@ -564,11 +813,9 @@ async fn run_quorum_loop(
 
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    gate.revoke();
-                    break;
-                }
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                gate.revoke();
+                break;
             }
             _ = tick.tick() => {
                 let now = current_unix_ms_u64();
@@ -612,17 +859,64 @@ async fn run_quorum_loop(
             Some(inb) = inbound_rx.recv() => {
                 let now = current_unix_ms_u64();
                 match inb.event {
-                    PeerInboundEvent::Connected(tx) => {
-                        peer_senders.insert(inb.peer_id.clone(), (inb.conn_id, tx));
-                        if let Ok(mut g) = active_links.lock() {
-                            g.insert(inb.peer_id.clone());
+                    PeerInboundEvent::Connected {
+                        tx,
+                        close_tx,
+                        primary_initiated,
+                    } => {
+                        let now_inst = tokio::time::Instant::now();
+                        let accept = match peer_senders.get(&inb.peer_id) {
+                            None => true,
+                            Some(existing) => should_replace_existing_link(
+                                existing.primary_initiated,
+                                now_inst.saturating_duration_since(existing.connected_at),
+                                primary_initiated,
+                            ),
+                        };
+                        if accept {
+                            if let Some(old) = peer_senders.insert(
+                                inb.peer_id.clone(),
+                                ActivePeerLink {
+                                    conn_id: inb.conn_id,
+                                    tx,
+                                    _close_tx: close_tx,
+                                    primary_initiated,
+                                    connected_at: now_inst,
+                                },
+                            ) {
+                                tracing::debug!(
+                                    "ha_mesh replacing link conn_id={} (primary={}) with conn_id={} (primary={}) for peer '{}'",
+                                    old.conn_id,
+                                    old.primary_initiated,
+                                    inb.conn_id,
+                                    primary_initiated,
+                                    inb.peer_id
+                                );
+                                // Dropping `old` drops its `_close_tx` and `tx`, tearing down the
+                                // superseded socket without disturbing `active_links`.
+                                drop(old);
+                            }
+                            if let Ok(mut g) = active_links.lock() {
+                                g.insert(inb.peer_id.clone());
+                            }
+                            engine.set_peer_connected(&inb.peer_id, true);
+                        } else {
+                            tracing::debug!(
+                                "ha_mesh rejecting duplicate link conn_id={} (primary={}) for already-connected peer '{}'",
+                                inb.conn_id,
+                                primary_initiated,
+                                inb.peer_id
+                            );
+                            // Dropping `close_tx` and `tx` immediately closes the duplicate socket
+                            // while keeping the surviving link untouched.
+                            drop(close_tx);
+                            drop(tx);
                         }
-                        engine.set_peer_connected(&inb.peer_id, true);
                     }
                     PeerInboundEvent::Disconnected => {
                         let remove = peer_senders
                             .get(&inb.peer_id)
-                            .is_some_and(|(cid, _)| *cid == inb.conn_id);
+                            .is_some_and(|link| link.conn_id == inb.conn_id);
                         if remove {
                             peer_senders.remove(&inb.peer_id);
                             if let Ok(mut g) = active_links.lock() {
@@ -632,6 +926,12 @@ async fn run_quorum_loop(
                         }
                     }
                     PeerInboundEvent::Message(msg) => {
+                        if !peer_senders
+                            .get(&inb.peer_id)
+                            .is_some_and(|link| link.conn_id == inb.conn_id)
+                        {
+                            continue;
+                        }
                         match *msg {
                             HaWireMessage::ThresholdSignRequest {
                                 epoch,
@@ -951,23 +1251,20 @@ async fn run_quorum_loop(
     }
 }
 
-fn dispatch_actions(
-    peer_senders: &HashMap<String, (u64, mpsc::UnboundedSender<Vec<u8>>)>,
-    actions: Vec<QuorumAction>,
-) {
+fn dispatch_actions(peer_senders: &HashMap<String, ActivePeerLink>, actions: Vec<QuorumAction>) {
     for action in actions {
         match action {
             QuorumAction::SendTo { peer_id, msg } => {
-                if let Some((_, tx)) = peer_senders.get(&peer_id)
+                if let Some(link) = peer_senders.get(&peer_id)
                     && let Ok(bytes) = msg.encode()
                 {
-                    let _ = tx.send(bytes);
+                    let _ = link.tx.send(bytes);
                 }
             }
             QuorumAction::Broadcast(msg) => {
                 if let Ok(bytes) = msg.encode() {
-                    for (_, tx) in peer_senders.values() {
-                        let _ = tx.send(bytes.clone());
+                    for link in peer_senders.values() {
+                        let _ = link.tx.send(bytes.clone());
                     }
                 }
             }
@@ -979,7 +1276,7 @@ fn process_events(
     engine: &mut HaQuorumEngine,
     gate: &HaSigningGate,
     safety_store: &HaSafetyStore,
-    peer_senders: &HashMap<String, (u64, mpsc::UnboundedSender<Vec<u8>>)>,
+    peer_senders: &HashMap<String, ActivePeerLink>,
     pending_fsi: &mut Vec<PendingFsiWaiter>,
     role_tx: &mpsc::UnboundedSender<HaRoleEvent>,
     events: Vec<QuorumEvent>,
@@ -1280,5 +1577,403 @@ mod tests {
 
         handles[0].shutdown();
         handles[2].shutdown();
+    }
+
+    #[test]
+    fn primary_and_fallback_link_dedup_rules_are_symmetric_and_heal_zombies() {
+        // Both endpoints must compute the exact same `primary_initiated` flag for any socket.
+        assert!(is_primary_initiated(
+            "alpha",
+            "beta",
+            LinkDirection::Outbound
+        ));
+        assert!(is_primary_initiated(
+            "beta",
+            "alpha",
+            LinkDirection::Inbound
+        ));
+        assert!(!is_primary_initiated(
+            "beta",
+            "alpha",
+            LinkDirection::Outbound
+        ));
+        assert!(!is_primary_initiated(
+            "alpha",
+            "beta",
+            LinkDirection::Inbound
+        ));
+
+        let fresh = Duration::from_millis(50);
+        let stale = SIMULTANEOUS_DIAL_TIEBREAK_WINDOW;
+
+        // Simultaneous race: primary always wins regardless of arrival order.
+        assert!(!should_replace_existing_link(true, fresh, false));
+        assert!(should_replace_existing_link(false, fresh, true));
+
+        // Same-direction reconnect always replaces a stale/half-open prior socket.
+        assert!(should_replace_existing_link(true, fresh, true));
+        assert!(should_replace_existing_link(false, fresh, false));
+
+        // Beyond the simultaneous-dial tie-break window, a fresh fallback dial heals a
+        // half-open zombie primary socket.
+        assert!(should_replace_existing_link(true, stale, false));
+    }
+
+    #[tokio::test]
+    async fn simultaneous_duplicate_connection_dedup_preserves_surviving_link_without_flapping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let port_a = free_port().await;
+        let port_b = free_port().await;
+
+        let sk_a = MeshIdentitySecret::generate().unwrap();
+        let sk_b = MeshIdentitySecret::generate().unwrap();
+        let pk_a = sk_a.public_key();
+        let pk_b = sk_b.public_key();
+        let kf_a = tmp.path().join("alpha.key");
+        let kf_b = tmp.path().join("beta.key");
+        fs::write(&kf_a, sk_a.to_prefixed_hex()).unwrap();
+        fs::write(&kf_b, sk_b.to_prefixed_hex()).unwrap();
+
+        let make_two_node_cfg = |id: &str,
+                                 listen_port: u16,
+                                 key_file: std::path::PathBuf,
+                                 peer_id: &str,
+                                 peer_addr: String,
+                                 peer_pub: &MeshIdentityPublic,
+                                 prio: u32,
+                                 tag: &str| HaMeshConfig {
+            enabled: true,
+            cluster_id: format!("dedup-race-{tag}"),
+            node_id: id.to_owned(),
+            role: HaNodeRole::Producer,
+            listen: format!("127.0.0.1:{listen_port}"),
+            identity_key_file: key_file,
+            state_file: tmp.path().join(format!("{tag}_{id}_state.dat")),
+            safety_mirror_file: Some(tmp.path().join(format!("{tag}_{id}_safety.dat"))),
+            priority: prio,
+            heartbeat_interval_ms: 50,
+            lease_ttl_ms: 250,
+            election_timeout_ms: 350,
+            fsi_sync_mode: FsiSyncMode::Quorum,
+            fsi_sync_timeout_ms: 200,
+            max_head_lag_ms: 5_000,
+            allow_non_durable_state: true,
+            threshold_bls_share_file: None,
+            threshold_sign_timeout_ms: 120,
+            peers: vec![HaMeshPeerConfig {
+                id: peer_id.to_owned(),
+                address: peer_addr,
+                public_key: peer_pub.to_prefixed_hex(),
+                role: HaNodeRole::Producer,
+            }],
+        };
+
+        // Part 1: `alpha` holds an active primary link to `beta`. A racing duplicate fallback
+        // connection from `beta` -> `alpha` must be closed promptly without removing the
+        // surviving primary `conn_id`. Start `beta` first so `port_b` is bound before `alpha`
+        // primary-dials (avoiding OS late-bind SYN retry skewing 2-node election priority).
+        let sf_a =
+            FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("p1_a_s.dat")).unwrap();
+        let sf_b =
+            FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("p1_b_s.dat")).unwrap();
+        let (hb, _rxb) = HaMeshService::start(
+            make_two_node_cfg(
+                "beta",
+                port_b,
+                kf_b.clone(),
+                "alpha",
+                format!("127.0.0.1:{port_a}"),
+                &pk_a,
+                100,
+                "p1",
+            ),
+            sf_b,
+        )
+        .await
+        .unwrap();
+        let (ha, _rxa) = HaMeshService::start(
+            make_two_node_cfg(
+                "alpha",
+                port_a,
+                kf_a.clone(),
+                "beta",
+                format!("127.0.0.1:{port_b}"),
+                &pk_b,
+                10,
+                "p1",
+            ),
+            sf_a,
+        )
+        .await
+        .unwrap();
+
+        let mut connected = false;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if ha.status().await.unwrap().connected_voting_nodes == 2
+                && hb.status().await.unwrap().connected_voting_nodes == 2
+            {
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "primary link alpha->beta must connect");
+
+        // Inject a racing duplicate fallback connection (beta -> alpha) right after primary connect.
+        let dup_stream = TcpStream::connect(format!("127.0.0.1:{port_a}"))
+            .await
+            .unwrap();
+        let mut dup_conn =
+            connect_authenticated(dup_stream, "dedup-race-p1", "beta", &sk_b, "alpha", &pk_a)
+                .await
+                .unwrap();
+        let dup_closed = tokio::time::timeout(Duration::from_secs(1), dup_conn.reader.read_frame())
+            .await
+            .expect("duplicate fallback socket must be closed promptly by alpha");
+        assert!(
+            dup_closed.is_err(),
+            "duplicate fallback socket must close with EOF/error, not stay open"
+        );
+        drop(dup_conn);
+
+        // Allow any stale Disconnected event to drain and confirm the surviving AHAM01 link
+        // stays connected and sustains live quorum lease traffic without flapping.
+        let mut live_lease = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let sa = ha.status().await.unwrap();
+            let sb = hb.status().await.unwrap();
+            assert_eq!(sa.connected_voting_nodes, 2);
+            assert_eq!(sb.connected_voting_nodes, 2);
+            if (sa.state == HaRoleState::Active && sa.signing_allowed)
+                || (sb.state == HaRoleState::Active && sb.signing_allowed)
+            {
+                live_lease = true;
+                break;
+            }
+        }
+        assert!(
+            live_lease,
+            "surviving encrypted AHAM01 link must remain live and sustain quorum lease after duplicate rejection"
+        );
+        ha.shutdown();
+        hb.shutdown();
+
+        // Part 2: `beta` holds a fallback link to `alpha` (because `alpha` has `:0` so it never
+        // primary-dials). When a racing primary connection (`alpha` -> `beta`) completes, `beta`
+        // must deterministically promote primary, close the old fallback socket, ignore the old
+        // fallback socket's Disconnected event, and auto-reconnect via fallback once primary drops.
+        let port_a2 = free_port().await;
+        let port_b2 = free_port().await;
+        let sf_a2 =
+            FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("p2_a_s.dat")).unwrap();
+        let sf_b2 =
+            FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("p2_b_s.dat")).unwrap();
+        let (ha2, _rxa2) = HaMeshService::start(
+            make_two_node_cfg(
+                "alpha",
+                port_a2,
+                kf_a,
+                "beta",
+                "127.0.0.1:0".to_owned(),
+                &pk_b,
+                10,
+                "p2",
+            ),
+            sf_a2,
+        )
+        .await
+        .unwrap();
+        let (hb2, _rxb2) = HaMeshService::start(
+            make_two_node_cfg(
+                "beta",
+                port_b2,
+                kf_b,
+                "alpha",
+                format!("127.0.0.1:{port_a2}"),
+                &pk_a,
+                20,
+                "p2",
+            ),
+            sf_b2,
+        )
+        .await
+        .unwrap();
+
+        let mut fallback_up = false;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if ha2.status().await.unwrap().connected_voting_nodes == 2
+                && hb2.status().await.unwrap().connected_voting_nodes == 2
+            {
+                fallback_up = true;
+                break;
+            }
+        }
+        assert!(
+            fallback_up,
+            "beta must establish fallback link to alpha after initial grace period"
+        );
+
+        // Inject a primary-direction connection (`alpha` -> `beta`) into `beta`.
+        let primary_stream = TcpStream::connect(format!("127.0.0.1:{port_b2}"))
+            .await
+            .unwrap();
+        let primary_conn = connect_authenticated(
+            primary_stream,
+            "dedup-race-p2",
+            "alpha",
+            &sk_a,
+            "beta",
+            &pk_b,
+        )
+        .await
+        .unwrap();
+
+        // Wait for `alpha` to observe that `beta` closed the superseded fallback socket, while
+        // `beta` retains `connected_voting_nodes == 2` on the promoted primary `conn_id`.
+        let mut old_fallback_closed = false;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if ha2.status().await.unwrap().connected_voting_nodes == 1 {
+                old_fallback_closed = true;
+                break;
+            }
+        }
+        assert!(
+            old_fallback_closed,
+            "beta must close superseded fallback socket when primary connection arrives"
+        );
+        assert_eq!(
+            hb2.status().await.unwrap().connected_voting_nodes,
+            2,
+            "stale Disconnected from superseded fallback socket must never evict promoted primary conn_id"
+        );
+
+        // Close the injected primary connection and confirm `beta`'s fallback dialer heals the
+        // link back to `alpha` cleanly after the grace window.
+        drop(primary_conn);
+        let mut healed = false;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if ha2.status().await.unwrap().connected_voting_nodes == 2
+                && hb2.status().await.unwrap().connected_voting_nodes == 2
+            {
+                healed = true;
+                break;
+            }
+        }
+        assert!(
+            healed,
+            "beta fallback dialer must reconnect to alpha after primary socket drops"
+        );
+
+        ha2.shutdown();
+        hb2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn simultaneous_bidirectional_startup_dial_converges_without_flapping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let port_a = free_port().await;
+        let port_b = free_port().await;
+
+        let sk_a = MeshIdentitySecret::generate().unwrap();
+        let sk_b = MeshIdentitySecret::generate().unwrap();
+        let pk_a = sk_a.public_key();
+        let pk_b = sk_b.public_key();
+        let kf_a = tmp.path().join("alpha.key");
+        let kf_b = tmp.path().join("beta.key");
+        fs::write(&kf_a, sk_a.to_prefixed_hex()).unwrap();
+        fs::write(&kf_b, sk_b.to_prefixed_hex()).unwrap();
+
+        let cfg_b = HaMeshConfig {
+            enabled: true,
+            cluster_id: "sim-start".to_owned(),
+            node_id: "beta".to_owned(),
+            role: HaNodeRole::Producer,
+            listen: format!("127.0.0.1:{port_b}"),
+            identity_key_file: kf_b,
+            state_file: tmp.path().join("b_state.dat"),
+            safety_mirror_file: Some(tmp.path().join("b_safety.dat")),
+            priority: 20,
+            heartbeat_interval_ms: 50,
+            lease_ttl_ms: 250,
+            election_timeout_ms: 350,
+            fsi_sync_mode: FsiSyncMode::Quorum,
+            fsi_sync_timeout_ms: 200,
+            max_head_lag_ms: 5_000,
+            allow_non_durable_state: true,
+            threshold_bls_share_file: None,
+            threshold_sign_timeout_ms: 120,
+            peers: vec![HaMeshPeerConfig {
+                id: "alpha".to_owned(),
+                address: format!("127.0.0.1:{port_a}"),
+                public_key: pk_a.to_prefixed_hex(),
+                role: HaNodeRole::Producer,
+            }],
+        };
+        let cfg_a = HaMeshConfig {
+            enabled: true,
+            cluster_id: "sim-start".to_owned(),
+            node_id: "alpha".to_owned(),
+            role: HaNodeRole::Producer,
+            listen: format!("127.0.0.1:{port_a}"),
+            identity_key_file: kf_a,
+            state_file: tmp.path().join("a_state.dat"),
+            safety_mirror_file: Some(tmp.path().join("a_safety.dat")),
+            priority: 10,
+            heartbeat_interval_ms: 50,
+            lease_ttl_ms: 250,
+            election_timeout_ms: 350,
+            fsi_sync_mode: FsiSyncMode::Quorum,
+            fsi_sync_timeout_ms: 200,
+            max_head_lag_ms: 5_000,
+            allow_non_durable_state: true,
+            threshold_bls_share_file: None,
+            threshold_sign_timeout_ms: 120,
+            peers: vec![HaMeshPeerConfig {
+                id: "beta".to_owned(),
+                address: format!("127.0.0.1:{port_b}"),
+                public_key: pk_b.to_prefixed_hex(),
+                role: HaNodeRole::Producer,
+            }],
+        };
+
+        // Start `beta` first and wait until its fallback grace expires so both `beta` (fallback)
+        // and `alpha` (primary) dial concurrently as soon as `alpha` starts.
+        let sf_b =
+            FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("b_s.dat")).unwrap();
+        let (hb, _rxb) = HaMeshService::start(cfg_b, sf_b).await.unwrap();
+        tokio::time::sleep(FALLBACK_INITIAL_GRACE + Duration::from_millis(50)).await;
+
+        let sf_a =
+            FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("a_s.dat")).unwrap();
+        let (ha, _rxa) = HaMeshService::start(cfg_a, sf_a).await.unwrap();
+
+        let mut converged = false;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if ha.status().await.unwrap().connected_voting_nodes == 2
+                && hb.status().await.unwrap().connected_voting_nodes == 2
+            {
+                converged = true;
+                break;
+            }
+        }
+        assert!(
+            converged,
+            "concurrent primary+fallback startup must converge cleanly"
+        );
+
+        // Verify the converged link remains completely stable with zero flapping dips.
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(ha.status().await.unwrap().connected_voting_nodes, 2);
+            assert_eq!(hb.status().await.unwrap().connected_voting_nodes, 2);
+        }
+
+        ha.shutdown();
+        hb.shutdown();
     }
 }

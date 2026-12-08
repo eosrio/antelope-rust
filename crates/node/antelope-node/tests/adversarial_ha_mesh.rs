@@ -469,3 +469,222 @@ async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivoc
 
     handles[0].shutdown();
 }
+
+#[tokio::test]
+async fn nat_firewall_fallback_dial_achieves_full_mesh_failover_and_dvt_signing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ports = [free_port().await, free_port().await, free_port().await];
+    // Allocate a separate unused loopback port that is never bound, simulating an inbound
+    // firewall drop (e.g. Windows Firewall) blocking connections to `prod-standby`.
+    let unreachable_standby_port = loop {
+        let candidate = free_port().await;
+        if !ports.contains(&candidate) {
+            break candidate;
+        }
+    };
+
+    // Lexicographic ordering guarantees `a-witness < prod-primary < prod-standby`:
+    // both `a-witness` and `prod-primary` are primary dialers toward `prod-standby`, while
+    // `prod-standby` is the larger-node_id fallback dialer toward both peers.
+    let ids = ["a-witness", "prod-primary", "prod-standby"];
+    assert!(ids[0] < ids[2], "witness node_id must sort before standby");
+    assert!(ids[1] < ids[2], "primary node_id must sort before standby");
+    let roles = [
+        HaNodeRole::Witness,
+        HaNodeRole::Producer,
+        HaNodeRole::Producer,
+    ];
+    let prios = [100u32, 10, 20];
+
+    let master_sk = bls_secret_key_from_seed(&[0x5A; 32]).unwrap();
+    let group_pk = bls_public_key_from_secret(&master_sk).unwrap();
+    let shares = split_bls_secret_key(&master_sk, 2, 3).unwrap();
+
+    let mut pubs = Vec::new();
+    let mut id_keys = Vec::new();
+    let mut share_files = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let sk = MeshIdentitySecret::generate().unwrap();
+        let kp = tmp.path().join(format!("{id}.key"));
+        fs::write(&kp, sk.to_prefixed_hex()).unwrap();
+        pubs.push(sk.public_key().to_prefixed_hex());
+        id_keys.push(kp);
+
+        let sp = tmp.path().join(format!("nat-share-{}.json", i + 1));
+        fs::write(&sp, shares[i].to_json_pretty().unwrap()).unwrap();
+        share_files.push(sp);
+    }
+
+    let make_cfg = |idx: usize| HaMeshConfig {
+        enabled: true,
+        cluster_id: "nat-fallback-dvt".to_owned(),
+        node_id: ids[idx].to_owned(),
+        role: roles[idx],
+        listen: format!("127.0.0.1:{}", ports[idx]),
+        identity_key_file: id_keys[idx].clone(),
+        state_file: tmp.path().join(format!("{}_ha.dat", ids[idx])),
+        safety_mirror_file: Some(tmp.path().join(format!("{}_safety.dat", ids[idx]))),
+        priority: prios[idx],
+        heartbeat_interval_ms: 60,
+        lease_ttl_ms: 420,
+        election_timeout_ms: 540,
+        fsi_sync_mode: FsiSyncMode::Quorum,
+        fsi_sync_timeout_ms: 250,
+        max_head_lag_ms: 5_000,
+        allow_non_durable_state: true,
+        threshold_bls_share_file: Some(share_files[idx].clone()),
+        threshold_sign_timeout_ms: 600,
+        peers: (0..3)
+            .filter(|&j| j != idx)
+            .map(|j| {
+                // Both smaller-ID peers (`a-witness` and `prod-primary`) get an unreachable
+                // address for `prod-standby`, simulating inbound firewall drop on the standby.
+                // `prod-standby` has the real listen addresses of both peers and must connect
+                // via its larger-node_id fallback dialer.
+                let peer_port = if j == 2 {
+                    unreachable_standby_port
+                } else {
+                    ports[j]
+                };
+                HaMeshPeerConfig {
+                    id: ids[j].to_owned(),
+                    address: format!("127.0.0.1:{peer_port}"),
+                    public_key: pubs[j].clone(),
+                    role: roles[j],
+                }
+            })
+            .collect(),
+    };
+
+    let mut handles = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let sf = FileSafetyStore::open_without_dir_sync_for_dev(
+            tmp.path().join(format!("{id}_safety.dat")),
+        )
+        .unwrap();
+        let (h, _rx) = HaMeshService::start(make_cfg(i), sf).await.unwrap();
+        handles.push(h);
+    }
+
+    // 1. Wait for fallback dialing to achieve full 3-of-3 pairwise mesh connectivity on all nodes
+    //    and for `prod-primary` (priority 10) to hold the Active lease.
+    let mut full_mesh_and_primary_active = false;
+    for _ in 0..160 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sw = handles[0].status().await.unwrap();
+        let sp = handles[1].status().await.unwrap();
+        let ss = handles[2].status().await.unwrap();
+        let all_connected = sw.connected_voting_nodes == 3
+            && sp.connected_voting_nodes == 3
+            && ss.connected_voting_nodes == 3
+            && sw.peers.iter().all(|p| p.connected)
+            && sp.peers.iter().all(|p| p.connected)
+            && ss.peers.iter().all(|p| p.connected);
+        if all_connected
+            && sp.state == HaRoleState::Active
+            && sp.signing_allowed
+            && ss.state == HaRoleState::Standby
+            && !ss.signing_allowed
+        {
+            full_mesh_and_primary_active = true;
+            break;
+        }
+    }
+    assert!(
+        full_mesh_and_primary_active,
+        "larger-node_id standby must connect via fallback dialing to achieve full 3-of-3 pairwise mesh connectivity"
+    );
+
+    let mk_block = |slot: u32, salt: u8| {
+        let mut bid = [salt; 32];
+        bid[0..4].copy_from_slice(&slot.to_be_bytes());
+        let mut fdig = [salt.wrapping_add(1); 32];
+        fdig[0..4].copy_from_slice(&slot.to_be_bytes());
+        let block_id = Checksum256::from_bytes(bid);
+        let finality_digest = Checksum256::from_bytes(fdig);
+        let br = BlockRef::new(block_id, BlockSlot::new(slot), finality_digest, 1, 0);
+        let fsi = FinalizerSafetyInfo {
+            last_vote: Some(br.clone()),
+            lock: Some(br),
+            other_branch_latest_time: BlockSlot::ZERO,
+        };
+        (block_id, finality_digest, fsi)
+    };
+
+    // 2. Primary signs a 2-of-3 DVT strong vote at slot 3000 before crashing.
+    let primary_signer = handles[1].threshold_signer().unwrap();
+    let (bid_3000, fdig_3000, fsi_3000) = mk_block(3000, 0x31);
+    let sig_3000 = tokio::task::spawn_blocking(move || {
+        primary_signer.sign_vote(bid_3000, &fdig_3000, true, &fsi_3000)
+    })
+    .await
+    .unwrap()
+    .expect("primary 2-of-3 DVT vote at slot 3000 must succeed");
+    assert_eq!(
+        sig_3000,
+        bls_sign(&master_sk, fdig_3000.as_bytes()).unwrap()
+    );
+    bls_verify(&group_pk, fdig_3000.as_bytes(), &sig_3000).unwrap();
+
+    // Give both remote cosigners a brief moment to persist slot 3000 before primary crashes.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 3. Crash `prod-primary`: `prod-standby` must automatically fail over using the
+    //    fallback-dialed encrypted link to `a-witness`!
+    handles[1].shutdown();
+
+    let mut standby_promoted = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sw = handles[0].status().await.unwrap();
+        let ss = handles[2].status().await.unwrap();
+        let witness_linked = ss.peers.iter().any(|p| p.id == "a-witness" && p.connected);
+        if ss.state == HaRoleState::Active
+            && ss.signing_allowed
+            && ss.connected_voting_nodes == 2
+            && witness_linked
+            && sw.leader_id.as_deref() == Some("prod-standby")
+        {
+            standby_promoted = true;
+            break;
+        }
+    }
+    assert!(
+        standby_promoted,
+        "prod-standby must automatically fail over to Active with a-witness over fallback link"
+    );
+
+    // 4. Promoted `prod-standby` completes 2-of-3 DVT signing at slot 3001 with `a-witness`
+    //    as its sole remaining cosigner over the fallback-dialed AHAM01 connection.
+    let standby_signer = handles[2].threshold_signer().unwrap();
+    let (bid_3001, fdig_3001, fsi_3001) = mk_block(3001, 0x42);
+    let s2 = standby_signer.clone();
+    let sig_3001 =
+        tokio::task::spawn_blocking(move || s2.sign_vote(bid_3001, &fdig_3001, true, &fsi_3001))
+            .await
+            .unwrap()
+            .expect(
+                "promoted standby 2-of-3 DVT strong vote at slot 3001 must succeed with witness",
+            );
+    assert_eq!(
+        sig_3001,
+        bls_sign(&master_sk, fdig_3001.as_bytes()).unwrap()
+    );
+    bls_verify(&group_pk, fdig_3001.as_bytes(), &sig_3001).unwrap();
+
+    // 5. SB-04 equivocation guard remains intact across fallback failover: competing vote at
+    //    already-signed slot 3000 must be rejected.
+    let (bid_equiv, fdig_equiv, fsi_equiv) = mk_block(3000, 0xEE);
+    let equiv_res = tokio::task::spawn_blocking(move || {
+        standby_signer.sign_vote(bid_equiv, &fdig_equiv, true, &fsi_equiv)
+    })
+    .await
+    .unwrap();
+    assert!(
+        equiv_res.is_err(),
+        "promoted standby + witness must reject equivocation at slot 3000 after failover"
+    );
+
+    handles[0].shutdown();
+    handles[2].shutdown();
+}
