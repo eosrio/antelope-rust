@@ -26,7 +26,7 @@ use antelope_primitives::Checksum256;
 use antelope_state::{BlockWriteSet, StorageSlot, TableMutation, decode_table_key};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -110,6 +110,20 @@ pub const DEFAULT_MAX_BACKOFF_MS: u64 = 5_000;
 
 /// Hard upper bound on reversible blocks buffered while waiting for LIB in `irreversible_only` mode.
 const MAX_IRREVERSIBLE_PENDING_BLOCKS: usize = 4_096;
+
+/// Maximum frames written in a single TCP pipeline chunk before draining responses.
+/// Bounds in-flight request/response bytes well inside OS TCP buffers to prevent deadlock.
+const MAX_PIPELINE_CHUNK_FRAMES: usize = 256;
+
+/// Maximum combined wire bytes written in a single TCP pipeline chunk (`512 KiB`).
+const MAX_PIPELINE_CHUNK_BYTES: usize = 512 * 1024;
+
+/// Maximum consecutive ready events coalesced into one pipelined TCP burst during catch-up.
+/// Single live blocks at chain tip flush immediately with zero added wait.
+const MAX_PIPELINE_BURST_EVENTS: usize = 16;
+
+/// Default read buffer size (`64 KiB`) for coalesced WormWire response reads.
+const WORMWIRE_READ_BUF_BYTES: usize = 64 * 1024;
 
 /// Canonical binary payload version tag for `EXEC` payloads.
 pub const EXEC_PAYLOAD_VERSION_V1: u8 = 0x01;
@@ -266,7 +280,7 @@ impl Default for WormWireClientOptions {
 
 /// Pure-Rust, zero-`unsafe` async TCP client speaking WormWire v1 (`"WW"` `0x57 0x57`).
 pub struct WormWireClient {
-    stream: TcpStream,
+    stream: BufReader<TcpStream>,
     io_timeout: Duration,
     max_frame_bytes: usize,
     auth_opcode: u8,
@@ -276,7 +290,7 @@ pub struct WormWireClient {
 impl fmt::Debug for WormWireClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WormWireClient")
-            .field("peer_addr", &self.stream.peer_addr().ok())
+            .field("peer_addr", &self.stream.get_ref().peer_addr().ok())
             .field("io_timeout", &self.io_timeout)
             .field("max_frame_bytes", &self.max_frame_bytes)
             .field("auth_opcode", &format_args!("0x{:02x}", self.auth_opcode))
@@ -324,7 +338,7 @@ impl WormWireClient {
         .map_err(|_| WormWireError::Timeout(options.connect_timeout))??;
 
         Ok(Self {
-            stream,
+            stream: BufReader::with_capacity(WORMWIRE_READ_BUF_BYTES, stream),
             io_timeout: options.io_timeout,
             max_frame_bytes: options.max_frame_bytes,
             auth_opcode: options.auth_opcode,
@@ -402,6 +416,95 @@ impl WormWireClient {
         }
 
         self.read_response().await
+    }
+
+    /// Sends a batch of raw WormWire v1 request frames in pipelined TCP chunks,
+    /// coalescing each chunk into one contiguous socket write + flush and draining
+    /// the corresponding responses in strict FIFO order.
+    ///
+    /// All outgoing frame payload lengths are validated against `max_frame_bytes`
+    /// *before* writing anything to the socket so an oversized outgoing frame never
+    /// leaves partial frames on the wire or poisons the connection.
+    pub async fn send_pipelined(
+        &mut self,
+        commands: &[(u8, Vec<u8>)],
+    ) -> Result<Vec<WormWireResponse>, WormWireError> {
+        if commands.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.poisoned {
+            return Err(WormWireError::Poisoned);
+        }
+
+        // Validate every outgoing frame length before touching the wire.
+        for (_, payload) in commands {
+            if payload.len() > self.max_frame_bytes || u32::try_from(payload.len()).is_err() {
+                return Err(WormWireError::FrameTooLarge {
+                    len: payload.len(),
+                    max: self.max_frame_bytes,
+                });
+            }
+        }
+
+        let mut all_responses = Vec::with_capacity(commands.len());
+        let mut wire_buf = Vec::new();
+        let mut offset = 0usize;
+
+        while offset < commands.len() {
+            let mut end = offset;
+            let mut chunk_bytes = 0usize;
+            while end < commands.len() && (end - offset) < MAX_PIPELINE_CHUNK_FRAMES {
+                let frame_len = 5usize.saturating_add(commands[end].1.len());
+                if end > offset && chunk_bytes.saturating_add(frame_len) > MAX_PIPELINE_CHUNK_BYTES
+                {
+                    break;
+                }
+                chunk_bytes = chunk_bytes.saturating_add(frame_len);
+                end += 1;
+            }
+
+            wire_buf.clear();
+            if wire_buf.capacity() < chunk_bytes {
+                wire_buf.reserve(chunk_bytes - wire_buf.len());
+            }
+            for (cmd, payload) in &commands[offset..end] {
+                let payload_len_u32 =
+                    u32::try_from(payload.len()).map_err(|_| WormWireError::FrameTooLarge {
+                        len: payload.len(),
+                        max: self.max_frame_bytes,
+                    })?;
+                wire_buf.push(*cmd);
+                wire_buf.extend_from_slice(&payload_len_u32.to_be_bytes());
+                wire_buf.extend_from_slice(payload);
+            }
+
+            let write_result = tokio::time::timeout(self.io_timeout, async {
+                self.stream.write_all(&wire_buf).await?;
+                self.stream.flush().await?;
+                Ok::<(), std::io::Error>(())
+            })
+            .await;
+
+            match write_result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    self.poisoned = true;
+                    return Err(map_io_error(err));
+                }
+                Err(_) => {
+                    self.poisoned = true;
+                    return Err(WormWireError::Timeout(self.io_timeout));
+                }
+            }
+
+            for _ in offset..end {
+                all_responses.push(self.read_response().await?);
+            }
+
+            offset = end;
+        }
+
+        Ok(all_responses)
     }
 
     /// Reads one WormWire v1 response frame `[1B code][4B BE len][payload]` under `io_timeout`.
@@ -492,37 +595,7 @@ impl WormWireClient {
         value: &[u8],
         flags: u8,
     ) -> Result<(), WormWireError> {
-        let total_len = 1usize
-            .checked_add(4)
-            .and_then(|n| n.checked_add(key.len()))
-            .and_then(|n| n.checked_add(4))
-            .and_then(|n| n.checked_add(value.len()))
-            .ok_or(WormWireError::FrameTooLarge {
-                len: usize::MAX,
-                max: self.max_frame_bytes,
-            })?;
-        if total_len > self.max_frame_bytes {
-            return Err(WormWireError::FrameTooLarge {
-                len: total_len,
-                max: self.max_frame_bytes,
-            });
-        }
-        let key_len = u32::try_from(key.len()).map_err(|_| WormWireError::FrameTooLarge {
-            len: total_len,
-            max: self.max_frame_bytes,
-        })?;
-        let val_len = u32::try_from(value.len()).map_err(|_| WormWireError::FrameTooLarge {
-            len: total_len,
-            max: self.max_frame_bytes,
-        })?;
-
-        let mut payload = Vec::with_capacity(total_len);
-        payload.push(flags);
-        payload.extend_from_slice(&key_len.to_be_bytes());
-        payload.extend_from_slice(key);
-        payload.extend_from_slice(&val_len.to_be_bytes());
-        payload.extend_from_slice(value);
-
+        let payload = encode_set_payload(key, value, flags, self.max_frame_bytes)?;
         match self.send_raw(CMD_SET, &payload).await? {
             WormWireResponse::Ok(_) => Ok(()),
             WormWireResponse::Err(msg) => Err(WormWireError::ServerError(msg)),
@@ -568,35 +641,7 @@ impl WormWireClient {
         channel: &[u8],
         message: &[u8],
     ) -> Result<Vec<u8>, WormWireError> {
-        let total_len = 4usize
-            .checked_add(channel.len())
-            .and_then(|n| n.checked_add(4))
-            .and_then(|n| n.checked_add(message.len()))
-            .ok_or(WormWireError::FrameTooLarge {
-                len: usize::MAX,
-                max: self.max_frame_bytes,
-            })?;
-        if total_len > self.max_frame_bytes {
-            return Err(WormWireError::FrameTooLarge {
-                len: total_len,
-                max: self.max_frame_bytes,
-            });
-        }
-        let chan_len = u32::try_from(channel.len()).map_err(|_| WormWireError::FrameTooLarge {
-            len: total_len,
-            max: self.max_frame_bytes,
-        })?;
-        let msg_len = u32::try_from(message.len()).map_err(|_| WormWireError::FrameTooLarge {
-            len: total_len,
-            max: self.max_frame_bytes,
-        })?;
-
-        let mut payload = Vec::with_capacity(total_len);
-        payload.extend_from_slice(&chan_len.to_be_bytes());
-        payload.extend_from_slice(channel);
-        payload.extend_from_slice(&msg_len.to_be_bytes());
-        payload.extend_from_slice(message);
-
+        let payload = encode_pub_payload(channel, message, self.max_frame_bytes)?;
         match self.send_raw(CMD_PUB, &payload).await? {
             WormWireResponse::Ok(v) | WormWireResponse::Value(v) => Ok(v),
             WormWireResponse::Null => Ok(Vec::new()),
@@ -618,52 +663,7 @@ impl WormWireClient {
         procedure: &str,
         args: &[&[u8]],
     ) -> Result<WormWireResponse, WormWireError> {
-        let proc_bytes = procedure.as_bytes();
-        let mut total_len = 4usize
-            .checked_add(proc_bytes.len())
-            .and_then(|n| n.checked_add(4))
-            .ok_or(WormWireError::FrameTooLarge {
-                len: usize::MAX,
-                max: self.max_frame_bytes,
-            })?;
-        for arg in args {
-            total_len = total_len
-                .checked_add(4)
-                .and_then(|n| n.checked_add(arg.len()))
-                .ok_or(WormWireError::FrameTooLarge {
-                    len: usize::MAX,
-                    max: self.max_frame_bytes,
-                })?;
-        }
-        if total_len > self.max_frame_bytes {
-            return Err(WormWireError::FrameTooLarge {
-                len: total_len,
-                max: self.max_frame_bytes,
-            });
-        }
-        let proc_len =
-            u32::try_from(proc_bytes.len()).map_err(|_| WormWireError::FrameTooLarge {
-                len: total_len,
-                max: self.max_frame_bytes,
-            })?;
-        let arg_count = u32::try_from(args.len()).map_err(|_| WormWireError::FrameTooLarge {
-            len: total_len,
-            max: self.max_frame_bytes,
-        })?;
-
-        let mut payload = Vec::with_capacity(total_len);
-        payload.extend_from_slice(&proc_len.to_be_bytes());
-        payload.extend_from_slice(proc_bytes);
-        payload.extend_from_slice(&arg_count.to_be_bytes());
-        for arg in args {
-            let arg_len = u32::try_from(arg.len()).map_err(|_| WormWireError::FrameTooLarge {
-                len: total_len,
-                max: self.max_frame_bytes,
-            })?;
-            payload.extend_from_slice(&arg_len.to_be_bytes());
-            payload.extend_from_slice(arg);
-        }
-
+        let payload = encode_exec_payload(procedure, args, self.max_frame_bytes)?;
         match self.send_raw(CMD_EXEC, &payload).await? {
             WormWireResponse::Err(msg) => Err(WormWireError::ServerError(msg)),
             resp => Ok(resp),
@@ -707,6 +707,133 @@ fn encode_len_prefixed_single(
     out.extend_from_slice(&len_u32.to_be_bytes());
     out.extend_from_slice(bytes);
     Ok(out)
+}
+
+fn encode_set_payload(
+    key: &[u8],
+    value: &[u8],
+    flags: u8,
+    max_frame_bytes: usize,
+) -> Result<Vec<u8>, WormWireError> {
+    let total_len = 1usize
+        .checked_add(4)
+        .and_then(|n| n.checked_add(key.len()))
+        .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add(value.len()))
+        .ok_or(WormWireError::FrameTooLarge {
+            len: usize::MAX,
+            max: max_frame_bytes,
+        })?;
+    if total_len > max_frame_bytes {
+        return Err(WormWireError::FrameTooLarge {
+            len: total_len,
+            max: max_frame_bytes,
+        });
+    }
+    let key_len = u32::try_from(key.len()).map_err(|_| WormWireError::FrameTooLarge {
+        len: total_len,
+        max: max_frame_bytes,
+    })?;
+    let val_len = u32::try_from(value.len()).map_err(|_| WormWireError::FrameTooLarge {
+        len: total_len,
+        max: max_frame_bytes,
+    })?;
+
+    let mut payload = Vec::with_capacity(total_len);
+    payload.push(flags);
+    payload.extend_from_slice(&key_len.to_be_bytes());
+    payload.extend_from_slice(key);
+    payload.extend_from_slice(&val_len.to_be_bytes());
+    payload.extend_from_slice(value);
+    Ok(payload)
+}
+
+fn encode_pub_payload(
+    channel: &[u8],
+    message: &[u8],
+    max_frame_bytes: usize,
+) -> Result<Vec<u8>, WormWireError> {
+    let total_len = 4usize
+        .checked_add(channel.len())
+        .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add(message.len()))
+        .ok_or(WormWireError::FrameTooLarge {
+            len: usize::MAX,
+            max: max_frame_bytes,
+        })?;
+    if total_len > max_frame_bytes {
+        return Err(WormWireError::FrameTooLarge {
+            len: total_len,
+            max: max_frame_bytes,
+        });
+    }
+    let chan_len = u32::try_from(channel.len()).map_err(|_| WormWireError::FrameTooLarge {
+        len: total_len,
+        max: max_frame_bytes,
+    })?;
+    let msg_len = u32::try_from(message.len()).map_err(|_| WormWireError::FrameTooLarge {
+        len: total_len,
+        max: max_frame_bytes,
+    })?;
+
+    let mut payload = Vec::with_capacity(total_len);
+    payload.extend_from_slice(&chan_len.to_be_bytes());
+    payload.extend_from_slice(channel);
+    payload.extend_from_slice(&msg_len.to_be_bytes());
+    payload.extend_from_slice(message);
+    Ok(payload)
+}
+
+fn encode_exec_payload(
+    procedure: &str,
+    args: &[&[u8]],
+    max_frame_bytes: usize,
+) -> Result<Vec<u8>, WormWireError> {
+    let proc_bytes = procedure.as_bytes();
+    let mut total_len = 4usize
+        .checked_add(proc_bytes.len())
+        .and_then(|n| n.checked_add(4))
+        .ok_or(WormWireError::FrameTooLarge {
+            len: usize::MAX,
+            max: max_frame_bytes,
+        })?;
+    for arg in args {
+        total_len = total_len
+            .checked_add(4)
+            .and_then(|n| n.checked_add(arg.len()))
+            .ok_or(WormWireError::FrameTooLarge {
+                len: usize::MAX,
+                max: max_frame_bytes,
+            })?;
+    }
+    if total_len > max_frame_bytes {
+        return Err(WormWireError::FrameTooLarge {
+            len: total_len,
+            max: max_frame_bytes,
+        });
+    }
+    let proc_len = u32::try_from(proc_bytes.len()).map_err(|_| WormWireError::FrameTooLarge {
+        len: total_len,
+        max: max_frame_bytes,
+    })?;
+    let arg_count = u32::try_from(args.len()).map_err(|_| WormWireError::FrameTooLarge {
+        len: total_len,
+        max: max_frame_bytes,
+    })?;
+
+    let mut payload = Vec::with_capacity(total_len);
+    payload.extend_from_slice(&proc_len.to_be_bytes());
+    payload.extend_from_slice(proc_bytes);
+    payload.extend_from_slice(&arg_count.to_be_bytes());
+    for arg in args {
+        let arg_len = u32::try_from(arg.len()).map_err(|_| WormWireError::FrameTooLarge {
+            len: total_len,
+            max: max_frame_bytes,
+        })?;
+        payload.extend_from_slice(&arg_len.to_be_bytes());
+        payload.extend_from_slice(arg);
+    }
+    Ok(payload)
 }
 
 fn decode_response(code: u8, payload: Vec<u8>) -> Result<WormWireResponse, WormWireError> {
@@ -1846,13 +1973,30 @@ impl WormDbPushWorker {
         let _ = self.try_connect_once().await;
 
         loop {
-            // Deliver any queued events from a prior mid-stream disconnect or multi-block
-            // LIB flush strictly in FIFO order before pulling new events from `rx`.
-            if let Some(event) = self.pending_delivery.pop_front() {
+            // Deliver any queued events from a prior mid-stream disconnect, multi-block
+            // LIB flush, or backlog catch-up strictly in FIFO order, coalescing up to
+            // `MAX_PIPELINE_BURST_EVENTS` immediately-ready events into one pipelined TCP burst.
+            if !self.pending_delivery.is_empty() {
                 if !self.ensure_connected_or_shutdown().await {
                     break;
                 }
-                let _ = self.deliver_with_retry_stash(event).await;
+                while self.pending_delivery.len() < MAX_PIPELINE_BURST_EVENTS {
+                    match self.rx.try_recv() {
+                        Ok(raw) => {
+                            let ready = self.resolve_irreversible_gate(raw);
+                            self.pending_delivery.extend(ready);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let take = self.pending_delivery.len().min(MAX_PIPELINE_BURST_EVENTS);
+                let mut batch = Vec::with_capacity(take);
+                for _ in 0..take {
+                    if let Some(ev) = self.pending_delivery.pop_front() {
+                        batch.push(ev);
+                    }
+                }
+                self.deliver_batch_with_retry_stash(batch).await;
                 continue;
             }
 
@@ -2028,6 +2172,83 @@ impl WormDbPushWorker {
         }
     }
 
+    async fn deliver_batch_with_retry_stash(&mut self, batch: Vec<WormDbPushEvent>) {
+        if batch.is_empty() {
+            return;
+        }
+        if batch.len() == 1 {
+            let mut single = batch;
+            if let Some(ev) = single.pop() {
+                let _ = self.deliver_with_retry_stash(ev).await;
+            }
+            return;
+        }
+
+        let mut planned_events = Vec::with_capacity(batch.len());
+        let mut all_frames = Vec::new();
+        for ev in &batch {
+            match self.plan_event_frames(ev, &mut all_frames) {
+                Ok(plan) => planned_events.push(plan),
+                Err(_) => {
+                    // Fall back to per-event delivery so only the offending event is skipped
+                    // while all valid neighbors in the burst succeed cleanly.
+                    for single in batch {
+                        if !self.ensure_connected_or_shutdown().await {
+                            return;
+                        }
+                        let _ = self.deliver_with_retry_stash(single).await;
+                    }
+                    return;
+                }
+            }
+        }
+
+        let responses = {
+            let Some(client) = self.client.as_mut() else {
+                self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                self.disconnect();
+                for ev in batch.into_iter().rev() {
+                    self.pending_delivery.push_front(ev);
+                }
+                return;
+            };
+            client.send_pipelined(&all_frames).await
+        };
+
+        match responses {
+            Ok(resps) => {
+                let mut cursor = 0usize;
+                for plan in planned_events {
+                    let end = cursor + plan.ops.len();
+                    self.apply_planned_event_responses(&plan, &resps[cursor..end]);
+                    cursor = end;
+                }
+            }
+            Err(err) => {
+                let stream_broken = self.client.as_ref().is_none_or(WormWireClient::is_poisoned);
+                if stream_broken {
+                    self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        endpoint = %self.config.endpoint,
+                        batch_events = batch.len(),
+                        error = %err,
+                        "WormDB transport error while pushing pipelined burst; scheduling reconnect"
+                    );
+                    self.disconnect();
+                    for ev in batch.into_iter().rev() {
+                        self.pending_delivery.push_front(ev);
+                    }
+                } else {
+                    // Pre-write validation failure (e.g. single oversized frame): deliver one-by-one
+                    // so only the invalid event advances with an error.
+                    for single in batch {
+                        let _ = self.deliver_with_retry_stash(single).await;
+                    }
+                }
+            }
+        }
+    }
+
     async fn deliver_with_retry_stash(&mut self, event: WormDbPushEvent) -> bool {
         match self.push_event(&event).await {
             Ok(()) => true,
@@ -2143,6 +2364,22 @@ impl WormDbPushWorker {
     }
 
     async fn push_event(&mut self, event: &WormDbPushEvent) -> Result<(), WormWireError> {
+        let mut frames = Vec::new();
+        let plan = self.plan_event_frames(event, &mut frames)?;
+        let resps = {
+            let client = self.client.as_mut().ok_or(WormWireError::Closed)?;
+            client.send_pipelined(&frames).await?
+        };
+        self.apply_planned_event_responses(&plan, &resps);
+        Ok(())
+    }
+
+    fn plan_event_frames(
+        &self,
+        event: &WormDbPushEvent,
+        frames: &mut Vec<(u8, Vec<u8>)>,
+    ) -> Result<PlannedEvent, WormWireError> {
+        let max_frame = self.config.max_frame_bytes;
         let do_kv = matches!(
             self.config.mode,
             WormDbPushMode::Kv | WormDbPushMode::KvAndExec { .. }
@@ -2150,9 +2387,11 @@ impl WormDbPushWorker {
         let exec_proc = match &self.config.mode {
             WormDbPushMode::Kv => None,
             WormDbPushMode::Exec { procedure } | WormDbPushMode::KvAndExec { procedure } => {
-                Some(procedure.clone())
+                Some(procedure.as_str())
             }
         };
+
+        let mut ops = Vec::new();
 
         match event {
             WormDbPushEvent::BlockApplied {
@@ -2175,56 +2414,43 @@ impl WormDbPushWorker {
                     .filter(|a| self.config.matches_action(a))
                     .collect();
 
-                let mut applied_mutations = 0u64;
-                let mut applied_actions = 0u64;
-
                 if do_kv {
-                    let prefix = self.config.key_prefix.clone();
-                    let worm = self.config.set_worm_flag;
+                    let prefix = &self.config.key_prefix;
+                    let flags = if self.config.set_worm_flag {
+                        SET_FLAG_WORM
+                    } else {
+                        SET_FLAG_NONE
+                    };
 
                     for m in &matched_mutations {
                         let key = format!("{prefix}row:{}:{}", m.table_id, hex::encode(&m.key));
-                        let res = if m.is_delete {
-                            self.send_del(key.as_bytes()).await
+                        if m.is_delete {
+                            let payload = encode_len_prefixed_single(key.as_bytes(), max_frame)?;
+                            frames.push((CMD_DEL, payload));
                         } else {
-                            self.send_set(key.as_bytes(), &m.value, worm).await
-                        };
-                        match res {
-                            Ok(()) => applied_mutations += 1,
-                            Err(WormWireError::ServerError(msg)) => {
-                                self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
-                                tracing::warn!(
-                                    endpoint = %self.config.endpoint,
-                                    block_num = *block_num,
-                                    key = %key,
-                                    error = %msg,
-                                    "WormDB rejected KV row mutation; continuing block"
-                                );
-                            }
-                            Err(err) => return Err(err),
+                            let payload =
+                                encode_set_payload(key.as_bytes(), &m.value, flags, max_frame)?;
+                            frames.push((CMD_SET, payload));
                         }
+                        ops.push(PlannedOp::KvMutation {
+                            block_num: *block_num,
+                            key,
+                            is_delete: m.is_delete,
+                        });
                     }
 
                     for a in &matched_actions {
                         let key = format!("{prefix}action:{block_num}:{}", a.global_sequence);
                         let val = encode_action_record_binary(a)?;
-                        match self.send_set(key.as_bytes(), &val, worm).await {
-                            Ok(()) => applied_actions += 1,
-                            Err(WormWireError::ServerError(msg)) => {
-                                self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
-                                tracing::warn!(
-                                    endpoint = %self.config.endpoint,
-                                    block_num = *block_num,
-                                    key = %key,
-                                    error = %msg,
-                                    "WormDB rejected KV action record; continuing block"
-                                );
-                            }
-                            Err(err) => return Err(err),
-                        }
+                        let payload = encode_set_payload(key.as_bytes(), &val, flags, max_frame)?;
+                        frames.push((CMD_SET, payload));
+                        ops.push(PlannedOp::KvAction {
+                            block_num: *block_num,
+                            key,
+                        });
                     }
 
-                    // Watermark key MUST remain mutable (`worm = false`) even when `set_worm_flag = true`.
+                    // Watermark key MUST remain mutable (`SET_FLAG_NONE`) even when `set_worm_flag = true`.
                     let head_key = format!("{prefix}meta:head");
                     let head_meta = WormDbHeadWatermark {
                         block_num: *block_num,
@@ -2237,7 +2463,14 @@ impl WormDbPushWorker {
                     };
                     let head_val = serde_json::to_vec(&head_meta)
                         .map_err(|e| WormWireError::Codec(e.to_string()))?;
-                    self.send_set(head_key.as_bytes(), &head_val, false).await?;
+                    let payload = encode_set_payload(
+                        head_key.as_bytes(),
+                        &head_val,
+                        SET_FLAG_NONE,
+                        max_frame,
+                    )?;
+                    frames.push((CMD_SET, payload));
+                    ops.push(PlannedOp::KvWatermark);
 
                     if let Some(channel) = self.non_empty_pub_channel() {
                         let note = WormDbPubNotification::BlockApplied {
@@ -2252,11 +2485,10 @@ impl WormDbPushWorker {
                         };
                         let msg = serde_json::to_vec(&note)
                             .map_err(|e| WormWireError::Codec(e.to_string()))?;
-                        self.send_pub(channel.as_bytes(), &msg).await?;
+                        let payload = encode_pub_payload(channel.as_bytes(), &msg, max_frame)?;
+                        frames.push((CMD_PUB, payload));
+                        ops.push(PlannedOp::Pub);
                     }
-                } else {
-                    applied_mutations = matched_mutations.len() as u64;
-                    applied_actions = matched_actions.len() as u64;
                 }
 
                 if let Some(proc_name) = exec_proc {
@@ -2280,20 +2512,20 @@ impl WormDbPushWorker {
                     let kind = [EXEC_EVENT_KIND_BLOCK_APPLIED];
                     let num_be = block_num.to_be_bytes();
                     let args: [&[u8]; 4] = [&kind, &num_be, block_id.as_bytes(), &payload_bytes];
-                    self.send_exec(&proc_name, &args).await?;
+                    let payload = encode_exec_payload(proc_name, &args, max_frame)?;
+                    frames.push((CMD_EXEC, payload));
+                    ops.push(PlannedOp::Exec);
                 }
 
-                self.stats.blocks_pushed.fetch_add(1, Ordering::Relaxed);
-                self.stats
-                    .mutations_pushed
-                    .fetch_add(applied_mutations, Ordering::Relaxed);
-                self.stats
-                    .actions_pushed
-                    .fetch_add(applied_actions, Ordering::Relaxed);
-                self.stats
-                    .last_pushed_block
-                    .store(*block_num, Ordering::Relaxed);
-                Ok(())
+                Ok(PlannedEvent {
+                    kind: PlannedEventKind::BlockApplied {
+                        block_num: *block_num,
+                        do_kv,
+                        matched_mutations: matched_mutations.len() as u64,
+                        matched_actions: matched_actions.len() as u64,
+                    },
+                    ops,
+                })
             }
             WormDbPushEvent::BlockReverted {
                 block_num,
@@ -2302,7 +2534,7 @@ impl WormDbPushWorker {
                 new_head_block_id,
             } => {
                 if do_kv {
-                    let prefix = self.config.key_prefix.clone();
+                    let prefix = &self.config.key_prefix;
                     let head_key = format!("{prefix}meta:head");
                     let head_meta = WormDbHeadWatermark {
                         block_num: *new_head_block_num,
@@ -2315,7 +2547,14 @@ impl WormDbPushWorker {
                     };
                     let head_val = serde_json::to_vec(&head_meta)
                         .map_err(|e| WormWireError::Codec(e.to_string()))?;
-                    self.send_set(head_key.as_bytes(), &head_val, false).await?;
+                    let payload = encode_set_payload(
+                        head_key.as_bytes(),
+                        &head_val,
+                        SET_FLAG_NONE,
+                        max_frame,
+                    )?;
+                    frames.push((CMD_SET, payload));
+                    ops.push(PlannedOp::KvWatermark);
 
                     if let Some(channel) = self.non_empty_pub_channel() {
                         let note = WormDbPubNotification::BlockReverted {
@@ -2326,7 +2565,9 @@ impl WormDbPushWorker {
                         };
                         let msg = serde_json::to_vec(&note)
                             .map_err(|e| WormWireError::Codec(e.to_string()))?;
-                        self.send_pub(channel.as_bytes(), &msg).await?;
+                        let payload = encode_pub_payload(channel.as_bytes(), &msg, max_frame)?;
+                        frames.push((CMD_PUB, payload));
+                        ops.push(PlannedOp::Pub);
                     }
                 }
 
@@ -2338,14 +2579,17 @@ impl WormDbPushWorker {
                     let kind = [EXEC_EVENT_KIND_BLOCK_REVERTED];
                     let num_be = block_num.to_be_bytes();
                     let args: [&[u8]; 4] = [&kind, &num_be, block_id.as_bytes(), &payload_bytes];
-                    self.send_exec(&proc_name, &args).await?;
+                    let payload = encode_exec_payload(proc_name, &args, max_frame)?;
+                    frames.push((CMD_EXEC, payload));
+                    ops.push(PlannedOp::Exec);
                 }
 
-                self.stats.reverts_pushed.fetch_add(1, Ordering::Relaxed);
-                self.stats
-                    .last_pushed_block
-                    .store(*new_head_block_num, Ordering::Relaxed);
-                Ok(())
+                Ok(PlannedEvent {
+                    kind: PlannedEventKind::BlockReverted {
+                        new_head_block_num: *new_head_block_num,
+                    },
+                    ops,
+                })
             }
             WormDbPushEvent::IrreversibleAdvanced {
                 lib_block_num,
@@ -2353,7 +2597,7 @@ impl WormDbPushWorker {
                 state_commitment,
             } => {
                 if do_kv {
-                    let prefix = self.config.key_prefix.clone();
+                    let prefix = &self.config.key_prefix;
                     let lib_key = format!("{prefix}meta:lib");
                     let lib_meta = WormDbLibWatermark {
                         lib_block_num: *lib_block_num,
@@ -2362,8 +2606,11 @@ impl WormDbPushWorker {
                     };
                     let lib_val = serde_json::to_vec(&lib_meta)
                         .map_err(|e| WormWireError::Codec(e.to_string()))?;
-                    // Watermark key MUST remain mutable (`worm = false`).
-                    self.send_set(lib_key.as_bytes(), &lib_val, false).await?;
+                    // Watermark key MUST remain mutable (`SET_FLAG_NONE`).
+                    let payload =
+                        encode_set_payload(lib_key.as_bytes(), &lib_val, SET_FLAG_NONE, max_frame)?;
+                    frames.push((CMD_SET, payload));
+                    ops.push(PlannedOp::KvWatermark);
 
                     if let Some(channel) = self.non_empty_pub_channel() {
                         let note = WormDbPubNotification::LibAdvanced {
@@ -2373,7 +2620,9 @@ impl WormDbPushWorker {
                         };
                         let msg = serde_json::to_vec(&note)
                             .map_err(|e| WormWireError::Codec(e.to_string()))?;
-                        self.send_pub(channel.as_bytes(), &msg).await?;
+                        let payload = encode_pub_payload(channel.as_bytes(), &msg, max_frame)?;
+                        frames.push((CMD_PUB, payload));
+                        ops.push(PlannedOp::Pub);
                     }
                 }
 
@@ -2385,57 +2634,237 @@ impl WormDbPushWorker {
                     let num_be = lib_block_num.to_be_bytes();
                     let args: [&[u8]; 4] =
                         [&kind, &num_be, lib_block_id.as_bytes(), &payload_bytes];
-                    self.send_exec(&proc_name, &args).await?;
+                    let payload = encode_exec_payload(proc_name, &args, max_frame)?;
+                    frames.push((CMD_EXEC, payload));
+                    ops.push(PlannedOp::Exec);
                 }
 
-                self.stats
-                    .last_pushed_block
-                    .fetch_max(*lib_block_num, Ordering::Relaxed);
-                Ok(())
+                Ok(PlannedEvent {
+                    kind: PlannedEventKind::IrreversibleAdvanced {
+                        lib_block_num: *lib_block_num,
+                    },
+                    ops,
+                })
             }
         }
     }
 
-    fn non_empty_pub_channel(&self) -> Option<String> {
+    fn apply_planned_event_responses(&self, plan: &PlannedEvent, responses: &[WormWireResponse]) {
+        let mut applied_mutations = 0u64;
+        let mut applied_actions = 0u64;
+        let mut commands_ok = 0u64;
+        let mut event_failed = false;
+
+        for (op, resp) in plan.ops.iter().zip(responses.iter()) {
+            match op {
+                PlannedOp::KvMutation {
+                    block_num,
+                    key,
+                    is_delete,
+                } => match resp {
+                    WormWireResponse::Ok(_) => {
+                        applied_mutations += 1;
+                        commands_ok += 1;
+                    }
+                    WormWireResponse::Value(_) | WormWireResponse::Null if *is_delete => {
+                        applied_mutations += 1;
+                        commands_ok += 1;
+                    }
+                    WormWireResponse::Err(msg) => {
+                        self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            endpoint = %self.config.endpoint,
+                            block_num = *block_num,
+                            key = %key,
+                            error = %msg,
+                            "WormDB rejected KV row mutation; continuing block"
+                        );
+                    }
+                    other => {
+                        self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            endpoint = %self.config.endpoint,
+                            block_num = *block_num,
+                            key = %key,
+                            response_kind = other.kind_name(),
+                            "WormDB returned unexpected response for KV row mutation"
+                        );
+                        event_failed = true;
+                    }
+                },
+                PlannedOp::KvAction { block_num, key } => match resp {
+                    WormWireResponse::Ok(_) => {
+                        applied_actions += 1;
+                        commands_ok += 1;
+                    }
+                    WormWireResponse::Err(msg) => {
+                        self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            endpoint = %self.config.endpoint,
+                            block_num = *block_num,
+                            key = %key,
+                            error = %msg,
+                            "WormDB rejected KV action record; continuing block"
+                        );
+                    }
+                    other => {
+                        self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            endpoint = %self.config.endpoint,
+                            block_num = *block_num,
+                            key = %key,
+                            response_kind = other.kind_name(),
+                            "WormDB returned unexpected response for KV action record"
+                        );
+                        event_failed = true;
+                    }
+                },
+                PlannedOp::KvWatermark => match resp {
+                    WormWireResponse::Ok(_) => commands_ok += 1,
+                    WormWireResponse::Err(msg) => {
+                        self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            endpoint = %self.config.endpoint,
+                            error = %msg,
+                            "WormDB rejected watermark SET"
+                        );
+                        event_failed = true;
+                    }
+                    other => {
+                        self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            endpoint = %self.config.endpoint,
+                            response_kind = other.kind_name(),
+                            "WormDB returned unexpected response for watermark SET"
+                        );
+                        event_failed = true;
+                    }
+                },
+                PlannedOp::Pub => match resp {
+                    WormWireResponse::Ok(_)
+                    | WormWireResponse::Value(_)
+                    | WormWireResponse::Null => commands_ok += 1,
+                    WormWireResponse::Err(msg) => {
+                        self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            endpoint = %self.config.endpoint,
+                            error = %msg,
+                            "WormDB rejected PUB notification"
+                        );
+                        event_failed = true;
+                    }
+                    other => {
+                        self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            endpoint = %self.config.endpoint,
+                            response_kind = other.kind_name(),
+                            "WormDB returned unexpected response for PUB notification"
+                        );
+                        event_failed = true;
+                    }
+                },
+                PlannedOp::Exec => match resp {
+                    WormWireResponse::Err(msg) => {
+                        self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            endpoint = %self.config.endpoint,
+                            error = %msg,
+                            "WormDB rejected EXEC procedure"
+                        );
+                        event_failed = true;
+                    }
+                    _ => commands_ok += 1,
+                },
+            }
+        }
+
+        if commands_ok > 0 {
+            self.stats
+                .commands_sent
+                .fetch_add(commands_ok, Ordering::Relaxed);
+        }
+
+        if event_failed {
+            return;
+        }
+
+        match plan.kind {
+            PlannedEventKind::BlockApplied {
+                block_num,
+                do_kv,
+                matched_mutations,
+                matched_actions,
+            } => {
+                if !do_kv {
+                    applied_mutations = matched_mutations;
+                    applied_actions = matched_actions;
+                }
+                self.stats.blocks_pushed.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .mutations_pushed
+                    .fetch_add(applied_mutations, Ordering::Relaxed);
+                self.stats
+                    .actions_pushed
+                    .fetch_add(applied_actions, Ordering::Relaxed);
+                self.stats
+                    .last_pushed_block
+                    .store(block_num, Ordering::Relaxed);
+            }
+            PlannedEventKind::BlockReverted { new_head_block_num } => {
+                self.stats.reverts_pushed.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .last_pushed_block
+                    .store(new_head_block_num, Ordering::Relaxed);
+            }
+            PlannedEventKind::IrreversibleAdvanced { lib_block_num } => {
+                self.stats
+                    .last_pushed_block
+                    .fetch_max(lib_block_num, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn non_empty_pub_channel(&self) -> Option<&str> {
         self.config
             .pub_channel
-            .as_ref()
+            .as_deref()
             .filter(|ch| !ch.is_empty())
-            .cloned()
     }
+}
 
-    async fn send_set(
-        &mut self,
-        key: &[u8],
-        value: &[u8],
-        worm: bool,
-    ) -> Result<(), WormWireError> {
-        let client = self.client.as_mut().ok_or(WormWireError::Closed)?;
-        client.set(key, value, worm).await?;
-        self.stats.commands_sent.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
+enum PlannedOp {
+    KvMutation {
+        block_num: u32,
+        key: String,
+        is_delete: bool,
+    },
+    KvAction {
+        block_num: u32,
+        key: String,
+    },
+    KvWatermark,
+    Pub,
+    Exec,
+}
 
-    async fn send_del(&mut self, key: &[u8]) -> Result<(), WormWireError> {
-        let client = self.client.as_mut().ok_or(WormWireError::Closed)?;
-        let _ = client.del(key).await?;
-        self.stats.commands_sent.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
+enum PlannedEventKind {
+    BlockApplied {
+        block_num: u32,
+        do_kv: bool,
+        matched_mutations: u64,
+        matched_actions: u64,
+    },
+    BlockReverted {
+        new_head_block_num: u32,
+    },
+    IrreversibleAdvanced {
+        lib_block_num: u32,
+    },
+}
 
-    async fn send_pub(&mut self, channel: &[u8], message: &[u8]) -> Result<(), WormWireError> {
-        let client = self.client.as_mut().ok_or(WormWireError::Closed)?;
-        let _ = client.publish(channel, message).await?;
-        self.stats.commands_sent.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    async fn send_exec(&mut self, procedure: &str, args: &[&[u8]]) -> Result<(), WormWireError> {
-        let client = self.client.as_mut().ok_or(WormWireError::Closed)?;
-        let _ = client.exec(procedure, args).await?;
-        self.stats.commands_sent.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
+struct PlannedEvent {
+    kind: PlannedEventKind,
+    ops: Vec<PlannedOp>,
 }
 
 async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {

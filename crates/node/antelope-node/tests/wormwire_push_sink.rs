@@ -1973,3 +1973,158 @@ async fn push_worker_handles_oversized_outgoing_exec_and_worm_conflicts_without_
     }
     server2.stop().await;
 }
+
+#[tokio::test]
+async fn wormwire_client_send_pipelined_multi_chunk_and_frame_ceiling_safety() {
+    let server = MockWormServer::start(MockServerConfig::default()).await;
+    let mut client = WormWireClient::connect_with_options(
+        &server.endpoint(),
+        WormWireClientOptions {
+            connect_timeout: Duration::from_secs(2),
+            io_timeout: Duration::from_secs(2),
+            max_frame_bytes: 1024,
+            auth_opcode: CMD_AUTH,
+        },
+    )
+    .await
+    .expect("connect");
+
+    // Pre-write validation: an oversized frame in a batch rejects BEFORE writing
+    // anything and leaves the TCP stream completely unpoisoned and reusable.
+    let bad_batch = vec![(CMD_STATUS, Vec::new()), (CMD_SET, vec![0u8; 2048])];
+    let err = client
+        .send_pipelined(&bad_batch)
+        .await
+        .expect_err("oversized batch frame must reject before send");
+    assert!(matches!(
+        err,
+        WormWireError::FrameTooLarge {
+            len: 2048,
+            max: 1024
+        }
+    ));
+    assert!(!client.is_poisoned());
+
+    // Build 320 pipelined commands (> MAX_PIPELINE_CHUNK_FRAMES=256) mixing SET + GET
+    // to verify multi-chunk framing, buffered reads, and strict FIFO response ordering.
+    let mut cmds = Vec::with_capacity(320);
+    for i in 0u32..160 {
+        let k = format!("pipe:{i:04}");
+        let v = format!("val-{i:04}");
+        let mut set_payload = Vec::new();
+        set_payload.push(SET_FLAG_NONE);
+        set_payload.extend_from_slice(&(k.len() as u32).to_be_bytes());
+        set_payload.extend_from_slice(k.as_bytes());
+        set_payload.extend_from_slice(&(v.len() as u32).to_be_bytes());
+        set_payload.extend_from_slice(v.as_bytes());
+        cmds.push((CMD_SET, set_payload));
+
+        let mut get_payload = Vec::new();
+        get_payload.extend_from_slice(&(k.len() as u32).to_be_bytes());
+        get_payload.extend_from_slice(k.as_bytes());
+        cmds.push((CMD_GET, get_payload));
+    }
+
+    let resps = client
+        .send_pipelined(&cmds)
+        .await
+        .expect("320-frame multi-chunk pipeline must succeed");
+    assert_eq!(resps.len(), 320);
+    assert!(!client.is_poisoned());
+
+    for i in 0usize..160 {
+        assert!(matches!(resps[i * 2], WormWireResponse::Ok(_)));
+        let expected = format!("val-{i:04}");
+        assert_eq!(
+            resps[i * 2 + 1],
+            WormWireResponse::Value(expected.into_bytes())
+        );
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn wormdb_push_worker_pipelined_burst_500_blocks_preserves_fifo_order() {
+    let server = MockWormServer::start(MockServerConfig::default()).await;
+    let cfg = WormDbPushConfig {
+        endpoint: server.endpoint(),
+        key_prefix: "antelope:".to_owned(),
+        queue_capacity: 1024,
+        mode: WormDbPushMode::Kv,
+        pub_channel: Some("antelope:events".to_owned()),
+        ..WormDbPushConfig::default()
+    };
+
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn worker");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    const BLOCKS: u32 = 500;
+    const MUTS_PER_BLK: usize = 18;
+    let started = Instant::now();
+
+    for b in 1..=BLOCKS {
+        let mut mutations = Vec::with_capacity(MUTS_PER_BLK);
+        for m in 0..MUTS_PER_BLK {
+            let key = encode_primary_row_key(0x55, 1, 1, u64::from(b) * 100 + m as u64).to_vec();
+            mutations.push(WormDbMutationRecord::upsert(
+                StorageSlot::KeyValue as u8,
+                key,
+                vec![0xAB; 64],
+            ));
+        }
+        assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+            block_num: b,
+            block_id: id_with_byte((b & 0xFF) as u8),
+            previous_id: id_with_byte(((b - 1) & 0xFF) as u8),
+            timestamp_us: i64::from(b) * 200_000,
+            producer: 0x1122_3344,
+            lib_block_num: b.saturating_sub(2),
+            is_irreversible: false,
+            mutations,
+            actions: Vec::new(),
+        }));
+    }
+
+    wait_until(Duration::from_secs(10), || {
+        stats.snapshot().blocks_pushed == u64::from(BLOCKS)
+    })
+    .await;
+    let elapsed = started.elapsed();
+
+    let snap = stats.snapshot();
+    assert_eq!(snap.blocks_pushed, u64::from(BLOCKS));
+    assert_eq!(
+        snap.mutations_pushed,
+        u64::from(BLOCKS) * MUTS_PER_BLK as u64
+    );
+    assert_eq!(
+        snap.commands_sent,
+        u64::from(BLOCKS) * (MUTS_PER_BLK as u64 + 2)
+    );
+    assert_eq!(snap.last_pushed_block, BLOCKS);
+    assert_eq!(snap.last_error_count, 0);
+    assert_eq!(snap.events_dropped, 0);
+
+    handle.shutdown().await;
+
+    {
+        let st = server.state.lock().unwrap();
+        assert_eq!(st.pub_history.len(), BLOCKS as usize);
+        let head: WormDbHeadWatermark =
+            serde_json::from_slice(&st.kv[b"antelope:meta:head".as_slice()].value).unwrap();
+        assert_eq!(head.block_num, BLOCKS);
+    }
+
+    let ops = u64::from(BLOCKS) * (MUTS_PER_BLK as u64 + 2);
+    let secs = elapsed.as_secs_f64().max(1e-6);
+    eprintln!(
+        "[pipelined push bench] {BLOCKS} blocks ({ops} WormWire cmds) in {:.2} ms ({:.0} blk/s, {:.0} cmd/s)",
+        secs * 1000.0,
+        f64::from(BLOCKS) / secs,
+        ops as f64 / secs,
+    );
+
+    server.stop().await;
+}
