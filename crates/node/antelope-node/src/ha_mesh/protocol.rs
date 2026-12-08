@@ -143,7 +143,7 @@ impl HaFenceStore {
             drop(f);
             fs::rename(&tmp, &self.path).context("rename ha_state file")?;
             #[cfg(unix)]
-            {
+            if !self.allow_non_durable {
                 let dir = fs::File::open(parent).context("open ha_state parent dir")?;
                 dir.sync_all().context("fsync ha_state parent dir")?;
             }

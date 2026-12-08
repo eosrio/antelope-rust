@@ -378,6 +378,9 @@ pub struct ProducerConfigSection {
     pub allow_non_durable_safety_store: Option<bool>,
     /// Start block production paused until resumed via `/v1/producer/resume`.
     pub start_paused: Option<bool>,
+    /// Allow block production even when head is stale or trailing peers (Spring
+    /// `enable-stale-production`; default `false`).
+    pub enable_stale_production: Option<bool>,
     /// Maximum pending transactions retained in the mempool.
     pub max_mempool_trxs: Option<usize>,
     /// Percentage (`1..=100`) of block interval spent packing transactions.
@@ -405,6 +408,7 @@ impl fmt::Debug for ProducerConfigSection {
                 &self.allow_non_durable_safety_store,
             )
             .field("start_paused", &self.start_paused)
+            .field("enable_stale_production", &self.enable_stale_production)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("cpu_effort_percent", &self.cpu_effort_percent)
             .field("produce_time_offset_us", &self.produce_time_offset_us)
@@ -515,6 +519,7 @@ pub struct RunCliOverrides {
     pub allow_non_durable_safety_store: Option<bool>,
     pub enable_producer_api: Option<bool>,
     pub start_paused: Option<bool>,
+    pub enable_stale_production: Option<bool>,
     pub max_mempool_trxs: Option<usize>,
     pub cpu_effort_percent: Option<u32>,
     pub produce_time_offset_us: Option<i32>,
@@ -550,6 +555,7 @@ impl fmt::Debug for RunCliOverrides {
             .field("safety_file", &self.safety_file)
             .field("enable_producer_api", &self.enable_producer_api)
             .field("start_paused", &self.start_paused)
+            .field("enable_stale_production", &self.enable_stale_production)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("cpu_effort_percent", &self.cpu_effort_percent)
             .field("produce_time_offset_us", &self.produce_time_offset_us)
@@ -599,6 +605,7 @@ pub struct ResolvedRunOptions {
     pub allow_non_durable_safety_store: bool,
     pub enable_producer_api: bool,
     pub start_paused: bool,
+    pub enable_stale_production: bool,
     pub max_mempool_trxs: usize,
     pub cpu_effort_percent: u32,
     pub produce_time_offset_us: i32,
@@ -649,6 +656,7 @@ impl fmt::Debug for ResolvedRunOptions {
             )
             .field("enable_producer_api", &self.enable_producer_api)
             .field("start_paused", &self.start_paused)
+            .field("enable_stale_production", &self.enable_stale_production)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
             .field("cpu_effort_percent", &self.cpu_effort_percent)
             .field("produce_time_offset_us", &self.produce_time_offset_us)
@@ -837,6 +845,10 @@ pub fn resolve_run_options(
         start_paused: cli
             .start_paused
             .or(cfg.producer.start_paused)
+            .unwrap_or(false),
+        enable_stale_production: cli
+            .enable_stale_production
+            .or(cfg.producer.enable_stale_production)
             .unwrap_or(false),
         max_mempool_trxs: cli
             .max_mempool_trxs

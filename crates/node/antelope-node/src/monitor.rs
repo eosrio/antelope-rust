@@ -1133,6 +1133,23 @@ impl TelemetryHub {
         }
     }
 
+    /// Returns the highest advertised head block number across all currently connected P2P peers
+    /// (`0` when no peers are connected). Used by the producer sync gate to suppress building
+    /// blocks on a stale head while trailing the canonical network.
+    #[must_use]
+    pub fn max_connected_peer_head(&self) -> u32 {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.peers
+            .values()
+            .filter(|p| p.state == "connected")
+            .map(|p| p.peer_head)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Marks an outbound peer as disconnected / backing off.
     pub fn peer_disconnected(&self, addr: &str, reason: Option<String>) {
         let mut g = self
