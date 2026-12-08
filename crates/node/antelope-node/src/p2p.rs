@@ -11,6 +11,8 @@
 //! `def_send_buffer_size * 2`) before allocating any buffer, and every socket read
 //! / write / connect is bounded by an explicit timeout.
 
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use antelope_primitives::{
@@ -897,6 +899,8 @@ impl NetMessage {
     }
 }
 
+static EPHEMERAL_NODE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Generates a fresh non-zero ephemeral 32-byte `node_id` without external RNG crates.
 #[must_use]
 pub fn generate_ephemeral_node_id(chain_id: Checksum256, peer_addr: &str) -> Checksum256 {
@@ -904,12 +908,14 @@ pub fn generate_ephemeral_node_id(chain_id: Checksum256, peer_addr: &str) -> Che
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = EPHEMERAL_NODE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut h = Sha256::new();
     h.update(b"antelope-rust-p2p-node-id-v1");
     h.update(chain_id.as_bytes());
     h.update(peer_addr.as_bytes());
     h.update(std::process::id().to_le_bytes());
     h.update(now_ns.to_le_bytes());
+    h.update(seq.to_le_bytes());
     let digest: [u8; 32] = h.finalize().into();
     Checksum256::from(digest)
 }
@@ -944,12 +950,57 @@ impl P2pClient {
         connect_timeout: Duration,
         max_frame_bytes: usize,
     ) -> Result<Self, P2pError> {
-        Self::connect_with_mode(peer_addr, chain_id, connect_timeout, max_frame_bytes, false).await
+        let node_id = generate_ephemeral_node_id(chain_id, peer_addr);
+        Self::connect_with_mode_and_node_id(
+            peer_addr,
+            node_id,
+            connect_timeout,
+            max_frame_bytes,
+            false,
+        )
+        .await
+    }
+
+    /// Connects to an Antelope P2P peer in full-node mode advertising an explicit local `node_id`
+    /// (shared with [`crate::p2p_server::P2pServer`] for unified inbound/outbound deduplication
+    /// and self-connect detection).
+    pub async fn connect_full_node_with_node_id(
+        peer_addr: &str,
+        node_id: Checksum256,
+        connect_timeout: Duration,
+        max_frame_bytes: usize,
+    ) -> Result<Self, P2pError> {
+        Self::connect_with_mode_and_node_id(
+            peer_addr,
+            node_id,
+            connect_timeout,
+            max_frame_bytes,
+            false,
+        )
+        .await
     }
 
     async fn connect_with_mode(
         peer_addr: &str,
         chain_id: Checksum256,
+        connect_timeout: Duration,
+        max_frame_bytes: usize,
+        blocks_only: bool,
+    ) -> Result<Self, P2pError> {
+        let node_id = generate_ephemeral_node_id(chain_id, peer_addr);
+        Self::connect_with_mode_and_node_id(
+            peer_addr,
+            node_id,
+            connect_timeout,
+            max_frame_bytes,
+            blocks_only,
+        )
+        .await
+    }
+
+    async fn connect_with_mode_and_node_id(
+        peer_addr: &str,
+        node_id: Checksum256,
         connect_timeout: Duration,
         max_frame_bytes: usize,
         blocks_only: bool,
@@ -961,7 +1012,7 @@ impl P2pClient {
         Ok(Self {
             stream,
             peer_addr: peer_addr.to_owned(),
-            node_id: generate_ephemeral_node_id(chain_id, peer_addr),
+            node_id,
             max_frame_bytes,
             handshake_generation: 0,
             blocks_only,
@@ -972,6 +1023,28 @@ impl P2pClient {
     #[must_use]
     pub fn peer_addr(&self) -> &str {
         &self.peer_addr
+    }
+
+    /// Returns the resolved remote TCP [`SocketAddr`] of the connected peer, if available.
+    #[must_use]
+    pub fn peer_socket_addr(&self) -> Option<SocketAddr> {
+        self.stream.peer_addr().ok()
+    }
+
+    /// Sends a Spring `go_away_message` (variant `2`) with `reason` and our local `node_id`.
+    pub async fn send_go_away(
+        &mut self,
+        reason: GoAwayReason,
+        write_timeout: Duration,
+    ) -> Result<(), P2pError> {
+        self.send_message(
+            &NetMessage::GoAway(GoAwayMessage {
+                reason,
+                node_id: self.node_id,
+            }),
+            write_timeout,
+        )
+        .await
     }
 
     /// Sends one length-prefixed `net_message` frame (`[u32 LE len][payload]`).

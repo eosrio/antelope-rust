@@ -543,6 +543,14 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "PATH")]
     pub p2p_tls_key: Option<PathBuf>,
 
+    /// Suppress outbound `packed_transaction` gossip for all P2P peers (default: false).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub p2p_suppress_tx_gossip: Option<bool>,
+
+    /// Peer IPv4/IPv6 address or CIDR isolated from outbound `packed_transaction` gossip (repeatable).
+    #[arg(long = "p2p-tx-isolated-peer", value_name = "IP_OR_CIDR")]
+    pub p2p_tx_isolated_peers: Vec<String>,
+
     /// Optional local TCP address for off-thread HTTP/1.1 Chain API server (e.g. `127.0.0.1:8888`).
     #[arg(long, value_name = "ADDR:PORT")]
     pub http_listen: Option<SocketAddr>,
@@ -550,6 +558,10 @@ pub struct RunNodeArgs {
     /// Optional local TCP address for pure-Rust RFC 6455 SHiP v1 WebSocket server (e.g. `127.0.0.1:8080`).
     #[arg(long, value_name = "ADDR:PORT")]
     pub ship_listen: Option<SocketAddr>,
+
+    /// Optional directory for persistent crash-safe indexed on-disk SHiP v1 history archive.
+    #[arg(long, value_name = "DIR")]
+    pub ship_dir: Option<PathBuf>,
 
     /// Optional isolated local TCP address for read-only operator WebUI (`/`), SSE (`/api/stream`),
     /// JSON snapshot (`/api/snapshot`), and Prometheus `/metrics` (e.g. `127.0.0.1:9090`).
@@ -680,8 +692,11 @@ impl RunNodeArgs {
             p2p_pq_tls: self.p2p_pq_tls,
             p2p_tls_cert: self.p2p_tls_cert,
             p2p_tls_key: self.p2p_tls_key,
+            p2p_suppress_tx_gossip: self.p2p_suppress_tx_gossip,
+            p2p_tx_isolated_peers: self.p2p_tx_isolated_peers,
             http_listen: self.http_listen,
             ship_listen: self.ship_listen,
+            ship_dir: self.ship_dir,
             monitor_listen: self.monitor_listen,
             deep_api_listen: self.deep_api_listen,
             wormdb_endpoint: self.wormdb_endpoint,
@@ -728,8 +743,11 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("p2p_pq_tls", &self.p2p_pq_tls)
             .field("p2p_tls_cert", &self.p2p_tls_cert)
             .field("p2p_tls_key", &self.p2p_tls_key)
+            .field("p2p_suppress_tx_gossip", &self.p2p_suppress_tx_gossip)
+            .field("p2p_tx_isolated_peers", &self.p2p_tx_isolated_peers)
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
+            .field("ship_dir", &self.ship_dir)
             .field("monitor_listen", &self.monitor_listen)
             .field("deep_api_listen", &self.deep_api_listen)
             .field("wormdb_endpoint", &self.wormdb_endpoint)
@@ -1247,8 +1265,11 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         engine: opts.engine.into(),
         p2p_listen: opts.p2p_listen,
         p2p_peers: opts.p2p_peers,
+        p2p_suppress_tx_gossip: opts.p2p_suppress_tx_gossip,
+        p2p_tx_isolated_peers: opts.p2p_tx_isolated_peers,
         http_listen: opts.http_listen,
         ship_listen: opts.ship_listen,
+        ship_dir: opts.ship_dir,
         monitor_listen: opts.monitor_listen,
         deep_api: opts.deep_api,
         wormdb: opts.wormdb,

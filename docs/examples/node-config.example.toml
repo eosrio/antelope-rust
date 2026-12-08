@@ -36,6 +36,10 @@ peers = [
 ]
 # max_frame_bytes = 33554432
 # sync_batch_size = 50
+# Suppress outbound packed_transaction gossip to all peers (blocks & Savanna votes still flow at full priority):
+# suppress_tx_gossip = false
+# Isolate specific BP peer IPs or IPv4/IPv6 CIDR ranges from outbound packed_transaction gossip:
+# tx_isolated_peers = ["203.0.113.10", "198.51.100.0/24"]
 
 [http]
 listen = "127.0.0.1:8888"
@@ -44,7 +48,10 @@ enable_producer_api = false
 
 [ship]
 listen = "127.0.0.1:8080"
+# Optional persistent crash-safe on-disk SHiP v1 archive (`ship_history.log` + `ship_history.index`):
+# dir = "data/node-run/ship"
 finality_data_history = true
+# Maximum blocks retained (defaults to 4096 in-memory, or 0 = unlimited on disk when `dir` is set):
 # retain_blocks = 10000
 
 [monitor]

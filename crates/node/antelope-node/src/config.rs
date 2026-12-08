@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -28,6 +28,7 @@ use crate::deep_api::{
 };
 use crate::ha_mesh::HaMeshConfig;
 use crate::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
+use crate::p2p_server::IpCidr;
 use crate::producer::DEFAULT_MAX_MEMPOOL_TRXS;
 use crate::replay::ReplayBackendKind;
 use crate::ship_server::DEFAULT_SHIP_ARCHIVE_CAPACITY;
@@ -174,6 +175,12 @@ pub struct P2pConfigSection {
     pub tls_cert: Option<PathBuf>,
     /// Optional PEM private key path for P2P TLS listener/peer identity.
     pub tls_key: Option<PathBuf>,
+    /// Suppress outbound `packed_transaction` gossip for all peers (e.g., private BP-only nodes),
+    /// while blocks and Savanna votes continue flowing at full priority (default: `false`).
+    pub suppress_tx_gossip: Option<bool>,
+    /// Peer IPv4/IPv6 addresses or CIDR ranges isolated from outbound `packed_transaction` gossip
+    /// (e.g. `["10.0.0.0/8", "203.0.113.10"]`).
+    pub tx_isolated_peers: Vec<String>,
 }
 
 /// `[http]` section of an `antelope-node` TOML configuration file.
@@ -194,9 +201,13 @@ pub struct HttpConfigSection {
 pub struct ShipConfigSection {
     /// Optional local TCP address for pure-Rust RFC 6455 SHiP v1 WebSocket server.
     pub listen: Option<SocketAddr>,
+    /// Optional directory for persistent crash-safe indexed on-disk SHiP v1 history archive
+    /// (`ship_history.log` + `ship_history.index`). When omitted, SHiP retains blocks only in memory.
+    pub dir: Option<PathBuf>,
     /// Serve Savanna `finality_data` on SHiP v1 `get_blocks_request_v1` (default: `true`).
     pub finality_data_history: Option<bool>,
-    /// Maximum recent blocks retained in memory by the SHiP archive ring.
+    /// Maximum recent blocks retained by SHiP (`0` = unlimited on disk when `dir` is set;
+    /// defaults to `4096` in memory-only mode).
     pub retain_blocks: Option<usize>,
 }
 
@@ -497,8 +508,11 @@ pub struct RunCliOverrides {
     pub p2p_pq_tls: Option<bool>,
     pub p2p_tls_cert: Option<PathBuf>,
     pub p2p_tls_key: Option<PathBuf>,
+    pub p2p_suppress_tx_gossip: Option<bool>,
+    pub p2p_tx_isolated_peers: Vec<String>,
     pub http_listen: Option<SocketAddr>,
     pub ship_listen: Option<SocketAddr>,
+    pub ship_dir: Option<PathBuf>,
     pub monitor_listen: Option<SocketAddr>,
     pub deep_api_listen: Option<SocketAddr>,
     pub wormdb_endpoint: Option<String>,
@@ -540,8 +554,11 @@ impl fmt::Debug for RunCliOverrides {
             .field("p2p_pq_tls", &self.p2p_pq_tls)
             .field("p2p_tls_cert", &self.p2p_tls_cert)
             .field("p2p_tls_key", &self.p2p_tls_key)
+            .field("p2p_suppress_tx_gossip", &self.p2p_suppress_tx_gossip)
+            .field("p2p_tx_isolated_peers", &self.p2p_tx_isolated_peers)
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
+            .field("ship_dir", &self.ship_dir)
             .field("monitor_listen", &self.monitor_listen)
             .field("deep_api_listen", &self.deep_api_listen)
             .field("wormdb_endpoint", &self.wormdb_endpoint)
@@ -583,8 +600,11 @@ pub struct ResolvedRunOptions {
     pub p2p_pq_tls: bool,
     pub p2p_tls_cert: Option<PathBuf>,
     pub p2p_tls_key: Option<PathBuf>,
+    pub p2p_suppress_tx_gossip: bool,
+    pub p2p_tx_isolated_peers: Vec<String>,
     pub http_listen: Option<SocketAddr>,
     pub ship_listen: Option<SocketAddr>,
+    pub ship_dir: Option<PathBuf>,
     pub monitor_listen: Option<SocketAddr>,
     pub deep_api: Option<DeepApiRuntimeConfig>,
     pub wormdb: Option<WormDbPushConfig>,
@@ -627,8 +647,11 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("p2p_pq_tls", &self.p2p_pq_tls)
             .field("p2p_tls_cert", &self.p2p_tls_cert)
             .field("p2p_tls_key", &self.p2p_tls_key)
+            .field("p2p_suppress_tx_gossip", &self.p2p_suppress_tx_gossip)
+            .field("p2p_tx_isolated_peers", &self.p2p_tx_isolated_peers)
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
+            .field("ship_dir", &self.ship_dir)
             .field("monitor_listen", &self.monitor_listen)
             .field("deep_api", &self.deep_api)
             .field("wormdb", &self.wormdb)
@@ -727,6 +750,36 @@ pub fn resolve_run_options(
         p2p_tls_cert.is_some() == p2p_tls_key.is_some(),
         "p2p tls_cert and tls_key must either both be set or both be omitted"
     );
+    let p2p_suppress_tx_gossip = cli
+        .p2p_suppress_tx_gossip
+        .or(cfg.p2p.suppress_tx_gossip)
+        .unwrap_or(false);
+    let p2p_tx_isolated_peers = merge_trimmed_dedup(
+        cfg.p2p.tx_isolated_peers,
+        cli.p2p_tx_isolated_peers,
+        "p2p tx_isolated_peer",
+    )?;
+    for entry in &p2p_tx_isolated_peers {
+        parse_p2p_tx_isolated_peer(entry)?;
+    }
+
+    let ship_dir = cli.ship_dir.or(cfg.ship.dir);
+    let ship_retain_blocks = cli
+        .ship_retain_blocks
+        .or(cfg.ship.retain_blocks)
+        .unwrap_or_else(|| {
+            if ship_dir.is_some() {
+                0
+            } else {
+                DEFAULT_SHIP_ARCHIVE_CAPACITY
+            }
+        });
+    if ship_dir.is_some() {
+        anyhow::ensure!(
+            ship_retain_blocks <= u32::MAX as usize,
+            "[ship].retain_blocks ({ship_retain_blocks}) exceeds u32::MAX for on-disk SHiP archive"
+        );
+    }
 
     let cpu_effort_percent = cli
         .cpu_effort_percent
@@ -799,8 +852,11 @@ pub fn resolve_run_options(
         p2p_pq_tls,
         p2p_tls_cert,
         p2p_tls_key,
+        p2p_suppress_tx_gossip,
+        p2p_tx_isolated_peers,
         http_listen: cli.http_listen.or(cfg.http.listen),
         ship_listen: cli.ship_listen.or(cfg.ship.listen),
+        ship_dir,
         monitor_listen: cli.monitor_listen.or(cfg.monitor.listen),
         deep_api,
         wormdb,
@@ -809,10 +865,7 @@ pub fn resolve_run_options(
             .finality_data_history
             .or(cfg.ship.finality_data_history)
             .unwrap_or(true),
-        ship_retain_blocks: cli
-            .ship_retain_blocks
-            .or(cfg.ship.retain_blocks)
-            .unwrap_or(DEFAULT_SHIP_ARCHIVE_CAPACITY),
+        ship_retain_blocks,
         snapshot_dir: cli.snapshot_dir.or(cfg.snapshots.dir),
         snapshot_interval_blocks: cli
             .snapshot_interval_blocks
@@ -1094,6 +1147,32 @@ fn resolve_wormdb_config(
     cfg.validate()
         .map_err(|e| anyhow::anyhow!("invalid [wormdb] config: {e}"))?;
     Ok(Some(cfg))
+}
+
+/// Parses a `[p2p].tx_isolated_peers` entry (bare IPv4/IPv6 address or CIDR prefix such as
+/// `"10.0.0.0/8"`, `"203.0.113.10"`, or `"2001:db8::/32"`) into a normalized [`IpCidr`].
+pub fn parse_p2p_tx_isolated_peer(raw: &str) -> Result<IpCidr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("empty entry in [p2p].tx_isolated_peers is not allowed");
+    }
+    if trimmed.contains('/') {
+        IpCidr::from_str(trimmed)
+            .map_err(|e| anyhow::anyhow!("invalid [p2p].tx_isolated_peers entry '{raw}': {e}"))
+    } else {
+        let ip: IpAddr = trimmed.parse().map_err(|e| {
+            anyhow::anyhow!(
+                "invalid [p2p].tx_isolated_peers entry '{raw}': expected IPv4/IPv6 address or CIDR ({e})"
+            )
+        })?;
+        let prefix_len = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        IpCidr::new(ip, prefix_len).ok_or_else(|| {
+            anyhow::anyhow!("invalid [p2p].tx_isolated_peers entry '{raw}': invalid prefix length")
+        })
+    }
 }
 
 fn merge_trimmed_dedup(
@@ -1598,5 +1677,77 @@ spec = "specs/alcor-testnet.toml"
             resolved.wormdb.as_ref().unwrap().endpoint,
             "127.0.0.1:16389"
         );
+    }
+
+    #[test]
+    fn parses_ship_dir_and_p2p_isolation_fields_with_cli_overrides() {
+        let toml_text = r#"
+[chain]
+spec = "specs/alcor-testnet.toml"
+
+[p2p]
+listen = "127.0.0.1:9876"
+suppress_tx_gossip = true
+tx_isolated_peers = ["203.0.113.10", "198.51.100.0/24", "2001:db8::/32"]
+
+[ship]
+listen = "127.0.0.1:8080"
+dir = "data/ship-history"
+finality_data_history = true
+"#;
+        let cfg = NodeConfigFile::from_toml_str(toml_text).expect("valid hardening TOML config");
+        let resolved =
+            resolve_run_options(Some(cfg.clone()), RunCliOverrides::default()).expect("resolves");
+        assert!(resolved.p2p_suppress_tx_gossip);
+        assert_eq!(
+            resolved.p2p_tx_isolated_peers,
+            vec!["203.0.113.10", "198.51.100.0/24", "2001:db8::/32"]
+        );
+        assert_eq!(resolved.ship_dir, Some(PathBuf::from("data/ship-history")));
+        // When `[ship].dir` is set without `retain_blocks`, default to unlimited (`0`) on disk.
+        assert_eq!(resolved.ship_retain_blocks, 0);
+
+        // CLI overrides scalar flags (`--ship-dir`, `--ship-retain-blocks`, `--p2p-suppress-tx-gossip`)
+        // and appends/dedups `--p2p-tx-isolated-peer`.
+        let cli = RunCliOverrides {
+            p2p_suppress_tx_gossip: Some(false),
+            p2p_tx_isolated_peers: vec!["198.51.100.0/24".to_owned(), "2001:db8::1".to_owned()],
+            ship_dir: Some(PathBuf::from("data/ship-cli")),
+            ship_retain_blocks: Some(50_000),
+            ..RunCliOverrides::default()
+        };
+        let overridden = resolve_run_options(Some(cfg), cli).expect("CLI overrides resolve");
+        assert!(!overridden.p2p_suppress_tx_gossip);
+        assert_eq!(
+            overridden.p2p_tx_isolated_peers,
+            vec![
+                "203.0.113.10",
+                "198.51.100.0/24",
+                "2001:db8::/32",
+                "2001:db8::1",
+            ]
+        );
+        assert_eq!(overridden.ship_dir, Some(PathBuf::from("data/ship-cli")));
+        assert_eq!(overridden.ship_retain_blocks, 50_000);
+    }
+
+    #[test]
+    fn rejects_invalid_p2p_tx_isolated_peers_entries() {
+        for bad in [
+            "not-an-ip",
+            "203.0.113.1/33",
+            "2001:db8::/129",
+            "198.51.100.1/",
+            "",
+        ] {
+            let toml_text = format!(
+                "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[p2p]\ntx_isolated_peers = [\"{bad}\"]\n"
+            );
+            let cfg = NodeConfigFile::from_toml_str(&toml_text).expect("valid TOML syntax");
+            assert!(
+                resolve_run_options(Some(cfg), RunCliOverrides::default()).is_err(),
+                "expected invalid tx_isolated_peers entry '{bad}' to fail validation"
+            );
+        }
     }
 }

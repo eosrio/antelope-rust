@@ -22,6 +22,7 @@ Powered off-thread by `rs_abieos` with concurrent pooled `MDBX` read-only transa
 | `/v1/chain/get_producers` | Active producer list sorted by vote weight. |
 | `/v1/chain/get_currency_balance` / `get_currency_stats` | Token balance and supply queries. |
 | `/v1/chain/get_required_keys` | Minimal signing key subset for a transaction given available public keys. |
+| `/v1/chain/get_accounts_by_authorizers` | Reverse-lookup of account permissions authorized by specified accounts and/or public keys with deterministic sorting and cursor pagination (`limit`, `cursor`, `next_cursor`, `more`). |
 | `/v1/chain/abi_json_to_bin` / `abi_bin_to_json` | Off-thread ABI action packing and unpacking. |
 | `/v1/node/get_supported_apis` | Enumerates enabled HTTP API paths on this instance. |
 
@@ -48,9 +49,9 @@ Always bind `[http].listen` to loopback or behind an authenticated reverse proxy
 
 Pure-Rust RFC 6455 WebSocket implementation streaming State History Protocol v1 payloads (`hyperion-ship` compatible):
 
-- Serves `get_status_request_v0` and `get_blocks_request_v0` / `get_blocks_request_v1`.
+- Serves `get_status_request_v0` / `get_status_request_v1` and `get_blocks_request_v0` / `get_blocks_request_v1` with credit-based `max_messages_in_flight` backpressure and `have_positions` fork reconciliation.
 - Emits all `19` SHiP tables in exact Spring 3-phase delta order (`modified` LIFO, `removed` LIFO, `created` ascending) including `index256` 16-byte half-reversal.
-- Supports `finality_data_history` (`[ship].finality_data_history = true`) and bounded in-memory block ring retention (`[ship].retain_blocks`).
+- Supports `finality_data_history` (`[ship].finality_data_history = true`), bounded in-memory block ring retention, and optional crash-safe indexed on-disk persistence (`[ship].dir` / `--ship-dir`, writing IEEE CRC-32-protected `ship_history.log` + fixed-record `ship_history.index` with automatic torn-tail recovery, index rebuild, and fork truncation; `[ship].retain_blocks = 0` retains unlimited history on disk).
 
 ## Embedded Operator Monitor (`[monitor].listen`)
 

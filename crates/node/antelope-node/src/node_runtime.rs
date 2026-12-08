@@ -13,16 +13,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, mpsc as std_mpsc};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
 
 use antelope_chain::{
-    AccountQueryInfo, Asset, BlockApplyOutcome, ChainController, ChainError, ChainInfoSnapshot,
-    CurrencyStats, DeepBlockEvent, DeepEventSink, DetailedBlockOutcome, ExecutionTier, HeadState,
+    AccountQueryInfo, AccountsByAuthorizersRequest, AccountsByAuthorizersResult, Asset,
+    BlockApplyOutcome, ChainController, ChainError, ChainInfoSnapshot, CurrencyStats,
+    DeepBlockEvent, DeepEventSink, DetailedBlockOutcome, ExecutionTier, HeadState,
     PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool, ProduceBlockRequest, ProducedBlockOutcome,
     ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi, SavannaChainController,
     TableRowsRawResult, TableRowsRequest, TransactionTrace, speculative_advance_header_state,
@@ -49,6 +50,7 @@ use tokio::task::JoinHandle;
 
 use crate::block_log::{BlockLog, ForkDbEntry, ForkDbStore};
 pub use crate::config::DeepApiRuntimeConfig;
+use crate::config::parse_p2p_tx_isolated_peer;
 use crate::deep_api::{
     DeepActionRecord, DeepApiError, DeepApiServer, DeepApiStats, DeepApiStatsSnapshot,
     DeepApiStatus, DeepDeltaArchive, DeepMutationRecord, DeepScanResult, DeepScanRow,
@@ -67,12 +69,12 @@ use crate::monitor::{
     MonitorServerHandle, SharedStateCommitment, TelemetryHub, TelemetryInit,
 };
 use crate::p2p::{
-    DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError, TimeMessage,
-    VoteMessage as WireVoteMessage,
+    DEFAULT_SYNC_BATCH_SIZE, GoAwayReason, NetMessage, P2pClient, P2pError, TimeMessage,
+    VoteMessage as WireVoteMessage, generate_ephemeral_node_id,
 };
 use crate::p2p_server::{
-    BlockProvider, ChainHeadInfo, InboundP2pEvent, P2pServer, P2pServerConfig, P2pServerHandle,
-    encode_raw_variant_frame, encode_vote_payload, frame_payload,
+    BlockProvider, ChainHeadInfo, InboundP2pEvent, IpCidr, P2pServer, P2pServerConfig,
+    P2pServerHandle, PeerRegistry, encode_raw_variant_frame, encode_vote_payload, frame_payload,
 };
 use crate::producer::{
     BranchInsertOutcome, DEFAULT_DRAIN_MIN_QUIET_SECONDS, FinalizerVoterPool, ForkVoteOutcome,
@@ -89,6 +91,7 @@ use crate::ship_server::{
     BlockPosition, DEFAULT_SHIP_ARCHIVE_CAPACITY, ShipArchive, ShipBlockRecord, ShipServer,
     ShipServerConfig, ShipServerHandle, pack_ship_traces,
 };
+use crate::ship_store::{ShipDiskStore, ShipDiskStoreConfig};
 use crate::wormwire::{
     WormDbActionRecord, WormDbMutationRecord, WormDbPushConfig, WormDbPushEvent, WormDbPushHandle,
     WormDbPushSender, WormDbPushWorker, WormDbSinkStats, WormDbSinkStatsSnapshot,
@@ -140,10 +143,19 @@ pub struct NodeRuntimeConfig {
     pub p2p_listen: Option<SocketAddr>,
     /// Outbound P2P peers (`HOST:PORT`) to sync and follow (`--p2p-peer`, repeatable).
     pub p2p_peers: Vec<String>,
+    /// Suppress outbound `packed_transaction` gossip for all P2P peers (e.g., private BP nodes),
+    /// while blocks and Savanna votes continue flowing at full priority.
+    pub p2p_suppress_tx_gossip: bool,
+    /// Peer IPv4/IPv6 addresses or CIDR ranges isolated from outbound `packed_transaction` gossip
+    /// (parsed via [`IpCidr`]).
+    pub p2p_tx_isolated_peers: Vec<String>,
     /// Optional local TCP address for off-thread HTTP/1.1 Chain API server (`--http-listen`).
     pub http_listen: Option<SocketAddr>,
     /// Optional local TCP address for pure-Rust RFC 6455 SHiP v1 WebSocket server (`--ship-listen`).
     pub ship_listen: Option<SocketAddr>,
+    /// Optional directory for persistent crash-safe indexed on-disk SHiP v1 history archive
+    /// (`ship_history.log` + `ship_history.index`; `--ship-dir`).
+    pub ship_dir: Option<PathBuf>,
     /// Optional isolated local TCP address for read-only operator WebUI, SSE, and Prometheus
     /// `/metrics` server (`--monitor-listen`).
     pub monitor_listen: Option<SocketAddr>,
@@ -488,6 +500,7 @@ impl BlockProvider for RuntimeBlockProvider {
 #[derive(Clone)]
 struct OutboundGossipMsg {
     source_outbound_id: Option<u64>,
+    is_tx: bool,
     frame: Vec<u8>,
 }
 
@@ -531,6 +544,7 @@ impl GossipHub {
         if let Some(frame) = encode_raw_variant_frame(7, &raw_signed_block, self.max_frame_bytes) {
             let _ = self.outbound_tx.send(OutboundGossipMsg {
                 source_outbound_id: exclude_outbound,
+                is_tx: false,
                 frame,
             });
         }
@@ -554,6 +568,7 @@ impl GossipHub {
         if let Some(frame) = encode_raw_variant_frame(8, &raw_trx, self.max_frame_bytes) {
             let _ = self.outbound_tx.send(OutboundGossipMsg {
                 source_outbound_id: exclude_outbound,
+                is_tx: true,
                 frame,
             });
         }
@@ -579,6 +594,7 @@ impl GossipHub {
         {
             let _ = self.outbound_tx.send(OutboundGossipMsg {
                 source_outbound_id: exclude_outbound,
+                is_tx: false,
                 frame,
             });
         }
@@ -711,6 +727,10 @@ enum WriterCommand {
         trx: Transaction,
         available_keys: Vec<WirePublicKey>,
         reply: std_mpsc::SyncSender<Result<Vec<WirePublicKey>, ChainError>>,
+    },
+    GetAccountsByAuthorizersSync {
+        req: AccountsByAuthorizersRequest,
+        reply: std_mpsc::SyncSender<Result<AccountsByAuthorizersResult, ChainError>>,
     },
     PushTransactionAsync {
         packed_trx: PackedTransaction,
@@ -1223,6 +1243,17 @@ impl ChainApiService for RuntimeChainApiService {
         .map_err(ApiError::from)
     }
 
+    fn get_accounts_by_authorizers(
+        &self,
+        req: &AccountsByAuthorizersRequest,
+    ) -> Result<AccountsByAuthorizersResult, ApiError> {
+        self.call_sync(|reply| WriterCommand::GetAccountsByAuthorizersSync {
+            req: req.clone(),
+            reply,
+        })?
+        .map_err(ApiError::from)
+    }
+
     fn push_transaction(
         &self,
         packed_trx: &PackedTransaction,
@@ -1702,6 +1733,7 @@ pub struct NodeRuntimeHandle {
     writer: WriterClient,
     gossip: GossipHub,
     p2p_slot: Arc<RwLock<Option<P2pServerHandle>>>,
+    peer_registry: Arc<PeerRegistry>,
     p2p_local_addr: Option<SocketAddr>,
     http_handle: Option<HttpApiHandle>,
     http_local_addr: Option<SocketAddr>,
@@ -1879,6 +1911,12 @@ impl NodeRuntimeHandle {
     #[must_use]
     pub const fn ship_archive(&self) -> Option<&ShipArchive> {
         self.ship_archive.as_ref()
+    }
+
+    /// Returns the shared inbound/outbound P2P [`PeerRegistry`] backing this runtime.
+    #[must_use]
+    pub fn peer_registry(&self) -> Arc<PeerRegistry> {
+        Arc::clone(&self.peer_registry)
     }
 
     /// Submits a raw `fc::raw`-encoded `SignedBlock` directly to the single chain writer,
@@ -2363,6 +2401,31 @@ impl NodeRuntime {
             );
         }
 
+        let mut p2p_isolated_ips: Vec<IpAddr> = Vec::new();
+        let mut p2p_isolated_cidrs: Vec<IpCidr> = Vec::new();
+        let mut p2p_isolated_all_cidrs: Vec<IpCidr> =
+            Vec::with_capacity(config.p2p_tx_isolated_peers.len());
+        for raw in &config.p2p_tx_isolated_peers {
+            let cidr = parse_p2p_tx_isolated_peer(raw)?;
+            let is_single_host = matches!(
+                (cidr.network(), cidr.prefix_len()),
+                (IpAddr::V4(_), 32) | (IpAddr::V6(_), 128)
+            );
+            if is_single_host && !raw.trim().contains('/') {
+                p2p_isolated_ips.push(cidr.network());
+            } else {
+                p2p_isolated_cidrs.push(cidr);
+            }
+            p2p_isolated_all_cidrs.push(cidr);
+        }
+        let p2p_isolated_all_cidrs = Arc::new(p2p_isolated_all_cidrs);
+        let peer_registry = Arc::new(PeerRegistry::new());
+        let local_p2p_seed = config.p2p_listen.map_or_else(
+            || config.data_dir.display().to_string(),
+            |addr| addr.to_string(),
+        );
+        let local_p2p_node_id = generate_ephemeral_node_id(config.chain_id, &local_p2p_seed);
+
         fs::create_dir_all(&config.data_dir)
             .with_context(|| format!("failed creating data_dir {}", config.data_dir.display()))?;
         let blocks_dir = config.data_dir.join("blocks");
@@ -2759,14 +2822,21 @@ impl NodeRuntime {
         let mut p2p_local_addr: Option<SocketAddr> = None;
         if let Some(listen_addr) = config.p2p_listen {
             let mut p2p_cfg = P2pServerConfig::for_chain(listen_addr, config.chain_id);
+            p2p_cfg.node_id = local_p2p_node_id;
+            let short_id = &hex::encode(local_p2p_node_id.as_bytes())[..7];
+            p2p_cfg.p2p_address = format!("{listen_addr} - {short_id}");
             p2p_cfg.max_frame_bytes = config.max_frame_bytes;
             p2p_cfg.io_timeout = config.io_timeout;
             p2p_cfg.max_sync_batch_blocks = config.sync_batch_size.max(1);
+            p2p_cfg.suppress_tx_gossip = config.p2p_suppress_tx_gossip;
+            p2p_cfg.tx_isolated_peers = p2p_isolated_ips;
+            p2p_cfg.tx_isolated_cidrs = p2p_isolated_cidrs;
             let provider_dyn: Arc<dyn BlockProvider> =
                 Arc::clone(&startup.provider) as Arc<dyn BlockProvider>;
-            let (handle, mut inbound_rx) = P2pServer::bind(p2p_cfg, provider_dyn)
-                .await
-                .with_context(|| format!("failed binding P2P server on {listen_addr}"))?;
+            let (handle, mut inbound_rx) =
+                P2pServer::bind_with_registry(p2p_cfg, provider_dyn, Arc::clone(&peer_registry))
+                    .await
+                    .with_context(|| format!("failed binding P2P server on {listen_addr}"))?;
             let addr = handle.local_addr();
             {
                 let mut guard = p2p_slot
@@ -2996,18 +3066,25 @@ impl NodeRuntime {
             let sync_max_frame = config.max_frame_bytes;
             let sync_batch = config.sync_batch_size.clamp(1, DEFAULT_SYNC_BATCH_SIZE * 4);
             let sync_peers_counter = Arc::clone(&outbound_connected_peers);
+            let sync_peer_registry = Arc::clone(&peer_registry);
+            let sync_suppress_tx = config.p2p_suppress_tx_gossip;
+            let sync_isolated_cidrs = Arc::clone(&p2p_isolated_all_cidrs);
             let sync_telemetry = Arc::clone(&telemetry);
             let sync_shutdown = shutdown_rx.clone();
             let task = tokio::spawn(async move {
                 run_outbound_p2p_peer(
                     peer,
                     sync_chain_id,
+                    local_p2p_node_id,
                     sync_timeout,
                     sync_max_frame,
                     sync_batch,
                     sync_writer,
                     sync_gossip,
                     sync_peers_counter,
+                    sync_peer_registry,
+                    sync_suppress_tx,
+                    sync_isolated_cidrs,
                     sync_telemetry,
                     sync_shutdown,
                 )
@@ -3105,6 +3182,9 @@ impl NodeRuntime {
         if let Some(addr) = ship_local_addr {
             endpoints.push(format!("ship={addr}"));
         }
+        if let Some(ref dir) = config.ship_dir {
+            endpoints.push(format!("ship_dir={}", dir.display()));
+        }
         if let Some(addr) = p2p_local_addr {
             endpoints.push(format!("p2p={addr}"));
         }
@@ -3145,6 +3225,7 @@ impl NodeRuntime {
             writer: writer_client,
             gossip,
             p2p_slot,
+            peer_registry,
             p2p_local_addr,
             http_handle,
             http_local_addr,
@@ -3297,6 +3378,7 @@ struct WriterContext<B: FinalizedBackend> {
     monitor_enabled: bool,
     fast_path_counters: Arc<FastPathCounters>,
     ship_archive: Option<ShipArchive>,
+    ship_finality_data_history: bool,
     snapshot_dir: PathBuf,
     snapshot_interval_blocks: Option<u64>,
     applied_since_boot: u64,
@@ -3496,31 +3578,83 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             head_info,
         ));
 
-        let ship_archive = config.ship_listen.map(|_| {
-            let cap = if config.ship_retain_blocks == 0 {
-                DEFAULT_SHIP_ARCHIVE_CAPACITY
+        let ship_archive = if config.ship_listen.is_some() || config.ship_dir.is_some() {
+            let archive = if let Some(ref ship_dir) = config.ship_dir {
+                let retain_blocks = if config.ship_retain_blocks == 0 {
+                    None
+                } else {
+                    Some(u32::try_from(config.ship_retain_blocks).unwrap_or(u32::MAX))
+                };
+                let disk_store = ShipDiskStore::open_with_config(
+                    ship_dir,
+                    ShipDiskStoreConfig {
+                        retain_blocks,
+                        sync_on_append: false,
+                    },
+                )
+                .with_context(|| {
+                    format!("failed opening SHiP disk store at {}", ship_dir.display())
+                })?;
+                let hot_ram_cap = if config.ship_retain_blocks == 0 {
+                    DEFAULT_SHIP_ARCHIVE_CAPACITY
+                } else {
+                    config.ship_retain_blocks.min(DEFAULT_SHIP_ARCHIVE_CAPACITY)
+                };
+                let archive = ShipArchive::with_disk_store(
+                    config.chain_id,
+                    hot_ram_cap,
+                    true,
+                    true,
+                    config.finality_data_history,
+                    disk_store,
+                );
+                if config.reset_from_snapshot {
+                    archive
+                        .truncate_from(1)
+                        .context("failed resetting SHiP disk store on --reset-from-snapshot")?;
+                }
+                if archive.status_v1().base.head.block_num < base_head.block_num {
+                    archive.set_initial_head(
+                        BlockPosition {
+                            block_num: base_head.block_num,
+                            block_id: base_head.block_id,
+                        },
+                        BlockPosition {
+                            block_num: base_lib_num,
+                            block_id: base_lib_id,
+                        },
+                    );
+                }
+                archive
             } else {
-                config.ship_retain_blocks
+                let cap = if config.ship_retain_blocks == 0 {
+                    DEFAULT_SHIP_ARCHIVE_CAPACITY
+                } else {
+                    config.ship_retain_blocks
+                };
+                let archive = ShipArchive::new(
+                    config.chain_id,
+                    cap,
+                    true,
+                    true,
+                    config.finality_data_history,
+                );
+                archive.set_initial_head(
+                    BlockPosition {
+                        block_num: base_head.block_num,
+                        block_id: base_head.block_id,
+                    },
+                    BlockPosition {
+                        block_num: base_lib_num,
+                        block_id: base_lib_id,
+                    },
+                );
+                archive
             };
-            let archive = ShipArchive::new(
-                config.chain_id,
-                cap,
-                true,
-                true,
-                config.finality_data_history,
-            );
-            archive.set_initial_head(
-                BlockPosition {
-                    block_num: base_head.block_num,
-                    block_id: base_head.block_id,
-                },
-                BlockPosition {
-                    block_num: base_lib_num,
-                    block_id: base_lib_id,
-                },
-            );
-            archive
-        });
+            Some(archive)
+        } else {
+            None
+        };
 
         let producer_names: HashSet<Name> = producer_cfg.producer_names.into_iter().collect();
         let active_chain_id = ctrl.chain_id();
@@ -3555,6 +3689,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             monitor_enabled: config.monitor_listen.is_some(),
             fast_path_counters,
             ship_archive: ship_archive.clone(),
+            ship_finality_data_history: config.finality_data_history,
             snapshot_dir,
             snapshot_interval_blocks: config.snapshot_interval_blocks,
             applied_since_boot: 0,
@@ -3576,7 +3711,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         ctx.ctrl
             .set_lib_sync_interval(RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS);
         ctx.ctrl.set_async_periodic_sync(true);
-        ctx.ctrl.set_emit_ship_deltas(config.ship_listen.is_some());
+        ctx.ctrl.set_emit_ship_deltas(ctx.ship_archive.is_some());
 
         let init_policy = ctx.ctrl.header_state().active_proposer_policy().clone();
         sync_telemetry_active_schedule(&mut ctx, &init_policy);
@@ -3650,6 +3785,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             ctx.applied_since_boot = 0;
             if ctx.finalized_since_durable_sync > 0 {
                 let _ = ctx.provider.sync_block_log();
+                if let Some(archive) = ctx.ship_archive.as_ref() {
+                    let _ = archive.sync_disk();
+                }
                 ctx.finalized_since_durable_sync = 0;
             }
             let committed_lib = ctx.ctrl.state().committed_lib_block_num();
@@ -3669,6 +3807,33 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         };
 
         let initial_head = ctx.ctrl.head();
+        if let Some(archive) = ctx.ship_archive.as_ref() {
+            if archive
+                .disk_stats()
+                .is_some_and(|st| st.last_block_num > initial_head.block_num)
+            {
+                let _ = archive.truncate_from(initial_head.block_num.saturating_add(1));
+            }
+            if archive.status_v1().base.head.block_num < initial_head.block_num {
+                let init_lib_num = initial_head.last_irreversible_block_num;
+                let init_lib_id = ctx
+                    .ctrl
+                    .header_state()
+                    .core()
+                    .get_block_reference(init_lib_num)
+                    .map_or(initial_head.block_id, |r| r.block_id);
+                archive.set_initial_head(
+                    BlockPosition {
+                        block_num: initial_head.block_num,
+                        block_id: initial_head.block_id,
+                    },
+                    BlockPosition {
+                        block_num: init_lib_num,
+                        block_id: init_lib_id,
+                    },
+                );
+            }
+        }
         let startup = WriterStartupState {
             provider,
             ship_archive,
@@ -3903,6 +4068,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             } => {
                 let _ = reply.send(ctx.ctrl.get_required_keys(&trx, &available_keys));
             }
+            WriterCommand::GetAccountsByAuthorizersSync { req, reply } => {
+                let _ = reply.send(ctx.ctrl.get_accounts_by_authorizers(&req));
+            }
             WriterCommand::PushTransactionAsync {
                 packed_trx,
                 pre_recovered,
@@ -3932,10 +4100,14 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         }
     }
 
-    // Graceful shutdown: durably flush any coalesced MDBX pages, BlockLog buffers, and fork_db.dat
-    // so restarts resume cleanly at the exact pre-shutdown head with zero lost reversible blocks.
+    // Graceful shutdown: durably flush any coalesced MDBX pages, BlockLog buffers, SHiP disk
+    // store, and fork_db.dat so restarts resume cleanly at the exact pre-shutdown head with zero
+    // lost reversible blocks.
     let _ = ctx.ctrl.flush_irreversible();
     let _ = ctx.provider.sync_block_log();
+    if let Some(archive) = ctx.ship_archive.as_ref() {
+        let _ = archive.sync_disk();
+    }
     let _ = ctx.fork_db.persist();
 }
 
@@ -4142,6 +4314,9 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         !produced_locally && next_since_sync >= RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS;
     if do_durable_checkpoint {
         let _ = ctx.provider.sync_block_log();
+        if let Some(archive) = ctx.ship_archive.as_ref() {
+            let _ = archive.sync_disk();
+        }
         let _ = ctx.fork_db.persist();
         ctx.finalized_since_durable_sync = 0;
     } else {
@@ -4175,7 +4350,11 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         )
         .ok();
         let deltas_bytes = detailed.ship_deltas.to_ship_bytes().ok();
-        let finality_bytes = detailed.finality_data.to_ship_finality_data_bytes().ok();
+        let finality_bytes = if ctx.ship_finality_data_history {
+            detailed.finality_data.to_ship_finality_data_bytes().ok()
+        } else {
+            None
+        };
         archive.record_block(
             ShipBlockRecord {
                 block_num,
@@ -4725,6 +4904,18 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                     }
                     ctx.telemetry
                         .record_fork_switch_rollback(&saved_old_meta, common_ancestor_slot);
+                    if let (Some(archive), Some(first_entry)) =
+                        (ctx.ship_archive.as_ref(), applied_entries.first())
+                    {
+                        let from_bn = first_entry.detailed.outcome.block_num;
+                        if let Err(ship_err) = archive.truncate_from(from_bn) {
+                            tracing::warn!(
+                                from_block_num = from_bn,
+                                error = %ship_err,
+                                "failed truncating SHiP archive during partial fork switch"
+                            );
+                        }
+                    }
                     for entry in applied_entries {
                         if let Ok(votes) = record_canonical_block_side_effects(
                             ctx,
@@ -4768,6 +4959,18 @@ fn apply_block_in_writer<B: FinalizedBackend>(
 
             ctx.telemetry
                 .record_fork_switch_rollback(&saved_old_meta, common_ancestor_slot);
+            if let (Some(archive), Some(first_entry)) =
+                (ctx.ship_archive.as_ref(), applied_entries.first())
+            {
+                let from_bn = first_entry.detailed.outcome.block_num;
+                if let Err(ship_err) = archive.truncate_from(from_bn) {
+                    tracing::warn!(
+                        from_block_num = from_bn,
+                        error = %ship_err,
+                        "failed truncating SHiP archive during fork switch"
+                    );
+                }
+            }
             let mut last_outcome: Option<BlockApplyOutcome> = None;
             for entry in applied_entries {
                 let outcome = entry.detailed.outcome.clone();
@@ -5388,16 +5591,21 @@ impl Drop for ConnectedPeerGuard {
 async fn run_outbound_p2p_peer(
     peer_addr: String,
     chain_id: Checksum256,
+    local_node_id: Checksum256,
     timeout: Duration,
     max_frame_bytes: usize,
     batch_size: u32,
     writer: WriterClient,
     gossip: GossipHub,
     connected_peers: Arc<AtomicUsize>,
+    peer_registry: Arc<PeerRegistry>,
+    suppress_tx_gossip: bool,
+    isolated_cidrs: Arc<Vec<IpCidr>>,
     telemetry: Arc<TelemetryHub>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut backoff_ms: u64 = 250;
+    let node_jitter_ms = u64::from(local_node_id.as_bytes()[0]).saturating_mul(7);
     loop {
         if *shutdown_rx.borrow() {
             break;
@@ -5406,12 +5614,16 @@ async fn run_outbound_p2p_peer(
         let res = run_outbound_p2p_session(
             &peer_addr,
             chain_id,
+            local_node_id,
             timeout,
             max_frame_bytes,
             batch_size,
             &writer,
             &gossip,
             &connected_peers,
+            &peer_registry,
+            suppress_tx_gossip,
+            &isolated_cidrs,
             &telemetry,
             &mut shutdown_rx,
         )
@@ -5426,9 +5638,10 @@ async fn run_outbound_p2p_peer(
             }
             Err(err) => {
                 telemetry.peer_disconnected(&peer_addr, Some(format!("{err:#}")));
+                let sleep_ms = backoff_ms.saturating_add(node_jitter_ms).min(5_000);
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
                 }
                 backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
             }
@@ -5611,12 +5824,16 @@ mod sync_cursor_tests {
 async fn run_outbound_p2p_session(
     peer_addr: &str,
     chain_id: Checksum256,
+    local_node_id: Checksum256,
     timeout: Duration,
     max_frame_bytes: usize,
     batch_size: u32,
     writer: &WriterClient,
     gossip: &GossipHub,
     connected_peers: &Arc<AtomicUsize>,
+    peer_registry: &Arc<PeerRegistry>,
+    suppress_tx_gossip: bool,
+    isolated_cidrs: &[IpCidr],
     telemetry: &Arc<TelemetryHub>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
@@ -5627,8 +5844,14 @@ async fn run_outbound_p2p_session(
             }
             return Ok(());
         }
-        res = P2pClient::connect_full_node(peer_addr, chain_id, timeout, max_frame_bytes) => res?,
+        res = P2pClient::connect_full_node_with_node_id(
+            peer_addr,
+            local_node_id,
+            timeout,
+            max_frame_bytes,
+        ) => res?,
     };
+    let peer_ip = client.peer_socket_addr().map(|addr| addr.ip());
     let head = writer.provider.head_info();
     let hs_t0 = Instant::now();
     let peer_hs = tokio::select! {
@@ -5647,6 +5870,27 @@ async fn run_outbound_p2p_session(
             timeout,
         ) => res?,
     };
+    if peer_hs.node_id == local_node_id {
+        let _ = client
+            .send_go_away(GoAwayReason::SelfConnect, timeout)
+            .await;
+        bail!("peer {peer_addr} self-connect rejected (node_id {local_node_id})");
+    }
+    let mut outbound_node_guard = match peer_registry.try_register_outbound(peer_hs.node_id) {
+        Some(guard) => guard,
+        None => {
+            let _ = client.send_go_away(GoAwayReason::Duplicate, timeout).await;
+            bail!(
+                "peer {peer_addr} duplicate node_id {} already connected",
+                peer_hs.node_id
+            );
+        }
+    };
+    let suppress_outbound_tx = Arc::new(AtomicBool::new(
+        suppress_tx_gossip
+            || peer_hs.p2p_address.contains(":blk")
+            || peer_ip.is_some_and(|ip| isolated_cidrs.iter().any(|cidr| cidr.contains(ip))),
+    ));
     let _peer_guard = ConnectedPeerGuard::acquire(connected_peers);
     telemetry.peer_connected(
         peer_addr,
@@ -5681,6 +5925,7 @@ async fn run_outbound_p2p_session(
     // keepalive pings so peers never drop us with heartbeat EOF during missing-producer gaps.
     let pending_ping_org = Arc::new(AtomicI64::new(0));
     let pending_ping_writer = Arc::clone(&pending_ping_org);
+    let suppress_tx_writer = Arc::clone(&suppress_outbound_tx);
     let (writer_dead_tx, mut writer_dead_rx) = oneshot::channel::<()>();
     let writer_task = tokio::spawn(async move {
         let mut keepalive_tick = tokio::time::interval(OUTBOUND_KEEPALIVE_INTERVAL);
@@ -5734,6 +5979,9 @@ async fn run_outbound_p2p_session(
                 env = gossip_rx.recv() => match env {
                     Ok(msg) => {
                         if msg.source_outbound_id == Some(outbound_peer_id) {
+                            continue;
+                        }
+                        if msg.is_tx && suppress_tx_writer.load(Ordering::Relaxed) {
                             continue;
                         }
                         if tx_half.send_raw_frame(&msg.frame, timeout).await.is_err() {
@@ -6069,6 +6317,23 @@ async fn run_outbound_p2p_session(
                         hs.chain_id
                     ));
                 }
+                if hs.node_id == local_node_id {
+                    break Err(anyhow!(
+                        "peer {peer_addr} re-handshake self-connect (node_id {local_node_id})"
+                    ));
+                }
+                if hs.node_id != outbound_node_guard.node_id() {
+                    let Some(new_guard) = peer_registry.try_register_outbound(hs.node_id) else {
+                        break Err(anyhow!(
+                            "peer {peer_addr} re-handshake duplicate node_id {}",
+                            hs.node_id
+                        ));
+                    };
+                    outbound_node_guard = new_guard;
+                }
+                if hs.p2p_address.contains(":blk") {
+                    suppress_outbound_tx.store(true, Ordering::Relaxed);
+                }
                 telemetry.peer_handshake_updated(
                     peer_addr,
                     hs.fork_db_head_num,
@@ -6151,6 +6416,7 @@ async fn run_outbound_p2p_session(
     drop(ctrl_tx);
     writer_task.abort();
     let _ = writer_task.await;
+    drop(outbound_node_guard);
     read_res
 }
 
@@ -6205,8 +6471,11 @@ mod tests {
             engine: ExecutionTier::Wasmi,
             p2p_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
             p2p_peers: Vec::new(),
+            p2p_suppress_tx_gossip: false,
+            p2p_tx_isolated_peers: Vec::new(),
             http_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
             ship_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            ship_dir: None,
             monitor_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
             deep_api: None,
             wormdb: None,
@@ -6343,6 +6612,47 @@ mod tests {
             .expect("get_account unknown");
         assert_eq!(unknown_acct_resp.status(), reqwest::StatusCode::BAD_REQUEST);
 
+        // Verify live `/v1/chain/get_accounts_by_authorizers` queries real chain state with pagination.
+        let auth_page1: Value = http
+            .post(format!("{base_url}/v1/chain/get_accounts_by_authorizers"))
+            .json(&json!({
+                "accounts": [{ "actor": "eosio" }],
+                "limit": 2
+            }))
+            .send()
+            .await
+            .expect("get_accounts_by_authorizers page 1")
+            .json()
+            .await
+            .expect("get_accounts_by_authorizers page 1 json");
+        let rows1 = auth_page1["accounts"].as_array().expect("accounts array");
+        assert!(
+            !rows1.is_empty(),
+            "live chain state must return accounts authorized by eosio: {auth_page1}"
+        );
+        if auth_page1["more"].as_bool() == Some(true) {
+            let cursor = auth_page1["next_cursor"].clone();
+            assert!(!cursor.is_null(), "more=true must return next_cursor");
+            let auth_page2: Value = http
+                .post(format!("{base_url}/v1/chain/get_accounts_by_authorizers"))
+                .json(&json!({
+                    "accounts": [{ "actor": "eosio" }],
+                    "limit": 2,
+                    "cursor": cursor
+                }))
+                .send()
+                .await
+                .expect("get_accounts_by_authorizers page 2")
+                .json()
+                .await
+                .expect("get_accounts_by_authorizers page 2 json");
+            let rows2 = auth_page2["accounts"]
+                .as_array()
+                .expect("accounts page 2 array");
+            assert!(!rows2.is_empty());
+            assert_ne!(rows1[0], rows2[0], "cursor must advance to subsequent page");
+        }
+
         let snap_resp = http
             .post(format!("{base_url}/v1/producer/create_snapshot"))
             .send()
@@ -6459,8 +6769,11 @@ mod tests {
             engine: ExecutionTier::Wasmi,
             p2p_listen: None,
             p2p_peers: Vec::new(),
+            p2p_suppress_tx_gossip: false,
+            p2p_tx_isolated_peers: Vec::new(),
             http_listen: None,
             ship_listen: None,
+            ship_dir: None,
             monitor_listen: None,
             deep_api: None,
             wormdb: None,
@@ -6557,5 +6870,216 @@ mod tests {
             .wait_stopped()
             .await
             .expect("reset clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn full_node_runtime_persists_ship_disk_across_restart_and_dedups_shared_p2p_registry() {
+        let root = workspace_root();
+        let spec = ChainSpec::from_toml_file(root.join("specs/telos-testnet.toml"))
+            .expect("load telos-testnet spec");
+        let snap_path = root.join(
+            "crates/core/antelope-chain/tests/fixtures/telos_testnet_458494128_minimal.bin.gz",
+        );
+        let blocks_path = root.join(
+            "crates/core/antelope-chain/tests/fixtures/telos_testnet_blocks_458494129_458494130.json",
+        );
+        let raw_blocks = read_blocks_file(&blocks_path).expect("read golden blocks");
+        assert_eq!(raw_blocks.len(), 2);
+
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("ship-disk-node");
+        let ship_dir = tmp.path().join("ship-history");
+
+        let boot_cfg = NodeRuntimeConfig {
+            chain_id: spec.network.chain_id,
+            spec: spec.clone(),
+            allow_chain_id_override: false,
+            snapshot: Some(snap_path.display().to_string()),
+            reset_from_snapshot: false,
+            snapshot_sha256: None,
+            allow_insecure_http: false,
+            backend: ReplayBackendKind::Mdbx,
+            data_dir: data_dir.clone(),
+            redb_path: None,
+            mdbx_path: None,
+            engine: ExecutionTier::Wasmi,
+            p2p_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            p2p_peers: Vec::new(),
+            p2p_suppress_tx_gossip: false,
+            p2p_tx_isolated_peers: vec!["127.0.0.1".to_owned(), "203.0.113.0/24".to_owned()],
+            http_listen: None,
+            ship_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            ship_dir: Some(ship_dir.clone()),
+            monitor_listen: None,
+            deep_api: None,
+            wormdb: None,
+            state_commitment_hook: false,
+            finality_data_history: true,
+            ship_retain_blocks: 0,
+            snapshot_dir: None,
+            snapshot_interval_blocks: None,
+            enable_admin_snapshot_api: false,
+            io_timeout: Duration::from_secs(10),
+            max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            sync_batch_size: 16,
+            contracts_console: false,
+        };
+
+        let handle = NodeRuntime::start(boot_cfg.clone())
+            .await
+            .expect("start runtime with ship_dir + P2P isolation");
+
+        // Verify shared PeerRegistry deduplicates inbound connections against an outbound reservation
+        // AND enforces configured `p2p_tx_isolated_peers` on loopback inbound peers.
+        let p2p_addr = handle.p2p_local_addr().expect("p2p addr");
+        let registry = handle.peer_registry();
+        let peer_node_id = Checksum256::from_bytes([0xAB; 32]);
+        let outbound_guard = registry
+            .try_register_outbound(peer_node_id)
+            .expect("reserve outbound node_id");
+        let mut dup_client = P2pClient::connect_full_node_with_node_id(
+            &p2p_addr.to_string(),
+            peer_node_id,
+            Duration::from_secs(5),
+            crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .expect("connect duplicate peer");
+        let dup_err = dup_client
+            .handshake(
+                spec.network.chain_id,
+                458_494_128,
+                Checksum256::ZERO,
+                458_494_128,
+                Checksum256::ZERO,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err(
+                "duplicate node_id already reserved outbound must receive GoAway(Duplicate)",
+            );
+        assert!(
+            matches!(
+                dup_err,
+                P2pError::GoAway {
+                    reason: GoAwayReason::Duplicate,
+                    ..
+                }
+            ),
+            "expected GoAway(Duplicate), got {dup_err:?}"
+        );
+        drop(outbound_guard);
+
+        // Once outbound reservation drops, the same `node_id` connects cleanly and inherits tx isolation.
+        let mut ok_client = P2pClient::connect_full_node_with_node_id(
+            &p2p_addr.to_string(),
+            peer_node_id,
+            Duration::from_secs(5),
+            crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .expect("connect peer after outbound drop");
+        let _ = ok_client
+            .handshake(
+                spec.network.chain_id,
+                458_494_128,
+                Checksum256::ZERO,
+                458_494_128,
+                Checksum256::ZERO,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("handshake succeeds after outbound guard drops");
+        assert!(
+            registry
+                .peer_gossip_policy(&peer_node_id)
+                .is_some_and(|p| p.suppress_tx_gossip),
+            "127.0.0.1 in p2p_tx_isolated_peers must suppress outbound tx gossip"
+        );
+        drop(ok_client);
+
+        // Apply both golden blocks, shut down cleanly (`sync_disk()`), and verify on-disk files.
+        for raw in &raw_blocks {
+            handle
+                .apply_raw_block(raw.clone())
+                .await
+                .expect("apply golden block");
+        }
+        let disk_stats = handle
+            .ship_archive()
+            .expect("ship archive")
+            .disk_stats()
+            .expect("disk store stats");
+        assert_eq!(disk_stats.total_block_count, 2);
+        assert_eq!(disk_stats.begin_block_num, 458_494_129);
+        assert_eq!(disk_stats.last_block_num, 458_494_130);
+        handle.wait_stopped().await.expect("clean shutdown");
+
+        assert!(ship_dir.join(crate::ship_store::SHIP_LOG_FILENAME).exists());
+        assert!(
+            ship_dir
+                .join(crate::ship_store::SHIP_INDEX_FILENAME)
+                .exists()
+        );
+
+        // Restart WITHOUT snapshot and verify SHiP disk history serves both blocks immediately.
+        let mut resume_cfg = boot_cfg;
+        resume_cfg.snapshot = None;
+        let resumed = NodeRuntime::start(resume_cfg)
+            .await
+            .expect("restart runtime with persistent SHiP disk store");
+        let ship_addr = resumed.ship_local_addr().expect("ship addr");
+        let (mut ship_client, _) =
+            ShipWsClient::connect(ship_addr, Duration::from_secs(5), 4 * 1024 * 1024)
+                .await
+                .expect("ship connect after restart");
+        ship_client
+            .send_request(&ShipRequest::GetStatusV1)
+            .await
+            .expect("status v1");
+        match ship_client.recv_result().await.expect("status reply") {
+            ShipResult::GetStatusV1(st) => {
+                assert_eq!(st.base.head.block_num, 458_494_130);
+                assert_eq!(st.base.trace_begin_block, 458_494_129);
+                assert_eq!(st.base.trace_end_block, 458_494_131);
+                assert_eq!(st.finality_data_begin_block, 458_494_129);
+                assert_eq!(st.finality_data_end_block, 458_494_131);
+            }
+            other => panic!("expected GetStatusV1, got {other:?}"),
+        }
+        ship_client
+            .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: 458_494_129,
+                    end_block_num: 458_494_131,
+                    max_messages_in_flight: 2,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: true,
+                },
+                fetch_finality_data: true,
+            }))
+            .await
+            .expect("get_blocks_v1 after restart");
+        for expected in [458_494_129u32, 458_494_130u32] {
+            match ship_client
+                .recv_result()
+                .await
+                .expect("recv persisted block")
+            {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, expected);
+                    assert!(r.base.block.as_ref().is_some_and(|v| !v.is_empty()));
+                    assert!(r.base.traces.as_ref().is_some_and(|v| !v.is_empty()));
+                    assert!(r.base.deltas.as_ref().is_some_and(|v| !v.is_empty()));
+                    assert!(r.finality_data.as_ref().is_some_and(|v| !v.is_empty()));
+                }
+                other => panic!("expected GetBlocksV1, got {other:?}"),
+            }
+        }
+        ship_client.close().await.expect("ship close");
+        resumed.wait_stopped().await.expect("second clean shutdown");
     }
 }
