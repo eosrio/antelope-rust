@@ -594,6 +594,7 @@ impl GossipHub {
 /// BLS12-381 votes to gossip over P2P).
 struct WriterBlockApplyResult {
     outcome: BlockApplyOutcome,
+    applied_block_id: Checksum256,
     newly_applied: bool,
     emitted_votes: Vec<WireVoteMessage>,
 }
@@ -4429,6 +4430,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                 actions_executed: 0,
                 reversible_depth: ctx.ctrl.reversible_history_len() as u32,
             },
+            applied_block_id: block_id,
             newly_applied: false,
             emitted_votes: Vec::new(),
         });
@@ -4480,6 +4482,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
         )?;
         return Ok(WriterBlockApplyResult {
             outcome: detailed.outcome,
+            applied_block_id: block_id,
             newly_applied: true,
             emitted_votes,
         });
@@ -4522,6 +4525,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                     actions_executed: 0,
                     reversible_depth: ctx.ctrl.reversible_history_len() as u32,
                 },
+                applied_block_id: block_id,
                 newly_applied: false,
                 emitted_votes,
             })
@@ -4550,6 +4554,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                     actions_executed: 0,
                     reversible_depth: ctx.ctrl.reversible_history_len() as u32,
                 },
+                applied_block_id: block_id,
                 // Never relay blocks locked out by SB-05; non-locked-out candidates already passed
                 // body integrity (`transaction_mroot`), header/producer/QC & feature validation.
                 newly_applied: !locked_out_by_sb05,
@@ -4799,6 +4804,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
 
             Ok(WriterBlockApplyResult {
                 outcome: last_outcome.expect("non-empty apply_branch produced outcome"),
+                applied_block_id: block_id,
                 newly_applied: true,
                 emitted_votes,
             })
@@ -5469,55 +5475,134 @@ enum OutboundControlMsg {
     TimeReply(TimeMessage),
 }
 
-/// Moves an outbound sync session's cursor after block `bnum` was accepted. While recovering, a
-/// block added to the peer's side branch (outcome is still our old head) only advances the cursor;
-/// once the block became our head (linear extension or the fork switch to that branch), the
-/// session follows our head again.
+/// Moves an outbound sync session's cursor after block `bnum` (`applied_block_id`) was accepted.
+/// While recovering, a block added to the peer's side branch (`outcome_block_id != applied_block_id`,
+/// even if it shares the exact height of our old minority head) only advances the cursor; once that
+/// exact block ID becomes our canonical head (linear extension or fork switch), the session follows
+/// our head again.
 fn advance_sync_cursor(
     recovering: bool,
     synced_to: u32,
     bnum: u32,
-    outcome_block_num: u32,
+    applied_block_id: Checksum256,
+    outcome_block_id: Checksum256,
     head_block_num: u32,
 ) -> (bool, u32) {
-    if recovering && outcome_block_num != bnum {
+    if recovering && outcome_block_id != applied_block_id {
         (true, synced_to.max(bnum))
     } else {
         (false, head_block_num)
     }
 }
 
+/// Reconciles an outbound session's recovery cursor against the node's current `(lib, head)`.
+///
+/// Returns `(recovering, synced_to, exited_stale_recovery)`:
+/// - When not recovering, tracks `head_block_num`.
+/// - When recovering and another peer already switched forks and finalized past `synced_to`
+///   (`synced_to < lib_block_num`), exits stale recovery immediately so this session never
+///   deadlocks waiting on pruned blocks `<= lib_block_num`.
+fn reconcile_sync_cursor_with_chain(
+    recovering: bool,
+    synced_to: u32,
+    lib_block_num: u32,
+    head_block_num: u32,
+) -> (bool, u32, bool) {
+    if !recovering {
+        (false, head_block_num, false)
+    } else if synced_to < lib_block_num {
+        (false, head_block_num, true)
+    } else {
+        (true, synced_to, false)
+    }
+}
+
 #[cfg(test)]
 mod sync_cursor_tests {
-    use super::advance_sync_cursor;
+    use antelope_primitives::Checksum256;
 
-    #[test]
-    fn following_peer_tracks_head() {
-        assert_eq!(advance_sync_cursor(false, 100, 101, 101, 101), (false, 101));
-        // Duplicate / non-head outcome while not recovering: still follow our head.
-        assert_eq!(advance_sync_cursor(false, 100, 101, 100, 100), (false, 100));
+    use super::{advance_sync_cursor, reconcile_sync_cursor_with_chain};
+
+    fn id(tag: u8) -> Checksum256 {
+        Checksum256::from_bytes([tag; 32])
     }
 
     #[test]
-    fn recovering_side_branch_moves_cursor_not_head() {
+    fn following_peer_tracks_head() {
+        assert_eq!(
+            advance_sync_cursor(false, 100, 101, id(1), id(1), 101),
+            (false, 101)
+        );
+        // Duplicate / non-head outcome while not recovering: still follow our head.
+        assert_eq!(
+            advance_sync_cursor(false, 100, 101, id(2), id(1), 100),
+            (false, 100)
+        );
+    }
+
+    #[test]
+    fn recovering_side_branch_moves_cursor_not_head_even_on_height_collision() {
+        let old_head_id = id(0xAA);
+        let side_479_id = id(0x11);
+        let side_642_id = id(0x22);
+
         // Our head stays on the other fork (#5941642); the peer's block #5941479 joins as a side branch.
         assert_eq!(
-            advance_sync_cursor(true, 5_941_478, 5_941_479, 5_941_642, 5_941_642),
+            advance_sync_cursor(
+                true,
+                5_941_478,
+                5_941_479,
+                side_479_id,
+                old_head_id,
+                5_941_642
+            ),
             (true, 5_941_479)
         );
         // Out-of-order duplicate never moves the cursor back.
         assert_eq!(
-            advance_sync_cursor(true, 5_941_500, 5_941_490, 5_941_642, 5_941_642),
+            advance_sync_cursor(true, 5_941_500, 5_941_490, id(0x12), old_head_id, 5_941_642),
             (true, 5_941_500)
+        );
+        // Exact height collision (`bnum == old_head == 5_941_642`, different block_id, AddedNonHead):
+        // MUST remain in recovery and advance `synced_to`, not flip `recovering = false` prematurely.
+        assert_eq!(
+            advance_sync_cursor(
+                true,
+                5_941_641,
+                5_941_642,
+                side_642_id,
+                old_head_id,
+                5_941_642
+            ),
+            (true, 5_941_642)
         );
     }
 
     #[test]
-    fn recovering_ends_when_branch_becomes_head() {
-        // Fork choice switched to the peer's branch: the block we sent is now our head.
+    fn recovering_ends_when_branch_becomes_head_or_another_peer_advances_lib() {
+        let switched_id = id(0x33);
+        // Fork choice switched to the peer's branch: the block ID we sent is now our canonical head.
         assert_eq!(
-            advance_sync_cursor(true, 5_941_700, 5_941_701, 5_941_701, 5_941_701),
+            advance_sync_cursor(
+                true,
+                5_941_700,
+                5_941_701,
+                switched_id,
+                switched_id,
+                5_941_701
+            ),
             (false, 5_941_701)
+        );
+
+        // While LIB hasn't passed `synced_to`, recovery continues.
+        assert_eq!(
+            reconcile_sync_cursor_with_chain(true, 5_941_500, 5_941_478, 5_941_642),
+            (true, 5_941_500, false)
+        );
+        // Peer B switched forks and finalized LIB past Peer A's `synced_to`: exit stale recovery.
+        assert_eq!(
+            reconcile_sync_cursor_with_chain(true, 5_941_500, 5_941_998, 5_942_000),
+            (false, 5_942_000, true)
         );
     }
 }
@@ -5709,8 +5794,27 @@ async fn run_outbound_p2p_session(
                     None => break Ok(()),
                 }
             };
-            if !recovering {
-                synced_to = apply_writer.provider.head_info().head_block_num;
+            let loop_info = apply_writer.provider.head_info();
+            let exited_stale_recovery;
+            (recovering, synced_to, exited_stale_recovery) = reconcile_sync_cursor_with_chain(
+                recovering,
+                synced_to,
+                loop_info.lib_block_num,
+                loop_info.head_block_num,
+            );
+            if exited_stale_recovery {
+                if inflight_end > 0
+                    && apply_ctrl_tx
+                        .send(OutboundControlMsg::SyncRequest { start: 0, end: 0 })
+                        .await
+                        .is_err()
+                {
+                    break Err(anyhow!(
+                        "outbound peer {apply_peer_addr} control channel closed"
+                    ));
+                }
+                inflight_end = 0;
+                pending.clear();
             }
             match item {
                 OutboundApplyItem::Block {
@@ -5741,7 +5845,8 @@ async fn run_outbound_p2p_session(
                                 recovering,
                                 synced_to,
                                 bnum,
-                                res.outcome.block_num,
+                                res.applied_block_id,
+                                res.outcome.block_id,
                                 apply_writer.provider.head_info().head_block_num,
                             );
                             while let Some(buf) = pending.remove(&synced_to.saturating_add(1)) {
@@ -5762,7 +5867,8 @@ async fn run_outbound_p2p_session(
                                         recovering,
                                         synced_to,
                                         pnum,
-                                        r_res.outcome.block_num,
+                                        r_res.applied_block_id,
+                                        r_res.outcome.block_id,
                                         apply_writer.provider.head_info().head_block_num,
                                     );
                                 } else {
@@ -5782,18 +5888,21 @@ async fn run_outbound_p2p_session(
                                 // return more unlinkable blocks forever, so re-sync from LIB + 1, which
                                 // links to the fork-tree root; the peer's branch then grows as a side
                                 // branch and the regular Savanna fork choice switches to it.
-                                let lib = apply_writer.provider.head_info().lib_block_num;
+                                let info_now = apply_writer.provider.head_info();
+                                let lib = info_now.lib_block_num;
                                 if bnum > lib && synced_to > lib {
+                                    tracing::warn!(
+                                        "P2P    outbound peer {apply_peer_addr} unlinkable block #{bnum} above LIB #{lib} (head=#{}, synced_to=#{synced_to}); canceling sync range and re-syncing from LIB+1",
+                                        info_now.head_block_num
+                                    );
                                     // Spring `net_plugin` merges a sync_request into one still in
                                     // progress (only `end_block` is raised), so cancel the current
                                     // range first (`end_block == 0`) or the new start is ignored.
-                                    if matches!(
-                                        apply_ctrl_tx.try_send(OutboundControlMsg::SyncRequest {
-                                            start: 0,
-                                            end: 0
-                                        }),
-                                        Err(tokio_mpsc::error::TrySendError::Closed(_))
-                                    ) {
+                                    if apply_ctrl_tx
+                                        .send(OutboundControlMsg::SyncRequest { start: 0, end: 0 })
+                                        .await
+                                        .is_err()
+                                    {
                                         break Err(anyhow!(
                                             "outbound peer {apply_peer_addr} control channel closed"
                                         ));
@@ -5801,6 +5910,7 @@ async fn run_outbound_p2p_session(
                                     recovering = true;
                                     synced_to = lib;
                                     inflight_end = 0;
+                                    pending.clear();
                                 }
                             }
                         }
