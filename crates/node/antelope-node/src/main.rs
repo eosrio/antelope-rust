@@ -28,7 +28,10 @@ use antelope_node::manifest::{
 };
 use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig};
 use antelope_node::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
-use antelope_node::producer::{ProducerNodeConfig, ProducerRuntimeOptions, current_unix_us};
+use antelope_node::producer::{
+    DEFAULT_DRAIN_MIN_QUIET_SECONDS, ProducerDrainRequest, ProducerDrainState, ProducerDrainStatus,
+    ProducerNodeConfig, ProducerRuntimeOptions, current_unix_us,
+};
 use antelope_node::replay::{self, ReplayBackendKind, ReplayConfig, ReplaySource};
 use antelope_node::shadow::{self, ShadowConfig, ShadowTableCheck};
 use antelope_primitives::{ChainSpec, Checksum256, Name};
@@ -63,6 +66,40 @@ pub enum Commands {
     Keygen(KeygenArgs),
     /// Sign or verify Spring v8 snapshots and release artifacts with FIPS 204 ML-DSA-87 manifests.
     Snapshot(SnapshotArgs),
+    /// Trigger or inspect a zero-missed-blocks graceful producer drain before upgrading a running node.
+    Drain(DrainArgs),
+}
+
+/// CLI arguments for `antelope-node drain`.
+#[derive(Debug, Args)]
+pub struct DrainArgs {
+    /// Running node HTTP RPC base URL (e.g. `http://127.0.0.1:18888`).
+    #[arg(long, value_name = "URL", default_value = "http://127.0.0.1:18888")]
+    pub endpoint: String,
+
+    /// Minimum quiet window (seconds before own next round) required to exit immediately.
+    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_DRAIN_MIN_QUIET_SECONDS)]
+    pub min_quiet_seconds: u32,
+
+    /// Cancel an armed graceful drain instead of triggering shutdown.
+    #[arg(long, default_value_t = false)]
+    pub cancel: bool,
+
+    /// Query `/v1/producer/drain_status` without triggering or canceling a drain.
+    #[arg(long, default_value_t = false)]
+    pub status: bool,
+
+    /// Wait until the target node finishes draining and closes its HTTP port.
+    #[arg(long, default_value_t = false)]
+    pub wait: bool,
+
+    /// Maximum seconds to wait when `--wait` is passed (default `180`).
+    #[arg(long, value_name = "SECONDS", default_value_t = 180)]
+    pub timeout_secs: u64,
+
+    /// Emit raw machine-readable JSON status output.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 /// Key type supported by `antelope-node keygen`.
@@ -1184,6 +1221,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
     let signal_name = loop {
         tokio::select! {
             sig = &mut shutdown => break sig?,
+            _ = handle.wait_for_drain_exit() => break "graceful-drain",
             _ = ticker.tick() => {
                 if let Ok(head) = handle.head_state().await {
                     let delta = head.block_num.saturating_sub(last_head);
@@ -1539,8 +1577,108 @@ async fn main() -> Result<()> {
         Some(Commands::Shadow(args)) => run_shadow_cmd(args).await,
         Some(Commands::Keygen(args)) => run_keygen_cmd(args),
         Some(Commands::Snapshot(args)) => run_snapshot_cmd(args),
+        Some(Commands::Drain(args)) => run_drain_cmd(args).await,
         None => run_scaffold(cli),
     }
+}
+
+async fn run_drain_cmd(args: DrainArgs) -> Result<()> {
+    let base = args.endpoint.trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .context("failed building HTTP client for drain command")?;
+
+    let status: ProducerDrainStatus = if args.status {
+        let url = format!("{base}/v1/producer/drain_status");
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("GET {url} returned HTTP {code}: {text}");
+        }
+        resp.json()
+            .await
+            .with_context(|| format!("invalid JSON from GET {url}"))?
+    } else {
+        let url = format!("{base}/v1/producer/drain");
+        let req = ProducerDrainRequest {
+            min_quiet_seconds: Some(args.min_quiet_seconds),
+            cancel: args.cancel,
+        };
+        let resp = client
+            .post(&url)
+            .json(&req)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("POST {url} returned HTTP {code}: {text}");
+        }
+        resp.json()
+            .await
+            .with_context(|| format!("invalid JSON from POST {url}"))?
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else {
+        let window_desc = if status.in_own_round {
+            format!(
+                "in own round ({} slot(s) remaining)",
+                status.remaining_round_slots
+            )
+        } else if let Some(secs) = status.seconds_until_own_round {
+            format!("next own round in {secs:.1}s")
+        } else {
+            "not in active producer schedule".to_owned()
+        };
+        println!(
+            "DRAIN  state={:?} head=#{} lib=#{} producer_paused={} finalizer_paused={} ({window_desc})",
+            status.state,
+            status.head_block_num,
+            status.lib_block_num,
+            status.producer_paused,
+            status.finalizer_paused
+        );
+    }
+
+    if args.wait && !args.status && !args.cancel {
+        let deadline = std::time::Instant::now() + Duration::from_secs(args.timeout_secs);
+        let poll_url = format!("{base}/v1/producer/drain_status");
+        loop {
+            if std::time::Instant::now() >= deadline {
+                bail!(
+                    "timed out after {}s waiting for {base} to complete graceful drain exit",
+                    args.timeout_secs
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            match client.get(&poll_url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(st) = resp.json::<ProducerDrainStatus>().await
+                        && st.state == ProducerDrainState::Idle
+                    {
+                        bail!("graceful drain was canceled externally while waiting");
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    if !args.json {
+                        println!("DRAIN  target node {base} exited cleanly; safe to swap binary");
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

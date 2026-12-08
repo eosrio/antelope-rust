@@ -50,7 +50,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
-use crate::producer::{ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate};
+use crate::producer::{
+    ProducerDrainRequest, ProducerDrainState, ProducerDrainStatus, ProducerRuntimeOptions,
+    ProducerRuntimeOptionsUpdate,
+};
 
 use crate::rpc::parse_antelope_signature_str;
 
@@ -1164,6 +1167,34 @@ pub trait ChainApiService: Send + Sync + 'static {
             "producer API is not supported by this service".into(),
         ))
     }
+
+    /// Pauses local Savanna BLS finalizer vote emission (`POST /v1/producer/pause_finalizer`).
+    fn producer_pause_finalizer(&self) -> Result<(), ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Resumes local Savanna BLS finalizer vote emission (`POST /v1/producer/resume_finalizer`).
+    fn producer_resume_finalizer(&self) -> Result<(), ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Requests (or cancels) a zero-missed-blocks graceful drain exit (`POST /v1/producer/drain`).
+    fn producer_drain(&self, _req: &ProducerDrainRequest) -> Result<ProducerDrainStatus, ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
+
+    /// Inspects schedule quiet window and graceful-drain status (`GET/POST /v1/producer/drain_status`).
+    fn producer_drain_status(&self) -> Result<ProducerDrainStatus, ApiError> {
+        Err(ApiError::Forbidden(
+            "producer API is not supported by this service".into(),
+        ))
+    }
 }
 
 /// Pure-Rust, zero-`unsafe` async HTTP/1.1 Spring `chain_api_plugin` server.
@@ -2158,6 +2189,57 @@ fn dispatch_http_request(
                 handle_schedule_protocol_feature_activations(service, body)
             }
         }
+        "/v1/producer/pause_finalizer" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/pause_finalizer is disabled (enable_producer_api = false)".into(),
+                ))
+            } else if !is_post {
+                return method_not_allowed(method, normalized);
+            } else {
+                service
+                    .producer_pause_finalizer()
+                    .map(|()| (201, json!({ "result": "ok", "finalizer_paused": true })))
+            }
+        }
+        "/v1/producer/resume_finalizer" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/resume_finalizer is disabled (enable_producer_api = false)"
+                        .into(),
+                ))
+            } else if !is_post {
+                return method_not_allowed(method, normalized);
+            } else {
+                service
+                    .producer_resume_finalizer()
+                    .map(|()| (201, json!({ "result": "ok", "finalizer_paused": false })))
+            }
+        }
+        "/v1/producer/drain" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/drain is disabled (enable_producer_api = false)".into(),
+                ))
+            } else if !is_post {
+                return method_not_allowed(method, normalized);
+            } else {
+                handle_producer_drain(service, body)
+            }
+        }
+        "/v1/producer/drain_status" => {
+            if !config.enable_producer_api {
+                Err(ApiError::Forbidden(
+                    "/v1/producer/drain_status is disabled (enable_producer_api = false)".into(),
+                ))
+            } else {
+                service.producer_drain_status().and_then(|st| {
+                    serde_json::to_value(st)
+                        .map(|v| (200, v))
+                        .map_err(|e| ApiError::Internal(e.to_string()))
+                })
+            }
+        }
         _ => Err(ApiError::NotFound(format!("unknown API route '{path}'"))),
     };
 
@@ -2352,6 +2434,10 @@ fn handle_get_supported_apis(config: &HttpApiConfig) -> Value {
             "/v1/producer/get_runtime_options",
             "/v1/producer/update_runtime_options",
             "/v1/producer/schedule_protocol_feature_activations",
+            "/v1/producer/pause_finalizer",
+            "/v1/producer/resume_finalizer",
+            "/v1/producer/drain",
+            "/v1/producer/drain_status",
         ]);
     }
     json!({ "apis": apis })
@@ -3098,6 +3184,28 @@ fn handle_schedule_protocol_feature_activations(
     }
     service.producer_schedule_protocol_feature_activations(&digests)?;
     Ok((201, json!({ "result": "ok" })))
+}
+
+fn handle_producer_drain(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let trimmed = std::str::from_utf8(body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid UTF-8 body: {e}")))?
+        .trim();
+    let req: ProducerDrainRequest = if trimmed.is_empty() {
+        ProducerDrainRequest::default()
+    } else {
+        serde_json::from_str(trimmed)
+            .map_err(|e| ApiError::BadRequest(format!("invalid JSON body: {e}")))?
+    };
+    let status = service.producer_drain(&req)?;
+    let http_code = match status.state {
+        ProducerDrainState::Armed => 202,
+        ProducerDrainState::Idle | ProducerDrainState::Exiting => 200,
+    };
+    let val = serde_json::to_value(status).map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok((http_code, val))
 }
 
 // ============================================================================

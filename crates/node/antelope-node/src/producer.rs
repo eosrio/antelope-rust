@@ -1610,9 +1610,183 @@ pub fn scheduled_producer_at(
     Ok(head.producer_for_block_at(slot, timing)?.producer_name)
 }
 
+/// Default minimum quiet window (seconds before this node's next scheduled round)
+/// required for `/v1/producer/drain` to trigger an immediate graceful exit.
+pub const DEFAULT_DRAIN_MIN_QUIET_SECONDS: u32 = 10;
+
+/// Lifecycle state of a graceful producer drain request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProducerDrainState {
+    /// Normal operation — no graceful drain has been requested.
+    #[default]
+    Idle,
+    /// Drain armed — continuing normal production & BLS voting until the active (or
+    /// imminent) locally-owned round finishes cleanly.
+    Armed,
+    /// Safe quiet window reached — production and local BLS voting paused; node is
+    /// flushing `fork_db`, `BlockLog`, `safety.dat`, and MDBX and exiting cleanly.
+    Exiting,
+}
+
+/// Request body for `POST /v1/producer/drain`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProducerDrainRequest {
+    /// Minimum quiet window (in seconds before our next round) required to exit immediately.
+    /// Defaults to [`DEFAULT_DRAIN_MIN_QUIET_SECONDS`] (`10`).
+    #[serde(default)]
+    pub min_quiet_seconds: Option<u32>,
+    /// When `true`, disarms an [`ProducerDrainState::Armed`] drain before shutdown starts.
+    #[serde(default)]
+    pub cancel: bool,
+}
+
+/// Computed schedule position relative to a set of locally configured `producer_names`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProducerScheduleWindow {
+    /// `true` iff any configured local producer owns `now_slot`.
+    pub in_own_round: bool,
+    /// Inclusive number of slots remaining in the active round when `in_own_round == true` (`0` otherwise).
+    pub remaining_round_slots: u32,
+    /// Slots until the next locally-owned round begins (`Some(0)` while `in_own_round == true`;
+    /// `None` if none of `producer_names` appears in the active proposer schedule).
+    pub slots_until_own_round: Option<u32>,
+    /// Wall-clock seconds until the next locally-owned round begins.
+    pub seconds_until_own_round: Option<f64>,
+}
+
+/// Telemetry & control status returned by `/v1/producer/drain` and `/v1/producer/drain_status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProducerDrainStatus {
+    /// Current drain lifecycle state (`"idle"`, `"armed"`, or `"exiting"`).
+    pub state: ProducerDrainState,
+    /// Whether block production is currently paused.
+    pub producer_paused: bool,
+    /// Whether local Savanna BLS finalizer voting is currently paused.
+    pub finalizer_paused: bool,
+    /// Whether any configured local producer owns the current wall-clock slot.
+    pub in_own_round: bool,
+    /// Inclusive remaining slots in the active round when `in_own_round == true`.
+    pub remaining_round_slots: u32,
+    /// Slots until the next locally-owned round starts (`0` when `in_own_round == true`;
+    /// `None` if this node is not in the active producer schedule).
+    pub slots_until_own_round: Option<u32>,
+    /// Wall-clock seconds until the next locally-owned round starts.
+    pub seconds_until_own_round: Option<f64>,
+    /// Active minimum quiet window (seconds) configured for graceful drain.
+    pub min_quiet_seconds: u32,
+    /// Current canonical head block number.
+    pub head_block_num: u32,
+    /// Current finalized Last Irreversible Block (LIB) number.
+    pub lib_block_num: u32,
+}
+
+/// Converts a minimum quiet window in seconds into whole block slots (rounded up).
+#[must_use]
+pub fn min_quiet_slots(min_quiet_seconds: u32, timing: &TimingSpec) -> u32 {
+    let ms = u64::from(min_quiet_seconds).saturating_mul(1_000);
+    let interval = timing.block_interval_ms.max(1);
+    u32::try_from(ms.div_ceil(interval)).unwrap_or(u32::MAX)
+}
+
+/// Evaluates whether the node is currently in a safe quiet window to exit immediately
+/// without risking missed blocks in an active or imminent locally-owned round.
+#[must_use]
+pub fn is_safe_to_drain_now(
+    producer_paused: bool,
+    window: &ProducerScheduleWindow,
+    min_quiet_seconds: u32,
+    timing: &TimingSpec,
+) -> bool {
+    if producer_paused {
+        return true;
+    }
+    if window.in_own_round {
+        return false;
+    }
+    let required = min_quiet_slots(min_quiet_seconds, timing);
+    window.slots_until_own_round.is_none_or(|s| s >= required)
+}
+
+/// Computes the node's position within the active Savanna proposer schedule at `now_slot`.
+#[must_use]
+pub fn compute_producer_window(
+    header_state: &SavannaBlockHeaderState,
+    producer_names: &HashSet<Name>,
+    now_slot: BlockSlot,
+    timing: &TimingSpec,
+) -> ProducerScheduleWindow {
+    if producer_names.is_empty() || timing.blocks_per_round == 0 {
+        return ProducerScheduleWindow {
+            in_own_round: false,
+            remaining_round_slots: 0,
+            slots_until_own_round: None,
+            seconds_until_own_round: None,
+        };
+    }
+
+    let bpr = timing.blocks_per_round;
+    // `producer_for_block_at` enforces Savanna's strict-increasing-slot rule (`slot > head.timestamp`).
+    // When `now_slot == head.timestamp` (a block was just produced in the current 200ms slot),
+    // the next slot that can actually be produced on top of `header_state` is `head.timestamp + 1`.
+    let min_next_slot = header_state.header().timestamp.as_u32().saturating_add(1);
+    let eval_slot = BlockSlot::new(now_slot.as_u32().max(min_next_slot));
+    let offset_in_round = eval_slot.as_u32() % bpr;
+    if let Ok(cur_prod) = scheduled_producer_at(header_state, eval_slot, timing)
+        && producer_names.contains(&cur_prod)
+    {
+        return ProducerScheduleWindow {
+            in_own_round: true,
+            remaining_round_slots: bpr.saturating_sub(offset_in_round),
+            slots_until_own_round: Some(0),
+            seconds_until_own_round: Some(0.0),
+        };
+    }
+
+    let num_proposers = header_state
+        .active_proposer_policy()
+        .proposer_schedule
+        .producers
+        .len();
+    if num_proposers == 0 {
+        return ProducerScheduleWindow {
+            in_own_round: false,
+            remaining_round_slots: 0,
+            slots_until_own_round: None,
+            seconds_until_own_round: None,
+        };
+    }
+
+    let first_next_round = eval_slot.as_u32().saturating_add(bpr - offset_in_round);
+    for round_idx in 0..num_proposers {
+        let probe_raw = first_next_round.saturating_add((round_idx as u32).saturating_mul(bpr));
+        let probe = BlockSlot::new(probe_raw);
+        if let Ok(prod) = scheduled_producer_at(header_state, probe, timing)
+            && producer_names.contains(&prod)
+        {
+            let slots = probe_raw.saturating_sub(eval_slot.as_u32());
+            let secs = (f64::from(slots) * (timing.block_interval_ms as f64)) / 1_000.0;
+            return ProducerScheduleWindow {
+                in_own_round: false,
+                remaining_round_slots: 0,
+                slots_until_own_round: Some(slots),
+                seconds_until_own_round: Some(secs),
+            };
+        }
+    }
+
+    ProducerScheduleWindow {
+        in_own_round: false,
+        remaining_round_slots: 0,
+        slots_until_own_round: None,
+        seconds_until_own_round: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::str::FromStr;
 
     use antelope_crypto::PrivateKey;
     use antelope_finality::{
@@ -2232,5 +2406,53 @@ mod tests {
             tree.matching_verified_qc_proof(&hs102.block_id(), &tampered_sig_qc)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn producer_drain_window_and_safety_threshold_math() {
+        let timing = TimingSpec {
+            block_interval_ms: 200,
+            blocks_per_round: 30,
+            epoch_ms: 946_684_800_000,
+        };
+        let (root_hs, _root_valid, _fin_sks, _sk_a, _sk_b) = build_genesis_state();
+        // `build_genesis_state()` starts at slot 100 and schedules 2 producers (`proda` at even rounds, `prodb` at odd rounds).
+        let local: HashSet<Name> = [Name::from_str("proda").unwrap()].into_iter().collect();
+
+        // At `now_slot == head.timestamp` (100), `eval_slot` advances to 101 (`prodb`'s round 90..=119 -> 19 slots to 120).
+        let w_at_head = compute_producer_window(&root_hs, &local, BlockSlot(100), &timing);
+        assert!(!w_at_head.in_own_round);
+        assert_eq!(w_at_head.slots_until_own_round, Some(19));
+
+        // Slot 120..=149 is `proda`'s active round (120 / 30 % 2 == 0).
+        let w_start = compute_producer_window(&root_hs, &local, BlockSlot(120), &timing);
+        assert!(w_start.in_own_round);
+        assert_eq!(w_start.remaining_round_slots, 30);
+        assert_eq!(w_start.slots_until_own_round, Some(0));
+        assert!(!is_safe_to_drain_now(false, &w_start, 10, &timing));
+        // Paused producer is always safe to drain immediately.
+        assert!(is_safe_to_drain_now(true, &w_start, 10, &timing));
+
+        // Final slot of `proda`'s round (149): 1 slot remaining.
+        let w_last = compute_producer_window(&root_hs, &local, BlockSlot(149), &timing);
+        assert!(w_last.in_own_round);
+        assert_eq!(w_last.remaining_round_slots, 1);
+        assert!(!is_safe_to_drain_now(false, &w_last, 10, &timing));
+
+        // Slot 150 starts `prodb`'s round: 30 slots (6.0s) until `proda`'s next round at slot 180.
+        let w_quiet = compute_producer_window(&root_hs, &local, BlockSlot(150), &timing);
+        assert!(!w_quiet.in_own_round);
+        assert_eq!(w_quiet.remaining_round_slots, 0);
+        assert_eq!(w_quiet.slots_until_own_round, Some(30));
+        assert_eq!(w_quiet.seconds_until_own_round, Some(6.0));
+        assert!(is_safe_to_drain_now(false, &w_quiet, 5, &timing));
+        assert!(!is_safe_to_drain_now(false, &w_quiet, 10, &timing));
+
+        // Non-scheduled producer (or empty local set) is always safe immediately.
+        let empty: HashSet<Name> = HashSet::new();
+        let w_none = compute_producer_window(&root_hs, &empty, BlockSlot(60), &timing);
+        assert!(!w_none.in_own_round);
+        assert_eq!(w_none.slots_until_own_round, None);
+        assert!(is_safe_to_drain_now(false, &w_none, 10, &timing));
     }
 }

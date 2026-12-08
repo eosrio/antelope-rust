@@ -71,10 +71,13 @@ use crate::p2p_server::{
     encode_raw_variant_frame, encode_vote_payload, frame_payload,
 };
 use crate::producer::{
-    BranchInsertOutcome, FinalizerVoterPool, ForkVoteOutcome, PendingTrxPool, ProducerNodeConfig,
-    ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate, QcProofMatchKind, SavannaForkTree,
-    current_unix_sec, current_unix_us, extract_qc_from_signed_block, finality_vote_to_wire,
-    is_last_block_of_round, next_production_slot, scheduled_producer_at, wire_vote_to_finality,
+    BranchInsertOutcome, DEFAULT_DRAIN_MIN_QUIET_SECONDS, FinalizerVoterPool, ForkVoteOutcome,
+    PendingTrxPool, ProducerDrainRequest, ProducerDrainState, ProducerDrainStatus,
+    ProducerNodeConfig, ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate, QcProofMatchKind,
+    SavannaForkTree, compute_producer_window, current_unix_sec, current_unix_us,
+    extract_qc_from_signed_block, finality_vote_to_wire, is_last_block_of_round,
+    is_safe_to_drain_now, next_production_slot, scheduled_producer_at, unix_us_to_slot,
+    wire_vote_to_finality,
 };
 use crate::replay::ReplayBackendKind;
 use crate::shadow::export_snapshot_v8_atomic;
@@ -633,6 +636,21 @@ enum WriterCommand {
         digests: Vec<Checksum256>,
         reply: std_mpsc::SyncSender<Result<(), ChainError>>,
     },
+    ProducerPauseFinalizerSync {
+        reply: std_mpsc::SyncSender<()>,
+    },
+    ProducerResumeFinalizerSync {
+        reply: std_mpsc::SyncSender<()>,
+    },
+    ProducerDrainSync {
+        req: ProducerDrainRequest,
+        now_slot: Option<BlockSlot>,
+        reply: std_mpsc::SyncSender<ProducerDrainStatus>,
+    },
+    ProducerDrainStatusSync {
+        now_slot: Option<BlockSlot>,
+        reply: std_mpsc::SyncSender<ProducerDrainStatus>,
+    },
     HeadState {
         reply: oneshot::Sender<HeadState>,
     },
@@ -1165,6 +1183,49 @@ impl ChainApiService for RuntimeChainApiService {
         })?
         .map_err(|e| ApiError::BadRequest(e.to_string()))
     }
+
+    fn producer_pause_finalizer(&self) -> Result<(), ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerPauseFinalizerSync { reply })
+    }
+
+    fn producer_resume_finalizer(&self) -> Result<(), ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerResumeFinalizerSync { reply })
+    }
+
+    fn producer_drain(&self, req: &ProducerDrainRequest) -> Result<ProducerDrainStatus, ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerDrainSync {
+            req: req.clone(),
+            now_slot: None,
+            reply,
+        })
+    }
+
+    fn producer_drain_status(&self) -> Result<ProducerDrainStatus, ApiError> {
+        if !self.allow_producer_api {
+            return Err(ApiError::Forbidden(
+                "producer API is disabled (pass --enable-producer-api explicitly)".into(),
+            ));
+        }
+        self.call_sync(|reply| WriterCommand::ProducerDrainStatusSync {
+            now_slot: None,
+            reply,
+        })
+    }
 }
 
 /// Zero-contention MVCC [`DeepStateSource`] backed directly by the shared `Arc<dyn FinalizedBackend>`
@@ -1473,6 +1534,7 @@ pub struct NodeRuntimeHandle {
     boot_mode: BootMode,
     outbound_connected_peers: Arc<AtomicUsize>,
     shutdown_tx: watch::Sender<bool>,
+    drain_exit_rx: watch::Receiver<bool>,
     background_tasks: Vec<JoinHandle<()>>,
     writer_thread: Option<ThreadJoinHandle<()>>,
 }
@@ -1502,6 +1564,71 @@ impl NodeRuntimeHandle {
             .and_then(|g| g.as_ref().map(P2pServerHandle::peer_count))
             .unwrap_or(0);
         outbound.saturating_add(inbound)
+    }
+
+    /// Resolves once a graceful producer drain reaches a safe quiet window and signals clean exit.
+    pub async fn wait_for_drain_exit(&self) {
+        let mut rx = self.drain_exit_rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
+
+    /// Pauses local Savanna BLS finalizer vote emission without pausing block production.
+    pub async fn producer_pause_finalizer(&self) -> Result<()> {
+        let (reply, rx) = std_mpsc::sync_channel(1);
+        self.writer
+            .send_cmd_async(WriterCommand::ProducerPauseFinalizerSync { reply })
+            .await?;
+        rx.recv()
+            .map_err(|_| anyhow!("chain writer dropped ProducerPauseFinalizerSync reply"))
+    }
+
+    /// Resumes local Savanna BLS finalizer vote emission.
+    pub async fn producer_resume_finalizer(&self) -> Result<()> {
+        let (reply, rx) = std_mpsc::sync_channel(1);
+        self.writer
+            .send_cmd_async(WriterCommand::ProducerResumeFinalizerSync { reply })
+            .await?;
+        rx.recv()
+            .map_err(|_| anyhow!("chain writer dropped ProducerResumeFinalizerSync reply"))
+    }
+
+    /// Requests (or cancels) a graceful producer drain exit (optionally at an explicit `now_slot`
+    /// for deterministic tests).
+    pub async fn producer_drain_at(
+        &self,
+        req: ProducerDrainRequest,
+        now_slot: Option<BlockSlot>,
+    ) -> Result<ProducerDrainStatus> {
+        let (reply, rx) = std_mpsc::sync_channel(1);
+        self.writer
+            .send_cmd_async(WriterCommand::ProducerDrainSync {
+                req,
+                now_slot,
+                reply,
+            })
+            .await?;
+        rx.recv()
+            .map_err(|_| anyhow!("chain writer dropped ProducerDrainSync reply"))
+    }
+
+    /// Queries the current schedule quiet window and graceful-drain status.
+    pub async fn producer_drain_status_at(
+        &self,
+        now_slot: Option<BlockSlot>,
+    ) -> Result<ProducerDrainStatus> {
+        let (reply, rx) = std_mpsc::sync_channel(1);
+        self.writer
+            .send_cmd_async(WriterCommand::ProducerDrainStatusSync { now_slot, reply })
+            .await?;
+        rx.recv()
+            .map_err(|_| anyhow!("chain writer dropped ProducerDrainStatusSync reply"))
     }
     /// Bound local address of the inbound binary P2P server, if enabled.
     #[must_use]
@@ -2178,6 +2305,8 @@ impl NodeRuntime {
 
         let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<WriterStartupState>>();
+        let (drain_trigger_tx, mut drain_trigger_rx) = watch::channel::<Option<Duration>>(None);
+        let (drain_exit_tx, drain_exit_rx) = watch::channel(false);
         let p2p_slot: Arc<RwLock<Option<P2pServerHandle>>> = Arc::new(RwLock::new(None));
         let gossip = GossipHub::new(Arc::clone(&p2p_slot), config.max_frame_bytes);
         let fast_path_counters = Arc::new(FastPathCounters::default());
@@ -2213,6 +2342,7 @@ impl NodeRuntime {
                     wormdb_sender,
                     writer_latest_commitment,
                     writer_commitment_blocks,
+                    drain_trigger_tx,
                     cmd_rx,
                     ready_tx,
                 );
@@ -2235,6 +2365,40 @@ impl NodeRuntime {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut background_tasks: Vec<JoinHandle<()>> = Vec::new();
+
+        // Graceful drain grace-timer task: sleeps briefly after the writer signals
+        // safe quiet-window exit so HTTP replies and final round P2P broadcasts flush first.
+        {
+            let mut drain_shutdown = shutdown_rx.clone();
+            let drain_exit_tx_task = drain_exit_tx;
+            let drain_task = tokio::spawn(async move {
+                loop {
+                    let pending_grace = *drain_trigger_rx.borrow();
+                    if let Some(grace) = pending_grace {
+                        tokio::select! {
+                            _ = drain_shutdown.changed() => break,
+                            _ = tokio::time::sleep(grace) => {
+                                let _ = drain_exit_tx_task.send(true);
+                                break;
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        changed = drain_shutdown.changed() => {
+                            if changed.is_err() || *drain_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        changed = drain_trigger_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            background_tasks.push(drain_task);
+        }
 
         // 1. Bind pure-Rust RFC 6455 SHiP v1 WebSocket server if requested.
         let (ship_handle, ship_local_addr) = if let Some(listen_addr) = config.ship_listen {
@@ -2608,6 +2772,7 @@ impl NodeRuntime {
             boot_mode: startup.boot_mode,
             outbound_connected_peers,
             shutdown_tx,
+            drain_exit_rx,
             background_tasks,
             writer_thread: Some(writer_thread),
         })
@@ -2631,6 +2796,7 @@ fn run_writer_thread(
     wormdb_sender: Option<WormDbPushSender>,
     latest_commitment: Arc<RwLock<Option<(u32, Checksum256)>>>,
     commitment_blocks_committed: Arc<AtomicU64>,
+    drain_trigger_tx: watch::Sender<Option<Duration>>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
 ) {
@@ -2650,6 +2816,7 @@ fn run_writer_thread(
             wormdb_sender,
             latest_commitment,
             commitment_blocks_committed,
+            drain_trigger_tx,
             *state,
             cmd_rx,
             ready_tx,
@@ -2669,6 +2836,7 @@ fn run_writer_thread(
             wormdb_sender,
             latest_commitment,
             commitment_blocks_committed,
+            drain_trigger_tx,
             *state,
             cmd_rx,
             ready_tx,
@@ -2688,6 +2856,7 @@ fn run_writer_thread(
             wormdb_sender,
             latest_commitment,
             commitment_blocks_committed,
+            drain_trigger_tx,
             *state,
             cmd_rx,
             ready_tx,
@@ -2706,6 +2875,10 @@ struct WriterContext<B: FinalizedBackend> {
     producer_names: HashSet<Name>,
     runtime_options: ProducerRuntimeOptions,
     paused: bool,
+    finalizer_paused: bool,
+    drain_state: ProducerDrainState,
+    drain_min_quiet_seconds: u32,
+    drain_trigger_tx: watch::Sender<Option<Duration>>,
     scheduled_features: Vec<Checksum256>,
     timing: TimingSpec,
     provider: Arc<RuntimeBlockProvider>,
@@ -2745,6 +2918,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     wormdb_sender: Option<WormDbPushSender>,
     latest_commitment: Arc<RwLock<Option<(u32, Checksum256)>>>,
     commitment_blocks_committed: Arc<AtomicU64>,
+    drain_trigger_tx: watch::Sender<Option<Duration>>,
     mut state: ChainState<B>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
@@ -2924,6 +3098,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             producer_names,
             runtime_options: producer_cfg.runtime_options,
             paused: producer_cfg.start_paused,
+            finalizer_paused: false,
+            drain_state: ProducerDrainState::Idle,
+            drain_min_quiet_seconds: DEFAULT_DRAIN_MIN_QUIET_SECONDS,
+            drain_trigger_tx,
             scheduled_features: Vec::new(),
             timing,
             provider: Arc::clone(&provider),
@@ -3098,6 +3276,36 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     ctx.scheduled_features = digests;
                 }
                 let _ = reply.send(res);
+            }
+            WriterCommand::ProducerPauseFinalizerSync { reply } => {
+                ctx.finalizer_paused = true;
+                ctx.telemetry.record_event(
+                    "info",
+                    "finalizer",
+                    "Local Savanna BLS finalizer voting paused via producer API".to_owned(),
+                );
+                let _ = reply.send(());
+            }
+            WriterCommand::ProducerResumeFinalizerSync { reply } => {
+                ctx.finalizer_paused = false;
+                ctx.telemetry.record_event(
+                    "info",
+                    "finalizer",
+                    "Local Savanna BLS finalizer voting resumed via producer API".to_owned(),
+                );
+                let _ = reply.send(());
+            }
+            WriterCommand::ProducerDrainSync {
+                req,
+                now_slot,
+                reply,
+            } => {
+                let status = handle_producer_drain_in_writer(&mut ctx, &req, now_slot);
+                let _ = reply.send(status);
+            }
+            WriterCommand::ProducerDrainStatusSync { now_slot, reply } => {
+                let status = build_producer_drain_status(&ctx, now_slot);
+                let _ = reply.send(status);
             }
             WriterCommand::IngestVote { vote, reply } => {
                 let fin_vote = wire_vote_to_finality(&vote);
@@ -3495,7 +3703,7 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
                 .timing
                 .slot_to_timestamp_us(header_state.timestamp())
                 .is_ok_and(|slot_us| current_unix_us().saturating_sub(slot_us) > 15_000_000);
-        if ctx.replaying_startup_fork_db || block_too_old_to_vote {
+        if ctx.replaying_startup_fork_db || block_too_old_to_vote || ctx.finalizer_paused {
             if let (Some(qc), Some(target_hs)) = (received_qc, qc_target_hs.as_ref())
                 && qc.is_strong()
             {
@@ -4038,6 +4246,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     explicit_slot: Option<BlockSlot>,
 ) -> Result<Option<(ProducedBlockOutcome, Vec<WireVoteMessage>)>> {
     if ctx.paused || ctx.producer_names.is_empty() {
+        maybe_finish_armed_drain_on_idle(ctx, explicit_slot);
         return Ok(None);
     }
 
@@ -4051,18 +4260,21 @@ fn produce_block_in_writer<B: FinalizedBackend>(
                 &ctx.timing,
                 &ctx.runtime_options,
             ) else {
+                maybe_finish_armed_drain_on_idle(ctx, None);
                 return Ok(None);
             };
             slot
         }
     };
     if target_slot <= head.slot {
+        maybe_finish_armed_drain_on_idle(ctx, explicit_slot);
         return Ok(None);
     }
 
     let scheduled = scheduled_producer_at(ctx.ctrl.header_state(), target_slot, &ctx.timing)
         .context("failed resolving scheduled producer for target slot")?;
     if !ctx.producer_names.contains(&scheduled) {
+        maybe_finish_armed_drain_on_idle(ctx, explicit_slot);
         return Ok(None);
     }
 
@@ -4174,7 +4386,169 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         true,
     )?;
 
+    if ctx.drain_state == ProducerDrainState::Armed
+        && is_last_block_of_round(target_slot, &ctx.timing)
+    {
+        trigger_drain_exit(
+            ctx,
+            Duration::from_millis(250),
+            format!(
+                "Graceful drain: completed final block #{} of round (slot {}); flushing and exiting",
+                produced.detailed.outcome.block_num,
+                target_slot.as_u32()
+            ),
+        );
+    }
+
     Ok(Some((produced, emitted_votes)))
+}
+
+fn build_producer_drain_status<B: FinalizedBackend>(
+    ctx: &WriterContext<B>,
+    explicit_now_slot: Option<BlockSlot>,
+) -> ProducerDrainStatus {
+    let now_slot =
+        explicit_now_slot.unwrap_or_else(|| unix_us_to_slot(current_unix_us(), &ctx.timing));
+    let window = compute_producer_window(
+        ctx.ctrl.header_state(),
+        &ctx.producer_names,
+        now_slot,
+        &ctx.timing,
+    );
+    let head = ctx.ctrl.head();
+    ProducerDrainStatus {
+        state: ctx.drain_state,
+        producer_paused: ctx.paused,
+        finalizer_paused: ctx.finalizer_paused,
+        in_own_round: window.in_own_round,
+        remaining_round_slots: window.remaining_round_slots,
+        slots_until_own_round: window.slots_until_own_round,
+        seconds_until_own_round: window.seconds_until_own_round,
+        min_quiet_seconds: ctx.drain_min_quiet_seconds,
+        head_block_num: head.block_num,
+        lib_block_num: head.last_irreversible_block_num,
+    }
+}
+
+fn trigger_drain_exit<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    grace: Duration,
+    reason: String,
+) {
+    if ctx.drain_state == ProducerDrainState::Exiting {
+        return;
+    }
+    ctx.paused = true;
+    ctx.finalizer_paused = true;
+    ctx.drain_state = ProducerDrainState::Exiting;
+    eprintln!("DRAIN  {reason}");
+    ctx.telemetry.record_event("info", "producer", reason);
+    let _ = ctx.drain_trigger_tx.send(Some(grace));
+}
+
+fn handle_producer_drain_in_writer<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    req: &ProducerDrainRequest,
+    explicit_now_slot: Option<BlockSlot>,
+) -> ProducerDrainStatus {
+    if req.cancel {
+        if ctx.drain_state == ProducerDrainState::Armed {
+            ctx.drain_state = ProducerDrainState::Idle;
+            ctx.telemetry.record_event(
+                "info",
+                "producer",
+                "Graceful producer drain canceled before shutdown".to_owned(),
+            );
+        }
+        return build_producer_drain_status(ctx, explicit_now_slot);
+    }
+
+    if ctx.drain_state == ProducerDrainState::Exiting {
+        return build_producer_drain_status(ctx, explicit_now_slot);
+    }
+
+    let min_quiet_seconds = req
+        .min_quiet_seconds
+        .unwrap_or(DEFAULT_DRAIN_MIN_QUIET_SECONDS);
+    ctx.drain_min_quiet_seconds = min_quiet_seconds;
+
+    let now_slot =
+        explicit_now_slot.unwrap_or_else(|| unix_us_to_slot(current_unix_us(), &ctx.timing));
+    let window = compute_producer_window(
+        ctx.ctrl.header_state(),
+        &ctx.producer_names,
+        now_slot,
+        &ctx.timing,
+    );
+
+    if is_safe_to_drain_now(ctx.paused, &window, min_quiet_seconds, &ctx.timing) {
+        let reason = if ctx.paused {
+            "producer paused".to_string()
+        } else if let Some(secs) = window.seconds_until_own_round {
+            format!("{secs:.1}s until next own round")
+        } else {
+            "not in active producer schedule".to_string()
+        };
+        trigger_drain_exit(
+            ctx,
+            Duration::from_millis(150),
+            format!("Graceful drain: safe quiet window ({reason}); exiting cleanly"),
+        );
+    } else {
+        ctx.drain_state = ProducerDrainState::Armed;
+        let msg = if window.in_own_round {
+            format!(
+                "Graceful drain armed: finishing active round ({} slot(s) remaining) before exit",
+                window.remaining_round_slots
+            )
+        } else {
+            format!(
+                "Graceful drain armed: own round starts in {:.1}s (< {}s quiet threshold); waiting for round end",
+                window.seconds_until_own_round.unwrap_or(0.0),
+                min_quiet_seconds
+            )
+        };
+        eprintln!("DRAIN  {msg}");
+        ctx.telemetry.record_event("info", "producer", msg);
+    }
+
+    build_producer_drain_status(ctx, explicit_now_slot)
+}
+
+fn maybe_finish_armed_drain_on_idle<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    explicit_now_slot: Option<BlockSlot>,
+) {
+    if ctx.drain_state != ProducerDrainState::Armed {
+        return;
+    }
+    let now_slot =
+        explicit_now_slot.unwrap_or_else(|| unix_us_to_slot(current_unix_us(), &ctx.timing));
+    let window = compute_producer_window(
+        ctx.ctrl.header_state(),
+        &ctx.producer_names,
+        now_slot,
+        &ctx.timing,
+    );
+    if is_safe_to_drain_now(
+        ctx.paused,
+        &window,
+        ctx.drain_min_quiet_seconds,
+        &ctx.timing,
+    ) {
+        let reason = if ctx.paused {
+            "producer paused".to_string()
+        } else if let Some(secs) = window.seconds_until_own_round {
+            format!("{secs:.1}s until next own round")
+        } else {
+            "not in active producer schedule".to_string()
+        };
+        trigger_drain_exit(
+            ctx,
+            Duration::from_millis(200),
+            format!("Graceful drain: entered safe quiet window ({reason}); exiting cleanly"),
+        );
+    }
 }
 
 struct ConnectedPeerGuard(Arc<AtomicUsize>);

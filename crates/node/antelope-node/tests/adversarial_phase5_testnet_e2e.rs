@@ -50,7 +50,8 @@ use antelope_node::http_api::format_wire_signature;
 use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig, NodeRuntimeHandle};
 use antelope_node::p2p::{DEFAULT_MAX_FRAME_BYTES, NetMessage, P2pClient, P2pError};
 use antelope_node::producer::{
-    ForkVoteOutcome, ProducerNodeConfig, ProducerRuntimeOptions, extract_qc_from_signed_block,
+    ForkVoteOutcome, ProducerDrainRequest, ProducerDrainState, ProducerDrainStatus,
+    ProducerNodeConfig, ProducerRuntimeOptions, extract_qc_from_signed_block,
     finality_vote_to_wire, wire_vote_to_finality,
 };
 use antelope_node::replay::ReplayBackendKind;
@@ -2279,5 +2280,295 @@ async fn producer_admin_http_api_opt_in_gating_and_controls() {
 
         node_enabled.shutdown();
         node_enabled.wait_stopped().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn producer_graceful_drain_after_round_and_finalizer_pause_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let spec = make_spec(0x66, 12);
+    let prod_sk = PrivateKey::from_k1_bytes(deterministic_scalar(0x71)).unwrap();
+    let fin1 = deterministic_bls("drain-e2e-fin-1");
+    let fin2 = deterministic_bls("drain-e2e-fin-2");
+    let fin3 = deterministic_bls("drain-e2e-fin-3");
+
+    // Single scheduled producer `proda` with 12-block rounds (`blocks_per_round = 12`).
+    let genesis = create_savanna_snapshot(
+        tmp.path(),
+        spec.clone(),
+        BlockSlot::new(1000),
+        vec![ProducerAuthority {
+            producer_name: n("proda"),
+            authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                threshold: 1,
+                keys: vec![KeyWeight {
+                    key: prod_sk.public_key(),
+                    weight: 1,
+                }],
+            }),
+        }],
+        FinalizerPolicy {
+            generation: 1,
+            threshold: 2,
+            finalizers: vec![
+                FinalizerAuthority {
+                    description: "fin1".into(),
+                    weight: 1,
+                    public_key: fin1.public_key(),
+                },
+                FinalizerAuthority {
+                    description: "fin2".into(),
+                    weight: 1,
+                    public_key: fin2.public_key(),
+                },
+                FinalizerAuthority {
+                    description: "fin3".into(),
+                    weight: 1,
+                    public_key: fin3.public_key(),
+                },
+            ],
+        },
+        vec![
+            (EOSIO_ACCOUNT, prod_sk.public_key(), true),
+            (n("proda"), prod_sk.public_key(), false),
+        ],
+    );
+    let client = Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // 1. Gated off when `enable_producer_api = false` -> 403 Forbidden.
+    {
+        let node = NodeRuntime::start_with_producer(
+            base_node_config(
+                &spec,
+                &genesis.snapshot_path,
+                tmp.path().join("drain_disabled"),
+                None,
+                vec![],
+                Some(loopback_ephemeral()),
+                None,
+            ),
+            ProducerNodeConfig {
+                producer_names: vec![n("proda")],
+                signature_providers: vec![format_ecdsa_provider(&prod_sk)],
+                allow_non_durable_safety_store: cfg!(not(unix)),
+                enable_producer_api: false,
+                enable_production_loop: false,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await
+        .expect("start node with producer api disabled");
+        let base = format!("http://{}", node.http_local_addr().unwrap());
+
+        for ep in [
+            "/v1/producer/pause_finalizer",
+            "/v1/producer/resume_finalizer",
+            "/v1/producer/drain",
+            "/v1/producer/drain_status",
+        ] {
+            let resp = client
+                .post(format!("{base}{ep}"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 403, "{ep} MUST return 403 when disabled");
+        }
+        node.shutdown();
+        node.wait_stopped().await.unwrap();
+    }
+
+    // 2. Armed drain waits through active round until final slot (`is_last_block_of_round`),
+    //    supports cancel before exit, then triggers `wait_for_drain_exit()` cleanly.
+    {
+        let node = NodeRuntime::start_with_producer(
+            base_node_config(
+                &spec,
+                &genesis.snapshot_path,
+                tmp.path().join("drain_round_end"),
+                None,
+                vec![],
+                Some(loopback_ephemeral()),
+                None,
+            ),
+            ProducerNodeConfig {
+                producer_names: vec![n("proda")],
+                signature_providers: vec![
+                    format_ecdsa_provider(&prod_sk),
+                    format_bls_provider(&fin1),
+                ],
+                allow_non_durable_safety_store: cfg!(not(unix)),
+                enable_producer_api: true,
+                enable_production_loop: false,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await
+        .expect("start producer node with drain API enabled");
+        let base = format!("http://{}", node.http_local_addr().unwrap());
+
+        // Pause & resume Savanna BLS finalizer voting over HTTP.
+        let pf_resp = client
+            .post(format!("{base}/v1/producer/pause_finalizer"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pf_resp.status(), 201);
+        let st1: ProducerDrainStatus = client
+            .get(format!("{base}/v1/producer/drain_status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(st1.finalizer_paused);
+        assert!(!st1.producer_paused);
+        assert_eq!(st1.state, ProducerDrainState::Idle);
+
+        let rf_resp = client
+            .post(format!("{base}/v1/producer/resume_finalizer"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rf_resp.status(), 201);
+        let st2: ProducerDrainStatus = client
+            .get(format!("{base}/v1/producer/drain_status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!st2.finalizer_paused);
+
+        // Arm drain while inside `proda`'s own round (slot 1001, blocks_per_round=12 -> last slot is 1007).
+        let armed = node
+            .producer_drain_at(
+                ProducerDrainRequest {
+                    min_quiet_seconds: Some(10),
+                    cancel: false,
+                },
+                Some(BlockSlot::new(1001)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(armed.state, ProducerDrainState::Armed);
+        assert!(armed.in_own_round);
+        assert_eq!(armed.remaining_round_slots, 7);
+        assert!(!armed.producer_paused);
+
+        // Cancel armed drain -> returns cleanly to Idle.
+        let canceled = node
+            .producer_drain_at(
+                ProducerDrainRequest {
+                    min_quiet_seconds: None,
+                    cancel: true,
+                },
+                Some(BlockSlot::new(1001)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(canceled.state, ProducerDrainState::Idle);
+
+        // Re-arm drain, produce non-final slot 1006 -> stays Armed; produce final round slot 1007 -> Exiting!
+        let rearmed = node
+            .producer_drain_at(
+                ProducerDrainRequest {
+                    min_quiet_seconds: Some(10),
+                    cancel: false,
+                },
+                Some(BlockSlot::new(1006)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rearmed.state, ProducerDrainState::Armed);
+
+        let b101 = node
+            .produce_block_for_slot(Some(BlockSlot::new(1006)))
+            .await
+            .unwrap()
+            .expect("slot 1006 must produce while armed");
+        assert_eq!(b101.detailed.outcome.block_num, 101);
+        let mid_st = node
+            .producer_drain_status_at(Some(BlockSlot::new(1006)))
+            .await
+            .unwrap();
+        assert_eq!(mid_st.state, ProducerDrainState::Armed);
+
+        // Slot 1007 has `(1007 + 1) % 12 == 0` -> final block of round!
+        let b102 = node
+            .produce_block_for_slot(Some(BlockSlot::new(1007)))
+            .await
+            .unwrap()
+            .expect("final round slot 1007 must produce before draining");
+        assert_eq!(b102.detailed.outcome.block_num, 102);
+
+        let end_st = node
+            .producer_drain_status_at(Some(BlockSlot::new(1008)))
+            .await
+            .unwrap();
+        assert_eq!(end_st.state, ProducerDrainState::Exiting);
+        assert!(end_st.producer_paused);
+        assert!(end_st.finalizer_paused);
+
+        // `wait_for_drain_exit()` MUST resolve right after the 250ms P2P broadcast grace period.
+        tokio::time::timeout(Duration::from_secs(2), node.wait_for_drain_exit())
+            .await
+            .expect("wait_for_drain_exit must fire after final block of round");
+
+        node.shutdown();
+        node.wait_stopped().await.unwrap();
+    }
+
+    // 3. Immediate HTTP `POST /v1/producer/drain` when node is paused -> 200 OK & immediate exit.
+    {
+        let node = NodeRuntime::start_with_producer(
+            base_node_config(
+                &spec,
+                &genesis.snapshot_path,
+                tmp.path().join("drain_immediate"),
+                None,
+                vec![],
+                Some(loopback_ephemeral()),
+                None,
+            ),
+            ProducerNodeConfig {
+                producer_names: vec![n("proda")],
+                signature_providers: vec![format_ecdsa_provider(&prod_sk)],
+                allow_non_durable_safety_store: cfg!(not(unix)),
+                enable_producer_api: true,
+                start_paused: true,
+                enable_production_loop: false,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await
+        .expect("start paused producer node");
+        let base = format!("http://{}", node.http_local_addr().unwrap());
+
+        let resp = client
+            .post(format!("{base}/v1/producer/drain"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let st: ProducerDrainStatus = resp.json().await.unwrap();
+        assert_eq!(st.state, ProducerDrainState::Exiting);
+        assert!(st.producer_paused);
+        assert!(st.finalizer_paused);
+
+        tokio::time::timeout(Duration::from_secs(2), node.wait_for_drain_exit())
+            .await
+            .expect("immediate quiet/paused drain must resolve wait_for_drain_exit");
+
+        node.shutdown();
+        node.wait_stopped().await.unwrap();
     }
 }
