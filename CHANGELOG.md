@@ -3,6 +3,27 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-beta.5] - 2026-12-08
+
+Beta release of **`antelope-rust`**, shipping the Track P7 In-Browser WebAssembly Savanna & Post-Quantum Light Client (WASM engine, TypeScript SDK, node light-proof RPCs, and interactive GitHub Pages browser verifier), backwards-compatible SHiP v1 per-record Zlib compression with crash-safe physical compaction and explicit unlimited retention UX, and Track P6 Modern Execution Profile `(0, 1)` cross-chain signature verification intrinsics.
+
+### Highlights
+
+- **Track P7 — In-Browser WebAssembly Light Client (`antelope-light-wasm` & `@eosrio/antelope-light-client`):**
+  - Compiles `antelope-primitives`, `antelope-crypto` (pure-Rust `k256` fallback on `wasm32` verified bit-for-bit against `libsecp256k1` with `getrandom` `wasm_js`), and `antelope-finality` cleanly to `wasm32-unknown-unknown` with zero `unsafe`, exposing `SavannaLightClient`, `PqSavannaLightClient`, standalone BLS12-381 & PQ QC verifiers, and Spring v8 snapshot prefix extraction (explicitly rejecting v7) in a ~355 KiB gzipped WASM module (`[profile.wasm-release]`).
+  - Adds two-step `SavannaActionProof` verification (`verify_savanna_action_proof`) cryptographically binding action receipts through the `action_mroot` Merkle branch and Savanna finality leaf digest into a BLS12-381 finalized block.
+  - Wires lock-minimal, fork-switch-safe `LightProofCache` (`512`-block sliding window) and light-proof HTTP endpoints (`/v1/chain/get_block_header`, `/v1/chain/get_light_bootstrap`, `/v1/chain/get_action_proof`) into `antelope-node` with mock-free loopback HTTP-to-light-client E2E tests.
+  - Ships the zero-dependency TypeScript/ESM SDK (`packages/antelope-light-client`), an interactive dual-mode browser verifier (`tools/light-client-demo` deployed on GitHub Pages with real 16-block `telos-testnet` Savanna v8 verification, 6 live tamper-rejection tests, `SavannaActionProof`, and `ML-DSA-87`/`LMS` PQ verification), full Light Client documentation (`docs/light-client.md`), and a dedicated `wasm32-light-client` CI gate.
+- **SHiP v1 Per-Record Zlib Compression, Physical Compaction & Retention UX (`[ship]`):**
+  - Adds backwards-compatible per-record Zlib compression (`FLAG_COMPRESSED_ZLIB`, pure-Rust `flate2`) to `ShipDiskStore` with bounded decompression, Adler-32 integrity checks, and trailing-byte rejection while seamlessly reading uncompressed v1 records.
+  - Adds crash-safe atomic physical log compaction (`*.compact.tmp`) whenever finite `[ship].retain_blocks` prunes aged blocks, reclaiming real disk space safely across restarts.
+  - Improves `[ship].retain_blocks` / `--ship-retain-blocks` ergonomics to accept `"unlimited"`, `"all"`, `-1`, or omission when `[ship].dir` is configured while keeping `0` backwards-compatible as unlimited.
+- **Track P6 — Modern Execution Profile `(0, 1)` Cross-Chain Verification Intrinsics:**
+  - Adds pure-Rust BIP-340 Schnorr (`verify_schnorr_bip340` via `k256`, verified against official Taproot vectors) and RFC 6979 low-S NIST P-256 ECDSA (`verify_p256_ecdsa`) verification in `antelope-crypto`.
+  - Exposes `ed25519_verify`, `schnorr_bip340_verify`, and `p256_verify` in `antelope-wasm-frontend` and `antelope-host` strictly behind `FEAT_MODERN_CRYPTO_V1` / `ActivationGate::ModernCryptoV1`, keeping legacy Spring `(0, 0)` consensus and its 197 intrinsics completely untouched.
+- **CI & Test Hardening:**
+  - Replaces documentation CIDR examples with RFC 5737 test ranges in `config.rs` and hardens loopback ephemeral port reservation in `ha_mesh` tests.
+
 ## [0.1.0-beta.4] - 2026-12-08
 
 Mainnet Hardening Sprint beta release of **`antelope-rust`**, adding crash-safe persistent on-disk SHiP v1 history storage, P2P priority queuing & duplicate-peer deduplication, NAT-friendly `[ha_mesh]` fallback dialing, and Spring-exact paginated `get_accounts_by_authorizers` RPC parity.
