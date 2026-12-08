@@ -18,6 +18,7 @@ use hyperion_snapshot::types::{
 use hyperion_snapshot::{BinReader, BinWriter};
 
 use crate::backend::{DurabilityMode, FinalizedBackend, MemBackend, RedbBackend, StorageWriteOp};
+use crate::iterators::FastBuildHasher;
 use crate::keys::{
     Float64Key, Float128Key, Key256, SINGLETON_KEY, StackKey, decode_primary_row_key,
     encode_block_summary_key, encode_code_key, encode_gen_tx_sender_key,
@@ -280,12 +281,13 @@ struct DirtyEntry {
 pub struct ChainState<B: FinalizedBackend> {
     pub(crate) backend: B,
     pub(crate) live_overlay: [BTreeMap<StackKey, OverlayEntry>; NUM_STORAGE_SLOTS],
+    live_overlay_tombstones: [usize; NUM_STORAGE_SLOTS],
     live_overlay_bytes: usize,
     peak_live_overlay_bytes: usize,
     undo_frames: Vec<UndoFrameMark>,
     undo_journal: Vec<UndoEntry>,
     dirty_entries: Vec<DirtyEntry>,
-    dirty_index: [HashMap<StackKey, usize>; NUM_STORAGE_SLOTS],
+    dirty_index: [HashMap<StackKey, usize, FastBuildHasher>; NUM_STORAGE_SLOTS],
     dirty_slot_mask: u64,
     dirty_op_seq: u64,
     next_undo_id: u64,
@@ -293,6 +295,7 @@ pub struct ChainState<B: FinalizedBackend> {
     pub(crate) committed_lib: u32,
     lib_sync_interval: u32,
     lib_commits_since_sync: u32,
+    async_periodic_sync: bool,
     capture_last_write_set: bool,
     last_write_set: Option<BlockWriteSet>,
 }
@@ -306,6 +309,7 @@ fn overlay_kv_bytes(key: &[u8], entry: &OverlayEntry) -> usize {
 
 fn overlay_insert_tracked(
     live_overlay: &mut [BTreeMap<StackKey, OverlayEntry>; NUM_STORAGE_SLOTS],
+    live_overlay_tombstones: &mut [usize; NUM_STORAGE_SLOTS],
     live_overlay_bytes: &mut usize,
     peak_live_overlay_bytes: &mut usize,
     slot: StorageSlot,
@@ -314,14 +318,25 @@ fn overlay_insert_tracked(
 ) -> Option<OverlayEntry> {
     let key_slice = key.as_slice();
     let added = overlay_kv_bytes(key_slice, &entry);
-    let map = &mut live_overlay[slot as usize];
+    let new_is_tomb = entry.value.is_none();
+    let slot_idx = slot as usize;
+    let map = &mut live_overlay[slot_idx];
     let prev = if let Some(existing) = map.get_mut(key_slice) {
+        let old_is_tomb = existing.value.is_none();
+        if new_is_tomb && !old_is_tomb {
+            live_overlay_tombstones[slot_idx] = live_overlay_tombstones[slot_idx].saturating_add(1);
+        } else if !new_is_tomb && old_is_tomb {
+            live_overlay_tombstones[slot_idx] = live_overlay_tombstones[slot_idx].saturating_sub(1);
+        }
         let removed = overlay_kv_bytes(key_slice, existing);
         *live_overlay_bytes = live_overlay_bytes
             .saturating_sub(removed)
             .saturating_add(added);
         Some(std::mem::replace(existing, entry))
     } else {
+        if new_is_tomb {
+            live_overlay_tombstones[slot_idx] = live_overlay_tombstones[slot_idx].saturating_add(1);
+        }
         *live_overlay_bytes = live_overlay_bytes.saturating_add(added);
         map.insert(key, entry);
         None
@@ -334,12 +349,17 @@ fn overlay_insert_tracked(
 
 fn overlay_remove_tracked(
     live_overlay: &mut [BTreeMap<StackKey, OverlayEntry>; NUM_STORAGE_SLOTS],
+    live_overlay_tombstones: &mut [usize; NUM_STORAGE_SLOTS],
     live_overlay_bytes: &mut usize,
     slot: StorageSlot,
     key: &[u8],
 ) -> Option<OverlayEntry> {
-    let prev = live_overlay[slot as usize].remove(key);
+    let slot_idx = slot as usize;
+    let prev = live_overlay[slot_idx].remove(key);
     if let Some(ref old) = prev {
+        if old.value.is_none() {
+            live_overlay_tombstones[slot_idx] = live_overlay_tombstones[slot_idx].saturating_sub(1);
+        }
         *live_overlay_bytes = live_overlay_bytes.saturating_sub(overlay_kv_bytes(key, old));
     }
     prev
@@ -407,12 +427,13 @@ impl<B: FinalizedBackend> ChainState<B> {
         Self {
             backend,
             live_overlay: std::array::from_fn(|_| BTreeMap::new()),
+            live_overlay_tombstones: [0usize; NUM_STORAGE_SLOTS],
             live_overlay_bytes: 0,
             peak_live_overlay_bytes: 0,
             undo_frames: Vec::with_capacity(8),
             undo_journal: Vec::with_capacity(INITIAL_UNDO_JOURNAL_CAP),
             dirty_entries: Vec::with_capacity(INITIAL_DIRTY_ENTRIES_CAP),
-            dirty_index: std::array::from_fn(|_| HashMap::new()),
+            dirty_index: std::array::from_fn(|_| HashMap::with_hasher(FastBuildHasher)),
             dirty_slot_mask: 0,
             dirty_op_seq: 0,
             next_undo_id: 1,
@@ -420,6 +441,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             committed_lib: 0,
             lib_sync_interval: 1,
             lib_commits_since_sync: 0,
+            async_periodic_sync: false,
             capture_last_write_set: false,
             last_write_set: None,
         }
@@ -440,6 +462,14 @@ impl<B: FinalizedBackend> ChainState<B> {
     #[must_use]
     pub const fn lib_sync_interval(&self) -> u32 {
         self.lib_sync_interval
+    }
+
+    /// Enables or disables off-thread asynchronous periodic `fsync` barriers via
+    /// [`FinalizedBackend::sync_async`] during `commit_irreversible` (preserving atomic CoW
+    /// MDBX commits on the writer thread and synchronous [`Self::sync_backend`] on shutdown and
+    /// snapshot export).
+    pub fn set_async_periodic_sync(&mut self, enabled: bool) {
+        self.async_periodic_sync = enabled;
     }
 
     /// Forces an immediate durable filesystem sync on the underlying finalized backend.
@@ -629,8 +659,10 @@ impl<B: FinalizedBackend> ChainState<B> {
             )));
         }
         self.start_session(UndoLevel::Block);
+        let read_scope = self.backend.begin_read_scope()?;
         Ok(BlockSession {
             state: self,
+            _read_scope: read_scope,
             finished: false,
         })
     }
@@ -680,6 +712,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                 Some(prev) => {
                     overlay_insert_tracked(
                         &mut self.live_overlay,
+                        &mut self.live_overlay_tombstones,
                         &mut self.live_overlay_bytes,
                         &mut self.peak_live_overlay_bytes,
                         rec.slot,
@@ -690,6 +723,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                 None => {
                     overlay_remove_tracked(
                         &mut self.live_overlay,
+                        &mut self.live_overlay_tombstones,
                         &mut self.live_overlay_bytes,
                         rec.slot,
                         rec.key.as_slice(),
@@ -776,7 +810,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         block_id: Checksum256,
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<BlockWriteSet, StateError> {
-        self.commit_block_inner(block_num, block_id, sink, false)
+        self.commit_block_inner(block_num, block_id, sink, false, true)
     }
 
     fn commit_block_inner(
@@ -785,6 +819,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         block_id: Checksum256,
         sink: Option<&mut dyn DeltaSink>,
         from_open_block_session: bool,
+        emit_write_set: bool,
     ) -> Result<BlockWriteSet, StateError> {
         if from_open_block_session {
             if self.undo_frames.len() != 1 {
@@ -800,6 +835,8 @@ impl<B: FinalizedBackend> ChainState<B> {
             )));
         }
 
+        let build_mutations = emit_write_set || sink.is_some() || self.capture_last_write_set;
+
         // Order unique dirty entries deterministically by `(slot, key)` without mutating
         // `dirty_entries`, `dirty_index`, `undo_frames`, or `live_overlay` before push succeeds.
         let dirty_len = self.dirty_entries.len();
@@ -812,11 +849,15 @@ impl<B: FinalizedBackend> ChainState<B> {
 
         let mut forward_ops = Vec::with_capacity(dirty_len);
         let mut reverse_ops = Vec::with_capacity(dirty_len);
-        let mut mutations = Vec::with_capacity(dirty_len);
+        let mut mutations = if build_mutations {
+            Vec::with_capacity(dirty_len)
+        } else {
+            Vec::new()
+        };
         let mut committed_indices = Vec::with_capacity(dirty_len);
 
         for idx in order {
-            let entry = &self.dirty_entries[idx];
+            let entry = &mut self.dirty_entries[idx];
             let slot = entry.slot;
             let cur_opt = self.live_overlay[slot as usize].get(entry.key.as_slice());
             if cur_opt == entry.prev_at_start.as_ref() {
@@ -835,7 +876,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                         key: key_vec.clone(),
                         value: val.clone(),
                     });
-                    if let Some(table) = slot.as_chainbase_table() {
+                    if build_mutations && let Some(table) = slot.as_chainbase_table() {
                         mutations.push(TableMutation::Upsert {
                             table,
                             key: key_vec.clone(),
@@ -848,7 +889,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                         slot,
                         key: key_vec.clone(),
                     });
-                    if let Some(table) = slot.as_chainbase_table() {
+                    if build_mutations && let Some(table) = slot.as_chainbase_table() {
                         mutations.push(TableMutation::Delete {
                             table,
                             key: key_vec.clone(),
@@ -857,10 +898,18 @@ impl<B: FinalizedBackend> ChainState<B> {
                 }
             }
 
+            // When called from `BlockSession` (`from_open_block_session == true`), any failure of
+            // `push_block_with_overlay_bytes` rolls back via `undo_journal` on `BlockSession::drop`,
+            // so moving `prev_at_start` avoids cloning every overwritten `OverlayEntry`.
+            let prev_entry = if from_open_block_session {
+                entry.prev_at_start.take()
+            } else {
+                entry.prev_at_start.clone()
+            };
             reverse_ops.push(BlockReverseOp {
                 slot,
                 key: key_vec,
-                prev_entry: entry.prev_at_start.clone(),
+                prev_entry,
             });
         }
 
@@ -882,6 +931,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                         Some(prev) => {
                             overlay_insert_tracked(
                                 &mut self.live_overlay,
+                                &mut self.live_overlay_tombstones,
                                 &mut self.live_overlay_bytes,
                                 &mut self.peak_live_overlay_bytes,
                                 slot,
@@ -892,6 +942,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                         None => {
                             overlay_remove_tracked(
                                 &mut self.live_overlay,
+                                &mut self.live_overlay_tombstones,
                                 &mut self.live_overlay_bytes,
                                 slot,
                                 key.as_slice(),
@@ -956,6 +1007,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                 None => {
                     overlay_remove_tracked(
                         &mut self.live_overlay,
+                        &mut self.live_overlay_tombstones,
                         &mut self.live_overlay_bytes,
                         rec.slot,
                         &rec.key,
@@ -970,6 +1022,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     {
                         overlay_remove_tracked(
                             &mut self.live_overlay,
+                            &mut self.live_overlay_tombstones,
                             &mut self.live_overlay_bytes,
                             rec.slot,
                             &rec.key,
@@ -977,6 +1030,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                     } else {
                         overlay_insert_tracked(
                             &mut self.live_overlay,
+                            &mut self.live_overlay_tombstones,
                             &mut self.live_overlay_bytes,
                             &mut self.peak_live_overlay_bytes,
                             rec.slot,
@@ -1030,117 +1084,246 @@ impl<B: FinalizedBackend> ChainState<B> {
         hook: Option<&mut dyn StateCommitmentHook>,
         allow_periodic_sync: bool,
     ) -> Result<Vec<Option<Checksum256>>, StateError> {
-        let (blocks, spilled_count, hot_count) =
-            self.reversible.peek_finalized_up_to(lib_block_num)?;
-        if blocks.is_empty() {
+        let backend = &self.backend;
+        let lib_sync_interval = self.lib_sync_interval;
+        let lib_commits_since_sync = &mut self.lib_commits_since_sync;
+        let async_periodic_sync = self.async_periodic_sync;
+        let live_overlay = &mut self.live_overlay;
+        let live_overlay_tombstones = &mut self.live_overlay_tombstones;
+        let live_overlay_bytes = &mut self.live_overlay_bytes;
+        let committed_lib_ref = &self.committed_lib;
+
+        let (spilled_count, hot_count, (commitments, max_finalized_bn, slot_op_counts, empty)) =
+            self.reversible
+                .with_finalized_up_to(lib_block_num, |blocks, spilled_count| {
+                    if blocks.is_empty() {
+                        return Ok((
+                            Vec::new(),
+                            *committed_lib_ref,
+                            [0usize; NUM_STORAGE_SLOTS],
+                            true,
+                        ));
+                    }
+
+                    // Step 1: Run optional commitment hook across all newly finalized blocks STRICTLY BEFORE
+                    // touching the durable backend, so a hook failure never pollutes persistent storage.
+                    let mut commitments = Vec::with_capacity(blocks.len());
+                    if let Some(h) = hook {
+                        for blk in blocks {
+                            let mutations = blk
+                                .forward_ops
+                                .iter()
+                                .filter_map(|op| match op {
+                                    StorageWriteOp::Put { slot, key, value } => slot
+                                        .as_chainbase_table()
+                                        .map(|table| TableMutation::Upsert {
+                                            table,
+                                            key: key.clone(),
+                                            value: value.clone(),
+                                        }),
+                                    StorageWriteOp::Delete { slot, key } => slot
+                                        .as_chainbase_table()
+                                        .map(|table| TableMutation::Delete {
+                                            table,
+                                            key: key.clone(),
+                                        }),
+                                })
+                                .collect();
+                            let ws = BlockWriteSet {
+                                block_num: blk.block_num,
+                                block_id: blk.block_id,
+                                mutations,
+                            };
+                            commitments.push(h.on_irreversible_write_set(&ws)?);
+                        }
+                    }
+
+                    // Step 2: Atomic finalized backend commit. Bucket ops by `StorageSlot` (each
+                    // block's `forward_ops` is already sorted by `(slot, key)` so Rust's driftsort
+                    // merges runs in near-O(N)), deduplicate keeping the final write per key in
+                    // ascending block order, and deliver strictly sorted per-slot slices to MDBX.
+                    let total_raw_ops: usize = blocks.iter().map(|b| b.forward_ops.len()).sum();
+                    let mut slot_op_counts = [0usize; NUM_STORAGE_SLOTS];
+                    let combined_refs: Vec<&StorageWriteOp> = if total_raw_ops == 0 {
+                        Vec::new()
+                    } else {
+                        let mut per_slot: [Vec<(&[u8], usize, &StorageWriteOp)>;
+                            NUM_STORAGE_SLOTS] = std::array::from_fn(|_| Vec::new());
+                        let mut seq = 0usize;
+                        for blk in blocks {
+                            for op in &blk.forward_ops {
+                                let (slot, key) = match op {
+                                    StorageWriteOp::Put { slot, key, .. }
+                                    | StorageWriteOp::Delete { slot, key } => {
+                                        (*slot, key.as_slice())
+                                    }
+                                };
+                                per_slot[slot as usize].push((key, seq, op));
+                                seq += 1;
+                            }
+                        }
+                        let mut deduped = Vec::with_capacity(total_raw_ops);
+                        for (slot_idx, bucket) in per_slot.iter_mut().enumerate() {
+                            if bucket.is_empty() {
+                                continue;
+                            }
+                            if blocks.len() > 1 {
+                                bucket.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+                            }
+                            let start_len = deduped.len();
+                            for idx in 0..bucket.len() {
+                                let is_last_for_key =
+                                    idx + 1 == bucket.len() || bucket[idx].0 != bucket[idx + 1].0;
+                                if is_last_for_key {
+                                    deduped.push(bucket[idx].2);
+                                }
+                            }
+                            slot_op_counts[slot_idx] = deduped.len() - start_len;
+                        }
+                        deduped
+                    };
+
+                    let finalized_blocks = u32::try_from(blocks.len()).unwrap_or(u32::MAX);
+                    let next_since_sync = lib_commits_since_sync.saturating_add(finalized_blocks);
+                    let force_durable = if lib_sync_interval <= 1 {
+                        true
+                    } else {
+                        allow_periodic_sync && next_since_sync >= lib_sync_interval
+                    };
+                    let use_async_barrier = force_durable && async_periodic_sync;
+                    let durability_override =
+                        (force_durable && !use_async_barrier).then_some(DurabilityMode::Durable);
+                    if combined_refs.is_empty() {
+                        if force_durable && *lib_commits_since_sync > 0 {
+                            if use_async_barrier {
+                                backend.sync_async()?;
+                            } else {
+                                backend.sync()?;
+                            }
+                        }
+                    } else {
+                        backend.apply_batch_refs(&combined_refs, durability_override)?;
+                        if use_async_barrier {
+                            backend.sync_async()?;
+                        }
+                    }
+                    if force_durable {
+                        *lib_commits_since_sync = 0;
+                    } else {
+                        *lib_commits_since_sync = next_since_sync;
+                    }
+
+                    let max_finalized_bn = blocks
+                        .iter()
+                        .map(|b| b.block_num)
+                        .max()
+                        .unwrap_or(*committed_lib_ref);
+
+                    // Fast path when `spilled_count == 0`: subsequent `pop_hot_finalized` is
+                    // infallible, so compact `live_overlay` immediately while we still hold the
+                    // per-slot slices (linear `retain` for dense flushes, targeted lookup for
+                    // sparse single-block flushes).
+                    if spilled_count == 0 {
+                        let mut offset = 0usize;
+                        for (slot_idx, &count) in slot_op_counts.iter().enumerate() {
+                            let slice = &combined_refs[offset..offset + count];
+                            offset += count;
+                            if count == 0 {
+                                continue;
+                            }
+                            let map = &mut live_overlay[slot_idx];
+                            if map.is_empty() {
+                                continue;
+                            }
+                            if count.saturating_mul(4) >= map.len() {
+                                let tombstones = &mut live_overlay_tombstones[slot_idx];
+                                map.retain(|k, entry| {
+                                    if entry
+                                        .modified_at_block
+                                        .is_some_and(|bn| bn <= max_finalized_bn)
+                                    {
+                                        if entry.value.is_none() {
+                                            *tombstones = tombstones.saturating_sub(1);
+                                        }
+                                        *live_overlay_bytes = live_overlay_bytes
+                                            .saturating_sub(overlay_kv_bytes(k.as_slice(), entry));
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                            } else {
+                                for op in slice {
+                                    let (slot, key) = match *op {
+                                        StorageWriteOp::Put { slot, key, .. }
+                                        | StorageWriteOp::Delete { slot, key } => {
+                                            (*slot, key.as_slice())
+                                        }
+                                    };
+                                    if let Some(old) = live_overlay[slot_idx].get(key)
+                                        && old
+                                            .modified_at_block
+                                            .is_some_and(|bn| bn <= max_finalized_bn)
+                                    {
+                                        overlay_remove_tracked(
+                                            live_overlay,
+                                            live_overlay_tombstones,
+                                            live_overlay_bytes,
+                                            slot,
+                                            key,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Ok((commitments, max_finalized_bn, slot_op_counts, false))
+                })?;
+
+        if empty {
             if lib_block_num > self.committed_lib {
                 self.committed_lib = lib_block_num;
             }
             return Ok(Vec::new());
         }
 
-        // Step 1: Run optional commitment hook across all newly finalized blocks STRICTLY BEFORE
-        // touching the durable backend, so a hook failure never pollutes persistent storage.
-        let mut commitments = Vec::with_capacity(blocks.len());
-        if let Some(h) = hook {
-            for blk in &blocks {
-                let mutations =
-                    blk.forward_ops
-                        .iter()
-                        .filter_map(|op| match op {
-                            StorageWriteOp::Put { slot, key, value } => slot
-                                .as_chainbase_table()
-                                .map(|table| TableMutation::Upsert {
-                                    table,
-                                    key: key.clone(),
-                                    value: value.clone(),
-                                }),
-                            StorageWriteOp::Delete { slot, key } => {
-                                slot.as_chainbase_table()
-                                    .map(|table| TableMutation::Delete {
-                                        table,
-                                        key: key.clone(),
-                                    })
-                            }
-                        })
-                        .collect();
-                let ws = BlockWriteSet {
-                    block_num: blk.block_num,
-                    block_id: blk.block_id,
-                    mutations,
-                };
-                commitments.push(h.on_irreversible_write_set(&ws)?);
-            }
-        }
-
-        // Step 2: Atomic finalized backend commit. Deduplicate repeated `(slot, key)` mutations
-        // across multi-block batches (keeping the final write per key in ascending block order)
-        // so singletons (`BlockState`, `DynamicGlobalProperty`, `ResourceLimitsState`, `ckpt:v1`)
-        // are written once per batch. Force an explicit `DurabilityMode::Durable` barrier every
-        // `lib_sync_interval` finalized blocks (default 1 = every LIB commit) unless the caller
-        // deferred periodic sync during an active local block production round.
-        let combined_ops: Vec<StorageWriteOp> = if blocks.len() == 1 {
-            blocks[0].forward_ops.clone()
-        } else {
-            let mut latest: BTreeMap<(StorageSlot, &[u8]), &StorageWriteOp> = BTreeMap::new();
-            for blk in &blocks {
-                for op in &blk.forward_ops {
-                    let (slot, key) = match op {
-                        StorageWriteOp::Put { slot, key, .. }
-                        | StorageWriteOp::Delete { slot, key } => (*slot, key.as_slice()),
-                    };
-                    latest.insert((slot, key), op);
-                }
-            }
-            latest.into_values().cloned().collect()
-        };
-        let finalized_blocks = u32::try_from(blocks.len()).unwrap_or(u32::MAX);
-        let next_since_sync = self.lib_commits_since_sync.saturating_add(finalized_blocks);
-        let force_durable = if self.lib_sync_interval <= 1 {
-            true
-        } else {
-            allow_periodic_sync && next_since_sync >= self.lib_sync_interval
-        };
-        let durability_override = force_durable.then_some(DurabilityMode::Durable);
-        if combined_ops.is_empty() {
-            if force_durable && self.lib_commits_since_sync > 0 {
-                self.backend.sync()?;
-            }
-        } else {
-            self.backend
-                .apply_batch(&combined_ops, durability_override)?;
-        }
-        if force_durable {
-            self.lib_commits_since_sync = 0;
-        } else {
-            self.lib_commits_since_sync = next_since_sync;
-        }
-
         // Step 3: Prune reversible/WAL metadata (resets WAL before popping metadata), then
-        // compact `live_overlay` and advance `committed_lib`.
-        self.reversible
-            .commit_finalized_counts(spilled_count, hot_count)?;
-        for blk in &blocks {
-            for op in &blk.forward_ops {
-                let (slot, key) = match op {
-                    StorageWriteOp::Put { slot, key, .. }
-                    | StorageWriteOp::Delete { slot, key } => (*slot, key),
-                };
-                if self.live_overlay[slot as usize]
-                    .get(key.as_slice())
-                    .is_some_and(|entry| entry.modified_at_block == Some(blk.block_num))
-                {
-                    overlay_remove_tracked(
-                        &mut self.live_overlay,
-                        &mut self.live_overlay_bytes,
-                        slot,
-                        key.as_slice(),
-                    );
+        // compact `live_overlay` if WAL spillover path deferred compaction until after WAL reset.
+        if spilled_count == 0 {
+            self.reversible.pop_hot_finalized(hot_count);
+        } else {
+            self.reversible
+                .commit_finalized_counts(spilled_count, hot_count)?;
+            for (slot_idx, &count) in slot_op_counts.iter().enumerate() {
+                if count == 0 {
+                    continue;
                 }
+                let map = &mut self.live_overlay[slot_idx];
+                if map.is_empty() {
+                    continue;
+                }
+                let tombstones = &mut self.live_overlay_tombstones[slot_idx];
+                let overlay_bytes = &mut self.live_overlay_bytes;
+                map.retain(|k, entry| {
+                    if entry
+                        .modified_at_block
+                        .is_some_and(|bn| bn <= max_finalized_bn)
+                    {
+                        if entry.value.is_none() {
+                            *tombstones = tombstones.saturating_sub(1);
+                        }
+                        *overlay_bytes =
+                            overlay_bytes.saturating_sub(overlay_kv_bytes(k.as_slice(), entry));
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
-            if blk.block_num > self.committed_lib {
-                self.committed_lib = blk.block_num;
-            }
+        }
+        if max_finalized_bn > self.committed_lib {
+            self.committed_lib = max_finalized_bn;
         }
         if lib_block_num > self.committed_lib {
             self.committed_lib = lib_block_num;
@@ -1165,7 +1348,7 @@ impl<B: FinalizedBackend> ChainState<B> {
     }
 
     /// Returns `true` iff a live entry exists for `(slot, key)` across `(live_overlay ∪ backend)`
-    /// without cloning value bytes when satisfied from `live_overlay`.
+    /// without allocating or cloning value bytes.
     #[inline]
     pub fn slot_exists(&self, slot: StorageSlot, key: &[u8]) -> Result<bool, StateError> {
         let ov_map = &self.live_overlay[slot as usize];
@@ -1174,11 +1357,12 @@ impl<B: FinalizedBackend> ChainState<B> {
         {
             return Ok(entry.value.is_some());
         }
-        Ok(self.backend.get(slot, key)?.is_some())
+        self.backend.get_with_bytes(slot, key, &mut |_| {})
     }
 
     /// Reads `(slot, key)` and passes the raw value bytes directly to `f` without cloning
-    /// when satisfied from `live_overlay`.
+    /// or allocating an intermediate `Vec<u8>` (borrowing directly from `live_overlay` or
+    /// the `MdbxBackend` mmap page).
     #[inline]
     pub fn with_slot_bytes<R>(
         &self,
@@ -1195,8 +1379,19 @@ impl<B: FinalizedBackend> ChainState<B> {
                 None => Ok(None),
             };
         }
-        match self.backend.get(slot, key)? {
-            Some(bytes) => Ok(Some(f(&bytes)?)),
+        let mut f_opt = Some(f);
+        let mut out: Option<Result<R, StateError>> = None;
+        let found = self.backend.get_with_bytes(slot, key, &mut |bytes| {
+            if let Some(cb) = f_opt.take() {
+                out = Some(cb(bytes));
+            }
+        })?;
+        if !found {
+            return Ok(None);
+        }
+        match out {
+            Some(Ok(val)) => Ok(Some(val)),
+            Some(Err(err)) => Err(err),
             None => Ok(None),
         }
     }
@@ -1311,6 +1506,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         };
         let prev = overlay_insert_tracked(
             &mut self.live_overlay,
+            &mut self.live_overlay_tombstones,
             &mut self.live_overlay_bytes,
             &mut self.peak_live_overlay_bytes,
             slot,
@@ -1340,6 +1536,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         let stack_key = StackKey::from_slice(key);
         let prev = overlay_insert_tracked(
             &mut self.live_overlay,
+            &mut self.live_overlay_tombstones,
             &mut self.live_overlay_bytes,
             &mut self.peak_live_overlay_bytes,
             slot,
@@ -1611,7 +1808,7 @@ impl<B: FinalizedBackend> ChainState<B> {
     }
 
     /// First live `(key, value)` with `key >= target` across `(live_overlay ∪ backend)`,
-    /// borrowing slices directly into `f` without cloning overlay keys or values.
+    /// borrowing slices directly into `f` with ZERO heap allocations on `MdbxBackend`.
     #[inline]
     pub fn with_lower_bound_slot<R>(
         &self,
@@ -1619,15 +1816,57 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: &[u8],
         f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
     ) -> Result<Option<R>, StateError> {
-        match self.find_lower_bound_slot(slot, target)? {
-            Some(SlotBoundMatch::Overlay(k, v)) => Ok(Some(f(k, v)?)),
-            Some(SlotBoundMatch::Backend(k, v)) => Ok(Some(f(&k, &v)?)),
+        let ov_map = &self.live_overlay[slot as usize];
+        let has_tombstones = self.live_overlay_tombstones[slot as usize] > 0;
+        let mut f_opt = Some(f);
+        if ov_map.is_empty() {
+            let mut out: Option<Result<R, StateError>> = None;
+            let _ = self
+                .backend
+                .lower_bound_with_bytes(slot, target, &mut |bk, bv| {
+                    if let Some(cb) = f_opt.take() {
+                        out = Some(cb(bk, bv));
+                    }
+                })?;
+            return out.transpose();
+        }
+        let ov_live = ov_map
+            .range::<[u8], _>((Bound::Included(target), Bound::Unbounded))
+            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
+
+        if let Some((ok, ov)) = ov_live
+            && ok == target
+        {
+            return Ok(Some((f_opt.take().expect("once"))(ok, ov)?));
+        }
+
+        let mut out: Option<Result<R, StateError>> = None;
+        self.backend
+            .lower_bound_while(slot, target, &mut |bk, bv| {
+                if let Some((ok, _)) = ov_live
+                    && ok <= bk
+                {
+                    return std::ops::ControlFlow::Break(());
+                }
+                if has_tombstones && ov_map.get(bk).is_some_and(|e| e.value.is_none()) {
+                    return std::ops::ControlFlow::Continue(());
+                }
+                if let Some(cb) = f_opt.take() {
+                    out = Some(cb(bk, bv));
+                }
+                std::ops::ControlFlow::Break(())
+            })?;
+        if let Some(res) = out {
+            return Ok(Some(res?));
+        }
+        match ov_live {
+            Some((ok, ov)) => Ok(Some((f_opt.take().expect("once"))(ok, ov)?)),
             None => Ok(None),
         }
     }
 
     /// First live `(key, value)` with `key > target` across `(live_overlay ∪ backend)`,
-    /// borrowing slices directly into `f` without cloning overlay keys or values.
+    /// borrowing slices directly into `f` with ZERO heap allocations on `MdbxBackend`.
     #[inline]
     pub fn with_upper_bound_slot<R>(
         &self,
@@ -1635,15 +1874,51 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: &[u8],
         f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
     ) -> Result<Option<R>, StateError> {
-        match self.find_upper_bound_slot(slot, target)? {
-            Some(SlotBoundMatch::Overlay(k, v)) => Ok(Some(f(k, v)?)),
-            Some(SlotBoundMatch::Backend(k, v)) => Ok(Some(f(&k, &v)?)),
+        let ov_map = &self.live_overlay[slot as usize];
+        let has_tombstones = self.live_overlay_tombstones[slot as usize] > 0;
+        let mut f_opt = Some(f);
+        if ov_map.is_empty() {
+            let mut out: Option<Result<R, StateError>> = None;
+            let _ = self
+                .backend
+                .upper_bound_with_bytes(slot, target, &mut |bk, bv| {
+                    if let Some(cb) = f_opt.take() {
+                        out = Some(cb(bk, bv));
+                    }
+                })?;
+            return out.transpose();
+        }
+        let ov_live = ov_map
+            .range::<[u8], _>((Bound::Excluded(target), Bound::Unbounded))
+            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
+
+        let mut out: Option<Result<R, StateError>> = None;
+        self.backend
+            .upper_bound_while(slot, target, &mut |bk, bv| {
+                if let Some((ok, _)) = ov_live
+                    && ok <= bk
+                {
+                    return std::ops::ControlFlow::Break(());
+                }
+                if has_tombstones && ov_map.get(bk).is_some_and(|e| e.value.is_none()) {
+                    return std::ops::ControlFlow::Continue(());
+                }
+                if let Some(cb) = f_opt.take() {
+                    out = Some(cb(bk, bv));
+                }
+                std::ops::ControlFlow::Break(())
+            })?;
+        if let Some(res) = out {
+            return Ok(Some(res?));
+        }
+        match ov_live {
+            Some((ok, ov)) => Ok(Some((f_opt.take().expect("once"))(ok, ov)?)),
             None => Ok(None),
         }
     }
 
     /// Largest live `(key, value)` with `key < target` across `(live_overlay ∪ backend)`,
-    /// borrowing slices directly into `f` without cloning overlay keys or values.
+    /// borrowing slices directly into `f` with ZERO heap allocations on `MdbxBackend`.
     #[inline]
     pub fn with_prev_before_slot<R>(
         &self,
@@ -1651,15 +1926,52 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: &[u8],
         f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
     ) -> Result<Option<R>, StateError> {
-        match self.find_prev_before_slot(slot, target)? {
-            Some(SlotBoundMatch::Overlay(k, v)) => Ok(Some(f(k, v)?)),
-            Some(SlotBoundMatch::Backend(k, v)) => Ok(Some(f(&k, &v)?)),
+        let ov_map = &self.live_overlay[slot as usize];
+        let has_tombstones = self.live_overlay_tombstones[slot as usize] > 0;
+        let mut f_opt = Some(f);
+        if ov_map.is_empty() {
+            let mut out: Option<Result<R, StateError>> = None;
+            let _ = self
+                .backend
+                .prev_before_with_bytes(slot, target, &mut |bk, bv| {
+                    if let Some(cb) = f_opt.take() {
+                        out = Some(cb(bk, bv));
+                    }
+                })?;
+            return out.transpose();
+        }
+        let ov_live = ov_map
+            .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(target)))
+            .rev()
+            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
+
+        let mut out: Option<Result<R, StateError>> = None;
+        self.backend
+            .prev_before_while(slot, target, &mut |bk, bv| {
+                if let Some((ok, _)) = ov_live
+                    && ok >= bk
+                {
+                    return std::ops::ControlFlow::Break(());
+                }
+                if has_tombstones && ov_map.get(bk).is_some_and(|e| e.value.is_none()) {
+                    return std::ops::ControlFlow::Continue(());
+                }
+                if let Some(cb) = f_opt.take() {
+                    out = Some(cb(bk, bv));
+                }
+                std::ops::ControlFlow::Break(())
+            })?;
+        if let Some(res) = out {
+            return Ok(Some(res?));
+        }
+        match ov_live {
+            Some((ok, ov)) => Ok(Some((f_opt.take().expect("once"))(ok, ov)?)),
             None => Ok(None),
         }
     }
 
     /// Largest live `(key, value)` with `key <= target` across `(live_overlay ∪ backend)`,
-    /// borrowing slices directly into `f` without cloning overlay keys or values.
+    /// borrowing slices directly into `f` with ZERO heap allocations on `MdbxBackend`.
     #[inline]
     pub fn with_prev_le_slot<R>(
         &self,
@@ -1667,9 +1979,51 @@ impl<B: FinalizedBackend> ChainState<B> {
         target: &[u8],
         f: impl FnOnce(&[u8], &[u8]) -> Result<R, StateError>,
     ) -> Result<Option<R>, StateError> {
-        match self.find_prev_le_slot(slot, target)? {
-            Some(SlotBoundMatch::Overlay(k, v)) => Ok(Some(f(k, v)?)),
-            Some(SlotBoundMatch::Backend(k, v)) => Ok(Some(f(&k, &v)?)),
+        let ov_map = &self.live_overlay[slot as usize];
+        let has_tombstones = self.live_overlay_tombstones[slot as usize] > 0;
+        let mut f_opt = Some(f);
+        if ov_map.is_empty() {
+            let mut out: Option<Result<R, StateError>> = None;
+            let _ = self
+                .backend
+                .prev_le_with_bytes(slot, target, &mut |bk, bv| {
+                    if let Some(cb) = f_opt.take() {
+                        out = Some(cb(bk, bv));
+                    }
+                })?;
+            return out.transpose();
+        }
+        let ov_live = ov_map
+            .range::<[u8], _>((Bound::Unbounded, Bound::Included(target)))
+            .rev()
+            .find_map(|(k, e)| e.value.as_deref().map(|v| (k.as_slice(), v)));
+
+        if let Some((ok, ov)) = ov_live
+            && ok == target
+        {
+            return Ok(Some((f_opt.take().expect("once"))(ok, ov)?));
+        }
+
+        let mut out: Option<Result<R, StateError>> = None;
+        self.backend.prev_le_while(slot, target, &mut |bk, bv| {
+            if let Some((ok, _)) = ov_live
+                && ok >= bk
+            {
+                return std::ops::ControlFlow::Break(());
+            }
+            if has_tombstones && ov_map.get(bk).is_some_and(|e| e.value.is_none()) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            if let Some(cb) = f_opt.take() {
+                out = Some(cb(bk, bv));
+            }
+            std::ops::ControlFlow::Break(())
+        })?;
+        if let Some(res) = out {
+            return Ok(Some(res?));
+        }
+        match ov_live {
+            Some((ok, ov)) => Ok(Some((f_opt.take().expect("once"))(ok, ov)?)),
             None => Ok(None),
         }
     }
@@ -1765,6 +2119,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         for map in &mut self.live_overlay {
             map.clear();
         }
+        self.live_overlay_tombstones = [0usize; NUM_STORAGE_SLOTS];
         self.live_overlay_bytes = 0;
         self.peak_live_overlay_bytes = 0;
         self.undo_frames.clear();
@@ -1816,50 +2171,119 @@ impl<B: FinalizedBackend> ChainState<B> {
     }
 
     /// Reads `account_metadata_object` by account `name`.
+    #[inline]
     pub fn get_account_metadata(
         &self,
         name: u64,
     ) -> Result<Option<AccountMetadataRow>, StateError> {
-        self.decode_slot(
+        self.with_slot_bytes(
             StorageSlot::AccountMetadata,
             &encode_u64_key(name),
-            AccountMetadataRow::decode,
+            decode_account_metadata_row,
         )
     }
 
     /// Upserts an `account_metadata_object`.
+    #[inline]
     pub fn put_account_metadata(&mut self, row: &AccountMetadataRow) -> Result<(), StateError> {
-        let mut w = BinWriter::new();
-        row.encode(&mut w);
-        self.put_slot_slice(
+        let encoded = encode_account_metadata_row(row);
+        self.put_slot_bytes(
             StorageSlot::AccountMetadata,
             &encode_u64_key(row.name),
-            w.into_bytes(),
+            &encoded,
         )
     }
 
     /// Increments `account_metadata_object::recv_sequence` and returns the new sequence number.
+    #[inline]
     pub fn next_recv_sequence(&mut self, account: u64) -> Result<u64, StateError> {
-        let mut meta = self
-            .get_account_metadata(account)?
+        let key = encode_u64_key(account);
+        let slot_idx = StorageSlot::AccountMetadata as usize;
+        if let Some(&entry_idx) = self.dirty_index[slot_idx].get(key.as_slice()) {
+            let entry = &self.dirty_entries[entry_idx];
+            let same_frame_live = entry.first_modify_seq.is_some()
+                && entry.remove_seq.is_none()
+                && self
+                    .undo_frames
+                    .last()
+                    .is_none_or(|top| entry.last_undo_id >= top.start_undo_id);
+            if same_frame_live
+                && let Some(ov) = self.live_overlay[slot_idx].get_mut(key.as_slice())
+                && let Some(ref mut raw) = ov.value
+                && raw.len() >= 86
+            {
+                let next =
+                    u64::from_le_bytes(raw[8..16].try_into().expect("8 bytes")).wrapping_add(1);
+                raw[8..16].copy_from_slice(&next.to_le_bytes());
+                ov.modified_at_block = None;
+                return Ok(next);
+            }
+        }
+        let mut buf = self
+            .with_slot_bytes(StorageSlot::AccountMetadata, &key, |raw| {
+                if raw.len() < 86 {
+                    return Err(StateError::InvalidOperation(
+                        "decode state row: unexpected EOF decoding account_metadata_object"
+                            .to_owned(),
+                    ));
+                }
+                let mut arr = [0u8; 86];
+                arr.copy_from_slice(&raw[..86]);
+                Ok(arr)
+            })?
             .ok_or(StateError::NotFound {
                 table: ChainbaseTable::AccountMetadata,
             })?;
-        meta.recv_sequence = meta.recv_sequence.wrapping_add(1);
-        self.put_account_metadata(&meta)?;
-        Ok(meta.recv_sequence)
+        let next = u64::from_le_bytes(buf[8..16].try_into().expect("8 bytes")).wrapping_add(1);
+        buf[8..16].copy_from_slice(&next.to_le_bytes());
+        self.put_slot_bytes(StorageSlot::AccountMetadata, &key, &buf)?;
+        Ok(next)
     }
 
     /// Increments `account_metadata_object::auth_sequence` and returns the new sequence number.
+    #[inline]
     pub fn next_auth_sequence(&mut self, account: u64) -> Result<u64, StateError> {
-        let mut meta = self
-            .get_account_metadata(account)?
+        let key = encode_u64_key(account);
+        let slot_idx = StorageSlot::AccountMetadata as usize;
+        if let Some(&entry_idx) = self.dirty_index[slot_idx].get(key.as_slice()) {
+            let entry = &self.dirty_entries[entry_idx];
+            let same_frame_live = entry.first_modify_seq.is_some()
+                && entry.remove_seq.is_none()
+                && self
+                    .undo_frames
+                    .last()
+                    .is_none_or(|top| entry.last_undo_id >= top.start_undo_id);
+            if same_frame_live
+                && let Some(ov) = self.live_overlay[slot_idx].get_mut(key.as_slice())
+                && let Some(ref mut raw) = ov.value
+                && raw.len() >= 86
+            {
+                let next =
+                    u64::from_le_bytes(raw[16..24].try_into().expect("8 bytes")).wrapping_add(1);
+                raw[16..24].copy_from_slice(&next.to_le_bytes());
+                ov.modified_at_block = None;
+                return Ok(next);
+            }
+        }
+        let mut buf = self
+            .with_slot_bytes(StorageSlot::AccountMetadata, &key, |raw| {
+                if raw.len() < 86 {
+                    return Err(StateError::InvalidOperation(
+                        "decode state row: unexpected EOF decoding account_metadata_object"
+                            .to_owned(),
+                    ));
+                }
+                let mut arr = [0u8; 86];
+                arr.copy_from_slice(&raw[..86]);
+                Ok(arr)
+            })?
             .ok_or(StateError::NotFound {
                 table: ChainbaseTable::AccountMetadata,
             })?;
-        meta.auth_sequence = meta.auth_sequence.wrapping_add(1);
-        self.put_account_metadata(&meta)?;
-        Ok(meta.auth_sequence)
+        let next = u64::from_le_bytes(buf[16..24].try_into().expect("8 bytes")).wrapping_add(1);
+        buf[16..24].copy_from_slice(&next.to_le_bytes());
+        self.put_slot_bytes(StorageSlot::AccountMetadata, &key, &buf)?;
+        Ok(next)
     }
 
     /// Reads `account_ram_correction_object` by account `name`.
@@ -1930,32 +2354,60 @@ impl<B: FinalizedBackend> ChainState<B> {
     }
 
     /// Reads the singleton `dynamic_global_property_object`.
+    #[inline]
     pub fn get_dynamic_global_property(
         &self,
     ) -> Result<Option<DynamicGlobalPropertyRow>, StateError> {
-        self.decode_slot(
-            StorageSlot::DynamicGlobalProperty,
-            &SINGLETON_KEY,
-            DynamicGlobalPropertyRow::decode,
-        )
+        self.with_slot_bytes(StorageSlot::DynamicGlobalProperty, &SINGLETON_KEY, |raw| {
+            if raw.len() < 8 {
+                return Err(StateError::InvalidOperation(
+                    "decode state row: unexpected EOF decoding dynamic_global_property_object"
+                        .to_owned(),
+                ));
+            }
+            Ok(DynamicGlobalPropertyRow {
+                global_action_sequence: u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes")),
+            })
+        })
     }
 
     /// Writes the singleton `dynamic_global_property_object`.
+    #[inline]
     pub fn put_dynamic_global_property(
         &mut self,
         row: &DynamicGlobalPropertyRow,
     ) -> Result<(), StateError> {
-        let mut w = BinWriter::new();
-        row.encode(&mut w);
-        self.put_slot_slice(
+        self.put_slot_bytes(
             StorageSlot::DynamicGlobalProperty,
             &SINGLETON_KEY,
-            w.into_bytes(),
+            &row.global_action_sequence.to_le_bytes(),
         )
     }
 
     /// Increments `dynamic_global_property_object::global_action_sequence` and returns the new value.
+    #[inline]
     pub fn next_global_action_sequence(&mut self) -> Result<u64, StateError> {
+        let slot_idx = StorageSlot::DynamicGlobalProperty as usize;
+        if let Some(&entry_idx) = self.dirty_index[slot_idx].get(SINGLETON_KEY.as_slice()) {
+            let entry = &self.dirty_entries[entry_idx];
+            let same_frame_live = entry.first_modify_seq.is_some()
+                && entry.remove_seq.is_none()
+                && self
+                    .undo_frames
+                    .last()
+                    .is_none_or(|top| entry.last_undo_id >= top.start_undo_id);
+            if same_frame_live
+                && let Some(ov) = self.live_overlay[slot_idx].get_mut(SINGLETON_KEY.as_slice())
+                && let Some(ref mut raw) = ov.value
+                && raw.len() >= 8
+            {
+                let next =
+                    u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes")).wrapping_add(1);
+                raw[0..8].copy_from_slice(&next.to_le_bytes());
+                ov.modified_at_block = None;
+                return Ok(next);
+            }
+        }
         let mut dgp = self.get_dynamic_global_property()?.unwrap_or_default();
         dgp.global_action_sequence = dgp.global_action_sequence.wrapping_add(1);
         self.put_dynamic_global_property(&dgp)?;
@@ -1963,26 +2415,35 @@ impl<B: FinalizedBackend> ChainState<B> {
     }
 
     /// Reads `block_summary_object` for `slot = block_num & 0xffff`.
+    #[inline]
     pub fn get_block_summary(&self, slot: u16) -> Result<Option<BlockSummaryRow>, StateError> {
-        self.decode_slot(
+        self.with_slot_bytes(
             StorageSlot::BlockSummary,
             &encode_block_summary_key(slot),
-            BlockSummaryRow::decode,
+            |raw| {
+                if raw.len() < 32 {
+                    return Err(StateError::InvalidOperation(
+                        "decode state row: unexpected EOF decoding block_summary_object".to_owned(),
+                    ));
+                }
+                let mut block_id = [0u8; 32];
+                block_id.copy_from_slice(&raw[0..32]);
+                Ok(BlockSummaryRow { block_id })
+            },
         )
     }
 
     /// Writes `block_summary_object` for `slot = block_num & 0xffff`.
+    #[inline]
     pub fn put_block_summary(
         &mut self,
         slot: u16,
         row: &BlockSummaryRow,
     ) -> Result<(), StateError> {
-        let mut w = BinWriter::new();
-        row.encode(&mut w);
-        self.put_slot_slice(
+        self.put_slot_bytes(
             StorageSlot::BlockSummary,
             &encode_block_summary_key(slot),
-            w.into_bytes(),
+            &row.block_id,
         )
     }
 
@@ -1996,8 +2457,37 @@ impl<B: FinalizedBackend> ChainState<B> {
     }
 
     /// Reads `transaction_object` (dedup table) by `trx_id`.
+    #[inline]
     pub fn get_transaction(&self, trx_id: &[u8; 32]) -> Result<Option<TransactionRow>, StateError> {
-        self.decode_slot(StorageSlot::Transaction, trx_id, TransactionRow::decode)
+        self.with_slot_bytes(StorageSlot::Transaction, trx_id, |raw| {
+            if raw.len() < 36 {
+                return Err(StateError::InvalidOperation(
+                    "decode state row: unexpected EOF decoding transaction_object".to_owned(),
+                ));
+            }
+            let expiration = u32::from_le_bytes(raw[0..4].try_into().expect("4 bytes"));
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&raw[4..36]);
+            Ok(TransactionRow {
+                expiration,
+                trx_id: id,
+            })
+        })
+    }
+
+    /// Inserts a brand-new `transaction_object` whose absence in `StorageSlot::Transaction`
+    /// was already verified by the caller (skips redundant lookup + zero-alloc stack encoding).
+    #[inline]
+    pub fn put_transaction_new(&mut self, row: &TransactionRow) -> Result<(), StateError> {
+        let mut encoded = [0u8; 36];
+        encoded[0..4].copy_from_slice(&row.expiration.to_le_bytes());
+        encoded[4..36].copy_from_slice(&row.trx_id);
+        self.put_slot_bytes(StorageSlot::Transaction, &row.trx_id, &encoded)?;
+        self.put_slot_bytes(
+            StorageSlot::TransactionByExpiration,
+            &encode_tx_expiration_key(row.expiration, &row.trx_id),
+            &[],
+        )
     }
 
     /// Inserts a `transaction_object` and maintains `TransactionByExpiration`.
@@ -2008,14 +2498,7 @@ impl<B: FinalizedBackend> ChainState<B> {
                 &encode_tx_expiration_key(old.expiration, &old.trx_id),
             )?;
         }
-        let mut w = BinWriter::new();
-        row.encode(&mut w);
-        self.put_slot_slice(StorageSlot::Transaction, &row.trx_id, w.into_bytes())?;
-        self.put_slot_slice(
-            StorageSlot::TransactionByExpiration,
-            &encode_tx_expiration_key(row.expiration, &row.trx_id),
-            Vec::new(),
-        )
+        self.put_transaction_new(row)
     }
 
     /// Removes a `transaction_object` by `trx_id` and cleans its expiration index.
@@ -2034,26 +2517,71 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// `now_us > (expiration as i64) * 1_000_000` (`controller.cpp:4738`), returning the
     /// number of pruned rows.
     pub fn clear_expired_transactions(&mut self, now_us: i64) -> Result<u32, StateError> {
-        let mut removed = 0u32;
-        let mut cursor = [0u8; 36];
-        while let Some((key, _)) =
-            self.lower_bound_slot(StorageSlot::TransactionByExpiration, &cursor)?
-        {
-            if key.len() != 36 {
+        // Collect all expired 36-byte `(expiration_be4 || trx_id32)` keys in a SINGLE pass across
+        // `live_overlay` and ONE open MDBX cursor (eliminating O(N^2) tombstone cursor reopens).
+        let ov_map = &self.live_overlay[StorageSlot::TransactionByExpiration as usize];
+        let mut expired: Vec<[u8; 36]> = Vec::new();
+        let mut from_overlay = false;
+        let mut from_backend = false;
+
+        for (k, entry) in ov_map {
+            let ks = k.as_slice();
+            if ks.len() != 36 {
                 return Err(StateError::InvalidOperation(
                     "corrupt TransactionByExpiration key length".to_owned(),
                 ));
             }
-            let exp_sec = u32::from_be_bytes(key[0..4].try_into().expect("4 bytes"));
-            let exp_us = i64::from(exp_sec) * 1_000_000;
-            if now_us <= exp_us {
+            let exp_sec = u32::from_be_bytes(ks[0..4].try_into().expect("4 bytes"));
+            if now_us <= i64::from(exp_sec) * 1_000_000 {
                 break;
             }
-            let trx_id: [u8; 32] = key[4..36].try_into().expect("32 bytes");
-            self.delete_slot(StorageSlot::TransactionByExpiration, &key)?;
+            if entry.value.is_some() {
+                let mut arr = [0u8; 36];
+                arr.copy_from_slice(ks);
+                expired.push(arr);
+                from_overlay = true;
+            }
+        }
+
+        let mut corrupt_err: Option<StateError> = None;
+        self.backend.lower_bound_while(
+            StorageSlot::TransactionByExpiration,
+            &[],
+            &mut |bk, _| {
+                if bk.len() != 36 {
+                    corrupt_err = Some(StateError::InvalidOperation(
+                        "corrupt TransactionByExpiration key length".to_owned(),
+                    ));
+                    return std::ops::ControlFlow::Break(());
+                }
+                let exp_sec = u32::from_be_bytes(bk[0..4].try_into().expect("4 bytes"));
+                if now_us <= i64::from(exp_sec) * 1_000_000 {
+                    return std::ops::ControlFlow::Break(());
+                }
+                if !ov_map.contains_key(bk) {
+                    let mut arr = [0u8; 36];
+                    arr.copy_from_slice(bk);
+                    expired.push(arr);
+                    from_backend = true;
+                }
+                std::ops::ControlFlow::Continue(())
+            },
+        )?;
+        if let Some(err) = corrupt_err {
+            return Err(err);
+        }
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        // Preserve exact ascending `(expiration, trx_id)` deletion order when merging both sources.
+        if from_overlay && from_backend {
+            expired.sort_unstable();
+        }
+        let removed = expired.len() as u32;
+        for key_arr in &expired {
+            let trx_id: [u8; 32] = key_arr[4..36].try_into().expect("32 bytes");
+            self.delete_slot_known_present(StorageSlot::TransactionByExpiration, key_arr);
             self.delete_slot(StorageSlot::Transaction, &trx_id)?;
-            removed += 1;
-            cursor.copy_from_slice(&key);
         }
         Ok(removed)
     }
@@ -2271,17 +2799,27 @@ impl<B: FinalizedBackend> ChainState<B> {
     }
 
     /// Updates `permission_usage_object::last_used` for `(owner, name)`.
+    #[inline]
     pub fn put_permission_usage(
         &mut self,
         owner: u64,
         name: u64,
         last_used: i64,
     ) -> Result<(), StateError> {
-        self.put_slot_slice(
-            StorageSlot::PermissionUsage,
-            &encode_permission_key(owner, name),
-            last_used.to_le_bytes().to_vec(),
-        )
+        let key = encode_permission_key(owner, name);
+        let val = last_used.to_le_bytes();
+        // Fast path: if this permission's usage was ALREADY updated to this exact `last_used`
+        // timestamp earlier in the same uncommitted block, writing identical bytes is a pure
+        // consensus & SHiP no-op (avoids redundant undo-journal / overlay writes on hot accounts).
+        let slot_idx = StorageSlot::PermissionUsage as usize;
+        if let Some(ov) = self.live_overlay[slot_idx].get(&key[..])
+            && ov.modified_at_block.is_none()
+            && ov.value.as_deref() == Some(val.as_slice())
+            && self.dirty_index[slot_idx].contains_key(&key[..])
+        {
+            return Ok(());
+        }
+        self.put_slot_bytes(StorageSlot::PermissionUsage, &key, &val)
     }
 
     /// Reads `permission_link_object` by `(account, code, message_type)`.
@@ -2323,22 +2861,23 @@ impl<B: FinalizedBackend> ChainState<B> {
     }
 
     /// Reads `resource_limits_object` by `owner`.
+    #[inline]
     pub fn get_resource_limits(&self, owner: u64) -> Result<Option<ResourceLimitsRow>, StateError> {
-        self.decode_slot(
+        self.with_slot_bytes(
             StorageSlot::ResourceLimits,
             &encode_u64_key(owner),
-            ResourceLimitsRow::decode,
+            decode_resource_limits_row,
         )
     }
 
     /// Upserts a `resource_limits_object`.
+    #[inline]
     pub fn put_resource_limits(&mut self, row: &ResourceLimitsRow) -> Result<(), StateError> {
-        let mut w = BinWriter::new();
-        row.encode(&mut w);
-        self.put_slot_slice(
+        let encoded = encode_resource_limits_row(row);
+        self.put_slot_bytes(
             StorageSlot::ResourceLimits,
             &encode_u64_key(row.owner),
-            w.into_bytes(),
+            &encoded,
         )
     }
 
@@ -2383,26 +2922,23 @@ impl<B: FinalizedBackend> ChainState<B> {
     }
 
     /// Reads the singleton `resource_limits_state_object`.
+    #[inline]
     pub fn get_resource_limits_state(&self) -> Result<Option<ResourceLimitsStateRow>, StateError> {
-        self.decode_slot(
+        self.with_slot_bytes(
             StorageSlot::ResourceLimitsState,
             &SINGLETON_KEY,
-            ResourceLimitsStateRow::decode,
+            decode_resource_limits_state_row,
         )
     }
 
     /// Writes the singleton `resource_limits_state_object`.
+    #[inline]
     pub fn put_resource_limits_state(
         &mut self,
         row: &ResourceLimitsStateRow,
     ) -> Result<(), StateError> {
-        let mut w = BinWriter::new();
-        row.encode(&mut w);
-        self.put_slot_slice(
-            StorageSlot::ResourceLimitsState,
-            &SINGLETON_KEY,
-            w.into_bytes(),
-        )
+        let encoded = encode_resource_limits_state_row(row);
+        self.put_slot_bytes(StorageSlot::ResourceLimitsState, &SINGLETON_KEY, &encoded)
     }
 
     /// Reads the singleton `resource_limits_config_object`.
@@ -2460,6 +2996,7 @@ impl<B: FinalizedBackend> ChainState<B> {
     pub fn set_block_state_raw(&mut self, bytes: Vec<u8>) -> Result<(), StateError> {
         overlay_remove_tracked(
             &mut self.live_overlay,
+            &mut self.live_overlay_tombstones,
             &mut self.live_overlay_bytes,
             StorageSlot::BlockState,
             &SINGLETON_KEY[..],
@@ -2616,6 +3153,24 @@ impl<B: FinalizedBackend> ChainState<B> {
         }
     }
 
+    #[inline]
+    fn put_kv_value_fast(
+        &mut self,
+        key: &[u8],
+        payer: u64,
+        value: &[u8],
+    ) -> Result<(), StateError> {
+        const STACK_MAX_VAL: usize = 248;
+        if value.len() <= STACK_MAX_VAL {
+            let mut stack = [0u8; 8 + STACK_MAX_VAL];
+            stack[..8].copy_from_slice(&payer.to_le_bytes());
+            stack[8..8 + value.len()].copy_from_slice(value);
+            self.put_slot_bytes(StorageSlot::KeyValue, key, &stack[..8 + value.len()])
+        } else {
+            self.put_slot_slice(StorageSlot::KeyValue, key, encode_kv_value(payer, value))
+        }
+    }
+
     /// Zero-allocation fast-path variant of [`Self::kv_store`], returning stack-allocated
     /// RAM deltas and the updated [`TableIdRow`] (for inline per-action table caching).
     pub fn kv_store_fast(
@@ -2637,7 +3192,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             });
         }
         let (tab, created) = self.increment_table_count(code, scope, table, payer)?;
-        self.put_slot_slice(StorageSlot::KeyValue, &key, encode_kv_value(payer, value))?;
+        self.put_kv_value_fast(&key, payer, value)?;
         Ok((stack_kv_store_deltas(payer, value.len(), created), tab))
     }
 
@@ -2675,11 +3230,7 @@ impl<B: FinalizedBackend> ChainState<B> {
             })?;
         let effective_payer = if new_payer == 0 { old_payer } else { new_payer };
         let deltas = stack_kv_update_deltas(old_payer, old_val_len, effective_payer, value.len());
-        self.put_slot_slice(
-            StorageSlot::KeyValue,
-            &key,
-            encode_kv_value(effective_payer, value),
-        )?;
+        self.put_kv_value_fast(&key, effective_payer, value)?;
         Ok(deltas)
     }
 
@@ -2791,6 +3342,172 @@ impl<B: FinalizedBackend> ChainState<B> {
             }
             None => Ok(KvProbeResult::Missing),
         }
+    }
+
+    /// Zero-allocation variant of [`Self::kv_probe_raw`]: copies raw bytes (`[payer: 8B LE][payload...]`)
+    /// into caller-provided reusable `buf` when found, returning `Ok(true)` if present or `Ok(false)` if absent.
+    #[inline]
+    pub fn kv_probe_into_buf(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+        buf: &mut Vec<u8>,
+    ) -> Result<bool, StateError> {
+        let key = encode_primary_row_key(code, scope, table, primary_key);
+        Ok(self
+            .with_slot_bytes(StorageSlot::KeyValue, &key, |raw| {
+                if raw.len() < 8 {
+                    return Err(StateError::InvalidOperation(
+                        "corrupt key_value_object payload (< 8 bytes)".to_owned(),
+                    ));
+                }
+                buf.clear();
+                buf.extend_from_slice(raw);
+                Ok(())
+            })?
+            .is_some())
+    }
+
+    /// Zero-allocation primary-key lowerbound copying raw value bytes into `buf`.
+    #[inline]
+    pub fn kv_lowerbound_pk_into_buf(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        target: u64,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<u64>, StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let seek = encode_primary_row_key_with_prefix(&prefix, target);
+        Ok(self
+            .with_lower_bound_slot(StorageSlot::KeyValue, &seek, |k, v| {
+                if k.len() != 32 || &k[..24] != prefix.as_slice() {
+                    return Ok(None);
+                }
+                if v.len() < 8 {
+                    return Err(StateError::InvalidOperation(
+                        "corrupt key_value_object payload (< 8 bytes)".to_owned(),
+                    ));
+                }
+                buf.clear();
+                buf.extend_from_slice(v);
+                Ok(Some(u64::from_be_bytes(
+                    k[24..32].try_into().expect("8 bytes"),
+                )))
+            })?
+            .flatten())
+    }
+
+    /// Zero-allocation primary-key upperbound copying raw value bytes into `buf`.
+    #[inline]
+    pub fn kv_upperbound_pk_into_buf(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        target: u64,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<u64>, StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let seek = encode_primary_row_key_with_prefix(&prefix, target);
+        Ok(self
+            .with_upper_bound_slot(StorageSlot::KeyValue, &seek, |k, v| {
+                if k.len() != 32 || &k[..24] != prefix.as_slice() {
+                    return Ok(None);
+                }
+                if v.len() < 8 {
+                    return Err(StateError::InvalidOperation(
+                        "corrupt key_value_object payload (< 8 bytes)".to_owned(),
+                    ));
+                }
+                buf.clear();
+                buf.extend_from_slice(v);
+                Ok(Some(u64::from_be_bytes(
+                    k[24..32].try_into().expect("8 bytes"),
+                )))
+            })?
+            .flatten())
+    }
+
+    /// Zero-allocation primary-key previous copying raw value bytes into `buf`.
+    #[inline]
+    pub fn kv_previous_pk_into_buf(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        target: u64,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<u64>, StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let seek = encode_primary_row_key_with_prefix(&prefix, target);
+        Ok(self
+            .with_prev_before_slot(StorageSlot::KeyValue, &seek, |k, v| {
+                if k.len() != 32 || &k[..24] != prefix.as_slice() {
+                    return Ok(None);
+                }
+                if v.len() < 8 {
+                    return Err(StateError::InvalidOperation(
+                        "corrupt key_value_object payload (< 8 bytes)".to_owned(),
+                    ));
+                }
+                buf.clear();
+                buf.extend_from_slice(v);
+                Ok(Some(u64::from_be_bytes(
+                    k[24..32].try_into().expect("8 bytes"),
+                )))
+            })?
+            .flatten())
+    }
+
+    /// Zero-allocation primary-key last copying raw value bytes into `buf`.
+    #[inline]
+    pub fn kv_last_pk_into_buf(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<u64>, StateError> {
+        let prefix = encode_table_key(code, scope, table);
+        let max_key = encode_primary_row_key_with_prefix(&prefix, u64::MAX);
+        Ok(self
+            .with_prev_le_slot(StorageSlot::KeyValue, &max_key, |k, v| {
+                if k.len() != 32 || &k[..24] != prefix.as_slice() {
+                    return Ok(None);
+                }
+                if v.len() < 8 {
+                    return Err(StateError::InvalidOperation(
+                        "corrupt key_value_object payload (< 8 bytes)".to_owned(),
+                    ));
+                }
+                buf.clear();
+                buf.extend_from_slice(v);
+                Ok(Some(u64::from_be_bytes(
+                    k[24..32].try_into().expect("8 bytes"),
+                )))
+            })?
+            .flatten())
+    }
+
+    /// Zero-copy visitor over a `key_value_object`'s raw payload bytes (excluding the 8-byte payer prefix).
+    #[inline]
+    pub fn with_kv_value_bytes<R>(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        primary_key: u64,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, StateError> {
+        let key = encode_primary_row_key(code, scope, table, primary_key);
+        self.with_slot_bytes(StorageSlot::KeyValue, &key, |raw| {
+            let (_, value) = decode_kv_value(raw)?;
+            Ok(f(value))
+        })
     }
 
     /// Reads ONLY the raw contract payload bytes for `(code, scope, table, primary_key)`,
@@ -3028,11 +3745,11 @@ impl<B: FinalizedBackend> ChainState<B> {
         let mut val = [0u8; 16];
         val[..8].copy_from_slice(&payer.to_le_bytes());
         val[8..16].copy_from_slice(&secondary.to_le_bytes());
-        self.put_slot_slice(StorageSlot::Index64, &pk_key, val.to_vec())?;
-        self.put_slot_slice(
+        self.put_slot_bytes(StorageSlot::Index64, &pk_key, &val)?;
+        self.put_slot_bytes(
             StorageSlot::Index64BySecondary,
             &encode_idx64_secondary_key_with_prefix(&prefix, secondary, primary_key),
-            Vec::new(),
+            &[],
         )?;
         Ok((
             stack_secondary_store_deltas(SecondaryIndexKind::I64, payer, created),
@@ -3074,20 +3791,20 @@ impl<B: FinalizedBackend> ChainState<B> {
             })?;
         let effective_payer = if new_payer == 0 { old_payer } else { new_payer };
         if old_secondary != new_secondary {
-            self.delete_slot(
+            self.delete_slot_known_present(
                 StorageSlot::Index64BySecondary,
                 &encode_idx64_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
-            )?;
-            self.put_slot_slice(
+            );
+            self.put_slot_bytes(
                 StorageSlot::Index64BySecondary,
                 &encode_idx64_secondary_key_with_prefix(&prefix, new_secondary, primary_key),
-                Vec::new(),
+                &[],
             )?;
         }
         let mut val = [0u8; 16];
         val[..8].copy_from_slice(&effective_payer.to_le_bytes());
         val[8..16].copy_from_slice(&new_secondary.to_le_bytes());
-        self.put_slot_slice(StorageSlot::Index64, &pk_key, val.to_vec())?;
+        self.put_slot_bytes(StorageSlot::Index64, &pk_key, &val)?;
         Ok(stack_secondary_update_deltas(
             SecondaryIndexKind::I64,
             old_payer,
@@ -3127,10 +3844,10 @@ impl<B: FinalizedBackend> ChainState<B> {
                 table: ChainbaseTable::Index64,
             })?;
         self.delete_slot_known_present(StorageSlot::Index64, &pk_key);
-        self.delete_slot(
+        self.delete_slot_known_present(
             StorageSlot::Index64BySecondary,
             &encode_idx64_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
-        )?;
+        );
         let (remaining_tab, removed_table_payer) =
             self.decrement_table_count_row(code, scope, table)?;
         Ok((
@@ -3302,11 +4019,11 @@ impl<B: FinalizedBackend> ChainState<B> {
         let mut val = [0u8; 24];
         val[..8].copy_from_slice(&payer.to_le_bytes());
         val[8..24].copy_from_slice(&secondary.to_le_bytes());
-        self.put_slot_slice(StorageSlot::Index128, &pk_key, val.to_vec())?;
-        self.put_slot_slice(
+        self.put_slot_bytes(StorageSlot::Index128, &pk_key, &val)?;
+        self.put_slot_bytes(
             StorageSlot::Index128BySecondary,
             &encode_idx128_secondary_key_with_prefix(&prefix, secondary, primary_key),
-            Vec::new(),
+            &[],
         )?;
         Ok((
             stack_secondary_store_deltas(SecondaryIndexKind::I128, payer, created),
@@ -3348,20 +4065,20 @@ impl<B: FinalizedBackend> ChainState<B> {
             })?;
         let effective_payer = if new_payer == 0 { old_payer } else { new_payer };
         if old_secondary != new_secondary {
-            self.delete_slot(
+            self.delete_slot_known_present(
                 StorageSlot::Index128BySecondary,
                 &encode_idx128_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
-            )?;
-            self.put_slot_slice(
+            );
+            self.put_slot_bytes(
                 StorageSlot::Index128BySecondary,
                 &encode_idx128_secondary_key_with_prefix(&prefix, new_secondary, primary_key),
-                Vec::new(),
+                &[],
             )?;
         }
         let mut val = [0u8; 24];
         val[..8].copy_from_slice(&effective_payer.to_le_bytes());
         val[8..24].copy_from_slice(&new_secondary.to_le_bytes());
-        self.put_slot_slice(StorageSlot::Index128, &pk_key, val.to_vec())?;
+        self.put_slot_bytes(StorageSlot::Index128, &pk_key, &val)?;
         Ok(stack_secondary_update_deltas(
             SecondaryIndexKind::I128,
             old_payer,
@@ -3400,10 +4117,10 @@ impl<B: FinalizedBackend> ChainState<B> {
                 table: ChainbaseTable::Index128,
             })?;
         self.delete_slot_known_present(StorageSlot::Index128, &pk_key);
-        self.delete_slot(
+        self.delete_slot_known_present(
             StorageSlot::Index128BySecondary,
             &encode_idx128_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
-        )?;
+        );
         let (remaining_tab, removed_table_payer) =
             self.decrement_table_count_row(code, scope, table)?;
         Ok((
@@ -3575,11 +4292,11 @@ impl<B: FinalizedBackend> ChainState<B> {
         let mut val = [0u8; 40];
         val[..8].copy_from_slice(&payer.to_le_bytes());
         val[8..40].copy_from_slice(&secondary.to_le_bytes());
-        self.put_slot_slice(StorageSlot::Index256, &pk_key, val.to_vec())?;
-        self.put_slot_slice(
+        self.put_slot_bytes(StorageSlot::Index256, &pk_key, &val)?;
+        self.put_slot_bytes(
             StorageSlot::Index256BySecondary,
             &encode_idx256_secondary_key_with_prefix(&prefix, secondary, primary_key),
-            Vec::new(),
+            &[],
         )?;
         Ok((
             stack_secondary_store_deltas(SecondaryIndexKind::I256, payer, created),
@@ -3621,20 +4338,20 @@ impl<B: FinalizedBackend> ChainState<B> {
             })?;
         let effective_payer = if new_payer == 0 { old_payer } else { new_payer };
         if old_secondary != new_secondary {
-            self.delete_slot(
+            self.delete_slot_known_present(
                 StorageSlot::Index256BySecondary,
                 &encode_idx256_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
-            )?;
-            self.put_slot_slice(
+            );
+            self.put_slot_bytes(
                 StorageSlot::Index256BySecondary,
                 &encode_idx256_secondary_key_with_prefix(&prefix, new_secondary, primary_key),
-                Vec::new(),
+                &[],
             )?;
         }
         let mut val = [0u8; 40];
         val[..8].copy_from_slice(&effective_payer.to_le_bytes());
         val[8..40].copy_from_slice(&new_secondary.to_le_bytes());
-        self.put_slot_slice(StorageSlot::Index256, &pk_key, val.to_vec())?;
+        self.put_slot_bytes(StorageSlot::Index256, &pk_key, &val)?;
         Ok(stack_secondary_update_deltas(
             SecondaryIndexKind::I256,
             old_payer,
@@ -3673,10 +4390,10 @@ impl<B: FinalizedBackend> ChainState<B> {
                 table: ChainbaseTable::Index256,
             })?;
         self.delete_slot_known_present(StorageSlot::Index256, &pk_key);
-        self.delete_slot(
+        self.delete_slot_known_present(
             StorageSlot::Index256BySecondary,
             &encode_idx256_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
-        )?;
+        );
         let (remaining_tab, removed_table_payer) =
             self.decrement_table_count_row(code, scope, table)?;
         Ok((
@@ -3852,11 +4569,11 @@ impl<B: FinalizedBackend> ChainState<B> {
         let mut val = [0u8; 16];
         val[..8].copy_from_slice(&payer.to_le_bytes());
         val[8..16].copy_from_slice(&secondary.to_bits().to_le_bytes());
-        self.put_slot_slice(StorageSlot::IndexDouble, &pk_key, val.to_vec())?;
-        self.put_slot_slice(
+        self.put_slot_bytes(StorageSlot::IndexDouble, &pk_key, &val)?;
+        self.put_slot_bytes(
             StorageSlot::IndexDoubleBySecondary,
             &encode_idx_double_secondary_key_with_prefix(&prefix, secondary, primary_key),
-            secondary.to_bits().to_le_bytes().to_vec(),
+            &secondary.to_bits().to_le_bytes(),
         )?;
         Ok((
             stack_secondary_store_deltas(SecondaryIndexKind::Double, payer, created),
@@ -3907,17 +4624,17 @@ impl<B: FinalizedBackend> ChainState<B> {
         let new_sec_key =
             encode_idx_double_secondary_key_with_prefix(&prefix, new_secondary, primary_key);
         if old_sec_key != new_sec_key {
-            self.delete_slot(StorageSlot::IndexDoubleBySecondary, &old_sec_key)?;
+            self.delete_slot_known_present(StorageSlot::IndexDoubleBySecondary, &old_sec_key);
         }
-        self.put_slot_slice(
+        self.put_slot_bytes(
             StorageSlot::IndexDoubleBySecondary,
             &new_sec_key,
-            new_secondary.to_bits().to_le_bytes().to_vec(),
+            &new_secondary.to_bits().to_le_bytes(),
         )?;
         let mut val = [0u8; 16];
         val[..8].copy_from_slice(&effective_payer.to_le_bytes());
         val[8..16].copy_from_slice(&new_secondary.to_bits().to_le_bytes());
-        self.put_slot_slice(StorageSlot::IndexDouble, &pk_key, val.to_vec())?;
+        self.put_slot_bytes(StorageSlot::IndexDouble, &pk_key, &val)?;
         Ok(stack_secondary_update_deltas(
             SecondaryIndexKind::Double,
             old_payer,
@@ -3960,10 +4677,10 @@ impl<B: FinalizedBackend> ChainState<B> {
                 table: ChainbaseTable::IndexDouble,
             })?;
         self.delete_slot_known_present(StorageSlot::IndexDouble, &pk_key);
-        self.delete_slot(
+        self.delete_slot_known_present(
             StorageSlot::IndexDoubleBySecondary,
             &encode_idx_double_secondary_key_with_prefix(&prefix, old_secondary, primary_key),
-        )?;
+        );
         let (remaining_tab, removed_table_payer) =
             self.decrement_table_count_row(code, scope, table)?;
         Ok((
@@ -4143,11 +4860,11 @@ impl<B: FinalizedBackend> ChainState<B> {
         let mut val = [0u8; 24];
         val[..8].copy_from_slice(&payer.to_le_bytes());
         val[8..24].copy_from_slice(&secondary.to_bytes());
-        self.put_slot_slice(StorageSlot::IndexLongDouble, &pk_key, val.to_vec())?;
-        self.put_slot_slice(
+        self.put_slot_bytes(StorageSlot::IndexLongDouble, &pk_key, &val)?;
+        self.put_slot_bytes(
             StorageSlot::IndexLongDoubleBySecondary,
             &encode_idx_long_double_secondary_key_with_prefix(&prefix, secondary, primary_key),
-            secondary.to_bytes().to_vec(),
+            &secondary.to_bytes(),
         )?;
         Ok((
             stack_secondary_store_deltas(SecondaryIndexKind::LongDouble, payer, created),
@@ -4198,17 +4915,17 @@ impl<B: FinalizedBackend> ChainState<B> {
         let new_sec_key =
             encode_idx_long_double_secondary_key_with_prefix(&prefix, new_secondary, primary_key);
         if old_sec_key != new_sec_key {
-            self.delete_slot(StorageSlot::IndexLongDoubleBySecondary, &old_sec_key)?;
+            self.delete_slot_known_present(StorageSlot::IndexLongDoubleBySecondary, &old_sec_key);
         }
-        self.put_slot_slice(
+        self.put_slot_bytes(
             StorageSlot::IndexLongDoubleBySecondary,
             &new_sec_key,
-            new_secondary.to_bytes().to_vec(),
+            &new_secondary.to_bytes(),
         )?;
         let mut val = [0u8; 24];
         val[..8].copy_from_slice(&effective_payer.to_le_bytes());
         val[8..24].copy_from_slice(&new_secondary.to_bytes());
-        self.put_slot_slice(StorageSlot::IndexLongDouble, &pk_key, val.to_vec())?;
+        self.put_slot_bytes(StorageSlot::IndexLongDouble, &pk_key, &val)?;
         Ok(stack_secondary_update_deltas(
             SecondaryIndexKind::LongDouble,
             old_payer,
@@ -4527,6 +5244,7 @@ impl<B: FinalizedBackend> StateStore for ChainState<B> {
 /// [`BlockSession::commit_block`] (or [`BlockSession::commit_block_with_sink`]) succeeds.
 pub struct BlockSession<'a, B: FinalizedBackend> {
     state: &'a mut ChainState<B>,
+    _read_scope: Option<Box<dyn std::any::Any>>,
     finished: bool,
 }
 
@@ -4567,7 +5285,24 @@ impl<B: FinalizedBackend> BlockSession<'_, B> {
     ) -> Result<BlockWriteSet, StateError> {
         let res = self
             .state
-            .commit_block_inner(block_num, block_id, None, true);
+            .commit_block_inner(block_num, block_id, None, true, true);
+        if res.is_ok() {
+            self.finished = true;
+        }
+        res
+    }
+
+    /// Atomically promotes the outer block session into [`ReversibleOverlay`] without
+    /// materializing the per-block [`BlockWriteSet::mutations`] vector (unless
+    /// [`ChainState::set_capture_last_write_set`] is enabled).
+    pub fn commit_block_without_write_set(
+        mut self,
+        block_num: u32,
+        block_id: Checksum256,
+    ) -> Result<BlockWriteSet, StateError> {
+        let res = self
+            .state
+            .commit_block_inner(block_num, block_id, None, true, false);
         if res.is_ok() {
             self.finished = true;
         }
@@ -4586,7 +5321,7 @@ impl<B: FinalizedBackend> BlockSession<'_, B> {
     ) -> Result<BlockWriteSet, StateError> {
         let res = self
             .state
-            .commit_block_inner(block_num, block_id, Some(sink), true);
+            .commit_block_inner(block_num, block_id, Some(sink), true, true);
         if res.is_ok() {
             self.finished = true;
         }
@@ -4616,6 +5351,117 @@ impl<B: FinalizedBackend> Drop for BlockSession<'_, B> {
 // ============================================================================
 // Internal row encoding helpers
 // ============================================================================
+
+#[inline]
+fn encode_account_metadata_row(row: &AccountMetadataRow) -> [u8; 86] {
+    let mut out = [0u8; 86];
+    out[0..8].copy_from_slice(&row.name.to_le_bytes());
+    out[8..16].copy_from_slice(&row.recv_sequence.to_le_bytes());
+    out[16..24].copy_from_slice(&row.auth_sequence.to_le_bytes());
+    out[24..32].copy_from_slice(&row.code_sequence.to_le_bytes());
+    out[32..40].copy_from_slice(&row.abi_sequence.to_le_bytes());
+    out[40..72].copy_from_slice(&row.code_hash);
+    out[72..80].copy_from_slice(&row.last_code_update.to_le_bytes());
+    out[80..84].copy_from_slice(&row.flags.to_le_bytes());
+    out[84] = row.vm_type;
+    out[85] = row.vm_version;
+    out
+}
+
+#[inline]
+fn decode_account_metadata_row(raw: &[u8]) -> Result<AccountMetadataRow, StateError> {
+    if raw.len() < 86 {
+        return Err(StateError::InvalidOperation(
+            "decode state row: unexpected EOF decoding account_metadata_object".to_owned(),
+        ));
+    }
+    let mut code_hash = [0u8; 32];
+    code_hash.copy_from_slice(&raw[40..72]);
+    Ok(AccountMetadataRow {
+        name: u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes")),
+        recv_sequence: u64::from_le_bytes(raw[8..16].try_into().expect("8 bytes")),
+        auth_sequence: u64::from_le_bytes(raw[16..24].try_into().expect("8 bytes")),
+        code_sequence: u64::from_le_bytes(raw[24..32].try_into().expect("8 bytes")),
+        abi_sequence: u64::from_le_bytes(raw[32..40].try_into().expect("8 bytes")),
+        code_hash,
+        last_code_update: i64::from_le_bytes(raw[72..80].try_into().expect("8 bytes")),
+        flags: u32::from_le_bytes(raw[80..84].try_into().expect("4 bytes")),
+        vm_type: raw[84],
+        vm_version: raw[85],
+    })
+}
+
+#[inline]
+fn encode_resource_limits_row(row: &ResourceLimitsRow) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0..8].copy_from_slice(&row.owner.to_le_bytes());
+    out[8..16].copy_from_slice(&row.net_weight.to_le_bytes());
+    out[16..24].copy_from_slice(&row.cpu_weight.to_le_bytes());
+    out[24..32].copy_from_slice(&row.ram_bytes.to_le_bytes());
+    out
+}
+
+#[inline]
+fn decode_resource_limits_row(raw: &[u8]) -> Result<ResourceLimitsRow, StateError> {
+    if raw.len() < 32 {
+        return Err(StateError::InvalidOperation(
+            "decode state row: unexpected EOF decoding resource_limits_object".to_owned(),
+        ));
+    }
+    Ok(ResourceLimitsRow {
+        owner: u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes")),
+        net_weight: i64::from_le_bytes(raw[8..16].try_into().expect("8 bytes")),
+        cpu_weight: i64::from_le_bytes(raw[16..24].try_into().expect("8 bytes")),
+        ram_bytes: i64::from_le_bytes(raw[24..32].try_into().expect("8 bytes")),
+    })
+}
+
+#[inline]
+fn encode_resource_limits_state_row(row: &ResourceLimitsStateRow) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    out[0..4].copy_from_slice(&row.average_block_net_usage.last_ordinal.to_le_bytes());
+    out[4..12].copy_from_slice(&row.average_block_net_usage.value_ex.to_le_bytes());
+    out[12..20].copy_from_slice(&row.average_block_net_usage.consumed.to_le_bytes());
+    out[20..24].copy_from_slice(&row.average_block_cpu_usage.last_ordinal.to_le_bytes());
+    out[24..32].copy_from_slice(&row.average_block_cpu_usage.value_ex.to_le_bytes());
+    out[32..40].copy_from_slice(&row.average_block_cpu_usage.consumed.to_le_bytes());
+    out[40..48].copy_from_slice(&row.pending_net_usage.to_le_bytes());
+    out[48..56].copy_from_slice(&row.pending_cpu_usage.to_le_bytes());
+    out[56..64].copy_from_slice(&row.total_net_weight.to_le_bytes());
+    out[64..72].copy_from_slice(&row.total_cpu_weight.to_le_bytes());
+    out[72..80].copy_from_slice(&row.total_ram_bytes.to_le_bytes());
+    out[80..88].copy_from_slice(&row.virtual_net_limit.to_le_bytes());
+    out[88..96].copy_from_slice(&row.virtual_cpu_limit.to_le_bytes());
+    out
+}
+
+#[inline]
+fn decode_resource_limits_state_row(raw: &[u8]) -> Result<ResourceLimitsStateRow, StateError> {
+    if raw.len() < 96 {
+        return Err(StateError::InvalidOperation(
+            "decode state row: unexpected EOF decoding resource_limits_state_object".to_owned(),
+        ));
+    }
+    Ok(ResourceLimitsStateRow {
+        average_block_net_usage: UsageAccumulator {
+            last_ordinal: u32::from_le_bytes(raw[0..4].try_into().expect("4 bytes")),
+            value_ex: u64::from_le_bytes(raw[4..12].try_into().expect("8 bytes")),
+            consumed: u64::from_le_bytes(raw[12..20].try_into().expect("8 bytes")),
+        },
+        average_block_cpu_usage: UsageAccumulator {
+            last_ordinal: u32::from_le_bytes(raw[20..24].try_into().expect("4 bytes")),
+            value_ex: u64::from_le_bytes(raw[24..32].try_into().expect("8 bytes")),
+            consumed: u64::from_le_bytes(raw[32..40].try_into().expect("8 bytes")),
+        },
+        pending_net_usage: u64::from_le_bytes(raw[40..48].try_into().expect("8 bytes")),
+        pending_cpu_usage: u64::from_le_bytes(raw[48..56].try_into().expect("8 bytes")),
+        total_net_weight: u64::from_le_bytes(raw[56..64].try_into().expect("8 bytes")),
+        total_cpu_weight: u64::from_le_bytes(raw[64..72].try_into().expect("8 bytes")),
+        total_ram_bytes: u64::from_le_bytes(raw[72..80].try_into().expect("8 bytes")),
+        virtual_net_limit: u64::from_le_bytes(raw[80..88].try_into().expect("8 bytes")),
+        virtual_cpu_limit: u64::from_le_bytes(raw[88..96].try_into().expect("8 bytes")),
+    })
+}
 
 #[inline]
 fn encode_table_id_row(row: &TableIdRow) -> [u8; 36] {
@@ -6007,5 +6853,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn single_cursor_tombstone_skips_and_clear_expired_transactions_match_mdbx_and_mem() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut mdbx = ChainState::open_mdbx(
+            tmp.path(),
+            DurabilityMode::NoMetaSync,
+            ReversibleLimits::default(),
+        )
+        .unwrap();
+        let mut mem = ChainState::new_in_memory(ReversibleLimits::default());
+
+        // Populate finalized rows in block 1 and commit LIB so they live in backend.
+        {
+            let mut b1 = mdbx.open_block_session().unwrap();
+            let mut m1 = mem.open_block_session().unwrap();
+            for i in 1..=10u64 {
+                b1.idx64_store(100, 100, 100, 100, i, i * 10).unwrap();
+                m1.idx64_store(100, 100, 100, 100, i, i * 10).unwrap();
+                let mut tid = [0u8; 32];
+                tid[0] = i as u8;
+                let row = TransactionRow {
+                    expiration: 100 + (i as u32),
+                    trx_id: tid,
+                };
+                b1.put_transaction_new(&row).unwrap();
+                m1.put_transaction_new(&row).unwrap();
+            }
+            b1.commit_block(1, Checksum256([1; 32])).unwrap();
+            m1.commit_block(1, Checksum256([1; 32])).unwrap();
+            mdbx.commit_irreversible(1).unwrap();
+            mem.commit_irreversible(1).unwrap();
+        }
+
+        // Block 2: create a dense run of tombstones in overlay + interleave new live overlay entries.
+        let mut b2 = mdbx.open_block_session().unwrap();
+        let mut m2 = mem.open_block_session().unwrap();
+        for i in 2..=7u64 {
+            b2.idx64_remove(100, 100, 100, i).unwrap();
+            m2.idx64_remove(100, 100, 100, i).unwrap();
+        }
+        b2.idx64_store(100, 100, 100, 100, 50, 45).unwrap();
+        m2.idx64_store(100, 100, 100, 100, 50, 45).unwrap();
+
+        for target in [0, 10, 20, 45, 50, 80, 100, 999] {
+            assert_eq!(
+                b2.idx64_lowerbound(100, 100, 100, target).unwrap(),
+                m2.idx64_lowerbound(100, 100, 100, target).unwrap(),
+                "lowerbound mismatch on {target}"
+            );
+            assert_eq!(
+                b2.idx64_upperbound(100, 100, 100, target).unwrap(),
+                m2.idx64_upperbound(100, 100, 100, target).unwrap(),
+                "upperbound mismatch on {target}"
+            );
+            assert_eq!(
+                b2.idx64_previous(100, 100, 100, target, 0).unwrap(),
+                m2.idx64_previous(100, 100, 100, target, 0).unwrap(),
+                "previous mismatch on {target}"
+            );
+        }
+        assert_eq!(
+            b2.idx64_last(100, 100, 100).unwrap(),
+            m2.idx64_last(100, 100, 100).unwrap()
+        );
+
+        // Add overlay transactions interleaved with backend transactions, then expire a prefix.
+        for exp in [102u32, 105u32, 112u32] {
+            let mut tid = [0xAAu8; 32];
+            tid[0] = exp as u8;
+            let row = TransactionRow {
+                expiration: exp,
+                trx_id: tid,
+            };
+            b2.put_transaction_new(&row).unwrap();
+            m2.put_transaction_new(&row).unwrap();
+        }
+        // Delete one backend tx in overlay before expiring to test tombstone skipping in clear_expired.
+        let mut del_tid = [0u8; 32];
+        del_tid[0] = 3;
+        b2.delete_transaction(&del_tid).unwrap();
+        m2.delete_transaction(&del_tid).unwrap();
+
+        let pruned_b = b2.clear_expired_transactions(106_000_000).unwrap();
+        let pruned_m = m2.clear_expired_transactions(106_000_000).unwrap();
+        assert_eq!(pruned_b, pruned_m);
+        // Backend 101, 102, 104, 105 (4, since 103 deleted) + overlay 102, 105 (2) = 6 expired (< 106s).
+        assert_eq!(pruned_b, 6);
+        assert_eq!(
+            b2.uncommitted_table_diffs_ordered().unwrap(),
+            m2.uncommitted_table_diffs_ordered().unwrap()
+        );
+        b2.commit_block_without_write_set(2, Checksum256([2; 32]))
+            .unwrap();
+        m2.commit_block_without_write_set(2, Checksum256([2; 32]))
+            .unwrap();
+        mdbx.commit_irreversible(2).unwrap();
+        mem.commit_irreversible(2).unwrap();
     }
 }

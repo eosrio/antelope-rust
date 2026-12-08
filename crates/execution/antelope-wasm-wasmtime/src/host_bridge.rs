@@ -11,11 +11,15 @@
 
 use std::sync::Arc;
 
-use antelope_wasm_engine::{ApplyInvocation, EngineError, ExecutionOutcome, HostContext, TrapKind};
+use antelope_wasm_engine::{
+    ApplyInvocation, EngineError, ExecutionOutcome, HostContext, IntrinsicId, TrapKind,
+    UNKNOWN_INTRINSIC_ID, lookup_intrinsic_id,
+};
 use antelope_wasm_frontend::InternalExportNames;
 use wasmtime::{
-    Caller, Engine, Error as WasmtimeError, Extern, FuncType, Global, Linker, Memory, Module,
-    ResourceLimiter, Store, Trap, TypedFunc, Val, ValType,
+    Caller, Engine, Error as WasmtimeError, Extern, FuncType, Global, Instance, InstancePre,
+    Linker, Memory, Module, ModuleExport, PoolConcurrencyLimitError, ResourceLimiter, Store, Trap,
+    TypedFunc, Val, ValType,
 };
 
 use crate::epoch::EpochDriver;
@@ -25,6 +29,11 @@ use crate::softfloat_host::{InjectedWasmtimeState, register_injected_import};
 pub(crate) const WASM_PAGE_BYTES: usize = 65_536;
 const SETUP_EPOCH_TICKS: u64 = 10_000;
 const MAX_INLINE_HOST_ARGS: usize = 16;
+/// Maximum backing linear-memory pages (`64 * 64 KiB = 4 MiB`) kept in the reusable
+/// `CachedInstance` pool after positive `memory.grow` (CDT `sbrk` / `std::vector` heap growth).
+/// Instances that stay within this cap are recycled with zero `mmap`/`munmap`/instantiation cost
+/// while resetting logical page bounds (`logical_pages` & `$mem_bytes`) back to `init_pages`.
+const MAX_REUSABLE_BACKING_PAGES: u32 = 64;
 
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedDataSegment {
@@ -73,9 +82,11 @@ pub(crate) struct CachedStoreState {
     pub max_call_depth: u32,
     pub count_env_host_calls: bool,
     pub logical_pages: u32,
+    pub high_water_pages: u32,
     pub internal_exports: Arc<InternalExportNames>,
     pub cached_memory: Option<Memory>,
     pub cached_depth_cur: Option<Global>,
+    pub cached_depth_max: Option<Global>,
     pub cached_mem_bytes: Option<Global>,
     pub recorded_trap: Option<TrapKind>,
     pub exited_code: Option<i32>,
@@ -113,6 +124,12 @@ impl InjectedWasmtimeState for CachedStoreState {
         self.logical_pages = pages;
     }
 
+    fn bump_high_water_pages(&mut self, pages: u32) {
+        if pages > self.high_water_pages {
+            self.high_water_pages = pages;
+        }
+    }
+
     fn cached_memory(&self) -> Option<Memory> {
         self.cached_memory
     }
@@ -138,30 +155,103 @@ impl InjectedWasmtimeState for CachedStoreState {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct PreResolvedExports {
+    pub apply: Option<ModuleExport>,
+    pub memory: Option<ModuleExport>,
+    pub depth_cur_global: Option<ModuleExport>,
+    pub depth_max_global: Option<ModuleExport>,
+    pub mem_bytes_global: Option<ModuleExport>,
+    pub set_max_depth: Option<ModuleExport>,
+    pub get_depth: Option<ModuleExport>,
+    pub get_shrunk_page: Option<ModuleExport>,
+    pub get_bad_sig: Option<ModuleExport>,
+    pub reset_globals: Option<ModuleExport>,
+}
+
+impl PreResolvedExports {
+    pub(crate) fn from_module(module: &Module, internal_exports: &InternalExportNames) -> Self {
+        Self {
+            apply: module.get_export_index("apply"),
+            memory: internal_exports
+                .memory
+                .as_deref()
+                .and_then(|n| module.get_export_index(n)),
+            depth_cur_global: internal_exports
+                .depth_cur_global
+                .as_deref()
+                .and_then(|n| module.get_export_index(n)),
+            depth_max_global: internal_exports
+                .depth_max_global
+                .as_deref()
+                .and_then(|n| module.get_export_index(n)),
+            mem_bytes_global: internal_exports
+                .mem_bytes_global
+                .as_deref()
+                .and_then(|n| module.get_export_index(n)),
+            set_max_depth: internal_exports
+                .set_max_depth
+                .as_deref()
+                .and_then(|n| module.get_export_index(n)),
+            get_depth: internal_exports
+                .get_depth
+                .as_deref()
+                .and_then(|n| module.get_export_index(n)),
+            get_shrunk_page: internal_exports
+                .get_shrunk_page
+                .as_deref()
+                .and_then(|n| module.get_export_index(n)),
+            get_bad_sig: internal_exports
+                .get_bad_sig
+                .as_deref()
+                .and_then(|n| module.get_export_index(n)),
+            reset_globals: internal_exports
+                .reset_globals
+                .as_deref()
+                .and_then(|n| module.get_export_index(n)),
+        }
+    }
+}
+
 pub(crate) struct CachedInstance {
     pub store: Store<CachedStoreState>,
+    pub instance: Instance,
+    pub exports: PreResolvedExports,
     pub memory: Option<Memory>,
     pub apply_fn: TypedFunc<(i64, i64, i64), ()>,
     pub set_max_depth_fn: Option<TypedFunc<i32, ()>>,
-    pub get_depth_fn: Option<TypedFunc<(), i32>>,
-    pub get_shrunk_page_fn: Option<TypedFunc<(), i32>>,
-    pub get_bad_sig_fn: Option<TypedFunc<(), i32>>,
     pub reset_globals_fn: Option<TypedFunc<(), ()>>,
+    pub reset_globals_resolved: bool,
+    pub set_max_depth_resolved: bool,
+    pub applied_max_call_depth: Option<u32>,
     pub dirty: bool,
 }
 
 impl CachedInstance {
-    /// Returns `true` iff this instance's backing memory has not grown past its initial
-    /// page count and its scoped host slot is guaranteed empty (safe to return to pool).
+    /// Returns `true` iff this instance is safe to return to the reusable pool:
+    /// - Its scoped host slot is guaranteed empty.
+    /// - If backing linear memory grew past `init_pages`, either the contract uses
+    ///   software-guarded `$mem_bytes` bounds (`may_shrink_memory == true` -> `mem_bytes_global`
+    ///   enforces exact `init_pages` bounds on reuse!) AND backing pages `<= MAX_REUSABLE_BACKING_PAGES`
+    ///   (4 MiB RSS cap), OR backing pages still equal `init_pages`.
     #[inline]
-    pub(crate) fn is_reusable(&self, declared_initial_pages: Option<u32>) -> bool {
+    pub(crate) fn is_reusable(
+        &self,
+        declared_initial_pages: Option<u32>,
+        may_shrink_memory: bool,
+    ) -> bool {
         if !self.store.data().host_slot.is_empty() {
             return false;
         }
         if let Some(mem) = self.memory {
+            let backing_pages = mem.size(&self.store) as u32;
             let init_pages = declared_initial_pages.unwrap_or(0);
-            if (mem.size(&self.store) as u32) != init_pages {
-                return false;
+            if backing_pages != init_pages {
+                let has_software_mem_bounds =
+                    may_shrink_memory && self.store.data().cached_mem_bytes.is_some();
+                if !has_software_mem_bounds || backing_pages > MAX_REUSABLE_BACKING_PAGES {
+                    return false;
+                }
             }
         }
         true
@@ -171,18 +261,13 @@ impl CachedInstance {
 pub(crate) enum InstantiateOutcome {
     Ready(Box<CachedInstance>),
     Trapped(ExecutionOutcome),
+    PoolExhausted(String),
 }
 
-/// Core shared env-call dispatch invoked by both statically typed `Linker::func_wrap`
-/// trampolines and the generic `Linker::func_new` fallback.
+/// Checks Q7 call-depth budget for `env.*` host calls when any `env.*` import lives in the
+/// indirect call table (direct `call env.*` calls are already guarded inline by the rewriter).
 #[inline]
-fn dispatch_env_call(
-    caller: &mut Caller<'_, CachedStoreState>,
-    symbol: &str,
-    args: &[u64],
-) -> Result<Option<u64>, WasmtimeError> {
-    // Q7 call-depth check for `env.*` host calls (catches both direct calls and
-    // `call_indirect` targeting an `env.*` import without double-counting).
+fn check_q7_env_depth(caller: &mut Caller<'_, CachedStoreState>) -> Result<(), WasmtimeError> {
     if caller.data().count_env_host_calls {
         let depth_global = caller.data().cached_depth_cur.or_else(|| {
             let name = caller.data().internal_exports.depth_cur_global.clone()?;
@@ -202,15 +287,193 @@ fn dispatch_env_call(
             }
         }
     }
+    Ok(())
+}
 
-    let mem = caller.data().cached_memory.or_else(|| {
+/// Returns the cached linear-memory handle for the executing instance (resolving lazily once
+/// during `start` functions before post-instantiation caching runs).
+#[inline]
+fn resolve_cached_memory(caller: &mut Caller<'_, CachedStoreState>) -> Option<Memory> {
+    caller.data().cached_memory.or_else(|| {
         let mem_name = caller.data().internal_exports.memory.clone()?;
         let resolved = caller.get_export(&mem_name).and_then(Extern::into_memory);
         if let Some(m) = resolved {
             caller.data_mut().cached_memory = Some(m);
         }
         resolved
-    });
+    })
+}
+
+/// Pure-arithmetic byte-span check matching `antelope_host::GuardPageSemantics::validate_span`
+/// with `elem_size = 1` on a declared linear memory of `mem_len` bytes.
+#[inline(always)]
+fn validate_byte_span(
+    mem_len: u32,
+    ptr: u32,
+    len: u32,
+) -> Result<core::ops::Range<usize>, TrapKind> {
+    let end = u64::from(ptr) + u64::from(len);
+    if end > u64::from(mem_len) {
+        return Err(TrapKind::MemoryOutOfBounds {
+            offset: u64::from(ptr),
+            len: u64::from(len),
+        });
+    }
+    Ok((ptr as usize)..(end as usize))
+}
+
+#[inline]
+fn record_inline_trap(caller: &mut Caller<'_, CachedStoreState>, trap: TrapKind) -> WasmtimeError {
+    caller.data_mut().record_trap(trap);
+    WasmtimeError::from(Trap::UnreachableCodeReached)
+}
+
+#[derive(Copy, Clone)]
+enum InlineMemBuiltin {
+    Memcpy,
+    Memmove,
+    Memset,
+    Memcmp,
+}
+
+/// Ultra-fast inline execution for Spring's 4 pure memory builtins (`memcpy`, `memmove`,
+/// `memset`, `memcmp`) right at the Wasmtime `func_wrap` boundary, skipping `ScopedHostSlot`
+/// reentrancy wrapping, `dyn HostContext` vtable dispatch, and `HostRuntime` lookup while
+/// preserving 100% verbatim Spring guard-page bounds, aliasing, deadline, and Q7 depth checks.
+///
+/// Automatically delegates to `dispatch_env_call` during lockstep recording/replay so every
+/// call is recorded and SHA-256 verified against `wasmi`.
+#[inline]
+fn dispatch_inline_mem_builtin(
+    caller: &mut Caller<'_, CachedStoreState>,
+    op: InlineMemBuiltin,
+    intrinsic_id: u16,
+    sym: &str,
+    a0: i32,
+    a1: i32,
+    a2: i32,
+) -> wasmtime::Result<i32> {
+    if crate::lockstep::in_lockstep() {
+        let args = [
+            u64::from(a0 as u32),
+            u64::from(a1 as u32),
+            u64::from(a2 as u32),
+        ];
+        return dispatch_env_call(caller, intrinsic_id, sym, &args).map(|r| r.unwrap_or(0) as i32);
+    }
+
+    check_q7_env_depth(caller)?;
+
+    match caller.data().host_slot.check_deadline_if_active() {
+        Some(Ok(())) => {}
+        Some(Err(trap)) => return Err(record_inline_trap(caller, trap)),
+        None => {
+            let args = [
+                u64::from(a0 as u32),
+                u64::from(a1 as u32),
+                u64::from(a2 as u32),
+            ];
+            return dispatch_env_call(caller, intrinsic_id, sym, &args)
+                .map(|r| r.unwrap_or(0) as i32);
+        }
+    }
+
+    let Some(mem) = resolve_cached_memory(caller) else {
+        return Err(record_inline_trap(
+            caller,
+            TrapKind::MemoryOutOfBounds { offset: 0, len: 0 },
+        ));
+    };
+
+    let (mem_bytes, state) = mem.data_and_store_mut(&mut *caller);
+    let logical_len = (state.logical_pages as usize)
+        .saturating_mul(WASM_PAGE_BYTES)
+        .min(mem_bytes.len());
+    let mem_len = u32::try_from(logical_len).unwrap_or(u32::MAX);
+    let slice = &mut mem_bytes[..logical_len];
+
+    let res: Result<i32, TrapKind> = match op {
+        InlineMemBuiltin::Memcpy => {
+            let dst = a0 as u32;
+            let src = a1 as u32;
+            let len = a2 as u32;
+            validate_byte_span(mem_len, dst, len).and_then(|dst_r| {
+                let src_r = validate_byte_span(mem_len, src, len)?;
+                // Consensus quirk (`common.hpp:68-73`): extra 1-byte dst check even when len == 0.
+                let _ = validate_byte_span(mem_len, dst, 1)?;
+                if dst.abs_diff(src) < len {
+                    return Err(TrapKind::HostAbort {
+                        message: format!(
+                            "memcpy can only accept non-aliasing pointers (dst={dst}, src={src}, len={len})"
+                        ),
+                    });
+                }
+                if !src_r.is_empty() {
+                    slice.copy_within(src_r, dst_r.start);
+                }
+                Ok(a0)
+            })
+        }
+        InlineMemBuiltin::Memmove => {
+            let dst = a0 as u32;
+            let src = a1 as u32;
+            let len = a2 as u32;
+            validate_byte_span(mem_len, dst, len).and_then(|dst_r| {
+                let src_r = validate_byte_span(mem_len, src, len)?;
+                // Consensus quirk (`common.hpp:68-73`): extra 1-byte dst check even when len == 0.
+                let _ = validate_byte_span(mem_len, dst, 1)?;
+                if !src_r.is_empty() {
+                    slice.copy_within(src_r, dst_r.start);
+                }
+                Ok(a0)
+            })
+        }
+        InlineMemBuiltin::Memset => {
+            let dst = a0 as u32;
+            let val = a1 as u8;
+            let len = a2 as u32;
+            validate_byte_span(mem_len, dst, len).and_then(|dst_r| {
+                // Consensus quirk (`common.hpp:81-85`): extra 1-byte dst check even when len == 0.
+                let _ = validate_byte_span(mem_len, dst, 1)?;
+                slice[dst_r].fill(val);
+                Ok(a0)
+            })
+        }
+        InlineMemBuiltin::Memcmp => {
+            let lhs = a0 as u32;
+            let rhs = a1 as u32;
+            let len = a2 as u32;
+            validate_byte_span(mem_len, lhs, len).and_then(|lhs_r| {
+                // `memcmp` (`common.hpp:75-79`) does NOT perform the extra 1-byte check.
+                let rhs_r = validate_byte_span(mem_len, rhs, len)?;
+                let cmp = match slice[lhs_r].cmp(&slice[rhs_r]) {
+                    core::cmp::Ordering::Less => -1,
+                    core::cmp::Ordering::Equal => 0,
+                    core::cmp::Ordering::Greater => 1,
+                };
+                Ok(cmp)
+            })
+        }
+    };
+
+    match res {
+        Ok(ret) => Ok(ret),
+        Err(trap) => Err(record_inline_trap(caller, trap)),
+    }
+}
+
+/// Core shared env-call dispatch invoked by both statically typed `Linker::func_wrap`
+/// trampolines and the generic `Linker::func_new` fallback.
+#[inline]
+fn dispatch_env_call(
+    caller: &mut Caller<'_, CachedStoreState>,
+    intrinsic_id: u16,
+    symbol: &str,
+    args: &[u64],
+) -> Result<Option<u64>, WasmtimeError> {
+    check_q7_env_depth(caller)?;
+
+    let mem = resolve_cached_memory(caller);
 
     let outcome = if let Some(mem) = mem {
         // Wasmtime's `Memory::data_and_store_mut` returns disjoint `(&mut [u8], &mut T)`.
@@ -218,14 +481,17 @@ fn dispatch_env_call(
         let logical_len = (state.logical_pages as usize)
             .saturating_mul(WASM_PAGE_BYTES)
             .min(mem_bytes.len());
-        state
-            .host_slot
-            .call_host_with_memory(symbol, args, Some(&mut mem_bytes[..logical_len]))
+        state.host_slot.call_host_id(
+            intrinsic_id,
+            symbol,
+            args,
+            Some(&mut mem_bytes[..logical_len]),
+        )
     } else {
         caller
             .data_mut()
             .host_slot
-            .call_host_with_memory(symbol, args, None)
+            .call_host_id(intrinsic_id, symbol, args, None)
     };
 
     match outcome {
@@ -255,11 +521,43 @@ pub(crate) fn register_env_import(
     let results: Vec<ValType> = func_ty.results().collect();
 
     let sym: Arc<str> = Arc::from(name);
+    let intrinsic_id = lookup_intrinsic_id(name).map_or(UNKNOWN_INTRINSIC_ID, IntrinsicId::as_u16);
     let map_err = |err: WasmtimeError| EngineError::InstantiationFailed {
         reason: format!("failed to link `env.{name}`: {err}"),
     };
 
-    use ValType::{I32, I64};
+    use ValType::{F32, F64, I32, I64};
+
+    // Ultra-fast direct inline bindings for Spring's 4 pure memory builtins (`memcpy`, `memmove`,
+    // `memset`, `memcmp`) when linked with their canonical `(i32, i32, i32) -> i32` signature.
+    if matches!(
+        (params.as_slice(), results.as_slice()),
+        ([I32, I32, I32], [I32])
+    ) {
+        let inline_op = match name {
+            "memcpy" => Some(InlineMemBuiltin::Memcpy),
+            "memmove" => Some(InlineMemBuiltin::Memmove),
+            "memset" => Some(InlineMemBuiltin::Memset),
+            "memcmp" => Some(InlineMemBuiltin::Memcmp),
+            _ => None,
+        };
+        if let Some(op) = inline_op {
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i32,
+                          a1: i32,
+                          a2: i32|
+                          -> wasmtime::Result<i32> {
+                        dispatch_inline_mem_builtin(&mut caller, op, intrinsic_id, &sym, a0, a1, a2)
+                    },
+                )
+                .map_err(map_err)?;
+            return Ok(());
+        }
+    }
 
     match (params.as_slice(), results.as_slice()) {
         // 0 params
@@ -269,7 +567,7 @@ pub(crate) fn register_env_import(
                     "env",
                     name,
                     move |mut caller: Caller<'_, CachedStoreState>| -> wasmtime::Result<()> {
-                        dispatch_env_call(&mut caller, &sym, &[]).map(|_| ())
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &[]).map(|_| ())
                     },
                 )
                 .map_err(map_err)?;
@@ -280,7 +578,8 @@ pub(crate) fn register_env_import(
                     "env",
                     name,
                     move |mut caller: Caller<'_, CachedStoreState>| -> wasmtime::Result<i32> {
-                        dispatch_env_call(&mut caller, &sym, &[]).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &[])
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
@@ -291,7 +590,8 @@ pub(crate) fn register_env_import(
                     "env",
                     name,
                     move |mut caller: Caller<'_, CachedStoreState>| -> wasmtime::Result<i64> {
-                        dispatch_env_call(&mut caller, &sym, &[]).map(|r| r.unwrap_or(0) as i64)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &[])
+                            .map(|r| r.unwrap_or(0) as i64)
                     },
                 )
                 .map_err(map_err)?;
@@ -307,7 +607,7 @@ pub(crate) fn register_env_import(
                           a0: i32|
                           -> wasmtime::Result<()> {
                         let args = [u64::from(a0 as u32)];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|_| ())
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
                     },
                 )
                 .map_err(map_err)?;
@@ -321,7 +621,8 @@ pub(crate) fn register_env_import(
                           a0: i32|
                           -> wasmtime::Result<i32> {
                         let args = [u64::from(a0 as u32)];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
@@ -335,7 +636,7 @@ pub(crate) fn register_env_import(
                           a0: i64|
                           -> wasmtime::Result<()> {
                         let args = [a0 as u64];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|_| ())
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
                     },
                 )
                 .map_err(map_err)?;
@@ -349,7 +650,70 @@ pub(crate) fn register_env_import(
                           a0: i64|
                           -> wasmtime::Result<i32> {
                         let args = [a0 as u64];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I64], [I64]) => {
+            // `get_account_creation_time`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i64|
+                          -> wasmtime::Result<i64> {
+                        let args = [a0 as u64];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i64)
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I32], [F64]) => {
+            // `__floatsidf`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i32|
+                          -> wasmtime::Result<f64> {
+                        let args = [u64::from(a0 as u32)];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| f64::from_bits(r.unwrap_or(0)))
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([F32], []) => {
+            // `printsf`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: f32|
+                          -> wasmtime::Result<()> {
+                        let args = [u64::from(a0.to_bits())];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([F64], []) => {
+            // `printdf`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: f64|
+                          -> wasmtime::Result<()> {
+                        let args = [a0.to_bits()];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
                     },
                 )
                 .map_err(map_err)?;
@@ -366,7 +730,7 @@ pub(crate) fn register_env_import(
                           a1: i32|
                           -> wasmtime::Result<()> {
                         let args = [u64::from(a0 as u32), u64::from(a1 as u32)];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|_| ())
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
                     },
                 )
                 .map_err(map_err)?;
@@ -381,7 +745,8 @@ pub(crate) fn register_env_import(
                           a1: i32|
                           -> wasmtime::Result<i32> {
                         let args = [u64::from(a0 as u32), u64::from(a1 as u32)];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
@@ -396,7 +761,7 @@ pub(crate) fn register_env_import(
                           a1: i64|
                           -> wasmtime::Result<()> {
                         let args = [u64::from(a0 as u32), a1 as u64];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|_| ())
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
                     },
                 )
                 .map_err(map_err)?;
@@ -411,7 +776,7 @@ pub(crate) fn register_env_import(
                           a1: i64|
                           -> wasmtime::Result<()> {
                         let args = [a0 as u64, a1 as u64];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|_| ())
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
                     },
                 )
                 .map_err(map_err)?;
@@ -426,7 +791,124 @@ pub(crate) fn register_env_import(
                           a1: i64|
                           -> wasmtime::Result<i32> {
                         let args = [a0 as u64, a1 as u64];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I32, I32], [I64]) => {
+            // `set_proposed_producers`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i32,
+                          a1: i32|
+                          -> wasmtime::Result<i64> {
+                        let args = [u64::from(a0 as u32), u64::from(a1 as u32)];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i64)
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I64, I32], []) => {
+            // `set_privileged`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i64,
+                          a1: i32|
+                          -> wasmtime::Result<()> {
+                        let args = [a0 as u64, u64::from(a1 as u32)];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I64, I64], [I64]) => {
+            // `get_permission_last_used`, `__fixtfdi`, `__fixunstfdi`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i64,
+                          a1: i64|
+                          -> wasmtime::Result<i64> {
+                        let args = [a0 as u64, a1 as u64];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i64)
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I64, I64], [F64]) => {
+            // `__trunctfdf2`, `__floattidf`, `__floatuntidf`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i64,
+                          a1: i64|
+                          -> wasmtime::Result<f64> {
+                        let args = [a0 as u64, a1 as u64];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| f64::from_bits(r.unwrap_or(0)))
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I64, I64], [F32]) => {
+            // `__trunctfsf2`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i64,
+                          a1: i64|
+                          -> wasmtime::Result<f32> {
+                        let args = [a0 as u64, a1 as u64];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| f32::from_bits(r.unwrap_or(0) as u32))
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I32, F32], []) => {
+            // `__extendsftf2`, `__fixsfti`, `__fixunssfti`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i32,
+                          a1: f32|
+                          -> wasmtime::Result<()> {
+                        let args = [u64::from(a0 as u32), u64::from(a1.to_bits())];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I32, F64], []) => {
+            // `__extenddftf2`, `__fixdfti`, `__fixunsdfti`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i32,
+                          a1: f64|
+                          -> wasmtime::Result<()> {
+                        let args = [u64::from(a0 as u32), a1.to_bits()];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
                     },
                 )
                 .map_err(map_err)?;
@@ -448,7 +930,7 @@ pub(crate) fn register_env_import(
                             u64::from(a1 as u32),
                             u64::from(a2 as u32),
                         ];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|_| ())
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
                     },
                 )
                 .map_err(map_err)?;
@@ -468,7 +950,8 @@ pub(crate) fn register_env_import(
                             u64::from(a1 as u32),
                             u64::from(a2 as u32),
                         ];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
@@ -484,7 +967,8 @@ pub(crate) fn register_env_import(
                           a2: i64|
                           -> wasmtime::Result<i32> {
                         let args = [a0 as u64, a1 as u64, a2 as u64];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
@@ -500,7 +984,59 @@ pub(crate) fn register_env_import(
                           a2: i32|
                           -> wasmtime::Result<()> {
                         let args = [u64::from(a0 as u32), a1 as u64, u64::from(a2 as u32)];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|_| ())
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I32, I64, I64], []) => {
+            // `__negtf2`, `__fixtfti`, `__fixunstfti`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i32,
+                          a1: i64,
+                          a2: i64|
+                          -> wasmtime::Result<()> {
+                        let args = [u64::from(a0 as u32), a1 as u64, a2 as u64];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I64, I32, I32], []) => {
+            // `set_finalizers`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i64,
+                          a1: i32,
+                          a2: i32|
+                          -> wasmtime::Result<()> {
+                        let args = [a0 as u64, u64::from(a1 as u32), u64::from(a2 as u32)];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I64, I32, I32], [I64]) => {
+            // `set_proposed_producers_ex`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i64,
+                          a1: i32,
+                          a2: i32|
+                          -> wasmtime::Result<i64> {
+                        let args = [a0 as u64, u64::from(a1 as u32), u64::from(a2 as u32)];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i64)
                     },
                 )
                 .map_err(map_err)?;
@@ -519,7 +1055,8 @@ pub(crate) fn register_env_import(
                           a3: i64|
                           -> wasmtime::Result<i32> {
                         let args = [a0 as u64, a1 as u64, a2 as u64, a3 as u64];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
@@ -541,7 +1078,7 @@ pub(crate) fn register_env_import(
                             u64::from(a2 as u32),
                             u64::from(a3 as u32),
                         ];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|_| ())
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
                     },
                 )
                 .map_err(map_err)?;
@@ -563,7 +1100,8 @@ pub(crate) fn register_env_import(
                             u64::from(a2 as u32),
                             u64::from(a3 as u32),
                         ];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
@@ -585,7 +1123,95 @@ pub(crate) fn register_env_import(
                             u64::from(a2 as u32),
                             u64::from(a3 as u32),
                         ];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|_| ())
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I32, I64, I64, I32], []) => {
+            // `__ashlti3`, `__ashrti3`, `__lshlti3`, `__lshrti3`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i32,
+                          a1: i64,
+                          a2: i64,
+                          a3: i32|
+                          -> wasmtime::Result<()> {
+                        let args = [
+                            u64::from(a0 as u32),
+                            a1 as u64,
+                            a2 as u64,
+                            u64::from(a3 as u32),
+                        ];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I64, I64, I64, I64], []) => {
+            // `set_resource_limits`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i64,
+                          a1: i64,
+                          a2: i64,
+                          a3: i64|
+                          -> wasmtime::Result<()> {
+                        let args = [a0 as u64, a1 as u64, a2 as u64, a3 as u64];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I64, I32, I32, I32], []) => {
+            // `get_resource_limits`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i64,
+                          a1: i32,
+                          a2: i32,
+                          a3: i32|
+                          -> wasmtime::Result<()> {
+                        let args = [
+                            a0 as u64,
+                            u64::from(a1 as u32),
+                            u64::from(a2 as u32),
+                            u64::from(a3 as u32),
+                        ];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I64, I32, I32, I32], [I32]) => {
+            // `get_code_hash`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i64,
+                          a1: i32,
+                          a2: i32,
+                          a3: i32|
+                          -> wasmtime::Result<i32> {
+                        let args = [
+                            a0 as u64,
+                            u64::from(a1 as u32),
+                            u64::from(a2 as u32),
+                            u64::from(a3 as u32),
+                        ];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
@@ -611,7 +1237,8 @@ pub(crate) fn register_env_import(
                             u64::from(a3 as u32),
                             u64::from(a4 as u32),
                         ];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
@@ -635,7 +1262,7 @@ pub(crate) fn register_env_import(
                             u64::from(a3 as u32),
                             u64::from(a4 as u32),
                         ];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|_| ())
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
                     },
                 )
                 .map_err(map_err)?;
@@ -659,7 +1286,8 @@ pub(crate) fn register_env_import(
                             u64::from(a3 as u32),
                             u64::from(a4 as u32),
                         ];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
@@ -683,7 +1311,8 @@ pub(crate) fn register_env_import(
                             a3 as u64,
                             u64::from(a4 as u32),
                         ];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
@@ -707,13 +1336,14 @@ pub(crate) fn register_env_import(
                             u64::from(a3 as u32),
                             a4 as u64,
                         ];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
         }
         ([I32, I64, I64, I64, I64], []) => {
-            // `__multi3`, `__divti3`, `__udivti3`, `__modti3`, `__umodti3`
+            // `__multi3`, `__divti3`, `__udivti3`, `__modti3`, `__umodti3`, `__addtf3`, `__subtf3`, `__multf3`, `__divtf3`
             linker
                 .func_wrap(
                     "env",
@@ -732,13 +1362,38 @@ pub(crate) fn register_env_import(
                             a3 as u64,
                             a4 as u64,
                         ];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|_| ())
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I32, I64, I32, I32, I32], []) => {
+            // `send_deferred`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i32,
+                          a1: i64,
+                          a2: i32,
+                          a3: i32,
+                          a4: i32|
+                          -> wasmtime::Result<()> {
+                        let args = [
+                            u64::from(a0 as u32),
+                            a1 as u64,
+                            u64::from(a2 as u32),
+                            u64::from(a3 as u32),
+                            u64::from(a4 as u32),
+                        ];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args).map(|_| ())
                     },
                 )
                 .map_err(map_err)?;
         }
 
-        // 6 params (db_store_i64, alt_bn128_add/mul, mod_exp)
+        // 6 params (db_store_i64, db_idx256_*, alt_bn128_add/mul, mod_exp)
         ([I64, I64, I64, I64, I32, I32], [I32]) => {
             linker
                 .func_wrap(
@@ -760,7 +1415,64 @@ pub(crate) fn register_env_import(
                             u64::from(a4 as u32),
                             u64::from(a5 as u32),
                         ];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I64, I64, I64, I32, I32, I32], [I32]) => {
+            // `db_idx256_find_secondary`, `db_idx256_lowerbound`, `db_idx256_upperbound`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i64,
+                          a1: i64,
+                          a2: i64,
+                          a3: i32,
+                          a4: i32,
+                          a5: i32|
+                          -> wasmtime::Result<i32> {
+                        let args = [
+                            a0 as u64,
+                            a1 as u64,
+                            a2 as u64,
+                            u64::from(a3 as u32),
+                            u64::from(a4 as u32),
+                            u64::from(a5 as u32),
+                        ];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I64, I64, I64, I32, I32, I64], [I32]) => {
+            // `db_idx256_find_primary`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i64,
+                          a1: i64,
+                          a2: i64,
+                          a3: i32,
+                          a4: i32,
+                          a5: i64|
+                          -> wasmtime::Result<i32> {
+                        let args = [
+                            a0 as u64,
+                            a1 as u64,
+                            a2 as u64,
+                            u64::from(a3 as u32),
+                            u64::from(a4 as u32),
+                            a5 as u64,
+                        ];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
@@ -786,7 +1498,140 @@ pub(crate) fn register_env_import(
                             u64::from(a4 as u32),
                             u64::from(a5 as u32),
                         ];
-                        dispatch_env_call(&mut caller, &sym, &args).map(|r| r.unwrap_or(0) as i32)
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
+                    },
+                )
+                .map_err(map_err)?;
+        }
+
+        // 7+ params (`check_permission_authorization`, `bls_*`, `mod_exp`, `blake2_f`)
+        ([I64, I64, I32, I32, I32, I32, I64], [I32]) => {
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i64,
+                          a1: i64,
+                          a2: i32,
+                          a3: i32,
+                          a4: i32,
+                          a5: i32,
+                          a6: i64|
+                          -> wasmtime::Result<i32> {
+                        let args = [
+                            a0 as u64,
+                            a1 as u64,
+                            u64::from(a2 as u32),
+                            u64::from(a3 as u32),
+                            u64::from(a4 as u32),
+                            u64::from(a5 as u32),
+                            a6 as u64,
+                        ];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I32, I32, I32, I32, I32, I32, I32], [I32]) => {
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i32,
+                          a1: i32,
+                          a2: i32,
+                          a3: i32,
+                          a4: i32,
+                          a5: i32,
+                          a6: i32|
+                          -> wasmtime::Result<i32> {
+                        let args = [
+                            u64::from(a0 as u32),
+                            u64::from(a1 as u32),
+                            u64::from(a2 as u32),
+                            u64::from(a3 as u32),
+                            u64::from(a4 as u32),
+                            u64::from(a5 as u32),
+                            u64::from(a6 as u32),
+                        ];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I32, I32, I32, I32, I32, I32, I32, I32], [I32]) => {
+            // `mod_exp`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i32,
+                          a1: i32,
+                          a2: i32,
+                          a3: i32,
+                          a4: i32,
+                          a5: i32,
+                          a6: i32,
+                          a7: i32|
+                          -> wasmtime::Result<i32> {
+                        let args = [
+                            u64::from(a0 as u32),
+                            u64::from(a1 as u32),
+                            u64::from(a2 as u32),
+                            u64::from(a3 as u32),
+                            u64::from(a4 as u32),
+                            u64::from(a5 as u32),
+                            u64::from(a6 as u32),
+                            u64::from(a7 as u32),
+                        ];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
+                    },
+                )
+                .map_err(map_err)?;
+        }
+        ([I32, I32, I32, I32, I32, I32, I32, I32, I32, I32, I32, I32], [I32]) => {
+            // `blake2_f`
+            linker
+                .func_wrap(
+                    "env",
+                    name,
+                    move |mut caller: Caller<'_, CachedStoreState>,
+                          a0: i32,
+                          a1: i32,
+                          a2: i32,
+                          a3: i32,
+                          a4: i32,
+                          a5: i32,
+                          a6: i32,
+                          a7: i32,
+                          a8: i32,
+                          a9: i32,
+                          a10: i32,
+                          a11: i32|
+                          -> wasmtime::Result<i32> {
+                        let args = [
+                            u64::from(a0 as u32),
+                            u64::from(a1 as u32),
+                            u64::from(a2 as u32),
+                            u64::from(a3 as u32),
+                            u64::from(a4 as u32),
+                            u64::from(a5 as u32),
+                            u64::from(a6 as u32),
+                            u64::from(a7 as u32),
+                            u64::from(a8 as u32),
+                            u64::from(a9 as u32),
+                            u64::from(a10 as u32),
+                            u64::from(a11 as u32),
+                        ];
+                        dispatch_env_call(&mut caller, intrinsic_id, &sym, &args)
+                            .map(|r| r.unwrap_or(0) as i32)
                     },
                 )
                 .map_err(map_err)?;
@@ -810,13 +1655,18 @@ pub(crate) fn register_env_import(
                             for (i, val) in raw_params.iter().enumerate() {
                                 buf[i] = val_to_u64(val)?;
                             }
-                            dispatch_env_call(&mut caller, &sym, &buf[..raw_params.len()])?
+                            dispatch_env_call(
+                                &mut caller,
+                                intrinsic_id,
+                                &sym,
+                                &buf[..raw_params.len()],
+                            )?
                         } else {
                             let mut vec = Vec::with_capacity(raw_params.len());
                             for val in raw_params {
                                 vec.push(val_to_u64(val)?);
                             }
-                            dispatch_env_call(&mut caller, &sym, &vec)?
+                            dispatch_env_call(&mut caller, intrinsic_id, &sym, &vec)?
                         };
 
                         if let Some(ref res_ty) = result_ty
@@ -850,13 +1700,13 @@ pub(crate) fn build_module_linker(
     Ok(linker)
 }
 
-/// Instantiates a fresh [`CachedInstance`] using `linker` and `compiled_module`.
+/// Instantiates a fresh [`CachedInstance`] using pre-resolved `instance_pre` and `exports`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn instantiate_fresh(
     engine: &Engine,
     epoch_driver: &EpochDriver,
-    compiled_module: &Module,
-    linker: &Linker<CachedStoreState>,
+    instance_pre: &InstancePre<CachedStoreState>,
+    exports: &PreResolvedExports,
     internal_exports: &Arc<InternalExportNames>,
     declared_initial_pages: Option<u32>,
     declared_max_pages: Option<u32>,
@@ -866,15 +1716,18 @@ pub(crate) fn instantiate_fresh(
     host: &mut dyn HostContext,
 ) -> Result<InstantiateOutcome, EngineError> {
     let max_memory_bytes = (invocation.max_pages as usize).saturating_mul(WASM_PAGE_BYTES);
+    let init_pages = declared_initial_pages.unwrap_or(0);
     let state = CachedStoreState {
         max_pages: invocation.max_pages,
         declared_max_pages,
         max_call_depth: invocation.max_call_depth,
         count_env_host_calls,
-        logical_pages: declared_initial_pages.unwrap_or(0),
+        logical_pages: init_pages,
+        high_water_pages: init_pages,
         internal_exports: Arc::clone(internal_exports),
         cached_memory: None,
         cached_depth_cur: None,
+        cached_depth_max: None,
         cached_mem_bytes: None,
         recorded_trap: None,
         exited_code: None,
@@ -889,10 +1742,10 @@ pub(crate) fn instantiate_fresh(
     let instance_res = if has_start {
         let (_epoch_guard, ticks) = epoch_driver.arm(invocation.deadline_us);
         store.set_epoch_deadline(ticks);
-        with_scoped_host(&mut store, host, |s| linker.instantiate(s, compiled_module))
+        with_scoped_host(&mut store, host, |s| instance_pre.instantiate(s))
     } else {
         store.set_epoch_deadline(SETUP_EPOCH_TICKS);
-        linker.instantiate(&mut store, compiled_module)
+        instance_pre.instantiate(&mut store)
     };
 
     let instance = match instance_res {
@@ -911,67 +1764,74 @@ pub(crate) fn instantiate_fresh(
                     map_wasmtime_trap(*trap, invocation.max_call_depth),
                 )));
             }
+            if err.downcast_ref::<PoolConcurrencyLimitError>().is_some()
+                || err
+                    .chain()
+                    .any(|cause| cause.is::<PoolConcurrencyLimitError>())
+            {
+                return Ok(InstantiateOutcome::PoolExhausted(format!(
+                    "wasmtime pooling allocator concurrency limit reached: {err}"
+                )));
+            }
             return Err(EngineError::InstantiationFailed {
                 reason: format!("wasmtime instantiation failed: {err}"),
             });
         }
     };
 
-    let memory = internal_exports
+    let memory = exports
         .memory
-        .as_deref()
-        .and_then(|name| instance.get_memory(&mut store, name));
-    let depth_cur_global = internal_exports
+        .as_ref()
+        .and_then(|idx| instance.get_module_export(&mut store, idx))
+        .and_then(Extern::into_memory);
+    let depth_cur_global = exports
         .depth_cur_global
-        .as_deref()
-        .and_then(|name| instance.get_global(&mut store, name));
-    let mem_bytes_global = internal_exports
+        .as_ref()
+        .and_then(|idx| instance.get_module_export(&mut store, idx))
+        .and_then(Extern::into_global);
+    let depth_max_global = exports
+        .depth_max_global
+        .as_ref()
+        .and_then(|idx| instance.get_module_export(&mut store, idx))
+        .and_then(Extern::into_global);
+    let mem_bytes_global = exports
         .mem_bytes_global
-        .as_deref()
-        .and_then(|name| instance.get_global(&mut store, name));
+        .as_ref()
+        .and_then(|idx| instance.get_module_export(&mut store, idx))
+        .and_then(Extern::into_global);
 
     {
         let data = store.data_mut();
         data.cached_memory = memory;
         data.cached_depth_cur = depth_cur_global;
+        data.cached_depth_max = depth_max_global;
         data.cached_mem_bytes = mem_bytes_global;
     }
 
-    let apply_fn = instance
-        .get_typed_func::<(i64, i64, i64), ()>(&mut store, "apply")
+    let apply_fn = exports
+        .apply
+        .as_ref()
+        .and_then(|idx| instance.get_module_export(&mut store, idx))
+        .and_then(Extern::into_func)
+        .ok_or_else(|| EngineError::InstantiationFailed {
+            reason: "missing `apply(i64, i64, i64) -> ()` export".to_owned(),
+        })?
+        .typed::<(i64, i64, i64), ()>(&store)
         .map_err(|err| EngineError::InstantiationFailed {
-            reason: format!("missing or ill-typed `apply(i64, i64, i64) -> ()`: {err}"),
+            reason: format!("ill-typed `apply(i64, i64, i64) -> ()`: {err}"),
         })?;
-    let set_max_depth_fn = internal_exports
-        .set_max_depth
-        .as_deref()
-        .and_then(|name| instance.get_typed_func::<i32, ()>(&mut store, name).ok());
-    let get_depth_fn = internal_exports
-        .get_depth
-        .as_deref()
-        .and_then(|name| instance.get_typed_func::<(), i32>(&mut store, name).ok());
-    let get_shrunk_page_fn = internal_exports
-        .get_shrunk_page
-        .as_deref()
-        .and_then(|name| instance.get_typed_func::<(), i32>(&mut store, name).ok());
-    let get_bad_sig_fn = internal_exports
-        .get_bad_sig
-        .as_deref()
-        .and_then(|name| instance.get_typed_func::<(), i32>(&mut store, name).ok());
-    let reset_globals_fn = internal_exports
-        .reset_globals
-        .as_deref()
-        .and_then(|name| instance.get_typed_func::<(), ()>(&mut store, name).ok());
 
     Ok(InstantiateOutcome::Ready(Box::new(CachedInstance {
         store,
+        instance,
+        exports: exports.clone(),
         memory,
         apply_fn,
-        set_max_depth_fn,
-        get_depth_fn,
-        get_shrunk_page_fn,
-        get_bad_sig_fn,
-        reset_globals_fn,
+        set_max_depth_fn: None,
+        reset_globals_fn: None,
+        reset_globals_resolved: false,
+        set_max_depth_resolved: false,
+        applied_max_call_depth: None,
         dirty: false,
     })))
 }
@@ -992,22 +1852,28 @@ pub(crate) fn execute_on_instance(
     let init_pages = declared_initial_pages.unwrap_or(0);
     let max_memory_bytes = (invocation.max_pages as usize).saturating_mul(WASM_PAGE_BYTES);
 
-    {
+    let prev_high_water_pages = {
         let state = inst.store.data_mut();
+        let prev_hw = state.high_water_pages.max(init_pages);
         state.max_pages = invocation.max_pages;
         state.max_call_depth = invocation.max_call_depth;
         state.logical_pages = init_pages;
+        state.high_water_pages = init_pages;
         state.recorded_trap = None;
         state.exited_code = None;
         state.limiter.max_memory_bytes = max_memory_bytes;
-    }
+        prev_hw
+    };
 
     if inst.dirty {
-        // 1. Clean-slate linear memory reset: zero initial pages and replay active data segments
-        //    in original WebAssembly instantiation order.
+        // 1. Clean-slate linear memory reset: zero ONLY pages actually touched during the
+        //    previous invocation (`0..prev_high_water_pages * 64 KiB`), then replay active
+        //    data segments in original WebAssembly instantiation order.
         if let Some(mem) = inst.memory {
+            let dirty_bytes = (prev_high_water_pages as usize).saturating_mul(WASM_PAGE_BYTES);
             let data = mem.data_mut(&mut inst.store);
-            data.fill(0);
+            let zero_end = dirty_bytes.min(data.len());
+            data[..zero_end].fill(0);
             for seg in initial_data {
                 if let Some(end) = seg.offset.checked_add(seg.bytes.len())
                     && end <= data.len()
@@ -1018,7 +1884,18 @@ pub(crate) fn execute_on_instance(
         }
 
         // 2. Restore ALL mutable globals (contract globals, Fork #10 spill globals, Q7 depth
-        //    globals, bad-sig flag, and memory-shrink globals).
+        //    globals, bad-sig flag, and memory-shrink globals). Lazily resolve `reset_globals_fn`
+        //    on first reuse so 1-shot discarded instances pay zero lookup cost.
+        if !inst.reset_globals_resolved {
+            inst.reset_globals_fn = inst
+                .exports
+                .reset_globals
+                .as_ref()
+                .and_then(|idx| inst.instance.get_module_export(&mut inst.store, idx))
+                .and_then(Extern::into_func)
+                .and_then(|f| f.typed::<(), ()>(&inst.store).ok());
+            inst.reset_globals_resolved = true;
+        }
         if let Some(ref reset_fn) = inst.reset_globals_fn {
             inst.store.set_epoch_deadline(SETUP_EPOCH_TICKS);
             reset_fn
@@ -1026,6 +1903,9 @@ pub(crate) fn execute_on_instance(
                 .map_err(|err| EngineError::InstantiationFailed {
                     reason: format!("failed to reset mutable globals: {err}"),
                 })?;
+        } else if let Some(mem_bytes_glob) = inst.store.data().cached_mem_bytes {
+            let init_bytes = i64::from(init_pages) * (WASM_PAGE_BYTES as i64);
+            let _ = mem_bytes_glob.set(&mut inst.store, Val::I64(init_bytes));
         }
     }
 
@@ -1033,14 +1913,41 @@ pub(crate) fn execute_on_instance(
     // clean-slate reset on the next action.
     inst.dirty = true;
 
-    // 3. Apply dynamic `max_call_depth` per invocation (Q7).
-    if let Some(ref set_depth_fn) = inst.set_max_depth_fn {
-        inst.store.set_epoch_deadline(SETUP_EPOCH_TICKS);
-        set_depth_fn
-            .call(&mut inst.store, invocation.max_call_depth as i32)
-            .map_err(|err| EngineError::InstantiationFailed {
-                reason: format!("failed to initialize dynamic max_call_depth: {err}"),
-            })?;
+    // 3. Apply dynamic `max_call_depth` per invocation (Q7) — skipped when unchanged!
+    //    `reset_globals_fn` already resets `depth_cur_global` to 0 while leaving `depth_max_global`
+    //    intact, so we only update `depth_max_global` on first call or limit change (0 ns hot path!).
+    if inst.applied_max_call_depth != Some(invocation.max_call_depth) {
+        if let Some(depth_max_glob) = inst.store.data().cached_depth_max {
+            depth_max_glob
+                .set(&mut inst.store, Val::I32(invocation.max_call_depth as i32))
+                .map_err(|err| EngineError::InstantiationFailed {
+                    reason: format!("failed to initialize dynamic max_call_depth global: {err}"),
+                })?;
+            if let Some(depth_cur_glob) = inst.store.data().cached_depth_cur {
+                let _ = depth_cur_glob.set(&mut inst.store, Val::I32(0));
+            }
+            inst.applied_max_call_depth = Some(invocation.max_call_depth);
+        } else {
+            if !inst.set_max_depth_resolved {
+                inst.set_max_depth_fn = inst
+                    .exports
+                    .set_max_depth
+                    .as_ref()
+                    .and_then(|idx| inst.instance.get_module_export(&mut inst.store, idx))
+                    .and_then(Extern::into_func)
+                    .and_then(|f| f.typed::<i32, ()>(&inst.store).ok());
+                inst.set_max_depth_resolved = true;
+            }
+            if let Some(ref set_depth_fn) = inst.set_max_depth_fn {
+                inst.store.set_epoch_deadline(SETUP_EPOCH_TICKS);
+                set_depth_fn
+                    .call(&mut inst.store, invocation.max_call_depth as i32)
+                    .map_err(|err| EngineError::InstantiationFailed {
+                        reason: format!("failed to initialize dynamic max_call_depth: {err}"),
+                    })?;
+                inst.applied_max_call_depth = Some(invocation.max_call_depth);
+            }
+        }
     }
 
     let params = (
@@ -1089,7 +1996,13 @@ fn classify_execution_trap(
     }
 
     // 4. Q7 instrumented call-depth overflow (`$depth_cur > max_call_depth`).
-    if let Some(ref get_depth) = inst.get_depth_fn {
+    if let Some(ref idx) = inst.exports.get_depth
+        && let Some(get_depth) = inst
+            .instance
+            .get_module_export(&mut inst.store, idx)
+            .and_then(Extern::into_func)
+            .and_then(|f| f.typed::<(), i32>(&inst.store).ok())
+    {
         inst.store.set_epoch_deadline(SETUP_EPOCH_TICKS);
         if let Ok(depth) = get_depth.call(&mut inst.store, ())
             && (depth as u32) > invocation.max_call_depth
@@ -1101,7 +2014,14 @@ fn classify_execution_trap(
     }
 
     // 5. Shrunk-page vs never-allocated logical bounds trap from `memory.grow` rewriting.
-    if may_shrink_memory && let Some(ref get_page) = inst.get_shrunk_page_fn {
+    if may_shrink_memory
+        && let Some(ref idx) = inst.exports.get_shrunk_page
+        && let Some(get_page) = inst
+            .instance
+            .get_module_export(&mut inst.store, idx)
+            .and_then(Extern::into_func)
+            .and_then(|f| f.typed::<(), i32>(&inst.store).ok())
+    {
         inst.store.set_epoch_deadline(SETUP_EPOCH_TICKS);
         if let Ok(page_i32) = get_page.call(&mut inst.store, ())
             && page_i32 >= 0
@@ -1122,7 +2042,13 @@ fn classify_execution_trap(
     }
 
     // 6. High-arity `call_indirect` pre-spilling signature mismatch (Audit #08 Fork #2).
-    if let Some(ref get_bad_sig) = inst.get_bad_sig_fn {
+    if let Some(ref idx) = inst.exports.get_bad_sig
+        && let Some(get_bad_sig) = inst
+            .instance
+            .get_module_export(&mut inst.store, idx)
+            .and_then(Extern::into_func)
+            .and_then(|f| f.typed::<(), i32>(&inst.store).ok())
+    {
         inst.store.set_epoch_deadline(SETUP_EPOCH_TICKS);
         if let Ok(flag) = get_bad_sig.call(&mut inst.store, ())
             && flag != 0

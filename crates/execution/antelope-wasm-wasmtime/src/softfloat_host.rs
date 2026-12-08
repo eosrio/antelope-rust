@@ -29,6 +29,7 @@ pub(crate) trait InjectedWasmtimeState: 'static {
     fn declared_max_pages(&self) -> Option<u32>;
     fn logical_pages(&self) -> u32;
     fn set_logical_pages(&mut self, pages: u32);
+    fn bump_high_water_pages(&mut self, pages: u32);
     fn cached_memory(&self) -> Option<Memory>;
     fn set_cached_memory(&mut self, mem: Memory);
     fn cached_mem_bytes_global(&self) -> Option<Global>;
@@ -615,9 +616,9 @@ fn register_memory_grow<T: InjectedWasmtimeState>(
         .func_wrap(
             INJECTED_MODULE_NAME,
             MEMORY_GROW_IMPORT,
-            |mut caller: Caller<'_, T>, delta: i32| -> i32 {
+            |mut caller: Caller<'_, T>, delta: i32| -> Result<i32, WasmtimeError> {
                 let Some(mem) = find_memory(&mut caller) else {
-                    return -1;
+                    return Ok(-1);
                 };
                 let old_pages = caller.data().logical_pages();
                 let effective_max = caller
@@ -627,29 +628,48 @@ fn register_memory_grow<T: InjectedWasmtimeState>(
 
                 let new_pages = if delta >= 0 {
                     let Some(target) = old_pages.checked_add(delta as u32) else {
-                        return -1;
+                        return Ok(-1);
                     };
                     if target > effective_max {
-                        return -1;
+                        return Ok(-1);
                     }
                     let backing_pages = mem.size(&caller) as u32;
                     if target > backing_pages {
                         let extra = u64::from(target - backing_pages);
                         if mem.grow(&mut caller, extra).is_err() {
-                            return -1;
+                            return Ok(-1);
                         }
                     }
-                    let start = (old_pages as usize).saturating_mul(WASM_PAGE_BYTES);
-                    let end = (target as usize).saturating_mul(WASM_PAGE_BYTES);
-                    let data = mem.data_mut(&mut caller);
-                    if end <= data.len() {
-                        data[start..end].fill(0);
+                    // Newly grown pages `[backing_pages, target)` returned by `mem.grow` are
+                    // guaranteed zero-initialized by WebAssembly/Wasmtime; only zero previously
+                    // committed backing pages `[old_pages, target.min(backing_pages))` that were
+                    // shrunk and are now being re-exposed.
+                    let reused_end_pages = target.min(backing_pages);
+                    if reused_end_pages > old_pages {
+                        let start = (old_pages as usize).saturating_mul(WASM_PAGE_BYTES);
+                        let end = (reused_end_pages as usize).saturating_mul(WASM_PAGE_BYTES);
+                        let data = mem.data_mut(&mut caller);
+                        if end <= data.len() {
+                            data[start..end].fill(0);
+                        }
                     }
                     target
                 } else {
                     let shrink = delta.unsigned_abs();
                     if shrink > old_pages {
-                        return -1;
+                        return Ok(-1);
+                    }
+                    // When compiled without per-load/store software bounds checks (native hardware
+                    // guard pages mode), an actual shrink (`0 < shrink <= old_pages`) cannot trap
+                    // accesses to released backing pages without software checks. Signal a clean
+                    // rollback & retry through the full software-bounds tier!
+                    let has_software_mem_bounds = caller.data().cached_mem_bytes_global().is_some()
+                        || caller.data().mem_bytes_global_name().is_some();
+                    if !has_software_mem_bounds {
+                        caller
+                            .data_mut()
+                            .record_trap(TrapKind::NegativeMemoryGrowFallback);
+                        return Err(WasmtimeError::from(Trap::UnreachableCodeReached));
                     }
                     let target = old_pages - shrink;
                     let start = (target as usize).saturating_mul(WASM_PAGE_BYTES);
@@ -662,6 +682,7 @@ fn register_memory_grow<T: InjectedWasmtimeState>(
                 };
 
                 caller.data_mut().set_logical_pages(new_pages);
+                caller.data_mut().bump_high_water_pages(new_pages);
                 let mem_bytes_global = caller.data().cached_mem_bytes_global().or_else(|| {
                     let glob_name = caller.data().mem_bytes_global_name()?.to_owned();
                     let g = caller
@@ -674,7 +695,7 @@ fn register_memory_grow<T: InjectedWasmtimeState>(
                     let new_bytes = i64::from(new_pages) * (WASM_PAGE_BYTES as i64);
                     let _ = mem_bytes_global.set(&mut caller, Val::I64(new_bytes));
                 }
-                old_pages as i32
+                Ok(old_pages as i32)
             },
         )
         .map_err(|e| map_linker_err(MEMORY_GROW_IMPORT, e))?;

@@ -92,7 +92,7 @@ pub const fn f128_le(a: F128Bits, b: F128Bits) -> bool {
 
 /// Unpacks a non-zero finite `F128Bits` into `(unbiased_exp, sig127)` where bit 126
 /// (`1 << 126`) is the implicit leading 1 and bits `13..=0` are zero.
-#[inline]
+#[inline(always)]
 const fn unpack_norm_f128(a: F128Bits) -> (i32, u128) {
     let exp = a.exponent() as i32;
     let frac = a.fraction();
@@ -110,7 +110,7 @@ const fn unpack_norm_f128(a: F128Bits) -> (i32, u128) {
 ///
 /// Invariant: exact magnitude is `sig127 * 2^(unbiased_exp - 126)` with sticky bit in bit 0,
 /// and `sig127` is normalized to `[1 << 126, 1 << 127)` (or `0`).
-#[inline]
+#[inline(always)]
 const fn round_pack_f128(sign: bool, unbiased_exp: i32, mut sig127: u128) -> F128Bits {
     let sign_mask = if sign { F128_SIGN_MASK } else { 0 };
     if sig127 == 0 {
@@ -258,7 +258,7 @@ pub const fn f128_sub(a: F128Bits, b: F128Bits) -> F128Bits {
 }
 
 /// Exact widening 128×128 -> 256-bit unsigned product returned as `(hi128, lo128)`.
-#[inline]
+#[inline(always)]
 const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
     let a_lo = a as u64 as u128;
     let a_hi = (a >> 64) as u64 as u128;
@@ -279,25 +279,35 @@ const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
 /// Software-only `f128_mul` (`__multf3`) matching SoftFloat 3e `8086-SSE`.
 #[inline]
 pub const fn f128_mul(a: F128Bits, b: F128Bits) -> F128Bits {
-    if a.is_nan() || b.is_nan() {
-        return propagate_nan_f128(a, b);
-    }
+    let exp_a_raw = a.exponent();
+    let exp_b_raw = b.exponent();
     let sign = a.sign_bit() ^ b.sign_bit();
-    let sign_mask = if sign { F128_SIGN_MASK } else { 0 };
-    if a.is_infinite() || b.is_infinite() {
-        if a.is_zero() || b.is_zero() {
-            return F128Bits::DEFAULT_NAN;
-        }
-        return F128Bits::from_u128(sign_mask | ((F128_EXP_MAX as u128) << 112));
-    }
-    if a.is_zero() || b.is_zero() {
-        return F128Bits::from_u128(sign_mask);
-    }
-
-    let (exp_a, sig_a127) = unpack_norm_f128(a);
-    let (exp_b, sig_b127) = unpack_norm_f128(b);
-    let sig_a = sig_a127 >> 14; // 113-bit [1<<112, 1<<113)
-    let sig_b = sig_b127 >> 14;
+    let (exp_a, sig_a, exp_b, sig_b) =
+        if exp_a_raw.wrapping_sub(1) < 0x7FFE && exp_b_raw.wrapping_sub(1) < 0x7FFE {
+            (
+                (exp_a_raw as i32) - F128_EXP_BIAS,
+                F128_IMPLICIT_ONE | a.fraction(),
+                (exp_b_raw as i32) - F128_EXP_BIAS,
+                F128_IMPLICIT_ONE | b.fraction(),
+            )
+        } else {
+            if a.is_nan() || b.is_nan() {
+                return propagate_nan_f128(a, b);
+            }
+            let sign_mask = if sign { F128_SIGN_MASK } else { 0 };
+            if a.is_infinite() || b.is_infinite() {
+                if a.is_zero() || b.is_zero() {
+                    return F128Bits::DEFAULT_NAN;
+                }
+                return F128Bits::from_u128(sign_mask | ((F128_EXP_MAX as u128) << 112));
+            }
+            if a.is_zero() || b.is_zero() {
+                return F128Bits::from_u128(sign_mask);
+            }
+            let (ea, sa127) = unpack_norm_f128(a);
+            let (eb, sb127) = unpack_norm_f128(b);
+            (ea, sa127 >> 14, eb, sb127 >> 14)
+        };
     let mut exp = exp_a + exp_b;
 
     // Exact 226-bit product in [1<<224, 1<<226):
@@ -318,40 +328,59 @@ pub const fn f128_mul(a: F128Bits, b: F128Bits) -> F128Bits {
     round_pack_f128(sign, exp, sig127)
 }
 
+/// Exact wrapping `u128 * u32` using one 64×64->128 widening multiply and one 64×64->64 multiply.
+#[inline(always)]
+const fn mul_u128_by_u32(a: u128, q: u32) -> u128 {
+    let q64 = q as u64;
+    let lo = (a as u64 as u128) * (q64 as u128);
+    let hi = ((a >> 64) as u64).wrapping_mul(q64);
+    lo.wrapping_add((hi as u128) << 64)
+}
+
 /// Software-only `f128_div` (`__divtf3`) matching Berkeley SoftFloat 3e `8086-SSE` (`f128_div.c`).
 ///
-/// Uses the four-limb 29-bit reciprocal-estimate division algorithm (`approx_recip32_1`)
+/// Uses the unrolled four-limb 29-bit reciprocal-estimate division algorithm (`approx_recip32_1`)
 /// with zero linear-memory loads and zero host floating-point instructions.
 #[inline]
 pub const fn f128_div(a: F128Bits, b: F128Bits) -> F128Bits {
-    if a.is_nan() || b.is_nan() {
-        return propagate_nan_f128(a, b);
-    }
+    let exp_a_raw = a.exponent();
+    let exp_b_raw = b.exponent();
     let sign = a.sign_bit() ^ b.sign_bit();
-    let sign_mask = if sign { F128_SIGN_MASK } else { 0 };
-    if a.is_infinite() {
-        if b.is_infinite() {
-            return F128Bits::DEFAULT_NAN;
-        }
-        return F128Bits::from_u128(sign_mask | ((F128_EXP_MAX as u128) << 112));
-    }
-    if b.is_infinite() {
-        return F128Bits::from_u128(sign_mask);
-    }
-    if b.is_zero() {
-        if a.is_zero() {
-            return F128Bits::DEFAULT_NAN;
-        }
-        return F128Bits::from_u128(sign_mask | ((F128_EXP_MAX as u128) << 112));
-    }
-    if a.is_zero() {
-        return F128Bits::from_u128(sign_mask);
-    }
-
-    let (exp_a, sig_a127) = unpack_norm_f128(a);
-    let (exp_b, sig_b127) = unpack_norm_f128(b);
-    let sig_a = sig_a127 >> 14; // 113-bit [1<<112, 1<<113)
-    let sig_b = sig_b127 >> 14;
+    let (exp_a, sig_a, exp_b, sig_b) =
+        if exp_a_raw.wrapping_sub(1) < 0x7FFE && exp_b_raw.wrapping_sub(1) < 0x7FFE {
+            (
+                (exp_a_raw as i32) - F128_EXP_BIAS,
+                F128_IMPLICIT_ONE | a.fraction(),
+                (exp_b_raw as i32) - F128_EXP_BIAS,
+                F128_IMPLICIT_ONE | b.fraction(),
+            )
+        } else {
+            if a.is_nan() || b.is_nan() {
+                return propagate_nan_f128(a, b);
+            }
+            let sign_mask = if sign { F128_SIGN_MASK } else { 0 };
+            if a.is_infinite() {
+                if b.is_infinite() {
+                    return F128Bits::DEFAULT_NAN;
+                }
+                return F128Bits::from_u128(sign_mask | ((F128_EXP_MAX as u128) << 112));
+            }
+            if b.is_infinite() {
+                return F128Bits::from_u128(sign_mask);
+            }
+            if b.is_zero() {
+                if a.is_zero() {
+                    return F128Bits::DEFAULT_NAN;
+                }
+                return F128Bits::from_u128(sign_mask | ((F128_EXP_MAX as u128) << 112));
+            }
+            if a.is_zero() {
+                return F128Bits::from_u128(sign_mask);
+            }
+            let (ea, sa127) = unpack_norm_f128(a);
+            let (eb, sb127) = unpack_norm_f128(b);
+            (ea, sa127 >> 14, eb, sb127 >> 14)
+        };
     let mut exp = exp_a - exp_b;
 
     let mut rem = sig_a;
@@ -361,30 +390,43 @@ pub const fn f128_div(a: F128Bits, b: F128Bits) -> F128Bits {
     }
 
     let recip32 = approx_recip32_1((sig_b >> 81) as u32) as u64;
-    let mut qs = [0u32; 3];
-    let mut ix: i32 = 3;
-    let mut q: u32;
-    loop {
-        let q64 = (((rem >> 83) as u32) as u64).wrapping_mul(recip32);
-        q = (q64.wrapping_add(0x8000_0000) >> 32) as u32;
-        ix -= 1;
-        if ix < 0 {
-            break;
-        }
-        rem = rem.wrapping_shl(29);
-        let term = sig_b.wrapping_mul(q as u128);
-        rem = rem.wrapping_sub(term);
-        if (rem as i128) < 0 {
-            q = q.wrapping_sub(1);
-            rem = rem.wrapping_add(sig_b);
-        }
-        qs[ix as usize] = q;
+
+    // Unrolled 3 full 29-bit quotient limbs (q2, q1, q0) + final limb q:
+    let mut q2 = ((((rem >> 83) as u32 as u64).wrapping_mul(recip32)).wrapping_add(0x8000_0000)
+        >> 32) as u32;
+    rem = rem
+        .wrapping_shl(29)
+        .wrapping_sub(mul_u128_by_u32(sig_b, q2));
+    if (rem as i128) < 0 {
+        q2 = q2.wrapping_sub(1);
+        rem = rem.wrapping_add(sig_b);
     }
 
+    let mut q1 = ((((rem >> 83) as u32 as u64).wrapping_mul(recip32)).wrapping_add(0x8000_0000)
+        >> 32) as u32;
+    rem = rem
+        .wrapping_shl(29)
+        .wrapping_sub(mul_u128_by_u32(sig_b, q1));
+    if (rem as i128) < 0 {
+        q1 = q1.wrapping_sub(1);
+        rem = rem.wrapping_add(sig_b);
+    }
+
+    let mut q0 = ((((rem >> 83) as u32 as u64).wrapping_mul(recip32)).wrapping_add(0x8000_0000)
+        >> 32) as u32;
+    rem = rem
+        .wrapping_shl(29)
+        .wrapping_sub(mul_u128_by_u32(sig_b, q0));
+    if (rem as i128) < 0 {
+        q0 = q0.wrapping_sub(1);
+        rem = rem.wrapping_add(sig_b);
+    }
+
+    let mut q = ((((rem >> 83) as u32 as u64).wrapping_mul(recip32)).wrapping_add(0x8000_0000)
+        >> 32) as u32;
+
     if (q.wrapping_add(1) & 7) < 2 {
-        rem = rem.wrapping_shl(29);
-        let term = sig_b.wrapping_mul(q as u128);
-        rem = rem.wrapping_sub(term);
+        rem = rem.wrapping_shl(29).wrapping_sub(mul_u128_by_u32(sig_b, q));
         if (rem as i128) < 0 {
             q = q.wrapping_sub(1);
             rem = rem.wrapping_add(sig_b);
@@ -398,13 +440,13 @@ pub const fn f128_div(a: F128Bits, b: F128Bits) -> F128Bits {
     }
 
     // Reconstruct 113-bit significand + 4 extra bits shifted left by 14 into sig127 format:
-    //   qs[2] at bit 83 + 14 = 97
-    //   qs[1] at bit 54 + 14 = 68
-    //   qs[0] at bit 25 + 14 = 39
-    //   q     at bit (25 - 29) + 14 = 10  (bits 28..4 at 38..14, bits 3..0 at 13..10)
-    let sig127 = ((qs[2] as u128) << 97)
-        .wrapping_add((qs[1] as u128) << 68)
-        .wrapping_add((qs[0] as u128) << 39)
+    //   q2 at bit 83 + 14 = 97
+    //   q1 at bit 54 + 14 = 68
+    //   q0 at bit 25 + 14 = 39
+    //   q  at bit (25 - 29) + 14 = 10  (bits 28..4 at 38..14, bits 3..0 at 13..10)
+    let sig127 = ((q2 as u128) << 97)
+        .wrapping_add((q1 as u128) << 68)
+        .wrapping_add((q0 as u128) << 39)
         .wrapping_add((q as u128) << 10);
     round_pack_f128(sign, exp, sig127)
 }
@@ -836,7 +878,7 @@ pub const fn ui64_to_f128(a: u64) -> F128Bits {
     u64_to_f128_signed(false, a)
 }
 
-#[inline]
+#[inline(always)]
 const fn u128_to_f64_signed(sign: bool, mag: u128) -> F64Bits {
     if mag == 0 {
         return F64Bits::POS_ZERO;
@@ -869,18 +911,25 @@ pub const fn f128_unordtf2(a: F128Bits, b: F128Bits) -> i32 {
     if a.is_nan() || b.is_nan() { 1 } else { 0 }
 }
 
-#[inline]
+#[inline(always)]
 const fn cmptf2_impl(a: F128Bits, b: F128Bits, nan_ret: i32) -> i32 {
     if a.is_nan() || b.is_nan() {
         return nan_ret;
     }
-    if f128_lt(a, b) {
-        -1
-    } else if f128_eq(a, b) {
-        0
-    } else {
-        1
+    let ua = a.to_u128();
+    let ub = b.to_u128();
+    if ua == ub || ((ua | ub) & F128_ABS_MASK) == 0 {
+        return 0;
     }
+    let sign_a = a.sign_bit();
+    let lt = if sign_a != b.sign_bit() {
+        sign_a
+    } else if sign_a {
+        ua > ub
+    } else {
+        ua < ub
+    };
+    if lt { -1 } else { 1 }
 }
 
 /// Software-only `__eqtf2` matching `compiler_builtins.cpp:239-241` (`nan => 1`).

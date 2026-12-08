@@ -29,7 +29,7 @@ use wasmtime::Engine;
 use crate::config_builder::SharedCompilerSettings;
 use crate::host_bridge::PreparedDataSegment;
 use crate::oop_compiler::{OopCraneliftCache, compile_out_of_process_cancellable};
-use crate::{CompiledBackend, PooledInstance, build_compiled_backend};
+use crate::{CompiledBackend, EnginePoolRegistry, PooledInstance, build_compiled_backend};
 
 /// Bounded capacity of the background OOP Cranelift compilation queue.
 ///
@@ -138,6 +138,7 @@ impl TieredCompilerWorker {
     /// of capacity [`TIERED_COMPILE_QUEUE_CAPACITY`].
     pub(crate) fn new(
         cranelift_engine: Engine,
+        cranelift_pool_registry: Arc<EnginePoolRegistry>,
         oop_cache: Arc<OopCraneliftCache>,
     ) -> Result<Self, EngineError> {
         let (tx, rx) = mpsc::sync_channel::<TieredCompileJob>(TIERED_COMPILE_QUEUE_CAPACITY);
@@ -155,6 +156,7 @@ impl TieredCompilerWorker {
                 worker_loop(
                     rx,
                     cranelift_engine,
+                    cranelift_pool_registry,
                     oop_cache,
                     bg_stats,
                     bg_shutdown,
@@ -249,6 +251,7 @@ impl Drop for TieredCompilerWorker {
 fn worker_loop(
     rx: Receiver<TieredCompileJob>,
     cranelift_engine: Engine,
+    cranelift_pool_registry: Arc<EnginePoolRegistry>,
     oop_cache: Arc<OopCraneliftCache>,
     stats: Arc<TieredStatsAtomic>,
     shutdown: Arc<AtomicBool>,
@@ -283,6 +286,7 @@ fn worker_loop(
         match compile_res {
             Ok(cl_module) => match build_compiled_backend(
                 &cranelift_engine,
+                &cranelift_pool_registry,
                 cl_module,
                 &job.internal_exports,
                 job.initial_data,

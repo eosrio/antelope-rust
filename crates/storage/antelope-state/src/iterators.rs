@@ -5,6 +5,65 @@
 //! `apply_context.cpp:783-1035`).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+
+/// Zero-dependency fast non-cryptographic hasher (`FxHash` multiply-xor) for short-lived,
+/// trusted internal lookup maps (iterator caches and per-block dirty-key indices).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct FastBuildHasher;
+
+pub(crate) struct FastHasher(u64);
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes(bytes[..8].try_into().expect("8 bytes"));
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u64::from(u32::from_ne_bytes(bytes[..4].try_into().expect("4 bytes")));
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+/// Threshold below which `TableIteratorCache` scans its compact `Vec` linearly with zero
+/// `HashMap` bucket allocation (covers >99% of Antelope actions).
+const LINEAR_SCAN_THRESHOLD: usize = 8;
 
 use crate::backend::FinalizedBackend;
 use crate::keys::{Float64Key, Float128Key, Key256};
@@ -27,10 +86,12 @@ type RowTuple = (u64, u64, u64, u64);
 /// - `0, 1, 2, ...` are deterministic row iterators deduplicated by `(code, scope, table, pk)`.
 #[derive(Debug, Default, Clone)]
 pub struct TableIteratorCache {
-    table_to_end: HashMap<TableTuple, i32>,
+    table_to_end: HashMap<TableTuple, i32, FastBuildHasher>,
     end_to_table: Vec<TableTuple>,
     itr_to_row: Vec<Option<RowTuple>>,
-    row_to_itr: HashMap<RowTuple, i32>,
+    row_to_itr: HashMap<RowTuple, i32, FastBuildHasher>,
+    table_map_active: bool,
+    row_map_active: bool,
 }
 
 impl TableIteratorCache {
@@ -40,27 +101,72 @@ impl TableIteratorCache {
         Self::default()
     }
 
+    /// Clears all cached tables and iterators while retaining allocated buffers for reuse.
+    #[inline]
+    pub fn clear(&mut self) {
+        if self.table_map_active {
+            self.table_to_end.clear();
+            self.table_map_active = false;
+        }
+        self.end_to_table.clear();
+        self.itr_to_row.clear();
+        if self.row_map_active {
+            self.row_to_itr.clear();
+            self.row_map_active = false;
+        }
+    }
+
     /// Caches `table` and returns its stable negative end iterator (`-2, -3, ...`).
+    #[inline]
     pub fn cache_table(&mut self, table: TableTuple) -> i32 {
-        if let Some(&ei) = self.table_to_end.get(&table) {
+        if self.table_map_active {
+            if let Some(&ei) = self.table_to_end.get(&table) {
+                return ei;
+            }
+            let idx = self.end_to_table.len();
+            let ei = -((idx as i32) + 2);
+            self.end_to_table.push(table);
+            self.table_to_end.insert(table, ei);
             return ei;
+        }
+        for (idx, &t) in self.end_to_table.iter().enumerate() {
+            if t == table {
+                return -((idx as i32) + 2);
+            }
         }
         let idx = self.end_to_table.len();
         let ei = -((idx as i32) + 2);
         self.end_to_table.push(table);
-        self.table_to_end.insert(table, ei);
+        if self.end_to_table.len() > LINEAR_SCAN_THRESHOLD {
+            self.table_to_end.clear();
+            for (i, &t) in self.end_to_table.iter().enumerate() {
+                self.table_to_end.insert(t, -((i as i32) + 2));
+            }
+            self.table_map_active = true;
+        }
         ei
     }
 
     /// Returns the cached negative end iterator for `table`, erroring if not yet cached.
+    #[inline]
     pub fn end_iterator_for(&self, table: TableTuple) -> Result<i32, StateError> {
-        self.table_to_end
-            .get(&table)
-            .copied()
-            .ok_or_else(|| StateError::InvalidIterator("table not in iterator cache".to_owned()))
+        if self.table_map_active {
+            return self.table_to_end.get(&table).copied().ok_or_else(|| {
+                StateError::InvalidIterator("table not in iterator cache".to_owned())
+            });
+        }
+        for (idx, &t) in self.end_to_table.iter().enumerate() {
+            if t == table {
+                return Ok(-((idx as i32) + 2));
+            }
+        }
+        Err(StateError::InvalidIterator(
+            "table not in iterator cache".to_owned(),
+        ))
     }
 
     /// Resolves a negative end iterator (`ei < -1`) back to its `(code, scope, table)`.
+    #[inline]
     pub fn find_table_by_end_iterator(&self, ei: i32) -> Result<Option<TableTuple>, StateError> {
         if ei >= -1 {
             return Err(StateError::InvalidIterator(
@@ -76,17 +182,38 @@ impl TableIteratorCache {
     }
 
     /// Adds or deduplicates `row = (code, scope, table, primary_key)` and returns its `i32` iterator `>= 0`.
+    #[inline]
     pub fn add(&mut self, row: RowTuple) -> i32 {
-        if let Some(&itr) = self.row_to_itr.get(&row) {
+        if self.row_map_active {
+            if let Some(&itr) = self.row_to_itr.get(&row) {
+                return itr;
+            }
+            let itr = self.itr_to_row.len() as i32;
+            self.itr_to_row.push(Some(row));
+            self.row_to_itr.insert(row, itr);
             return itr;
+        }
+        for (idx, slot) in self.itr_to_row.iter().enumerate() {
+            if *slot == Some(row) {
+                return idx as i32;
+            }
         }
         let itr = self.itr_to_row.len() as i32;
         self.itr_to_row.push(Some(row));
-        self.row_to_itr.insert(row, itr);
+        if self.itr_to_row.len() > LINEAR_SCAN_THRESHOLD {
+            self.row_to_itr.clear();
+            for (idx, slot) in self.itr_to_row.iter().enumerate() {
+                if let Some(r) = *slot {
+                    self.row_to_itr.insert(r, idx as i32);
+                }
+            }
+            self.row_map_active = true;
+        }
         itr
     }
 
     /// Resolves a valid row iterator (`>= 0`) to `(code, scope, table, primary_key)`.
+    #[inline]
     pub fn get(&self, iterator: i32) -> Result<RowTuple, StateError> {
         if iterator == -1 {
             return Err(StateError::InvalidIterator(
@@ -107,6 +234,7 @@ impl TableIteratorCache {
     }
 
     /// Marks `iterator` as deleted (no-op if already deleted; errors on `-1`, end iterators, or OOB).
+    #[inline]
     pub fn remove(&mut self, iterator: i32) -> Result<(), StateError> {
         if iterator == -1 {
             return Err(StateError::InvalidIterator(
@@ -123,7 +251,9 @@ impl TableIteratorCache {
             .itr_to_row
             .get_mut(idx)
             .ok_or_else(|| StateError::InvalidIterator("iterator out of range".to_owned()))?;
-        if let Some(row) = slot.take() {
+        if let Some(row) = slot.take()
+            && self.row_map_active
+        {
             self.row_to_itr.remove(&row);
         }
         Ok(())
@@ -146,6 +276,8 @@ pub struct ActionIteratorCaches {
     pub idx_double: TableIteratorCache,
     /// `index_long_double_object` iterator cache.
     pub idx_long_double: TableIteratorCache,
+    /// Reusable per-action KV row read buffer (pooled across actions to avoid per-action malloc).
+    pub kv_scratch_buf: Vec<u8>,
 }
 
 impl ActionIteratorCaches {
@@ -153,6 +285,18 @@ impl ActionIteratorCaches {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clears all 6 table iterator caches while retaining allocated capacity for reuse.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.kv.clear();
+        self.idx64.clear();
+        self.idx128.clear();
+        self.idx256.clear();
+        self.idx_double.clear();
+        self.idx_long_double.clear();
+        self.kv_scratch_buf.clear();
     }
 }
 

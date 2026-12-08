@@ -15,8 +15,6 @@
 use crate::f32_ops::round_pack_f32;
 use crate::{F32Bits, F64Bits, shift_right_even_sticky_u64, shift_right_jam_u64};
 
-/// `2^52` (`inv_double_eps` in `softfloat.cpp:7`).
-const INV_DOUBLE_EPS: F64Bits = F64Bits(0x4330_0000_0000_0000);
 const F64_ONE: F64Bits = F64Bits(0x3FF0_0000_0000_0000);
 const F64_NEG_ONE: F64Bits = F64Bits(0xBFF0_0000_0000_0000);
 const F64_POS_2_31: F64Bits = F64Bits(0x41E0_0000_0000_0000);
@@ -28,7 +26,7 @@ const F64_POS_2_64: F64Bits = F64Bits(0x43F0_0000_0000_0000);
 
 /// Pure-`u64` widening 64×64 -> 128-bit unsigned multiply returned as `(hi, lo)`.
 /// Avoids `u128` `__multi3` / stack-pointer spills on `wasm32-unknown-unknown`.
-#[inline]
+#[inline(always)]
 const fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
     let a_lo = a & 0xFFFF_FFFF;
     let a_hi = a >> 32;
@@ -48,7 +46,7 @@ const fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
 
 /// Unpacks a non-zero finite `F64Bits` into `(unbiased_exp, sig63)` where bit 62
 /// (`0x4000_0000_0000_0000`) is the implicit leading 1 and bits `9..=0` are zero.
-#[inline]
+#[inline(always)]
 const fn unpack_norm_f64(a: F64Bits) -> (i32, u64) {
     let exp = a.exponent() as i32;
     let frac = a.fraction();
@@ -66,7 +64,7 @@ const fn unpack_norm_f64(a: F64Bits) -> (i32, u64) {
 ///
 /// Invariant: exact magnitude is `sig63 * 2^(unbiased_exp - 62)` with sticky bit in bit 0,
 /// and `sig63` is normalized to `[1 << 62, 1 << 63)` (or `0`).
-#[inline]
+#[inline(always)]
 pub(crate) const fn round_pack_f64(sign: bool, unbiased_exp: i32, mut sig63: u64) -> F64Bits {
     let sign_mask = (sign as u64) << 63;
     if sig63 == 0 {
@@ -262,7 +260,7 @@ const fn lut16_u16(index: u32, w0: u64, w1: u64, w2: u64, w3: u64) -> u32 {
 
 /// Berkeley SoftFloat 3e `softfloat_approxRecip32_1`: computes a 32-bit reciprocal estimate
 /// of a normalized 32-bit unsigned integer `a` (`0x8000_0000 <= a`) with zero memory loads.
-#[inline]
+#[inline(always)]
 pub(crate) const fn approx_recip32_1(a: u32) -> u32 {
     let index = (a >> 27) & 0xF;
     let eps = (a >> 11) & 0xFFFF;
@@ -290,8 +288,8 @@ pub(crate) const fn approx_recip32_1(a: u32) -> u32 {
 
 /// Berkeley SoftFloat 3e `softfloat_approxRecipSqrt32_1`: computes a 32-bit reciprocal
 /// square-root estimate of `(odd_exp_a, a)` with zero memory loads.
-#[inline]
-const fn approx_recip_sqrt32_1(odd_exp_a: u32, a: u32) -> u32 {
+#[inline(always)]
+pub(crate) const fn approx_recip_sqrt32_1(odd_exp_a: u32, a: u32) -> u32 {
     let index = ((a >> 27) & 0xE) + odd_exp_a;
     let eps = (a >> 12) & 0xFFFF;
     let k0 = lut16_u16(
@@ -771,56 +769,62 @@ pub const fn f64_max(a: F64Bits, b: F64Bits) -> F64Bits {
 
 /// Exact Antelope `_eosio_f64_ceil` (`softfloat.cpp:251-273`).
 ///
-/// Preserves signaling NaN payloads unquieted (`e >= 0x3FF + 52` returns `a` immediately).
+/// Pure integer bit-masking implementation (zero software add/sub calls);
+/// preserves signaling NaN payloads unquieted because `e >= 52` returns `a` immediately.
 #[inline]
 pub const fn f64_ceil(a: F64Bits) -> F64Bits {
-    let e = ((a.0 >> 52) & 0x7FF) as i32;
-    if e >= 0x3FF + 52 || f64_eq(a, F64Bits::POS_ZERO) {
+    let e = ((a.0 >> 52) & 0x7FF) as i32 - 0x3FF;
+    if e >= 52 {
         return a;
     }
-    let y = if a.sign_bit() {
-        f64_sub(f64_add(f64_sub(a, INV_DOUBLE_EPS), INV_DOUBLE_EPS), a)
+    if e >= 0 {
+        let m = 0x000F_FFFF_FFFF_FFFFu64 >> (e as u32);
+        if (a.0 & m) == 0 {
+            return a;
+        }
+        let mut v = a.0;
+        if (v >> 63) == 0 {
+            v = v.wrapping_add(m);
+        }
+        return F64Bits(v & !m);
+    }
+    if (a.0 >> 63) != 0 {
+        F64Bits::NEG_ZERO
+    } else if (a.0 << 1) != 0 {
+        F64_ONE
     } else {
-        f64_sub(f64_sub(f64_add(a, INV_DOUBLE_EPS), INV_DOUBLE_EPS), a)
-    };
-    if e < 0x3FF {
-        return if a.sign_bit() {
-            F64Bits::NEG_ZERO
-        } else {
-            F64_ONE
-        };
+        a
     }
-    if f64_lt(y, F64Bits::POS_ZERO) {
-        return f64_add(f64_add(a, y), F64_ONE);
-    }
-    f64_add(a, y)
 }
 
 /// Exact Antelope `_eosio_f64_floor` (`softfloat.cpp:274-298`).
 ///
-/// Preserves signaling NaN payloads unquieted (`e >= 0x3FF + 52` returns `a` immediately).
+/// Pure integer bit-masking implementation (zero software add/sub calls);
+/// preserves signaling NaN payloads unquieted because `e >= 52` returns `a` immediately.
 #[inline]
 pub const fn f64_floor(a: F64Bits) -> F64Bits {
-    let e = ((a.0 >> 52) & 0x7FF) as i32;
-    if a.0 == F64Bits::NEG_ZERO.0 || e >= 0x3FF + 52 || a.0 == 0 {
+    let e = ((a.0 >> 52) & 0x7FF) as i32 - 0x3FF;
+    if e >= 52 {
         return a;
     }
-    let y = if a.sign_bit() {
-        f64_sub(f64_add(f64_sub(a, INV_DOUBLE_EPS), INV_DOUBLE_EPS), a)
+    if e >= 0 {
+        let m = 0x000F_FFFF_FFFF_FFFFu64 >> (e as u32);
+        if (a.0 & m) == 0 {
+            return a;
+        }
+        let mut v = a.0;
+        if (v >> 63) != 0 {
+            v = v.wrapping_add(m);
+        }
+        return F64Bits(v & !m);
+    }
+    if (a.0 >> 63) == 0 {
+        F64Bits::POS_ZERO
+    } else if (a.0 << 1) != 0 {
+        F64_NEG_ONE
     } else {
-        f64_sub(f64_sub(f64_add(a, INV_DOUBLE_EPS), INV_DOUBLE_EPS), a)
-    };
-    if e < 0x3FF {
-        return if a.sign_bit() {
-            F64_NEG_ONE
-        } else {
-            F64Bits::POS_ZERO
-        };
+        a
     }
-    if !f64_le(y, F64Bits::POS_ZERO) {
-        return f64_sub(f64_add(a, y), F64_ONE);
-    }
-    f64_add(a, y)
 }
 
 /// Exact Antelope `_eosio_f64_trunc` (`softfloat.cpp:299-312`).
@@ -842,27 +846,34 @@ pub const fn f64_trunc(a: F64Bits) -> F64Bits {
 
 /// Exact Antelope `_eosio_f64_nearest` (`softfloat.cpp:314-328`).
 ///
-/// Preserves signaling NaN payloads unquieted because `e >= 0x3FF + 52` returns `a` immediately.
+/// Pure bit-level round-to-nearest-even (zero software add/sub calls);
+/// preserves signaling NaN payloads unquieted because `e >= 0x3FF + 52` returns `a` immediately.
 #[inline]
 pub const fn f64_nearest(a: F64Bits) -> F64Bits {
-    let e = ((a.0 >> 52) & 0x7FF) as i32;
-    let s = a.sign_bit();
+    let e = ((a.0 >> 52) & 0x7FF) as u32;
     if e >= 0x3FF + 52 {
         return a;
     }
-    let y = if s {
-        f64_add(f64_sub(a, INV_DOUBLE_EPS), INV_DOUBLE_EPS)
-    } else {
-        f64_sub(f64_add(a, INV_DOUBLE_EPS), INV_DOUBLE_EPS)
-    };
-    if f64_eq(y, F64Bits::POS_ZERO) {
-        return if s {
-            F64Bits::NEG_ZERO
+    let sign_mask = a.0 & 0x8000_0000_0000_0000;
+    if e < 0x3FE {
+        return F64Bits(sign_mask);
+    }
+    if e == 0x3FE {
+        return if a.fraction() == 0 {
+            F64Bits(sign_mask)
         } else {
-            F64Bits::POS_ZERO
+            F64Bits(sign_mask | 0x3FF0_0000_0000_0000)
         };
     }
-    y
+    let shift = (0x3FF + 52) - e;
+    let half = 1u64 << (shift - 1);
+    let frac_mask = (1u64 << shift) - 1;
+    let frac = a.0 & frac_mask;
+    let mut res = a.0 & !frac_mask;
+    if frac > half || (frac == half && ((res >> shift) & 1) != 0) {
+        res = res.wrapping_add(1u64 << shift);
+    }
+    F64Bits(res)
 }
 
 #[cfg(test)]
@@ -1255,5 +1266,70 @@ mod tests {
         assert_eq!(f32_to_i32_u(F32Bits(0xBF80_0000)), None);
         assert_eq!(f32_to_i64_s(F32Bits(0xDF00_0000)), Some(i64::MIN));
         assert_eq!(f32_to_i64_u(F32Bits(0xBF00_0000)), Some(0));
+    }
+
+    #[test]
+    fn f64_ceil_floor_nearest_all_exponents_and_ties() {
+        for sign in [0u64, 0x8000_0000_0000_0000u64] {
+            for exp in 0u64..=0x7FF {
+                for frac in [
+                    0u64,
+                    1,
+                    2,
+                    0x0007_FFFF_FFFF_FFFF,
+                    0x0008_0000_0000_0000,
+                    0x0008_0000_0000_0001,
+                    0x000F_FFFF_FFFF_FFFE,
+                    0x000F_FFFF_FFFF_FFFF,
+                ] {
+                    let bits = sign | (exp << 52) | frac;
+                    let a = F64Bits(bits);
+                    let af = f64::from_bits(bits);
+                    if a.is_nan() {
+                        assert_eq!(f64_ceil(a), a, "f64_ceil NaN {bits:#018x}");
+                        assert_eq!(f64_floor(a), a, "f64_floor NaN {bits:#018x}");
+                        assert_eq!(f64_nearest(a), a, "f64_nearest NaN {bits:#018x}");
+                    } else {
+                        assert_eq!(
+                            f64_ceil(a).to_bits(),
+                            af.ceil().to_bits(),
+                            "f64_ceil {bits:#018x}"
+                        );
+                        assert_eq!(
+                            f64_floor(a).to_bits(),
+                            af.floor().to_bits(),
+                            "f64_floor {bits:#018x}"
+                        );
+                        assert_eq!(
+                            f64_nearest(a).to_bits(),
+                            af.round_ties_even().to_bits(),
+                            "f64_nearest {bits:#018x}"
+                        );
+                    }
+                }
+            }
+        }
+        // Specific tie-to-even values across small and large integer magnitudes.
+        for v in [
+            0.0f64,
+            -0.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            3.5,
+            -3.5,
+            4503599627370495.5, // 2^52 - 0.5
+            -4503599627370495.5,
+            2251799813685247.5, // 2^51 - 0.5
+            2251799813685248.5, // 2^51 + 0.5
+        ] {
+            let a = F64Bits(v.to_bits());
+            assert_eq!(f64_ceil(a).to_bits(), v.ceil().to_bits());
+            assert_eq!(f64_floor(a).to_bits(), v.floor().to_bits());
+            assert_eq!(f64_nearest(a).to_bits(), v.round_ties_even().to_bits());
+        }
     }
 }

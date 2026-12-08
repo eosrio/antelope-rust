@@ -1562,13 +1562,96 @@ pub const PQ_HOST_INTRINSICS: [HostIntrinsic; PQ_INTRINSIC_COUNT] = [
     ),
 ];
 
-/// Looks up an `env.*` host intrinsic by exact symbol name across both the 197 Spring
-/// intrinsics and the post-quantum [`PQ_HOST_INTRINSICS`] extension table.
+pub use antelope_wasm_engine::{
+    ALL_INTRINSIC_IDS, INTRINSIC_ID_COUNT, IntrinsicId, UNKNOWN_INTRINSIC_ID, lookup_intrinsic_id,
+};
+
+const fn build_all_host_intrinsics() -> [HostIntrinsic; TOTAL_INTRINSIC_COUNT + PQ_INTRINSIC_COUNT]
+{
+    let mut all = [HOST_INTRINSICS[0]; TOTAL_INTRINSIC_COUNT + PQ_INTRINSIC_COUNT];
+    let mut i = 0;
+    while i < TOTAL_INTRINSIC_COUNT {
+        all[i] = HOST_INTRINSICS[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < PQ_INTRINSIC_COUNT {
+        all[TOTAL_INTRINSIC_COUNT + j] = PQ_HOST_INTRINSICS[j];
+        j += 1;
+    }
+    all
+}
+
+const ALL_HOST_INTRINSICS: [HostIntrinsic; TOTAL_INTRINSIC_COUNT + PQ_INTRINSIC_COUNT] =
+    build_all_host_intrinsics();
+
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Compile-time lockstep guarantee: `IntrinsicId` discriminants `0..199` map 1:1 to
+// `HOST_INTRINSICS[0..197]` followed by `PQ_HOST_INTRINSICS[0..2]`.
+const _: () = {
+    assert!(INTRINSIC_ID_COUNT == TOTAL_INTRINSIC_COUNT + PQ_INTRINSIC_COUNT);
+    let mut i = 0;
+    while i < INTRINSIC_ID_COUNT {
+        assert!(const_str_eq(
+            ALL_HOST_INTRINSICS[i].name,
+            ALL_INTRINSIC_IDS[i].name()
+        ));
+        i += 1;
+    }
+};
+
+/// Bitflag indicating an intrinsic is callable inside a context-free action.
+pub(crate) const FLAG_CF_ALLOWED: u8 = 1 << 0;
+/// Bitflag indicating an intrinsic requires a privileged receiver account.
+pub(crate) const FLAG_PRIVILEGED: u8 = 1 << 1;
+
+const fn build_intrinsic_flags() -> [u8; INTRINSIC_ID_COUNT] {
+    let mut flags = [0u8; INTRINSIC_ID_COUNT];
+    let mut i = 0;
+    while i < INTRINSIC_ID_COUNT {
+        let item = &ALL_HOST_INTRINSICS[i];
+        let mut f = 0u8;
+        if item.context_free_allowed {
+            f |= FLAG_CF_ALLOWED;
+        }
+        if item.privileged_only {
+            f |= FLAG_PRIVILEGED;
+        }
+        flags[i] = f;
+        i += 1;
+    }
+    flags
+}
+
+/// Compact 199-byte L1-resident precondition flag table indexed by [`IntrinsicId::as_usize`].
+pub(crate) const INTRINSIC_FLAGS: [u8; INTRINSIC_ID_COUNT] = build_intrinsic_flags();
+
+/// Returns static metadata for an `env.*` host intrinsic in O(1) via direct array indexing.
+#[inline(always)]
+pub const fn lookup_intrinsic_by_id(id: IntrinsicId) -> &'static HostIntrinsic {
+    &ALL_HOST_INTRINSICS[id.as_usize()]
+}
+
+/// Looks up an `env.*` host intrinsic by exact symbol name in O(1) time across both the
+/// 197 Spring intrinsics and the post-quantum [`PQ_HOST_INTRINSICS`] extension table.
+#[inline]
 pub fn lookup_intrinsic(name: &str) -> Option<&'static HostIntrinsic> {
-    HOST_INTRINSICS
-        .iter()
-        .chain(PQ_HOST_INTRINSICS.iter())
-        .find(|item| item.name == name)
+    lookup_intrinsic_id(name).map(lookup_intrinsic_by_id)
 }
 
 /// Iterates over all `env.*` intrinsics activated by `gate`.
@@ -1670,5 +1753,31 @@ mod tests {
         // Spring legacy tables stay exact 197 (168 genesis + 29 feature-gated).
         assert_eq!(HOST_INTRINSICS.len(), 197);
         assert_eq!(feature_gated_intrinsics().count(), 29);
+    }
+
+    #[test]
+    fn intrinsic_id_table_and_flags_match_all_199_entries_exact() {
+        assert_eq!(
+            ALL_INTRINSIC_IDS.len(),
+            TOTAL_INTRINSIC_COUNT + PQ_INTRINSIC_COUNT
+        );
+        for (idx, item) in HOST_INTRINSICS
+            .iter()
+            .chain(PQ_HOST_INTRINSICS.iter())
+            .enumerate()
+        {
+            let id = lookup_intrinsic_id(item.name).expect("registered intrinsic id");
+            assert_eq!(id.as_usize(), idx);
+            assert_eq!(IntrinsicId::from_u16(id.as_u16()), Some(id));
+            assert_eq!(id.name(), item.name);
+            assert_eq!(lookup_intrinsic_by_id(id), item);
+            assert_eq!(lookup_intrinsic(item.name), Some(item));
+
+            let flags = INTRINSIC_FLAGS[idx];
+            assert_eq!((flags & FLAG_CF_ALLOWED) != 0, item.context_free_allowed);
+            assert_eq!((flags & FLAG_PRIVILEGED) != 0, item.privileged_only);
+        }
+        assert_eq!(IntrinsicId::from_u16(UNKNOWN_INTRINSIC_ID), None);
+        assert_eq!(lookup_intrinsic_id("nonexistent_host_fn"), None);
     }
 }

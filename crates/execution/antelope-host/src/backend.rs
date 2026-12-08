@@ -517,6 +517,19 @@ pub trait HostBackend {
 
     fn db_get_i64(&self, iterator: i32) -> Result<Vec<u8>, HostError>;
 
+    /// Zero-copy variant of [`Self::db_get_i64`]: when `dst` is empty, returns the full row
+    /// byte length without copying; otherwise copies `min(dst.len(), data.len())` bytes directly
+    /// into `dst` (WASM linear memory) and returns the copied byte count.
+    fn db_get_i64_into(&self, iterator: i32, dst: &mut [u8]) -> Result<usize, HostError> {
+        let data = self.db_get_i64(iterator)?;
+        if dst.is_empty() {
+            return Ok(data.len());
+        }
+        let copy_len = dst.len().min(data.len());
+        dst[..copy_len].copy_from_slice(&data[..copy_len]);
+        Ok(copy_len)
+    }
+
     fn db_next_i64(&mut self, iterator: i32) -> Result<(i32, Option<u64>), HostError>;
 
     fn db_previous_i64(&mut self, iterator: i32) -> Result<(i32, Option<u64>), HostError>;

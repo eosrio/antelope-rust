@@ -130,67 +130,67 @@ impl F32Bits {
     pub const DEFAULT_NAN: Self = Self(DEFAULT_NAN_F32);
 
     /// Wraps a raw `u32` bit pattern.
-    #[inline]
+    #[inline(always)]
     pub const fn from_bits(bits: u32) -> Self {
         Self(bits)
     }
 
     /// Returns the underlying raw `u32` bit pattern.
-    #[inline]
+    #[inline(always)]
     pub const fn to_bits(self) -> u32 {
         self.0
     }
 
     /// Returns `true` if the sign bit (bit 31) is set.
-    #[inline]
+    #[inline(always)]
     pub const fn sign_bit(self) -> bool {
         (self.0 >> 31) != 0
     }
 
     /// Returns the raw 8-bit biased exponent field.
-    #[inline]
+    #[inline(always)]
     pub const fn exponent(self) -> u32 {
         (self.0 >> 23) & 0xFF
     }
 
     /// Returns the raw 23-bit significand (fraction) field.
-    #[inline]
+    #[inline(always)]
     pub const fn fraction(self) -> u32 {
         self.0 & 0x007F_FFFF
     }
 
     /// Returns `true` if this bit pattern represents `+0.0` or `-0.0`.
-    #[inline]
+    #[inline(always)]
     pub const fn is_zero(self) -> bool {
         (self.0 & 0x7FFF_FFFF) == 0
     }
 
     /// Returns `true` if this bit pattern represents `+inf` or `-inf`.
-    #[inline]
+    #[inline(always)]
     pub const fn is_infinite(self) -> bool {
         (self.0 & 0x7FFF_FFFF) == 0x7F80_0000
     }
 
     /// Returns `true` if this bit pattern represents any NaN (quiet or signaling).
-    #[inline]
+    #[inline(always)]
     pub const fn is_nan(self) -> bool {
         (self.0 & 0x7FFF_FFFF) > 0x7F80_0000
     }
 
     /// Returns `true` if this bit pattern represents a signaling NaN (IEEE-754-2008 / `8086-SSE`).
-    #[inline]
+    #[inline(always)]
     pub const fn is_signaling_nan(self) -> bool {
         self.is_nan() && (self.0 & F32_QUIET_BIT) == 0
     }
 
     /// Returns `true` if this bit pattern represents a quiet NaN.
-    #[inline]
+    #[inline(always)]
     pub const fn is_quiet_nan(self) -> bool {
         self.is_nan() && (self.0 & F32_QUIET_BIT) != 0
     }
 
     /// Sets the `8086-SSE` quiet bit on a NaN bit pattern while preserving sign and payload.
-    #[inline]
+    #[inline(always)]
     pub const fn quieted(self) -> Self {
         Self(self.0 | F32_QUIET_BIT)
     }
@@ -214,67 +214,67 @@ impl F64Bits {
     pub const DEFAULT_NAN: Self = Self(DEFAULT_NAN_F64);
 
     /// Wraps a raw `u64` bit pattern.
-    #[inline]
+    #[inline(always)]
     pub const fn from_bits(bits: u64) -> Self {
         Self(bits)
     }
 
     /// Returns the underlying raw `u64` bit pattern.
-    #[inline]
+    #[inline(always)]
     pub const fn to_bits(self) -> u64 {
         self.0
     }
 
     /// Returns `true` if the sign bit (bit 63) is set.
-    #[inline]
+    #[inline(always)]
     pub const fn sign_bit(self) -> bool {
         (self.0 >> 63) != 0
     }
 
     /// Returns the raw 11-bit biased exponent field.
-    #[inline]
+    #[inline(always)]
     pub const fn exponent(self) -> u64 {
         (self.0 >> 52) & 0x7FF
     }
 
     /// Returns the raw 52-bit significand (fraction) field.
-    #[inline]
+    #[inline(always)]
     pub const fn fraction(self) -> u64 {
         self.0 & 0x000F_FFFF_FFFF_FFFF
     }
 
     /// Returns `true` if this bit pattern represents `+0.0` or `-0.0`.
-    #[inline]
+    #[inline(always)]
     pub const fn is_zero(self) -> bool {
         (self.0 & 0x7FFF_FFFF_FFFF_FFFF) == 0
     }
 
     /// Returns `true` if this bit pattern represents `+inf` or `-inf`.
-    #[inline]
+    #[inline(always)]
     pub const fn is_infinite(self) -> bool {
         (self.0 & 0x7FFF_FFFF_FFFF_FFFF) == 0x7FF0_0000_0000_0000
     }
 
     /// Returns `true` if this bit pattern represents any NaN (quiet or signaling).
-    #[inline]
+    #[inline(always)]
     pub const fn is_nan(self) -> bool {
         (self.0 & 0x7FFF_FFFF_FFFF_FFFF) > 0x7FF0_0000_0000_0000
     }
 
     /// Returns `true` if this bit pattern represents a signaling NaN (IEEE-754-2008 / `8086-SSE`).
-    #[inline]
+    #[inline(always)]
     pub const fn is_signaling_nan(self) -> bool {
         self.is_nan() && (self.0 & F64_QUIET_BIT) == 0
     }
 
     /// Returns `true` if this bit pattern represents a quiet NaN.
-    #[inline]
+    #[inline(always)]
     pub const fn is_quiet_nan(self) -> bool {
         self.is_nan() && (self.0 & F64_QUIET_BIT) != 0
     }
 
     /// Sets the `8086-SSE` quiet bit on a NaN bit pattern while preserving sign and payload.
-    #[inline]
+    #[inline(always)]
     pub const fn quieted(self) -> Self {
         Self(self.0 | F64_QUIET_BIT)
     }
@@ -299,99 +299,99 @@ impl F128Bits {
     pub const DEFAULT_NAN: Self = Self(DEFAULT_NAN_F128);
 
     /// Constructs a binary128 value from its `(low, high)` 64-bit words.
-    #[inline]
+    #[inline(always)]
     pub const fn from_lo_hi(lo: u64, hi: u64) -> Self {
         Self([lo, hi])
     }
 
     /// Constructs a binary128 value from a single `u128` bit pattern.
-    #[inline]
+    #[inline(always)]
     pub const fn from_u128(bits: u128) -> Self {
         Self([bits as u64, (bits >> 64) as u64])
     }
 
     /// Converts this binary128 bit pattern into a single `u128`.
-    #[inline]
+    #[inline(always)]
     pub const fn to_u128(self) -> u128 {
         (self.0[0] as u128) | ((self.0[1] as u128) << 64)
     }
 
     /// Returns the lower 64 bits (`v[0]`).
-    #[inline]
+    #[inline(always)]
     pub const fn lo(self) -> u64 {
         self.0[0]
     }
 
     /// Returns the upper 64 bits (`v[1]`, containing sign, 15-bit exponent, and upper 48 fraction bits).
-    #[inline]
+    #[inline(always)]
     pub const fn hi(self) -> u64 {
         self.0[1]
     }
 
     /// Returns `true` if the sign bit (bit 63 of the high word) is set.
-    #[inline]
+    #[inline(always)]
     pub const fn sign_bit(self) -> bool {
         (self.0[1] >> 63) != 0
     }
 
     /// Returns the raw 15-bit biased exponent field.
-    #[inline]
+    #[inline(always)]
     pub const fn exponent(self) -> u32 {
         ((self.0[1] >> 48) & 0x7FFF) as u32
     }
 
     /// Returns the raw 112-bit significand (fraction) field.
-    #[inline]
+    #[inline(always)]
     pub const fn fraction(self) -> u128 {
         ((self.0[1] & 0x0000_FFFF_FFFF_FFFF) as u128) << 64 | (self.0[0] as u128)
     }
 
     /// Returns `true` if this bit pattern represents `+0.0` or `-0.0`.
-    #[inline]
+    #[inline(always)]
     pub const fn is_zero(self) -> bool {
-        (self.0[1] & 0x7FFF_FFFF_FFFF_FFFF) == 0 && self.0[0] == 0
+        ((self.0[1] & 0x7FFF_FFFF_FFFF_FFFF) | self.0[0]) == 0
     }
 
     /// Returns `true` if this bit pattern represents `+inf` or `-inf`.
-    #[inline]
+    #[inline(always)]
     pub const fn is_infinite(self) -> bool {
         (self.0[1] & 0x7FFF_FFFF_FFFF_FFFF) == 0x7FFF_0000_0000_0000 && self.0[0] == 0
     }
 
     /// Returns `true` if this bit pattern represents any binary128 NaN (quiet or signaling).
-    #[inline]
+    #[inline(always)]
     pub const fn is_nan(self) -> bool {
         let abs_hi = self.0[1] & 0x7FFF_FFFF_FFFF_FFFF;
         abs_hi > 0x7FFF_0000_0000_0000 || (abs_hi == 0x7FFF_0000_0000_0000 && self.0[0] != 0)
     }
 
     /// Returns `true` if this bit pattern represents a signaling binary128 NaN.
-    #[inline]
+    #[inline(always)]
     pub const fn is_signaling_nan(self) -> bool {
         self.is_nan() && (self.0[1] & F128_HI_QUIET_BIT) == 0
     }
 
     /// Returns `true` if this bit pattern represents a quiet binary128 NaN.
-    #[inline]
+    #[inline(always)]
     pub const fn is_quiet_nan(self) -> bool {
         self.is_nan() && (self.0[1] & F128_HI_QUIET_BIT) != 0
     }
 
     /// Sets the `8086-SSE` quiet bit on a binary128 NaN while preserving sign and payload.
-    #[inline]
+    #[inline(always)]
     pub const fn quieted(self) -> Self {
         Self([self.0[0], self.0[1] | F128_HI_QUIET_BIT])
     }
 
     /// Flips the sign bit (exact bitwise negation matching `__negtf2`).
-    #[inline]
+    #[inline(always)]
     pub const fn neg(self) -> Self {
         Self([self.0[0], self.0[1] ^ 0x8000_0000_0000_0000])
     }
 }
 
 /// Right-shifts `a` by `dist`, OR-ing any shifted-out nonzero bits into bit 0.
-#[inline]
+#[inline(always)]
 pub(crate) const fn shift_right_jam_u32(a: u32, dist: u32) -> u32 {
     if dist == 0 {
         a
@@ -403,7 +403,7 @@ pub(crate) const fn shift_right_jam_u32(a: u32, dist: u32) -> u32 {
 }
 
 /// Right-shifts `a` by `dist`, OR-ing any shifted-out nonzero bits into bit 0.
-#[inline]
+#[inline(always)]
 pub(crate) const fn shift_right_jam_u64(a: u64, dist: u32) -> u64 {
     if dist == 0 {
         a
@@ -415,7 +415,7 @@ pub(crate) const fn shift_right_jam_u64(a: u64, dist: u32) -> u64 {
 }
 
 /// Right-shifts `a` by `dist`, OR-ing any shifted-out nonzero bits into bit 0.
-#[inline]
+#[inline(always)]
 pub(crate) const fn shift_right_jam_u128(a: u128, dist: u32) -> u128 {
     if dist == 0 {
         a
@@ -428,13 +428,13 @@ pub(crate) const fn shift_right_jam_u128(a: u128, dist: u32) -> u128 {
 
 /// Right-shifts `a` by `dist` into bits `..=1` (keeping bit 0 strictly 0) and returns
 /// `(shifted_even, dropped_nonzero)` for exact add/sub sticky-bit borrow math.
-#[inline]
+#[inline(always)]
 pub(crate) const fn shift_right_even_sticky_u32(a: u32, dist: u32) -> (u32, bool) {
     if dist == 0 {
         (a & !1, (a & 1) != 0)
     } else if dist < 32 {
         let shifted = a >> dist;
-        let dropped = (a << (32 - dist)) != 0 || (shifted & 1) != 0;
+        let dropped = ((a << (32 - dist)) | (shifted & 1)) != 0;
         (shifted & !1, dropped)
     } else {
         (0, a != 0)
@@ -443,13 +443,13 @@ pub(crate) const fn shift_right_even_sticky_u32(a: u32, dist: u32) -> (u32, bool
 
 /// Right-shifts `a` by `dist` into bits `..=1` (keeping bit 0 strictly 0) and returns
 /// `(shifted_even, dropped_nonzero)` for exact add/sub sticky-bit borrow math.
-#[inline]
+#[inline(always)]
 pub(crate) const fn shift_right_even_sticky_u64(a: u64, dist: u32) -> (u64, bool) {
     if dist == 0 {
         (a & !1, (a & 1) != 0)
     } else if dist < 64 {
         let shifted = a >> dist;
-        let dropped = (a << (64 - dist)) != 0 || (shifted & 1) != 0;
+        let dropped = ((a << (64 - dist)) | (shifted & 1)) != 0;
         (shifted & !1, dropped)
     } else {
         (0, a != 0)
@@ -458,13 +458,13 @@ pub(crate) const fn shift_right_even_sticky_u64(a: u64, dist: u32) -> (u64, bool
 
 /// Right-shifts `a` by `dist` into bits `..=1` (keeping bit 0 strictly 0) and returns
 /// `(shifted_even, dropped_nonzero)` for exact binary128 add/sub sticky-bit borrow math.
-#[inline]
+#[inline(always)]
 pub(crate) const fn shift_right_even_sticky_u128(a: u128, dist: u32) -> (u128, bool) {
     if dist == 0 {
         (a & !1, (a & 1) != 0)
     } else if dist < 128 {
         let shifted = a >> dist;
-        let dropped = (a << (128 - dist)) != 0 || (shifted & 1) != 0;
+        let dropped = ((a << (128 - dist)) | (shifted & 1)) != 0;
         (shifted & !1, dropped)
     } else {
         (0, a != 0)

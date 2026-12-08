@@ -4,8 +4,13 @@
 //! future backends) implement [`WasmEngine`] and [`PreparedModule`] against the
 //! rewritten, float-free modules emitted by `antelope-wasm-frontend`.
 
+pub mod intrinsics;
+
 pub use antelope_primitives::{Checksum256, Name};
 use antelope_wasm_frontend::{ProfileId, RewrittenModule};
+pub use intrinsics::{
+    ALL_INTRINSIC_IDS, INTRINSIC_ID_COUNT, IntrinsicId, UNKNOWN_INTRINSIC_ID, lookup_intrinsic_id,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -51,6 +56,11 @@ pub enum TrapKind {
     MemoryOutOfBounds { offset: u64, len: u64 },
     /// Load or store targeting a linear memory page previously released via negative `memory.grow`.
     ShrunkPageAccess { page: u32 },
+    /// Internal engine signal emitted when a module compiled with native hardware guard pages
+    /// (zero per-load/store software bounds checks) attempts a positive-length signed-negative
+    /// `memory.grow(delta < 0)` shrink, instructing the caller to roll back the action savepoint
+    /// and re-execute via full software bounds checking.
+    NegativeMemoryGrowFallback,
     /// Integer division or remainder by zero.
     IntegerDivisionByZero,
     /// Signed integer division overflow (`MIN / -1`).
@@ -160,6 +170,23 @@ pub trait HostContext {
         }
     }
 
+    /// Dispatches a link-time-resolved `env.*` host intrinsic by compact numeric ID
+    /// ([`IntrinsicId::as_u16`]), avoiding per-call symbol hashing and `&str` matching.
+    ///
+    /// Pass [`UNKNOWN_INTRINSIC_ID`] (`u16::MAX`) when `symbol` is not in the known
+    /// intrinsic table; implementations fall back to `symbol` for error reporting or
+    /// dynamic resolution.
+    #[inline]
+    fn call_host_id(
+        &mut self,
+        _intrinsic_id: u16,
+        symbol: &str,
+        args: &[u64],
+        linear_memory: Option<&mut [u8]>,
+    ) -> Result<Option<u64>, TrapKind> {
+        self.call_host_with_memory(symbol, args, linear_memory)
+    }
+
     /// Returns `Some(code)` if the contract terminated cleanly via `env.eosio_exit(code)`.
     fn exit_code(&self) -> Option<i32> {
         None
@@ -237,5 +264,70 @@ mod tests {
             MemoryShrinkStrategy::CustomMprotectMemory,
             MemoryShrinkStrategy::InterpreterFallback
         );
+    }
+
+    #[test]
+    fn host_context_call_host_id_default_delegates_with_memory_option() {
+        struct DummyHost {
+            last_symbol: String,
+            last_had_memory: bool,
+        }
+
+        impl HostContext for DummyHost {
+            fn receiver(&self) -> Name {
+                Name::EMPTY
+            }
+
+            fn check_deadline(&self) -> Result<(), TrapKind> {
+                Ok(())
+            }
+
+            fn call_host(
+                &mut self,
+                symbol: &str,
+                _args: &[u64],
+                _linear_memory: &mut [u8],
+            ) -> Result<Option<u64>, TrapKind> {
+                self.last_symbol = symbol.to_owned();
+                Ok(Some(7))
+            }
+
+            fn call_host_with_memory(
+                &mut self,
+                symbol: &str,
+                args: &[u64],
+                linear_memory: Option<&mut [u8]>,
+            ) -> Result<Option<u64>, TrapKind> {
+                self.last_had_memory = linear_memory.is_some();
+                match linear_memory {
+                    Some(mem) => self.call_host(symbol, args, mem),
+                    None => self.call_host(symbol, args, &mut []),
+                }
+            }
+        }
+
+        let mut host = DummyHost {
+            last_symbol: String::new(),
+            last_had_memory: false,
+        };
+        let mut mem = [0u8; 16];
+        let res = host
+            .call_host_id(
+                IntrinsicId::DbGetI64.as_u16(),
+                "db_get_i64",
+                &[],
+                Some(&mut mem),
+            )
+            .unwrap();
+        assert_eq!(res, Some(7));
+        assert_eq!(host.last_symbol, "db_get_i64");
+        assert!(host.last_had_memory);
+
+        let res_none = host
+            .call_host_id(UNKNOWN_INTRINSIC_ID, "custom_fn", &[], None)
+            .unwrap();
+        assert_eq!(res_none, Some(7));
+        assert_eq!(host.last_symbol, "custom_fn");
+        assert!(!host.last_had_memory);
     }
 }

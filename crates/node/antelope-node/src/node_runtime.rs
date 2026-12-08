@@ -599,9 +599,11 @@ type ProduceBlockReply =
     oneshot::Sender<Result<Option<(ProducedBlockOutcome, Vec<WireVoteMessage>)>>>;
 
 /// Typed command messages processed sequentially on the dedicated single-writer OS thread.
+#[allow(clippy::large_enum_variant)]
 enum WriterCommand {
     ApplyRawBlock {
         raw_signed_block: Vec<u8>,
+        parsed_block: Option<SignedBlock>,
         pre_recovered: Option<PreRecoveredBlock>,
         reply: oneshot::Sender<Result<WriterBlockApplyResult>>,
     },
@@ -732,6 +734,55 @@ struct WriterClient {
     fast_path_counters: Arc<FastPathCounters>,
 }
 
+/// Maximum in-flight P2P blocks pipelined through off-thread `PreRecoveryPool` ahead of the
+/// single-threaded chain writer so block `N+1..N+8` pre-recover concurrently while block `N` applies.
+const P2P_BLOCK_PIPELINE_DEPTH: usize = 8;
+
+/// Handle to an off-thread block pre-recovery job (`PreRecoveryPool`) launched immediately on
+/// P2P block arrival before submitting to the single-threaded chain writer.
+enum PreRecoverPending {
+    Ready {
+        raw_signed_block: Vec<u8>,
+        parsed_block: Option<Box<SignedBlock>>,
+        pre_recovered: Option<Box<PreRecoveredBlock>>,
+    },
+    Running {
+        raw_signed_block: Vec<u8>,
+        counters: Arc<FastPathCounters>,
+        handle: tokio::task::JoinHandle<(SignedBlock, PreRecoveredBlock)>,
+    },
+}
+
+impl PreRecoverPending {
+    async fn finish(self) -> (Vec<u8>, Option<SignedBlock>, Option<PreRecoveredBlock>) {
+        match self {
+            Self::Ready {
+                raw_signed_block,
+                parsed_block,
+                pre_recovered,
+            } => (
+                raw_signed_block,
+                parsed_block.map(|b| *b),
+                pre_recovered.map(|p| *p),
+            ),
+            Self::Running {
+                raw_signed_block,
+                counters,
+                handle,
+            } => match handle.await {
+                Ok((sb, p)) => {
+                    counters
+                        .prerecover_block_txs_recovered
+                        .fetch_add(p.recovered_count() as u64, Ordering::Relaxed);
+                    let pre = (!p.is_empty() || p.total_transactions() > 0).then_some(p);
+                    (raw_signed_block, Some(sb), pre)
+                }
+                Err(_) => (raw_signed_block, None, None),
+            },
+        }
+    }
+}
+
 impl WriterClient {
     async fn send_cmd_async(&self, cmd: WriterCommand) -> Result<()> {
         match self.tx.try_send(cmd) {
@@ -758,57 +809,86 @@ impl WriterClient {
             .await
     }
 
-    async fn apply_raw_block_with_parsed(
+    /// Launches off-thread `PreRecoveryPool` signature recovery & `transaction_mroot` computation
+    /// immediately on block arrival without blocking on the single-threaded chain writer.
+    fn spawn_pre_recover_block(
         &self,
         raw_signed_block: Vec<u8>,
         parsed: Option<SignedBlock>,
-    ) -> Result<WriterBlockApplyResult> {
-        let pre_recovered = {
-            let parsed_opt = parsed.or_else(|| SignedBlock::from_fc_bytes(&raw_signed_block).ok());
-            match parsed_opt {
-                Some(sb)
-                    if sb
-                        .transactions
-                        .iter()
-                        .any(|r| matches!(r.trx, TransactionReceiptTrx::Packed(_))) =>
-                {
-                    self.fast_path_counters
-                        .prerecover_block_dispatches
-                        .fetch_add(1, Ordering::Relaxed);
-                    let pool = Arc::clone(&self.pre_recovery);
-                    let chain_id = self.chain_id;
-                    let spec = Arc::clone(&self.spec);
-                    let pre = tokio::task::spawn_blocking(move || {
-                        pool.pre_recover_signed_block(chain_id, &spec, &sb)
-                    })
-                    .await
-                    .ok();
-                    if let Some(ref p) = pre {
-                        self.fast_path_counters
-                            .prerecover_block_txs_recovered
-                            .fetch_add(p.recovered_count() as u64, Ordering::Relaxed);
-                    }
-                    pre.filter(|p| !p.is_empty())
+    ) -> PreRecoverPending {
+        let parsed_opt = parsed.or_else(|| SignedBlock::from_fc_bytes(&raw_signed_block).ok());
+        match parsed_opt {
+            Some(sb)
+                if sb
+                    .transactions
+                    .iter()
+                    .any(|r| matches!(r.trx, TransactionReceiptTrx::Packed(_))) =>
+            {
+                self.fast_path_counters
+                    .prerecover_block_dispatches
+                    .fetch_add(1, Ordering::Relaxed);
+                let pool = Arc::clone(&self.pre_recovery);
+                let chain_id = self.chain_id;
+                let spec = Arc::clone(&self.spec);
+                let handle = tokio::task::spawn_blocking(move || {
+                    let pre = pool.pre_recover_signed_block(chain_id, &spec, &sb);
+                    (sb, pre)
+                });
+                PreRecoverPending::Running {
+                    raw_signed_block,
+                    counters: Arc::clone(&self.fast_path_counters),
+                    handle,
                 }
-                Some(_) => {
-                    self.fast_path_counters
-                        .prerecover_block_empty_skips
-                        .fetch_add(1, Ordering::Relaxed);
-                    None
-                }
-                None => None,
             }
-        };
+            Some(sb) => {
+                self.fast_path_counters
+                    .prerecover_block_empty_skips
+                    .fetch_add(1, Ordering::Relaxed);
+                PreRecoverPending::Ready {
+                    raw_signed_block,
+                    parsed_block: Some(Box::new(sb)),
+                    pre_recovered: None,
+                }
+            }
+            None => PreRecoverPending::Ready {
+                raw_signed_block,
+                parsed_block: None,
+                pre_recovered: None,
+            },
+        }
+    }
 
+    /// Submits an already pre-recovered block to the single-threaded chain writer and awaits its
+    /// deterministic apply outcome.
+    async fn apply_pre_recovered_block(
+        &self,
+        raw_signed_block: Vec<u8>,
+        parsed_block: Option<SignedBlock>,
+        pre_recovered: Option<PreRecoveredBlock>,
+    ) -> Result<WriterBlockApplyResult> {
         let (reply, rx) = oneshot::channel();
         self.send_cmd_async(WriterCommand::ApplyRawBlock {
             raw_signed_block,
+            parsed_block,
             pre_recovered,
             reply,
         })
         .await?;
         rx.await
             .map_err(|_| anyhow!("chain writer dropped ApplyRawBlock reply"))?
+    }
+
+    async fn apply_raw_block_with_parsed(
+        &self,
+        raw_signed_block: Vec<u8>,
+        parsed: Option<SignedBlock>,
+    ) -> Result<WriterBlockApplyResult> {
+        let (raw_signed_block, parsed_block, pre_recovered) = self
+            .spawn_pre_recover_block(raw_signed_block, parsed)
+            .finish()
+            .await;
+        self.apply_pre_recovered_block(raw_signed_block, parsed_block, pre_recovered)
+            .await
     }
 
     fn pre_recover_tx_sync(
@@ -2442,6 +2522,53 @@ impl NodeRuntime {
             let pump_telemetry = Arc::clone(&telemetry);
             let mut pump_shutdown = shutdown_rx.clone();
             let pump_task = tokio::spawn(async move {
+                // Dedicated bounded pipeline consumer overlapping off-thread `PreRecoveryPool`
+                // of inbound blocks `N+1..N+8` with the single chain writer applying block `N`.
+                let (in_blk_tx, mut in_blk_rx) =
+                    tokio_mpsc::channel::<(SocketAddr, Vec<u8>, PreRecoverPending)>(
+                        P2P_BLOCK_PIPELINE_DEPTH,
+                    );
+                let apply_writer = pump_writer.clone();
+                let apply_gossip = pump_gossip.clone();
+                let mut apply_shutdown = pump_shutdown.clone();
+                let inbound_apply_task = tokio::spawn(async move {
+                    loop {
+                        let item = tokio::select! {
+                            changed = apply_shutdown.changed() => {
+                                if changed.is_err() || *apply_shutdown.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            it = in_blk_rx.recv() => match it {
+                                Some(v) => v,
+                                None => break,
+                            }
+                        };
+                        let (peer_addr, relay, pre_pending) = item;
+                        let (raw_signed_block, parsed_block, pre_recovered) =
+                            pre_pending.finish().await;
+                        if let Ok(res) = apply_writer
+                            .apply_pre_recovered_block(
+                                raw_signed_block,
+                                parsed_block,
+                                pre_recovered,
+                            )
+                            .await
+                        {
+                            if res.newly_applied {
+                                apply_gossip.broadcast_raw_signed_block_except(
+                                    relay,
+                                    Some(peer_addr),
+                                    None,
+                                );
+                            }
+                            for vote in &res.emitted_votes {
+                                apply_gossip.broadcast_vote(vote);
+                            }
+                        }
+                    }
+                });
                 loop {
                     let event = tokio::select! {
                         changed = pump_shutdown.changed() => {
@@ -2473,20 +2600,14 @@ impl NodeRuntime {
                                 transactions,
                                 block_extensions,
                             });
-                            if let Ok(res) = pump_writer
-                                .apply_raw_block_with_parsed(raw_signed_block, parsed)
+                            let pre_pending =
+                                pump_writer.spawn_pre_recover_block(raw_signed_block, parsed);
+                            if in_blk_tx
+                                .send((peer_addr, relay, pre_pending))
                                 .await
+                                .is_err()
                             {
-                                if res.newly_applied {
-                                    pump_gossip.broadcast_raw_signed_block_except(
-                                        relay,
-                                        Some(peer_addr),
-                                        None,
-                                    );
-                                }
-                                for vote in &res.emitted_votes {
-                                    pump_gossip.broadcast_vote(vote);
-                                }
+                                break;
                             }
                         }
                         InboundP2pEvent::PackedTransaction {
@@ -2515,6 +2636,9 @@ impl NodeRuntime {
                         }
                     }
                 }
+                drop(in_blk_tx);
+                inbound_apply_task.abort();
+                let _ = inbound_apply_task.await;
             });
             background_tasks.push(pump_task);
             p2p_local_addr = Some(addr);
@@ -2884,6 +3008,7 @@ struct WriterContext<B: FinalizedBackend> {
     provider: Arc<RuntimeBlockProvider>,
     gossip: GossipHub,
     telemetry: Arc<TelemetryHub>,
+    monitor_enabled: bool,
     fast_path_counters: Arc<FastPathCounters>,
     ship_archive: Option<ShipArchive>,
     snapshot_dir: PathBuf,
@@ -3107,6 +3232,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             provider: Arc::clone(&provider),
             gossip,
             telemetry: Arc::clone(&telemetry),
+            monitor_enabled: config.monitor_listen.is_some(),
             fast_path_counters,
             ship_archive: ship_archive.clone(),
             snapshot_dir,
@@ -3119,11 +3245,14 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             local_votes_emitted_total: 0,
         };
 
-        // Coalesce synchronous disk `fsync` barriers to every 25 finalized blocks (~5 s on 200 ms
-        // chains) plus unconditional sync on graceful shutdown, eliminating 5 Hz per-block NTFS /
-        // NVMe flush stalls while preserving 100% atomic CoW MDBX crash-consistency.
+        // Coalesce disk `fsync` barriers to every 25 finalized blocks (~5 s on 200 ms chains)
+        // offloaded onto MDBX's dedicated background sync thread (zero consensus-thread stalls!),
+        // while keeping unconditional synchronous `flush_irreversible()` on shutdown & snapshots.
+        // Also skip SHiP delta payload construction whenever `ship_listen` is disabled.
         ctx.ctrl
             .set_lib_sync_interval(RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS);
+        ctx.ctrl.set_async_periodic_sync(true);
+        ctx.ctrl.set_emit_ship_deltas(config.ship_listen.is_some());
 
         let init_policy = ctx.ctrl.header_state().active_proposer_policy().clone();
         sync_telemetry_active_schedule(&mut ctx, &init_policy);
@@ -3168,7 +3297,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     let Some(raw_blk) = ctx.provider.get_raw_block_by_num(bn) else {
                         break;
                     };
-                    match apply_block_in_writer(&mut ctx, raw_blk, None) {
+                    match apply_block_in_writer(&mut ctx, raw_blk, None, None) {
                         Ok(res) => {
                             if res.newly_applied {
                                 replayed += 1;
@@ -3187,7 +3316,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 if !ctx.fork_tree.contains(&prev_id) {
                     continue;
                 }
-                if let Ok(res) = apply_block_in_writer(&mut ctx, raw_blk, None)
+                if let Ok(res) = apply_block_in_writer(&mut ctx, raw_blk, None, None)
                     && res.newly_applied
                 {
                     replayed += 1;
@@ -3313,10 +3442,12 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             WriterCommand::ApplyRawBlock {
                 raw_signed_block,
+                parsed_block,
                 pre_recovered,
                 reply,
             } => {
-                let res = apply_block_in_writer(&mut ctx, raw_signed_block, pre_recovered);
+                let res =
+                    apply_block_in_writer(&mut ctx, raw_signed_block, parsed_block, pre_recovered);
                 let _ = reply.send(res);
             }
             WriterCommand::ProduceBlock { slot, reply } => {
@@ -3784,24 +3915,27 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     // 9. Publish lock-minimal execution & profiler telemetry to the read-only monitor hub.
     sync_telemetry_active_schedule(ctx, header_state.active_proposer_policy());
     let mut action_samples = Vec::new();
-    if let Some(onb) = &detailed.onblock_trace {
-        for at in &onb.action_traces {
-            action_samples.push(ActionSample {
-                contract: at.receiver.to_string(),
-                action: at.act.name.to_string(),
-                elapsed_us: at.elapsed_us,
-                executed_wasm: at.executed_wasm,
-            });
+    if ctx.monitor_enabled {
+        action_samples.reserve(detailed.outcome.actions_executed as usize);
+        if let Some(onb) = &detailed.onblock_trace {
+            for at in &onb.action_traces {
+                action_samples.push(ActionSample {
+                    contract: at.receiver.to_string(),
+                    action: at.act.name.to_string(),
+                    elapsed_us: at.elapsed_us,
+                    executed_wasm: at.executed_wasm,
+                });
+            }
         }
-    }
-    for tr in &detailed.transaction_traces {
-        for at in &tr.action_traces {
-            action_samples.push(ActionSample {
-                contract: at.receiver.to_string(),
-                action: at.act.name.to_string(),
-                elapsed_us: at.elapsed_us,
-                executed_wasm: at.executed_wasm,
-            });
+        for tr in &detailed.transaction_traces {
+            for at in &tr.action_traces {
+                action_samples.push(ActionSample {
+                    contract: at.receiver.to_string(),
+                    action: at.act.name.to_string(),
+                    elapsed_us: at.elapsed_us,
+                    executed_wasm: at.executed_wasm,
+                });
+            }
         }
     }
     let spill = ctx.ctrl.state().spillover_stats();
@@ -3852,10 +3986,14 @@ fn replay_saved_old_branch_with_qc_proofs<B: FinalizedBackend>(
 fn apply_block_in_writer<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     raw_signed_block: Vec<u8>,
+    parsed_block: Option<SignedBlock>,
     pre_recovered: Option<PreRecoveredBlock>,
 ) -> Result<WriterBlockApplyResult> {
-    let parsed = SignedBlock::from_fc_bytes(&raw_signed_block)
-        .map_err(|e| anyhow!("failed decoding SignedBlock: {e}"))?;
+    let parsed = match parsed_block {
+        Some(sb) => sb,
+        None => SignedBlock::from_fc_bytes(&raw_signed_block)
+            .map_err(|e| anyhow!("failed decoding SignedBlock: {e}"))?,
+    };
     let block_id = parsed
         .signed_header
         .header
@@ -3896,8 +4034,10 @@ fn apply_block_in_writer<B: FinalizedBackend>(
         let qc_proof = qc_proof_match.map(|(proof, _)| proof);
         let detailed = ctx
             .ctrl
-            .apply_block_detailed_with_hints(
+            .apply_signed_block_with_sink_and_hints(
+                &parsed,
                 &raw_signed_block,
+                None,
                 qc_proof.as_ref(),
                 pre_recovered.as_ref(),
             )
@@ -4103,8 +4243,10 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                 let b_pre_recovered = pre_recovered
                     .as_ref()
                     .filter(|pre| pre.block_id() == Some(b_id));
-                match ctx.ctrl.apply_block_detailed_with_hints(
+                match ctx.ctrl.apply_signed_block_with_sink_and_hints(
+                    &b_parsed,
                     &raw_branch_blk,
+                    None,
                     b_qc_proof.as_ref(),
                     b_pre_recovered,
                 ) {
@@ -4705,8 +4847,7 @@ async fn run_outbound_p2p_session(
     );
     telemetry.peer_rtt(peer_addr, hs_t0.elapsed().as_millis() as u64);
 
-    let mut peer_head = peer_hs.fork_db_head_num;
-    let mut pending: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let peer_head_initial = peer_hs.fork_db_head_num;
     let mut inflight_end: u32 = 0;
 
     let (mut rx_half, mut tx_half) = client.into_split();
@@ -4714,12 +4855,12 @@ async fn run_outbound_p2p_session(
     let (outbound_peer_id, mut gossip_rx) = gossip.subscribe_outbound();
     let mut tx_shutdown = shutdown_rx.clone();
 
-    let mut cur_head = writer.provider.head_info().head_block_num;
-    if cur_head < peer_head {
-        let start = cur_head.saturating_add(1);
+    let cur_head_initial = writer.provider.head_info().head_block_num;
+    if cur_head_initial < peer_head_initial {
+        let start = cur_head_initial.saturating_add(1);
         let end = start
             .saturating_add(batch_size.saturating_sub(1))
-            .min(peer_head);
+            .min(peer_head_initial);
         let _ = ctrl_tx
             .send(OutboundControlMsg::SyncRequest { start, end })
             .await;
@@ -4799,6 +4940,188 @@ async fn run_outbound_p2p_session(
         let _ = writer_dead_tx.send(());
     });
 
+    // Dedicated pipelined block-apply consumer task: overlaps TCP reception & off-thread
+    // `PreRecoveryPool` execution of blocks `N+1..N+8` concurrently with the single chain writer
+    // applying block `N`, while preserving strict FIFO ordering, `pending` out-of-order buffer
+    // handling, gossip relay, and `SyncRequest` batching — without ever cancelling TCP reads.
+    enum OutboundApplyItem {
+        Block {
+            bnum: u32,
+            relay: Vec<u8>,
+            pre_pending: Box<PreRecoverPending>,
+        },
+        PeerHeadUpdated {
+            peer_head: u32,
+            trigger_sync: bool,
+        },
+        TimeoutTick,
+    }
+
+    let (apply_tx, mut apply_rx) =
+        tokio_mpsc::channel::<OutboundApplyItem>(P2P_BLOCK_PIPELINE_DEPTH);
+    let (apply_err_tx, mut apply_err_rx) = oneshot::channel::<anyhow::Error>();
+    let apply_writer = writer.clone();
+    let apply_gossip = gossip.clone();
+    let apply_ctrl_tx = ctrl_tx.clone();
+    let apply_peer_addr = peer_addr.to_owned();
+    let mut apply_shutdown = shutdown_rx.clone();
+    let apply_task = tokio::spawn(async move {
+        let mut peer_head = peer_head_initial;
+        let mut pending: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut cur_head;
+        let err_res: Result<()> = loop {
+            let item = tokio::select! {
+                changed = apply_shutdown.changed() => {
+                    if changed.is_err() || *apply_shutdown.borrow() {
+                        break Ok(());
+                    }
+                    continue;
+                }
+                it = apply_rx.recv() => match it {
+                    Some(v) => v,
+                    None => break Ok(()),
+                }
+            };
+            match item {
+                OutboundApplyItem::Block {
+                    bnum,
+                    relay,
+                    pre_pending,
+                } => {
+                    if bnum > peer_head {
+                        peer_head = bnum;
+                    }
+                    let (raw, parsed_block, pre_recovered) = pre_pending.finish().await;
+                    match apply_writer
+                        .apply_pre_recovered_block(raw, parsed_block, pre_recovered)
+                        .await
+                    {
+                        Ok(res) => {
+                            if res.newly_applied {
+                                apply_gossip.broadcast_raw_signed_block_except(
+                                    relay,
+                                    None,
+                                    Some(outbound_peer_id),
+                                );
+                            }
+                            for vote in &res.emitted_votes {
+                                apply_gossip.broadcast_vote(vote);
+                            }
+                            cur_head = apply_writer.provider.head_info().head_block_num;
+                            while let Some(buf) = pending.remove(&cur_head.saturating_add(1)) {
+                                let r2 = buf.clone();
+                                if let Ok(r_res) = apply_writer.apply_raw_block(buf).await {
+                                    if r_res.newly_applied {
+                                        apply_gossip.broadcast_raw_signed_block_except(
+                                            r2,
+                                            None,
+                                            Some(outbound_peer_id),
+                                        );
+                                    }
+                                    for vote in &r_res.emitted_votes {
+                                        apply_gossip.broadcast_vote(vote);
+                                    }
+                                    cur_head = apply_writer.provider.head_info().head_block_num;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            cur_head = apply_writer.provider.head_info().head_block_num;
+                            if bnum > cur_head.saturating_add(1)
+                                && pending.len() < MAX_OUTBOUND_PENDING_BLOCKS
+                            {
+                                pending.entry(bnum).or_insert(relay);
+                            }
+                        }
+                    }
+
+                    let cur_info = apply_writer.provider.head_info();
+                    cur_head = cur_info.head_block_num;
+                    if cur_head >= inflight_end {
+                        if cur_head < peer_head {
+                            let start = cur_head.saturating_add(1);
+                            let end = start
+                                .saturating_add(batch_size.saturating_sub(1))
+                                .min(peer_head);
+                            if matches!(
+                                apply_ctrl_tx
+                                    .try_send(OutboundControlMsg::SyncRequest { start, end }),
+                                Err(tokio_mpsc::error::TrySendError::Closed(_))
+                            ) {
+                                break Err(anyhow!(
+                                    "outbound peer {apply_peer_addr} control channel closed"
+                                ));
+                            }
+                            inflight_end = end;
+                        } else if inflight_end > 0 {
+                            // Caught up to peer_head: advertise updated head so Spring `net_plugin`
+                            // transitions this connection from `peer_sync` into live broadcast mode.
+                            if matches!(
+                                apply_ctrl_tx.try_send(OutboundControlMsg::SendHandshake(cur_info)),
+                                Err(tokio_mpsc::error::TrySendError::Closed(_))
+                            ) {
+                                break Err(anyhow!(
+                                    "outbound peer {apply_peer_addr} control channel closed"
+                                ));
+                            }
+                            inflight_end = 0;
+                        }
+                    }
+                }
+                OutboundApplyItem::PeerHeadUpdated {
+                    peer_head: new_peer_head,
+                    trigger_sync,
+                } => {
+                    if new_peer_head > peer_head {
+                        peer_head = new_peer_head;
+                    }
+                    if trigger_sync {
+                        cur_head = apply_writer.provider.head_info().head_block_num;
+                        if cur_head >= inflight_end && cur_head < peer_head {
+                            let start = cur_head.saturating_add(1);
+                            let end = start
+                                .saturating_add(batch_size.saturating_sub(1))
+                                .min(peer_head);
+                            if matches!(
+                                apply_ctrl_tx
+                                    .try_send(OutboundControlMsg::SyncRequest { start, end }),
+                                Err(tokio_mpsc::error::TrySendError::Closed(_))
+                            ) {
+                                break Err(anyhow!(
+                                    "outbound peer {apply_peer_addr} control channel closed"
+                                ));
+                            }
+                            inflight_end = end;
+                        }
+                    }
+                }
+                OutboundApplyItem::TimeoutTick => {
+                    cur_head = apply_writer.provider.head_info().head_block_num;
+                    if cur_head < peer_head && cur_head >= inflight_end {
+                        let start = cur_head.saturating_add(1);
+                        let end = start
+                            .saturating_add(batch_size.saturating_sub(1))
+                            .min(peer_head);
+                        if matches!(
+                            apply_ctrl_tx.try_send(OutboundControlMsg::SyncRequest { start, end }),
+                            Err(tokio_mpsc::error::TrySendError::Closed(_))
+                        ) {
+                            break Err(anyhow!(
+                                "outbound peer {apply_peer_addr} control channel closed"
+                            ));
+                        }
+                        inflight_end = end;
+                    }
+                }
+            }
+        };
+        if let Err(e) = err_res {
+            let _ = apply_err_tx.send(e);
+        }
+    });
+
     let read_res: Result<()> = loop {
         let (msg, raw_payload) = tokio::select! {
             changed = shutdown_rx.changed() => {
@@ -4810,20 +5133,17 @@ async fn run_outbound_p2p_session(
             _ = &mut writer_dead_rx => {
                 break Err(anyhow!("outbound peer {peer_addr} writer task exited"));
             }
+            apply_err = &mut apply_err_rx => {
+                match apply_err {
+                    Ok(err) => break Err(err),
+                    Err(_) => break Err(anyhow!("outbound peer {peer_addr} apply task exited")),
+                }
+            }
             m = rx_half.recv_message_with_raw(timeout) => match m {
                 Ok(pair) => pair,
                 Err(P2pError::Timeout(_)) => {
-                    cur_head = writer.provider.head_info().head_block_num;
-                    if cur_head < peer_head && cur_head >= inflight_end {
-                        let start = cur_head.saturating_add(1);
-                        let end = start.saturating_add(batch_size.saturating_sub(1)).min(peer_head);
-                        if matches!(
-                            ctrl_tx.try_send(OutboundControlMsg::SyncRequest { start, end }),
-                            Err(tokio_mpsc::error::TrySendError::Closed(_))
-                        ) {
-                            break Err(anyhow!("outbound peer {peer_addr} control channel closed"));
-                        }
-                        inflight_end = end;
+                    if apply_tx.send(OutboundApplyItem::TimeoutTick).await.is_err() {
+                        break Err(anyhow!("outbound peer {peer_addr} apply pipeline closed"));
                     }
                     continue;
                 }
@@ -4834,9 +5154,6 @@ async fn run_outbound_p2p_session(
         match msg {
             NetMessage::SignedBlock(sb) => {
                 let bnum = sb.block_num();
-                if bnum > peer_head {
-                    peer_head = bnum;
-                }
                 let raw = raw_payload.get(1..).unwrap_or_default().to_vec();
                 telemetry.peer_block_received(peer_addr, bnum, raw.len());
                 let relay = raw.clone();
@@ -4851,74 +5168,19 @@ async fn run_outbound_p2p_session(
                     transactions,
                     block_extensions,
                 });
-                match writer.apply_raw_block_with_parsed(raw, parsed).await {
-                    Ok(res) => {
-                        if res.newly_applied {
-                            gossip.broadcast_raw_signed_block_except(
-                                relay,
-                                None,
-                                Some(outbound_peer_id),
-                            );
-                        }
-                        for vote in &res.emitted_votes {
-                            gossip.broadcast_vote(vote);
-                        }
-                        cur_head = writer.provider.head_info().head_block_num;
-                        while let Some(buf) = pending.remove(&cur_head.saturating_add(1)) {
-                            let r2 = buf.clone();
-                            if let Ok(r_res) = writer.apply_raw_block(buf).await {
-                                if r_res.newly_applied {
-                                    gossip.broadcast_raw_signed_block_except(
-                                        r2,
-                                        None,
-                                        Some(outbound_peer_id),
-                                    );
-                                }
-                                for vote in &r_res.emitted_votes {
-                                    gossip.broadcast_vote(vote);
-                                }
-                                cur_head = writer.provider.head_info().head_block_num;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        cur_head = writer.provider.head_info().head_block_num;
-                        if bnum > cur_head.saturating_add(1)
-                            && pending.len() < MAX_OUTBOUND_PENDING_BLOCKS
-                        {
-                            pending.entry(bnum).or_insert(relay);
-                        }
-                    }
-                }
-
-                let cur_info = writer.provider.head_info();
-                cur_head = cur_info.head_block_num;
-                if cur_head >= inflight_end {
-                    if cur_head < peer_head {
-                        let start = cur_head.saturating_add(1);
-                        let end = start
-                            .saturating_add(batch_size.saturating_sub(1))
-                            .min(peer_head);
-                        if matches!(
-                            ctrl_tx.try_send(OutboundControlMsg::SyncRequest { start, end }),
-                            Err(tokio_mpsc::error::TrySendError::Closed(_))
-                        ) {
-                            break Err(anyhow!("outbound peer {peer_addr} control channel closed"));
-                        }
-                        inflight_end = end;
-                    } else if inflight_end > 0 {
-                        // Caught up to peer_head: advertise updated head so Spring `net_plugin`
-                        // transitions this connection from `peer_sync` into live broadcast mode.
-                        if matches!(
-                            ctrl_tx.try_send(OutboundControlMsg::SendHandshake(cur_info)),
-                            Err(tokio_mpsc::error::TrySendError::Closed(_))
-                        ) {
-                            break Err(anyhow!("outbound peer {peer_addr} control channel closed"));
-                        }
-                        inflight_end = 0;
-                    }
+                // Launch off-thread `PreRecoveryPool` immediately before handing off to the
+                // FIFO apply consumer so block `N+1..N+8` overlap with writer applying block `N`.
+                let pre_pending = Box::new(writer.spawn_pre_recover_block(raw, parsed));
+                if apply_tx
+                    .send(OutboundApplyItem::Block {
+                        bnum,
+                        relay,
+                        pre_pending,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break Err(anyhow!("outbound peer {peer_addr} apply pipeline closed"));
                 }
             }
             NetMessage::Handshake(hs) => {
@@ -4929,27 +5191,20 @@ async fn run_outbound_p2p_session(
                         hs.chain_id
                     ));
                 }
-                if hs.fork_db_head_num > peer_head {
-                    peer_head = hs.fork_db_head_num;
-                }
                 telemetry.peer_handshake_updated(
                     peer_addr,
                     hs.fork_db_head_num,
                     hs.fork_db_root_num,
                 );
-                cur_head = writer.provider.head_info().head_block_num;
-                if cur_head >= inflight_end && cur_head < peer_head {
-                    let start = cur_head.saturating_add(1);
-                    let end = start
-                        .saturating_add(batch_size.saturating_sub(1))
-                        .min(peer_head);
-                    if matches!(
-                        ctrl_tx.try_send(OutboundControlMsg::SyncRequest { start, end }),
-                        Err(tokio_mpsc::error::TrySendError::Closed(_))
-                    ) {
-                        break Err(anyhow!("outbound peer {peer_addr} control channel closed"));
-                    }
-                    inflight_end = end;
+                if apply_tx
+                    .send(OutboundApplyItem::PeerHeadUpdated {
+                        peer_head: hs.fork_db_head_num,
+                        trigger_sync: true,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break Err(anyhow!("outbound peer {peer_addr} apply pipeline closed"));
                 }
             }
             NetMessage::PackedTransaction { .. } => {
@@ -4995,8 +5250,13 @@ async fn run_outbound_p2p_session(
                     }
                 }
             }
-            NetMessage::ChainSize(cs) if cs.last_irreversible_block_num > peer_head => {
-                peer_head = cs.last_irreversible_block_num;
+            NetMessage::ChainSize(cs) => {
+                let _ = apply_tx
+                    .send(OutboundApplyItem::PeerHeadUpdated {
+                        peer_head: cs.last_irreversible_block_num,
+                        trigger_sync: false,
+                    })
+                    .await;
             }
             NetMessage::GoAway(ga) => {
                 break Err(anyhow!("peer {peer_addr} sent go_away: {:?}", ga.reason));
@@ -5005,6 +5265,11 @@ async fn run_outbound_p2p_session(
         }
     };
 
+    drop(apply_tx);
+    if *shutdown_rx.borrow() {
+        apply_task.abort();
+    }
+    let _ = apply_task.await;
     drop(ctrl_tx);
     writer_task.abort();
     let _ = writer_task.await;

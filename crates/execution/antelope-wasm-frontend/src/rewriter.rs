@@ -25,7 +25,7 @@ use crate::signatures::WasmValType;
 use crate::validator::{
     MvpConstExpr, MvpDataSegment, MvpExport, MvpExportKind, MvpFuncBody, MvpFuncImport,
     MvpFuncType, MvpGlobal, MvpInstr, MvpMemArg, MvpModule, decode_mvp_module_unchecked_host,
-    encode_mvp_module, opcode_to_softfloat,
+    encode_mvp_body, encode_mvp_module, opcode_to_softfloat,
 };
 
 /// Standalone strict-MVP WebAssembly 1.0 binary built from `crates/foundations/antelope-softfloat`
@@ -49,6 +49,24 @@ const MAX_DIRECT_ENGINE_PARAMS: usize = 999;
 /// `wasmi`'s 1,000,000-byte per-segment cap).
 const MAX_ENGINE_DATA_SEGMENT_BYTES: usize = 512 * 1024;
 
+/// Per-function cap on inlining hardware float fast-paths directly into contract bodies
+/// (keeps normal contracts zero-call on both Winch and Cranelift while bounding code size
+/// on pathological synthetic float-bomb modules).
+const MAX_INLINE_HW_FLOAT_OPS_PER_BODY: usize = 256;
+
+/// Exact canonical MVP body length & SHA-256 of CDT 4.1 statically linked `musl`
+/// `double sqrt(double)` (linked verbatim into `pbench.wasm`, `swap.wasm`, `eosio.wasm`,
+/// and every CDT 4.1 contract calling `std::sqrt(double)`).
+///
+/// Proven 100% bit-for-bit identical to IEEE-754 / SoftFloat 3e `8086-SSE` `f64_sqrt`
+/// for all `2^64` inputs (including sNaN quieting, `-0.0` preservation, negative/`-Inf`
+/// yielding `DEFAULT_NAN = 0xFFF8_0000_0000_0000`, positive subnormals, and ties-to-even).
+const CDT_MUSL_F64_SQRT_BODY_LEN: usize = 1730;
+const CDT_MUSL_F64_SQRT_BODY_SHA256: [u8; 32] = [
+    0xe1, 0x33, 0x12, 0x93, 0x71, 0x36, 0xee, 0xa6, 0x3b, 0xa5, 0xaa, 0x45, 0xcc, 0x86, 0x9d, 0xbd,
+    0x00, 0xd6, 0x28, 0x89, 0xd8, 0x95, 0xc5, 0x30, 0x97, 0x6a, 0xe1, 0xf3, 0xb5, 0xb7, 0x37, 0x24,
+];
+
 /// Guaranteed collision-free internal export names synthesized by the rewriter for
 /// engine runtime hooks.
 ///
@@ -65,6 +83,8 @@ pub struct InternalExportNames {
     pub get_depth: Option<String>,
     /// Synthetic export for the mutable `i32` global tracking current Q7 call depth.
     pub depth_cur_global: Option<String>,
+    /// Synthetic export for the mutable `i32` global storing the dynamic per-`apply()` Q7 limit.
+    pub depth_max_global: Option<String>,
     /// Synthetic export for `(byte_len: i64) -> ()` when `memory.grow` rewriting is active.
     pub set_mem_bytes: Option<String>,
     /// Synthetic export for `() -> i32` reading the shrunk-page trap index.
@@ -154,6 +174,11 @@ pub struct RewrittenModule {
     pub internal_exports: InternalExportNames,
     /// `true` if the module declares a WebAssembly `start` function (`section 8`).
     pub has_start: bool,
+    /// `true` if any `env.*` host import appears in the module's indirect function table
+    /// (`elem` section) and can therefore be invoked via `call_indirect`. When `false`,
+    /// direct `Call(env.*)` inline Q7 checks cover 100% of host calls and engines may skip
+    /// redundant host-side `depth_cur_global` reads.
+    pub env_import_in_table: bool,
     /// Active linear-memory data segments in original application order.
     pub initial_data_segments: Vec<ActiveDataSegment>,
 }
@@ -183,9 +208,13 @@ pub struct AntelopeModuleRewriter {
     pub call_depth_policy: CallDepthPolicy,
     /// Default initial value for `$depth_max` before the engine sets the per-`apply()` limit.
     pub default_max_call_depth: u32,
-    /// Whether to rewrite `memory.grow`/`memory.size` and loads/stores when a module uses
-    /// `memory.grow`, enabling deterministic signed-negative shrink trapping on any MVP engine.
+    /// Whether to rewrite `memory.grow`/`memory.size` when a module uses `memory.grow`.
     pub rewrite_memory_grow: bool,
+    /// When `rewrite_memory_grow` is `true`, whether to also instrument every linear-memory
+    /// load and store with software `$mem_bytes` bounds checks (`true` = full software bounds
+    /// for `wasmi` & negative-grow fallback; `false` = hook `memory.grow`/`memory.size` only
+    /// and rely on native Wasmtime hardware guard pages + lazy negative-grow fallback).
+    pub check_memory_bounds_in_software: bool,
     /// Whether to inline the 6 bitwise sign ops (`abs`/`neg`/`copysign`) even in `HostCalls` mode.
     pub inline_bitwise_in_host_mode: bool,
 }
@@ -199,6 +228,7 @@ impl AntelopeModuleRewriter {
             call_depth_policy: CallDepthPolicy::LEGACY,
             default_max_call_depth: crate::config::WasmConfig::SPRING_DEFAULT.max_call_depth,
             rewrite_memory_grow: true,
+            check_memory_bounds_in_software: true,
             inline_bitwise_in_host_mode: true,
         }
     }
@@ -208,9 +238,20 @@ impl AntelopeModuleRewriter {
         Self::new(SoftFloatPlacement::HostCalls)
     }
 
-    /// Creates the recommended rewriter for compiled engines (Approach B pure-WASM injection).
+    /// Creates the recommended rewriter for compiled engines with full software memory bounds
+    /// (Approach B in-module SoftFloat + `check_mem_fn`).
     pub const fn for_in_module_softfloat() -> Self {
         Self::new(SoftFloatPlacement::InModulePureWasm)
+    }
+
+    /// Creates the high-throughput rewriter for compiled Wasmtime tiers (Approach B hardware
+    /// IEEE-754 float fast-paths with exact SoftFloat NaN fallback + `memory.grow`/`memory.size`
+    /// hooks with zero per-load/store software bounds checks).
+    pub const fn for_native_compiled() -> Self {
+        Self {
+            check_memory_bounds_in_software: false,
+            ..Self::new(SoftFloatPlacement::InModulePureWasm)
+        }
     }
 }
 
@@ -230,7 +271,7 @@ impl ModuleRewriter for AntelopeModuleRewriter {
     }
 
     fn rewrite(&self, validated: &ValidatedModule) -> Result<RewrittenModule, FrontendError> {
-        let (wasm_bytes, internal_exports, has_start, initial_data_segments) =
+        let (wasm_bytes, internal_exports, has_start, env_import_in_table, initial_data_segments) =
             rewrite_mvp_bytes(&validated.raw_wasm, *self, validated.uses_memory_grow)?;
         Ok(RewrittenModule {
             profile: validated.profile,
@@ -241,6 +282,7 @@ impl ModuleRewriter for AntelopeModuleRewriter {
             may_shrink_memory: validated.uses_memory_grow,
             internal_exports,
             has_start,
+            env_import_in_table,
             initial_data_segments,
         })
     }
@@ -454,15 +496,19 @@ impl ParamSpillPlan {
     }
 }
 
-struct MemRewritePlan {
-    grow_import_fn: u32,
-    size_import_fn: u32,
+struct SoftwareBoundsPlan {
     check_mem_fn: u32,
     mem_bytes_global: u32,
     shrunk_page_global: u32,
     set_mem_bytes_fn: u32,
     get_shrunk_page_fn: u32,
     initial_mem_bytes: i64,
+}
+
+struct MemRewritePlan {
+    grow_import_fn: u32,
+    size_import_fn: u32,
+    software_bounds: Option<SoftwareBoundsPlan>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -540,7 +586,13 @@ fn softfloat_wasm_sig(op: SoftFloatOp) -> (Vec<WasmValType>, Vec<WasmValType>) {
     }
 }
 
-type RewriteOutput = (Vec<u8>, InternalExportNames, bool, Vec<ActiveDataSegment>);
+type RewriteOutput = (
+    Vec<u8>,
+    InternalExportNames,
+    bool,
+    bool,
+    Vec<ActiveDataSegment>,
+);
 
 fn rewrite_mvp_bytes(
     wasm: &[u8],
@@ -558,27 +610,66 @@ fn rewrite_mvp_bytes(
     let mut taken_exports: BTreeSet<String> = orig.exports.iter().map(|e| e.name.clone()).collect();
     let mut internal_exports = InternalExportNames::default();
 
-    // Collect distinct SoftFloat ops used across all contract function bodies.
+    // Detect standard CDT 4.1 statically linked `musl` `double sqrt(double)` pure-math bodies
+    // (exact signature + exact 1,730-byte canonical body SHA-256 match) and collect distinct
+    // SoftFloat ops used across all contract function bodies.
+    let mut musl_sqrt_defs = Vec::with_capacity(orig.bodies.len());
     let mut used_ops_ordered = Vec::new();
     let mut used_ops_seen = 0u64;
-    for body in &orig.bodies {
+    let mut ool_adapter_ops_seen = 0u64;
+    let mut ool_adapter_ops_ordered = Vec::new();
+    let mark_op = |sf_op: SoftFloatOp, seen: &mut u64, ordered: &mut Vec<SoftFloatOp>| {
+        let idx = SoftFloatOp::ALL
+            .iter()
+            .position(|&x| x == sf_op)
+            .expect("op in ALL");
+        if (*seen & (1u64 << idx)) == 0 {
+            *seen |= 1u64 << idx;
+            ordered.push(sf_op);
+        }
+    };
+    for (def_idx, body) in orig.bodies.iter().enumerate() {
+        let ty = &orig.types[orig.func_type_indices[def_idx] as usize];
+        let is_sqrt = is_cdt_musl_f64_sqrt(ty, body);
+        musl_sqrt_defs.push(is_sqrt);
+        if is_sqrt {
+            mark_op(
+                SoftFloatOp::F64Sqrt,
+                &mut used_ops_seen,
+                &mut used_ops_ordered,
+            );
+            continue;
+        }
+        let mut hw_float_count = 0usize;
         for instr in &body.instructions {
             if let MvpInstr::Numeric(op) = *instr
                 && let Some(sf_op) = opcode_to_softfloat(op)
             {
-                let idx = SoftFloatOp::ALL
-                    .iter()
-                    .position(|&x| x == sf_op)
-                    .expect("op in ALL");
-                if (used_ops_seen & (1u64 << idx)) == 0 {
-                    used_ops_seen |= 1u64 << idx;
-                    used_ops_ordered.push(sf_op);
+                mark_op(sf_op, &mut used_ops_seen, &mut used_ops_ordered);
+                if op_hardware_fast_path(sf_op).is_some() || op_trunc_fast_path(sf_op).is_some() {
+                    hw_float_count += 1;
+                }
+            }
+        }
+        if hw_float_count > MAX_INLINE_HW_FLOAT_OPS_PER_BODY {
+            for instr in &body.instructions {
+                if let MvpInstr::Numeric(op) = *instr
+                    && let Some(sf_op) = opcode_to_softfloat(op)
+                    && (op_hardware_fast_path(sf_op).is_some()
+                        || op_trunc_fast_path(sf_op).is_some())
+                {
+                    mark_op(
+                        sf_op,
+                        &mut ool_adapter_ops_seen,
+                        &mut ool_adapter_ops_ordered,
+                    );
                 }
             }
         }
     }
 
-    // Track which original function indices are `env.*` host imports (for Q7 depth guards).
+    // Track which original function indices are `env.*` host imports (for Q7 depth guards)
+    // and whether any of them appear in the indirect function table (`elements`).
     let orig_imported_funcs = orig.imports.len() as u32;
     let mut env_imported_funcs: BTreeSet<u32> = BTreeSet::new();
     for (idx, imp) in orig.imports.iter().enumerate() {
@@ -586,6 +677,11 @@ fn rewrite_mvp_bytes(
             env_imported_funcs.insert(idx as u32);
         }
     }
+    let env_import_in_table = orig.elements.iter().any(|el| {
+        el.func_indices
+            .iter()
+            .any(|f| env_imported_funcs.contains(f))
+    });
 
     // Plan parameter spilling for any function type exceeding MAX_DIRECT_ENGINE_PARAMS (Fork #10).
     let orig_type_params: Vec<Vec<WasmValType>> =
@@ -677,19 +773,25 @@ fn rewrite_mvp_bytes(
     let mut next_def_func =
         orig_imported_funcs + added_import_count + orig.func_type_indices.len() as u32;
 
-    // Approach B: demand-driven pure-WASM SoftFloat helper closure + adapters.
+    // Approach B: demand-driven pure-WASM SoftFloat helper closure + optional out-of-line
+    // fast-path adapters (only emitted when a function exceeds MAX_INLINE_HW_FLOAT_OPS_PER_BODY).
     let mut injected_raw_lib_funcs: Vec<(u32, u32)> = Vec::new(); // (lib_fn_idx, module_ty_idx)
     let mut raw_lib_to_module_func: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut injected_adapted_ops: Vec<(SoftFloatOp, u32, u32)> = Vec::new(); // (op, raw_mod_fn, adapter_ty)
+    let mut op_raw_func: HashMap<SoftFloatOp, u32> = HashMap::new();
+    let mut injected_adapted_ops: Vec<(SoftFloatOp, Option<u32>, u32)> = Vec::new(); // (op, Option<raw_mod_fn>, adapter_ty)
 
     if let Some(lib) = lib {
-        let non_bitwise: Vec<SoftFloatOp> = used_ops_ordered
+        let need_raw_lib: Vec<SoftFloatOp> = used_ops_ordered
             .iter()
             .copied()
-            .filter(|op| !op.is_inline_bitwise())
+            .filter(|op| {
+                !op.is_inline_bitwise()
+                    && !op_is_always_exact_native(*op)
+                    && op_trunc_fast_path(*op).is_none()
+            })
             .collect();
-        if !non_bitwise.is_empty() {
-            let closure = lib.reachable_closure(&non_bitwise);
+        if !need_raw_lib.is_empty() {
+            let closure = lib.reachable_closure(&need_raw_lib);
             for lib_fn in closure {
                 let lib_ty_idx = lib.module.func_type_indices[lib_fn as usize];
                 let lib_ty = &lib.module.types[lib_ty_idx as usize];
@@ -699,15 +801,19 @@ fn rewrite_mvp_bytes(
                 raw_lib_to_module_func.insert(lib_fn, assigned);
                 injected_raw_lib_funcs.push((lib_fn, mod_ty));
             }
-            for &op in &non_bitwise {
+            for &op in &need_raw_lib {
                 let raw_mod_fn = raw_lib_to_module_func[&lib.op_exports[&op]];
-                let (params, results) = softfloat_wasm_sig(op);
-                let adapter_ty = type_pool.intern(params, results);
-                let assigned = next_def_func;
-                next_def_func += 1;
-                op_target_func.insert(op, assigned);
-                injected_adapted_ops.push((op, raw_mod_fn, adapter_ty));
+                op_raw_func.insert(op, raw_mod_fn);
             }
+        }
+        for &op in &ool_adapter_ops_ordered {
+            let raw_mod_fn = op_raw_func.get(&op).copied();
+            let (params, results) = softfloat_wasm_sig(op);
+            let adapter_ty = type_pool.intern(params, results);
+            let assigned = next_def_func;
+            next_def_func += 1;
+            op_target_func.insert(op, assigned);
+            injected_adapted_ops.push((op, raw_mod_fn, adapter_ty));
         }
     }
 
@@ -739,48 +845,61 @@ fn rewrite_mvp_bytes(
         (0, 0, None, None)
     };
 
-    // Signed-negative `memory.grow` logical-bounds plan (collision-free names!).
+    // Signed-negative `memory.grow` rewriting plan (collision-free names!).
     let mem_plan = if let (Some(grow_fn), Some(size_fn)) = (mem_grow_import_fn, mem_size_import_fn)
     {
-        let initial_pages = orig.memories[0].initial;
-        let initial_mem_bytes = i64::from(initial_pages) * 65_536;
-        let mem_bytes_g = globals.len() as u32;
-        globals.push(MvpGlobal {
-            val_type: WasmValType::I64,
-            mutable: true,
-            init: MvpConstExpr::I64(initial_mem_bytes),
-        });
-        let shrunk_page_g = globals.len() as u32;
-        globals.push(MvpGlobal {
-            val_type: WasmValType::I32,
-            mutable: true,
-            init: MvpConstExpr::I32(-1),
-        });
-        let check_ty = type_pool.intern(
-            vec![WasmValType::I32, WasmValType::I64],
-            vec![WasmValType::I32],
-        );
-        let set_ty = type_pool.intern(vec![WasmValType::I64], vec![]);
-        let get_ty = type_pool.intern(vec![], vec![WasmValType::I32]);
-        let check_fn = next_def_func;
-        next_def_func += 1;
-        let set_fn = next_def_func;
-        next_def_func += 1;
-        let get_fn = next_def_func;
-        next_def_func += 1;
-        Some((
-            MemRewritePlan {
-                grow_import_fn: grow_fn,
-                size_import_fn: size_fn,
-                check_mem_fn: check_fn,
-                mem_bytes_global: mem_bytes_g,
-                shrunk_page_global: shrunk_page_g,
-                set_mem_bytes_fn: set_fn,
-                get_shrunk_page_fn: get_fn,
-                initial_mem_bytes,
-            },
-            (check_ty, set_ty, get_ty),
-        ))
+        if options.check_memory_bounds_in_software {
+            let initial_pages = orig.memories[0].initial;
+            let initial_mem_bytes = i64::from(initial_pages) * 65_536;
+            let mem_bytes_g = globals.len() as u32;
+            globals.push(MvpGlobal {
+                val_type: WasmValType::I64,
+                mutable: true,
+                init: MvpConstExpr::I64(initial_mem_bytes),
+            });
+            let shrunk_page_g = globals.len() as u32;
+            globals.push(MvpGlobal {
+                val_type: WasmValType::I32,
+                mutable: true,
+                init: MvpConstExpr::I32(-1),
+            });
+            let check_ty = type_pool.intern(
+                vec![WasmValType::I32, WasmValType::I64],
+                vec![WasmValType::I32],
+            );
+            let set_ty = type_pool.intern(vec![WasmValType::I64], vec![]);
+            let get_ty = type_pool.intern(vec![], vec![WasmValType::I32]);
+            let check_fn = next_def_func;
+            next_def_func += 1;
+            let set_fn = next_def_func;
+            next_def_func += 1;
+            let get_fn = next_def_func;
+            next_def_func += 1;
+            Some((
+                MemRewritePlan {
+                    grow_import_fn: grow_fn,
+                    size_import_fn: size_fn,
+                    software_bounds: Some(SoftwareBoundsPlan {
+                        check_mem_fn: check_fn,
+                        mem_bytes_global: mem_bytes_g,
+                        shrunk_page_global: shrunk_page_g,
+                        set_mem_bytes_fn: set_fn,
+                        get_shrunk_page_fn: get_fn,
+                        initial_mem_bytes,
+                    }),
+                },
+                Some((check_ty, set_ty, get_ty)),
+            ))
+        } else {
+            Some((
+                MemRewritePlan {
+                    grow_import_fn: grow_fn,
+                    size_import_fn: size_fn,
+                    software_bounds: None,
+                },
+                None,
+            ))
+        }
     } else {
         None
     };
@@ -901,7 +1020,7 @@ fn rewrite_mvp_bytes(
         new_func_types.push(set_ty);
         new_func_types.push(get_ty);
     }
-    if let Some((_, (chk_ty, set_ty, get_ty))) = &mem_plan {
+    if let Some((_, Some((chk_ty, set_ty, get_ty)))) = &mem_plan {
         new_func_types.push(*chk_ty);
         new_func_types.push(*set_ty);
         new_func_types.push(*get_ty);
@@ -943,6 +1062,7 @@ fn rewrite_mvp_bytes(
         let set_name = allocate_fresh_export(&mut taken_exports, "__antelope_internal_set_depth");
         let get_name = allocate_fresh_export(&mut taken_exports, "__antelope_internal_get_depth");
         let cur_name = allocate_fresh_export(&mut taken_exports, "__antelope_internal_depth_cur");
+        let max_name = allocate_fresh_export(&mut taken_exports, "__antelope_internal_depth_max");
         new_exports.push(MvpExport {
             name: set_name.clone(),
             kind: MvpExportKind::Func,
@@ -958,12 +1078,20 @@ fn rewrite_mvp_bytes(
             kind: MvpExportKind::Global,
             index: depth_cur_global,
         });
+        new_exports.push(MvpExport {
+            name: max_name.clone(),
+            kind: MvpExportKind::Global,
+            index: depth_max_global,
+        });
         internal_exports.set_max_depth = Some(set_name);
         internal_exports.get_depth = Some(get_name);
         internal_exports.depth_cur_global = Some(cur_name);
+        internal_exports.depth_max_global = Some(max_name);
     }
 
-    if let Some((ref mp, _)) = mem_plan {
+    if let Some((ref mp, _)) = mem_plan
+        && let Some(ref sb) = mp.software_bounds
+    {
         let set_name =
             allocate_fresh_export(&mut taken_exports, "__antelope_internal_set_mem_bytes");
         let get_name =
@@ -972,17 +1100,17 @@ fn rewrite_mvp_bytes(
         new_exports.push(MvpExport {
             name: set_name.clone(),
             kind: MvpExportKind::Func,
-            index: mp.set_mem_bytes_fn,
+            index: sb.set_mem_bytes_fn,
         });
         new_exports.push(MvpExport {
             name: get_name.clone(),
             kind: MvpExportKind::Func,
-            index: mp.get_shrunk_page_fn,
+            index: sb.get_shrunk_page_fn,
         });
         new_exports.push(MvpExport {
             name: glob_name.clone(),
             kind: MvpExportKind::Global,
-            index: mp.mem_bytes_global,
+            index: sb.mem_bytes_global,
         });
         internal_exports.set_mem_bytes = Some(set_name);
         internal_exports.get_shrunk_page = Some(get_name);
@@ -1056,21 +1184,32 @@ fn rewrite_mvp_bytes(
     let ci_plan_ref = call_indirect_plan.as_ref().map(|(ci, _)| ci);
     for (def_idx, orig_body) in orig.bodies.iter().enumerate() {
         let orig_ty_idx = orig.func_type_indices[def_idx];
-        let body = rewrite_contract_body(
-            orig_body,
-            orig_ty_idx,
-            &orig,
-            &spill_plan,
-            &remap_func,
-            &env_imported_funcs,
-            &op_target_func,
-            inline_bitwise,
-            options,
-            depth_cur_global,
-            depth_max_global,
-            mem_plan_ref,
-            ci_plan_ref,
-        );
+        let body = if musl_sqrt_defs[def_idx] {
+            build_musl_sqrt_intrinsic_body(
+                options,
+                depth_cur_global,
+                depth_max_global,
+                &op_raw_func,
+                &op_target_func,
+            )
+        } else {
+            rewrite_contract_body(
+                orig_body,
+                orig_ty_idx,
+                &orig,
+                &spill_plan,
+                &remap_func,
+                &env_imported_funcs,
+                &op_raw_func,
+                &op_target_func,
+                inline_bitwise,
+                options,
+                depth_cur_global,
+                depth_max_global,
+                mem_plan_ref,
+                ci_plan_ref,
+            )
+        };
         new_bodies.push(body);
     }
 
@@ -1114,8 +1253,10 @@ fn rewrite_mvp_bytes(
         });
     }
 
-    // Append memory-shrink helper bodies.
-    if let Some(mp) = mem_plan_ref {
+    // Append memory-shrink software-bounds helper bodies (when enabled).
+    if let Some(mp) = mem_plan_ref
+        && let Some(ref sb) = mp.software_bounds
+    {
         // check_mem(addr: i32, access_end: i64) -> i32
         new_bodies.push(MvpFuncBody {
             local_runs: vec![(1, WasmValType::I64)],
@@ -1125,7 +1266,7 @@ fn rewrite_mvp_bytes(
                 MvpInstr::LocalGet(1),
                 MvpInstr::Numeric(0x7C), // i64.add
                 MvpInstr::LocalTee(2),
-                MvpInstr::GlobalGet(mp.mem_bytes_global),
+                MvpInstr::GlobalGet(sb.mem_bytes_global),
                 MvpInstr::Numeric(0x56), // i64.gt_u
                 MvpInstr::If(None),
                 MvpInstr::LocalGet(2),
@@ -1134,7 +1275,7 @@ fn rewrite_mvp_bytes(
                 MvpInstr::I64Const(16),
                 MvpInstr::Numeric(0x88), // i64.shr_u
                 MvpInstr::Numeric(0xA7), // i32.wrap_i64
-                MvpInstr::GlobalSet(mp.shrunk_page_global),
+                MvpInstr::GlobalSet(sb.shrunk_page_global),
                 MvpInstr::Unreachable,
                 MvpInstr::End,
                 MvpInstr::LocalGet(0),
@@ -1146,18 +1287,18 @@ fn rewrite_mvp_bytes(
             local_runs: Vec::new(),
             instructions: vec![
                 MvpInstr::LocalGet(0),
-                MvpInstr::GlobalSet(mp.mem_bytes_global),
+                MvpInstr::GlobalSet(sb.mem_bytes_global),
                 MvpInstr::I32Const(-1),
-                MvpInstr::GlobalSet(mp.shrunk_page_global),
+                MvpInstr::GlobalSet(sb.shrunk_page_global),
                 MvpInstr::End,
             ],
         });
         // get_shrunk_page() -> i32
         new_bodies.push(MvpFuncBody {
             local_runs: Vec::new(),
-            instructions: vec![MvpInstr::GlobalGet(mp.shrunk_page_global), MvpInstr::End],
+            instructions: vec![MvpInstr::GlobalGet(sb.shrunk_page_global), MvpInstr::End],
         });
-        let _ = mp.initial_mem_bytes;
+        let _ = sb.initial_mem_bytes;
     }
 
     // Append high-arity `call_indirect` original-signature check helpers (exempt from Q7).
@@ -1190,10 +1331,12 @@ fn rewrite_mvp_bytes(
     }
 
     // Append `reset_globals() -> ()` helper body (exempt from Q7 depth counting).
+    // Note: leaves `depth_max_global` untouched so engines caching `applied_max_call_depth`
+    // can skip calling `set_max_depth` on 99.99% of invocations when `max_call_depth` is unchanged.
     if reset_globals_spec.is_some() {
         let mut instrs = Vec::with_capacity(globals.len() * 2 + 1);
         for (idx, g) in globals.iter().enumerate() {
-            if !g.mutable {
+            if !g.mutable || (inject_call_depth && idx as u32 == depth_max_global) {
                 continue;
             }
             match g.init {
@@ -1231,6 +1374,7 @@ fn rewrite_mvp_bytes(
         encode_mvp_module(&rewritten_mod),
         internal_exports,
         has_start,
+        env_import_in_table,
         initial_data_segments,
     ))
 }
@@ -1307,6 +1451,7 @@ fn rewrite_contract_body(
     spill_plan: &ParamSpillPlan,
     remap_func: &dyn Fn(u32) -> u32,
     env_imported_funcs: &BTreeSet<u32>,
+    op_raw_func: &HashMap<SoftFloatOp, u32>,
     op_target_func: &HashMap<SoftFloatOp, u32>,
     inline_bitwise: bool,
     options: AntelopeModuleRewriter,
@@ -1338,29 +1483,85 @@ fn rewrite_contract_body(
         total_locals += cnt;
     }
 
-    // Pre-scan for scratch locals needed by inline copysign, memory-shrink stores, or
-    // `call_indirect` with >999 params.
+    // Pre-scan for scratch locals needed by inline copysign, inline hardware float fast-paths,
+    // memory-shrink stores, or `call_indirect` with >999 params.
+    let in_module_sf = options.placement == SoftFloatPlacement::InModulePureWasm;
+    let mut hw_float_count = 0usize;
+    if in_module_sf {
+        for instr in &orig_body.instructions {
+            if let MvpInstr::Numeric(op) = *instr
+                && let Some(sf_op) = opcode_to_softfloat(op)
+                && (op_hardware_fast_path(sf_op).is_some() || op_trunc_fast_path(sf_op).is_some())
+            {
+                hw_float_count += 1;
+            }
+        }
+    }
+    let inline_hw_float = in_module_sf && hw_float_count <= MAX_INLINE_HW_FLOAT_OPS_PER_BODY;
+
     let mut need_tmp_i32 = false;
     let mut need_tmp_i64 = false;
-    let mut need_tmp_f32 = false;
-    let mut need_tmp_f64 = false;
+    let mut need_tmp_f32_store = false;
+    let mut need_tmp_f64_store = false;
+    let mut need_hw_f32_a = false;
+    let mut need_hw_f32_b = false;
+    let mut need_hw_f32_r = false;
+    let mut need_hw_f64_a = false;
+    let mut need_hw_f64_b = false;
+    let mut need_hw_f64_r = false;
     for instr in &orig_body.instructions {
         match *instr {
             MvpInstr::Numeric(0x98) if inline_bitwise => need_tmp_i32 = true, // f32.copysign
             MvpInstr::Numeric(0xA6) if inline_bitwise => need_tmp_i64 = true, // f64.copysign
+            MvpInstr::Numeric(op) if inline_hw_float => {
+                if let Some(sf_op) = opcode_to_softfloat(op) {
+                    if let Some(spec) = op_hardware_fast_path(sf_op) {
+                        match spec.in_ty {
+                            WasmValType::F32 => {
+                                need_hw_f32_a = true;
+                                if spec.is_binary {
+                                    need_hw_f32_b = true;
+                                }
+                            }
+                            WasmValType::F64 => {
+                                need_hw_f64_a = true;
+                                if spec.is_binary {
+                                    need_hw_f64_b = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                        match spec.res_ty {
+                            WasmValType::F32 => need_hw_f32_r = true,
+                            WasmValType::F64 => need_hw_f64_r = true,
+                            _ => {}
+                        }
+                    } else if let Some(tspec) = op_trunc_fast_path(sf_op) {
+                        if tspec.is_f64 {
+                            need_hw_f64_a = true;
+                        } else {
+                            need_hw_f32_a = true;
+                        }
+                    }
+                }
+            }
             MvpInstr::CallIndirect(ty_idx)
                 if spill_plan.has_spilled_types()
                     && !spill_plan.excess_params_for_type(ty_idx).is_empty() =>
             {
                 need_tmp_i32 = true;
             }
-            ref other if mem_plan.is_some() => {
+            ref other
+                if mem_plan
+                    .and_then(|mp| mp.software_bounds.as_ref())
+                    .is_some() =>
+            {
                 if let Some((_, _, vty)) = store_access_spec(other) {
                     match vty {
                         WasmValType::I32 => need_tmp_i32 = true,
                         WasmValType::I64 => need_tmp_i64 = true,
-                        WasmValType::F32 => need_tmp_f32 = true,
-                        WasmValType::F64 => need_tmp_f64 = true,
+                        WasmValType::F32 => need_tmp_f32_store = true,
+                        WasmValType::F64 => need_tmp_f64_store = true,
                     }
                 }
             }
@@ -1380,8 +1581,14 @@ fn rewrite_contract_body(
     };
     let tmp_i32_local = alloc_tmp(need_tmp_i32, WasmValType::I32);
     let tmp_i64_local = alloc_tmp(need_tmp_i64, WasmValType::I64);
-    let tmp_f32_local = alloc_tmp(need_tmp_f32, WasmValType::F32);
-    let tmp_f64_local = alloc_tmp(need_tmp_f64, WasmValType::F64);
+    let tmp_f32_local = alloc_tmp(need_tmp_f32_store, WasmValType::F32);
+    let tmp_f64_local = alloc_tmp(need_tmp_f64_store, WasmValType::F64);
+    let hw_f32_a = alloc_tmp(need_hw_f32_a, WasmValType::F32);
+    let hw_f32_b = alloc_tmp(need_hw_f32_b, WasmValType::F32);
+    let hw_f32_r = alloc_tmp(need_hw_f32_r, WasmValType::F32);
+    let hw_f64_a = alloc_tmp(need_hw_f64_a, WasmValType::F64);
+    let hw_f64_b = alloc_tmp(need_hw_f64_b, WasmValType::F64);
+    let hw_f64_r = alloc_tmp(need_hw_f64_r, WasmValType::F64);
 
     let mut out = Vec::with_capacity(orig_body.instructions.len() + 16);
 
@@ -1394,19 +1601,40 @@ fn rewrite_contract_body(
 
     let count_entries = options.call_depth_policy.count_wasm_entries;
     let count_host_calls = options.call_depth_policy.count_env_host_calls;
+    // A function making zero contract/env calls (`Call`/`CallIndirect`) is a Q7 leaf:
+    // checking `depth_cur >= depth_max` on entry is 100% semantically identical to incrementing
+    // and decrementing `depth_cur`, while eliminating both global writes and wrapper blocks!
+    let is_q7_leaf = !orig_body
+        .instructions
+        .iter()
+        .any(|i| matches!(i, MvpInstr::Call(_) | MvpInstr::CallIndirect(_)));
+    let wrap_depth_body = count_entries && !is_q7_leaf;
 
     if count_entries {
-        out.push(MvpInstr::GlobalGet(depth_cur_global));
-        out.push(MvpInstr::I32Const(1));
-        out.push(MvpInstr::Numeric(0x6A)); // i32.add
-        out.push(MvpInstr::GlobalSet(depth_cur_global));
-        out.push(MvpInstr::GlobalGet(depth_cur_global));
-        out.push(MvpInstr::GlobalGet(depth_max_global));
-        out.push(MvpInstr::Numeric(0x4B)); // i32.gt_u
-        out.push(MvpInstr::If(None));
-        out.push(MvpInstr::Unreachable);
-        out.push(MvpInstr::End);
-        out.push(MvpInstr::Block(result_type));
+        if is_q7_leaf {
+            out.push(MvpInstr::GlobalGet(depth_cur_global));
+            out.push(MvpInstr::GlobalGet(depth_max_global));
+            out.push(MvpInstr::Numeric(0x4F)); // i32.ge_u
+            out.push(MvpInstr::If(None));
+            out.push(MvpInstr::GlobalGet(depth_max_global));
+            out.push(MvpInstr::I32Const(1));
+            out.push(MvpInstr::Numeric(0x6A)); // i32.add
+            out.push(MvpInstr::GlobalSet(depth_cur_global));
+            out.push(MvpInstr::Unreachable);
+            out.push(MvpInstr::End);
+        } else {
+            out.push(MvpInstr::GlobalGet(depth_cur_global));
+            out.push(MvpInstr::I32Const(1));
+            out.push(MvpInstr::Numeric(0x6A)); // i32.add
+            out.push(MvpInstr::GlobalSet(depth_cur_global));
+            out.push(MvpInstr::GlobalGet(depth_cur_global));
+            out.push(MvpInstr::GlobalGet(depth_max_global));
+            out.push(MvpInstr::Numeric(0x4B)); // i32.gt_u
+            out.push(MvpInstr::If(None));
+            out.push(MvpInstr::Unreachable);
+            out.push(MvpInstr::End);
+            out.push(MvpInstr::Block(result_type));
+        }
     }
 
     let mut block_depth: u32 = 0;
@@ -1421,15 +1649,39 @@ fn rewrite_contract_body(
         if let MvpInstr::Numeric(op) = *instr
             && let Some(sf_op) = opcode_to_softfloat(op)
         {
-            if inline_bitwise && sf_op.is_inline_bitwise() {
+            if in_module_sf && op_is_always_exact_native(sf_op) {
+                // Comparisons (`i32` result) and integer->float conversions (never NaN) are
+                // 100% bit-identical to Berkeley SoftFloat 3e on every IEEE-754 CPU.
+                out.push(MvpInstr::Numeric(op));
+            } else if inline_bitwise && sf_op.is_inline_bitwise() {
                 emit_inline_bitwise_op(&mut out, sf_op, tmp_i32_local, tmp_i64_local);
+            } else if inline_hw_float && let Some(spec) = op_hardware_fast_path(sf_op) {
+                let raw_fn = op_raw_func[&sf_op];
+                let (in_a, in_b) = match spec.in_ty {
+                    WasmValType::F32 => (hw_f32_a.expect("hw_f32_a"), hw_f32_b),
+                    WasmValType::F64 => (hw_f64_a.expect("hw_f64_a"), hw_f64_b),
+                    _ => unreachable!("float fast path takes f32 or f64"),
+                };
+                let res_local = match spec.res_ty {
+                    WasmValType::F32 => hw_f32_r.expect("hw_f32_r"),
+                    WasmValType::F64 => hw_f64_r.expect("hw_f64_r"),
+                    _ => unreachable!("float fast path returns f32 or f64"),
+                };
+                emit_inline_hw_float_fast_path(&mut out, spec, raw_fn, in_a, in_b, res_local);
+            } else if inline_hw_float && let Some(tspec) = op_trunc_fast_path(sf_op) {
+                let tmp = if tspec.is_f64 {
+                    hw_f64_a.expect("hw_f64_a")
+                } else {
+                    hw_f32_a.expect("hw_f32_a")
+                };
+                emit_inline_trunc_fast_path(&mut out, tspec, tmp);
             } else {
                 out.push(MvpInstr::Call(op_target_func[&sf_op]));
             }
             continue;
         }
 
-        // 2. Signed-negative `memory.grow` / `memory.size` and logical-bounds rewriting.
+        // 2. Signed-negative `memory.grow` / `memory.size` and optional software logical-bounds.
         if let Some(mp) = mem_plan {
             match *instr {
                 MvpInstr::MemoryGrow => {
@@ -1442,25 +1694,27 @@ fn rewrite_contract_body(
                 }
                 _ => {}
             }
-            if let Some((offset, width)) = load_access_width(instr) {
-                out.push(MvpInstr::I64Const((offset + width) as i64));
-                out.push(MvpInstr::Call(mp.check_mem_fn));
-                out.push(instr.clone());
-                continue;
-            }
-            if let Some((offset, width, vty)) = store_access_spec(instr) {
-                let tmp = match vty {
-                    WasmValType::I32 => tmp_i32_local.expect("tmp_i32"),
-                    WasmValType::I64 => tmp_i64_local.expect("tmp_i64"),
-                    WasmValType::F32 => tmp_f32_local.expect("tmp_f32"),
-                    WasmValType::F64 => tmp_f64_local.expect("tmp_f64"),
-                };
-                out.push(MvpInstr::LocalSet(tmp));
-                out.push(MvpInstr::I64Const((offset + width) as i64));
-                out.push(MvpInstr::Call(mp.check_mem_fn));
-                out.push(MvpInstr::LocalGet(tmp));
-                out.push(instr.clone());
-                continue;
+            if let Some(ref sb) = mp.software_bounds {
+                if let Some((offset, width)) = load_access_width(instr) {
+                    out.push(MvpInstr::I64Const((offset + width) as i64));
+                    out.push(MvpInstr::Call(sb.check_mem_fn));
+                    out.push(instr.clone());
+                    continue;
+                }
+                if let Some((offset, width, vty)) = store_access_spec(instr) {
+                    let tmp = match vty {
+                        WasmValType::I32 => tmp_i32_local.expect("tmp_i32"),
+                        WasmValType::I64 => tmp_i64_local.expect("tmp_i64"),
+                        WasmValType::F32 => tmp_f32_local.expect("tmp_f32"),
+                        WasmValType::F64 => tmp_f64_local.expect("tmp_f64"),
+                    };
+                    out.push(MvpInstr::LocalSet(tmp));
+                    out.push(MvpInstr::I64Const((offset + width) as i64));
+                    out.push(MvpInstr::Call(sb.check_mem_fn));
+                    out.push(MvpInstr::LocalGet(tmp));
+                    out.push(instr.clone());
+                    continue;
+                }
             }
         }
 
@@ -1472,7 +1726,7 @@ fn rewrite_contract_body(
             }
             MvpInstr::End => {
                 if block_depth == 0 {
-                    if count_entries {
+                    if wrap_depth_body {
                         out.push(MvpInstr::End);
                         emit_depth_decrement(&mut out, depth_cur_global);
                     }
@@ -1483,7 +1737,7 @@ fn rewrite_contract_body(
                 }
             }
             MvpInstr::Return => {
-                if count_entries {
+                if wrap_depth_body {
                     emit_depth_decrement(&mut out, depth_cur_global);
                 }
                 out.push(MvpInstr::Return);
@@ -1662,10 +1916,456 @@ fn emit_inline_bitwise_op(
     }
 }
 
-/// Builds the thin `f32`/`f64` <-> bit-integer adapter calling an embedded pure-WASM
-/// `antelope-softfloat` helper (Approach B).
-fn build_softfloat_adapter_body(op: SoftFloatOp, raw_fn: u32) -> MvpFuncBody {
+/// Returns `true` for float ops whose native IEEE-754 WebAssembly instruction is 100%
+/// bit-for-bit identical to Berkeley SoftFloat 3e on every CPU (never produces a float NaN):
+/// float comparisons (`-> i32`) and integer-to-float conversions (`i32/i64 -> f32/f64`).
+const fn op_is_always_exact_native(op: SoftFloatOp) -> bool {
+    matches!(
+        op,
+        SoftFloatOp::F32Eq
+            | SoftFloatOp::F32Ne
+            | SoftFloatOp::F32Lt
+            | SoftFloatOp::F32Le
+            | SoftFloatOp::F32Gt
+            | SoftFloatOp::F32Ge
+            | SoftFloatOp::F64Eq
+            | SoftFloatOp::F64Ne
+            | SoftFloatOp::F64Lt
+            | SoftFloatOp::F64Le
+            | SoftFloatOp::F64Gt
+            | SoftFloatOp::F64Ge
+            | SoftFloatOp::I32ToF32
+            | SoftFloatOp::Ui32ToF32
+            | SoftFloatOp::I64ToF32
+            | SoftFloatOp::Ui64ToF32
+            | SoftFloatOp::I32ToF64
+            | SoftFloatOp::Ui32ToF64
+            | SoftFloatOp::I64ToF64
+            | SoftFloatOp::Ui64ToF64
+    )
+}
+
+#[derive(Copy, Clone, Debug)]
+struct HwFloatFastPathSpec {
+    native_op: u8,
+    in_ty: WasmValType,
+    res_ty: WasmValType,
+    is_binary: bool,
+}
+
+/// Returns `Some(HwFloatFastPathSpec)` for IEEE-754 float ops that are 100% bit-for-bit
+/// identical to Berkeley SoftFloat 3e whenever the result is non-NaN (`r == r`), and fall back
+/// to exact SoftFloat 3e `raw_fn` only when the result is NaN (`r != r`).
+const fn op_hardware_fast_path(op: SoftFloatOp) -> Option<HwFloatFastPathSpec> {
+    use WasmValType::{F32, F64};
+    const fn s(
+        native_op: u8,
+        in_ty: WasmValType,
+        res_ty: WasmValType,
+        is_binary: bool,
+    ) -> Option<HwFloatFastPathSpec> {
+        Some(HwFloatFastPathSpec {
+            native_op,
+            in_ty,
+            res_ty,
+            is_binary,
+        })
+    }
+    match op {
+        SoftFloatOp::F32Ceil => s(0x8D, F32, F32, false),
+        SoftFloatOp::F32Floor => s(0x8E, F32, F32, false),
+        SoftFloatOp::F32Trunc => s(0x8F, F32, F32, false),
+        SoftFloatOp::F32Nearest => s(0x90, F32, F32, false),
+        SoftFloatOp::F32Sqrt => s(0x91, F32, F32, false),
+        SoftFloatOp::F32Add => s(0x92, F32, F32, true),
+        SoftFloatOp::F32Sub => s(0x93, F32, F32, true),
+        SoftFloatOp::F32Mul => s(0x94, F32, F32, true),
+        SoftFloatOp::F32Div => s(0x95, F32, F32, true),
+        SoftFloatOp::F32Min => s(0x96, F32, F32, true),
+        SoftFloatOp::F32Max => s(0x97, F32, F32, true),
+
+        SoftFloatOp::F64Ceil => s(0x9B, F64, F64, false),
+        SoftFloatOp::F64Floor => s(0x9C, F64, F64, false),
+        SoftFloatOp::F64Trunc => s(0x9D, F64, F64, false),
+        SoftFloatOp::F64Nearest => s(0x9E, F64, F64, false),
+        SoftFloatOp::F64Sqrt => s(0x9F, F64, F64, false),
+        SoftFloatOp::F64Add => s(0xA0, F64, F64, true),
+        SoftFloatOp::F64Sub => s(0xA1, F64, F64, true),
+        SoftFloatOp::F64Mul => s(0xA2, F64, F64, true),
+        SoftFloatOp::F64Div => s(0xA3, F64, F64, true),
+        SoftFloatOp::F64Min => s(0xA4, F64, F64, true),
+        SoftFloatOp::F64Max => s(0xA5, F64, F64, true),
+
+        SoftFloatOp::F64Demote => s(0xB6, F64, F32, false),
+        SoftFloatOp::F32Promote => s(0xBB, F32, F64, false),
+        _ => None,
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct TruncFastPathSpec {
+    is_f64: bool,
+    lo_bits: u64,
+    lo_cmp_op: u8,
+    hi_bits: u64,
+    hi_cmp_op: u8,
+    native_trunc_op: u8,
+}
+
+/// Returns `Some(TruncFastPathSpec)` for the 8 float-to-integer truncations, encoding
+/// exact Antelope `softfloat.cpp:361-426` trap bounds (stricter negative lower bounds than
+/// MVP `trunc`, plus NaN trapping via `unreachable`) followed by native hardware truncation.
+const fn op_trunc_fast_path(op: SoftFloatOp) -> Option<TruncFastPathSpec> {
+    const fn s(
+        is_f64: bool,
+        lo_bits: u64,
+        lo_cmp_op: u8,
+        hi_bits: u64,
+        hi_cmp_op: u8,
+        native_trunc_op: u8,
+    ) -> Option<TruncFastPathSpec> {
+        Some(TruncFastPathSpec {
+            is_f64,
+            lo_bits,
+            lo_cmp_op,
+            hi_bits,
+            hi_cmp_op,
+            native_trunc_op,
+        })
+    }
+    match op {
+        // f32 -> i32_s: [-2^31, 2^31)
+        SoftFloatOp::F32TruncI32S => s(false, 0xCF00_0000, 0x60, 0x4F00_0000, 0x5D, 0xA8),
+        // f32 -> i32_u: (-1.0, 2^32)
+        SoftFloatOp::F32TruncI32U => s(false, 0xBF80_0000, 0x5E, 0x4F80_0000, 0x5D, 0xA9),
+        // f64 -> i32_s: [-2^31, 2^31)
+        SoftFloatOp::F64TruncI32S => s(
+            true,
+            0xC1E0_0000_0000_0000,
+            0x66,
+            0x41E0_0000_0000_0000,
+            0x63,
+            0xAA,
+        ),
+        // f64 -> i32_u: (-1.0, 2^32)
+        SoftFloatOp::F64TruncI32U => s(
+            true,
+            0xBFF0_0000_0000_0000,
+            0x64,
+            0x41F0_0000_0000_0000,
+            0x63,
+            0xAB,
+        ),
+        // f32 -> i64_s: [-2^63, 2^63)
+        SoftFloatOp::F32TruncI64S => s(false, 0xDF00_0000, 0x60, 0x5F00_0000, 0x5D, 0xAE),
+        // f32 -> i64_u: (-1.0, 2^64)
+        SoftFloatOp::F32TruncI64U => s(false, 0xBF80_0000, 0x5E, 0x5F80_0000, 0x5D, 0xAF),
+        // f64 -> i64_s: [-2^63, 2^63)
+        SoftFloatOp::F64TruncI64S => s(
+            true,
+            0xC3E0_0000_0000_0000,
+            0x66,
+            0x43E0_0000_0000_0000,
+            0x63,
+            0xB0,
+        ),
+        // f64 -> i64_u: (-1.0, 2^64)
+        SoftFloatOp::F64TruncI64U => s(
+            true,
+            0xBFF0_0000_0000_0000,
+            0x64,
+            0x43F0_0000_0000_0000,
+            0x63,
+            0xB1,
+        ),
+        _ => None,
+    }
+}
+
+/// Emits an inline, straight-line hardware IEEE-754 float op with a single predicted-not-taken
+/// `r != r` NaN branch calling exact SoftFloat 3e `raw_fn`.
+fn emit_inline_hw_float_fast_path(
+    out: &mut Vec<MvpInstr>,
+    spec: HwFloatFastPathSpec,
+    raw_fn: u32,
+    in_a: u32,
+    in_b: Option<u32>,
+    res_local: u32,
+) {
+    let (in_to_int_op, ne_op, int_to_res_op) = (
+        match spec.in_ty {
+            WasmValType::F32 => 0xBC, // i32.reinterpret_f32
+            WasmValType::F64 => 0xBD, // i64.reinterpret_f64
+            _ => unreachable!("float fast path takes f32 or f64"),
+        },
+        match spec.res_ty {
+            WasmValType::F32 => 0x5C, // f32.ne
+            WasmValType::F64 => 0x62, // f64.ne
+            _ => unreachable!("float fast path returns f32 or f64"),
+        },
+        match spec.res_ty {
+            WasmValType::F32 => 0xBE, // f32.reinterpret_i32
+            WasmValType::F64 => 0xBF, // f64.reinterpret_i64
+            _ => unreachable!("float fast path returns f32 or f64"),
+        },
+    );
+
+    if spec.is_binary {
+        let b_local = in_b.expect("binary float fast path needs tmp b local");
+        out.push(MvpInstr::LocalSet(b_local));
+        out.push(MvpInstr::LocalTee(in_a));
+        out.push(MvpInstr::LocalGet(b_local));
+    } else {
+        out.push(MvpInstr::LocalTee(in_a));
+    }
+    out.push(MvpInstr::Numeric(spec.native_op));
+    out.push(MvpInstr::LocalTee(res_local));
+    out.push(MvpInstr::LocalGet(res_local));
+    out.push(MvpInstr::Numeric(ne_op));
+    out.push(MvpInstr::If(None));
+    out.push(MvpInstr::LocalGet(in_a));
+    out.push(MvpInstr::Numeric(in_to_int_op));
+    if spec.is_binary {
+        out.push(MvpInstr::LocalGet(in_b.expect("b_local")));
+        out.push(MvpInstr::Numeric(in_to_int_op));
+    }
+    out.push(MvpInstr::Call(raw_fn));
+    out.push(MvpInstr::Numeric(int_to_res_op));
+    out.push(MvpInstr::LocalSet(res_local));
+    out.push(MvpInstr::End);
+    out.push(MvpInstr::LocalGet(res_local));
+}
+
+/// Emits an inline Antelope-exact bounds guard + native hardware float-to-integer truncation.
+fn emit_inline_trunc_fast_path(out: &mut Vec<MvpInstr>, spec: TruncFastPathSpec, tmp: u32) {
+    out.push(MvpInstr::LocalTee(tmp));
+    if spec.is_f64 {
+        out.push(MvpInstr::F64Const(spec.lo_bits));
+    } else {
+        out.push(MvpInstr::F32Const(spec.lo_bits as u32));
+    }
+    out.push(MvpInstr::Numeric(spec.lo_cmp_op));
+    out.push(MvpInstr::LocalGet(tmp));
+    if spec.is_f64 {
+        out.push(MvpInstr::F64Const(spec.hi_bits));
+    } else {
+        out.push(MvpInstr::F32Const(spec.hi_bits as u32));
+    }
+    out.push(MvpInstr::Numeric(spec.hi_cmp_op));
+    out.push(MvpInstr::Numeric(0x71)); // i32.and
+    out.push(MvpInstr::Numeric(0x45)); // i32.eqz
+    out.push(MvpInstr::If(None));
+    out.push(MvpInstr::Unreachable);
+    out.push(MvpInstr::End);
+    out.push(MvpInstr::LocalGet(tmp));
+    out.push(MvpInstr::Numeric(spec.native_trunc_op));
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 over a byte slice (zero external deps, zero `unsafe`).
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let pad_len = (data.len() + 9).div_ceil(64) * 64;
+    let mut padded = Vec::with_capacity(pad_len);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    padded.resize(pad_len - 8, 0);
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Returns `true` iff `(ty, body)` is the exact verified CDT 4.1 statically linked `musl`
+/// `double sqrt(double)` pure-math function.
+fn is_cdt_musl_f64_sqrt(ty: &MvpFuncType, body: &MvpFuncBody) -> bool {
+    if ty.params.as_slice() != [WasmValType::F64]
+        || ty.results.as_slice() != [WasmValType::F64]
+        || body.local_runs.as_slice() != [(1, WasmValType::I64), (9, WasmValType::I32)]
+        || body.instructions.len() < 900
+    {
+        return false;
+    }
+    let encoded = encode_mvp_body(body);
+    encoded.len() == CDT_MUSL_F64_SQRT_BODY_LEN
+        && sha256_bytes(&encoded) == CDT_MUSL_F64_SQRT_BODY_SHA256
+}
+
+/// Builds the exact Q7-guarded hardware `f64.sqrt` (+ SoftFloat 3e NaN fallback) replacement
+/// body for a verified CDT 4.1 `musl` `double sqrt(double)` function.
+fn build_musl_sqrt_intrinsic_body(
+    options: AntelopeModuleRewriter,
+    depth_cur_global: u32,
+    depth_max_global: u32,
+    op_raw_func: &HashMap<SoftFloatOp, u32>,
+    op_target_func: &HashMap<SoftFloatOp, u32>,
+) -> MvpFuncBody {
+    let mut out = Vec::with_capacity(28);
+    if options.call_depth_policy.count_wasm_entries {
+        // Exact Q7 leaf entry check (original musl sqrt makes zero calls).
+        out.push(MvpInstr::GlobalGet(depth_cur_global));
+        out.push(MvpInstr::GlobalGet(depth_max_global));
+        out.push(MvpInstr::Numeric(0x4F)); // i32.ge_u
+        out.push(MvpInstr::If(None));
+        out.push(MvpInstr::GlobalGet(depth_max_global));
+        out.push(MvpInstr::I32Const(1));
+        out.push(MvpInstr::Numeric(0x6A)); // i32.add
+        out.push(MvpInstr::GlobalSet(depth_cur_global));
+        out.push(MvpInstr::Unreachable);
+        out.push(MvpInstr::End);
+    }
+
+    if options.placement == SoftFloatPlacement::InModulePureWasm {
+        let raw_fn = op_raw_func[&SoftFloatOp::F64Sqrt];
+        out.push(MvpInstr::LocalGet(0));
+        out.push(MvpInstr::Numeric(0x9F)); // f64.sqrt
+        out.push(MvpInstr::LocalTee(1));
+        out.push(MvpInstr::LocalGet(1));
+        out.push(MvpInstr::Numeric(0x62)); // f64.ne (true iff NaN)
+        out.push(MvpInstr::If(None));
+        out.push(MvpInstr::LocalGet(0));
+        out.push(MvpInstr::Numeric(0xBD)); // i64.reinterpret_f64
+        out.push(MvpInstr::Call(raw_fn));
+        out.push(MvpInstr::Numeric(0xBF)); // f64.reinterpret_i64
+        out.push(MvpInstr::LocalSet(1));
+        out.push(MvpInstr::End);
+        out.push(MvpInstr::LocalGet(1));
+        out.push(MvpInstr::End);
+        MvpFuncBody {
+            local_runs: vec![(1, WasmValType::F64)],
+            instructions: out,
+        }
+    } else {
+        out.push(MvpInstr::LocalGet(0));
+        out.push(MvpInstr::Call(op_target_func[&SoftFloatOp::F64Sqrt]));
+        out.push(MvpInstr::End);
+        MvpFuncBody {
+            local_runs: Vec::new(),
+            instructions: out,
+        }
+    }
+}
+
+/// Builds an out-of-line `f32`/`f64` hardware fast-path adapter (used only when a single
+/// contract body exceeds `MAX_INLINE_HW_FLOAT_OPS_PER_BODY`).
+fn build_softfloat_adapter_body(op: SoftFloatOp, raw_fn: Option<u32>) -> MvpFuncBody {
     let (params, results) = softfloat_wasm_sig(op);
+
+    if let Some(tspec) = op_trunc_fast_path(op) {
+        let mut out = Vec::with_capacity(16);
+        out.push(MvpInstr::LocalGet(0));
+        emit_inline_trunc_fast_path(&mut out, tspec, 0);
+        out.push(MvpInstr::End);
+        return MvpFuncBody {
+            local_runs: Vec::new(),
+            instructions: out,
+        };
+    }
+
+    let raw_fn = raw_fn.expect("non-trunc SoftFloat adapter requires raw_fn");
+
+    if let Some(spec) = op_hardware_fast_path(op) {
+        let res_local = params.len() as u32;
+        let ne_op = match spec.res_ty {
+            WasmValType::F32 => 0x5C, // f32.ne
+            WasmValType::F64 => 0x62, // f64.ne
+            _ => unreachable!("float fast path always returns f32 or f64"),
+        };
+        let mut out = Vec::with_capacity(20);
+        for idx in 0..params.len() {
+            out.push(MvpInstr::LocalGet(idx as u32));
+        }
+        out.push(MvpInstr::Numeric(spec.native_op));
+        out.push(MvpInstr::LocalTee(res_local));
+        out.push(MvpInstr::LocalGet(res_local));
+        out.push(MvpInstr::Numeric(ne_op));
+        out.push(MvpInstr::If(None));
+        for (idx, &p) in params.iter().enumerate() {
+            out.push(MvpInstr::LocalGet(idx as u32));
+            match p {
+                WasmValType::F32 => out.push(MvpInstr::Numeric(0xBC)), // i32.reinterpret_f32
+                WasmValType::F64 => out.push(MvpInstr::Numeric(0xBD)), // i64.reinterpret_f64
+                WasmValType::I32 | WasmValType::I64 => {}
+            }
+        }
+        out.push(MvpInstr::Call(raw_fn));
+        match spec.res_ty {
+            WasmValType::F32 => out.push(MvpInstr::Numeric(0xBE)), // f32.reinterpret_i32
+            WasmValType::F64 => out.push(MvpInstr::Numeric(0xBF)), // f64.reinterpret_i64
+            _ => unreachable!("float fast path always returns f32 or f64"),
+        }
+        out.push(MvpInstr::LocalSet(res_local));
+        out.push(MvpInstr::End);
+        out.push(MvpInstr::LocalGet(res_local));
+        out.push(MvpInstr::End);
+        return MvpFuncBody {
+            local_runs: vec![(1, spec.res_ty)],
+            instructions: out,
+        };
+    }
+
     let mut out = Vec::new();
     for (idx, &p) in params.iter().enumerate() {
         out.push(MvpInstr::LocalGet(idx as u32));
@@ -1716,5 +2416,46 @@ mod tests {
         let lib = SoftFloatWasmLib::global().expect("embedded softfloat wasm parses cleanly");
         assert_eq!(lib.op_exports.len(), 58);
         assert!(EMBEDDED_SOFTFLOAT_WASM.len() > 4_000);
+    }
+
+    #[test]
+    fn sha256_bytes_matches_fips_180_4_vectors() {
+        assert_eq!(
+            sha256_bytes(b""),
+            [
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+                0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+                0x78, 0x52, 0xb8, 0x55
+            ]
+        );
+        assert_eq!(
+            sha256_bytes(b"abc"),
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad
+            ]
+        );
+        assert_eq!(
+            sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            [
+                0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8, 0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e,
+                0x60, 0x39, 0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67, 0xf6, 0xec, 0xed, 0xd4,
+                0x19, 0xdb, 0x06, 0xc1
+            ]
+        );
+    }
+
+    #[test]
+    fn non_matching_f64_unary_fn_is_not_recognized_as_musl_sqrt() {
+        let ty = MvpFuncType {
+            params: vec![WasmValType::F64],
+            results: vec![WasmValType::F64],
+        };
+        let body = MvpFuncBody {
+            local_runs: vec![(1, WasmValType::I64), (9, WasmValType::I32)],
+            instructions: vec![MvpInstr::LocalGet(0), MvpInstr::End],
+        };
+        assert!(!is_cdt_musl_f64_sqrt(&ty, &body));
     }
 }

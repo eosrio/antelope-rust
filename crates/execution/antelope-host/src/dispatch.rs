@@ -2,18 +2,20 @@
 //! any [`HostBackend`] with verbatim Spring (`e6a99f68b`) guard-page pointer validation,
 //! precondition enforcement, and explicit [`HostError::UnimplementedIntrinsic`] reporting.
 
-use antelope_primitives::{
-    Checksum256, FcDecode, FcEncode, FcReader, FcWriter, Name, Transaction, VarUint32,
-};
+use antelope_primitives::{Checksum256, FcDecode, FcReader, Name, Transaction};
 use antelope_softfloat::{F32Bits, F64Bits, F128Bits, f128_to_f64};
 use antelope_wasm_engine::{HostContext, TrapKind};
 
 use crate::backend::{
     DISABLE_DEFERRED_TRXS_STAGE_1_DIGEST, DbSecondaryKey, DbSecondaryKind, HostBackend, HostError,
 };
-use crate::builtins::{check_no_aliasing, try_dispatch_compiler_builtin, try_dispatch_crypto};
+use crate::builtins::{
+    check_no_aliasing, try_dispatch_compiler_builtin_id, try_dispatch_crypto_id,
+};
 use crate::memory::{GuardPageSemantics, LinearMemoryView};
-use crate::registry::lookup_intrinsic;
+use crate::registry::{
+    FLAG_CF_ALLOWED, FLAG_PRIVILEGED, INTRINSIC_FLAGS, IntrinsicId, lookup_intrinsic_id,
+};
 
 /// Maximum message length extracted by `eosio_assert` / `eosio_assert_message` (`cf_system.cpp:5`).
 const MAX_ASSERT_MESSAGE: usize = 1024;
@@ -48,34 +50,49 @@ impl<B: HostBackend> HostRuntime<B> {
         self.backend
     }
 
-    /// Dispatches a single `env.*` host call, returning structured [`HostError`] on failure.
+    /// Dispatches a single `env.*` host call by symbol name, returning structured
+    /// [`HostError`] on failure.
+    #[inline]
     pub fn dispatch(
         &mut self,
         symbol: &str,
         args: &[u64],
         linear_memory: Option<&mut [u8]>,
     ) -> Result<Option<u64>, HostError> {
-        let Some(meta) = lookup_intrinsic(symbol) else {
+        let Some(id) = lookup_intrinsic_id(symbol) else {
             return Err(HostError::UnknownIntrinsic {
                 symbol: symbol.to_owned(),
             });
         };
+        self.dispatch_id(id, args, linear_memory)
+    }
 
+    /// Dispatches a single link-time-resolved `env.*` host call by compact [`IntrinsicId`],
+    /// skipping symbol hashing and `&str` matching via a dense jump table.
+    #[inline]
+    pub fn dispatch_id(
+        &mut self,
+        id: IntrinsicId,
+        args: &[u64],
+        linear_memory: Option<&mut [u8]>,
+    ) -> Result<Option<u64>, HostError> {
         // Precondition 1: check wall-clock transaction deadline
         self.backend
             .check_deadline()
             .map_err(|_| HostError::DeadlineExceeded)?;
 
+        let flags = INTRINSIC_FLAGS[id.as_usize()];
+
         // Precondition 2: context-free action restriction
-        if self.backend.is_context_free() && !meta.context_free_allowed {
-            return Err(HostError::ContextFreeViolation { name: meta.name });
+        if self.backend.is_context_free() && (flags & FLAG_CF_ALLOWED) == 0 {
+            return Err(HostError::ContextFreeViolation { name: id.name() });
         }
 
         // Precondition 3: privileged account restriction (`privileged_check`)
-        if meta.privileged_only && !self.backend.is_privileged_receiver() {
+        if (flags & FLAG_PRIVILEGED) != 0 && !self.backend.is_privileged_receiver() {
             return Err(HostError::PrivilegedRequired {
                 receiver: self.backend.receiver(),
-                name: meta.name,
+                name: id.name(),
             });
         }
 
@@ -88,21 +105,174 @@ impl<B: HostBackend> HostRuntime<B> {
             None => (LinearMemoryView::no_memory(), &mut empty),
         };
 
-        // Fast-path: 43 compiler builtins (9 i128 + 34 float/f128)
-        if let Some(res) = try_dispatch_compiler_builtin(symbol, args, mem, view)? {
-            return Ok(res);
-        }
-
-        // Fast-path: 11 crypto intrinsics
-        if let Some(res) = try_dispatch_crypto(symbol, args, mem, view, &self.backend)? {
-            return Ok(res);
-        }
-
-        match symbol {
+        match id {
             // =================================================================
-            // 1. Action / Context API
+            // 1. Hot Database Primary i64 API (10/10 — `database.cpp:8-37`)
             // =================================================================
-            "read_action_data" => {
+            IntrinsicId::DbStoreI64 => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation { op: "db_store_i64" });
+                }
+                let scope = Name::from_raw(args[0]);
+                let table = Name::from_raw(args[1]);
+                let payer = Name::from_raw(args[2]);
+                let key_id = args[3];
+                let buf_r =
+                    GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+                if payer == Name::EMPTY {
+                    return Err(HostError::Database {
+                        reason: "must specify a valid account to pay for new record".to_owned(),
+                    });
+                }
+                let itr = self
+                    .backend
+                    .db_store_i64(scope, table, payer, key_id, &mem[buf_r])?;
+                Ok(Some(u64::from(itr as u32)))
+            }
+            IntrinsicId::DbUpdateI64 => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "db_update_i64",
+                    });
+                }
+                let itr = args[0] as i32;
+                let payer = Name::from_raw(args[1]);
+                let buf_r =
+                    GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+                self.backend.db_update_i64(itr, payer, &mem[buf_r])?;
+                Ok(None)
+            }
+            IntrinsicId::DbRemoveI64 => {
+                if self.backend.is_read_only() {
+                    return Err(HostError::ReadOnlyViolation {
+                        op: "db_remove_i64",
+                    });
+                }
+                self.backend.db_remove_i64(args[0] as i32)?;
+                Ok(None)
+            }
+            IntrinsicId::DbGetI64 => {
+                let itr = args[0] as i32;
+                let buf_r =
+                    GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
+                let n = self.backend.db_get_i64_into(itr, &mut mem[buf_r])?;
+                Ok(Some(u64::from(n as u32)))
+            }
+            IntrinsicId::DbNextI64 => {
+                let itr = args[0] as i32;
+                let pk_r = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
+                let (next_itr, pk) = self.backend.db_next_i64(itr)?;
+                if let Some(primary) = pk {
+                    mem[pk_r].copy_from_slice(&primary.to_le_bytes());
+                }
+                Ok(Some(u64::from(next_itr as u32)))
+            }
+            IntrinsicId::DbPreviousI64 => {
+                let itr = args[0] as i32;
+                let pk_r = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
+                let (prev_itr, pk) = self.backend.db_previous_i64(itr)?;
+                if let Some(primary) = pk {
+                    mem[pk_r].copy_from_slice(&primary.to_le_bytes());
+                }
+                Ok(Some(u64::from(prev_itr as u32)))
+            }
+            IntrinsicId::DbFindI64 => {
+                let itr = self.backend.db_find_i64(
+                    Name::from_raw(args[0]),
+                    Name::from_raw(args[1]),
+                    Name::from_raw(args[2]),
+                    args[3],
+                )?;
+                Ok(Some(u64::from(itr as u32)))
+            }
+            IntrinsicId::DbLowerboundI64 => {
+                let itr = self.backend.db_lowerbound_i64(
+                    Name::from_raw(args[0]),
+                    Name::from_raw(args[1]),
+                    Name::from_raw(args[2]),
+                    args[3],
+                )?;
+                Ok(Some(u64::from(itr as u32)))
+            }
+            IntrinsicId::DbUpperboundI64 => {
+                let itr = self.backend.db_upperbound_i64(
+                    Name::from_raw(args[0]),
+                    Name::from_raw(args[1]),
+                    Name::from_raw(args[2]),
+                    args[3],
+                )?;
+                Ok(Some(u64::from(itr as u32)))
+            }
+            IntrinsicId::DbEndI64 => {
+                let itr = self.backend.db_end_i64(
+                    Name::from_raw(args[0]),
+                    Name::from_raw(args[1]),
+                    Name::from_raw(args[2]),
+                )?;
+                Ok(Some(u64::from(itr as u32)))
+            }
+
+            // =================================================================
+            // 2. Database Secondary Indexes (50/50 — `database.cpp:42-263`)
+            // =================================================================
+            IntrinsicId::DbIdx64Store
+            | IntrinsicId::DbIdx64Remove
+            | IntrinsicId::DbIdx64Update
+            | IntrinsicId::DbIdx64FindPrimary
+            | IntrinsicId::DbIdx64FindSecondary
+            | IntrinsicId::DbIdx64Lowerbound
+            | IntrinsicId::DbIdx64Upperbound
+            | IntrinsicId::DbIdx64End
+            | IntrinsicId::DbIdx64Next
+            | IntrinsicId::DbIdx64Previous
+            | IntrinsicId::DbIdx128Store
+            | IntrinsicId::DbIdx128Remove
+            | IntrinsicId::DbIdx128Update
+            | IntrinsicId::DbIdx128FindPrimary
+            | IntrinsicId::DbIdx128FindSecondary
+            | IntrinsicId::DbIdx128Lowerbound
+            | IntrinsicId::DbIdx128Upperbound
+            | IntrinsicId::DbIdx128End
+            | IntrinsicId::DbIdx128Next
+            | IntrinsicId::DbIdx128Previous
+            | IntrinsicId::DbIdx256Store
+            | IntrinsicId::DbIdx256Remove
+            | IntrinsicId::DbIdx256Update
+            | IntrinsicId::DbIdx256FindPrimary
+            | IntrinsicId::DbIdx256FindSecondary
+            | IntrinsicId::DbIdx256Lowerbound
+            | IntrinsicId::DbIdx256Upperbound
+            | IntrinsicId::DbIdx256End
+            | IntrinsicId::DbIdx256Next
+            | IntrinsicId::DbIdx256Previous
+            | IntrinsicId::DbIdxDoubleStore
+            | IntrinsicId::DbIdxDoubleRemove
+            | IntrinsicId::DbIdxDoubleUpdate
+            | IntrinsicId::DbIdxDoubleFindPrimary
+            | IntrinsicId::DbIdxDoubleFindSecondary
+            | IntrinsicId::DbIdxDoubleLowerbound
+            | IntrinsicId::DbIdxDoubleUpperbound
+            | IntrinsicId::DbIdxDoubleEnd
+            | IntrinsicId::DbIdxDoubleNext
+            | IntrinsicId::DbIdxDoublePrevious
+            | IntrinsicId::DbIdxLongDoubleStore
+            | IntrinsicId::DbIdxLongDoubleRemove
+            | IntrinsicId::DbIdxLongDoubleUpdate
+            | IntrinsicId::DbIdxLongDoubleFindPrimary
+            | IntrinsicId::DbIdxLongDoubleFindSecondary
+            | IntrinsicId::DbIdxLongDoubleLowerbound
+            | IntrinsicId::DbIdxLongDoubleUpperbound
+            | IntrinsicId::DbIdxLongDoubleEnd
+            | IntrinsicId::DbIdxLongDoubleNext
+            | IntrinsicId::DbIdxLongDoublePrevious => {
+                let (kind, op) = decode_secondary_db(id);
+                self.dispatch_secondary_db(kind, op, args, mem, view)
+            }
+
+            // =================================================================
+            // 3. Hot Action / Context / System API
+            // =================================================================
+            IntrinsicId::ReadActionData => {
                 let dst_r =
                     GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
                 let data = self.backend.action_data();
@@ -113,19 +283,21 @@ impl<B: HostBackend> HostRuntime<B> {
                 mem[dst_r.start..dst_r.start + copy_size].copy_from_slice(&data[..copy_size]);
                 Ok(Some(u64::from(copy_size as u32)))
             }
-            "action_data_size" => Ok(Some(u64::from(self.backend.action_data().len() as u32))),
-            "current_receiver" => Ok(Some(self.backend.receiver().as_u64())),
-            "set_action_return_value" => {
+            IntrinsicId::ActionDataSize => {
+                Ok(Some(u64::from(self.backend.action_data().len() as u32)))
+            }
+            IntrinsicId::CurrentReceiver => Ok(Some(self.backend.receiver().as_u64())),
+            IntrinsicId::SetActionReturnValue => {
                 let src_r =
                     GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
                 self.backend.set_action_return_value(&mem[src_r])?;
                 Ok(None)
             }
-            "current_time" => Ok(Some(self.backend.current_time_us())),
-            "publication_time" => Ok(Some(self.backend.publication_time_us())),
-            "get_block_num" => Ok(Some(u64::from(self.backend.block_num()))),
-            "get_sender" => Ok(Some(self.backend.sender().as_u64())),
-            "is_feature_activated" => {
+            IntrinsicId::CurrentTime => Ok(Some(self.backend.current_time_us())),
+            IntrinsicId::PublicationTime => Ok(Some(self.backend.publication_time_us())),
+            IntrinsicId::GetBlockNum => Ok(Some(u64::from(self.backend.block_num()))),
+            IntrinsicId::GetSender => Ok(Some(self.backend.sender().as_u64())),
+            IntrinsicId::IsFeatureActivated => {
                 let dig_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 32)?;
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(&mem[dig_r]);
@@ -133,61 +305,400 @@ impl<B: HostBackend> HostRuntime<B> {
                     self.backend.is_feature_activated(&Checksum256(arr)),
                 )))
             }
-            "get_code_hash" => {
+
+            // =================================================================
+            // 4. Hot Authorization API
+            // =================================================================
+            IntrinsicId::RequireAuth => {
+                self.backend.require_auth(Name::from_raw(args[0]))?;
+                Ok(None)
+            }
+            IntrinsicId::RequireAuth2 => {
+                self.backend
+                    .require_auth2(Name::from_raw(args[0]), Name::from_raw(args[1]))?;
+                Ok(None)
+            }
+            IntrinsicId::HasAuth => Ok(Some(u64::from(
+                self.backend.has_auth(Name::from_raw(args[0])),
+            ))),
+            IntrinsicId::RequireRecipient => {
+                self.backend.require_recipient(Name::from_raw(args[0]))?;
+                Ok(None)
+            }
+            IntrinsicId::IsAccount => Ok(Some(u64::from(
+                self.backend.is_account(Name::from_raw(args[0])),
+            ))),
+
+            // =================================================================
+            // 5. Hot Inline Action API
+            // =================================================================
+            IntrinsicId::SendInline => {
+                let act_r =
+                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                self.backend.send_inline(&mem[act_r])?;
+                Ok(None)
+            }
+            IntrinsicId::SendContextFreeInline => {
+                let act_r =
+                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                self.backend.send_context_free_inline(&mem[act_r])?;
+                Ok(None)
+            }
+
+            // =================================================================
+            // 6. Hot Context-Free System API (`cf_system.cpp`)
+            // =================================================================
+            IntrinsicId::Abort => Err(HostError::AbortCalled),
+            IntrinsicId::EosioAssert => {
+                let cond = (args[0] as u32) != 0;
+                // Argument marshaling validates the C-string BEFORE checking `cond` (`common.hpp:106`).
+                let cstr = GuardPageSemantics::validate_cstr(
+                    mem,
+                    view.has_memory_section,
+                    args[1] as u32,
+                )?;
+                if !cond {
+                    let truncated = &cstr[..cstr.len().min(MAX_ASSERT_MESSAGE)];
+                    return Err(HostError::AssertionFailed {
+                        message: String::from_utf8_lossy(truncated).into_owned(),
+                    });
+                }
+                Ok(None)
+            }
+            IntrinsicId::EosioAssertMessage => {
+                let cond = (args[0] as u32) != 0;
+                let msg_r =
+                    GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
+                if !cond {
+                    let raw = &mem[msg_r];
+                    let truncated = &raw[..raw.len().min(MAX_ASSERT_MESSAGE)];
+                    return Err(HostError::AssertionFailed {
+                        message: String::from_utf8_lossy(truncated).into_owned(),
+                    });
+                }
+                Ok(None)
+            }
+            IntrinsicId::EosioAssertCode => {
+                let cond = (args[0] as u32) != 0;
+                if !cond {
+                    return Err(HostError::AssertionCode { code: args[1] });
+                }
+                Ok(None)
+            }
+            IntrinsicId::EosioExit => {
+                let code = args[0] as i32;
+                self.exit_code = Some(code);
+                Err(HostError::Execution {
+                    reason: format!("eosio_exit({code})"),
+                })
+            }
+
+            // =================================================================
+            // 7. Hot Memory API (4/4 — `memory.cpp` + `common.hpp`)
+            // =================================================================
+            IntrinsicId::Memcpy => {
+                let dst = args[0] as u32;
+                let src = args[1] as u32;
+                let len = args[2] as u32;
+                let (dst_r, src_r) = GuardPageSemantics::validate_memcpy(view, dst, src, len)?;
+                if !src_r.is_empty() {
+                    mem.copy_within(src_r, dst_r.start);
+                }
+                Ok(Some(u64::from(dst)))
+            }
+            IntrinsicId::Memmove => {
+                let dst = args[0] as u32;
+                let src = args[1] as u32;
+                let len = args[2] as u32;
+                let (dst_r, src_r) = GuardPageSemantics::validate_memmove(view, dst, src, len)?;
+                if !src_r.is_empty() {
+                    mem.copy_within(src_r, dst_r.start);
+                }
+                Ok(Some(u64::from(dst)))
+            }
+            IntrinsicId::Memcmp => {
+                let lhs = args[0] as u32;
+                let rhs = args[1] as u32;
+                let len = args[2] as u32;
+                let (lhs_r, rhs_r) = GuardPageSemantics::validate_memcmp(view, lhs, rhs, len)?;
+                let cmp: i32 = match mem[lhs_r].cmp(&mem[rhs_r]) {
+                    core::cmp::Ordering::Less => -1,
+                    core::cmp::Ordering::Equal => 0,
+                    core::cmp::Ordering::Greater => 1,
+                };
+                Ok(Some(u64::from(cmp as u32)))
+            }
+            IntrinsicId::Memset => {
+                let dst = args[0] as u32;
+                let val = args[1] as u8;
+                let len = args[2] as u32;
+                let dst_r = GuardPageSemantics::validate_memset(view, dst, len)?;
+                mem[dst_r].fill(val);
+                Ok(Some(u64::from(dst)))
+            }
+
+            // =================================================================
+            // 8. Compiler Builtins (43/43 — outlined to keep hot dispatch compact)
+            // =================================================================
+            IntrinsicId::Ashrti3
+            | IntrinsicId::Lshlti3
+            | IntrinsicId::Lshrti3
+            | IntrinsicId::Ashlti3
+            | IntrinsicId::Divti3
+            | IntrinsicId::Udivti3
+            | IntrinsicId::Modti3
+            | IntrinsicId::Umodti3
+            | IntrinsicId::Multi3
+            | IntrinsicId::Addtf3
+            | IntrinsicId::Subtf3
+            | IntrinsicId::Multf3
+            | IntrinsicId::Divtf3
+            | IntrinsicId::Eqtf2
+            | IntrinsicId::Netf2
+            | IntrinsicId::Getf2
+            | IntrinsicId::Gttf2
+            | IntrinsicId::Lttf2
+            | IntrinsicId::Letf2
+            | IntrinsicId::Cmptf2
+            | IntrinsicId::Unordtf2
+            | IntrinsicId::Negtf2
+            | IntrinsicId::Floatsitf
+            | IntrinsicId::Floatunsitf
+            | IntrinsicId::Floatditf
+            | IntrinsicId::Floatunditf
+            | IntrinsicId::Floattidf
+            | IntrinsicId::Floatuntidf
+            | IntrinsicId::Floatsidf
+            | IntrinsicId::Extendsftf2
+            | IntrinsicId::Extenddftf2
+            | IntrinsicId::Fixtfti
+            | IntrinsicId::Fixtfdi
+            | IntrinsicId::Fixtfsi
+            | IntrinsicId::Fixunstfti
+            | IntrinsicId::Fixunstfdi
+            | IntrinsicId::Fixunstfsi
+            | IntrinsicId::Fixsfti
+            | IntrinsicId::Fixdfti
+            | IntrinsicId::Fixunssfti
+            | IntrinsicId::Fixunsdfti
+            | IntrinsicId::Trunctfdf2
+            | IntrinsicId::Trunctfsf2 => try_dispatch_compiler_builtin_id(id, args, mem, view)?
+                .ok_or_else(|| HostError::UnimplementedIntrinsic { name: id.name() }),
+
+            // =================================================================
+            // 9. Crypto, CryptoPrimitives, BLS12-381 & PQ (29/29 — outlined)
+            // =================================================================
+            IntrinsicId::AssertRecoverKey
+            | IntrinsicId::RecoverKey
+            | IntrinsicId::AssertSha256
+            | IntrinsicId::AssertSha1
+            | IntrinsicId::AssertSha512
+            | IntrinsicId::AssertRipemd160
+            | IntrinsicId::Sha1
+            | IntrinsicId::Sha256
+            | IntrinsicId::Sha512
+            | IntrinsicId::Ripemd160
+            | IntrinsicId::AltBn128Add
+            | IntrinsicId::AltBn128Mul
+            | IntrinsicId::AltBn128Pair
+            | IntrinsicId::ModExp
+            | IntrinsicId::Blake2F
+            | IntrinsicId::Sha3
+            | IntrinsicId::K1Recover
+            | IntrinsicId::BlsG1Add
+            | IntrinsicId::BlsG2Add
+            | IntrinsicId::BlsG1WeightedSum
+            | IntrinsicId::BlsG2WeightedSum
+            | IntrinsicId::BlsPairing
+            | IntrinsicId::BlsG1Map
+            | IntrinsicId::BlsG2Map
+            | IntrinsicId::BlsFpMod
+            | IntrinsicId::BlsFpMul
+            | IntrinsicId::BlsFpExp
+            | IntrinsicId::MldsaVerify
+            | IntrinsicId::LmsVerify => try_dispatch_crypto_id(id, args, mem, view, &self.backend)?
+                .ok_or_else(|| HostError::UnimplementedIntrinsic { name: id.name() }),
+
+            // =================================================================
+            // 10. Console API (11/11 — outlined)
+            // =================================================================
+            IntrinsicId::Prints
+            | IntrinsicId::PrintsL
+            | IntrinsicId::Printi
+            | IntrinsicId::Printui
+            | IntrinsicId::Printi128
+            | IntrinsicId::Printui128
+            | IntrinsicId::Printsf
+            | IntrinsicId::Printdf
+            | IntrinsicId::Printqf
+            | IntrinsicId::Printn
+            | IntrinsicId::Printhex => self.dispatch_console_id(id, args, mem, view),
+
+            // =================================================================
+            // 11. Privileged, Producer, Permission, Deferred & CF-Tx (31/31 — outlined)
+            // =================================================================
+            IntrinsicId::IsFeatureActive
+            | IntrinsicId::ActivateFeature
+            | IntrinsicId::GetResourceLimits
+            | IntrinsicId::SetResourceLimits
+            | IntrinsicId::SetProposedProducers
+            | IntrinsicId::GetBlockchainParametersPacked
+            | IntrinsicId::SetBlockchainParametersPacked
+            | IntrinsicId::IsPrivileged
+            | IntrinsicId::SetPrivileged
+            | IntrinsicId::GetActiveProducers
+            | IntrinsicId::CheckTransactionAuthorization
+            | IntrinsicId::CheckPermissionAuthorization
+            | IntrinsicId::GetPermissionLastUsed
+            | IntrinsicId::GetAccountCreationTime
+            | IntrinsicId::ReadTransaction
+            | IntrinsicId::TransactionSize
+            | IntrinsicId::Expiration
+            | IntrinsicId::TaposBlockPrefix
+            | IntrinsicId::TaposBlockNum
+            | IntrinsicId::GetAction
+            | IntrinsicId::SendDeferred
+            | IntrinsicId::CancelDeferred
+            | IntrinsicId::GetContextFreeData
+            | IntrinsicId::PreactivateFeature
+            | IntrinsicId::SetProposedProducersEx
+            | IntrinsicId::SetWasmParametersPacked
+            | IntrinsicId::GetWasmParametersPacked
+            | IntrinsicId::GetParametersPacked
+            | IntrinsicId::SetParametersPacked
+            | IntrinsicId::GetCodeHash
+            | IntrinsicId::SetFinalizers => self.dispatch_cold_id(id, args, mem, view),
+        }
+    }
+
+    #[inline(never)]
+    fn dispatch_console_id(
+        &mut self,
+        id: IntrinsicId,
+        args: &[u64],
+        mem: &mut [u8],
+        view: LinearMemoryView,
+    ) -> Result<Option<u64>, HostError> {
+        match id {
+            IntrinsicId::Prints => {
+                let cstr = GuardPageSemantics::validate_cstr(
+                    mem,
+                    view.has_memory_section,
+                    args[0] as u32,
+                )?;
+                if self.backend.contracts_console() {
+                    let s = String::from_utf8_lossy(cstr);
+                    self.backend.console_append(&s);
+                }
+                Ok(None)
+            }
+            IntrinsicId::PrintsL => {
+                let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                if self.backend.contracts_console() {
+                    let s = String::from_utf8_lossy(&mem[r]);
+                    self.backend.console_append(&s);
+                }
+                Ok(None)
+            }
+            IntrinsicId::Printi => {
+                if self.backend.contracts_console() {
+                    self.backend.console_append(&(args[0] as i64).to_string());
+                }
+                Ok(None)
+            }
+            IntrinsicId::Printui => {
+                if self.backend.contracts_console() {
+                    self.backend.console_append(&args[0].to_string());
+                }
+                Ok(None)
+            }
+            IntrinsicId::Printi128 => {
+                let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
+                if self.backend.contracts_console() {
+                    let v = i128::from_le_bytes(mem[r].try_into().expect("16 bytes"));
+                    self.backend.console_append(&v.to_string());
+                }
+                Ok(None)
+            }
+            IntrinsicId::Printui128 => {
+                let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
+                if self.backend.contracts_console() {
+                    let v = u128::from_le_bytes(mem[r].try_into().expect("16 bytes"));
+                    self.backend.console_append(&v.to_string());
+                }
+                Ok(None)
+            }
+            IntrinsicId::Printsf => {
+                if self.backend.contracts_console() {
+                    let v = f32::from_bits(F32Bits(args[0] as u32).0);
+                    self.backend.console_append(&format!("{v:.6e}"));
+                }
+                Ok(None)
+            }
+            IntrinsicId::Printdf => {
+                if self.backend.contracts_console() {
+                    let v = f64::from_bits(F64Bits(args[0]).0);
+                    self.backend.console_append(&format!("{v:.15e}"));
+                }
+                Ok(None)
+            }
+            IntrinsicId::Printqf => {
+                let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
+                if self.backend.contracts_console() {
+                    let lo = u64::from_le_bytes(mem[r.start..r.start + 8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(mem[r.start + 8..r.end].try_into().unwrap());
+                    let approx = f64::from_bits(f128_to_f64(F128Bits([lo, hi])).0);
+                    self.backend.console_append(&format!("{approx:.15e}"));
+                }
+                Ok(None)
+            }
+            IntrinsicId::Printn => {
+                if self.backend.contracts_console() {
+                    self.backend
+                        .console_append(&Name::from_raw(args[0]).to_string());
+                }
+                Ok(None)
+            }
+            IntrinsicId::Printhex => {
+                let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+                if self.backend.contracts_console() {
+                    self.backend.console_append(&hex::encode(&mem[r]));
+                }
+                Ok(None)
+            }
+            _ => Err(HostError::UnimplementedIntrinsic { name: id.name() }),
+        }
+    }
+
+    #[inline(never)]
+    fn dispatch_cold_id(
+        &mut self,
+        id: IntrinsicId,
+        args: &[u64],
+        mem: &mut [u8],
+        view: LinearMemoryView,
+    ) -> Result<Option<u64>, HostError> {
+        match id {
+            IntrinsicId::GetCodeHash => {
                 let account = Name::from_raw(args[0]);
                 let _requested_ver = args[1] as u32;
-                let struct_ver = 0u32;
                 let out_r =
                     GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
                 let info = self.backend.get_code_hash(account)?;
-                let mut w = FcWriter::new();
-                VarUint32(struct_ver)
-                    .fc_encode(&mut w)
-                    .map_err(|e| HostError::Execution {
-                        reason: e.to_string(),
-                    })?;
-                info.code_sequence
-                    .fc_encode(&mut w)
-                    .map_err(|e| HostError::Execution {
-                        reason: e.to_string(),
-                    })?;
-                info.code_hash
-                    .fc_encode(&mut w)
-                    .map_err(|e| HostError::Execution {
-                        reason: e.to_string(),
-                    })?;
-                w.write_u8(info.vm_type);
-                w.write_u8(info.vm_version);
-                let packed = w.into_bytes();
+                // Exact fc::raw layout for struct_version = 0:
+                // VarUint32(0) [1B] | code_sequence [8B LE] | code_hash [32B] | vm_type [1B] | vm_version [1B]
+                let mut packed = [0u8; 43];
+                packed[0] = 0;
+                packed[1..9].copy_from_slice(&info.code_sequence.to_le_bytes());
+                packed[9..41].copy_from_slice(&info.code_hash.0);
+                packed[41] = info.vm_type;
+                packed[42] = info.vm_version;
                 if packed.len() <= out_r.len() {
                     mem[out_r.start..out_r.start + packed.len()].copy_from_slice(&packed);
                 }
                 Ok(Some(u64::from(packed.len() as u32)))
             }
-
-            // =================================================================
-            // 2. Authorization & Permission API
-            // =================================================================
-            "require_auth" => {
-                self.backend.require_auth(Name::from_raw(args[0]))?;
-                Ok(None)
-            }
-            "require_auth2" => {
-                self.backend
-                    .require_auth2(Name::from_raw(args[0]), Name::from_raw(args[1]))?;
-                Ok(None)
-            }
-            "has_auth" => Ok(Some(u64::from(
-                self.backend.has_auth(Name::from_raw(args[0])),
-            ))),
-            "require_recipient" => {
-                self.backend.require_recipient(Name::from_raw(args[0]))?;
-                Ok(None)
-            }
-            "is_account" => Ok(Some(u64::from(
-                self.backend.is_account(Name::from_raw(args[0])),
-            ))),
-            "check_transaction_authorization" => {
+            IntrinsicId::CheckTransactionAuthorization => {
                 let trx_r =
                     GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
                 let pub_r =
@@ -201,7 +712,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 )?;
                 Ok(Some(u64::from(ok)))
             }
-            "check_permission_authorization" => {
+            IntrinsicId::CheckPermissionAuthorization => {
                 let account = Name::from_raw(args[0]);
                 let perm = Name::from_raw(args[1]);
                 let pub_r =
@@ -223,35 +734,19 @@ impl<B: HostBackend> HostRuntime<B> {
                 )?;
                 Ok(Some(u64::from(ok)))
             }
-            "get_permission_last_used" => {
+            IntrinsicId::GetPermissionLastUsed => {
                 let ts = self
                     .backend
                     .get_permission_last_used(Name::from_raw(args[0]), Name::from_raw(args[1]))?;
                 Ok(Some(ts as u64))
             }
-            "get_account_creation_time" => {
+            IntrinsicId::GetAccountCreationTime => {
                 let ts = self
                     .backend
                     .get_account_creation_time(Name::from_raw(args[0]))?;
                 Ok(Some(ts as u64))
             }
-
-            // =================================================================
-            // 3. Inline & Context-Free Transaction API
-            // =================================================================
-            "send_inline" => {
-                let act_r =
-                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
-                self.backend.send_inline(&mem[act_r])?;
-                Ok(None)
-            }
-            "send_context_free_inline" => {
-                let act_r =
-                    GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
-                self.backend.send_context_free_inline(&mem[act_r])?;
-                Ok(None)
-            }
-            "send_deferred" => {
+            IntrinsicId::SendDeferred => {
                 // Spring transaction.cpp:26-30 & apply_context.cpp:419-423:
                 // 1) Validate legacy_ptr<uint128_t> sender_id & legacy_span<const char> data.
                 // 2) Unpack Transaction via fc::raw BEFORE checking DISABLE_DEFERRED_TRXS_STAGE_1.
@@ -283,7 +778,7 @@ impl<B: HostBackend> HostRuntime<B> {
                     .send_deferred(sender_id, payer, &mem[data_r], replace_existing)?;
                 Ok(None)
             }
-            "cancel_deferred" => {
+            IntrinsicId::CancelDeferred => {
                 // Spring transaction.cpp:32-34 & apply_context.cpp:625-629:
                 // Validate legacy_ptr<uint128_t>, return 0 (false) as no-op when
                 // DISABLE_DEFERRED_TRXS_STAGE_1 is activated.
@@ -303,7 +798,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 let cancelled = self.backend.cancel_deferred(sender_id)?;
                 Ok(Some(u64::from(cancelled)))
             }
-            "read_transaction" => {
+            IntrinsicId::ReadTransaction => {
                 let dst_r =
                     GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
                 let packed = self.backend.packed_transaction_bytes()?;
@@ -314,14 +809,18 @@ impl<B: HostBackend> HostRuntime<B> {
                 mem[dst_r.start..dst_r.start + copy_len].copy_from_slice(&packed[..copy_len]);
                 Ok(Some(u64::from(copy_len as u32)))
             }
-            "transaction_size" => {
+            IntrinsicId::TransactionSize => {
                 let packed = self.backend.packed_transaction_bytes()?;
                 Ok(Some(u64::from(packed.len() as u32)))
             }
-            "expiration" => Ok(Some(u64::from(self.backend.transaction_expiration_sec()?))),
-            "tapos_block_num" => Ok(Some(u64::from(self.backend.tapos_block_num()?))),
-            "tapos_block_prefix" => Ok(Some(u64::from(self.backend.tapos_block_prefix()?))),
-            "get_action" => {
+            IntrinsicId::Expiration => {
+                Ok(Some(u64::from(self.backend.transaction_expiration_sec()?)))
+            }
+            IntrinsicId::TaposBlockNum => Ok(Some(u64::from(self.backend.tapos_block_num()?))),
+            IntrinsicId::TaposBlockPrefix => {
+                Ok(Some(u64::from(self.backend.tapos_block_prefix()?)))
+            }
+            IntrinsicId::GetAction => {
                 let action_type = args[0] as u32;
                 let index = args[1] as u32;
                 let dst_r =
@@ -336,7 +835,7 @@ impl<B: HostBackend> HostRuntime<B> {
                     }
                 }
             }
-            "get_context_free_data" => {
+            IntrinsicId::GetContextFreeData => {
                 let index = args[0] as u32;
                 let dst_r =
                     GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
@@ -352,197 +851,11 @@ impl<B: HostBackend> HostRuntime<B> {
                     }
                 }
             }
-
-            // =================================================================
-            // 4. Context-Free System API (`cf_system.cpp`)
-            // =================================================================
-            "abort" => Err(HostError::AbortCalled),
-            "eosio_assert" => {
-                let cond = (args[0] as u32) != 0;
-                // Argument marshaling validates the C-string BEFORE checking `cond` (`common.hpp:106`).
-                let cstr = GuardPageSemantics::validate_cstr(
-                    mem,
-                    view.has_memory_section,
-                    args[1] as u32,
-                )?;
-                if !cond {
-                    let truncated = &cstr[..cstr.len().min(MAX_ASSERT_MESSAGE)];
-                    return Err(HostError::AssertionFailed {
-                        message: String::from_utf8_lossy(truncated).into_owned(),
-                    });
-                }
-                Ok(None)
-            }
-            "eosio_assert_message" => {
-                let cond = (args[0] as u32) != 0;
-                let msg_r =
-                    GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
-                if !cond {
-                    let raw = &mem[msg_r];
-                    let truncated = &raw[..raw.len().min(MAX_ASSERT_MESSAGE)];
-                    return Err(HostError::AssertionFailed {
-                        message: String::from_utf8_lossy(truncated).into_owned(),
-                    });
-                }
-                Ok(None)
-            }
-            "eosio_assert_code" => {
-                let cond = (args[0] as u32) != 0;
-                if !cond {
-                    return Err(HostError::AssertionCode { code: args[1] });
-                }
-                Ok(None)
-            }
-            "eosio_exit" => {
-                let code = args[0] as i32;
-                self.exit_code = Some(code);
-                Err(HostError::Execution {
-                    reason: format!("eosio_exit({code})"),
-                })
-            }
-
-            // =================================================================
-            // 5. Console API (11/11 — `console.cpp`)
-            // =================================================================
-            "prints" => {
-                let cstr = GuardPageSemantics::validate_cstr(
-                    mem,
-                    view.has_memory_section,
-                    args[0] as u32,
-                )?;
-                if self.backend.contracts_console() {
-                    let s = String::from_utf8_lossy(cstr).into_owned();
-                    self.backend.console_append(&s);
-                }
-                Ok(None)
-            }
-            "prints_l" => {
-                let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
-                if self.backend.contracts_console() {
-                    let s = String::from_utf8_lossy(&mem[r]).into_owned();
-                    self.backend.console_append(&s);
-                }
-                Ok(None)
-            }
-            "printi" => {
-                if self.backend.contracts_console() {
-                    self.backend.console_append(&(args[0] as i64).to_string());
-                }
-                Ok(None)
-            }
-            "printui" => {
-                if self.backend.contracts_console() {
-                    self.backend.console_append(&args[0].to_string());
-                }
-                Ok(None)
-            }
-            "printi128" => {
-                let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
-                if self.backend.contracts_console() {
-                    let v = i128::from_le_bytes(mem[r].try_into().expect("16 bytes"));
-                    self.backend.console_append(&v.to_string());
-                }
-                Ok(None)
-            }
-            "printui128" => {
-                let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
-                if self.backend.contracts_console() {
-                    let v = u128::from_le_bytes(mem[r].try_into().expect("16 bytes"));
-                    self.backend.console_append(&v.to_string());
-                }
-                Ok(None)
-            }
-            "printsf" => {
-                if self.backend.contracts_console() {
-                    let v = f32::from_bits(F32Bits(args[0] as u32).0);
-                    self.backend.console_append(&format!("{v:.6e}"));
-                }
-                Ok(None)
-            }
-            "printdf" => {
-                if self.backend.contracts_console() {
-                    let v = f64::from_bits(F64Bits(args[0]).0);
-                    self.backend.console_append(&format!("{v:.15e}"));
-                }
-                Ok(None)
-            }
-            "printqf" => {
-                let r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 16)?;
-                if self.backend.contracts_console() {
-                    let lo = u64::from_le_bytes(mem[r.start..r.start + 8].try_into().unwrap());
-                    let hi = u64::from_le_bytes(mem[r.start + 8..r.end].try_into().unwrap());
-                    let approx = f64::from_bits(f128_to_f64(F128Bits([lo, hi])).0);
-                    self.backend.console_append(&format!("{approx:.15e}"));
-                }
-                Ok(None)
-            }
-            "printn" => {
-                if self.backend.contracts_console() {
-                    self.backend
-                        .console_append(&Name::from_raw(args[0]).to_string());
-                }
-                Ok(None)
-            }
-            "printhex" => {
-                let r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
-                if self.backend.contracts_console() {
-                    self.backend.console_append(&hex::encode(&mem[r]));
-                }
-                Ok(None)
-            }
-
-            // =================================================================
-            // 6. Memory API (4/4 — `memory.cpp` + `common.hpp`)
-            // =================================================================
-            "memcpy" => {
-                let dst = args[0] as u32;
-                let src = args[1] as u32;
-                let len = args[2] as u32;
-                let (dst_r, src_r) = GuardPageSemantics::validate_memcpy(view, dst, src, len)?;
-                if !src_r.is_empty() {
-                    mem.copy_within(src_r, dst_r.start);
-                }
-                Ok(Some(u64::from(dst)))
-            }
-            "memmove" => {
-                let dst = args[0] as u32;
-                let src = args[1] as u32;
-                let len = args[2] as u32;
-                let (dst_r, src_r) = GuardPageSemantics::validate_memmove(view, dst, src, len)?;
-                if !src_r.is_empty() {
-                    mem.copy_within(src_r, dst_r.start);
-                }
-                Ok(Some(u64::from(dst)))
-            }
-            "memcmp" => {
-                let lhs = args[0] as u32;
-                let rhs = args[1] as u32;
-                let len = args[2] as u32;
-                let (lhs_r, rhs_r) = GuardPageSemantics::validate_memcmp(view, lhs, rhs, len)?;
-                let cmp: i32 = match mem[lhs_r].cmp(&mem[rhs_r]) {
-                    core::cmp::Ordering::Less => -1,
-                    core::cmp::Ordering::Equal => 0,
-                    core::cmp::Ordering::Greater => 1,
-                };
-                Ok(Some(u64::from(cmp as u32)))
-            }
-            "memset" => {
-                let dst = args[0] as u32;
-                let val = args[1] as u8;
-                let len = args[2] as u32;
-                let dst_r = GuardPageSemantics::validate_memset(view, dst, len)?;
-                mem[dst_r].fill(val);
-                Ok(Some(u64::from(dst)))
-            }
-
-            // =================================================================
-            // 7. Privileged & Producer APIs (`privileged.cpp` & `producer.cpp`)
-            // =================================================================
-            "is_feature_active" => Ok(Some(0)),
-            "activate_feature" => Err(HostError::Execution {
+            IntrinsicId::IsFeatureActive => Ok(Some(0)),
+            IntrinsicId::ActivateFeature => Err(HostError::Execution {
                 reason: "Unsupported Hardfork Detected".to_owned(),
             }),
-            "preactivate_feature" => {
+            IntrinsicId::PreactivateFeature => {
                 if self.backend.is_read_only() {
                     return Err(HostError::ReadOnlyViolation {
                         op: "preactivate_feature",
@@ -554,10 +867,10 @@ impl<B: HostBackend> HostRuntime<B> {
                 self.backend.preactivate_feature(&Checksum256(arr))?;
                 Ok(None)
             }
-            "is_privileged" => Ok(Some(u64::from(
+            IntrinsicId::IsPrivileged => Ok(Some(u64::from(
                 self.backend.is_privileged(Name::from_raw(args[0]))?,
             ))),
-            "set_privileged" => {
+            IntrinsicId::SetPrivileged => {
                 if self.backend.is_read_only() {
                     return Err(HostError::ReadOnlyViolation {
                         op: "set_privileged",
@@ -567,7 +880,7 @@ impl<B: HostBackend> HostRuntime<B> {
                     .set_privileged(Name::from_raw(args[0]), (args[1] as u32) != 0)?;
                 Ok(None)
             }
-            "set_resource_limits" => {
+            IntrinsicId::SetResourceLimits => {
                 if self.backend.is_read_only() {
                     return Err(HostError::ReadOnlyViolation {
                         op: "set_resource_limits",
@@ -586,7 +899,7 @@ impl<B: HostBackend> HostRuntime<B> {
                     .set_resource_limits(Name::from_raw(args[0]), ram, net, cpu)?;
                 Ok(None)
             }
-            "get_resource_limits" => {
+            IntrinsicId::GetResourceLimits => {
                 let ram_r = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
                 let net_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 8)?;
                 let cpu_r = GuardPageSemantics::validate_legacy_ptr(view, args[3] as u32, 8)?;
@@ -596,7 +909,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 mem[cpu_r].copy_from_slice(&cpu.to_le_bytes());
                 Ok(None)
             }
-            "get_active_producers" => {
+            IntrinsicId::GetActiveProducers => {
                 let dst_r =
                     GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
                 let prods = self.backend.get_active_producers()?;
@@ -604,15 +917,22 @@ impl<B: HostBackend> HostRuntime<B> {
                 if dst_r.is_empty() {
                     return Ok(Some(u64::from(total_bytes as u32)));
                 }
-                let mut raw = Vec::with_capacity(total_bytes);
+                let copy_len = dst_r.len().min(total_bytes);
+                let dst = &mut mem[dst_r.start..dst_r.start + copy_len];
+                let mut written = 0usize;
                 for p in prods {
-                    raw.extend_from_slice(&p.as_u64().to_le_bytes());
+                    let rem = copy_len - written;
+                    if rem == 0 {
+                        break;
+                    }
+                    let bytes = p.as_u64().to_le_bytes();
+                    let n = rem.min(8);
+                    dst[written..written + n].copy_from_slice(&bytes[..n]);
+                    written += n;
                 }
-                let copy_len = dst_r.len().min(raw.len());
-                mem[dst_r.start..dst_r.start + copy_len].copy_from_slice(&raw[..copy_len]);
                 Ok(Some(u64::from(copy_len as u32)))
             }
-            "set_proposed_producers" => {
+            IntrinsicId::SetProposedProducers => {
                 if self.backend.is_read_only() {
                     return Err(HostError::ReadOnlyViolation {
                         op: "set_proposed_producers",
@@ -622,7 +942,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 let ver = self.backend.set_proposed_producers(&mem[r])?;
                 Ok(Some(ver as u64))
             }
-            "set_proposed_producers_ex" => {
+            IntrinsicId::SetProposedProducersEx => {
                 if self.backend.is_read_only() {
                     return Err(HostError::ReadOnlyViolation {
                         op: "set_proposed_producers_ex",
@@ -633,7 +953,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 let ver = self.backend.set_proposed_producers_ex(fmt, &mem[r])?;
                 Ok(Some(ver as u64))
             }
-            "set_finalizers" => {
+            IntrinsicId::SetFinalizers => {
                 if self.backend.is_read_only() {
                     return Err(HostError::ReadOnlyViolation {
                         op: "set_finalizers",
@@ -644,7 +964,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 self.backend.set_finalizers(fmt, &mem[r])?;
                 Ok(None)
             }
-            "get_blockchain_parameters_packed" => {
+            IntrinsicId::GetBlockchainParametersPacked => {
                 let dst_r =
                     GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
                 let packed = self.backend.get_blockchain_parameters_packed()?;
@@ -657,7 +977,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 }
                 Ok(Some(0))
             }
-            "set_blockchain_parameters_packed" => {
+            IntrinsicId::SetBlockchainParametersPacked => {
                 if self.backend.is_read_only() {
                     return Err(HostError::ReadOnlyViolation {
                         op: "set_blockchain_parameters_packed",
@@ -667,7 +987,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 self.backend.set_blockchain_parameters_packed(&mem[r])?;
                 Ok(None)
             }
-            "get_parameters_packed" => {
+            IntrinsicId::GetParametersPacked => {
                 // Spring privileged.cpp:237-255 (BLOCKCHAIN_PARAMETERS)
                 let ids_r =
                     GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
@@ -689,7 +1009,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 mem[out_r.start..out_r.start + packed.len()].copy_from_slice(&packed);
                 Ok(Some(u64::from(packed.len() as u32)))
             }
-            "set_parameters_packed" => {
+            IntrinsicId::SetParametersPacked => {
                 // Spring privileged.cpp:257-271 (BLOCKCHAIN_PARAMETERS)
                 if self.backend.is_read_only() {
                     return Err(HostError::ReadOnlyViolation {
@@ -700,7 +1020,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 self.backend.set_parameters_packed(&mem[r])?;
                 Ok(None)
             }
-            "get_wasm_parameters_packed" => {
+            IntrinsicId::GetWasmParametersPacked => {
                 let dst_r =
                     GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
                 let max_ver = args[2] as u32;
@@ -710,7 +1030,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 }
                 Ok(Some(u64::from(packed.len() as u32)))
             }
-            "set_wasm_parameters_packed" => {
+            IntrinsicId::SetWasmParametersPacked => {
                 if self.backend.is_read_only() {
                     return Err(HostError::ReadOnlyViolation {
                         op: "set_wasm_parameters_packed",
@@ -720,157 +1040,23 @@ impl<B: HostBackend> HostRuntime<B> {
                 self.backend.set_wasm_parameters_packed(&mem[r])?;
                 Ok(None)
             }
-
-            // =================================================================
-            // 8. Database Primary i64 API (10/10 — `database.cpp:8-37`)
-            // =================================================================
-            "db_store_i64" => {
-                if self.backend.is_read_only() {
-                    return Err(HostError::ReadOnlyViolation { op: "db_store_i64" });
-                }
-                let scope = Name::from_raw(args[0]);
-                let table = Name::from_raw(args[1]);
-                let payer = Name::from_raw(args[2]);
-                let id = args[3];
-                let buf_r =
-                    GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
-                if payer == Name::EMPTY {
-                    return Err(HostError::Database {
-                        reason: "must specify a valid account to pay for new record".to_owned(),
-                    });
-                }
-                let itr = self
-                    .backend
-                    .db_store_i64(scope, table, payer, id, &mem[buf_r])?;
-                Ok(Some(u64::from(itr as u32)))
-            }
-            "db_update_i64" => {
-                if self.backend.is_read_only() {
-                    return Err(HostError::ReadOnlyViolation {
-                        op: "db_update_i64",
-                    });
-                }
-                let itr = args[0] as i32;
-                let payer = Name::from_raw(args[1]);
-                let buf_r =
-                    GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
-                self.backend.db_update_i64(itr, payer, &mem[buf_r])?;
-                Ok(None)
-            }
-            "db_remove_i64" => {
-                if self.backend.is_read_only() {
-                    return Err(HostError::ReadOnlyViolation {
-                        op: "db_remove_i64",
-                    });
-                }
-                self.backend.db_remove_i64(args[0] as i32)?;
-                Ok(None)
-            }
-            "db_get_i64" => {
-                let itr = args[0] as i32;
-                let buf_r =
-                    GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
-                let data = self.backend.db_get_i64(itr)?;
-                if buf_r.is_empty() {
-                    return Ok(Some(u64::from(data.len() as u32)));
-                }
-                let copy_len = buf_r.len().min(data.len());
-                mem[buf_r.start..buf_r.start + copy_len].copy_from_slice(&data[..copy_len]);
-                Ok(Some(u64::from(copy_len as u32)))
-            }
-            "db_next_i64" => {
-                let itr = args[0] as i32;
-                let pk_r = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
-                let (next_itr, pk) = self.backend.db_next_i64(itr)?;
-                if let Some(primary) = pk {
-                    mem[pk_r].copy_from_slice(&primary.to_le_bytes());
-                }
-                Ok(Some(u64::from(next_itr as u32)))
-            }
-            "db_previous_i64" => {
-                let itr = args[0] as i32;
-                let pk_r = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
-                let (prev_itr, pk) = self.backend.db_previous_i64(itr)?;
-                if let Some(primary) = pk {
-                    mem[pk_r].copy_from_slice(&primary.to_le_bytes());
-                }
-                Ok(Some(u64::from(prev_itr as u32)))
-            }
-            "db_find_i64" => {
-                let itr = self.backend.db_find_i64(
-                    Name::from_raw(args[0]),
-                    Name::from_raw(args[1]),
-                    Name::from_raw(args[2]),
-                    args[3],
-                )?;
-                Ok(Some(u64::from(itr as u32)))
-            }
-            "db_lowerbound_i64" => {
-                let itr = self.backend.db_lowerbound_i64(
-                    Name::from_raw(args[0]),
-                    Name::from_raw(args[1]),
-                    Name::from_raw(args[2]),
-                    args[3],
-                )?;
-                Ok(Some(u64::from(itr as u32)))
-            }
-            "db_upperbound_i64" => {
-                let itr = self.backend.db_upperbound_i64(
-                    Name::from_raw(args[0]),
-                    Name::from_raw(args[1]),
-                    Name::from_raw(args[2]),
-                    args[3],
-                )?;
-                Ok(Some(u64::from(itr as u32)))
-            }
-            "db_end_i64" => {
-                let itr = self.backend.db_end_i64(
-                    Name::from_raw(args[0]),
-                    Name::from_raw(args[1]),
-                    Name::from_raw(args[2]),
-                )?;
-                Ok(Some(u64::from(itr as u32)))
-            }
-
-            // =================================================================
-            // 9. Database Secondary Indexes (50/50 — `database.cpp:42-263`)
-            // =================================================================
-            s if s.starts_with("db_idx") => self.dispatch_secondary_db(s, args, mem, view),
-
-            // =================================================================
-            // 10. Explicit rejection for all unimplemented intrinsics
-            // =================================================================
-            _ => Err(HostError::UnimplementedIntrinsic { name: meta.name }),
+            _ => Err(HostError::UnimplementedIntrinsic { name: id.name() }),
         }
     }
 
+    #[inline]
     fn dispatch_secondary_db(
         &mut self,
-        symbol: &str,
+        kind: DbSecondaryKind,
+        op: SecondaryDbOp,
         args: &[u64],
         mem: &mut [u8],
         view: LinearMemoryView,
     ) -> Result<Option<u64>, HostError> {
-        let (kind, op) = if let Some(op) = symbol.strip_prefix("db_idx64_") {
-            (DbSecondaryKind::Idx64, op)
-        } else if let Some(op) = symbol.strip_prefix("db_idx128_") {
-            (DbSecondaryKind::Idx128, op)
-        } else if let Some(op) = symbol.strip_prefix("db_idx256_") {
-            (DbSecondaryKind::Idx256, op)
-        } else if let Some(op) = symbol.strip_prefix("db_idx_double_") {
-            (DbSecondaryKind::IdxDouble, op)
-        } else if let Some(op) = symbol.strip_prefix("db_idx_long_double_") {
-            (DbSecondaryKind::IdxLongDouble, op)
-        } else {
-            return Err(HostError::UnknownIntrinsic {
-                symbol: symbol.to_owned(),
-            });
-        };
-
         let is_span256 = kind == DbSecondaryKind::Idx256;
 
         match op {
-            "store" => {
+            SecondaryDbOp::Store => {
                 if self.backend.is_read_only() {
                     return Err(HostError::ReadOnlyViolation { op: "db_idx_store" });
                 }
@@ -892,7 +1078,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 let itr = self.backend.db_sec_store(scope, table, payer, id, key)?;
                 Ok(Some(u64::from(itr as u32)))
             }
-            "update" => {
+            SecondaryDbOp::Update => {
                 if self.backend.is_read_only() {
                     return Err(HostError::ReadOnlyViolation {
                         op: "db_idx_update",
@@ -909,7 +1095,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 self.backend.db_sec_update(kind, itr, payer, key)?;
                 Ok(None)
             }
-            "remove" => {
+            SecondaryDbOp::Remove => {
                 if self.backend.is_read_only() {
                     return Err(HostError::ReadOnlyViolation {
                         op: "db_idx_remove",
@@ -918,7 +1104,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 self.backend.db_sec_remove(kind, args[0] as i32)?;
                 Ok(None)
             }
-            "find_secondary" => {
+            SecondaryDbOp::FindSecondary => {
                 let code = Name::from_raw(args[0]);
                 let scope = Name::from_raw(args[1]);
                 let table = Name::from_raw(args[2]);
@@ -943,7 +1129,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 }
                 Ok(Some(u64::from(itr as u32)))
             }
-            "find_primary" => {
+            SecondaryDbOp::FindPrimary => {
                 let code = Name::from_raw(args[0]);
                 let scope = Name::from_raw(args[1]);
                 let table = Name::from_raw(args[2]);
@@ -963,7 +1149,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 }
                 Ok(Some(u64::from(itr as u32)))
             }
-            "lowerbound" | "upperbound" => {
+            SecondaryDbOp::Lowerbound | SecondaryDbOp::Upperbound => {
                 let code = Name::from_raw(args[0]);
                 let scope = Name::from_raw(args[1]);
                 let table = Name::from_raw(args[2]);
@@ -978,7 +1164,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 };
                 let pk_r = GuardPageSemantics::validate_legacy_ptr(view, pk_ptr, 8)?;
                 check_sec_not_nan(key)?;
-                let (itr, found) = if op == "lowerbound" {
+                let (itr, found) = if op == SecondaryDbOp::Lowerbound {
                     self.backend.db_sec_lowerbound(code, scope, table, key)?
                 } else {
                     self.backend.db_sec_upperbound(code, scope, table, key)?
@@ -989,7 +1175,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 }
                 Ok(Some(u64::from(itr as u32)))
             }
-            "end" => {
+            SecondaryDbOp::End => {
                 let itr = self.backend.db_sec_end(
                     kind,
                     Name::from_raw(args[0]),
@@ -998,7 +1184,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 )?;
                 Ok(Some(u64::from(itr as u32)))
             }
-            "next" => {
+            SecondaryDbOp::Next => {
                 let itr = args[0] as i32;
                 let pk_r = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
                 let (next_itr, pk) = self.backend.db_sec_next(kind, itr)?;
@@ -1007,7 +1193,7 @@ impl<B: HostBackend> HostRuntime<B> {
                 }
                 Ok(Some(u64::from(next_itr as u32)))
             }
-            "previous" => {
+            SecondaryDbOp::Previous => {
                 let itr = args[0] as i32;
                 let pk_r = GuardPageSemantics::validate_legacy_ptr(view, args[1] as u32, 8)?;
                 let (prev_itr, pk) = self.backend.db_sec_previous(kind, itr)?;
@@ -1016,22 +1202,119 @@ impl<B: HostBackend> HostRuntime<B> {
                 }
                 Ok(Some(u64::from(prev_itr as u32)))
             }
-            _ => Err(HostError::UnknownIntrinsic {
-                symbol: symbol.to_owned(),
-            }),
         }
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum SecondaryDbOp {
+    Store,
+    Remove,
+    Update,
+    FindPrimary,
+    FindSecondary,
+    Lowerbound,
+    Upperbound,
+    End,
+    Next,
+    Previous,
+}
+
+#[inline(always)]
+const fn decode_secondary_db(id: IntrinsicId) -> (DbSecondaryKind, SecondaryDbOp) {
+    match id {
+        IntrinsicId::DbIdx64Store => (DbSecondaryKind::Idx64, SecondaryDbOp::Store),
+        IntrinsicId::DbIdx64Remove => (DbSecondaryKind::Idx64, SecondaryDbOp::Remove),
+        IntrinsicId::DbIdx64Update => (DbSecondaryKind::Idx64, SecondaryDbOp::Update),
+        IntrinsicId::DbIdx64FindPrimary => (DbSecondaryKind::Idx64, SecondaryDbOp::FindPrimary),
+        IntrinsicId::DbIdx64FindSecondary => (DbSecondaryKind::Idx64, SecondaryDbOp::FindSecondary),
+        IntrinsicId::DbIdx64Lowerbound => (DbSecondaryKind::Idx64, SecondaryDbOp::Lowerbound),
+        IntrinsicId::DbIdx64Upperbound => (DbSecondaryKind::Idx64, SecondaryDbOp::Upperbound),
+        IntrinsicId::DbIdx64End => (DbSecondaryKind::Idx64, SecondaryDbOp::End),
+        IntrinsicId::DbIdx64Next => (DbSecondaryKind::Idx64, SecondaryDbOp::Next),
+        IntrinsicId::DbIdx64Previous => (DbSecondaryKind::Idx64, SecondaryDbOp::Previous),
+        IntrinsicId::DbIdx128Store => (DbSecondaryKind::Idx128, SecondaryDbOp::Store),
+        IntrinsicId::DbIdx128Remove => (DbSecondaryKind::Idx128, SecondaryDbOp::Remove),
+        IntrinsicId::DbIdx128Update => (DbSecondaryKind::Idx128, SecondaryDbOp::Update),
+        IntrinsicId::DbIdx128FindPrimary => (DbSecondaryKind::Idx128, SecondaryDbOp::FindPrimary),
+        IntrinsicId::DbIdx128FindSecondary => {
+            (DbSecondaryKind::Idx128, SecondaryDbOp::FindSecondary)
+        }
+        IntrinsicId::DbIdx128Lowerbound => (DbSecondaryKind::Idx128, SecondaryDbOp::Lowerbound),
+        IntrinsicId::DbIdx128Upperbound => (DbSecondaryKind::Idx128, SecondaryDbOp::Upperbound),
+        IntrinsicId::DbIdx128End => (DbSecondaryKind::Idx128, SecondaryDbOp::End),
+        IntrinsicId::DbIdx128Next => (DbSecondaryKind::Idx128, SecondaryDbOp::Next),
+        IntrinsicId::DbIdx128Previous => (DbSecondaryKind::Idx128, SecondaryDbOp::Previous),
+        IntrinsicId::DbIdx256Store => (DbSecondaryKind::Idx256, SecondaryDbOp::Store),
+        IntrinsicId::DbIdx256Remove => (DbSecondaryKind::Idx256, SecondaryDbOp::Remove),
+        IntrinsicId::DbIdx256Update => (DbSecondaryKind::Idx256, SecondaryDbOp::Update),
+        IntrinsicId::DbIdx256FindPrimary => (DbSecondaryKind::Idx256, SecondaryDbOp::FindPrimary),
+        IntrinsicId::DbIdx256FindSecondary => {
+            (DbSecondaryKind::Idx256, SecondaryDbOp::FindSecondary)
+        }
+        IntrinsicId::DbIdx256Lowerbound => (DbSecondaryKind::Idx256, SecondaryDbOp::Lowerbound),
+        IntrinsicId::DbIdx256Upperbound => (DbSecondaryKind::Idx256, SecondaryDbOp::Upperbound),
+        IntrinsicId::DbIdx256End => (DbSecondaryKind::Idx256, SecondaryDbOp::End),
+        IntrinsicId::DbIdx256Next => (DbSecondaryKind::Idx256, SecondaryDbOp::Next),
+        IntrinsicId::DbIdx256Previous => (DbSecondaryKind::Idx256, SecondaryDbOp::Previous),
+        IntrinsicId::DbIdxDoubleStore => (DbSecondaryKind::IdxDouble, SecondaryDbOp::Store),
+        IntrinsicId::DbIdxDoubleRemove => (DbSecondaryKind::IdxDouble, SecondaryDbOp::Remove),
+        IntrinsicId::DbIdxDoubleUpdate => (DbSecondaryKind::IdxDouble, SecondaryDbOp::Update),
+        IntrinsicId::DbIdxDoubleFindPrimary => {
+            (DbSecondaryKind::IdxDouble, SecondaryDbOp::FindPrimary)
+        }
+        IntrinsicId::DbIdxDoubleFindSecondary => {
+            (DbSecondaryKind::IdxDouble, SecondaryDbOp::FindSecondary)
+        }
+        IntrinsicId::DbIdxDoubleLowerbound => {
+            (DbSecondaryKind::IdxDouble, SecondaryDbOp::Lowerbound)
+        }
+        IntrinsicId::DbIdxDoubleUpperbound => {
+            (DbSecondaryKind::IdxDouble, SecondaryDbOp::Upperbound)
+        }
+        IntrinsicId::DbIdxDoubleEnd => (DbSecondaryKind::IdxDouble, SecondaryDbOp::End),
+        IntrinsicId::DbIdxDoubleNext => (DbSecondaryKind::IdxDouble, SecondaryDbOp::Next),
+        IntrinsicId::DbIdxDoublePrevious => (DbSecondaryKind::IdxDouble, SecondaryDbOp::Previous),
+        IntrinsicId::DbIdxLongDoubleStore => (DbSecondaryKind::IdxLongDouble, SecondaryDbOp::Store),
+        IntrinsicId::DbIdxLongDoubleRemove => {
+            (DbSecondaryKind::IdxLongDouble, SecondaryDbOp::Remove)
+        }
+        IntrinsicId::DbIdxLongDoubleUpdate => {
+            (DbSecondaryKind::IdxLongDouble, SecondaryDbOp::Update)
+        }
+        IntrinsicId::DbIdxLongDoubleFindPrimary => {
+            (DbSecondaryKind::IdxLongDouble, SecondaryDbOp::FindPrimary)
+        }
+        IntrinsicId::DbIdxLongDoubleFindSecondary => {
+            (DbSecondaryKind::IdxLongDouble, SecondaryDbOp::FindSecondary)
+        }
+        IntrinsicId::DbIdxLongDoubleLowerbound => {
+            (DbSecondaryKind::IdxLongDouble, SecondaryDbOp::Lowerbound)
+        }
+        IntrinsicId::DbIdxLongDoubleUpperbound => {
+            (DbSecondaryKind::IdxLongDouble, SecondaryDbOp::Upperbound)
+        }
+        IntrinsicId::DbIdxLongDoubleEnd => (DbSecondaryKind::IdxLongDouble, SecondaryDbOp::End),
+        IntrinsicId::DbIdxLongDoubleNext => (DbSecondaryKind::IdxLongDouble, SecondaryDbOp::Next),
+        IntrinsicId::DbIdxLongDoublePrevious => {
+            (DbSecondaryKind::IdxLongDouble, SecondaryDbOp::Previous)
+        }
+        _ => unreachable!(),
+    }
+}
+
 impl<B: HostBackend> HostContext for HostRuntime<B> {
+    #[inline]
     fn receiver(&self) -> Name {
         self.backend.receiver()
     }
 
+    #[inline]
     fn check_deadline(&self) -> Result<(), TrapKind> {
         self.backend.check_deadline()
     }
 
+    #[inline]
     fn call_host(
         &mut self,
         symbol: &str,
@@ -1042,6 +1325,7 @@ impl<B: HostBackend> HostContext for HostRuntime<B> {
             .map_err(TrapKind::from)
     }
 
+    #[inline]
     fn call_host_with_memory(
         &mut self,
         symbol: &str,
@@ -1052,12 +1336,32 @@ impl<B: HostBackend> HostContext for HostRuntime<B> {
             .map_err(TrapKind::from)
     }
 
+    #[inline]
+    fn call_host_id(
+        &mut self,
+        intrinsic_id: u16,
+        symbol: &str,
+        args: &[u64],
+        linear_memory: Option<&mut [u8]>,
+    ) -> Result<Option<u64>, TrapKind> {
+        match IntrinsicId::from_u16(intrinsic_id) {
+            Some(id) => self
+                .dispatch_id(id, args, linear_memory)
+                .map_err(TrapKind::from),
+            None => self
+                .dispatch(symbol, args, linear_memory)
+                .map_err(TrapKind::from),
+        }
+    }
+
+    #[inline]
     fn exit_code(&self) -> Option<i32> {
         self.exit_code
     }
 }
 
-fn sec_byte_len(kind: DbSecondaryKind) -> u32 {
+#[inline(always)]
+const fn sec_byte_len(kind: DbSecondaryKind) -> u32 {
     match kind {
         DbSecondaryKind::Idx64 | DbSecondaryKind::IdxDouble => 8,
         DbSecondaryKind::Idx128 | DbSecondaryKind::IdxLongDouble => 16,
@@ -1065,6 +1369,7 @@ fn sec_byte_len(kind: DbSecondaryKind) -> u32 {
     }
 }
 
+#[inline]
 fn validate_sec_ptr(
     kind: DbSecondaryKind,
     view: LinearMemoryView,
@@ -1077,6 +1382,7 @@ fn validate_sec_ptr(
     )?)
 }
 
+#[inline]
 fn validate_idx256_span(
     view: LinearMemoryView,
     ptr: u32,
@@ -1094,6 +1400,7 @@ fn validate_idx256_span(
     Ok(range)
 }
 
+#[inline]
 fn decode_sec_bytes(kind: DbSecondaryKind, bytes: &[u8]) -> DbSecondaryKey {
     match kind {
         DbSecondaryKind::Idx64 => {
@@ -1116,6 +1423,7 @@ fn decode_sec_bytes(kind: DbSecondaryKind, bytes: &[u8]) -> DbSecondaryKey {
     }
 }
 
+#[inline]
 fn write_sec_bytes(dst: &mut [u8], key: DbSecondaryKey) {
     match key {
         DbSecondaryKey::Idx64(v) => dst[0..8].copy_from_slice(&v.to_le_bytes()),
@@ -1132,6 +1440,7 @@ fn write_sec_bytes(dst: &mut [u8], key: DbSecondaryKey) {
     }
 }
 
+#[inline]
 fn read_sec_ptr(
     kind: DbSecondaryKind,
     mem: &[u8],
@@ -1142,6 +1451,7 @@ fn read_sec_ptr(
     Ok(decode_sec_bytes(kind, &mem[r]))
 }
 
+#[inline]
 fn read_idx256_span(
     mem: &[u8],
     view: LinearMemoryView,
@@ -1152,6 +1462,7 @@ fn read_idx256_span(
     Ok(decode_sec_bytes(DbSecondaryKind::Idx256, &mem[r]))
 }
 
+#[inline(always)]
 fn check_sec_not_nan(key: DbSecondaryKey) -> Result<(), HostError> {
     if key.is_nan() {
         return Err(HostError::Database {
@@ -1166,7 +1477,7 @@ mod tests {
     use core::str::FromStr;
 
     use antelope_crypto::sign_k1_compact;
-    use antelope_primitives::WireSignature;
+    use antelope_primitives::{FcEncode, FcWriter, WireSignature};
 
     use super::*;
     use crate::backend::InMemoryHostBackend;
@@ -1595,5 +1906,222 @@ mod tests {
             missing_in_dispatch.is_empty(),
             "intrinsics still hitting dispatch fallback: {missing_in_dispatch:?}"
         );
+    }
+
+    #[test]
+    fn call_host_id_and_dispatch_id_match_string_dispatch_and_fast_paths() {
+        use antelope_crypto::sign_r1_compact;
+        use antelope_primitives::VarUint32;
+
+        use crate::backend::CodeHashInfo;
+        use crate::registry::{ALL_INTRINSIC_IDS, UNKNOWN_INTRINSIC_ID};
+
+        let alice = Name::from_str("alice").unwrap();
+        let bob = Name::from_str("bob").unwrap();
+        let mut backend = InMemoryHostBackend::new(alice);
+        backend.action_data = b"hello-fast-path".to_vec();
+        backend.active_producers = vec![alice, bob];
+        backend.code_hashes.insert(
+            alice,
+            CodeHashInfo {
+                code_sequence: 42,
+                code_hash: Checksum256([0x5Au8; 32]),
+                vm_type: 0,
+                vm_version: 1,
+            },
+        );
+        let mut rt = HostRuntime::new(backend);
+        let mut mem = vec![0u8; 8192];
+
+        // 1. Direct `call_host_id` fast path (read_action_data + action_data_size + current_receiver)
+        let sz = rt
+            .call_host_id(
+                IntrinsicId::ActionDataSize.as_u16(),
+                "",
+                &[],
+                Some(&mut mem),
+            )
+            .unwrap();
+        assert_eq!(sz, Some(15));
+        let n = rt
+            .call_host_id(
+                IntrinsicId::ReadActionData.as_u16(),
+                "",
+                &[64, 32],
+                Some(&mut mem),
+            )
+            .unwrap();
+        assert_eq!(n, Some(15));
+        assert_eq!(&mem[64..79], b"hello-fast-path");
+
+        // 2. Sentinel `UNKNOWN_INTRINSIC_ID` falls back to symbol resolution and preserves errors
+        let recv = rt
+            .call_host_id(
+                UNKNOWN_INTRINSIC_ID,
+                "current_receiver",
+                &[],
+                Some(&mut mem),
+            )
+            .unwrap();
+        assert_eq!(recv, Some(alice.as_u64()));
+        assert!(
+            rt.call_host_id(
+                UNKNOWN_INTRINSIC_ID,
+                "totally_unknown_fn",
+                &[],
+                Some(&mut mem)
+            )
+            .is_err()
+        );
+
+        // 3. `None` memory section traps identically via `call_host_id`
+        assert!(matches!(
+            rt.call_host_id(IntrinsicId::ReadActionData.as_u16(), "", &[0, 0], None),
+            Err(TrapKind::MemoryOutOfBounds { offset: 0, len: 0 })
+        ));
+
+        // 4. Context-free & privileged preconditions enforced identically via `dispatch_id`
+        rt.backend_mut().context_free = true;
+        assert!(matches!(
+            rt.dispatch_id(IntrinsicId::DbFindI64, &[0, 0, 0, 0], Some(&mut mem)),
+            Err(HostError::ContextFreeViolation {
+                name: "db_find_i64"
+            })
+        ));
+        rt.backend_mut().context_free = false;
+        assert!(matches!(
+            rt.dispatch_id(
+                IntrinsicId::SetPrivileged,
+                &[alice.as_u64(), 1],
+                Some(&mut mem)
+            ),
+            Err(HostError::PrivilegedRequired {
+                name: "set_privileged",
+                ..
+            })
+        ));
+
+        // 5. `get_code_hash` 43-byte stack-encoded payload matches exact `FcWriter` output
+        let code_hash_len = rt
+            .dispatch_id(
+                IntrinsicId::GetCodeHash,
+                &[alice.as_u64(), 0, 256, 64],
+                Some(&mut mem),
+            )
+            .unwrap();
+        assert_eq!(code_hash_len, Some(43));
+        let mut expected_w = FcWriter::new();
+        VarUint32(0).fc_encode(&mut expected_w).unwrap();
+        42u64.fc_encode(&mut expected_w).unwrap();
+        Checksum256([0x5Au8; 32])
+            .fc_encode(&mut expected_w)
+            .unwrap();
+        expected_w.write_u8(0);
+        expected_w.write_u8(1);
+        assert_eq!(&mem[256..299], expected_w.into_bytes().as_slice());
+
+        // 6. `get_active_producers` direct write handles both full and partial buffers
+        let full_len = rt
+            .dispatch_id(IntrinsicId::GetActiveProducers, &[512, 16], Some(&mut mem))
+            .unwrap();
+        assert_eq!(full_len, Some(16));
+        assert_eq!(&mem[512..520], &alice.as_u64().to_le_bytes());
+        assert_eq!(&mem[520..528], &bob.as_u64().to_le_bytes());
+        let partial_len = rt
+            .dispatch_id(IntrinsicId::GetActiveProducers, &[600, 11], Some(&mut mem))
+            .unwrap();
+        assert_eq!(partial_len, Some(11));
+        assert_eq!(&mem[600..608], &alice.as_u64().to_le_bytes());
+        assert_eq!(&mem[608..611], &bob.as_u64().to_le_bytes()[..3]);
+
+        // 7. Zero-alloc R1 `recover_key` + `assert_recover_key` fast path
+        let r1_secret = [0x22u8; 32];
+        let digest = Checksum256([0x33u8; 32]);
+        let r1_sig = sign_r1_compact(&r1_secret, &digest).unwrap();
+        let mut sig_w = FcWriter::new();
+        WireSignature::R1(r1_sig).fc_encode(&mut sig_w).unwrap();
+        let packed_r1 = sig_w.into_bytes();
+        mem[1000..1032].copy_from_slice(&digest.0);
+        mem[1100..1100 + packed_r1.len()].copy_from_slice(&packed_r1);
+        let pub_len = rt
+            .dispatch_id(
+                IntrinsicId::RecoverKey,
+                &[1000, 1100, packed_r1.len() as u64, 1200, 64],
+                Some(&mut mem),
+            )
+            .unwrap();
+        assert_eq!(pub_len, Some(34));
+        assert_eq!(mem[1200], 1); // R1 tag
+        rt.dispatch_id(
+            IntrinsicId::AssertRecoverKey,
+            &[1000, 1100, packed_r1.len() as u64, 1200, 34],
+            Some(&mut mem),
+        )
+        .unwrap();
+        // Flip 1 byte of expected key -> mismatch error
+        mem[1205] ^= 0x01;
+        assert!(matches!(
+            rt.dispatch_id(
+                IntrinsicId::AssertRecoverKey,
+                &[1000, 1100, packed_r1.len() as u64, 1200, 34],
+                Some(&mut mem),
+            ),
+            Err(HostError::Crypto { .. })
+        ));
+
+        // 8. `sha256` (> 1024B multi-chunk) and `sha3` (multi-block + exact RATE=136 boundary)
+        let big_len = 2500usize;
+        for (i, b) in mem[2000..2000 + big_len].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        rt.dispatch_id(
+            IntrinsicId::Sha256,
+            &[2000, big_len as u64, 5000],
+            Some(&mut mem),
+        )
+        .unwrap();
+        use sha2::{Digest as _, Sha256};
+        let expected_sha256: [u8; 32] = Sha256::digest(&mem[2000..2000 + big_len]).into();
+        assert_eq!(&mem[5000..5032], &expected_sha256);
+
+        // `sha3` exact 136-byte rate boundary vs reference keccak256
+        rt.dispatch_id(IntrinsicId::Sha3, &[2000, 136, 5100, 32, 1], Some(&mut mem))
+            .unwrap();
+        let expected_keccak = antelope_crypto::keccak256(&mem[2000..2136]);
+        assert_eq!(&mem[5100..5132], expected_keccak.as_bytes());
+
+        // `sha3` 135-byte (RATE - 1) padding boundary where 0x01 and 0x80 share last byte
+        rt.dispatch_id(IntrinsicId::Sha3, &[2000, 135, 5200, 32, 1], Some(&mut mem))
+            .unwrap();
+        let expected_keccak_135 = antelope_crypto::keccak256(&mem[2000..2135]);
+        assert_eq!(&mem[5200..5232], expected_keccak_135.as_bytes());
+
+        // 9. Every single one of all 199 IntrinsicIds is wired in `dispatch_id`
+        rt.backend_mut().privileged_receiver = true;
+        let args = [64u64, 0, 128, 0, 192, 0, 256, 0, 320, 0, 384, 0];
+        for &id in &ALL_INTRINSIC_IDS {
+            let res = rt.dispatch_id(id, &args, Some(&mut mem));
+            if let Err(HostError::UnimplementedIntrinsic { name }) = res {
+                let expected_backend_default = matches!(
+                    name,
+                    "check_transaction_authorization"
+                        | "check_permission_authorization"
+                        | "get_permission_last_used"
+                        | "get_account_creation_time"
+                        | "read_transaction"
+                        | "transaction_size"
+                        | "expiration"
+                        | "tapos_block_num"
+                        | "tapos_block_prefix"
+                        | "get_action"
+                        | "get_context_free_data"
+                        | "set_finalizers"
+                ) || name.starts_with("in_memory_sec_");
+                assert!(
+                    expected_backend_default,
+                    "unexpected dispatch fallback for {id:?} ({name})"
+                );
+            }
+        }
     }
 }

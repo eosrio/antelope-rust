@@ -20,6 +20,7 @@
 //! [`EngineError::LockstepDivergence`].
 
 use std::borrow::Cow;
+use std::cell::Cell;
 
 use antelope_wasm_engine::{
     ApplyInvocation, Checksum256, EngineError, EngineKind, ExecutionOutcome, HostContext,
@@ -30,6 +31,36 @@ use antelope_wasm_wasmi::{WasmiEngine, WasmiEngineConfig, WasmiPreparedModule};
 use sha2::{Digest, Sha256};
 
 use crate::{WasmtimeEngine, WasmtimeEngineConfig, WasmtimePreparedModule};
+
+thread_local! {
+    /// Non-zero while executing inside [`LockstepEngine`], [`LockstepPair`], or
+    /// [`verify_lockstep_pair`]. Forces pure memory builtins (`memcpy`/`memmove`/`memset`/`memcmp`)
+    /// through `HostContext` so lockstep trace recording and replay verify every call 1-for-1.
+    static LOCKSTEP_ACTIVE_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Returns `true` when the current thread is inside lockstep recording or replay.
+#[inline]
+pub(crate) fn in_lockstep() -> bool {
+    LOCKSTEP_ACTIVE_DEPTH.with(|d| d.get() != 0)
+}
+
+struct LockstepScopeGuard;
+
+impl LockstepScopeGuard {
+    #[inline]
+    fn enter() -> Self {
+        LOCKSTEP_ACTIVE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for LockstepScopeGuard {
+    #[inline]
+    fn drop(&mut self) {
+        LOCKSTEP_ACTIVE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
 
 /// Stable engine identifier for [`LockstepEngine`].
 pub const LOCKSTEP_ENGINE_ID: &str = "lockstep-wasmi-wasmtime";
@@ -500,6 +531,7 @@ fn replay_and_verify<S: WasmEngine>(
     secondary_mod: &S::Module,
     invocation: &ApplyInvocation,
 ) -> Result<(), EngineError> {
+    let _lockstep_guard = LockstepScopeGuard::enter();
     let mut replay = ReplayHostProxy::new(receiver, recorded_calls, initial_deadline_trap);
     let secondary_outcome = secondary.execute(secondary_mod, invocation, &mut replay)?;
 
@@ -547,6 +579,7 @@ pub fn verify_lockstep_pair<P: WasmEngine, S: WasmEngine>(
     invocation: &ApplyInvocation,
     host: &mut dyn HostContext,
 ) -> Result<ExecutionOutcome, EngineError> {
+    let _lockstep_guard = LockstepScopeGuard::enter();
     let initial_deadline_trap = host.check_deadline().err();
     let receiver = host.receiver();
     let mut recorder = RecordingHostProxy::new(host);
@@ -852,6 +885,7 @@ impl WasmEngine for LockstepEngine {
         invocation: &ApplyInvocation,
         host: &mut dyn HostContext,
     ) -> Result<ExecutionOutcome, EngineError> {
+        let _lockstep_guard = LockstepScopeGuard::enter();
         let initial_deadline_trap = host.check_deadline().err();
         let receiver = host.receiver();
         let mut recorder = RecordingHostProxy::new(host);

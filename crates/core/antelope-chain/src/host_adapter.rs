@@ -2,7 +2,10 @@
 //! [`ChainState`] + [`ActionDbContext`] + [`ActionIteratorCaches`] and `antelope-chain`'s
 //! authority, resource-limit, and producer/finalizer state adapters.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
 
 use antelope_finality::{FinalizerAuthority, FinalizerPolicy};
 use antelope_host::{CodeHashInfo, DbSecondaryKey, DbSecondaryKind, HostBackend, HostError};
@@ -16,19 +19,213 @@ use antelope_state::backend::FinalizedBackend;
 use antelope_state::iterators::{ActionIteratorCaches, TableIteratorCache};
 use antelope_state::keys::{Float64Key, Float128Key, Key256};
 use antelope_state::ram::RamDeltaList;
-use antelope_state::state::{ChainState, KvProbeResult, StackRamDeltas};
+use antelope_state::state::{ChainState, StackRamDeltas};
 use antelope_state::types::{ResourceLimitsRow, WasmConfig as StateWasmConfig};
 
 use crate::authority::{
-    AuthCheckConfig, PermissionLookup, check_actions_authorization, check_permission_authorization,
+    AuthCheckConfig, PermissionLookup, PermissionRecord, check_actions_authorization,
+    check_permission_authorization, lookup_minimum_permission, permission_satisfies,
     well_known_name,
 };
 use crate::features::{FeatureSet, ProtocolFeature};
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
-    apply_blockchain_parameters_v0, encode_blockchain_parameters_v0, is_account_privileged,
-    validate_chain_config_v0, validate_chain_config_v1,
+    apply_blockchain_parameters_v0, encode_blockchain_parameters_v0,
+    get_chain_permission_without_usage, is_account_privileged, validate_chain_config_v0,
+    validate_chain_config_v1,
 };
+
+#[derive(Debug, Default, Clone, Copy)]
+struct AuthFastBuildHasher;
+
+struct AuthFastHasher(u64);
+
+impl BuildHasher for AuthFastBuildHasher {
+    type Hasher = AuthFastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        AuthFastHasher(0)
+    }
+}
+
+impl Hasher for AuthFastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+}
+
+type PermCacheMap = HashMap<(u64, u64), Option<Arc<PermissionRecord>>, AuthFastBuildHasher>;
+type PermLinkCacheMap = HashMap<(u64, u64, u64), Option<Name>, AuthFastBuildHasher>;
+
+/// Block-scoped shared read-through cache for `Account`, `Permission` (zero-clone `Arc`),
+/// and `PermissionLink` lookups, shared between [`crate::exec`] transaction validation and
+/// [`ApplyHostBackend`] (`is_account` / `send_inline`).
+pub(crate) struct BlockAuthCache {
+    permissions: RefCell<PermCacheMap>,
+    perm_links: RefCell<PermLinkCacheMap>,
+    existing_accounts: RefCell<HashSet<u64, AuthFastBuildHasher>>,
+}
+
+impl BlockAuthCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            permissions: RefCell::new(HashMap::with_hasher(AuthFastBuildHasher)),
+            perm_links: RefCell::new(HashMap::with_hasher(AuthFastBuildHasher)),
+            existing_accounts: RefCell::new(HashSet::with_hasher(AuthFastBuildHasher)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_permissions(&self) {
+        self.permissions.borrow_mut().clear();
+        self.perm_links.borrow_mut().clear();
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_all(&self) {
+        self.permissions.borrow_mut().clear();
+        self.perm_links.borrow_mut().clear();
+        self.existing_accounts.borrow_mut().clear();
+    }
+
+    #[inline]
+    pub(crate) fn account_row_exists<B: FinalizedBackend>(
+        &self,
+        state: &ChainState<B>,
+        account: Name,
+    ) -> Result<bool, StateError> {
+        let raw = account.as_u64();
+        if self.existing_accounts.borrow().contains(&raw) {
+            return Ok(true);
+        }
+        let key = antelope_state::keys::encode_u64_key(raw);
+        let exists = state.slot_exists(antelope_state::tables::StorageSlot::Account, &key)?;
+        if exists {
+            self.existing_accounts.borrow_mut().insert(raw);
+        }
+        Ok(exists)
+    }
+
+    #[inline]
+    pub(crate) fn account_or_meta_exists<B: FinalizedBackend>(
+        &self,
+        state: &ChainState<B>,
+        account: Name,
+    ) -> Result<bool, StateError> {
+        if self.account_row_exists(state, account)? {
+            return Ok(true);
+        }
+        let key = antelope_state::keys::encode_u64_key(account.as_u64());
+        state.slot_exists(antelope_state::tables::StorageSlot::AccountMetadata, &key)
+    }
+
+    #[inline]
+    pub(crate) fn find_permission_arc<B: FinalizedBackend>(
+        &self,
+        state: &ChainState<B>,
+        level: PermissionLevel,
+    ) -> Option<Arc<PermissionRecord>> {
+        let key = (level.actor.as_u64(), level.permission.as_u64());
+        if let Some(cached) = self.permissions.borrow().get(&key) {
+            return cached.clone();
+        }
+        let rec = get_chain_permission_without_usage(state, key.0, key.1)
+            .ok()
+            .flatten()
+            .map(|row| {
+                Arc::new(PermissionRecord {
+                    owner: Name::from_raw(row.owner),
+                    name: Name::from_raw(row.name),
+                    parent: (row.parent != 0).then(|| Name::from_raw(row.parent)),
+                    auth: row.auth,
+                })
+            });
+        self.permissions.borrow_mut().insert(key, rec.clone());
+        rec
+    }
+
+    #[inline]
+    pub(crate) fn has_permission<B: FinalizedBackend>(
+        &self,
+        state: &ChainState<B>,
+        level: PermissionLevel,
+    ) -> bool {
+        let key = (level.actor.as_u64(), level.permission.as_u64());
+        if let Some(cached) = self.permissions.borrow().get(&key) {
+            return cached.is_some();
+        }
+        self.find_permission_arc(state, level).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn find_linked_permission<B: FinalizedBackend>(
+        &self,
+        state: &ChainState<B>,
+        authorizer: Name,
+        code: Name,
+        action: Name,
+    ) -> Option<Name> {
+        let key = (authorizer.as_u64(), code.as_u64(), action.as_u64());
+        if let Some(&cached) = self.perm_links.borrow().get(&key) {
+            return cached;
+        }
+        let found = state
+            .get_permission_link(key.0, key.1, key.2)
+            .ok()
+            .flatten()
+            .map(|row| Name::from_raw(row.required_permission));
+        self.perm_links.borrow_mut().insert(key, found);
+        found
+    }
+}
+
+pub(crate) struct CachedStatePermissionLookup<'a, B: FinalizedBackend> {
+    pub(crate) state: &'a ChainState<B>,
+    pub(crate) cache: &'a BlockAuthCache,
+}
+
+impl<B: FinalizedBackend> PermissionLookup for CachedStatePermissionLookup<'_, B> {
+    #[inline]
+    fn find_permission(&self, level: PermissionLevel) -> Option<PermissionRecord> {
+        self.cache
+            .find_permission_arc(self.state, level)
+            .map(|arc| (*arc).clone())
+    }
+
+    #[inline]
+    fn find_permission_arc(&self, level: PermissionLevel) -> Option<Arc<PermissionRecord>> {
+        self.cache.find_permission_arc(self.state, level)
+    }
+
+    #[inline]
+    fn has_permission(&self, level: PermissionLevel) -> bool {
+        self.cache.has_permission(self.state, level)
+    }
+
+    #[inline]
+    fn find_linked_permission(&self, authorizer: Name, code: Name, action: Name) -> Option<Name> {
+        self.cache
+            .find_linked_permission(self.state, authorizer, code, action)
+    }
+}
 
 fn state_err(err: antelope_state::StateError) -> HostError {
     HostError::Database {
@@ -121,6 +318,12 @@ impl InlineTableCache {
     fn find_idx(&self, key: (u64, u64, u64)) -> Option<usize> {
         let count = usize::from(self.len);
         self.slots[..count].iter().position(|slot| slot.key == key)
+    }
+
+    #[inline]
+    fn is_known_missing(&self, key: (u64, u64, u64)) -> bool {
+        self.find_idx(key)
+            .is_some_and(|idx| self.slots[idx].info.is_none())
     }
 
     #[inline]
@@ -303,7 +506,6 @@ impl CacheBacking<'_> {
 }
 
 type KvRowKey = (u64, u64, u64, u64);
-type CachedKvRaw = (KvRowKey, Vec<u8>);
 
 /// Per-action execution context implementing [`HostBackend`] over live [`ChainState`].
 pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
@@ -331,10 +533,12 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     max_transaction_delay_sec: u32,
     contracts_console: bool,
     is_speculative_block: bool,
+    cached_num_supported_key_types: Option<u32>,
     // Mutable execution outputs drained after `apply()` completes:
     return_value: Vec<u8>,
     console: String,
     already_notified: BTreeSet<Name>,
+    already_notified_slice: &'a [Name],
     new_notified: Vec<Name>,
     inline_actions: Vec<Action>,
     cfa_inline_actions: Vec<Action>,
@@ -344,8 +548,9 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     proposed_finalizers: Option<FinalizerPolicy>,
     // Per-action zero-allocation DB hot-path caches (dropped before undo/notify/inline):
     table_cache: InlineTableCache,
-    last_kv_raw: Option<CachedKvRaw>,
+    last_kv_key: Option<KvRowKey>,
     sec_key_cache: InlineSecKeyCache,
+    auth_cache: Option<&'a BlockAuthCache>,
 }
 
 /// Immutable per-action parameters for [`ApplyHostBackend::new`].
@@ -450,6 +655,31 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
+    /// Supplies a block-cached `protocol_state.num_supported_key_types` so `recover_key` /
+    /// `assert_recover_key` never re-decode `ProtocolStateRow` on every call.
+    #[must_use]
+    pub const fn with_num_supported_key_types(mut self, count: u32) -> Self {
+        self.cached_num_supported_key_types = Some(count);
+        self
+    }
+
+    /// Borrows an already-notified account slice instead of cloning a `BTreeSet<Name>` on every
+    /// action invocation (zero heap allocation, 100% rollback-safe).
+    #[must_use]
+    pub const fn with_already_notified_slice(mut self, notified: &'a [Name]) -> Self {
+        self.already_notified_slice = notified;
+        self
+    }
+
+    /// Attaches the block-scoped [`BlockAuthCache`] so `is_account` and `send_inline` share
+    /// cached `Account`, `Arc<PermissionRecord>`, and `PermissionLink` lookups with zero
+    /// redundant MDBX reads.
+    #[must_use]
+    pub(crate) const fn with_auth_cache(mut self, cache: &'a BlockAuthCache) -> Self {
+        self.auth_cache = Some(cache);
+        self
+    }
+
     /// Returns `true` iff executing inside a speculative block.
     #[must_use]
     pub const fn is_speculative_block(&self) -> bool {
@@ -486,9 +716,11 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             max_transaction_delay_sec: params.max_transaction_delay_sec,
             contracts_console: params.contracts_console,
             is_speculative_block: params.is_speculative_block,
+            cached_num_supported_key_types: None,
             return_value: Vec::new(),
             console: String::new(),
             already_notified: params.already_notified,
+            already_notified_slice: &[],
             new_notified: Vec::new(),
             inline_actions: Vec::new(),
             cfa_inline_actions: Vec::new(),
@@ -497,8 +729,9 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             proposed_schedule: None,
             proposed_finalizers: None,
             table_cache: InlineTableCache::new(),
-            last_kv_raw: None,
+            last_kv_key: None,
             sec_key_cache: InlineSecKeyCache::new(),
+            auth_cache: None,
         }
     }
 
@@ -600,19 +833,39 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             return Ok(Some(ei));
         }
 
-        let info = self
+        let exists = self
             .state
-            .get_table_id(tab.0, tab.1, tab.2)
-            .map_err(state_err)?
-            .map(|r| (r.payer, r.count));
-        if info.is_none() {
+            .slot_exists(
+                antelope_state::tables::StorageSlot::TableId,
+                &antelope_state::keys::encode_table_key(tab.0, tab.1, tab.2),
+            )
+            .map_err(state_err)?;
+        if !exists {
             self.table_cache.put(tab, None);
             return Ok(None);
         }
         let ei = family_cache_mut(self.caches.as_mut(), family).cache_table(tab);
-        let slot = self.table_cache.put_and_get_mut(tab, info);
+        let slot = self.table_cache.put_and_get_mut(tab, Some((0, 1)));
         slot.end_itrs[family] = ei;
         Ok(Some(ei))
+    }
+
+    /// Records a table as known-present after a direct KV/secondary row probe succeeded (skipping
+    /// the redundant `StorageSlot::TableId` lookup while preserving exact Spring `cache_table`
+    /// end-iterator assignment order).
+    #[inline]
+    fn on_table_known_present(&mut self, tab: (u64, u64, u64), family: usize) {
+        if let Some(slot) = self.table_cache.get_mut(tab) {
+            slot.info = Some((0, 1));
+            if slot.end_itrs[family] == 0 {
+                slot.end_itrs[family] =
+                    family_cache_mut(self.caches.as_mut(), family).cache_table(tab);
+            }
+            return;
+        }
+        let ei = family_cache_mut(self.caches.as_mut(), family).cache_table(tab);
+        let slot = self.table_cache.put_and_get_mut(tab, Some((0, 1)));
+        slot.end_itrs[family] = ei;
     }
 
     #[inline]
@@ -714,6 +967,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn num_supported_key_types(&self) -> u32 {
+        if let Some(cached) = self.cached_num_supported_key_types {
+            return cached;
+        }
         self.state
             .get_protocol_state()
             .ok()
@@ -757,6 +1013,14 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn require_recipient(&mut self, recipient: Name) -> Result<(), HostError> {
+        if !self.already_notified_slice.is_empty() {
+            if !self.already_notified_slice.contains(&recipient)
+                && !self.new_notified.contains(&recipient)
+            {
+                self.new_notified.push(recipient);
+            }
+            return Ok(());
+        }
         if self.already_notified.insert(recipient) {
             self.new_notified.push(recipient);
         }
@@ -764,11 +1028,15 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn is_account(&self, account: Name) -> bool {
+        if let Some(cache) = self.auth_cache {
+            return cache
+                .account_row_exists(self.state, account)
+                .unwrap_or(false);
+        }
+        let key = antelope_state::keys::encode_u64_key(account.as_u64());
         self.state
-            .get_account(account.as_u64())
-            .ok()
-            .flatten()
-            .is_some()
+            .slot_exists(antelope_state::tables::StorageSlot::Account, &key)
+            .unwrap_or(false)
     }
 
     fn check_transaction_authorization(
@@ -931,7 +1199,18 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 reason: format!("inline action code account {} does not exist", a.account),
             });
         }
-        let lookup = StatePermissionLookup(self.state);
+        let cached_lookup;
+        let uncached_lookup;
+        let lookup: &dyn PermissionLookup = if let Some(cache) = self.auth_cache {
+            cached_lookup = CachedStatePermissionLookup {
+                state: self.state,
+                cache,
+            };
+            &cached_lookup
+        } else {
+            uncached_lookup = StatePermissionLookup(self.state);
+            &uncached_lookup
+        };
         for auth in &a.authorization {
             if !self.is_account(auth.actor) {
                 return Err(HostError::Execution {
@@ -941,7 +1220,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                     ),
                 });
             }
-            if lookup.find_permission(*auth).is_none() {
+            if !lookup.has_permission(*auth) {
                 return Err(HostError::Execution {
                     reason: format!(
                         "inline action authorization {}@{} does not exist",
@@ -951,34 +1230,77 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             }
         }
         if !self.privileged && !self.read_only {
-            let mut provided_perms = BTreeSet::new();
-            provided_perms.insert(PermissionLevel {
+            let prov = PermissionLevel {
                 actor: self.receiver,
                 permission: well_known_name("eosio.code"),
-            });
-            let cfg = AuthCheckConfig {
-                max_authority_depth: self.max_authority_depth,
-                max_transaction_delay_sec: self.max_transaction_delay_sec,
-                provided_delay_us: self
-                    .pending_block_time_us
-                    .saturating_sub(self.publication_time_us),
-                allow_unused_keys: false,
-                fix_linkauth_restriction_activated: self
-                    .features
-                    .is_activated(ProtocolFeature::FixLinkauthRestriction),
-                block_num: self.block_num,
             };
-            check_actions_authorization(
-                &lookup,
-                std::slice::from_ref(&a),
-                &BTreeSet::new(),
-                &provided_perms,
-                &BTreeSet::new(),
-                &cfg,
-            )
-            .map_err(|e| HostError::Execution {
-                reason: e.to_string(),
-            })?;
+            // Ultra-fast zero-allocation path for 99%+ of inline actions: single auth,
+            // non-`eosio` target action, directly satisfied by `receiver@eosio.code`!
+            let fast_ok = if a.authorization.len() == 1
+                && a.account != well_known_name("eosio")
+                && self.max_authority_depth > 0
+            {
+                let declared = a.authorization[0];
+                let min_ok =
+                    match lookup_minimum_permission(lookup, declared.actor, a.account, a.name) {
+                        Ok(None) => true,
+                        Ok(Some(min_perm_name)) => {
+                            let min_level = PermissionLevel {
+                                actor: declared.actor,
+                                permission: min_perm_name,
+                            };
+                            declared == min_level
+                                || (lookup.has_permission(min_level)
+                                    && permission_satisfies(lookup, declared, min_level))
+                        }
+                        Err(_) => false,
+                    };
+                if min_ok {
+                    if declared == prov {
+                        true
+                    } else if let Some(perm) = lookup.find_permission_arc(declared) {
+                        perm.auth.threshold > 0
+                            && perm.auth.accounts.iter().any(|plw| {
+                                plw.permission == prov
+                                    && u32::from(plw.weight) >= perm.auth.threshold
+                            })
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !fast_ok {
+                let mut provided_perms = BTreeSet::new();
+                provided_perms.insert(prov);
+                let cfg = AuthCheckConfig {
+                    max_authority_depth: self.max_authority_depth,
+                    max_transaction_delay_sec: self.max_transaction_delay_sec,
+                    provided_delay_us: self
+                        .pending_block_time_us
+                        .saturating_sub(self.publication_time_us),
+                    allow_unused_keys: false,
+                    fix_linkauth_restriction_activated: self
+                        .features
+                        .is_activated(ProtocolFeature::FixLinkauthRestriction),
+                    block_num: self.block_num,
+                };
+                check_actions_authorization(
+                    lookup,
+                    std::slice::from_ref(&a),
+                    &BTreeSet::new(),
+                    &provided_perms,
+                    &BTreeSet::new(),
+                    &cfg,
+                )
+                .map_err(|e| HostError::Execution {
+                    reason: e.to_string(),
+                })?;
+            }
         }
         self.inline_actions.push(a);
         Ok(())
@@ -1638,7 +1960,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         data: &[u8],
     ) -> Result<i32, HostError> {
         self.require_writable("db_store_i64")?;
-        self.last_kv_raw = None;
+        self.last_kv_key = None;
         let code = self.receiver.as_u64();
         let s = scope.as_u64();
         let t = table.as_u64();
@@ -1654,7 +1976,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn db_update_i64(&mut self, iterator: i32, payer: Name, data: &[u8]) -> Result<(), HostError> {
         self.require_writable("db_update_i64")?;
-        self.last_kv_raw = None;
+        self.last_kv_key = None;
         let (code, scope, table, pk) = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
         self.check_table_owner(code)?;
         let deltas = self
@@ -1666,7 +1988,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn db_remove_i64(&mut self, iterator: i32) -> Result<(), HostError> {
         self.require_writable("db_remove_i64")?;
-        self.last_kv_raw = None;
+        self.last_kv_key = None;
         let (code, scope, table, pk) = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
         self.check_table_owner(code)?;
         let (deltas, remaining_tab) = match self.state.kv_remove_fast(code, scope, table, pk) {
@@ -1690,13 +2012,38 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
 
     fn db_get_i64(&self, iterator: i32) -> Result<Vec<u8>, HostError> {
         let row_key = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
-        if let Some((cached_key, ref raw)) = self.last_kv_raw
-            && cached_key == row_key
-        {
-            return Ok(raw[8..].to_vec());
+        if self.last_kv_key == Some(row_key) {
+            return Ok(self.caches.as_ref().kv_scratch_buf[8..].to_vec());
         }
         self.state
             .kv_get_value(row_key.0, row_key.1, row_key.2, row_key.3)
+            .map_err(state_err)?
+            .ok_or_else(|| HostError::Database {
+                reason: "cached key_value row missing".into(),
+            })
+    }
+
+    fn db_get_i64_into(&self, iterator: i32, dst: &mut [u8]) -> Result<usize, HostError> {
+        let row_key = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
+        if self.last_kv_key == Some(row_key) {
+            let payload = &self.caches.as_ref().kv_scratch_buf[8..];
+            if dst.is_empty() {
+                return Ok(payload.len());
+            }
+            let copy_len = dst.len().min(payload.len());
+            dst[..copy_len].copy_from_slice(&payload[..copy_len]);
+            return Ok(copy_len);
+        }
+        self.state
+            .with_kv_value_bytes(row_key.0, row_key.1, row_key.2, row_key.3, |payload| {
+                if dst.is_empty() {
+                    payload.len()
+                } else {
+                    let copy_len = dst.len().min(payload.len());
+                    dst[..copy_len].copy_from_slice(&payload[..copy_len]);
+                    copy_len
+                }
+            })
             .map_err(state_err)?
             .ok_or_else(|| HostError::Database {
                 reason: "cached key_value row missing".into(),
@@ -1708,11 +2055,18 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             return Ok((-1, None));
         }
         let (code, scope, table, pk) = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
-        let Some((next_pk, maybe_raw)) = self
+        let Some(next_pk) = self
             .state
-            .kv_upperbound_pk_and_raw(code, scope, table, pk)
+            .kv_upperbound_pk_into_buf(
+                code,
+                scope,
+                table,
+                pk,
+                &mut self.caches.as_mut().kv_scratch_buf,
+            )
             .map_err(state_err)?
         else {
+            self.last_kv_key = None;
             let ei = self
                 .caches
                 .as_ref()
@@ -1721,9 +2075,7 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 .map_err(state_err)?;
             return Ok((ei, None));
         };
-        if let Some(raw) = maybe_raw {
-            self.last_kv_raw = Some(((code, scope, table, next_pk), raw));
-        }
+        self.last_kv_key = Some((code, scope, table, next_pk));
         let itr = self.caches.as_mut().kv.add((code, scope, table, next_pk));
         Ok((itr, Some(next_pk)))
     }
@@ -1741,30 +2093,39 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                         "not a valid end iterator".to_owned(),
                     ))
                 })?;
-            let Some((last_pk, maybe_raw)) = self
+            let Some(last_pk) = self
                 .state
-                .kv_last_pk_and_raw(tab.0, tab.1, tab.2)
+                .kv_last_pk_into_buf(
+                    tab.0,
+                    tab.1,
+                    tab.2,
+                    &mut self.caches.as_mut().kv_scratch_buf,
+                )
                 .map_err(state_err)?
             else {
+                self.last_kv_key = None;
                 return Ok((-1, None));
             };
-            if let Some(raw) = maybe_raw {
-                self.last_kv_raw = Some(((tab.0, tab.1, tab.2, last_pk), raw));
-            }
+            self.last_kv_key = Some((tab.0, tab.1, tab.2, last_pk));
             let itr = self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, last_pk));
             return Ok((itr, Some(last_pk)));
         }
         let (code, scope, table, pk) = self.caches.as_ref().kv.get(iterator).map_err(state_err)?;
-        let Some((prev_pk, maybe_raw)) = self
+        let Some(prev_pk) = self
             .state
-            .kv_previous_pk_and_raw(code, scope, table, pk)
+            .kv_previous_pk_into_buf(
+                code,
+                scope,
+                table,
+                pk,
+                &mut self.caches.as_mut().kv_scratch_buf,
+            )
             .map_err(state_err)?
         else {
+            self.last_kv_key = None;
             return Ok((-1, None));
         };
-        if let Some(raw) = maybe_raw {
-            self.last_kv_raw = Some(((code, scope, table, prev_pk), raw));
-        }
+        self.last_kv_key = Some((code, scope, table, prev_pk));
         let itr = self.caches.as_mut().kv.add((code, scope, table, prev_pk));
         Ok((itr, Some(prev_pk)))
     }
@@ -1777,23 +2138,29 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         id: u64,
     ) -> Result<i32, HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        if self.table_cache.is_known_missing(tab) {
+            return Ok(-1);
+        }
+        if self
+            .state
+            .kv_probe_into_buf(
+                tab.0,
+                tab.1,
+                tab.2,
+                id,
+                &mut self.caches.as_mut().kv_scratch_buf,
+            )
+            .map_err(state_err)?
+        {
+            self.on_table_known_present(tab, FAMILY_KV);
+            self.last_kv_key = Some((tab.0, tab.1, tab.2, id));
+            return Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, id)));
+        }
+        self.last_kv_key = None;
         let Some(end_itr) = self.table_end_itr_if_exists(tab, FAMILY_KV)? else {
             return Ok(-1);
         };
-        match self
-            .state
-            .kv_probe_raw(tab.0, tab.1, tab.2, id)
-            .map_err(state_err)?
-        {
-            KvProbeResult::Missing => Ok(end_itr),
-            KvProbeResult::OverlayPresent => {
-                Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, id)))
-            }
-            KvProbeResult::BackendRaw(raw) => {
-                self.last_kv_raw = Some(((tab.0, tab.1, tab.2, id), raw));
-                Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, id)))
-            }
-        }
+        Ok(end_itr)
     }
 
     fn db_lowerbound_i64(
@@ -1804,20 +2171,29 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         id: u64,
     ) -> Result<i32, HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        if self.table_cache.is_known_missing(tab) {
+            return Ok(-1);
+        }
+        if let Some(pk) = self
+            .state
+            .kv_lowerbound_pk_into_buf(
+                tab.0,
+                tab.1,
+                tab.2,
+                id,
+                &mut self.caches.as_mut().kv_scratch_buf,
+            )
+            .map_err(state_err)?
+        {
+            self.on_table_known_present(tab, FAMILY_KV);
+            self.last_kv_key = Some((tab.0, tab.1, tab.2, pk));
+            return Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, pk)));
+        }
+        self.last_kv_key = None;
         let Some(end_itr) = self.table_end_itr_if_exists(tab, FAMILY_KV)? else {
             return Ok(-1);
         };
-        let Some((pk, maybe_raw)) = self
-            .state
-            .kv_lowerbound_pk_and_raw(tab.0, tab.1, tab.2, id)
-            .map_err(state_err)?
-        else {
-            return Ok(end_itr);
-        };
-        if let Some(raw) = maybe_raw {
-            self.last_kv_raw = Some(((tab.0, tab.1, tab.2, pk), raw));
-        }
-        Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, pk)))
+        Ok(end_itr)
     }
 
     fn db_upperbound_i64(
@@ -1828,20 +2204,29 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
         id: u64,
     ) -> Result<i32, HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
+        if self.table_cache.is_known_missing(tab) {
+            return Ok(-1);
+        }
+        if let Some(pk) = self
+            .state
+            .kv_upperbound_pk_into_buf(
+                tab.0,
+                tab.1,
+                tab.2,
+                id,
+                &mut self.caches.as_mut().kv_scratch_buf,
+            )
+            .map_err(state_err)?
+        {
+            self.on_table_known_present(tab, FAMILY_KV);
+            self.last_kv_key = Some((tab.0, tab.1, tab.2, pk));
+            return Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, pk)));
+        }
+        self.last_kv_key = None;
         let Some(end_itr) = self.table_end_itr_if_exists(tab, FAMILY_KV)? else {
             return Ok(-1);
         };
-        let Some((pk, maybe_raw)) = self
-            .state
-            .kv_upperbound_pk_and_raw(tab.0, tab.1, tab.2, id)
-            .map_err(state_err)?
-        else {
-            return Ok(end_itr);
-        };
-        if let Some(raw) = maybe_raw {
-            self.last_kv_raw = Some(((tab.0, tab.1, tab.2, pk), raw));
-        }
-        Ok(self.caches.as_mut().kv.add((tab.0, tab.1, tab.2, pk)))
+        Ok(end_itr)
     }
 
     fn db_end_i64(&mut self, code: Name, scope: Name, table: Name) -> Result<i32, HostError> {
@@ -2029,9 +2414,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     ) -> Result<(i32, Option<DbSecondaryKey>), HostError> {
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
         let family = sec_kind_family(kind);
-        let Some(end_itr) = self.table_end_itr_if_exists(tab, family)? else {
+        if self.table_cache.is_known_missing(tab) {
             return Ok((-1, None));
-        };
+        }
         let found: Option<DbSecondaryKey> = match kind {
             DbSecondaryKind::Idx64 => self
                 .state
@@ -2062,8 +2447,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 }),
         };
         let Some(sec) = found else {
+            let Some(end_itr) = self.table_end_itr_if_exists(tab, family)? else {
+                return Ok((-1, None));
+            };
             return Ok((end_itr, None));
         };
+        self.on_table_known_present(tab, family);
         self.sec_key_cache
             .put(kind, (tab.0, tab.1, tab.2, primary), sec);
         let itr =
@@ -2098,9 +2487,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             _ => None,
         };
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
-        let Some(end_itr) = self.table_end_itr_if_exists(tab, family)? else {
+        if self.table_cache.is_known_missing(tab) {
             return Ok((-1, None));
-        };
+        }
         let found: Option<(u64, DbSecondaryKey)> = match secondary {
             DbSecondaryKey::Idx64(v) => self
                 .state
@@ -2144,8 +2533,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 }),
         };
         let Some((pk, found_sec)) = found else {
+            let Some(end_itr) = self.table_end_itr_if_exists(tab, family)? else {
+                return Ok((-1, None));
+            };
             return Ok((end_itr, None));
         };
+        self.on_table_known_present(tab, family);
         self.sec_key_cache
             .put(kind, (tab.0, tab.1, tab.2, pk), found_sec);
         let itr = family_cache_mut(self.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
@@ -2178,9 +2571,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             _ => None,
         };
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
-        let Some(end_itr) = self.table_end_itr_if_exists(tab, family)? else {
+        if self.table_cache.is_known_missing(tab) {
             return Ok((-1, None));
-        };
+        }
         let found: Option<(u64, DbSecondaryKey)> = match secondary {
             DbSecondaryKey::Idx64(v) => self
                 .state
@@ -2219,8 +2612,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 }),
         };
         let Some((pk, found_sec)) = found else {
+            let Some(end_itr) = self.table_end_itr_if_exists(tab, family)? else {
+                return Ok((-1, None));
+            };
             return Ok((end_itr, None));
         };
+        self.on_table_known_present(tab, family);
         self.sec_key_cache
             .put(kind, (tab.0, tab.1, tab.2, pk), found_sec);
         let itr = family_cache_mut(self.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));
@@ -2253,9 +2650,9 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
             _ => None,
         };
         let tab = (code.as_u64(), scope.as_u64(), table.as_u64());
-        let Some(end_itr) = self.table_end_itr_if_exists(tab, family)? else {
+        if self.table_cache.is_known_missing(tab) {
             return Ok((-1, None));
-        };
+        }
         let found: Option<(u64, DbSecondaryKey)> = match secondary {
             DbSecondaryKey::Idx64(v) => self
                 .state
@@ -2294,8 +2691,12 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
                 }),
         };
         let Some((pk, found_sec)) = found else {
+            let Some(end_itr) = self.table_end_itr_if_exists(tab, family)? else {
+                return Ok((-1, None));
+            };
             return Ok((end_itr, None));
         };
+        self.on_table_known_present(tab, family);
         self.sec_key_cache
             .put(kind, (tab.0, tab.1, tab.2, pk), found_sec);
         let itr = family_cache_mut(self.caches.as_mut(), family).add((tab.0, tab.1, tab.2, pk));

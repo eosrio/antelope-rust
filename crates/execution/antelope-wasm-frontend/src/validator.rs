@@ -2220,6 +2220,19 @@ fn enc_instr(instr: &MvpInstr, out: &mut Vec<u8>) {
     }
 }
 
+pub(crate) fn encode_mvp_body(body: &MvpFuncBody) -> Vec<u8> {
+    let mut b = Vec::with_capacity(body.instructions.len() * 2 + 8);
+    enc_varu32(body.local_runs.len() as u32, &mut b);
+    for &(cnt, ty) in &body.local_runs {
+        enc_varu32(cnt, &mut b);
+        b.push(enc_val_type(ty));
+    }
+    for instr in &body.instructions {
+        enc_instr(instr, &mut b);
+    }
+    b
+}
+
 pub(crate) fn encode_mvp_module(module: &MvpModule) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&WASM_MAGIC);
@@ -2333,15 +2346,7 @@ pub(crate) fn encode_mvp_module(module: &MvpModule) -> Vec<u8> {
         let mut s = Vec::new();
         enc_varu32(module.bodies.len() as u32, &mut s);
         for body in &module.bodies {
-            let mut b = Vec::new();
-            enc_varu32(body.local_runs.len() as u32, &mut b);
-            for &(cnt, ty) in &body.local_runs {
-                enc_varu32(cnt, &mut b);
-                b.push(enc_val_type(ty));
-            }
-            for instr in &body.instructions {
-                enc_instr(instr, &mut b);
-            }
+            let b = encode_mvp_body(body);
             enc_varu32(b.len() as u32, &mut s);
             s.extend_from_slice(&b);
         }

@@ -5,11 +5,86 @@
 use std::hash::{Hash, Hasher};
 
 use antelope_wasm_engine::EngineError;
+use antelope_wasm_frontend::WasmConfig;
 use sha2::{Digest, Sha256};
-use wasmtime::{Config, Engine, Inlining, OptLevel, Strategy, WasmFeatures};
+use wasmtime::{
+    Config, Engine, Inlining, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig,
+    Strategy, WasmFeatures,
+};
 
 /// Exact pinned Wasmtime version compiled into this workspace.
 pub const WASMTIME_VERSION: &str = "51.0.0";
+
+/// Default number of concurrent pooled instance/memory/table slots per runtime Wasmtime
+/// [`Engine`]. Modest virtual reservation (`32 * ~4 GiB` `MEM_RESERVE`, zero committed RAM)
+/// and modest committed table pool (`~2.5 MiB`) so concurrent engines and parallel test suites
+/// never exhaust virtual address space or RAM while engine-wide idle LRU eviction prevents
+/// pool concurrency exhaustion across arbitrary numbers of cached contracts.
+pub(crate) const DEFAULT_POOL_SLOTS: u32 = 32;
+
+/// Full WebAssembly 32-bit linear memory ceiling (`4 GiB = 65,536` pages, equal to Wasmtime's
+/// default `memory_reservation`) so on-chain `set_wasm_parameters_packed` governance bumps to
+/// `ApplyInvocation.max_pages` are honored dynamically without upper-bound divergence from Spring
+/// or OnDemand (`DynamicMemoryLimiter` enforces the exact per-invocation `max_pages` limit).
+/// Costs zero extra virtual address space or committed RAM because `memory_reservation` is
+/// already `4 GiB` per slot.
+#[cfg(target_pointer_width = "64")]
+const POOL_MAX_MEMORY_BYTES: usize = 1usize << 32;
+#[cfg(target_pointer_width = "32")]
+const POOL_MAX_MEMORY_BYTES: usize = 528 * 65_536;
+
+/// Minimum indirect table capacity per pooled slot (`10,240` elements = `80 KiB` per slot,
+/// 10x Spring's `1,024` default and matching `DynamicMemoryLimiter`'s `10,000` ceiling).
+const MIN_POOL_TABLE_ELEMENTS: usize = 10_240;
+
+/// Resident memory kept mapped across linear-memory slot resets on Linux (`4 MiB`), eliminating
+/// `madvise` + page faults for contracts that grow memory (`pbench::mem` / CDT `sbrk`).
+const POOL_LINEAR_MEMORY_KEEP_RESIDENT: usize = 4 * 1024 * 1024;
+
+/// Runtime pooling allocator sizing for a single `WasmtimeEngine`.
+///
+/// `InstanceAllocationStrategy::Pooling` does **not** alter Wasmtime's
+/// `precompile_compatibility_hash` or `.cwasm` ABI, so out-of-process `antelope-cranelift-compiler`
+/// workers stay `OnDemand` (zero slab reservation) while runtime engines allocate from warm pools.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct PoolingRuntimeSettings {
+    pub total_slots: u32,
+    pub max_memory_bytes: usize,
+    pub max_table_elements: usize,
+}
+
+impl PoolingRuntimeSettings {
+    pub(crate) fn for_wasm_config(wasm_cfg: &WasmConfig) -> Self {
+        let max_table_elements =
+            (wasm_cfg.max_table_elements as usize).max(MIN_POOL_TABLE_ELEMENTS);
+        Self {
+            total_slots: DEFAULT_POOL_SLOTS,
+            max_memory_bytes: POOL_MAX_MEMORY_BYTES,
+            max_table_elements,
+        }
+    }
+}
+
+fn configure_antelope_pooling(cfg: &mut Config, pooling: PoolingRuntimeSettings) {
+    let mut pcfg = PoolingAllocationConfig::new();
+    pcfg.total_component_instances(0);
+    pcfg.total_core_instances(pooling.total_slots);
+    pcfg.total_memories(pooling.total_slots);
+    pcfg.total_tables(pooling.total_slots);
+    pcfg.max_memories_per_module(1);
+    pcfg.max_tables_per_module(1);
+    pcfg.max_memory_size(pooling.max_memory_bytes);
+    pcfg.table_elements(pooling.max_table_elements);
+    pcfg.max_unused_warm_slots(pooling.total_slots);
+    pcfg.linear_memory_keep_resident(POOL_LINEAR_MEMORY_KEEP_RESIDENT);
+    pcfg.table_keep_resident(
+        pooling
+            .max_table_elements
+            .saturating_mul(core::mem::size_of::<usize>())
+            .min(256 * 1024),
+    );
+    cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pcfg));
+}
 
 /// Parameters shared across both in-process `WasmtimeEngine` and the out-of-process
 /// `antelope-cranelift-compiler` worker binary.
@@ -87,7 +162,10 @@ pub fn build_cranelift_config(settings: SharedCompilerSettings) -> Config {
     cfg.strategy(Strategy::Cranelift);
     configure_antelope_mvp_base(&mut cfg, settings);
     cfg.cranelift_opt_level(OptLevel::Speed);
-    cfg.cranelift_nan_canonicalization(true);
+    // All NaN-producing float ops in `antelope-wasm-frontend` guard hardware execution with an
+    // explicit `r == r` check and fall back to exact Berkeley SoftFloat 3e `8086-SSE` on any NaN,
+    // so redundant Cranelift NaN canonicalization is unnecessary on hot float loops.
+    cfg.cranelift_nan_canonicalization(false);
     cfg.compiler_inlining(if settings.allow_inlining_softfloat {
         Inlining::Yes
     } else {
@@ -96,20 +174,37 @@ pub fn build_cranelift_config(settings: SharedCompilerSettings) -> Config {
     cfg
 }
 
-/// Constructs a Winch `wasmtime::Engine`.
-pub fn build_winch_engine(settings: SharedCompilerSettings) -> Result<Engine, EngineError> {
-    let cfg = build_winch_config(settings);
+/// Constructs a Winch runtime `wasmtime::Engine` backed by Wasmtime's pooling allocator.
+pub(crate) fn build_winch_runtime_engine(
+    settings: SharedCompilerSettings,
+    pooling: PoolingRuntimeSettings,
+) -> Result<Engine, EngineError> {
+    let mut cfg = build_winch_config(settings);
+    configure_antelope_pooling(&mut cfg, pooling);
     Engine::new(&cfg).map_err(|err| EngineError::InvalidConfig {
-        reason: format!("failed to construct Wasmtime Winch engine: {err}"),
+        reason: format!("failed to construct Wasmtime Winch runtime engine: {err}"),
     })
 }
 
-/// Constructs a Cranelift `wasmtime::Engine` (used both by the OOP compiler worker to
-/// precompile `.cwasm` and by `WasmtimeEngine` to deserialize/execute verified `.cwasm`).
+/// Constructs an OnDemand Cranelift `wasmtime::Engine` for the out-of-process compiler worker
+/// (`antelope-cranelift-compiler`) to precompile `.cwasm` without reserving runtime pool slabs.
 pub fn build_cranelift_engine(settings: SharedCompilerSettings) -> Result<Engine, EngineError> {
     let cfg = build_cranelift_config(settings);
     Engine::new(&cfg).map_err(|err| EngineError::InvalidConfig {
         reason: format!("failed to construct Wasmtime Cranelift engine: {err}"),
+    })
+}
+
+/// Constructs a Cranelift runtime `wasmtime::Engine` backed by Wasmtime's pooling allocator
+/// to deserialize and execute verified `.cwasm` artifacts produced by `antelope-cranelift-compiler`.
+pub(crate) fn build_cranelift_runtime_engine(
+    settings: SharedCompilerSettings,
+    pooling: PoolingRuntimeSettings,
+) -> Result<Engine, EngineError> {
+    let mut cfg = build_cranelift_config(settings);
+    configure_antelope_pooling(&mut cfg, pooling);
+    Engine::new(&cfg).map_err(|err| EngineError::InvalidConfig {
+        reason: format!("failed to construct Wasmtime Cranelift runtime engine: {err}"),
     })
 }
 

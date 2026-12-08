@@ -75,6 +75,10 @@ impl StorageWriteOp {
 /// Streaming visitor callback invoked for each `(key, value)` entry in a [`StorageSlot`].
 pub type SlotVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<(), StateError>;
 
+/// Single-cursor range scan callback returning `ControlFlow::Continue(())` to advance or
+/// `ControlFlow::Break(())` to stop immediately.
+pub type SlotScanVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> std::ops::ControlFlow<()>;
+
 /// Finalized point-in-time checkpoint watermark observed atomically inside an MVCC read transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MvccWatermark {
@@ -237,11 +241,244 @@ pub trait FinalizedBackend: Send + Sync {
         durability_override: Option<DurabilityMode>,
     ) -> Result<(), StateError>;
 
+    /// Zero-clone variant of [`Self::apply_batch`] accepting borrowed write-op references.
+    fn apply_batch_refs(
+        &self,
+        ops: &[&StorageWriteOp],
+        durability_override: Option<DurabilityMode>,
+    ) -> Result<(), StateError> {
+        let owned: Vec<StorageWriteOp> = ops.iter().map(|op| (*op).clone()).collect();
+        self.apply_batch(&owned, durability_override)
+    }
+
+    /// Zero-copy point read invoking `f` with the raw value slice directly from the backend
+    /// (avoiding intermediate `Vec<u8>` heap allocations on mmap backends such as `MdbxBackend`).
+    ///
+    /// Returns `Ok(true)` if the key existed and `f` was invoked, or `Ok(false)` if absent.
+    fn get_with_bytes(
+        &self,
+        slot: StorageSlot,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StateError> {
+        match self.get(slot, key)? {
+            Some(v) => {
+                f(&v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Zero-copy `lower_bound` (`key >= target`) invoking `f(key, value)` directly on backend bytes.
+    fn lower_bound_with_bytes(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StateError> {
+        match self.lower_bound(slot, target)? {
+            Some((k, v)) => {
+                f(&k, &v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Zero-copy `upper_bound` (`key > target`) invoking `f(key, value)` directly on backend bytes.
+    fn upper_bound_with_bytes(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StateError> {
+        match self.upper_bound(slot, target)? {
+            Some((k, v)) => {
+                f(&k, &v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Zero-copy `prev_before` (`key < target`) invoking `f(key, value)` directly on backend bytes.
+    fn prev_before_with_bytes(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StateError> {
+        match self.prev_before(slot, target)? {
+            Some((k, v)) => {
+                f(&k, &v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Zero-copy `prev_le` (`key <= target`) invoking `f(key, value)` directly on backend bytes.
+    fn prev_le_with_bytes(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StateError> {
+        match self.prev_le(slot, target)? {
+            Some((k, v)) => {
+                f(&k, &v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Zero-copy ascending scan from first key `>= target` on a single open cursor while `f`
+    /// returns `ControlFlow::Continue(())`, stopping immediately on `ControlFlow::Break(())`.
+    fn lower_bound_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        let mut next_key: Option<Vec<u8>> = None;
+        loop {
+            let mut stopped = false;
+            let mut updated_key: Option<Vec<u8>> = None;
+            let found = if let Some(ref nk) = next_key {
+                self.upper_bound_with_bytes(slot, nk, &mut |k, v| {
+                    if f(k, v).is_break() {
+                        stopped = true;
+                    } else {
+                        updated_key = Some(k.to_vec());
+                    }
+                })?
+            } else {
+                self.lower_bound_with_bytes(slot, target, &mut |k, v| {
+                    if f(k, v).is_break() {
+                        stopped = true;
+                    } else {
+                        updated_key = Some(k.to_vec());
+                    }
+                })?
+            };
+            if !found || stopped {
+                return Ok(());
+            }
+            next_key = updated_key;
+        }
+    }
+
+    /// Zero-copy ascending scan from first key `> target` on a single open cursor while `f`
+    /// returns `ControlFlow::Continue(())`, stopping immediately on `ControlFlow::Break(())`.
+    fn upper_bound_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        let mut next_key: Option<Vec<u8>> = None;
+        loop {
+            let mut stopped = false;
+            let mut updated_key: Option<Vec<u8>> = None;
+            let cur = next_key.as_deref().unwrap_or(target);
+            let found = self.upper_bound_with_bytes(slot, cur, &mut |k, v| {
+                if f(k, v).is_break() {
+                    stopped = true;
+                } else {
+                    updated_key = Some(k.to_vec());
+                }
+            })?;
+            if !found || stopped {
+                return Ok(());
+            }
+            next_key = updated_key;
+        }
+    }
+
+    /// Zero-copy descending scan from largest key `< target` on a single open cursor while `f`
+    /// returns `ControlFlow::Continue(())`, stopping immediately on `ControlFlow::Break(())`.
+    fn prev_before_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        let mut next_key: Option<Vec<u8>> = None;
+        loop {
+            let mut stopped = false;
+            let mut updated_key: Option<Vec<u8>> = None;
+            let cur = next_key.as_deref().unwrap_or(target);
+            let found = self.prev_before_with_bytes(slot, cur, &mut |k, v| {
+                if f(k, v).is_break() {
+                    stopped = true;
+                } else {
+                    updated_key = Some(k.to_vec());
+                }
+            })?;
+            if !found || stopped {
+                return Ok(());
+            }
+            next_key = updated_key;
+        }
+    }
+
+    /// Zero-copy descending scan from largest key `<= target` on a single open cursor while `f`
+    /// returns `ControlFlow::Continue(())`, stopping immediately on `ControlFlow::Break(())`.
+    fn prev_le_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        let mut next_key: Option<Vec<u8>> = None;
+        loop {
+            let mut stopped = false;
+            let mut updated_key: Option<Vec<u8>> = None;
+            let found = if let Some(ref nk) = next_key {
+                self.prev_before_with_bytes(slot, nk, &mut |k, v| {
+                    if f(k, v).is_break() {
+                        stopped = true;
+                    } else {
+                        updated_key = Some(k.to_vec());
+                    }
+                })?
+            } else {
+                self.prev_le_with_bytes(slot, target, &mut |k, v| {
+                    if f(k, v).is_break() {
+                        stopped = true;
+                    } else {
+                        updated_key = Some(k.to_vec());
+                    }
+                })?
+            };
+            if !found || stopped {
+                return Ok(());
+            }
+            next_key = updated_key;
+        }
+    }
+
+    /// Begins an optional block-scoped read batch pinning one MVCC read snapshot on the
+    /// current thread until the returned RAII guard is dropped (eliminating per-lookup
+    /// `RO` transaction renew/reset churn during `BlockSession` execution).
+    fn begin_read_scope(&self) -> Result<Option<Box<dyn std::any::Any>>, StateError> {
+        Ok(None)
+    }
+
     /// Removes all rows across all 34 physical slots atomically (used before fresh snapshot load).
     fn clear_all(&self) -> Result<(), StateError>;
 
     /// Flushes any deferred dirty pages to stable storage.
     fn sync(&self) -> Result<(), StateError>;
+
+    /// Triggers a non-blocking background durable sync when supported by the backend
+    /// (e.g., [`crate::MdbxBackend`] in `NoMetaSync` mode), avoiding writer-thread `fsync` stalls.
+    /// Defaults to a synchronous [`Self::sync`] call.
+    fn sync_async(&self) -> Result<(), StateError> {
+        self.sync()
+    }
 
     /// Current total on-disk bytes occupied by the backend (`0` for [`MemBackend`]).
     fn disk_bytes(&self) -> u64;
@@ -250,6 +487,19 @@ pub trait FinalizedBackend: Send + Sync {
 impl<B: FinalizedBackend + ?Sized> FinalizedBackend for Arc<B> {
     fn get(&self, slot: StorageSlot, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
         (**self).get(slot, key)
+    }
+
+    fn get_with_bytes(
+        &self,
+        slot: StorageSlot,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StateError> {
+        (**self).get_with_bytes(slot, key, f)
+    }
+
+    fn begin_read_scope(&self) -> Result<Option<Box<dyn std::any::Any>>, StateError> {
+        (**self).begin_read_scope()
     }
 
     fn lower_bound(
@@ -310,12 +560,96 @@ impl<B: FinalizedBackend + ?Sized> FinalizedBackend for Arc<B> {
         (**self).apply_batch(ops, durability_override)
     }
 
+    fn apply_batch_refs(
+        &self,
+        ops: &[&StorageWriteOp],
+        durability_override: Option<DurabilityMode>,
+    ) -> Result<(), StateError> {
+        (**self).apply_batch_refs(ops, durability_override)
+    }
+
+    fn lower_bound_with_bytes(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StateError> {
+        (**self).lower_bound_with_bytes(slot, target, f)
+    }
+
+    fn upper_bound_with_bytes(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StateError> {
+        (**self).upper_bound_with_bytes(slot, target, f)
+    }
+
+    fn prev_before_with_bytes(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StateError> {
+        (**self).prev_before_with_bytes(slot, target, f)
+    }
+
+    fn prev_le_with_bytes(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StateError> {
+        (**self).prev_le_with_bytes(slot, target, f)
+    }
+
+    fn lower_bound_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        (**self).lower_bound_while(slot, target, f)
+    }
+
+    fn upper_bound_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        (**self).upper_bound_while(slot, target, f)
+    }
+
+    fn prev_before_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        (**self).prev_before_while(slot, target, f)
+    }
+
+    fn prev_le_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        (**self).prev_le_while(slot, target, f)
+    }
+
     fn clear_all(&self) -> Result<(), StateError> {
         (**self).clear_all()
     }
 
     fn sync(&self) -> Result<(), StateError> {
         (**self).sync()
+    }
+
+    fn sync_async(&self) -> Result<(), StateError> {
+        (**self).sync_async()
     }
 
     fn disk_bytes(&self) -> u64 {
@@ -533,6 +867,88 @@ impl FinalizedBackend for MemBackend {
 
     fn disk_bytes(&self) -> u64 {
         0
+    }
+
+    fn lower_bound_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        let guard = self
+            .slots
+            .read()
+            .map_err(|e| StateError::Backend(format!("MemBackend read lock poisoned: {e}")))?;
+        for (k, v) in
+            guard[slot as usize].range::<[u8], _>((Bound::Included(target), Bound::Unbounded))
+        {
+            if f(k.as_slice(), v.as_slice()).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn upper_bound_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        let guard = self
+            .slots
+            .read()
+            .map_err(|e| StateError::Backend(format!("MemBackend read lock poisoned: {e}")))?;
+        for (k, v) in
+            guard[slot as usize].range::<[u8], _>((Bound::Excluded(target), Bound::Unbounded))
+        {
+            if f(k.as_slice(), v.as_slice()).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn prev_before_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        let guard = self
+            .slots
+            .read()
+            .map_err(|e| StateError::Backend(format!("MemBackend read lock poisoned: {e}")))?;
+        for (k, v) in guard[slot as usize]
+            .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(target)))
+            .rev()
+        {
+            if f(k.as_slice(), v.as_slice()).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn prev_le_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        let guard = self
+            .slots
+            .read()
+            .map_err(|e| StateError::Backend(format!("MemBackend read lock poisoned: {e}")))?;
+        for (k, v) in guard[slot as usize]
+            .range::<[u8], _>((Bound::Unbounded, Bound::Included(target)))
+            .rev()
+        {
+            if f(k.as_slice(), v.as_slice()).is_break() {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 

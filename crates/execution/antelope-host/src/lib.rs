@@ -28,10 +28,11 @@ pub use backend::{
 pub use dispatch::HostRuntime;
 pub use memory::{GuardPageSemantics, LinearMemoryView, PointerError};
 pub use registry::{
-    ActivationGate, FEATURE_INTRINSIC_COUNT, GENESIS_INTRINSIC_COUNT, HOST_INTRINSICS,
-    HostIntrinsic, IntrinsicCategory, PQ_HOST_INTRINSICS, PQ_INTRINSIC_COUNT,
-    TOTAL_INTRINSIC_COUNT, feature_gated_intrinsics, genesis_intrinsics, intrinsics_for_gate,
-    lookup_intrinsic, pq_intrinsics,
+    ALL_INTRINSIC_IDS, ActivationGate, FEATURE_INTRINSIC_COUNT, GENESIS_INTRINSIC_COUNT,
+    HOST_INTRINSICS, HostIntrinsic, INTRINSIC_ID_COUNT, IntrinsicCategory, IntrinsicId,
+    PQ_HOST_INTRINSICS, PQ_INTRINSIC_COUNT, TOTAL_INTRINSIC_COUNT, UNKNOWN_INTRINSIC_ID,
+    feature_gated_intrinsics, genesis_intrinsics, intrinsics_for_gate, lookup_intrinsic,
+    lookup_intrinsic_by_id, lookup_intrinsic_id, pq_intrinsics,
 };
 
 /// Legacy Phase 0 bridge exposing chain state and cryptography services to `env.*` host functions.

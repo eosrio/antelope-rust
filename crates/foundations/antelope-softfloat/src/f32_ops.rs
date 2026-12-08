@@ -9,11 +9,12 @@
 //!
 //! Zero host `f32` CPU arithmetic instructions are used anywhere in this module.
 
+use crate::f64_ops::approx_recip_sqrt32_1;
 use crate::{F32Bits, shift_right_even_sticky_u32, shift_right_jam_u32, shift_right_jam_u64};
 
 /// Unpacks a non-zero finite `F32Bits` into `(unbiased_exp, sig31)` where bit 30
 /// (`0x4000_0000`) is the implicit leading 1 and bits `6..=0` are zero.
-#[inline]
+#[inline(always)]
 const fn unpack_norm_f32(a: F32Bits) -> (i32, u32) {
     let exp = a.exponent() as i32;
     let frac = a.fraction();
@@ -26,14 +27,12 @@ const fn unpack_norm_f32(a: F32Bits) -> (i32, u32) {
     }
 }
 
-const INV_FLOAT_EPS: F32Bits = F32Bits(0x4B00_0000); // 2^23
-
 /// Rounds and packs `(sign, unbiased_exp, sig31)` under `round_near_even` and
 /// `afterRounding` tininess detection (`8086-SSE`).
 ///
 /// Invariant: exact magnitude is `sig31 * 2^(unbiased_exp - 30)` with sticky bit in bit 0,
 /// and `sig31` is normalized to `[1 << 30, 1 << 31)` (or `0`).
-#[inline]
+#[inline(always)]
 pub(crate) const fn round_pack_f32(sign: bool, unbiased_exp: i32, mut sig31: u32) -> F32Bits {
     let sign_mask = (sign as u32) << 31;
     if sig31 == 0 {
@@ -453,7 +452,10 @@ pub const fn f32_trunc(a: F32Bits) -> F32Bits {
     F32Bits(a.0 & !m)
 }
 
-/// Software-only `_eosio_f32_sqrt` matching SoftFloat 3e `8086-SSE`.
+/// Software-only `_eosio_f32_sqrt` matching SoftFloat 3e `8086-SSE` (`f32_sqrt.c`).
+///
+/// Uses Berkeley SoftFloat 3e's loop-free `approxRecipSqrt32_1` estimate + 32-bit
+/// modular residual check (zero loops, zero linear-memory loads).
 #[inline]
 pub const fn f32_sqrt(a: F32Bits) -> F32Bits {
     if a.is_nan() {
@@ -469,61 +471,63 @@ pub const fn f32_sqrt(a: F32Bits) -> F32Bits {
         return F32Bits::POS_INF;
     }
 
-    let (mut exp, sig_a31) = unpack_norm_f32(a);
-    let mut sig_a = (sig_a31 >> 7) as u64; // [1<<23, 1<<24)
-    if (exp & 1) != 0 {
-        sig_a <<= 1;
-        exp -= 1;
+    let (unbiased_exp, sig_a31) = unpack_norm_f32(a);
+    // In biased IEEE-754 coordinates (expA = unbiased_exp + 0x7F), 1.0 has expA = 0x7F (odd).
+    let odd_exp_a = ((unbiased_exp + 0x7F) & 1) as u32;
+    let res_exp = unbiased_exp >> 1;
+    let sig_a32 = sig_a31 << 1; // bit 31 = 1, bits 7..=0 = 0
+    let recip_sqrt32 = approx_recip_sqrt32_1(odd_exp_a, sig_a32);
+    let mut sig_z = (((sig_a32 as u64).wrapping_mul(recip_sqrt32 as u64)) >> 32) as u32;
+    if odd_exp_a != 0 {
+        sig_z >>= 1;
     }
-    let res_exp = exp >> 1;
-
-    // Exact 31-bit restoring integer square root of (sig_a << 37) in [1<<60, 1<<62).
-    let n = sig_a << 37;
-    let mut rem = 0u64;
-    let mut r = 0u64;
-    let mut i = 0u32;
-    while i < 31 {
-        let pair = (n >> (60 - 2 * i)) & 3;
-        rem = (rem << 2) | pair;
-        let trial = (r << 2) | 1;
-        if rem >= trial {
-            rem -= trial;
-            r = (r << 1) | 1;
-        } else {
-            r <<= 1;
+    sig_z = sig_z.wrapping_add(2);
+    if (sig_z & 0x3F) < 2 {
+        let shifted_sig_z = sig_z >> 2;
+        let neg_rem = shifted_sig_z.wrapping_mul(shifted_sig_z);
+        sig_z &= !3;
+        if (neg_rem & 0x8000_0000) != 0 {
+            sig_z |= 1;
+        } else if neg_rem != 0 {
+            sig_z = sig_z.wrapping_sub(1);
         }
-        i += 1;
     }
-    let sig31 = (r as u32) | ((rem != 0) as u32);
-    round_pack_f32(false, res_exp, sig31)
+    round_pack_f32(false, res_exp, sig_z)
 }
 
 /// Exact Antelope `_eosio_f32_nearest` (`softfloat.cpp:145-159`).
 ///
-/// Preserves signaling NaN payloads unquieted because `e >= 0x7F + 23` returns `a` immediately.
+/// Pure bit-level round-to-nearest-even without software add/sub; preserves signaling
+/// NaN payloads unquieted because `e >= 0x7F + 23` returns `a` immediately.
 #[inline]
 pub const fn f32_nearest(a: F32Bits) -> F32Bits {
     let e = (a.0 >> 23) & 0xFF;
-    let s = a.sign_bit();
     if e >= 0x7F + 23 {
         return a;
     }
-    let y = if s {
-        f32_add(f32_sub(a, INV_FLOAT_EPS), INV_FLOAT_EPS)
-    } else {
-        f32_sub(f32_add(a, INV_FLOAT_EPS), INV_FLOAT_EPS)
-    };
-    if f32_eq(y, F32Bits::POS_ZERO) {
-        return if s {
-            F32Bits::NEG_ZERO
+    let sign_mask = a.0 & 0x8000_0000;
+    if e < 0x7E {
+        return F32Bits(sign_mask);
+    }
+    if e == 0x7E {
+        return if a.fraction() == 0 {
+            F32Bits(sign_mask)
         } else {
-            F32Bits::POS_ZERO
+            F32Bits(sign_mask | 0x3F80_0000)
         };
     }
-    y
+    let shift = (0x7F + 23) - e;
+    let half = 1u32 << (shift - 1);
+    let frac_mask = (1u32 << shift) - 1;
+    let frac = a.0 & frac_mask;
+    let mut res = a.0 & !frac_mask;
+    if frac > half || (frac == half && ((res >> shift) & 1) != 0) {
+        res = res.wrapping_add(1u32 << shift);
+    }
+    F32Bits(res)
 }
 
-#[inline]
+#[inline(always)]
 const fn u64_to_f32_signed(sign: bool, mag: u64) -> F32Bits {
     if mag == 0 {
         return F32Bits::POS_ZERO;
@@ -884,5 +888,85 @@ mod tests {
         assert!(!f32_gt(POS_SNAN_A, POS_ONE));
         assert!(!f32_ge(POS_SNAN_A, POS_ONE));
         assert!(f32_ne(POS_SNAN_A, POS_SNAN_A));
+    }
+
+    #[test]
+    fn f32_sqrt_and_nearest_all_exponent_and_tie_boundaries() {
+        for sign in [0u32, 0x8000_0000u32] {
+            for exp in 0u32..=0xFF {
+                for frac in [
+                    0u32,
+                    1,
+                    2,
+                    0x0000_007F,
+                    0x003F_FFFF,
+                    0x0040_0000,
+                    0x0040_0001,
+                    0x007F_FFFE,
+                    0x007F_FFFF,
+                ] {
+                    let bits = sign | (exp << 23) | frac;
+                    let a = F32Bits(bits);
+                    let af = f32::from_bits(bits);
+                    let got_sqrt = f32_sqrt(a);
+                    if a.is_nan() {
+                        assert_eq!(got_sqrt, a.quieted(), "f32_sqrt NaN {bits:#010x}");
+                    } else if a.is_zero() {
+                        assert_eq!(got_sqrt, a, "f32_sqrt zero {bits:#010x}");
+                    } else if a.sign_bit() {
+                        assert_eq!(got_sqrt, F32Bits::DEFAULT_NAN, "f32_sqrt neg {bits:#010x}");
+                    } else {
+                        assert_eq!(
+                            got_sqrt.to_bits(),
+                            af.sqrt().to_bits(),
+                            "f32_sqrt {bits:#010x}"
+                        );
+                    }
+                    let got_near = f32_nearest(a);
+                    if a.is_nan() {
+                        assert_eq!(got_near, a, "f32_nearest NaN {bits:#010x}");
+                    } else {
+                        assert_eq!(
+                            got_near.to_bits(),
+                            af.round_ties_even().to_bits(),
+                            "f32_nearest {bits:#010x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "exhaustive 2^32 f32 proof (~3s in --release)"]
+    fn exhaustive_all_4b_f32_sqrt_and_nearest() {
+        for bits in 0u32..=u32::MAX {
+            let a = F32Bits(bits);
+            let af = f32::from_bits(bits);
+            let got_sqrt = f32_sqrt(a);
+            if a.is_nan() {
+                assert_eq!(got_sqrt, a.quieted(), "f32_sqrt NaN {bits:#010x}");
+            } else if a.is_zero() {
+                assert_eq!(got_sqrt, a, "f32_sqrt zero {bits:#010x}");
+            } else if a.sign_bit() {
+                assert_eq!(got_sqrt, F32Bits::DEFAULT_NAN, "f32_sqrt neg {bits:#010x}");
+            } else {
+                assert_eq!(
+                    got_sqrt.to_bits(),
+                    af.sqrt().to_bits(),
+                    "f32_sqrt {bits:#010x}"
+                );
+            }
+            let got_near = f32_nearest(a);
+            if a.is_nan() {
+                assert_eq!(got_near, a, "f32_nearest NaN {bits:#010x}");
+            } else {
+                assert_eq!(
+                    got_near.to_bits(),
+                    af.round_ties_even().to_bits(),
+                    "f32_nearest {bits:#010x}"
+                );
+            }
+        }
     }
 }

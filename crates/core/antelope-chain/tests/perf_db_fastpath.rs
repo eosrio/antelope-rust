@@ -987,8 +987,8 @@ fn inline_caches_eliminate_redundant_backend_probes_on_db_get_and_db_iget() {
     }
     assert_eq!(
         state.backend().get_count(StorageSlot::TableId),
-        1,
-        "50 db_find_i64 calls on same table MUST hit TableId backend at most once"
+        0,
+        "50 db_find_i64 hits MUST skip TableId backend lookups via probe-first fast path"
     );
     assert_eq!(
         state.backend().get_count(StorageSlot::KeyValue),
@@ -1017,8 +1017,8 @@ fn inline_caches_eliminate_redundant_backend_probes_on_db_get_and_db_iget() {
     }
     assert_eq!(
         state.backend().get_count(StorageSlot::TableId),
-        1,
-        "20 db_idx64_lowerbound calls on same table MUST hit TableId backend once"
+        0,
+        "20 db_idx64_lowerbound hits MUST skip TableId backend lookups via probe-first fast path"
     );
     assert_eq!(
         state.backend().get_count(StorageSlot::Index64),

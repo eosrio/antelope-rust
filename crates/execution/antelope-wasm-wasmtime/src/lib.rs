@@ -28,9 +28,11 @@ mod scoped_host;
 mod softfloat_host;
 mod tiered;
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use antelope_softfloat::INJECTED_MODULE_NAME;
 use antelope_wasm_engine::{
@@ -43,15 +45,17 @@ use antelope_wasm_frontend::{
 };
 use antelope_wasm_wasmi::{WasmiEngine, WasmiEngineConfig, WasmiPreparedModule};
 use thiserror::Error;
-use wasmtime::{Engine, ExternType, Linker, Module};
+use wasmtime::{Engine, ExternType, InstancePre, Module};
 
 use crate::config_builder::{
-    SharedCompilerSettings, build_cranelift_engine, build_winch_engine, compute_config_fingerprint,
+    DEFAULT_POOL_SLOTS, PoolingRuntimeSettings, SharedCompilerSettings,
+    build_cranelift_runtime_engine, build_winch_runtime_engine, compute_config_fingerprint,
 };
 use crate::epoch::EpochDriver;
 use crate::host_bridge::{
-    CachedInstance, CachedStoreState, EnvImportMeta, InstantiateOutcome, PreparedDataSegment,
-    WASM_PAGE_BYTES, build_module_linker, execute_on_instance, instantiate_fresh,
+    CachedInstance, CachedStoreState, EnvImportMeta, InstantiateOutcome, PreResolvedExports,
+    PreparedDataSegment, WASM_PAGE_BYTES, build_module_linker, execute_on_instance,
+    instantiate_fresh,
 };
 use crate::oop_compiler::{OopCraneliftCache, compile_out_of_process, lookup_cached_cwasm};
 use crate::tiered::{PromotionOutcome, TieredCompileJob, TieredCompilerWorker};
@@ -88,6 +92,10 @@ pub const CRANELIFT_ENGINE_ID: &str = "wasmtime-cranelift-oop-51+";
 pub const TIERED_ENGINE_ID: &str = "wasmtime-tiered-51+";
 
 const MAX_CACHED_INSTANCES_PER_MODULE: usize = 4;
+/// Maximum idle cached `Store`s retained across ALL prepared modules sharing one Wasmtime
+/// pooling [`Engine`], always leaving at least 8 free pool slots for active executions,
+/// `start`-section contracts, and memory-growing fresh instantiations (`pbench::mem`).
+const MAX_ENGINE_CACHED_INSTANCES: usize = (DEFAULT_POOL_SLOTS as usize).saturating_sub(8);
 
 /// Configuration errors raised when a [`WasmtimeEngineConfig`] violates a required
 /// Wasmtime/Winch safety or determinism invariant.
@@ -413,20 +421,130 @@ impl Default for WasmtimeEngineConfig {
     }
 }
 
-pub(crate) struct PooledInstance(pub(crate) Box<CachedInstance>);
+/// RAII lease accounting for one idle cached [`CachedInstance`] occupying a slot in an
+/// [`Engine`]'s `PoolingInstanceAllocator`. Automatically decrements `live_cached` on pop,
+/// eviction, Cranelift promotion drain, module drop, or panic unwind.
+pub(crate) struct SlotLease(Arc<AtomicUsize>);
+
+impl Drop for SlotLease {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct PooledInstance {
+    pub(crate) inst: Box<CachedInstance>,
+    _lease: SlotLease,
+}
+
+type ModuleInstancePool = Arc<Mutex<Vec<PooledInstance>>>;
+
+/// Per-Wasmtime-[`Engine`] idle-instance coordinator preventing `PoolingInstanceAllocator`
+/// slot exhaustion when a node caches more prepared contracts than pool slots.
+///
+/// Hot reused-instance calls never acquire `pools`: they only update `live_cached` via a
+/// pair of relaxed atomics while keeping the total idle cached instances strictly `<= max_cached`.
+pub(crate) struct EnginePoolRegistry {
+    live_cached: Arc<AtomicUsize>,
+    pools: Mutex<VecDeque<Weak<Mutex<Vec<PooledInstance>>>>>,
+    max_cached: usize,
+}
+
+impl EnginePoolRegistry {
+    pub(crate) fn new(max_cached: usize) -> Self {
+        Self {
+            live_cached: Arc::new(AtomicUsize::new(0)),
+            pools: Mutex::new(VecDeque::new()),
+            max_cached,
+        }
+    }
+
+    pub(crate) fn register_pool(&self, pool: &ModuleInstancePool) {
+        if let Ok(mut pools) = self.pools.lock() {
+            pools.retain(|w| w.strong_count() > 0);
+            pools.push_back(Arc::downgrade(pool));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn acquire_lease(&self) -> SlotLease {
+        self.live_cached.fetch_add(1, Ordering::Relaxed);
+        SlotLease(Arc::clone(&self.live_cached))
+    }
+
+    /// Evicts idle cached instances (never holding two locks simultaneously) until
+    /// `live_cached < max_cached`, or no idle instances remain.
+    pub(crate) fn evict_to_budget(&self, skip_pool: &ModuleInstancePool) {
+        while self.live_cached.load(Ordering::Relaxed) >= self.max_cached {
+            if !self.evict_one(Some(skip_pool)) {
+                break;
+            }
+        }
+    }
+
+    /// Evicts up to `count` idle cached instances across any module sharing this engine
+    /// (used to recover transparently if concurrent executions temporarily exhaust pool slots).
+    pub(crate) fn evict_up_to(&self, count: usize) -> usize {
+        let mut evicted = 0;
+        for _ in 0..count {
+            if self.evict_one(None) {
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
+    fn evict_one(&self, skip_pool: Option<&ModuleInstancePool>) -> bool {
+        let candidates_len = self.pools.lock().map_or(0, |p| p.len());
+        for _ in 0..candidates_len {
+            let candidate = {
+                let Ok(mut pools) = self.pools.lock() else {
+                    return false;
+                };
+                let Some(weak) = pools.pop_front() else {
+                    return false;
+                };
+                let Some(strong) = weak.upgrade() else {
+                    // Dead module pool; prune and continue.
+                    continue;
+                };
+                pools.push_back(weak);
+                strong
+            };
+
+            if skip_pool.is_some_and(|skip| Arc::ptr_eq(&candidate, skip)) {
+                continue;
+            }
+
+            let popped = candidate.lock().ok().and_then(|mut v| v.pop());
+            if let Some(evicted) = popped {
+                // Dropping `evicted` outside both mutexes frees its Wasmtime pooling slot and
+                // decrements `live_cached` via `SlotLease::drop`.
+                drop(evicted);
+                return true;
+            }
+        }
+        false
+    }
+}
 
 pub(crate) struct CompiledBackend {
     pub engine: Engine,
-    pub compiled_module: Arc<Module>,
-    pub linker: Arc<Linker<CachedStoreState>>,
+    pub pool_registry: Arc<EnginePoolRegistry>,
+    pub instance_pre: Arc<InstancePre<CachedStoreState>>,
+    pub exports: PreResolvedExports,
     pub declared_initial_pages: Option<u32>,
     pub declared_max_pages: Option<u32>,
     pub initial_data: Arc<Vec<PreparedDataSegment>>,
-    pub instance_pool: Arc<Mutex<Vec<PooledInstance>>>,
+    pub instance_pool: ModuleInstancePool,
 }
 
 pub(crate) fn build_compiled_backend(
     engine: &Engine,
+    pool_registry: &Arc<EnginePoolRegistry>,
     compiled_module: Arc<Module>,
     internal_exports: &InternalExportNames,
     initial_data: Arc<Vec<PreparedDataSegment>>,
@@ -479,14 +597,24 @@ pub(crate) fn build_compiled_backend(
     }
 
     let linker = build_module_linker(engine, &env_imports, &injected_imports)?;
+    let instance_pre = linker.instantiate_pre(&compiled_module).map_err(|err| {
+        EngineError::InstantiationFailed {
+            reason: format!("failed to pre-instantiate module imports: {err}"),
+        }
+    })?;
+    let exports = PreResolvedExports::from_module(&compiled_module, internal_exports);
+    let instance_pool = Arc::new(Mutex::new(Vec::new()));
+    pool_registry.register_pool(&instance_pool);
+
     Ok(CompiledBackend {
         engine: engine.clone(),
-        compiled_module,
-        linker: Arc::new(linker),
+        pool_registry: Arc::clone(pool_registry),
+        instance_pre: Arc::new(instance_pre),
+        exports,
         declared_initial_pages,
         declared_max_pages,
         initial_data,
-        instance_pool: Arc::new(Mutex::new(Vec::new())),
+        instance_pool,
     })
 }
 
@@ -510,6 +638,7 @@ pub struct WasmtimePreparedModule {
     fallback_reason: Option<Arc<str>>,
     may_shrink_memory: bool,
     has_start: bool,
+    env_import_in_table: bool,
     softfloat_placement: SoftFloatPlacement,
     call_depth_policy: CallDepthPolicy,
     internal_exports: Arc<InternalExportNames>,
@@ -682,7 +811,9 @@ impl PreparedModule for WasmtimePreparedModule {
 pub struct WasmtimeEngine {
     config: WasmtimeEngineConfig,
     winch_engine: Engine,
+    winch_pool_registry: Arc<EnginePoolRegistry>,
     cranelift_engine: Option<Engine>,
+    cranelift_pool_registry: Option<Arc<EnginePoolRegistry>>,
     config_fingerprint: [u8; 32],
     epoch_driver: Arc<EpochDriver>,
     wasmi_fallback: WasmiEngine,
@@ -715,16 +846,19 @@ impl WasmtimeEngine {
             })?;
 
         let settings = config.shared_settings();
-        let winch_engine = build_winch_engine(settings)?;
-        let (cranelift_engine, config_fingerprint) = match config.tier {
+        let pooling = PoolingRuntimeSettings::for_wasm_config(wasm_cfg);
+        let winch_engine = build_winch_runtime_engine(settings, pooling)?;
+        let winch_pool_registry = Arc::new(EnginePoolRegistry::new(MAX_ENGINE_CACHED_INSTANCES));
+        let (cranelift_engine, cranelift_pool_registry, config_fingerprint) = match config.tier {
             WasmtimeTier::WinchBaseline => {
                 let fp = compute_config_fingerprint(settings, &winch_engine);
-                (None, fp)
+                (None, None, fp)
             }
             WasmtimeTier::CraneliftOptimizing | WasmtimeTier::Tiered => {
-                let cl_engine = build_cranelift_engine(settings)?;
+                let cl_engine = build_cranelift_runtime_engine(settings, pooling)?;
                 let fp = compute_config_fingerprint(settings, &cl_engine);
-                (Some(cl_engine), fp)
+                let cl_reg = Arc::new(EnginePoolRegistry::new(MAX_ENGINE_CACHED_INSTANCES));
+                (Some(cl_engine), Some(cl_reg), fp)
             }
         };
 
@@ -750,8 +884,15 @@ impl WasmtimeEngine {
                         .ok_or_else(|| EngineError::InvalidConfig {
                             reason: "Cranelift engine missing in Tiered mode".to_owned(),
                         })?;
+                let cl_reg =
+                    cranelift_pool_registry
+                        .as_ref()
+                        .ok_or_else(|| EngineError::InvalidConfig {
+                            reason: "Cranelift pool registry missing in Tiered mode".to_owned(),
+                        })?;
                 Some(Arc::new(TieredCompilerWorker::new(
                     cl_engine.clone(),
+                    Arc::clone(cl_reg),
                     Arc::clone(&oop_cache),
                 )?))
             }
@@ -761,7 +902,9 @@ impl WasmtimeEngine {
         Ok(Self {
             config,
             winch_engine,
+            winch_pool_registry,
             cranelift_engine,
+            cranelift_pool_registry,
             config_fingerprint,
             epoch_driver,
             wasmi_fallback,
@@ -871,6 +1014,7 @@ impl WasmEngine for WasmtimeEngine {
                 fallback_reason: None,
                 may_shrink_memory: module.may_shrink_memory,
                 has_start: module.has_start,
+                env_import_in_table: module.env_import_in_table,
                 softfloat_placement: module.softfloat_placement,
                 call_depth_policy: module.call_depth_policy,
                 internal_exports: Arc::new(module.internal_exports.clone()),
@@ -904,6 +1048,7 @@ impl WasmEngine for WasmtimeEngine {
                     })?;
                 let backend = build_compiled_backend(
                     &self.winch_engine,
+                    &self.winch_pool_registry,
                     Arc::new(compiled),
                     &internal_exports,
                     initial_data,
@@ -917,6 +1062,7 @@ impl WasmEngine for WasmtimeEngine {
                     fallback_reason: None,
                     may_shrink_memory: module.may_shrink_memory,
                     has_start: module.has_start,
+                    env_import_in_table: module.env_import_in_table,
                     softfloat_placement: module.softfloat_placement,
                     call_depth_policy: module.call_depth_policy,
                     internal_exports,
@@ -933,9 +1079,16 @@ impl WasmEngine for WasmtimeEngine {
                             reason: "Cranelift engine missing in CraneliftOptimizing tier"
                                 .to_owned(),
                         })?;
+                let cl_registry = self.cranelift_pool_registry.as_ref().ok_or_else(|| {
+                    EngineError::InvalidConfig {
+                        reason: "Cranelift pool registry missing in CraneliftOptimizing tier"
+                            .to_owned(),
+                    }
+                })?;
 
                 let (
                     active_engine,
+                    active_registry,
                     compiled_module,
                     compiled_tier,
                     fell_back_to_winch,
@@ -953,6 +1106,7 @@ impl WasmEngine for WasmtimeEngine {
                 ) {
                     Ok(compiled) => (
                         cl_engine,
+                        cl_registry,
                         compiled,
                         WasmtimeTier::CraneliftOptimizing,
                         false,
@@ -967,6 +1121,7 @@ impl WasmEngine for WasmtimeEngine {
                             })?;
                         (
                             &self.winch_engine,
+                            &self.winch_pool_registry,
                             Arc::new(fallback_mod),
                             WasmtimeTier::WinchBaseline,
                             true,
@@ -977,6 +1132,7 @@ impl WasmEngine for WasmtimeEngine {
 
                 let backend = build_compiled_backend(
                     active_engine,
+                    active_registry,
                     compiled_module,
                     &internal_exports,
                     initial_data,
@@ -990,6 +1146,7 @@ impl WasmEngine for WasmtimeEngine {
                     fallback_reason,
                     may_shrink_memory: module.may_shrink_memory,
                     has_start: module.has_start,
+                    env_import_in_table: module.env_import_in_table,
                     softfloat_placement: module.softfloat_placement,
                     call_depth_policy: module.call_depth_policy,
                     internal_exports,
@@ -1005,6 +1162,11 @@ impl WasmEngine for WasmtimeEngine {
                         .ok_or_else(|| EngineError::InvalidConfig {
                             reason: "Cranelift engine missing in Tiered mode".to_owned(),
                         })?;
+                let cl_registry = self.cranelift_pool_registry.as_ref().ok_or_else(|| {
+                    EngineError::InvalidConfig {
+                        reason: "Cranelift pool registry missing in Tiered mode".to_owned(),
+                    }
+                })?;
                 let worker =
                     self.tiered_worker
                         .as_ref()
@@ -1025,6 +1187,7 @@ impl WasmEngine for WasmtimeEngine {
                 ) {
                     let backend = build_compiled_backend(
                         cl_engine,
+                        cl_registry,
                         cached_cl,
                         &internal_exports,
                         initial_data,
@@ -1039,6 +1202,7 @@ impl WasmEngine for WasmtimeEngine {
                         fallback_reason: None,
                         may_shrink_memory: module.may_shrink_memory,
                         has_start: module.has_start,
+                        env_import_in_table: module.env_import_in_table,
                         softfloat_placement: module.softfloat_placement,
                         call_depth_policy: module.call_depth_policy,
                         internal_exports,
@@ -1057,6 +1221,7 @@ impl WasmEngine for WasmtimeEngine {
                     })?;
                 let winch_backend = build_compiled_backend(
                     &self.winch_engine,
+                    &self.winch_pool_registry,
                     Arc::new(winch_compiled),
                     &internal_exports,
                     Arc::clone(&initial_data),
@@ -1090,6 +1255,7 @@ impl WasmEngine for WasmtimeEngine {
                     fallback_reason: None,
                     may_shrink_memory: module.may_shrink_memory,
                     has_start: module.has_start,
+                    env_import_in_table: module.env_import_in_table,
                     softfloat_placement: module.softfloat_placement,
                     call_depth_policy: module.call_depth_policy,
                     internal_exports,
@@ -1135,47 +1301,51 @@ impl WasmEngine for WasmtimeEngine {
                 }
 
                 let can_reuse = self.config.winch.reuse_instances && !module.has_start;
-                let mut inst = if can_reuse {
-                    let cached = active
+                let count_host_q7 =
+                    module.call_depth_policy.count_env_host_calls && module.env_import_in_table;
+                let cached = if can_reuse {
+                    active
                         .instance_pool
                         .lock()
                         .ok()
-                        .and_then(|mut pool| pool.pop().map(|p| p.0));
-                    match cached {
-                        Some(inst) => inst,
-                        None => match instantiate_fresh(
-                            &active.engine,
-                            &self.epoch_driver,
-                            &active.compiled_module,
-                            &active.linker,
-                            &module.internal_exports,
-                            active.declared_initial_pages,
-                            active.declared_max_pages,
-                            module.call_depth_policy.count_env_host_calls,
-                            false,
-                            invocation,
-                            host,
-                        )? {
-                            InstantiateOutcome::Ready(fresh) => fresh,
-                            InstantiateOutcome::Trapped(outcome) => return Ok(outcome),
-                        },
-                    }
+                        .and_then(|mut pool| pool.pop().map(|p| p.inst))
                 } else {
-                    match instantiate_fresh(
-                        &active.engine,
-                        &self.epoch_driver,
-                        &active.compiled_module,
-                        &active.linker,
-                        &module.internal_exports,
-                        active.declared_initial_pages,
-                        active.declared_max_pages,
-                        module.call_depth_policy.count_env_host_calls,
-                        module.has_start,
-                        invocation,
-                        host,
-                    )? {
-                        InstantiateOutcome::Ready(fresh) => fresh,
-                        InstantiateOutcome::Trapped(outcome) => return Ok(outcome),
+                    None
+                };
+                let mut inst = match cached {
+                    Some(inst) => inst,
+                    None => {
+                        let has_start = !can_reuse && module.has_start;
+                        let mut attempt = 0u32;
+                        loop {
+                            match instantiate_fresh(
+                                &active.engine,
+                                &self.epoch_driver,
+                                &active.instance_pre,
+                                &active.exports,
+                                &module.internal_exports,
+                                active.declared_initial_pages,
+                                active.declared_max_pages,
+                                count_host_q7,
+                                has_start,
+                                invocation,
+                                host,
+                            )? {
+                                InstantiateOutcome::Ready(fresh) => break fresh,
+                                InstantiateOutcome::Trapped(outcome) => return Ok(outcome),
+                                InstantiateOutcome::PoolExhausted(reason) => {
+                                    // Evict idle cached instances from other modules sharing this
+                                    // engine's pooling allocator and retry before reporting error.
+                                    if attempt < DEFAULT_POOL_SLOTS
+                                        && active.pool_registry.evict_up_to(4) > 0
+                                    {
+                                        attempt += 1;
+                                        continue;
+                                    }
+                                    return Err(EngineError::InstantiationFailed { reason });
+                                }
+                            }
+                        }
                     }
                 };
 
@@ -1193,11 +1363,18 @@ impl WasmEngine for WasmtimeEngine {
                 if can_reuse
                     && !obsolete_winch
                     && result.is_ok()
-                    && inst.is_reusable(active.declared_initial_pages)
-                    && let Ok(mut pool) = active.instance_pool.lock()
-                    && pool.len() < MAX_CACHED_INSTANCES_PER_MODULE
+                    && inst.is_reusable(active.declared_initial_pages, module.may_shrink_memory)
                 {
-                    pool.push(PooledInstance(inst));
+                    active.pool_registry.evict_to_budget(&active.instance_pool);
+                    if let Ok(mut pool) = active.instance_pool.lock()
+                        && pool.len() < MAX_CACHED_INSTANCES_PER_MODULE
+                    {
+                        let lease = active.pool_registry.acquire_lease();
+                        pool.push(PooledInstance {
+                            inst,
+                            _lease: lease,
+                        });
+                    }
                 }
 
                 result
@@ -2404,5 +2581,546 @@ mod tests {
             prepared_count >= 20,
             "expected >=20 real snapshot contracts"
         );
+    }
+
+    #[test]
+    fn pooling_runtime_engine_matches_oop_compiler_config_fingerprint() {
+        let cfg = WasmConfig::default();
+        let settings = WasmtimeEngineConfig::cranelift_for(&cfg).shared_settings();
+        let pooling = PoolingRuntimeSettings::for_wasm_config(&cfg);
+
+        let compiler_engine =
+            crate::config_builder::build_cranelift_engine(settings).expect("compiler engine");
+        let runtime_engine =
+            build_cranelift_runtime_engine(settings, pooling).expect("runtime pooled engine");
+
+        assert_eq!(
+            compute_config_fingerprint(settings, &compiler_engine),
+            compute_config_fingerprint(settings, &runtime_engine),
+            "PoolingAllocationConfig must not alter precompile_compatibility_hash"
+        );
+    }
+
+    #[test]
+    fn pooling_engine_evicts_idle_instances_across_more_contracts_than_pool_slots() {
+        let cfg = WasmConfig::default();
+        let winch = WasmtimeEngine::winch(&cfg).expect("winch");
+        let total_contracts = (DEFAULT_POOL_SLOTS as usize) + 16;
+
+        let mut prepared = Vec::with_capacity(total_contracts);
+        for i in 0..total_contracts {
+            let mut m = EncModule::new();
+            let mut types = TypeSection::new();
+            types.ty().function([EncValType::I32, EncValType::I32], []); // 0: set_action_return_value
+            types
+                .ty()
+                .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 1: apply
+            m.section(&types);
+            let mut imports = ImportSection::new();
+            imports.import("env", "set_action_return_value", EntityType::Function(0));
+            m.section(&imports);
+            let mut funcs = FunctionSection::new();
+            funcs.function(1);
+            m.section(&funcs);
+            let mut mems = MemorySection::new();
+            mems.memory(MemoryType {
+                minimum: 1,
+                maximum: Some(2),
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            });
+            m.section(&mems);
+            let mut exports = ExportSection::new();
+            exports.export("apply", ExportKind::Func, 1);
+            exports.export("memory", ExportKind::Memory, 0);
+            m.section(&exports);
+            let mut code = CodeSection::new();
+            let mut body = Function::new([]);
+            body.instruction(&Instruction::I32Const(0));
+            body.instruction(&Instruction::I32Const(i as i32));
+            body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+            body.instruction(&Instruction::I32Const(0));
+            body.instruction(&Instruction::I32Const(4));
+            body.instruction(&Instruction::Call(0));
+            body.instruction(&Instruction::End);
+            code.function(&body);
+            m.section(&code);
+
+            let rw = rewrite(&m.finish(), SoftFloatPlacement::InModulePureWasm, &cfg);
+            prepared.push(winch.prepare(&rw).expect("prepare contract"));
+        }
+
+        // Execute every distinct contract twice (exceeding DEFAULT_POOL_SLOTS), proving idle
+        // eviction prevents PoolConcurrencyLimitError and preserves exact per-contract results.
+        for _round in 0..2 {
+            for (i, prep) in prepared.iter().enumerate() {
+                let inv = test_invocation("alice", "ping", &cfg);
+                let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+                assert_eq!(
+                    winch.execute(prep, &inv, &mut rt).expect("execute"),
+                    ExecutionOutcome::Completed
+                );
+                assert_eq!(
+                    rt.backend().return_value.as_slice(),
+                    &(i as u32).to_le_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inline_memory_builtins_match_spring_guard_page_semantics_and_lockstep() {
+        // Dispatches by action name:
+        //  "ok"        -> memset + memcpy + overlapping memmove + memcmp (<0, ==0, >0) + memcmp(65536, 65536, 0)
+        //  "cpyend"    -> memcpy(65536, 0, 0) traps OOB(65536, 1)
+        //  "movend"    -> memmove(65536, 0, 0) traps OOB(65536, 1)
+        //  "setend"    -> memset(65536, 0, 0) traps OOB(65536, 1)
+        //  "alias"     -> memcpy(0, 3, 4) traps HostAbort aliasing
+        let mut m = EncModule::new();
+        let mut types = TypeSection::new();
+        // 0: (i32, i32, i32) -> i32  [memcpy, memmove, memset, memcmp]
+        types.ty().function(
+            [EncValType::I32, EncValType::I32, EncValType::I32],
+            [EncValType::I32],
+        );
+        // 1: (i32, i32) -> ()        [set_action_return_value]
+        types.ty().function([EncValType::I32, EncValType::I32], []);
+        // 2: apply
+        types
+            .ty()
+            .function([EncValType::I64, EncValType::I64, EncValType::I64], []);
+        m.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import("env", "memcpy", EntityType::Function(0)); // fn 0
+        imports.import("env", "memmove", EntityType::Function(0)); // fn 1
+        imports.import("env", "memset", EntityType::Function(0)); // fn 2
+        imports.import("env", "memcmp", EntityType::Function(0)); // fn 3
+        imports.import("env", "set_action_return_value", EntityType::Function(1)); // fn 4
+        m.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(2); // fn 5 = apply
+        m.section(&funcs);
+
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(1),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        m.section(&mems);
+
+        let mut exports = ExportSection::new();
+        exports.export("apply", ExportKind::Func, 5);
+        exports.export("memory", ExportKind::Memory, 0);
+        m.section(&exports);
+
+        let act_ok = Name::from_str("ok").unwrap().as_u64() as i64;
+        let act_cpyend = Name::from_str("cpyend").unwrap().as_u64() as i64;
+        let act_movend = Name::from_str("movend").unwrap().as_u64() as i64;
+        let act_setend = Name::from_str("setend").unwrap().as_u64() as i64;
+        let act_alias = Name::from_str("alias").unwrap().as_u64() as i64;
+
+        let mut code = CodeSection::new();
+        let mut body = Function::new([]);
+
+        // if action == "ok"
+        body.instruction(&Instruction::LocalGet(2));
+        body.instruction(&Instruction::I64Const(act_ok));
+        body.instruction(&Instruction::I64Eq);
+        body.instruction(&Instruction::If(BlockType::Empty));
+        // memset(16, 0x41, 8) -> returns 16
+        body.instruction(&Instruction::I32Const(16));
+        body.instruction(&Instruction::I32Const(0x41));
+        body.instruction(&Instruction::I32Const(8));
+        body.instruction(&Instruction::Call(2));
+        body.instruction(&Instruction::Drop);
+        // mem[20] = 0x42
+        body.instruction(&Instruction::I32Const(20));
+        body.instruction(&Instruction::I32Const(0x42));
+        body.instruction(&Instruction::I32Store8(mem_arg(0, 0)));
+        // memcpy(32, 16, 8)
+        body.instruction(&Instruction::I32Const(32));
+        body.instruction(&Instruction::I32Const(16));
+        body.instruction(&Instruction::I32Const(8));
+        body.instruction(&Instruction::Call(0));
+        body.instruction(&Instruction::Drop);
+        // overlapping memmove(34, 32, 6)
+        body.instruction(&Instruction::I32Const(34));
+        body.instruction(&Instruction::I32Const(32));
+        body.instruction(&Instruction::I32Const(6));
+        body.instruction(&Instruction::Call(1));
+        body.instruction(&Instruction::Drop);
+        // Store memcmp results at [64..80]:
+        // [64] = memcmp(16, 32, 8) (== 0? no: 32..40 has moved bytes)
+        body.instruction(&Instruction::I32Const(64));
+        body.instruction(&Instruction::I32Const(16));
+        body.instruction(&Instruction::I32Const(32));
+        body.instruction(&Instruction::I32Const(8));
+        body.instruction(&Instruction::Call(3));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        // [68] = memcmp(32, 16, 8)
+        body.instruction(&Instruction::I32Const(68));
+        body.instruction(&Instruction::I32Const(32));
+        body.instruction(&Instruction::I32Const(16));
+        body.instruction(&Instruction::I32Const(8));
+        body.instruction(&Instruction::Call(3));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        // [72] = memcmp(16, 16, 8) -> 0
+        body.instruction(&Instruction::I32Const(72));
+        body.instruction(&Instruction::I32Const(16));
+        body.instruction(&Instruction::I32Const(16));
+        body.instruction(&Instruction::I32Const(8));
+        body.instruction(&Instruction::Call(3));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        // [76] = memcmp(65536, 65536, 0) -> 0 (MUST succeed without extra 1-byte check!)
+        body.instruction(&Instruction::I32Const(76));
+        body.instruction(&Instruction::I32Const(65_536));
+        body.instruction(&Instruction::I32Const(65_536));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::Call(3));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        // Return [32..40] + [64..80] via memcpy into [100..124]
+        body.instruction(&Instruction::I32Const(100));
+        body.instruction(&Instruction::I32Const(32));
+        body.instruction(&Instruction::I32Const(8));
+        body.instruction(&Instruction::Call(0));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::I32Const(108));
+        body.instruction(&Instruction::I32Const(64));
+        body.instruction(&Instruction::I32Const(16));
+        body.instruction(&Instruction::Call(0));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::I32Const(100));
+        body.instruction(&Instruction::I32Const(24));
+        body.instruction(&Instruction::Call(4));
+        body.instruction(&Instruction::End);
+
+        // if action == "cpyend": memcpy(65536, 0, 0) -> OOB(65536, 1)
+        body.instruction(&Instruction::LocalGet(2));
+        body.instruction(&Instruction::I64Const(act_cpyend));
+        body.instruction(&Instruction::I64Eq);
+        body.instruction(&Instruction::If(BlockType::Empty));
+        body.instruction(&Instruction::I32Const(65_536));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::Call(0));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::End);
+
+        // if action == "movend": memmove(65536, 0, 0) -> OOB(65536, 1)
+        body.instruction(&Instruction::LocalGet(2));
+        body.instruction(&Instruction::I64Const(act_movend));
+        body.instruction(&Instruction::I64Eq);
+        body.instruction(&Instruction::If(BlockType::Empty));
+        body.instruction(&Instruction::I32Const(65_536));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::Call(1));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::End);
+
+        // if action == "setend": memset(65536, 0, 0) -> OOB(65536, 1)
+        body.instruction(&Instruction::LocalGet(2));
+        body.instruction(&Instruction::I64Const(act_setend));
+        body.instruction(&Instruction::I64Eq);
+        body.instruction(&Instruction::If(BlockType::Empty));
+        body.instruction(&Instruction::I32Const(65_536));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::Call(2));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::End);
+
+        // if action == "alias": memcpy(0, 3, 4) -> aliasing trap
+        body.instruction(&Instruction::LocalGet(2));
+        body.instruction(&Instruction::I64Const(act_alias));
+        body.instruction(&Instruction::I64Eq);
+        body.instruction(&Instruction::If(BlockType::Empty));
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Const(3));
+        body.instruction(&Instruction::I32Const(4));
+        body.instruction(&Instruction::Call(0));
+        body.instruction(&Instruction::Drop);
+        body.instruction(&Instruction::End);
+
+        body.instruction(&Instruction::End);
+        code.function(&body);
+        m.section(&code);
+
+        let cfg = WasmConfig::default();
+        let rw = rewrite(&m.finish(), SoftFloatPlacement::InModulePureWasm, &cfg);
+        let winch = WasmtimeEngine::winch(&cfg).expect("winch");
+        let prep_winch = winch.prepare(&rw).expect("prep winch");
+        let lockstep = LockstepEngine::new_wasmi_winch(&cfg).expect("lockstep");
+        let prep_lockstep = lockstep.prepare(&rw).expect("prep lockstep");
+
+        for action in ["ok", "cpyend", "movend", "setend", "alias"] {
+            let inv = test_invocation("alice", action, &cfg);
+            let mut rt_inline = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+            let mut rt_lockstep = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+
+            let out_inline = winch
+                .execute(&prep_winch, &inv, &mut rt_inline)
+                .expect("inline winch execute");
+            let out_lockstep = lockstep
+                .execute(&prep_lockstep, &inv, &mut rt_lockstep)
+                .expect("lockstep execute");
+
+            assert_eq!(
+                out_inline, out_lockstep,
+                "inline memory builtin diverged from wasmi/lockstep on `{action}`"
+            );
+            assert_eq!(
+                rt_inline.backend().return_value,
+                rt_lockstep.backend().return_value,
+                "inline memory builtin return bytes diverged on `{action}`"
+            );
+        }
+
+        // Also verify module with NO memory section traps OOB(0, 0) identically for memcpy(0, 0, 0).
+        let mut nm = EncModule::new();
+        let mut ntypes = TypeSection::new();
+        ntypes.ty().function(
+            [EncValType::I32, EncValType::I32, EncValType::I32],
+            [EncValType::I32],
+        );
+        ntypes
+            .ty()
+            .function([EncValType::I64, EncValType::I64, EncValType::I64], []);
+        nm.section(&ntypes);
+        let mut nimps = ImportSection::new();
+        nimps.import("env", "memcpy", EntityType::Function(0));
+        nm.section(&nimps);
+        let mut nfuncs = FunctionSection::new();
+        nfuncs.function(1);
+        nm.section(&nfuncs);
+        let mut nexps = ExportSection::new();
+        nexps.export("apply", ExportKind::Func, 1);
+        nm.section(&nexps);
+        let mut ncode = CodeSection::new();
+        let mut nbody = Function::new([]);
+        nbody.instruction(&Instruction::I32Const(0));
+        nbody.instruction(&Instruction::I32Const(0));
+        nbody.instruction(&Instruction::I32Const(0));
+        nbody.instruction(&Instruction::Call(0));
+        nbody.instruction(&Instruction::Drop);
+        nbody.instruction(&Instruction::End);
+        ncode.function(&nbody);
+        nm.section(&ncode);
+
+        let nrw = rewrite(&nm.finish(), SoftFloatPlacement::InModulePureWasm, &cfg);
+        let nprep_winch = winch.prepare(&nrw).expect("prep no-mem winch");
+        let nprep_lockstep = lockstep.prepare(&nrw).expect("prep no-mem lockstep");
+        let inv = test_invocation("alice", "nomem", &cfg);
+        let mut rt_a = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+        let mut rt_b = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+        let out_a = winch.execute(&nprep_winch, &inv, &mut rt_a).unwrap();
+        let out_b = lockstep.execute(&nprep_lockstep, &inv, &mut rt_b).unwrap();
+        assert_eq!(
+            out_a,
+            ExecutionOutcome::Trapped(TrapKind::MemoryOutOfBounds { offset: 0, len: 0 })
+        );
+        assert_eq!(out_a, out_b);
+    }
+
+    #[test]
+    fn func_wrap_typed_trampolines_handle_i128_shift_and_float_builtins_in_lockstep() {
+        // Exercises the exact `swap.wasm` host signatures newly promoted from `func_new` to
+        // typed `func_wrap`: `__ashlti3(i32, i64, i64, i32) -> ()`, `__floatuntidf(i64, i64) -> f64`,
+        // `__fixunsdfti(i32, f64) -> ()`.
+        let mut m = EncModule::new();
+        let mut types = TypeSection::new();
+        // 0: __ashlti3(ret: i32, lo: i64, hi: i64, shift: i32) -> ()
+        types.ty().function(
+            [
+                EncValType::I32,
+                EncValType::I64,
+                EncValType::I64,
+                EncValType::I32,
+            ],
+            [],
+        );
+        // 1: __floatuntidf(lo: i64, hi: i64) -> f64
+        types
+            .ty()
+            .function([EncValType::I64, EncValType::I64], [EncValType::F64]);
+        // 2: __fixunsdfti(ret: i32, val: f64) -> ()
+        types.ty().function([EncValType::I32, EncValType::F64], []);
+        // 3: set_action_return_value(ptr: i32, len: i32) -> ()
+        types.ty().function([EncValType::I32, EncValType::I32], []);
+        // 4: apply
+        types
+            .ty()
+            .function([EncValType::I64, EncValType::I64, EncValType::I64], []);
+        m.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import("env", "__ashlti3", EntityType::Function(0)); // fn 0
+        imports.import("env", "__floatuntidf", EntityType::Function(1)); // fn 1
+        imports.import("env", "__fixunsdfti", EntityType::Function(2)); // fn 2
+        imports.import("env", "set_action_return_value", EntityType::Function(3)); // fn 3
+        m.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(4); // fn 4 = apply
+        m.section(&funcs);
+
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(1),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        m.section(&mems);
+
+        let mut exports = ExportSection::new();
+        exports.export("apply", ExportKind::Func, 4);
+        exports.export("memory", ExportKind::Memory, 0);
+        m.section(&exports);
+
+        let mut code = CodeSection::new();
+        let mut body = Function::new([]);
+        // [16..32] = __ashlti3(16, 0x1234_5678, 0, 5)
+        body.instruction(&Instruction::I32Const(16));
+        body.instruction(&Instruction::I64Const(0x1234_5678));
+        body.instruction(&Instruction::I64Const(0));
+        body.instruction(&Instruction::I32Const(5));
+        body.instruction(&Instruction::Call(0));
+        // [32..40] = __floatuntidf(mem[16..24], mem[24..32])
+        body.instruction(&Instruction::I32Const(32));
+        body.instruction(&Instruction::I32Const(16));
+        body.instruction(&Instruction::I64Load(mem_arg(0, 3)));
+        body.instruction(&Instruction::I32Const(24));
+        body.instruction(&Instruction::I64Load(mem_arg(0, 3)));
+        body.instruction(&Instruction::Call(1));
+        body.instruction(&Instruction::F64Store(mem_arg(0, 3)));
+        // [48..64] = __fixunsdfti(48, mem[32..40])
+        body.instruction(&Instruction::I32Const(48));
+        body.instruction(&Instruction::I32Const(32));
+        body.instruction(&Instruction::F64Load(mem_arg(0, 3)));
+        body.instruction(&Instruction::Call(2));
+        // return [16..64] (48 bytes)
+        body.instruction(&Instruction::I32Const(16));
+        body.instruction(&Instruction::I32Const(48));
+        body.instruction(&Instruction::Call(3));
+        body.instruction(&Instruction::End);
+        code.function(&body);
+        m.section(&code);
+
+        let cfg = WasmConfig::default();
+        let rw = rewrite(&m.finish(), SoftFloatPlacement::InModulePureWasm, &cfg);
+        let lockstep = LockstepEngine::new_wasmi_winch(&cfg).expect("lockstep");
+        let prep = lockstep.prepare(&rw).expect("prepare");
+        let inv = test_invocation("alice", "swapbi", &cfg);
+        let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+        assert_eq!(
+            lockstep.execute(&prep, &inv, &mut rt).expect("execute"),
+            ExecutionOutcome::Completed
+        );
+        assert_eq!(rt.backend().return_value.len(), 48);
+        let shifted = u128::from_le_bytes(rt.backend().return_value[0..16].try_into().unwrap());
+        let roundtripped =
+            u128::from_le_bytes(rt.backend().return_value[32..48].try_into().unwrap());
+        assert_eq!(shifted, 0x1234_5678u128 << 5);
+        assert_eq!(roundtripped, shifted);
+    }
+
+    #[test]
+    fn pooling_honors_dynamic_max_pages_governance_bump_above_2048_and_enforces_exact_cap() {
+        // Build engine with default WasmConfig (max_pages = 528), then invoke with governance-
+        // elevated `max_pages = 4096`: growing from 1 -> 2500 (> 2048) and 2500 -> 4096 MUST
+        // succeed, while growing 1 more page to 4097 (max_pages + 1) MUST return -1.
+        let mut m = EncModule::new();
+        let mut types = TypeSection::new();
+        types.ty().function([EncValType::I32, EncValType::I32], []); // 0: set_action_return_value
+        types
+            .ty()
+            .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 1: apply
+        m.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import("env", "set_action_return_value", EntityType::Function(0));
+        m.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(1);
+        m.section(&funcs);
+
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        m.section(&mems);
+
+        let mut exports = ExportSection::new();
+        exports.export("apply", ExportKind::Func, 1);
+        exports.export("memory", ExportKind::Memory, 0);
+        m.section(&exports);
+
+        let mut code = CodeSection::new();
+        let mut body = Function::new([]);
+        // [0..4] = memory.grow(2499) -> 1 (pages become 2500 > 2048)
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Const(2_499));
+        body.instruction(&Instruction::MemoryGrow(0));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        // [4..8] = memory.grow(1596) -> 2500 (pages become 4096 == max_pages)
+        body.instruction(&Instruction::I32Const(4));
+        body.instruction(&Instruction::I32Const(1_596));
+        body.instruction(&Instruction::MemoryGrow(0));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        // [8..12] = memory.grow(1) -> -1 (4097 > max_pages)
+        body.instruction(&Instruction::I32Const(8));
+        body.instruction(&Instruction::I32Const(1));
+        body.instruction(&Instruction::MemoryGrow(0));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        // [12..16] = memory.size() -> 4096
+        body.instruction(&Instruction::I32Const(12));
+        body.instruction(&Instruction::MemorySize(0));
+        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+        // return 16 bytes
+        body.instruction(&Instruction::I32Const(0));
+        body.instruction(&Instruction::I32Const(16));
+        body.instruction(&Instruction::Call(0));
+        body.instruction(&Instruction::End);
+        code.function(&body);
+        m.section(&code);
+
+        let default_cfg = WasmConfig::default();
+        assert_eq!(default_cfg.max_pages, 528);
+        let rw = rewrite(
+            &m.finish(),
+            SoftFloatPlacement::InModulePureWasm,
+            &default_cfg,
+        );
+
+        // Verify both direct Winch (native pooled) and Lockstep (`wasmi == Winch`) agree 100%!
+        let lockstep = LockstepEngine::new_wasmi_winch(&default_cfg).expect("lockstep");
+        let prep = lockstep.prepare(&rw).expect("prepare");
+        let mut inv = test_invocation("alice", "grow4k", &default_cfg);
+        inv.max_pages = 4_096;
+
+        let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+        assert_eq!(
+            lockstep.execute(&prep, &inv, &mut rt).expect("execute"),
+            ExecutionOutcome::Completed
+        );
+        let ret = &rt.backend().return_value;
+        assert_eq!(ret.len(), 16);
+        assert_eq!(i32::from_le_bytes(ret[0..4].try_into().unwrap()), 1);
+        assert_eq!(i32::from_le_bytes(ret[4..8].try_into().unwrap()), 2_500);
+        assert_eq!(i32::from_le_bytes(ret[8..12].try_into().unwrap()), -1);
+        assert_eq!(i32::from_le_bytes(ret[12..16].try_into().unwrap()), 4_096);
     }
 }

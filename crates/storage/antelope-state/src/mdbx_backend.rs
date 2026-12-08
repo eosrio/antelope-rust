@@ -17,12 +17,13 @@
 use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use libmdbx::{DatabaseOptions, Mode, ReadWriteOptions, SyncMode, WriteFlags};
 
 use crate::backend::{
-    DurabilityMode, FinalizedBackend, MvccScanPage, SCAN_PAGE_INITIAL_CAP_MAX, SlotVisitor,
-    StorageWriteOp, decode_watermark,
+    DurabilityMode, FinalizedBackend, MvccScanPage, SCAN_PAGE_INITIAL_CAP_MAX, SlotScanVisitor,
+    SlotVisitor, StorageWriteOp, decode_watermark,
 };
 use crate::state::META_CHECKPOINT_KEY;
 use crate::store::{KeyValuePair, StateError};
@@ -34,7 +35,7 @@ const RO_POOL_SHARDS: usize = 32;
 /// Default minimum initial MDBX map size (`1 MiB` — light for tests, auto-grows cleanly).
 const DEFAULT_MIN_SIZE_BYTES: usize = 1024 * 1024;
 
-/// Default growth increment (`16 MiB`, matching Spike 4).
+/// Default growth increment (`16 MiB` balanced incremental growth step).
 const DEFAULT_GROWTH_STEP_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default maximum MDBX memory-map ceiling (`64 GiB` on 64-bit platforms, `1 GiB` on 32-bit).
@@ -126,14 +127,27 @@ fn dir_disk_bytes(dir: &Path) -> u64 {
 ///   error, or panic unwind), releasing MVCC read-snapshot pins so writers reclaim freed pages.
 #[allow(unsafe_code)]
 mod ffi_bridge {
+    use std::cell::RefCell;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    static NEXT_ENV_ID: AtomicU64 = AtomicU64::new(1);
+
     use libmdbx::{
-        Database as MdbxDatabase, DatabaseOptions, Error as MdbxError, NoWriteMap, RO, Table,
-        TableFlags, Transaction as MdbxTransaction,
+        Database as MdbxDatabase, DatabaseOptions, Error as MdbxError, RO, Table, TableFlags,
+        Transaction as MdbxTransaction,
     };
+
+    /// On Windows, `libmdbx` compiles with `MDBX_AVOID_MSYNC=1` and `MDBX_MMAP_NEEDS_JOLT=1`,
+    /// causing `WriteMap` + `UtterlyNoSync` commits to still call `FlushViewOfFile` across the
+    /// entire mapped file on every commit (~250+ ms stalls). `NoWriteMap` + `UtterlyNoSync` skips
+    /// both `FlushViewOfFile` and `FlushFileBuffers` cleanly while Linux/Unix gets true zero-copy
+    /// `WriteMap` + `UtterlyNoSync` without `msync`.
+    #[cfg(target_os = "windows")]
+    pub(super) type MdbxWriteKind = libmdbx::NoWriteMap;
+    #[cfg(not(target_os = "windows"))]
+    pub(super) type MdbxWriteKind = libmdbx::WriteMap;
 
     use super::{MdbxRoPoolStats, RO_POOL_SHARDS, map_mdbx_err};
     use crate::store::StateError;
@@ -156,14 +170,69 @@ mod ffi_bridge {
     pub(super) struct MdbxEnvOwner {
         /// Sharded parked (`mdbx_txn_reset`) `RO` transactions — declared BEFORE `db` AND
         /// explicitly drained in `Drop::drop` so every `MDBX_txn` aborts before `MDBX_env` closes.
-        ro_pool: [Mutex<Option<MdbxTransaction<'static, RO, NoWriteMap>>>; RO_POOL_SHARDS],
+        ro_pool: [Mutex<Option<MdbxTransaction<'static, RO, MdbxWriteKind>>>; RO_POOL_SHARDS],
         /// Permanently opened `MDBX_dbi` table handles across all 34 [`StorageSlot`]s.
         tables: [Table<'static>; NUM_STORAGE_SLOTS],
         /// Sole-owner heap-pinned `libmdbx` environment (never cloned; dropped LAST).
-        db: Arc<MdbxDatabase<NoWriteMap>>,
+        db: Arc<MdbxDatabase<MdbxWriteKind>>,
+        /// Monotonic unique ID distinguishing multiple `MdbxBackend` instances on one thread.
+        env_id: u64,
         txns_created: AtomicU64,
         txns_renewed: AtomicU64,
         txns_reset: AtomicU64,
+    }
+
+    struct PinnedRoEntry {
+        env_id: u64,
+        env: Arc<MdbxEnvOwner>,
+        shard: usize,
+        txn: Option<MdbxTransaction<'static, RO, MdbxWriteKind>>,
+    }
+
+    impl Drop for PinnedRoEntry {
+        fn drop(&mut self) {
+            let Some(mut txn) = self.txn.take() else {
+                return;
+            };
+            if reset_ro_txn(&mut txn).is_ok() {
+                self.env.txns_reset.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut slot) = self.env.ro_pool[self.shard].lock()
+                    && slot.is_none()
+                {
+                    *slot = Some(txn);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static PINNED_RO: RefCell<Option<PinnedRoEntry>> = const { RefCell::new(None) };
+    }
+
+    /// RAII guard pinning one active `RO` transaction for an entire `BlockSession` on the
+    /// current thread; unconditionally resets and returns the `RO` txn to `ro_pool` on drop.
+    pub(super) struct PinnedRoScopeGuard {
+        env_id: u64,
+        prev: Option<PinnedRoEntry>,
+    }
+
+    impl Drop for PinnedRoScopeGuard {
+        fn drop(&mut self) {
+            let popped = PINNED_RO.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if borrow.as_ref().is_some_and(|e| e.env_id == self.env_id) {
+                    let old = borrow.take();
+                    if let Some(prev) = self.prev.take() {
+                        *borrow = Some(prev);
+                    }
+                    old
+                } else {
+                    None
+                }
+            });
+            drop(popped);
+            drop(self.prev.take());
+        }
     }
 
     impl Drop for MdbxEnvOwner {
@@ -183,12 +252,12 @@ mod ffi_bridge {
     pub(super) struct RoTxnGuard<'a> {
         owner: &'a MdbxEnvOwner,
         shard: usize,
-        txn: Option<MdbxTransaction<'static, RO, NoWriteMap>>,
+        txn: Option<MdbxTransaction<'static, RO, MdbxWriteKind>>,
     }
 
     impl RoTxnGuard<'_> {
         #[inline]
-        pub(super) fn txn(&self) -> &MdbxTransaction<'static, RO, NoWriteMap> {
+        pub(super) fn txn(&self) -> &MdbxTransaction<'static, RO, MdbxWriteKind> {
             self.txn.as_ref().expect("RoTxnGuard holds active RO txn")
         }
     }
@@ -210,7 +279,7 @@ mod ffi_bridge {
         }
     }
 
-    fn reset_ro_txn(txn: &mut MdbxTransaction<'static, RO, NoWriteMap>) -> libmdbx::Result<()> {
+    fn reset_ro_txn(txn: &mut MdbxTransaction<'static, RO, MdbxWriteKind>) -> libmdbx::Result<()> {
         // SAFETY: `&mut Transaction` guarantees exclusive access with zero active cursors or
         // borrowed slices. `txn.txn().0` is a valid, uncommitted `RO` `MDBX_txn*` created with
         // `MDBX_NOSTICKYTHREADS`. `mdbx_txn_reset` is safe on active or already-reset RO txns,
@@ -223,7 +292,7 @@ mod ffi_bridge {
         }
     }
 
-    fn renew_ro_txn(txn: &mut MdbxTransaction<'static, RO, NoWriteMap>) -> libmdbx::Result<()> {
+    fn renew_ro_txn(txn: &mut MdbxTransaction<'static, RO, MdbxWriteKind>) -> libmdbx::Result<()> {
         // SAFETY: `&mut Transaction` guarantees exclusive access to a valid, reset `RO`
         // `MDBX_txn*` created on a live `Database` with `MDBX_NOSTICKYTHREADS`. If
         // `mdbx_txn_renew` returns an error (e.g. `MDBX_MAP_RESIZED`), the caller immediately
@@ -239,7 +308,7 @@ mod ffi_bridge {
     impl MdbxEnvOwner {
         pub(super) fn open(dir_path: &Path, db_opts: DatabaseOptions) -> Result<Self, StateError> {
             let db = Arc::new(
-                MdbxDatabase::<NoWriteMap>::open_with_options(dir_path, db_opts)
+                MdbxDatabase::<MdbxWriteKind>::open_with_options(dir_path, db_opts)
                     .map_err(|e| map_mdbx_err("open", e))?,
             );
 
@@ -283,14 +352,68 @@ mod ffi_bridge {
                 ro_pool: std::array::from_fn(|_| Mutex::new(None)),
                 tables,
                 db,
+                env_id: NEXT_ENV_ID.fetch_add(1, Ordering::Relaxed),
                 txns_created: AtomicU64::new(0),
                 txns_renewed: AtomicU64::new(0),
                 txns_reset: AtomicU64::new(0),
             })
         }
 
+        pub(super) fn pin_ro_scope(self: &Arc<Self>) -> Result<PinnedRoScopeGuard, StateError> {
+            let mut guard = self.acquire_ro_txn()?;
+            let shard = guard.shard;
+            let txn = guard.txn.take().expect("RoTxnGuard holds active RO txn");
+            drop(guard);
+            let entry = PinnedRoEntry {
+                env_id: self.env_id,
+                env: Arc::clone(self),
+                shard,
+                txn: Some(txn),
+            };
+            let prev = PINNED_RO.with(|cell| cell.borrow_mut().replace(entry));
+            Ok(PinnedRoScopeGuard {
+                env_id: self.env_id,
+                prev,
+            })
+        }
+
+        pub(super) fn unpin_current_thread(&self) {
+            let popped = PINNED_RO.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                if borrow.as_ref().is_some_and(|e| e.env_id == self.env_id) {
+                    borrow.take()
+                } else {
+                    None
+                }
+            });
+            drop(popped);
+        }
+
         #[inline]
-        pub(super) fn db(&self) -> &MdbxDatabase<NoWriteMap> {
+        pub(super) fn with_ro_txn<R>(
+            &self,
+            f: impl FnOnce(&MdbxTransaction<'static, RO, MdbxWriteKind>) -> Result<R, StateError>,
+        ) -> Result<R, StateError> {
+            let mut f_opt = Some(f);
+            let pinned_res = PINNED_RO.with(|cell| {
+                let borrow = cell.borrow();
+                if let Some(entry) = borrow.as_ref()
+                    && entry.env_id == self.env_id
+                    && let Some(txn) = entry.txn.as_ref()
+                {
+                    return Some((f_opt.take().expect("f available"))(txn));
+                }
+                None
+            });
+            if let Some(res) = pinned_res {
+                return res;
+            }
+            let ro = self.acquire_ro_txn()?;
+            (f_opt.expect("f available"))(ro.txn())
+        }
+
+        #[inline]
+        pub(super) fn db(&self) -> &MdbxDatabase<MdbxWriteKind> {
             &self.db
         }
 
@@ -332,7 +455,7 @@ mod ffi_bridge {
             // `Drop::drop` and struct field order guarantee every `Transaction<'static, RO, ...>`
             // is aborted strictly before `self.db` closes `MDBX_env`. `RoTxnGuard<'_>` bounds all
             // external borrows to `&self`.
-            let db_ref: &'static MdbxDatabase<NoWriteMap> = unsafe { &*Arc::as_ptr(&self.db) };
+            let db_ref: &'static MdbxDatabase<MdbxWriteKind> = unsafe { &*Arc::as_ptr(&self.db) };
             let txn = db_ref
                 .begin_ro_txn()
                 .map_err(|e| map_mdbx_err("begin_ro_txn", e))?;
@@ -348,10 +471,10 @@ mod ffi_bridge {
 
 use ffi_bridge::MdbxEnvOwner;
 
-/// Production `libmdbx 0.9` embedded mmap B+tree finalized backend with MVCC across all 34
-/// physical Antelope [`StorageSlot`]s.
+/// Production `libmdbx 0.9` embedded writable-mmap B+tree finalized backend with MVCC across all
+/// 34 physical Antelope [`StorageSlot`]s.
 pub struct MdbxBackend {
-    env: MdbxEnvOwner,
+    env: Arc<MdbxEnvOwner>,
     dir_path: PathBuf,
     durability: DurabilityMode,
 }
@@ -394,11 +517,15 @@ impl MdbxBackend {
             StateError::Backend(format!("create mdbx db dir '{}': {e}", dir_path.display()))
         })?;
 
-        // Spike 4 rule: ONLY `SyncMode::Durable` or `SyncMode::NoMetaSync` — NEVER `SafeNoSync`
-        // (which triggers bimodal 92-217 ms steady-reclaim stalls).
+        // `Durable` enforces per-commit `fdatasync`/`FlushViewOfFile` of both data and meta pages.
+        // `NoMetaSync` / `Deferred` pair `WriteMap` (`MDBX_WRITEMAP`) with `SyncMode::UtterlyNoSync`
+        // + `LIFORECLAIM` + `NOMEMINIT` + `NORDAHEAD` so LIB commits write directly into the OS
+        // page-cache mmap with zero `WriteFile` syscalls and zero steady-reclaim `FlushFileBuffers`
+        // stalls (matching Spring Chainbase's writable mmap model while retaining atomic CoW
+        // process-crash safety and explicit steady `sync()` barriers on shutdown/snapshots).
         let sync_mode = match durability {
             DurabilityMode::Durable => SyncMode::Durable,
-            DurabilityMode::NoMetaSync | DurabilityMode::Deferred => SyncMode::NoMetaSync,
+            DurabilityMode::NoMetaSync | DurabilityMode::Deferred => SyncMode::UtterlyNoSync,
         };
 
         let min_size = isize::try_from(options.min_size_bytes)
@@ -427,10 +554,13 @@ impl MdbxBackend {
                 growth_step: Some(growth_step),
                 shrink_threshold: None,
             }),
+            no_rdahead: true,
+            no_meminit: true,
+            liforeclaim: true,
             ..DatabaseOptions::default()
         };
 
-        let env = MdbxEnvOwner::open(&dir_path, db_opts)?;
+        let env = Arc::new(MdbxEnvOwner::open(&dir_path, db_opts)?);
 
         Ok(Self {
             env,
@@ -460,12 +590,303 @@ impl MdbxBackend {
 
 impl FinalizedBackend for MdbxBackend {
     fn get(&self, slot: StorageSlot, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
-        let ro = self.env.acquire_ro_txn()?;
-        let val: Option<Cow<'_, [u8]>> = ro
-            .txn()
-            .get(self.env.table_for(slot), key)
-            .map_err(|e| map_mdbx_err("get", e))?;
-        Ok(val.map(Cow::into_owned))
+        self.env.with_ro_txn(|txn| {
+            let val: Option<Cow<'_, [u8]>> = txn
+                .get(self.env.table_for(slot), key)
+                .map_err(|e| map_mdbx_err("get", e))?;
+            Ok(val.map(Cow::into_owned))
+        })
+    }
+
+    fn get_with_bytes(
+        &self,
+        slot: StorageSlot,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StateError> {
+        self.env.with_ro_txn(|txn| {
+            let val: Option<Cow<'_, [u8]>> = txn
+                .get(self.env.table_for(slot), key)
+                .map_err(|e| map_mdbx_err("get_with_bytes", e))?;
+            if let Some(bytes) = val {
+                f(bytes.as_ref());
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    fn begin_read_scope(&self) -> Result<Option<Box<dyn std::any::Any>>, StateError> {
+        Ok(Some(Box::new(self.env.pin_ro_scope()?)))
+    }
+
+    fn lower_bound_with_bytes(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StateError> {
+        self.env.with_ro_txn(|txn| {
+            let mut cursor = txn
+                .cursor(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("lower_bound_with_bytes cursor", e))?;
+            let entry: Option<MdbxPair<'_>> = if target.is_empty() {
+                cursor
+                    .first()
+                    .map_err(|e| map_mdbx_err("lower_bound_with_bytes first", e))?
+            } else {
+                cursor
+                    .set_range(target)
+                    .map_err(|e| map_mdbx_err("lower_bound_with_bytes set_range", e))?
+            };
+            if let Some((k, v)) = entry {
+                f(k.as_ref(), v.as_ref());
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    fn upper_bound_with_bytes(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StateError> {
+        self.env.with_ro_txn(|txn| {
+            let mut cursor = txn
+                .cursor(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("upper_bound_with_bytes cursor", e))?;
+            let first: Option<MdbxPair<'_>> = if target.is_empty() {
+                cursor
+                    .first()
+                    .map_err(|e| map_mdbx_err("upper_bound_with_bytes first", e))?
+            } else {
+                cursor
+                    .set_range(target)
+                    .map_err(|e| map_mdbx_err("upper_bound_with_bytes set_range", e))?
+            };
+            let entry = match first {
+                Some((k, v)) if k.as_ref() > target => Some((k, v)),
+                Some(_) => cursor
+                    .next()
+                    .map_err(|e| map_mdbx_err("upper_bound_with_bytes next", e))?,
+                None => None,
+            };
+            if let Some((k, v)) = entry {
+                f(k.as_ref(), v.as_ref());
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    fn prev_before_with_bytes(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StateError> {
+        if target.is_empty() {
+            return Ok(false);
+        }
+        self.env.with_ro_txn(|txn| {
+            let mut cursor = txn
+                .cursor(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("prev_before_with_bytes cursor", e))?;
+            let entry: Option<MdbxPair<'_>> = match cursor
+                .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(target)
+                .map_err(|e| map_mdbx_err("prev_before_with_bytes set_range", e))?
+            {
+                Some(_) => cursor
+                    .prev()
+                    .map_err(|e| map_mdbx_err("prev_before_with_bytes prev", e))?,
+                None => cursor
+                    .last()
+                    .map_err(|e| map_mdbx_err("prev_before_with_bytes last", e))?,
+            };
+            if let Some((k, v)) = entry {
+                f(k.as_ref(), v.as_ref());
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    fn prev_le_with_bytes(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StateError> {
+        self.env.with_ro_txn(|txn| {
+            let mut cursor = txn
+                .cursor(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("prev_le_with_bytes cursor", e))?;
+            let entry: Option<MdbxPair<'_>> = if target.is_empty() {
+                match cursor
+                    .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
+                    .map_err(|e| map_mdbx_err("prev_le_with_bytes first", e))?
+                {
+                    Some((k, v)) if k.is_empty() => Some((k, v)),
+                    _ => None,
+                }
+            } else {
+                cursor
+                    .set_upperbound(target)
+                    .map_err(|e| map_mdbx_err("prev_le_with_bytes set_upperbound", e))?
+            };
+            if let Some((k, v)) = entry {
+                f(k.as_ref(), v.as_ref());
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    fn lower_bound_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        self.env.with_ro_txn(|txn| {
+            let mut cursor = txn
+                .cursor(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("lower_bound_while cursor", e))?;
+            let mut entry: Option<MdbxPair<'_>> = if target.is_empty() {
+                cursor
+                    .first()
+                    .map_err(|e| map_mdbx_err("lower_bound_while first", e))?
+            } else {
+                cursor
+                    .set_range(target)
+                    .map_err(|e| map_mdbx_err("lower_bound_while set_range", e))?
+            };
+            while let Some((k, v)) = entry {
+                if f(k.as_ref(), v.as_ref()).is_break() {
+                    break;
+                }
+                entry = cursor
+                    .next()
+                    .map_err(|e| map_mdbx_err("lower_bound_while next", e))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn upper_bound_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        self.env.with_ro_txn(|txn| {
+            let mut cursor = txn
+                .cursor(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("upper_bound_while cursor", e))?;
+            let first: Option<MdbxPair<'_>> = if target.is_empty() {
+                cursor
+                    .first()
+                    .map_err(|e| map_mdbx_err("upper_bound_while first", e))?
+            } else {
+                cursor
+                    .set_range(target)
+                    .map_err(|e| map_mdbx_err("upper_bound_while set_range", e))?
+            };
+            let mut entry = match first {
+                Some((k, v)) if k.as_ref() > target => Some((k, v)),
+                Some(_) => cursor
+                    .next()
+                    .map_err(|e| map_mdbx_err("upper_bound_while next", e))?,
+                None => None,
+            };
+            while let Some((k, v)) = entry {
+                if f(k.as_ref(), v.as_ref()).is_break() {
+                    break;
+                }
+                entry = cursor
+                    .next()
+                    .map_err(|e| map_mdbx_err("upper_bound_while next", e))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn prev_before_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        if target.is_empty() {
+            return Ok(());
+        }
+        self.env.with_ro_txn(|txn| {
+            let mut cursor = txn
+                .cursor(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("prev_before_while cursor", e))?;
+            let mut entry: Option<MdbxPair<'_>> = match cursor
+                .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(target)
+                .map_err(|e| map_mdbx_err("prev_before_while set_range", e))?
+            {
+                Some(_) => cursor
+                    .prev()
+                    .map_err(|e| map_mdbx_err("prev_before_while prev", e))?,
+                None => cursor
+                    .last()
+                    .map_err(|e| map_mdbx_err("prev_before_while last", e))?,
+            };
+            while let Some((k, v)) = entry {
+                if f(k.as_ref(), v.as_ref()).is_break() {
+                    break;
+                }
+                entry = cursor
+                    .prev()
+                    .map_err(|e| map_mdbx_err("prev_before_while prev", e))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn prev_le_while(
+        &self,
+        slot: StorageSlot,
+        target: &[u8],
+        f: SlotScanVisitor<'_>,
+    ) -> Result<(), StateError> {
+        self.env.with_ro_txn(|txn| {
+            let mut cursor = txn
+                .cursor(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("prev_le_while cursor", e))?;
+            let mut entry: Option<MdbxPair<'_>> = if target.is_empty() {
+                match cursor
+                    .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
+                    .map_err(|e| map_mdbx_err("prev_le_while first", e))?
+                {
+                    Some((k, v)) if k.is_empty() => Some((k, v)),
+                    _ => None,
+                }
+            } else {
+                cursor
+                    .set_upperbound(target)
+                    .map_err(|e| map_mdbx_err("prev_le_while set_upperbound", e))?
+            };
+            while let Some((k, v)) = entry {
+                if f(k.as_ref(), v.as_ref()).is_break() {
+                    break;
+                }
+                entry = cursor
+                    .prev()
+                    .map_err(|e| map_mdbx_err("prev_le_while prev", e))?;
+            }
+            Ok(())
+        })
     }
 
     fn lower_bound(
@@ -473,21 +894,21 @@ impl FinalizedBackend for MdbxBackend {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
-        let ro = self.env.acquire_ro_txn()?;
-        let mut cursor = ro
-            .txn()
-            .cursor(self.env.table_for(slot))
-            .map_err(|e| map_mdbx_err("lower_bound cursor", e))?;
-        let entry: Option<MdbxPair<'_>> = if target.is_empty() {
-            cursor
-                .first()
-                .map_err(|e| map_mdbx_err("lower_bound first", e))?
-        } else {
-            cursor
-                .set_range(target)
-                .map_err(|e| map_mdbx_err("lower_bound set_range", e))?
-        };
-        Ok(entry.map(|(k, v)| (k.into_owned(), v.into_owned())))
+        self.env.with_ro_txn(|txn| {
+            let mut cursor = txn
+                .cursor(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("lower_bound cursor", e))?;
+            let entry: Option<MdbxPair<'_>> = if target.is_empty() {
+                cursor
+                    .first()
+                    .map_err(|e| map_mdbx_err("lower_bound first", e))?
+            } else {
+                cursor
+                    .set_range(target)
+                    .map_err(|e| map_mdbx_err("lower_bound set_range", e))?
+            };
+            Ok(entry.map(|(k, v)| (k.into_owned(), v.into_owned())))
+        })
     }
 
     fn upper_bound(
@@ -495,30 +916,30 @@ impl FinalizedBackend for MdbxBackend {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
-        let ro = self.env.acquire_ro_txn()?;
-        let mut cursor = ro
-            .txn()
-            .cursor(self.env.table_for(slot))
-            .map_err(|e| map_mdbx_err("upper_bound cursor", e))?;
-        let first: Option<MdbxPair<'_>> = if target.is_empty() {
-            cursor
-                .first()
-                .map_err(|e| map_mdbx_err("upper_bound first", e))?
-        } else {
-            cursor
-                .set_range(target)
-                .map_err(|e| map_mdbx_err("upper_bound set_range", e))?
-        };
-        match first {
-            Some((k, v)) if k.as_ref() > target => Ok(Some((k.into_owned(), v.into_owned()))),
-            Some(_) => {
-                let next: Option<MdbxPair<'_>> = cursor
-                    .next()
-                    .map_err(|e| map_mdbx_err("upper_bound next", e))?;
-                Ok(next.map(|(k, v)| (k.into_owned(), v.into_owned())))
+        self.env.with_ro_txn(|txn| {
+            let mut cursor = txn
+                .cursor(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("upper_bound cursor", e))?;
+            let first: Option<MdbxPair<'_>> = if target.is_empty() {
+                cursor
+                    .first()
+                    .map_err(|e| map_mdbx_err("upper_bound first", e))?
+            } else {
+                cursor
+                    .set_range(target)
+                    .map_err(|e| map_mdbx_err("upper_bound set_range", e))?
+            };
+            match first {
+                Some((k, v)) if k.as_ref() > target => Ok(Some((k.into_owned(), v.into_owned()))),
+                Some(_) => {
+                    let next: Option<MdbxPair<'_>> = cursor
+                        .next()
+                        .map_err(|e| map_mdbx_err("upper_bound next", e))?;
+                    Ok(next.map(|(k, v)| (k.into_owned(), v.into_owned())))
+                }
+                None => Ok(None),
             }
-            None => Ok(None),
-        }
+        })
     }
 
     fn prev_before(
@@ -529,23 +950,23 @@ impl FinalizedBackend for MdbxBackend {
         if target.is_empty() {
             return Ok(None);
         }
-        let ro = self.env.acquire_ro_txn()?;
-        let mut cursor = ro
-            .txn()
-            .cursor(self.env.table_for(slot))
-            .map_err(|e| map_mdbx_err("prev_before cursor", e))?;
-        let entry: Option<MdbxPair<'_>> = match cursor
-            .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(target)
-            .map_err(|e| map_mdbx_err("prev_before set_range", e))?
-        {
-            Some(_) => cursor
-                .prev()
-                .map_err(|e| map_mdbx_err("prev_before prev", e))?,
-            None => cursor
-                .last()
-                .map_err(|e| map_mdbx_err("prev_before last", e))?,
-        };
-        Ok(entry.map(|(k, v)| (k.into_owned(), v.into_owned())))
+        self.env.with_ro_txn(|txn| {
+            let mut cursor = txn
+                .cursor(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("prev_before cursor", e))?;
+            let entry: Option<MdbxPair<'_>> = match cursor
+                .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(target)
+                .map_err(|e| map_mdbx_err("prev_before set_range", e))?
+            {
+                Some(_) => cursor
+                    .prev()
+                    .map_err(|e| map_mdbx_err("prev_before prev", e))?,
+                None => cursor
+                    .last()
+                    .map_err(|e| map_mdbx_err("prev_before last", e))?,
+            };
+            Ok(entry.map(|(k, v)| (k.into_owned(), v.into_owned())))
+        })
     }
 
     fn prev_le(
@@ -553,36 +974,36 @@ impl FinalizedBackend for MdbxBackend {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
-        let ro = self.env.acquire_ro_txn()?;
-        let mut cursor = ro
-            .txn()
-            .cursor(self.env.table_for(slot))
-            .map_err(|e| map_mdbx_err("prev_le cursor", e))?;
-        let entry: Option<MdbxPair<'_>> = if target.is_empty() {
-            match cursor
-                .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
-                .map_err(|e| map_mdbx_err("prev_le first", e))?
-            {
-                Some((k, v)) if k.is_empty() => Some((k, v)),
-                _ => None,
-            }
-        } else {
-            // `libmdbx::Cursor::set_upperbound` maps to `MDBX_TO_KEY_LESSER_OR_EQUAL`
-            // (largest key <= target) in a single B-tree probe.
-            cursor
-                .set_upperbound(target)
-                .map_err(|e| map_mdbx_err("prev_le set_upperbound", e))?
-        };
-        Ok(entry.map(|(k, v)| (k.into_owned(), v.into_owned())))
+        self.env.with_ro_txn(|txn| {
+            let mut cursor = txn
+                .cursor(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("prev_le cursor", e))?;
+            let entry: Option<MdbxPair<'_>> = if target.is_empty() {
+                match cursor
+                    .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
+                    .map_err(|e| map_mdbx_err("prev_le first", e))?
+                {
+                    Some((k, v)) if k.is_empty() => Some((k, v)),
+                    _ => None,
+                }
+            } else {
+                // `libmdbx::Cursor::set_upperbound` maps to `MDBX_TO_KEY_LESSER_OR_EQUAL`
+                // (largest key <= target) in a single B-tree probe.
+                cursor
+                    .set_upperbound(target)
+                    .map_err(|e| map_mdbx_err("prev_le set_upperbound", e))?
+            };
+            Ok(entry.map(|(k, v)| (k.into_owned(), v.into_owned())))
+        })
     }
 
     fn slot_len(&self, slot: StorageSlot) -> Result<u64, StateError> {
-        let ro = self.env.acquire_ro_txn()?;
-        let stat = ro
-            .txn()
-            .table_stat(self.env.table_for(slot))
-            .map_err(|e| map_mdbx_err("table_stat", e))?;
-        Ok(stat.entries() as u64)
+        self.env.with_ro_txn(|txn| {
+            let stat = txn
+                .table_stat(self.env.table_for(slot))
+                .map_err(|e| map_mdbx_err("table_stat", e))?;
+            Ok(stat.entries() as u64)
+        })
     }
 
     fn for_each_in_slot(&self, slot: StorageSlot, f: SlotVisitor<'_>) -> Result<(), StateError> {
@@ -710,6 +1131,8 @@ impl FinalizedBackend for MdbxBackend {
         if ops.is_empty() {
             return Ok(());
         }
+        // Release any stale thread-local pinned RO snapshot for this env before opening RW txn.
+        self.env.unpin_current_thread();
         let rw = self
             .env
             .db()
@@ -744,6 +1167,67 @@ impl FinalizedBackend for MdbxBackend {
         Ok(())
     }
 
+    fn apply_batch_refs(
+        &self,
+        ops: &[&StorageWriteOp],
+        durability_override: Option<DurabilityMode>,
+    ) -> Result<(), StateError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.env.unpin_current_thread();
+        let rw = self
+            .env
+            .db()
+            .begin_rw_txn()
+            .map_err(|e| map_mdbx_err("begin_rw_txn", e))?;
+        let mut active_cursor: Option<(StorageSlot, libmdbx::Cursor<'_, libmdbx::RW>)> = None;
+        for op in ops {
+            let slot = match *op {
+                StorageWriteOp::Put { slot, .. } | StorageWriteOp::Delete { slot, .. } => *slot,
+            };
+            if active_cursor.as_ref().is_none_or(|(s, _)| *s != slot) {
+                drop(active_cursor.take());
+                let cursor = rw
+                    .cursor(self.env.table_for(slot))
+                    .map_err(|e| map_mdbx_err("rw cursor", e))?;
+                active_cursor = Some((slot, cursor));
+            }
+            let (_, cursor) = active_cursor.as_mut().expect("cursor initialized");
+            match *op {
+                StorageWriteOp::Put { key, value, .. } => {
+                    cursor
+                        .put(key, value, WriteFlags::UPSERT)
+                        .map_err(|e| map_mdbx_err("cursor put", e))?;
+                }
+                StorageWriteOp::Delete { key, .. } => {
+                    if cursor
+                        .set::<Cow<'_, [u8]>>(key)
+                        .map_err(|e| map_mdbx_err("cursor set for del", e))?
+                        .is_some()
+                    {
+                        cursor
+                            .del(WriteFlags::empty())
+                            .map_err(|e| map_mdbx_err("cursor del", e))?;
+                    }
+                }
+            }
+        }
+        drop(active_cursor);
+        rw.commit().map_err(|e| map_mdbx_err("commit", e))?;
+
+        if self.durability != DurabilityMode::Durable
+            && durability_override == Some(DurabilityMode::Durable)
+        {
+            let _ = self
+                .env
+                .db()
+                .sync(true)
+                .map_err(|e| map_mdbx_err("durable barrier sync", e))?;
+        }
+        Ok(())
+    }
+
     fn clear_all(&self) -> Result<(), StateError> {
         let rw = self
             .env
@@ -766,6 +1250,17 @@ impl FinalizedBackend for MdbxBackend {
             .sync(true)
             .map_err(|e| map_mdbx_err("sync", e))?;
         Ok(())
+    }
+
+    fn sync_async(&self) -> Result<(), StateError> {
+        if self.durability == DurabilityMode::Durable {
+            self.sync()
+        } else {
+            // In `WriteMap + UtterlyNoSync` mode, dirty mmap pages flush asynchronously via the
+            // OS kernel without contending on `lck_txn_lock`; explicit `sync()` on shutdown,
+            // snapshots, or `DurabilityMode::Durable` barriers writes a steady checkpoint.
+            Ok(())
+        }
     }
 
     fn disk_bytes(&self) -> u64 {

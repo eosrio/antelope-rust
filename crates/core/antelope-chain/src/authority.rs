@@ -3,6 +3,7 @@
 //! `permission_object.hpp`, and `authorization_manager.cpp`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use antelope_crypto::{
     CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, LmsPublicKey, PublicKey, Signature,
@@ -123,6 +124,16 @@ pub trait PermissionLookup {
 
     /// Looks up a linked minimum permission in `permission_link_object` for `(authorizer, code, action)`.
     fn find_linked_permission(&self, authorizer: Name, code: Name, action: Name) -> Option<Name>;
+
+    /// Zero-clone `Arc` variant of [`Self::find_permission`] for hot cached lookups.
+    fn find_permission_arc(&self, level: PermissionLevel) -> Option<Arc<PermissionRecord>> {
+        self.find_permission(level).map(Arc::new)
+    }
+
+    /// Returns `true` iff `(level.actor, level.permission)` exists without cloning its authority.
+    fn has_permission(&self, level: PermissionLevel) -> bool {
+        self.find_permission(level).is_some()
+    }
 }
 
 /// Well-known `eosio` system account name (`0x5530_EA00_0000_0000`).
@@ -198,7 +209,7 @@ pub fn permission_satisfies(
         return true;
     }
 
-    let Some(mut current) = lookup.find_permission(minimum) else {
+    let Some(mut current) = lookup.find_permission_arc(minimum) else {
         return false;
     };
 
@@ -213,7 +224,7 @@ pub fn permission_satisfies(
         if parent_name.is_empty() || !visited.insert(parent_name.as_u64()) {
             return false;
         }
-        match lookup.find_permission(PermissionLevel {
+        match lookup.find_permission_arc(PermissionLevel {
             actor: minimum.actor,
             permission: parent_name,
         }) {
@@ -356,6 +367,37 @@ impl<'a> AuthorityChecker<'a> {
         cache: &mut BTreeMap<PermissionLevel, PermCacheStatus>,
         depth: u16,
     ) -> bool {
+        // Fast path: 99%+ of Antelope authorities have keys only (zero accounts/waits).
+        // Avoids cloning `used_keys`, allocating `factors: Vec`, and sorting on every tx!
+        if authority.accounts.is_empty() && authority.waits.is_empty() {
+            if authority.threshold == 0 {
+                return true;
+            }
+            if authority.keys.len() == 1 {
+                let kw = &authority.keys[0];
+                if u32::from(kw.weight) >= authority.threshold
+                    && let Some(pos) = self.provided_keys.iter().position(|pk| pk == &kw.key)
+                {
+                    self.used_keys[pos] = true;
+                    return true;
+                }
+                return false;
+            }
+            let saved_used = self.used_keys.clone();
+            let mut total_weight = 0u32;
+            for kw in &authority.keys {
+                if let Some(pos) = self.provided_keys.iter().position(|pk| pk == &kw.key) {
+                    self.used_keys[pos] = true;
+                    total_weight = total_weight.saturating_add(u32::from(kw.weight));
+                    if total_weight >= authority.threshold {
+                        return true;
+                    }
+                }
+            }
+            self.used_keys = saved_used;
+            return false;
+        }
+
         // Save used_keys; revert if this authority is not satisfied (`authority_checker.hpp:158`).
         let saved_used = self.used_keys.clone();
 
@@ -417,7 +459,7 @@ impl<'a> AuthorityChecker<'a> {
         match Self::permission_status_in_cache(cache, plw.permission) {
             None => {
                 if depth < self.recursion_depth_limit {
-                    let Some(record) = self.lookup.find_permission(plw.permission) else {
+                    let Some(record) = self.lookup.find_permission_arc(plw.permission) else {
                         return *total_weight;
                     };
                     cache.insert(plw.permission, PermCacheStatus::BeingEvaluated);
@@ -463,29 +505,45 @@ fn assert_permission_satisfies(
     block_num: u32,
     context: &str,
 ) -> Result<(), ChainError> {
-    if lookup.find_permission(declared).is_none() {
+    assert_permission_satisfies_lazy(lookup, declared, minimum, block_num, || context.to_owned())
+}
+
+fn assert_permission_satisfies_lazy(
+    lookup: &dyn PermissionLookup,
+    declared: PermissionLevel,
+    minimum: PermissionLevel,
+    block_num: u32,
+    context: impl FnOnce() -> String,
+) -> Result<(), ChainError> {
+    if !lookup.has_permission(declared) {
+        let ctx = context();
         return Err(ChainError::ValidationFailed {
             block_num,
             reason: format!(
-                "{context}: declared permission {}@{} does not exist",
+                "{ctx}: declared permission {}@{} does not exist",
                 declared.actor, declared.permission
             ),
         });
     }
-    if lookup.find_permission(minimum).is_none() {
+    if declared == minimum {
+        return Ok(());
+    }
+    if !lookup.has_permission(minimum) {
+        let ctx = context();
         return Err(ChainError::ValidationFailed {
             block_num,
             reason: format!(
-                "{context}: minimum permission {}@{} does not exist",
+                "{ctx}: minimum permission {}@{} does not exist",
                 minimum.actor, minimum.permission
             ),
         });
     }
     if !permission_satisfies(lookup, declared, minimum) {
+        let ctx = context();
         return Err(ChainError::ValidationFailed {
             block_num,
             reason: format!(
-                "{context} declares irrelevant authority {}@{}; minimum authority is {}@{}",
+                "{ctx} declares irrelevant authority {}@{}; minimum authority is {}@{}",
                 declared.actor, declared.permission, minimum.actor, minimum.permission
             ),
         });
@@ -727,6 +785,139 @@ pub fn check_actions_authorization(
         cfg.provided_delay_us
     };
 
+    let eosio = well_known_name("eosio");
+
+    // Fast path for the 99% common case: single non-special action with single authorization
+    // and empty `satisfied_authorizations` (skips `AuthorityChecker`, `Vec`, and `BTreeMap` allocs!).
+    if actions.len() == 1
+        && actions[0].authorization.len() == 1
+        && satisfied_authorizations.is_empty()
+        && actions[0].account != eosio
+    {
+        let act = &actions[0];
+        let declared = act.authorization[0];
+        if let Some(min_perm_name) =
+            lookup_minimum_permission(lookup, declared.actor, act.account, act.name).map_err(
+                |e| match e {
+                    ChainError::ValidationFailed { reason, .. } => ChainError::ValidationFailed {
+                        block_num: cfg.block_num,
+                        reason,
+                    },
+                    other => other,
+                },
+            )?
+        {
+            let min_level = PermissionLevel {
+                actor: declared.actor,
+                permission: min_perm_name,
+            };
+            assert_permission_satisfies_lazy(lookup, declared, min_level, cfg.block_num, || {
+                format!("action {}::{}", act.account, act.name)
+            })?;
+        }
+
+        // Ultra-fast zero-allocation check for top-level signed transactions:
+        if provided_permissions.is_empty()
+            && cfg.max_authority_depth > 0
+            && !provided_keys.is_empty()
+            && provided_keys.len() <= 8
+            && let Some(perm) = lookup.find_permission_arc(declared)
+            && perm.auth.waits.is_empty()
+            && perm.auth.threshold > 0
+        {
+            let n_keys = provided_keys.len();
+            if n_keys == 1 {
+                let pk = provided_keys.iter().next().expect("len == 1");
+                if let Some(kw) = perm
+                    .auth
+                    .keys
+                    .iter()
+                    .find(|kw| kw.key == *pk && u32::from(kw.weight) >= perm.auth.threshold)
+                {
+                    // Exact Spring priority check: keys (priority 2) beat accounts (priority 1)
+                    // on equal weights, so if no account has weight > kw.weight, `kw` is
+                    // guaranteed to be the first satisfied factor and marks `pk` as used!
+                    if perm.auth.accounts.iter().all(|a| a.weight <= kw.weight) {
+                        return Ok(());
+                    }
+                }
+            } else if perm.auth.accounts.is_empty()
+                && perm
+                    .auth
+                    .keys
+                    .windows(2)
+                    .all(|w| w[0].weight >= w[1].weight)
+            {
+                let mut used = [false; 8];
+                let mut total = 0u32;
+                for kw in &perm.auth.keys {
+                    if let Some(pos) = provided_keys.iter().position(|pk| pk == &kw.key) {
+                        used[pos] = true;
+                        total = total.saturating_add(u32::from(kw.weight));
+                        if total >= perm.auth.threshold {
+                            break;
+                        }
+                    }
+                }
+                if total >= perm.auth.threshold
+                    && (cfg.allow_unused_keys || used[..n_keys].iter().all(|&u| u))
+                {
+                    return Ok(());
+                }
+            }
+        }
+
+        // Ultra-fast zero-allocation check for single-provided-permission inline actions
+        // (e.g., `receiver@eosio.code` satisfying `receiver@active` directly):
+        if provided_keys.is_empty()
+            && provided_permissions.len() == 1
+            && cfg.max_authority_depth > 0
+        {
+            let prov = *provided_permissions.iter().next().expect("len == 1");
+            if declared == prov || (prov.permission == Name::EMPTY && prov.actor == declared.actor)
+            {
+                return Ok(());
+            }
+            if let Some(perm) = lookup.find_permission_arc(declared)
+                && perm.auth.threshold > 0
+                && perm.auth.accounts.iter().any(|plw| {
+                    (plw.permission == prov
+                        || (prov.permission == Name::EMPTY && prov.actor == plw.permission.actor))
+                        && u32::from(plw.weight) >= perm.auth.threshold
+                })
+            {
+                return Ok(());
+            }
+        }
+
+        let mut checker = AuthorityChecker::new(
+            lookup,
+            cfg.max_authority_depth,
+            provided_keys,
+            provided_permissions,
+            effective_delay_us,
+        );
+        if !checker.satisfied_permission_with_delay(declared, effective_delay_us) {
+            return Err(ChainError::ValidationFailed {
+                block_num: cfg.block_num,
+                reason: format!(
+                    "unsatisfied authorization {}@{}",
+                    declared.actor, declared.permission
+                ),
+            });
+        }
+        if !cfg.allow_unused_keys && !checker.all_keys_used() {
+            return Err(ChainError::ValidationFailed {
+                block_num: cfg.block_num,
+                reason: format!(
+                    "transaction bears {} irrelevant unused signature(s)",
+                    checker.unused_keys().len()
+                ),
+            });
+        }
+        return Ok(());
+    }
+
     let mut checker = AuthorityChecker::new(
         lookup,
         cfg.max_authority_depth,
@@ -736,7 +927,6 @@ pub fn check_actions_authorization(
     );
 
     let mut permissions_to_satisfy: BTreeMap<PermissionLevel, i64> = BTreeMap::new();
-    let eosio = well_known_name("eosio");
 
     for act in actions {
         let mut special_case = false;
@@ -780,12 +970,12 @@ pub fn check_actions_authorization(
                     actor: declared.actor,
                     permission: min_perm_name,
                 };
-                assert_permission_satisfies(
+                assert_permission_satisfies_lazy(
                     lookup,
                     declared,
                     min_level,
                     cfg.block_num,
-                    &format!("action {}::{}", act.account, act.name),
+                    || format!("action {}::{}", act.account, act.name),
                 )?;
             }
 

@@ -38,6 +38,7 @@ use antelope_primitives::{
 
 use crate::authority::recover_transaction_keys_for_spec;
 use crate::controller::ChainError;
+use crate::trx::compute_block_action_mroot;
 
 /// Default maximum worker threads for [`PreRecoveryPool::with_default_workers`].
 pub const DEFAULT_MAX_PRE_RECOVERY_WORKERS: usize = 8;
@@ -296,6 +297,9 @@ pub struct PreRecoveredBlock {
     spec_key_types_mask: u8,
     block_num: u32,
     block_id: Option<Checksum256>,
+    is_proper_svnn: bool,
+    precomputed_tx_mroot: Option<Checksum256>,
+    verified_receipts: Option<Arc<Vec<TransactionReceipt>>>,
     entries: Vec<Option<PreRecoveredTx>>,
     by_digest: HashMap<Checksum256, usize>,
 }
@@ -314,6 +318,9 @@ impl PreRecoveredBlock {
             spec_key_types_mask: spec_mask,
             block_num: 0,
             block_id: None,
+            is_proper_svnn: false,
+            precomputed_tx_mroot: None,
+            verified_receipts: None,
             entries: Vec::new(),
             by_digest: HashMap::new(),
         }
@@ -330,14 +337,18 @@ impl PreRecoveredBlock {
         spec: &ChainSpec,
         entries: Vec<Option<PreRecoveredTx>>,
     ) -> Self {
-        Self::from_parts(chain_id, spec, 0, None, entries)
+        Self::from_parts(chain_id, spec, 0, None, false, None, None, entries)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_parts(
         chain_id: Checksum256,
         spec: &ChainSpec,
         block_num: u32,
         block_id: Option<Checksum256>,
+        is_proper_svnn: bool,
+        precomputed_tx_mroot: Option<Checksum256>,
+        verified_receipts: Option<Arc<Vec<TransactionReceipt>>>,
         entries: Vec<Option<PreRecoveredTx>>,
     ) -> Self {
         let spec_mask = spec_key_types_mask(spec);
@@ -358,9 +369,55 @@ impl PreRecoveredBlock {
             spec_key_types_mask: spec_mask,
             block_num,
             block_id,
+            is_proper_svnn,
+            precomputed_tx_mroot,
+            verified_receipts,
             entries,
             by_digest,
         }
+    }
+
+    /// Returns `true` iff this opaque [`PreRecoveredBlock`] was produced from the EXACT same
+    /// `block.transactions` slice AND `block.is_proper_svnn_block()` mode (exact structural
+    /// equality, zero main-thread SHA-256 hashing).
+    ///
+    /// Fail-closed: returns `false` for `PreRecoveredBlock::empty`, `from_entries`, or ANY
+    /// single-byte difference in any receipt header, signature, compression, or payload.
+    pub(crate) fn matches_block_receipts(&self, block: &SignedBlock) -> bool {
+        self.is_proper_svnn == block.is_proper_svnn_block()
+            && self
+                .verified_receipts
+                .as_deref()
+                .is_some_and(|vr| vr.as_slice() == block.transactions.as_slice())
+    }
+
+    /// Returns the off-thread precomputed `transaction_mroot` when available (caller MUST gate
+    /// usage on [`Self::matches_block_receipts`]).
+    pub(crate) const fn precomputed_transaction_mroot(&self) -> Option<Checksum256> {
+        self.precomputed_tx_mroot
+    }
+
+    /// O(1) zero-hash lookup for `tx_index` when the caller has ALREADY proven
+    /// `self.matches_block_receipts(block)`. Still verifies `(chain_id, spec)` fail-closed.
+    pub(crate) fn lookup_block_matched(
+        &self,
+        tx_index: usize,
+        chain_id: &Checksum256,
+        spec: &ChainSpec,
+    ) -> Option<&PreRecoveredTx> {
+        let spec_mask = spec_key_types_mask(spec);
+        let allow_em_ed = mask_allows_em_ed_keys(spec_mask);
+        if self.chain_id != *chain_id
+            || self.spec_key_types_mask != spec_mask
+            || self.allow_em_ed_keys != allow_em_ed
+        {
+            return None;
+        }
+        self.entries.get(tx_index)?.as_ref().filter(|entry| {
+            entry.chain_id == *chain_id
+                && entry.spec_key_types_mask == spec_mask
+                && entry.allow_em_ed_keys == allow_em_ed
+        })
     }
 
     /// Looks up a cryptographically verified [`PreRecoveredTx`] for `(tx_index, packed)`, checking
@@ -478,7 +535,7 @@ struct PoolShared {
 }
 
 struct BatchState<I, O> {
-    items: Vec<I>,
+    items: Arc<Vec<I>>,
     next_idx: AtomicUsize,
     results: Mutex<Vec<Option<O>>>,
     remaining_bg: AtomicUsize,
@@ -608,9 +665,23 @@ impl PreRecoveryPool {
         })?;
         let block_num = block.block_num();
         let block_id = block.signed_header.header.block_id().ok();
-        let entries = self.recover_receipts_owned(chain_id, spec, block_num, block.transactions);
+        let is_proper_svnn = block.is_proper_svnn_block();
+        let (entries, precomputed_tx_mroot, verified_receipts) = self.recover_receipts_with_mroot(
+            chain_id,
+            spec,
+            block_num,
+            is_proper_svnn,
+            block.transactions,
+        );
         Ok(PreRecoveredBlock::from_parts(
-            chain_id, spec, block_num, block_id, entries,
+            chain_id,
+            spec,
+            block_num,
+            block_id,
+            is_proper_svnn,
+            precomputed_tx_mroot,
+            Some(verified_receipts),
+            entries,
         ))
     }
 
@@ -625,9 +696,24 @@ impl PreRecoveryPool {
     ) -> PreRecoveredBlock {
         let block_num = block.block_num();
         let block_id = block.signed_header.header.block_id().ok();
-        let entries =
-            self.recover_receipts_owned(chain_id, spec, block_num, block.transactions.clone());
-        PreRecoveredBlock::from_parts(chain_id, spec, block_num, block_id, entries)
+        let is_proper_svnn = block.is_proper_svnn_block();
+        let (entries, precomputed_tx_mroot, verified_receipts) = self.recover_receipts_with_mroot(
+            chain_id,
+            spec,
+            block_num,
+            is_proper_svnn,
+            block.transactions.clone(),
+        );
+        PreRecoveredBlock::from_parts(
+            chain_id,
+            spec,
+            block_num,
+            block_id,
+            is_proper_svnn,
+            precomputed_tx_mroot,
+            Some(verified_receipts),
+            entries,
+        )
     }
 
     /// Pre-recovers a slice of [`PackedTransaction`]s in parallel, preserving exact input order.
@@ -669,42 +755,89 @@ impl PreRecoveryPool {
                 .collect();
         }
         let spec_arc = Arc::new(spec.clone());
-        self.run_parallel(txs, move |pt| {
+        self.run_parallel(Arc::new(txs), move |pt| {
             PreRecoveredTx::recover(chain_id, &spec_arc, pt)
         })
     }
 
-    fn recover_receipts_owned(
+    fn recover_receipts_with_mroot(
         &self,
         chain_id: Checksum256,
         spec: &ChainSpec,
         block_num: u32,
+        is_proper_svnn: bool,
         receipts: Vec<TransactionReceipt>,
-    ) -> Vec<Option<PreRecoveredTx>> {
-        if receipts.is_empty() {
-            return Vec::new();
+    ) -> (
+        Vec<Option<PreRecoveredTx>>,
+        Option<Checksum256>,
+        Arc<Vec<TransactionReceipt>>,
+    ) {
+        let receipts_arc = Arc::new(receipts);
+        if receipts_arc.is_empty() {
+            return (Vec::new(), Some(Checksum256::ZERO), receipts_arc);
         }
-        if receipts.len() == 1 || self.workers.is_empty() {
-            return receipts
-                .iter()
-                .map(|receipt| match &receipt.trx {
+        if receipts_arc.len() == 1 || self.workers.is_empty() {
+            let mut entries = Vec::with_capacity(receipts_arc.len());
+            let mut digests = Vec::with_capacity(receipts_arc.len());
+            let mut all_digests_ok = true;
+            for receipt in receipts_arc.iter() {
+                let entry = match &receipt.trx {
                     TransactionReceiptTrx::Packed(pt) => {
                         PreRecoveredTx::recover_at_block(chain_id, spec, pt, block_num).ok()
                     }
                     TransactionReceiptTrx::Id(_) => None,
-                })
-                .collect();
+                };
+                entries.push(entry);
+                match receipt.digest() {
+                    Ok(d) => digests.push(d),
+                    Err(_) => all_digests_ok = false,
+                }
+            }
+            let mroot = if all_digests_ok {
+                match digests.as_slice() {
+                    [] => Some(Checksum256::ZERO),
+                    [only] => Some(*only),
+                    many => Some(compute_block_action_mroot(many, is_proper_svnn)),
+                }
+            } else {
+                None
+            };
+            return (entries, mroot, receipts_arc);
         }
         let spec_arc = Arc::new(spec.clone());
-        self.run_parallel(receipts, move |receipt| match &receipt.trx {
-            TransactionReceiptTrx::Packed(pt) => {
-                PreRecoveredTx::recover_at_block(chain_id, &spec_arc, pt, block_num).ok()
+        let paired = self.run_parallel(Arc::clone(&receipts_arc), move |receipt| {
+            let entry = match &receipt.trx {
+                TransactionReceiptTrx::Packed(pt) => {
+                    PreRecoveredTx::recover_at_block(chain_id, &spec_arc, pt, block_num).ok()
+                }
+                TransactionReceiptTrx::Id(_) => None,
+            };
+            let digest = receipt.digest().ok();
+            (entry, digest)
+        });
+        let mut entries = Vec::with_capacity(paired.len());
+        let mut digests = Vec::with_capacity(paired.len());
+        let mut all_digests_ok = true;
+        for (entry, digest_opt) in paired {
+            entries.push(entry);
+            match digest_opt {
+                Some(d) => digests.push(d),
+                None => all_digests_ok = false,
             }
-            TransactionReceiptTrx::Id(_) => None,
-        })
+        }
+        let mroot = if all_digests_ok {
+            match digests.as_slice() {
+                [] => Some(Checksum256::ZERO),
+                [only] => Some(*only),
+                many => Some(compute_block_action_mroot(many, is_proper_svnn)),
+            }
+        } else {
+            None
+        };
+        (entries, mroot, receipts_arc)
     }
 
-    fn run_parallel<I, O, F>(&self, items: Vec<I>, work_fn: F) -> Vec<O>
+    fn run_parallel<I, O, F>(&self, items: Arc<Vec<I>>, work_fn: F) -> Vec<O>
     where
         I: Send + Sync + 'static,
         O: Send + 'static,
@@ -988,5 +1121,74 @@ mod tests {
         let mut tampered_payload = packed.clone();
         *tampered_payload.packed_trx.last_mut().expect("non-empty") ^= 0x01;
         assert!(!pre.matches(&chain_id, &spec_default, &tampered_payload));
+    }
+
+    #[test]
+    fn block_receipt_matching_and_precomputed_tx_mroot_are_exact_and_fail_closed() {
+        use antelope_primitives::{
+            BlockHeader, SignedBlockHeader, TransactionReceiptHeader, TransactionStatus,
+        };
+
+        let chain_id = Checksum256([0x44u8; 32]);
+        let other_chain_id = Checksum256([0x55u8; 32]);
+        let spec = test_spec(chain_id, vec![]);
+        let sk = PrivateKey::K1([0x41u8; 32]);
+        let receipts: Vec<TransactionReceipt> = (0..6u64)
+            .map(|i| TransactionReceipt {
+                header: TransactionReceiptHeader {
+                    status: TransactionStatus::Executed,
+                    cpu_usage_us: 100 + i as u32,
+                    net_usage_words: VarUint32(16),
+                },
+                trx: TransactionReceiptTrx::Packed(Box::new(make_signed_tx(
+                    &chain_id,
+                    &sk,
+                    i,
+                    CompressionType::None,
+                    vec![],
+                ))),
+            })
+            .collect();
+
+        let mut block = SignedBlock {
+            signed_header: SignedBlockHeader {
+                header: BlockHeader::default(),
+                producer_signature: WireSignature::K1([0u8; 65]),
+            },
+            transactions: receipts,
+            block_extensions: Vec::new(),
+        };
+        let expected_mroot = block.compute_transaction_mroot().expect("mroot");
+        block.signed_header.header.transaction_mroot = expected_mroot;
+
+        let pool = PreRecoveryPool::new(4);
+        let pre = pool.pre_recover_signed_block(chain_id, &spec, &block);
+        assert!(pre.matches_block_receipts(&block));
+        assert_eq!(pre.precomputed_transaction_mroot(), Some(expected_mroot));
+        assert!(pre.lookup_block_matched(0, &chain_id, &spec).is_some());
+        assert!(
+            pre.lookup_block_matched(0, &other_chain_id, &spec)
+                .is_none()
+        );
+
+        // Empty / from_entries never match block receipts (fail-closed).
+        assert!(!PreRecoveredBlock::empty(chain_id, &spec).matches_block_receipts(&block));
+
+        // Tampering ANY receipt header field fails closed.
+        let mut tampered_header = block.clone();
+        tampered_header.transactions[2].header.cpu_usage_us += 1;
+        assert!(!pre.matches_block_receipts(&tampered_header));
+
+        // Tampering ANY packed transaction byte fails closed.
+        let mut tampered_tx = block.clone();
+        if let TransactionReceiptTrx::Packed(ref mut pt) = tampered_tx.transactions[1].trx {
+            *pt.packed_trx.last_mut().expect("non-empty") ^= 0x80;
+        }
+        assert!(!pre.matches_block_receipts(&tampered_tx));
+
+        // Truncating or reordering receipts fails closed.
+        let mut reordered = block.clone();
+        reordered.transactions.swap(0, 1);
+        assert!(!pre.matches_block_receipts(&reordered));
     }
 }

@@ -15,8 +15,7 @@ use ed25519_dalek::{
     VerifyingKey as EdVerifyingKey,
 };
 use k256::ecdsa::{
-    RecoveryId as K1RecoveryId, Signature as K1Signature, SigningKey as K1SigningKey,
-    VerifyingKey as K1VerifyingKey,
+    RecoveryId as K1RecoveryId, SigningKey as K1SigningKey, VerifyingKey as K1VerifyingKey,
 };
 use p256::ecdsa::{
     RecoveryId as R1RecoveryId, SigningKey as R1SigningKey, VerifyingKey as R1VerifyingKey,
@@ -26,6 +25,8 @@ use p256::elliptic_curve::group::Group;
 use p256::elliptic_curve::ops::Reduce;
 use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
 use p256::{AffinePoint, ProjectivePoint, Scalar, Sec1Point};
+use secp256k1::ecdsa::{RecoverableSignature as LibSecpRecSig, RecoveryId as LibSecpRecId};
+use secp256k1::{Message as LibSecpMessage, PublicKey as LibSecpPubKey, SECP256K1};
 use sha3::{Digest as Sha3Digest, Keccak256};
 
 use crate::base64url;
@@ -96,11 +97,11 @@ pub fn is_low_s_r1(s: &[u8; 32]) -> bool {
     *s <= P256_HALF_ORDER
 }
 
-fn recover_k1_verifying_key(
+fn recover_k1_secp_pubkey(
     digest: &Checksum256,
     sig: &[u8],
     mode: CanonicalCheckMode,
-) -> Result<K1VerifyingKey, CryptoError> {
+) -> Result<LibSecpPubKey, CryptoError> {
     if sig.len() != COMPACT_SIGNATURE_LEN {
         return Err(CryptoError::InvalidLength {
             kind: "K1 signature",
@@ -123,19 +124,23 @@ fn recover_k1_verifying_key(
         });
     }
 
-    let recid = K1RecoveryId::from_byte((nv - 27) & 3).ok_or(CryptoError::InvalidSignature {
-        reason: "invalid K1 recovery id",
-    })?;
-    let rs =
-        K1Signature::from_slice(&compact[1..65]).map_err(|_| CryptoError::InvalidSignature {
-            reason: "invalid K1 (r, s) scalars",
-        })?;
-
-    K1VerifyingKey::recover_from_prehash(digest.as_bytes(), &rs, recid).map_err(|_| {
+    let recid = LibSecpRecId::try_from(i32::from((nv - 27) & 3)).map_err(|_| {
         CryptoError::InvalidSignature {
-            reason: "unable to recover K1 public key from signature",
+            reason: "invalid K1 recovery id",
         }
-    })
+    })?;
+    let rsig = LibSecpRecSig::from_compact(&compact[1..65], recid).map_err(|_| {
+        CryptoError::InvalidSignature {
+            reason: "invalid K1 (r, s) scalars",
+        }
+    })?;
+    let msg = LibSecpMessage::from_digest(digest.0);
+
+    SECP256K1
+        .recover_ecdsa(&msg, &rsig)
+        .map_err(|_| CryptoError::InvalidSignature {
+            reason: "unable to recover K1 public key from signature",
+        })
 }
 
 /// Recovers a 33-byte compressed SEC1 secp256k1 public key from a 65-byte Antelope compact
@@ -145,17 +150,8 @@ pub fn recover_k1(
     sig: &[u8],
     mode: CanonicalCheckMode,
 ) -> Result<[u8; COMPACT_PUBLIC_KEY_LEN], CryptoError> {
-    let vk = recover_k1_verifying_key(digest, sig, mode)?;
-    let encoded = vk.to_sec1_point(true);
-    let bytes = encoded.as_bytes();
-    if bytes.len() != COMPACT_PUBLIC_KEY_LEN {
-        return Err(CryptoError::InvalidPublicKey {
-            reason: "unexpected compressed K1 key length",
-        });
-    }
-    let mut out = [0u8; COMPACT_PUBLIC_KEY_LEN];
-    out.copy_from_slice(bytes);
-    Ok(out)
+    let pk = recover_k1_secp_pubkey(digest, sig, mode)?;
+    Ok(pk.serialize())
 }
 
 /// Recovers a 65-byte uncompressed SEC1 secp256k1 public key (`0x04 || x || y`) matching
@@ -164,17 +160,8 @@ pub fn recover_k1_uncompressed(
     digest: &Checksum256,
     sig: &[u8],
 ) -> Result<[u8; UNCOMPRESSED_PUBLIC_KEY_LEN], CryptoError> {
-    let vk = recover_k1_verifying_key(digest, sig, CanonicalCheckMode::AllowNonCanonicalK1)?;
-    let encoded = vk.to_sec1_point(false);
-    let bytes = encoded.as_bytes();
-    if bytes.len() != UNCOMPRESSED_PUBLIC_KEY_LEN {
-        return Err(CryptoError::InvalidPublicKey {
-            reason: "unexpected uncompressed K1 key length",
-        });
-    }
-    let mut out = [0u8; UNCOMPRESSED_PUBLIC_KEY_LEN];
-    out.copy_from_slice(bytes);
-    Ok(out)
+    let pk = recover_k1_secp_pubkey(digest, sig, CanonicalCheckMode::AllowNonCanonicalK1)?;
+    Ok(pk.serialize_uncompressed())
 }
 
 /// Verifies a 65-byte Antelope K1 compact signature against a 33-byte compressed public key.
@@ -1135,35 +1122,24 @@ pub fn recover_em(
         });
     }
 
-    let recid = K1RecoveryId::from_byte(v - 27).ok_or(CryptoError::InvalidSignature {
-        reason: "invalid EM recovery id",
+    let recid =
+        LibSecpRecId::try_from(i32::from(v - 27)).map_err(|_| CryptoError::InvalidSignature {
+            reason: "invalid EM recovery id",
+        })?;
+    let rsig = LibSecpRecSig::from_compact(&sig[0..64], recid).map_err(|_| {
+        CryptoError::InvalidSignature {
+            reason: "EM signature r or s out of curve range",
+        }
     })?;
-    let rs = K1Signature::from_slice(&sig[0..64]).map_err(|_| CryptoError::InvalidSignature {
-        reason: "EM signature r or s out of curve range",
-    })?;
-    if rs.normalize_s() != rs {
-        return Err(CryptoError::InvalidSignature {
-            reason: "EM signature has high s (non-canonical)",
-        });
-    }
 
     let msg_hash = em_message_hash(digest);
-    let vk =
-        K1VerifyingKey::recover_from_prehash(msg_hash.as_bytes(), &rs, recid).map_err(|_| {
-            CryptoError::InvalidSignature {
-                reason: "unable to recover EM public key from signature",
-            }
+    let msg = LibSecpMessage::from_digest(msg_hash.0);
+    let pk = SECP256K1
+        .recover_ecdsa(&msg, &rsig)
+        .map_err(|_| CryptoError::InvalidSignature {
+            reason: "unable to recover EM public key from signature",
         })?;
-    let encoded = vk.to_sec1_point(true);
-    let bytes = encoded.as_bytes();
-    if bytes.len() != COMPACT_PUBLIC_KEY_LEN {
-        return Err(CryptoError::InvalidPublicKey {
-            reason: "unexpected compressed EM key length",
-        });
-    }
-    let mut out = [0u8; COMPACT_PUBLIC_KEY_LEN];
-    out.copy_from_slice(bytes);
-    Ok(out)
+    Ok(pk.serialize())
 }
 
 /// Verifies a 65-byte Alcor `EM` signature (`r || s || v`) against a 33-byte compressed secp256k1 key.

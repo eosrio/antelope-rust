@@ -71,11 +71,12 @@ impl ScopedHostSlot {
         self.in_host_call = false;
     }
 
-    /// Invokes `HostContext::call_host_with_memory` against the currently installed host
+    /// Invokes `HostContext::call_host_id` against the currently installed host
     /// while enforcing strict non-reentrancy via an RAII reset guard.
     #[inline]
-    pub(crate) fn call_host_with_memory(
+    pub(crate) fn call_host_id(
         &mut self,
+        intrinsic_id: u16,
         symbol: &str,
         args: &[u64],
         linear_memory: Option<&mut [u8]>,
@@ -109,12 +110,12 @@ impl ScopedHostSlot {
         // - `linear_memory` was borrowed disjointly from `wasmtime::Store` via
         //   `Memory::data_and_store_mut` and never aliases the host object.
         let host: &mut dyn HostContext = unsafe { ptr.as_mut() };
-        host.call_host_with_memory(symbol, args, linear_memory)
+        host.call_host_id(intrinsic_id, symbol, args, linear_memory)
     }
 
-    /// Queries `HostContext::exit_code()` on the currently installed host (if any).
+    /// Borrows the currently installed `&dyn HostContext` immutably when active and non-reentrant.
     #[inline]
-    pub(crate) fn exit_code(&self) -> Option<i32> {
+    pub(crate) fn with_host_ref<R>(&self, f: impl FnOnce(&dyn HostContext) -> R) -> Option<R> {
         if self.in_host_call {
             return None;
         }
@@ -122,7 +123,20 @@ impl ScopedHostSlot {
         // SAFETY: `ptr` is live for the dynamic extent of `with_scoped_host`, and
         // `!self.in_host_call` guarantees no active `&mut dyn HostContext` reference exists.
         let host: &dyn HostContext = unsafe { ptr.as_ref() };
-        host.exit_code()
+        Some(f(host))
+    }
+
+    /// Queries `HostContext::exit_code()` on the currently installed host (if any).
+    #[inline]
+    pub(crate) fn exit_code(&self) -> Option<i32> {
+        self.with_host_ref(|host| host.exit_code()).flatten()
+    }
+
+    /// Queries `HostContext::check_deadline()` when a host context is installed and non-reentrant.
+    /// Returns `None` if no host is installed or a reentrant call is in progress.
+    #[inline]
+    pub(crate) fn check_deadline_if_active(&self) -> Option<Result<(), TrapKind>> {
+        self.with_host_ref(|host| host.check_deadline())
     }
 }
 

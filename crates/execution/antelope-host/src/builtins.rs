@@ -11,7 +11,7 @@ use core::ops::Range;
 use antelope_crypto::{
     CanonicalCheckMode, CryptoBackend, DefaultCryptoBackend, MLDSA87_PUBLIC_KEY_LEN,
     MLDSA87_SIGNATURE_LEN, MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN, PublicKey, Signature,
-    lms_verify_bytes, mldsa_verify_bytes, recover_k1_uncompressed,
+    lms_verify_bytes, mldsa_verify_bytes, recover_k1, recover_k1_uncompressed, recover_r1,
 };
 use antelope_primitives::{
     Checksum256, FcDecode, FcEncode, FcReader, FcWriter, MAX_WIRE_LMS_HSS_PUBLIC_KEY_LEN,
@@ -35,6 +35,7 @@ use crate::bls12_381_ops::{
 };
 use crate::bn254_ops::{alt_bn128_add, alt_bn128_mul, alt_bn128_pair};
 use crate::memory::{GuardPageSemantics, LinearMemoryView};
+use crate::registry::{IntrinsicId, lookup_intrinsic_id};
 
 /// Spring `core_precondition` (`preconditions.hpp:131-143`): rejects any pair of
 /// non-empty linear-memory spans that overlap.
@@ -78,8 +79,9 @@ fn write_f128_le(
     val: F128Bits,
 ) -> Result<(), HostError> {
     let range = GuardPageSemantics::validate_legacy_ptr(view, ptr, 16)?;
-    mem[range.start..range.start + 8].copy_from_slice(&val.lo().to_le_bytes());
-    mem[range.start + 8..range.end].copy_from_slice(&val.hi().to_le_bytes());
+    let dst = &mut mem[range];
+    dst[..8].copy_from_slice(&val.lo().to_le_bytes());
+    dst[8..16].copy_from_slice(&val.hi().to_le_bytes());
     Ok(())
 }
 
@@ -88,7 +90,8 @@ const fn u128_from_halves(lo: u64, hi: u64) -> u128 {
     (lo as u128) | ((hi as u128) << 64)
 }
 
-/// Dispatches any of the 43 Spring compiler builtins (`compiler_builtins.cpp`).
+/// Dispatches any of the 43 Spring compiler builtins (`compiler_builtins.cpp`) by exact
+/// symbol name.
 ///
 /// Returns `Ok(Some(ret))` if `symbol` matched a compiler builtin, or `Ok(None)` if not.
 pub fn try_dispatch_compiler_builtin(
@@ -97,16 +100,33 @@ pub fn try_dispatch_compiler_builtin(
     mem: &mut [u8],
     view: LinearMemoryView,
 ) -> Result<Option<Option<u64>>, HostError> {
-    let res: Option<u64> = match symbol {
+    let Some(id) = lookup_intrinsic_id(symbol) else {
+        return Ok(None);
+    };
+    try_dispatch_compiler_builtin_id(id, args, mem, view)
+}
+
+/// Dispatches any of the 43 Spring compiler builtins (`compiler_builtins.cpp`) by compact
+/// [`IntrinsicId`], skipping all string comparisons via a dense jump table.
+///
+/// Returns `Ok(Some(ret))` if `id` is a compiler builtin, or `Ok(None)` otherwise.
+#[inline(never)]
+pub fn try_dispatch_compiler_builtin_id(
+    id: IntrinsicId,
+    args: &[u64],
+    mem: &mut [u8],
+    view: LinearMemoryView,
+) -> Result<Option<Option<u64>>, HostError> {
+    let res: Option<u64> = match id {
         // ---- 9 integer 128-bit builtins (compiler_builtins.cpp:10-125) ----
-        "__ashlti3" | "__lshlti3" => {
+        IntrinsicId::Ashlti3 | IntrinsicId::Lshlti3 => {
             let v = u128_from_halves(args[1], args[2]);
             let shift = args[3] as u32;
             let shifted = if shift >= 128 { 0 } else { v << shift };
             write_u128_le(mem, view, args[0] as u32, shifted)?;
             None
         }
-        "__ashrti3" => {
+        IntrinsicId::Ashrti3 => {
             // Spring `compiler_builtins.cpp:17-23` executes native C++ `*ret >>= shift` on
             // `__int128` without an explicit `shift >= 128` branch (unlike `__ashlti3`/`__lshlti3`/
             // `__lshrti3`, which go through `fc::uint128` and clamp `>= 128` to 0). On x86-64
@@ -119,14 +139,14 @@ pub fn try_dispatch_compiler_builtin(
             write_u128_le(mem, view, args[0] as u32, shifted as u128)?;
             None
         }
-        "__lshrti3" => {
+        IntrinsicId::Lshrti3 => {
             let v = u128_from_halves(args[1], args[2]);
             let shift = args[3] as u32;
             let shifted = if shift >= 128 { 0 } else { v >> shift };
             write_u128_le(mem, view, args[0] as u32, shifted)?;
             None
         }
-        "__divti3" => {
+        IntrinsicId::Divti3 => {
             let lhs = u128_from_halves(args[1], args[2]) as i128;
             let rhs = u128_from_halves(args[3], args[4]) as i128;
             if rhs == 0 {
@@ -142,7 +162,7 @@ pub fn try_dispatch_compiler_builtin(
             write_u128_le(mem, view, args[0] as u32, out as u128)?;
             None
         }
-        "__udivti3" => {
+        IntrinsicId::Udivti3 => {
             let lhs = u128_from_halves(args[1], args[2]);
             let rhs = u128_from_halves(args[3], args[4]);
             if rhs == 0 {
@@ -153,13 +173,13 @@ pub fn try_dispatch_compiler_builtin(
             write_u128_le(mem, view, args[0] as u32, lhs / rhs)?;
             None
         }
-        "__multi3" => {
+        IntrinsicId::Multi3 => {
             let lhs = u128_from_halves(args[1], args[2]);
             let rhs = u128_from_halves(args[3], args[4]);
             write_u128_le(mem, view, args[0] as u32, lhs.wrapping_mul(rhs))?;
             None
         }
-        "__modti3" => {
+        IntrinsicId::Modti3 => {
             let lhs = u128_from_halves(args[1], args[2]) as i128;
             let rhs = u128_from_halves(args[3], args[4]) as i128;
             if rhs == 0 {
@@ -175,7 +195,7 @@ pub fn try_dispatch_compiler_builtin(
             write_u128_le(mem, view, args[0] as u32, out as u128)?;
             None
         }
-        "__umodti3" => {
+        IntrinsicId::Umodti3 => {
             let lhs = u128_from_halves(args[1], args[2]);
             let rhs = u128_from_halves(args[3], args[4]);
             if rhs == 0 {
@@ -188,129 +208,129 @@ pub fn try_dispatch_compiler_builtin(
         }
 
         // ---- 34 float / f128 compiler builtins (compiler_builtins.cpp:128-266) ----
-        "__addtf3" => {
+        IntrinsicId::Addtf3 => {
             let out = f128_add(F128Bits([args[1], args[2]]), F128Bits([args[3], args[4]]));
             write_f128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__subtf3" => {
+        IntrinsicId::Subtf3 => {
             let out = f128_sub(F128Bits([args[1], args[2]]), F128Bits([args[3], args[4]]));
             write_f128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__multf3" => {
+        IntrinsicId::Multf3 => {
             let out = f128_mul(F128Bits([args[1], args[2]]), F128Bits([args[3], args[4]]));
             write_f128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__divtf3" => {
+        IntrinsicId::Divtf3 => {
             let out = f128_div(F128Bits([args[1], args[2]]), F128Bits([args[3], args[4]]));
             write_f128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__negtf2" => {
+        IntrinsicId::Negtf2 => {
             let out = f128_neg(F128Bits([args[1], args[2]]));
             write_f128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__extendsftf2" => {
+        IntrinsicId::Extendsftf2 => {
             let out = f32_to_f128(F32Bits(args[1] as u32));
             write_f128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__extenddftf2" => {
+        IntrinsicId::Extenddftf2 => {
             let out = f64_to_f128(F64Bits(args[1]));
             write_f128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__trunctfdf2" => Some(f128_to_f64(F128Bits([args[0], args[1]])).0),
-        "__trunctfsf2" => Some(u64::from(f128_to_f32(F128Bits([args[0], args[1]])).0)),
-        "__fixtfsi" => Some(u64::from(f128_to_i32(F128Bits([args[0], args[1]])) as u32)),
-        "__fixtfdi" => Some(f128_to_i64(F128Bits([args[0], args[1]])) as u64),
-        "__fixtfti" => {
+        IntrinsicId::Trunctfdf2 => Some(f128_to_f64(F128Bits([args[0], args[1]])).0),
+        IntrinsicId::Trunctfsf2 => Some(u64::from(f128_to_f32(F128Bits([args[0], args[1]])).0)),
+        IntrinsicId::Fixtfsi => Some(u64::from(f128_to_i32(F128Bits([args[0], args[1]])) as u32)),
+        IntrinsicId::Fixtfdi => Some(f128_to_i64(F128Bits([args[0], args[1]])) as u64),
+        IntrinsicId::Fixtfti => {
             let out = f128_to_i128(F128Bits([args[1], args[2]]));
             write_u128_le(mem, view, args[0] as u32, out as u128)?;
             None
         }
-        "__fixunstfsi" => Some(u64::from(f128_to_ui32(F128Bits([args[0], args[1]])))),
-        "__fixunstfdi" => Some(f128_to_ui64(F128Bits([args[0], args[1]]))),
-        "__fixunstfti" => {
+        IntrinsicId::Fixunstfsi => Some(u64::from(f128_to_ui32(F128Bits([args[0], args[1]])))),
+        IntrinsicId::Fixunstfdi => Some(f128_to_ui64(F128Bits([args[0], args[1]]))),
+        IntrinsicId::Fixunstfti => {
             let out = f128_to_ui128(F128Bits([args[1], args[2]]));
             write_u128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__fixsfti" => {
+        IntrinsicId::Fixsfti => {
             let out = f32_to_i128(F32Bits(args[1] as u32));
             write_u128_le(mem, view, args[0] as u32, out as u128)?;
             None
         }
-        "__fixdfti" => {
+        IntrinsicId::Fixdfti => {
             let out = f64_to_i128(F64Bits(args[1]));
             write_u128_le(mem, view, args[0] as u32, out as u128)?;
             None
         }
-        "__fixunssfti" => {
+        IntrinsicId::Fixunssfti => {
             let out = f32_to_ui128(F32Bits(args[1] as u32));
             write_u128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__fixunsdfti" => {
+        IntrinsicId::Fixunsdfti => {
             let out = f64_to_ui128(F64Bits(args[1]));
             write_u128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__floatsidf" => Some(i32_to_f64(args[0] as i32).0),
-        "__floatsitf" => {
+        IntrinsicId::Floatsidf => Some(i32_to_f64(args[0] as i32).0),
+        IntrinsicId::Floatsitf => {
             let out = i32_to_f128(args[1] as i32);
             write_f128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__floatditf" => {
+        IntrinsicId::Floatditf => {
             let out = i64_to_f128(args[1] as i64);
             write_f128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__floatunsitf" => {
+        IntrinsicId::Floatunsitf => {
             let out = ui32_to_f128(args[1] as u32);
             write_f128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__floatunditf" => {
+        IntrinsicId::Floatunditf => {
             let out = ui64_to_f128(args[1]);
             write_f128_le(mem, view, args[0] as u32, out)?;
             None
         }
-        "__floattidf" => Some(i128_to_f64(u128_from_halves(args[0], args[1]) as i128).0),
-        "__floatuntidf" => Some(ui128_to_f64(u128_from_halves(args[0], args[1])).0),
-        "__cmptf2" => Some(u64::from(f128_cmptf2(
+        IntrinsicId::Floattidf => Some(i128_to_f64(u128_from_halves(args[0], args[1]) as i128).0),
+        IntrinsicId::Floatuntidf => Some(ui128_to_f64(u128_from_halves(args[0], args[1])).0),
+        IntrinsicId::Cmptf2 => Some(u64::from(f128_cmptf2(
             F128Bits([args[0], args[1]]),
             F128Bits([args[2], args[3]]),
         ) as u32)),
-        "__eqtf2" => Some(u64::from(f128_eqtf2(
+        IntrinsicId::Eqtf2 => Some(u64::from(f128_eqtf2(
             F128Bits([args[0], args[1]]),
             F128Bits([args[2], args[3]]),
         ) as u32)),
-        "__netf2" => Some(u64::from(f128_netf2(
+        IntrinsicId::Netf2 => Some(u64::from(f128_netf2(
             F128Bits([args[0], args[1]]),
             F128Bits([args[2], args[3]]),
         ) as u32)),
-        "__getf2" => Some(u64::from(f128_getf2(
+        IntrinsicId::Getf2 => Some(u64::from(f128_getf2(
             F128Bits([args[0], args[1]]),
             F128Bits([args[2], args[3]]),
         ) as u32)),
-        "__gttf2" => Some(u64::from(f128_gttf2(
+        IntrinsicId::Gttf2 => Some(u64::from(f128_gttf2(
             F128Bits([args[0], args[1]]),
             F128Bits([args[2], args[3]]),
         ) as u32)),
-        "__letf2" => Some(u64::from(f128_letf2(
+        IntrinsicId::Letf2 => Some(u64::from(f128_letf2(
             F128Bits([args[0], args[1]]),
             F128Bits([args[2], args[3]]),
         ) as u32)),
-        "__lttf2" => Some(u64::from(f128_lttf2(
+        IntrinsicId::Lttf2 => Some(u64::from(f128_lttf2(
             F128Bits([args[0], args[1]]),
             F128Bits([args[2], args[3]]),
         ) as u32)),
-        "__unordtf2" => Some(u64::from(f128_unordtf2(
+        IntrinsicId::Unordtf2 => Some(u64::from(f128_unordtf2(
             F128Bits([args[0], args[1]]),
             F128Bits([args[2], args[3]]),
         ) as u32)),
@@ -403,42 +423,48 @@ pub fn sha1_bytes<B: HostBackend>(data: &[u8], backend: &B) -> Result<[u8; 20], 
     Ok(out)
 }
 
+#[inline]
 fn sha256_checked<B: HostBackend>(data: &[u8], backend: &B) -> Result<[u8; 32], HostError> {
+    if data.len() <= HASH_CHECKTIME_CHUNK {
+        return Ok(Sha256::digest(data).into());
+    }
     let mut hasher = Sha256::new();
     for chunk in data.chunks(HASH_CHECKTIME_CHUNK) {
         hasher.update(chunk);
-        if data.len() > HASH_CHECKTIME_CHUNK {
-            backend
-                .check_deadline()
-                .map_err(|_| HostError::DeadlineExceeded)?;
-        }
+        backend
+            .check_deadline()
+            .map_err(|_| HostError::DeadlineExceeded)?;
     }
     Ok(hasher.finalize().into())
 }
 
+#[inline]
 fn sha512_checked<B: HostBackend>(data: &[u8], backend: &B) -> Result<[u8; 64], HostError> {
+    if data.len() <= HASH_CHECKTIME_CHUNK {
+        return Ok(Sha512::digest(data).into());
+    }
     let mut hasher = Sha512::new();
     for chunk in data.chunks(HASH_CHECKTIME_CHUNK) {
         hasher.update(chunk);
-        if data.len() > HASH_CHECKTIME_CHUNK {
-            backend
-                .check_deadline()
-                .map_err(|_| HostError::DeadlineExceeded)?;
-        }
+        backend
+            .check_deadline()
+            .map_err(|_| HostError::DeadlineExceeded)?;
     }
     Ok(hasher.finalize().into())
 }
 
+#[inline]
 fn ripemd160_checked<B: HostBackend>(data: &[u8], backend: &B) -> Result<[u8; 20], HostError> {
     use ripemd::Digest as _;
+    if data.len() <= HASH_CHECKTIME_CHUNK {
+        return Ok(Ripemd160::digest(data).into());
+    }
     let mut hasher = Ripemd160::new();
     for chunk in data.chunks(HASH_CHECKTIME_CHUNK) {
         hasher.update(chunk);
-        if data.len() > HASH_CHECKTIME_CHUNK {
-            backend
-                .check_deadline()
-                .map_err(|_| HostError::DeadlineExceeded)?;
-        }
+        backend
+            .check_deadline()
+            .map_err(|_| HostError::DeadlineExceeded)?;
     }
     Ok(hasher.finalize().into())
 }
@@ -509,9 +535,7 @@ fn public_key_to_wire(pk: &PublicKey) -> Result<WirePublicKey, HostError> {
     }
 }
 
-/// Dispatches core cryptographic intrinsics (`sha256`, `assert_sha256`, `sha1`, `assert_sha1`,
-/// `sha512`, `assert_sha512`, `ripemd160`, `assert_ripemd160`, `recover_key`,
-/// `assert_recover_key`, `k1_recover`).
+/// Dispatches core cryptographic, BLS12-381, BN254, and CNSA 2.0 PQ intrinsics by exact symbol name.
 pub fn try_dispatch_crypto<B: HostBackend>(
     symbol: &str,
     args: &[u64],
@@ -519,8 +543,24 @@ pub fn try_dispatch_crypto<B: HostBackend>(
     view: LinearMemoryView,
     backend: &B,
 ) -> Result<Option<Option<u64>>, HostError> {
-    let res: Option<u64> = match symbol {
-        "sha256" => {
+    let Some(id) = lookup_intrinsic_id(symbol) else {
+        return Ok(None);
+    };
+    try_dispatch_crypto_id(id, args, mem, view, backend)
+}
+
+/// Dispatches core cryptographic, BLS12-381, BN254, and CNSA 2.0 PQ intrinsics by compact
+/// [`IntrinsicId`], skipping all string comparisons via a dense jump table.
+#[inline(never)]
+pub fn try_dispatch_crypto_id<B: HostBackend>(
+    id: IntrinsicId,
+    args: &[u64],
+    mem: &mut [u8],
+    view: LinearMemoryView,
+    backend: &B,
+) -> Result<Option<Option<u64>>, HostError> {
+    let res: Option<u64> = match id {
+        IntrinsicId::Sha256 => {
             let data_r =
                 GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let out_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 32)?;
@@ -528,7 +568,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             mem[out_r].copy_from_slice(&digest);
             None
         }
-        "assert_sha256" => {
+        IntrinsicId::AssertSha256 => {
             let data_r =
                 GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let exp_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 32)?;
@@ -540,7 +580,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             None
         }
-        "sha1" => {
+        IntrinsicId::Sha1 => {
             let data_r =
                 GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let out_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 20)?;
@@ -548,7 +588,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             mem[out_r].copy_from_slice(&digest);
             None
         }
-        "assert_sha1" => {
+        IntrinsicId::AssertSha1 => {
             let data_r =
                 GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let exp_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 20)?;
@@ -560,7 +600,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             None
         }
-        "sha512" => {
+        IntrinsicId::Sha512 => {
             let data_r =
                 GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let out_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 64)?;
@@ -568,7 +608,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             mem[out_r].copy_from_slice(&digest);
             None
         }
-        "assert_sha512" => {
+        IntrinsicId::AssertSha512 => {
             let data_r =
                 GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let exp_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 64)?;
@@ -580,7 +620,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             None
         }
-        "ripemd160" => {
+        IntrinsicId::Ripemd160 => {
             let data_r =
                 GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let out_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 20)?;
@@ -588,7 +628,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             mem[out_r].copy_from_slice(&digest);
             None
         }
-        "assert_ripemd160" => {
+        IntrinsicId::AssertRipemd160 => {
             let data_r =
                 GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let exp_r = GuardPageSemantics::validate_legacy_ptr(view, args[2] as u32, 20)?;
@@ -600,7 +640,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             None
         }
-        "recover_key" => {
+        IntrinsicId::RecoverKey => {
             let dig_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 32)?;
             let sig_r = GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
             let pub_r = GuardPageSemantics::validate_span(view, args[3] as u32, args[4] as u32, 1)?;
@@ -620,47 +660,85 @@ pub fn try_dispatch_crypto<B: HostBackend>(
                     reason: "Unactivated signature type used during recover_key".to_owned(),
                 });
             }
-            let sig = Signature::try_from(&wire_sig).map_err(|e| HostError::Crypto {
-                reason: format!("convert signature: {e}"),
-            })?;
-            // Spring crypto.cpp:72 passes check_canonical = false (AllowNonCanonicalK1)!
-            let recovered = DefaultCryptoBackend
-                .recover_key(&digest, &sig, CanonicalCheckMode::AllowNonCanonicalK1)
-                .map_err(|e| HostError::Crypto {
-                    reason: format!("recover_key failed: {e}"),
-                })?;
-            let wire_pk = public_key_to_wire(&recovered)?;
-            let mut w = FcWriter::new();
-            wire_pk.fc_encode(&mut w).map_err(|e| HostError::Crypto {
-                reason: format!("pack recovered key: {e}"),
-            })?;
-            let packed = w.into_bytes();
 
-            // Exact Spring crypto.cpp:75-90 destination buffer sizing rules:
-            // - Key types >= 2 (WebAuthn): require pub_len >= 33, copy min(pub_len, packed.len()), return packed.len()
-            // - Key types 0, 1 (K1/R1): packed is 34 bytes (1-byte variant tag + 33-byte key); must fit in pub_len!
-            if sig_which >= 2 {
-                if pub_r.len() < 33 {
-                    return Err(HostError::Crypto {
-                        reason:
-                            "destination buffer must at least be able to hold an ECC public key"
+            // Zero-heap-allocation stack path for K1/R1 (Spring crypto.cpp:72 passes
+            // check_canonical = false / AllowNonCanonicalK1; packed key is always 34 bytes).
+            match &wire_sig {
+                WireSignature::K1(sig_bytes) => {
+                    let recovered =
+                        recover_k1(&digest, sig_bytes, CanonicalCheckMode::AllowNonCanonicalK1)
+                            .map_err(|e| HostError::Crypto {
+                                reason: format!("recover_key failed: {e}"),
+                            })?;
+                    if pub_r.len() < 34 {
+                        return Err(HostError::Crypto {
+                            reason: "destination buffer too small for recovered public key"
                                 .to_owned(),
-                    });
+                        });
+                    }
+                    mem[pub_r.start] = 0;
+                    mem[pub_r.start + 1..pub_r.start + 34].copy_from_slice(&recovered);
+                    Some(34)
                 }
-                let copy_len = pub_r.len().min(packed.len());
-                mem[pub_r.start..pub_r.start + copy_len].copy_from_slice(&packed[..copy_len]);
-                Some(u64::from(packed.len() as u32))
-            } else {
-                if pub_r.len() < packed.len() {
-                    return Err(HostError::Crypto {
-                        reason: "destination buffer too small for recovered public key".to_owned(),
-                    });
+                WireSignature::R1(sig_bytes) => {
+                    let recovered =
+                        recover_r1(&digest, sig_bytes).map_err(|e| HostError::Crypto {
+                            reason: format!("recover_key failed: {e}"),
+                        })?;
+                    if pub_r.len() < 34 {
+                        return Err(HostError::Crypto {
+                            reason: "destination buffer too small for recovered public key"
+                                .to_owned(),
+                        });
+                    }
+                    mem[pub_r.start] = 1;
+                    mem[pub_r.start + 1..pub_r.start + 34].copy_from_slice(&recovered);
+                    Some(34)
                 }
-                mem[pub_r.start..pub_r.start + packed.len()].copy_from_slice(&packed);
-                Some(u64::from(packed.len() as u32))
+                _ => {
+                    let sig = Signature::try_from(&wire_sig).map_err(|e| HostError::Crypto {
+                        reason: format!("convert signature: {e}"),
+                    })?;
+                    let recovered = DefaultCryptoBackend
+                        .recover_key(&digest, &sig, CanonicalCheckMode::AllowNonCanonicalK1)
+                        .map_err(|e| HostError::Crypto {
+                            reason: format!("recover_key failed: {e}"),
+                        })?;
+                    let wire_pk = public_key_to_wire(&recovered)?;
+                    let mut w = FcWriter::new();
+                    wire_pk.fc_encode(&mut w).map_err(|e| HostError::Crypto {
+                        reason: format!("pack recovered key: {e}"),
+                    })?;
+                    let packed = w.into_bytes();
+
+                    // Exact Spring crypto.cpp:75-90 destination buffer sizing rules:
+                    // - Key types >= 2 (WebAuthn): require pub_len >= 33, copy min(pub_len, packed.len()), return packed.len()
+                    // - Key types 0, 1 (K1/R1): packed is 34 bytes (1-byte variant tag + 33-byte key); must fit in pub_len!
+                    if sig_which >= 2 {
+                        if pub_r.len() < 33 {
+                            return Err(HostError::Crypto {
+                                reason: "destination buffer must at least be able to hold an ECC public key"
+                                    .to_owned(),
+                            });
+                        }
+                        let copy_len = pub_r.len().min(packed.len());
+                        mem[pub_r.start..pub_r.start + copy_len]
+                            .copy_from_slice(&packed[..copy_len]);
+                        Some(u64::from(packed.len() as u32))
+                    } else {
+                        if pub_r.len() < packed.len() {
+                            return Err(HostError::Crypto {
+                                reason: "destination buffer too small for recovered public key"
+                                    .to_owned(),
+                            });
+                        }
+                        mem[pub_r.start..pub_r.start + packed.len()].copy_from_slice(&packed);
+                        Some(u64::from(packed.len() as u32))
+                    }
+                }
             }
         }
-        "assert_recover_key" => {
+        IntrinsicId::AssertRecoverKey => {
             let dig_r = GuardPageSemantics::validate_legacy_ptr(view, args[0] as u32, 32)?;
             let sig_r = GuardPageSemantics::validate_span(view, args[1] as u32, args[2] as u32, 1)?;
             let pub_r = GuardPageSemantics::validate_span(view, args[3] as u32, args[4] as u32, 1)?;
@@ -689,25 +767,53 @@ pub fn try_dispatch_crypto<B: HostBackend>(
                     reason: "Unactivated key type used when creating assert_recover_key".to_owned(),
                 });
             }
-            let sig = Signature::try_from(&wire_sig).map_err(|e| HostError::Crypto {
-                reason: e.to_string(),
-            })?;
-            let expected_pk = PublicKey::try_from(&wire_pub).map_err(|e| HostError::Crypto {
-                reason: e.to_string(),
-            })?;
-            let recovered = DefaultCryptoBackend
-                .recover_key(&digest, &sig, CanonicalCheckMode::AllowNonCanonicalK1)
-                .map_err(|e| HostError::Crypto {
-                    reason: format!("assert_recover_key failed: {e}"),
-                })?;
-            if recovered != expected_pk {
-                return Err(HostError::Crypto {
-                    reason: "Error expected key different than recovered key".to_owned(),
-                });
+            match (&wire_sig, &wire_pub) {
+                (WireSignature::K1(sig_bytes), WirePublicKey::K1(exp_bytes)) => {
+                    let recovered =
+                        recover_k1(&digest, sig_bytes, CanonicalCheckMode::AllowNonCanonicalK1)
+                            .map_err(|e| HostError::Crypto {
+                                reason: format!("assert_recover_key failed: {e}"),
+                            })?;
+                    if &recovered != exp_bytes {
+                        return Err(HostError::Crypto {
+                            reason: "Error expected key different than recovered key".to_owned(),
+                        });
+                    }
+                }
+                (WireSignature::R1(sig_bytes), WirePublicKey::R1(exp_bytes)) => {
+                    let recovered =
+                        recover_r1(&digest, sig_bytes).map_err(|e| HostError::Crypto {
+                            reason: format!("assert_recover_key failed: {e}"),
+                        })?;
+                    if &recovered != exp_bytes {
+                        return Err(HostError::Crypto {
+                            reason: "Error expected key different than recovered key".to_owned(),
+                        });
+                    }
+                }
+                _ => {
+                    let sig = Signature::try_from(&wire_sig).map_err(|e| HostError::Crypto {
+                        reason: e.to_string(),
+                    })?;
+                    let expected_pk =
+                        PublicKey::try_from(&wire_pub).map_err(|e| HostError::Crypto {
+                            reason: e.to_string(),
+                        })?;
+                    let recovered = DefaultCryptoBackend
+                        .recover_key(&digest, &sig, CanonicalCheckMode::AllowNonCanonicalK1)
+                        .map_err(|e| HostError::Crypto {
+                            reason: format!("assert_recover_key failed: {e}"),
+                        })?;
+                    if recovered != expected_pk {
+                        return Err(HostError::Crypto {
+                            reason: "Error expected key different than recovered key".to_owned(),
+                        });
+                    }
+                }
             }
             None
         }
-        "k1_recover" => {
+        IntrinsicId::K1Recover => {
             // crypto.cpp:245-261: span<const char> sig, span<const char> digest, span<char> pub -> i32 (0=ok, -1=fail)
             let sig_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let dig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
@@ -726,7 +832,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
                 Err(_) => Some(u64::from((-1i32) as u32)),
             }
         }
-        "sha3" => {
+        IntrinsicId::Sha3 => {
             // crypto.cpp:226-243: span<const char> input, span<char> output, int32_t keccak
             let in_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let out_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
@@ -737,7 +843,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             mem[out_r.start..out_r.start + copy_len].copy_from_slice(&digest[..copy_len]);
             None
         }
-        "blake2_f" => {
+        IntrinsicId::Blake2F => {
             // crypto.cpp:196-224: rounds, state, message, t0, t1, final, out -> i32 (0=ok, -1=fail)
             let rounds = args[0] as u32;
             let state_r =
@@ -765,7 +871,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
                 _ => Some(u64::from((-1i32) as u32)),
             }
         }
-        "mod_exp" => {
+        IntrinsicId::ModExp => {
             // crypto.cpp:156-194: base, exp, modulus, out -> i32 (0=ok, -1=fail)
             let base_r =
                 GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
@@ -781,7 +887,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
                 _ => Some(u64::from((-1i32) as u32)),
             }
         }
-        "alt_bn128_add" => {
+        IntrinsicId::AltBn128Add => {
             let op1_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let op2_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
             let out_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
@@ -797,7 +903,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             Some(u64::from(rc as u32))
         }
-        "alt_bn128_mul" => {
+        IntrinsicId::AltBn128Mul => {
             let pt_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let sc_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
             let out_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
@@ -813,7 +919,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             Some(u64::from(rc as u32))
         }
-        "alt_bn128_pair" => {
+        IntrinsicId::AltBn128Pair => {
             let pairs_r =
                 GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let rc = alt_bn128_pair(&mem[pairs_r], || {
@@ -823,7 +929,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             })?;
             Some(u64::from(rc as u32))
         }
-        "bls_g1_add" => {
+        IntrinsicId::BlsG1Add => {
             let op1_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let op2_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
             let out_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
@@ -839,7 +945,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             Some(u64::from(rc as u32))
         }
-        "bls_g2_add" => {
+        IntrinsicId::BlsG2Add => {
             let op1_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let op2_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
             let out_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
@@ -855,7 +961,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             Some(u64::from(rc as u32))
         }
-        "bls_g1_weighted_sum" => {
+        IntrinsicId::BlsG1WeightedSum => {
             let pts_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let scs_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
             let n = args[4] as u32;
@@ -876,7 +982,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             Some(u64::from(rc as u32))
         }
-        "bls_g2_weighted_sum" => {
+        IntrinsicId::BlsG2WeightedSum => {
             let pts_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let scs_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
             let n = args[4] as u32;
@@ -897,7 +1003,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             Some(u64::from(rc as u32))
         }
-        "bls_pairing" => {
+        IntrinsicId::BlsPairing => {
             let g1_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let g2_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
             let n = args[4] as u32;
@@ -918,7 +1024,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             Some(u64::from(rc as u32))
         }
-        "bls_g1_map" => {
+        IntrinsicId::BlsG1Map => {
             let e_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let out_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
             check_no_aliasing(&[&e_r, &out_r])?;
@@ -933,7 +1039,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             Some(u64::from(rc as u32))
         }
-        "bls_g2_map" => {
+        IntrinsicId::BlsG2Map => {
             let e_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let out_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
             check_no_aliasing(&[&e_r, &out_r])?;
@@ -948,7 +1054,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             Some(u64::from(rc as u32))
         }
-        "bls_fp_mod" => {
+        IntrinsicId::BlsFpMod => {
             let s_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let out_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
             check_no_aliasing(&[&s_r, &out_r])?;
@@ -963,7 +1069,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             Some(u64::from(rc as u32))
         }
-        "bls_fp_mul" => {
+        IntrinsicId::BlsFpMul => {
             let op1_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let op2_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
             let out_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
@@ -979,7 +1085,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             Some(u64::from(rc as u32))
         }
-        "bls_fp_exp" => {
+        IntrinsicId::BlsFpExp => {
             let base_r =
                 GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
             let exp_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
@@ -996,7 +1102,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
             }
             Some(u64::from(rc as u32))
         }
-        "mldsa_verify" => {
+        IntrinsicId::MldsaVerify => {
             // CNSA 2.0 FIPS 204 ML-DSA-87 verification:
             // env.mldsa_verify(msg_ptr, msg_len, sig_ptr, sig_len, pk_ptr, pk_len) -> i32
             // Returns 1 if valid, 0 if invalid; traps on out-of-bounds memory or DoS cap breach.
@@ -1024,7 +1130,7 @@ pub fn try_dispatch_crypto<B: HostBackend>(
                 Some(u64::from(ok))
             }
         }
-        "lms_verify" => {
+        IntrinsicId::LmsVerify => {
             // CNSA 2.0 RFC 8554 / SP 800-208 LMS/HSS verification:
             // env.lms_verify(msg_ptr, msg_len, sig_ptr, sig_len, pk_ptr, pk_len) -> i32
             // Returns 1 if valid, 0 if invalid; traps on out-of-bounds memory or DoS cap breach.
@@ -1152,24 +1258,19 @@ pub fn sha3_256_checked<B: HostBackend>(
     backend: &B,
 ) -> Result<[u8; 32], HostError> {
     const RATE: usize = 136; // (1600 - 2*256) / 8
+    const BLOCKS_PER_CHECK: usize = HASH_CHECKTIME_CHUNK / RATE; // 7 blocks = 952 bytes <= 1024
     let mut st = [0u64; 25];
-    let mut buf = [0u8; RATE];
-    let mut pos = 0usize;
-    let mut since_check = 0usize;
+    let (blocks, rem) = data.as_chunks::<RATE>();
+    let mut blocks_since_check = 0usize;
 
-    for &b in data {
-        buf[pos] = b;
-        pos += 1;
-        if pos == RATE {
-            for (i, chunk) in buf.as_chunks::<8>().0.iter().enumerate() {
-                st[i] ^= u64::from_le_bytes(*chunk);
-            }
-            keccak_f1600(&mut st);
-            pos = 0;
+    for blk in blocks {
+        for (i, chunk) in blk.as_chunks::<8>().0.iter().enumerate() {
+            st[i] ^= u64::from_le_bytes(*chunk);
         }
-        since_check += 1;
-        if since_check >= HASH_CHECKTIME_CHUNK {
-            since_check = 0;
+        keccak_f1600(&mut st);
+        blocks_since_check += 1;
+        if blocks_since_check >= BLOCKS_PER_CHECK {
+            blocks_since_check = 0;
             backend
                 .check_deadline()
                 .map_err(|_| HostError::DeadlineExceeded)?;
@@ -1177,8 +1278,9 @@ pub fn sha3_256_checked<B: HostBackend>(
     }
 
     // Domain separation padding: 0x01 for Keccak-256, 0x06 for NIST SHA3-256.
-    buf[pos..].fill(0);
-    buf[pos] = if is_keccak { 0x01 } else { 0x06 };
+    let mut buf = [0u8; RATE];
+    buf[..rem.len()].copy_from_slice(rem);
+    buf[rem.len()] = if is_keccak { 0x01 } else { 0x06 };
     buf[RATE - 1] |= 0x80;
     for (i, chunk) in buf.as_chunks::<8>().0.iter().enumerate() {
         st[i] ^= u64::from_le_bytes(*chunk);

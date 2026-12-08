@@ -6,7 +6,7 @@ use antelope_primitives::{
     ProducerAuthority, Transaction, WirePublicKey, WireWebAuthnPublicKey,
 };
 use antelope_state::backend::FinalizedBackend;
-use antelope_state::keys::encode_permission_key;
+use antelope_state::keys::{encode_permission_key, encode_u64_key};
 use antelope_state::ram::{
     BILLABLE_SIZE_KEY_WEIGHT, BILLABLE_SIZE_PERMISSION, BILLABLE_SIZE_PERMISSION_LEVEL_WEIGHT,
     BILLABLE_SIZE_WAIT_WEIGHT, OVERHEAD_PER_ACCOUNT_RAM_BYTES,
@@ -139,32 +139,85 @@ pub fn get_chain_permission<B: FinalizedBackend>(
     owner: u64,
     name: u64,
 ) -> Result<Option<ChainPermissionRow>, ChainError> {
-    let key = encode_permission_key(owner, name);
-    let Some(raw) = state.get_slot(StorageSlot::Permission, &key)? else {
+    let Some(mut row) = get_chain_permission_without_usage(state, owner, name)? else {
         return Ok(None);
     };
-    let mut r = FcReader::new(&raw);
-    let err = |e: antelope_primitives::CodecError| ChainError::ValidationFailed {
-        block_num: 0,
-        reason: format!("failed decoding permission_object row: {e}"),
-    };
-    let parent = u64::fc_decode(&mut r).map_err(err)?;
-    let row_owner = u64::fc_decode(&mut r).map_err(err)?;
-    let row_name = u64::fc_decode(&mut r).map_err(err)?;
-    let last_updated = i64::fc_decode(&mut r).map_err(err)?;
-    let mut last_used = i64::fc_decode(&mut r).map_err(err)?;
-    let auth = Authority::fc_decode(&mut r).map_err(err)?;
     if let Some(usage) = state.get_permission_usage(owner, name)? {
-        last_used = usage.last_used;
+        row.last_used = usage.last_used;
     }
-    Ok(Some(ChainPermissionRow {
-        parent,
-        owner: row_owner,
-        name: row_name,
-        last_updated,
-        last_used,
-        auth,
-    }))
+    Ok(Some(row))
+}
+
+/// Zero-copy read of `permission_object` from `StorageSlot::Permission` without querying
+/// `StorageSlot::PermissionUsage` (used on hot authorization checks that never read `last_used`).
+pub fn get_chain_permission_without_usage<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    owner: u64,
+    name: u64,
+) -> Result<Option<ChainPermissionRow>, ChainError> {
+    let key = encode_permission_key(owner, name);
+    let mut decode_err: Option<ChainError> = None;
+    let res = state.with_slot_bytes(StorageSlot::Permission, &key, |raw| {
+        let mut r = FcReader::new(raw);
+        let mk_err = |e: antelope_primitives::CodecError| ChainError::ValidationFailed {
+            block_num: 0,
+            reason: format!("failed decoding permission_object row: {e}"),
+        };
+        let parent = match u64::fc_decode(&mut r) {
+            Ok(v) => v,
+            Err(e) => {
+                decode_err = Some(mk_err(e));
+                return Ok(None);
+            }
+        };
+        let row_owner = match u64::fc_decode(&mut r) {
+            Ok(v) => v,
+            Err(e) => {
+                decode_err = Some(mk_err(e));
+                return Ok(None);
+            }
+        };
+        let row_name = match u64::fc_decode(&mut r) {
+            Ok(v) => v,
+            Err(e) => {
+                decode_err = Some(mk_err(e));
+                return Ok(None);
+            }
+        };
+        let last_updated = match i64::fc_decode(&mut r) {
+            Ok(v) => v,
+            Err(e) => {
+                decode_err = Some(mk_err(e));
+                return Ok(None);
+            }
+        };
+        let last_used = match i64::fc_decode(&mut r) {
+            Ok(v) => v,
+            Err(e) => {
+                decode_err = Some(mk_err(e));
+                return Ok(None);
+            }
+        };
+        let auth = match Authority::fc_decode(&mut r) {
+            Ok(v) => v,
+            Err(e) => {
+                decode_err = Some(mk_err(e));
+                return Ok(None);
+            }
+        };
+        Ok(Some(ChainPermissionRow {
+            parent,
+            owner: row_owner,
+            name: row_name,
+            last_updated,
+            last_used,
+            auth,
+        }))
+    })?;
+    if let Some(err) = decode_err {
+        return Err(err);
+    }
+    Ok(res.flatten())
 }
 
 /// Writes a `permission_object` directly to `StorageSlot::Permission` (wire-identical to
@@ -267,8 +320,12 @@ pub struct StatePermissionLookup<'a, B: FinalizedBackend>(pub &'a ChainState<B>)
 
 impl<B: FinalizedBackend> PermissionLookup for StatePermissionLookup<'_, B> {
     fn find_permission(&self, level: PermissionLevel) -> Option<PermissionRecord> {
-        let row = get_chain_permission(self.0, level.actor.as_u64(), level.permission.as_u64())
-            .ok()??;
+        let row = get_chain_permission_without_usage(
+            self.0,
+            level.actor.as_u64(),
+            level.permission.as_u64(),
+        )
+        .ok()??;
         let parent = if row.parent == 0 {
             None
         } else {
@@ -405,13 +462,13 @@ pub fn record_input_transaction<B: FinalizedBackend>(
     expiration_sec: u32,
     block_num: u32,
 ) -> Result<(), ChainError> {
-    if state.get_transaction(trx_id.as_bytes())?.is_some() {
+    if state.slot_exists(StorageSlot::Transaction, trx_id.as_bytes())? {
         return Err(ChainError::ValidationFailed {
             block_num,
             reason: format!("duplicate transaction {trx_id}"),
         });
     }
-    state.put_transaction(&TransactionRow {
+    state.put_transaction_new(&TransactionRow {
         expiration: expiration_sec,
         trx_id: *trx_id.as_bytes(),
     })?;
@@ -604,8 +661,9 @@ fn account_exists<B: FinalizedBackend>(
     state: &ChainState<B>,
     account: Name,
 ) -> Result<bool, ChainError> {
-    let raw = account.as_u64();
-    Ok(state.get_account(raw)?.is_some() || state.get_account_metadata(raw)?.is_some())
+    let key = encode_u64_key(account.as_u64());
+    Ok(state.slot_exists(StorageSlot::Account, &key)?
+        || state.slot_exists(StorageSlot::AccountMetadata, &key)?)
 }
 
 /// Validates referenced accounts and authorizations on `trx` matching Spring
@@ -659,8 +717,8 @@ pub fn validate_referenced_accounts<B: FinalizedBackend>(
                     reason: format!("action's authorizing actor '{}' does not exist", auth.actor),
                 });
             }
-            if get_chain_permission(state, auth.actor.as_u64(), auth.permission.as_u64())?.is_none()
-            {
+            let perm_key = encode_permission_key(auth.actor.as_u64(), auth.permission.as_u64());
+            if !state.slot_exists(StorageSlot::Permission, &perm_key)? {
                 return Err(ChainError::ValidationFailed {
                     block_num,
                     reason: format!(
@@ -859,6 +917,183 @@ pub fn validate_transaction_cpu_net_limits<B: FinalizedBackend>(
     }
 
     Ok(())
+}
+
+/// Fused single-pass objective CPU/NET validation and usage billing using caller-cached
+/// `ResourceLimitsConfigRow` and `ResourceLimitsRow` lookup — eliminates 10 redundant
+/// MDBX/overlay reads per transaction while remaining bit-for-bit identical to calling
+/// [`validate_transaction_cpu_net_limits`] followed by [`add_transaction_resource_usage`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_and_bill_transaction_resources_cached<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    cfg: &ChainConfig,
+    rl_cfg: Option<&antelope_state::types::ResourceLimitsConfigRow>,
+    mut get_rl_limits: impl FnMut(
+        &ChainState<B>,
+        u64,
+    ) -> Result<
+        Option<antelope_state::types::ResourceLimitsRow>,
+        ChainError,
+    >,
+    trx: &Transaction,
+    billed_accounts: &[Name],
+    billed_cpu_us: u64,
+    check_min_cpu: bool,
+    rounded_net_usage: u64,
+    pending_slot: u32,
+    block_num: u32,
+) -> Result<(), ChainError> {
+    let mut rls_opt = state.get_resource_limits_state()?;
+    let (block_net_limit, block_cpu_limit) = match (rls_opt.as_ref(), rl_cfg) {
+        (Some(rls), Some(rc)) => (
+            rc.net_limit_parameters
+                .max
+                .saturating_sub(rls.pending_net_usage),
+            rc.cpu_limit_parameters
+                .max
+                .saturating_sub(rls.pending_cpu_usage),
+        ),
+        _ => (cfg.max_block_net_usage, u64::from(cfg.max_block_cpu_usage)),
+    };
+
+    // Fast single-account path (99.99% of post-ONLY_BILL_FIRST_AUTHORIZER transactions):
+    // reads `ResourceUsage` ONCE and writes it ONCE without any heap allocation!
+    if billed_accounts.len() == 1 {
+        let acct = billed_accounts[0];
+        let limits = get_rl_limits(state, acct.as_u64())?;
+        let usage_opt = state.get_resource_usage(acct.as_u64())?;
+
+        // 1. Objective NET limit check
+        let mut net_limit = block_net_limit.min(u64::from(cfg.max_transaction_net_usage));
+        if trx.header.max_net_usage_words.0 > 0 {
+            let trx_net_limit = u64::from(trx.header.max_net_usage_words.0).saturating_mul(8);
+            net_limit = net_limit.min(trx_net_limit);
+        }
+        if let (Some(rls), Some(rc)) = (rls_opt.as_ref(), rl_cfg) {
+            let net_weight = limits.map_or(-1, |l| l.net_weight);
+            let window_u32 = rc.account_net_usage_average_window;
+            if net_weight >= 0 && rls.total_net_weight != 0 && window_u32 != 0 {
+                let window_size = u128::from(window_u32);
+                let mut acc = usage_opt.map_or_else(UsageAccumulator::default, |u| u.net_usage);
+                if pending_slot > acc.last_ordinal {
+                    usage_accumulator_add(&mut acc, 0, pending_slot, window_u32, block_num)?;
+                }
+                let virtual_capacity = window_size * u128::from(rls.virtual_net_limit);
+                let max_user_use = (virtual_capacity * u128::from(net_weight as u64))
+                    / u128::from(rls.total_net_weight);
+                let used_in_window = (u128::from(acc.value_ex) * window_size)
+                    .div_ceil(u128::from(RATE_LIMITING_PRECISION));
+                let acct_net = max_user_use
+                    .saturating_sub(used_in_window)
+                    .min(i64::MAX as u128) as u64;
+                net_limit = net_limit.min(acct_net);
+            }
+        }
+        if rounded_net_usage > net_limit {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "transaction net usage ({rounded_net_usage} bytes) exceeds objective limit ({net_limit} bytes)"
+                ),
+            });
+        }
+
+        // 2. Objective CPU minimum check
+        if check_min_cpu && billed_cpu_us < u64::from(cfg.min_transaction_cpu_usage) {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "cannot bill CPU time ({billed_cpu_us} us) less than minimum ({} us)",
+                    cfg.min_transaction_cpu_usage
+                ),
+            });
+        }
+
+        // 3. Objective CPU limit check
+        if billed_cpu_us > 0 {
+            let mut cpu_limit = block_cpu_limit.min(u64::from(cfg.max_transaction_cpu_usage));
+            if trx.header.max_cpu_usage_ms > 0 {
+                let trx_cpu_limit = u64::from(trx.header.max_cpu_usage_ms).saturating_mul(1_000);
+                cpu_limit = cpu_limit.min(trx_cpu_limit);
+            }
+            if let (Some(rls), Some(rc)) = (rls_opt.as_ref(), rl_cfg) {
+                let cpu_weight = limits.map_or(-1, |l| l.cpu_weight);
+                let window_u32 = rc.account_cpu_usage_average_window;
+                if cpu_weight >= 0 && rls.total_cpu_weight != 0 && window_u32 != 0 {
+                    let window_size = u128::from(window_u32);
+                    let mut acc = usage_opt.map_or_else(UsageAccumulator::default, |u| u.cpu_usage);
+                    if pending_slot > acc.last_ordinal {
+                        usage_accumulator_add(&mut acc, 0, pending_slot, window_u32, block_num)?;
+                    }
+                    let virtual_capacity = window_size * u128::from(rls.virtual_cpu_limit);
+                    let max_user_use = (virtual_capacity * u128::from(cpu_weight as u64))
+                        / u128::from(rls.total_cpu_weight);
+                    let used_in_window = (u128::from(acc.value_ex) * window_size)
+                        .div_ceil(u128::from(RATE_LIMITING_PRECISION));
+                    let acct_cpu = max_user_use
+                        .saturating_sub(used_in_window)
+                        .min(i64::MAX as u128) as u64;
+                    cpu_limit = cpu_limit.min(acct_cpu);
+                }
+            }
+            if billed_cpu_us > cpu_limit {
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!(
+                        "billed CPU time ({billed_cpu_us} us) exceeds objective limit ({cpu_limit} us)"
+                    ),
+                });
+            }
+        }
+
+        // 4. Bill usage in one write each for `ResourceUsage` and `ResourceLimitsState`
+        if let Some(rc) = rl_cfg {
+            if let Some(mut usage) = usage_opt {
+                usage_accumulator_add(
+                    &mut usage.net_usage,
+                    rounded_net_usage,
+                    pending_slot,
+                    rc.account_net_usage_average_window,
+                    block_num,
+                )?;
+                usage_accumulator_add(
+                    &mut usage.cpu_usage,
+                    billed_cpu_us,
+                    pending_slot,
+                    rc.account_cpu_usage_average_window,
+                    block_num,
+                )?;
+                state.put_resource_usage(&usage)?;
+            }
+            if let Some(ref mut rls) = rls_opt {
+                rls.pending_cpu_usage = rls.pending_cpu_usage.saturating_add(billed_cpu_us);
+                rls.pending_net_usage = rls.pending_net_usage.saturating_add(rounded_net_usage);
+                state.put_resource_limits_state(rls)?;
+            }
+        }
+        return Ok(());
+    }
+
+    // General multi-account fallback
+    validate_transaction_cpu_net_limits(
+        state,
+        cfg,
+        trx,
+        billed_accounts,
+        billed_cpu_us,
+        check_min_cpu,
+        rounded_net_usage,
+        pending_slot,
+        block_num,
+    )?;
+    add_transaction_resource_usage(
+        state,
+        billed_accounts,
+        billed_cpu_us,
+        rounded_net_usage,
+        pending_slot,
+        block_num,
+    )
 }
 
 /// Decays and bills CPU/NET usage for `billed_accounts` and accumulates block pending usage

@@ -336,6 +336,59 @@ impl ReversibleOverlay {
         Ok((finalized, spilled_count, hot_count))
     }
 
+    /// Borrows all reversible blocks with `block_num <= lib_block_num` in exact ascending block
+    /// order (spilled WAL blocks first, then hot RAM blocks) without cloning hot RAM blocks.
+    ///
+    /// Passes `(blocks, spilled_count)` to `f` and returns `(spilled_count, hot_count, output)` so
+    /// callers can commit finalized state atomically before calling
+    /// [`Self::commit_finalized_counts`] (or [`Self::pop_hot_finalized`] when `spilled_count == 0`).
+    pub fn with_finalized_up_to<R>(
+        &mut self,
+        lib_block_num: u32,
+        f: impl FnOnce(&[&ReversibleBlock], usize) -> Result<R, StateError>,
+    ) -> Result<(usize, usize, R), StateError> {
+        let spilled_count = self
+            .spilled_blocks
+            .iter()
+            .take_while(|m| m.block_num <= lib_block_num)
+            .count();
+
+        let mut spilled_owned = Vec::with_capacity(spilled_count);
+        if spilled_count > 0 {
+            self.flush_wal()?;
+            for idx in 0..spilled_count {
+                let meta = self.spilled_blocks[idx];
+                spilled_owned.push(self.read_spilled_frame(meta)?);
+            }
+        }
+
+        let hot_count = self
+            .hot_blocks
+            .iter()
+            .take_while(|b| b.block_num <= lib_block_num)
+            .count();
+
+        let mut refs: Vec<&ReversibleBlock> = Vec::with_capacity(spilled_count + hot_count);
+        for blk in &spilled_owned {
+            refs.push(blk);
+        }
+        for blk in self.hot_blocks.iter().take(hot_count) {
+            refs.push(blk);
+        }
+        let out = f(&refs, spilled_count)?;
+        Ok((spilled_count, hot_count, out))
+    }
+
+    /// Infallibly pops `hot_count` already-finalized blocks from `hot_blocks` when
+    /// `spilled_count == 0`.
+    pub fn pop_hot_finalized(&mut self, hot_count: usize) {
+        for _ in 0..hot_count {
+            if let Some(blk) = self.hot_blocks.pop_front() {
+                self.current_ram_bytes = self.current_ram_bytes.saturating_sub(blk.approx_bytes);
+            }
+        }
+    }
+
     /// Commits a previously peeked finalization prefix (`spilled_count` WAL blocks and
     /// `hot_count` RAM blocks), resetting the WAL **before** removing metadata when all
     /// spilled blocks are finalized so a WAL reset failure never loses recovery metadata.

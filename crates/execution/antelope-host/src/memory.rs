@@ -104,6 +104,7 @@ impl GuardPageSemantics {
     ///   `PROT_READ` pre-memory guard page, so `ptr == mem.byte_len` succeeds while
     ///   `ptr == mem.byte_len + 1` traps!).
     /// - When `byte_len > 0`: succeeds iff `u64::from(ptr) + byte_len <= u64::from(mem.byte_len)`.
+    #[inline]
     pub fn validate_span(
         mem: LinearMemoryView,
         ptr: u32,
@@ -119,19 +120,6 @@ impl GuardPageSemantics {
 
         let byte_len = u64::from(count) * u64::from(elem_size);
         let mem_len = u64::from(mem.byte_len);
-
-        if byte_len == 0 {
-            if u64::from(ptr) > mem_len {
-                return Err(PointerError::OutOfBounds {
-                    ptr,
-                    byte_len: 0,
-                    mem_len: mem.byte_len,
-                });
-            }
-            let start = ptr as usize;
-            return Ok(start..start);
-        }
-
         let end = u64::from(ptr) + byte_len;
         if end > mem_len {
             return Err(PointerError::OutOfBounds {
@@ -146,6 +134,7 @@ impl GuardPageSemantics {
 
     /// Validates a `legacy_ptr<T>` single-element pointer (`common.hpp:99-103`):
     /// explicitly rejects `ptr == 0` before checking bounds for `1 * elem_size` bytes.
+    #[inline]
     pub fn validate_legacy_ptr(
         mem: LinearMemoryView,
         ptr: u32,
@@ -160,6 +149,7 @@ impl GuardPageSemantics {
     /// Validates `env.memcpy(dst, src, len)` (`common.hpp:68-73`, `memory.cpp:4-9`):
     /// validates `dst` and `src` for `len` bytes, performs the consensus **extra 1-byte
     /// destination check** even when `len == 0`, and rejects overlapping buffers.
+    #[inline]
     pub fn validate_memcpy(
         mem: LinearMemoryView,
         dst: u32,
@@ -169,7 +159,9 @@ impl GuardPageSemantics {
         let dst_range = Self::validate_span(mem, dst, len, 1)?;
         let src_range = Self::validate_span(mem, src, len, 1)?;
         // Consensus quirk: memcpy_params validates dst for 1 byte even when len == 0.
-        let _ = Self::validate_span(mem, dst, 1, 1)?;
+        if len == 0 {
+            let _ = Self::validate_span(mem, dst, 1, 1)?;
+        }
         if dst.abs_diff(src) < len {
             return Err(PointerError::AliasingBuffers { dst, src, len });
         }
@@ -178,6 +170,7 @@ impl GuardPageSemantics {
 
     /// Validates `env.memmove(dst, src, len)` (`common.hpp:68-73`, `memory.cpp:11-14`):
     /// shares `memcpy_params` (including the extra 1-byte destination check) but allows overlap.
+    #[inline]
     pub fn validate_memmove(
         mem: LinearMemoryView,
         dst: u32,
@@ -186,24 +179,30 @@ impl GuardPageSemantics {
     ) -> Result<(Range<usize>, Range<usize>), PointerError> {
         let dst_range = Self::validate_span(mem, dst, len, 1)?;
         let src_range = Self::validate_span(mem, src, len, 1)?;
-        let _ = Self::validate_span(mem, dst, 1, 1)?;
+        if len == 0 {
+            let _ = Self::validate_span(mem, dst, 1, 1)?;
+        }
         Ok((dst_range, src_range))
     }
 
     /// Validates `env.memset(dst, val, len)` (`common.hpp:81-85`):
     /// validates `dst` for `len` bytes PLUS the consensus extra 1-byte destination check.
+    #[inline]
     pub fn validate_memset(
         mem: LinearMemoryView,
         dst: u32,
         len: u32,
     ) -> Result<Range<usize>, PointerError> {
         let dst_range = Self::validate_span(mem, dst, len, 1)?;
-        let _ = Self::validate_span(mem, dst, 1, 1)?;
+        if len == 0 {
+            let _ = Self::validate_span(mem, dst, 1, 1)?;
+        }
         Ok(dst_range)
     }
 
     /// Validates `env.memcmp(lhs, rhs, len)` (`common.hpp:75-79`):
     /// does **NOT** perform the extra 1-byte check, so `memcmp(mem_len, mem_len, 0)` succeeds.
+    #[inline]
     pub fn validate_memcmp(
         mem: LinearMemoryView,
         lhs: u32,
@@ -219,6 +218,7 @@ impl GuardPageSemantics {
     ///
     /// Returns the byte slice up to (excluding) the terminating `0u8`, or traps if `ptr`
     /// is out of bounds or no `0u8` appears before the end of linear memory.
+    #[inline]
     pub fn validate_cstr(
         mem: &[u8],
         has_memory_section: bool,
@@ -242,6 +242,7 @@ impl GuardPageSemantics {
     /// Returns `true` if two memory ranges alias (`preconditions.hpp:70-93`).
     ///
     /// Per `core_precondition`, zero-length ranges never alias with any range.
+    #[inline]
     pub const fn ranges_alias(a: &Range<usize>, b: &Range<usize>) -> bool {
         if a.start == a.end || b.start == b.end {
             return false;

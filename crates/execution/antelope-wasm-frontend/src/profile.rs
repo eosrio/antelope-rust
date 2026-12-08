@@ -441,9 +441,20 @@ impl WasmFrontend {
     }
 
     /// Constructs the recommended frontend configuration for compiled engines (Approach B:
-    /// in-module pure-WASM SoftFloat + inline 6 bitwise sign ops, Q7 call-depth).
+    /// in-module SoftFloat + inline 6 bitwise sign ops, Q7 call-depth, full software bounds).
     pub const fn for_in_module_softfloat() -> Self {
         Self::new(SoftFloatPlacement::InModulePureWasm)
+    }
+
+    /// Constructs the high-throughput compiled-engine frontend using IEEE-754 hardware float
+    /// fast-paths with exact SoftFloat NaN fallback and native hardware guard pages (rewriting
+    /// `memory.grow`/`memory.size` hooks only, with zero per-load/store software bounds checks;
+    /// rare negative `memory.grow` triggers transparent action rollback & software-bounds fallback).
+    pub const fn for_native_compiled() -> Self {
+        Self {
+            profile: LegacyProfile,
+            rewriter: AntelopeModuleRewriter::for_native_compiled(),
+        }
     }
 
     /// Returns the active [`LegacyProfile`].
