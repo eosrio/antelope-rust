@@ -7,12 +7,19 @@
 //! - Bounded concurrent peer connections (`max_peers`),
 //! - Per-peer token-bucket rate limiting (`max_messages_per_sec_per_peer`),
 //! - Explicit handshake / payload read / write timeouts (`io_timeout`),
-//! - Exact `chain_id` and self-connection verification sending `go_away_message` on mismatch,
+//! - Exact `chain_id`, self-connection, and duplicate `node_id` deduplication via shared
+//!   [`PeerRegistry`], sending `go_away_message` (`WrongChain`, `SelfConnect`, `Duplicate`),
+//! - Separate per-peer high-priority consensus/control and bounded low-priority transaction
+//!   outbound queues drained with biased priority selection so transaction floods never starve
+//!   or drop blocks, Savanna votes, or control replies,
+//! - Configurable per-peer / listener / IP / CIDR / `node_id` transaction gossip isolation
+//!   ([`PeerGossipPolicy`]) for BP-only peering,
 //! - Block streaming for `sync_request_message` and `request_message` via [`BlockProvider`],
 //! - Live broadcast and inbound relay of `signed_block`, `packed_transaction`, and `vote_message`.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,8 +36,155 @@ use crate::p2p::{
     generate_ephemeral_node_id,
 };
 
-const DEFAULT_PEER_OUTBOUND_QUEUE: usize = 256;
+const DEFAULT_PEER_CONSENSUS_QUEUE: usize = 256;
+const DEFAULT_PEER_TX_QUEUE: usize = 256;
 const DEFAULT_INBOUND_EVENT_QUEUE: usize = 1024;
+
+/// Pure-Rust IPv4 / IPv6 CIDR prefix for peer gossip isolation rules (zero external crates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IpCidr {
+    network: IpAddr,
+    prefix_len: u8,
+}
+
+impl IpCidr {
+    /// Creates a normalized CIDR range, returning `None` if `prefix_len` exceeds the address
+    /// bit width (`32` for IPv4, `128` for IPv6).
+    #[must_use]
+    pub fn new(addr: IpAddr, prefix_len: u8) -> Option<Self> {
+        match addr {
+            IpAddr::V4(v4) if prefix_len <= 32 => {
+                let masked = Ipv4Addr::from(u32::from(v4) & ipv4_mask(prefix_len));
+                Some(Self {
+                    network: IpAddr::V4(masked),
+                    prefix_len,
+                })
+            }
+            IpAddr::V6(v6) if prefix_len <= 128 => {
+                let masked = Ipv6Addr::from(u128::from(v6) & ipv6_mask(prefix_len));
+                Some(Self {
+                    network: IpAddr::V6(masked),
+                    prefix_len,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the normalized network address of this CIDR range.
+    #[must_use]
+    pub const fn network(&self) -> IpAddr {
+        self.network
+    }
+
+    /// Returns the prefix length in bits (`0..=32` for IPv4, `0..=128` for IPv6).
+    #[must_use]
+    pub const fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    /// Returns `true` if `ip` lies inside this CIDR range (also matching IPv4-mapped IPv6
+    /// addresses such as `::ffff:127.0.0.1` against IPv4 CIDRs).
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.network, ip) {
+            (IpAddr::V4(net), IpAddr::V4(addr)) => {
+                (u32::from(addr) & ipv4_mask(self.prefix_len)) == u32::from(net)
+            }
+            (IpAddr::V4(net), IpAddr::V6(addr)) => addr
+                .to_ipv4_mapped()
+                .is_some_and(|v4| (u32::from(v4) & ipv4_mask(self.prefix_len)) == u32::from(net)),
+            (IpAddr::V6(net), IpAddr::V6(addr)) => {
+                (u128::from(addr) & ipv6_mask(self.prefix_len)) == u128::from(net)
+            }
+            (IpAddr::V6(net), IpAddr::V4(addr)) => {
+                let mapped = addr.to_ipv6_mapped();
+                (u128::from(mapped) & ipv6_mask(self.prefix_len)) == u128::from(net)
+            }
+        }
+    }
+}
+
+impl FromStr for IpCidr {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (addr_part, prefix_part) = s
+            .split_once('/')
+            .ok_or_else(|| format!("invalid CIDR '{s}': expected '<ip>/<prefix_len>'"))?;
+        let addr: IpAddr = addr_part
+            .parse()
+            .map_err(|e| format!("invalid CIDR address '{addr_part}': {e}"))?;
+        let prefix_len: u8 = prefix_part
+            .parse()
+            .map_err(|e| format!("invalid CIDR prefix length '{prefix_part}': {e}"))?;
+        Self::new(addr, prefix_len)
+            .ok_or_else(|| format!("CIDR prefix length /{prefix_len} out of range for {addr}"))
+    }
+}
+
+const fn ipv4_mask(prefix_len: u8) -> u32 {
+    if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_len)
+    }
+}
+
+const fn ipv6_mask(prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix_len)
+    }
+}
+
+fn ip_matches(configured: IpAddr, peer: IpAddr) -> bool {
+    match (configured, peer) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => a == b,
+        (IpAddr::V6(a), IpAddr::V6(b)) => a == b,
+        (IpAddr::V4(a), IpAddr::V6(b)) => b.to_ipv4_mapped() == Some(a),
+        (IpAddr::V6(a), IpAddr::V4(b)) => a.to_ipv4_mapped() == Some(b),
+    }
+}
+
+/// Per-peer outbound gossip policy controlling whether low-priority `packed_transaction`
+/// frames (variant `8`) are broadcast to a peer.
+///
+/// Consensus frames (`SignedBlock` variant `7` and Savanna `VoteMessage` variant `9`) and
+/// control frames (`Handshake`, `Time`, `SyncRequest` replies, `GoAway`) always flow at full
+/// priority regardless of this policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PeerGossipPolicy {
+    /// When `true`, outbound `packed_transaction` relays are never enqueued to this peer
+    /// (used for `:blk` peers, BP-isolated private peers, and tx-suppressed listeners).
+    pub suppress_tx_gossip: bool,
+}
+
+impl PeerGossipPolicy {
+    /// Full gossip policy: blocks, Savanna votes, and packed transactions are all relayed.
+    #[must_use]
+    pub const fn full() -> Self {
+        Self {
+            suppress_tx_gossip: false,
+        }
+    }
+
+    /// BP / blocks-and-votes-only isolation policy: blocks and Savanna votes flow at full
+    /// speed while outbound `packed_transaction` gossip is suppressed.
+    #[must_use]
+    pub const fn tx_isolated() -> Self {
+        Self {
+            suppress_tx_gossip: true,
+        }
+    }
+
+    /// Returns `true` when outbound `packed_transaction` broadcast is permitted for this peer.
+    #[must_use]
+    pub const fn allows_tx_gossip(&self) -> bool {
+        !self.suppress_tx_gossip
+    }
+}
 
 /// Snapshot of local chain LIB and head advertised in outbound P2P handshakes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -153,6 +307,21 @@ pub struct P2pServerConfig {
     pub max_messages_per_sec_per_peer: u32,
     /// Maximum blocks streamed per `sync_request_message`.
     pub max_sync_batch_blocks: u32,
+    /// Per-peer high-priority outbound queue capacity for consensus and control frames
+    /// (`SignedBlock`, Savanna `VoteMessage`, `Handshake`, `Time`, `SyncRequest` replies, `GoAway`).
+    pub consensus_outbound_queue: usize,
+    /// Per-peer bounded low-priority outbound queue capacity for `packed_transaction` frames.
+    pub tx_outbound_queue: usize,
+    /// When `true`, suppresses outbound `packed_transaction` gossip for ALL peers on this
+    /// listener (e.g., dedicated private BP-only peering listeners), while blocks and Savanna
+    /// votes still flow at full speed.
+    pub suppress_tx_gossip: bool,
+    /// Remote peer IP addresses isolated from outbound `packed_transaction` gossip.
+    pub tx_isolated_peers: Vec<IpAddr>,
+    /// Remote peer IP CIDR ranges isolated from outbound `packed_transaction` gossip.
+    pub tx_isolated_cidrs: Vec<IpCidr>,
+    /// Specific remote peer `node_id`s isolated from outbound `packed_transaction` gossip.
+    pub tx_isolated_node_ids: Vec<Checksum256>,
 }
 
 impl P2pServerConfig {
@@ -172,7 +341,37 @@ impl P2pServerConfig {
             io_timeout: Duration::from_secs(10),
             max_messages_per_sec_per_peer: 500,
             max_sync_batch_blocks: 500,
+            consensus_outbound_queue: DEFAULT_PEER_CONSENSUS_QUEUE,
+            tx_outbound_queue: DEFAULT_PEER_TX_QUEUE,
+            suppress_tx_gossip: false,
+            tx_isolated_peers: Vec::new(),
+            tx_isolated_cidrs: Vec::new(),
+            tx_isolated_node_ids: Vec::new(),
         }
+    }
+
+    /// Resolves the effective [`PeerGossipPolicy`] for an inbound peer connection given its
+    /// socket address, authenticated `node_id`, and handshake `p2p_address`.
+    #[must_use]
+    pub fn resolve_peer_gossip_policy(
+        &self,
+        peer_addr: SocketAddr,
+        peer_node_id: Checksum256,
+        peer_p2p_address: &str,
+    ) -> PeerGossipPolicy {
+        let peer_ip = peer_addr.ip();
+        let suppress_tx_gossip = self.suppress_tx_gossip
+            || peer_p2p_address.contains(":blk")
+            || self
+                .tx_isolated_peers
+                .iter()
+                .any(|&ip| ip_matches(ip, peer_ip))
+            || self
+                .tx_isolated_cidrs
+                .iter()
+                .any(|cidr| cidr.contains(peer_ip))
+            || self.tx_isolated_node_ids.contains(&peer_node_id);
+        PeerGossipPolicy { suppress_tx_gossip }
     }
 }
 
@@ -204,73 +403,332 @@ pub enum InboundP2pEvent {
     },
 }
 
-struct PeerEntry {
-    peer_addr: SocketAddr,
-    tx: mpsc::Sender<Vec<u8>>,
-    blocks_only: bool,
+/// Runtime hardening counters exposed by [`PeerRegistry`] and [`P2pServerHandle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct P2pServerStats {
+    /// Total duplicate `node_id` registrations rejected (inbound `GoAway(Duplicate)` + outbound dedup).
+    pub duplicate_rejections: u64,
+    /// Total low-priority `packed_transaction` broadcast frames dropped due to saturated tx queues.
+    pub tx_frames_dropped: u64,
+    /// Total high-priority consensus broadcast frames dropped due to saturated consensus queues.
+    pub consensus_frames_dropped: u64,
+    /// Total `packed_transaction` broadcast deliveries suppressed by peer [`PeerGossipPolicy`].
+    pub tx_suppressed_skips: u64,
 }
 
-struct PeerRegistry {
+struct PeerEntry {
+    peer_addr: SocketAddr,
+    node_id: Checksum256,
+    consensus_tx: mpsc::Sender<Vec<u8>>,
+    tx_out_tx: mpsc::Sender<Vec<u8>>,
+    policy: PeerGossipPolicy,
+}
+
+#[derive(Default)]
+struct PeerRegistryState {
+    peers: HashMap<u64, PeerEntry>,
+    active_node_ids: HashMap<Checksum256, u64>,
+    id_to_node_id: HashMap<u64, Checksum256>,
+}
+
+/// RAII reservation keeping an outbound peer's `node_id` registered in [`PeerRegistry`] for the
+/// lifetime of the outbound session, automatically unregistering on drop.
+#[derive(Debug)]
+pub struct OutboundPeerGuard {
+    registry: Arc<PeerRegistry>,
+    token: u64,
+    node_id: Checksum256,
+}
+
+impl OutboundPeerGuard {
+    /// Returns the remote peer `node_id` held by this reservation.
+    #[must_use]
+    pub const fn node_id(&self) -> Checksum256 {
+        self.node_id
+    }
+}
+
+impl Drop for OutboundPeerGuard {
+    fn drop(&mut self) {
+        self.registry.unregister_outbound_node_id(self.token);
+    }
+}
+
+/// Shared active-peer registry tracking connected peer `node_id`s across inbound [`P2pServer`]
+/// connections and outbound P2P client sessions (`GossipHub` integration) to prevent duplicate
+/// connections and dispatch priority-separated broadcasts.
+pub struct PeerRegistry {
     next_id: AtomicU64,
     active_count: AtomicUsize,
-    peers: RwLock<HashMap<u64, PeerEntry>>,
+    duplicate_rejections: AtomicU64,
+    tx_frames_dropped: AtomicU64,
+    consensus_frames_dropped: AtomicU64,
+    tx_suppressed_skips: AtomicU64,
+    state: RwLock<PeerRegistryState>,
+}
+
+impl std::fmt::Debug for PeerRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerRegistry")
+            .field("peer_count", &self.peer_count())
+            .field("active_node_count", &self.active_node_count())
+            .field("stats", &self.stats())
+            .finish()
+    }
+}
+
+impl Default for PeerRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PeerRegistry {
-    fn new() -> Self {
+    /// Creates an empty shared [`PeerRegistry`].
+    #[must_use]
+    pub fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
             active_count: AtomicUsize::new(0),
-            peers: RwLock::new(HashMap::new()),
+            duplicate_rejections: AtomicU64::new(0),
+            tx_frames_dropped: AtomicU64::new(0),
+            consensus_frames_dropped: AtomicU64::new(0),
+            tx_suppressed_skips: AtomicU64::new(0),
+            state: RwLock::new(PeerRegistryState::default()),
         }
     }
 
-    fn register(&self, peer_addr: SocketAddr, tx: mpsc::Sender<Vec<u8>>, blocks_only: bool) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut map) = self.peers.write() {
-            map.insert(
-                id,
-                PeerEntry {
-                    peer_addr,
-                    tx,
-                    blocks_only,
-                },
-            );
-            self.active_count.store(map.len(), Ordering::Release);
+    fn reserve_inbound_node(&self, node_id: Checksum256) -> Option<u64> {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.active_node_ids.contains_key(&node_id) {
+            self.duplicate_rejections.fetch_add(1, Ordering::Relaxed);
+            return None;
         }
-        id
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        state.active_node_ids.insert(node_id, id);
+        state.id_to_node_id.insert(id, node_id);
+        Some(id)
+    }
+
+    fn activate_inbound_peer(
+        &self,
+        id: u64,
+        peer_addr: SocketAddr,
+        node_id: Checksum256,
+        consensus_tx: mpsc::Sender<Vec<u8>>,
+        tx_out_tx: mpsc::Sender<Vec<u8>>,
+        policy: PeerGossipPolicy,
+    ) {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.peers.insert(
+            id,
+            PeerEntry {
+                peer_addr,
+                node_id,
+                consensus_tx,
+                tx_out_tx,
+                policy,
+            },
+        );
+        self.active_count
+            .store(state.peers.len(), Ordering::Release);
+    }
+
+    fn rebind_inbound_node(&self, id: u64, new_node_id: Checksum256) -> bool {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&owner) = state.active_node_ids.get(&new_node_id) {
+            if owner == id {
+                return true;
+            }
+            self.duplicate_rejections.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if let Some(old_node_id) = state.id_to_node_id.insert(id, new_node_id)
+            && state.active_node_ids.get(&old_node_id) == Some(&id)
+        {
+            state.active_node_ids.remove(&old_node_id);
+        }
+        state.active_node_ids.insert(new_node_id, id);
+        if let Some(entry) = state.peers.get_mut(&id) {
+            entry.node_id = new_node_id;
+        }
+        true
     }
 
     fn unregister(&self, id: u64) {
-        if let Ok(mut map) = self.peers.write() {
-            map.remove(&id);
-            self.active_count.store(map.len(), Ordering::Release);
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.peers.remove(&id);
+        if let Some(node_id) = state.id_to_node_id.remove(&id)
+            && state.active_node_ids.get(&node_id) == Some(&id)
+        {
+            state.active_node_ids.remove(&node_id);
         }
+        self.active_count
+            .store(state.peers.len(), Ordering::Release);
     }
 
-    fn peer_count(&self) -> usize {
+    /// Atomically registers an outbound peer's `node_id` in the shared registry, returning an
+    /// RAII [`OutboundPeerGuard`] that unregisters the `node_id` on drop, or `None` if an active
+    /// inbound or outbound connection already holds `node_id`.
+    #[must_use]
+    pub fn try_register_outbound(
+        self: &Arc<Self>,
+        node_id: Checksum256,
+    ) -> Option<OutboundPeerGuard> {
+        let token = self.register_outbound_node_id(node_id)?;
+        Some(OutboundPeerGuard {
+            registry: Arc::clone(self),
+            token,
+            node_id,
+        })
+    }
+
+    /// Atomically registers an outbound peer `node_id`, returning an opaque lease token or `None`
+    /// if `node_id` is already registered by another active connection.
+    #[must_use]
+    pub fn register_outbound_node_id(&self, node_id: Checksum256) -> Option<u64> {
+        self.reserve_inbound_node(node_id)
+    }
+
+    /// Releases an outbound peer `node_id` lease token previously acquired via
+    /// [`PeerRegistry::register_outbound_node_id`].
+    pub fn unregister_outbound_node_id(&self, token: u64) {
+        self.unregister(token);
+    }
+
+    /// Returns `true` if `node_id` is currently registered by any active inbound or outbound peer.
+    #[must_use]
+    pub fn contains_node_id(&self, node_id: &Checksum256) -> bool {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active_node_ids.contains_key(node_id)
+    }
+
+    /// Returns a snapshot of all currently active peer `node_id`s (inbound and outbound).
+    #[must_use]
+    pub fn active_node_ids(&self) -> Vec<Checksum256> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active_node_ids.keys().copied().collect()
+    }
+
+    /// Returns the total number of registered active peer `node_id`s (inbound + outbound).
+    #[must_use]
+    pub fn active_node_count(&self) -> usize {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active_node_ids.len()
+    }
+
+    /// Returns the number of active handshaked inbound server peers.
+    #[must_use]
+    pub fn peer_count(&self) -> usize {
         self.active_count.load(Ordering::Acquire)
     }
 
-    fn broadcast_frame_except(
+    /// Updates the [`PeerGossipPolicy`] for an active inbound peer identified by `node_id`.
+    /// Returns `true` if the peer was found and updated.
+    pub fn set_peer_gossip_policy(&self, node_id: &Checksum256, policy: PeerGossipPolicy) -> bool {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(&id) = state.active_node_ids.get(node_id) else {
+            return false;
+        };
+        let Some(entry) = state.peers.get_mut(&id) else {
+            return false;
+        };
+        entry.policy = policy;
+        true
+    }
+
+    /// Returns the active [`PeerGossipPolicy`] for an inbound peer identified by `node_id`.
+    #[must_use]
+    pub fn peer_gossip_policy(&self, node_id: &Checksum256) -> Option<PeerGossipPolicy> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let &id = state.active_node_ids.get(node_id)?;
+        state.peers.get(&id).map(|entry| entry.policy)
+    }
+
+    /// Returns a snapshot of the registry's P2P hardening counters.
+    #[must_use]
+    pub fn stats(&self) -> P2pServerStats {
+        P2pServerStats {
+            duplicate_rejections: self.duplicate_rejections.load(Ordering::Relaxed),
+            tx_frames_dropped: self.tx_frames_dropped.load(Ordering::Relaxed),
+            consensus_frames_dropped: self.consensus_frames_dropped.load(Ordering::Relaxed),
+            tx_suppressed_skips: self.tx_suppressed_skips.load(Ordering::Relaxed),
+        }
+    }
+
+    fn broadcast_consensus_frame_except(
         &self,
         frame: Vec<u8>,
-        skip_blocks_only: bool,
         exclude_peer: Option<SocketAddr>,
     ) -> usize {
-        let Ok(map) = self.peers.read() else {
-            return 0;
-        };
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut sent = 0usize;
-        for entry in map.values() {
-            if skip_blocks_only && entry.blocks_only {
-                continue;
-            }
+        for entry in state.peers.values() {
             if exclude_peer == Some(entry.peer_addr) {
                 continue;
             }
-            if entry.tx.try_send(frame.clone()).is_ok() {
-                sent += 1;
+            match entry.consensus_tx.try_send(frame.clone()) {
+                Ok(()) => sent += 1,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.consensus_frames_dropped
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+        sent
+    }
+
+    fn broadcast_tx_frame_except(&self, frame: Vec<u8>, exclude_peer: Option<SocketAddr>) -> usize {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut sent = 0usize;
+        for entry in state.peers.values() {
+            if exclude_peer == Some(entry.peer_addr) {
+                continue;
+            }
+            if entry.policy.suppress_tx_gossip {
+                self.tx_suppressed_skips.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            match entry.tx_out_tx.try_send(frame.clone()) {
+                Ok(()) => sent += 1,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.tx_frames_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
         }
         sent
@@ -333,8 +791,44 @@ impl P2pServerHandle {
         self.registry.peer_count()
     }
 
-    /// Broadcasts a raw `fc::raw`-encoded `SignedBlock` (variant `7`) to all handshaked peers,
-    /// returning the number of peers enqueued.
+    /// Returns the shared [`PeerRegistry`] backing this server for cross-direction outbound
+    /// peer `node_id` deduplication (e.g., via `GossipHub` or outbound dial loops).
+    #[must_use]
+    pub fn peer_registry(&self) -> Arc<PeerRegistry> {
+        Arc::clone(&self.registry)
+    }
+
+    /// Returns `true` if `node_id` is currently connected in the shared [`PeerRegistry`].
+    #[must_use]
+    pub fn is_node_connected(&self, node_id: &Checksum256) -> bool {
+        self.registry.contains_node_id(node_id)
+    }
+
+    /// Returns a snapshot of all active peer `node_id`s tracked by the shared [`PeerRegistry`].
+    #[must_use]
+    pub fn connected_node_ids(&self) -> Vec<Checksum256> {
+        self.registry.active_node_ids()
+    }
+
+    /// Dynamically updates the [`PeerGossipPolicy`] for an active inbound peer by `node_id`.
+    pub fn set_peer_gossip_policy(&self, node_id: &Checksum256, policy: PeerGossipPolicy) -> bool {
+        self.registry.set_peer_gossip_policy(node_id, policy)
+    }
+
+    /// Returns the current [`PeerGossipPolicy`] for an active inbound peer by `node_id`.
+    #[must_use]
+    pub fn peer_gossip_policy(&self, node_id: &Checksum256) -> Option<PeerGossipPolicy> {
+        self.registry.peer_gossip_policy(node_id)
+    }
+
+    /// Returns a snapshot of P2P hardening counters (duplicate rejections, queue drops, tx skips).
+    #[must_use]
+    pub fn stats(&self) -> P2pServerStats {
+        self.registry.stats()
+    }
+
+    /// Broadcasts a raw `fc::raw`-encoded `SignedBlock` (variant `7`) to all handshaked peers
+    /// via each peer's high-priority consensus queue, returning the number of peers enqueued.
     #[must_use]
     pub fn broadcast_raw_signed_block(&self, raw_signed_block: Vec<u8>) -> usize {
         self.broadcast_raw_signed_block_except(raw_signed_block, None)
@@ -350,11 +844,12 @@ impl P2pServerHandle {
             return 0;
         };
         self.registry
-            .broadcast_frame_except(frame, false, exclude_peer)
+            .broadcast_consensus_frame_except(frame, exclude_peer)
     }
 
-    /// Broadcasts a raw `fc::raw`-encoded `packed_transaction` (variant `8`) to all non-`:blk`
-    /// handshaked peers, returning the number of peers enqueued.
+    /// Broadcasts a raw `fc::raw`-encoded `packed_transaction` (variant `8`) to all non-isolated,
+    /// non-`:blk` handshaked peers via each peer's bounded low-priority transaction queue,
+    /// returning the number of peers enqueued.
     #[must_use]
     pub fn broadcast_packed_transaction(&self, raw_packed_trx: Vec<u8>) -> usize {
         self.broadcast_packed_transaction_except(raw_packed_trx, None)
@@ -368,12 +863,11 @@ impl P2pServerHandle {
         let Some(frame) = encode_raw_variant_frame(8, &raw_packed_trx, self.max_frame_bytes) else {
             return 0;
         };
-        self.registry
-            .broadcast_frame_except(frame, true, exclude_peer)
+        self.registry.broadcast_tx_frame_except(frame, exclude_peer)
     }
 
-    /// Broadcasts a Savanna [`VoteMessage`] (variant `9`) to all handshaked peers,
-    /// returning the number of peers enqueued.
+    /// Broadcasts a Savanna [`VoteMessage`] (variant `9`) to all handshaked peers via each peer's
+    /// high-priority consensus queue, returning the number of peers enqueued.
     #[must_use]
     pub fn broadcast_vote(&self, vote: &VoteMessage) -> usize {
         self.broadcast_vote_except(vote, None)
@@ -391,7 +885,7 @@ impl P2pServerHandle {
             return 0;
         };
         self.registry
-            .broadcast_frame_except(frame, false, exclude_peer)
+            .broadcast_consensus_frame_except(frame, exclude_peer)
     }
 
     /// Signals the accept loop and all active peer tasks to shut down cleanly.
@@ -415,11 +909,21 @@ impl P2pServer {
         config: P2pServerConfig,
         provider: Arc<dyn BlockProvider>,
     ) -> Result<(P2pServerHandle, mpsc::Receiver<InboundP2pEvent>), P2pError> {
+        Self::bind_with_registry(config, provider, Arc::new(PeerRegistry::new())).await
+    }
+
+    /// Binds a TCP listener on `config.listen_addr` backed by a caller-supplied shared
+    /// [`PeerRegistry`] (enabling unified duplicate-`node_id` deduplication across inbound and
+    /// outbound P2P sessions).
+    pub async fn bind_with_registry(
+        config: P2pServerConfig,
+        provider: Arc<dyn BlockProvider>,
+        registry: Arc<PeerRegistry>,
+    ) -> Result<(P2pServerHandle, mpsc::Receiver<InboundP2pEvent>), P2pError> {
         let listener = TcpListener::bind(config.listen_addr).await?;
         let local_addr = listener.local_addr()?;
         let max_frame_bytes = config.max_frame_bytes;
 
-        let registry = Arc::new(PeerRegistry::new());
         let peer_slots = Arc::new(Semaphore::new(config.max_peers.max(1)));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (event_tx, event_rx) = mpsc::channel(DEFAULT_INBOUND_EVENT_QUEUE);
@@ -619,14 +1123,15 @@ async fn read_frame_payload(
 }
 
 async fn send_go_away_best_effort(
-    out_tx: &mpsc::Sender<Vec<u8>>,
+    consensus_tx: &mpsc::Sender<Vec<u8>>,
     reason: GoAwayReason,
     node_id: Checksum256,
     max_frame_bytes: usize,
+    timeout: Duration,
 ) {
     let ga = NetMessage::GoAway(GoAwayMessage { reason, node_id });
     if let Some(frame) = encode_net_message_frame(&ga, max_frame_bytes) {
-        let _ = out_tx.send(frame).await;
+        let _ = tokio::time::timeout(timeout, consensus_tx.send(frame)).await;
     }
 }
 
@@ -641,11 +1146,39 @@ async fn handle_peer_connection(
 ) {
     let _ = stream.set_nodelay(true);
     let (mut reader, mut writer) = stream.into_split();
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(DEFAULT_PEER_OUTBOUND_QUEUE);
+    let consensus_cap = config.consensus_outbound_queue.max(1);
+    let tx_cap = config.tx_outbound_queue.max(1);
+    let (consensus_tx, mut consensus_rx) = mpsc::channel::<Vec<u8>>(consensus_cap);
+    let (tx_out_tx, mut tx_out_rx) = mpsc::channel::<Vec<u8>>(tx_cap);
+    let mut pending_tx_out = Some(tx_out_tx);
 
     let write_timeout = config.io_timeout;
+    // Biased priority drain: consensus & control frames (`SignedBlock`, Savanna `VoteMessage`,
+    // `Handshake`, `Time`, `SyncRequest` replies, `GoAway`) ALWAYS preempt buffered
+    // `packed_transaction` frames. Once `consensus_rx` closes (connection shutting down after
+    // draining any final `GoAway`), exit immediately without flushing stale low-priority txs.
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
+        let mut tx_open = true;
+        loop {
+            let frame = tokio::select! {
+                biased;
+                maybe_consensus = consensus_rx.recv() => {
+                    match maybe_consensus {
+                        Some(frame) => frame,
+                        None => break,
+                    }
+                }
+                maybe_tx = tx_out_rx.recv(), if tx_open => {
+                    match maybe_tx {
+                        Some(frame) => frame,
+                        None => {
+                            tx_open = false;
+                            continue;
+                        }
+                    }
+                }
+            };
+
             if write_frame_timed(&mut writer, &frame, write_timeout)
                 .await
                 .is_err()
@@ -657,6 +1190,7 @@ async fn handle_peer_connection(
 
     let mut bucket = TokenBucket::new(config.max_messages_per_sec_per_peer);
     let mut peer_id: Option<u64> = None;
+    let mut peer_node_id: Option<Checksum256> = None;
     let mut handshake_gen: i16 = 0;
 
     loop {
@@ -673,11 +1207,16 @@ async fn handle_peer_connection(
                 }
                 continue;
             }
+            _ = consensus_tx.closed() => {
+                // Writer task exited due to write timeout or broken pipe; tear down and
+                // release the peer's `node_id` and connection slot immediately.
+                break;
+            }
             res = read_frame_payload(&mut reader, config.max_frame_bytes, header_timeout, config.io_timeout) => {
                 match res {
                     Ok(p) => p,
                     Err(P2pError::FrameTooLarge { .. }) => {
-                        send_go_away_best_effort(&out_tx, GoAwayReason::FatalOther, config.node_id, config.max_frame_bytes).await;
+                        send_go_away_best_effort(&consensus_tx, GoAwayReason::FatalOther, config.node_id, config.max_frame_bytes, config.io_timeout).await;
                         break;
                     }
                     Err(_) => break,
@@ -687,10 +1226,11 @@ async fn handle_peer_connection(
 
         if !bucket.allow() {
             send_go_away_best_effort(
-                &out_tx,
+                &consensus_tx,
                 GoAwayReason::BenignOther,
                 config.node_id,
                 config.max_frame_bytes,
+                config.io_timeout,
             )
             .await;
             break;
@@ -700,10 +1240,11 @@ async fn handle_peer_connection(
             Ok(m) => m,
             Err(_) => {
                 send_go_away_best_effort(
-                    &out_tx,
+                    &consensus_tx,
                     GoAwayReason::FatalOther,
                     config.node_id,
                     config.max_frame_bytes,
+                    config.io_timeout,
                 )
                 .await;
                 break;
@@ -714,38 +1255,93 @@ async fn handle_peer_connection(
             NetMessage::Handshake(hs) => {
                 if hs.chain_id != config.chain_id {
                     send_go_away_best_effort(
-                        &out_tx,
+                        &consensus_tx,
                         GoAwayReason::WrongChain,
                         config.node_id,
                         config.max_frame_bytes,
+                        config.io_timeout,
                     )
                     .await;
                     break;
                 }
                 if hs.node_id == config.node_id {
                     send_go_away_best_effort(
-                        &out_tx,
+                        &consensus_tx,
                         GoAwayReason::SelfConnect,
                         config.node_id,
                         config.max_frame_bytes,
+                        config.io_timeout,
                     )
                     .await;
                     break;
                 }
 
-                handshake_gen = handshake_gen.saturating_add(1);
-                let reply = build_server_handshake(&config, provider.as_ref(), handshake_gen);
-                if let Some(frame) = encode_net_message_frame(
-                    &NetMessage::Handshake(Box::new(reply)),
-                    config.max_frame_bytes,
-                ) && out_tx.send(frame).await.is_err()
-                {
-                    break;
-                }
+                if let Some(id) = peer_id {
+                    if peer_node_id != Some(hs.node_id) {
+                        if !registry.rebind_inbound_node(id, hs.node_id) {
+                            send_go_away_best_effort(
+                                &consensus_tx,
+                                GoAwayReason::Duplicate,
+                                config.node_id,
+                                config.max_frame_bytes,
+                                config.io_timeout,
+                            )
+                            .await;
+                            break;
+                        }
+                        peer_node_id = Some(hs.node_id);
+                    }
+                    handshake_gen = handshake_gen.saturating_add(1);
+                    let reply = build_server_handshake(&config, provider.as_ref(), handshake_gen);
+                    if let Some(frame) = encode_net_message_frame(
+                        &NetMessage::Handshake(Box::new(reply)),
+                        config.max_frame_bytes,
+                    ) && consensus_tx.send(frame).await.is_err()
+                    {
+                        break;
+                    }
+                } else {
+                    // Atomically reserve `hs.node_id` BEFORE replying with our `Handshake` so
+                    // duplicate peers strictly receive `GoAway(Duplicate)` with zero TOCTOU race.
+                    let Some(id) = registry.reserve_inbound_node(hs.node_id) else {
+                        send_go_away_best_effort(
+                            &consensus_tx,
+                            GoAwayReason::Duplicate,
+                            config.node_id,
+                            config.max_frame_bytes,
+                            config.io_timeout,
+                        )
+                        .await;
+                        break;
+                    };
+                    peer_id = Some(id);
+                    peer_node_id = Some(hs.node_id);
 
-                if peer_id.is_none() {
-                    let blocks_only = hs.p2p_address.contains(":blk");
-                    peer_id = Some(registry.register(peer_addr, out_tx.clone(), blocks_only));
+                    // Enqueue the server handshake reply BEFORE activating broadcast dispatch
+                    // into `registry.peers`, guaranteeing `Handshake` is always the first wire
+                    // frame delivered to this peer.
+                    handshake_gen = handshake_gen.saturating_add(1);
+                    let reply = build_server_handshake(&config, provider.as_ref(), handshake_gen);
+                    if let Some(frame) = encode_net_message_frame(
+                        &NetMessage::Handshake(Box::new(reply)),
+                        config.max_frame_bytes,
+                    ) && consensus_tx.send(frame).await.is_err()
+                    {
+                        break;
+                    }
+
+                    let policy =
+                        config.resolve_peer_gossip_policy(peer_addr, hs.node_id, &hs.p2p_address);
+                    if let Some(tx_sender) = pending_tx_out.take() {
+                        registry.activate_inbound_peer(
+                            id,
+                            peer_addr,
+                            hs.node_id,
+                            consensus_tx.clone(),
+                            tx_sender,
+                            policy,
+                        );
+                    }
                 }
             }
             NetMessage::GoAway(_) => break,
@@ -761,7 +1357,7 @@ async fn handle_peer_connection(
                         dst: 0,
                     });
                     if let Some(frame) = encode_net_message_frame(&reply, config.max_frame_bytes)
-                        && out_tx.send(frame).await.is_err()
+                        && consensus_tx.send(frame).await.is_err()
                     {
                         break;
                     }
@@ -770,10 +1366,11 @@ async fn handle_peer_connection(
             _ if peer_id.is_none() => {
                 // Reject non-control messages prior to a valid handshake.
                 send_go_away_best_effort(
-                    &out_tx,
+                    &consensus_tx,
                     GoAwayReason::Authentication,
                     config.node_id,
                     config.max_frame_bytes,
+                    config.io_timeout,
                 )
                 .await;
                 break;
@@ -799,7 +1396,7 @@ async fn handle_peer_connection(
                     else {
                         break;
                     };
-                    if out_tx.send(frame).await.is_err() {
+                    if consensus_tx.send(frame).await.is_err() {
                         break;
                     }
                 }
@@ -810,14 +1407,14 @@ async fn handle_peer_connection(
                     if let Some(raw_block) = provider.get_raw_block_by_id(&id) {
                         if let Some(frame) =
                             encode_raw_variant_frame(7, &raw_block, config.max_frame_bytes)
-                            && out_tx.send(frame).await.is_err()
+                            && consensus_tx.send(frame).await.is_err()
                         {
                             break;
                         }
                     } else if let Some(frame) = encode_net_message_frame(
                         &NetMessage::BlockNack { id },
                         config.max_frame_bytes,
-                    ) && out_tx.send(frame).await.is_err()
+                    ) && consensus_tx.send(frame).await.is_err()
                     {
                         break;
                     }
@@ -860,7 +1457,8 @@ async fn handle_peer_connection(
     if let Some(id) = peer_id {
         registry.unregister(id);
     }
-    drop(out_tx);
+    drop(pending_tx_out);
+    drop(consensus_tx);
     let _ = writer_task.await;
 }
 
@@ -1172,7 +1770,8 @@ mod tests {
         let m1 = c1.recv_message(Duration::from_secs(2)).await.unwrap();
         assert!(matches!(m1, NetMessage::SignedBlock(b) if b.block_num() == bn200));
 
-        // c2 (full peer) receives packed tx first, then signed block.
+        // c2 (full peer) receives BOTH the packed transaction and the signed block
+        // (with priority queuing, the high-priority signed block may preempt the tx).
         let read_msg = async |s: &mut TcpStream| -> NetMessage {
             let mut h = [0u8; 4];
             s.read_exact(&mut h).await.unwrap();
@@ -1180,14 +1779,19 @@ mod tests {
             s.read_exact(&mut b).await.unwrap();
             NetMessage::decode_payload(&b).unwrap()
         };
-        assert!(matches!(
-            read_msg(&mut c2_raw).await,
-            NetMessage::PackedTransaction { .. }
-        ));
-        assert!(matches!(
-            read_msg(&mut c2_raw).await,
-            NetMessage::SignedBlock(b) if b.block_num() == bn200
-        ));
+        let mut saw_tx = false;
+        let mut saw_blk = false;
+        for _ in 0..2 {
+            match read_msg(&mut c2_raw).await {
+                NetMessage::PackedTransaction { .. } => saw_tx = true,
+                NetMessage::SignedBlock(b) if b.block_num() == bn200 => saw_blk = true,
+                other => panic!("unexpected frame on full peer c2: {other:?}"),
+            }
+        }
+        assert!(
+            saw_tx && saw_blk,
+            "full peer c2 must receive both tx and block"
+        );
 
         // c2 sends a signed block inbound -> emitted on `events` receiver AND NOT blindly
         // re-broadcast to c1 prior to runtime consensus/signature validation!
@@ -1319,5 +1923,72 @@ mod tests {
         );
 
         handle.wait_stopped().await;
+    }
+
+    #[test]
+    fn ip_cidr_parsing_and_matching_v4_v6_and_mapped() {
+        let v4: IpCidr = "198.51.100.42/24".parse().expect("valid v4 cidr");
+        assert_eq!(v4.network(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)));
+        assert_eq!(v4.prefix_len(), 24);
+        assert!(v4.contains(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+        assert!(v4.contains(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 255))));
+        assert!(!v4.contains(IpAddr::V4(Ipv4Addr::new(198, 51, 101, 1))));
+        // IPv4-mapped IPv6 matches IPv4 CIDR
+        assert!(v4.contains(IpAddr::V6(Ipv4Addr::new(198, 51, 100, 7).to_ipv6_mapped())));
+
+        let all_v4: IpCidr = "0.0.0.0/0".parse().expect("/0 valid");
+        assert!(all_v4.contains(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))));
+
+        let exact_v4: IpCidr = "203.0.113.5/32".parse().expect("/32 valid");
+        assert!(exact_v4.contains(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))));
+        assert!(!exact_v4.contains(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 6))));
+
+        let v6: IpCidr = "2001:db8:abcd::1/48".parse().expect("valid v6 cidr");
+        assert!(v6.contains("2001:db8:abcd:ffff::99".parse().unwrap()));
+        assert!(!v6.contains("2001:db8:abce::1".parse().unwrap()));
+
+        let exact_v6: IpCidr = "::1/128".parse().expect("/128 valid");
+        assert!(exact_v6.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(!exact_v6.contains(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+
+        let all_v6: IpCidr = "::/0".parse().expect("::/0 valid");
+        assert!(all_v6.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+        assert!("198.51.100.1/33".parse::<IpCidr>().is_err());
+        assert!("2001:db8::1/129".parse::<IpCidr>().is_err());
+        assert!("not-a-cidr".parse::<IpCidr>().is_err());
+    }
+
+    #[test]
+    fn peer_registry_outbound_dedup_and_raii_cleanup() {
+        let reg = Arc::new(PeerRegistry::new());
+        let n1 = Checksum256::from_bytes([0x11; 32]);
+        let n2 = Checksum256::from_bytes([0x22; 32]);
+
+        let guard1 = reg.try_register_outbound(n1).expect("first claim succeeds");
+        assert_eq!(guard1.node_id(), n1);
+        assert!(reg.contains_node_id(&n1));
+        assert_eq!(reg.active_node_count(), 1);
+        assert_eq!(reg.peer_count(), 0); // outbound-only does not inflate inbound peer_count
+
+        // Second registration of the same node_id must fail and increment rejection stats.
+        assert!(reg.try_register_outbound(n1).is_none());
+        assert_eq!(reg.stats().duplicate_rejections, 1);
+
+        // Distinct node_id succeeds cleanly.
+        let guard2 = reg
+            .try_register_outbound(n2)
+            .expect("distinct node succeeds");
+        assert_eq!(reg.active_node_count(), 2);
+
+        // Dropping guard1 releases n1 so it can be re-registered immediately.
+        drop(guard1);
+        assert!(!reg.contains_node_id(&n1));
+        assert!(reg.contains_node_id(&n2));
+        let _guard1_re = reg
+            .try_register_outbound(n1)
+            .expect("re-register after drop must succeed");
+        drop(guard2);
+        assert!(!reg.contains_node_id(&n2));
     }
 }
