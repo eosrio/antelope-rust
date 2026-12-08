@@ -3,6 +3,28 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-beta.2] - 2026-12-08
+
+Second public beta release of **`antelope-rust`**, adding native Active/Standby High Availability + Horcrux-style `t-of-n` Threshold BLS12-381 Distributed Validator Technology (Track P5), high-load execution Waves 1–6 (`24.7k tx/s` warm replay on real Alcor load blocks), Spring v8 topological snapshot interoperability, and Track P4 Deep API / WormDB streaming.
+
+### Highlights
+
+- **Track P5 — Native Active/Standby HA Mesh & `t-of-n` Threshold BLS12-381 DVT (`[ha_mesh]`):**
+  - **Zero-Cert Encrypted Peer Mesh (`AHAM01`):** Pure-Rust WireGuard-style transport using pinned Ed25519 node identities, ephemeral X25519 key exchange, HKDF-SHA256 session keys, and ChaCha20-Poly1305 framing with zero new external crates and zero `unsafe`.
+  - **Sub-2s Quorum Failover & `antelope-node witness`:** Built-in Raft-style quorum lease election, hardware monotonic-clock `HaSigningGate`, stateless ~8 MiB `antelope-node witness` tie-breaker daemon, synchronous quorum-ACK `safety.dat` (`SB-04`) replication before every BLS vote, Prometheus `antelope_ha_*` metrics, and `/v1/ha/status` + `/v1/ha/handoff` APIs.
+  - **Zero-Missed-Blocks Graceful Drain & Coordinated Handoff:** `antelope-node drain --wait` and `antelope-node ha handoff` wait for active block rounds to complete, revoke signing, transfer monotonic `safety.dat`, and promote the standby cleanly with zero missed blocks (live-verified on Alcor Testnet).
+  - **Horcrux-Style `t-of-n` Threshold BLS12-381 DVT:** Spring-exact Shamir/Feldman VSS splitting of existing on-chain `PVT_BLS_` keys (zero on-chain key rotation) plus dealerless 2-round Pedersen/Feldman DKG (`BlsDkgParticipant`) and 1-RTT `ThresholdSignRequest` signing. Every remote cosigner (standby producers and `witness`) independently persists strict monotonic local `safety.dat` (`SB-04`) before emitting its partial G2 signature, making single-node double-voting cryptographically impossible while outputting standard 96-byte `PUB_BLS_` and 192-byte `SIG_BLS_` signatures bit-for-bit identical to single-key Spring. Includes `antelope-node ha keygen|status|handoff|threshold-keygen|threshold-verify`.
+- **Waves 1–6 High-Load Execution & Savanna Pipeline:**
+  - Off-thread BLS QC verification, zero-`mprotect` Cranelift instance pooling with restored hardware guard traps, SoftFloat/FPU hot-path optimizations, host dispatch & MDBX `WriteMap` tuning.
+  - Verified end-to-end across `997` real Alcor Testnet load blocks (`359,675` transactions, `0` divergences): **`24,697 tx/s`** warm on Linux x86_64 (`27.4k tx/s` ex-LIB, `0.2–0.3 ms` empty blocks, `0.5 µs/tx` `header_qc`) and **`18,480 tx/s`** warm on Apple Silicon M5.
+- **Spring v8 Topological Snapshot Interoperability:**
+  - Atomic v8 snapshot export with topologically-sorted table ordering verified directly in `AntelopeIO/spring v1.2.2` (`99 ms` snapshot load, zero errors, full `2,014`-block / `359k`-tx replay).
+- **Track P4 — Deep API (`ADEP v1`) & WormDB Push Pipeline:**
+  - Binary `ADEP v1` Deep API server with auth deadlines, bounded delta archive, fork-churn lag tracking, and async client SDK.
+  - Native `WormWire v1` TCP client with buffered pipelining, burst coalescing, irreversible-only revert buffering, MVCC watermark prefix scanning, `StateCommitmentHook`, and live WormWire showcase console.
+- **Documentation, CI & Security Hygiene:**
+  - Bespoke Five-Layer Architecture SVG diagram and responsive documentation site with automated GitHub Pages deployment, transparent Antelope Gear README hero, `serde_json` advisory patch (`1.0.157`), and zero advisory ignores in `cargo-deny`.
+
 ## [0.1.0-beta.1] - 2026-12-07
 
 First public beta release of **`antelope-rust`** — an independent, MIT-licensed Antelope (Spring / Savanna) full node, block producer, Savanna finalizer, and AI-native smart contract playground in Rust.
