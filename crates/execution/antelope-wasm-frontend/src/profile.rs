@@ -13,7 +13,10 @@ use crate::config::{ParserRelaxations, ValidationMode, WasmConfig, WasmConfigErr
 use crate::rewriter::{
     AntelopeModuleRewriter, CallDepthPolicy, ModuleRewriter, RewrittenModule, SoftFloatPlacement,
 };
-use crate::signatures::{FEAT_GENESIS, HostFnSignature, WasmValType};
+use crate::signatures::{
+    FEAT_GENESIS, HostFnSignature, WasmValType, is_modern_crypto_intrinsic,
+    lookup_modern_crypto_host_signature,
+};
 use crate::validator::{
     decode_mvp_module_unchecked_host, encode_mvp_module, validate_legacy_module,
 };
@@ -43,7 +46,9 @@ impl ProfileId {
     /// Modern Antelope execution profile `(vm_type = 0, vm_version = 1)`.
     ///
     /// Enables post-quantum verification host intrinsics (`env.mldsa_verify`, `env.lms_verify`)
-    /// when whitelisted, without perturbing Legacy Profile `(0, 0)`.
+    /// and Modern Crypto V1 cross-chain verification intrinsics (`env.ed25519_verify`,
+    /// `env.schnorr_bip340_verify`, `env.p256_verify`) when whitelisted, without perturbing
+    /// Legacy Profile `(0, 0)`.
     pub const MODERN: Self = Self {
         vm_type: 0,
         vm_version: 1,
@@ -233,9 +238,20 @@ impl ExecutionProfile for LegacyProfile {
 /// Modern Antelope execution profile (`ProfileId::MODERN = (0, 1)`).
 ///
 /// Preserves all WebAssembly 1.0 MVP validation rules and `WasmConfig` deploy caps while
-/// permitting post-quantum `env.mldsa_verify` / `env.lms_verify` imports when whitelisted.
+/// permitting post-quantum (`env.mldsa_verify`, `env.lms_verify`) and Modern Crypto V1
+/// cross-chain verification (`env.ed25519_verify`, `env.schnorr_bip340_verify`,
+/// `env.p256_verify`) imports when whitelisted.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ModernProfile;
+
+/// All extension `env.*` intrinsics eligible under [`ModernProfile`] `(0, 1)`.
+const MODERN_PROFILE_EXTENSION_INTRINSICS: [&str; 5] = [
+    "mldsa_verify",
+    "lms_verify",
+    "ed25519_verify",
+    "schnorr_bip340_verify",
+    "p256_verify",
+];
 
 impl ExecutionProfile for ModernProfile {
     fn profile_id(&self) -> ProfileId {
@@ -258,19 +274,37 @@ impl ExecutionProfile for ModernProfile {
         config: &WasmConfig,
         whitelisted_intrinsics: &[&str],
     ) -> Result<ValidatedModule, FrontendError> {
-        validate_module_with_pq_policy(
+        validate_module_with_extension_policy(
             ProfileId::MODERN,
             code_hash,
             wasm,
             mode,
             config,
             whitelisted_intrinsics,
-            &["mldsa_verify", "lms_verify"],
+            &MODERN_PROFILE_EXTENSION_INTRINSICS,
         )
     }
 }
 
-fn validate_module_with_pq_policy(
+fn is_allowed_extension_for_profile(profile_id: ProfileId, name: &str) -> bool {
+    is_pq_intrinsic(name) || (profile_id.is_modern() && is_modern_crypto_intrinsic(name))
+}
+
+fn lookup_extension_signature_for_profile(
+    profile_id: ProfileId,
+    module: &str,
+    name: &str,
+) -> Option<&'static HostFnSignature> {
+    if let Some(sig) = lookup_pq_host_signature(module, name) {
+        return Some(sig);
+    }
+    if profile_id.is_modern() {
+        return lookup_modern_crypto_host_signature(module, name);
+    }
+    None
+}
+
+fn validate_module_with_extension_policy(
     profile_id: ProfileId,
     code_hash: Checksum256,
     wasm: &[u8],
@@ -292,22 +326,23 @@ fn validate_module_with_pq_policy(
     }
 
     let whitelist_set: BTreeSet<&str> = whitelisted_intrinsics.iter().copied().collect();
-    let allowed_pq: BTreeSet<&str> = enabled_custom_intrinsics
+    let allowed_ext: BTreeSet<&str> = enabled_custom_intrinsics
         .iter()
         .copied()
         .filter(|name| {
-            is_pq_intrinsic(name) && (!enforce_deploy_caps || whitelist_set.contains(name))
+            is_allowed_extension_for_profile(profile_id, name)
+                && (!enforce_deploy_caps || whitelist_set.contains(name))
         })
         .collect();
 
-    if allowed_pq.is_empty() {
+    if allowed_ext.is_empty() {
         let mut validated =
             validate_legacy_module(code_hash, wasm, mode, config, whitelisted_intrinsics)?;
         validated.profile = profile_id;
         return Ok(validated);
     }
 
-    // Fast path: contracts that do not reference PQ intrinsics run through the exact
+    // Fast path: contracts that do not reference extension intrinsics run through the exact
     // untouched legacy validator (preserving every Apply-mode relaxation bit-for-bit).
     let legacy_err =
         match validate_legacy_module(code_hash, wasm, mode, config, whitelisted_intrinsics) {
@@ -319,22 +354,22 @@ fn validate_module_with_pq_policy(
         };
 
     // Decode the canonical MVP structure to check whether the only delta from the 197
-    // Spring intrinsics is an explicitly allowed PQ intrinsic import.
+    // Spring intrinsics is an explicitly allowed PQ or Modern Crypto V1 intrinsic import.
     let decoded = match decode_mvp_module_unchecked_host(wasm) {
         Ok(m) => m,
         Err(_) => return Err(legacy_err),
     };
 
-    let has_pq_import = decoded
+    let has_ext_import = decoded
         .imports
         .iter()
-        .any(|imp| imp.module == "env" && is_pq_intrinsic(&imp.field));
-    if !has_pq_import {
+        .any(|imp| imp.module == "env" && is_allowed_extension_for_profile(profile_id, &imp.field));
+    if !has_ext_import {
         return Err(legacy_err);
     }
 
-    // Because PQ imports are substituted with `env.k1_recover` below and `k1_recover` is added to
-    // `surrogate_wl`, reject any original `env.k1_recover` import when it is not whitelisted.
+    // Because extension imports are substituted with `env.k1_recover` below and `k1_recover` is
+    // added to `surrogate_wl`, reject any original `env.k1_recover` import when not whitelisted.
     if enforce_deploy_caps
         && !whitelist_set.contains("k1_recover")
         && decoded
@@ -349,7 +384,7 @@ fn validate_module_with_pq_policy(
 
     let mut surrogate = decoded.clone();
     for imp in &mut surrogate.imports {
-        if imp.module == "env" && is_pq_intrinsic(&imp.field) {
+        if imp.module == "env" && is_allowed_extension_for_profile(profile_id, &imp.field) {
             if enforce_deploy_caps && (imp.field.len() as u32) > config.max_symbol_bytes {
                 return Err(FrontendError::ValidationFailed {
                     reason: format!(
@@ -359,16 +394,19 @@ fn validate_module_with_pq_policy(
                     ),
                 });
             }
-            if !allowed_pq.contains(imp.field.as_str()) {
+            if !allowed_ext.contains(imp.field.as_str()) {
                 return Err(FrontendError::ValidationFailed {
                     reason: format!("no mapping for imported function env.{}", imp.field),
                 });
             }
-            let expected = lookup_pq_host_signature(&imp.module, &imp.field).ok_or_else(|| {
-                FrontendError::ValidationFailed {
-                    reason: format!("missing PQ host signature for {}.{}", imp.module, imp.field),
-                }
-            })?;
+            let expected =
+                lookup_extension_signature_for_profile(profile_id, &imp.module, &imp.field)
+                    .ok_or_else(|| FrontendError::ValidationFailed {
+                        reason: format!(
+                            "missing extension host signature for {}.{}",
+                            imp.module, imp.field
+                        ),
+                    })?;
             let func_ty = decoded.types.get(imp.type_idx as usize).ok_or_else(|| {
                 FrontendError::ValidationFailed {
                     reason: format!("import references out-of-bounds type {}", imp.type_idx),
@@ -502,13 +540,13 @@ impl WasmFrontend {
         custom_intrinsics: &[&str],
     ) -> Result<ValidatedModule, FrontendError> {
         if profile_id.is_modern() {
-            let mut effective: Vec<&str> = vec!["mldsa_verify", "lms_verify"];
+            let mut effective: Vec<&str> = MODERN_PROFILE_EXTENSION_INTRINSICS.to_vec();
             for &name in custom_intrinsics {
                 if !effective.contains(&name) {
                     effective.push(name);
                 }
             }
-            validate_module_with_pq_policy(
+            validate_module_with_extension_policy(
                 profile_id,
                 code_hash,
                 wasm,
@@ -518,7 +556,7 @@ impl WasmFrontend {
                 &effective,
             )
         } else {
-            validate_module_with_pq_policy(
+            validate_module_with_extension_policy(
                 profile_id,
                 code_hash,
                 wasm,
@@ -901,5 +939,212 @@ mod tests {
                 &["mldsa_verify", "k1_recover"],
             )
             .expect("both whitelisted imports accepted on Modern Profile");
+    }
+
+    #[test]
+    fn legacy_profile_rejects_modern_crypto_v1_intrinsics_while_modern_profile_accepts_them() {
+        use crate::signatures::{
+            FEAT_ALL, FEAT_MODERN_CRYPTO_V1, whitelisted_intrinsics_for_mask,
+            whitelisted_intrinsics_for_modern_mask,
+        };
+        use crate::validator::{
+            MvpExport, MvpExportKind, MvpFuncBody, MvpFuncImport, MvpFuncType, MvpInstr, MvpModule,
+        };
+
+        let make_contract = |imports: &[(&str, Vec<WasmValType>, Vec<WasmValType>)]| -> Vec<u8> {
+            let mut types: Vec<MvpFuncType> = imports
+                .iter()
+                .map(|(_, params, results)| MvpFuncType {
+                    params: params.clone(),
+                    results: results.clone(),
+                })
+                .collect();
+            let apply_ty_idx = types.len() as u32;
+            types.push(MvpFuncType {
+                params: vec![WasmValType::I64, WasmValType::I64, WasmValType::I64],
+                results: Vec::new(),
+            });
+            let mvp_imports: Vec<MvpFuncImport> = imports
+                .iter()
+                .enumerate()
+                .map(|(idx, (name, _, _))| MvpFuncImport {
+                    module: "env".to_owned(),
+                    field: (*name).to_owned(),
+                    type_idx: idx as u32,
+                })
+                .collect();
+            let m = MvpModule {
+                types,
+                imports: mvp_imports,
+                func_type_indices: vec![apply_ty_idx],
+                exports: vec![MvpExport {
+                    name: "apply".to_owned(),
+                    kind: MvpExportKind::Func,
+                    index: imports.len() as u32,
+                }],
+                bodies: vec![MvpFuncBody {
+                    local_runs: Vec::new(),
+                    instructions: vec![MvpInstr::Nop, MvpInstr::End],
+                }],
+                ..MvpModule::default()
+            };
+            encode_mvp_module(&m)
+        };
+
+        let cfg = WasmConfig::SPRING_DEFAULT;
+        let legacy_197 = whitelisted_intrinsics_for_mask(FEAT_ALL);
+        assert_eq!(legacy_197.len(), 197);
+        let modern_200 = whitelisted_intrinsics_for_modern_mask(FEAT_ALL | FEAT_MODERN_CRYPTO_V1);
+        assert_eq!(modern_200.len(), 200);
+
+        let sig6 = vec![WasmValType::I32; 6];
+        let res1 = vec![WasmValType::I32];
+        let legacy = LegacyProfile;
+        let modern = ModernProfile;
+        let frontend = WasmFrontend::for_wasmi();
+
+        for name in ["ed25519_verify", "schnorr_bip340_verify", "p256_verify"] {
+            let wasm = make_contract(&[(name, sig6.clone(), res1.clone())]);
+
+            // 1. Legacy Profile (0, 0) strictly REJECTS in Setcode and Apply modes,
+            //    even if the caller erroneously includes the name in the whitelist or custom_intrinsics!
+            for mode in [ValidationMode::Setcode, ValidationMode::Apply] {
+                assert!(
+                    legacy
+                        .validate(Checksum256::ZERO, &wasm, mode, &cfg, &legacy_197)
+                        .is_err(),
+                    "Legacy (0, 0) must reject {name} in {mode:?}"
+                );
+                assert!(
+                    legacy
+                        .validate(Checksum256::ZERO, &wasm, mode, &cfg, &modern_200)
+                        .is_err(),
+                    "Legacy (0, 0) must reject {name} in {mode:?} even with modern whitelist"
+                );
+                assert!(
+                    frontend
+                        .validate_for_profile(
+                            ProfileId::LEGACY,
+                            Checksum256::ZERO,
+                            &wasm,
+                            mode,
+                            &cfg,
+                            &modern_200,
+                            &[name],
+                        )
+                        .is_err(),
+                    "Legacy (0, 0) must reject ModernCryptoV1 {name} even if passed as custom_intrinsic"
+                );
+            }
+
+            // 2. Modern Profile (0, 1) REJECTS in Setcode when FEAT_MODERN_CRYPTO_V1 is NOT whitelisted.
+            assert!(
+                modern
+                    .validate(
+                        Checksum256::ZERO,
+                        &wasm,
+                        ValidationMode::Setcode,
+                        &cfg,
+                        &legacy_197,
+                    )
+                    .is_err(),
+                "Modern (0, 1) must reject un-whitelisted {name}"
+            );
+
+            // 3. Modern Profile (0, 1) ACCEPTS and rewrites cleanly when FEAT_MODERN_CRYPTO_V1 is enabled.
+            let validated = modern
+                .validate(
+                    Checksum256::ZERO,
+                    &wasm,
+                    ValidationMode::Setcode,
+                    &cfg,
+                    &modern_200,
+                )
+                .unwrap_or_else(|e| panic!("Modern (0, 1) must accept {name}: {e}"));
+            assert_eq!(validated.profile, ProfileId::MODERN);
+            let rewritten = frontend
+                .validate_and_rewrite_for_profile(
+                    ProfileId::MODERN,
+                    Checksum256::ZERO,
+                    &wasm,
+                    ValidationMode::Setcode,
+                    &cfg,
+                    &modern_200,
+                    &[],
+                )
+                .expect("modern profile rewrite succeeds");
+            assert_eq!(rewritten.profile, ProfileId::MODERN);
+            let decoded_rewritten = decode_mvp_module_unchecked_host(&rewritten.wasm_bytes)
+                .expect("rewritten MVP decodes");
+            assert!(
+                decoded_rewritten
+                    .imports
+                    .iter()
+                    .any(|imp| imp.module == "env" && imp.field == name),
+                "rewritten module must preserve env.{name} import"
+            );
+
+            // 4. Wrong signature (5 args instead of 6, or void return) MUST be rejected!
+            let bad_params = make_contract(&[(name, vec![WasmValType::I32; 5], res1.clone())]);
+            let bad_result = make_contract(&[(name, sig6.clone(), vec![])]);
+            assert!(
+                modern
+                    .validate(
+                        Checksum256::ZERO,
+                        &bad_params,
+                        ValidationMode::Setcode,
+                        &cfg,
+                        &modern_200,
+                    )
+                    .is_err()
+            );
+            assert!(
+                modern
+                    .validate(
+                        Checksum256::ZERO,
+                        &bad_result,
+                        ValidationMode::Setcode,
+                        &cfg,
+                        &modern_200,
+                    )
+                    .is_err()
+            );
+        }
+
+        // 5. Importing ALL 3 modern crypto intrinsics together in one contract succeeds under Modern (0, 1).
+        let all_three = make_contract(&[
+            ("ed25519_verify", sig6.clone(), res1.clone()),
+            ("schnorr_bip340_verify", sig6.clone(), res1.clone()),
+            ("p256_verify", sig6.clone(), res1.clone()),
+        ]);
+        let validated_all = modern
+            .validate(
+                Checksum256::ZERO,
+                &all_three,
+                ValidationMode::Setcode,
+                &cfg,
+                &modern_200,
+            )
+            .expect("modern profile accepts all 3 cross-chain crypto intrinsics together");
+        assert_eq!(validated_all.profile, ProfileId::MODERN);
+
+        // 6. Surrogate safety: importing modern crypto + k1_recover when k1_recover is NOT whitelisted MUST fail!
+        let dual_with_k1 = make_contract(&[
+            ("schnorr_bip340_verify", sig6.clone(), res1.clone()),
+            ("k1_recover", sig6, res1),
+        ]);
+        let err = modern
+            .validate(
+                Checksum256::ZERO,
+                &dual_with_k1,
+                ValidationMode::Setcode,
+                &cfg,
+                &["schnorr_bip340_verify"],
+            )
+            .expect_err("surrogate must never bypass k1_recover whitelist check");
+        assert!(
+            err.to_string().contains("env.k1_recover"),
+            "unexpected error: {err}"
+        );
     }
 }

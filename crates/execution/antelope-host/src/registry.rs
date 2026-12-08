@@ -46,6 +46,10 @@ pub enum ActivationGate {
     /// `PQ_SIGNATURES` (+2 post-quantum verification intrinsics: `mldsa_verify`, `lms_verify`).
     /// Never included in Legacy Profile `(0, 0)` or the 197-entry Spring table.
     PqSignatures,
+    /// `MODERN_CRYPTO_V1` (+3 Modern Profile `(0, 1)` cross-chain verification intrinsics:
+    /// `ed25519_verify`, `schnorr_bip340_verify`, `p256_verify`).
+    /// Never included in Legacy Profile `(0, 0)` or the 197-entry Spring table.
+    ModernCryptoV1,
 }
 
 impl ActivationGate {
@@ -87,6 +91,7 @@ pub enum IntrinsicCategory {
     CryptoPrimitives,
     BlsPrimitives,
     PostQuantumCrypto,
+    ModernCrypto,
 }
 
 /// Metadata entry for a single contract-callable `env.*` host function.
@@ -1562,6 +1567,38 @@ pub const PQ_HOST_INTRINSICS: [HostIntrinsic; PQ_INTRINSIC_COUNT] = [
     ),
 ];
 
+/// Number of Modern Execution Profile `(0, 1)` cross-chain cryptographic verification
+/// `env.*` host intrinsics gated by [`ActivationGate::ModernCryptoV1`]
+/// (`ed25519_verify`, `schnorr_bip340_verify`, `p256_verify`).
+pub const MODERN_CRYPTO_INTRINSIC_COUNT: usize = 3;
+
+/// Static registry of Modern Profile `(0, 1)` cross-chain verification `env.*` host intrinsics
+/// gated strictly behind [`ActivationGate::ModernCryptoV1`] (excluded from Legacy Profile `(0, 0)`
+/// and the exact 197-entry Spring table [`HOST_INTRINSICS`]).
+pub const MODERN_CRYPTO_HOST_INTRINSICS: [HostIntrinsic; MODERN_CRYPTO_INTRINSIC_COUNT] = [
+    entry(
+        "ed25519_verify",
+        ActivationGate::ModernCryptoV1,
+        IntrinsicCategory::ModernCrypto,
+        true,
+        false,
+    ),
+    entry(
+        "schnorr_bip340_verify",
+        ActivationGate::ModernCryptoV1,
+        IntrinsicCategory::ModernCrypto,
+        true,
+        false,
+    ),
+    entry(
+        "p256_verify",
+        ActivationGate::ModernCryptoV1,
+        IntrinsicCategory::ModernCrypto,
+        true,
+        false,
+    ),
+];
+
 pub use antelope_wasm_engine::{
     ALL_INTRINSIC_IDS, INTRINSIC_ID_COUNT, IntrinsicId, UNKNOWN_INTRINSIC_ID, lookup_intrinsic_id,
 };
@@ -1647,11 +1684,22 @@ pub const fn lookup_intrinsic_by_id(id: IntrinsicId) -> &'static HostIntrinsic {
     &ALL_HOST_INTRINSICS[id.as_usize()]
 }
 
-/// Looks up an `env.*` host intrinsic by exact symbol name in O(1) time across both the
-/// 197 Spring intrinsics and the post-quantum [`PQ_HOST_INTRINSICS`] extension table.
+/// Looks up a Modern Profile `(0, 1)` cross-chain verification `env.*` intrinsic in
+/// [`MODERN_CRYPTO_HOST_INTRINSICS`].
+#[inline]
+pub fn lookup_modern_crypto_intrinsic(name: &str) -> Option<&'static HostIntrinsic> {
+    MODERN_CRYPTO_HOST_INTRINSICS
+        .iter()
+        .find(|item| item.name == name)
+}
+
+/// Looks up an `env.*` host intrinsic by exact symbol name across the 197 Spring intrinsics,
+/// the post-quantum [`PQ_HOST_INTRINSICS`] table, and [`MODERN_CRYPTO_HOST_INTRINSICS`].
 #[inline]
 pub fn lookup_intrinsic(name: &str) -> Option<&'static HostIntrinsic> {
-    lookup_intrinsic_id(name).map(lookup_intrinsic_by_id)
+    lookup_intrinsic_id(name)
+        .map(lookup_intrinsic_by_id)
+        .or_else(|| lookup_modern_crypto_intrinsic(name))
 }
 
 /// Iterates over all `env.*` intrinsics activated by `gate`.
@@ -1659,6 +1707,7 @@ pub fn intrinsics_for_gate(gate: ActivationGate) -> impl Iterator<Item = &'stati
     HOST_INTRINSICS
         .iter()
         .chain(PQ_HOST_INTRINSICS.iter())
+        .chain(MODERN_CRYPTO_HOST_INTRINSICS.iter())
         .filter(move |item| item.gate == gate)
 }
 
@@ -1677,6 +1726,12 @@ pub fn feature_gated_intrinsics() -> impl Iterator<Item = &'static HostIntrinsic
 /// Iterates over all CNSA 2.0 post-quantum `env.*` intrinsics (`ActivationGate::PqSignatures`).
 pub fn pq_intrinsics() -> impl Iterator<Item = &'static HostIntrinsic> {
     PQ_HOST_INTRINSICS.iter()
+}
+
+/// Iterates over all Modern Profile `(0, 1)` cross-chain verification `env.*` intrinsics
+/// (`ActivationGate::ModernCryptoV1`).
+pub fn modern_crypto_intrinsics() -> impl Iterator<Item = &'static HostIntrinsic> {
+    MODERN_CRYPTO_HOST_INTRINSICS.iter()
 }
 
 #[cfg(test)]
@@ -1779,5 +1834,33 @@ mod tests {
         }
         assert_eq!(IntrinsicId::from_u16(UNKNOWN_INTRINSIC_ID), None);
         assert_eq!(lookup_intrinsic_id("nonexistent_host_fn"), None);
+    }
+
+    #[test]
+    fn modern_crypto_v1_intrinsics_are_isolated_from_spring_197() {
+        assert_eq!(MODERN_CRYPTO_HOST_INTRINSICS.len(), 3);
+        assert_eq!(
+            intrinsics_for_gate(ActivationGate::ModernCryptoV1).count(),
+            3
+        );
+        assert_eq!(modern_crypto_intrinsics().count(), 3);
+
+        for name in ["ed25519_verify", "schnorr_bip340_verify", "p256_verify"] {
+            let meta = lookup_intrinsic(name).expect("modern crypto intrinsic registered");
+            assert_eq!(lookup_modern_crypto_intrinsic(name), Some(meta));
+            assert_eq!(meta.gate, ActivationGate::ModernCryptoV1);
+            assert_eq!(meta.category, IntrinsicCategory::ModernCrypto);
+            assert!(meta.context_free_allowed);
+            assert!(!meta.privileged_only);
+            // Must NOT appear in legacy 197 table.
+            assert!(HOST_INTRINSICS.iter().all(|h| h.name != name));
+        }
+
+        // Exact 197 Spring legacy counts remain 100% untouched.
+        assert_eq!(TOTAL_INTRINSIC_COUNT, 197);
+        assert_eq!(HOST_INTRINSICS.len(), 197);
+        assert_eq!(genesis_intrinsics().count(), 168);
+        assert_eq!(feature_gated_intrinsics().count(), 29);
+        assert_eq!(ActivationGate::ALL_FEATURE_GATES.len(), 11);
     }
 }

@@ -13,6 +13,7 @@ use antelope_wasm_engine::TrapKind;
 use thiserror::Error;
 
 use crate::memory::PointerError;
+use crate::registry::ActivationGate;
 
 /// Canonical Spring builtin protocol feature digest for `DISABLE_DEFERRED_TRXS_STAGE_1`
 /// (`libraries/chain/protocol_feature_manager.cpp:276-285`):
@@ -36,6 +37,12 @@ pub enum HostError {
     /// Contract called an unknown `env.*` symbol outside the 197-entry registry.
     #[error("unknown host intrinsic `{symbol}`")]
     UnknownIntrinsic { symbol: String },
+    /// Contract called a profile-gated `env.*` intrinsic while its activation gate is inactive.
+    #[error("host intrinsic `{name}` requires inactive activation gate {gate:?}")]
+    FeatureGateInactive {
+        gate: ActivationGate,
+        name: &'static str,
+    },
     /// Linear memory pointer validation failed (`eos-vm` guard-page rules).
     #[error("pointer validation error: {0}")]
     Pointer(#[from] PointerError),
@@ -219,6 +226,15 @@ pub trait HostBackend {
     /// Defaults to `3` (`K1`, `R1`, `WebAuthn`).
     fn num_supported_key_types(&self) -> u32 {
         3
+    }
+
+    /// Returns `true` when Modern Execution Profile `(0, 1)` cross-chain cryptographic
+    /// verification intrinsics ([`ActivationGate::ModernCryptoV1`]: `ed25519_verify`,
+    /// `schnorr_bip340_verify`, `p256_verify`) are active for the current action.
+    ///
+    /// Defaults to `false` so Legacy Profile `(0, 0)` chains strictly reject these intrinsics.
+    fn is_modern_crypto_v1_active(&self) -> bool {
+        false
     }
 
     /// Checks whether the transaction wall-clock deadline has been exceeded (`checktime`).
@@ -721,6 +737,7 @@ pub struct InMemoryHostBackend {
     pub read_only: bool,
     pub context_free: bool,
     pub is_speculative_block: bool,
+    pub modern_crypto_v1_active: bool,
     pub privileged_receiver: bool,
     pub capture_console: bool,
     pub console: String,
@@ -762,6 +779,7 @@ impl InMemoryHostBackend {
             read_only: false,
             context_free: false,
             is_speculative_block: false,
+            modern_crypto_v1_active: false,
             privileged_receiver: false,
             capture_console: true,
             console: String::new(),
@@ -837,6 +855,10 @@ impl HostBackend for InMemoryHostBackend {
 
     fn is_speculative_block(&self) -> bool {
         self.is_speculative_block
+    }
+
+    fn is_modern_crypto_v1_active(&self) -> bool {
+        self.modern_crypto_v1_active
     }
 
     fn is_privileged_receiver(&self) -> bool {

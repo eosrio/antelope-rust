@@ -22,6 +22,7 @@ pub mod lms;
 pub mod merkle;
 pub mod mesh_auth;
 pub mod mldsa;
+pub mod schnorr;
 pub mod signer;
 
 pub use bls::{
@@ -92,6 +93,10 @@ pub use mldsa::{
     mldsa_sign_pop, mldsa_signature_from_str, mldsa_signature_to_str, mldsa_verify,
     mldsa_verify_bytes, mldsa_verify_pop, mldsa_verify_with_context, mldsa_wire_signature_from_str,
     mldsa_wire_signature_to_str,
+};
+pub use schnorr::{
+    BIP340_PUBLIC_KEY_LEN, BIP340_SIGNATURE_LEN, P256_COMPRESSED_PUBLIC_KEY_LEN, P256_DIGEST_LEN,
+    P256_SIGNATURE_LEN, P256_UNCOMPRESSED_PUBLIC_KEY_LEN, verify_p256_ecdsa, verify_schnorr_bip340,
 };
 pub use signer::{
     BlockSigner, LocalKeyStore, PrivateKey, SignatureProviderEntry, base58_decode, base58_encode,

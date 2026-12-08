@@ -60,8 +60,27 @@ pub const FEAT_GET_BLOCK_NUM: u32 = 1 << 7;
 pub const FEAT_CRYPTO_PRIMITIVES: u32 = 1 << 8;
 pub const FEAT_BLS_PRIMITIVES: u32 = 1 << 9;
 pub const FEAT_SAVANNA: u32 = 1 << 10;
-/// Bitmask enabling all 11 intrinsic-adding protocol features (all 197 `env.*` intrinsics).
-pub const FEAT_ALL: u32 = 0xFFFF_FFFF;
+/// Bitmask enabling all 11 Spring legacy `(0, 0)` intrinsic-adding protocol features
+/// (all 197 legacy `env.*` intrinsics).
+///
+/// Explicitly excludes Modern Execution Profile `(0, 1)` feature gates such as
+/// [`FEAT_MODERN_CRYPTO_V1`] so legacy `(0, 0)` chains remain 100% untouched.
+pub const FEAT_ALL: u32 = FEAT_PREACTIVATE
+    | FEAT_GET_SENDER
+    | FEAT_WTMSIG_BLOCK_SIGNATURES
+    | FEAT_ACTION_RETURN_VALUE
+    | FEAT_CONFIGURABLE_WASM_LIMITS
+    | FEAT_BLOCKCHAIN_PARAMETERS
+    | FEAT_GET_CODE_HASH
+    | FEAT_GET_BLOCK_NUM
+    | FEAT_CRYPTO_PRIMITIVES
+    | FEAT_BLS_PRIMITIVES
+    | FEAT_SAVANNA;
+/// Modern Execution Profile `(0, 1)` cross-chain cryptographic verification feature gate
+/// (`ed25519_verify`, `schnorr_bip340_verify`, `p256_verify`).
+///
+/// Explicitly excluded from [`FEAT_ALL`] and from Legacy Profile `(0, 0)`.
+pub const FEAT_MODERN_CRYPTO_V1: u32 = 1 << 16;
 
 /// Static WebAssembly signature entry for a registered host function.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -727,7 +746,39 @@ pub const INJECTED_HOST_SIGNATURES: [HostFnSignature; 58] = [
     inj_sig("_eosio_ui64_to_f64", &[I64], &[F64]),
 ];
 
-/// Looks up a registered Spring host function signature by `(module, name)`.
+/// Exact WebAssembly MVP type signatures for the **3** Modern Profile `(0, 1)` cross-chain
+/// cryptographic verification `env.*` host intrinsics gated by [`FEAT_MODERN_CRYPTO_V1`]:
+/// - `ed25519_verify(msg_ptr, msg_len, sig_ptr, sig_len, pub_ptr, pub_len) -> i32`
+/// - `schnorr_bip340_verify(msg_ptr, msg_len, sig_ptr, sig_len, pub_ptr, pub_len) -> i32`
+/// - `p256_verify(digest_ptr, digest_len, sig_ptr, sig_len, pub_ptr, pub_len) -> i32`
+///
+/// Never included in [`ENV_HOST_SIGNATURES`] (exact 197 Spring legacy intrinsics) or
+/// [`whitelisted_intrinsics_for_mask`] for Legacy Profile `(0, 0)`.
+pub const MODERN_CRYPTO_ENV_HOST_SIGNATURES: [HostFnSignature; 3] = [
+    env_sig(
+        "ed25519_verify",
+        &[I32, I32, I32, I32, I32, I32],
+        &[I32],
+        FEAT_MODERN_CRYPTO_V1,
+    ),
+    env_sig(
+        "schnorr_bip340_verify",
+        &[I32, I32, I32, I32, I32, I32],
+        &[I32],
+        FEAT_MODERN_CRYPTO_V1,
+    ),
+    env_sig(
+        "p256_verify",
+        &[I32, I32, I32, I32, I32, I32],
+        &[I32],
+        FEAT_MODERN_CRYPTO_V1,
+    ),
+];
+
+/// Looks up a registered Spring legacy `(0, 0)` host function signature by `(module, name)`.
+///
+/// Strictly excludes Modern Profile `(0, 1)` extension intrinsics so Legacy Profile `(0, 0)`
+/// validation behavior remains 100% untouched.
 pub fn lookup_host_signature(module: &str, name: &str) -> Option<&'static HostFnSignature> {
     if module == "env" {
         ENV_HOST_SIGNATURES.iter().find(|s| s.name == name)
@@ -738,16 +789,55 @@ pub fn lookup_host_signature(module: &str, name: &str) -> Option<&'static HostFn
     }
 }
 
-/// Returns the list of whitelisted `env.*` intrinsic names active under `feature_mask`.
+/// Looks up a Modern Profile `(0, 1)` cross-chain cryptographic verification host signature
+/// (`env.ed25519_verify`, `env.schnorr_bip340_verify`, `env.p256_verify`).
+#[must_use]
+pub fn lookup_modern_crypto_host_signature(
+    module: &str,
+    name: &str,
+) -> Option<&'static HostFnSignature> {
+    if module != "env" {
+        return None;
+    }
+    MODERN_CRYPTO_ENV_HOST_SIGNATURES
+        .iter()
+        .find(|s| s.name == name)
+}
+
+/// Returns `true` iff `name` is one of the 3 Modern Profile `(0, 1)` cross-chain verification
+/// intrinsics (`ed25519_verify`, `schnorr_bip340_verify`, `p256_verify`).
+#[must_use]
+pub fn is_modern_crypto_intrinsic(name: &str) -> bool {
+    MODERN_CRYPTO_ENV_HOST_SIGNATURES
+        .iter()
+        .any(|s| s.name == name)
+}
+
+/// Returns the list of whitelisted legacy `(0, 0)` `env.*` intrinsic names active under
+/// `feature_mask`.
 ///
-/// Pass `FEAT_GENESIS` (`0`) for the 168 genesis intrinsics only, or `FEAT_ALL` (`0xFFFF_FFFF`)
-/// for all 197 Spring intrinsics.
+/// Pass `FEAT_GENESIS` (`0`) for the 168 genesis intrinsics only, or `FEAT_ALL` for all 197
+/// Spring legacy intrinsics. Never includes Modern Profile `(0, 1)` intrinsics even if
+/// [`FEAT_MODERN_CRYPTO_V1`] is set in `feature_mask`.
 pub fn whitelisted_intrinsics_for_mask(feature_mask: u32) -> Vec<&'static str> {
     ENV_HOST_SIGNATURES
         .iter()
         .filter(|s| s.feature_bit == FEAT_GENESIS || (feature_mask & s.feature_bit) != 0)
         .map(|s| s.name)
         .collect()
+}
+
+/// Returns the list of whitelisted `env.*` intrinsic names active for Modern Profile `(0, 1)`
+/// under `feature_mask`, appending [`MODERN_CRYPTO_ENV_HOST_SIGNATURES`] only when
+/// [`FEAT_MODERN_CRYPTO_V1`] is set in `feature_mask`.
+pub fn whitelisted_intrinsics_for_modern_mask(feature_mask: u32) -> Vec<&'static str> {
+    let mut out = whitelisted_intrinsics_for_mask(feature_mask);
+    for sig in &MODERN_CRYPTO_ENV_HOST_SIGNATURES {
+        if (feature_mask & sig.feature_bit) != 0 {
+            out.push(sig.name);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -783,5 +873,36 @@ mod tests {
                 sig.name
             );
         }
+    }
+
+    #[test]
+    fn modern_crypto_v1_gate_is_excluded_from_legacy_feat_all_and_197_tables() {
+        assert_eq!(FEAT_ALL & FEAT_MODERN_CRYPTO_V1, 0);
+        assert_eq!(MODERN_CRYPTO_ENV_HOST_SIGNATURES.len(), 3);
+
+        // Legacy mask lookup never includes modern crypto intrinsics even if bit is set.
+        assert_eq!(whitelisted_intrinsics_for_mask(FEAT_ALL).len(), 197);
+        assert_eq!(
+            whitelisted_intrinsics_for_mask(FEAT_ALL | FEAT_MODERN_CRYPTO_V1).len(),
+            197
+        );
+        assert_eq!(whitelisted_intrinsics_for_mask(u32::MAX).len(), 197);
+
+        // Modern mask includes the 3 cross-chain intrinsics ONLY when FEAT_MODERN_CRYPTO_V1 is set.
+        assert_eq!(whitelisted_intrinsics_for_modern_mask(FEAT_ALL).len(), 197);
+        let modern_wl = whitelisted_intrinsics_for_modern_mask(FEAT_ALL | FEAT_MODERN_CRYPTO_V1);
+        assert_eq!(modern_wl.len(), 200);
+        for name in ["ed25519_verify", "schnorr_bip340_verify", "p256_verify"] {
+            assert!(modern_wl.contains(&name));
+            assert!(is_modern_crypto_intrinsic(name));
+            assert!(lookup_host_signature("env", name).is_none());
+            let sig = lookup_modern_crypto_host_signature("env", name)
+                .expect("modern crypto signature registered");
+            assert_eq!(sig.params, &[I32, I32, I32, I32, I32, I32]);
+            assert_eq!(sig.results, &[I32]);
+            assert_eq!(sig.feature_bit, FEAT_MODERN_CRYPTO_V1);
+            assert!(lookup_modern_crypto_host_signature("other", name).is_none());
+        }
+        assert!(!is_modern_crypto_intrinsic("k1_recover"));
     }
 }
