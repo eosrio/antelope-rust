@@ -24,11 +24,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use antelope_chain::{
-    AccountPermissionInfo, AccountQueryInfo, AccountResourceLimit, ActionTrace, Asset, ChainError,
-    ChainInfoSnapshot, CurrencyStats, MAX_PRODUCERS_LIMIT, MAX_TABLE_ROWS_LIMIT,
-    ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi, TableBoundKey, TableIndexKind,
-    TableRowsRawResult, TableRowsRequest, TransactionTrace, parse_index_position,
-    symbol_code_to_u64,
+    AccountPermissionInfo, AccountQueryInfo, AccountResourceLimit, AccountsByAuthorizersCursor,
+    AccountsByAuthorizersRequest, AccountsByAuthorizersResult, ActionTrace, Asset,
+    AuthorizerAccountFilter, AuthorizerKind, ChainError, ChainInfoSnapshot, CurrencyStats,
+    DEFAULT_ACCOUNTS_BY_AUTHORIZERS_LIMIT, MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT, MAX_PRODUCERS_LIMIT,
+    MAX_TABLE_ROWS_LIMIT, ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi,
+    TableBoundKey, TableIndexKind, TableRowsRawResult, TableRowsRequest, TransactionTrace,
+    parse_index_position, symbol_code_to_u64,
 };
 use antelope_crypto::sha256;
 use antelope_primitives::{
@@ -75,6 +77,12 @@ pub const DEFAULT_HTTP_MAX_CONCURRENT_REQUESTS: usize = 128;
 
 /// Default hard upper bound on rows returned by `/v1/chain/get_table_rows` (`1,000`).
 pub const DEFAULT_HTTP_MAX_TABLE_ROWS_LIMIT: u32 = MAX_TABLE_ROWS_LIMIT;
+
+/// Default page limit for `/v1/chain/get_accounts_by_authorizers` (`1,000`).
+pub const DEFAULT_HTTP_ACCOUNTS_BY_AUTHORIZERS_LIMIT: u32 = DEFAULT_ACCOUNTS_BY_AUTHORIZERS_LIMIT;
+
+/// Hard cap on entries per filter array (`accounts` / `keys`) in `/v1/chain/get_accounts_by_authorizers`.
+const MAX_AUTHORIZER_QUERY_FILTERS: usize = 1_024;
 
 /// Hard cap on a single HTTP chunk-size line (`<hex>[;ext]\r\n`).
 const MAX_CHUNK_LINE_BYTES: usize = 128;
@@ -1105,6 +1113,19 @@ pub trait ChainApiService: Send + Sync + 'static {
         available_keys: &[WirePublicKey],
     ) -> Result<Vec<WirePublicKey>, ApiError>;
 
+    /// Queries account permissions authorized by the specified account permissions and/or public
+    /// keys with deterministic `(account_name, permission_name, authorizer)` ordering and cursor
+    /// pagination (`POST /v1/chain/get_accounts_by_authorizers`).
+    ///
+    /// Default implementation returns an empty paginated result so existing mock and runtime
+    /// backends keep compiling cleanly until wired in integration.
+    fn get_accounts_by_authorizers(
+        &self,
+        _req: &AccountsByAuthorizersRequest,
+    ) -> Result<AccountsByAuthorizersResult, ApiError> {
+        Ok(AccountsByAuthorizersResult::default())
+    }
+
     /// Executes `packed_trx` (`read_only == true` for `/v1/chain/send_read_only_transaction`,
     /// `read_only == false` for `/v1/chain/push_transaction` and `/v1/chain/send_transaction`).
     fn push_transaction(
@@ -1618,7 +1639,17 @@ async fn read_http_request(
         };
         let name = raw_name.trim();
         let val = raw_val.trim();
+        if name.is_empty() {
+            return Err(ReadRequestError::BadRequest(
+                "empty HTTP header name".into(),
+            ));
+        }
         if name.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ReadRequestError::BadRequest(format!(
+                    "invalid Content-Length header '{val}'"
+                )));
+            }
             let parsed = val.parse::<usize>().map_err(|_| {
                 ReadRequestError::BadRequest(format!("invalid Content-Length header '{val}'"))
             })?;
@@ -1631,7 +1662,12 @@ async fn read_http_request(
             }
             content_length = Some(parsed);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            if val.to_ascii_lowercase().contains("chunked") {
+            if val.eq_ignore_ascii_case("chunked") {
+                if chunked {
+                    return Err(ReadRequestError::BadRequest(
+                        "duplicate Transfer-Encoding header".into(),
+                    ));
+                }
                 chunked = true;
             } else {
                 return Err(ReadRequestError::BadRequest(format!(
@@ -1682,6 +1718,11 @@ async fn read_http_request(
             let line_str = std::str::from_utf8(&line)
                 .map_err(|_| ReadRequestError::BadRequest("non-UTF-8 chunk size".into()))?;
             let hex_len = line_str.split(';').next().unwrap_or("").trim();
+            if hex_len.is_empty() || !hex_len.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ReadRequestError::BadRequest(format!(
+                    "invalid chunk size '{hex_len}'"
+                )));
+            }
             let chunk_len = usize::from_str_radix(hex_len, 16).map_err(|_| {
                 ReadRequestError::BadRequest(format!("invalid chunk size '{hex_len}'"))
             })?;
@@ -1967,10 +2008,13 @@ async fn handle_connection(
                 }
             };
 
-        let _in_flight_guard = InFlightGuard::acquire(&state.in_flight);
+        let in_flight_guard = InFlightGuard::acquire(&state.in_flight);
 
         // Execute ALL JSON decoding, `rs_abieos` ABI work, and service queries off the async
         // reactor inside `spawn_blocking` bounded by remaining request timeout.
+        // Move both `permit` and `in_flight_guard` into the blocking task so timed-out
+        // requests cannot release their concurrency slot until the worker thread finishes,
+        // preventing slow-request timeout floods from bypassing `max_concurrent_requests`.
         let dispatch_state = Arc::clone(&state);
         let method = req.method;
         let path = req.path;
@@ -1980,6 +2024,8 @@ async fn handle_connection(
 
         let rem_exec = deadline.saturating_duration_since(Instant::now());
         let blocking_fut = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _in_flight_guard = in_flight_guard;
             dispatch_http_request(
                 &dispatch_state.config,
                 dispatch_state.service.as_ref(),
@@ -2009,9 +2055,6 @@ async fn handle_connection(
                 }
             };
 
-        drop(permit);
-        drop(_in_flight_guard);
-
         let keep = keep_alive && !force_close;
         let ok =
             write_http_response(&mut conn.stream, status, &resp_bytes, keep, cors.as_deref()).await;
@@ -2030,6 +2073,7 @@ const BASE_SUPPORTED_APIS: &[&str] = &[
     "/v1/chain/abi_json_to_bin",
     "/v1/chain/get_abi",
     "/v1/chain/get_account",
+    "/v1/chain/get_accounts_by_authorizers",
     "/v1/chain/get_block",
     "/v1/chain/get_block_header_state",
     "/v1/chain/get_block_info",
@@ -2087,6 +2131,8 @@ fn dispatch_http_request(
             .and_then(|()| handle_get_block_header_state(service, body)),
         "/v1/chain/get_account" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_account(service, body)),
+        "/v1/chain/get_accounts_by_authorizers" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_accounts_by_authorizers(service, body)),
         "/v1/chain/get_abi" => {
             require_post(is_post, method, method_tag).and_then(|()| handle_get_abi(service, body))
         }
@@ -2117,14 +2163,13 @@ fn dispatch_http_request(
         "/v1/chain/send_read_only_transaction" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_push_transaction(service, body, true, 200)),
         "/v1/producer/create_snapshot" => {
-            if !is_post {
-                return method_not_allowed(method, normalized);
-            }
             if !config.enable_admin_snapshot_api {
                 Err(ApiError::Forbidden(
                     "/v1/producer/create_snapshot is disabled (enable_admin_snapshot_api = false)"
                         .into(),
                 ))
+            } else if !is_post {
+                return method_not_allowed(method, normalized);
             } else {
                 handle_create_snapshot(service)
             }
@@ -3149,6 +3194,226 @@ fn handle_get_required_keys(
         formatted.push(Value::String(format_wire_public_key(key)?));
     }
     Ok((200, json!({ "required_keys": formatted })))
+}
+
+fn parse_non_empty_antelope_name(raw: &str, field: &str) -> Result<Name, ApiError> {
+    if raw.is_empty() {
+        return Err(ApiError::Spring(SpringRpcError::NameTypeException(
+            format!("empty Antelope name in '{field}'"),
+        )));
+    }
+    Name::from_str(raw).map_err(|e| {
+        ApiError::Spring(SpringRpcError::NameTypeException(format!(
+            "invalid Antelope name '{raw}' in '{field}': {e}"
+        )))
+    })
+}
+
+fn parse_authorizer_account_filter(val: &Value) -> Result<AuthorizerAccountFilter, ApiError> {
+    match val {
+        Value::String(s) => {
+            if s.is_empty() {
+                return Err(ApiError::Spring(SpringRpcError::NameTypeException(
+                    "empty account name in 'accounts'".into(),
+                )));
+            }
+            if let Some((actor_str, perm_str)) = s.split_once('@') {
+                if actor_str.is_empty() || perm_str.is_empty() || perm_str.contains('@') {
+                    return Err(ApiError::Spring(SpringRpcError::NameTypeException(
+                        format!("invalid account@permission authorizer '{s}' in 'accounts'"),
+                    )));
+                }
+                let actor = parse_non_empty_antelope_name(actor_str, "accounts[].actor")?;
+                let permission = parse_non_empty_antelope_name(perm_str, "accounts[].permission")?;
+                Ok(AuthorizerAccountFilter {
+                    actor,
+                    permission: Some(permission),
+                })
+            } else {
+                let actor = parse_non_empty_antelope_name(s, "accounts[]")?;
+                Ok(AuthorizerAccountFilter {
+                    actor,
+                    permission: None,
+                })
+            }
+        }
+        Value::Object(obj) => {
+            let actor_raw = obj.get("actor").and_then(Value::as_str).ok_or_else(|| {
+                ApiError::Spring(SpringRpcError::ChainTypeException(
+                    "missing required string field 'actor' in 'accounts' entry".into(),
+                ))
+            })?;
+            let actor = parse_non_empty_antelope_name(actor_raw, "accounts[].actor")?;
+            let permission = match obj.get("permission") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.is_empty() => None,
+                Some(Value::String(s)) => {
+                    Some(parse_non_empty_antelope_name(s, "accounts[].permission")?)
+                }
+                Some(_) => {
+                    return Err(ApiError::Spring(SpringRpcError::ChainTypeException(
+                        "expected string for field 'permission' in 'accounts' entry".into(),
+                    )));
+                }
+            };
+            Ok(AuthorizerAccountFilter { actor, permission })
+        }
+        _ => Err(ApiError::Spring(SpringRpcError::ChainTypeException(
+            "'accounts' entries must be strings or objects with 'actor'".into(),
+        ))),
+    }
+}
+
+fn handle_get_accounts_by_authorizers(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+
+    let accounts = match params.get("accounts") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            if arr.len() > MAX_AUTHORIZER_QUERY_FILTERS {
+                return Err(ApiError::Spring(SpringRpcError::ChainTypeException(
+                    format!(
+                        "'accounts' length {} exceeds maximum {MAX_AUTHORIZER_QUERY_FILTERS}",
+                        arr.len()
+                    ),
+                )));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(parse_authorizer_account_filter(item)?);
+            }
+            out
+        }
+        Some(_) => {
+            return Err(ApiError::Spring(SpringRpcError::ChainTypeException(
+                "'accounts' must be an array".into(),
+            )));
+        }
+    };
+
+    let keys = match params.get("keys") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            if arr.len() > MAX_AUTHORIZER_QUERY_FILTERS {
+                return Err(ApiError::Spring(SpringRpcError::ChainTypeException(
+                    format!(
+                        "'keys' length {} exceeds maximum {MAX_AUTHORIZER_QUERY_FILTERS}",
+                        arr.len()
+                    ),
+                )));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let ks = item.as_str().ok_or_else(|| {
+                    ApiError::Spring(SpringRpcError::ChainTypeException(
+                        "'keys' entries must be strings".into(),
+                    ))
+                })?;
+                out.push(parse_wire_public_key(ks)?);
+            }
+            out
+        }
+        Some(_) => {
+            return Err(ApiError::Spring(SpringRpcError::ChainTypeException(
+                "'keys' must be an array".into(),
+            )));
+        }
+    };
+
+    let raw_limit = match params.get("limit") {
+        None | Some(Value::Null) => DEFAULT_HTTP_ACCOUNTS_BY_AUTHORIZERS_LIMIT,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+            .ok_or_else(|| {
+                ApiError::Spring(SpringRpcError::ChainTypeException(
+                    "'limit' must be a non-negative integer".into(),
+                ))
+            })?,
+        Some(Value::String(s)) => s.trim().parse::<u32>().map_err(|_| {
+            ApiError::Spring(SpringRpcError::ChainTypeException(format!(
+                "invalid integer 'limit' '{s}'"
+            )))
+        })?,
+        Some(_) => {
+            return Err(ApiError::Spring(SpringRpcError::ChainTypeException(
+                "'limit' must be a non-negative integer".into(),
+            )));
+        }
+    };
+    let limit = if raw_limit == 0 {
+        DEFAULT_HTTP_ACCOUNTS_BY_AUTHORIZERS_LIMIT
+    } else {
+        raw_limit.min(MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT)
+    };
+
+    let lower_bound = match params.get("lower_bound") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(Value::String(s)) => {
+            Some(AccountsByAuthorizersCursor::from_str(s).map_err(ApiError::from)?)
+        }
+        Some(_) => {
+            return Err(ApiError::Spring(SpringRpcError::ChainTypeException(
+                "'lower_bound' must be a cursor string".into(),
+            )));
+        }
+    };
+
+    let req = AccountsByAuthorizersRequest {
+        accounts,
+        keys,
+        limit,
+        lower_bound,
+    };
+    let mut res = service.get_accounts_by_authorizers(&req)?;
+    res.accounts.sort_by(|a, b| {
+        (a.account_name, a.permission_name, &a.authorizer).cmp(&(
+            b.account_name,
+            b.permission_name,
+            &b.authorizer,
+        ))
+    });
+
+    let mut accounts_out = Vec::with_capacity(res.accounts.len());
+    for entry in &res.accounts {
+        let mut item = Map::new();
+        item.insert("account_name".into(), json!(entry.account_name.to_string()));
+        item.insert(
+            "permission_name".into(),
+            json!(entry.permission_name.to_string()),
+        );
+        match &entry.authorizer {
+            AuthorizerKind::Account(pl) => {
+                item.insert(
+                    "authorizing_account".into(),
+                    json!({
+                        "actor": pl.actor.to_string(),
+                        "permission": pl.permission.to_string(),
+                    }),
+                );
+            }
+            AuthorizerKind::Key(pk) => {
+                item.insert(
+                    "authorizing_key".into(),
+                    Value::String(format_wire_public_key(pk)?),
+                );
+            }
+        }
+        item.insert("weight".into(), json!(entry.weight));
+        item.insert("threshold".into(), json!(entry.threshold));
+        accounts_out.push(Value::Object(item));
+    }
+
+    let mut out = Map::new();
+    out.insert("accounts".into(), Value::Array(accounts_out));
+    if let Some(more_cursor) = &res.more {
+        out.insert("more".into(), Value::String(more_cursor.to_string()));
+    }
+    Ok((200, Value::Object(out)))
 }
 
 fn handle_push_transaction(
@@ -5073,7 +5338,47 @@ mod tests {
             .await
             .unwrap();
         let api_list = apis["apis"].as_array().unwrap();
+        assert!(
+            api_list
+                .iter()
+                .any(|v| v == "/v1/chain/get_accounts_by_authorizers")
+        );
         assert!(!api_list.iter().any(|v| v == "/v1/producer/create_snapshot"));
+
+        // Safe default `ChainApiService::get_accounts_by_authorizers` returns empty accounts
+        // while request validation still enforces canonical Spring error codes.
+        let authz_default: Value = client
+            .post(format!("{base}/v1/chain/get_accounts_by_authorizers"))
+            .json(&json!({ "accounts": ["alice", "bob@active"], "keys": [pub_str] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(authz_default, json!({ "accounts": [] }));
+
+        let authz_bad_name = client
+            .post(format!("{base}/v1/chain/get_accounts_by_authorizers"))
+            .json(&json!({ "accounts": ["INVALID!"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authz_bad_name.status(), 400);
+        let authz_bad_name_err: SpringErrorResponse = authz_bad_name.json().await.unwrap();
+        assert_eq!(authz_bad_name_err.error.code, 3_010_001);
+        assert_eq!(authz_bad_name_err.error.name, "name_type_exception");
+
+        let authz_bad_key = client
+            .post(format!("{base}/v1/chain/get_accounts_by_authorizers"))
+            .json(&json!({ "keys": ["NOT_A_KEY"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authz_bad_key.status(), 400);
+        let authz_bad_key_err: SpringErrorResponse = authz_bad_key.json().await.unwrap();
+        assert_eq!(authz_bad_key_err.error.code, 3_010_002);
+        assert_eq!(authz_bad_key_err.error.name, "public_key_type_exception");
 
         let snap_denied = client
             .post(format!("{base}/v1/producer/create_snapshot"))

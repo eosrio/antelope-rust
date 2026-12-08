@@ -9,8 +9,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use antelope_primitives::{
-    BlockSlot, Checksum256, FcDecode, FcReader, Name, PermissionLevel, TimingSpec, Transaction,
-    WirePublicKey,
+    BlockSlot, Checksum256, FcDecode, FcEncode, FcReader, Name, PermissionLevel, TimingSpec,
+    Transaction, WirePublicKey,
 };
 use antelope_state::backend::FinalizedBackend;
 use antelope_state::keys::{
@@ -28,8 +28,8 @@ use crate::authority::{
 use crate::controller::ChainError;
 use crate::features::{FeatureSet, ProtocolFeature};
 use crate::state_adapter::{
-    ACCOUNT_FLAG_PRIVILEGED, RATE_LIMITING_PRECISION, StatePermissionLookup, get_chain_permission,
-    usage_accumulator_add,
+    ACCOUNT_FLAG_PRIVILEGED, RATE_LIMITING_PRECISION, StatePermissionLookup,
+    decode_chain_permission_bytes, get_chain_permission, usage_accumulator_add,
 };
 
 /// Hard server-side upper bound on rows returned by [`get_table_rows_raw`] (DoS guard).
@@ -40,6 +40,16 @@ pub const DEFAULT_TABLE_ROWS_LIMIT: u32 = 10;
 
 /// Hard server-side upper bound on rows returned by [`get_producers_raw`].
 pub const MAX_PRODUCERS_LIMIT: u32 = 1_000;
+
+/// Default page size when [`AccountsByAuthorizersRequest::limit`] is `0`.
+pub const DEFAULT_ACCOUNTS_BY_AUTHORIZERS_LIMIT: u32 = 1_000;
+
+/// Hard server-side upper bound on entries returned by [`get_accounts_by_authorizers`] (DoS guard).
+pub const MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT: u32 = 10_000;
+
+/// Maximum hex characters permitted for an FC-encoded key inside an
+/// [`AccountsByAuthorizersCursor`] (accommodates 2,592-byte ML-DSA keys while bounding DoS input).
+const MAX_CURSOR_KEY_HEX_LEN: usize = 8_192;
 
 /// Antelope fixed-point `asset` (`amount: i64`, `symbol: u64` = `precision | (ascii << 8)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1570,6 +1580,396 @@ pub fn get_required_keys<B: FinalizedBackend>(
     Ok(checker.used_keys().into_iter().collect())
 }
 
+/// Account authorizer filter for [`AccountsByAuthorizersRequest`].
+///
+/// When `permission` is `None` (or `Some(Name::EMPTY)`), matches any delegated
+/// `permission_level_weight` whose `actor == self.actor` (Spring wildcard-permission lookup).
+/// When `permission` is `Some(perm)` with `!perm.is_empty()`, matches only exact `(actor, perm)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AuthorizerAccountFilter {
+    /// Authorizing account name.
+    pub actor: Name,
+    /// Optional authorizing permission name (`None` = match any permission of `actor`).
+    pub permission: Option<Name>,
+}
+
+/// Matched authorizer source for an [`AuthorizedAccountEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum AuthorizerKind {
+    /// Matched via a delegated account permission (`required_auth.accounts`).
+    Account(PermissionLevel),
+    /// Matched via a cryptographic public key (`required_auth.keys`).
+    Key(WirePublicKey),
+}
+
+/// Deterministic inclusive pagination cursor for [`get_accounts_by_authorizers`].
+///
+/// Ordered lexicographically by `(account_name, permission_name, authorizer)` where
+/// `authorizer == None` sorts before any `Some(AuthorizerKind)`.
+///
+/// Canonical string representations accepted by [`FromStr`]:
+/// - `"<account>"` — starts at the first permission of `<account>`
+/// - `"<account>@<permission>"` — starts at `(<account>, <permission>)`
+/// - `"<account>@<permission>:a:<actor>@<perm>"` — exact account-authorizer cursor
+/// - `"<account>@<permission>:k:<fc_hex>"` — exact public-key-authorizer cursor
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AccountsByAuthorizersCursor {
+    /// Owning account name lower bound.
+    pub account_name: Name,
+    /// Owning permission name lower bound (`Name::EMPTY` matches from the first permission).
+    pub permission_name: Name,
+    /// Optional authorizer tie-breaker within `(account_name, permission_name)`.
+    pub authorizer: Option<AuthorizerKind>,
+}
+
+fn parse_non_empty_cursor_name(raw: &str, context: &str) -> Result<Name, ChainError> {
+    if raw.is_empty() {
+        return Err(ChainError::Spec(format!(
+            "invalid Antelope name '' in {context}: name cannot be empty"
+        )));
+    }
+    Name::from_str(raw)
+        .map_err(|e| ChainError::Spec(format!("invalid Antelope name '{raw}' in {context}: {e}")))
+}
+
+fn parse_cursor_pair(raw: &str, context: &str) -> Result<(Name, Name), ChainError> {
+    let Some((lhs, rhs)) = raw.split_once('@') else {
+        return Err(ChainError::Spec(format!(
+            "invalid {context} '{raw}': expected '<account>@<permission>'"
+        )));
+    };
+    if rhs.contains('@') {
+        return Err(ChainError::Spec(format!(
+            "invalid Antelope name '{raw}' in {context}: unexpected multiple '@'"
+        )));
+    }
+    let first = parse_non_empty_cursor_name(lhs, context)?;
+    let second = parse_non_empty_cursor_name(rhs, context)?;
+    Ok((first, second))
+}
+
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use core::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_cursor_hex(hex_str: &str) -> Option<Vec<u8>> {
+    if hex_str.is_empty()
+        || hex_str.len() > MAX_CURSOR_KEY_HEX_LEN
+        || !hex_str.len().is_multiple_of(2)
+    {
+        return None;
+    }
+    let bytes = hex_str.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let (pairs, rem) = bytes.as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    for pair in pairs {
+        let hi = nibble(pair[0])?;
+        let lo = nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+impl fmt::Display for AccountsByAuthorizersCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.authorizer {
+            None if self.permission_name.is_empty() => write!(f, "{}", self.account_name),
+            None => write!(f, "{}@{}", self.account_name, self.permission_name),
+            Some(AuthorizerKind::Account(pl)) => write!(
+                f,
+                "{}@{}:a:{}@{}",
+                self.account_name, self.permission_name, pl.actor, pl.permission
+            ),
+            Some(AuthorizerKind::Key(pk)) => {
+                let encoded = pk.to_fc_bytes().unwrap_or_default();
+                write!(
+                    f,
+                    "{}@{}:k:{}",
+                    self.account_name,
+                    self.permission_name,
+                    encode_lower_hex(&encoded)
+                )
+            }
+        }
+    }
+}
+
+impl FromStr for AccountsByAuthorizersCursor {
+    type Err = ChainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty() {
+            return Err(ChainError::Spec(
+                "lower_bound cursor cannot be empty".into(),
+            ));
+        }
+        if let Some((head, tail)) = s.split_once(':') {
+            let (account_name, permission_name) =
+                parse_cursor_pair(head, "lower_bound cursor target")?;
+            if let Some(acct_str) = tail.strip_prefix("a:") {
+                let (actor, permission) =
+                    parse_cursor_pair(acct_str, "lower_bound cursor authorizer")?;
+                return Ok(Self {
+                    account_name,
+                    permission_name,
+                    authorizer: Some(AuthorizerKind::Account(PermissionLevel {
+                        actor,
+                        permission,
+                    })),
+                });
+            }
+            if let Some(key_hex) = tail.strip_prefix("k:") {
+                let raw = decode_cursor_hex(key_hex).ok_or_else(|| {
+                    ChainError::Spec(format!(
+                        "invalid public key hex in lower_bound cursor '{s}'"
+                    ))
+                })?;
+                let pk = WirePublicKey::from_fc_bytes_exact(&raw, "public_key").map_err(|e| {
+                    ChainError::Spec(format!(
+                        "invalid public key bytes in lower_bound cursor '{s}': {e}"
+                    ))
+                })?;
+                return Ok(Self {
+                    account_name,
+                    permission_name,
+                    authorizer: Some(AuthorizerKind::Key(pk)),
+                });
+            }
+            return Err(ChainError::Spec(format!(
+                "invalid lower_bound cursor '{s}': expected ':a:<actor>@<perm>' or ':k:<hex>'"
+            )));
+        }
+
+        if s.contains('@') {
+            let (account_name, permission_name) = parse_cursor_pair(s, "lower_bound cursor")?;
+            Ok(Self {
+                account_name,
+                permission_name,
+                authorizer: None,
+            })
+        } else {
+            let account_name = parse_non_empty_cursor_name(s, "lower_bound cursor")?;
+            Ok(Self {
+                account_name,
+                permission_name: Name::EMPTY,
+                authorizer: None,
+            })
+        }
+    }
+}
+
+/// Typed request for [`get_accounts_by_authorizers`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AccountsByAuthorizersRequest {
+    /// Delegated account-permission authorizer filters.
+    pub accounts: Vec<AuthorizerAccountFilter>,
+    /// Public-key authorizer filters.
+    pub keys: Vec<WirePublicKey>,
+    /// Maximum entries to return (`0` defaults to [`DEFAULT_ACCOUNTS_BY_AUTHORIZERS_LIMIT`];
+    /// clamped to [`MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT`]).
+    pub limit: u32,
+    /// Optional inclusive pagination cursor.
+    pub lower_bound: Option<AccountsByAuthorizersCursor>,
+}
+
+/// Single matching account-permission entry returned by [`get_accounts_by_authorizers`],
+/// matching Spring `account_query_db::get_accounts_by_authorizers_result::account_result`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorizedAccountEntry {
+    /// Account owning the matching permission.
+    pub account_name: Name,
+    /// Name of the matching permission on `account_name`.
+    pub permission_name: Name,
+    /// Specific account permission or public key that matched.
+    pub authorizer: AuthorizerKind,
+    /// Weight assigned to `authorizer` inside this permission's `required_auth`.
+    pub weight: u16,
+    /// Required authority threshold of `(account_name, permission_name)`.
+    pub threshold: u32,
+}
+
+/// Paginated result returned by [`get_accounts_by_authorizers`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AccountsByAuthorizersResult {
+    /// Matching entries strictly ordered by `(account_name, permission_name, authorizer)`.
+    pub accounts: Vec<AuthorizedAccountEntry>,
+    /// Exact next-page cursor when additional matching entries exist beyond `limit`.
+    pub more: Option<AccountsByAuthorizersCursor>,
+}
+
+/// Queries all account permissions authorized by any filter in `req.accounts` or `req.keys`
+/// directly from `StorageSlot::Permission` with deterministic `(account_name, permission_name,
+/// authorizer)` ordering and bounded cursor pagination (`limit` capped at
+/// [`MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT`]).
+///
+/// Seeks directly to `req.lower_bound` via `with_lower_bound_slot` and terminates immediately
+/// once `limit + 1` matches are discovered, preventing memory spikes on high-fanout authorizers.
+pub fn get_accounts_by_authorizers<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    req: &AccountsByAuthorizersRequest,
+) -> Result<AccountsByAuthorizersResult, ChainError> {
+    if req.accounts.is_empty() && req.keys.is_empty() {
+        return Ok(AccountsByAuthorizersResult::default());
+    }
+
+    let limit = if req.limit == 0 {
+        DEFAULT_ACCOUNTS_BY_AUTHORIZERS_LIMIT
+    } else {
+        req.limit.min(MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT)
+    } as usize;
+
+    let mut wildcard_actors: BTreeSet<Name> = BTreeSet::new();
+    let mut exact_accounts: BTreeSet<PermissionLevel> = BTreeSet::new();
+    for filter in &req.accounts {
+        match filter.permission {
+            None => {
+                wildcard_actors.insert(filter.actor);
+            }
+            Some(perm) if perm.is_empty() => {
+                wildcard_actors.insert(filter.actor);
+            }
+            Some(perm) => {
+                exact_accounts.insert(PermissionLevel {
+                    actor: filter.actor,
+                    permission: perm,
+                });
+            }
+        }
+    }
+    let key_set: BTreeSet<&WirePublicKey> = req.keys.iter().collect();
+
+    let mut current_key: Vec<u8> = match &req.lower_bound {
+        Some(cursor) => encode_permission_key(
+            cursor.account_name.as_u64(),
+            cursor.permission_name.as_u64(),
+        )
+        .to_vec(),
+        None => [0u8; 16].to_vec(),
+    };
+    let mut first = true;
+    let mut accounts = Vec::new();
+    let mut more = None;
+
+    'scan: loop {
+        let mut decode_err: Option<ChainError> = None;
+        let next_step = if first {
+            first = false;
+            state.with_lower_bound_slot(StorageSlot::Permission, &current_key, |k, v| {
+                if k.len() != 16 {
+                    return Ok((k.to_vec(), None));
+                }
+                match decode_chain_permission_bytes(v) {
+                    Ok(row) => Ok((k.to_vec(), Some(row))),
+                    Err(e) => {
+                        decode_err = Some(e);
+                        Ok((k.to_vec(), None))
+                    }
+                }
+            })?
+        } else {
+            state.with_upper_bound_slot(StorageSlot::Permission, &current_key, |k, v| {
+                if k.len() != 16 {
+                    return Ok((k.to_vec(), None));
+                }
+                match decode_chain_permission_bytes(v) {
+                    Ok(row) => Ok((k.to_vec(), Some(row))),
+                    Err(e) => {
+                        decode_err = Some(e);
+                        Ok((k.to_vec(), None))
+                    }
+                }
+            })?
+        };
+        if let Some(err) = decode_err {
+            return Err(err);
+        }
+        let Some((key_bytes, maybe_row)) = next_step else {
+            break;
+        };
+        current_key = key_bytes;
+        let Some(row) = maybe_row else {
+            continue;
+        };
+
+        let owner = Name::from_raw(row.owner);
+        let perm = Name::from_raw(row.name);
+
+        // Deduplicate overlapping filters and establish canonical tie-breaker order
+        // within a single `(account_name, permission_name)` entry.
+        let mut matched: BTreeMap<AuthorizerKind, u16> = BTreeMap::new();
+        if !wildcard_actors.is_empty() || !exact_accounts.is_empty() {
+            for aw in &row.auth.accounts {
+                if wildcard_actors.contains(&aw.permission.actor)
+                    || exact_accounts.contains(&aw.permission)
+                {
+                    matched
+                        .entry(AuthorizerKind::Account(aw.permission))
+                        .or_insert(aw.weight);
+                }
+            }
+        }
+        if !key_set.is_empty() {
+            for kw in &row.auth.keys {
+                if key_set.contains(&kw.key) {
+                    matched
+                        .entry(AuthorizerKind::Key(kw.key.clone()))
+                        .or_insert(kw.weight);
+                }
+            }
+        }
+
+        for (authorizer, weight) in matched {
+            if let Some(cursor) = &req.lower_bound {
+                let cmp_target = (owner, perm).cmp(&(cursor.account_name, cursor.permission_name));
+                if cmp_target.is_lt() {
+                    continue;
+                }
+                if cmp_target.is_eq()
+                    && let Some(cur_auth) = &cursor.authorizer
+                    && &authorizer < cur_auth
+                {
+                    continue;
+                }
+            }
+
+            if accounts.len() == limit {
+                more = Some(AccountsByAuthorizersCursor {
+                    account_name: owner,
+                    permission_name: perm,
+                    authorizer: Some(authorizer),
+                });
+                break 'scan;
+            }
+
+            accounts.push(AuthorizedAccountEntry {
+                account_name: owner,
+                permission_name: perm,
+                authorizer,
+                weight,
+                threshold: row.auth.threshold,
+            });
+        }
+    }
+
+    Ok(AccountsByAuthorizersResult { accounts, more })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1968,5 +2368,256 @@ mod tests {
             TableIndexKind::SecondaryI256
         );
         assert!(TableIndexKind::from_key_type(2, "bogus").is_err());
+    }
+
+    #[test]
+    fn accounts_by_authorizers_filters_sorting_dedup_and_cursor_pagination() {
+        use crate::authority::PermissionLevelWeight;
+
+        let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+        let alice = Name::from_str("alice").unwrap();
+        let bob = Name::from_str("bob").unwrap();
+        let charlie = Name::from_str("charlie").unwrap();
+        let dave = Name::from_str("dave").unwrap();
+        let active = Name::from_str("active").unwrap();
+        let owner = Name::from_str("owner").unwrap();
+        let custom = Name::from_str("custom").unwrap();
+
+        let key1 = WirePublicKey::K1([0x02u8; 33]);
+        let key2 = WirePublicKey::K1([0x03u8; 33]);
+        let key3 = WirePublicKey::R1([0x02u8; 33]);
+
+        // Seed permissions in intentionally unsorted order to prove deterministic ordering.
+        let rows = [
+            // charlie@owner: key1 (weight 2, threshold 2) + bob@custom (weight 1)
+            ChainPermissionRow {
+                parent: 0,
+                owner: charlie.as_u64(),
+                name: owner.as_u64(),
+                last_updated: 1,
+                last_used: 1,
+                auth: Authority {
+                    threshold: 2,
+                    keys: vec![KeyWeight {
+                        key: key1.clone(),
+                        weight: 2,
+                    }],
+                    accounts: vec![PermissionLevelWeight {
+                        permission: PermissionLevel {
+                            actor: bob,
+                            permission: custom,
+                        },
+                        weight: 1,
+                    }],
+                    waits: Vec::new(),
+                },
+            },
+            // alice@active: key1 (weight 1), key2 (weight 1), bob@active (weight 2), threshold 3
+            ChainPermissionRow {
+                parent: owner.as_u64(),
+                owner: alice.as_u64(),
+                name: active.as_u64(),
+                last_updated: 1,
+                last_used: 1,
+                auth: Authority {
+                    threshold: 3,
+                    keys: vec![
+                        KeyWeight {
+                            key: key2.clone(),
+                            weight: 1,
+                        },
+                        KeyWeight {
+                            key: key1.clone(),
+                            weight: 1,
+                        },
+                    ],
+                    accounts: vec![PermissionLevelWeight {
+                        permission: PermissionLevel {
+                            actor: bob,
+                            permission: active,
+                        },
+                        weight: 2,
+                    }],
+                    waits: Vec::new(),
+                },
+            },
+            // alice@owner: key3 only (should not match key1/bob)
+            ChainPermissionRow {
+                parent: 0,
+                owner: alice.as_u64(),
+                name: owner.as_u64(),
+                last_updated: 1,
+                last_used: 1,
+                auth: Authority {
+                    threshold: 1,
+                    keys: vec![KeyWeight {
+                        key: key3.clone(),
+                        weight: 1,
+                    }],
+                    accounts: Vec::new(),
+                    waits: Vec::new(),
+                },
+            },
+            // dave@active: bob@active (weight 1, threshold 1)
+            ChainPermissionRow {
+                parent: owner.as_u64(),
+                owner: dave.as_u64(),
+                name: active.as_u64(),
+                last_updated: 1,
+                last_used: 1,
+                auth: Authority {
+                    threshold: 1,
+                    keys: Vec::new(),
+                    accounts: vec![PermissionLevelWeight {
+                        permission: PermissionLevel {
+                            actor: bob,
+                            permission: active,
+                        },
+                        weight: 1,
+                    }],
+                    waits: Vec::new(),
+                },
+            },
+        ];
+        for row in &rows {
+            put_chain_permission(&mut state, row).unwrap();
+        }
+
+        // 1. Empty query returns empty without scanning.
+        let empty =
+            get_accounts_by_authorizers(&state, &AccountsByAuthorizersRequest::default()).unwrap();
+        assert!(empty.accounts.is_empty());
+        assert!(empty.more.is_none());
+
+        // 2. Lookup by exact actor@permission (`bob@active`) excludes `bob@custom`.
+        let exact = get_accounts_by_authorizers(
+            &state,
+            &AccountsByAuthorizersRequest {
+                accounts: vec![AuthorizerAccountFilter {
+                    actor: bob,
+                    permission: Some(active),
+                }],
+                keys: Vec::new(),
+                limit: 100,
+                lower_bound: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(exact.accounts.len(), 2);
+        assert_eq!(exact.accounts[0].account_name, alice);
+        assert_eq!(exact.accounts[0].permission_name, active);
+        assert_eq!(exact.accounts[0].weight, 2);
+        assert_eq!(exact.accounts[0].threshold, 3);
+        assert_eq!(exact.accounts[1].account_name, dave);
+        assert_eq!(exact.accounts[1].permission_name, active);
+        assert!(exact.more.is_none());
+
+        // 3. Lookup by wildcard actor (`bob`) matches both `bob@active` and `bob@custom`,
+        //    and overlapping filters (`bob` + `bob@active`) produce zero duplicates.
+        let wild = get_accounts_by_authorizers(
+            &state,
+            &AccountsByAuthorizersRequest {
+                accounts: vec![
+                    AuthorizerAccountFilter {
+                        actor: bob,
+                        permission: None,
+                    },
+                    AuthorizerAccountFilter {
+                        actor: bob,
+                        permission: Some(active),
+                    },
+                ],
+                keys: Vec::new(),
+                limit: 100,
+                lower_bound: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(wild.accounts.len(), 3);
+        assert_eq!(
+            wild.accounts
+                .iter()
+                .map(|e| (e.account_name, e.permission_name))
+                .collect::<Vec<_>>(),
+            vec![(alice, active), (charlie, owner), (dave, active)]
+        );
+        assert!(wild.more.is_none());
+
+        // 4. Combined lookup with multi-authorizer matches on `alice@active` and `charlie@owner`:
+        //    paginate with `limit = 1` across cursor string round-trip and prove exact parity!
+        let combined_req = AccountsByAuthorizersRequest {
+            accounts: vec![AuthorizerAccountFilter {
+                actor: bob,
+                permission: None,
+            }],
+            keys: vec![key1.clone(), key2.clone(), key1.clone()], // duplicate key1 deduped
+            limit: 100,
+            lower_bound: None,
+        };
+        let full = get_accounts_by_authorizers(&state, &combined_req).unwrap();
+        assert_eq!(full.accounts.len(), 6);
+        assert!(full.more.is_none());
+
+        for page_size in [1u32, 2, 3, 6] {
+            let mut collected = Vec::new();
+            let mut cursor_str: Option<String> = None;
+            let mut pages = 0usize;
+            loop {
+                pages += 1;
+                assert!(pages <= 10, "pagination loop guard triggered");
+                let lower_bound = cursor_str
+                    .as_deref()
+                    .map(|s| AccountsByAuthorizersCursor::from_str(s).expect("valid cursor"));
+                let page = get_accounts_by_authorizers(
+                    &state,
+                    &AccountsByAuthorizersRequest {
+                        accounts: combined_req.accounts.clone(),
+                        keys: combined_req.keys.clone(),
+                        limit: page_size,
+                        lower_bound,
+                    },
+                )
+                .unwrap();
+                assert!(page.accounts.len() <= page_size as usize);
+                collected.extend(page.accounts);
+                match page.more {
+                    Some(next) => {
+                        let rendered = next.to_string();
+                        assert_eq!(
+                            AccountsByAuthorizersCursor::from_str(&rendered).unwrap(),
+                            next
+                        );
+                        cursor_str = Some(rendered);
+                    }
+                    None => break,
+                }
+            }
+            assert_eq!(
+                collected, full.accounts,
+                "paginated traversal (limit={page_size}) must match unpaginated full result"
+            );
+        }
+
+        // 5. Manual lower_bound (`"charlie"` and `"charlie@owner"`).
+        let from_charlie = get_accounts_by_authorizers(
+            &state,
+            &AccountsByAuthorizersRequest {
+                accounts: combined_req.accounts.clone(),
+                keys: combined_req.keys.clone(),
+                limit: 100,
+                lower_bound: Some(AccountsByAuthorizersCursor::from_str("charlie").unwrap()),
+            },
+        )
+        .unwrap();
+        assert_eq!(from_charlie.accounts.len(), 3);
+        assert_eq!(from_charlie.accounts[0].account_name, charlie);
+        assert_eq!(from_charlie.accounts[2].account_name, dave);
+
+        // 6. Malformed cursors are rejected cleanly.
+        assert!(AccountsByAuthorizersCursor::from_str("").is_err());
+        assert!(AccountsByAuthorizersCursor::from_str("INVALID!").is_err());
+        assert!(AccountsByAuthorizersCursor::from_str("alice@active:bogus").is_err());
+        assert!(AccountsByAuthorizersCursor::from_str("alice@active:k:zzzz").is_err());
+        assert!(AccountsByAuthorizersCursor::from_str("alice@active:a:bob@").is_err());
     }
 }

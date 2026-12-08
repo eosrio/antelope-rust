@@ -97,13 +97,14 @@ use crate::prerecover::{
     PreRecoveredBlock, PreRecoveredTx, packed_transaction_sha256, spec_key_types_mask,
 };
 use crate::query::{
-    AccountQueryInfo, Asset, ChainInfoSnapshot, CurrencyStats, ProducersQueryRequest,
-    ProducersQueryResult, RawCodeAndAbi, TableRowsRawResult, TableRowsRequest,
-    get_abi_bytes as query_abi_bytes, get_account_info as query_account_info,
-    get_code_hash as query_code_hash, get_currency_balance as query_currency_balance,
-    get_currency_stats as query_currency_stats, get_producers_raw as query_producers_raw,
-    get_raw_code_and_abi as query_raw_code_and_abi, get_required_keys as query_required_keys,
-    get_table_rows_raw as query_table_rows_raw,
+    AccountQueryInfo, AccountsByAuthorizersRequest, AccountsByAuthorizersResult, Asset,
+    ChainInfoSnapshot, CurrencyStats, ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi,
+    TableRowsRawResult, TableRowsRequest, get_abi_bytes as query_abi_bytes,
+    get_account_info as query_account_info,
+    get_accounts_by_authorizers as query_accounts_by_authorizers, get_code_hash as query_code_hash,
+    get_currency_balance as query_currency_balance, get_currency_stats as query_currency_stats,
+    get_producers_raw as query_producers_raw, get_raw_code_and_abi as query_raw_code_and_abi,
+    get_required_keys as query_required_keys, get_table_rows_raw as query_table_rows_raw,
 };
 use crate::ship::{BlockFinalityData, ShipBlockDeltas, build_ship_block_deltas_ordered};
 use crate::state_adapter::{
@@ -1469,6 +1470,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             available_keys,
             self.header_state.block_num(),
         )
+    }
+
+    /// Queries account permissions authorized by any account permission or public key in `req`,
+    /// deterministically sorted by `(account_name, permission_name, authorizer)` with bounded
+    /// cursor pagination.
+    pub fn get_accounts_by_authorizers(
+        &self,
+        req: &AccountsByAuthorizersRequest,
+    ) -> Result<AccountsByAuthorizersResult, ChainError> {
+        query_accounts_by_authorizers(&self.state, req)
     }
 
     /// Executes a [`PackedTransaction`] speculatively against the current head state inside a
