@@ -1003,3 +1003,300 @@ fn retain_blocks_window_ram_coherence_and_concurrent_o1_disk_readers() {
         h.join().expect("reader thread clean");
     }
 }
+
+#[test]
+fn try_record_block_rejects_invalid_record_without_truncating_disk_or_ram() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let chain_id = block_id(0, 0xD1);
+
+    let disk = ShipDiskStore::open(tmp.path()).unwrap();
+    let archive = ShipArchive::with_disk_store(chain_id, 4, true, true, true, disk);
+
+    for bn in 10u32..=12 {
+        let rec = make_record(bn, 0x91, 0x91, true);
+        archive
+            .try_record_block(
+                rec.clone(),
+                BlockPosition {
+                    block_num: bn,
+                    block_id: rec.block_id,
+                },
+                BlockPosition {
+                    block_num: bn - 1,
+                    block_id: block_id(bn - 1, 0x91),
+                },
+            )
+            .unwrap();
+    }
+
+    let before_stats = archive.disk_stats().expect("stats before");
+    let before_status = archive.status_v1();
+
+    // `block_num == 0` is `<= last (12)` and invalid: MUST return `Err(Corrupt)` without
+    // truncating disk files or mutating RAM state!
+    let bad_zero = ShipBlockRecord {
+        block_num: 0,
+        block_id: block_id(0, 0xFF),
+        prev_block_id: None,
+        raw_block: Some(vec![0xAA]),
+        traces: Some(vec![0xBB]),
+        deltas: Some(vec![0xCC]),
+        finality_data: Some(vec![0xDD]),
+    };
+    let err =
+        archive.try_record_block(bad_zero, BlockPosition::default(), BlockPosition::default());
+    assert!(
+        matches!(err, Err(ShipStoreError::Corrupt(_))),
+        "block_num == 0 must fail validation with Corrupt, got {err:?}"
+    );
+
+    assert_eq!(archive.disk_stats(), Some(before_stats));
+    assert_eq!(archive.status_v1(), before_status);
+    assert_eq!(archive.retained_len(), 3);
+    for bn in 10u32..=12 {
+        assert_eq!(
+            archive.get_block(bn),
+            Some(make_record(bn, 0x91, 0x91, true))
+        );
+    }
+    drop(archive);
+
+    // Reopen from disk to prove on-disk files were completely untouched.
+    let reopened = ShipDiskStore::open(tmp.path()).unwrap();
+    assert_eq!(reopened.stats().total_block_count, 3);
+    assert_eq!(reopened.first_block_num(), Some(10));
+    assert_eq!(reopened.last_block_num(), Some(12));
+    assert_eq!(reopened.head().block_id, block_id(12, 0x91));
+}
+
+#[tokio::test]
+async fn burst_fork_with_lib_advance_prevents_duplicates_and_detects_divergence() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let chain_id = block_id(0, 0xD2);
+
+    // Seed blocks 10..=12 (all finalized, LIB = 12).
+    let disk = ShipDiskStore::open(tmp.path()).unwrap();
+    let archive = ShipArchive::with_disk_store(chain_id, 4, true, true, true, disk);
+    for bn in 10u32..=12 {
+        let rec = make_record(bn, 0xA0, 0xA0, true);
+        archive
+            .try_record_block(
+                rec.clone(),
+                BlockPosition {
+                    block_num: bn,
+                    block_id: rec.block_id,
+                },
+                BlockPosition {
+                    block_num: bn,
+                    block_id: rec.block_id,
+                },
+            )
+            .unwrap();
+    }
+
+    let handle = ShipServer::bind(ShipServerConfig::new(loopback_ephemeral()), archive.clone())
+        .await
+        .unwrap();
+
+    // Client 1: `irreversible_only = true` starting at 10 (will park at cursor = 13).
+    let (mut c_irrev, _) =
+        ShipWsClient::connect(handle.local_addr(), Duration::from_secs(5), 1024 * 1024)
+            .await
+            .unwrap();
+    c_irrev
+        .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+            base: GetBlocksRequestV0 {
+                start_block_num: 10,
+                end_block_num: 30,
+                max_messages_in_flight: 100,
+                have_positions: vec![],
+                irreversible_only: true,
+                fetch_block: true,
+                fetch_traces: false,
+                fetch_deltas: false,
+            },
+            fetch_finality_data: true,
+        }))
+        .await
+        .unwrap();
+    for bn in 10u32..=12 {
+        match c_irrev.recv_result().await.unwrap() {
+            ShipResult::GetBlocksV1(b) => assert_eq!(b.base.this_block.unwrap().block_num, bn),
+            other => panic!("expected finalized {bn}, got {other:?}"),
+        }
+    }
+
+    // Burst: `13A (LIB=12)` -> `13B (LIB=12, rewind)` -> `14B (LIB=13)` before session drains!
+    let b13a = make_record(13, 0xAA, 0xA0, true);
+    let b13b = make_record(13, 0xBB, 0xA0, true);
+    let b14b = make_record(14, 0xBB, 0xBB, true);
+    let lib12 = BlockPosition {
+        block_num: 12,
+        block_id: block_id(12, 0xA0),
+    };
+    archive
+        .try_record_block(
+            b13a.clone(),
+            BlockPosition {
+                block_num: 13,
+                block_id: b13a.block_id,
+            },
+            lib12,
+        )
+        .unwrap();
+    archive
+        .try_record_block(
+            b13b.clone(),
+            BlockPosition {
+                block_num: 13,
+                block_id: b13b.block_id,
+            },
+            lib12,
+        )
+        .unwrap();
+    archive
+        .try_record_block(
+            b14b.clone(),
+            BlockPosition {
+                block_num: 14,
+                block_id: b14b.block_id,
+            },
+            BlockPosition {
+                block_num: 13,
+                block_id: b13b.block_id,
+            },
+        )
+        .unwrap();
+
+    // `irreversible_only` client MUST receive canonical finalized `13B` STRICTLY ONCE!
+    match c_irrev.recv_result().await.expect("finalized 13B") {
+        ShipResult::GetBlocksV1(b) => {
+            assert_eq!(b.base.this_block.unwrap().block_num, 13);
+            assert_eq!(b.base.this_block.unwrap().block_id, b13b.block_id);
+        }
+        other => panic!("expected 13B, got {other:?}"),
+    }
+    let no_dup = tokio::time::timeout(Duration::from_millis(150), c_irrev.recv_result()).await;
+    assert!(
+        no_dup.is_err(),
+        "irreversible_only client MUST NOT receive duplicate 13B or reversible 14B, got {no_dup:?}"
+    );
+
+    // Client 2: `irreversible_only = false` receives reversible `14B` (`sent_reversible = {14: 14B}`).
+    // Then a burst applies `15B (LIB=13)` -> `14C (LIB=13, rewind)` -> `15C (LIB=14)`!
+    // Client 2 MUST detect that `14B` diverged to `14C` BEFORE pruning `14 <= LIB (14)` and
+    // deliver `14C` followed by `15C` with zero duplicates!
+    let (mut c_rev, _) =
+        ShipWsClient::connect(handle.local_addr(), Duration::from_secs(5), 1024 * 1024)
+            .await
+            .unwrap();
+    c_rev
+        .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+            base: GetBlocksRequestV0 {
+                start_block_num: 13,
+                end_block_num: 30,
+                max_messages_in_flight: 100,
+                have_positions: vec![],
+                irreversible_only: false,
+                fetch_block: true,
+                fetch_traces: false,
+                fetch_deltas: false,
+            },
+            fetch_finality_data: true,
+        }))
+        .await
+        .unwrap();
+    match c_rev.recv_result().await.unwrap() {
+        ShipResult::GetBlocksV1(b) => {
+            assert_eq!(b.base.this_block.unwrap().block_id, b13b.block_id)
+        }
+        other => panic!("expected 13B, got {other:?}"),
+    }
+    match c_rev.recv_result().await.unwrap() {
+        ShipResult::GetBlocksV1(b) => {
+            assert_eq!(b.base.this_block.unwrap().block_id, b14b.block_id)
+        }
+        other => panic!("expected 14B, got {other:?}"),
+    }
+
+    let b15b = make_record(15, 0xBB, 0xBB, true);
+    let b14c = make_record(14, 0xCC, 0xBB, true);
+    let b15c = make_record(15, 0xCC, 0xCC, true);
+    let lib13 = BlockPosition {
+        block_num: 13,
+        block_id: b13b.block_id,
+    };
+    archive
+        .try_record_block(
+            b15b.clone(),
+            BlockPosition {
+                block_num: 15,
+                block_id: b15b.block_id,
+            },
+            lib13,
+        )
+        .unwrap();
+    archive
+        .try_record_block(
+            b14c.clone(),
+            BlockPosition {
+                block_num: 14,
+                block_id: b14c.block_id,
+            },
+            lib13,
+        )
+        .unwrap();
+    archive
+        .try_record_block(
+            b15c.clone(),
+            BlockPosition {
+                block_num: 15,
+                block_id: b15c.block_id,
+            },
+            BlockPosition {
+                block_num: 14,
+                block_id: b14c.block_id,
+            },
+        )
+        .unwrap();
+
+    // Must rewind and emit `14C` first, then `15C`, with zero duplicates!
+    match c_rev.recv_result().await.expect("rewound 14C") {
+        ShipResult::GetBlocksV1(b) => {
+            assert_eq!(b.base.this_block.unwrap().block_num, 14);
+            assert_eq!(b.base.this_block.unwrap().block_id, b14c.block_id);
+        }
+        other => panic!("expected 14C, got {other:?}"),
+    }
+    match c_rev.recv_result().await.expect("canonical 15C") {
+        ShipResult::GetBlocksV1(b) => {
+            assert_eq!(b.base.this_block.unwrap().block_num, 15);
+            assert_eq!(b.base.this_block.unwrap().block_id, b15c.block_id);
+        }
+        other => panic!("expected 15C, got {other:?}"),
+    }
+    let no_dup_rev = tokio::time::timeout(Duration::from_millis(150), c_rev.recv_result()).await;
+    assert!(
+        no_dup_rev.is_err(),
+        "reversible client must not receive duplicate 14C or 15C, got {no_dup_rev:?}"
+    );
+
+    // And `c_irrev` must now receive finalized `14C` strictly once!
+    match c_irrev.recv_result().await.expect("finalized 14C") {
+        ShipResult::GetBlocksV1(b) => {
+            assert_eq!(b.base.this_block.unwrap().block_num, 14);
+            assert_eq!(b.base.this_block.unwrap().block_id, b14c.block_id);
+        }
+        other => panic!("expected finalized 14C, got {other:?}"),
+    }
+    let no_dup_irrev2 =
+        tokio::time::timeout(Duration::from_millis(150), c_irrev.recv_result()).await;
+    assert!(
+        no_dup_irrev2.is_err(),
+        "irreversible_only client must not receive duplicate 14C, got {no_dup_irrev2:?}"
+    );
+
+    c_irrev.close().await.unwrap();
+    c_rev.close().await.unwrap();
+    handle.wait_stopped().await;
+}

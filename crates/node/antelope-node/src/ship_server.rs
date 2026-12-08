@@ -1679,11 +1679,6 @@ impl ShipArchive {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-            let disk_rewind = guard
-                .disk
-                .as_ref()
-                .and_then(ShipDiskStore::last_block_num)
-                .is_some_and(|last| block_num <= last);
             let ram_rewind = block_num <= guard.head.block_num
                 || guard
                     .blocks
@@ -1691,16 +1686,17 @@ impl ShipArchive {
                     .next_back()
                     .is_some_and(|&last| block_num <= last);
 
-            // Persist to disk first (truncating any reversible fork suffix) so an error
-            // leaves RAM and disk mutually consistent.
+            // Validate and persist to disk atomically first (validating `record` strictly before
+            // truncating any reversible fork suffix) so an invalid record or I/O failure leaves
+            // RAM and disk mutually consistent and unmodified.
             let mut disk_begin = 0u32;
-            if let Some(disk) = guard.disk.as_mut() {
-                if disk_rewind {
-                    disk.truncate_from(block_num)?;
-                }
-                disk.append_with_lib(&record, last_irreversible)?;
+            let disk_rewind = if let Some(disk) = guard.disk.as_mut() {
+                let rewound = disk.replace_or_append_with_lib(&record, last_irreversible)?;
                 disk_begin = disk.begin_block();
-            }
+                rewound
+            } else {
+                false
+            };
 
             // Fork rewind: discard any previously archived in-memory entries >= `block_num`.
             if ram_rewind {
@@ -2259,10 +2255,35 @@ struct ActiveBlocksRequest {
     fetch_deltas: bool,
     is_v1: bool,
     fetch_finality_data: bool,
+    /// Highest canonical finalized block number already emitted on this stream; rewind events
+    /// at or below this watermark are stale burst artifacts and must never cause duplicate sends.
+    finalized_sent_upto: u32,
     /// Tracks reversible `(block_num -> block_id)` already sent on this stream so burst
     /// notifications never re-emit an already-sent canonical block while real fork switches
-    /// always rewind accurately.
+    /// always rewind accurately before emitting subsequent blocks.
     sent_reversible: BTreeMap<u32, Checksum256>,
+}
+
+fn reconcile_sent_reversible(req: &mut ActiveBlocksRequest, archive: &ShipArchive, lib_num: u32) {
+    let mut diverged_at: Option<u32> = None;
+    let mut confirmed_finalized: Vec<u32> = Vec::new();
+    for (&bn, &sent_id) in &req.sent_reversible {
+        if archive.get_block_id(bn) != Some(sent_id) {
+            diverged_at = Some(bn);
+            break;
+        }
+        if bn <= lib_num {
+            confirmed_finalized.push(bn);
+        }
+    }
+    for bn in confirmed_finalized {
+        req.sent_reversible.remove(&bn);
+        req.finalized_sent_upto = req.finalized_sent_upto.max(bn);
+    }
+    if let Some(bn) = diverged_at {
+        req.next_block_cursor = req.next_block_cursor.min(bn);
+        req.sent_reversible.retain(|&k, _| k < bn);
+    }
 }
 
 async fn write_ws_frame<W: AsyncWrite + Unpin>(
@@ -2680,8 +2701,14 @@ async fn handle_ship_connection(
         {
             while req.send_credits > 0 && req.next_block_cursor < req.end_block_num {
                 let status = archive.status_v1();
+                let lib_num = status.base.last_irreversible.block_num;
+                // Reconcile any previously sent reversible blocks BEFORE checking bounds or
+                // pruning against `lib_num` so a burst fork followed by LIB advancement always
+                // rewinds to the diverged block instead of skipping it.
+                reconcile_sent_reversible(req, &archive, lib_num);
+
                 let latest_to_consider = if req.irreversible_only {
-                    status.base.last_irreversible.block_num
+                    lib_num
                 } else {
                     status.base.head.block_num
                 };
@@ -2706,12 +2733,12 @@ async fn handle_ship_connection(
                 if out_tx.try_send(WsOutboundFrame::Binary(payload)).is_err() {
                     break;
                 }
-                let lib_num = status.base.last_irreversible.block_num;
-                req.sent_reversible.retain(|&bn, _| bn > lib_num);
-                if let Some(pos) = emitted_pos
-                    && pos.block_num > lib_num
-                {
-                    req.sent_reversible.insert(pos.block_num, pos.block_id);
+                if let Some(pos) = emitted_pos {
+                    if pos.block_num <= lib_num {
+                        req.finalized_sent_upto = req.finalized_sent_upto.max(pos.block_num);
+                    } else {
+                        req.sent_reversible.insert(pos.block_num, pos.block_id);
+                    }
                 }
                 req.next_block_cursor = req.next_block_cursor.saturating_add(1);
                 req.send_credits -= 1;
@@ -2738,6 +2765,7 @@ async fn handle_ship_connection(
                     Ok(ev) => {
                         if let Some(req) = active_req.as_mut()
                             && ev.is_rewind
+                            && ev.block_num > req.finalized_sent_upto
                             && ev.block_num < req.next_block_cursor
                         {
                             let current_id = archive.get_block_id(ev.block_num);
@@ -2752,14 +2780,9 @@ async fn handle_ship_connection(
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         // Reconcile sent reversible blocks against archive in case a fork occurred
                         // while notifications lagged.
-                        if let Some(req) = active_req.as_mut()
-                            && let Some((&diverged_bn, _)) = req
-                                .sent_reversible
-                                .iter()
-                                .find(|&(&bn, &sent_id)| archive.get_block_id(bn) != Some(sent_id))
-                        {
-                            req.next_block_cursor = req.next_block_cursor.min(diverged_bn);
-                            req.sent_reversible.retain(|&bn, _| bn < diverged_bn);
+                        if let Some(req) = active_req.as_mut() {
+                            let lib_num = archive.status_v1().base.last_irreversible.block_num;
+                            reconcile_sent_reversible(req, &archive, lib_num);
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break Ok(()),
@@ -2833,6 +2856,7 @@ async fn handle_ship_connection(
                                     fetch_deltas: gbr.fetch_deltas,
                                     is_v1: false,
                                     fetch_finality_data: false,
+                                    finalized_sent_upto: 0,
                                     sent_reversible: BTreeMap::new(),
                                 });
                             }
@@ -2848,6 +2872,7 @@ async fn handle_ship_connection(
                                     fetch_deltas: gbr1.base.fetch_deltas,
                                     is_v1: true,
                                     fetch_finality_data: gbr1.fetch_finality_data,
+                                    finalized_sent_upto: 0,
                                     sent_reversible: BTreeMap::new(),
                                 });
                             }

@@ -744,6 +744,77 @@ impl ShipDiskStore {
         }
     }
 
+    /// Validates that `record` satisfies `ShipDiskStore` invariants (`block_num >= 1` and
+    /// payload sizes within [`MAX_SHIP_RECORD_PAYLOAD_BYTES`] / `u32` bounds) without mutating
+    /// any on-disk files.
+    pub fn validate_record(record: &ShipBlockRecord) -> Result<(), ShipStoreError> {
+        if record.block_num == 0 {
+            return Err(ShipStoreError::Corrupt(
+                "block_num must be >= 1 in ShipDiskStore".into(),
+            ));
+        }
+
+        let raw_len_u64 = record.raw_block.as_deref().map_or(0u64, |b| b.len() as u64);
+        let traces_len_u64 = record.traces.as_deref().map_or(0u64, |b| b.len() as u64);
+        let deltas_len_u64 = record.deltas.as_deref().map_or(0u64, |b| b.len() as u64);
+        let finality_len_u64 = record
+            .finality_data
+            .as_deref()
+            .map_or(0u64, |b| b.len() as u64);
+
+        let payload_total_u64 = raw_len_u64
+            .saturating_add(traces_len_u64)
+            .saturating_add(deltas_len_u64)
+            .saturating_add(finality_len_u64);
+        if payload_total_u64 > MAX_SHIP_RECORD_PAYLOAD_BYTES as u64 {
+            return Err(ShipStoreError::Corrupt(format!(
+                "SHiP record payload {payload_total_u64} bytes exceeds {MAX_SHIP_RECORD_PAYLOAD_BYTES} byte ceiling"
+            )));
+        }
+
+        let _ = u32::try_from(raw_len_u64)
+            .map_err(|_| ShipStoreError::Corrupt("raw_block payload exceeds u32".into()))?;
+        let _ = u32::try_from(traces_len_u64)
+            .map_err(|_| ShipStoreError::Corrupt("traces payload exceeds u32".into()))?;
+        let _ = u32::try_from(deltas_len_u64)
+            .map_err(|_| ShipStoreError::Corrupt("deltas payload exceeds u32".into()))?;
+        let _ = u32::try_from(finality_len_u64)
+            .map_err(|_| ShipStoreError::Corrupt("finality_data payload exceeds u32".into()))?;
+        let record_len_u64 = (RECORD_HEADER_BYTES as u64)
+            .saturating_add(payload_total_u64)
+            .saturating_add(RECORD_TRAILER_BYTES as u64);
+        let _ = u32::try_from(record_len_u64)
+            .map_err(|_| ShipStoreError::Corrupt("record length exceeds u32".into()))?;
+        Ok(())
+    }
+
+    /// Validates `record` first, then atomically truncates any reversible suffix `>= record.block_num`
+    /// if `record.block_num <= last_block_num` before appending `record` with `last_irreversible`.
+    ///
+    /// Because validation runs strictly before truncation, an invalid `record` (e.g. `block_num == 0`
+    /// or oversized payload) returns `Err` without truncating or mutating on-disk state.
+    ///
+    /// Returns `Ok(true)` if an existing suffix was truncated (fork rewind), or `Ok(false)` on a
+    /// normal forward append.
+    pub fn replace_or_append_with_lib(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<bool, ShipStoreError> {
+        Self::validate_record(record)?;
+        let rewound = if self
+            .last_block_num()
+            .is_some_and(|last| record.block_num <= last)
+        {
+            self.truncate_from(record.block_num)?;
+            true
+        } else {
+            false
+        };
+        self.append_with_lib(record, last_irreversible)?;
+        Ok(rewound)
+    }
+
     /// Appends a contiguous [`ShipBlockRecord`] preserving the current `last_irreversible`
     /// position and using the configured `sync_on_append` durability policy.
     pub fn append(&mut self, record: &ShipBlockRecord) -> Result<(), ShipStoreError> {
@@ -770,41 +841,22 @@ impl ShipDiskStore {
         last_irreversible: BlockPosition,
         sync: bool,
     ) -> Result<(), ShipStoreError> {
+        Self::validate_record(record)?;
         let block_num = record.block_num;
-        if block_num == 0 {
-            return Err(ShipStoreError::Corrupt(
-                "block_num must be >= 1 in ShipDiskStore".into(),
-            ));
-        }
 
         let raw_block = record.raw_block.as_deref();
         let traces = record.traces.as_deref();
         let deltas = record.deltas.as_deref();
         let finality_data = record.finality_data.as_deref();
 
-        let raw_len_u64 = raw_block.map_or(0u64, |b| b.len() as u64);
-        let traces_len_u64 = traces.map_or(0u64, |b| b.len() as u64);
-        let deltas_len_u64 = deltas.map_or(0u64, |b| b.len() as u64);
-        let finality_len_u64 = finality_data.map_or(0u64, |b| b.len() as u64);
-
-        let payload_total_u64 = raw_len_u64
-            .saturating_add(traces_len_u64)
-            .saturating_add(deltas_len_u64)
-            .saturating_add(finality_len_u64);
-        if payload_total_u64 > MAX_SHIP_RECORD_PAYLOAD_BYTES as u64 {
-            return Err(ShipStoreError::Corrupt(format!(
-                "SHiP record payload {payload_total_u64} bytes exceeds {MAX_SHIP_RECORD_PAYLOAD_BYTES} byte ceiling"
-            )));
-        }
-
-        let raw_len = u32::try_from(raw_len_u64)
-            .map_err(|_| ShipStoreError::Corrupt("raw_block payload exceeds u32".into()))?;
-        let traces_len = u32::try_from(traces_len_u64)
-            .map_err(|_| ShipStoreError::Corrupt("traces payload exceeds u32".into()))?;
-        let deltas_len = u32::try_from(deltas_len_u64)
-            .map_err(|_| ShipStoreError::Corrupt("deltas payload exceeds u32".into()))?;
-        let finality_len = u32::try_from(finality_len_u64)
-            .map_err(|_| ShipStoreError::Corrupt("finality_data payload exceeds u32".into()))?;
+        let raw_len = raw_block.map_or(0u32, |b| b.len() as u32);
+        let traces_len = traces.map_or(0u32, |b| b.len() as u32);
+        let deltas_len = deltas.map_or(0u32, |b| b.len() as u32);
+        let finality_len = finality_data.map_or(0u32, |b| b.len() as u32);
+        let payload_total_u64 = u64::from(raw_len)
+            + u64::from(traces_len)
+            + u64::from(deltas_len)
+            + u64::from(finality_len);
 
         if self.block_count == 0 {
             self.first_block_num = block_num;
