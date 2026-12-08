@@ -87,17 +87,20 @@ Enable `[http].enable_producer_api = true` (loopback only!) to inspect or pause/
 - `GET /v1/ha/status` / `POST /v1/ha/handoff` (`[ha_mesh]` quorum status & live coordinated handoff)
 - `POST /v1/producer/create_snapshot` (separately gated by `[http].enable_admin_snapshot_api = true`)
 
-## 6. Native `[ha_mesh]` High-Availability Failover & Witness (Track P5 Phase 1)
+## 6. Native `[ha_mesh]` High-Availability Failover, Witness & Threshold BLS12-381 DVT (Track P5)
 
-`antelope-rust` includes a built-in, zero-certificate encrypted HA mesh connecting same-account nodes (`2` producers + `1` lightweight stateless `antelope-node witness`, or `3` producers):
+`antelope-rust` includes a built-in, zero-certificate encrypted HA mesh connecting same-account nodes (`2` producers + `1` lightweight stateless `antelope-node witness`, or `3` producers) with optional Horcrux-style `t-of-n` Threshold BLS12-381 distributed signing:
 
 - **Authenticated Encrypted Transport (`AHAM01`):** WireGuard-style pinned Ed25519 peer identities (`antelope-node ha keygen --out mesh.key`) + ephemeral X25519 forward secrecy + HKDF-SHA256 + ChaCha20-Poly1305 framed TCP with monotonic nonces and cluster binding.
 - **Zero Split-Brain Quorum (`HA-01` / `HA-02`):** Universal majority quorum (`floor(N/2) + 1`) backed by durable atomic-`fsync` + CRC-32 epoch fencing (`ha_state.dat`) and a lock-free hardware-clock `HaSigningGate` (`signing_lease_window_ms < election_timeout_ms`). `N = 2` fails closed on partition while supporting live coordinated handoff.
-- **Synchronous `SB-04` `safety.dat` Replication (`HA-03`):** Default `fsi_sync_mode = "quorum"` replicates CRC-32-verified `safety.dat` to a quorum of peers before signing any BLS12-381 vote (fail-closed if quorum ACK times out), with optional `fsi_sync_mode = "async"` for high-RTT links.
+- **Synchronous `SB-04` `safety.dat` Replication (`HA-03`):** In Phase 1 single-key mode, default `fsi_sync_mode = "quorum"` replicates CRC-32-verified `safety.dat` to a quorum of peers before signing any BLS12-381 vote (fail-closed if quorum ACK times out), with optional `fsi_sync_mode = "async"` for high-RTT links.
+- **Horcrux-Style `t-of-n` Threshold BLS12-381 DVT (`HA-04`):** Set `threshold_bls_share_file = "keys/share-i.json"` on every producer and witness (removing `PVT_BLS_` from `signature_provider_file`). Each cosigner independently enforces local `SB-04` `safety.dat` monotonicity before computing its partial share, and Lagrange interpolation in `G2` yields a standard 192-byte Spring `SIG_BLS_` vote signature for a single standard `PUB_BLS_` on-chain finalizer key — zero chain fork and cryptographically impossible single-node equivocation.
 - **CLI & Witness Commands:**
   - `antelope-node ha keygen --out <PATH>` — generate pinned Ed25519 node identity (`chmod 600`)
-  - `antelope-node witness --config witness.toml [--http-status-listen 127.0.0.1:19480]` — ~8 MiB stateless tie-breaker & `safety.dat` mirror
-  - `antelope-node ha status --endpoint http://127.0.0.1:18888` — live quorum, lease, RTT, and `fsi_seq`
+  - `antelope-node ha threshold-keygen --threshold 2 --shares 3 --out-dir <DIR> [--split-existing-key-file <PATH>]` — generate a fresh `t-of-n` Threshold BLS12-381 keyset or split an existing on-chain `PVT_BLS_` with zero key rotation (outputs `PUB_BLS_` + `SIG_BLS_` PoP)
+  - `antelope-node ha threshold-verify --share <PATH>` — verify Feldman VSS commitments & Proof of Possession
+  - `antelope-node witness --config witness.toml [--http-status-listen 127.0.0.1:19480]` — ~8 MiB stateless tie-breaker, `safety.dat` mirror, and Threshold BLS cosigner
+  - `antelope-node ha status --endpoint http://127.0.0.1:18888` — live quorum, lease, RTT, `fsi_seq`, and DVT share status
   - `antelope-node ha handoff --endpoint http://127.0.0.1:18888 --target <NODE_ID> --wait` — zero-missed-blocks round-end leadership transfer without restarting either node
 
 ```toml
@@ -111,6 +114,9 @@ identity_key_file = "keys/mesh.key"
 state_file = "data/ha_state.dat"
 priority = 10
 fsi_sync_mode = "quorum"
+# Optional Phase 2 DVT (no node holds the full PVT_BLS_ key):
+threshold_bls_share_file = "keys/share-1.json"
+threshold_sign_timeout_ms = 120
 
 [[ha_mesh.peers]]
 id = "prod-standby"

@@ -133,6 +133,28 @@ pub enum HaCommand {
         #[arg(long, value_name = "SECONDS", default_value_t = 120)]
         timeout_secs: u64,
     },
+    /// Generate a fresh `t-of-n` Threshold BLS12-381 keyset or split an existing `PVT_BLS_` finalizer key.
+    ThresholdKeygen {
+        /// Minimum cosigners required to sign a Savanna vote (e.g. `2`).
+        #[arg(long, default_value_t = 2)]
+        threshold: u16,
+        /// Total key shares to generate (e.g. `3`).
+        #[arg(long, default_value_t = 3)]
+        shares: u16,
+        /// Directory where `share-1.json .. share-N.json` (`chmod 600`) will be written.
+        #[arg(long, value_name = "DIR")]
+        out_dir: PathBuf,
+        /// Optional path to a file containing an existing `PVT_BLS_...` (or `PUB_BLS_=KEY:PVT_BLS_...`)
+        /// to split with zero on-chain finalizer key rotation.
+        #[arg(long, value_name = "PATH")]
+        split_existing_key_file: Option<PathBuf>,
+    },
+    /// Verify a Threshold BLS12-381 share JSON file's Feldman VSS commitments and Proof of Possession.
+    ThresholdVerify {
+        /// Path to `share-i.json`.
+        #[arg(long, value_name = "PATH")]
+        share: PathBuf,
+    },
 }
 
 /// CLI arguments for `antelope-node drain`.
@@ -1793,6 +1815,82 @@ async fn run_ha_cmd(args: HaArgs) -> Result<()> {
                     }
                 }
             }
+            Ok(())
+        }
+        HaCommand::ThresholdKeygen {
+            threshold,
+            shares,
+            out_dir,
+            split_existing_key_file,
+        } => {
+            let key_shares = match split_existing_key_file {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path).with_context(|| {
+                        format!("failed reading existing BLS key file '{}'", path.display())
+                    })?;
+                    let pvt_str = raw
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.starts_with('#') && l.contains("PVT_BLS_"))
+                        .and_then(|l| l.split("KEY:").last().or(Some(l)))
+                        .map(str::trim)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("no PVT_BLS_ secret key found in '{}'", path.display())
+                        })?;
+                    let mut sk = antelope_crypto::bls_secret_key_from_str(pvt_str)?;
+                    let res = antelope_crypto::split_bls_secret_key(&sk, threshold, shares);
+                    zeroize::Zeroize::zeroize(&mut sk);
+                    res?
+                }
+                None => antelope_crypto::generate_threshold_bls_dealer(threshold, shares)?,
+            };
+            std::fs::create_dir_all(&out_dir)?;
+            for sh in &key_shares {
+                let path = out_dir.join(format!("share-{}.json", sh.share_index));
+                std::fs::write(&path, format!("{}\n", sh.to_json_pretty()?))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+            let first = &key_shares[0];
+            println!(
+                "threshold:        {}-of-{}",
+                first.threshold, first.total_shares
+            );
+            println!(
+                "group_public_key: {}",
+                antelope_crypto::bls_public_key_to_str(&first.group_public_key)
+            );
+            println!(
+                "group_pop:        {}",
+                antelope_crypto::bls_signature_to_str(&first.group_pop)
+            );
+            println!(
+                "shares_written:   {} (in {})",
+                key_shares.len(),
+                out_dir.display()
+            );
+            Ok(())
+        }
+        HaCommand::ThresholdVerify { share } => {
+            let raw = std::fs::read_to_string(&share)
+                .with_context(|| format!("failed reading share file '{}'", share.display()))?;
+            let parsed = antelope_crypto::BlsKeyShare::from_json_str(&raw)?;
+            println!("verified:         true (Feldman VSS + Spring PoP valid)");
+            println!(
+                "share_index:      {}/{}",
+                parsed.share_index, parsed.total_shares
+            );
+            println!(
+                "threshold:        {}-of-{}",
+                parsed.threshold, parsed.total_shares
+            );
+            println!(
+                "group_public_key: {}",
+                antelope_crypto::bls_public_key_to_str(&parsed.group_public_key)
+            );
             Ok(())
         }
     }

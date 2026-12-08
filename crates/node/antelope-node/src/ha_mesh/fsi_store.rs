@@ -154,6 +154,35 @@ impl HaSafetyStore {
         }
     }
 
+    /// Wraps a local [`FileSafetyStore`] with `[ha_mesh]` lease fencing, skipping Phase 1
+    /// `FsiReplicate` broadcasts because Phase 2 Threshold BLS12-381 cosigning atomically persists
+    /// `proposed_fsi` on every remote cosigner's independent `safety.dat` during the 1-RTT sign RPC.
+    #[must_use]
+    pub fn managed_threshold(store: FileSafetyStore, gate: HaSigningGate) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(store)),
+            gate,
+            dispatcher: None,
+        }
+    }
+
+    /// Strict independent `SB-04` persistence used by a remote Threshold BLS12-381 cosigner
+    /// (Standby producer or Witness) BEFORE computing its partial signature share.
+    ///
+    /// Enforces `FileSafetyStore::persist_before_vote` (strict slot monotonicity + lock safety +
+    /// atomic `fsync`) independently of the local `HaSigningGate` (since cosigners are not Active).
+    pub fn persist_cosigner_vote_strict(
+        &self,
+        group_public_key: &BlsPublicKey,
+        proposed_fsi: &FinalizerSafetyInfo,
+    ) -> Result<(), SafetyStoreError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SafetyStoreError::Io("HaSafetyStore lock poisoned".to_owned()))?;
+        guard.persist_before_vote(group_public_key, proposed_fsi)
+    }
+
     /// Exports current persisted `safety.dat` bytes (empty if no record has been persisted yet).
     pub fn export_snapshot_bytes(&self) -> Result<Vec<u8>, SafetyStoreError> {
         let guard = self

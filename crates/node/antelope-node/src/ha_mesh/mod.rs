@@ -21,6 +21,7 @@
 pub mod fsi_store;
 pub mod protocol;
 pub mod service;
+pub mod threshold;
 pub mod transport;
 pub mod witness;
 
@@ -36,6 +37,10 @@ use serde::{Deserialize, Serialize};
 pub use fsi_store::{FsiReplicationDispatcher, HaSafetyStore};
 pub use protocol::{HaFenceStore, HaQuorumEngine, HaWireMessage, QuorumAction, QuorumEvent};
 pub use service::{HaChainHealth, HaMeshHandle, HaMeshService, HaRoleEvent};
+pub use threshold::{
+    DEFAULT_THRESHOLD_SIGN_TIMEOUT_MS, ThresholdBlsVoteSigner, ThresholdCosigner,
+    ThresholdSignCommand,
+};
 pub use witness::run_witness_daemon;
 
 /// Default mesh heartbeat interval in milliseconds.
@@ -207,6 +212,14 @@ pub struct HaMeshConfig {
     /// Allow non-durable `ha_state.dat` / `safety.dat` directory sync on Windows dev/test hosts.
     #[serde(default)]
     pub allow_non_durable_state: bool,
+    /// Optional Track P5 Phase 2 Feldman-verified Threshold BLS12-381 share JSON file (`share-i.json`).
+    /// When set on producers & witnesses, Savanna finalizer voting uses `t-of-n` distributed
+    /// cosigning over `[ha_mesh]` with per-cosigner independent `SB-04` `safety.dat` enforcement.
+    #[serde(default)]
+    pub threshold_bls_share_file: Option<PathBuf>,
+    /// Timeout in milliseconds for collecting `t - 1` remote cosigner partial shares (default `120`).
+    #[serde(default = "default_threshold_sign_timeout_ms")]
+    pub threshold_sign_timeout_ms: u64,
     /// Pinned peer list (excluding self).
     #[serde(default)]
     pub peers: Vec<HaMeshPeerConfig>,
@@ -232,6 +245,9 @@ const fn default_fsi_sync_timeout_ms() -> u64 {
 }
 const fn default_max_head_lag_ms() -> u64 {
     DEFAULT_MAX_HEAD_LAG_MS
+}
+const fn default_threshold_sign_timeout_ms() -> u64 {
+    DEFAULT_THRESHOLD_SIGN_TIMEOUT_MS
 }
 
 impl HaMeshConfig {
@@ -290,6 +306,9 @@ impl HaMeshConfig {
         }
         if self.fsi_sync_timeout_ms < 10 {
             bail!("ha_mesh.fsi_sync_timeout_ms must be >= 10 ms");
+        }
+        if self.threshold_sign_timeout_ms < 10 {
+            bail!("ha_mesh.threshold_sign_timeout_ms must be >= 10 ms");
         }
 
         let mut seen = BTreeSet::new();
@@ -435,6 +454,9 @@ pub struct HaMeshStatus {
     pub lease_remaining_ms: u64,
     pub fsi_sync_mode: FsiSyncMode,
     pub fsi_seq: u64,
+    pub threshold_bls_enabled: bool,
+    pub threshold_share_index: Option<u16>,
+    pub threshold_group_public_key: Option<String>,
     pub pending_handoff_target: Option<String>,
     pub peers: Vec<HaPeerStatus>,
 }

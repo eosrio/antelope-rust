@@ -377,7 +377,7 @@ pub fn bls_validate_signature(sig: &BlsSignature) -> Result<(), CryptoError> {
 }
 
 /// Hashes `message` to a prime-order `G2` point using `ExpandMsgXmd<Sha256>` with `dst`.
-fn hash_to_g2(message: &[u8], dst: &[u8]) -> G2Affine {
+pub(crate) fn hash_to_g2(message: &[u8], dst: &[u8]) -> G2Affine {
     let proj = <G2Projective as HashToCurve<ExpandMsgXmd<Sha256>>>::hash_to_curve([message], dst);
     G2Affine::from(proj)
 }

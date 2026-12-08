@@ -9,14 +9,18 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use antelope_crypto::{MeshIdentityPublic, MeshIdentitySecret};
-use antelope_finality::FileSafetyStore;
+use antelope_crypto::{
+    BlsKeyShare, BlsPartialSignature, MeshIdentityPublic, MeshIdentitySecret, bls_public_key_to_str,
+};
+use antelope_finality::{FileSafetyStore, FinalizerVoteSigner};
+use antelope_primitives::Checksum256;
 use anyhow::{Context, Result};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::fsi_store::{FsiReplicateCommand, FsiReplicationDispatcher, HaSafetyStore};
 use super::protocol::{HaFenceStore, HaQuorumEngine, HaWireMessage, QuorumAction, QuorumEvent};
+use super::threshold::{ThresholdBlsVoteSigner, ThresholdCosigner, ThresholdSignCommand};
 use super::transport::{MeshReader, MeshWriter, accept_authenticated, connect_authenticated};
 use super::{
     HaHandoffRequest, HaHandoffResponse, HaMeshConfig, HaMeshStatus, HaMetricsSnapshot,
@@ -77,7 +81,7 @@ struct PeerInbound {
 
 enum PeerInboundEvent {
     Connected(mpsc::UnboundedSender<Vec<u8>>),
-    Message(HaWireMessage),
+    Message(Box<HaWireMessage>),
     Disconnected,
 }
 
@@ -90,12 +94,25 @@ struct PendingFsiWaiter {
     deadline_ms: u64,
 }
 
+struct PendingThresholdWaiter {
+    epoch: u64,
+    request_id: u64,
+    finality_digest: Checksum256,
+    strong: bool,
+    threshold: usize,
+    partials: Vec<BlsPartialSignature>,
+    seen_share_indices: BTreeSet<u16>,
+    reply_tx: std::sync::mpsc::SyncSender<Result<Vec<BlsPartialSignature>, String>>,
+    deadline_ms: u64,
+}
+
 /// Cloneable control handle to a running [`HaMeshService`].
 #[derive(Clone)]
 pub struct HaMeshHandle {
     local_addr: SocketAddr,
     gate: HaSigningGate,
     safety_store: HaSafetyStore,
+    threshold_signer: Option<Arc<dyn FinalizerVoteSigner>>,
     ctrl_tx: mpsc::UnboundedSender<ServiceControl>,
     metrics_rx: watch::Receiver<HaMetricsSnapshot>,
     shutdown_tx: watch::Sender<bool>,
@@ -127,6 +144,13 @@ impl HaMeshHandle {
     #[must_use]
     pub fn safety_store(&self) -> HaSafetyStore {
         self.safety_store.clone()
+    }
+
+    /// Optional Track P5 Phase 2 `t-of-n` Threshold BLS12-381 [`FinalizerVoteSigner`] when
+    /// `ha_mesh.threshold_bls_share_file` is configured on a producer node.
+    #[must_use]
+    pub fn threshold_signer(&self) -> Option<Arc<dyn FinalizerVoteSigner>> {
+        self.threshold_signer.clone()
     }
 
     /// Latest lightweight HA metrics snapshot for Prometheus `/metrics`.
@@ -223,12 +247,61 @@ impl HaMeshService {
 
         let gate = HaSigningGate::new_managed_standby();
         let (fsi_tx, fsi_rx) = mpsc::unbounded_channel();
-        let dispatcher = FsiReplicationDispatcher::new(
-            fsi_tx,
-            config.fsi_sync_mode,
-            Duration::from_millis(config.fsi_sync_timeout_ms),
-        );
-        let safety_store = HaSafetyStore::managed(safety_file, gate.clone(), dispatcher);
+        let (thresh_tx, thresh_rx) = mpsc::unbounded_channel();
+
+        // Load optional Track P5 Phase 2 Feldman-verified Threshold BLS12-381 share file.
+        let loaded_share: Option<Arc<BlsKeyShare>> = match &config.threshold_bls_share_file {
+            Some(path) => {
+                let raw = fs::read_to_string(path).with_context(|| {
+                    format!(
+                        "failed reading ha_mesh.threshold_bls_share_file '{}'",
+                        path.display()
+                    )
+                })?;
+                let share = BlsKeyShare::from_json_str(&raw).map_err(|e| {
+                    anyhow::anyhow!(
+                        "invalid or corrupted threshold BLS share file '{}': {e}",
+                        path.display()
+                    )
+                })?;
+                Some(Arc::new(share))
+            }
+            None => None,
+        };
+
+        let safety_store = if loaded_share.is_some() {
+            // Phase 2 DVT: ThresholdSignRequest itself carries `proposed_fsi` and persists it on
+            // remote cosigners atomically in 1 RTT before they sign their partial share.
+            HaSafetyStore::managed_threshold(safety_file, gate.clone())
+        } else {
+            let dispatcher = FsiReplicationDispatcher::new(
+                fsi_tx,
+                config.fsi_sync_mode,
+                Duration::from_millis(config.fsi_sync_timeout_ms),
+            );
+            HaSafetyStore::managed(safety_file, gate.clone(), dispatcher)
+        };
+
+        let (threshold_cosigner, threshold_signer): (
+            Option<ThresholdCosigner>,
+            Option<Arc<dyn FinalizerVoteSigner>>,
+        ) = match loaded_share {
+            Some(share) => {
+                let cosigner = ThresholdCosigner::new(Arc::clone(&share), safety_store.clone());
+                let signer: Option<Arc<dyn FinalizerVoteSigner>> = if config.role.can_lead() {
+                    Some(Arc::new(ThresholdBlsVoteSigner::new(
+                        share,
+                        gate.clone(),
+                        thresh_tx,
+                        Duration::from_millis(config.threshold_sign_timeout_ms),
+                    )))
+                } else {
+                    None
+                };
+                (Some(cosigner), signer)
+            }
+            None => (None, None),
+        };
 
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let (role_tx, role_rx) = mpsc::unbounded_channel();
@@ -373,9 +446,11 @@ impl HaMeshService {
                 engine,
                 gate_loop,
                 safety_loop,
+                threshold_cosigner,
                 links_loop,
                 inbound_rx,
                 fsi_rx,
+                thresh_rx,
                 ctrl_rx,
                 role_tx,
                 metrics_tx,
@@ -389,6 +464,7 @@ impl HaMeshService {
                 local_addr,
                 gate,
                 safety_store,
+                threshold_signer,
                 ctrl_tx,
                 metrics_rx,
                 shutdown_tx,
@@ -439,7 +515,7 @@ async fn run_peer_connection(
                                 if inbound_tx.send(PeerInbound {
                                     peer_id: peer_id.clone(),
                                     conn_id,
-                                    event: PeerInboundEvent::Message(msg),
+                                    event: PeerInboundEvent::Message(Box::new(msg)),
                                 }).is_err() {
                                     break;
                                 }
@@ -469,9 +545,11 @@ async fn run_quorum_loop(
     mut engine: HaQuorumEngine,
     gate: HaSigningGate,
     safety_store: HaSafetyStore,
+    threshold_cosigner: Option<ThresholdCosigner>,
     active_links: Arc<Mutex<BTreeSet<String>>>,
     mut inbound_rx: mpsc::UnboundedReceiver<PeerInbound>,
     mut fsi_rx: mpsc::UnboundedReceiver<FsiReplicateCommand>,
+    mut thresh_rx: mpsc::UnboundedReceiver<ThresholdSignCommand>,
     mut ctrl_rx: mpsc::UnboundedReceiver<ServiceControl>,
     role_tx: mpsc::UnboundedSender<HaRoleEvent>,
     metrics_tx: watch::Sender<HaMetricsSnapshot>,
@@ -479,6 +557,8 @@ async fn run_quorum_loop(
 ) {
     let mut peer_senders: HashMap<String, (u64, mpsc::UnboundedSender<Vec<u8>>)> = HashMap::new();
     let mut pending_fsi: Vec<PendingFsiWaiter> = Vec::new();
+    let mut pending_thresh: Vec<PendingThresholdWaiter> = Vec::new();
+    let mut next_thresh_req_id: u64 = 1;
     let mut tick = tokio::time::interval(MESH_TICK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -492,10 +572,18 @@ async fn run_quorum_loop(
             }
             _ = tick.tick() => {
                 let now = current_unix_ms_u64();
-                // Expire any timed-out FSI quorum waiters.
+                // Expire any timed-out FSI quorum or Threshold BLS signing waiters.
                 pending_fsi.retain(|w| {
                     if now >= w.deadline_ms {
                         let _ = w.ack_tx.send(Err("quorum FSI ACK deadline exceeded".to_owned()));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                pending_thresh.retain(|w| {
+                    if now >= w.deadline_ms {
+                        let _ = w.reply_tx.send(Err("threshold BLS cosign deadline exceeded".to_owned()));
                         false
                     } else {
                         true
@@ -544,23 +632,141 @@ async fn run_quorum_loop(
                         }
                     }
                     PeerInboundEvent::Message(msg) => {
-                        let local_bytes = safety_store.export_snapshot_bytes().unwrap_or_default();
-                        match engine.on_message(&inb.peer_id, msg, now, local_bytes) {
-                            Ok((actions, events)) => {
-                                dispatch_actions(&peer_senders, actions);
-                                process_events(
-                                    &mut engine,
-                                    &gate,
-                                    &safety_store,
+                        match *msg {
+                            HaWireMessage::ThresholdSignRequest {
+                                epoch,
+                                request_id,
+                                group_public_key,
+                                block_id,
+                                finality_digest,
+                                strong,
+                                proposed_fsi,
+                            } => {
+                                let reply = match threshold_cosigner.as_ref() {
+                                    Some(cosigner) => match cosigner.evaluate_and_cosign(
+                                        epoch,
+                                        engine.current_epoch(),
+                                        &group_public_key,
+                                        block_id,
+                                        finality_digest,
+                                        strong,
+                                        &proposed_fsi,
+                                    ) {
+                                        Ok(partial) => {
+                                            let _ = engine.next_fsi_seq();
+                                            let _ = role_tx.send(HaRoleEvent::SafetyUpdated {
+                                                fsi_seq: engine.fsi_seq(),
+                                            });
+                                            HaWireMessage::ThresholdSignResponse {
+                                                epoch,
+                                                request_id,
+                                                peer_id: engine.config().node_id.clone(),
+                                                share_index: partial.share_index,
+                                                partial_sig: Some(partial.signature),
+                                                error: None,
+                                            }
+                                        }
+                                        Err(err_msg) => HaWireMessage::ThresholdSignResponse {
+                                            epoch,
+                                            request_id,
+                                            peer_id: engine.config().node_id.clone(),
+                                            share_index: cosigner.share().share_index,
+                                            partial_sig: None,
+                                            error: Some(err_msg),
+                                        },
+                                    },
+                                    None => HaWireMessage::ThresholdSignResponse {
+                                        epoch,
+                                        request_id,
+                                        peer_id: engine.config().node_id.clone(),
+                                        share_index: 0,
+                                        partial_sig: None,
+                                        error: Some(
+                                            "peer does not hold a threshold BLS share".to_owned(),
+                                        ),
+                                    },
+                                };
+                                dispatch_actions(
                                     &peer_senders,
-                                    &mut pending_fsi,
-                                    &role_tx,
-                                    events,
+                                    vec![QuorumAction::SendTo {
+                                        peer_id: inb.peer_id.clone(),
+                                        msg: reply,
+                                    }],
                                 );
                             }
-                            Err(err) => {
-                                tracing::error!("ha_mesh message handling error: {err}");
-                                gate.revoke();
+                            HaWireMessage::ThresholdSignResponse {
+                                epoch,
+                                request_id,
+                                share_index,
+                                partial_sig,
+                                error,
+                                ..
+                            } => {
+                                if let Some(sig) = partial_sig
+                                    && let Some(cosigner) = threshold_cosigner.as_ref()
+                                {
+                                    let partial = BlsPartialSignature {
+                                        share_index,
+                                        signature: sig,
+                                    };
+                                    let mut idx = 0;
+                                    while idx < pending_thresh.len() {
+                                        if pending_thresh[idx].epoch == epoch
+                                            && pending_thresh[idx].request_id == request_id
+                                            && !pending_thresh[idx]
+                                                .seen_share_indices
+                                                .contains(&share_index)
+                                            && cosigner
+                                                .verify_remote_partial(
+                                                    &pending_thresh[idx].finality_digest,
+                                                    pending_thresh[idx].strong,
+                                                    &partial,
+                                                )
+                                                .is_ok()
+                                        {
+                                            pending_thresh[idx]
+                                                .seen_share_indices
+                                                .insert(share_index);
+                                            pending_thresh[idx].partials.push(partial.clone());
+                                            if pending_thresh[idx].partials.len()
+                                                >= pending_thresh[idx].threshold
+                                            {
+                                                let w = pending_thresh.remove(idx);
+                                                let _ = w.reply_tx.send(Ok(w.partials));
+                                                continue;
+                                            }
+                                        }
+                                        idx += 1;
+                                    }
+                                } else if let Some(err_msg) = error {
+                                    tracing::warn!(
+                                        "ha_mesh cosigner '{}' rejected ThresholdSignRequest {}: {err_msg}",
+                                        inb.peer_id,
+                                        request_id
+                                    );
+                                }
+                            }
+                            other_msg => {
+                                let local_bytes =
+                                    safety_store.export_snapshot_bytes().unwrap_or_default();
+                                match engine.on_message(&inb.peer_id, other_msg, now, local_bytes) {
+                                    Ok((actions, events)) => {
+                                        dispatch_actions(&peer_senders, actions);
+                                        process_events(
+                                            &mut engine,
+                                            &gate,
+                                            &safety_store,
+                                            &peer_senders,
+                                            &mut pending_fsi,
+                                            &role_tx,
+                                            events,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::error!("ha_mesh message handling error: {err}");
+                                        gate.revoke();
+                                    }
+                                }
                             }
                         }
                     }
@@ -622,11 +828,74 @@ async fn run_quorum_loop(
                 }
                 publish_metrics(&engine, &gate, &metrics_tx, now);
             }
+            Some(tcmd) = thresh_rx.recv() => {
+                let now = current_unix_ms_u64();
+                let Some(cosigner) = threshold_cosigner.as_ref() else {
+                    let _ = tcmd.reply_tx.send(Err("threshold BLS share not loaded".to_owned()));
+                    continue;
+                };
+                if tcmd.epoch != engine.current_epoch()
+                    || !matches!(engine.state(), HaRoleState::Active | HaRoleState::Draining)
+                {
+                    let _ = tcmd.reply_tx.send(Err(format!(
+                        "fenced: epoch {} state '{}' != request epoch {}",
+                        engine.current_epoch(),
+                        engine.state().as_str(),
+                        tcmd.epoch
+                    )));
+                    continue;
+                }
+                let threshold = usize::from(cosigner.share().threshold);
+                let needed_remote = threshold.saturating_sub(1);
+                if peer_senders.len() < needed_remote {
+                    let _ = tcmd.reply_tx.send(Err(format!(
+                        "only {} connected peers, need {needed_remote} cosigners for {}-of-{} threshold",
+                        peer_senders.len(),
+                        cosigner.share().threshold,
+                        cosigner.share().total_shares
+                    )));
+                    continue;
+                }
+                let request_id = next_thresh_req_id;
+                next_thresh_req_id = next_thresh_req_id.saturating_add(1);
+                let mut seen = BTreeSet::new();
+                seen.insert(tcmd.local_partial.share_index);
+                pending_thresh.push(PendingThresholdWaiter {
+                    epoch: tcmd.epoch,
+                    request_id,
+                    finality_digest: tcmd.finality_digest,
+                    strong: tcmd.strong,
+                    threshold,
+                    partials: vec![tcmd.local_partial],
+                    seen_share_indices: seen,
+                    reply_tx: tcmd.reply_tx,
+                    deadline_ms: now.saturating_add(engine.config().threshold_sign_timeout_ms),
+                });
+                dispatch_actions(
+                    &peer_senders,
+                    vec![QuorumAction::Broadcast(HaWireMessage::ThresholdSignRequest {
+                        epoch: tcmd.epoch,
+                        request_id,
+                        group_public_key: tcmd.group_public_key,
+                        block_id: tcmd.block_id,
+                        finality_digest: tcmd.finality_digest,
+                        strong: tcmd.strong,
+                        proposed_fsi: tcmd.proposed_fsi,
+                    })],
+                );
+            }
             Some(ctrl) = ctrl_rx.recv() => {
                 let now = current_unix_ms_u64();
                 match ctrl {
                     ServiceControl::GetStatus(reply) => {
-                        let _ = reply.send(engine.status(now, gate.is_signing_allowed_at(now)));
+                        let mut st = engine.status(now, gate.is_signing_allowed_at(now));
+                        if let Some(cosigner) = threshold_cosigner.as_ref() {
+                            st.threshold_bls_enabled = true;
+                            st.threshold_share_index = Some(cosigner.share().share_index);
+                            st.threshold_group_public_key =
+                                Some(bls_public_key_to_str(&cosigner.share().group_public_key));
+                        }
+                        let _ = reply.send(st);
                     }
                     ServiceControl::UpdateChainHealth(h) => {
                         engine.set_local_chain_health(h.head_block_num, h.head_age_ms);
@@ -893,6 +1162,8 @@ mod tests {
                 fsi_sync_timeout_ms: 500,
                 max_head_lag_ms: 5_000,
                 allow_non_durable_state: true,
+                threshold_bls_share_file: None,
+                threshold_sign_timeout_ms: 120,
                 peers,
             }
         };

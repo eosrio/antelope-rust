@@ -19,8 +19,8 @@ use antelope_chain::{PreRecoveredTx, packed_transaction_sha256, verify_block_bod
 
 use antelope_crypto::{BlsPublicKey, BlsSignature};
 use antelope_finality::{
-    AggregatingQc, BlsSecretKey, FileSafetyStore, FinalityError, QcClaim, SafetyStore,
-    SafetyStoreError, SavannaBlockHeaderState, SavannaFinalityEngine, VerifiedQcProof,
+    AggregatingQc, BlsSecretKey, FileSafetyStore, FinalityError, FinalizerVoteSigner, QcClaim,
+    SafetyStore, SafetyStoreError, SavannaBlockHeaderState, SavannaFinalityEngine, VerifiedQcProof,
     VoteIngestOutcome, VoteMessage as FinalityVoteMessage,
 };
 use antelope_primitives::{
@@ -1374,11 +1374,23 @@ impl FinalizerVoterPool<FileSafetyStore> {
 }
 
 impl<S: SafetyStore> FinalizerVoterPool<S> {
-    /// Initializes a finalizer voter pool backed by `store`.
+    /// Initializes a finalizer voter pool backed by `store` using classical local secret keys.
     pub fn new_with_store(
         store: S,
         head_state: &SavannaBlockHeaderState,
         secret_keys: Vec<BlsSecretKey>,
+    ) -> Result<Self, FinalityError> {
+        Self::new_with_signers(store, head_state, secret_keys, Vec::new())
+    }
+
+    /// Initializes a finalizer voter pool backed by `store`, supporting both classical local
+    /// [`BlsSecretKey`]s and pluggable [`FinalizerVoteSigner`]s (such as Track P5 Phase 2 `t-of-n`
+    /// Threshold BLS12-381 DVT signers).
+    pub fn new_with_signers(
+        store: S,
+        head_state: &SavannaBlockHeaderState,
+        secret_keys: Vec<BlsSecretKey>,
+        custom_signers: Vec<Arc<dyn FinalizerVoteSigner>>,
     ) -> Result<Self, FinalityError> {
         let shared_store = SharedSafetyStore::new(store);
         let initial_lock = head_state
@@ -1391,7 +1403,7 @@ impl<S: SafetyStore> FinalizerVoterPool<S> {
             .pending_finalizer_policy()
             .map(|(_, p)| p.clone());
 
-        let mut engines = Vec::with_capacity(secret_keys.len());
+        let mut engines = Vec::with_capacity(secret_keys.len() + custom_signers.len());
         for sk in secret_keys {
             let eng = SavannaFinalityEngine::new(
                 head_state.core().clone(),
@@ -1399,6 +1411,17 @@ impl<S: SafetyStore> FinalizerVoterPool<S> {
                 pending_pol.clone(),
                 shared_store.clone(),
                 Some(sk),
+                initial_lock.clone(),
+            )?;
+            engines.push(eng);
+        }
+        for signer in custom_signers {
+            let eng = SavannaFinalityEngine::new_with_signer(
+                head_state.core().clone(),
+                active_pol.clone(),
+                pending_pol.clone(),
+                shared_store.clone(),
+                signer,
                 initial_lock.clone(),
             )?;
             engines.push(eng);

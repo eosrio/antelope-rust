@@ -50,6 +50,6 @@ pub use safety::{
     validate_pq_monotonicity,
 };
 pub use voting::{
-    BlsSecretKey, SavannaFinalityEngine, VoteEvaluation, VoteMessage, bls_sign_vote,
-    decide_vote_for_core,
+    BlsSecretKey, FinalizerVoteSigner, SavannaFinalityEngine, VoteEvaluation, VoteMessage,
+    bls_sign_vote, decide_vote_for_core,
 };

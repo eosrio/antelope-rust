@@ -8,6 +8,8 @@
 //! - **`SB-05` (Strong-QC Branch Lockout):** exposes [`FinalityCore::locks_out_branch_of`] and
 //!   [`FinalityCore::locks_out_branch_of_head`] directly on the finality engine.
 
+use std::sync::Arc;
+
 use antelope_crypto::{
     BlsPublicKey, BlsSignature, CryptoError, bls_public_key_from_secret, bls_secret_key_from_seed,
     bls_sign, savanna_weak_digest,
@@ -84,6 +86,25 @@ pub fn bls_sign_vote(
         let weak_msg = savanna_weak_digest(finality_digest);
         bls_sign(secret_key.as_bytes(), &weak_msg)
     }
+}
+
+/// Pluggable Savanna BLS12-381 vote signer seam used by [`SavannaFinalityEngine`] so single-key
+/// local [`BlsSecretKey`] and Track P5 Phase 2 Horcrux-style `t-of-n` Threshold BLS12-381 DVT
+/// signers execute the exact same `SB-04` finality state machine.
+pub trait FinalizerVoteSigner: Send + Sync {
+    /// Returns the on-chain 96-byte Spring G1 [`BlsPublicKey`] (`PUB_BLS_...`) this signer signs for.
+    fn public_key(&self) -> BlsPublicKey;
+
+    /// Signs a Savanna finalizer vote over `finality_digest` (strong or weak), receiving the
+    /// candidate `proposed_fsi` watermark already persisted locally so distributed cosigners can
+    /// independently enforce `SB-04` monotonicity on their shares before emitting partial shares.
+    fn sign_vote(
+        &self,
+        block_id: Checksum256,
+        finality_digest: &Checksum256,
+        strong: bool,
+        proposed_fsi: &FinalizerSafetyInfo,
+    ) -> Result<BlsSignature, FinalityError>;
 }
 
 /// Signed Savanna finalizer vote gossip message (`eosio::chain::vote_message`).
@@ -237,6 +258,7 @@ pub struct SavannaFinalityEngine<S: SafetyStore> {
     pending_policy: Option<FinalizerPolicy>,
     local_public_key: Option<BlsPublicKey>,
     local_secret_key: Option<BlsSecretKey>,
+    custom_signer: Option<Arc<dyn FinalizerVoteSigner>>,
     fsi: FinalizerSafetyInfo,
     safety_store: S,
     has_voted: bool,
@@ -266,6 +288,31 @@ impl<S: SafetyStore> SavannaFinalityEngine<S> {
             safety_store,
             local_public_key,
             local_secret_key,
+            None,
+            initial_lock,
+            true,
+        )
+    }
+
+    /// Initializes a [`SavannaFinalityEngine`] backed by a pluggable [`FinalizerVoteSigner`]
+    /// (such as Track P5 Phase 2 `t-of-n` Threshold BLS12-381 DVT over `[ha_mesh]`).
+    pub fn new_with_signer(
+        core: FinalityCore,
+        active_policy: FinalizerPolicy,
+        pending_policy: Option<FinalizerPolicy>,
+        safety_store: S,
+        signer: Arc<dyn FinalizerVoteSigner>,
+        initial_lock: BlockRef,
+    ) -> Result<Self, FinalityError> {
+        let local_public_key = Some(signer.public_key());
+        Self::init_inner(
+            core,
+            active_policy,
+            pending_policy,
+            safety_store,
+            local_public_key,
+            None,
+            Some(signer),
             initial_lock,
             true,
         )
@@ -290,6 +337,7 @@ impl<S: SafetyStore> SavannaFinalityEngine<S> {
             safety_store,
             local_public_key,
             local_secret_key,
+            None,
             initial_lock,
             false,
         )
@@ -303,6 +351,7 @@ impl<S: SafetyStore> SavannaFinalityEngine<S> {
         safety_store: S,
         local_public_key: Option<BlsPublicKey>,
         local_secret_key: Option<BlsSecretKey>,
+        custom_signer: Option<Arc<dyn FinalizerVoteSigner>>,
         initial_lock: BlockRef,
         validate_policies: bool,
     ) -> Result<Self, FinalityError> {
@@ -340,6 +389,7 @@ impl<S: SafetyStore> SavannaFinalityEngine<S> {
             pending_policy,
             local_public_key,
             local_secret_key,
+            custom_signer,
             fsi,
             safety_store,
             has_voted,
@@ -482,7 +532,7 @@ impl<S: SafetyStore> SavannaFinalityEngine<S> {
         let Some(pk) = self.local_public_key else {
             return Ok(None);
         };
-        if sign_crypto && self.local_secret_key.is_none() {
+        if sign_crypto && self.local_secret_key.is_none() && self.custom_signer.is_none() {
             return Ok(None);
         }
 
@@ -507,17 +557,26 @@ impl<S: SafetyStore> SavannaFinalityEngine<S> {
 
         let strong = eval.decision == VoteDecision::Strong;
         let sig = if sign_crypto {
-            let sk = self
-                .local_secret_key
-                .as_ref()
-                .ok_or(FinalityError::InvalidQcSignature {
-                    block_num: candidate.block_num,
-                })?;
-            bls_sign_vote(sk, &candidate.finality_digest, strong).map_err(|_| {
-                FinalityError::InvalidQcSignature {
-                    block_num: candidate.block_num,
-                }
-            })?
+            if let Some(signer) = self.custom_signer.as_ref() {
+                signer.sign_vote(
+                    candidate.block_id,
+                    &candidate.finality_digest,
+                    strong,
+                    &self.fsi,
+                )?
+            } else {
+                let sk =
+                    self.local_secret_key
+                        .as_ref()
+                        .ok_or(FinalityError::InvalidQcSignature {
+                            block_num: candidate.block_num,
+                        })?;
+                bls_sign_vote(sk, &candidate.finality_digest, strong).map_err(|_| {
+                    FinalityError::InvalidQcSignature {
+                        block_num: candidate.block_num,
+                    }
+                })?
+            }
         } else {
             BlsSignature::from_slice(&[0u8; 192]).expect("192-byte zero BLS signature")
         };

@@ -14,6 +14,7 @@
 
 pub mod base64url;
 pub mod bls;
+pub mod bls_threshold;
 pub mod ecdsa;
 pub mod kem;
 pub mod keys;
@@ -32,6 +33,12 @@ pub use bls::{
     bls_signature_from_str, bls_signature_to_spring_le, bls_signature_to_str,
     bls_validate_public_key, bls_validate_signature, bls_verify, bls_verify_aggregate,
     bls_verify_aggregate_messages, bls_verify_pop, bls_verify_qc_sig,
+};
+pub use bls_threshold::{
+    BlsDkgParticipant, BlsDkgRound1, BlsDkgSecretShare, BlsKeyShare, BlsPartialSignature,
+    MAX_THRESHOLD_SHARES, bls_combine_and_verify, bls_combine_partial_signatures, bls_partial_sign,
+    bls_partial_sign_pop, bls_verify_partial_signature, generate_threshold_bls_dealer,
+    split_bls_secret_key,
 };
 pub use ecdsa::{
     ALCOR_TRANSACTION_SIGNING_PREFIX, COMPACT_PUBLIC_KEY_LEN, COMPACT_SIGNATURE_LEN,

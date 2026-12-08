@@ -557,9 +557,11 @@ fn tiered_cold_winch_readiness_and_background_cranelift_promotion_bit_exact() {
     assert_eq!(host_pre.printed_bytes.len(), 1);
     assert_eq!(host_pre.printed_bytes[0].len(), 24);
 
-    // Wait for background OOP Cranelift worker to finish and promote the module.
+    // Wait for background OOP Cranelift worker to finish promoting and recording telemetry.
     assert!(
-        wait_until(Duration::from_secs(20), || prepared.is_cranelift_promoted()),
+        wait_until(Duration::from_secs(20), || {
+            prepared.is_cranelift_promoted() && tiered.tiered_stats().promoted >= 1
+        }),
         "background OOP Cranelift promotion did not complete in time; stats={:?}, fallback={:?}",
         tiered.tiered_stats(),
         prepared.fallback_reason()

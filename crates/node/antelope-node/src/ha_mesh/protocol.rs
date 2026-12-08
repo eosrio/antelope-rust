@@ -20,7 +20,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use antelope_finality::crc32_ieee;
+use antelope_crypto::{BlsPublicKey, BlsSignature};
+use antelope_finality::{FinalizerSafetyInfo, crc32_ieee};
+use antelope_primitives::Checksum256;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
@@ -276,6 +278,27 @@ pub enum HaWireMessage {
         target_id: String,
         accepted: bool,
         reason: Option<String>,
+    },
+    /// Track P5 Phase 2: Active leader requesting `t - 1` remote partial BLS12-381 vote shares
+    /// with embedded `proposed_fsi` so each cosigner independently enforces `SB-04` before signing.
+    ThresholdSignRequest {
+        epoch: u64,
+        request_id: u64,
+        group_public_key: BlsPublicKey,
+        block_id: Checksum256,
+        finality_digest: Checksum256,
+        strong: bool,
+        proposed_fsi: FinalizerSafetyInfo,
+    },
+    /// Track P5 Phase 2: Remote cosigner reply carrying its partial BLS12-381 signature share
+    /// (or explicit rejection reason if `SB-04` / epoch / binding checks failed).
+    ThresholdSignResponse {
+        epoch: u64,
+        request_id: u64,
+        peer_id: String,
+        share_index: u16,
+        partial_sig: Option<BlsSignature>,
+        error: Option<String>,
     },
 }
 
@@ -605,6 +628,9 @@ impl HaQuorumEngine {
             },
             fsi_sync_mode: self.config.fsi_sync_mode,
             fsi_seq: self.fsi_seq(),
+            threshold_bls_enabled: self.config.threshold_bls_share_file.is_some(),
+            threshold_share_index: None,
+            threshold_group_public_key: None,
             pending_handoff_target: self.pending_handoff_target.clone(),
             peers,
         }
@@ -1212,7 +1238,9 @@ impl HaQuorumEngine {
                 self.start_election(elect_epoch, true, now_ms, &mut actions)?;
             }
 
-            HaWireMessage::HandoffAck { .. } => {}
+            HaWireMessage::HandoffAck { .. }
+            | HaWireMessage::ThresholdSignRequest { .. }
+            | HaWireMessage::ThresholdSignResponse { .. } => {}
         }
 
         Ok((actions, events))
@@ -1274,6 +1302,8 @@ mod tests {
                 fsi_sync_timeout_ms: 100,
                 max_head_lag_ms: 5_000,
                 allow_non_durable_state: true,
+                threshold_bls_share_file: None,
+                threshold_sign_timeout_ms: 120,
                 peers,
             }
         })
@@ -1423,6 +1453,8 @@ mod tests {
             fsi_sync_timeout_ms: 100,
             max_head_lag_ms: 5_000,
             allow_non_durable_state: true,
+            threshold_bls_share_file: None,
+            threshold_sign_timeout_ms: 120,
             peers: vec![HaMeshPeerConfig {
                 id: peer_id.to_owned(),
                 address: "127.0.0.1:0".to_owned(),

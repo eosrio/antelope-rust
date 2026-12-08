@@ -2510,7 +2510,7 @@ impl NodeRuntime {
         // Start optional Track P5 `[ha_mesh]` service BEFORE spawning the chain writer so
         // `FinalizerVoterPool<HaSafetyStore>` shares the exact same `FileSafetyStore` and
         // lock-free `HaSigningGate`.
-        let (ha_mesh_handle, ha_role_rx, ha_gate, ha_safety_store) =
+        let (ha_mesh_handle, ha_role_rx, ha_gate, ha_safety_store, ha_threshold_signer) =
             match producer_cfg.ha_mesh.clone() {
                 Some(ha_cfg) if ha_cfg.enabled => {
                     let safety_path = producer_cfg
@@ -2535,10 +2535,23 @@ impl NodeRuntime {
                         .context("failed starting [ha_mesh] service")?;
                     let gate = ha_handle.signing_gate();
                     let store = ha_handle.safety_store();
+                    let thresh_signer = ha_handle.threshold_signer();
                     telemetry.set_ha_handle(Some(ha_handle.clone()));
-                    (Some(ha_handle), Some(role_rx), gate, Some(store))
+                    (
+                        Some(ha_handle),
+                        Some(role_rx),
+                        gate,
+                        Some(store),
+                        thresh_signer,
+                    )
                 }
-                _ => (None, None, HaSigningGate::standalone_always_open(), None),
+                _ => (
+                    None,
+                    None,
+                    HaSigningGate::standalone_always_open(),
+                    None,
+                    None,
+                ),
             };
 
         let writer_cfg = config.clone();
@@ -2576,6 +2589,7 @@ impl NodeRuntime {
                     drain_trigger_tx,
                     writer_ha_gate,
                     ha_safety_store,
+                    ha_threshold_signer,
                     ha_handoff_ready_tx,
                     cmd_rx,
                     ready_tx,
@@ -3175,6 +3189,7 @@ fn run_writer_thread(
     drain_trigger_tx: watch::Sender<Option<Duration>>,
     ha_gate: HaSigningGate,
     ha_safety_store: Option<HaSafetyStore>,
+    ha_threshold_signer: Option<Arc<dyn antelope_finality::FinalizerVoteSigner>>,
     ha_handoff_ready_tx: watch::Sender<Option<String>>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
@@ -3198,6 +3213,7 @@ fn run_writer_thread(
             drain_trigger_tx,
             ha_gate,
             ha_safety_store,
+            ha_threshold_signer,
             ha_handoff_ready_tx,
             *state,
             cmd_rx,
@@ -3221,6 +3237,7 @@ fn run_writer_thread(
             drain_trigger_tx,
             ha_gate,
             ha_safety_store,
+            ha_threshold_signer,
             ha_handoff_ready_tx,
             *state,
             cmd_rx,
@@ -3244,6 +3261,7 @@ fn run_writer_thread(
             drain_trigger_tx,
             ha_gate,
             ha_safety_store,
+            ha_threshold_signer,
             ha_handoff_ready_tx,
             *state,
             cmd_rx,
@@ -3314,6 +3332,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     drain_trigger_tx: watch::Sender<Option<Duration>>,
     ha_gate: HaSigningGate,
     ha_safety_store: Option<HaSafetyStore>,
+    ha_threshold_signer: Option<Arc<dyn antelope_finality::FinalizerVoteSigner>>,
     ha_handoff_ready_tx: watch::Sender<Option<String>>,
     mut state: ChainState<B>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
@@ -3409,7 +3428,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             ctrl.valid_state().clone(),
         )?;
 
-        let finalizer_pool = if key_store.finalizer_key_count() > 0 {
+        let custom_signers: Vec<Arc<dyn antelope_finality::FinalizerVoteSigner>> =
+            ha_threshold_signer.into_iter().collect();
+        let finalizer_pool = if key_store.finalizer_key_count() > 0 || !custom_signers.is_empty() {
             let mut bls_keys = Vec::with_capacity(key_store.finalizer_key_count());
             for (_, sk_bytes) in key_store.finalizer_bls_keys() {
                 bls_keys.push(
@@ -3439,8 +3460,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 }
             };
             Some(
-                FinalizerVoterPool::new_with_store(ha_store, ctrl.header_state(), bls_keys)
-                    .context("failed initializing SavannaFinalityEngine pool")?,
+                FinalizerVoterPool::new_with_signers(
+                    ha_store,
+                    ctrl.header_state(),
+                    bls_keys,
+                    custom_signers,
+                )
+                .context("failed initializing SavannaFinalityEngine pool")?,
             )
         } else {
             None

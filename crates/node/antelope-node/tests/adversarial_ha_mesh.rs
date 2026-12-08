@@ -9,7 +9,10 @@
 use std::fs;
 use std::time::Duration;
 
-use antelope_crypto::{MeshIdentitySecret, bls_public_key_from_secret};
+use antelope_crypto::{
+    MeshIdentitySecret, bls_public_key_from_secret, bls_secret_key_from_seed, bls_sign, bls_verify,
+    savanna_weak_digest, split_bls_secret_key,
+};
 use antelope_finality::{BlockRef, FileSafetyStore, FinalizerSafetyInfo, SafetyStore};
 use antelope_node::config::{NodeConfigFile, RunCliOverrides, resolve_run_options};
 use antelope_node::ha_mesh::witness::load_witness_config_file;
@@ -119,6 +122,8 @@ fn rejects_unsafe_ha_mesh_timing_where_election_overlaps_lease() {
         fsi_sync_timeout_ms: 120,
         max_head_lag_ms: 5_000,
         allow_non_durable_state: true,
+        threshold_bls_share_file: None,
+        threshold_sign_timeout_ms: 120,
         peers: vec![HaMeshPeerConfig {
             id: "prod-2".to_owned(),
             address: "127.0.0.1:19444".to_owned(),
@@ -172,6 +177,8 @@ async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_fa
         fsi_sync_timeout_ms: 150,
         max_head_lag_ms: 5_000,
         allow_non_durable_state: true,
+        threshold_bls_share_file: None,
+        threshold_sign_timeout_ms: 120,
         peers: (0..3)
             .filter(|&j| j != idx)
             .map(|j| HaMeshPeerConfig {
@@ -287,4 +294,178 @@ async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_fa
     );
 
     handles[1].shutdown();
+}
+
+#[tokio::test]
+async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivocation_and_survives_node_loss()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let ports = [free_port().await, free_port().await, free_port().await];
+    let ids = ["dvt-prod-1", "dvt-prod-2", "dvt-witness-3"];
+    let roles = [
+        HaNodeRole::Producer,
+        HaNodeRole::Producer,
+        HaNodeRole::Witness,
+    ];
+    let prios = [10u32, 20, 100];
+
+    // Split an existing Spring BLS12-381 key into 2-of-3 Feldman shares (NO node holds master_sk!).
+    let master_sk = bls_secret_key_from_seed(&[0x77; 32]).unwrap();
+    let group_pk = bls_public_key_from_secret(&master_sk).unwrap();
+    let shares = split_bls_secret_key(&master_sk, 2, 3).unwrap();
+
+    let mut pubs = Vec::new();
+    let mut id_keys = Vec::new();
+    let mut share_files = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let sk = MeshIdentitySecret::generate().unwrap();
+        let kp = tmp.path().join(format!("{id}.key"));
+        fs::write(&kp, sk.to_prefixed_hex()).unwrap();
+        pubs.push(sk.public_key().to_prefixed_hex());
+        id_keys.push(kp);
+
+        let sp = tmp.path().join(format!("share-{}.json", i + 1));
+        fs::write(&sp, shares[i].to_json_pretty().unwrap()).unwrap();
+        share_files.push(sp);
+    }
+
+    let make_cfg = |idx: usize| HaMeshConfig {
+        enabled: true,
+        cluster_id: "dvt-2of3-alcor".to_owned(),
+        node_id: ids[idx].to_owned(),
+        role: roles[idx],
+        listen: format!("127.0.0.1:{}", ports[idx]),
+        identity_key_file: id_keys[idx].clone(),
+        state_file: tmp.path().join(format!("{}_ha.dat", ids[idx])),
+        safety_mirror_file: Some(tmp.path().join(format!("{}_safety.dat", ids[idx]))),
+        priority: prios[idx],
+        heartbeat_interval_ms: 50,
+        lease_ttl_ms: 250,
+        election_timeout_ms: 350,
+        fsi_sync_mode: FsiSyncMode::Quorum,
+        fsi_sync_timeout_ms: 200,
+        max_head_lag_ms: 5_000,
+        allow_non_durable_state: true,
+        threshold_bls_share_file: Some(share_files[idx].clone()),
+        threshold_sign_timeout_ms: 400,
+        peers: (0..3)
+            .filter(|&j| j != idx)
+            .map(|j| HaMeshPeerConfig {
+                id: ids[j].to_owned(),
+                address: format!("127.0.0.1:{}", ports[j]),
+                public_key: pubs[j].clone(),
+                role: roles[j],
+            })
+            .collect(),
+    };
+
+    let mut handles = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let sf = FileSafetyStore::open_without_dir_sync_for_dev(
+            tmp.path().join(format!("{id}_safety.dat")),
+        )
+        .unwrap();
+        let (h, _rx) = HaMeshService::start(make_cfg(i), sf).await.unwrap();
+        handles.push(h);
+    }
+
+    // 1. Wait for dvt-prod-1 to become Active; witness-3 NEVER has a threshold_signer (cosigner only!).
+    assert!(handles[0].threshold_signer().is_some());
+    assert!(handles[1].threshold_signer().is_some());
+    assert!(handles[2].threshold_signer().is_none());
+
+    let mut active = false;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let st = handles[0].status().await.unwrap();
+        if st.state == HaRoleState::Active && st.signing_allowed {
+            assert!(st.threshold_bls_enabled);
+            assert_eq!(st.threshold_share_index, Some(1));
+            active = true;
+            break;
+        }
+    }
+    assert!(active, "dvt-prod-1 should win Active lease");
+
+    let mk_block = |slot: u32, salt: u8| {
+        let mut bid = [salt; 32];
+        bid[0..4].copy_from_slice(&slot.to_be_bytes());
+        let mut fdig = [salt.wrapping_add(1); 32];
+        fdig[0..4].copy_from_slice(&slot.to_be_bytes());
+        let block_id = Checksum256::from_bytes(bid);
+        let finality_digest = Checksum256::from_bytes(fdig);
+        let br = BlockRef::new(block_id, BlockSlot::new(slot), finality_digest, 1, 0);
+        let fsi = FinalizerSafetyInfo {
+            last_vote: Some(br.clone()),
+            lock: Some(br),
+            other_branch_latest_time: BlockSlot::ZERO,
+        };
+        (block_id, finality_digest, fsi)
+    };
+
+    // 2. Sign STRONG vote at slot 2000 over encrypted [ha_mesh] -> matches single-key Spring BLS bit-for-bit!
+    let signer1 = handles[0].threshold_signer().unwrap();
+    let (bid_2000, fdig_2000, fsi_2000) = mk_block(2000, 0x11);
+    let s1 = signer1.clone();
+    let sig_2000 =
+        tokio::task::spawn_blocking(move || s1.sign_vote(bid_2000, &fdig_2000, true, &fsi_2000))
+            .await
+            .unwrap()
+            .expect("2-of-3 strong vote at slot 2000 must succeed");
+    let expected_2000 = bls_sign(&master_sk, fdig_2000.as_bytes()).unwrap();
+    assert_eq!(
+        sig_2000, expected_2000,
+        "2-of-3 threshold strong signature MUST match single-key Spring BLS bit-for-bit"
+    );
+    bls_verify(&group_pk, fdig_2000.as_bytes(), &sig_2000).unwrap();
+
+    // Wait briefly so BOTH remote cosigners (prod-2 and witness-3) finish persisting slot 2000.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 3. HA-04 BYZANTINE EQUIVOCATION ATTACK:
+    //    Suppose dvt-prod-1 is compromised and attempts to double-sign a COMPETING fork at the
+    //    EXACT SAME slot 2000! Both dvt-prod-2 AND dvt-witness-3 independently enforce SB-04 on
+    //    their local safety.dat and MUST REFUSE to issue a 2nd share!
+    let (bid_fork, fdig_fork, fsi_fork) = mk_block(2000, 0xEE);
+    let s1_evil = signer1.clone();
+    let equiv_res = tokio::task::spawn_blocking(move || {
+        s1_evil.sign_vote(bid_fork, &fdig_fork, true, &fsi_fork)
+    })
+    .await
+    .unwrap();
+    assert!(
+        equiv_res.is_err(),
+        "HA-04 VIOLATION: remote cosigners MUST cryptographically block same-slot equivocation!"
+    );
+
+    // 4. Kill dvt-witness-3 (1 node down): remaining 2-of-3 {prod-1, prod-2} STILL sign WEAK vote at slot 2001!
+    handles[2].shutdown();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (bid_2001, fdig_2001, fsi_2001) = mk_block(2001, 0x22);
+    let s1_weak = signer1.clone();
+    let sig_2001 = tokio::task::spawn_blocking(move || {
+        s1_weak.sign_vote(bid_2001, &fdig_2001, false, &fsi_2001)
+    })
+    .await
+    .unwrap()
+    .expect("2-of-3 weak vote at slot 2001 must succeed with witness down");
+    let weak_bytes = savanna_weak_digest(&fdig_2001);
+    assert_eq!(sig_2001, bls_sign(&master_sk, &weak_bytes).unwrap());
+    bls_verify(&group_pk, &weak_bytes, &sig_2001).unwrap();
+
+    // 5. Kill dvt-prod-2 too (only 1 < 2 share left): dvt-prod-1 MUST fail closed on slot 2002!
+    handles[1].shutdown();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let (bid_2002, fdig_2002, fsi_2002) = mk_block(2002, 0x33);
+    let fail_res = tokio::task::spawn_blocking(move || {
+        signer1.sign_vote(bid_2002, &fdig_2002, true, &fsi_2002)
+    })
+    .await
+    .unwrap();
+    assert!(
+        fail_res.is_err(),
+        "single remaining share (1 < 2) MUST fail closed and never emit a vote"
+    );
+
+    handles[0].shutdown();
 }
