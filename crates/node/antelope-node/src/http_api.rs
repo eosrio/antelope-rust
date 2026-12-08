@@ -32,12 +32,13 @@ use antelope_chain::{
     TableBoundKey, TableIndexKind, TableRowsRawResult, TableRowsRequest, TransactionTrace,
     parse_index_position, symbol_code_to_u64,
 };
-use antelope_crypto::sha256;
+use antelope_crypto::{SavannaMerkleProof, sha256};
+use antelope_finality::SavannaBootstrapState;
 use antelope_primitives::{
-    Action, BlockSlot, Checksum256, CompressionType, Extension, FcDecode, FcEncode, FcReader, Name,
-    PackedTransaction, PermissionLevel, SignedBlock, SignedBlockHeader, TimingSpec, Transaction,
-    TransactionHeader, TransactionReceipt, TransactionReceiptTrx, TransactionStatus, VarUint32,
-    WirePublicKey, WireSignature,
+    Action, BlockSlot, Checksum256, CompressionType, Extension, FcDecode, FcEncode, FcReader,
+    FinalityLeafNode, IncrementalMerkleTree, Name, PackedTransaction, PermissionLevel, SignedBlock,
+    SignedBlockHeader, TimingSpec, Transaction, TransactionHeader, TransactionReceipt,
+    TransactionReceiptTrx, TransactionStatus, VarUint32, WirePublicKey, WireSignature,
 };
 use antelope_state::keys::Key256;
 use antelope_state::{ChainbaseTable, StateError};
@@ -1010,6 +1011,66 @@ pub struct BlockHeaderStateInfo {
     pub additional_signatures: Vec<WireSignature>,
 }
 
+/// Lookup selector for `GET/POST /v1/chain/get_light_bootstrap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LightBootstrapLookup {
+    /// Prefer the latest finalized (LIB) cached bootstrap if available, else current head.
+    #[default]
+    Default,
+    /// Specific block number or ID.
+    Block(BlockLookup),
+    /// Return a cached bootstrap approximately `n` blocks behind current head (clamped to the
+    /// earliest cached block so clients can immediately verify the trailing live window).
+    BlocksBehindHead(u32),
+}
+
+/// Compact portable light-client bootstrap payload returned by `/v1/chain/get_light_bootstrap`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LightBootstrapResponse {
+    /// Chain ID (hex).
+    pub chain_id: Checksum256,
+    /// Block height of `bootstrap`.
+    pub block_num: u32,
+    /// Canonical block ID of `bootstrap`.
+    pub block_id: Checksum256,
+    /// Last irreversible block number at `bootstrap`.
+    pub last_irreversible_block_num: u32,
+    /// Chain timing parameters (`block_interval_ms`, `blocks_per_round`, `epoch_ms`).
+    pub timing_spec: TimingSpec,
+    /// Complete portable Savanna bootstrap state consumable directly by `antelope-light-wasm`.
+    pub bootstrap: SavannaBootstrapState,
+}
+
+/// Complete two-step Savanna action inclusion proof returned by `POST /v1/chain/get_action_proof`.
+///
+/// The fields (`finality_leaf`, `pre_validation_tree`, `receipt_digest`, `action_proof`) match
+/// `antelope_finality::SavannaActionProof` verbatim so browser light clients can verify the
+/// HTTP response body directly without reshaping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionProofResponse {
+    /// Block height containing the proven action receipt.
+    pub block_num: u32,
+    /// Canonical block ID of `block_num`.
+    pub block_id: Checksum256,
+    /// Per-block Savanna action-receipt Merkle root (`finality_leaf.action_mroot`).
+    pub action_mroot: Checksum256,
+    /// Savanna cumulative `validation_tree` root immediately after appending `finality_leaf`
+    /// (matches `header.action_mroot` on subsequent blocks whose `qc_claim.block_num == block_num`).
+    pub finality_mroot: Checksum256,
+    /// Savanna Finality Merkle Tree leaf committing to `action_mroot` and `finality_digest`.
+    pub finality_leaf: FinalityLeafNode,
+    /// Cumulative `validation_tree` frontier immediately prior to appending `finality_leaf`.
+    pub pre_validation_tree: IncrementalMerkleTree,
+    /// Proven action receipt digest (`SHA-256(fc::raw::pack(action_receipt))`).
+    pub receipt_digest: Checksum256,
+    /// Zero-based index of the proven action inside the block's receipt tree.
+    pub leaf_index: usize,
+    /// Total action receipts committed in `block_num`.
+    pub leaf_count: usize,
+    /// Savanna `bit_floor` Merkle inclusion proof inside `action_mroot`.
+    pub action_proof: SavannaMerkleProof,
+}
+
 /// Metadata returned by `POST /v1/producer/create_snapshot` (`201 Created`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotCreatedInfo {
@@ -1068,6 +1129,28 @@ pub trait ChainApiService: Send + Sync + 'static {
             header: block.signed_header,
             additional_signatures: Vec::new(),
         })
+    }
+
+    /// Returns a compact [`LightBootstrapResponse`] for `GET/POST /v1/chain/get_light_bootstrap`.
+    fn get_light_bootstrap(
+        &self,
+        _lookup: LightBootstrapLookup,
+    ) -> Result<LightBootstrapResponse, ApiError> {
+        Err(ApiError::BadRequest(
+            "light-client bootstrap cache is not enabled on this ChainApiService".into(),
+        ))
+    }
+
+    /// Returns a two-step [`ActionProofResponse`] for `POST /v1/chain/get_action_proof`.
+    fn get_action_proof(
+        &self,
+        lookup: BlockLookup,
+        _action_index: Option<usize>,
+        _receipt_digest: Option<Checksum256>,
+    ) -> Result<ActionProofResponse, ApiError> {
+        Err(ApiError::UnknownBlock(format!(
+            "action proof not available for block lookup {lookup:?}"
+        )))
     }
 
     /// Reads complete account metadata, resources, and permissions for `/v1/chain/get_account`.
@@ -2074,13 +2157,16 @@ const BASE_SUPPORTED_APIS: &[&str] = &[
     "/v1/chain/get_abi",
     "/v1/chain/get_account",
     "/v1/chain/get_accounts_by_authorizers",
+    "/v1/chain/get_action_proof",
     "/v1/chain/get_block",
+    "/v1/chain/get_block_header",
     "/v1/chain/get_block_header_state",
     "/v1/chain/get_block_info",
     "/v1/chain/get_code_hash",
     "/v1/chain/get_currency_balance",
     "/v1/chain/get_currency_stats",
     "/v1/chain/get_info",
+    "/v1/chain/get_light_bootstrap",
     "/v1/chain/get_producers",
     "/v1/chain/get_raw_abi",
     "/v1/chain/get_raw_block",
@@ -2125,10 +2211,15 @@ fn dispatch_http_request(
             .and_then(|()| handle_get_block(service, body, false)),
         "/v1/chain/get_raw_block" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_block(service, body, true)),
+        "/v1/chain/get_block_header" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_block_header(service, body)),
         "/v1/chain/get_block_info" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_block_info(service, body)),
         "/v1/chain/get_block_header_state" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_block_header_state(service, body)),
+        "/v1/chain/get_light_bootstrap" => handle_get_light_bootstrap(service, body),
+        "/v1/chain/get_action_proof" => require_post(is_post, method, method_tag)
+            .and_then(|()| handle_get_action_proof(service, body)),
         "/v1/chain/get_account" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_account(service, body)),
         "/v1/chain/get_accounts_by_authorizers" => require_post(is_post, method, method_tag)
@@ -2569,6 +2660,125 @@ fn handle_get_block(
     obj.insert("block_num".into(), json!(block_num));
     obj.insert("ref_block_prefix".into(), json!(ref_block_prefix));
     Ok((200, Value::Object(obj)))
+}
+
+fn handle_get_block_header(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let val = params
+        .get("block_num_or_id")
+        .or_else(|| params.get("block_num"))
+        .ok_or_else(|| ApiError::BadRequest("missing required field 'block_num_or_id'".into()))?;
+    let lookup = parse_block_lookup(val, "block_num_or_id")?;
+    let include_extensions = params
+        .get("include_extensions")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let block = service.get_signed_block(lookup)?;
+    let timing = service.timing_spec();
+    let id = block
+        .block_id()
+        .map_err(|e| ApiError::Internal(format!("compute block_id failed: {e}")))?;
+    let block_num = block.block_num();
+    let header_obj = Value::Object(format_signed_block_header_fields(
+        &block.signed_header,
+        &timing,
+    )?);
+    let mut out = Map::new();
+    out.insert("id".into(), json!(id.to_string()));
+    out.insert("block_num".into(), json!(block_num));
+    out.insert("signed_block_header".into(), header_obj);
+    if include_extensions {
+        out.insert(
+            "block_extensions".into(),
+            format_extensions_json(&block.block_extensions),
+        );
+    }
+    Ok((200, Value::Object(out)))
+}
+
+fn handle_get_light_bootstrap(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let trimmed = std::str::from_utf8(body)
+        .map_err(|_| ApiError::BadRequest("request body must be valid UTF-8".into()))?
+        .trim();
+    let lookup = if trimmed.is_empty() {
+        LightBootstrapLookup::Default
+    } else {
+        let params = parse_json_object(body)?;
+        if let Some(val) = params
+            .get("block_num_or_id")
+            .or_else(|| params.get("block_num"))
+        {
+            LightBootstrapLookup::Block(parse_block_lookup(val, "block_num_or_id")?)
+        } else if let Some(behind) = params.get("blocks_behind_head") {
+            let n = behind.as_u64().ok_or_else(|| {
+                ApiError::BadRequest(
+                    "field 'blocks_behind_head' must be a non-negative integer".into(),
+                )
+            })?;
+            let clamped = u32::try_from(n).unwrap_or(u32::MAX);
+            LightBootstrapLookup::BlocksBehindHead(clamped)
+        } else {
+            LightBootstrapLookup::Default
+        }
+    };
+    let resp = service.get_light_bootstrap(lookup)?;
+    let val = serde_json::to_value(&resp)
+        .map_err(|e| ApiError::Internal(format!("failed serializing light bootstrap: {e}")))?;
+    Ok((200, val))
+}
+
+fn handle_get_action_proof(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let val = params
+        .get("block_num_or_id")
+        .or_else(|| params.get("block_num"))
+        .ok_or_else(|| ApiError::BadRequest("missing required field 'block_num_or_id'".into()))?;
+    let lookup = parse_block_lookup(val, "block_num_or_id")?;
+
+    let action_index = match params.get("action_index") {
+        Some(v) if !v.is_null() => {
+            let idx_u64 = v.as_u64().ok_or_else(|| {
+                ApiError::BadRequest("field 'action_index' must be a non-negative integer".into())
+            })?;
+            let idx = usize::try_from(idx_u64)
+                .map_err(|_| ApiError::BadRequest("field 'action_index' overflows usize".into()))?;
+            Some(idx)
+        }
+        _ => None,
+    };
+
+    let receipt_digest = match params.get("receipt_digest") {
+        Some(v) if !v.is_null() => {
+            let hex_s = v.as_str().ok_or_else(|| {
+                ApiError::BadRequest("field 'receipt_digest' must be a 64-char hex string".into())
+            })?;
+            Some(
+                Checksum256::from_str(hex_s.trim())
+                    .map_err(|e| ApiError::BadRequest(format!("invalid 'receipt_digest': {e}")))?,
+            )
+        }
+        _ => None,
+    };
+
+    if action_index.is_some() && receipt_digest.is_some() {
+        return Err(ApiError::BadRequest(
+            "provide either 'action_index' or 'receipt_digest', not both".into(),
+        ));
+    }
+
+    let resp = service.get_action_proof(lookup, action_index, receipt_digest)?;
+    let out = serde_json::to_value(&resp)
+        .map_err(|e| ApiError::Internal(format!("failed serializing action proof: {e}")))?;
+    Ok((200, out))
 }
 
 fn handle_get_block_info(

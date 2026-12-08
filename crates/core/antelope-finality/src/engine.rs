@@ -198,6 +198,14 @@ pub enum FinalityError {
         /// Exact verification failure reason.
         reason: String,
     },
+    /// Savanna two-step action inclusion proof failed binding or Merkle verification.
+    #[error("invalid Savanna action proof at block {block_num}: {reason}")]
+    InvalidActionProof {
+        /// Target block number.
+        block_num: u32,
+        /// Exact verification failure reason.
+        reason: String,
+    },
     /// Block header or signed-block extension failed decoding or Savanna invariant checks.
     #[error("invalid extension at block {block_num}: {reason}")]
     InvalidExtension {

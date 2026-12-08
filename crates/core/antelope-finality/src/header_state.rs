@@ -25,10 +25,10 @@ use antelope_crypto::{
 use antelope_primitives::{
     AdditionalBlockSignaturesExtension, BlockExtension, BlockHeader, BlockSigningAuthority,
     BlockSlot, Checksum256, CodecError, Extension, FcDecode, FcEncode, FcReader, FcWriter,
-    FinalityExtension, HeaderExtension, LegacyProducerSchedule, Name, PqQc, ProducerAuthority,
-    ProducerAuthoritySchedule, ProposerPolicy, ProtocolFeatureActivation,
-    QuorumCertificateExtension, SavannaValidState, SignedBlockHeader, TimingSpec,
-    WIRE_PQ_KEY_HINT_LEN, WirePublicKey, WireSignature,
+    FinalityExtension, FinalityLeafNode, HeaderExtension, IncrementalMerkleTree,
+    LegacyProducerSchedule, Name, PqQc, ProducerAuthority, ProducerAuthoritySchedule,
+    ProposerPolicy, ProtocolFeatureActivation, QuorumCertificateExtension, SavannaValidState,
+    SignedBlockHeader, TimingSpec, WIRE_PQ_KEY_HINT_LEN, WirePublicKey, WireSignature,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1602,7 +1602,143 @@ impl SavannaBlockHeaderState {
     ) -> bool {
         SavannaMerkle::verify_inclusion(action_mroot, receipt_digest, proof)
     }
+}
 
+/// Verified block metadata required to anchor a [`SavannaActionProof`] to a BLS/PQ-certified
+/// Savanna `finality_mroot_claim`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavannaActionProofContext {
+    /// Target block number whose action receipt is being proven.
+    pub expected_block_num: u32,
+    /// Target block timestamp slot from the verified block header.
+    pub expected_timestamp: BlockSlot,
+    /// Optional parent block timestamp slot (when known by the verifier).
+    pub expected_parent_timestamp: Option<BlockSlot>,
+    /// Target block's verified strong Savanna finality digest (`compute_finality_digest()`).
+    pub expected_strong_digest: Checksum256,
+    /// BLS/PQ-certified `finality_mroot_claim` (`header.action_mroot` of the subsequent block
+    /// whose `qc_claim.block_num == expected_block_num`).
+    pub claimed_finality_mroot: Checksum256,
+}
+
+/// Complete two-step trustless Savanna action inclusion proof anchoring an individual action
+/// receipt digest all the way up to a BLS/PQ-certified `finality_mroot_claim`:
+///
+/// 1. `receipt_digest ∈ finality_leaf.action_mroot` via [`SavannaMerkleProof`].
+/// 2. `pre_validation_tree.append(finality_leaf.digest()).root() == claimed_finality_mroot`,
+///    with `finality_leaf` bound to the verified `(block_num, timestamp, strong_digest)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavannaActionProof {
+    /// Savanna Finality Merkle Tree leaf committing to `action_mroot` and `finality_digest`.
+    pub finality_leaf: FinalityLeafNode,
+    /// Cumulative `validation_tree` frontier immediately prior to appending `finality_leaf`.
+    pub pre_validation_tree: IncrementalMerkleTree,
+    /// `SHA-256(fc::raw::pack(action_receipt))` proven to be in `finality_leaf.action_mroot`.
+    pub receipt_digest: Checksum256,
+    /// Savanna `bit_floor` Merkle inclusion proof inside `finality_leaf.action_mroot`.
+    pub action_proof: SavannaMerkleProof,
+}
+
+/// Cryptographically verifies a two-step [`SavannaActionProof`] against a verified
+/// [`SavannaActionProofContext`]. Returns the authenticated per-block `action_mroot` on success.
+pub fn verify_savanna_action_proof(
+    ctx: &SavannaActionProofContext,
+    proof: &SavannaActionProof,
+) -> Result<Checksum256, FinalityError> {
+    let leaf = &proof.finality_leaf;
+    if leaf.major_version != LIGHT_HEADER_PROTOCOL_VERSION_MAJOR
+        || leaf.minor_version != LIGHT_HEADER_PROTOCOL_VERSION_MINOR
+    {
+        return Err(FinalityError::InvalidActionProof {
+            block_num: ctx.expected_block_num,
+            reason: format!(
+                "unsupported finality leaf version {}.{} (expected {}.{})",
+                leaf.major_version,
+                leaf.minor_version,
+                LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+                LIGHT_HEADER_PROTOCOL_VERSION_MINOR
+            ),
+        });
+    }
+    if leaf.block_num != ctx.expected_block_num {
+        return Err(FinalityError::InvalidActionProof {
+            block_num: ctx.expected_block_num,
+            reason: format!(
+                "finality leaf block_num {} != expected {}",
+                leaf.block_num, ctx.expected_block_num
+            ),
+        });
+    }
+    if leaf.timestamp != ctx.expected_timestamp {
+        return Err(FinalityError::InvalidActionProof {
+            block_num: ctx.expected_block_num,
+            reason: format!(
+                "finality leaf timestamp {:?} != expected {:?}",
+                leaf.timestamp, ctx.expected_timestamp
+            ),
+        });
+    }
+    if let Some(expected_parent) = ctx.expected_parent_timestamp
+        && leaf.parent_timestamp != expected_parent
+    {
+        return Err(FinalityError::InvalidActionProof {
+            block_num: ctx.expected_block_num,
+            reason: format!(
+                "finality leaf parent_timestamp {:?} != expected {:?}",
+                leaf.parent_timestamp, expected_parent
+            ),
+        });
+    }
+    if leaf.finality_digest != ctx.expected_strong_digest {
+        return Err(FinalityError::InvalidActionProof {
+            block_num: ctx.expected_block_num,
+            reason: format!(
+                "finality leaf strong_digest {} != verified {}",
+                leaf.finality_digest, ctx.expected_strong_digest
+            ),
+        });
+    }
+    if proof.pre_validation_tree.trees.len() != proof.pre_validation_tree.mask.count_ones() as usize
+    {
+        return Err(FinalityError::InvalidActionProof {
+            block_num: ctx.expected_block_num,
+            reason: format!(
+                "malformed pre_validation_tree: {} trees != popcount(mask={})",
+                proof.pre_validation_tree.trees.len(),
+                proof.pre_validation_tree.mask
+            ),
+        });
+    }
+
+    let leaf_digest = leaf.digest()?;
+    let mut post_tree = proof.pre_validation_tree.clone();
+    post_tree.append(leaf_digest);
+    let computed_finality_mroot = post_tree.root();
+    if computed_finality_mroot != ctx.claimed_finality_mroot {
+        return Err(FinalityError::InvalidActionProof {
+            block_num: ctx.expected_block_num,
+            reason: format!(
+                "validation_tree root mismatch: computed {computed_finality_mroot} != certified {}",
+                ctx.claimed_finality_mroot
+            ),
+        });
+    }
+
+    if !SavannaMerkle::verify_inclusion(
+        &leaf.action_mroot,
+        &proof.receipt_digest,
+        &proof.action_proof,
+    ) {
+        return Err(FinalityError::InvalidActionProof {
+            block_num: ctx.expected_block_num,
+            reason: "action receipt Merkle inclusion proof failed against leaf.action_mroot".into(),
+        });
+    }
+
+    Ok(leaf.action_mroot)
+}
+
+impl SavannaBlockHeaderState {
     fn extract_prev_qc_claim(&self) -> Result<QcClaim, FinalityError> {
         if let Some(f_ext) = self.header.extract_finality_extension()? {
             Ok(QcClaim::from(f_ext.qc_claim))
@@ -3316,5 +3452,95 @@ mod tests {
             .expect("build later");
         assert!(built_later.state.is_better_fork_than(&built.state));
         assert!(!built.state.is_better_fork_than(&built_later.state));
+    }
+
+    #[test]
+    fn savanna_action_proof_verifies_end_to_end_and_rejects_every_tamper() {
+        use antelope_crypto::MerkleTree;
+
+        let mut valid = SavannaValidState::default();
+        // Append 5 historical blocks first to populate a non-trivial validation_tree frontier.
+        for bn in 1u32..=5 {
+            let leaf = FinalityLeafNode::new(
+                bn,
+                BlockSlot(100 + bn),
+                BlockSlot(99 + bn),
+                sha256(&bn.to_le_bytes()),
+                sha256(&[bn as u8, 0xaa]),
+            );
+            valid = valid.advance(0, 0, &leaf).unwrap();
+        }
+
+        let target_bn = 6u32;
+        let target_ts = BlockSlot(106);
+        let parent_ts = BlockSlot(105);
+        let strong_digest = sha256(b"block-6-strong-digest");
+        let receipts: Vec<Checksum256> = (0u8..7)
+            .map(|i| sha256(&[b"receipt-".as_slice(), &[i]].concat()))
+            .collect();
+        let action_mroot = SavannaMerkle.root(&receipts);
+        let leaf =
+            FinalityLeafNode::new(target_bn, target_ts, parent_ts, strong_digest, action_mroot);
+        let pre_validation_tree = valid.validation_tree.clone();
+        let next_valid = valid.advance(0, 4, &leaf).unwrap();
+        let claimed_finality_mroot = next_valid.validation_tree.root();
+
+        let action_proof = SavannaMerkle::generate_inclusion_proof(&receipts, 4).unwrap();
+        let proof = SavannaActionProof {
+            finality_leaf: leaf,
+            pre_validation_tree,
+            receipt_digest: receipts[4],
+            action_proof,
+        };
+        let ctx = SavannaActionProofContext {
+            expected_block_num: target_bn,
+            expected_timestamp: target_ts,
+            expected_parent_timestamp: Some(parent_ts),
+            expected_strong_digest: strong_digest,
+            claimed_finality_mroot,
+        };
+
+        assert_eq!(
+            verify_savanna_action_proof(&ctx, &proof).unwrap(),
+            action_mroot
+        );
+
+        // 1. Tamper receipt digest
+        let mut bad = proof.clone();
+        bad.receipt_digest.0[0] ^= 0x01;
+        assert!(verify_savanna_action_proof(&ctx, &bad).is_err());
+
+        // 2. Tamper action_mroot inside leaf
+        let mut bad = proof.clone();
+        bad.finality_leaf.action_mroot.0[31] ^= 0x80;
+        assert!(verify_savanna_action_proof(&ctx, &bad).is_err());
+
+        // 3. Tamper pre_validation_tree hash
+        let mut bad = proof.clone();
+        bad.pre_validation_tree.trees[0].0[0] ^= 0x01;
+        assert!(verify_savanna_action_proof(&ctx, &bad).is_err());
+
+        // 4. Malformed pre_validation_tree popcount mismatch
+        let mut bad = proof.clone();
+        bad.pre_validation_tree.mask ^= 0x100;
+        assert!(verify_savanna_action_proof(&ctx, &bad).is_err());
+
+        // 5. Wrong claimed_finality_mroot
+        let mut bad_ctx = ctx;
+        bad_ctx.claimed_finality_mroot.0[0] ^= 0xff;
+        assert!(verify_savanna_action_proof(&bad_ctx, &proof).is_err());
+
+        // 6. Wrong strong_digest binding
+        let mut bad_ctx = ctx;
+        bad_ctx.expected_strong_digest.0[1] ^= 0x01;
+        assert!(verify_savanna_action_proof(&bad_ctx, &proof).is_err());
+
+        // 7. Wrong block_num / parent_timestamp
+        let mut bad_ctx = ctx;
+        bad_ctx.expected_block_num += 1;
+        assert!(verify_savanna_action_proof(&bad_ctx, &proof).is_err());
+        let mut bad_ctx = ctx;
+        bad_ctx.expected_parent_timestamp = Some(BlockSlot(999));
+        assert!(verify_savanna_action_proof(&bad_ctx, &proof).is_err());
     }
 }

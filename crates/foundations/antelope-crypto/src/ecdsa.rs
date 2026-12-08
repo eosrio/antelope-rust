@@ -25,7 +25,9 @@ use p256::elliptic_curve::group::Group;
 use p256::elliptic_curve::ops::Reduce;
 use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
 use p256::{AffinePoint, ProjectivePoint, Scalar, Sec1Point};
+#[cfg(not(target_arch = "wasm32"))]
 use secp256k1::ecdsa::{RecoverableSignature as LibSecpRecSig, RecoveryId as LibSecpRecId};
+#[cfg(not(target_arch = "wasm32"))]
 use secp256k1::{Message as LibSecpMessage, PublicKey as LibSecpPubKey, SECP256K1};
 use sha3::{Digest as Sha3Digest, Keccak256};
 
@@ -97,6 +99,7 @@ pub fn is_low_s_r1(s: &[u8; 32]) -> bool {
     *s <= P256_HALF_ORDER
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn recover_k1_secp_pubkey(
     digest: &Checksum256,
     sig: &[u8],
@@ -143,6 +146,51 @@ fn recover_k1_secp_pubkey(
         })
 }
 
+/// Pure-Rust `k256` secp256k1 key recovery used on `wasm32` (and cross-checked in unit tests
+/// against native `libsecp256k1`).
+#[cfg(any(target_arch = "wasm32", test))]
+fn recover_k1_k256_pubkey(
+    digest: &Checksum256,
+    sig: &[u8],
+    mode: CanonicalCheckMode,
+) -> Result<K1VerifyingKey, CryptoError> {
+    if sig.len() != COMPACT_SIGNATURE_LEN {
+        return Err(CryptoError::InvalidLength {
+            kind: "K1 signature",
+            expected: COMPACT_SIGNATURE_LEN,
+            actual: sig.len(),
+        });
+    }
+    let mut compact = [0u8; COMPACT_SIGNATURE_LEN];
+    compact.copy_from_slice(sig);
+
+    let nv = compact[0];
+    if !(27..35).contains(&nv) {
+        return Err(CryptoError::InvalidSignature {
+            reason: "K1 recovery byte out of range (expected 27..35)",
+        });
+    }
+    if mode == CanonicalCheckMode::EnforceCanonical && !is_canonical_k1(&compact) {
+        return Err(CryptoError::InvalidSignature {
+            reason: "K1 signature is not canonical",
+        });
+    }
+
+    let recid = K1RecoveryId::from_byte((nv - 27) & 3).ok_or(CryptoError::InvalidSignature {
+        reason: "invalid K1 recovery id",
+    })?;
+    let ksig = k256::ecdsa::Signature::from_slice(&compact[1..65]).map_err(|_| {
+        CryptoError::InvalidSignature {
+            reason: "invalid K1 (r, s) scalars",
+        }
+    })?;
+    K1VerifyingKey::recover_from_prehash(digest.as_bytes(), &ksig, recid).map_err(|_| {
+        CryptoError::InvalidSignature {
+            reason: "unable to recover K1 public key from signature",
+        }
+    })
+}
+
 /// Recovers a 33-byte compressed SEC1 secp256k1 public key from a 65-byte Antelope compact
 /// signature (`elliptic_secp256k1.cpp:143-163`).
 pub fn recover_k1(
@@ -150,8 +198,19 @@ pub fn recover_k1(
     sig: &[u8],
     mode: CanonicalCheckMode,
 ) -> Result<[u8; COMPACT_PUBLIC_KEY_LEN], CryptoError> {
-    let pk = recover_k1_secp_pubkey(digest, sig, mode)?;
-    Ok(pk.serialize())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let pk = recover_k1_secp_pubkey(digest, sig, mode)?;
+        Ok(pk.serialize())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let vk = recover_k1_k256_pubkey(digest, sig, mode)?;
+        let encoded = vk.to_sec1_point(true);
+        let mut out = [0u8; COMPACT_PUBLIC_KEY_LEN];
+        out.copy_from_slice(encoded.as_bytes());
+        Ok(out)
+    }
 }
 
 /// Recovers a 65-byte uncompressed SEC1 secp256k1 public key (`0x04 || x || y`) matching
@@ -160,8 +219,19 @@ pub fn recover_k1_uncompressed(
     digest: &Checksum256,
     sig: &[u8],
 ) -> Result<[u8; UNCOMPRESSED_PUBLIC_KEY_LEN], CryptoError> {
-    let pk = recover_k1_secp_pubkey(digest, sig, CanonicalCheckMode::AllowNonCanonicalK1)?;
-    Ok(pk.serialize_uncompressed())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let pk = recover_k1_secp_pubkey(digest, sig, CanonicalCheckMode::AllowNonCanonicalK1)?;
+        Ok(pk.serialize_uncompressed())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let vk = recover_k1_k256_pubkey(digest, sig, CanonicalCheckMode::AllowNonCanonicalK1)?;
+        let encoded = vk.to_sec1_point(false);
+        let mut out = [0u8; UNCOMPRESSED_PUBLIC_KEY_LEN];
+        out.copy_from_slice(encoded.as_bytes());
+        Ok(out)
+    }
 }
 
 /// Verifies a 65-byte Antelope K1 compact signature against a 33-byte compressed public key.
@@ -1122,24 +1192,60 @@ pub fn recover_em(
         });
     }
 
-    let recid =
-        LibSecpRecId::try_from(i32::from(v - 27)).map_err(|_| CryptoError::InvalidSignature {
-            reason: "invalid EM recovery id",
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let recid = LibSecpRecId::try_from(i32::from(v - 27)).map_err(|_| {
+            CryptoError::InvalidSignature {
+                reason: "invalid EM recovery id",
+            }
         })?;
-    let rsig = LibSecpRecSig::from_compact(&sig[0..64], recid).map_err(|_| {
+        let rsig = LibSecpRecSig::from_compact(&sig[0..64], recid).map_err(|_| {
+            CryptoError::InvalidSignature {
+                reason: "EM signature r or s out of curve range",
+            }
+        })?;
+
+        let msg_hash = em_message_hash(digest);
+        let msg = LibSecpMessage::from_digest(msg_hash.0);
+        let pk =
+            SECP256K1
+                .recover_ecdsa(&msg, &rsig)
+                .map_err(|_| CryptoError::InvalidSignature {
+                    reason: "unable to recover EM public key from signature",
+                })?;
+        Ok(pk.serialize())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        recover_em_k256_inner(digest, sig, v)
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn recover_em_k256_inner(
+    digest: &Checksum256,
+    sig: &[u8],
+    v: u8,
+) -> Result<[u8; COMPACT_PUBLIC_KEY_LEN], CryptoError> {
+    let recid = K1RecoveryId::from_byte(v - 27).ok_or(CryptoError::InvalidSignature {
+        reason: "invalid EM recovery id",
+    })?;
+    let ksig = k256::ecdsa::Signature::from_slice(&sig[0..64]).map_err(|_| {
         CryptoError::InvalidSignature {
             reason: "EM signature r or s out of curve range",
         }
     })?;
-
     let msg_hash = em_message_hash(digest);
-    let msg = LibSecpMessage::from_digest(msg_hash.0);
-    let pk = SECP256K1
-        .recover_ecdsa(&msg, &rsig)
-        .map_err(|_| CryptoError::InvalidSignature {
-            reason: "unable to recover EM public key from signature",
+    let vk =
+        K1VerifyingKey::recover_from_prehash(msg_hash.as_bytes(), &ksig, recid).map_err(|_| {
+            CryptoError::InvalidSignature {
+                reason: "unable to recover EM public key from signature",
+            }
         })?;
-    Ok(pk.serialize())
+    let encoded = vk.to_sec1_point(true);
+    let mut out = [0u8; COMPACT_PUBLIC_KEY_LEN];
+    out.copy_from_slice(encoded.as_bytes());
+    Ok(out)
 }
 
 /// Verifies a 65-byte Alcor `EM` signature (`r || s || v`) against a 33-byte compressed secp256k1 key.
@@ -1276,3 +1382,58 @@ impl k256::ecdsa::signature::rand_core::TryRng for FixedBytesRng {
 }
 
 impl k256::ecdsa::signature::rand_core::TryCryptoRng for FixedBytesRng {}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod wasm_parity_tests {
+    use super::*;
+
+    #[test]
+    fn k256_wasm_fallback_matches_libsecp256k1_for_k1_and_em() {
+        let secret = [0x42u8; 32];
+        for i in 0u8..16 {
+            let digest = sha256(&[b"wasm-k256-parity".as_slice(), &[i]].concat());
+            let k1_sig = sign_k1_compact(&secret, &digest).expect("sign k1");
+
+            let native_comp =
+                recover_k1(&digest, &k1_sig, CanonicalCheckMode::EnforceCanonical).unwrap();
+            let k256_vk =
+                recover_k1_k256_pubkey(&digest, &k1_sig, CanonicalCheckMode::EnforceCanonical)
+                    .unwrap();
+            assert_eq!(k256_vk.to_sec1_point(true).as_bytes(), &native_comp[..]);
+
+            let native_uncomp = recover_k1_uncompressed(&digest, &k1_sig).unwrap();
+            let k256_uncomp =
+                recover_k1_k256_pubkey(&digest, &k1_sig, CanonicalCheckMode::AllowNonCanonicalK1)
+                    .unwrap();
+            assert_eq!(
+                k256_uncomp.to_sec1_point(false).as_bytes(),
+                &native_uncomp[..]
+            );
+
+            // EM signature parity
+            let em_sig = sign_em_compact(&secret, &digest).expect("sign em");
+            let native_em = recover_em(&digest, &em_sig).unwrap();
+            let k256_em = recover_em_k256_inner(&digest, &em_sig, em_sig[64]).unwrap();
+            assert_eq!(k256_em, native_em);
+        }
+
+        // Invalid recovery byte rejected identically
+        let digest = sha256(b"bad-nv");
+        let mut bad_sig = sign_k1_compact(&secret, &digest).unwrap();
+        bad_sig[0] = 35;
+        assert!(recover_k1(&digest, &bad_sig, CanonicalCheckMode::EnforceCanonical).is_err());
+        assert!(
+            recover_k1_k256_pubkey(&digest, &bad_sig, CanonicalCheckMode::EnforceCanonical)
+                .is_err()
+        );
+
+        // Non-canonical K1 bit rejected under EnforceCanonical on both paths
+        let mut non_canon = sign_k1_compact(&secret, &digest).unwrap();
+        non_canon[1] |= 0x80;
+        assert!(recover_k1(&digest, &non_canon, CanonicalCheckMode::EnforceCanonical).is_err());
+        assert!(
+            recover_k1_k256_pubkey(&digest, &non_canon, CanonicalCheckMode::EnforceCanonical)
+                .is_err()
+        );
+    }
+}

@@ -25,8 +25,9 @@ pub use engine::{
 };
 pub use header_state::{
     AppliedHeader, LIGHT_HEADER_PROTOCOL_VERSION_MAJOR, LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
-    NextHeaderBuildInput, PqFinalityBlockOutcome, PqFinalityState, SavannaBlockHeaderState,
-    SavannaBootstrapState,
+    NextHeaderBuildInput, PqFinalityBlockOutcome, PqFinalityState, SavannaActionProof,
+    SavannaActionProofContext, SavannaBlockHeaderState, SavannaBootstrapState,
+    verify_savanna_action_proof,
 };
 pub use qc::{
     AggregatingPqQc, AggregatingQc, PqQcPolicyAggregator, PqVoteMessage, QcAggregatorState,

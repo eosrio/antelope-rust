@@ -14,6 +14,7 @@ members = [
     "crates/core/antelope-finality",
     "crates/core/antelope-chain",
     "crates/node/antelope-node",
+    "crates/tools/antelope-light-wasm",
     "crates/tools/antelope-playground",
     "crates/harness/antelope-conformance",
     "crates/harness/antelope-vm-suite",
@@ -68,3 +69,10 @@ all = { level = "warn", priority = -1 }
 correctness = { level = "deny", priority = -1 }
 suspicious = { level = "warn", priority = -1 }
 dbg_macro = "warn"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

@@ -62,9 +62,9 @@ use antelope_host::HostRuntime;
 use antelope_primitives::{
     Action, ActionReceipt, AdditionalBlockSignaturesExtension, BlockExtension, BlockSlot,
     ChainSpec, Checksum256, FcDecode, FcEncode, FcReader, FcWriter, FinalityLeafNode,
-    HeaderExtension, Name, PackedTransaction, ProducerAuthority, ProducerAuthoritySchedule,
-    ProposerPolicy, Qc, QuorumCertificateExtension, SavannaValidState, SignedBlock,
-    SignedBlockHeader, Transaction, TransactionReceipt, TransactionReceiptHeader,
+    HeaderExtension, IncrementalMerkleTree, Name, PackedTransaction, ProducerAuthority,
+    ProducerAuthoritySchedule, ProposerPolicy, Qc, QuorumCertificateExtension, SavannaValidState,
+    SignedBlock, SignedBlockHeader, Transaction, TransactionReceipt, TransactionReceiptHeader,
     TransactionReceiptTrx, TransactionStatus, VarUint32, WirePublicKey, WireSignature,
     savanna_merkle_root,
 };
@@ -180,6 +180,10 @@ pub struct DetailedBlockOutcome {
     pub transaction_traces: Vec<TransactionTrace>,
     /// Ordered Savanna action-receipt leaf digests committed to `outcome.action_mroot`.
     pub action_receipt_digests: Vec<Checksum256>,
+    /// Savanna Finality Merkle Tree leaf appended for this block (`valid_t::finality_leaf_node_t`).
+    pub finality_leaf: FinalityLeafNode,
+    /// Cumulative `validation_tree` frontier immediately prior to appending `finality_leaf`.
+    pub pre_validation_tree: IncrementalMerkleTree,
     /// New Savanna validation Merkle tree root after appending this block's `FinalityLeafNode`.
     pub validation_mroot: Checksum256,
     /// Complete per-block Savanna finality metadata (`action_mroot`, `strong_digest`,
@@ -2177,6 +2181,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             finality_digest: applied.strong_digest,
             action_mroot,
         };
+        let pre_validation_tree = self.valid_state.validation_tree.clone();
         let next_valid = self
             .valid_state
             .advance(prev_lib, applied.new_lib, &leaf)
@@ -2346,6 +2351,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             onblock_trace,
             transaction_traces,
             action_receipt_digests: block_action_receipt_digests,
+            finality_leaf: leaf,
+            pre_validation_tree,
             validation_mroot,
             finality_data,
             ship_deltas,
@@ -2980,6 +2987,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             finality_digest: applied.strong_digest,
             action_mroot,
         };
+        let pre_validation_tree = self.valid_state.validation_tree.clone();
         let next_valid = self
             .valid_state
             .advance(prev_lib, applied.new_lib, &leaf)
@@ -3144,6 +3152,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 onblock_trace,
                 transaction_traces,
                 action_receipt_digests: block_action_receipt_digests,
+                finality_leaf: leaf,
+                pre_validation_tree,
                 validation_mroot,
                 finality_data,
                 ship_deltas,

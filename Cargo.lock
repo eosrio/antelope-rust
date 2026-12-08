@@ -133,6 +133,7 @@ dependencies = [
  "antelope-primitives",
  "bls12_381",
  "ed25519-dalek",
+ "getrandom 0.4.3",
  "hex",
  "k256",
  "ml-dsa",
@@ -175,6 +176,19 @@ dependencies = [
  "ripemd",
  "sha2 0.10.9",
  "thiserror",
+]
+
+[[package]]
+name = "antelope-light-wasm"
+version = "0.1.0-beta.4"
+dependencies = [
+ "antelope-crypto",
+ "antelope-finality",
+ "antelope-primitives",
+ "hex",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]

@@ -1,0 +1,27 @@
+[package]
+name = "antelope-light-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "In-browser WebAssembly Savanna BFT & Post-Quantum finality light client and action_mroot Merkle proof verifier for Antelope."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+antelope-primitives.workspace = true
+antelope-crypto.workspace = true
+antelope-finality.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+
+[dev-dependencies]
+antelope-crypto.workspace = true
+
+[lints]
+workspace = true

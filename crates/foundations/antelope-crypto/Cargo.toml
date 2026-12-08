@@ -17,7 +17,6 @@ ml-dsa = { version = "0.1.2", features = ["zeroize"] }
 ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
 p256 = { version = "0.14", features = ["ecdsa"] }
 ripemd = "0.2"
-secp256k1 = { version = "0.30", features = ["recovery", "global-context"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -25,6 +24,12 @@ sha3 = "0.10"
 thiserror.workspace = true
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom", "zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+secp256k1 = { version = "0.30", features = ["recovery", "global-context"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 hex.workspace = true
