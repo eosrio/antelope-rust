@@ -3,6 +3,23 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-beta.3] - 2026-12-08
+
+Patch beta release of **`antelope-rust`** hardening P2P fork recovery and live block-producer sync gating based on Alcor Testnet high-load testing.
+
+### Fixes & Improvements
+
+- **P2P Minority-Fork Recovery Re-Sync from `LIB + 1` (#1, thanks `@avral`):**
+  - Introduces typed `UnlinkableBlockError` so outbound P2P sessions distinguish off-branch blocks from consensus validation errors.
+  - Tracks per-session side-branch progress (`synced_to`), cancels in-flight Spring `net_plugin` sync ranges (`SyncRequest { start: 0, end: 0 }`) before re-requesting from `LIB + 1`, and grows the peer's canonical branch until Savanna fork choice switches head.
+  - Compares exact `applied_block_id` against canonical `outcome.block_id` (preventing premature recovery exit on same-height `AddedNonHead` collisions), exits stale recovery automatically when another peer advances LIB past `synced_to`, clears stale `pending` entries on reset, and logs recovery transitions via `tracing::warn!`.
+- **Stale-Head Producer Sync Gate (Spring `producer_plugin` parity):**
+  - Gates automatic wall-clock block production so producers never build blocks on a stale head while catching up from old snapshots or lagging under load.
+  - Suppresses local block building when replaying startup `fork_db`, trailing any connected P2P peer by `> 2` blocks (`TelemetryHub::max_connected_peer_head`), awaiting initial live sync (`> 15 s` head age), or stalled beyond `30 s` head age (still tolerating `1–4` consecutive offline preceding BPs once live).
+  - Adds opt-in `[producer].enable_stale_production` / `--enable-stale-production` (default `false`) for isolated or single-node devnets.
+- **Linux `[ha_mesh]` Durability & CI Fix:**
+  - Honors `allow_non_durable` consistently on Unix parent-directory `fsync` in `HaFenceStore::write_atomic`, clearing the Linux-only Clippy `dead_code` lint.
+
 ## [0.1.0-beta.2] - 2026-12-08
 
 Second public beta release of **`antelope-rust`**, adding native Active/Standby High Availability + Horcrux-style `t-of-n` Threshold BLS12-381 Distributed Validator Technology (Track P5), high-load execution Waves 1–6 (`24.7k tx/s` warm replay on real Alcor load blocks), Spring v8 topological snapshot interoperability, and Track P4 Deep API / WormDB streaming.

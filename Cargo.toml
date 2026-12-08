@@ -24,7 +24,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -45,19 +45,19 @@ tracing = "0.1"
 wat = "1.263.0"
 
 # Internal workspace crates (5 layers + harness)
-antelope-primitives = { version = "0.1.0-beta.2", path = "crates/foundations/antelope-primitives" }
-antelope-crypto = { version = "0.1.0-beta.2", path = "crates/foundations/antelope-crypto" }
-antelope-softfloat = { version = "0.1.0-beta.2", path = "crates/foundations/antelope-softfloat" }
-antelope-state = { version = "0.1.0-beta.2", path = "crates/storage/antelope-state" }
-antelope-snapshot = { version = "0.1.0-beta.2", path = "crates/storage/antelope-snapshot" }
-antelope-wasm-frontend = { version = "0.1.0-beta.2", path = "crates/execution/antelope-wasm-frontend" }
-antelope-wasm-engine = { version = "0.1.0-beta.2", path = "crates/execution/antelope-wasm-engine" }
-antelope-wasm-wasmi = { version = "0.1.0-beta.2", path = "crates/execution/antelope-wasm-wasmi" }
-antelope-wasm-wasmtime = { version = "0.1.0-beta.2", path = "crates/execution/antelope-wasm-wasmtime" }
-antelope-host = { version = "0.1.0-beta.2", path = "crates/execution/antelope-host" }
-antelope-finality = { version = "0.1.0-beta.2", path = "crates/core/antelope-finality" }
-antelope-chain = { version = "0.1.0-beta.2", path = "crates/core/antelope-chain" }
-antelope-conformance = { version = "0.1.0-beta.2", path = "crates/harness/antelope-conformance" }
+antelope-primitives = { version = "0.1.0-beta.3", path = "crates/foundations/antelope-primitives" }
+antelope-crypto = { version = "0.1.0-beta.3", path = "crates/foundations/antelope-crypto" }
+antelope-softfloat = { version = "0.1.0-beta.3", path = "crates/foundations/antelope-softfloat" }
+antelope-state = { version = "0.1.0-beta.3", path = "crates/storage/antelope-state" }
+antelope-snapshot = { version = "0.1.0-beta.3", path = "crates/storage/antelope-snapshot" }
+antelope-wasm-frontend = { version = "0.1.0-beta.3", path = "crates/execution/antelope-wasm-frontend" }
+antelope-wasm-engine = { version = "0.1.0-beta.3", path = "crates/execution/antelope-wasm-engine" }
+antelope-wasm-wasmi = { version = "0.1.0-beta.3", path = "crates/execution/antelope-wasm-wasmi" }
+antelope-wasm-wasmtime = { version = "0.1.0-beta.3", path = "crates/execution/antelope-wasm-wasmtime" }
+antelope-host = { version = "0.1.0-beta.3", path = "crates/execution/antelope-host" }
+antelope-finality = { version = "0.1.0-beta.3", path = "crates/core/antelope-finality" }
+antelope-chain = { version = "0.1.0-beta.3", path = "crates/core/antelope-chain" }
+antelope-conformance = { version = "0.1.0-beta.3", path = "crates/harness/antelope-conformance" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
