@@ -148,6 +148,29 @@ pub fn get_chain_permission<B: FinalizedBackend>(
     Ok(Some(row))
 }
 
+/// Decodes raw FC-serialized `StorageSlot::Permission` value bytes into a [`ChainPermissionRow`].
+pub(crate) fn decode_chain_permission_bytes(raw: &[u8]) -> Result<ChainPermissionRow, ChainError> {
+    let mut r = FcReader::new(raw);
+    let mk_err = |e: antelope_primitives::CodecError| ChainError::ValidationFailed {
+        block_num: 0,
+        reason: format!("failed decoding permission_object row: {e}"),
+    };
+    let parent = u64::fc_decode(&mut r).map_err(mk_err)?;
+    let row_owner = u64::fc_decode(&mut r).map_err(mk_err)?;
+    let row_name = u64::fc_decode(&mut r).map_err(mk_err)?;
+    let last_updated = i64::fc_decode(&mut r).map_err(mk_err)?;
+    let last_used = i64::fc_decode(&mut r).map_err(mk_err)?;
+    let auth = Authority::fc_decode(&mut r).map_err(mk_err)?;
+    Ok(ChainPermissionRow {
+        parent,
+        owner: row_owner,
+        name: row_name,
+        last_updated,
+        last_used,
+        auth,
+    })
+}
+
 /// Zero-copy read of `permission_object` from `StorageSlot::Permission` without querying
 /// `StorageSlot::PermissionUsage` (used on hot authorization checks that never read `last_used`).
 pub fn get_chain_permission_without_usage<B: FinalizedBackend>(
@@ -158,61 +181,13 @@ pub fn get_chain_permission_without_usage<B: FinalizedBackend>(
     let key = encode_permission_key(owner, name);
     let mut decode_err: Option<ChainError> = None;
     let res = state.with_slot_bytes(StorageSlot::Permission, &key, |raw| {
-        let mut r = FcReader::new(raw);
-        let mk_err = |e: antelope_primitives::CodecError| ChainError::ValidationFailed {
-            block_num: 0,
-            reason: format!("failed decoding permission_object row: {e}"),
-        };
-        let parent = match u64::fc_decode(&mut r) {
-            Ok(v) => v,
-            Err(e) => {
-                decode_err = Some(mk_err(e));
-                return Ok(None);
+        match decode_chain_permission_bytes(raw) {
+            Ok(row) => Ok(Some(row)),
+            Err(err) => {
+                decode_err = Some(err);
+                Ok(None)
             }
-        };
-        let row_owner = match u64::fc_decode(&mut r) {
-            Ok(v) => v,
-            Err(e) => {
-                decode_err = Some(mk_err(e));
-                return Ok(None);
-            }
-        };
-        let row_name = match u64::fc_decode(&mut r) {
-            Ok(v) => v,
-            Err(e) => {
-                decode_err = Some(mk_err(e));
-                return Ok(None);
-            }
-        };
-        let last_updated = match i64::fc_decode(&mut r) {
-            Ok(v) => v,
-            Err(e) => {
-                decode_err = Some(mk_err(e));
-                return Ok(None);
-            }
-        };
-        let last_used = match i64::fc_decode(&mut r) {
-            Ok(v) => v,
-            Err(e) => {
-                decode_err = Some(mk_err(e));
-                return Ok(None);
-            }
-        };
-        let auth = match Authority::fc_decode(&mut r) {
-            Ok(v) => v,
-            Err(e) => {
-                decode_err = Some(mk_err(e));
-                return Ok(None);
-            }
-        };
-        Ok(Some(ChainPermissionRow {
-            parent,
-            owner: row_owner,
-            name: row_name,
-            last_updated,
-            last_used,
-            auth,
-        }))
+        }
     })?;
     if let Some(err) = decode_err {
         return Err(err);
