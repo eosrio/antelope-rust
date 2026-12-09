@@ -223,6 +223,14 @@ spring_paths = [
 [crates.antelope-node]
 layer = 5
 spring_paths = [
+    "libraries/chain/block_log.cpp",
+    "libraries/chain/include/eosio/chain/block_log.hpp",
+    "libraries/chain/include/eosio/chain/log_catalog.hpp",
+    "libraries/chain/include/eosio/chain/log_data_base.hpp",
+    "libraries/chain/include/eosio/chain/log_index.hpp",
+    "libraries/state_history/include/eosio/state_history/log.hpp",
+    "libraries/state_history/include/eosio/state_history/log_config.hpp",
+    "libraries/state_history/include/eosio/state_history/log_catalog.hpp",
     "plugins/net_plugin/net_plugin.cpp",
     "plugins/net_plugin/include/eosio/net_plugin/protocol.hpp",
     "plugins/net_plugin/include/eosio/net_plugin/auto_bp_peering.hpp",
@@ -231,6 +239,7 @@ spring_paths = [
     "plugins/producer_plugin/producer_plugin.cpp",
     "plugins/producer_plugin/include/eosio/producer_plugin/production_pause_vote_tracker.hpp",
     "plugins/state_history_plugin/state_history_plugin.cpp",
+    "plugins/state_history_plugin/include/eosio/state_history_plugin/session.hpp",
 ]
 
 [crates.antelope-conformance]
