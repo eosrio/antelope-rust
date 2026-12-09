@@ -286,15 +286,9 @@ impl LmsParamSet {
     }
 
     /// Parses a parameter set from RFC 8554 `(lms_typecode, lmots_typecode)`.
-    pub const fn from_typecodes(lms_type: u32, lmots_type: u32) -> Result<Self, CryptoError> {
-        let tree = match LmsTreeParam::from_typecode(lms_type) {
-            Ok(v) => v,
-            Err(e) => return Err(e),
-        };
-        let ots = match LmotsParam::from_typecode(lmots_type) {
-            Ok(v) => v,
-            Err(e) => return Err(e),
-        };
+    pub fn from_typecodes(lms_type: u32, lmots_type: u32) -> Result<Self, CryptoError> {
+        let tree = LmsTreeParam::from_typecode(lms_type)?;
+        let ots = LmotsParam::from_typecode(lmots_type)?;
         Ok(Self { tree, ots })
     }
 

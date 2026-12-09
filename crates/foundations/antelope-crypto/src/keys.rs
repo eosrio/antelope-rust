@@ -53,6 +53,9 @@ pub enum CryptoError {
     /// Backend method is not yet implemented by a stub provider.
     #[error("crypto backend operation '{0}' is not implemented")]
     Unimplemented(&'static str),
+    /// Signing operation was intentionally refused by policy or lease enforcement (e.g. expired HA lease).
+    #[error("signing refused: {0}")]
+    SigningRefused(String),
     /// Stateful LMS / HSS one-time signature tree has no remaining unused leaves.
     #[error("LMS/HSS signature tree exhausted; no remaining leaf indices")]
     LmsExhausted,
@@ -721,5 +724,15 @@ mod tests {
         let mut identity_ed = [0u8; 32];
         identity_ed[0] = 1;
         assert!(validate_ed_public_key(&identity_ed).is_err());
+    }
+
+    #[test]
+    fn signing_refused_error_formats_and_compares() {
+        let err = CryptoError::SigningRefused("HA lease expired".to_owned());
+        assert_eq!(err.to_string(), "signing refused: HA lease expired");
+        assert_eq!(
+            err.clone(),
+            CryptoError::SigningRefused("HA lease expired".to_owned())
+        );
     }
 }
