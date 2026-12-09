@@ -162,6 +162,34 @@ async fn connect_and_handshake(
     (stream, reply)
 }
 
+/// Waits until the server has handled everything sent before (a `time_message` ping is
+/// answered in order) and asserts that it did not answer a re-handshake with its own: like
+/// Spring (`sync_manager::recv_handshake`), a node only replies to a later handshake when it is
+/// behind the peer's LIB, and these peers announce a root of `0`.
+async fn assert_rehandshake_settled_without_reply(stream: &mut TcpStream, xmt: i64) {
+    write_net_msg(
+        stream,
+        &NetMessage::Time(TimeMessage {
+            org: 0,
+            rec: 0,
+            xmt,
+            dst: 0,
+        }),
+    )
+    .await;
+    loop {
+        match read_net_msg(stream, IO_TIMEOUT).await {
+            Some(NetMessage::Time(tm)) if tm.org == xmt => return,
+            Some(NetMessage::Handshake(h)) => {
+                panic!("a re-handshake from a peer we are not behind was answered: {h:?}")
+            }
+            Some(NetMessage::GoAway(ga)) => panic!("unexpected go_away after re-handshake: {ga:?}"),
+            Some(_) => {}
+            None => panic!("connection lost after re-handshake"),
+        }
+    }
+}
+
 async fn assert_eof_closed(stream: &mut TcpStream, timeout: Duration) {
     let mut buf = [0u8; 16];
     let res = tokio::time::timeout(timeout, stream.read(&mut buf)).await;
@@ -253,16 +281,12 @@ async fn duplicate_node_id_receives_go_away_duplicate_preserves_first_and_allows
     assert_eq!(handle.stats().duplicate_rejections, 1);
 
     // 4. First peer stays completely healthy: re-handshake with its OWN `node_a` succeeds
-    //    (not treated as duplicate) and live broadcast blocks still arrive cleanly.
+    //    (not treated as duplicate; not answered, as we are not behind its LIB) and live
+    //    broadcast blocks still arrive cleanly.
     let re_hs = make_handshake(chain_id, node_a, "127.0.0.1:9001 - peerA1", 2);
     write_net_msg(&mut peer1, &re_hs).await;
-    let re_reply = read_net_msg(&mut peer1, IO_TIMEOUT)
-        .await
-        .expect("re-handshake reply");
-    assert!(
-        matches!(re_reply, NetMessage::Handshake(ref h) if h.generation == 2),
-        "re-handshake on active peer must succeed with generation 2, got {re_reply:?}"
-    );
+    assert_rehandshake_settled_without_reply(&mut peer1, 71_000_001).await;
+    assert!(handle.is_node_connected(&node_a));
 
     let (bn10, id10, raw10) = make_block_chain(10, 1).pop().unwrap();
     assert_eq!(handle.broadcast_raw_signed_block(raw10.clone()), 1);
@@ -365,7 +389,10 @@ async fn shared_peer_registry_deduplicates_across_inbound_outbound_and_rehandsha
     let chain_id = Checksum256::from_bytes([0x43; 32]);
     let provider = Arc::new(InMemoryBlockProvider::new(chain_id));
     let registry = Arc::new(PeerRegistry::new());
-    let cfg = P2pServerConfig::for_chain(loopback_ephemeral(), chain_id);
+    let mut cfg = P2pServerConfig::for_chain(loopback_ephemeral(), chain_id);
+    // Our `node_id` is higher than every peer's below, so under Spring's duplicate tie-break
+    // (PRR-048) a second connection to a node we already reach outbound is the duplicate.
+    cfg.node_id = Checksum256::from_bytes([0xFF; 32]);
 
     let (handle, _events) = P2pServer::bind_with_registry(cfg, provider, Arc::clone(&registry))
         .await
@@ -403,14 +430,6 @@ async fn shared_peer_registry_deduplicates_across_inbound_outbound_and_rehandsha
         connect_and_handshake(addr, chain_id, node_out, "127.0.0.1:9202 - ok-in").await;
     assert!(matches!(hs_ok, NetMessage::Handshake(_)));
     wait_for_peer_count(&handle, 1, IO_TIMEOUT).await;
-
-    // Direction B: While inbound peer holds `node_out`, outbound dedup MUST reject it.
-    assert!(
-        handle
-            .peer_registry()
-            .try_register_outbound(node_out)
-            .is_none()
-    );
 
     // Malicious re-handshake hijack: a second peer `node_b` tries to re-handshake claiming
     // `node_out` -> MUST receive `GoAway(Duplicate)` and disconnect without harming `inbound_ok`!
@@ -451,7 +470,32 @@ async fn shared_peer_registry_deduplicates_across_inbound_outbound_and_rehandsha
         .expect("inbound_ok pong");
     assert!(matches!(pong, NetMessage::Time(tm) if tm.org == 77_000_000));
 
-    drop(inbound_ok);
+    // Direction B (PRR-048): an inbound connection holding `node_out` never blocks the
+    // configured outbound session to that node. Inbound `node_id` claims are unauthenticated,
+    // so the outbound session takes over and the inbound one is evicted with `go_away(duplicate)`.
+    let out_guard = handle
+        .peer_registry()
+        .try_register_outbound(node_out)
+        .expect("configured outbound session must win over an inbound claim");
+    let evicted = read_net_msg(&mut inbound_ok, IO_TIMEOUT)
+        .await
+        .expect("evicted inbound connection is told why");
+    assert!(
+        matches!(
+            evicted,
+            NetMessage::GoAway(GoAwayMessage {
+                reason: GoAwayReason::Duplicate,
+                ..
+            })
+        ),
+        "expected GoAway(Duplicate) on eviction, got {evicted:?}"
+    );
+    assert_eof_closed(&mut inbound_ok, IO_TIMEOUT).await;
+    wait_for_peer_count(&handle, 0, IO_TIMEOUT).await;
+    assert!(handle.is_node_connected(&node_out));
+    assert_eq!(handle.stats().duplicate_evictions, 1);
+
+    drop(out_guard);
     handle.wait_stopped().await;
 }
 
@@ -888,10 +932,7 @@ async fn bp_peer_gossip_isolation_suppresses_tx_while_delivering_blocks_and_vote
         let routine_re_hs =
             make_handshake(chain_id, public_node_id, "127.0.0.1:9411 - public-peer", 2);
         write_net_msg(&mut public_peer, &routine_re_hs).await;
-        assert!(matches!(
-            read_net_msg(&mut public_peer, IO_TIMEOUT).await,
-            Some(NetMessage::Handshake(ref h)) if h.generation == 2
-        ));
+        assert_rehandshake_settled_without_reply(&mut public_peer, 71_000_002).await;
         assert_eq!(
             handle.peer_gossip_policy(&public_node_id),
             Some(PeerGossipPolicy::tx_isolated()),
@@ -907,10 +948,7 @@ async fn bp_peer_gossip_isolation_suppresses_tx_while_delivering_blocks_and_vote
             3,
         );
         write_net_msg(&mut public_peer, &blk_re_hs).await;
-        assert!(matches!(
-            read_net_msg(&mut public_peer, IO_TIMEOUT).await,
-            Some(NetMessage::Handshake(ref h)) if h.generation == 3
-        ));
+        assert_rehandshake_settled_without_reply(&mut public_peer, 71_000_003).await;
         assert_eq!(
             handle.peer_gossip_policy(&public_node_id),
             Some(PeerGossipPolicy::tx_isolated()),
@@ -942,10 +980,7 @@ async fn bp_peer_gossip_isolation_suppresses_tx_while_delivering_blocks_and_vote
         let rebind_to_isolated =
             make_handshake(chain_id, bp_node_id, "127.0.0.1:9412 - rebind-peer", 2);
         write_net_msg(&mut rebind_peer, &rebind_to_isolated).await;
-        assert!(matches!(
-            read_net_msg(&mut rebind_peer, IO_TIMEOUT).await,
-            Some(NetMessage::Handshake(ref h)) if h.generation == 2
-        ));
+        assert_rehandshake_settled_without_reply(&mut rebind_peer, 71_000_004).await;
         assert!(!handle.is_node_connected(&transient_node_id));
         assert!(handle.is_node_connected(&bp_node_id));
         assert_eq!(

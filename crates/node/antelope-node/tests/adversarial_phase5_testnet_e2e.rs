@@ -608,6 +608,8 @@ fn base_node_config(
         max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
         sync_batch_size: 100,
         contracts_console: false,
+        p2p_keepalive_interval: antelope_node::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+        vote_threads: usize::from(antelope_node::config::DEFAULT_VOTE_THREADS),
     }
 }
 
@@ -1620,6 +1622,216 @@ async fn competing_fork_resolution_sb05_strong_qc_lockout_and_zero_forged_vote_a
     node_a.shutdown();
     node_b.wait_stopped().await.unwrap();
     node_a.wait_stopped().await.unwrap();
+}
+
+// =============================================================================
+// 2b. PRR-046: Peer Vote -> Vote Pool -> Chain Writer -> Fork-Tree QC (End to End)
+// =============================================================================
+
+/// One `[u32 LE len][varuint32 9][vote_message]` frame, as a Spring peer sends a vote.
+fn vote_frame(vote: &VoteMessage) -> Vec<u8> {
+    let wire = finality_vote_to_wire(vote);
+    let mut w = FcWriter::new();
+    w.write_varuint32(9);
+    wire.block_id.fc_encode(&mut w).unwrap();
+    wire.strong.fc_encode(&mut w).unwrap();
+    wire.finalizer_key.fc_encode(&mut w).unwrap();
+    wire.sig.fc_encode(&mut w).unwrap();
+    let payload = w.into_bytes();
+    let mut frame = u32::try_from(payload.len()).unwrap().to_le_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+/// Reads one Prometheus sample from the node's `/metrics`.
+async fn metric_value(client: &Client, monitor: SocketAddr, name: &str) -> u64 {
+    let body = client
+        .get(format!("http://{monitor}/metrics"))
+        .send()
+        .await
+        .expect("scrape /metrics")
+        .text()
+        .await
+        .expect("metrics body");
+    body.lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(' ')?;
+            (key == name).then(|| value.trim().parse::<u64>().ok())?
+        })
+        .unwrap_or_else(|| panic!("metric {name} missing"))
+}
+
+/// PRR-046: valid Savanna votes sent by a peer over a loopback socket are verified off the
+/// chain writer by the vote pool, handed by the bridge task to `WriterClient::ingest_vote`,
+/// aggregated in the fork tree into a strong QC, and that QC goes into the next block, with no
+/// direct `ingest_vote` call anywhere.
+#[tokio::test]
+async fn prr046_peer_votes_over_p2p_are_verified_aggregated_and_form_a_qc() {
+    let tmp = TempDir::new().unwrap();
+    let spec = make_spec(0x64, 12);
+    let prod_sk = PrivateKey::from_k1_bytes(deterministic_scalar(0x31)).unwrap();
+    let fin1 = deterministic_bls("e2e-vote-fin-1");
+    let fin2 = deterministic_bls("e2e-vote-fin-2");
+    let fin3 = deterministic_bls("e2e-vote-fin-3");
+    let genesis_slot = BlockSlot::new(1000);
+    let genesis = create_savanna_snapshot(
+        tmp.path(),
+        spec.clone(),
+        genesis_slot,
+        vec![ProducerAuthority {
+            producer_name: n("proda"),
+            authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                threshold: 1,
+                keys: vec![KeyWeight {
+                    key: prod_sk.public_key(),
+                    weight: 1,
+                }],
+            }),
+        }],
+        FinalizerPolicy {
+            generation: 1,
+            threshold: 2,
+            finalizers: [&fin1, &fin2, &fin3]
+                .iter()
+                .enumerate()
+                .map(|(i, sk)| FinalizerAuthority {
+                    description: format!("fin{}", i + 1),
+                    weight: 1,
+                    public_key: sk.public_key(),
+                })
+                .collect(),
+        },
+        vec![
+            (EOSIO_ACCOUNT, prod_sk.public_key(), true),
+            (n("proda"), prod_sk.public_key(), false),
+        ],
+    );
+
+    // A producer without finalizer keys: every vote it aggregates came from the peer.
+    let mut cfg = base_node_config(
+        &spec,
+        &genesis.snapshot_path,
+        tmp.path().join("node"),
+        Some(loopback_ephemeral()),
+        vec![],
+        None,
+        None,
+    );
+    cfg.monitor_listen = Some(loopback_ephemeral());
+    let node = NodeRuntime::start_with_producer(
+        cfg,
+        ProducerNodeConfig {
+            producer_names: vec![n("proda")],
+            signature_providers: vec![format_ecdsa_provider(&prod_sk)],
+            allow_non_durable_safety_store: cfg!(not(unix)),
+            enable_production_loop: false,
+            ..ProducerNodeConfig::default()
+        },
+    )
+    .await
+    .expect("start node");
+    let addr = node.p2p_local_addr().unwrap();
+    let monitor = node.monitor_local_addr().expect("monitor listener");
+    let http = Client::new();
+
+    let timeout = Duration::from_secs(5);
+    let mut peer = P2pClient::connect(
+        &addr.to_string(),
+        spec.network.chain_id,
+        timeout,
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await
+    .expect("connect peer");
+    peer.handshake(
+        spec.network.chain_id,
+        genesis.genesis_block_num,
+        genesis.genesis_id,
+        genesis.genesis_block_num,
+        genesis.genesis_id,
+        timeout,
+    )
+    .await
+    .expect("peer handshake");
+    let (mut peer_rx, mut peer_tx) = peer.into_split();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let out_101 = node
+        .produce_block_for_slot(Some(BlockSlot::new(1001)))
+        .await
+        .expect("produce 101")
+        .expect("101 produced");
+    let id_101 = out_101.detailed.outcome.block_id;
+    let digest_101 = out_101.detailed.strong_digest;
+    assert_eq!(out_101.detailed.outcome.block_num, 101);
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        assert!(tokio::time::Instant::now() < deadline, "101 never relayed");
+        if let (NetMessage::SignedBlock(b), _) =
+            peer_rx.recv_message_with_raw(timeout).await.expect("frame")
+        {
+            assert_eq!(b.block_id().unwrap(), id_101);
+            break;
+        }
+    }
+    assert_eq!(
+        metric_value(&http, monitor, "antelope_p2p_vote_threads").await,
+        4,
+        "Spring's default vote-threads"
+    );
+
+    // Two of three finalizers vote strong on 101, over the wire only.
+    for sk in [&fin1, &fin2] {
+        let frame = vote_frame(&VoteMessage {
+            block_id: id_101,
+            strong: true,
+            finalizer_key: sk.public_key(),
+            sig: bls_sign_vote(sk, &digest_101, true).unwrap(),
+        });
+        peer_tx
+            .send_raw_frame(&frame, timeout)
+            .await
+            .expect("send vote");
+    }
+
+    // Verified by the pool, then aggregated by the writer into a strong QC on 101.
+    let reg = node.peer_registry();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let verified = reg.stats().votes_verified;
+        let qc_block = metric_value(&http, monitor, "antelope_savanna_last_qc_block_num").await;
+        if verified >= 2 && qc_block >= 101 {
+            assert_eq!(qc_block, 101);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "peer votes never formed a QC (verified={verified}, last QC block={qc_block}): {:?}",
+            reg.stats()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let stats = reg.stats();
+    assert_eq!(stats.votes_verified, 2, "{stats:?}");
+    assert_eq!(stats.votes_rejected_invalid, 0, "{stats:?}");
+    assert_eq!(
+        metric_value(&http, monitor, "antelope_savanna_votes_accepted_total").await,
+        2
+    );
+
+    // The next block carries the strong QC the peer's votes formed, and it verifies.
+    let out_102 = node
+        .produce_block_for_slot(Some(BlockSlot::new(1002)))
+        .await
+        .expect("produce 102")
+        .expect("102 produced");
+    let qc = extract_qc_from_signed_block(&out_102.signed_block).expect("102 carries a QC");
+    assert_eq!(qc.block_num, 101);
+    assert!(qc.is_strong(), "two strong votes of three form a strong QC");
+
+    drop((peer_rx, peer_tx));
+    node.shutdown();
+    node.wait_stopped().await.unwrap();
 }
 
 // =============================================================================

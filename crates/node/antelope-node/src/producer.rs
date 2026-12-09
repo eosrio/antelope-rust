@@ -32,6 +32,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::p2p::VoteMessage as WireVoteMessage;
+use crate::vote_processor::{VoteTarget, VoteTargetRegistry};
 
 /// Default maximum pending transactions held in [`PendingTrxPool`].
 pub const DEFAULT_MAX_MEMPOOL_TRXS: usize = 4_096;
@@ -676,6 +677,8 @@ pub struct SavannaForkTree {
     limits: ForkTreeLimits,
     early_votes: HashMap<Checksum256, Vec<FinalityVoteMessage>>,
     early_vote_order: VecDeque<Checksum256>,
+    /// Every node is published here for off-writer peer vote verification (PRR-046).
+    vote_targets: Option<Arc<VoteTargetRegistry>>,
 }
 
 impl SavannaForkTree {
@@ -729,7 +732,36 @@ impl SavannaForkTree {
             limits,
             early_votes: HashMap::new(),
             early_vote_order: VecDeque::new(),
+            vote_targets: None,
         })
+    }
+
+    /// Publishes every node, now and from now on, to `registry` so peer votes can be verified
+    /// off the chain writer (PRR-046).
+    pub(crate) fn attach_vote_targets(&mut self, registry: Arc<VoteTargetRegistry>) {
+        self.vote_targets = Some(registry);
+        let ids: Vec<Checksum256> = self.nodes.keys().copied().collect();
+        for id in ids {
+            self.publish_vote_target(&id);
+        }
+    }
+
+    fn publish_vote_target(&self, block_id: &Checksum256) {
+        let (Some(registry), Some(node)) = (self.vote_targets.as_ref(), self.nodes.get(block_id))
+        else {
+            return;
+        };
+        let hs = &node.header_state;
+        let strong_digest = node.aggregating_qc.strong_digest();
+        let _ = registry.publish(*block_id, || {
+            VoteTarget::new(
+                node.block_num,
+                strong_digest,
+                registry.share_policy(hs.active_finalizer_policy()),
+                hs.pending_finalizer_policy()
+                    .map(|(_, p)| registry.share_policy(p)),
+            )
+        });
     }
 
     /// Returns the currently tracked canonical head block ID.
@@ -808,6 +840,9 @@ impl SavannaForkTree {
     /// Removes `id` from the tree, keeping the non-canonical accounting exact.
     fn remove_node(&mut self, id: &Checksum256) -> Option<ForkNode> {
         let removed = self.nodes.remove(id)?;
+        if let Some(registry) = &self.vote_targets {
+            registry.remove(id);
+        }
         if !removed.canonical {
             self.noncanonical_nodes = self.noncanonical_nodes.saturating_sub(1);
             self.noncanonical_raw_bytes = self
@@ -1005,6 +1040,7 @@ impl SavannaForkTree {
         }
 
         self.retarget_canonical(block_id);
+        self.publish_vote_target(&block_id);
         let newly_accepted = self.drain_early_votes(&block_id);
         Ok(newly_accepted)
     }
@@ -1093,14 +1129,16 @@ impl SavannaForkTree {
             raw_signed_block.len(),
         ) {
             self.rejected_total = self.rejected_total.saturating_add(1);
-            bail!(
+            // A local capacity limit, not proof the candidate is invalid (PRR-051).
+            return Err(crate::node_runtime::LocalApplyError(format!(
                 "non-canonical fork tree budget reached ({} of {} blocks, {} of {} bytes); rejecting fork candidate #{} ({block_id})",
                 self.noncanonical_nodes,
                 self.limits.max_noncanonical_nodes,
                 self.noncanonical_raw_bytes,
                 self.limits.max_noncanonical_raw_bytes,
                 applied.block_num
-            );
+            ))
+            .into());
         }
 
         if let Some(qc) = received_qc.as_ref() {
@@ -1135,6 +1173,7 @@ impl SavannaForkTree {
                 canonical: false,
             },
         );
+        self.publish_vote_target(&block_id);
         let drained = self.drain_early_votes(&block_id);
 
         let current_head_hs = self
@@ -1291,6 +1330,9 @@ impl SavannaForkTree {
                 if let Ok(VoteIngestOutcome::Accepted { .. }) =
                     node.aggregating_qc.ingest_vote(&vote)
                 {
+                    if let Some(registry) = &self.vote_targets {
+                        registry.mark_voted(block_id, vote.finalizer_key);
+                    }
                     accepted.push(vote);
                 }
             }
@@ -1307,15 +1349,28 @@ impl SavannaForkTree {
                 VoteIngestOutcome::Accepted {
                     quorum_newly_met,
                     strong_newly_met,
-                } => Ok(ForkVoteOutcome::Accepted {
-                    block_num,
-                    quorum_newly_met,
-                    strong_newly_met,
-                }),
+                } => {
+                    // Copies of this vote (and of the node's own votes) relayed back by peers
+                    // are duplicates for the off-writer verifier too: no second pairing.
+                    if let Some(registry) = &self.vote_targets {
+                        registry.mark_voted(&vote.block_id, vote.finalizer_key);
+                    }
+                    Ok(ForkVoteOutcome::Accepted {
+                        block_num,
+                        quorum_newly_met,
+                        strong_newly_met,
+                    })
+                }
                 VoteIngestOutcome::Duplicate => Ok(ForkVoteOutcome::Duplicate),
                 VoteIngestOutcome::UnknownFinalizer => Ok(ForkVoteOutcome::UnknownFinalizer),
                 VoteIngestOutcome::InvalidSignature => Ok(ForkVoteOutcome::InvalidSignature),
             };
+        }
+
+        // A vote for an unknown block at or below the root (LIB) can never be used (Spring drops
+        // votes `<= lib` before any work, PRR-046): do not let it take an early-vote slot.
+        if antelope_primitives::BlockHeader::num_from_id(&vote.block_id) <= self.root_block_num {
+            return Ok(ForkVoteOutcome::Duplicate);
         }
 
         // Unknown block ID: buffer boundedly until block arrives (deduplicating per finalizer key).
@@ -1510,8 +1565,12 @@ impl SavannaForkTree {
         let before = self.nodes.len();
         let mut noncanonical_nodes = self.noncanonical_nodes;
         let mut noncanonical_raw_bytes = self.noncanonical_raw_bytes;
+        let registry = self.vote_targets.as_deref();
         self.nodes.retain(|id, node| {
             let kept = keep.contains(id);
+            if !kept && let Some(registry) = registry {
+                registry.remove(id);
+            }
             if !kept && !node.canonical {
                 noncanonical_nodes = noncanonical_nodes.saturating_sub(1);
                 noncanonical_raw_bytes = noncanonical_raw_bytes.saturating_sub(node.raw_len());
@@ -2894,5 +2953,116 @@ mod tests {
         assert!(!w_none.in_own_round);
         assert_eq!(w_none.slots_until_own_round, None);
         assert!(is_safe_to_drain_now(false, &w_none, 10, &timing));
+    }
+
+    /// PRR-046: votes verified off the chain writer by the vote pool still form a strong QC in
+    /// the fork tree, an early vote waits for its block, a forged vote never reaches the tree,
+    /// and a vote the tree already aggregated is a free duplicate for the pool.
+    #[test]
+    fn prr046_off_writer_verified_votes_form_a_qc_in_the_fork_tree() {
+        use crate::p2p_server::{InboundPeerControl, PeerRegistry};
+        use crate::vote_processor::{
+            VoteEvent, VotePeer, VoteProcessor, VoteProcessorConfig, VoteSubmit,
+        };
+        use std::time::{Duration, Instant};
+
+        let timing = TimingSpec::ANTELOPE_500MS;
+        let (gen_hs, gen_valid, fin_sks, sk_a, _) = build_genesis_state();
+        let mut tree = SavannaForkTree::new_from_root(gen_hs.clone(), gen_valid.clone()).unwrap();
+        let registry = Arc::new(VoteTargetRegistry::default());
+        tree.attach_vote_targets(Arc::clone(&registry));
+        assert!(registry.get(&gen_hs.block_id()).is_some(), "root published");
+        let stats = Arc::new(PeerRegistry::new());
+        let (vp, mut rx) = VoteProcessor::start(
+            VoteProcessorConfig::default(),
+            Arc::clone(&registry),
+            Arc::new(|| (100, 101)),
+            Arc::clone(&stats),
+            Arc::new(|_: &WireVoteMessage, _: &VotePeer| {}),
+        );
+        let (hs101, valid101, raw101) =
+            sign_empty_child(&gen_hs, BlockSlot(101), &sk_a, None, &gen_valid, &timing);
+        let id = hs101.block_id();
+        let wire_vote = |signer: usize| -> Box<WireVoteMessage> {
+            Box::new(finality_vote_to_wire(&FinalityVoteMessage {
+                block_id: id,
+                strong: true,
+                finalizer_key: fin_sks[signer].public_key(),
+                sig: bls_sign_vote(&fin_sks[signer], &hs101.strong_digest(), true).unwrap(),
+            }))
+        };
+        let peer = |port: u16| {
+            let (control, close_rx) = InboundPeerControl::with_close_receiver();
+            (
+                VotePeer::inbound(std::net::SocketAddr::from(([127, 0, 0, 1], port)), control),
+                close_rx,
+            )
+        };
+        let wait = |what: &str, cond: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (a, a_close) = peer(9101);
+        let (b, b_close) = peer(9102);
+        let (c, c_close) = peer(9103);
+
+        // Early vote: block 101 is not known yet.
+        assert_eq!(vp.submit(&a, wire_vote(0), None), VoteSubmit::Queued);
+        wait("early vote buffered", &|| vp.buffered() == 1);
+        // A forged copy of finalizer 2's vote (finalizer 1's signature).
+        let mut forged = wire_vote(1);
+        forged.finalizer_key = WireBlsPublicKey::from(fin_sks[2].public_key());
+
+        tree.record_applied_block(hs101.clone(), valid101, raw101, None)
+            .unwrap();
+        assert_eq!(vp.submit(&b, wire_vote(1), None), VoteSubmit::Queued);
+        assert_eq!(vp.submit(&c, forged, None), VoteSubmit::Queued);
+
+        let mut verified = Vec::new();
+        let mut rejected = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while verified.len() < 2 || rejected < 1 {
+            assert!(Instant::now() < deadline, "votes not processed");
+            match rx.try_recv() {
+                Ok(VoteEvent::Verified(v)) => verified.push(v),
+                Ok(VoteEvent::Rejected) => rejected += 1,
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        assert!(c_close.borrow().is_some(), "forged vote closes its sender");
+        assert!(a_close.borrow().is_none() && b_close.borrow().is_none());
+
+        let mut quorum = false;
+        for v in verified {
+            match tree.ingest_vote(&wire_vote_to_finality(v.vote())).unwrap() {
+                ForkVoteOutcome::Accepted {
+                    block_num: 101,
+                    quorum_newly_met,
+                    strong_newly_met,
+                } => quorum |= quorum_newly_met && strong_newly_met,
+                other => panic!("verified vote not aggregated: {other:?}"),
+            }
+            // Aggregated: the pool's "already verified" mark stands.
+            v.commit();
+        }
+        assert!(quorum, "two of three strong votes form the QC");
+        let qc = tree.get_qc_data(&id).unwrap().expect("strong QC on 101");
+        assert!(qc.is_strong());
+
+        // The same vote relayed again by another peer costs the pool no pairing.
+        let (d, d_close) = peer(9104);
+        assert_eq!(vp.submit(&d, wire_vote(0), None), VoteSubmit::Queued);
+        wait("duplicate processed", &|| vp.queued() == 0);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            rx.try_recv().is_err(),
+            "a duplicate is not handed to the writer"
+        );
+        assert!(d_close.borrow().is_none());
+        assert_eq!(stats.stats().votes_verified, 2);
+        assert_eq!(stats.stats().votes_rejected_invalid, 1);
     }
 }

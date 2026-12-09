@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 
 use crate::deep_api::{DeepApiStats, DeepApiStatsSnapshot};
 use crate::ha_mesh::{HaMeshHandle, HaMetricsSnapshot};
-use crate::p2p_server::P2pServerHandle;
+use crate::p2p_server::{P2pServerHandle, P2pServerStats, PeerRegistry};
 use crate::wormwire::{WormDbSinkStats, WormDbSinkStatsSnapshot};
 
 /// Lock-minimal shared `(lib_block_num, commitment_digest)` slot updated on finalized commitments.
@@ -390,6 +390,10 @@ pub struct MonitorSnapshot {
     pub state_commitment_digest: Option<String>,
     #[serde(skip_serializing)]
     pub ha_metrics: Option<HaMetricsSnapshot>,
+    /// P2P inbound budget / outbound pending buffer / misbehavior counters (PRR-050, PRR-051),
+    /// exported on Prometheus `/metrics` once the runtime attaches its peer registry.
+    #[serde(skip_serializing)]
+    pub p2p_guard: Option<P2pServerStats>,
     pub peers: Vec<PeerTelemetryView>,
     pub top_actions: Vec<ActionProfileView>,
     pub timeseries: Vec<TimeseriesPoint>,
@@ -522,6 +526,7 @@ struct TelemetryInner {
     wormdb_stats: Option<Arc<WormDbSinkStats>>,
     state_commitment: Option<SharedStateCommitment>,
     ha_handle: Option<HaMeshHandle>,
+    peer_registry: Option<Arc<PeerRegistry>>,
 }
 
 /// Lock-minimal shared node telemetry & profiling hub.
@@ -630,6 +635,7 @@ impl TelemetryHub {
                 wormdb_stats: None,
                 state_commitment: None,
                 ha_handle: None,
+                peer_registry: None,
             }),
         })
     }
@@ -709,6 +715,16 @@ impl TelemetryHub {
         g.deep_api_stats = deep_api_stats;
         g.wormdb_stats = wormdb_stats;
         g.state_commitment = state_commitment;
+    }
+
+    /// Attaches the shared P2P [`PeerRegistry`] so Prometheus `/metrics` exports its inbound
+    /// budget, outbound pending buffer, and misbehavior-disconnect counters (PRR-050, PRR-051).
+    pub fn attach_peer_registry(&self, registry: Arc<PeerRegistry>) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.peer_registry = Some(registry);
     }
 
     /// Attaches the live `[ha_mesh]` handle so Prometheus `/metrics` exports HA lease/quorum series.
@@ -1549,12 +1565,248 @@ impl TelemetryHub {
             state_commitment_lib_block,
             state_commitment_digest,
             ha_metrics: g.ha_handle.as_ref().map(HaMeshHandle::metrics_snapshot),
+            p2p_guard: g.peer_registry.as_ref().map(|r| r.stats()),
             peers,
             top_actions,
             timeseries,
             recent_blocks,
             events,
         }
+    }
+}
+
+/// Renders the P2P resource-guard series (PRR-050 inbound byte budget, PRR-051 outbound
+/// out-of-order buffer and misbehavior disconnects, PRR-047 peer block admission, PRR-046
+/// off-writer vote verification).
+fn render_p2p_guard_metrics(out: &mut String, g: &P2pServerStats) {
+    let series: [(&str, &str, &str, u64); 37] = [
+        (
+            "antelope_p2p_inbound_queued_bytes",
+            "gauge",
+            "Bytes charged against the inbound P2P byte budget for blocks, transactions and votes queued for the node runtime (each event is charged at least inbound_queue_bytes/1024).",
+            g.inbound_queued_bytes,
+        ),
+        (
+            "antelope_p2p_inbound_queued_bytes_peak",
+            "gauge",
+            "Highest inbound P2P queued bytes observed since startup.",
+            g.inbound_queued_bytes_peak,
+        ),
+        (
+            "antelope_p2p_inbound_backpressure_waits_total",
+            "counter",
+            "Times an inbound P2P connection paused reading because its byte budget was used up.",
+            g.inbound_backpressure_waits,
+        ),
+        (
+            "antelope_p2p_outbound_pending_bytes",
+            "gauge",
+            "Bytes of out-of-order blocks buffered by outbound P2P sync sessions.",
+            g.outbound_pending_bytes,
+        ),
+        (
+            "antelope_p2p_outbound_pending_bytes_peak",
+            "gauge",
+            "Highest outbound P2P out-of-order buffer bytes observed since startup.",
+            g.outbound_pending_bytes_peak,
+        ),
+        (
+            "antelope_p2p_outbound_pending_dropped_blocks_total",
+            "counter",
+            "Out-of-order blocks outbound P2P sessions refused to buffer (outside the sync window or over budget).",
+            g.outbound_pending_dropped_blocks,
+        ),
+        (
+            "antelope_p2p_outbound_stale_blocks_ignored_total",
+            "counter",
+            "Blocks outbound P2P sessions received at or below LIB and ignored as stale (not held against the peer).",
+            g.outbound_stale_blocks_ignored,
+        ),
+        (
+            "antelope_p2p_peers_disconnected_misbehavior_total",
+            "counter",
+            "P2P peers disconnected for sending invalid blocks, too many unusable blocks, invalid Savanna votes or too many votes.",
+            g.peers_disconnected_misbehavior,
+        ),
+        (
+            "antelope_p2p_unauthenticated_frames_rejected_total",
+            "counter",
+            "Inbound P2P frames other than handshake, go_away or time rejected before a handshake, without decoding.",
+            g.unauthenticated_frames_rejected,
+        ),
+        (
+            "antelope_p2p_inbound_block_decodes_total",
+            "counter",
+            "Inbound P2P signed_block frames decoded by the listener.",
+            g.inbound_block_decodes,
+        ),
+        (
+            "antelope_p2p_consensus_frames_dropped_total",
+            "counter",
+            "Outbound consensus frames not queued because a peer's send queue was full; each such peer is disconnected to resync.",
+            g.consensus_frames_dropped,
+        ),
+        (
+            "antelope_p2p_consensus_lag_disconnects_total",
+            "counter",
+            "P2P peers disconnected because their block and vote queue was full (they fell behind and must resync).",
+            g.consensus_lag_disconnects,
+        ),
+        (
+            "antelope_p2p_duplicate_evictions_total",
+            "counter",
+            "Inbound P2P connections evicted because the configured outbound session to the same node_id connected.",
+            g.duplicate_evictions,
+        ),
+        (
+            "antelope_p2p_idle_timeouts_total",
+            "counter",
+            "Handshaked P2P connections closed after sending nothing for the heartbeat timeout.",
+            g.idle_timeouts,
+        ),
+        (
+            "antelope_p2p_inbound_sync_requests_total",
+            "counter",
+            "sync_request messages sent to inbound P2P peers that are ahead of this node.",
+            g.inbound_sync_requests,
+        ),
+        (
+            "antelope_p2p_inbound_sync_stalls_total",
+            "counter",
+            "Inbound P2P sync sources given up on after delivering no block for the sync response timeout.",
+            g.inbound_sync_stalls,
+        ),
+        (
+            "antelope_p2p_outbound_sync_stalls_total",
+            "counter",
+            "Outbound P2P sessions closed after the peer delivered no block of the requested sync range for the sync response timeout.",
+            g.outbound_sync_stalls,
+        ),
+        (
+            "antelope_p2p_invalid_handshakes_rejected_total",
+            "counter",
+            "P2P handshakes rejected as invalid (fork_db_root above fork_db_head) with go_away(fatal_other).",
+            g.invalid_handshakes_rejected,
+        ),
+        (
+            "antelope_p2p_peer_blocks_duplicate_skipped_total",
+            "counter",
+            "Peer blocks skipped without signature pre-recovery because the block was already accepted or another copy was being processed.",
+            g.peer_blocks_duplicate_skipped,
+        ),
+        (
+            "antelope_p2p_peer_blocks_unlinkable_dropped_total",
+            "counter",
+            "Inbound peer blocks dropped without signature pre-recovery because their previous block is unknown.",
+            g.peer_blocks_unlinkable_dropped,
+        ),
+        (
+            "antelope_p2p_peer_blocks_header_rejected_total",
+            "counter",
+            "Peer blocks rejected by the scheduled-producer and producer-signature pre-check before any transaction signature recovery.",
+            g.peer_blocks_header_rejected,
+        ),
+        (
+            "antelope_p2p_votes_verified_total",
+            "counter",
+            "Peer Savanna votes verified as valid off the chain writer and relayed.",
+            g.votes_verified,
+        ),
+        (
+            "antelope_p2p_votes_dropped_below_lib_total",
+            "counter",
+            "Peer Savanna votes dropped without verification because their block is at or below LIB.",
+            g.votes_dropped_below_lib,
+        ),
+        (
+            "antelope_p2p_votes_dropped_far_ahead_total",
+            "counter",
+            "Peer Savanna votes dropped without verification because their block is too far above the head.",
+            g.votes_dropped_far_ahead,
+        ),
+        (
+            "antelope_p2p_votes_rejected_invalid_total",
+            "counter",
+            "Peer Savanna votes with an invalid signature or an unknown finalizer key; each closes its connection.",
+            g.votes_rejected_invalid,
+        ),
+        (
+            "antelope_p2p_votes_max_exceeded_total",
+            "counter",
+            "P2P connections closed for exceeding the per-connection vote quota (2500 queued or buffered votes).",
+            g.votes_max_exceeded,
+        ),
+        (
+            "antelope_p2p_votes_early_dropped_total",
+            "counter",
+            "Early Savanna votes (block not yet known) dropped: expired, below LIB, evicted, or from a closed connection.",
+            g.votes_early_dropped,
+        ),
+        (
+            "antelope_p2p_vote_verify_queue",
+            "gauge",
+            "Peer Savanna votes waiting for a vote verification thread.",
+            g.vote_verify_queue,
+        ),
+        (
+            "antelope_p2p_votes_early_buffered",
+            "gauge",
+            "Peer Savanna votes waiting for their block to arrive.",
+            g.votes_early_buffered,
+        ),
+        (
+            "antelope_p2p_vote_threads",
+            "gauge",
+            "Savanna vote verification threads (Spring vote-threads; 0 = peer votes are neither accepted nor relayed).",
+            g.vote_threads,
+        ),
+        (
+            "antelope_p2p_votes_relay_suppressed_syncing_total",
+            "counter",
+            "Savanna votes not relayed because this node was catching up to a peer's LIB (Spring lib_catchup).",
+            g.votes_relay_suppressed_syncing,
+        ),
+        (
+            "antelope_p2p_votes_dropped_disabled_total",
+            "counter",
+            "Peer Savanna votes dropped on arrival because vote processing is disabled (vote-threads = 0).",
+            g.votes_dropped_disabled,
+        ),
+        (
+            "antelope_p2p_prerecover_block_mroot_mismatch_skips_total",
+            "counter",
+            "Peer blocks whose receipts did not hash to the header transaction_mroot; no signature was pre-recovered for them.",
+            g.prerecover_block_mroot_mismatch_skips,
+        ),
+        (
+            "antelope_p2p_peer_blocks_execution_rejected_total",
+            "counter",
+            "Peer blocks that passed the header checks but failed execution (counted against the sender, PRR-051).",
+            g.peer_blocks_execution_rejected,
+        ),
+        (
+            "antelope_p2p_outbound_block_decodes_total",
+            "counter",
+            "signed_block frames decoded by outbound sessions under the node-wide decode slots (PRR-050).",
+            g.outbound_block_decodes,
+        ),
+        (
+            "antelope_p2p_noncanonical_block_frames_total",
+            "counter",
+            "Received signed_block frames with non-canonical encodings; stored and relayed re-encoded.",
+            g.noncanonical_block_frames,
+        ),
+        (
+            "antelope_p2p_inbound_tx_dropped_total",
+            "counter",
+            "Inbound packed_transaction frames dropped because the connection's or the node-wide transaction budget was used up.",
+            g.inbound_tx_dropped,
+        ),
+    ];
+    for (name, kind, help, value) in series {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        let _ = writeln!(out, "{name} {value}");
     }
 }
 
@@ -1776,6 +2028,10 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         "antelope_p2p_connected_peers{{direction=\"inbound\"}} {}",
         s.inbound_connected_peers
     );
+
+    if let Some(guard) = s.p2p_guard {
+        render_p2p_guard_metrics(&mut out, &guard);
+    }
 
     let _ = writeln!(
         out,
@@ -3104,6 +3360,95 @@ mod tests {
         assert!(not_found.starts_with("HTTP/1.1 404 Not Found"));
 
         handle.wait_stopped().await;
+    }
+
+    #[test]
+    fn prr050_prr051_prometheus_exports_p2p_guard_counters() {
+        let hub = TelemetryHub::new(test_init());
+        let without = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(!without.contains("antelope_p2p_inbound_queued_bytes"));
+
+        let registry = Arc::new(PeerRegistry::new());
+        hub.attach_peer_registry(Arc::clone(&registry));
+        registry.add_outbound_pending_bytes(4_096);
+        registry.sub_outbound_pending_bytes(1_024);
+        registry.record_outbound_pending_drop();
+        registry.record_misbehavior_disconnect();
+        registry.record_stale_block_ignored();
+        registry.record_stale_block_ignored();
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(prom.contains("# TYPE antelope_p2p_inbound_queued_bytes gauge"));
+        assert!(prom.contains("antelope_p2p_inbound_backpressure_waits_total 0"));
+        assert!(prom.contains("antelope_p2p_outbound_pending_bytes 3072"));
+        assert!(prom.contains("antelope_p2p_outbound_pending_bytes_peak 4096"));
+        assert!(prom.contains("antelope_p2p_outbound_pending_dropped_blocks_total 1"));
+        assert!(prom.contains("# TYPE antelope_p2p_peers_disconnected_misbehavior_total counter"));
+        assert!(prom.contains("antelope_p2p_peers_disconnected_misbehavior_total 1"));
+        assert!(prom.contains("antelope_p2p_outbound_stale_blocks_ignored_total 2"));
+        assert!(prom.contains("antelope_p2p_unauthenticated_frames_rejected_total 0"));
+        assert!(prom.contains("antelope_p2p_inbound_block_decodes_total 0"));
+
+        // PRR-047 peer block admission counters.
+        registry.record_peer_block_duplicate_skipped();
+        registry.record_peer_block_duplicate_skipped();
+        registry.record_peer_block_unlinkable_dropped();
+        registry.record_peer_block_header_rejected();
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(prom.contains("# TYPE antelope_p2p_peer_blocks_duplicate_skipped_total counter"));
+        assert!(prom.contains("antelope_p2p_peer_blocks_duplicate_skipped_total 2"));
+        assert!(prom.contains("antelope_p2p_peer_blocks_unlinkable_dropped_total 1"));
+        assert!(prom.contains("antelope_p2p_peer_blocks_header_rejected_total 1"));
+
+        // PRR-046 off-writer vote verification counters.
+        registry.record_vote_verified();
+        registry.record_vote_below_lib();
+        registry.record_vote_below_lib();
+        registry.record_vote_far_ahead();
+        registry.record_vote_rejected();
+        registry.record_vote_max_exceeded();
+        registry.record_votes_early_dropped(7);
+        registry.set_vote_gauges(3, 5);
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(prom.contains("# TYPE antelope_p2p_votes_verified_total counter"));
+        assert!(prom.contains("antelope_p2p_votes_verified_total 1"));
+        assert!(prom.contains("antelope_p2p_votes_dropped_below_lib_total 2"));
+        assert!(prom.contains("antelope_p2p_votes_dropped_far_ahead_total 1"));
+        assert!(prom.contains("antelope_p2p_votes_rejected_invalid_total 1"));
+        assert!(prom.contains("antelope_p2p_votes_max_exceeded_total 1"));
+        assert!(prom.contains("antelope_p2p_votes_early_dropped_total 7"));
+        assert!(prom.contains("# TYPE antelope_p2p_vote_verify_queue gauge"));
+        assert!(prom.contains("antelope_p2p_vote_verify_queue 3"));
+        assert!(prom.contains("antelope_p2p_votes_early_buffered 5"));
+
+        // PRR-046 vote pool size and relay/disabled drops; PRR-047 receipts-mismatch skips.
+        registry.set_vote_threads(4);
+        registry.record_vote_relay_suppressed_syncing();
+        registry.record_vote_dropped_disabled();
+        registry.record_vote_dropped_disabled();
+        registry.record_prerecover_mroot_mismatch_skip();
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(prom.contains("# TYPE antelope_p2p_vote_threads gauge"));
+        assert!(prom.contains("antelope_p2p_vote_threads 4"));
+        assert!(prom.contains("antelope_p2p_votes_relay_suppressed_syncing_total 1"));
+        assert!(prom.contains("antelope_p2p_votes_dropped_disabled_total 2"));
+        assert!(
+            prom.contains(
+                "# TYPE antelope_p2p_prerecover_block_mroot_mismatch_skips_total counter"
+            )
+        );
+        assert!(prom.contains("antelope_p2p_prerecover_block_mroot_mismatch_skips_total 1"));
+
+        // PRR-050 / PRR-051 decode, encoding, execution and transaction-budget counters.
+        registry.record_peer_block_execution_rejected();
+        registry.record_outbound_block_decode();
+        registry.record_outbound_block_decode();
+        registry.record_noncanonical_block_frame();
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(prom.contains("# TYPE antelope_p2p_peer_blocks_execution_rejected_total counter"));
+        assert!(prom.contains("antelope_p2p_peer_blocks_execution_rejected_total 1"));
+        assert!(prom.contains("antelope_p2p_outbound_block_decodes_total 2"));
+        assert!(prom.contains("antelope_p2p_noncanonical_block_frames_total 1"));
+        assert!(prom.contains("antelope_p2p_inbound_tx_dropped_total 0"));
     }
 
     #[test]

@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use antelope_chain::{ExecutionTier, SavannaChainController};
 use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig};
-use antelope_node::p2p::{DEFAULT_MAX_FRAME_BYTES, NetMessage, P2pClient};
+use antelope_node::p2p::{DEFAULT_MAX_FRAME_BYTES, NetMessage, P2pClient, P2pError};
 use antelope_node::replay::ReplayBackendKind;
 use antelope_node::shadow::{
     ShadowConfig, ShadowTableCheck, cross_check_block_against_rpc,
@@ -691,6 +691,8 @@ async fn node_runtime_e2e_mdbx_winch_p2p_ship_v1_and_zero_diff_snapshot_export()
         max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
         sync_batch_size: 100,
         contracts_console: false,
+        p2p_keepalive_interval: antelope_node::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+        vote_threads: usize::from(antelope_node::config::DEFAULT_VOTE_THREADS),
     };
 
     let runtime = NodeRuntime::start(cfg)
@@ -747,7 +749,7 @@ async fn node_runtime_e2e_mdbx_winch_p2p_ship_v1_and_zero_diff_snapshot_export()
         p2p.request_sync_blocks(num_129, num_130, timeout)
             .await
             .unwrap();
-        match p2p.recv_message(timeout).await.unwrap() {
+        match recv_past_sync_notices(&mut p2p, timeout).await.unwrap() {
             NetMessage::SignedBlock(b) => assert_eq!(b.block_id().unwrap(), id_129),
             other => panic!("expected P2P SignedBlock #458494129, got {other:?}"),
         }
@@ -1090,4 +1092,18 @@ async fn node_runtime_e2e_mdbx_winch_p2p_ship_v1_and_zero_diff_snapshot_export()
 
     runtime.shutdown();
     runtime.wait_stopped().await.unwrap();
+}
+
+/// Next message from `client`, past the `notice_message` / `request_message` a node sends right
+/// after its handshake to a peer behind it (Spring `sync_manager::recv_handshake`).
+async fn recv_past_sync_notices(
+    client: &mut P2pClient,
+    timeout: Duration,
+) -> Result<NetMessage, P2pError> {
+    loop {
+        match client.recv_message(timeout).await? {
+            NetMessage::Notice(_) | NetMessage::Request(_) => {}
+            msg => return Ok(msg),
+        }
+    }
 }

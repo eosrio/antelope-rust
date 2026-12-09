@@ -510,7 +510,7 @@ async fn p2p_server_loopback_handshake_sync_real_golden_blocks_and_broadcast_rel
         )
         .await
         .unwrap();
-    match client.recv_message(timeout).await.unwrap() {
+    match recv_past_sync_notices(&mut client, timeout).await.unwrap() {
         NetMessage::Time(reply) => {
             assert_eq!(
                 reply.org, ping_ns,
@@ -874,7 +874,7 @@ async fn p2p_server_adversarial_wrong_chain_sb06_oversized_malformed_and_recover
         .request_sync_blocks(num_129, num_129, timeout)
         .await
         .unwrap();
-    match healthy.recv_message(timeout).await.unwrap() {
+    match recv_past_sync_notices(&mut healthy, timeout).await.unwrap() {
         NetMessage::SignedBlock(blk) => assert_eq!(blk.block_id().unwrap(), id_129),
         other => panic!("expected Golden Real Block #458494129 post-attack, got {other:?}"),
     }
@@ -1021,7 +1021,7 @@ async fn block_log_unified_formats_golden_blocks_and_hybrid_p2p_sync() {
         .request_sync_blocks(num_129, num_130, timeout)
         .await
         .unwrap();
-    match client.recv_message(timeout).await.unwrap() {
+    match recv_past_sync_notices(&mut client, timeout).await.unwrap() {
         NetMessage::SignedBlock(blk) => {
             assert_eq!(blk.block_num(), num_129);
             assert_eq!(blk.block_id().unwrap(), id_129);
@@ -1039,4 +1039,18 @@ async fn block_log_unified_formats_golden_blocks_and_hybrid_p2p_sync() {
     drop(client);
     handle.shutdown();
     handle.wait_stopped().await;
+}
+
+/// Next message from `client`, past the `notice_message` / `request_message` a node sends right
+/// after its handshake to a peer behind it (Spring `sync_manager::recv_handshake`).
+async fn recv_past_sync_notices(
+    client: &mut P2pClient,
+    timeout: Duration,
+) -> Result<NetMessage, P2pError> {
+    loop {
+        match client.recv_message(timeout).await? {
+            NetMessage::Notice(_) | NetMessage::Request(_) => {}
+            msg => return Ok(msg),
+        }
+    }
 }

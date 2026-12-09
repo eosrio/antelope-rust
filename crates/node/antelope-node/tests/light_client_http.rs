@@ -649,6 +649,8 @@ fn base_runtime_config(
         max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
         sync_batch_size: 16,
         contracts_console: false,
+        p2p_keepalive_interval: antelope_node::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+        vote_threads: usize::from(antelope_node::config::DEFAULT_VOTE_THREADS),
     }
 }
 

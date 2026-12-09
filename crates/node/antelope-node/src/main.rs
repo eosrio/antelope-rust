@@ -1084,6 +1084,17 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "N")]
     pub sync_batch_size: Option<u32>,
 
+    /// Interval of the P2P `time_message` keepalive pings, in milliseconds (Spring
+    /// `p2p-keepalive-interval-ms`; default: 10000). A peer that sends nothing for twice this
+    /// long is disconnected.
+    #[arg(long = "p2p-keepalive-interval-ms", value_name = "MS")]
+    pub p2p_keepalive_interval_ms: Option<u64>,
+
+    /// Threads verifying peer Savanna votes (Spring `vote-threads`; default: 4). `0` disables
+    /// vote processing: peer votes are dropped on arrival and never relayed.
+    #[arg(long = "vote-threads", value_name = "N")]
+    pub vote_threads: Option<u16>,
+
     /// Enable WASM contract console output capture (`prints*`; default: false).
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub contracts_console: Option<bool>,
@@ -1198,6 +1209,8 @@ impl RunNodeArgs {
             timeout_secs: self.timeout_secs,
             max_frame_bytes: self.max_frame_bytes,
             sync_batch_size: self.sync_batch_size,
+            p2p_keepalive_interval_ms: self.p2p_keepalive_interval_ms,
+            vote_threads: self.vote_threads,
             contracts_console: self.contracts_console,
             producer_names: self.producer_names,
             signature_providers: self.signature_providers,
@@ -1800,6 +1813,8 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         max_frame_bytes: opts.max_frame_bytes,
         sync_batch_size: opts.sync_batch_size,
         contracts_console: opts.contracts_console,
+        p2p_keepalive_interval: Duration::from_millis(opts.p2p_keepalive_interval_ms),
+        vote_threads: usize::from(opts.vote_threads),
     };
 
     let mut producer_names = Vec::with_capacity(opts.producer_names.len());
@@ -3242,11 +3257,17 @@ mod tests {
             "snaps",
             "--snapshot-interval-blocks",
             "500",
+            "--p2p-keepalive-interval-ms",
+            "30000",
+            "--vote-threads",
+            "2",
         ])
         .expect("valid run flags");
         match run_cli.command {
             Some(Commands::Run(args)) => {
                 let (_, resolved) = (*args).resolve().expect("run flags should resolve");
+                assert_eq!(resolved.p2p_keepalive_interval_ms, 30_000);
+                assert_eq!(resolved.vote_threads, 2);
                 assert_eq!(resolved.backend, ConfigBackend::Mdbx);
                 assert_eq!(resolved.engine, ConfigEngine::Winch);
                 assert_eq!(resolved.p2p_listen, Some("127.0.0.1:9876".parse().unwrap()));

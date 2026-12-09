@@ -52,6 +52,13 @@ pub const DEFAULT_DATA_DIR: &str = "node-data";
 /// Default per-socket I/O timeout in seconds.
 pub const DEFAULT_IO_TIMEOUT_SECS: u64 = 15;
 
+/// Default P2P keepalive ping interval in milliseconds (Spring `p2p-keepalive-interval-ms`).
+pub const DEFAULT_P2P_KEEPALIVE_INTERVAL_MS: u64 = 10_000;
+
+/// Default number of Savanna vote verification threads (Spring `vote-threads`,
+/// `config::default_vote_thread_pool_size`).
+pub const DEFAULT_VOTE_THREADS: u16 = 4;
+
 /// Default block production CPU effort percentage (`1..=100`).
 pub const DEFAULT_CPU_EFFORT_PERCENT: u32 = 80;
 
@@ -184,6 +191,9 @@ pub struct NodeConfigSection {
     /// layer's `4x` live-overlay guard: if unfinalized state in RAM outgrows four times this
     /// value, block commits fail and validation halts until finality resumes.
     pub reversible_max_resident_bytes: Option<u64>,
+    /// Threads verifying peer Savanna votes (Spring `vote-threads`, default 4). `0` disables
+    /// vote processing: peer votes are dropped on arrival and never relayed, as in Spring.
+    pub vote_threads: Option<u16>,
 }
 
 /// `[p2p]` section of an `antelope-node` TOML configuration file.
@@ -198,6 +208,10 @@ pub struct P2pConfigSection {
     pub max_frame_bytes: Option<usize>,
     /// Maximum consecutive blocks requested per P2P `sync_request_message` batch.
     pub sync_batch_size: Option<u32>,
+    /// Interval in milliseconds of the `time_message` keepalive pings sent to every P2P peer
+    /// (Spring `p2p-keepalive-interval-ms`, default 10000). A peer that sends nothing for twice
+    /// this long is disconnected, as Spring's heartbeat timeout does.
+    pub keepalive_interval_ms: Option<u64>,
     /// Enable opt-in hybrid PQ TLS 1.3 (`X25519MLKEM768`) transport for P2P mesh links (default: `false`).
     pub pq_tls: bool,
     /// Optional PEM certificate chain path for P2P TLS listener/peer identity.
@@ -899,6 +913,8 @@ pub struct RunCliOverrides {
     pub p2p_tls_key: Option<PathBuf>,
     pub p2p_suppress_tx_gossip: Option<bool>,
     pub p2p_tx_isolated_peers: Vec<String>,
+    pub p2p_keepalive_interval_ms: Option<u64>,
+    pub vote_threads: Option<u16>,
     pub http_listen: Option<SocketAddr>,
     pub ship_listen: Option<SocketAddr>,
     pub ship_dir: Option<PathBuf>,
@@ -968,6 +984,8 @@ impl fmt::Debug for RunCliOverrides {
             .field("p2p_tls_key", &self.p2p_tls_key)
             .field("p2p_suppress_tx_gossip", &self.p2p_suppress_tx_gossip)
             .field("p2p_tx_isolated_peers", &self.p2p_tx_isolated_peers)
+            .field("p2p_keepalive_interval_ms", &self.p2p_keepalive_interval_ms)
+            .field("vote_threads", &self.vote_threads)
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
             .field("ship_dir", &self.ship_dir)
@@ -1031,6 +1049,10 @@ pub struct ResolvedRunOptions {
     pub p2p_tls_key: Option<PathBuf>,
     pub p2p_suppress_tx_gossip: bool,
     pub p2p_tx_isolated_peers: Vec<String>,
+    /// Spring `p2p-keepalive-interval-ms` (always > 0).
+    pub p2p_keepalive_interval_ms: u64,
+    /// Spring `vote-threads` (`0` = peer votes are neither accepted nor relayed).
+    pub vote_threads: u16,
     pub http_listen: Option<SocketAddr>,
     pub ship_listen: Option<SocketAddr>,
     pub ship_dir: Option<PathBuf>,
@@ -1136,6 +1158,8 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("p2p_tls_key", &self.p2p_tls_key)
             .field("p2p_suppress_tx_gossip", &self.p2p_suppress_tx_gossip)
             .field("p2p_tx_isolated_peers", &self.p2p_tx_isolated_peers)
+            .field("p2p_keepalive_interval_ms", &self.p2p_keepalive_interval_ms)
+            .field("vote_threads", &self.vote_threads)
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
             .field("ship_dir", &self.ship_dir)
@@ -1269,6 +1293,19 @@ pub fn resolve_run_options(
     for entry in &p2p_tx_isolated_peers {
         parse_p2p_tx_isolated_peer(entry)?;
     }
+    let p2p_keepalive_interval_ms = cli
+        .p2p_keepalive_interval_ms
+        .or(cfg.p2p.keepalive_interval_ms)
+        .unwrap_or(DEFAULT_P2P_KEEPALIVE_INTERVAL_MS);
+    let vote_threads = cli
+        .vote_threads
+        .or(cfg.node.vote_threads)
+        .unwrap_or(DEFAULT_VOTE_THREADS);
+    // Spring: "p2p-keepalive_interval-ms must be greater than 0".
+    anyhow::ensure!(
+        p2p_keepalive_interval_ms > 0,
+        "p2p keepalive_interval_ms must be greater than 0"
+    );
 
     let blocks_format = cli
         .blocks_format
@@ -1463,6 +1500,8 @@ pub fn resolve_run_options(
         p2p_tls_key,
         p2p_suppress_tx_gossip,
         p2p_tx_isolated_peers,
+        p2p_keepalive_interval_ms,
+        vote_threads,
         http_listen: cli.http_listen.or(cfg.http.listen),
         ship_listen: cli.ship_listen.or(cfg.ship.listen),
         ship_dir,
@@ -2143,6 +2182,79 @@ finality_data_history = false
         );
         assert!(!resolved.enable_producer_api);
         assert!(resolved.finality_data_history);
+    }
+
+    /// PRR-048: Spring's `p2p-keepalive-interval-ms` is configurable from the config file and
+    /// the CLI (CLI wins), defaults to Spring's 10000, and must be greater than 0.
+    #[test]
+    fn p2p_keepalive_interval_resolves_from_config_and_cli() {
+        let base = || RunCliOverrides {
+            spec: Some(PathBuf::from("specs/vaulta.toml")),
+            ..RunCliOverrides::default()
+        };
+        let default = resolve_run_options(None, base()).expect("defaults");
+        assert_eq!(
+            default.p2p_keepalive_interval_ms,
+            DEFAULT_P2P_KEEPALIVE_INTERVAL_MS
+        );
+        assert_eq!(DEFAULT_P2P_KEEPALIVE_INTERVAL_MS, 10_000);
+        assert_eq!(
+            Duration::from_millis(DEFAULT_P2P_KEEPALIVE_INTERVAL_MS),
+            crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL
+        );
+
+        let file = NodeConfigFile::from_toml_str("[p2p]\nkeepalive_interval_ms = 30000\n")
+            .expect("valid config");
+        let from_file = resolve_run_options(Some(file.clone()), base()).expect("file value");
+        assert_eq!(from_file.p2p_keepalive_interval_ms, 30_000);
+
+        let from_cli = resolve_run_options(
+            Some(file),
+            RunCliOverrides {
+                p2p_keepalive_interval_ms: Some(5_000),
+                ..base()
+            },
+        )
+        .expect("cli value");
+        assert_eq!(from_cli.p2p_keepalive_interval_ms, 5_000);
+
+        let zero = resolve_run_options(
+            None,
+            RunCliOverrides {
+                p2p_keepalive_interval_ms: Some(0),
+                ..base()
+            },
+        )
+        .expect_err("0 is rejected, as in Spring");
+        assert!(format!("{zero:#}").contains("keepalive"), "{zero:#}");
+    }
+
+    /// PRR-046: Spring's `vote-threads` is configurable from `[node]` and the CLI (CLI wins),
+    /// defaults to Spring's 4, and accepts 0 (vote processing disabled, as in Spring).
+    #[test]
+    fn vote_threads_resolve_from_config_and_cli() {
+        let base = || RunCliOverrides {
+            spec: Some(PathBuf::from("specs/vaulta.toml")),
+            ..RunCliOverrides::default()
+        };
+        let default = resolve_run_options(None, base()).expect("defaults");
+        assert_eq!(default.vote_threads, DEFAULT_VOTE_THREADS);
+        assert_eq!(DEFAULT_VOTE_THREADS, 4);
+
+        let file =
+            NodeConfigFile::from_toml_str("[node]\nvote_threads = 8\n").expect("valid config");
+        let from_file = resolve_run_options(Some(file.clone()), base()).expect("file value");
+        assert_eq!(from_file.vote_threads, 8);
+
+        let from_cli = resolve_run_options(
+            Some(file),
+            RunCliOverrides {
+                vote_threads: Some(0),
+                ..base()
+            },
+        )
+        .expect("0 disables vote processing");
+        assert_eq!(from_cli.vote_threads, 0);
     }
 
     #[test]

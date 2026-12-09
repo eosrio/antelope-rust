@@ -10,7 +10,7 @@
 //!
 //! Zero `unsafe` code throughout.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -47,9 +47,13 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, mpsc as tokio_mpsc, oneshot, watch};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::block_gate::{
+    BlockGate, GateAdmission, HeaderPrecheck, InFlightToken, InFlightWait,
+    precheck_header_against_parent,
+};
 use crate::block_log::{
     BlockLog, BlockLogConfig, BlockLogFormat, ForkDbEntry, ForkDbStore,
     HYBRID_CUTOFF_FILENAME as BLOCKS_HYBRID_CUTOFF_FILENAME,
@@ -77,12 +81,18 @@ use crate::monitor::{
     MonitorServer, MonitorServerHandle, SharedStateCommitment, TelemetryHub, TelemetryInit,
 };
 use crate::p2p::{
-    DEFAULT_SYNC_BATCH_SIZE, GoAwayReason, NetMessage, P2pClient, P2pError, TimeMessage,
-    VoteMessage as WireVoteMessage, generate_ephemeral_node_id,
+    DEFAULT_SYNC_BATCH_SIZE, GoAwayMessage, GoAwayReason, NetMessage, P2pClient, P2pError,
+    TimeMessage, VoteMessage as WireVoteMessage, generate_ephemeral_node_id,
 };
 use crate::p2p_server::{
-    BlockProvider, ChainHeadInfo, InboundP2pEvent, IpCidr, P2pServer, P2pServerConfig,
-    P2pServerHandle, PeerRegistry, encode_raw_variant_frame, encode_vote_payload, frame_payload,
+    BlockProvider, ChainHeadInfo, DEFAULT_PEER_CONSENSUS_QUEUE, DEFAULT_PEER_CONSENSUS_QUEUE_BYTES,
+    DEFAULT_PEER_SYNC_QUEUE, DEFAULT_PEER_SYNC_QUEUE_BYTES, DEFAULT_PEER_TX_QUEUE,
+    DEFAULT_PEER_TX_QUEUE_BYTES, InboundCharge, InboundP2pEvent, InboundPeerControl, IpCidr,
+    P2pServer, P2pServerConfig, P2pServerHandle, PeerCloseCause, PeerGossipPolicy, PeerQueue,
+    PeerRegistry, PeerSyncServer, RehandshakeReply, SYNC_RESPONSE_TIMEOUT, SessionInboundBudget,
+    encode_raw_variant_frame, encode_vote_payload, frame_payload, handshake_is_valid,
+    idle_timeout_for_keepalive, is_transactions_only_address, min_blocks_distance,
+    notice_peer_head, rehandshake_reply,
 };
 use crate::producer::{
     BranchInsertOutcome, DEFAULT_DRAIN_MIN_QUIET_SECONDS, FinalizerVoterPool, ForkVoteOutcome,
@@ -112,6 +122,10 @@ use crate::ship_store_spring::{
 use crate::snapshot_import_marker::{
     SnapshotImportMarker, ensure_no_incomplete_snapshot_load, ensure_no_interrupted_snapshot_import,
 };
+use crate::vote_processor::{
+    VerifiedVote, VoteEvent, VotePeer, VoteProcessor, VoteProcessorConfig, VoteRelay,
+    VoteTargetRegistry,
+};
 use crate::wormwire::{
     WormDbActionRecord, WormDbMutationRecord, WormDbPushConfig, WormDbPushEvent, WormDbPushHandle,
     WormDbPushSender, WormDbPushWorker, WormDbSinkStats, WormDbSinkStatsSnapshot,
@@ -124,8 +138,9 @@ const WRITER_CHANNEL_CAPACITY: usize = 256;
 /// `antelope-ship-writer` serialization/compression/persistence thread.
 const SHIP_WRITER_CHANNEL_CAPACITY: usize = 128;
 
-/// Maximum buffered out-of-order blocks per outbound P2P peer sync session.
-const MAX_OUTBOUND_PENDING_BLOCKS: usize = 1_024;
+/// Maximum buffered out-of-order blocks per outbound P2P peer sync session. The byte budget
+/// ([`outbound_pending_byte_budget`]) and the sync window bound it first (PRR-051).
+const MAX_OUTBOUND_PENDING_BLOCKS: usize = 256;
 
 /// Recent canonical blocks kept in the lock-minimal P2P/HTTP read cache. Only finalized blocks
 /// (`<= LIB`, already in the block log) are evicted: every reversible block above LIB stays
@@ -222,6 +237,15 @@ pub struct NodeRuntimeConfig {
     pub sync_batch_size: u32,
     /// Enable WASM contract console output (`prints*`).
     pub contracts_console: bool,
+    /// Interval of the `time_message` keepalive pings sent to every P2P connection, inbound
+    /// and outbound (Spring `p2p-keepalive-interval-ms`, default
+    /// [`crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL`]). A connection that sends nothing for
+    /// twice this long is closed, as Spring's heartbeat timeout does.
+    pub p2p_keepalive_interval: Duration,
+    /// Threads verifying peer Savanna votes off the chain writer (Spring `vote-threads`, default
+    /// [`crate::config::DEFAULT_VOTE_THREADS`]). `0` disables vote processing: peer votes are
+    /// dropped on arrival and never relayed, as Spring does.
+    pub vote_threads: usize,
 }
 
 /// Describes how [`NodeRuntime`] initialized chain state on startup.
@@ -274,6 +298,9 @@ pub struct FastPathStats {
     pub prerecover_block_empty_skips: u64,
     /// Individual packed block transactions pre-recovered off-thread across dispatched blocks.
     pub prerecover_block_txs_recovered: u64,
+    /// Dispatched blocks whose receipts did not match the header `transaction_mroot`: no
+    /// signature was recovered for them, the chain writer rejects them (PRR-047).
+    pub prerecover_block_mroot_mismatch_skips: u64,
     /// Incoming `push_transaction` calls whose signatures pre-recovered off-thread cleanly.
     pub prerecover_tx_hits: u64,
     /// Incoming `push_transaction` calls whose off-thread pre-recovery missed/failed (fail-closed
@@ -291,12 +318,25 @@ struct FastPathCounters {
     prerecover_block_dispatches: AtomicU64,
     prerecover_block_empty_skips: AtomicU64,
     prerecover_block_txs_recovered: AtomicU64,
+    prerecover_block_mroot_mismatch_skips: AtomicU64,
     prerecover_tx_hits: AtomicU64,
     prerecover_tx_misses: AtomicU64,
     prerecover_mempool_hints_supplied: AtomicU64,
+    /// P2P counters exported to Prometheus; the receipts-mismatch skips are mirrored there.
+    peer_stats: Option<Arc<PeerRegistry>>,
 }
 
 impl FastPathCounters {
+    /// Counts one block whose receipts do not hash to its `transaction_mroot`, here and in the
+    /// exported P2P counters (PRR-047).
+    fn record_mroot_mismatch_skip(&self) {
+        self.prerecover_block_mroot_mismatch_skips
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(stats) = &self.peer_stats {
+            stats.record_prerecover_mroot_mismatch_skip();
+        }
+    }
+
     fn snapshot(&self) -> FastPathStats {
         FastPathStats {
             qc_proof_exact_hits: self.qc_proof_exact_hits.load(Ordering::Relaxed),
@@ -306,6 +346,9 @@ impl FastPathCounters {
             prerecover_block_empty_skips: self.prerecover_block_empty_skips.load(Ordering::Relaxed),
             prerecover_block_txs_recovered: self
                 .prerecover_block_txs_recovered
+                .load(Ordering::Relaxed),
+            prerecover_block_mroot_mismatch_skips: self
+                .prerecover_block_mroot_mismatch_skips
                 .load(Ordering::Relaxed),
             prerecover_tx_hits: self.prerecover_tx_hits.load(Ordering::Relaxed),
             prerecover_tx_misses: self.prerecover_tx_misses.load(Ordering::Relaxed),
@@ -601,6 +644,11 @@ pub(crate) struct RuntimeBlockProvider {
     committed_lib: AtomicU32,
     /// Fault-injection failpoint: number of upcoming block log appends that must fail.
     injected_append_failures: AtomicU32,
+    /// Accepted and in-flight peer block ids, checked before any pre-recovery (PRR-047).
+    block_gate: Arc<BlockGate>,
+    /// Blocks peer votes can be verified against off the chain writer, published by the
+    /// writer's Savanna fork tree (PRR-046).
+    vote_targets: Arc<VoteTargetRegistry>,
 }
 
 impl RuntimeBlockProvider {
@@ -628,7 +676,26 @@ impl RuntimeBlockProvider {
             block_log_durable_tip: AtomicU32::new(durable_tip),
             committed_lib: AtomicU32::new(0),
             injected_append_failures: AtomicU32::new(0),
+            block_gate: Arc::new(BlockGate::default()),
+            vote_targets: Arc::new(VoteTargetRegistry::default()),
         }
+    }
+
+    /// `true` when `block_id` is our head, our LIB, a canonical reversible block, or any block
+    /// of the Savanna fork tree, side branches included (PRR-047). The fork tree publishes
+    /// every node it holds to `vote_targets` and removes it when the node is pruned, so this
+    /// stays exact however long finality stalls; [`BlockGate`]'s bounded set of accepted ids
+    /// is only a cache in front of it.
+    fn knows_block_id(&self, block_id: &Checksum256, info: &ChainHeadInfo) -> bool {
+        *block_id == info.head_block_id
+            || *block_id == info.lib_block_id
+            || self
+                .cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .by_id
+                .contains_key(block_id)
+            || self.vote_targets.contains(block_id)
     }
 
     /// Publishes the finalized state backend's committed LIB (see `committed_lib`).
@@ -710,6 +777,8 @@ impl RuntimeBlockProvider {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record(block_num, block_id, raw_signed_block, new_head);
+        // Taken after the cache lock is released: the gate is never locked while holding it.
+        self.block_gate.record_accepted(block_id);
     }
 
     fn record_light_proof(
@@ -970,42 +1039,74 @@ impl BlockProvider for RuntimeBlockProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         log.get_raw_block_by_id(block_id).ok().flatten()
     }
-}
 
-/// Outbound gossip envelope carrying optional originating outbound peer ID so peers never receive
-/// echoes of frames they just sent.
-#[derive(Clone)]
-struct OutboundGossipMsg {
-    source_outbound_id: Option<u64>,
-    is_tx: bool,
-    frame: Vec<u8>,
+    fn block_id_for_num(&self, block_num: u32) -> Option<Checksum256> {
+        {
+            let guard = self
+                .cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((id, _)) = guard.by_num.get(&block_num) {
+                return Some(*id);
+            }
+        }
+        let log = self
+            .block_log
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        log.get_block_id_by_num(block_num).ok().flatten()
+    }
+
+    fn earliest_available_block_num(&self) -> u32 {
+        RuntimeBlockProvider::earliest_available_block_num(self)
+    }
+
+    /// In-memory only (head, LIB, reversible cache, fork tree, accepted-id cache): never reads
+    /// the block log, since it runs for every `signed_block` frame before it is decoded.
+    fn knows_block_id(&self, id: &Checksum256) -> bool {
+        RuntimeBlockProvider::knows_block_id(self, id, &self.head_info())
+            || self.block_gate.is_known(id)
+    }
 }
 
 /// Unified gossip broadcaster sending verified blocks, transactions, and BLS12-381 votes to
-/// BOTH inbound [`P2pServer`] peers and outbound [`P2pClient`] full-duplex peer sessions,
-/// excluding the originating peer to prevent gossip echo storms.
+/// every handshaked connection, inbound [`P2pServer`] peers and outbound [`P2pClient`] sessions
+/// alike, excluding the originating peer to prevent gossip echo storms.
+///
+/// Every connection has its own bounded priority queues in the shared [`PeerRegistry`]
+/// (PRR-049): blocks and votes go to a consensus queue that transactions can never fill, and a
+/// connection whose consensus queue is full is disconnected so it resyncs, instead of silently
+/// missing blocks or our own votes the way the former shared 512-slot broadcast ring did.
 #[derive(Clone)]
 struct GossipHub {
-    p2p_slot: Arc<RwLock<Option<P2pServerHandle>>>,
-    outbound_tx: broadcast::Sender<OutboundGossipMsg>,
-    next_outbound_id: Arc<AtomicU64>,
+    registry: Arc<PeerRegistry>,
     max_frame_bytes: usize,
+    /// Our chain head, for Spring's "no vote relay while syncing from a peer" rule (PRR-046).
+    /// Set once the chain writer is up; until then every vote is relayed.
+    chain: Arc<std::sync::OnceLock<Arc<RuntimeBlockProvider>>>,
 }
 
 impl GossipHub {
-    fn new(p2p_slot: Arc<RwLock<Option<P2pServerHandle>>>, max_frame_bytes: usize) -> Self {
-        let (outbound_tx, _) = broadcast::channel(512);
+    fn new(registry: Arc<PeerRegistry>, max_frame_bytes: usize) -> Self {
         Self {
-            p2p_slot,
-            outbound_tx,
-            next_outbound_id: Arc::new(AtomicU64::new(1)),
+            registry,
             max_frame_bytes,
+            chain: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
-    fn subscribe_outbound(&self) -> (u64, broadcast::Receiver<OutboundGossipMsg>) {
-        let id = self.next_outbound_id.fetch_add(1, Ordering::Relaxed);
-        (id, self.outbound_tx.subscribe())
+    /// Lets the hub see our head (see `chain`).
+    fn attach_chain(&self, provider: Arc<RuntimeBlockProvider>) {
+        let _ = self.chain.set(provider);
+    }
+
+    /// `true` while we are catching up to a block a current peer already considers
+    /// irreversible (Spring `sync_manager::syncing_from_peer()`, the `lib_catchup` stage).
+    fn syncing_from_peer(&self) -> bool {
+        self.chain.get().is_some_and(|provider| {
+            self.registry
+                .syncing_from_peer(provider.head_info().head_block_num)
+        })
     }
 
     fn broadcast_raw_signed_block(&self, raw_signed_block: Vec<u8>) {
@@ -1019,16 +1120,11 @@ impl GossipHub {
         exclude_outbound: Option<u64>,
     ) {
         if let Some(frame) = encode_raw_variant_frame(7, &raw_signed_block, self.max_frame_bytes) {
-            let _ = self.outbound_tx.send(OutboundGossipMsg {
-                source_outbound_id: exclude_outbound,
-                is_tx: false,
+            self.registry.broadcast_consensus_frame_except(
                 frame,
-            });
-        }
-        if let Ok(guard) = self.p2p_slot.read()
-            && let Some(p2p) = guard.as_ref()
-        {
-            let _ = p2p.broadcast_raw_signed_block_except(raw_signed_block, exclude_inbound);
+                exclude_inbound,
+                exclude_outbound,
+            );
         }
     }
 
@@ -1043,16 +1139,8 @@ impl GossipHub {
         exclude_outbound: Option<u64>,
     ) {
         if let Some(frame) = encode_raw_variant_frame(8, &raw_trx, self.max_frame_bytes) {
-            let _ = self.outbound_tx.send(OutboundGossipMsg {
-                source_outbound_id: exclude_outbound,
-                is_tx: true,
-                frame,
-            });
-        }
-        if let Ok(guard) = self.p2p_slot.read()
-            && let Some(p2p) = guard.as_ref()
-        {
-            let _ = p2p.broadcast_packed_transaction_except(raw_trx, exclude_inbound);
+            self.registry
+                .broadcast_tx_frame_except(frame, exclude_inbound, exclude_outbound);
         }
     }
 
@@ -1060,25 +1148,28 @@ impl GossipHub {
         self.broadcast_vote_except(vote, None, None);
     }
 
+    /// Relays a vote (ours or a verified peer vote) to every connection except the excluded
+    /// ones. Like Spring's `bcast_vote_message`, nothing is relayed while we are syncing from a
+    /// peer (PRR-046): our own head is behind a block the network already finalized, so votes
+    /// for our blocks or relayed by us are of no use to anyone and only cost bandwidth.
     fn broadcast_vote_except(
         &self,
         vote: &WireVoteMessage,
         exclude_inbound: Option<SocketAddr>,
         exclude_outbound: Option<u64>,
     ) {
+        if self.syncing_from_peer() {
+            self.registry.record_vote_relay_suppressed_syncing();
+            return;
+        }
         if let Ok(payload) = encode_vote_payload(vote)
             && let Some(frame) = frame_payload(&payload, self.max_frame_bytes)
         {
-            let _ = self.outbound_tx.send(OutboundGossipMsg {
-                source_outbound_id: exclude_outbound,
-                is_tx: false,
+            self.registry.broadcast_consensus_frame_except(
                 frame,
-            });
-        }
-        if let Ok(guard) = self.p2p_slot.read()
-            && let Some(p2p) = guard.as_ref()
-        {
-            let _ = p2p.broadcast_vote_except(vote, exclude_inbound);
+                exclude_inbound,
+                exclude_outbound,
+            );
         }
     }
 }
@@ -1234,6 +1325,10 @@ enum WriterCommand {
     /// Test-only fault injection: panics the chain writer thread (PRR-078 regression tests).
     #[cfg(test)]
     PanicForTest(String),
+    /// Test-only: parks the chain writer thread until the sender side of `release` is dropped
+    /// or sends, to hold every later command (a busy writer).
+    #[cfg(test)]
+    HoldForTest(std_mpsc::Receiver<()>),
 }
 
 /// Dispatch client wrapping a bounded `std::sync::mpsc::SyncSender` to the dedicated
@@ -1249,9 +1344,274 @@ struct WriterClient {
     latest_header_state: Arc<RwLock<Arc<SavannaBlockHeaderState>>>,
 }
 
+/// One inbound peer block queued for the chain writer (PRR-047, PRR-050).
+struct InboundBlockItem {
+    peer_addr: SocketAddr,
+    block_num: u32,
+    block_id: Checksum256,
+    relay: Vec<u8>,
+    /// Launched (or not needed) at admission, deferred to the block's turn
+    /// ([`PreRecoverPending::Unchecked`]), or waiting for another copy
+    /// ([`PreRecoverPending::AwaitInFlight`]) (PRR-047).
+    pending: PreRecoverPending,
+    /// `Some` for the first copy of the block (it owns the in-flight slot), `None` for a
+    /// duplicate waiting for another copy.
+    in_flight: Option<InFlightToken>,
+    peer: InboundPeerControl,
+    charge: InboundCharge,
+}
+
+/// Runs the PRR-047 admission checks on a block an inbound peer sent and decides what reaches
+/// the apply pipeline. Stale and already-known blocks are dropped (no penalty), unlinkable
+/// ones are dropped and counted against the peer (Spring `block_status_monitor`), and a block
+/// failing the header pre-check closes the connection at once (Spring
+/// `closing_mode::immediately`). None of them is pre-recovered.
+#[allow(clippy::too_many_arguments)]
+fn admit_inbound_block(
+    writer: &WriterClient,
+    registry: &PeerRegistry,
+    peer_addr: SocketAddr,
+    raw_signed_block: Vec<u8>,
+    block: crate::p2p::SignedBlock,
+    charge: InboundCharge,
+    peer: InboundPeerControl,
+    speculative_head: &mut Option<Arc<SavannaBlockHeaderState>>,
+) -> Option<InboundBlockItem> {
+    if peer.is_closing() {
+        // Already being disconnected: its queued blocks are not worth any work.
+        return None;
+    }
+    let crate::p2p::SignedBlock {
+        header,
+        transactions,
+        block_extensions,
+        ..
+    } = block;
+    let block_num = header.header.block_num();
+    let Some(transactions) = transactions else {
+        // `signed_block` frames always decode the body; a header-only block cannot be applied.
+        return None;
+    };
+    let sb = SignedBlock {
+        signed_header: header,
+        transactions,
+        block_extensions,
+    };
+    let block_id = sb
+        .signed_header
+        .header
+        .block_id()
+        .unwrap_or(Checksum256::ZERO);
+    let relay = raw_signed_block.clone();
+    match writer.dispatch_peer_block(raw_signed_block, sb, Some(speculative_head)) {
+        PeerBlockDispatch::Stale => {
+            tracing::debug!(
+                "P2P    inbound peer {peer_addr} sent stale block #{block_num}; ignoring"
+            );
+            None
+        }
+        PeerBlockDispatch::Known(_) => {
+            registry.record_peer_block_duplicate_skipped();
+            // Already validated: it counts as delivered for inbound sync (PRR-048).
+            peer.note_block_validated(block_num);
+            None
+        }
+        PeerBlockDispatch::Duplicate(pending) => {
+            registry.record_peer_block_duplicate_skipped();
+            Some(InboundBlockItem {
+                peer_addr,
+                block_num,
+                block_id,
+                relay,
+                pending,
+                in_flight: None,
+                peer,
+                charge,
+            })
+        }
+        PeerBlockDispatch::Unlinkable(_) => {
+            registry.record_peer_block_unlinkable_dropped();
+            // PRR-048: the peer has blocks we lack; its connection requests the gap from it.
+            peer.note_peer_ahead(block_num);
+            if peer.block_rejected() {
+                tracing::warn!(
+                    "P2P    inbound peer {peer_addr} disconnected (Unlinkable): {} unusable blocks in {} consecutive rejected windows, last #{block_num} {block_id} does not link to any known block",
+                    peer.consecutive_rejected(),
+                    peer.rejected_windows()
+                );
+            } else {
+                tracing::debug!(
+                    "P2P    inbound peer {peer_addr} sent unlinkable block #{block_num}; dropped without pre-recovery"
+                );
+            }
+            None
+        }
+        PeerBlockDispatch::Invalid(reason) => {
+            registry.record_peer_block_header_rejected();
+            if peer.disconnect(GoAwayReason::Validation) {
+                tracing::warn!(
+                    "P2P    inbound peer {peer_addr} disconnected (Validation): block #{block_num} {block_id} failed the header pre-check: {reason}"
+                );
+            }
+            None
+        }
+        PeerBlockDispatch::Admitted(pending, token) => Some(InboundBlockItem {
+            peer_addr,
+            block_num,
+            block_id,
+            relay,
+            pending,
+            in_flight: Some(token),
+            peer,
+            charge,
+        }),
+        PeerBlockDispatch::Deferred(raw, sb, token) => Some(InboundBlockItem {
+            peer_addr,
+            block_num,
+            block_id,
+            relay,
+            pending: PreRecoverPending::Unchecked {
+                raw_signed_block: raw,
+                parsed_block: sb,
+            },
+            in_flight: Some(token),
+            peer,
+            charge,
+        }),
+    }
+}
+
+/// Applies one admitted inbound block and reports the verdict to its connection (PRR-047):
+/// accepted resets the peer's rejection count, an invalid block closes the connection, an
+/// unlinkable one counts against it; local writer failures and stale blocks never do.
+async fn apply_inbound_block_item(
+    item: InboundBlockItem,
+    writer: &WriterClient,
+    gossip: &GossipHub,
+    registry: &PeerRegistry,
+) {
+    let InboundBlockItem {
+        peer_addr,
+        block_num,
+        block_id,
+        relay,
+        pending,
+        mut in_flight,
+        peer,
+        charge,
+    } = item;
+    if peer.is_closing() {
+        return;
+    }
+    // PRR-047: a deferred block gets its header pre-check now, and a duplicate whose in-flight
+    // copy is done goes through every admission check again, never straight to the writer.
+    let pending = match writer
+        .resolve_peer_block_at_turn(pending, &mut in_flight)
+        .await
+    {
+        TurnDispatch::Apply(pending) => pending,
+        TurnDispatch::Known(_) => {
+            // Another copy was accepted while this one waited: it counts as delivered.
+            peer.note_block_validated(block_num);
+            return;
+        }
+        TurnDispatch::Skip => return,
+        TurnDispatch::Invalid(reason) => {
+            registry.record_peer_block_header_rejected();
+            if peer.disconnect(GoAwayReason::Validation) {
+                tracing::warn!(
+                    "P2P    inbound peer {peer_addr} disconnected (Validation): block #{block_num} {block_id} failed the header pre-check: {reason}"
+                );
+            }
+            return;
+        }
+    };
+    let (raw_signed_block, parsed_block, pre_recovered) = pending.finish().await;
+    if in_flight.is_none() && writer.provider.block_gate.is_known(&block_id) {
+        // A duplicate whose first copy was accepted while it waited: nothing to do.
+        return;
+    }
+    if peer.is_closing() {
+        return;
+    }
+    let res = writer
+        .apply_pre_recovered_block(raw_signed_block, parsed_block, pre_recovered)
+        .await;
+    match res {
+        Ok(res) => {
+            peer.block_accepted();
+            // PRR-048: only validated blocks count as sync progress from this connection.
+            peer.note_block_validated(block_num);
+            if res.newly_applied {
+                gossip.broadcast_raw_signed_block_except(relay, Some(peer_addr), None);
+            }
+            for vote in &res.emitted_votes {
+                gossip.broadcast_vote(vote);
+            }
+        }
+        Err(e) => {
+            let lib = writer.provider.head_info().lib_block_num;
+            if block_num <= lib {
+                tracing::debug!(
+                    "P2P    inbound peer {peer_addr} block #{block_num} is at or below LIB #{lib}; ignoring"
+                );
+            } else if is_local_writer_failure(&e) {
+                tracing::warn!(
+                    "P2P    inbound peer {peer_addr} block #{block_num} not applied for a local reason: {e:#}"
+                );
+            } else if e.downcast_ref::<UnlinkableBlockError>().is_some() {
+                registry.record_peer_block_unlinkable_dropped();
+                peer.note_peer_ahead(block_num);
+                if peer.block_rejected() {
+                    tracing::warn!(
+                        "P2P    inbound peer {peer_addr} disconnected (Unlinkable): {} unusable blocks in {} consecutive rejected windows, last #{block_num}",
+                        peer.consecutive_rejected(),
+                        peer.rejected_windows()
+                    );
+                }
+            } else {
+                match block_rejection_class(&e, writer.recheck_rejected_block_header(&relay)) {
+                    // Spring closes the connection at once on an `accept_block` failure.
+                    BlockRejectionClass::Header => {
+                        if peer.disconnect(GoAwayReason::Validation) {
+                            tracing::warn!(
+                                "P2P    inbound peer {peer_addr} disconnected (Validation): block #{block_num} {block_id} failed validation: {e:#}"
+                            );
+                        }
+                    }
+                    // PRR-051: the header checks passed; an execution failure only counts in
+                    // the peer's rejected-block window (Spring `block_status_monitor`).
+                    BlockRejectionClass::Execution => {
+                        registry.record_peer_block_execution_rejected();
+                        if peer.block_rejected() {
+                            tracing::warn!(
+                                "P2P    inbound peer {peer_addr} disconnected: {} unusable blocks in {} consecutive rejected windows, last #{block_num} {block_id} failed execution: {e:#}",
+                                peer.consecutive_rejected(),
+                                peer.rejected_windows()
+                            );
+                        } else {
+                            tracing::warn!(
+                                "P2P    inbound peer {peer_addr} block #{block_num} {block_id} passed the header checks but failed execution: {e:#}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The in-flight slot is released only now, after the writer recorded the block if it
+    // accepted it, so waiting duplicates see the final verdict.
+    drop(in_flight);
+    drop(charge);
+}
+
 /// Maximum in-flight P2P blocks pipelined through off-thread `PreRecoveryPool` ahead of the
 /// single-threaded chain writer so block `N+1..N+8` pre-recover concurrently while block `N` applies.
 const P2P_BLOCK_PIPELINE_DEPTH: usize = 8;
+
+/// How often an outbound session checks, independently of its reads, whether the sync range in
+/// flight stalled for [`SYNC_RESPONSE_TIMEOUT`] (Spring `sync_timeout`).
+const OUTBOUND_SYNC_STALL_CHECK: Duration = Duration::from_millis(500);
 
 /// Handle to an off-thread block pre-recovery job (`PreRecoveryPool`) launched immediately on
 /// P2P block arrival before submitting to the single-threaded chain writer.
@@ -1264,8 +1624,86 @@ enum PreRecoverPending {
     Running {
         raw_signed_block: Vec<u8>,
         counters: Arc<FastPathCounters>,
-        handle: tokio::task::JoinHandle<(SignedBlock, PreRecoveredBlock)>,
+        /// `None`: nothing was recovered (the body does not match its header, PRR-047).
+        handle: tokio::task::JoinHandle<(SignedBlock, Option<PreRecoveredBlock>)>,
     },
+    /// A copy of a block another session is already processing (PRR-047): never pre-recovered
+    /// here. [`WriterClient::resolve_peer_block_at_turn`] waits until the first copy is done
+    /// and then runs the admission checks on this copy again.
+    AwaitInFlight {
+        raw_signed_block: Vec<u8>,
+        parsed_block: Box<SignedBlock>,
+        wait: InFlightWait,
+    },
+    /// The first copy of a block whose parent was not our head when it arrived and whose header
+    /// could not be verified against the in-flight parent then (PRR-047). Nothing was launched;
+    /// [`WriterClient::resolve_peer_block_at_turn`] runs the header pre-check and pre-recovery
+    /// when the block's turn comes.
+    Unchecked {
+        raw_signed_block: Vec<u8>,
+        parsed_block: Box<SignedBlock>,
+    },
+}
+
+/// Longest [`WriterClient::resolve_peer_block_at_turn`] lets a copy of a block wait for another
+/// copy of it to be processed before handing it to the writer as is (PRR-047). The wait only
+/// saves duplicate pre-recovery work; it must never hold a pipeline for long.
+const IN_FLIGHT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What [`WriterClient::resolve_peer_block_at_turn`] decided for a peer block whose turn to be
+/// applied came (PRR-047).
+enum TurnDispatch {
+    /// Send it to the chain writer once its pre-recovery (if any) finishes.
+    Apply(PreRecoverPending),
+    /// Another copy was accepted meanwhile. Sending it to the writer costs no validation (the
+    /// writer answers from its fork tree); callers that need the writer's answer may.
+    Known(PreRecoverPending),
+    /// Nothing to do: at or below LIB by now.
+    Skip,
+    /// The header pre-check rejected it: the sender is misbehaving.
+    Invalid(String),
+}
+
+/// `true` when the block's receipts hash to its header `transaction_mroot` (PRR-047). Blocks
+/// that fail are still sent to the chain writer, which makes the verdict, but without any
+/// signature pre-recovery.
+fn receipts_match_transaction_mroot(sb: &SignedBlock) -> bool {
+    matches!(
+        sb.compute_transaction_mroot(),
+        Ok(root) if root == sb.signed_header.header.transaction_mroot
+    )
+}
+
+/// Outcome of [`WriterClient::apply_buffered_peer_block`].
+enum BufferedBlockApply {
+    /// Sent to the chain writer; its verdict.
+    Applied(Result<WriterBlockApplyResult>),
+    /// The header pre-check rejected it (PRR-047): the sender is misbehaving.
+    HeaderRejected(String),
+    /// At or below LIB by now: nothing was done.
+    Skipped,
+}
+
+/// Outcome of [`WriterClient::dispatch_peer_block`]: the cheap PRR-047 admission checks run
+/// on a peer block before any signature or QC pre-recovery.
+enum PeerBlockDispatch {
+    /// At or below LIB: stale, ignored without penalty.
+    Stale,
+    /// Already accepted by the chain writer; the pending item carries no pre-recovery.
+    Known(PreRecoverPending),
+    /// Another copy is in flight; the pending item waits for it and is never pre-recovered.
+    Duplicate(PreRecoverPending),
+    /// The parent is unknown; the pending item carries no pre-recovery.
+    Unlinkable(PreRecoverPending),
+    /// The block extends our head but fails the scheduled-producer / producer-signature check.
+    Invalid(String),
+    /// First copy of a linkable block: pre-recovery launched; keep the token until applied.
+    Admitted(PreRecoverPending, InFlightToken),
+    /// First copy of a block whose parent is linkable but not our head yet (it is in flight or
+    /// on a side branch) and whose header did not verify against the speculative parent:
+    /// nothing launched. [`WriterClient::resolve_peer_block_at_turn`] runs the header pre-check
+    /// and pre-recovery once the block's turn comes.
+    Deferred(Vec<u8>, Box<SignedBlock>, InFlightToken),
 }
 
 impl PreRecoverPending {
@@ -1285,7 +1723,8 @@ impl PreRecoverPending {
                 counters,
                 handle,
             } => match handle.await {
-                Ok((sb, p)) => {
+                Ok((sb, None)) => (raw_signed_block, Some(sb), None),
+                Ok((sb, Some(p))) => {
                     counters
                         .prerecover_block_txs_recovered
                         .fetch_add(p.recovered_count() as u64, Ordering::Relaxed);
@@ -1296,6 +1735,17 @@ impl PreRecoverPending {
                 }
                 Err(_) => (raw_signed_block, None, None),
             },
+            // Never pre-recovered and never waited for here: the writer validates it fully.
+            // Callers resolve both with `WriterClient::resolve_peer_block_at_turn` first.
+            Self::AwaitInFlight {
+                raw_signed_block,
+                parsed_block,
+                ..
+            }
+            | Self::Unchecked {
+                raw_signed_block,
+                parsed_block,
+            } => (raw_signed_block, Some(*parsed_block), None),
         }
     }
 }
@@ -1312,11 +1762,11 @@ impl WriterClient {
                 if sent {
                     Ok(())
                 } else {
-                    bail!("chain writer thread has stopped")
+                    Err(WriterUnavailableError("chain writer thread has stopped".to_owned()).into())
                 }
             }
             Err(std_mpsc::TrySendError::Disconnected(_)) => {
-                bail!("chain writer thread has stopped")
+                Err(WriterUnavailableError("chain writer thread has stopped".to_owned()).into())
             }
         }
     }
@@ -1335,6 +1785,401 @@ impl WriterClient {
         parsed: Option<SignedBlock>,
     ) -> PreRecoverPending {
         self.spawn_pre_recover_block_with_cursor(raw_signed_block, parsed, None)
+    }
+
+    /// Runs the PRR-047 admission checks on a block received from a peer, in order of cost,
+    /// before any signature or QC pre-recovery:
+    ///
+    /// 1. at or below LIB: stale;
+    /// 2. already accepted, or a copy is in flight: no pre-recovery at all;
+    /// 3. parent unknown (not head, LIB, canonical reversible, fork tree, or in flight):
+    ///    unlinkable, no pre-recovery;
+    /// 4. extends our head: the scheduled producer and producer signature are checked against
+    ///    the head header state (one ECDSA recovery), as Spring checks the header before any
+    ///    transaction signature;
+    /// 5. extends a block still in flight (pipelined sync): the same check runs against the
+    ///    speculative header state of that parent (`speculative_head`).
+    ///
+    /// Only a block whose header passed step 4 or 5 is pre-recovered here. A block whose parent
+    /// is not our head and whose header does not verify against the speculative parent (or has
+    /// none) is returned as [`PeerBlockDispatch::Deferred`]: the header pre-check runs against
+    /// the real head when its turn comes. No peer, inbound or outbound, can get forged heavy
+    /// blocks pre-recovered by chaining them onto a real block that is still in flight. The
+    /// speculative state is only trusted for a positive verdict, never to reject a block.
+    fn dispatch_peer_block(
+        &self,
+        raw_signed_block: Vec<u8>,
+        sb: SignedBlock,
+        speculative_head: Option<&mut Option<Arc<SavannaBlockHeaderState>>>,
+    ) -> PeerBlockDispatch {
+        let header = &sb.signed_header.header;
+        let block_id = match header.block_id() {
+            Ok(id) => id,
+            Err(e) => return PeerBlockDispatch::Invalid(format!("cannot compute block id: {e}")),
+        };
+        let prev_id = header.previous;
+        let block_num = header.block_num();
+        let info = self.provider.head_info();
+        let gate = &self.provider.block_gate;
+        let id_known = self.provider.knows_block_id(&block_id, &info);
+        let prev_known = self.provider.knows_block_id(&prev_id, &info);
+        match gate.admit(
+            block_id,
+            prev_id,
+            block_num,
+            info.lib_block_num,
+            id_known,
+            prev_known,
+        ) {
+            GateAdmission::Stale => PeerBlockDispatch::Stale,
+            GateAdmission::Known => {
+                self.advance_speculative_head(&sb, speculative_head);
+                PeerBlockDispatch::Known(PreRecoverPending::Ready {
+                    raw_signed_block,
+                    parsed_block: Some(Box::new(sb)),
+                    pre_recovered: None,
+                })
+            }
+            GateAdmission::Duplicate(wait) => {
+                self.advance_speculative_head(&sb, speculative_head);
+                PeerBlockDispatch::Duplicate(PreRecoverPending::AwaitInFlight {
+                    raw_signed_block,
+                    parsed_block: Box::new(sb),
+                    wait,
+                })
+            }
+            GateAdmission::Unlinkable => PeerBlockDispatch::Unlinkable(PreRecoverPending::Ready {
+                raw_signed_block,
+                parsed_block: Some(Box::new(sb)),
+                pre_recovered: None,
+            }),
+            GateAdmission::Admit(token) => {
+                // Only the authoritative head header state is used here, never the speculative
+                // cursor: a false rejection would drop an honest block.
+                let head_hs =
+                    self.latest_header_state.read().ok().and_then(|guard| {
+                        (guard.block_id() == prev_id).then(|| Arc::clone(&*guard))
+                    });
+                match head_hs {
+                    Some(parent) => {
+                        if let Err(reason) = precheck_header_against_parent(
+                            &parent,
+                            &sb.signed_header,
+                            &block_id,
+                            &self.spec.timing,
+                        ) {
+                            return PeerBlockDispatch::Invalid(reason);
+                        }
+                    }
+                    None => {
+                        let speculative_parent = speculative_head
+                            .as_deref()
+                            .and_then(Option::as_ref)
+                            .filter(|hs| hs.block_id() == prev_id)
+                            .cloned();
+                        let verified = speculative_parent.is_some_and(|parent| {
+                            matches!(
+                                precheck_header_against_parent(
+                                    &parent,
+                                    &sb.signed_header,
+                                    &block_id,
+                                    &self.spec.timing,
+                                ),
+                                Ok(HeaderPrecheck::Verified)
+                            )
+                        });
+                        if !verified {
+                            return PeerBlockDispatch::Deferred(
+                                raw_signed_block,
+                                Box::new(sb),
+                                token,
+                            );
+                        }
+                    }
+                }
+                let pending = self.spawn_pre_recover_block_with_cursor(
+                    raw_signed_block,
+                    Some(sb),
+                    speculative_head,
+                );
+                PeerBlockDispatch::Admitted(pending, token)
+            }
+        }
+    }
+
+    /// Resolves a peer block whose turn to be applied has come (PRR-047):
+    ///
+    /// - [`PreRecoverPending::Unchecked`] (deferred at admission): the header pre-check runs
+    ///   against our head now, then pre-recovery starts;
+    /// - [`PreRecoverPending::AwaitInFlight`] (another copy was in flight): waits until that copy
+    ///   is done, at most [`IN_FLIGHT_WAIT_TIMEOUT`], then runs every admission check on this
+    ///   copy again. If the other copy was accepted this one is [`TurnDispatch::Known`]; if it
+    ///   was rejected (a forged body under a real header, a forged producer signature) this copy
+    ///   is checked and, if it passes, pre-recovered as the new first copy (its in-flight token
+    ///   goes to `in_flight`). A woken copy never reaches the writer unchecked, and the
+    ///   expensive work of a block id is never done by two copies at once while they wait for
+    ///   each other in order;
+    /// - anything else was fully admitted already.
+    ///
+    /// A copy never waits twice, and never longer than [`IN_FLIGHT_WAIT_TIMEOUT`]: when the wait
+    /// times out, or when yet another copy took the slot meanwhile (it may have been admitted
+    /// after this one, even in the same pipeline, which would then wait for itself), this copy
+    /// goes to the chain writer without pre-recovery and the writer validates it fully,
+    /// serially. Two pipelines can therefore never deadlock on each other's in-flight blocks.
+    async fn resolve_peer_block_at_turn(
+        &self,
+        pending: PreRecoverPending,
+        in_flight: &mut Option<InFlightToken>,
+    ) -> TurnDispatch {
+        self.resolve_peer_block_at_turn_within(pending, in_flight, IN_FLIGHT_WAIT_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::resolve_peer_block_at_turn`] with the in-flight wait bounded by `wait_limit`.
+    async fn resolve_peer_block_at_turn_within(
+        &self,
+        pending: PreRecoverPending,
+        in_flight: &mut Option<InFlightToken>,
+        wait_limit: Duration,
+    ) -> TurnDispatch {
+        match pending {
+            PreRecoverPending::Unchecked {
+                raw_signed_block,
+                parsed_block,
+            } => match self.spawn_deferred_pre_recover(raw_signed_block, *parsed_block) {
+                Ok(pending) => TurnDispatch::Apply(pending),
+                Err(reason) => TurnDispatch::Invalid(reason),
+            },
+            PreRecoverPending::AwaitInFlight {
+                raw_signed_block,
+                parsed_block,
+                wait,
+            } => {
+                if tokio::time::timeout(wait_limit, wait.wait()).await.is_err() {
+                    return match self.unrecovered_after_header_check(raw_signed_block, parsed_block)
+                    {
+                        Ok(pending) => TurnDispatch::Apply(pending),
+                        Err(reason) => TurnDispatch::Invalid(reason),
+                    };
+                }
+                match self.dispatch_peer_block(raw_signed_block, *parsed_block, None) {
+                    PeerBlockDispatch::Stale => TurnDispatch::Skip,
+                    // Yet another copy is in flight: never wait again (see above).
+                    PeerBlockDispatch::Duplicate(next) => match self.without_wait(next) {
+                        Ok(pending) => TurnDispatch::Apply(pending),
+                        Err(reason) => TurnDispatch::Invalid(reason),
+                    },
+                    PeerBlockDispatch::Known(pending) => TurnDispatch::Known(pending),
+                    // Its parent left (a pruned side branch): the writer says so, cheaply.
+                    PeerBlockDispatch::Unlinkable(pending) => TurnDispatch::Apply(pending),
+                    PeerBlockDispatch::Invalid(reason) => TurnDispatch::Invalid(reason),
+                    PeerBlockDispatch::Admitted(pending, token) => {
+                        *in_flight = Some(token);
+                        TurnDispatch::Apply(pending)
+                    }
+                    PeerBlockDispatch::Deferred(raw, sb, token) => {
+                        *in_flight = Some(token);
+                        match self.spawn_deferred_pre_recover(raw, *sb) {
+                            Ok(pending) => TurnDispatch::Apply(pending),
+                            Err(reason) => TurnDispatch::Invalid(reason),
+                        }
+                    }
+                }
+            }
+            other => TurnDispatch::Apply(other),
+        }
+    }
+
+    /// Applies an out-of-order block an outbound session buffered, once its parent is applied
+    /// (PRR-047, PRR-051). It goes through the same admission checks as a block received in
+    /// order (duplicate and in-flight dedup, header pre-check against our head) before any
+    /// signature pre-recovery, never straight to pre-recovery.
+    async fn apply_buffered_peer_block(&self, raw_signed_block: Vec<u8>) -> BufferedBlockApply {
+        let Ok(sb) = SignedBlock::from_fc_bytes(&raw_signed_block) else {
+            // Undecodable: the writer reports why, without any pre-recovery.
+            return BufferedBlockApply::Applied(
+                self.apply_pre_recovered_block(raw_signed_block, None, None)
+                    .await,
+            );
+        };
+        let mut in_flight = None;
+        let pending = match self.dispatch_peer_block(raw_signed_block, sb, None) {
+            PeerBlockDispatch::Stale => return BufferedBlockApply::Skipped,
+            PeerBlockDispatch::Invalid(reason) => {
+                return BufferedBlockApply::HeaderRejected(reason);
+            }
+            PeerBlockDispatch::Known(pending) | PeerBlockDispatch::Unlinkable(pending) => pending,
+            // Another pipeline holds this block in flight, and it may be waiting for the block
+            // this session's drain just applied: never wait for it here (a deadlock), the
+            // writer validates this copy serially instead.
+            PeerBlockDispatch::Duplicate(pending) => match self.without_wait(pending) {
+                Ok(pending) => pending,
+                Err(reason) => return BufferedBlockApply::HeaderRejected(reason),
+            },
+            PeerBlockDispatch::Admitted(pending, token) => {
+                in_flight = Some(token);
+                pending
+            }
+            PeerBlockDispatch::Deferred(raw, sb, token) => {
+                in_flight = Some(token);
+                PreRecoverPending::Unchecked {
+                    raw_signed_block: raw,
+                    parsed_block: sb,
+                }
+            }
+        };
+        let res = match self
+            .resolve_peer_block_at_turn(pending, &mut in_flight)
+            .await
+        {
+            TurnDispatch::Apply(pending) | TurnDispatch::Known(pending) => {
+                let (raw, parsed, pre) = pending.finish().await;
+                BufferedBlockApply::Applied(self.apply_pre_recovered_block(raw, parsed, pre).await)
+            }
+            TurnDispatch::Invalid(reason) => BufferedBlockApply::HeaderRejected(reason),
+            TurnDispatch::Skip => BufferedBlockApply::Skipped,
+        };
+        // Released only after the writer replied (see `InFlightToken`).
+        drop(in_flight);
+        res
+    }
+
+    /// A copy of a block another copy of which is in flight, for the chain writer without
+    /// pre-recovery and without waiting for that copy (PRR-047): see
+    /// [`Self::unrecovered_after_header_check`]. Anything but
+    /// [`PreRecoverPending::AwaitInFlight`] is returned as is.
+    fn without_wait(&self, pending: PreRecoverPending) -> Result<PreRecoverPending, String> {
+        match pending {
+            PreRecoverPending::AwaitInFlight {
+                raw_signed_block,
+                parsed_block,
+                ..
+            } => self.unrecovered_after_header_check(raw_signed_block, parsed_block),
+            other => Ok(other),
+        }
+    }
+
+    /// A peer block for the chain writer without pre-recovery (PRR-047), after the header
+    /// pre-check when it extends our head (`Err` = reject it): one ECDSA recovery, so a forged
+    /// copy that skipped the in-flight wait never costs the writer a full validation. The
+    /// writer validates everything else serially.
+    fn unrecovered_after_header_check(
+        &self,
+        raw_signed_block: Vec<u8>,
+        parsed_block: Box<SignedBlock>,
+    ) -> Result<PreRecoverPending, String> {
+        let prev_id = parsed_block.signed_header.header.previous;
+        let head_hs = self
+            .latest_header_state
+            .read()
+            .ok()
+            .and_then(|guard| (guard.block_id() == prev_id).then(|| Arc::clone(&*guard)));
+        if let Some(parent) = head_hs {
+            let block_id = parsed_block
+                .signed_header
+                .header
+                .block_id()
+                .map_err(|e| format!("cannot compute block id: {e}"))?;
+            precheck_header_against_parent(
+                &parent,
+                &parsed_block.signed_header,
+                &block_id,
+                &self.spec.timing,
+            )?;
+        }
+        Ok(PreRecoverPending::Ready {
+            raw_signed_block,
+            parsed_block: Some(parsed_block),
+            pre_recovered: None,
+        })
+    }
+
+    /// Second half of a [`PeerBlockDispatch::Deferred`] block, run when its turn to be applied
+    /// comes (PRR-047): if it now extends our head, the header pre-check runs (`Err` = reject
+    /// it) and pre-recovery starts; otherwise (a side branch) it goes to the writer without
+    /// pre-recovery, which links it or rejects it before recovering anything.
+    fn spawn_deferred_pre_recover(
+        &self,
+        raw_signed_block: Vec<u8>,
+        sb: SignedBlock,
+    ) -> Result<PreRecoverPending, String> {
+        let prev_id = sb.signed_header.header.previous;
+        let head_hs = self
+            .latest_header_state
+            .read()
+            .ok()
+            .and_then(|guard| (guard.block_id() == prev_id).then(|| Arc::clone(&*guard)));
+        let Some(parent) = head_hs else {
+            return Ok(PreRecoverPending::Ready {
+                raw_signed_block,
+                parsed_block: Some(Box::new(sb)),
+                pre_recovered: None,
+            });
+        };
+        let block_id = sb
+            .signed_header
+            .header
+            .block_id()
+            .map_err(|e| format!("cannot compute block id: {e}"))?;
+        precheck_header_against_parent(&parent, &sb.signed_header, &block_id, &self.spec.timing)?;
+        Ok(self.spawn_pre_recover_block_with_cursor(raw_signed_block, Some(sb), None))
+    }
+
+    /// Re-runs, on a peer block the chain writer just rejected, the header checks Spring's
+    /// `controller::accept_block` makes before a block enters its fork database: scheduled
+    /// producer and producer signature ([`precheck_header_against_parent`]) and the receipts
+    /// hashing to `transaction_mroot`. Used to tell a header failure (close the connection)
+    /// from an execution failure (count it) (PRR-051). Only possible when the block's parent is
+    /// still our head, which it is for a rejected linear extension; `None` otherwise. Runs only
+    /// on the rejection path, so it costs one ECDSA recovery per rejected block at most.
+    fn recheck_rejected_block_header(
+        &self,
+        raw_signed_block: &[u8],
+    ) -> Option<Result<HeaderPrecheck, String>> {
+        let sb = SignedBlock::from_fc_bytes(raw_signed_block).ok()?;
+        let block_id = sb.signed_header.header.block_id().ok()?;
+        let prev_id = sb.signed_header.header.previous;
+        let parent = self
+            .latest_header_state
+            .read()
+            .ok()
+            .and_then(|guard| (guard.block_id() == prev_id).then(|| Arc::clone(&*guard)))?;
+        Some(
+            match precheck_header_against_parent(
+                &parent,
+                &sb.signed_header,
+                &block_id,
+                &self.spec.timing,
+            ) {
+                Ok(HeaderPrecheck::Verified) if !receipts_match_transaction_mroot(&sb) => {
+                    Err("receipts do not hash to the header's transaction_mroot".to_owned())
+                }
+                other => other,
+            },
+        )
+    }
+
+    /// Advances the speculative header cursor across a block that is not pre-recovered here
+    /// (a duplicate), so the blocks after it still get off-thread QC pre-verification.
+    fn advance_speculative_head(
+        &self,
+        sb: &SignedBlock,
+        speculative_head: Option<&mut Option<Arc<SavannaBlockHeaderState>>>,
+    ) {
+        if let Some(cursor) = speculative_head {
+            let prev_id = sb.signed_header.header.previous;
+            let parent =
+                match cursor.as_ref() {
+                    Some(hs) if hs.block_id() == prev_id => Some(Arc::clone(hs)),
+                    _ => self.latest_header_state.read().ok().and_then(|guard| {
+                        (guard.block_id() == prev_id).then(|| Arc::clone(&*guard))
+                    }),
+                };
+            *cursor = parent
+                .as_deref()
+                .and_then(|parent| speculative_advance_header_state(parent, sb, &self.spec.timing))
+                .map(Arc::new);
+        }
     }
 
     /// Pipeline-aware variant of [`Self::spawn_pre_recover_block`] that advances a non-authoritative
@@ -1376,14 +2221,23 @@ impl WriterClient {
                     let pool = Arc::clone(&self.pre_recovery);
                     let chain_id = self.chain_id;
                     let spec = Arc::clone(&self.spec);
+                    let counters = Arc::clone(&self.fast_path_counters);
                     let handle = tokio::task::spawn_blocking(move || {
+                        // PRR-047: a forged body under a real, correctly signed header passes
+                        // every header check; hashing the receipts is far cheaper than
+                        // recovering their signatures, and the chain writer rejects a mismatch
+                        // anyway, so such a block costs no recovery at all.
+                        if !receipts_match_transaction_mroot(&sb) {
+                            counters.record_mroot_mismatch_skip();
+                            return (sb, None);
+                        }
                         let pre = pool.pre_recover_signed_block_with_header(
                             chain_id,
                             &spec,
                             &sb,
                             parent_header_state.as_deref(),
                         );
-                        (sb, pre)
+                        (sb, Some(pre))
                     });
                     PreRecoverPending::Running {
                         raw_signed_block,
@@ -1406,7 +2260,7 @@ impl WriterClient {
                                 &sb,
                                 parent_header_state.as_deref(),
                             );
-                            (sb, pre)
+                            (sb, Some(pre))
                         });
                         PreRecoverPending::Running {
                             raw_signed_block,
@@ -1446,8 +2300,9 @@ impl WriterClient {
             reply,
         })
         .await?;
-        rx.await
-            .map_err(|_| anyhow!("chain writer dropped ApplyRawBlock reply"))?
+        rx.await.map_err(|_| {
+            WriterUnavailableError("chain writer dropped ApplyRawBlock reply".to_owned())
+        })?
     }
 
     async fn apply_raw_block_with_parsed(
@@ -1455,10 +2310,26 @@ impl WriterClient {
         raw_signed_block: Vec<u8>,
         parsed: Option<SignedBlock>,
     ) -> Result<WriterBlockApplyResult> {
-        let (raw_signed_block, parsed_block, pre_recovered) = self
-            .spawn_pre_recover_block(raw_signed_block, parsed)
-            .finish()
-            .await;
+        let parsed = parsed.or_else(|| SignedBlock::from_fc_bytes(&raw_signed_block).ok());
+        // A block the writer already accepted needs no pre-recovery (PRR-047).
+        let known = parsed.as_ref().is_some_and(|sb| {
+            sb.signed_header.header.block_id().is_ok_and(|id| {
+                self.provider.block_gate.is_known(&id)
+                    || self
+                        .provider
+                        .knows_block_id(&id, &self.provider.head_info())
+            })
+        });
+        let pending = if known {
+            PreRecoverPending::Ready {
+                raw_signed_block,
+                parsed_block: parsed.map(Box::new),
+                pre_recovered: None,
+            }
+        } else {
+            self.spawn_pre_recover_block(raw_signed_block, parsed)
+        };
+        let (raw_signed_block, parsed_block, pre_recovered) = pending.finish().await;
         self.apply_pre_recovered_block(raw_signed_block, parsed_block, pre_recovered)
             .await
     }
@@ -3258,6 +4129,13 @@ impl NodeRuntime {
             |addr| addr.to_string(),
         );
         let local_p2p_node_id = generate_ephemeral_node_id(config.chain_id, &local_p2p_seed);
+        peer_registry.set_local_node_id(local_p2p_node_id);
+        // Spring `p2p-keepalive-interval-ms` must be greater than 0.
+        anyhow::ensure!(
+            !config.p2p_keepalive_interval.is_zero(),
+            "p2p keepalive interval must be greater than 0"
+        );
+        let p2p_keepalive_interval = config.p2p_keepalive_interval;
 
         fs::create_dir_all(&config.data_dir)
             .with_context(|| format!("failed creating data_dir {}", config.data_dir.display()))?;
@@ -3398,8 +4276,11 @@ impl NodeRuntime {
         let (drain_exit_tx, drain_exit_rx) = watch::channel(false);
         let (ha_handoff_ready_tx, mut ha_handoff_ready_rx) = watch::channel::<Option<String>>(None);
         let p2p_slot: Arc<RwLock<Option<P2pServerHandle>>> = Arc::new(RwLock::new(None));
-        let gossip = GossipHub::new(Arc::clone(&p2p_slot), config.max_frame_bytes);
-        let fast_path_counters = Arc::new(FastPathCounters::default());
+        let gossip = GossipHub::new(Arc::clone(&peer_registry), config.max_frame_bytes);
+        let fast_path_counters = Arc::new(FastPathCounters {
+            peer_stats: Some(Arc::clone(&peer_registry)),
+            ..FastPathCounters::default()
+        });
 
         // Start optional Track P5 `[ha_mesh]` service BEFORE spawning the chain writer so
         // `FinalizerVoterPool<HaSafetyStore>` shares the exact same `FileSafetyStore` and
@@ -3543,6 +4424,7 @@ impl NodeRuntime {
             }
         };
 
+        gossip.attach_chain(Arc::clone(&startup.provider));
         let pre_recovery = Arc::new(PreRecoveryPool::with_default_workers());
         let writer_client = WriterClient {
             tx: cmd_tx,
@@ -3556,6 +4438,66 @@ impl NodeRuntime {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut background_tasks: Vec<JoinHandle<()>> = Vec::new();
+
+        // PRR-046: peer Savanna votes are verified on their own bounded thread pool (Spring
+        // `vote_processor_t`), never on the chain writer. Verified votes are relayed at once
+        // and handed to the writer for aggregation by this bridge task.
+        let vote_processor = {
+            let chain_provider = Arc::clone(&startup.provider);
+            let relay_gossip = gossip.clone();
+            let relay: VoteRelay = Arc::new(move |vote, from| {
+                relay_gossip.broadcast_vote_except(
+                    vote,
+                    from.exclude_inbound(),
+                    from.exclude_outbound(),
+                );
+            });
+            let (processor, mut vote_rx) = VoteProcessor::start(
+                VoteProcessorConfig {
+                    threads: config.vote_threads,
+                    ..VoteProcessorConfig::default()
+                },
+                Arc::clone(&startup.provider.vote_targets),
+                Arc::new(move || {
+                    let info = chain_provider.head_info();
+                    (info.lib_block_num, info.head_block_num)
+                }),
+                Arc::clone(&peer_registry),
+                relay,
+            );
+            let vote_writer = writer_client.clone();
+            let vote_telemetry = Arc::clone(&telemetry);
+            let mut vote_shutdown = shutdown_rx.clone();
+            background_tasks.push(tokio::spawn(async move {
+                loop {
+                    let event = tokio::select! {
+                        changed = vote_shutdown.changed() => {
+                            if changed.is_err() || *vote_shutdown.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        ev = vote_rx.recv() => match ev {
+                            Some(ev) => ev,
+                            None => break,
+                        }
+                    };
+                    match event {
+                        VoteEvent::Verified(verified) => {
+                            hand_verified_vote_to_writer(&vote_writer, &vote_telemetry, verified)
+                                .await;
+                        }
+                        VoteEvent::Rejected => {
+                            record_vote_telemetry(
+                                &vote_telemetry,
+                                &ForkVoteOutcome::InvalidSignature,
+                            );
+                        }
+                    }
+                }
+            }));
+            processor
+        };
 
         // Graceful drain grace-timer task: sleeps briefly after the writer signals
         // safe quiet-window exit so HTTP replies and final round P2P broadcasts flush first.
@@ -3706,9 +4648,13 @@ impl NodeRuntime {
             p2p_cfg.max_frame_bytes = config.max_frame_bytes;
             p2p_cfg.io_timeout = config.io_timeout;
             p2p_cfg.max_sync_batch_blocks = config.sync_batch_size.max(1);
+            p2p_cfg.keepalive_interval = p2p_keepalive_interval;
+            p2p_cfg.idle_timeout = idle_timeout_for_keepalive(p2p_keepalive_interval);
             p2p_cfg.suppress_tx_gossip = config.p2p_suppress_tx_gossip;
             p2p_cfg.tx_isolated_peers = p2p_isolated_ips;
             p2p_cfg.tx_isolated_cidrs = p2p_isolated_cidrs;
+            // PRR-048: inbound peers that are ahead of us are sync sources too.
+            p2p_cfg.sync_from_inbound_peers = true;
             let provider_dyn: Arc<dyn BlockProvider> =
                 Arc::clone(&startup.provider) as Arc<dyn BlockProvider>;
             let (handle, mut inbound_rx) =
@@ -3724,17 +4670,20 @@ impl NodeRuntime {
             }
             let pump_writer = writer_client.clone();
             let pump_gossip = gossip.clone();
-            let pump_telemetry = Arc::clone(&telemetry);
+            let pump_registry = Arc::clone(&peer_registry);
+            let pump_votes = vote_processor.clone();
             let mut pump_shutdown = shutdown_rx.clone();
             let pump_task = tokio::spawn(async move {
                 // Dedicated bounded pipeline consumer overlapping off-thread `PreRecoveryPool`
                 // of inbound blocks `N+1..N+8` with the single chain writer applying block `N`.
+                // Each block keeps its PRR-050 inbound byte budget charge until it is applied, so
+                // blocks parked in this pipeline stay accounted for. Only blocks that passed the
+                // PRR-047 admission checks are pre-recovered; duplicates wait for the first copy.
                 let (in_blk_tx, mut in_blk_rx) =
-                    tokio_mpsc::channel::<(SocketAddr, Vec<u8>, PreRecoverPending)>(
-                        P2P_BLOCK_PIPELINE_DEPTH,
-                    );
+                    tokio_mpsc::channel::<InboundBlockItem>(P2P_BLOCK_PIPELINE_DEPTH);
                 let apply_writer = pump_writer.clone();
                 let apply_gossip = pump_gossip.clone();
+                let apply_registry = Arc::clone(&pump_registry);
                 let mut apply_shutdown = pump_shutdown.clone();
                 let inbound_apply_task = tokio::spawn(async move {
                     loop {
@@ -3750,36 +4699,76 @@ impl NodeRuntime {
                                 None => break,
                             }
                         };
-                        let (peer_addr, relay, pre_pending) = item;
-                        let (raw_signed_block, parsed_block, pre_recovered) =
-                            pre_pending.finish().await;
-                        if let Ok(res) = apply_writer
-                            .apply_pre_recovered_block(
-                                raw_signed_block,
-                                parsed_block,
-                                pre_recovered,
-                            )
-                            .await
+                        apply_inbound_block_item(
+                            item,
+                            &apply_writer,
+                            &apply_gossip,
+                            &apply_registry,
+                        )
+                        .await;
+                    }
+                });
+                // Transactions execute on the chain writer: a separate task, so a transaction
+                // never holds up votes or block admission. The channel is unbounded but every
+                // queued transaction still holds its inbound budget charge (PRR-050).
+                let (trx_ev_tx, mut trx_ev_rx) =
+                    tokio_mpsc::unbounded_channel::<(SocketAddr, Vec<u8>, InboundCharge)>();
+                let trx_writer = pump_writer.clone();
+                let trx_gossip = pump_gossip.clone();
+                let inbound_trx_task = tokio::spawn(async move {
+                    while let Some((peer_addr, raw_payload, charge)) = trx_ev_rx.recv().await {
+                        if let Some((packed, canonical)) =
+                            decode_canonical_packed_transaction(&raw_payload)
+                            && let Ok((_, true)) =
+                                trx_writer.push_transaction_async(packed, false).await
                         {
-                            if res.newly_applied {
-                                apply_gossip.broadcast_raw_signed_block_except(
-                                    relay,
-                                    Some(peer_addr),
-                                    None,
-                                );
-                            }
-                            for vote in &res.emitted_votes {
-                                apply_gossip.broadcast_vote(vote);
-                            }
+                            trx_gossip.broadcast_packed_transaction_except(
+                                canonical,
+                                Some(peer_addr),
+                                None,
+                            );
                         }
+                        drop(charge);
                     }
                 });
                 let mut inbound_speculative_head: Option<Arc<SavannaBlockHeaderState>> = None;
+                // Blocks received but not admitted yet because the apply pipeline is full. The
+                // event channel keeps being drained meanwhile, so a vote is handed to the vote
+                // processor at once instead of waiting behind blocks (PRR-050). Bounded by the
+                // inbound byte budget: every queued block still holds its charge.
+                let mut waiting_blocks: VecDeque<InboundP2pEvent> = VecDeque::new();
                 loop {
                     let event = tokio::select! {
+                        biased;
                         changed = pump_shutdown.changed() => {
                             if changed.is_err() || *pump_shutdown.borrow() {
                                 break;
+                            }
+                            continue;
+                        }
+                        permit = in_blk_tx.reserve(), if !waiting_blocks.is_empty() => {
+                            let Ok(permit) = permit else {
+                                break;
+                            };
+                            if let Some(InboundP2pEvent::SignedBlock {
+                                peer_addr,
+                                raw_signed_block,
+                                block,
+                                charge,
+                                peer,
+                            }) = waiting_blocks.pop_front()
+                                && let Some(item) = admit_inbound_block(
+                                    &pump_writer,
+                                    &pump_registry,
+                                    peer_addr,
+                                    raw_signed_block,
+                                    *block,
+                                    charge,
+                                    peer,
+                                    &mut inbound_speculative_head,
+                                )
+                            {
+                                permit.send(item);
                             }
                             continue;
                         }
@@ -3789,62 +4778,37 @@ impl NodeRuntime {
                         }
                     };
                     match event {
-                        InboundP2pEvent::SignedBlock {
-                            peer_addr,
-                            raw_signed_block,
-                            block,
-                        } => {
-                            let relay = raw_signed_block.clone();
-                            let crate::p2p::SignedBlock {
-                                header,
-                                transactions,
-                                block_extensions,
-                                ..
-                            } = *block;
-                            let parsed = transactions.map(|transactions| SignedBlock {
-                                signed_header: header,
-                                transactions,
-                                block_extensions,
-                            });
-                            let pre_pending = pump_writer.spawn_pre_recover_block_with_cursor(
-                                raw_signed_block,
-                                parsed,
-                                Some(&mut inbound_speculative_head),
-                            );
-                            if in_blk_tx
-                                .send((peer_addr, relay, pre_pending))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
+                        block @ InboundP2pEvent::SignedBlock { .. } => {
+                            waiting_blocks.push_back(block);
                         }
                         InboundP2pEvent::PackedTransaction {
                             peer_addr,
                             raw_payload,
+                            charge,
                         } => {
-                            if let Ok(packed) = PackedTransaction::from_fc_bytes(&raw_payload)
-                                && let Ok((_, true)) =
-                                    pump_writer.push_transaction_async(packed, false).await
-                            {
-                                pump_gossip.broadcast_packed_transaction_except(
-                                    raw_payload,
-                                    Some(peer_addr),
-                                    None,
-                                );
-                            }
+                            let _ = trx_ev_tx.send((peer_addr, raw_payload, charge));
                         }
-                        InboundP2pEvent::Vote { peer_addr, vote } => {
-                            // Verify BLS12-381 signature & finalizer policy strictly BEFORE relay.
-                            if let Ok(outcome) = pump_writer.ingest_vote((*vote).clone()).await {
-                                record_vote_telemetry(&pump_telemetry, &outcome);
-                                if matches!(outcome, ForkVoteOutcome::Accepted { .. }) {
-                                    pump_gossip.broadcast_vote_except(&vote, Some(peer_addr), None);
-                                }
-                            }
+                        InboundP2pEvent::Vote {
+                            peer_addr,
+                            vote,
+                            charge,
+                            peer,
+                        } => {
+                            // PRR-046: never awaited here and never verified on the writer. The
+                            // vote pool drops stale votes, enforces the per-connection quota,
+                            // verifies the signature and closes the connection on a bad vote;
+                            // only verified votes are relayed and aggregated. The charge is
+                            // held until the vote is verified or parked for its block.
+                            let _ = pump_votes.submit(
+                                &VotePeer::inbound(peer_addr, peer),
+                                vote,
+                                Some(charge),
+                            );
                         }
                     }
                 }
+                drop(trx_ev_tx);
+                inbound_trx_task.abort();
                 drop(in_blk_tx);
                 inbound_apply_task.abort();
                 let _ = inbound_apply_task.await;
@@ -3912,6 +4876,7 @@ impl NodeRuntime {
             wormdb_stats.clone(),
             commitment_handle.clone(),
         );
+        telemetry.attach_peer_registry(Arc::clone(&peer_registry));
 
         // 3c. Bind isolated read-only monitoring & profiling WebUI / SSE / Prometheus server if requested.
         let (monitor_handle, monitor_local_addr) = if let Some(listen_addr) = config.monitor_listen
@@ -3943,11 +4908,13 @@ impl NodeRuntime {
             let sync_timeout = config.io_timeout;
             let sync_max_frame = config.max_frame_bytes;
             let sync_batch = config.sync_batch_size.clamp(1, DEFAULT_SYNC_BATCH_SIZE * 4);
+            let sync_keepalive = p2p_keepalive_interval;
             let sync_peers_counter = Arc::clone(&outbound_connected_peers);
             let sync_peer_registry = Arc::clone(&peer_registry);
             let sync_suppress_tx = config.p2p_suppress_tx_gossip;
             let sync_isolated_cidrs = Arc::clone(&p2p_isolated_all_cidrs);
             let sync_telemetry = Arc::clone(&telemetry);
+            let sync_votes = vote_processor.clone();
             let sync_shutdown = shutdown_rx.clone();
             let task = tokio::spawn(async move {
                 run_outbound_p2p_peer(
@@ -3957,6 +4924,7 @@ impl NodeRuntime {
                     sync_timeout,
                     sync_max_frame,
                     sync_batch,
+                    sync_keepalive,
                     sync_writer,
                     sync_gossip,
                     sync_peers_counter,
@@ -3964,6 +4932,7 @@ impl NodeRuntime {
                     sync_suppress_tx,
                     sync_isolated_cidrs,
                     sync_telemetry,
+                    sync_votes,
                     sync_shutdown,
                 )
                 .await;
@@ -5000,7 +5969,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
         };
         reconcile_block_log_with_state(&mut block_log, &fork_db, block_log_base)?;
-        let fork_tree = SavannaForkTree::new_from_root(
+        let mut fork_tree = SavannaForkTree::new_from_root(
             ctrl.header_state().clone(),
             ctrl.valid_state().clone(),
         )?;
@@ -5070,6 +6039,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             ctrl.header_state().to_bootstrap(),
         ));
         provider.set_block_log_base(block_log_base.block_num);
+        fork_tree.attach_vote_targets(Arc::clone(&provider.vote_targets));
 
         let mut ship_hybrid_cutoff: Option<u32> = None;
         let mut ship_store_raw_block = true;
@@ -5481,6 +6451,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             #[cfg(test)]
             WriterCommand::PanicForTest(msg) => {
                 panic!("{msg}");
+            }
+            #[cfg(test)]
+            WriterCommand::HoldForTest(release) => {
+                let _ = release.recv();
             }
             WriterCommand::HeadState { reply } => {
                 let _ = reply.send(ctx.ctrl.head());
@@ -6174,7 +7148,10 @@ fn mark_writer_fatal<B: FinalizedBackend>(
 /// Fails fast once a fatal block log error has halted the writer.
 fn ensure_writer_not_halted<B: FinalizedBackend>(ctx: &WriterContext<B>) -> Result<()> {
     if let Some(msg) = ctx.fatal_error.as_deref() {
-        bail!("chain writer halted after a fatal block log or state commit failure: {msg}");
+        return Err(WriterUnavailableError(format!(
+            "chain writer halted after a fatal block log or state commit failure: {msg}"
+        ))
+        .into());
     }
     Ok(())
 }
@@ -6636,6 +7613,22 @@ fn apply_block_in_writer<B: FinalizedBackend>(
     parsed_block: Option<SignedBlock>,
     pre_recovered: Option<PreRecoveredBlock>,
 ) -> Result<WriterBlockApplyResult> {
+    let res = apply_block_in_writer_inner(ctx, raw_signed_block, parsed_block, pre_recovered)?;
+    // Every block the writer accepts (canonical, fork-tree candidate, or already present) is
+    // known to the P2P admission gate before the reply goes out, so later copies of it from
+    // other peers are skipped without any pre-recovery (PRR-047).
+    ctx.provider
+        .block_gate
+        .record_accepted(res.applied_block_id);
+    Ok(res)
+}
+
+fn apply_block_in_writer_inner<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    raw_signed_block: Vec<u8>,
+    parsed_block: Option<SignedBlock>,
+    pre_recovered: Option<PreRecoveredBlock>,
+) -> Result<WriterBlockApplyResult> {
     ensure_writer_not_halted(ctx)?;
     let parsed = match parsed_block {
         Some(sb) => sb,
@@ -6711,6 +7704,7 @@ fn apply_block_in_writer<B: FinalizedBackend>(
             ctx.ship_finality_data_history,
             ctx.monitor_enabled,
         );
+        let block_num = parsed.block_num();
         let (outcome, emitted_votes) = record_canonical_block_side_effects(
             ctx,
             side_effects,
@@ -6721,7 +7715,15 @@ fn apply_block_in_writer<B: FinalizedBackend>(
             received_qc.as_ref(),
             effective_qc_proof,
             false,
-        )?;
+        )
+        // The block already passed full validation: a failure to record it (block log, state
+        // commit, fork database) is ours, not the peer's (PRR-051).
+        // The full cause stays in the message so `{e}` log sites keep it.
+        .map_err(|e| {
+            anyhow::Error::new(LocalApplyError(format!(
+                "block #{block_num} passed validation but recording it failed: {e:#}"
+            )))
+        })?;
         return Ok(WriterBlockApplyResult {
             outcome,
             applied_block_id: block_id,
@@ -6783,7 +7785,15 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                 && qc.is_strong()
                 && let Some(target_hs) = ctx.fork_tree.find_ancestor_by_num(&block_id, qc.block_num)
             {
-                let _ = pool.maybe_update_fsi_from_block_qc(qc, target_hs)?;
+                // A failure here (e.g. persisting the finalizer safety file) is ours, not the
+                // peer's (PRR-051).
+                let _ = pool
+                    .maybe_update_fsi_from_block_qc(qc, target_hs)
+                    .map_err(|e| {
+                        LocalApplyError(format!(
+                            "Savanna finalizer FSI fast-forward failed for non-head block {block_id}: {e:#}"
+                        ))
+                    })?;
             }
             let head = ctx.ctrl.head();
             Ok(WriterBlockApplyResult {
@@ -6815,10 +7825,11 @@ fn apply_block_in_writer<B: FinalizedBackend>(
             // boundary can NEVER leave `ctrl` partially popped.
             if pop_count > ctx.ctrl.reversible_history_len() {
                 ctx.fork_tree.remove_branch(&block_id);
-                bail!(
+                return Err(LocalApplyError(format!(
                     "cannot pop {pop_count} blocks (only {} reversible blocks available)",
                     ctx.ctrl.reversible_history_len()
-                );
+                ))
+                .into());
             }
             let old_head_id = ctx.ctrl.head().block_id;
             let pre_switch_lib = ctx.ctrl.head().last_irreversible_block_num;
@@ -6840,12 +7851,14 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                             .or_else(|| ctx.provider.get_raw_block_by_id(&cur_id))
                     })
                     .ok_or_else(|| {
-                        anyhow!(
+                        LocalApplyError(format!(
                             "missing raw bytes for canonical block {cur_id} required for atomic fork switch"
-                        )
+                        ))
                     })?;
                     let parsed_old = SignedBlock::from_fc_bytes(&raw).map_err(|e| {
-                        anyhow!("decode canonical block {cur_id} for rollback: {e}")
+                        LocalApplyError(format!(
+                            "decode canonical block {cur_id} for rollback: {e}"
+                        ))
                     })?;
                     saved_old_ids.push(cur_id);
                     saved_old_meta.push((
@@ -6869,7 +7882,11 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                         let start_idx = pop_count.saturating_sub(popped_actual);
                         replay_saved_old_branch_with_qc_proofs(ctx, &saved_old_branch[start_idx..]);
                         ctx.fork_tree.remove_branch(&block_id);
-                        bail!("failed popping reversible canonical branch during fork switch");
+                        return Err(LocalApplyError(
+                            "failed popping reversible canonical branch during fork switch"
+                                .to_owned(),
+                        )
+                        .into());
                     }
                 }
             }
@@ -6897,7 +7914,9 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                     Ok(b) => b,
                     Err(e) => {
                         failed_branch_block_id = Some(block_id);
-                        switch_err = Some(anyhow!("decode switch branch block: {e}"));
+                        switch_err = Some(anyhow!(
+                            "decode fork switch branch block (branch tip {block_id}): {e}"
+                        ));
                         break;
                     }
                 };
@@ -6940,7 +7959,17 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                         // Prune the exact failing ancestor (and all descendants), matching
                         // Spring `controller.cpp:4596` (`fork_db.remove((*ritr)->id())`).
                         failed_branch_block_id = Some(b_id);
-                        switch_err = Some(anyhow!("fork switch block execution failed: {e}"));
+                        // Name the block that failed: it may be an earlier branch block relayed
+                        // by another peer than the one whose block completed the branch.
+                        // Typed: the branch's headers were validated when it was added to the fork
+                        // tree, so this is an execution-class failure (PRR-051).
+                        switch_err = Some(
+                            BranchExecutionError(format!(
+                                "fork switch block #{} {b_id} execution failed (branch tip {block_id}): {e}",
+                                b_parsed.block_num()
+                            ))
+                            .into(),
+                        );
                         break;
                     }
                 }
@@ -7826,6 +8855,7 @@ async fn run_outbound_p2p_peer(
     timeout: Duration,
     max_frame_bytes: usize,
     batch_size: u32,
+    keepalive_interval: Duration,
     writer: WriterClient,
     gossip: GossipHub,
     connected_peers: Arc<AtomicUsize>,
@@ -7833,6 +8863,7 @@ async fn run_outbound_p2p_peer(
     suppress_tx_gossip: bool,
     isolated_cidrs: Arc<Vec<IpCidr>>,
     telemetry: Arc<TelemetryHub>,
+    votes: VoteProcessor,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut backoff_ms: u64 = 250;
@@ -7849,6 +8880,7 @@ async fn run_outbound_p2p_peer(
             timeout,
             max_frame_bytes,
             batch_size,
+            keepalive_interval,
             &writer,
             &gossip,
             &connected_peers,
@@ -7856,6 +8888,7 @@ async fn run_outbound_p2p_peer(
             suppress_tx_gossip,
             &isolated_cidrs,
             &telemetry,
+            &votes,
             &mut shutdown_rx,
         )
         .await;
@@ -7881,6 +8914,40 @@ async fn run_outbound_p2p_peer(
 }
 
 /// Records a single inbound P2P Savanna vote ingestion result in [`TelemetryHub`].
+/// Hands a vote the vote pool verified to the chain writer for aggregation (PRR-046). The
+/// pool's "already verified" mark for the vote's finalizer stands only if the writer aggregated
+/// the vote or already had it; if the writer failed, or the block left the fork tree between
+/// verification and aggregation, the mark is rolled back so the next copy of the vote from any
+/// peer is verified and aggregated instead of being dropped as a duplicate.
+async fn hand_verified_vote_to_writer(
+    writer: &WriterClient,
+    telemetry: &TelemetryHub,
+    verified: VerifiedVote,
+) {
+    match writer.ingest_vote(verified.vote().clone()).await {
+        Ok(outcome) => {
+            record_vote_telemetry(telemetry, &outcome);
+            if matches!(
+                outcome,
+                ForkVoteOutcome::Accepted { .. } | ForkVoteOutcome::Duplicate
+            ) {
+                verified.commit();
+            } else {
+                tracing::debug!(
+                    "Savanna vote on {} verified but not aggregated ({outcome:?}); a later copy will be verified again",
+                    verified.vote().block_id
+                );
+            }
+        }
+        Err(e) => {
+            tracing::debug!(
+                "Savanna vote on {} verified but the chain writer did not take it: {e:#}",
+                verified.vote().block_id
+            );
+        }
+    }
+}
+
 fn record_vote_telemetry(telemetry: &TelemetryHub, outcome: &ForkVoteOutcome) {
     match outcome {
         ForkVoteOutcome::Accepted {
@@ -7904,20 +8971,360 @@ fn record_vote_telemetry(telemetry: &TelemetryHub, outcome: &ForkVoteOutcome) {
     }
 }
 
-/// Outbound P2P keepalive ping cadence.
-///
-/// Spring `net_plugin` uses a default `p2p-keepalive-interval-ms = 10_000` (`hb_timeout = 20s`).
-/// During missing-producer rounds (e.g. 18s+ with zero blocks), Spring sends a re-handshake at
-/// `hb_timeout / 2` instead of a `time_message` ping and closes peers whose `latest_msg_time`
-/// exceeds `hb_timeout`. Sending our own `time_message` ping (`org = 0`) every 8 seconds keeps
-/// every Spring peer's `latest_msg_time` fresh and yields continuous live RTT telemetry.
-const OUTBOUND_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(8);
-
 enum OutboundControlMsg {
-    SyncRequest { start: u32, end: u32 },
+    SyncRequest {
+        start: u32,
+        end: u32,
+    },
     SendHandshake(ChainHeadInfo),
     TimeReply(TimeMessage),
+    /// Sends a `notice_message` or `request_message` answering a re-handshake (Spring
+    /// `sync_manager::recv_handshake` cases 2 and 4).
+    Message(NetMessage),
+    /// Sends a `go_away_message` and stops writing (the session is closing, PRR-051).
+    GoAway(GoAwayReason),
 }
+
+/// Out-of-order block buffer byte budget per outbound session, in maximum-size frames (PRR-051).
+const OUTBOUND_PENDING_BUDGET_FRAMES: usize = 4;
+
+/// How far past `synced_to` an out-of-order block may be buffered while no sync range is in
+/// flight (live gossip), in blocks (PRR-051).
+const OUTBOUND_PENDING_LIVE_WINDOW: u32 = 32;
+
+/// Consecutive unusable blocks after which an outbound peer is disconnected (PRR-051): unlinkable
+/// blocks at the sync cursor, or blocks outside every range we requested that could not be
+/// buffered. Any accepted block resets the count, like Spring `block_status_monitor`.
+const MAX_CONSECUTIVE_REJECTED_BLOCKS: u32 = 32;
+
+/// Byte budget of one outbound session's out-of-order buffer: a few maximum-size blocks.
+fn outbound_pending_byte_budget(max_frame_bytes: usize) -> usize {
+    max_frame_bytes.saturating_mul(OUTBOUND_PENDING_BUDGET_FRAMES)
+}
+
+/// Last block number an outbound session may buffer out of order (PRR-051): the end of the sync
+/// range in flight, or [`OUTBOUND_PENDING_LIVE_WINDOW`] blocks past `synced_to` while none is.
+/// Never more than one sync batch ahead.
+fn outbound_pending_window_end(synced_to: u32, inflight_end: u32, batch_size: u32) -> u32 {
+    let ahead = if inflight_end > synced_to {
+        inflight_end - synced_to
+    } else {
+        OUTBOUND_PENDING_LIVE_WINDOW
+    };
+    synced_to.saturating_add(ahead.min(batch_size.max(OUTBOUND_PENDING_LIVE_WINDOW)))
+}
+
+/// Result of offering a block to [`OutboundPendingBlocks::insert`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingInsert {
+    /// Buffered until the blocks before it are applied.
+    Buffered,
+    /// A block with this number is already buffered (the first one is kept).
+    AlreadyBuffered,
+    /// Not in `(synced_to + 1, window_end]`.
+    OutsideWindow,
+    /// Buffering it would exceed the byte or block budget.
+    OverBudget,
+}
+
+/// Out-of-order blocks one outbound sync session holds until the blocks before them are applied
+/// (PRR-051). Bounded by bytes, by count, and by a block-number window around the sync cursor;
+/// the shared [`PeerRegistry`] gauge tracks the bytes held across sessions.
+struct OutboundPendingBlocks {
+    blocks: BTreeMap<u32, Vec<u8>>,
+    bytes: usize,
+    max_bytes: usize,
+    max_blocks: usize,
+    registry: Arc<PeerRegistry>,
+}
+
+impl OutboundPendingBlocks {
+    fn new(max_bytes: usize, max_blocks: usize, registry: Arc<PeerRegistry>) -> Self {
+        Self {
+            blocks: BTreeMap::new(),
+            bytes: 0,
+            max_bytes,
+            max_blocks,
+            registry,
+        }
+    }
+
+    /// Buffers `raw` as block `bnum` if it lies in `(synced_to + 1, window_end]` and fits the
+    /// budgets. Block `synced_to + 1` is never buffered: it is applied (or rejected) directly.
+    fn insert(
+        &mut self,
+        bnum: u32,
+        raw: Vec<u8>,
+        synced_to: u32,
+        window_end: u32,
+    ) -> PendingInsert {
+        if bnum <= synced_to.saturating_add(1) || bnum > window_end {
+            return PendingInsert::OutsideWindow;
+        }
+        if self.blocks.contains_key(&bnum) {
+            return PendingInsert::AlreadyBuffered;
+        }
+        if self.blocks.len() >= self.max_blocks
+            || self.bytes.saturating_add(raw.len()) > self.max_bytes
+        {
+            return PendingInsert::OverBudget;
+        }
+        self.bytes = self.bytes.saturating_add(raw.len());
+        self.registry.add_outbound_pending_bytes(raw.len());
+        self.blocks.insert(bnum, raw);
+        PendingInsert::Buffered
+    }
+
+    /// Removes and returns buffered block `bnum`.
+    fn take(&mut self, bnum: u32) -> Option<Vec<u8>> {
+        let raw = self.blocks.remove(&bnum)?;
+        self.release(raw.len());
+        Some(raw)
+    }
+
+    /// Drops every buffered block at or below `synced_to` (already applied or superseded).
+    fn prune_through(&mut self, synced_to: u32) {
+        let keep = self.blocks.split_off(&synced_to.saturating_add(1));
+        let stale = std::mem::replace(&mut self.blocks, keep);
+        let freed: usize = stale.values().map(Vec::len).sum();
+        self.release(freed);
+    }
+
+    fn clear(&mut self) {
+        self.blocks.clear();
+        let freed = self.bytes;
+        self.release(freed);
+    }
+
+    fn release(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_sub(bytes);
+        self.registry.sub_outbound_pending_bytes(bytes);
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.blocks.len()
+    }
+}
+
+impl Drop for OutboundPendingBlocks {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Consecutive unusable blocks from one outbound peer (PRR-051), mirroring Spring
+/// `block_status_monitor`: an accepted block resets it, and reaching
+/// [`MAX_CONSECUTIVE_REJECTED_BLOCKS`] closes the connection.
+#[derive(Debug, Default)]
+struct OutboundBlockStatus {
+    consecutive_rejected: u32,
+}
+
+impl OutboundBlockStatus {
+    fn accepted(&mut self) {
+        self.consecutive_rejected = 0;
+    }
+
+    /// Records one rejected block; returns `true` once the peer must be disconnected.
+    fn rejected(&mut self) -> bool {
+        self.consecutive_rejected = self.consecutive_rejected.saturating_add(1);
+        self.consecutive_rejected >= MAX_CONSECUTIVE_REJECTED_BLOCKS
+    }
+
+    const fn consecutive(&self) -> u32 {
+        self.consecutive_rejected
+    }
+}
+
+/// Resets an outbound session's solicited range with its sync window (PRR-051): returns the new
+/// `(requested_hi, cancelled_hi)`. Nothing is requested any more, and what was requested
+/// becomes cancelled (still solicited until a block from the peer is accepted again, see
+/// [`is_solicited_block`]).
+const fn reset_requested_range(requested_hi: u32, cancelled_hi: u32) -> (u32, u32) {
+    let cancelled = if requested_hi > cancelled_hi {
+        requested_hi
+    } else {
+        cancelled_hi
+    };
+    (0, cancelled)
+}
+
+/// `true` when block `bnum` belongs to a range requested from the peer: the current one
+/// (`requested_hi`) or one cancelled by the last window reset and not yet superseded
+/// (`cancelled_hi`). Unsolicited blocks that cannot be used count against the peer.
+const fn is_solicited_block(bnum: u32, requested_hi: u32, cancelled_hi: u32) -> bool {
+    bnum <= requested_hi || bnum <= cancelled_hi
+}
+
+/// Decodes a `packed_transaction` received from a peer and returns it with its canonical
+/// `fc::raw` re-encoding, which is what gets relayed: like Spring, which re-packs the
+/// transaction it unpacked, wire bytes that used non-canonical encodings (or carried trailing
+/// bytes) are never forwarded as received.
+fn decode_canonical_packed_transaction(raw: &[u8]) -> Option<(PackedTransaction, Vec<u8>)> {
+    let packed = PackedTransaction::from_fc_bytes(raw).ok()?;
+    let canonical = packed.to_fc_bytes().ok()?;
+    Some((packed, canonical))
+}
+
+/// Completes once `shutdown_rx` reports shutdown (or its sender is gone).
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        if shutdown_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// `true` when a block apply failed for a local reason, not because of anything the peer sent:
+/// our own chain writer is unavailable (stopped or halted), or a local or capacity failure
+/// ([`LocalApplyError`]).
+fn is_local_writer_failure(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<WriterUnavailableError>().is_some()
+        || err.downcast_ref::<LocalApplyError>().is_some()
+        || err
+            .chain()
+            .any(|cause| cause.is::<WriterUnavailableError>() || cause.is::<LocalApplyError>())
+}
+
+/// A block of a side branch failed while the chain writer executed the branch for a fork switch.
+/// The branch's headers (producer, signature, QC, `transaction_mroot`, features) were validated
+/// when it was added to the fork tree, so this is an execution-class failure (PRR-051).
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct BranchExecutionError(String);
+
+/// How a peer block the chain writer rejected (not stale, not local, not unlinkable) is held
+/// against the connection that sent it (PRR-051), following Spring `net_plugin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockRejectionClass {
+    /// A failure of the checks Spring's `controller::accept_block` makes before the block enters
+    /// the fork database (scheduled producer, producer signature, `transaction_mroot`, QC claim
+    /// and QC signature): the connection is closed at once (`closing_mode::immediately`).
+    Header,
+    /// The block passed those checks and failed afterwards, while its transactions were
+    /// executed. Spring has already relayed such a block before applying it, so an honest peer
+    /// can send one: it only counts in the peer's rejected-block window
+    /// (`block_status_monitor`), like an unusable block.
+    Execution,
+}
+
+/// Classifies a rejected peer block (PRR-051). `header_checks` is the result of re-running the
+/// header checks on the block against the head it was applied on
+/// ([`WriterClient::recheck_rejected_block_header`]); `None` when they could not run. Only a
+/// block whose header was fully verified, or a side-branch block that failed during a fork
+/// switch, is execution-class; QC and finality failures (Spring `invalid_qc_claim`) and anything
+/// undecided stay header-class.
+fn block_rejection_class(
+    err: &anyhow::Error,
+    header_checks: Option<Result<HeaderPrecheck, String>>,
+) -> BlockRejectionClass {
+    if err.chain().any(|cause| cause.is::<BranchExecutionError>()) {
+        return BlockRejectionClass::Execution;
+    }
+    if err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ChainError>(),
+            Some(ChainError::Finality(_))
+        )
+    }) {
+        return BlockRejectionClass::Header;
+    }
+    match header_checks {
+        Some(Ok(HeaderPrecheck::Verified)) => BlockRejectionClass::Execution,
+        _ => BlockRejectionClass::Header,
+    }
+}
+
+/// Classifies a failed apply of buffered block `bnum` (PRR-051): a block that fails the header
+/// checks disconnects the peer at once (Spring `closing_mode::immediately`); an unlinkable one,
+/// or one that failed execution after its header checks passed (`header_checks`, see
+/// [`block_rejection_class`]), counts toward [`MAX_CONSECUTIVE_REJECTED_BLOCKS`]; a local
+/// failure is not held against it, nor is a stale block at or below LIB `lib` (Spring ignores
+/// blocks at or below its fork database root).
+fn classify_outbound_block_rejection(
+    err: &anyhow::Error,
+    bnum: u32,
+    lib: u32,
+    status: &mut OutboundBlockStatus,
+    registry: &PeerRegistry,
+    header_checks: impl FnOnce() -> Option<Result<HeaderPrecheck, String>>,
+) -> Option<(GoAwayReason, String)> {
+    if bnum <= lib || is_local_writer_failure(err) {
+        return None;
+    }
+    if err.downcast_ref::<UnlinkableBlockError>().is_none() {
+        return match block_rejection_class(err, header_checks()) {
+            BlockRejectionClass::Header => Some((
+                GoAwayReason::Validation,
+                format!("buffered block #{bnum} failed validation: {err:#}"),
+            )),
+            BlockRejectionClass::Execution => {
+                registry.record_peer_block_execution_rejected();
+                status.rejected().then(|| {
+                    (
+                        GoAwayReason::Validation,
+                        format!(
+                            "{} consecutive unusable blocks, last buffered #{bnum} failed execution: {err:#}",
+                            status.consecutive()
+                        ),
+                    )
+                })
+            }
+        };
+    }
+    status.rejected().then(|| {
+        (
+            GoAwayReason::Unlinkable,
+            format!(
+                "{} consecutive unusable blocks, last buffered #{bnum} unlinkable",
+                status.consecutive()
+            ),
+        )
+    })
+}
+
+/// An outbound peer was disconnected for sending an invalid block or too many unusable ones
+/// (PRR-051).
+#[derive(Debug, thiserror::Error)]
+#[error("outbound peer {peer} disconnected ({reason:?}): {detail}")]
+struct OutboundPeerMisbehavior {
+    peer: String,
+    reason: GoAwayReason,
+    detail: String,
+}
+
+/// An outbound peer was disconnected for sending an invalid Savanna vote, a vote from a key
+/// outside the finalizer policy, or too many votes (PRR-046). No `go_away_message` is sent.
+#[derive(Debug, thiserror::Error)]
+#[error("outbound peer {peer} disconnected for invalid Savanna votes ({reason:?})")]
+struct OutboundPeerVoteMisbehavior {
+    peer: String,
+    reason: GoAwayReason,
+}
+
+/// The chain writer cannot take the command (its thread stopped, or it halted after a fatal
+/// block log or state commit failure). Typed so P2P sessions do not blame the peer whose block
+/// was being applied (PRR-051).
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct WriterUnavailableError(String);
+
+/// A block apply failed for a local or capacity reason (non-canonical fork tree budget full,
+/// local fork-switch preconditions, recording an already validated block), not because the
+/// block is invalid. Typed so P2P sessions do not blame the peer that sent it (PRR-051); Spring
+/// closes a connection immediately only when the block itself fails validation.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct LocalApplyError(pub(crate) String);
 
 /// Moves an outbound sync session's cursor after block `bnum` (`applied_block_id`) was accepted.
 /// While recovering, a block added to the peer's side branch (`outcome_block_id != applied_block_id`,
@@ -8059,6 +9466,7 @@ async fn run_outbound_p2p_session(
     timeout: Duration,
     max_frame_bytes: usize,
     batch_size: u32,
+    keepalive_interval: Duration,
     writer: &WriterClient,
     gossip: &GossipHub,
     connected_peers: &Arc<AtomicUsize>,
@@ -8066,6 +9474,7 @@ async fn run_outbound_p2p_session(
     suppress_tx_gossip: bool,
     isolated_cidrs: &[IpCidr],
     telemetry: &Arc<TelemetryHub>,
+    votes: &VoteProcessor,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let mut client = tokio::select! {
@@ -8107,6 +9516,17 @@ async fn run_outbound_p2p_session(
             .await;
         bail!("peer {peer_addr} self-connect rejected (node_id {local_node_id})");
     }
+    if !handshake_is_valid(&peer_hs) {
+        // Spring `connection::is_valid` (`go_away(fatal_other)`, then close): the advertised
+        // LIB is never recorded, so it cannot hold this node in LIB catch-up (no vote relay).
+        peer_registry.record_invalid_handshake();
+        let _ = client.send_go_away(GoAwayReason::FatalOther, timeout).await;
+        bail!(
+            "peer {peer_addr} sent an invalid handshake: fork_db_root #{} above fork_db_head #{}",
+            peer_hs.fork_db_root_num,
+            peer_hs.fork_db_head_num
+        );
+    }
     let mut outbound_node_guard = match peer_registry.try_register_outbound(peer_hs.node_id) {
         Some(guard) => guard,
         None => {
@@ -8117,11 +9537,14 @@ async fn run_outbound_p2p_session(
             );
         }
     };
-    let suppress_outbound_tx = Arc::new(AtomicBool::new(
-        suppress_tx_gossip
-            || peer_hs.p2p_address.contains(":blk")
-            || peer_ip.is_some_and(|ip| isolated_cidrs.iter().any(|cidr| cidr.contains(ip))),
-    ));
+    // Spring never syncs from a transaction-only (`:trx`) connection and ignores its
+    // `sync_request_message`s (`is_blocks_connection`). Re-evaluated on every re-handshake.
+    let blocks_connection = Arc::new(AtomicBool::new(!is_transactions_only_address(
+        &peer_hs.p2p_address,
+    )));
+    let suppress_outbound_tx = suppress_tx_gossip
+        || peer_hs.p2p_address.contains(":blk")
+        || peer_ip.is_some_and(|ip| isolated_cidrs.iter().any(|cidr| cidr.contains(ip)));
     let _peer_guard = ConnectedPeerGuard::acquire(connected_peers);
     telemetry.peer_connected(
         peer_addr,
@@ -8132,14 +9555,87 @@ async fn run_outbound_p2p_session(
 
     let peer_head_initial = peer_hs.fork_db_head_num;
     let mut inflight_end: u32 = 0;
+    // Head and time of the last handshake this session sent in answer to a re-handshake (Spring
+    // `populate_handshake` throttle, see `rehandshake_reply`), starting with the initial one.
+    let mut last_handshake_sent = Some((head.head_block_id, Instant::now()));
 
+    let peer_sock_addr = client
+        .peer_socket_addr()
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
     let (mut rx_half, mut tx_half) = client.into_split();
     let (ctrl_tx, mut ctrl_rx) = tokio_mpsc::channel::<OutboundControlMsg>(64);
-    let (outbound_peer_id, mut gossip_rx) = gossip.subscribe_outbound();
+    // PRR-046: the vote pool closes this session on an invalid vote, an unknown finalizer key
+    // or too many queued votes (Spring `on_voted` -> `close(false)`, no `go_away_message`).
+    // PRR-049: the gossip broadcaster closes it through the same handle when its consensus
+    // queue is full.
+    let (vote_control, mut vote_close_rx) = InboundPeerControl::with_close_receiver();
+    // PRR-049: per-peer bounded priority queues in the shared registry, as for inbound peers:
+    // blocks and votes are never dropped in favour of transactions, and a full consensus queue
+    // disconnects the session (it reconnects and resyncs) instead of silently skipping frames.
+    let outbound_peer_id = outbound_node_guard.token();
+    // Byte-weighted, as for inbound peers.
+    let (consensus_tx, mut consensus_rx) = PeerQueue::channel(
+        DEFAULT_PEER_CONSENSUS_QUEUE,
+        DEFAULT_PEER_CONSENSUS_QUEUE_BYTES,
+    );
+    let (txq_tx, mut txq_rx) =
+        PeerQueue::channel(DEFAULT_PEER_TX_QUEUE, DEFAULT_PEER_TX_QUEUE_BYTES);
+    let (sync_tx, mut sync_rx) =
+        PeerQueue::channel(DEFAULT_PEER_SYNC_QUEUE, DEFAULT_PEER_SYNC_QUEUE_BYTES);
+    outbound_node_guard.attach_queues(
+        peer_sock_addr,
+        consensus_tx,
+        txq_tx,
+        PeerGossipPolicy {
+            suppress_tx_gossip: suppress_outbound_tx,
+        },
+        vote_control.clone(),
+        blocks_connection.load(Ordering::Acquire),
+    );
+    // PRR-049: serve the peer's `sync_request_message` / `request_message` exactly as the
+    // listener does for inbound peers (Spring serves every connection regardless of direction).
+    let sync_server = PeerSyncServer::spawn(
+        Arc::clone(&writer.provider) as Arc<dyn BlockProvider>,
+        sync_tx,
+        max_frame_bytes,
+        vote_control.clone(),
+        local_node_id,
+    );
+    sync_server.set_blocks_connection(blocks_connection.load(Ordering::Acquire));
+    sync_server.set_peer_fork_db_root(peer_hs.fork_db_root_num);
+    // PRR-046: the peer's LIB decides whether we are syncing from it (no vote relay meanwhile).
+    peer_registry.note_peer_fork_db_root(
+        outbound_peer_id,
+        blocks_connection
+            .load(Ordering::Acquire)
+            .then_some(peer_hs.fork_db_root_num),
+    );
+    let vote_peer = VotePeer::outbound(peer_addr, outbound_peer_id, vote_control.clone());
     let mut tx_shutdown = shutdown_rx.clone();
 
+    // Spring `sync_manager::recv_handshake` on the peer's first handshake, as on listener
+    // connections: a peer behind us gets the case 2 `last_irr_catch_up` or case 4 `catch_up`
+    // notice (plus the 4.1 request) right after our handshake, which is already on the wire. A
+    // Spring peer only starts LIB catch-up from us on that notice. The writer task serves the
+    // control queue ahead of the block, sync and transaction queues.
+    if blocks_connection.load(Ordering::Acquire) {
+        let reply = rehandshake_reply(
+            writer.provider.head_info(),
+            &peer_hs,
+            BlockProvider::earliest_available_block_num(writer.provider.as_ref()),
+            min_blocks_distance(keepalive_interval),
+            last_handshake_sent,
+            Instant::now(),
+            || sync_server.block_on_fork(&peer_hs.fork_db_head_id).0,
+        );
+        for msg in reply.into_sync_messages() {
+            // The control queue is empty and far larger than the two messages.
+            let _ = ctrl_tx.try_send(OutboundControlMsg::Message(msg));
+        }
+    }
+
     let cur_head_initial = writer.provider.head_info().head_block_num;
-    if cur_head_initial < peer_head_initial {
+    if cur_head_initial < peer_head_initial && blocks_connection.load(Ordering::Acquire) {
         let start = cur_head_initial.saturating_add(1);
         let end = start
             .saturating_add(batch_size.saturating_sub(1))
@@ -8156,15 +9652,21 @@ async fn run_outbound_p2p_session(
     // keepalive pings so peers never drop us with heartbeat EOF during missing-producer gaps.
     let pending_ping_org = Arc::new(AtomicI64::new(0));
     let pending_ping_writer = Arc::clone(&pending_ping_org);
-    let suppress_tx_writer = Arc::clone(&suppress_outbound_tx);
     let (writer_dead_tx, mut writer_dead_rx) = oneshot::channel::<()>();
-    let writer_task = tokio::spawn(async move {
-        let mut keepalive_tick = tokio::time::interval(OUTBOUND_KEEPALIVE_INTERVAL);
+    let mut writer_task = tokio::spawn(async move {
+        // Spring `p2p-keepalive-interval-ms`: a `time_message` ping every keepalive interval keeps
+        // the peer's heartbeat check (twice its own interval) satisfied, and the peer's replies
+        // keep ours satisfied whatever its own interval is.
+        let mut keepalive_tick = tokio::time::interval(keepalive_interval);
         keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume the immediate 0ms tick; first keepalive fires after `OUTBOUND_KEEPALIVE_INTERVAL`.
+        // Consume the immediate 0ms tick; the first keepalive fires after one interval.
         keepalive_tick.tick().await;
+        let (mut consensus_open, mut sync_open, mut tx_open) = (true, true, true);
         loop {
+            // Biased: control replies first, then blocks and votes, then blocks served for the
+            // peer's sync requests, then transactions (PRR-049).
             tokio::select! {
+                biased;
                 changed = tx_shutdown.changed() => {
                     if changed.is_err() || *tx_shutdown.borrow() {
                         break;
@@ -8205,23 +9707,49 @@ async fn run_outbound_p2p_session(
                             break;
                         }
                     }
-                    None => break,
-                },
-                env = gossip_rx.recv() => match env {
-                    Ok(msg) => {
-                        if msg.source_outbound_id == Some(outbound_peer_id) {
-                            continue;
-                        }
-                        if msg.is_tx && suppress_tx_writer.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        if tx_half.send_raw_frame(&msg.frame, timeout).await.is_err() {
+                    Some(OutboundControlMsg::Message(msg)) => {
+                        if tx_half.send_message(&msg, timeout).await.is_err() {
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
+                    Some(OutboundControlMsg::GoAway(reason)) => {
+                        let _ = tx_half
+                            .send_message(
+                                &NetMessage::GoAway(GoAwayMessage {
+                                    reason,
+                                    node_id: local_node_id,
+                                }),
+                                timeout,
+                            )
+                            .await;
+                        break;
+                    }
+                    None => break,
+                },
+                frame = consensus_rx.recv(), if consensus_open => match frame {
+                    Some(frame) => {
+                        if tx_half.send_raw_frame(frame.as_bytes(), timeout).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => consensus_open = false,
+                },
+                frame = sync_rx.recv(), if sync_open => match frame {
+                    Some(frame) => {
+                        if tx_half.send_raw_frame(frame.as_bytes(), timeout).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => sync_open = false,
+                },
+                frame = txq_rx.recv(), if tx_open => match frame {
+                    Some(frame) => {
+                        if tx_half.send_raw_frame(frame.as_bytes(), timeout).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => tx_open = false,
+                },
             }
         }
         let _ = writer_dead_tx.send(());
@@ -8235,13 +9763,26 @@ async fn run_outbound_p2p_session(
         Block {
             bnum: u32,
             relay: Vec<u8>,
-            pre_pending: Box<PreRecoverPending>,
+            /// `None` for a block already at or below LIB when it was read (stale, PRR-051),
+            /// or one that failed the header pre-check (PRR-047).
+            pre_pending: Option<Box<PreRecoverPending>>,
+            /// In-flight slot of the first copy of this block (PRR-047), released after apply.
+            in_flight: Option<InFlightToken>,
+            /// Why the block failed the PRR-047 header pre-check, if it did.
+            header_rejection: Option<String>,
+            /// Inbound byte budget held by the block until it is processed (PRR-050).
+            charge: Option<InboundCharge>,
         },
         PeerHeadUpdated {
             peer_head: u32,
             trigger_sync: bool,
         },
+        /// The peer re-handshaked as transaction-only: cancel the range in flight (PRR-048).
+        SyncStopped,
         TimeoutTick,
+        /// Periodic check, independent of reads, that the sync range in flight is progressing:
+        /// a peer that keeps the socket busy (pings) never lets a read time out.
+        StallCheck,
     }
 
     let (apply_tx, mut apply_rx) =
@@ -8251,17 +9792,50 @@ async fn run_outbound_p2p_session(
     let apply_gossip = gossip.clone();
     let apply_ctrl_tx = ctrl_tx.clone();
     let apply_peer_addr = peer_addr.to_owned();
+    let apply_registry = Arc::clone(peer_registry);
+    let apply_blocks_connection = Arc::clone(&blocks_connection);
     let mut apply_shutdown = shutdown_rx.clone();
     let apply_task = tokio::spawn(async move {
         let mut peer_head = peer_head_initial;
-        let mut pending: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        // PRR-051: out-of-order blocks are buffered only inside the sync window and within a byte
+        // budget of a few maximum-size frames, never 1024 arbitrary frames per peer.
+        let mut pending = OutboundPendingBlocks::new(
+            outbound_pending_byte_budget(max_frame_bytes),
+            MAX_OUTBOUND_PENDING_BLOCKS,
+            Arc::clone(&apply_registry),
+        );
+        let mut block_status = OutboundBlockStatus::default();
+        // Highest block of the ranges requested from this peer since the sync window was last
+        // reset: blocks up to it were solicited, so not buffering one is never held against the
+        // peer. Reset with the window (recovery from LIB, or leaving a stale recovery).
+        let mut requested_hi = inflight_end;
+        // Highest block of the ranges cancelled by the last window reset. The peer may already
+        // have queued blocks of a cancelled range, so they stay solicited until the next block
+        // from it is accepted (it serves in order, so none of them follows that one).
+        let mut cancelled_hi: u32 = 0;
+        // Lowest solicited block that was dropped (over the byte budget): once everything below it
+        // is applied the range is requested again, since the peer will not resend it on its own.
+        let mut refetch_from: Option<u32> = None;
         // Highest block of the branch this session syncs from the peer. Normally our head; while
         // `recovering`, the peer's branch is a side branch of our fork tree (our reversible head is
         // on another fork), so the cursor follows the blocks we add to that branch, not our head.
         let mut synced_to = apply_writer.provider.head_info().head_block_num;
         let mut recovering = false;
+        // Spring `sync_wait` / `sync_timeout`: when the range in flight was requested or last
+        // advanced by a block from this peer, and the highest block of it the peer delivered.
+        // A peer that advertises a high head and LIB but never serves the range is closed after
+        // `SYNC_RESPONSE_TIMEOUT` (Spring `close(true)`), which also drops its LIB from the
+        // known peer LIB (no vote relay while it counts) and recovers a request lost to a full
+        // control queue.
+        let mut range_progress_at = Instant::now();
+        let mut delivered_hi: u32 = 0;
+        let mut stall_check = tokio::time::interval(OUTBOUND_SYNC_STALL_CHECK);
+        stall_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let err_res: Result<()> = loop {
+            // Biased: blocks already received are always processed before a stall check, so a
+            // slow chain writer is never mistaken for a peer that does not serve.
             let item = tokio::select! {
+                biased;
                 changed = apply_shutdown.changed() => {
                     if changed.is_err() || *apply_shutdown.borrow() {
                         break Ok(());
@@ -8271,7 +9845,8 @@ async fn run_outbound_p2p_session(
                 it = apply_rx.recv() => match it {
                     Some(v) => v,
                     None => break Ok(()),
-                }
+                },
+                _ = stall_check.tick() => OutboundApplyItem::StallCheck,
             };
             let loop_info = apply_writer.provider.head_info();
             let exited_stale_recovery;
@@ -8293,23 +9868,96 @@ async fn run_outbound_p2p_session(
                     ));
                 }
                 inflight_end = 0;
+                refetch_from = None;
                 pending.clear();
+                (requested_hi, cancelled_hi) = reset_requested_range(requested_hi, cancelled_hi);
             }
+            // Other sessions may have moved our head past buffered blocks; they are stale now.
+            pending.prune_through(synced_to);
             match item {
                 OutboundApplyItem::Block {
                     bnum,
                     relay,
                     pre_pending,
+                    mut in_flight,
+                    header_rejection,
+                    charge,
                 } => {
                     if bnum > peer_head {
                         peer_head = bnum;
                     }
-                    let (raw, parsed_block, pre_recovered) = pre_pending.finish().await;
-                    match apply_writer
-                        .apply_pre_recovered_block(raw, parsed_block, pre_recovered)
-                        .await
-                    {
-                        Ok(res) => {
+                    let synced_before = synced_to;
+                    let mut misbehavior: Option<(GoAwayReason, String)> = None;
+                    // Spring `net_plugin` ignores a block at or below its fork database root
+                    // ("received block less than froot"): it is stale, not misbehavior, never
+                    // counted by `block_status_monitor` and never buffered. Another session (or
+                    // this peer's slower relay) already moved LIB past it.
+                    let header_rejection =
+                        header_rejection.filter(|_| bnum > loop_info.lib_block_num);
+                    let apply_res = match pre_pending {
+                        _ if header_rejection.is_some() => {
+                            // PRR-047: the block extends our head but is not signed by the
+                            // scheduled producer; Spring closes the connection immediately.
+                            misbehavior = Some((
+                                GoAwayReason::Validation,
+                                format!(
+                                    "block #{bnum} failed the header pre-check: {}",
+                                    header_rejection.as_deref().unwrap_or_default()
+                                ),
+                            ));
+                            None
+                        }
+                        Some(pre_pending) if bnum > loop_info.lib_block_num => {
+                            // PRR-047: a deferred block gets its header pre-check now, and a
+                            // duplicate whose in-flight copy is done is admitted again.
+                            match apply_writer
+                                .resolve_peer_block_at_turn(*pre_pending, &mut in_flight)
+                                .await
+                            {
+                                TurnDispatch::Apply(pending) | TurnDispatch::Known(pending) => {
+                                    let (raw, parsed_block, pre_recovered) = pending.finish().await;
+                                    Some(
+                                        apply_writer
+                                            .apply_pre_recovered_block(
+                                                raw,
+                                                parsed_block,
+                                                pre_recovered,
+                                            )
+                                            .await,
+                                    )
+                                }
+                                TurnDispatch::Invalid(reason) => {
+                                    apply_registry.record_peer_block_header_rejected();
+                                    misbehavior = Some((
+                                        GoAwayReason::Validation,
+                                        format!(
+                                            "block #{bnum} failed the header pre-check: {reason}"
+                                        ),
+                                    ));
+                                    None
+                                }
+                                TurnDispatch::Skip => None,
+                            }
+                        }
+                        _ => {
+                            tracing::debug!(
+                                "P2P    outbound peer {apply_peer_addr} sent block #{bnum} at or below LIB #{}; ignoring",
+                                loop_info.lib_block_num
+                            );
+                            apply_registry.record_stale_block_ignored();
+                            None
+                        }
+                    };
+                    // The writer has replied (and recorded the block if it accepted it): release
+                    // the in-flight slot now (PRR-047), before the buffered blocks below are
+                    // drained. Another pipeline may be waiting for it while holding the next
+                    // block this drain would apply.
+                    drop(in_flight);
+                    match apply_res {
+                        None => {}
+                        Some(Ok(res)) => {
+                            block_status.accepted();
+                            cancelled_hi = 0;
                             if res.newly_applied {
                                 apply_gossip.broadcast_raw_signed_block_except(
                                     relay,
@@ -8328,39 +9976,145 @@ async fn run_outbound_p2p_session(
                                 res.outcome.block_id,
                                 apply_writer.provider.head_info().head_block_num,
                             );
-                            while let Some(buf) = pending.remove(&synced_to.saturating_add(1)) {
+                            // Sync progress is a block from this peer that the chain accepted
+                            // and that moved our cursor or is past every block it delivered
+                            // before: re-sending a block we already have never counts.
+                            if synced_to > synced_before || bnum > delivered_hi {
+                                delivered_hi = delivered_hi.max(bnum);
+                                range_progress_at = Instant::now();
+                            }
+                            while let Some(buf) = pending.take(synced_to.saturating_add(1)) {
                                 let pnum = synced_to.saturating_add(1);
                                 let r2 = buf.clone();
-                                if let Ok(r_res) = apply_writer.apply_raw_block(buf).await {
-                                    if r_res.newly_applied {
-                                        apply_gossip.broadcast_raw_signed_block_except(
-                                            r2,
-                                            None,
-                                            Some(outbound_peer_id),
+                                // PRR-047: the same admission checks as a block received in
+                                // order, before any pre-recovery.
+                                match apply_writer.apply_buffered_peer_block(buf).await {
+                                    BufferedBlockApply::Skipped => break,
+                                    BufferedBlockApply::HeaderRejected(reason) => {
+                                        apply_registry.record_peer_block_header_rejected();
+                                        misbehavior = Some((
+                                            GoAwayReason::Validation,
+                                            format!(
+                                                "buffered block #{pnum} failed the header pre-check: {reason}"
+                                            ),
+                                        ));
+                                        break;
+                                    }
+                                    BufferedBlockApply::Applied(Ok(r_res)) => {
+                                        block_status.accepted();
+                                        cancelled_hi = 0;
+                                        if r_res.newly_applied {
+                                            apply_gossip.broadcast_raw_signed_block_except(
+                                                r2,
+                                                None,
+                                                Some(outbound_peer_id),
+                                            );
+                                        }
+                                        for vote in &r_res.emitted_votes {
+                                            apply_gossip.broadcast_vote(vote);
+                                        }
+                                        (recovering, synced_to) = advance_sync_cursor(
+                                            recovering,
+                                            synced_to,
+                                            pnum,
+                                            r_res.applied_block_id,
+                                            r_res.outcome.block_id,
+                                            apply_writer.provider.head_info().head_block_num,
                                         );
                                     }
-                                    for vote in &r_res.emitted_votes {
-                                        apply_gossip.broadcast_vote(vote);
+                                    BufferedBlockApply::Applied(Err(e)) => {
+                                        misbehavior = classify_outbound_block_rejection(
+                                            &e,
+                                            pnum,
+                                            apply_writer.provider.head_info().lib_block_num,
+                                            &mut block_status,
+                                            &apply_registry,
+                                            || apply_writer.recheck_rejected_block_header(&r2),
+                                        );
+                                        break;
                                     }
-                                    (recovering, synced_to) = advance_sync_cursor(
-                                        recovering,
-                                        synced_to,
-                                        pnum,
-                                        r_res.applied_block_id,
-                                        r_res.outcome.block_id,
-                                        apply_writer.provider.head_info().head_block_num,
-                                    );
-                                } else {
-                                    break;
                                 }
                             }
+                            pending.prune_through(synced_to);
                         }
-                        Err(e) => {
-                            if bnum > synced_to.saturating_add(1) {
-                                if pending.len() < MAX_OUTBOUND_PENDING_BLOCKS {
-                                    pending.entry(bnum).or_insert(relay);
+                        Some(Err(e)) => {
+                            // LIB may have moved past `bnum` while it was being applied (the
+                            // fork tree drops everything below LIB, so the block is unlinkable
+                            // now): stale, exactly like the check above.
+                            let lib_now = apply_writer.provider.head_info().lib_block_num;
+                            if bnum <= lib_now {
+                                tracing::debug!(
+                                    "P2P    outbound peer {apply_peer_addr} block #{bnum} is at or below LIB #{lib_now}; ignoring"
+                                );
+                                apply_registry.record_stale_block_ignored();
+                            } else if is_local_writer_failure(&e) {
+                                // Our own chain writer is unavailable, or a local/capacity
+                                // failure: not the peer's fault.
+                                tracing::warn!(
+                                    "P2P    outbound peer {apply_peer_addr} block #{bnum} not applied for a local reason: {e:#}"
+                                );
+                            } else if e.downcast_ref::<UnlinkableBlockError>().is_none() {
+                                match block_rejection_class(
+                                    &e,
+                                    apply_writer.recheck_rejected_block_header(&relay),
+                                ) {
+                                    // Spring `net_plugin` closes the connection immediately on a
+                                    // block that fails `accept_block` (`closing_mode::immediately`).
+                                    BlockRejectionClass::Header => {
+                                        misbehavior = Some((
+                                            GoAwayReason::Validation,
+                                            format!("block #{bnum} failed validation: {e:#}"),
+                                        ));
+                                    }
+                                    // PRR-051: its header checks passed; an execution failure is
+                                    // only counted, as Spring's `block_status_monitor` does.
+                                    BlockRejectionClass::Execution => {
+                                        apply_registry.record_peer_block_execution_rejected();
+                                        tracing::warn!(
+                                            "P2P    outbound peer {apply_peer_addr} block #{bnum} passed the header checks but failed execution: {e:#}"
+                                        );
+                                        if block_status.rejected() {
+                                            misbehavior = Some((
+                                                GoAwayReason::Validation,
+                                                format!(
+                                                    "{} consecutive unusable blocks, last #{bnum} failed execution: {e:#}",
+                                                    block_status.consecutive()
+                                                ),
+                                            ));
+                                        }
+                                    }
                                 }
-                            } else if e.downcast_ref::<UnlinkableBlockError>().is_some() {
+                            } else if bnum > synced_to.saturating_add(1) {
+                                let window_end = outbound_pending_window_end(
+                                    synced_to,
+                                    inflight_end,
+                                    batch_size,
+                                );
+                                match pending.insert(bnum, relay, synced_to, window_end) {
+                                    PendingInsert::Buffered | PendingInsert::AlreadyBuffered => {}
+                                    rejected => {
+                                        apply_registry.record_outbound_pending_drop();
+                                        let solicited =
+                                            is_solicited_block(bnum, requested_hi, cancelled_hi);
+                                        if solicited
+                                            && matches!(rejected, PendingInsert::OverBudget)
+                                            && bnum <= inflight_end
+                                        {
+                                            refetch_from =
+                                                Some(refetch_from.map_or(bnum, |r| r.min(bnum)));
+                                        }
+                                        if !solicited && block_status.rejected() {
+                                            misbehavior = Some((
+                                                GoAwayReason::Unlinkable,
+                                                format!(
+                                                    "{} consecutive unusable blocks, last #{bnum} outside the requested range (synced_to=#{synced_to}, requested up to #{requested_hi})",
+                                                    block_status.consecutive()
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            } else {
                                 // The peer's next block does not link to our branch: our reversible
                                 // head sits on a fork the peer does not have (e.g. blocks of a producer
                                 // that fell behind). Requesting from `synced_to + 1` again would only
@@ -8389,15 +10143,67 @@ async fn run_outbound_p2p_session(
                                     recovering = true;
                                     synced_to = lib;
                                     inflight_end = 0;
+                                    refetch_from = None;
                                     pending.clear();
+                                    (requested_hi, cancelled_hi) =
+                                        reset_requested_range(requested_hi, cancelled_hi);
+                                }
+                                // A block at or below LIB is stale, never held against the peer.
+                                if bnum > lib && block_status.rejected() {
+                                    misbehavior = Some((
+                                        GoAwayReason::Unlinkable,
+                                        format!(
+                                            "{} consecutive unusable blocks, last unlinkable #{bnum} (synced_to=#{synced_to})",
+                                            block_status.consecutive()
+                                        ),
+                                    ));
                                 }
                             }
                         }
                     }
 
+                    // The block is done with: release its share of the inbound budget (PRR-050).
+                    drop(charge);
+
+                    if let Some((reason, detail)) = misbehavior {
+                        tracing::warn!(
+                            "P2P    outbound peer {apply_peer_addr} disconnected ({reason:?}): {detail}"
+                        );
+                        apply_registry.record_misbehavior_disconnect();
+                        // Best effort: tell the peer why (Spring logs the reason and closes).
+                        let _ = apply_ctrl_tx.try_send(OutboundControlMsg::GoAway(reason));
+                        break Err(OutboundPeerMisbehavior {
+                            peer: apply_peer_addr.clone(),
+                            reason,
+                            detail,
+                        }
+                        .into());
+                    }
+
+                    if let Some(gap) = refetch_from
+                        && synced_to.saturating_add(1) >= gap
+                    {
+                        // Everything below the dropped block is applied: cancel the range still in
+                        // progress and request again from `synced_to + 1` below.
+                        refetch_from = None;
+                        if inflight_end > 0 {
+                            if apply_ctrl_tx
+                                .send(OutboundControlMsg::SyncRequest { start: 0, end: 0 })
+                                .await
+                                .is_err()
+                            {
+                                break Err(anyhow!(
+                                    "outbound peer {apply_peer_addr} control channel closed"
+                                ));
+                            }
+                            inflight_end = 0;
+                        }
+                    }
+
                     let cur_info = apply_writer.provider.head_info();
+                    let may_sync = apply_blocks_connection.load(Ordering::Acquire);
                     if synced_to >= inflight_end {
-                        if synced_to < peer_head {
+                        if synced_to < peer_head && may_sync {
                             let start = synced_to.saturating_add(1);
                             let end = start
                                 .saturating_add(batch_size.saturating_sub(1))
@@ -8412,6 +10218,8 @@ async fn run_outbound_p2p_session(
                                 ));
                             }
                             inflight_end = end;
+                            requested_hi = requested_hi.max(end);
+                            range_progress_at = Instant::now();
                         } else if inflight_end > 0 {
                             // Caught up to peer_head: advertise updated head so Spring `net_plugin`
                             // transitions this connection from `peer_sync` into live broadcast mode.
@@ -8434,7 +10242,11 @@ async fn run_outbound_p2p_session(
                     if new_peer_head > peer_head {
                         peer_head = new_peer_head;
                     }
-                    if trigger_sync && synced_to >= inflight_end && synced_to < peer_head {
+                    if trigger_sync
+                        && synced_to >= inflight_end
+                        && synced_to < peer_head
+                        && apply_blocks_connection.load(Ordering::Acquire)
+                    {
                         let start = synced_to.saturating_add(1);
                         let end = start
                             .saturating_add(batch_size.saturating_sub(1))
@@ -8448,10 +10260,51 @@ async fn run_outbound_p2p_session(
                             ));
                         }
                         inflight_end = end;
+                        requested_hi = requested_hi.max(end);
+                        range_progress_at = Instant::now();
                     }
                 }
+                OutboundApplyItem::SyncStopped => {
+                    if inflight_end > 0 {
+                        if apply_ctrl_tx
+                            .send(OutboundControlMsg::SyncRequest { start: 0, end: 0 })
+                            .await
+                            .is_err()
+                        {
+                            break Err(anyhow!(
+                                "outbound peer {apply_peer_addr} control channel closed"
+                            ));
+                        }
+                        inflight_end = 0;
+                    }
+                    refetch_from = None;
+                    pending.clear();
+                    (requested_hi, cancelled_hi) =
+                        reset_requested_range(requested_hi, cancelled_hi);
+                }
+                OutboundApplyItem::StallCheck | OutboundApplyItem::TimeoutTick
+                    if inflight_end > synced_to
+                        && apply_blocks_connection.load(Ordering::Acquire)
+                        && range_progress_at.elapsed() >= SYNC_RESPONSE_TIMEOUT =>
+                {
+                    // Spring `sync_timeout`: `sync_reassign_fetch`, then `close(true)` without a
+                    // `go_away_message`. Ending the session unregisters the peer, so its LIB no
+                    // longer keeps this node in LIB catch-up, and the reconnect loop dials again.
+                    apply_registry.record_outbound_sync_stall();
+                    tracing::warn!(
+                        "P2P    outbound peer {apply_peer_addr} delivered nothing of sync range up to #{inflight_end} for {}s (synced to #{synced_to}); closing the session",
+                        SYNC_RESPONSE_TIMEOUT.as_secs()
+                    );
+                    break Err(anyhow!(
+                        "outbound peer {apply_peer_addr} sync range up to #{inflight_end} stalled (synced to #{synced_to})"
+                    ));
+                }
+                OutboundApplyItem::StallCheck => {}
                 OutboundApplyItem::TimeoutTick => {
-                    if synced_to < peer_head && synced_to >= inflight_end {
+                    if synced_to < peer_head
+                        && synced_to >= inflight_end
+                        && apply_blocks_connection.load(Ordering::Acquire)
+                    {
                         let start = synced_to.saturating_add(1);
                         let end = start
                             .saturating_add(batch_size.saturating_sub(1))
@@ -8465,6 +10318,8 @@ async fn run_outbound_p2p_session(
                             ));
                         }
                         inflight_end = end;
+                        requested_hi = requested_hi.max(end);
+                        range_progress_at = Instant::now();
                     }
                 }
             }
@@ -8475,8 +10330,41 @@ async fn run_outbound_p2p_session(
     });
 
     let mut outbound_speculative_head: Option<Arc<SavannaBlockHeaderState>> = None;
+    // PRR-048: Spring closes a connection that sent nothing for its heartbeat timeout
+    // (`2 * p2p-keepalive-interval-ms`); so do we.
+    let idle_timeout = idle_timeout_for_keepalive(keepalive_interval);
+    // Reads wake at least this often so the heartbeat timeout is checked on time.
+    let read_timeout = timeout.min(idle_timeout);
+    let mut last_msg_at = Instant::now();
+    // PRR-050: `signed_block` frames from this operator-configured peer are decoded under the
+    // same byte reservation and decode-slot discipline as frames from listener connections.
+    let session_budget = SessionInboundBudget::new(peer_registry);
+    // Transactions execute on the chain writer, after signature recovery: a separate task, so
+    // the read loop never waits for them and the blocks and votes the peer sends after a
+    // transaction are read at once (Spring hands transactions to the chain asynchronously and
+    // keeps reading). Every queued transaction holds its share of the transaction sub-budget
+    // (PRR-050), so the queue is byte-bounded; a transaction that does not fit is dropped and
+    // counted, never waited for.
+    let (session_trx_tx, mut session_trx_rx) =
+        tokio_mpsc::unbounded_channel::<(Vec<u8>, InboundCharge)>();
+    let trx_writer = writer.clone();
+    let trx_gossip = gossip.clone();
+    let session_trx_task = tokio::spawn(async move {
+        while let Some((raw_payload, charge)) = session_trx_rx.recv().await {
+            if let Some((packed, canonical)) = decode_canonical_packed_transaction(&raw_payload)
+                && let Ok((_, true)) = trx_writer.push_transaction_async(packed, false).await
+            {
+                trx_gossip.broadcast_packed_transaction_except(
+                    canonical,
+                    None,
+                    Some(outbound_peer_id),
+                );
+            }
+            drop(charge);
+        }
+    });
     let read_res: Result<()> = loop {
-        let (msg, raw_payload) = tokio::select! {
+        let raw_payload = tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     break Ok(());
@@ -8484,7 +10372,13 @@ async fn run_outbound_p2p_session(
                 continue;
             }
             _ = &mut writer_dead_rx => {
-                break Err(anyhow!("outbound peer {peer_addr} writer task exited"));
+                // A misbehavior disconnect makes the writer exit right after it sends the
+                // `go_away`; report the apply task's typed error if it is (about to be) there,
+                // so the reconnect loop sees `OutboundPeerMisbehavior` (PRR-051).
+                match tokio::time::timeout(Duration::from_millis(100), &mut apply_err_rx).await {
+                    Ok(Ok(err)) => break Err(err),
+                    _ => break Err(anyhow!("outbound peer {peer_addr} writer task exited")),
+                }
             }
             apply_err = &mut apply_err_rx => {
                 match apply_err {
@@ -8492,9 +10386,54 @@ async fn run_outbound_p2p_session(
                     Err(_) => break Err(anyhow!("outbound peer {peer_addr} apply task exited")),
                 }
             }
-            m = rx_half.recv_message_with_raw(timeout) => match m {
-                Ok(pair) => pair,
+            changed = vote_close_rx.changed() => {
+                let reason = if changed.is_ok() { *vote_close_rx.borrow_and_update() } else { None };
+                if let Some(reason) = reason {
+                    if vote_control.close_cause() == PeerCloseCause::SyncUnavailable {
+                        // PRR-049: the sync serving task already sent `go_away(benign_other)`
+                        // after the blocks it could serve (Spring `enqueue_sync_block`).
+                        break Err(anyhow!(
+                            "outbound peer {peer_addr} requested blocks we do not have; closed after go_away(benign_other)"
+                        ));
+                    }
+                    if vote_control.close_cause() == PeerCloseCause::InvalidRequest {
+                        // Spring `handle_message(request_message)` closes without a go_away.
+                        peer_registry.record_misbehavior_disconnect();
+                        break Err(anyhow!(
+                            "outbound peer {peer_addr} sent an invalid request_message; closing"
+                        ));
+                    }
+                    if vote_control.close_cause() == PeerCloseCause::ConsensusLag {
+                        // PRR-049: counted and logged by the broadcaster. Reconnecting resyncs
+                        // the peer from our head instead of leaving it with a silent gap.
+                        break Err(anyhow!(
+                            "outbound peer {peer_addr} fell behind on blocks and votes; reconnecting to resync"
+                        ));
+                    }
+                    // The vote pool already logged why; Spring sends no go_away here.
+                    peer_registry.record_misbehavior_disconnect();
+                    break Err(OutboundPeerVoteMisbehavior {
+                        peer: peer_addr.to_owned(),
+                        reason,
+                    }
+                    .into());
+                }
+                continue;
+            }
+            m = rx_half.recv_frame_payload(read_timeout) => match m {
+                Ok(payload) => {
+                    last_msg_at = Instant::now();
+                    payload
+                }
                 Err(P2pError::Timeout(_)) => {
+                    if last_msg_at.elapsed() >= idle_timeout {
+                        peer_registry.record_idle_timeout();
+                        tracing::info!(
+                            "P2P    outbound peer {peer_addr} sent nothing for {} ms; reconnecting (heartbeat timeout)",
+                            idle_timeout.as_millis()
+                        );
+                        break Err(anyhow!("outbound peer {peer_addr} heartbeat timeout"));
+                    }
                     if apply_tx.send(OutboundApplyItem::TimeoutTick).await.is_err() {
                         break Err(anyhow!("outbound peer {peer_addr} apply pipeline closed"));
                     }
@@ -8504,35 +10443,156 @@ async fn run_outbound_p2p_session(
             }
         };
 
+        // The body starts after the tag as it was actually encoded (never at a fixed offset).
+        let peeked = NetMessage::peek_payload_tag(&raw_payload);
+        let tag_len = peeked.map_or(0, |(_, len)| len);
+        // PRR-050: reserve the worst-case decoded weight and a decode slot before decoding a
+        // block; reading this socket waits meanwhile (backpressure).
+        let mut block_admission = None;
+        if matches!(peeked, Some((7, _)))
+            && let Some((_, bnum)) =
+                crate::p2p::peek_signed_block_header(raw_payload.get(tag_len..).unwrap_or_default())
+            && bnum <= writer.provider.head_info().lib_block_num
+        {
+            // A block at or below LIB, from its header alone (Spring "received block less than
+            // froot"): never decoded, reserved or pre-recovered. It still goes to the apply
+            // task, in order, for the sync range bookkeeping (PRR-051).
+            telemetry.peer_block_received(
+                peer_addr,
+                bnum,
+                raw_payload.len().saturating_sub(tag_len),
+            );
+            if apply_tx
+                .send(OutboundApplyItem::Block {
+                    bnum,
+                    relay: Vec::new(),
+                    pre_pending: None,
+                    in_flight: None,
+                    header_rejection: None,
+                    charge: None,
+                })
+                .await
+                .is_err()
+            {
+                break Err(anyhow!("outbound peer {peer_addr} apply pipeline closed"));
+            }
+            continue;
+        }
+        if matches!(peeked, Some((7, _))) {
+            let admitted = tokio::select! {
+                a = session_budget.admit_block_decode(raw_payload.len()) => a,
+                () = wait_for_shutdown(shutdown_rx) => None,
+            };
+            match admitted {
+                Some(a) => block_admission = Some(a),
+                None => break Ok(()),
+            }
+        }
+        let msg = match NetMessage::decode_payload(&raw_payload) {
+            Ok(msg) => msg,
+            Err(e) => break Err(P2pError::from(e).into()),
+        };
+
         match msg {
             NetMessage::SignedBlock(sb) => {
                 let bnum = sb.block_num();
-                let raw = raw_payload.get(1..).unwrap_or_default().to_vec();
-                telemetry.peer_block_received(peer_addr, bnum, raw.len());
-                let relay = raw.clone();
-                let crate::p2p::SignedBlock {
-                    header,
-                    transactions,
-                    block_extensions,
-                    ..
-                } = *sb;
-                let parsed = transactions.map(|transactions| SignedBlock {
-                    signed_header: header,
-                    transactions,
-                    block_extensions,
-                });
-                // Launch off-thread `PreRecoveryPool` immediately before handing off to the
-                // FIFO apply consumer so block `N+1..N+8` overlap with writer applying block `N`.
-                let pre_pending = Box::new(writer.spawn_pre_recover_block_with_cursor(
-                    raw,
-                    parsed,
-                    Some(&mut outbound_speculative_head),
-                ));
+                let raw_len = raw_payload.len().saturating_sub(tag_len);
+                // Held until the apply task is done with the block (PRR-050).
+                let charge = block_admission
+                    .take()
+                    .map(|admission| admission.decoded(raw_payload.len(), &sb));
+                telemetry.peer_block_received(peer_addr, bnum, raw_len);
+                // Like Spring `net_plugin` ("received block less than froot"), a block at or below
+                // LIB is stale: skip its signature/QC pre-recovery and relay copy. It still goes
+                // to the apply task (in order) so the sync range bookkeeping sees it (PRR-051).
+                let mut in_flight = None;
+                let mut header_rejection = None;
+                let (relay, pre_pending) = if bnum <= writer.provider.head_info().lib_block_num {
+                    (Vec::new(), None)
+                } else {
+                    // Store and relay the canonical encoding of what was decoded (Spring
+                    // re-packs the block it unpacked), never non-canonical wire bytes.
+                    let raw = match crate::p2p::canonical_signed_block_bytes(
+                        raw_payload.get(tag_len..).unwrap_or_default(),
+                        &sb,
+                    ) {
+                        Ok((canonical, differed)) => {
+                            if differed {
+                                peer_registry.record_noncanonical_block_frame();
+                            }
+                            canonical
+                        }
+                        Err(e) => {
+                            break Err(anyhow!(
+                                "outbound peer {peer_addr} block #{bnum} cannot be re-encoded: {e}"
+                            ));
+                        }
+                    };
+                    let relay = raw.clone();
+                    let crate::p2p::SignedBlock {
+                        header,
+                        transactions,
+                        block_extensions,
+                        ..
+                    } = *sb;
+                    let parsed = transactions.map(|transactions| SignedBlock {
+                        signed_header: header,
+                        transactions,
+                        block_extensions,
+                    });
+                    // PRR-047: cheap admission checks first. Only the first copy of a linkable
+                    // block that passes the header pre-check launches off-thread
+                    // `PreRecoveryPool` work (before the FIFO apply consumer, so blocks
+                    // `N+1..N+8` overlap with the writer applying block `N`). Duplicates and
+                    // unlinkable blocks still go to the apply task, without pre-recovery, so
+                    // the sync-range bookkeeping and the PRR-051 out-of-order buffer see them.
+                    let pending = match parsed {
+                        Some(sb) => match writer.dispatch_peer_block(
+                            raw,
+                            sb,
+                            Some(&mut outbound_speculative_head),
+                        ) {
+                            PeerBlockDispatch::Stale => None,
+                            PeerBlockDispatch::Known(p) | PeerBlockDispatch::Duplicate(p) => {
+                                peer_registry.record_peer_block_duplicate_skipped();
+                                Some(p)
+                            }
+                            PeerBlockDispatch::Unlinkable(p) => Some(p),
+                            PeerBlockDispatch::Invalid(reason) => {
+                                peer_registry.record_peer_block_header_rejected();
+                                header_rejection = Some(reason);
+                                None
+                            }
+                            PeerBlockDispatch::Admitted(p, token) => {
+                                in_flight = Some(token);
+                                Some(p)
+                            }
+                            // Its parent is still in flight and its header did not verify
+                            // against it: checked against our head at its turn (PRR-047).
+                            PeerBlockDispatch::Deferred(raw, sb, token) => {
+                                in_flight = Some(token);
+                                Some(PreRecoverPending::Unchecked {
+                                    raw_signed_block: raw,
+                                    parsed_block: sb,
+                                })
+                            }
+                        },
+                        None => Some(PreRecoverPending::Ready {
+                            raw_signed_block: raw,
+                            parsed_block: None,
+                            pre_recovered: None,
+                        }),
+                    };
+                    (relay, pending.map(Box::new))
+                };
                 if apply_tx
                     .send(OutboundApplyItem::Block {
                         bnum,
                         relay,
                         pre_pending,
+                        in_flight,
+                        header_rejection,
+                        charge,
                     })
                     .await
                     .is_err()
@@ -8553,23 +10613,92 @@ async fn run_outbound_p2p_session(
                         "peer {peer_addr} re-handshake self-connect (node_id {local_node_id})"
                     ));
                 }
-                if hs.node_id != outbound_node_guard.node_id() {
-                    let Some(new_guard) = peer_registry.try_register_outbound(hs.node_id) else {
-                        break Err(anyhow!(
-                            "peer {peer_addr} re-handshake duplicate node_id {}",
-                            hs.node_id
-                        ));
-                    };
-                    outbound_node_guard = new_guard;
+                if !handshake_is_valid(&hs) {
+                    // Spring `connection::is_valid` on every handshake: `go_away(fatal_other)`,
+                    // then close. Its LIB is not recorded; ending the session forgets the one
+                    // recorded from the previous handshake.
+                    peer_registry.record_invalid_handshake();
+                    peer_registry.note_peer_fork_db_root(outbound_peer_id, None);
+                    let _ = ctrl_tx.try_send(OutboundControlMsg::GoAway(GoAwayReason::FatalOther));
+                    break Err(OutboundPeerMisbehavior {
+                        peer: peer_addr.to_owned(),
+                        reason: GoAwayReason::FatalOther,
+                        detail: format!(
+                            "invalid re-handshake: fork_db_root #{} above fork_db_head #{}",
+                            hs.fork_db_root_num, hs.fork_db_head_num
+                        ),
+                    }
+                    .into());
+                }
+                if !outbound_node_guard.rebind(hs.node_id) {
+                    break Err(anyhow!(
+                        "peer {peer_addr} re-handshake duplicate node_id {}",
+                        hs.node_id
+                    ));
                 }
                 if hs.p2p_address.contains(":blk") {
-                    suppress_outbound_tx.store(true, Ordering::Relaxed);
+                    peer_registry.tighten_tx_suppression(outbound_peer_id);
+                }
+                // A re-handshake may switch the connection between transaction-only and blocks
+                // (PRR-048): stop or resume syncing from it and serving its block requests.
+                let blocks = !is_transactions_only_address(&hs.p2p_address);
+                sync_server.set_blocks_connection(blocks);
+                sync_server.set_peer_fork_db_root(hs.fork_db_root_num);
+                // Spring sends blocks and votes to block connections only.
+                peer_registry.set_blocks_connection(outbound_peer_id, blocks);
+                peer_registry.note_peer_fork_db_root(
+                    outbound_peer_id,
+                    blocks.then_some(hs.fork_db_root_num),
+                );
+                if blocks_connection.swap(blocks, Ordering::AcqRel)
+                    && !blocks
+                    && apply_tx.send(OutboundApplyItem::SyncStopped).await.is_err()
+                {
+                    break Err(anyhow!("outbound peer {peer_addr} apply pipeline closed"));
                 }
                 telemetry.peer_handshake_updated(
                     peer_addr,
                     hs.fork_db_head_num,
                     hs.fork_db_root_num,
                 );
+                // Spring `sync_manager::recv_handshake`, as on listener connections: our
+                // handshake when we are behind the peer's LIB (case 1, throttled), a
+                // `notice_message` when the peer is behind us (cases 2 and 4).
+                if blocks {
+                    let ours = writer.provider.head_info();
+                    let reply = rehandshake_reply(
+                        ours,
+                        &hs,
+                        BlockProvider::earliest_available_block_num(writer.provider.as_ref()),
+                        min_blocks_distance(keepalive_interval),
+                        last_handshake_sent,
+                        Instant::now(),
+                        || sync_server.block_on_fork(&hs.fork_db_head_id).0,
+                    );
+                    let controls = match reply {
+                        RehandshakeReply::Nothing => Vec::new(),
+                        RehandshakeReply::Handshake => {
+                            last_handshake_sent = Some((ours.head_block_id, Instant::now()));
+                            vec![OutboundControlMsg::SendHandshake(ours)]
+                        }
+                        reply @ (RehandshakeReply::Notice(..) | RehandshakeReply::Request(_)) => {
+                            reply
+                                .into_sync_messages()
+                                .into_iter()
+                                .map(OutboundControlMsg::Message)
+                                .collect()
+                        }
+                    };
+                    for control in controls {
+                        // Best effort, like the writer's other replies: a full control queue
+                        // only drops this answer.
+                        if let Err(tokio_mpsc::error::TrySendError::Closed(_)) =
+                            ctrl_tx.try_send(control)
+                        {
+                            break;
+                        }
+                    }
+                }
                 if apply_tx
                     .send(OutboundApplyItem::PeerHeadUpdated {
                         peer_head: hs.fork_db_head_num,
@@ -8582,24 +10711,19 @@ async fn run_outbound_p2p_session(
                 }
             }
             NetMessage::PackedTransaction { .. } => {
-                let raw_trx = raw_payload.get(1..).unwrap_or_default().to_vec();
-                if let Ok(packed) = PackedTransaction::from_fc_bytes(&raw_trx)
-                    && let Ok((_, true)) = writer.push_transaction_async(packed, false).await
-                {
-                    gossip.broadcast_packed_transaction_except(
-                        raw_trx,
-                        None,
-                        Some(outbound_peer_id),
-                    );
+                // Never awaited here (see `session_trx_task`).
+                if let Some(charge) = session_budget.try_reserve_tx(raw_payload.len()) {
+                    let _ = session_trx_tx.send((
+                        raw_payload.get(tag_len..).unwrap_or_default().to_vec(),
+                        charge,
+                    ));
                 }
             }
             NetMessage::Vote(vote) => {
-                if let Ok(outcome) = writer.ingest_vote((*vote).clone()).await {
-                    record_vote_telemetry(telemetry, &outcome);
-                    if matches!(outcome, ForkVoteOutcome::Accepted { .. }) {
-                        gossip.broadcast_vote_except(&vote, None, Some(outbound_peer_id));
-                    }
-                }
+                // PRR-046: verified off the chain writer; relayed only once verified. No inbound
+                // vote sub-budget charge here: outbound peers are operator-configured, and their
+                // queued votes are still bounded by the vote processor's per-connection quota.
+                let _ = votes.submit(&vote_peer, vote, None);
             }
             NetMessage::Time(tm) => {
                 if tm.xmt == 0 {
@@ -8635,18 +10759,58 @@ async fn run_outbound_p2p_session(
             NetMessage::GoAway(ga) => {
                 break Err(anyhow!("peer {peer_addr} sent go_away: {:?}", ga.reason));
             }
-            _ => {}
+            // PRR-049: serve the peer's sync requests on outbound sessions too, with the same
+            // routine as the listener. Spring closes a sync source that answers nothing within
+            // `resp_expected_period`, so ignoring them would make it drop us every few seconds.
+            NetMessage::SyncRequest(sr) => sync_server.sync_request(sr),
+            NetMessage::Request(req) => sync_server.request(&req),
+            NetMessage::Notice(notice) => {
+                // Spring announces its head with a catch-up notice: sync from it if it is ahead.
+                if let Some(head) = notice_peer_head(&notice)
+                    && apply_tx
+                        .send(OutboundApplyItem::PeerHeadUpdated {
+                            peer_head: head,
+                            trigger_sync: true,
+                        })
+                        .await
+                        .is_err()
+                {
+                    break Err(anyhow!("outbound peer {peer_addr} apply pipeline closed"));
+                }
+            }
+            NetMessage::BlockNack { .. }
+            | NetMessage::BlockNotice { .. }
+            | NetMessage::GossipBpPeers { .. }
+            | NetMessage::TransactionNotice { .. } => {}
         }
     };
 
+    drop(sync_server);
+    drop(session_trx_tx);
+    session_trx_task.abort();
     drop(apply_tx);
     if *shutdown_rx.borrow() {
         apply_task.abort();
     }
     let _ = apply_task.await;
     drop(ctrl_tx);
-    writer_task.abort();
-    let _ = writer_task.await;
+    // A misbehavior disconnect queued a `go_away_message`; give the writer a moment to send it
+    // (it exits right after) before tearing the connection down.
+    let mut writer_finished = false;
+    if read_res
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.downcast_ref::<OutboundPeerMisbehavior>().is_some())
+    {
+        writer_finished =
+            tokio::time::timeout(timeout.min(Duration::from_secs(1)), &mut writer_task)
+                .await
+                .is_ok();
+    }
+    if !writer_finished {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
     drop(outbound_node_guard);
     read_res
 }
@@ -8720,6 +10884,8 @@ mod tests {
             max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
             sync_batch_size: 16,
             contracts_console: false,
+            p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
 
         let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
@@ -8763,10 +10929,17 @@ mod tests {
             .request_sync_blocks(458_494_129, 458_494_130, Duration::from_secs(5))
             .await
             .expect("sync request");
-        let m1 = p2p_client
-            .recv_message(Duration::from_secs(5))
-            .await
-            .expect("recv 458494129");
+        // Past the sync notices sent after the handshake (Spring `recv_handshake`).
+        let m1 = loop {
+            match p2p_client
+                .recv_message(Duration::from_secs(5))
+                .await
+                .expect("recv 458494129")
+            {
+                NetMessage::Notice(_) | NetMessage::Request(_) => {}
+                msg => break msg,
+            }
+        };
         let m2 = p2p_client
             .recv_message(Duration::from_secs(5))
             .await
@@ -9050,6 +11223,8 @@ mod tests {
             max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
             sync_batch_size: 16,
             contracts_console: false,
+            p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
         let handle = NodeRuntime::start(boot_cfg.clone())
             .await
@@ -9186,6 +11361,8 @@ mod tests {
             max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
             sync_batch_size: 16,
             contracts_console: false,
+            p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
 
         let handle = NodeRuntime::start(boot_cfg.clone())
@@ -9196,7 +11373,11 @@ mod tests {
         // AND enforces configured `p2p_tx_isolated_peers` on loopback inbound peers.
         let p2p_addr = handle.p2p_local_addr().expect("p2p addr");
         let registry = handle.peer_registry();
-        let peer_node_id = Checksum256::from_bytes([0xAB; 32]);
+        // Lower than our own `node_id`, so under Spring's duplicate tie-break (PRR-048) an
+        // inbound connection to a node we already reach outbound is the duplicate.
+        let mut low_id = [0u8; 32];
+        low_id[31] = 0xAB;
+        let peer_node_id = Checksum256::from_bytes(low_id);
         let outbound_guard = registry
             .try_register_outbound(peer_node_id)
             .expect("reserve outbound node_id");
@@ -9407,6 +11588,8 @@ mod tests {
             max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
             sync_batch_size: 16,
             contracts_console: false,
+            p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
         let gap_err = match NodeRuntime::start(gapped_cfg.clone()).await {
             Ok(_) => panic!("non-contiguous ship_dir behind base_head must fail startup"),
@@ -9785,6 +11968,8 @@ mod tests {
                 max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
                 sync_batch_size: 16,
                 contracts_console: false,
+                p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+                vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
             };
 
         // 2a. Disk-backed SHiP with unlimited retention (`0`) -> hot RAM capped at 64.
@@ -9938,6 +12123,8 @@ mod tests {
                 max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
                 sync_batch_size: 16,
                 contracts_console: false,
+                p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+                vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
             };
 
         // -------------------------------------------------------------------------
@@ -10660,7 +12847,7 @@ mod prr052_prr078_runtime_tests {
             .to_path_buf()
     }
 
-    fn test_config(data_dir: PathBuf, backend: ReplayBackendKind) -> NodeRuntimeConfig {
+    pub(super) fn test_config(data_dir: PathBuf, backend: ReplayBackendKind) -> NodeRuntimeConfig {
         let root = workspace_root();
         let spec = ChainSpec::from_toml_file(root.join("specs/telos-testnet.toml"))
             .expect("load telos-testnet spec");
@@ -10700,6 +12887,8 @@ mod prr052_prr078_runtime_tests {
             max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
             sync_batch_size: 16,
             contracts_console: false,
+            p2p_keepalive_interval: crate::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+            vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         }
     }
 
@@ -11500,5 +13689,3361 @@ mod prr053_runtime_tests {
             reversible_depth_alert_step(0, 1_000_000, 0),
             (0, ReversibleDepthAlert::Quiet)
         );
+    }
+}
+
+#[cfg(test)]
+mod prr050_prr051_p2p_tests {
+    use super::*;
+    use crate::p2p::{HandshakeMessage, IdListMode, NetMessage};
+    use crate::replay::read_blocks_file;
+    use antelope_primitives::{BlockHeader, Extension, Name, SignedBlockHeader, WireSignature};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::str::FromStr;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    pub(super) const FAKE_IO: Duration = Duration::from_secs(20);
+
+    fn registry() -> Arc<PeerRegistry> {
+        Arc::new(PeerRegistry::new())
+    }
+
+    #[test]
+    fn prr051_pending_buffer_is_window_byte_and_count_bounded() {
+        let reg = registry();
+        let mut pending = OutboundPendingBlocks::new(1_000, 4, Arc::clone(&reg));
+        // `synced_to + 1` is applied directly, never buffered; nor anything past the window.
+        assert_eq!(
+            pending.insert(101, vec![0; 10], 100, 116),
+            PendingInsert::OutsideWindow
+        );
+        assert_eq!(
+            pending.insert(117, vec![0; 10], 100, 116),
+            PendingInsert::OutsideWindow
+        );
+        assert_eq!(
+            pending.insert(100, vec![0; 10], 100, 116),
+            PendingInsert::OutsideWindow
+        );
+        // In-window blocks are buffered until the byte budget is used up.
+        assert_eq!(
+            pending.insert(103, vec![3; 400], 100, 116),
+            PendingInsert::Buffered
+        );
+        assert_eq!(
+            pending.insert(102, vec![2; 400], 100, 116),
+            PendingInsert::Buffered
+        );
+        assert_eq!(
+            pending.insert(102, vec![9; 10], 100, 116),
+            PendingInsert::AlreadyBuffered
+        );
+        assert_eq!(
+            pending.insert(104, vec![4; 400], 100, 116),
+            PendingInsert::OverBudget
+        );
+        assert_eq!(
+            pending.insert(105, vec![5; 100], 100, 116),
+            PendingInsert::Buffered
+        );
+        assert_eq!(
+            pending.insert(106, vec![6; 50], 100, 116),
+            PendingInsert::Buffered
+        );
+        // Count cap.
+        assert_eq!(
+            pending.insert(107, vec![7; 1], 100, 116),
+            PendingInsert::OverBudget
+        );
+        assert_eq!(pending.bytes(), 950);
+        assert_eq!(reg.stats().outbound_pending_bytes, 950);
+        assert_eq!(reg.stats().outbound_pending_bytes_peak, 950);
+
+        // Honest out-of-order delivery inside the window drains in order once the gap fills.
+        assert_eq!(pending.take(101), None);
+        assert_eq!(pending.take(102), Some(vec![2; 400]));
+        assert_eq!(pending.take(103), Some(vec![3; 400]));
+        assert_eq!(pending.take(104), None);
+        assert_eq!(reg.stats().outbound_pending_bytes, 150);
+
+        // Blocks at or below the cursor are pruned; dropping the buffer releases the gauge.
+        pending.prune_through(105);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(reg.stats().outbound_pending_bytes, 50);
+        drop(pending);
+        assert_eq!(reg.stats().outbound_pending_bytes, 0);
+        assert_eq!(reg.stats().outbound_pending_bytes_peak, 950);
+    }
+
+    #[test]
+    fn prr051_window_follows_the_requested_range_and_never_runs_far_ahead() {
+        // Sync range in flight: window ends at the requested end.
+        assert_eq!(outbound_pending_window_end(100, 116, 16), 116);
+        assert_eq!(outbound_pending_window_end(100, 350, 250), 350);
+        // Live gossip (no range in flight): a short window past the cursor.
+        assert_eq!(
+            outbound_pending_window_end(100, 0, 250),
+            100 + OUTBOUND_PENDING_LIVE_WINDOW
+        );
+        // Never further ahead than one batch even if `inflight_end` is stale-high.
+        assert_eq!(outbound_pending_window_end(100, 5_000, 250), 350);
+        assert_eq!(
+            outbound_pending_byte_budget(8 * 1024 * 1024),
+            32 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn prr051_block_status_disconnects_after_consecutive_rejections_only() {
+        let reg = registry();
+        let mut status = OutboundBlockStatus::default();
+        for _ in 1..MAX_CONSECUTIVE_REJECTED_BLOCKS {
+            assert!(!status.rejected());
+        }
+        status.accepted();
+        for _ in 1..MAX_CONSECUTIVE_REJECTED_BLOCKS {
+            assert!(!status.rejected());
+        }
+        assert!(status.rejected());
+
+        // A local writer failure is never blamed on the peer; validation failures are.
+        let mut status = OutboundBlockStatus::default();
+        let local: anyhow::Error =
+            WriterUnavailableError("chain writer thread has stopped".to_owned()).into();
+        assert!(
+            classify_outbound_block_rejection(&local, 5, 0, &mut status, &reg, || None).is_none()
+        );
+        let invalid = anyhow!("consensus validation failed after head #4");
+        assert!(matches!(
+            classify_outbound_block_rejection(&invalid, 5, 0, &mut status, &reg, || None),
+            Some((GoAwayReason::Validation, _))
+        ));
+        let unlinkable: anyhow::Error = UnlinkableBlockError {
+            block_num: 5,
+            block_id: Checksum256::ZERO,
+            prev_id: Checksum256::ZERO,
+            head_block_num: 3,
+        }
+        .into();
+        assert!(
+            classify_outbound_block_rejection(&unlinkable, 5, 0, &mut status, &reg, || None)
+                .is_none()
+        );
+        assert_eq!(status.consecutive(), 1);
+
+        // A block at or below LIB is stale: never counted, whatever the error (Spring ignores
+        // blocks at or below its fork database root).
+        for _ in 0..MAX_CONSECUTIVE_REJECTED_BLOCKS {
+            assert!(
+                classify_outbound_block_rejection(&unlinkable, 5, 5, &mut status, &reg, || None)
+                    .is_none()
+            );
+            assert!(
+                classify_outbound_block_rejection(&invalid, 4, 5, &mut status, &reg, || None)
+                    .is_none()
+            );
+        }
+        assert_eq!(status.consecutive(), 1);
+
+        // Local or capacity failures (fork tree budget, fork-switch preconditions, recording a
+        // validated block) are not held against the peer either, even behind added context.
+        let budget: anyhow::Error =
+            LocalApplyError("non-canonical fork tree budget reached".to_owned()).into();
+        assert!(
+            classify_outbound_block_rejection(&budget, 5, 0, &mut status, &reg, || None).is_none()
+        );
+        let recording = anyhow!("block log append failed")
+            .context(LocalApplyError(
+                "block #5 passed validation but recording it failed".to_owned(),
+            ))
+            .context("outer context");
+        assert!(is_local_writer_failure(&recording));
+        assert!(
+            classify_outbound_block_rejection(&recording, 5, 0, &mut status, &reg, || None)
+                .is_none()
+        );
+        let halted = anyhow::Error::from(WriterUnavailableError("halted".to_owned()))
+            .context("consensus validation failed after head #4");
+        assert!(
+            classify_outbound_block_rejection(&halted, 5, 0, &mut status, &reg, || None).is_none()
+        );
+        assert_eq!(status.consecutive(), 1);
+    }
+
+    // ---- In-process fake Spring peer driving a real outbound session -----------------------
+
+    pub(super) fn garbage_prev(block_num_minus_one: u32, salt: u8) -> Checksum256 {
+        let mut bytes = [salt; 32];
+        bytes[0..4].copy_from_slice(&block_num_minus_one.to_be_bytes());
+        Checksum256::from_bytes(bytes)
+    }
+
+    /// A syntactically valid signed block after `prev` padded with an opaque block extension.
+    pub(super) fn raw_block(prev: Checksum256, slot: u32, pad: usize) -> Vec<u8> {
+        antelope_primitives::SignedBlock {
+            signed_header: SignedBlockHeader {
+                header: BlockHeader {
+                    timestamp: BlockSlot::new(slot),
+                    producer: Name::from_str("eosio").unwrap(),
+                    confirmed: 0,
+                    previous: prev,
+                    transaction_mroot: Checksum256::ZERO,
+                    action_mroot: Checksum256::ZERO,
+                    schedule_version: 1 << 31,
+                    new_producers: None,
+                    header_extensions: Vec::new(),
+                },
+                producer_signature: WireSignature::K1([0x1F; 65]),
+            },
+            transactions: Vec::new(),
+            block_extensions: vec![Extension {
+                kind: 0x7FFF,
+                data: vec![0x5A; pad],
+            }],
+        }
+        .to_fc_bytes()
+        .unwrap()
+    }
+
+    pub(super) async fn read_msg(stream: &mut TcpStream, timeout: Duration) -> Option<NetMessage> {
+        let mut hdr = [0u8; 4];
+        match tokio::time::timeout(timeout, stream.read_exact(&mut hdr)).await {
+            Ok(Ok(_)) => {}
+            _ => return None,
+        }
+        let mut body = vec![0u8; u32::from_le_bytes(hdr) as usize];
+        match tokio::time::timeout(timeout, stream.read_exact(&mut body)).await {
+            Ok(Ok(_)) => NetMessage::decode_payload(&body).ok(),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn write_payload(
+        stream: &mut TcpStream,
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        let len = u32::try_from(payload.len()).expect("frame fits u32");
+        stream.write_all(&len.to_le_bytes()).await?;
+        stream.write_all(payload).await?;
+        stream.flush().await
+    }
+
+    pub(super) async fn send_block(stream: &mut TcpStream, raw: &[u8]) -> std::io::Result<()> {
+        let mut payload = Vec::with_capacity(raw.len() + 1);
+        payload.push(7);
+        payload.extend_from_slice(raw);
+        write_payload(stream, &payload).await
+    }
+
+    /// Accepts the node's outbound connection, reads its handshake, and answers with a
+    /// handshake claiming a head `head_ahead` blocks past the node's.
+    pub(super) async fn accept_fake_peer(
+        listener: &TcpListener,
+        chain_id: Checksum256,
+        head_ahead: u32,
+    ) -> (TcpStream, HandshakeMessage) {
+        accept_fake_peer_as(
+            listener,
+            chain_id,
+            head_ahead,
+            Checksum256::from_bytes([0x77; 32]),
+        )
+        .await
+    }
+
+    /// [`accept_fake_peer`] answering with handshake `node_id`.
+    pub(super) async fn accept_fake_peer_as(
+        listener: &TcpListener,
+        chain_id: Checksum256,
+        head_ahead: u32,
+        node_id: Checksum256,
+    ) -> (TcpStream, HandshakeMessage) {
+        // Under heavy CPU load the node's dial can time out and be retried: a connection it
+        // closed before sending its handshake is dropped and the next dial accepted.
+        let deadline = Instant::now() + FAKE_IO;
+        let (mut stream, node_hs) = 'dial: loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (mut stream, _) = tokio::time::timeout(left, listener.accept())
+                .await
+                .expect("node dials the fake peer")
+                .expect("accept");
+            loop {
+                match read_msg(&mut stream, FAKE_IO).await {
+                    Some(NetMessage::Handshake(hs)) => break 'dial (stream, *hs),
+                    Some(_) => {}
+                    None => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "node closed before its handshake"
+                        );
+                        continue 'dial;
+                    }
+                }
+            }
+        };
+        let reply = HandshakeMessage::new_full_node(
+            chain_id,
+            node_id,
+            node_hs.fork_db_root_num,
+            node_hs.fork_db_root_id,
+            node_hs.fork_db_head_num + head_ahead,
+            Checksum256::from_bytes([0x78; 32]),
+            1,
+        );
+        let payload = NetMessage::Handshake(Box::new(reply))
+            .encode_payload()
+            .expect("encode handshake");
+        write_payload(&mut stream, &payload)
+            .await
+            .expect("reply handshake");
+        (stream, node_hs)
+    }
+
+    pub(super) async fn expect_sync_request(stream: &mut TcpStream) -> (u32, u32) {
+        loop {
+            match read_msg(stream, FAKE_IO).await {
+                Some(NetMessage::SyncRequest(sr)) if sr.end_block > 0 => {
+                    return (sr.start_block, sr.end_block);
+                }
+                Some(_) => {}
+                None => panic!("node closed before requesting blocks"),
+            }
+        }
+    }
+
+    /// Reads until the node sends a `go_away_message` and then closes the connection.
+    pub(super) async fn expect_go_away_then_close(stream: &mut TcpStream) -> GoAwayReason {
+        let reason = loop {
+            match read_msg(stream, FAKE_IO).await {
+                Some(NetMessage::GoAway(ga)) => break ga.reason,
+                Some(_) => {}
+                None => {
+                    panic!("node never sent go_away (connection still open or closed silently)")
+                }
+            }
+        };
+        let mut buf = [0u8; 64];
+        loop {
+            match tokio::time::timeout(FAKE_IO, stream.read(&mut buf)).await {
+                Ok(Ok(0) | Err(_)) => return reason,
+                Ok(Ok(_)) => {}
+                Err(_) => panic!("node did not close the connection after go_away"),
+            }
+        }
+    }
+
+    pub(super) async fn start_node_with_fake_peer(
+        tmp: &TempDir,
+        max_frame_bytes: usize,
+    ) -> (NodeRuntimeHandle, TcpListener, Checksum256) {
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind fake peer");
+        let mut cfg = super::prr052_prr078_runtime_tests::test_config(
+            tmp.path().join("node"),
+            ReplayBackendKind::Mem,
+        );
+        cfg.p2p_peers = vec![listener.local_addr().unwrap().to_string()];
+        cfg.max_frame_bytes = max_frame_bytes;
+        cfg.sync_batch_size = 16;
+        let chain_id = cfg.chain_id;
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        (handle, listener, chain_id)
+    }
+
+    pub(super) async fn wait_stats(
+        reg: &PeerRegistry,
+        what: &str,
+        pred: impl Fn(&crate::p2p_server::P2pServerStats) -> bool,
+    ) -> crate::p2p_server::P2pServerStats {
+        let deadline = Instant::now() + FAKE_IO;
+        loop {
+            let s = reg.stats();
+            if pred(&s) {
+                return s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {s:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// PRR-051: a peer that answers our sync request with large garbage blocks gets at most the
+    /// byte budget buffered, and the first block that fails validation closes the session with
+    /// `go_away(validation)` (Spring closes immediately on an invalid block).
+    #[tokio::test]
+    async fn prr051_garbage_sync_blocks_are_byte_bounded_and_invalid_block_disconnects() {
+        const MAX_FRAME: usize = 1024 * 1024;
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, listener, chain_id) = start_node_with_fake_peer(&tmp, MAX_FRAME).await;
+        let reg = handle.peer_registry();
+        let (mut peer, node_hs) = accept_fake_peer(&listener, chain_id, 1_000).await;
+        let head = node_hs.fork_db_head_num;
+        let (start, end) = expect_sync_request(&mut peer).await;
+        assert_eq!((start, end), (head + 1, head + 16));
+
+        // 15 in-range, unlinkable 512 KiB blocks: ~7.5 MiB offered vs a 4 MiB budget.
+        for bn in head + 2..=head + 16 {
+            let raw = raw_block(garbage_prev(bn - 1, 0xC3), 9_000 + bn, 512 * 1024);
+            send_block(&mut peer, &raw)
+                .await
+                .expect("send garbage block");
+        }
+        // The block the node is waiting for links to its head but is not validly signed.
+        let invalid = raw_block(node_hs.fork_db_head_id, 9_000 + head + 1, 16);
+        send_block(&mut peer, &invalid)
+            .await
+            .expect("send invalid block");
+
+        assert_eq!(
+            expect_go_away_then_close(&mut peer).await,
+            GoAwayReason::Validation
+        );
+        let stats = wait_stats(&reg, "pending released", |s| {
+            s.peers_disconnected_misbehavior >= 1 && s.outbound_pending_bytes == 0
+        })
+        .await;
+        let budget = outbound_pending_byte_budget(MAX_FRAME) as u64;
+        assert!(stats.outbound_pending_bytes_peak > 0, "{stats:?}");
+        assert!(
+            stats.outbound_pending_bytes_peak <= budget,
+            "buffered bytes must stay within {budget}: {stats:?}"
+        );
+        assert!(stats.outbound_pending_dropped_blocks >= 1, "{stats:?}");
+        drop(peer);
+        drop(listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Sends a `time_message` ping to the node and returns the notices and requests it sent
+    /// before the reply (the session answers frames in order).
+    async fn replies_until_ping_reply(stream: &mut TcpStream) -> Vec<NetMessage> {
+        const XMT: i64 = 0x5151_5151;
+        let ping = NetMessage::Time(TimeMessage {
+            org: 0,
+            rec: 0,
+            xmt: XMT,
+            dst: 0,
+        })
+        .encode_payload()
+        .expect("encode ping");
+        write_payload(stream, &ping).await.expect("send ping");
+        let mut replies = Vec::new();
+        loop {
+            match read_msg(stream, FAKE_IO).await {
+                Some(NetMessage::Time(tm)) if tm.org == XMT => return replies,
+                Some(
+                    msg @ (NetMessage::Notice(_)
+                    | NetMessage::Request(_)
+                    | NetMessage::Handshake(_)),
+                ) => replies.push(msg),
+                Some(NetMessage::GoAway(ga)) => panic!("go_away {:?}", ga.reason),
+                Some(_) => {}
+                None => panic!("node closed the session"),
+            }
+        }
+    }
+
+    /// Review (blocking): an outbound session answered no re-handshake at all. Like listener
+    /// connections and Spring `sync_manager::recv_handshake`, a peer whose head is below our
+    /// LIB now gets a `last_irr_catch_up` notice (case 2) and a peer at or behind our head a
+    /// `catch_up` notice, plus a `catch_up` request when its head is not on our branch (case
+    /// 4.1); neither gets our handshake.
+    #[tokio::test]
+    async fn prr048_outbound_rehandshakes_get_spring_notices() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, listener, chain_id) =
+            start_node_with_fake_peer(&tmp, crate::p2p::DEFAULT_MAX_FRAME_BYTES).await;
+        let (mut peer, node_hs) = accept_fake_peer(&listener, chain_id, 0).await;
+        let (lib, head) = (node_hs.fork_db_root_num, node_hs.fork_db_head_num);
+        assert!(lib > 20 && head >= lib, "lib #{lib} head #{head}");
+        let earliest =
+            crate::p2p_server::make_block_id(handle.writer.provider.earliest_available_block_num());
+        // The fake peer's first handshake is at our head number on another branch: case 4.1
+        // already on the first handshake (Spring, `protocol_version > base`).
+        let replies = replies_until_ping_reply(&mut peer).await;
+        let [NetMessage::Notice(notice), NetMessage::Request(request)] = replies.as_slice() else {
+            panic!("expected a catch_up notice and request after the handshake: {replies:?}");
+        };
+        assert_eq!(notice.known_blocks.mode, IdListMode::CatchUp);
+        assert_eq!(
+            notice.known_blocks.ids,
+            vec![node_hs.fork_db_head_id, earliest]
+        );
+        assert_eq!(request.req_blocks.mode, IdListMode::CatchUp);
+        let rehandshake = |root: u32, head: u32, head_id: Checksum256, generation: i16| {
+            NetMessage::Handshake(Box::new(HandshakeMessage::new_full_node(
+                chain_id,
+                Checksum256::from_bytes([0x77; 32]),
+                root,
+                Checksum256::ZERO,
+                head,
+                head_id,
+                generation,
+            )))
+            .encode_payload()
+            .expect("encode handshake")
+        };
+
+        // Case 2: the peer's head (5) is far below our LIB.
+        write_payload(&mut peer, &rehandshake(0, 5, Checksum256::ZERO, 2))
+            .await
+            .expect("re-handshake");
+        let replies = replies_until_ping_reply(&mut peer).await;
+        let [NetMessage::Notice(notice)] = replies.as_slice() else {
+            panic!("expected exactly one notice and no handshake: {replies:?}");
+        };
+        assert_eq!(notice.known_trx.mode, IdListMode::LastIrrCatchUp);
+        assert_eq!(notice.known_trx.pending, lib);
+        assert_eq!(notice.known_blocks.mode, IdListMode::LastIrrCatchUp);
+        assert_eq!(notice.known_blocks.pending, head);
+        assert_eq!(notice.known_blocks.ids.len(), 2);
+        assert_eq!(notice.known_blocks.ids[0], node_hs.fork_db_head_id);
+        assert_eq!(notice.known_blocks.ids[1], earliest);
+
+        // Case 4.1: the peer is at our head number on another branch.
+        write_payload(
+            &mut peer,
+            &rehandshake(lib, head, Checksum256::from_bytes([0x79; 32]), 3),
+        )
+        .await
+        .expect("re-handshake");
+        let replies = replies_until_ping_reply(&mut peer).await;
+        let [NetMessage::Notice(notice), NetMessage::Request(request)] = replies.as_slice() else {
+            panic!("expected a catch_up notice and request, no handshake: {replies:?}");
+        };
+        assert_eq!(notice.known_trx.mode, IdListMode::None);
+        assert_eq!(notice.known_blocks.mode, IdListMode::CatchUp);
+        assert_eq!(notice.known_blocks.pending, head);
+        assert_eq!(
+            notice.known_blocks.ids,
+            vec![node_hs.fork_db_head_id, earliest]
+        );
+        assert_eq!(request.req_blocks.mode, IdListMode::CatchUp);
+        assert!(request.req_blocks.ids.is_empty());
+        drop(peer);
+        drop(listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Accepts the node's dial, reads its handshake and answers with a first-generation
+    /// handshake from a peer whose head (5) is far below the node's LIB, at `network_version`.
+    async fn accept_fake_peer_behind_lib(
+        listener: &TcpListener,
+        chain_id: Checksum256,
+        network_version: u16,
+    ) -> (TcpStream, HandshakeMessage) {
+        let (mut stream, _) = tokio::time::timeout(FAKE_IO, listener.accept())
+            .await
+            .expect("node dials the fake peer")
+            .expect("accept");
+        let node_hs = loop {
+            match read_msg(&mut stream, FAKE_IO).await {
+                Some(NetMessage::Handshake(hs)) => break *hs,
+                Some(_) => {}
+                None => panic!("node closed before its handshake"),
+            }
+        };
+        let mut reply = HandshakeMessage::new_full_node(
+            chain_id,
+            Checksum256::from_bytes([0x7D; 32]),
+            0,
+            Checksum256::ZERO,
+            5,
+            Checksum256::from_bytes([0x7E; 32]),
+            1,
+        );
+        reply.network_version = network_version;
+        let payload = NetMessage::Handshake(Box::new(reply))
+            .encode_payload()
+            .expect("encode handshake");
+        write_payload(&mut stream, &payload)
+            .await
+            .expect("reply handshake");
+        (stream, node_hs)
+    }
+
+    /// Review (blocking): an outbound session sent a Spring peer behind our LIB no notice after
+    /// the first handshake exchange, only on its re-handshakes. Spring sends the case 2
+    /// `last_irr_catch_up` notice on the first handshake of every peer above
+    /// `proto_version_t::base`, and a Spring peer starts LIB catch-up from us only on it. A peer
+    /// at `proto_version_t::base` gets none.
+    #[tokio::test]
+    async fn outbound_first_handshake_from_spring_peer_behind_lib_gets_last_irr_catch_up_notice() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, listener, chain_id) =
+            start_node_with_fake_peer(&tmp, crate::p2p::DEFAULT_MAX_FRAME_BYTES).await;
+        let (mut peer, node_hs) = accept_fake_peer_behind_lib(
+            &listener,
+            chain_id,
+            crate::p2p::LIGHT_CLIENT_NETWORK_VERSION,
+        )
+        .await;
+        let (lib, head) = (node_hs.fork_db_root_num, node_hs.fork_db_head_num);
+        assert!(lib > 20 && head >= lib, "lib #{lib} head #{head}");
+        let earliest =
+            crate::p2p_server::make_block_id(handle.writer.provider.earliest_available_block_num());
+        let replies = replies_until_ping_reply(&mut peer).await;
+        let [NetMessage::Notice(notice)] = replies.as_slice() else {
+            panic!("expected exactly one notice and no handshake: {replies:?}");
+        };
+        assert_eq!(notice.known_trx.mode, IdListMode::LastIrrCatchUp);
+        assert_eq!(notice.known_trx.pending, lib);
+        assert!(notice.known_trx.ids.is_empty());
+        assert_eq!(notice.known_blocks.mode, IdListMode::LastIrrCatchUp);
+        assert_eq!(notice.known_blocks.pending, head);
+        assert_eq!(
+            notice.known_blocks.ids,
+            vec![node_hs.fork_db_head_id, earliest]
+        );
+
+        // The node redials after the session ends; a peer at `proto_version_t::base` gets no
+        // notice on its first handshake.
+        drop(peer);
+        let (mut peer, _) =
+            accept_fake_peer_behind_lib(&listener, chain_id, crate::p2p::NET_VERSION_BASE).await;
+        let replies = replies_until_ping_reply(&mut peer).await;
+        assert!(replies.is_empty(), "{replies:?}");
+        drop(peer);
+        drop(listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-051: blocks far outside any requested range are never buffered and the peer is
+    /// disconnected with `go_away(unlinkable)` after a run of them (previously each was kept,
+    /// up to 1024 frames per peer).
+    #[tokio::test]
+    async fn prr051_unsolicited_far_ahead_blocks_are_not_buffered_and_disconnect() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, listener, chain_id) =
+            start_node_with_fake_peer(&tmp, crate::p2p::DEFAULT_MAX_FRAME_BYTES).await;
+        let reg = handle.peer_registry();
+        let (mut peer, node_hs) = accept_fake_peer(&listener, chain_id, 1_000).await;
+        let head = node_hs.fork_db_head_num;
+        let _ = expect_sync_request(&mut peer).await;
+
+        // Exactly the number that triggers the disconnect, so the last frame written is the one
+        // that does: the node has read everything when it closes. Unread frames in its receive
+        // buffer make the close a reset, which can discard the `go_away` it already sent.
+        let flood = MAX_CONSECUTIVE_REJECTED_BLOCKS;
+        for i in 0..flood {
+            let bn = head + 100_000 + i;
+            let raw = raw_block(garbage_prev(bn - 1, 0xD4), 20_000 + i, 64 * 1024);
+            if send_block(&mut peer, &raw).await.is_err() {
+                break; // already disconnected
+            }
+        }
+        assert_eq!(
+            expect_go_away_then_close(&mut peer).await,
+            GoAwayReason::Unlinkable
+        );
+        let stats = wait_stats(&reg, "misbehavior disconnect", |s| {
+            s.peers_disconnected_misbehavior >= 1
+        })
+        .await;
+        assert_eq!(stats.outbound_pending_bytes_peak, 0, "{stats:?}");
+        assert!(
+            stats.outbound_pending_dropped_blocks >= u64::from(MAX_CONSECUTIVE_REJECTED_BLOCKS),
+            "{stats:?}"
+        );
+        drop(peer);
+        drop(listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-051 regression: blocks at or below LIB are stale, not misbehavior. Several sessions
+    /// request the same range, so a slower peer (or a late live relay) keeps delivering blocks
+    /// another session already moved LIB past; the fork tree no longer holds their parents, so
+    /// applying them reports "unlinkable". Spring ignores them ("received block less than
+    /// froot"); the session must neither count them nor send `go_away`, and must stay usable.
+    #[tokio::test]
+    async fn prr051_blocks_at_or_below_lib_are_ignored_not_counted_against_the_peer() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf();
+        let raw_blocks = read_blocks_file(&root.join(
+            "crates/core/antelope-chain/tests/fixtures/telos_testnet_blocks_458494129_458494130.json",
+        ))
+        .expect("read golden blocks");
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, listener, chain_id) =
+            start_node_with_fake_peer(&tmp, crate::p2p::DEFAULT_MAX_FRAME_BYTES).await;
+        let reg = handle.peer_registry();
+        let (mut peer, node_hs) = accept_fake_peer(&listener, chain_id, 2).await;
+        let head = node_hs.fork_db_head_num;
+        let lib = node_hs.fork_db_root_num;
+        assert!(lib >= 64 && lib <= head, "lib #{lib} head #{head}");
+        assert_eq!(expect_sync_request(&mut peer).await, (head + 1, head + 2));
+
+        // More stale blocks than the misbehavior threshold, all numbered at or below LIB and
+        // with garbage parents (none of them links to anything the node still has).
+        let flood = MAX_CONSECUTIVE_REJECTED_BLOCKS + 8;
+        for i in 0..flood {
+            let bn = lib - (i % 48);
+            let raw = raw_block(garbage_prev(bn - 1, 0xE5), 30_000 + i, 1024);
+            send_block(&mut peer, &raw).await.expect("send stale block");
+        }
+        // The session is still up: the next real block applies after the flood.
+        send_block(&mut peer, &raw_blocks[0])
+            .await
+            .expect("send next block");
+
+        let deadline = Instant::now() + FAKE_IO;
+        loop {
+            let h = handle.head_state().await.expect("head state");
+            if h.block_num > head {
+                assert_eq!(h.block_num, head + 1);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the block after the stale flood was not applied (head #{}): {:?}",
+                h.block_num,
+                reg.stats()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let stats = reg.stats();
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+        assert_eq!(stats.outbound_pending_dropped_blocks, 0, "{stats:?}");
+        assert_eq!(stats.outbound_pending_bytes_peak, 0, "{stats:?}");
+        assert_eq!(
+            stats.outbound_stale_blocks_ignored,
+            u64::from(flood),
+            "{stats:?}"
+        );
+        // Stale blocks are recognized from their header alone (Spring "received block less
+        // than froot"): only the real block was decoded, under a reservation and a slot.
+        assert_eq!(stats.outbound_block_decodes, 1, "{stats:?}");
+        // No go_away was sent and the connection is still open.
+        loop {
+            match read_msg(&mut peer, Duration::from_millis(300)).await {
+                Some(NetMessage::GoAway(ga)) => panic!("unexpected go_away {:?}", ga.reason),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        let mut probe = [0u8; 1];
+        let still_open =
+            match tokio::time::timeout(Duration::from_millis(200), peer.peek(&mut probe)).await {
+                Err(_) => true,
+                Ok(Ok(n)) => n > 0,
+                Ok(Err(_)) => false,
+            };
+        assert!(still_open, "the node closed the session after stale blocks");
+        drop(peer);
+        drop(listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-051: honest out-of-order delivery inside the requested range still works: the later
+    /// block is buffered and applied as soon as the block before it arrives.
+    #[tokio::test]
+    async fn prr051_honest_out_of_order_blocks_inside_window_still_apply() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf();
+        let raw_blocks = read_blocks_file(&root.join(
+            "crates/core/antelope-chain/tests/fixtures/telos_testnet_blocks_458494129_458494130.json",
+        ))
+        .expect("read golden blocks");
+        assert_eq!(raw_blocks.len(), 2);
+
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, listener, chain_id) =
+            start_node_with_fake_peer(&tmp, crate::p2p::DEFAULT_MAX_FRAME_BYTES).await;
+        let reg = handle.peer_registry();
+        let (mut peer, node_hs) = accept_fake_peer(&listener, chain_id, 2).await;
+        let head = node_hs.fork_db_head_num;
+        assert_eq!(expect_sync_request(&mut peer).await, (head + 1, head + 2));
+
+        send_block(&mut peer, &raw_blocks[1])
+            .await
+            .expect("send #2 first");
+        send_block(&mut peer, &raw_blocks[0])
+            .await
+            .expect("send #1 second");
+
+        let deadline = Instant::now() + FAKE_IO;
+        loop {
+            let h = handle.head_state().await.expect("head state");
+            if h.block_num >= head + 2 {
+                assert_eq!(h.block_num, head + 2);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "out-of-order blocks were not applied (head #{}): {:?}",
+                h.block_num,
+                reg.stats()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let stats = reg.stats();
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+        assert_eq!(stats.outbound_pending_dropped_blocks, 0, "{stats:?}");
+        assert!(
+            stats.outbound_pending_bytes_peak > 0,
+            "#2 was buffered: {stats:?}"
+        );
+        assert_eq!(stats.outbound_pending_bytes, 0, "{stats:?}");
+        drop(peer);
+        drop(listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+}
+
+#[cfg(test)]
+mod prr047_p2p_tests {
+    use super::prr050_prr051_p2p_tests::{
+        FAKE_IO, accept_fake_peer, expect_sync_request, garbage_prev, read_msg, send_block,
+        wait_stats, write_payload,
+    };
+    use super::*;
+    use crate::p2p::{HandshakeMessage, NetMessage};
+    use crate::p2p_server::MAX_INBOUND_CONSECUTIVE_REJECTED_WINDOWS;
+    use crate::replay::read_blocks_file;
+    use antelope_primitives::{
+        BlockHeader, CompressionType, Name, SignedBlockHeader, TransactionReceipt,
+        TransactionReceiptHeader, TransactionStatus, VarUint32, WireSignature,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::str::FromStr;
+    use tempfile::TempDir;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+
+    /// What [`poll_frame`] saw on a connection to the node.
+    enum Polled {
+        /// EOF or reset: the node closed the connection.
+        Closed,
+        /// Nothing arrived within the wait.
+        Idle,
+        /// One frame (`None` if it does not decode).
+        Frame(Option<NetMessage>),
+    }
+
+    /// Waits up to `wait` for the next frame from the node. Unlike a timed-out `read_exact`, a
+    /// timeout here never loses bytes: it only peeks until data is there.
+    async fn poll_frame(stream: &mut TcpStream, wait: Duration) -> Polled {
+        let mut probe = [0u8; 1];
+        match tokio::time::timeout(wait, stream.peek(&mut probe)).await {
+            Err(_) => return Polled::Idle,
+            Ok(Ok(0) | Err(_)) => return Polled::Closed,
+            Ok(Ok(_)) => {}
+        }
+        let mut hdr = [0u8; 4];
+        match tokio::time::timeout(FAKE_IO, stream.read_exact(&mut hdr)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return Polled::Closed,
+            Err(_) => panic!("partial frame header from the node"),
+        }
+        let mut body = vec![0u8; u32::from_le_bytes(hdr) as usize];
+        match tokio::time::timeout(FAKE_IO, stream.read_exact(&mut body)).await {
+            Ok(Ok(_)) => Polled::Frame(NetMessage::decode_payload(&body).ok()),
+            Ok(Err(_)) => Polled::Closed,
+            Err(_) => panic!("partial frame from the node"),
+        }
+    }
+
+    /// Waits until the node closes the connection (graceful EOF or reset both count) and
+    /// checks that it sent no `go_away_message` first. Spring's `rejected_block` closes a
+    /// misbehaving connection without one, and a Spring peer that receives
+    /// `go_away(unlinkable)` or `go_away(validation)` never dials us again.
+    pub(super) async fn expect_closed_without_go_away(stream: &mut TcpStream) {
+        let deadline = Instant::now() + FAKE_IO;
+        loop {
+            match poll_frame(stream, deadline.saturating_duration_since(Instant::now())).await {
+                Polled::Closed => return,
+                Polled::Idle => panic!("node did not close the connection"),
+                Polled::Frame(Some(NetMessage::GoAway(ga))) => panic!(
+                    "node sent go_away({:?}): a Spring peer would never redial",
+                    ga.reason
+                ),
+                Polled::Frame(_) => {}
+            }
+        }
+    }
+
+    pub(super) fn fixture_blocks() -> Vec<Vec<u8>> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf();
+        let raw = read_blocks_file(&root.join(
+            "crates/core/antelope-chain/tests/fixtures/telos_testnet_blocks_458494129_458494130.json",
+        ))
+        .expect("read golden blocks");
+        assert_eq!(raw.len(), 2);
+        raw
+    }
+
+    /// `txs` packed-transaction receipts with `sigs` K1 signatures each: before PRR-047 any
+    /// block carrying them was dispatched to the `PreRecoveryPool` on arrival.
+    fn heavy_receipts(txs: usize, sigs: usize) -> Vec<TransactionReceipt> {
+        let packed = PackedTransaction {
+            signatures: vec![WireSignature::K1([0x1F; 65]); sigs],
+            compression: CompressionType::None,
+            packed_context_free_data: Vec::new(),
+            packed_trx: vec![0u8; 64],
+        };
+        let receipt = TransactionReceipt {
+            header: TransactionReceiptHeader {
+                status: TransactionStatus::Executed,
+                cpu_usage_us: 100,
+                net_usage_words: VarUint32(16),
+            },
+            trx: TransactionReceiptTrx::Packed(Box::new(packed)),
+        };
+        vec![receipt; txs]
+    }
+
+    /// A block after `prev` carrying [`heavy_receipts`].
+    fn heavy_block(prev: Checksum256, slot: u32, txs: usize, sigs: usize) -> Vec<u8> {
+        SignedBlock {
+            signed_header: SignedBlockHeader {
+                header: BlockHeader {
+                    timestamp: BlockSlot::new(slot),
+                    producer: Name::from_str("eosio").unwrap(),
+                    confirmed: 0,
+                    previous: prev,
+                    transaction_mroot: Checksum256::ZERO,
+                    action_mroot: Checksum256::ZERO,
+                    schedule_version: 1 << 31,
+                    new_producers: None,
+                    header_extensions: Vec::new(),
+                },
+                producer_signature: WireSignature::K1([0x1F; 65]),
+            },
+            transactions: heavy_receipts(txs, sigs),
+            block_extensions: Vec::new(),
+        }
+        .to_fc_bytes()
+        .unwrap()
+    }
+
+    pub(super) async fn start_node_with_listener(
+        tmp: &TempDir,
+    ) -> (NodeRuntimeHandle, SocketAddr, Checksum256) {
+        let mut cfg = super::prr052_prr078_runtime_tests::test_config(
+            tmp.path().join("node"),
+            ReplayBackendKind::Mem,
+        );
+        cfg.p2p_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        let chain_id = cfg.chain_id;
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        let addr = handle.p2p_local_addr().expect("p2p listen addr");
+        (handle, addr, chain_id)
+    }
+
+    /// Connects an inbound peer and completes the handshake; returns the node's handshake.
+    pub(super) async fn connect_peer(
+        addr: SocketAddr,
+        chain_id: Checksum256,
+        tag: u8,
+    ) -> (TcpStream, HandshakeMessage) {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        let hs = HandshakeMessage::new_full_node(
+            chain_id,
+            Checksum256::from_bytes([tag; 32]),
+            0,
+            Checksum256::ZERO,
+            0,
+            Checksum256::ZERO,
+            1,
+        );
+        let payload = NetMessage::Handshake(Box::new(hs))
+            .encode_payload()
+            .expect("encode handshake");
+        write_payload(&mut stream, &payload)
+            .await
+            .expect("send handshake");
+        let node_hs = loop {
+            match read_msg(&mut stream, FAKE_IO).await {
+                Some(NetMessage::Handshake(hs)) => break *hs,
+                Some(_) => {}
+                None => panic!("node closed before its handshake"),
+            }
+        };
+        (stream, node_hs)
+    }
+
+    /// Blocks that went through the pre-recovery dispatch decision (pre-recovered, or skipped
+    /// because they carried no packed transaction).
+    fn prerecover_decisions(handle: &NodeRuntimeHandle) -> u64 {
+        let s = handle.fast_path_stats();
+        s.prerecover_block_dispatches + s.prerecover_block_empty_skips
+    }
+
+    pub(super) async fn wait_head(handle: &NodeRuntimeHandle, num: u32, reg: &PeerRegistry) {
+        let deadline = Instant::now() + FAKE_IO;
+        loop {
+            let h = handle.head_state().await.expect("head state");
+            if h.block_num >= num {
+                assert_eq!(h.block_num, num);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "head #{} never reached #{num}: {:?}",
+                h.block_num,
+                reg.stats()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub(super) async fn assert_still_open(stream: &mut TcpStream) {
+        loop {
+            match read_msg(stream, Duration::from_millis(300)).await {
+                Some(NetMessage::GoAway(ga)) => panic!("unexpected go_away {:?}", ga.reason),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        let mut probe = [0u8; 1];
+        let open =
+            match tokio::time::timeout(Duration::from_millis(200), stream.peek(&mut probe)).await {
+                Err(_) => true,
+                Ok(Ok(n)) => n > 0,
+                Ok(Err(_)) => false,
+            };
+        assert!(open, "the node closed an honest peer");
+    }
+
+    /// PRR-047: the same block relayed by many inbound peers goes through pre-recovery once;
+    /// the other copies are skipped as duplicates, nobody is penalized, and live relay of the
+    /// next block keeps working.
+    #[tokio::test]
+    async fn prr047_block_relayed_by_many_peers_is_pre_recovered_once() {
+        const PEERS: u8 = 6;
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let mut peers = Vec::new();
+        let mut head = 0;
+        for tag in 0..PEERS {
+            let (stream, node_hs) = connect_peer(addr, chain_id, 0x40 + tag).await;
+            head = node_hs.fork_db_head_num;
+            peers.push(stream);
+        }
+        let before = prerecover_decisions(&handle);
+
+        for stream in &mut peers {
+            send_block(stream, &blocks[0]).await.expect("relay block");
+        }
+        wait_head(&handle, head + 1, &reg).await;
+        let stats = wait_stats(&reg, "all copies seen", |s| {
+            s.peer_blocks_duplicate_skipped >= u64::from(PEERS - 1)
+        })
+        .await;
+        assert_eq!(
+            prerecover_decisions(&handle) - before,
+            1,
+            "only the first copy may be pre-recovered: {stats:?}"
+        );
+
+        // The next block from one peer applies, again with exactly one pre-recovery.
+        send_block(&mut peers[3], &blocks[1])
+            .await
+            .expect("relay next block");
+        wait_head(&handle, head + 2, &reg).await;
+        assert_eq!(prerecover_decisions(&handle) - before, 2);
+        let stats = reg.stats();
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+        assert_eq!(stats.peer_blocks_unlinkable_dropped, 0, "{stats:?}");
+        assert_eq!(stats.peer_blocks_header_rejected, 0, "{stats:?}");
+        for stream in &mut peers {
+            assert_still_open(stream).await;
+        }
+        drop(peers);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-047: heavy unlinkable blocks are dropped without pre-recovery, and the sender is
+    /// disconnected after a run of them spanning 13 rejected windows (Spring
+    /// `block_status_monitor`). The node just closes the socket, like Spring's
+    /// `rejected_block`: no `go_away`, so a Spring peer that is merely on a fork we do not know
+    /// redials later.
+    #[tokio::test]
+    async fn prr047_unlinkable_heavy_blocks_skip_pre_recovery_and_disconnect_the_sender() {
+        // Upper bound only; a few dozen blocks suffice unless the runtime is starved of CPU
+        // (blocks it then processes in one burst share a rejected window).
+        const MAX_FLOOD: u32 = 2_000;
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let (mut peer, node_hs) = connect_peer(addr, chain_id, 0x51).await;
+        let head = node_hs.fork_db_head_num;
+        let before = prerecover_decisions(&handle);
+
+        // One unlinkable block every few milliseconds (more than one rejected window apart)
+        // until the node closes the connection; any go_away on the way fails the test.
+        let mut sent = 0u32;
+        loop {
+            assert!(
+                sent < MAX_FLOOD,
+                "node never closed the flooding peer: {:?}",
+                reg.stats()
+            );
+            let raw = heavy_block(
+                garbage_prev(head, 0xA0 ^ (sent as u8)),
+                50_000 + sent,
+                8,
+                16,
+            );
+            if send_block(&mut peer, &raw).await.is_err() {
+                break;
+            }
+            sent += 1;
+            match poll_frame(&mut peer, Duration::from_millis(4)).await {
+                Polled::Closed => break,
+                Polled::Idle => {}
+                Polled::Frame(Some(NetMessage::GoAway(ga))) => {
+                    panic!("node sent go_away({:?}) to the flooding peer", ga.reason)
+                }
+                Polled::Frame(_) => {}
+            }
+        }
+        assert!(
+            sent > MAX_INBOUND_CONSECUTIVE_REJECTED_WINDOWS,
+            "closed after only {sent} blocks"
+        );
+        let stats = wait_stats(&reg, "misbehavior disconnect", |s| {
+            s.peers_disconnected_misbehavior >= 1
+        })
+        .await;
+        assert!(
+            stats.peer_blocks_unlinkable_dropped
+                > u64::from(MAX_INBOUND_CONSECUTIVE_REJECTED_WINDOWS),
+            "{stats:?}"
+        );
+        assert_eq!(
+            prerecover_decisions(&handle) - before,
+            0,
+            "unlinkable blocks must not be pre-recovered: {stats:?}"
+        );
+        assert_eq!(handle.head_state().await.expect("head").block_num, head);
+
+        // An honest peer is unaffected.
+        let blocks = fixture_blocks();
+        let (mut honest, _) = connect_peer(addr, chain_id, 0x52).await;
+        send_block(&mut honest, &blocks[0])
+            .await
+            .expect("send block");
+        wait_head(&handle, head + 1, &reg).await;
+        assert_still_open(&mut honest).await;
+        drop(honest);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-047: a block extending our head that is not from the scheduled producer, or whose
+    /// producer signature is forged, is rejected by the header pre-check before any
+    /// pre-recovery and the sender is disconnected at once (socket closed, no `go_away`, as
+    /// Spring). A forged body under the real, correctly signed header costs no signature
+    /// recovery either (its receipts do not hash to the header `transaction_mroot`). Forged
+    /// copies of a real block (same id) do not stop the honest copy afterwards.
+    #[tokio::test]
+    async fn prr047_forged_blocks_fail_the_header_precheck_and_disconnect_immediately() {
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let before = prerecover_decisions(&handle);
+
+        // 1. The real header with another producer, thousands of signatures in the body.
+        let (mut forger, node_hs) = connect_peer(addr, chain_id, 0x61).await;
+        let head = node_hs.fork_db_head_num;
+        let real = SignedBlock::from_fc_bytes(&blocks[0]).expect("decode fixture");
+        assert_eq!(real.signed_header.header.previous, node_hs.fork_db_head_id);
+        let mut wrong_producer = real.clone();
+        wrong_producer.signed_header.header.producer = Name::from_str("attacker").unwrap();
+        wrong_producer.transactions = heavy_receipts(256, 16);
+        send_block(&mut forger, &wrong_producer.to_fc_bytes().unwrap())
+            .await
+            .expect("send forged block");
+        expect_closed_without_go_away(&mut forger).await;
+
+        // 2. The real block with a forged producer signature (the block id does not cover it).
+        let mut forged_sig = real.clone();
+        let other = SignedBlock::from_fc_bytes(&blocks[1]).expect("decode fixture");
+        forged_sig.signed_header.producer_signature = other.signed_header.producer_signature;
+        assert_eq!(
+            forged_sig.block_id().unwrap(),
+            real.block_id().unwrap(),
+            "same id"
+        );
+        let (mut forger2, _) = connect_peer(addr, chain_id, 0x62).await;
+        send_block(&mut forger2, &forged_sig.to_fc_bytes().unwrap())
+            .await
+            .expect("send forged signature");
+        expect_closed_without_go_away(&mut forger2).await;
+
+        let stats = wait_stats(&reg, "both forgers disconnected", |s| {
+            s.peers_disconnected_misbehavior >= 2
+        })
+        .await;
+        assert_eq!(stats.peer_blocks_header_rejected, 2, "{stats:?}");
+        assert_eq!(
+            prerecover_decisions(&handle) - before,
+            0,
+            "forged blocks must not be pre-recovered: {stats:?}"
+        );
+        assert_eq!(handle.head_state().await.expect("head").block_num, head);
+
+        // 3. The real, correctly signed header over a forged heavy body: the header pre-check
+        // passes, but no signature is recovered and the writer's rejection closes the peer.
+        let mismatch_before = handle
+            .fast_path_stats()
+            .prerecover_block_mroot_mismatch_skips;
+        let mut forged_body = real.clone();
+        forged_body.transactions = heavy_receipts(256, 16);
+        assert_eq!(forged_body.block_id().unwrap(), real.block_id().unwrap());
+        let (mut forger3, _) = connect_peer(addr, chain_id, 0x64).await;
+        send_block(&mut forger3, &forged_body.to_fc_bytes().unwrap())
+            .await
+            .expect("send forged body");
+        expect_closed_without_go_away(&mut forger3).await;
+        let stats = wait_stats(&reg, "third forger disconnected", |s| {
+            s.peers_disconnected_misbehavior >= 3
+        })
+        .await;
+        assert_eq!(
+            handle
+                .fast_path_stats()
+                .prerecover_block_mroot_mismatch_skips
+                - mismatch_before,
+            1,
+            "the forged body must be skipped before any signature recovery: {stats:?}"
+        );
+        assert_eq!(
+            reg.stats().prerecover_block_mroot_mismatch_skips,
+            1,
+            "the skip is exported with the P2P counters"
+        );
+        assert_eq!(handle.head_state().await.expect("head").block_num, head);
+
+        // 4. The honest copy of the same block still applies.
+        let (mut honest, _) = connect_peer(addr, chain_id, 0x63).await;
+        send_block(&mut honest, &blocks[0])
+            .await
+            .expect("send block");
+        wait_head(&handle, head + 1, &reg).await;
+        assert_eq!(prerecover_decisions(&handle) - before, 2);
+        assert_still_open(&mut honest).await;
+        drop(honest);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-047: a block extending our head under the scheduled producer's name, whose body is
+    /// heavy and consistent with its header (`transaction_mroot` matches) but whose producer
+    /// signature is random post-quantum bytes, is rejected by the header pre-check: the
+    /// scheduled authority holds only classical keys, so no `key_hint` can match. It is never
+    /// pre-recovered and the sender is closed at once. Before, any `ML-DSA`/`LMS` producer
+    /// signature was left undecided and the whole body was pre-recovered on the shared pool.
+    #[tokio::test]
+    async fn prr047_forged_post_quantum_producer_signature_is_rejected_before_pre_recovery() {
+        use antelope_primitives::{WIRE_MLDSA87_SIGNATURE_LEN, WIRE_PQ_KEY_HINT_LEN};
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let (mut forger, node_hs) = connect_peer(addr, chain_id, 0x66).await;
+        let head = node_hs.fork_db_head_num;
+        let before = prerecover_decisions(&handle);
+
+        let real = SignedBlock::from_fc_bytes(&blocks[0]).expect("decode fixture");
+        assert_eq!(real.signed_header.header.previous, node_hs.fork_db_head_id);
+        assert!(matches!(
+            real.signed_header.producer_signature,
+            WireSignature::K1(_)
+        ));
+        let mut forged = real.clone();
+        forged.transactions = heavy_receipts(256, 16);
+        forged.signed_header.header.transaction_mroot =
+            forged.compute_transaction_mroot().expect("mroot");
+        forged.signed_header.producer_signature = WireSignature::MlDsa {
+            key_hint: [0x5A; WIRE_PQ_KEY_HINT_LEN],
+            sig: Box::new([0x33; WIRE_MLDSA87_SIGNATURE_LEN]),
+        };
+        assert!(receipts_match_transaction_mroot(&forged));
+        send_block(&mut forger, &forged.to_fc_bytes().unwrap())
+            .await
+            .expect("send forged block");
+        expect_closed_without_go_away(&mut forger).await;
+        let stats = wait_stats(&reg, "forger disconnected", |s| {
+            s.peers_disconnected_misbehavior >= 1
+        })
+        .await;
+        assert_eq!(stats.peer_blocks_header_rejected, 1, "{stats:?}");
+        assert_eq!(
+            prerecover_decisions(&handle) - before,
+            0,
+            "a forged post-quantum producer signature must not be pre-recovered: {stats:?}"
+        );
+        assert_eq!(handle.head_state().await.expect("head").block_num, head);
+
+        // The honest block still applies.
+        let (mut honest, _) = connect_peer(addr, chain_id, 0x67).await;
+        send_block(&mut honest, &blocks[0])
+            .await
+            .expect("send block");
+        wait_head(&handle, head + 1, &reg).await;
+        assert_still_open(&mut honest).await;
+        drop(honest);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-047: a block arriving both from an outbound sync session and from an inbound relay
+    /// is pre-recovered once, and the sync session still completes its range.
+    #[tokio::test]
+    async fn prr047_sync_and_relay_copies_of_a_block_are_pre_recovered_once() {
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let listener =
+            tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .expect("bind fake peer");
+        let mut cfg = super::prr052_prr078_runtime_tests::test_config(
+            tmp.path().join("node"),
+            ReplayBackendKind::Mem,
+        );
+        cfg.p2p_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.p2p_peers = vec![listener.local_addr().unwrap().to_string()];
+        let chain_id = cfg.chain_id;
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        let addr = handle.p2p_local_addr().expect("p2p listen addr");
+        let reg = handle.peer_registry();
+
+        let (mut sync_peer, node_hs) = accept_fake_peer(&listener, chain_id, 2).await;
+        let head = node_hs.fork_db_head_num;
+        assert_eq!(
+            expect_sync_request(&mut sync_peer).await,
+            (head + 1, head + 2)
+        );
+        let (mut relay_peer, _) = connect_peer(addr, chain_id, 0x71).await;
+        let before = prerecover_decisions(&handle);
+
+        send_block(&mut relay_peer, &blocks[0])
+            .await
+            .expect("relay block");
+        send_block(&mut sync_peer, &blocks[0])
+            .await
+            .expect("sync block 1");
+        send_block(&mut sync_peer, &blocks[1])
+            .await
+            .expect("sync block 2");
+        wait_head(&handle, head + 2, &reg).await;
+        let stats = wait_stats(&reg, "duplicate copy skipped", |s| {
+            s.peer_blocks_duplicate_skipped >= 1
+        })
+        .await;
+        assert_eq!(
+            prerecover_decisions(&handle) - before,
+            2,
+            "one pre-recovery per distinct block: {stats:?}"
+        );
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+        assert_still_open(&mut relay_peer).await;
+        drop(relay_peer);
+        drop(sync_peer);
+        drop(listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-047: an inbound peer cannot get forged heavy blocks pre-recovered by chaining them
+    /// onto a real block that is still in flight (so the header pre-check against our head
+    /// cannot run yet): such blocks wait for their turn, fail the pre-check against the new
+    /// head, and the sender is disconnected (socket closed without `go_away`, as Spring).
+    #[tokio::test]
+    async fn prr047_forged_children_of_an_in_flight_block_are_not_pre_recovered() {
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let (mut peer, node_hs) = connect_peer(addr, chain_id, 0x81).await;
+        let head = node_hs.fork_db_head_num;
+        let before = prerecover_decisions(&handle);
+
+        let real_child = SignedBlock::from_fc_bytes(&blocks[1]).expect("decode fixture");
+        send_block(&mut peer, &blocks[0])
+            .await
+            .expect("relay real block");
+        for i in 0..3u8 {
+            let mut forged = real_child.clone();
+            forged.signed_header.header.producer = Name::from_str("attacker").unwrap();
+            forged.signed_header.header.confirmed = u16::from(i);
+            forged.transactions = heavy_receipts(256, 16);
+            send_block(&mut peer, &forged.to_fc_bytes().unwrap())
+                .await
+                .expect("send forged child");
+        }
+        expect_closed_without_go_away(&mut peer).await;
+        wait_head(&handle, head + 1, &reg).await;
+        let stats = wait_stats(&reg, "forger disconnected", |s| {
+            s.peers_disconnected_misbehavior >= 1
+        })
+        .await;
+        assert!(stats.peer_blocks_header_rejected >= 1, "{stats:?}");
+        assert_eq!(
+            prerecover_decisions(&handle) - before,
+            1,
+            "only the real block may be pre-recovered: {stats:?}"
+        );
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// A forged copy of `blocks[1]` (another producer, a heavy body): it fails the header
+    /// pre-check against `blocks[0]`, and pre-recovering it would cost 4096 recoveries.
+    fn forged_child(blocks: &[Vec<u8>]) -> Vec<u8> {
+        let mut forged = SignedBlock::from_fc_bytes(&blocks[1]).expect("decode fixture");
+        forged.signed_header.header.producer = Name::from_str("attacker").unwrap();
+        forged.transactions = heavy_receipts(256, 16);
+        forged.to_fc_bytes().unwrap()
+    }
+
+    /// PRR-047: an outbound session no longer pre-recovers a block whose parent is still in
+    /// flight without checking its header first. The forged child is checked against the
+    /// speculative state of its in-flight parent (and fails), waits for its turn, fails the
+    /// header pre-check against the real head, and the session is closed for misbehavior.
+    /// Before, `defer_unchecked == false` sent it straight to pre-recovery.
+    #[tokio::test]
+    async fn prr047_outbound_forged_child_of_an_in_flight_block_is_not_pre_recovered() {
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, listener, chain_id) =
+            super::prr050_prr051_p2p_tests::start_node_with_fake_peer(
+                &tmp,
+                crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await;
+        let reg = handle.peer_registry();
+        let (mut peer, node_hs) = accept_fake_peer(&listener, chain_id, 2).await;
+        let head = node_hs.fork_db_head_num;
+        assert_eq!(expect_sync_request(&mut peer).await, (head + 1, head + 2));
+        let before = prerecover_decisions(&handle);
+
+        send_block(&mut peer, &blocks[0])
+            .await
+            .expect("sync block 1");
+        send_block(&mut peer, &forged_child(&blocks))
+            .await
+            .expect("forged block 2");
+        wait_head(&handle, head + 1, &reg).await;
+        let stats = wait_stats(&reg, "forged child rejected by the header pre-check", |s| {
+            s.peer_blocks_header_rejected >= 1 && s.peers_disconnected_misbehavior >= 1
+        })
+        .await;
+        assert_eq!(
+            prerecover_decisions(&handle) - before,
+            1,
+            "only the real block may be pre-recovered: {stats:?}"
+        );
+        assert_eq!(handle.head_state().await.expect("head").block_num, head + 1);
+        drop(peer);
+        drop(listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-047: an out-of-order block an outbound session buffered goes through the header
+    /// pre-check when it is replayed after its parent, instead of straight to pre-recovery
+    /// (`apply_raw_block`).
+    #[tokio::test]
+    async fn prr047_buffered_out_of_order_block_gets_the_header_precheck_before_pre_recovery() {
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, listener, chain_id) =
+            super::prr050_prr051_p2p_tests::start_node_with_fake_peer(
+                &tmp,
+                crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await;
+        let reg = handle.peer_registry();
+        let (mut peer, node_hs) = accept_fake_peer(&listener, chain_id, 2).await;
+        let head = node_hs.fork_db_head_num;
+        assert_eq!(expect_sync_request(&mut peer).await, (head + 1, head + 2));
+        let before = prerecover_decisions(&handle);
+
+        // #2 first: its parent is unknown, so it is buffered, not pre-recovered.
+        send_block(&mut peer, &forged_child(&blocks))
+            .await
+            .expect("forged block 2 first");
+        wait_stats(&reg, "forged #2 buffered", |s| s.outbound_pending_bytes > 0).await;
+        send_block(&mut peer, &blocks[0]).await.expect("block 1");
+        wait_head(&handle, head + 1, &reg).await;
+        let stats = wait_stats(
+            &reg,
+            "buffered forged block rejected by the header pre-check",
+            |s| s.peer_blocks_header_rejected >= 1 && s.peers_disconnected_misbehavior >= 1,
+        )
+        .await;
+        assert_eq!(
+            prerecover_decisions(&handle) - before,
+            1,
+            "only the real block may be pre-recovered: {stats:?}"
+        );
+        assert_eq!(handle.head_state().await.expect("head").block_num, head + 1);
+        drop(peer);
+        drop(listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-047: a copy that waited for another copy of the same block id goes through the
+    /// admission checks again once that copy is done, never straight to the chain writer:
+    /// - the other copy was rejected and this one has a forged producer signature: the header
+    ///   pre-check rejects it (before, it reached the writer);
+    /// - the other copy was rejected and this one is honest: it takes over the in-flight slot
+    ///   and is pre-recovered as the new first copy;
+    /// - the other copy was accepted: this one is known, no work at all.
+    #[tokio::test]
+    async fn prr047_woken_duplicate_is_admitted_again_not_sent_to_the_writer() {
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, _addr, _chain_id) = start_node_with_listener(&tmp).await;
+        let writer = &handle.writer;
+        let real = SignedBlock::from_fc_bytes(&blocks[0]).expect("decode fixture");
+        let mut forged_sig = real.clone();
+        forged_sig.signed_header.producer_signature = SignedBlock::from_fc_bytes(&blocks[1])
+            .expect("decode fixture")
+            .signed_header
+            .producer_signature;
+        let dispatch = |sb: &SignedBlock| {
+            writer.dispatch_peer_block(sb.to_fc_bytes().unwrap(), sb.clone(), None)
+        };
+
+        // 1. First copy in flight, a forged-signature copy waits; the first copy is dropped.
+        let PeerBlockDispatch::Admitted(first, token) = dispatch(&real) else {
+            panic!("first copy must be admitted");
+        };
+        let PeerBlockDispatch::Duplicate(waiting) = dispatch(&forged_sig) else {
+            panic!("second copy must wait for the first");
+        };
+        drop(first);
+        drop(token);
+        let mut slot = None;
+        match writer.resolve_peer_block_at_turn(waiting, &mut slot).await {
+            TurnDispatch::Invalid(_) => {}
+            TurnDispatch::Apply(_) => panic!("a woken forged copy must not reach the writer"),
+            _ => panic!("unexpected verdict for a woken forged copy"),
+        }
+        assert!(slot.is_none());
+
+        // 2. Same, but the waiting copy is honest: it becomes the first copy.
+        let PeerBlockDispatch::Admitted(first, token) = dispatch(&real) else {
+            panic!("first copy must be admitted");
+        };
+        let PeerBlockDispatch::Duplicate(waiting) = dispatch(&real) else {
+            panic!("second copy must wait for the first");
+        };
+        drop(first);
+        drop(token);
+        let mut slot = None;
+        let TurnDispatch::Apply(pending) =
+            writer.resolve_peer_block_at_turn(waiting, &mut slot).await
+        else {
+            panic!("a woken honest copy must be admitted");
+        };
+        assert!(slot.is_some(), "it owns the in-flight slot now");
+        assert!(
+            matches!(
+                pending,
+                PreRecoverPending::Running { .. } | PreRecoverPending::Ready { .. }
+            ),
+            "admitted and pre-checked"
+        );
+        let PeerBlockDispatch::Duplicate(waiting) = dispatch(&real) else {
+            panic!("a third copy waits for the new first copy");
+        };
+        let (raw, parsed, pre) = pending.finish().await;
+        writer
+            .apply_pre_recovered_block(raw, parsed, pre)
+            .await
+            .expect("apply the honest copy");
+        drop(slot);
+
+        // 3. The first copy was accepted: the woken copy is known.
+        let mut slot = None;
+        assert!(matches!(
+            writer.resolve_peer_block_at_turn(waiting, &mut slot).await,
+            TurnDispatch::Known(_)
+        ));
+        assert!(slot.is_none());
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Review (blocking): a copy waiting for another copy of its block waited without bound.
+    /// When the first copy's in-flight slot is never released (its pipeline is stuck), the
+    /// waiter now goes to the writer without pre-recovery after [`IN_FLIGHT_WAIT_TIMEOUT`]
+    /// instead of hanging its pipeline forever.
+    #[tokio::test]
+    async fn prr047_in_flight_wait_is_bounded_when_the_first_copy_never_finishes() {
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, _addr, _chain_id) = start_node_with_listener(&tmp).await;
+        let writer = &handle.writer;
+        let real = SignedBlock::from_fc_bytes(&blocks[0]).expect("decode fixture");
+        let PeerBlockDispatch::Admitted(first, token) =
+            writer.dispatch_peer_block(blocks[0].clone(), real.clone(), None)
+        else {
+            panic!("first copy must be admitted");
+        };
+        let PeerBlockDispatch::Duplicate(waiting) =
+            writer.dispatch_peer_block(blocks[0].clone(), real, None)
+        else {
+            panic!("second copy must wait for the first");
+        };
+        // The first copy's slot is held for the whole test.
+        const WAIT_LIMIT: Duration = Duration::from_millis(300);
+        let mut slot = None;
+        let verdict = tokio::time::timeout(
+            WAIT_LIMIT * 10,
+            writer.resolve_peer_block_at_turn_within(waiting, &mut slot, WAIT_LIMIT),
+        )
+        .await;
+        let Ok(verdict) = verdict else {
+            panic!("the wait for an in-flight copy must be bounded");
+        };
+        assert!(
+            matches!(
+                verdict,
+                TurnDispatch::Apply(PreRecoverPending::Ready {
+                    pre_recovered: None,
+                    parsed_block: Some(_),
+                    ..
+                })
+            ),
+            "a timed-out waiter goes to the writer without pre-recovery"
+        );
+        assert!(slot.is_none(), "it does not take the slot it waited for");
+
+        // A forged-signature copy that times out still gets the header pre-check: it never
+        // reaches the writer for a full validation.
+        let mut forged = SignedBlock::from_fc_bytes(&blocks[0]).expect("decode fixture");
+        forged.signed_header.producer_signature = SignedBlock::from_fc_bytes(&blocks[1])
+            .expect("decode fixture")
+            .signed_header
+            .producer_signature;
+        let PeerBlockDispatch::Duplicate(waiting) =
+            writer.dispatch_peer_block(forged.to_fc_bytes().unwrap(), forged, None)
+        else {
+            panic!("the forged copy waits for the first");
+        };
+        let verdict = tokio::time::timeout(
+            WAIT_LIMIT * 10,
+            writer.resolve_peer_block_at_turn_within(waiting, &mut slot, WAIT_LIMIT),
+        )
+        .await
+        .expect("bounded");
+        assert!(
+            matches!(verdict, TurnDispatch::Invalid(_)),
+            "a timed-out forged copy fails the header pre-check"
+        );
+        drop(first);
+        drop(token);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Review (blocking): a woken copy re-dispatched at its turn waited again when yet another
+    /// copy held the slot. That copy can have been admitted after the waiter, in the same
+    /// pipeline, which then waited for itself forever. Now it never waits twice.
+    #[tokio::test]
+    async fn prr047_woken_copy_never_waits_for_a_copy_admitted_after_it() {
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, _addr, _chain_id) = start_node_with_listener(&tmp).await;
+        let writer = &handle.writer;
+        let real = SignedBlock::from_fc_bytes(&blocks[0]).expect("decode fixture");
+        let dispatch = || writer.dispatch_peer_block(blocks[0].clone(), real.clone(), None);
+        let PeerBlockDispatch::Admitted(first, token) = dispatch() else {
+            panic!("first copy must be admitted");
+        };
+        let PeerBlockDispatch::Duplicate(waiting) = dispatch() else {
+            panic!("second copy must wait for the first");
+        };
+        // The first copy is dropped without a verdict (rejected forgery, closing peer, ...),
+        // then a late copy is admitted behind the waiter.
+        drop(first);
+        drop(token);
+        let PeerBlockDispatch::Admitted(late, late_token) = dispatch() else {
+            panic!("the late copy takes the free slot");
+        };
+        let mut slot = None;
+        let verdict = tokio::time::timeout(
+            IN_FLIGHT_WAIT_TIMEOUT / 2,
+            writer.resolve_peer_block_at_turn(waiting, &mut slot),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the woken copy waited for a copy admitted after it"));
+        assert!(
+            matches!(
+                verdict,
+                TurnDispatch::Apply(PreRecoverPending::Ready {
+                    pre_recovered: None,
+                    ..
+                })
+            ),
+            "it goes to the writer without pre-recovery"
+        );
+        assert!(slot.is_none());
+        drop(late);
+        drop(late_token);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Review (blocking): an outbound session drained its out-of-order buffer while still
+    /// holding the in-flight slot of the block it had just applied, and a buffered block whose
+    /// copy was in flight elsewhere waited for that copy. Two honest pipelines deadlocked:
+    /// session A buffered N+1, then applied N (slot T_N) and waited on N+1 held by pipeline B,
+    /// while B's next step waited for A to release T_N. Here B is simulated: it holds N+1 in
+    /// flight and lets it go only once A released N. Both blocks must now apply.
+    #[tokio::test]
+    async fn prr047_outbound_buffer_drain_never_deadlocks_with_another_pipeline() {
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, listener, chain_id) =
+            super::prr050_prr051_p2p_tests::start_node_with_fake_peer(
+                &tmp,
+                crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await;
+        let reg = handle.peer_registry();
+        let (mut peer, node_hs) = accept_fake_peer(&listener, chain_id, 2).await;
+        let head = node_hs.fork_db_head_num;
+        assert_eq!(expect_sync_request(&mut peer).await, (head + 1, head + 2));
+        let writer = &handle.writer;
+
+        // Session A buffers N+1: its parent is unknown.
+        send_block(&mut peer, &blocks[1]).await.expect("block N+1");
+        wait_stats(&reg, "N+1 buffered", |s| s.outbound_pending_bytes > 0).await;
+
+        // Pipeline B admits N and N+1, loses N without a verdict and keeps N+1 in flight.
+        let n = SignedBlock::from_fc_bytes(&blocks[0]).expect("decode N");
+        let n1 = SignedBlock::from_fc_bytes(&blocks[1]).expect("decode N+1");
+        let PeerBlockDispatch::Admitted(b_n, b_n_token) =
+            writer.dispatch_peer_block(blocks[0].clone(), n, None)
+        else {
+            panic!("B admits N");
+        };
+        let b_n1_token = match writer.dispatch_peer_block(blocks[1].clone(), n1, None) {
+            PeerBlockDispatch::Admitted(_, token) | PeerBlockDispatch::Deferred(_, _, token) => {
+                token
+            }
+            _ => panic!("B admits N+1 after its in-flight parent"),
+        };
+        drop(b_n);
+        drop(b_n_token);
+        let provider = Arc::clone(&writer.provider);
+        let pipeline_b = tokio::spawn(async move {
+            // B's next item waits for A's copy of N; it moves on (dropping N+1) only once A
+            // has applied N and released its slot.
+            loop {
+                if provider.head_info().head_block_num > head
+                    && provider.block_gate.in_flight_len() == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(b_n1_token);
+        });
+
+        send_block(&mut peer, &blocks[0]).await.expect("block N");
+        wait_head(&handle, head + 2, &reg).await;
+        tokio::time::timeout(FAKE_IO, pipeline_b)
+            .await
+            .expect("pipeline B released N+1")
+            .expect("pipeline B task");
+        drop(peer);
+        drop(listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-047: a fork-tree block whose id left [`BlockGate`]'s bounded cache (a long finality
+    /// stall with many side branches) is still known through the fork tree's published node
+    /// set, so its children are not declared unlinkable.
+    #[tokio::test]
+    async fn prr047_fork_tree_blocks_stay_linkable_after_leaving_the_gate_cache() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, _addr, _chain_id) = start_node_with_listener(&tmp).await;
+        let writer = &handle.writer;
+        let info = writer.provider.head_info();
+        let side_num = info.head_block_num + 1;
+        let mut side = [0xABu8; 32];
+        side[..4].copy_from_slice(&side_num.to_be_bytes());
+        let side_id = Checksum256::from_bytes(side);
+        assert!(!writer.provider.block_gate.is_known(&side_id));
+        let raw = heavy_block(side_id, 70_000, 1, 1);
+        let child = SignedBlock::from_fc_bytes(&raw).expect("decode child");
+
+        assert!(
+            matches!(
+                writer.dispatch_peer_block(raw.clone(), child.clone(), None),
+                PeerBlockDispatch::Unlinkable(_)
+            ),
+            "an unknown parent is unlinkable"
+        );
+
+        // The side-branch block is in the fork tree (published there), not in the gate cache.
+        let policy = Arc::new(
+            writer
+                .latest_header_state
+                .read()
+                .expect("head state")
+                .active_finalizer_policy()
+                .clone(),
+        );
+        let _ = writer.provider.vote_targets.publish(side_id, || {
+            crate::vote_processor::VoteTarget::new(side_num, Checksum256::ZERO, policy, None)
+        });
+        assert!(!writer.provider.block_gate.is_known(&side_id));
+        assert!(
+            matches!(
+                writer.dispatch_peer_block(raw.clone(), child.clone(), None),
+                PeerBlockDispatch::Deferred(..)
+            ),
+            "a child of a fork-tree block is linkable (checked at its turn)"
+        );
+
+        // Pruned from the fork tree: unknown again.
+        writer.provider.vote_targets.remove(&side_id);
+        assert!(matches!(
+            writer.dispatch_peer_block(raw, child, None),
+            PeerBlockDispatch::Unlinkable(_)
+        ));
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-047: like Spring's `rejected_block`, an unlinkable block that does not exhaust the
+    /// sender's rejected-block budget is answered with a fresh handshake (so the peer learns
+    /// where we are and resyncs) and the connection stays open.
+    #[tokio::test]
+    async fn prr047_unlinkable_block_from_an_inbound_peer_is_answered_with_a_handshake() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let (mut peer, node_hs) = connect_peer(addr, chain_id, 0x93).await;
+        let head = node_hs.fork_db_head_num;
+        send_block(
+            &mut peer,
+            &heavy_block(garbage_prev(head, 0x5E), 60_000, 1, 1),
+        )
+        .await
+        .expect("send unlinkable block");
+        let deadline = Instant::now() + FAKE_IO;
+        loop {
+            match poll_frame(
+                &mut peer,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await
+            {
+                Polled::Frame(Some(NetMessage::Handshake(hs))) => {
+                    assert_eq!(hs.fork_db_head_num, head);
+                    assert!(hs.generation > node_hs.generation, "a new handshake");
+                    break;
+                }
+                Polled::Frame(Some(NetMessage::GoAway(ga))) => {
+                    panic!("unexpected go_away({:?})", ga.reason)
+                }
+                Polled::Frame(_) => {}
+                Polled::Closed => panic!("node closed the peer after one unlinkable block"),
+                Polled::Idle => panic!("no handshake after a rejected block: {:?}", reg.stats()),
+            }
+        }
+        let stats = reg.stats();
+        assert!(stats.peer_blocks_unlinkable_dropped >= 1, "{stats:?}");
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+        assert_still_open(&mut peer).await;
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+}
+
+#[cfg(test)]
+mod prr046_vote_tests {
+    use super::prr047_p2p_tests::{
+        assert_still_open, connect_peer, expect_closed_without_go_away, fixture_blocks,
+        start_node_with_listener, wait_head,
+    };
+    use super::prr050_prr051_p2p_tests::{
+        FAKE_IO, expect_go_away_then_close, expect_sync_request, read_msg, send_block, wait_stats,
+        write_payload,
+    };
+    use super::*;
+    use crate::p2p::{HandshakeMessage, NetMessage, TimeMessage};
+    use antelope_finality::{BlsSecretKey, bls_sign_vote};
+    use antelope_primitives::{WireBlsPublicKey, WireBlsSignature};
+    use std::net::{IpAddr, Ipv4Addr};
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::tcp::OwnedReadHalf;
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn block_id_of(raw: &[u8]) -> Checksum256 {
+        SignedBlock::from_fc_bytes(raw)
+            .expect("decode fixture block")
+            .signed_header
+            .header
+            .block_id()
+            .expect("block id")
+    }
+
+    /// A well-formed vote on `block_id` from a real finalizer key, whose signature is a valid
+    /// G2 point from another key: it decodes and passes the subgroup checks, then fails the
+    /// pairing (the PRR-046 attack).
+    fn forged_vote_payload(block_id: Checksum256, key: antelope_crypto::BlsPublicKey) -> Vec<u8> {
+        let other = BlsSecretKey::from_seed(&[0x5Cu8; 32]).expect("bls key");
+        let sig = bls_sign_vote(&other, &Checksum256([0x33u8; 32]), true).expect("sign");
+        encode_vote_payload(&WireVoteMessage {
+            block_id,
+            strong: true,
+            finalizer_key: WireBlsPublicKey::from(key),
+            sig: WireBlsSignature::from(sig),
+        })
+        .expect("encode vote")
+    }
+
+    /// PRR-046: a peer flooding well-formed votes with invalid signatures is disconnected
+    /// (without a go_away, as Spring `on_voted` closes it), its votes never reach the chain
+    /// writer, and an honest peer's next block still applies. Before PRR-046 every such vote
+    /// ran a pairing on the writer thread and the sender was never penalized.
+    #[tokio::test]
+    async fn prr046_invalid_vote_flood_closes_the_sender_and_blocks_keep_applying() {
+        const FLOOD: usize = 2_000;
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let (mut honest, node_hs) = connect_peer(addr, chain_id, 0x61).await;
+        let (mut attacker, _) = connect_peer(addr, chain_id, 0x62).await;
+        let head = node_hs.fork_db_head_num;
+
+        send_block(&mut honest, &blocks[0]).await.expect("block 1");
+        wait_head(&handle, head + 1, &reg).await;
+        let voted_id = block_id_of(&blocks[0]);
+        let info = handle.writer.provider.head_info();
+        assert!(
+            antelope_primitives::BlockHeader::num_from_id(&voted_id) > info.lib_block_num,
+            "the voted block must be above LIB: {info:?}"
+        );
+        let target = handle
+            .writer
+            .provider
+            .vote_targets
+            .get(&voted_id)
+            .expect("applied block is a vote target");
+        let key = target
+            .active_policy()
+            .finalizers
+            .first()
+            .expect("Savanna fixture has finalizers")
+            .public_key;
+
+        let payload = forged_vote_payload(voted_id, key);
+        let flood = tokio::spawn(async move {
+            for _ in 0..FLOOD {
+                if write_payload(&mut attacker, &payload).await.is_err() {
+                    break;
+                }
+            }
+            attacker
+        });
+        let mut attacker = tokio::time::timeout(FAKE_IO, flood)
+            .await
+            .expect("flood finished or was cut off")
+            .expect("flood task");
+        expect_closed_without_go_away(&mut attacker).await;
+        let stats = wait_stats(&reg, "attacker disconnected", |s| {
+            s.peers_disconnected_misbehavior >= 1 && s.votes_rejected_invalid >= 1
+        })
+        .await;
+        assert_eq!(stats.votes_verified, 0, "{stats:?}");
+        assert!(
+            stats.votes_rejected_invalid < FLOOD as u64,
+            "votes of a closing connection are not verified: {stats:?}"
+        );
+
+        // Block apply was never queued behind the attacker's votes.
+        send_block(&mut honest, &blocks[1]).await.expect("block 2");
+        wait_head(&handle, head + 2, &reg).await;
+        assert_still_open(&mut honest).await;
+        drop(honest);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-046: votes at or below LIB are dropped on arrival without verification or penalty
+    /// (Spring `process_vote_message`), even with forged signatures.
+    #[tokio::test]
+    async fn prr046_votes_at_or_below_lib_are_dropped_without_verification() {
+        const STALE: u64 = 64;
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let (mut peer, _) = connect_peer(addr, chain_id, 0x63).await;
+        let info = handle.writer.provider.head_info();
+        let key = handle
+            .writer
+            .latest_header_state
+            .read()
+            .expect("head state")
+            .active_finalizer_policy()
+            .finalizers
+            .first()
+            .expect("Savanna fixture has finalizers")
+            .public_key;
+        for i in 0..STALE {
+            let mut id = info.lib_block_id;
+            if i % 2 == 1 {
+                // A block number below LIB with an arbitrary id.
+                let num = info.lib_block_num.saturating_sub(1 + i as u32);
+                id.0[..4].copy_from_slice(&num.to_be_bytes());
+                id.0[31] = i as u8;
+            }
+            write_payload(&mut peer, &forged_vote_payload(id, key))
+                .await
+                .expect("send stale vote");
+        }
+        let stats = wait_stats(&reg, "stale votes dropped", |s| {
+            s.votes_dropped_below_lib == STALE
+        })
+        .await;
+        assert_eq!(stats.votes_rejected_invalid, 0, "{stats:?}");
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+        assert_eq!(stats.vote_verify_queue, 0, "{stats:?}");
+        assert_eq!(stats.votes_early_buffered, 0, "{stats:?}");
+        assert_still_open(&mut peer).await;
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Connects an inbound full-node peer whose handshake advertises LIB and head `lib`.
+    async fn connect_peer_at_lib(
+        addr: SocketAddr,
+        chain_id: Checksum256,
+        tag: u8,
+        lib: u32,
+    ) -> tokio::net::TcpStream {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let mut id = [tag; 32];
+        id[..4].copy_from_slice(&lib.to_be_bytes());
+        let hs = crate::p2p::HandshakeMessage::new_full_node(
+            chain_id,
+            Checksum256::from_bytes([tag; 32]),
+            lib,
+            Checksum256::from_bytes(id),
+            lib,
+            Checksum256::from_bytes(id),
+            1,
+        );
+        let payload = crate::p2p::NetMessage::Handshake(Box::new(hs))
+            .encode_payload()
+            .expect("encode handshake");
+        write_payload(&mut stream, &payload)
+            .await
+            .expect("send handshake");
+        stream
+    }
+
+    async fn wait_known_root(reg: &PeerRegistry, root: u32) {
+        let deadline = Instant::now() + FAKE_IO;
+        while reg.known_peer_fork_db_root() != root {
+            assert!(
+                Instant::now() < deadline,
+                "known peer LIB stayed {} (want {root})",
+                reg.known_peer_fork_db_root()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// PRR-046: like Spring's `bcast_vote_message`, no vote (ours or a relayed one) is sent
+    /// while we are syncing from a peer, i.e. while a current block connection advertised a
+    /// LIB above our head; relaying resumes once no such peer is left.
+    #[tokio::test]
+    async fn prr046_votes_are_not_relayed_while_syncing_from_a_peer() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let (mut listener_peer, node_hs) = connect_peer(addr, chain_id, 0x91).await;
+        let head = node_hs.fork_db_head_num;
+        let sk = BlsSecretKey::from_seed(&[0x4Du8; 32]).expect("bls key");
+        let vote = WireVoteMessage {
+            block_id: node_hs.fork_db_head_id,
+            strong: true,
+            finalizer_key: WireBlsPublicKey::from(sk.public_key()),
+            sig: WireBlsSignature::from(
+                bls_sign_vote(&sk, &Checksum256([0x21u8; 32]), true).expect("sign"),
+            ),
+        };
+
+        let ahead = connect_peer_at_lib(addr, chain_id, 0x92, head + 1_000).await;
+        wait_known_root(&reg, head + 1_000).await;
+        handle.gossip.broadcast_vote(&vote);
+        assert_eq!(reg.stats().votes_relay_suppressed_syncing, 1);
+        while let Some(msg) = read_msg(&mut listener_peer, Duration::from_millis(300)).await {
+            assert!(
+                !matches!(msg, crate::p2p::NetMessage::Vote(_)),
+                "a vote was relayed while syncing from a peer"
+            );
+        }
+
+        drop(ahead);
+        wait_known_root(&reg, 0).await;
+        handle.gossip.broadcast_vote(&vote);
+        let deadline = Instant::now() + FAKE_IO;
+        loop {
+            assert!(Instant::now() < deadline, "the vote was never relayed");
+            match read_msg(&mut listener_peer, FAKE_IO).await {
+                Some(crate::p2p::NetMessage::Vote(v)) => {
+                    assert_eq!(v.block_id, vote.block_id);
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("node closed the peer"),
+            }
+        }
+        assert_eq!(reg.stats().votes_relay_suppressed_syncing, 1);
+        drop(listener_peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// A vote on `block_id` the gossip hub relays as is (relay does not verify it).
+    fn relay_test_vote(block_id: Checksum256) -> WireVoteMessage {
+        let sk = BlsSecretKey::from_seed(&[0x4Eu8; 32]).expect("bls key");
+        WireVoteMessage {
+            block_id,
+            strong: true,
+            finalizer_key: WireBlsPublicKey::from(sk.public_key()),
+            sig: WireBlsSignature::from(
+                bls_sign_vote(&sk, &Checksum256([0x22u8; 32]), true).expect("sign"),
+            ),
+        }
+    }
+
+    /// Broadcasts `vote` through the node's gossip hub until `peer` receives it, failing once
+    /// `deadline` passes.
+    async fn relay_vote_until_received(
+        handle: &NodeRuntimeHandle,
+        peer: &mut TcpStream,
+        vote: &WireVoteMessage,
+        deadline: Instant,
+    ) {
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "vote relay did not resume in time: {:?}",
+                handle.peer_registry().stats()
+            );
+            handle.gossip.broadcast_vote(vote);
+            let until = Instant::now() + Duration::from_millis(250);
+            while let Some(msg) =
+                read_msg(peer, until.saturating_duration_since(Instant::now())).await
+            {
+                if let NetMessage::Vote(v) = msg
+                    && v.block_id == vote.block_id
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// One frame from `reader`: `Err` once the connection is closed, `Ok(None)` for a frame
+    /// that does not decode.
+    async fn read_frame(reader: &mut OwnedReadHalf) -> Result<Option<NetMessage>, ()> {
+        let mut hdr = [0u8; 4];
+        reader.read_exact(&mut hdr).await.map_err(|_| ())?;
+        let mut body = vec![0u8; u32::from_le_bytes(hdr) as usize];
+        reader.read_exact(&mut body).await.map_err(|_| ())?;
+        Ok(NetMessage::decode_payload(&body).ok())
+    }
+
+    /// What a peer that never serves blocks saw until the node closed its connection.
+    #[derive(Debug, Default)]
+    struct NonServingPeer {
+        /// The node asked it for a block range.
+        sync_requested: bool,
+        /// The `go_away_message` the node sent, if any.
+        go_away: Option<GoAwayReason>,
+    }
+
+    /// Keeps `stream` alive the way a live but non-serving peer would: it answers the node's
+    /// `time_message` pings and pings the node every 200 ms (so no read of the node ever times
+    /// out), but never sends a block. Resolves once the node closes the connection.
+    fn spawn_non_serving_peer(stream: TcpStream) -> tokio::task::JoinHandle<NonServingPeer> {
+        let (mut reader, mut writer) = stream.into_split();
+        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<NetMessage>();
+        let pinger = tokio::spawn(async move {
+            let mut ping = tokio::time::interval(Duration::from_millis(200));
+            let mut xmt: i64 = 0;
+            loop {
+                let msg = tokio::select! {
+                    reply = reply_rx.recv() => match reply {
+                        Some(msg) => msg,
+                        None => break,
+                    },
+                    _ = ping.tick() => {
+                        xmt += 1;
+                        NetMessage::Time(TimeMessage { org: 0, rec: 0, xmt, dst: 0 })
+                    }
+                };
+                let payload = msg.encode_payload().expect("encode");
+                let len = u32::try_from(payload.len()).expect("frame fits u32");
+                if writer.write_all(&len.to_le_bytes()).await.is_err()
+                    || writer.write_all(&payload).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let mut seen = NonServingPeer::default();
+            while let Ok(msg) = read_frame(&mut reader).await {
+                match msg {
+                    Some(NetMessage::Time(tm)) if tm.org == 0 && tm.xmt != 0 => {
+                        let _ = reply_tx.send(NetMessage::Time(TimeMessage {
+                            org: tm.xmt,
+                            rec: tm.xmt,
+                            xmt: tm.xmt,
+                            dst: 0,
+                        }));
+                    }
+                    Some(NetMessage::SyncRequest(sr)) if sr.end_block > 0 => {
+                        seen.sync_requested = true;
+                    }
+                    Some(NetMessage::GoAway(ga)) => seen.go_away = Some(ga.reason),
+                    _ => {}
+                }
+            }
+            pinger.abort();
+            seen
+        })
+    }
+
+    /// Like Spring's `sync_timeout` (`close(true)`), an inbound sync source that delivers
+    /// nothing of its range for the sync response timeout is closed without a go_away, so the
+    /// LIB it advertised stops counting and vote relay (ours included) resumes. Before, the
+    /// connection only stepped aside: a peer that advertised a high LIB, answered pings and
+    /// never served kept every vote from being relayed for as long as it stayed connected.
+    #[tokio::test]
+    async fn prr046_inbound_high_lib_peer_that_never_serves_is_closed_and_vote_relay_resumes() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let (mut listener_peer, node_hs) = connect_peer(addr, chain_id, 0x94).await;
+        let head = node_hs.fork_db_head_num;
+        let vote = relay_test_vote(node_hs.fork_db_head_id);
+
+        let connected_at = Instant::now();
+        let ahead = connect_peer_at_lib(addr, chain_id, 0x95, head + 1_000).await;
+        wait_known_root(&reg, head + 1_000).await;
+        let ahead = spawn_non_serving_peer(ahead);
+        handle.gossip.broadcast_vote(&vote);
+        assert!(reg.stats().votes_relay_suppressed_syncing >= 1);
+
+        relay_vote_until_received(
+            &handle,
+            &mut listener_peer,
+            &vote,
+            connected_at + SYNC_RESPONSE_TIMEOUT + Duration::from_secs(3),
+        )
+        .await;
+        let suppressed = reg.stats().votes_relay_suppressed_syncing;
+        for _ in 0..3 {
+            relay_vote_until_received(&handle, &mut listener_peer, &vote, Instant::now() + FAKE_IO)
+                .await;
+        }
+        assert_eq!(reg.stats().votes_relay_suppressed_syncing, suppressed);
+        assert_eq!(reg.known_peer_fork_db_root(), 0);
+
+        let seen = tokio::time::timeout(FAKE_IO, ahead)
+            .await
+            .expect("the node closed the non-serving peer")
+            .expect("peer task");
+        assert!(seen.sync_requested, "{seen:?}");
+        assert_eq!(
+            seen.go_away, None,
+            "Spring closes a timed-out sync source silently"
+        );
+        let stats = reg.stats();
+        assert_eq!(stats.inbound_sync_stalls, 1, "{stats:?}");
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+        drop(listener_peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Spring `connection::is_valid`: a handshake whose `fork_db_root_num` is above its own
+    /// `fork_db_head_num` gets `go_away(fatal_other)` and the connection closes, on the first
+    /// handshake and on a later one, and its LIB is never recorded. Before, it was recorded,
+    /// and since the inbound driver never asks for blocks a peer does not claim to have, such
+    /// a peer held the node in LIB catch-up (no vote relay) without ever having to serve.
+    #[tokio::test]
+    async fn prr046_handshake_with_lib_above_head_is_rejected_and_never_recorded() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let head = handle.writer.provider.head_info().head_block_num;
+        let bad_handshake = |tag: u8, root: u32, fhead: u32| {
+            let hs = HandshakeMessage::new_full_node(
+                chain_id,
+                Checksum256::from_bytes([tag; 32]),
+                root,
+                Checksum256::from_bytes([0x5A; 32]),
+                fhead,
+                Checksum256::from_bytes([0x5B; 32]),
+                1,
+            );
+            NetMessage::Handshake(Box::new(hs))
+                .encode_payload()
+                .expect("encode handshake")
+        };
+
+        let mut first = TcpStream::connect(addr).await.expect("connect");
+        write_payload(&mut first, &bad_handshake(0x96, head + 2_000, head + 1_000))
+            .await
+            .expect("send handshake");
+        assert_eq!(
+            expect_go_away_then_close(&mut first).await,
+            GoAwayReason::FatalOther
+        );
+        assert_eq!(reg.known_peer_fork_db_root(), 0);
+
+        let (mut later, _) = connect_peer(addr, chain_id, 0x97).await;
+        write_payload(&mut later, &bad_handshake(0x97, head + 1_000, head + 10))
+            .await
+            .expect("send re-handshake");
+        assert_eq!(
+            expect_go_away_then_close(&mut later).await,
+            GoAwayReason::FatalOther
+        );
+        assert_eq!(reg.known_peer_fork_db_root(), 0);
+        let stats = reg.stats();
+        assert_eq!(stats.invalid_handshakes_rejected, 2, "{stats:?}");
+        assert_eq!(stats.votes_relay_suppressed_syncing, 0, "{stats:?}");
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Accepts the node's outbound connection and answers its handshake advertising a LIB
+    /// `root_ahead` and a head `head_ahead` blocks past the node's head.
+    async fn accept_fake_peer_with_lib(
+        listener: &TcpListener,
+        chain_id: Checksum256,
+        root_ahead: u32,
+        head_ahead: u32,
+    ) -> (TcpStream, HandshakeMessage) {
+        let deadline = Instant::now() + FAKE_IO;
+        let (mut stream, node_hs) = 'dial: loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (mut stream, _) = tokio::time::timeout(left, listener.accept())
+                .await
+                .expect("node dials the fake peer")
+                .expect("accept");
+            loop {
+                match read_msg(&mut stream, FAKE_IO).await {
+                    Some(NetMessage::Handshake(hs)) => break 'dial (stream, *hs),
+                    Some(_) => {}
+                    None => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "node closed before its handshake"
+                        );
+                        continue 'dial;
+                    }
+                }
+            }
+        };
+        let reply = HandshakeMessage::new_full_node(
+            chain_id,
+            Checksum256::from_bytes([0x7A; 32]),
+            node_hs.fork_db_head_num + root_ahead,
+            Checksum256::from_bytes([0x7B; 32]),
+            node_hs.fork_db_head_num + head_ahead,
+            Checksum256::from_bytes([0x7C; 32]),
+            1,
+        );
+        let payload = NetMessage::Handshake(Box::new(reply))
+            .encode_payload()
+            .expect("encode handshake");
+        write_payload(&mut stream, &payload)
+            .await
+            .expect("reply handshake");
+        (stream, node_hs)
+    }
+
+    /// Starts a node with a P2P listener and one configured outbound peer, `fake_listener`.
+    async fn start_node_with_listener_and_peer(
+        tmp: &TempDir,
+        fake_listener: &TcpListener,
+    ) -> (NodeRuntimeHandle, SocketAddr, Checksum256) {
+        let mut cfg = super::prr052_prr078_runtime_tests::test_config(
+            tmp.path().join("node"),
+            ReplayBackendKind::Mem,
+        );
+        cfg.p2p_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.p2p_peers = vec![fake_listener.local_addr().expect("fake addr").to_string()];
+        cfg.sync_batch_size = 16;
+        let chain_id = cfg.chain_id;
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        let addr = handle.p2p_local_addr().expect("p2p listen addr");
+        (handle, addr, chain_id)
+    }
+
+    /// Spring `connection::is_valid` on an outbound connection: a peer whose handshake
+    /// advertises a LIB above its own head gets `go_away(fatal_other)`, the session ends, and
+    /// the LIB is never recorded.
+    #[tokio::test]
+    async fn prr046_outbound_handshake_with_lib_above_head_is_rejected_and_never_recorded() {
+        let tmp = TempDir::new().expect("temp dir");
+        let fake_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind fake peer");
+        let (handle, _addr, chain_id) =
+            start_node_with_listener_and_peer(&tmp, &fake_listener).await;
+        let reg = handle.peer_registry();
+        let (mut fake, _) = accept_fake_peer_with_lib(&fake_listener, chain_id, 2_000, 1_000).await;
+        assert_eq!(
+            expect_go_away_then_close(&mut fake).await,
+            GoAwayReason::FatalOther
+        );
+        assert_eq!(reg.known_peer_fork_db_root(), 0);
+        let stats = reg.stats();
+        assert_eq!(stats.invalid_handshakes_rejected, 1, "{stats:?}");
+        drop(fake_listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Spring `connection::is_valid` on an outbound re-handshake: a later handshake whose
+    /// `fork_db_root_num` is above its own `fork_db_head_num` gets `go_away(fatal_other)`, the
+    /// session ends, and the LIB recorded from the first, valid handshake is forgotten. Before,
+    /// the re-handshake's LIB was recorded (suppressing vote relay) and the session went on.
+    #[tokio::test]
+    async fn prr046_outbound_rehandshake_with_lib_above_head_is_rejected_and_forgotten() {
+        let tmp = TempDir::new().expect("temp dir");
+        let fake_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind fake peer");
+        let (handle, _addr, chain_id) =
+            start_node_with_listener_and_peer(&tmp, &fake_listener).await;
+        let reg = handle.peer_registry();
+        // A valid first handshake: root = head = our head.
+        let (mut fake, node_hs) = accept_fake_peer_with_lib(&fake_listener, chain_id, 0, 0).await;
+        let node_head = node_hs.fork_db_head_num;
+        wait_known_root(&reg, node_head).await;
+        assert_eq!(reg.stats().invalid_handshakes_rejected, 0);
+
+        // The re-handshake advertises a LIB above its own head.
+        let rehandshake = HandshakeMessage::new_full_node(
+            chain_id,
+            Checksum256::from_bytes([0x7A; 32]),
+            node_head + 1_000,
+            Checksum256::from_bytes([0x7B; 32]),
+            node_head + 10,
+            Checksum256::from_bytes([0x7C; 32]),
+            2,
+        );
+        let payload = NetMessage::Handshake(Box::new(rehandshake))
+            .encode_payload()
+            .expect("encode re-handshake");
+        write_payload(&mut fake, &payload)
+            .await
+            .expect("send re-handshake");
+        assert_eq!(
+            expect_go_away_then_close(&mut fake).await,
+            GoAwayReason::FatalOther
+        );
+        wait_known_root(&reg, 0).await;
+        let stats = reg.stats();
+        assert_eq!(stats.invalid_handshakes_rejected, 1, "{stats:?}");
+        drop(fake_listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Like Spring's `sync_timeout` (`close(true)`), an outbound session whose peer delivers
+    /// nothing of the requested range for the sync response timeout is closed, even while the
+    /// peer keeps the socket busy with pings, so its LIB stops counting and vote relay resumes.
+    /// Before, the stall was never detected (the range was only re-requested on a read timeout
+    /// once it had arrived), and the session held the node in LIB catch-up indefinitely.
+    #[tokio::test]
+    async fn prr046_outbound_high_lib_peer_that_never_serves_is_closed_and_vote_relay_resumes() {
+        let tmp = TempDir::new().expect("temp dir");
+        let fake_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind fake peer");
+        let (handle, addr, chain_id) =
+            start_node_with_listener_and_peer(&tmp, &fake_listener).await;
+        let reg = handle.peer_registry();
+
+        let (mut fake, node_hs) =
+            accept_fake_peer_with_lib(&fake_listener, chain_id, 1_000, 2_000).await;
+        let head = node_hs.fork_db_head_num;
+        wait_known_root(&reg, head + 1_000).await;
+        let (start, _) = expect_sync_request(&mut fake).await;
+        let requested_at = Instant::now();
+        assert_eq!(start, head + 1);
+        let fake = spawn_non_serving_peer(fake);
+
+        let (mut listener_peer, _) = connect_peer(addr, chain_id, 0x98).await;
+        let vote = relay_test_vote(node_hs.fork_db_head_id);
+        handle.gossip.broadcast_vote(&vote);
+        assert!(reg.stats().votes_relay_suppressed_syncing >= 1);
+
+        relay_vote_until_received(
+            &handle,
+            &mut listener_peer,
+            &vote,
+            requested_at + SYNC_RESPONSE_TIMEOUT + Duration::from_secs(3),
+        )
+        .await;
+        let seen = tokio::time::timeout(FAKE_IO, fake)
+            .await
+            .expect("the node closed the non-serving session")
+            .expect("peer task");
+        assert_eq!(
+            seen.go_away, None,
+            "Spring closes a timed-out sync source silently"
+        );
+        let stats = reg.stats();
+        assert_eq!(stats.outbound_sync_stalls, 1, "{stats:?}");
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+        drop(listener_peer);
+        drop(fake_listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+}
+
+#[cfg(test)]
+mod prr048_prr049_runtime_tests {
+    use super::prr047_p2p_tests::{fixture_blocks, start_node_with_listener, wait_head};
+    use super::prr050_prr051_p2p_tests::{
+        FAKE_IO, accept_fake_peer, accept_fake_peer_as, expect_go_away_then_close,
+        expect_sync_request, read_msg, send_block, wait_stats, write_payload,
+    };
+    use super::*;
+    use crate::p2p::TimeMessage;
+    use crate::p2p::{HandshakeMessage, NetMessage, SyncRequestMessage};
+    use std::net::{IpAddr, Ipv4Addr};
+    use tempfile::TempDir;
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// `node_id` of the configured peer in the squatting test: lower than any `node_id` the node
+    /// generates for itself in practice, so under Spring's tie-break the node's outbound session
+    /// must take over from an inbound holder rather than run next to it.
+    fn low_peer_node_id() -> Checksum256 {
+        let mut id = [0u8; 32];
+        id[31] = 1;
+        Checksum256::from_bytes(id)
+    }
+
+    /// Connects to the node's listener and handshakes as `node_id` advertising `head`.
+    async fn connect_inbound(
+        addr: SocketAddr,
+        chain_id: Checksum256,
+        node_id: Checksum256,
+        head: u32,
+    ) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        let hs = HandshakeMessage::new_full_node(
+            chain_id,
+            node_id,
+            0,
+            Checksum256::ZERO,
+            head,
+            Checksum256::from_bytes([0x79; 32]),
+            1,
+        );
+        let payload = NetMessage::Handshake(Box::new(hs))
+            .encode_payload()
+            .expect("encode handshake");
+        write_payload(&mut stream, &payload)
+            .await
+            .expect("send handshake");
+        loop {
+            match read_msg(&mut stream, FAKE_IO).await {
+                Some(NetMessage::Handshake(_)) => return stream,
+                Some(NetMessage::GoAway(ga)) => panic!("go_away {:?}", ga.reason),
+                Some(_) => {}
+                None => panic!("node closed before its handshake"),
+            }
+        }
+    }
+
+    async fn node_head(handle: &NodeRuntimeHandle) -> u32 {
+        handle.head_state().await.expect("head state").block_num
+    }
+
+    /// PRR-048: an inbound connection squatting the `node_id` of a configured peer no longer
+    /// blocks the outbound session to that peer. Before, the outbound session was rejected as a
+    /// duplicate for as long as the squatter stayed connected, and the node never synced.
+    #[tokio::test]
+    async fn prr048_inbound_squatter_does_not_block_configured_outbound_session() {
+        let tmp = TempDir::new().expect("temp dir");
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind fake peer");
+        let mut cfg = super::prr052_prr078_runtime_tests::test_config(
+            tmp.path().join("node"),
+            ReplayBackendKind::Mem,
+        );
+        cfg.p2p_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.p2p_peers = vec![listener.local_addr().unwrap().to_string()];
+        let chain_id = cfg.chain_id;
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        let reg = handle.peer_registry();
+        let addr = handle.p2p_local_addr().expect("p2p listen addr");
+
+        // The node already dialed the configured peer, which has not answered yet. A squatter
+        // claims that peer's node_id on an inbound connection first.
+        let fake_id = low_peer_node_id();
+        assert!(reg.local_node_id().is_some_and(|local| local > fake_id));
+        let mut squatter = connect_inbound(addr, chain_id, fake_id, 0).await;
+        assert!(reg.contains_node_id(&fake_id));
+
+        // The configured peer answers: the outbound session proceeds and syncs from it.
+        let (mut peer, node_hs) = accept_fake_peer_as(&listener, chain_id, 2, fake_id).await;
+        let head = node_hs.fork_db_head_num;
+        assert_eq!(expect_sync_request(&mut peer).await, (head + 1, head + 2));
+
+        // The squatter is evicted with go_away(duplicate).
+        let mut evicted = false;
+        while let Some(msg) = read_msg(&mut squatter, FAKE_IO).await {
+            if let NetMessage::GoAway(ga) = msg {
+                assert_eq!(ga.reason, GoAwayReason::Duplicate);
+                evicted = true;
+            }
+        }
+        assert!(evicted, "squatter must be told go_away(duplicate)");
+        let stats = wait_stats(&reg, "squatter evicted", |s| s.duplicate_evictions == 1).await;
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+
+        let blocks = fixture_blocks();
+        send_block(&mut peer, &blocks[0]).await.expect("block 1");
+        send_block(&mut peer, &blocks[1]).await.expect("block 2");
+        wait_head(&handle, head + 2, &reg).await;
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-048: an inbound peer whose handshake shows it is ahead is used as a sync source.
+    /// Before, inbound connections were never asked for blocks.
+    #[tokio::test]
+    async fn prr048_inbound_peer_ahead_is_used_for_sync() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let head = node_head(&handle).await;
+        let mut peer = connect_inbound(
+            addr,
+            chain_id,
+            Checksum256::from_bytes([0x61; 32]),
+            head + 2,
+        )
+        .await;
+        assert_eq!(expect_sync_request(&mut peer).await, (head + 1, head + 2));
+        let blocks = fixture_blocks();
+        send_block(&mut peer, &blocks[0]).await.expect("block 1");
+        send_block(&mut peer, &blocks[1]).await.expect("block 2");
+        wait_head(&handle, head + 2, &reg).await;
+        let stats = reg.stats();
+        assert!(stats.inbound_sync_requests >= 1, "{stats:?}");
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Review (blocking): an inbound sync source that serves its whole range is not closed
+    /// because our own chain writer is busy. Before, only blocks the writer validated counted
+    /// as progress, so a writer busy for the sync response timeout (a snapshot, a long fork
+    /// switch) made the driver cancel the range, close the connection as `SyncTimeout` and
+    /// throw away the blocks it had already delivered. Spring resets `sync_wait` when a block
+    /// is received, not when it is applied.
+    #[tokio::test]
+    async fn prr048_inbound_sync_source_is_not_timed_out_while_the_writer_is_busy() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let head = node_head(&handle).await;
+        let mut peer = connect_inbound(
+            addr,
+            chain_id,
+            Checksum256::from_bytes([0x6A; 32]),
+            head + 2,
+        )
+        .await;
+        assert_eq!(expect_sync_request(&mut peer).await, (head + 1, head + 2));
+
+        // The chain writer is busy (held) until `release` is dropped.
+        let (release, hold) = std_mpsc::channel::<()>();
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::HoldForTest(hold))
+            .await
+            .expect("hold the writer");
+        let blocks = fixture_blocks();
+        send_block(&mut peer, &blocks[0]).await.expect("block 1");
+        send_block(&mut peer, &blocks[1]).await.expect("block 2");
+
+        // Well past the sync response timeout, the source must still be open and its range
+        // never cancelled.
+        let deadline = Instant::now() + SYNC_RESPONSE_TIMEOUT + Duration::from_secs(2);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let mut probe = [0u8; 1];
+            match tokio::time::timeout(left, peer.peek(&mut probe)).await {
+                Err(_) => break,
+                Ok(Ok(0) | Err(_)) => panic!(
+                    "the node closed a serving sync source while its writer was busy: {:?}",
+                    reg.stats()
+                ),
+                Ok(Ok(_)) => match read_msg(&mut peer, FAKE_IO).await {
+                    Some(NetMessage::GoAway(ga)) => panic!("unexpected go_away {:?}", ga.reason),
+                    Some(NetMessage::SyncRequest(SyncRequestMessage {
+                        start_block: 0,
+                        end_block: 0,
+                    })) => panic!("the node cancelled the range: {:?}", reg.stats()),
+                    Some(_) => {}
+                    None => panic!("the node closed the connection: {:?}", reg.stats()),
+                },
+            }
+        }
+        let stats = reg.stats();
+        assert_eq!(stats.inbound_sync_stalls, 0, "{stats:?}");
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+
+        // Once the writer is free, the blocks it already has are applied.
+        drop(release);
+        wait_head(&handle, head + 2, &reg).await;
+        assert_eq!(reg.stats().inbound_sync_stalls, 0);
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-048: an unlinkable block from an inbound peer (we missed its parent) makes the node
+    /// request the gap from that peer instead of staying behind.
+    #[tokio::test]
+    async fn prr048_unlinkable_block_from_inbound_peer_requests_the_gap() {
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, addr, chain_id) = start_node_with_listener(&tmp).await;
+        let reg = handle.peer_registry();
+        let head = node_head(&handle).await;
+        let mut peer =
+            connect_inbound(addr, chain_id, Checksum256::from_bytes([0x62; 32]), head).await;
+        let blocks = fixture_blocks();
+        // Live relay of block head+2 while we never saw head+1.
+        send_block(&mut peer, &blocks[1]).await.expect("block 2");
+        assert_eq!(expect_sync_request(&mut peer).await, (head + 1, head + 2));
+        send_block(&mut peer, &blocks[0]).await.expect("block 1");
+        send_block(&mut peer, &blocks[1])
+            .await
+            .expect("block 2 again");
+        wait_head(&handle, head + 2, &reg).await;
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-049: a Spring peer we dialed that sends `sync_request_message` (for example after it
+    /// missed a block we relayed) is served on the outbound session. Before, outbound sessions
+    /// ignored it and Spring's `sync_timeout` closed the connection every few seconds.
+    #[tokio::test]
+    async fn prr049_outbound_session_serves_peer_sync_request() {
+        let tmp = TempDir::new().expect("temp dir");
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind fake peer");
+        let mut cfg = super::prr052_prr078_runtime_tests::test_config(
+            tmp.path().join("node"),
+            ReplayBackendKind::Mem,
+        );
+        cfg.p2p_peers = vec![listener.local_addr().unwrap().to_string()];
+        let chain_id = cfg.chain_id;
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        let reg = handle.peer_registry();
+        let (mut peer, node_hs) = accept_fake_peer(&listener, chain_id, 2).await;
+        let head = node_hs.fork_db_head_num;
+        assert_eq!(expect_sync_request(&mut peer).await, (head + 1, head + 2));
+        let blocks = fixture_blocks();
+        send_block(&mut peer, &blocks[0]).await.expect("block 1");
+        send_block(&mut peer, &blocks[1]).await.expect("block 2");
+        wait_head(&handle, head + 2, &reg).await;
+
+        let payload = NetMessage::SyncRequest(SyncRequestMessage {
+            start_block: head + 1,
+            end_block: head + 2,
+        })
+        .encode_payload()
+        .expect("encode sync_request");
+        write_payload(&mut peer, &payload)
+            .await
+            .expect("send sync_request");
+        let mut served = Vec::new();
+        while served.len() < 2 {
+            match read_msg(&mut peer, FAKE_IO).await {
+                Some(NetMessage::SignedBlock(sb)) => served.push(sb.block_num()),
+                Some(_) => {}
+                None => panic!("outbound session never served the sync request: {served:?}"),
+            }
+        }
+        assert_eq!(served, vec![head + 1, head + 2]);
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Sends a `sync_request_message` and collects the block numbers served until `want` blocks
+    /// arrived (or the connection goes quiet).
+    async fn request_and_collect(
+        stream: &mut TcpStream,
+        start_block: u32,
+        end_block: u32,
+        want: usize,
+    ) -> Vec<u32> {
+        let payload = NetMessage::SyncRequest(SyncRequestMessage {
+            start_block,
+            end_block,
+        })
+        .encode_payload()
+        .expect("encode sync_request");
+        write_payload(stream, &payload)
+            .await
+            .expect("send sync_request");
+        let mut served = Vec::new();
+        while served.len() < want {
+            match read_msg(stream, Duration::from_secs(2)).await {
+                Some(NetMessage::SignedBlock(sb)) => served.push(sb.block_num()),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        served
+    }
+
+    /// PRR-049: a Spring peer asks for `sync-fetch-span` blocks (1000 by default) in one
+    /// `sync_request_message` and closes the connection when the last block it can get never
+    /// arrives. The range is served in full regardless of our own `sync_batch_size`, on inbound
+    /// connections and outbound sessions alike. Before, both paths served only
+    /// `sync_batch_size` blocks and went quiet. Past the last block we have, the connection is
+    /// told `go_away(benign_other)` and closed, as Spring `enqueue_sync_block` does, instead of
+    /// leaving the peer waiting.
+    #[tokio::test]
+    async fn prr049_spring_sized_sync_request_is_served_past_sync_batch_size() {
+        let tmp = TempDir::new().expect("temp dir");
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind fake peer");
+        let mut cfg = super::prr052_prr078_runtime_tests::test_config(
+            tmp.path().join("node"),
+            ReplayBackendKind::Mem,
+        );
+        cfg.p2p_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.p2p_peers = vec![listener.local_addr().unwrap().to_string()];
+        // Smaller than the two blocks the node will hold past its root.
+        cfg.sync_batch_size = 1;
+        let chain_id = cfg.chain_id;
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        let reg = handle.peer_registry();
+        let addr = handle.p2p_local_addr().expect("p2p listen addr");
+
+        let (mut peer, node_hs) = accept_fake_peer(&listener, chain_id, 2).await;
+        let head = node_hs.fork_db_head_num;
+        let (start, _) = expect_sync_request(&mut peer).await;
+        assert_eq!(start, head + 1);
+        let blocks = fixture_blocks();
+        send_block(&mut peer, &blocks[0]).await.expect("block 1");
+        send_block(&mut peer, &blocks[1]).await.expect("block 2");
+        wait_head(&handle, head + 2, &reg).await;
+
+        // Outbound session: the whole range we have is served.
+        let served = request_and_collect(&mut peer, head + 1, head + 1000, 2).await;
+        assert_eq!(served, vec![head + 1, head + 2], "outbound session");
+        assert_eq!(
+            expect_go_away_then_close(&mut peer).await,
+            GoAwayReason::BenignOther,
+            "outbound session"
+        );
+
+        // Inbound connection (behind us, so it is not a sync source): same.
+        let mut inbound =
+            connect_inbound(addr, chain_id, Checksum256::from_bytes([0x63; 32]), 0).await;
+        let served = request_and_collect(&mut inbound, head + 1, head + 1000, 2).await;
+        assert_eq!(served, vec![head + 1, head + 2], "inbound connection");
+        assert_eq!(
+            expect_go_away_then_close(&mut inbound).await,
+            GoAwayReason::BenignOther,
+            "inbound connection"
+        );
+
+        let stats = reg.stats();
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+        drop(inbound);
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Handshake payload of the fake configured peer `node_id`.
+    fn fake_peer_handshake(
+        chain_id: Checksum256,
+        node_id: Checksum256,
+        node_hs: &HandshakeMessage,
+        head: u32,
+        p2p_address: &str,
+        generation: i16,
+    ) -> Vec<u8> {
+        let mut hs = HandshakeMessage::new_full_node(
+            chain_id,
+            node_id,
+            node_hs.fork_db_root_num,
+            node_hs.fork_db_root_id,
+            head,
+            Checksum256::from_bytes([0x78; 32]),
+            generation,
+        );
+        hs.p2p_address = p2p_address.to_owned();
+        NetMessage::Handshake(Box::new(hs))
+            .encode_payload()
+            .expect("encode handshake")
+    }
+
+    /// PRR-048 (Spring `is_blocks_connection`): a configured peer whose handshake marks it
+    /// transaction-only (`:trx`) is never asked for blocks and its sync requests are ignored;
+    /// once it re-handshakes as a blocks connection the outbound session syncs from it. Before,
+    /// outbound sessions synced from (and served) every peer regardless of its mode.
+    #[tokio::test]
+    async fn prr048_outbound_transaction_only_peer_is_not_a_sync_source() {
+        let tmp = TempDir::new().expect("temp dir");
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind fake peer");
+        let mut cfg = super::prr052_prr078_runtime_tests::test_config(
+            tmp.path().join("node"),
+            ReplayBackendKind::Mem,
+        );
+        cfg.p2p_peers = vec![listener.local_addr().unwrap().to_string()];
+        let chain_id = cfg.chain_id;
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        let reg = handle.peer_registry();
+        let peer_id = Checksum256::from_bytes([0x77; 32]);
+
+        let (mut peer, _) = tokio::time::timeout(FAKE_IO, listener.accept())
+            .await
+            .expect("node dials the fake peer")
+            .expect("accept");
+        let node_hs = loop {
+            match read_msg(&mut peer, FAKE_IO).await {
+                Some(NetMessage::Handshake(hs)) => break *hs,
+                Some(_) => {}
+                None => panic!("node closed before its handshake"),
+            }
+        };
+        let head = node_hs.fork_db_head_num;
+        let trx = "192.0.2.7:9876:trx - 7777777";
+        write_payload(
+            &mut peer,
+            &fake_peer_handshake(chain_id, peer_id, &node_hs, head + 2, trx, 1),
+        )
+        .await
+        .expect("handshake");
+        // A sync request of ours is ignored as well (no block, no go_away).
+        let payload = NetMessage::SyncRequest(SyncRequestMessage {
+            start_block: head,
+            end_block: head,
+        })
+        .encode_payload()
+        .expect("encode sync_request");
+        write_payload(&mut peer, &payload)
+            .await
+            .expect("send sync_request");
+        let deadline = Instant::now() + Duration::from_millis(1_500);
+        while Instant::now() < deadline {
+            match read_msg(&mut peer, Duration::from_millis(300)).await {
+                Some(NetMessage::SyncRequest(sr)) if sr.end_block > 0 => {
+                    panic!("transaction-only peer asked for blocks: {sr:?}")
+                }
+                Some(msg @ (NetMessage::SignedBlock(_) | NetMessage::GoAway(_))) => {
+                    panic!("transaction-only peer's sync request answered: {msg:?}")
+                }
+                _ => {}
+            }
+        }
+        // Blocks and votes are not broadcast to it either (Spring `for_each_block_connection`).
+        let marker = |org: i64| {
+            frame_payload(
+                &NetMessage::Time(TimeMessage {
+                    org,
+                    rec: 0,
+                    xmt: 0,
+                    dst: 0,
+                })
+                .encode_payload()
+                .expect("encode"),
+                crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            )
+            .expect("frame")
+        };
+        assert_eq!(
+            reg.broadcast_consensus_frame_except(marker(0x7771), None, None),
+            0,
+            "a :trx outbound session gets no blocks or votes"
+        );
+
+        // Re-handshake as a blocks connection: the session syncs from it.
+        write_payload(
+            &mut peer,
+            &fake_peer_handshake(
+                chain_id,
+                peer_id,
+                &node_hs,
+                head + 2,
+                "192.0.2.7:9876 - 7777777",
+                2,
+            ),
+        )
+        .await
+        .expect("re-handshake");
+        assert_eq!(expect_sync_request(&mut peer).await, (head + 1, head + 2));
+        // Now a block connection: it gets blocks and votes again.
+        assert_eq!(
+            reg.broadcast_consensus_frame_except(marker(0x7772), None, None),
+            1
+        );
+        loop {
+            match read_msg(&mut peer, FAKE_IO).await {
+                Some(NetMessage::Time(tm)) if tm.org == 0x7772 => break,
+                Some(_) => {}
+                None => panic!("broadcast frame never arrived"),
+            }
+        }
+        let blocks = fixture_blocks();
+        send_block(&mut peer, &blocks[0]).await.expect("block 1");
+        send_block(&mut peer, &blocks[1]).await.expect("block 2");
+        wait_head(&handle, head + 2, &reg).await;
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Review (blocking): an outbound session ran each transaction from the peer inline on its
+    /// read loop (signature recovery, then the chain writer), so the votes and blocks the
+    /// configured peer sent after it were not read until the writer got to the transaction.
+    /// Transactions now go to a session task: with the chain writer held busy, a vote sent
+    /// right after a transaction still reaches the vote processor at once.
+    #[tokio::test]
+    async fn prr050_outbound_votes_are_read_while_a_transaction_waits_for_the_writer() {
+        use antelope_finality::{BlsSecretKey, bls_sign_vote};
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, listener, chain_id) =
+            super::prr050_prr051_p2p_tests::start_node_with_fake_peer(
+                &tmp,
+                crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await;
+        let reg = handle.peer_registry();
+        let (mut peer, _node_hs) = accept_fake_peer(&listener, chain_id, 0).await;
+
+        // The chain writer is busy (held) until `release` is dropped.
+        let (release, hold) = std_mpsc::channel::<()>();
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::HoldForTest(hold))
+            .await
+            .expect("hold the writer");
+
+        let packed = PackedTransaction {
+            signatures: Vec::new(),
+            compression: antelope_primitives::CompressionType::None,
+            packed_context_free_data: Vec::new(),
+            packed_trx: vec![0x42; 64],
+        };
+        let mut payload = vec![8u8];
+        payload.extend(packed.to_fc_bytes().expect("encode transaction"));
+        write_payload(&mut peer, &payload)
+            .await
+            .expect("send transaction");
+
+        // A vote right behind it (for a block at or below LIB, so the vote processor settles it
+        // at once without the chain).
+        let sk = BlsSecretKey::from_seed(&[0x5Au8; 32]).expect("bls key");
+        let sig = bls_sign_vote(&sk, &Checksum256::ZERO, true).expect("sign");
+        let vote = encode_vote_payload(&WireVoteMessage {
+            block_id: Checksum256::ZERO,
+            strong: true,
+            finalizer_key: antelope_primitives::WireBlsPublicKey(*sk.public_key().as_bytes()),
+            sig: antelope_primitives::WireBlsSignature(*sig.as_bytes()),
+        })
+        .expect("encode vote");
+        write_payload(&mut peer, &vote).await.expect("send vote");
+        let stats = wait_stats(&reg, "vote handed to the vote processor", |s| {
+            s.votes_dropped_below_lib + s.votes_dropped_disabled >= 1
+        })
+        .await;
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+
+        drop(release);
+        drop(peer);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Counts the keepalive pings (`time_message` with `org == 0`) the node sends until it
+    /// closes the connection.
+    async fn count_pings_until_closed(stream: &mut TcpStream) -> u32 {
+        let mut pings = 0;
+        while let Some(msg) = read_msg(stream, FAKE_IO).await {
+            if matches!(msg, NetMessage::Time(tm) if tm.org == 0 && tm.xmt != 0) {
+                pings += 1;
+            }
+        }
+        pings
+    }
+
+    /// PRR-048: `p2p-keepalive-interval-ms` applies to the listener and to outbound sessions:
+    /// both ping every interval and close a peer that stayed silent for twice the interval,
+    /// Spring's heartbeat timeout. Before, it was not configurable and outbound sessions used
+    /// fixed 8 s pings and a 20 s idle timeout.
+    #[tokio::test]
+    async fn prr048_keepalive_interval_applies_to_listener_and_outbound_sessions() {
+        let tmp = TempDir::new().expect("temp dir");
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind fake peer");
+        let mut cfg = super::prr052_prr078_runtime_tests::test_config(
+            tmp.path().join("node"),
+            ReplayBackendKind::Mem,
+        );
+        cfg.p2p_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg.p2p_peers = vec![listener.local_addr().unwrap().to_string()];
+        cfg.p2p_keepalive_interval = Duration::from_millis(300);
+        let chain_id = cfg.chain_id;
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        let reg = handle.peer_registry();
+        let addr = handle.p2p_local_addr().expect("p2p listen addr");
+
+        // Neither peer ever sends anything after its handshake.
+        let (mut outbound, _) = accept_fake_peer(&listener, chain_id, 0).await;
+        let mut inbound =
+            connect_inbound(addr, chain_id, Checksum256::from_bytes([0x64; 32]), 0).await;
+        let started = Instant::now();
+        let (outbound_pings, inbound_pings) = tokio::join!(
+            count_pings_until_closed(&mut outbound),
+            count_pings_until_closed(&mut inbound)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "silent peers are closed after twice the keepalive interval ({:?})",
+            started.elapsed()
+        );
+        assert!(outbound_pings >= 1, "outbound session pings");
+        assert!(inbound_pings >= 1, "listener pings");
+        wait_stats(&reg, "both heartbeat timeouts", |s| s.idle_timeouts >= 2).await;
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+}
+
+#[cfg(test)]
+mod prr050_prr051_framing_budget_tests {
+    use super::prr047_p2p_tests::{fixture_blocks, wait_head};
+    use super::prr050_prr051_p2p_tests::{
+        accept_fake_peer, expect_sync_request, start_node_with_fake_peer, wait_stats, write_payload,
+    };
+    use super::*;
+    use antelope_finality::FinalityError;
+    use tempfile::TempDir;
+
+    /// Review items 1 and 2: an outbound (operator-configured) peer's `signed_block` frame is
+    /// decoded only under a decode slot of the node-wide budget, like a listener connection's,
+    /// and the block it carried is stored in its canonical encoding even though the frame used
+    /// a non-canonical tag and a non-canonical `transactions` length. Before, the outbound
+    /// session decoded without any slot or reservation, and sliced the raw block at a fixed
+    /// offset of one byte, so `[0x00, block..]` reached the writer.
+    #[tokio::test]
+    async fn prr050_outbound_blocks_wait_for_a_decode_slot_and_are_stored_canonically() {
+        let blocks = fixture_blocks();
+        let tmp = TempDir::new().expect("temp dir");
+        let (handle, listener, chain_id) =
+            start_node_with_fake_peer(&tmp, crate::p2p::DEFAULT_MAX_FRAME_BYTES).await;
+        let reg = handle.peer_registry();
+        let slots = reg.hold_all_block_decode_slots();
+        let (mut peer, node_hs) = accept_fake_peer(&listener, chain_id, 1).await;
+        let head = node_hs.fork_db_head_num;
+        let _ = expect_sync_request(&mut peer).await;
+
+        let sb = SignedBlock::from_fc_bytes(&blocks[0]).expect("decode fixture");
+        assert_eq!(sb.signed_header.header.previous, node_hs.fork_db_head_id);
+        let canonical = sb.to_fc_bytes().expect("encode fixture");
+        assert_eq!(canonical, blocks[0], "fixture is canonical");
+        let hdr_len = sb.signed_header.to_fc_bytes().expect("header").len();
+        let count = canonical[hdr_len];
+        assert!(count < 0x80, "transactions count fits one byte");
+        let mut payload = vec![0x87, 0x00];
+        payload.extend_from_slice(&canonical[..hdr_len]);
+        payload.extend_from_slice(&[count | 0x80, 0x00]);
+        payload.extend_from_slice(&canonical[hdr_len + 1..]);
+        write_payload(&mut peer, &payload)
+            .await
+            .expect("send block");
+
+        // No decode slot: the session must not decode (let alone apply) the block.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let stats = reg.stats();
+        assert_eq!(stats.outbound_block_decodes, 0, "{stats:?}");
+        assert_eq!(handle.head_state().await.expect("head").block_num, head);
+
+        drop(slots);
+        wait_head(&handle, head + 1, &reg).await;
+        let stats = wait_stats(&reg, "decode counted", |s| s.outbound_block_decodes >= 1).await;
+        assert_eq!(stats.outbound_block_decodes, 1, "{stats:?}");
+        assert_eq!(stats.noncanonical_block_frames, 1, "{stats:?}");
+        assert_eq!(stats.peers_disconnected_misbehavior, 0, "{stats:?}");
+        assert_eq!(
+            handle.writer.provider.get_raw_block_by_num(head + 1),
+            Some(canonical),
+            "the stored block is the canonical encoding"
+        );
+        // The block's share of the budget was given back once it was applied.
+        let stats = wait_stats(&reg, "budget released", |s| s.inbound_queued_bytes == 0).await;
+        assert!(stats.inbound_queued_bytes_peak > 0, "{stats:?}");
+        drop(peer);
+        drop(listener);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// Review item 1 (transactions): a relayed transaction is the canonical re-encoding of what
+    /// was decoded, never the wire bytes (here a non-canonical signature count and trailing
+    /// garbage).
+    #[test]
+    fn prr050_relayed_transactions_are_canonical() {
+        let packed = PackedTransaction {
+            signatures: Vec::new(),
+            compression: antelope_primitives::CompressionType::None,
+            packed_context_free_data: Vec::new(),
+            packed_trx: vec![0x42; 24],
+        };
+        let canonical = packed.to_fc_bytes().unwrap();
+        assert_eq!(canonical[0], 0, "empty signatures count");
+        let mut wire = vec![0x80, 0x00];
+        wire.extend_from_slice(&canonical[1..]);
+        wire.extend_from_slice(&[0xEE, 0xEE]);
+        let (decoded, relay) = decode_canonical_packed_transaction(&wire).expect("decodes");
+        assert_eq!(decoded, packed);
+        assert_eq!(relay, canonical);
+        assert!(decode_canonical_packed_transaction(&[0x01]).is_none());
+    }
+
+    /// Review item 6 (PRR-051 a): Spring closes a connection at once only when a block fails
+    /// `accept_block` (header, producer signature, `transaction_mroot`, QC); a block that passed
+    /// those checks and then failed execution only counts in the `block_status_monitor` window.
+    #[test]
+    fn prr051_execution_failures_after_verified_header_checks_are_only_counted() {
+        let reg = Arc::new(PeerRegistry::new());
+        let exec = anyhow::Error::new(ChainError::ValidationFailed {
+            block_num: 5,
+            reason: "assertion failure in action".to_owned(),
+        })
+        .context("consensus validation failed after head #4");
+        let verified = || Some(Ok(HeaderPrecheck::Verified));
+
+        // Header checks verified: execution-class, counted, not closed.
+        assert_eq!(
+            block_rejection_class(&exec, verified()),
+            BlockRejectionClass::Execution
+        );
+        let mut status = OutboundBlockStatus::default();
+        for _ in 1..MAX_CONSECUTIVE_REJECTED_BLOCKS {
+            assert!(
+                classify_outbound_block_rejection(&exec, 5, 0, &mut status, &reg, verified)
+                    .is_none()
+            );
+        }
+        assert!(matches!(
+            classify_outbound_block_rejection(&exec, 5, 0, &mut status, &reg, verified),
+            Some((GoAwayReason::Validation, _))
+        ));
+        assert_eq!(
+            reg.stats().peer_blocks_execution_rejected,
+            u64::from(MAX_CONSECUTIVE_REJECTED_BLOCKS)
+        );
+
+        // Header checks failed, undecided or impossible: header-class, closes at once.
+        for checks in [
+            Some(Err("producer_signature is not from a key".to_owned())),
+            Some(Ok(HeaderPrecheck::Undecided)),
+            None,
+        ] {
+            assert_eq!(
+                block_rejection_class(&exec, checks.clone()),
+                BlockRejectionClass::Header
+            );
+            let mut status = OutboundBlockStatus::default();
+            assert!(matches!(
+                classify_outbound_block_rejection(&exec, 5, 0, &mut status, &reg, || checks),
+                Some((GoAwayReason::Validation, _))
+            ));
+        }
+
+        // A QC failure is header-class even when the producer checks passed (Spring
+        // `invalid_qc_claim` closes immediately).
+        let qc = anyhow::Error::new(ChainError::Finality(FinalityError::InvalidQcSignature {
+            block_num: 4,
+        }))
+        .context("consensus validation failed after head #4");
+        assert_eq!(
+            block_rejection_class(&qc, verified()),
+            BlockRejectionClass::Header
+        );
+
+        // A side branch that failed while executing for a fork switch: execution-class.
+        let switch = anyhow::Error::new(BranchExecutionError(
+            "fork switch block #6 execution failed".to_owned(),
+        ));
+        assert_eq!(
+            block_rejection_class(&switch, None),
+            BlockRejectionClass::Execution
+        );
+
+        // Local failures are never held against the peer, whatever the header checks say.
+        let local: anyhow::Error = LocalApplyError("block log append failed".to_owned()).into();
+        let mut status = OutboundBlockStatus::default();
+        assert!(
+            classify_outbound_block_rejection(&local, 5, 0, &mut status, &reg, verified).is_none()
+        );
+        assert_eq!(status.consecutive(), 0);
+    }
+
+    /// Review item 7: a reset of the sync window also resets the solicited range. Blocks of the
+    /// cancelled range stay solicited only until a block from the peer is accepted again (the
+    /// peer serves in order, so none of them can follow it); before, `requested_hi` only grew,
+    /// so blocks above the new window stayed "solicited" forever and were never counted.
+    #[test]
+    fn prr051_requested_range_is_reset_with_the_window() {
+        // Requested up to #500, then recovery resets the window to LIB.
+        let (requested_hi, cancelled_hi) = reset_requested_range(500, 0);
+        assert_eq!((requested_hi, cancelled_hi), (0, 500));
+        // Blocks already queued from the cancelled range are still solicited.
+        assert!(is_solicited_block(480, requested_hi, cancelled_hi));
+        // New range from LIB + 1.
+        let requested_hi = requested_hi.max(116);
+        assert!(is_solicited_block(110, requested_hi, cancelled_hi));
+        // After a block is accepted again the cancelled range is gone.
+        let cancelled_hi = 0;
+        assert!(is_solicited_block(116, requested_hi, cancelled_hi));
+        assert!(
+            !is_solicited_block(480, requested_hi, cancelled_hi),
+            "a block above the new window is unsolicited now"
+        );
+        // Two resets in a row keep the highest cancelled range.
+        assert_eq!(reset_requested_range(200, 500), (0, 500));
+        assert_eq!(reset_requested_range(0, 0), (0, 0));
     }
 }

@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use antelope_primitives::{
-    Checksum256, CodecError, Extension, FcDecode, FcEncode, FcReader, FcWriter, SignedBlockHeader,
-    TransactionReceipt, WireBlsPublicKey, WireBlsSignature, WirePublicKey, WireSignature,
+    BlockHeader, BlockSlot, Checksum256, CodecError, Extension, FcDecode, FcEncode, FcReader,
+    FcWriter, LegacyProducerSchedule, Name, SignedBlockHeader, TransactionReceipt,
+    WireBlsPublicKey, WireBlsSignature, WirePublicKey, WireSignature,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -27,6 +28,18 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Base constant added to Spring `proto_version_t` (`net_plugin.cpp:251`).
 pub const NET_VERSION_BASE: u16 = 0x04b5;
+
+/// Spring `net_version_range`: a `network_version` more than this far above
+/// [`NET_VERSION_BASE`] decodes to [`PROTO_VERSION_BASE`] (`to_protocol_version`).
+pub const NET_VERSION_RANGE: u16 = 106;
+
+/// Spring `proto_version_t::base`: also what any `network_version` outside
+/// `NET_VERSION_BASE..=NET_VERSION_BASE + NET_VERSION_RANGE` decodes to.
+pub const PROTO_VERSION_BASE: u16 = 0;
+
+/// Spring `proto_version_t::block_range`: the peer reads our earliest available block number in
+/// `notice_message.known_blocks.ids[1]`.
+pub const PROTO_VERSION_BLOCK_RANGE: u16 = 8;
 
 /// Spring protocol version introducing Savanna `vote_message` (`net_plugin.cpp:267`).
 pub const PROTO_VERSION_SAVANNA: u16 = 9;
@@ -42,6 +55,20 @@ pub const DEFAULT_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum blocks requested in a single `sync_request_message` batch.
 pub const DEFAULT_SYNC_BATCH_SIZE: u32 = 250;
+
+/// Most `header_extensions` entries a P2P `signed_block` may carry (PRR-050).
+///
+/// Spring only accepts known header extension IDs in strictly ascending order with unique IDs
+/// (`block_header.cpp` `validate_and_extract_header_extensions`), so a valid header carries at
+/// most a handful. Anything larger is provably invalid and is rejected while decoding, before
+/// a vector of up to 1M empty extensions is allocated.
+pub const MAX_P2P_HEADER_EXTENSIONS: usize = 16;
+
+/// Most `block_extensions` entries a P2P `signed_block` may carry (PRR-050).
+///
+/// Spring rejects unknown block extension IDs and repeats of unique ones (`block.cpp`
+/// `validate_and_extract_extensions`; today only IDs `2` and `3` exist).
+pub const MAX_P2P_BLOCK_EXTENSIONS: usize = 16;
 
 /// Errors raised by the Antelope P2P transport or wire codec.
 #[derive(Debug, Error)]
@@ -260,10 +287,20 @@ pub struct HandshakeMessage {
 }
 
 impl HandshakeMessage {
-    /// Decodes the Spring `proto_version_t` offset above `NET_VERSION_BASE`.
+    /// Decodes the Spring `proto_version_t` offset above `NET_VERSION_BASE`, as Spring
+    /// `net_plugin_impl::to_protocol_version` does: a version below `NET_VERSION_BASE` or more
+    /// than `NET_VERSION_RANGE` above it is [`PROTO_VERSION_BASE`].
     #[must_use]
     pub const fn protocol_version(&self) -> u16 {
-        self.network_version.saturating_sub(NET_VERSION_BASE)
+        if self.network_version < NET_VERSION_BASE {
+            return PROTO_VERSION_BASE;
+        }
+        let v = self.network_version - NET_VERSION_BASE;
+        if v > NET_VERSION_RANGE {
+            PROTO_VERSION_BASE
+        } else {
+            v
+        }
     }
 
     /// Constructs an unauthenticated blocks-only (`:blk`) Savanna handshake.
@@ -697,15 +734,54 @@ impl FcEncode for SignedBlock {
     }
 }
 
+/// Decodes an `fc::raw` `vector<extension>` whose element count must not exceed `cap`. The
+/// count is checked before any element is decoded or allocated.
+fn decode_capped_extensions(
+    reader: &mut FcReader<'_>,
+    cap: usize,
+) -> Result<Vec<Extension>, CodecError> {
+    let len = reader.read_varuint32()? as usize;
+    if len > cap {
+        return Err(CodecError::ArrayTooLarge { len });
+    }
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push(Extension::fc_decode(reader)?);
+    }
+    Ok(out)
+}
+
+/// Decodes a [`SignedBlockHeader`] field by field (same layout as its `FcDecode`) with
+/// `header_extensions` capped at [`MAX_P2P_HEADER_EXTENSIONS`].
+fn decode_capped_signed_block_header(
+    reader: &mut FcReader<'_>,
+) -> Result<SignedBlockHeader, CodecError> {
+    let header = BlockHeader {
+        timestamp: BlockSlot::fc_decode(reader)?,
+        producer: Name::fc_decode(reader)?,
+        confirmed: u16::fc_decode(reader)?,
+        previous: Checksum256::fc_decode(reader)?,
+        transaction_mroot: Checksum256::fc_decode(reader)?,
+        action_mroot: Checksum256::fc_decode(reader)?,
+        schedule_version: u32::fc_decode(reader)?,
+        new_producers: Option::<LegacyProducerSchedule>::fc_decode(reader)?,
+        header_extensions: decode_capped_extensions(reader, MAX_P2P_HEADER_EXTENSIONS)?,
+    };
+    Ok(SignedBlockHeader {
+        header,
+        producer_signature: WireSignature::fc_decode(reader)?,
+    })
+}
+
 impl FcDecode for SignedBlock {
     fn fc_decode(reader: &mut FcReader<'_>) -> Result<Self, CodecError> {
-        let header = SignedBlockHeader::fc_decode(reader)?;
+        let header = decode_capped_signed_block_header(reader)?;
         let transactions = Vec::<TransactionReceipt>::fc_decode(reader)?;
         let transaction_count =
             u32::try_from(transactions.len()).map_err(|_| CodecError::ArrayTooLarge {
                 len: transactions.len(),
             })?;
-        let block_extensions = Vec::<Extension>::fc_decode(reader)?;
+        let block_extensions = decode_capped_extensions(reader, MAX_P2P_BLOCK_EXTENSIONS)?;
         Ok(Self {
             header,
             transaction_count,
@@ -713,6 +789,36 @@ impl FcDecode for SignedBlock {
             block_extensions,
         })
     }
+}
+
+/// Id and number of the block in a `signed_block` frame body (the bytes after the variant
+/// tag), from its header alone: the receipts and block extensions are never decoded. Spring
+/// `connection::process_next_block_message` unpacks only the `block_header` this way to drop a
+/// block it already has, or one at or below its fork database root, before unpacking the
+/// body. `None` when the header does not decode or its id cannot be computed.
+pub(crate) fn peek_signed_block_header(body: &[u8]) -> Option<(Checksum256, u32)> {
+    let mut reader = FcReader::new(body);
+    let header = decode_capped_signed_block_header(&mut reader).ok()?.header;
+    Some((header.block_id().ok()?, header.block_num()))
+}
+
+/// Canonical `fc::raw` bytes of a `signed_block` decoded from a `net_message` frame body.
+///
+/// The decoder accepts what Spring's `fc::raw::unpack` accepts, including non-canonical
+/// `varuint32` encodings (an over-long tag, vector length or variant index), so the wire bytes
+/// of a valid block are not always the bytes Spring would produce for it. The raw block the node
+/// stores (block log, state history, fork database) and relays to peers must be the encoding of
+/// what was decoded, so it is re-packed here, as Spring re-packs the `signed_block` it unpacked
+/// before storing or relaying it. Returns the canonical bytes and whether the wire body differed.
+pub fn canonical_signed_block_bytes(
+    wire_body: &[u8],
+    block: &SignedBlock,
+) -> Result<(Vec<u8>, bool), CodecError> {
+    let mut w = FcWriter::new();
+    block.fc_encode(&mut w)?;
+    let canonical = w.into_bytes();
+    let differed = canonical.as_slice() != wire_body;
+    Ok((canonical, differed))
 }
 
 /// Spring `eosio::chain::vote_message` (variant `9`, `vote_message.hpp:15-29`).
@@ -845,6 +951,18 @@ impl NetMessage {
             }
         }
         Ok(w.into_bytes())
+    }
+
+    /// Reads only the `net_message` variant tag of a frame payload, exactly as
+    /// [`Self::decode_payload`] would (`varuint32`, including non-canonical encodings), without
+    /// decoding the body. Returns the tag and the number of payload bytes it occupies (1 when
+    /// canonical, up to 5 when not), so the body starts at `payload[tag_len..]`; `None` if the
+    /// payload is too short to hold a tag.
+    #[must_use]
+    pub fn peek_payload_tag(payload: &[u8]) -> Option<(u32, usize)> {
+        let mut reader = FcReader::new(payload);
+        let tag = reader.read_varuint32().ok()?;
+        Some((tag, payload.len() - reader.remaining()))
     }
 
     /// Decodes a single `net_message` frame payload (without the 4-byte TCP length prefix).
@@ -1276,6 +1394,19 @@ impl P2pReadHalf {
         &mut self,
         read_timeout: Duration,
     ) -> Result<(NetMessage, Vec<u8>), P2pError> {
+        let payload = self.recv_frame_payload(read_timeout).await?;
+        let decoded = NetMessage::decode_payload(&payload)?;
+        Ok((decoded, payload))
+    }
+
+    /// Receives the next length-prefixed P2P frame without decoding it, returning its raw
+    /// unframed payload (`[varuint32 tag][body]`). Lets the caller look at the tag first and
+    /// bound the cost of decoding (PRR-050) before calling [`NetMessage::decode_payload`].
+    /// Cancel-safe in the same way as [`Self::recv_message_with_raw`].
+    pub async fn recv_frame_payload(
+        &mut self,
+        read_timeout: Duration,
+    ) -> Result<Vec<u8>, P2pError> {
         let deadline = tokio::time::Instant::now() + read_timeout;
 
         while self.hdr_pos < 4 {
@@ -1327,9 +1458,7 @@ impl P2pReadHalf {
         let payload = std::mem::take(&mut self.payload_buf);
         self.hdr_pos = 0;
         self.payload_pos = 0;
-
-        let decoded = NetMessage::decode_payload(&payload)?;
-        Ok((decoded, payload))
+        Ok(payload)
     }
 }
 
@@ -1487,7 +1616,6 @@ fn current_unix_ns() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use antelope_primitives::{BlockHeader, BlockSlot, Name};
     use std::str::FromStr;
     use tokio::net::TcpListener;
 
@@ -1617,6 +1745,65 @@ mod tests {
         }
     }
 
+    /// PRR-050: a `signed_block` frame with ~1M empty header or block extensions (a few MB on
+    /// the wire, ~35 MB decoded) is rejected while decoding; a small valid count still decodes.
+    #[test]
+    fn prr050_signed_block_extension_counts_are_capped_before_allocation() {
+        fn frame(header_exts: u32, block_exts: u32) -> Vec<u8> {
+            let mut w = FcWriter::new();
+            w.write_varuint32(7); // net_message::signed_block
+            BlockSlot::new(1).fc_encode(&mut w).unwrap();
+            Name::from_str("eosio").unwrap().fc_encode(&mut w).unwrap();
+            0u16.fc_encode(&mut w).unwrap();
+            Checksum256::from([0x01; 32]).fc_encode(&mut w).unwrap();
+            Checksum256::ZERO.fc_encode(&mut w).unwrap();
+            Checksum256::ZERO.fc_encode(&mut w).unwrap();
+            (1u32 << 31).fc_encode(&mut w).unwrap();
+            w.write_u8(0); // new_producers: none
+            w.write_varuint32(header_exts);
+            for _ in 0..header_exts {
+                0u16.fc_encode(&mut w).unwrap();
+                w.write_varuint32(0);
+            }
+            WireSignature::K1([0x1F; 65]).fc_encode(&mut w).unwrap();
+            w.write_varuint32(0); // no transactions
+            w.write_varuint32(block_exts);
+            for _ in 0..block_exts {
+                0u16.fc_encode(&mut w).unwrap();
+                w.write_varuint32(0);
+            }
+            w.as_slice().to_vec()
+        }
+
+        let ok = NetMessage::decode_payload(&frame(3, 2)).expect("small extension counts decode");
+        match ok {
+            NetMessage::SignedBlock(sb) => {
+                assert_eq!(sb.header.header.header_extensions.len(), 3);
+                assert_eq!(sb.block_extensions.len(), 2);
+            }
+            other => panic!("expected SignedBlock, got {other:?}"),
+        }
+        let at_cap = frame(
+            MAX_P2P_HEADER_EXTENSIONS as u32,
+            MAX_P2P_BLOCK_EXTENSIONS as u32,
+        );
+        assert!(NetMessage::decode_payload(&at_cap).is_ok());
+
+        let flood = 1_000_000u32;
+        for (h, b) in [
+            (flood, 0),
+            (0, flood),
+            (MAX_P2P_HEADER_EXTENSIONS as u32 + 1, 0),
+        ] {
+            let payload = frame(h, b);
+            assert!(payload.len() <= DEFAULT_MAX_FRAME_BYTES);
+            match NetMessage::decode_payload(&payload) {
+                Err(CodecError::ArrayTooLarge { len }) => assert_eq!(len, h.max(b) as usize),
+                other => panic!("expected ArrayTooLarge for {h}/{b} extensions, got {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn p2p_client_rejects_oversized_frame_sb06() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1714,5 +1901,61 @@ mod tests {
             other => panic!("expected Time pong, got {other:?}"),
         }
         peer.await.unwrap();
+    }
+
+    /// The tag peek reports how many bytes the tag took, so the body is sliced after the tag
+    /// as it was encoded (a non-canonical tag is longer than one byte), and a decoded block is
+    /// re-packed canonically whatever lengths the wire used.
+    #[test]
+    fn peek_payload_tag_reports_the_encoded_tag_length_and_blocks_repack_canonically() {
+        assert_eq!(NetMessage::peek_payload_tag(&[7, 1, 2]), Some((7, 1)));
+        assert_eq!(NetMessage::peek_payload_tag(&[0x87, 0x00, 1]), Some((7, 2)));
+        assert_eq!(
+            NetMessage::peek_payload_tag(&[0x87, 0x80, 0x80, 0x80, 0x00, 9]),
+            Some((7, 5))
+        );
+        assert_eq!(NetMessage::peek_payload_tag(&[]), None);
+        assert_eq!(NetMessage::peek_payload_tag(&[0x87]), None);
+
+        let block = antelope_primitives::SignedBlock {
+            signed_header: antelope_primitives::SignedBlockHeader {
+                header: BlockHeader {
+                    timestamp: BlockSlot::new(10),
+                    producer: Name::from_str("eosio").unwrap(),
+                    confirmed: 0,
+                    previous: Checksum256::from_bytes([3; 32]),
+                    transaction_mroot: Checksum256::ZERO,
+                    action_mroot: Checksum256::ZERO,
+                    schedule_version: 1,
+                    new_producers: None,
+                    header_extensions: Vec::new(),
+                },
+                producer_signature: WireSignature::K1([0x1F; 65]),
+            },
+            transactions: Vec::new(),
+            block_extensions: Vec::new(),
+        };
+        let canonical = block.to_fc_bytes().unwrap();
+        // `header_extensions` count 0 as 0x80 0x00, `transactions` count 0 as 0x80 0x80 0x00.
+        let header_len = canonical.len() - 2 - 1 - 66;
+        assert_eq!(canonical[header_len], 0, "header_extensions count");
+        let mut wire = canonical[..header_len].to_vec();
+        wire.extend_from_slice(&[0x80, 0x00]);
+        wire.extend_from_slice(&canonical[header_len + 1..canonical.len() - 2]);
+        wire.extend_from_slice(&[0x80, 0x80, 0x00, 0x00]);
+        let mut payload = vec![0x87, 0x00];
+        payload.extend_from_slice(&wire);
+        let (tag, tag_len) = NetMessage::peek_payload_tag(&payload).unwrap();
+        assert_eq!((tag, tag_len), (7, 2));
+        let NetMessage::SignedBlock(decoded) = NetMessage::decode_payload(&payload).unwrap() else {
+            panic!("not a block");
+        };
+        let (bytes, differed) =
+            canonical_signed_block_bytes(&payload[tag_len..], &decoded).unwrap();
+        assert!(differed);
+        assert_eq!(bytes, canonical);
+        let (bytes, differed) = canonical_signed_block_bytes(&canonical, &decoded).unwrap();
+        assert!(!differed);
+        assert_eq!(bytes, canonical);
     }
 }

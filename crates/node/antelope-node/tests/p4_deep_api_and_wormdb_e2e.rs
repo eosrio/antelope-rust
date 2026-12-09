@@ -1319,6 +1319,8 @@ async fn p4_full_node_mdbx_deep_api_wormdb_commitment_and_metrics_e2e() {
         max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
         sync_batch_size: 32,
         contracts_console: false,
+        p2p_keepalive_interval: antelope_node::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+        vote_threads: usize::from(antelope_node::config::DEFAULT_VOTE_THREADS),
     };
 
     // Secret-redaction check on NodeRuntimeConfig Debug output.
@@ -2081,6 +2083,8 @@ async fn p4_disabled_features_keep_handles_none_and_metrics_zero() {
         max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
         sync_batch_size: 16,
         contracts_console: false,
+        p2p_keepalive_interval: antelope_node::p2p_server::DEFAULT_KEEPALIVE_INTERVAL,
+        vote_threads: usize::from(antelope_node::config::DEFAULT_VOTE_THREADS),
     };
 
     let handle = NodeRuntime::start(cfg)
