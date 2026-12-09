@@ -7,7 +7,10 @@
 
 use std::collections::BTreeSet;
 
-use antelope_crypto::{BlsPublicKey, HssPublicKey, LmsPublicKey, sha256};
+use antelope_crypto::{
+    BlsPublicKey, FnDsa512PublicKey, FnDsa1024PublicKey, HssPublicKey, LmsPublicKey,
+    MlDsa65PublicKey, sha256,
+};
 use antelope_primitives::{
     Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter, FinalizerPolicyDiff,
     WIRE_PQ_KEY_HINT_LEN, WireBlsPublicKey, WireFinalizerPublicKey,
@@ -309,6 +312,12 @@ pub enum FinalizerKeyScheme {
     MlDsa87,
     /// RFC 8554 / NIST SP 800-208 stateful LMS or 2-level HSS hash-based finalizer key.
     LmsHss,
+    /// FIPS 204 ML-DSA-65 (NIST Level 3) stateless post-quantum finalizer key.
+    MlDsa65,
+    /// Draft FIPS 206 FN-DSA-512 (Falcon-512, NIST Level 1, experimental devnet) finalizer key.
+    FnDsa512,
+    /// Draft FIPS 206 FN-DSA-1024 (Falcon-1024, NIST Level 5, experimental devnet) finalizer key.
+    FnDsa1024,
 }
 
 impl FinalizerKeyScheme {
@@ -319,23 +328,32 @@ impl FinalizerKeyScheme {
             WireFinalizerPublicKey::Bls(_) => Self::Bls12381,
             WireFinalizerPublicKey::MlDsa87(_) => Self::MlDsa87,
             WireFinalizerPublicKey::LmsHss(_) => Self::LmsHss,
+            WireFinalizerPublicKey::MlDsa65(_) => Self::MlDsa65,
+            WireFinalizerPublicKey::FnDsa512(_) => Self::FnDsa512,
+            WireFinalizerPublicKey::FnDsa1024(_) => Self::FnDsa1024,
         }
     }
 
-    /// Returns the canonical `ChainSpec::extensions.key_types` identifier (`"BLS"`, `"MLDSA"`, `"LMS"`).
+    /// Returns the canonical `ChainSpec::extensions.key_types` identifier.
     #[must_use]
     pub const fn key_type_name(self) -> &'static str {
         match self {
             Self::Bls12381 => "BLS",
             Self::MlDsa87 => "MLDSA",
             Self::LmsHss => "LMS",
+            Self::MlDsa65 => "MLDSA65",
+            Self::FnDsa512 => "FNDSA512",
+            Self::FnDsa1024 => "FNDSA1024",
         }
     }
 
-    /// Returns `true` iff this scheme is post-quantum (`ML-DSA-87` or `LMS/HSS`).
+    /// Returns `true` iff this scheme is post-quantum.
     #[must_use]
     pub const fn is_post_quantum(self) -> bool {
-        matches!(self, Self::MlDsa87 | Self::LmsHss)
+        matches!(
+            self,
+            Self::MlDsa87 | Self::LmsHss | Self::MlDsa65 | Self::FnDsa512 | Self::FnDsa1024
+        )
     }
 
     /// Returns `true` iff this scheme requires monotonic leaf-index persistence (`SB-04` `safety.dat` v2).
@@ -385,7 +403,11 @@ impl PqFinalizerAuthority {
     pub const fn as_bls_public_key(&self) -> Option<BlsPublicKey> {
         match self.public_key {
             WireFinalizerPublicKey::Bls(bytes) => Some(BlsPublicKey(bytes)),
-            WireFinalizerPublicKey::MlDsa87(_) | WireFinalizerPublicKey::LmsHss(_) => None,
+            WireFinalizerPublicKey::MlDsa87(_)
+            | WireFinalizerPublicKey::LmsHss(_)
+            | WireFinalizerPublicKey::MlDsa65(_)
+            | WireFinalizerPublicKey::FnDsa512(_)
+            | WireFinalizerPublicKey::FnDsa1024(_) => None,
         }
     }
 }
@@ -534,6 +556,42 @@ fn validate_wire_finalizer_key(key: &WireFinalizerPublicKey) -> Result<(), Quoru
                 .map_err(|e| QuorumError::InvalidPublicKey {
                     reason: e.to_string(),
                 })
+        }
+        WireFinalizerPublicKey::MlDsa65(bytes) => {
+            key.validate_wire_encoding()
+                .map_err(|e| QuorumError::InvalidPublicKey {
+                    reason: e.to_string(),
+                })?;
+            MlDsa65PublicKey::from_slice(bytes.as_slice()).map_err(|e| {
+                QuorumError::InvalidPublicKey {
+                    reason: format!("invalid ML-DSA-65 finalizer public key: {e}"),
+                }
+            })?;
+            Ok(())
+        }
+        WireFinalizerPublicKey::FnDsa512(bytes) => {
+            key.validate_wire_encoding()
+                .map_err(|e| QuorumError::InvalidPublicKey {
+                    reason: e.to_string(),
+                })?;
+            FnDsa512PublicKey::from_slice(bytes.as_slice()).map_err(|e| {
+                QuorumError::InvalidPublicKey {
+                    reason: format!("invalid FN-DSA-512 finalizer public key: {e}"),
+                }
+            })?;
+            Ok(())
+        }
+        WireFinalizerPublicKey::FnDsa1024(bytes) => {
+            key.validate_wire_encoding()
+                .map_err(|e| QuorumError::InvalidPublicKey {
+                    reason: e.to_string(),
+                })?;
+            FnDsa1024PublicKey::from_slice(bytes.as_slice()).map_err(|e| {
+                QuorumError::InvalidPublicKey {
+                    reason: format!("invalid FN-DSA-1024 finalizer public key: {e}"),
+                }
+            })?;
+            Ok(())
         }
         WireFinalizerPublicKey::LmsHss(bytes) => {
             key.validate_wire_encoding()

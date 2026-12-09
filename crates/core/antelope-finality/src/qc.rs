@@ -12,6 +12,8 @@
 //!   aggregation at `weak_sum == W - T`.
 
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use antelope_crypto::bls::{
@@ -19,9 +21,10 @@ use antelope_crypto::bls::{
     bls_verify_prepared_message_returning_vote, bls_verify_qc_sig_refs,
 };
 use antelope_crypto::{
-    BlsPublicKey, BlsSignature, HssSecretState, LmsSecretState, MlDsaSecretKey,
-    bls_aggregate_signatures, bls_sign, bls_verify, lms_verify_bytes, mldsa_verify_bytes,
-    savanna_weak_digest, sha256,
+    BlsPublicKey, BlsSignature, FnDsa512SecretKey, FnDsa1024SecretKey, HssSecretState,
+    LmsSecretState, MlDsa65SecretKey, MlDsaSecretKey, bls_aggregate_signatures, bls_sign,
+    bls_verify, fndsa512_verify_bytes, fndsa1024_verify_bytes, lms_verify_bytes,
+    mldsa_verify_bytes, mldsa65_verify_bytes, savanna_weak_digest, sha256,
 };
 use antelope_primitives::{
     Checksum256, DynamicBitset, FcEncode, PqQc, PqQcPolicySig, PqQcSignatureEntry,
@@ -1521,6 +1524,45 @@ pub fn pq_sign_vote_mldsa(
     Ok(PqQcVoteSignature::MlDsa87(Box::new(*sig.as_bytes())))
 }
 
+/// Signs a Savanna strong or weak vote digest using a FIPS 204 ML-DSA-65 finalizer secret key.
+pub fn pq_sign_vote_mldsa65(
+    secret_key: &MlDsa65SecretKey,
+    strong_digest: &Checksum256,
+    strong: bool,
+) -> Result<PqQcVoteSignature, FinalityError> {
+    let (buf, len) = vote_digest_bytes(strong_digest, strong);
+    let sig = secret_key
+        .sign(&buf[..len])
+        .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
+    Ok(PqQcVoteSignature::MlDsa65(Box::new(*sig.as_bytes())))
+}
+
+/// Signs a Savanna strong or weak vote digest using a draft FIPS 206 FN-DSA-512 finalizer secret key.
+pub fn pq_sign_vote_fndsa512(
+    secret_key: &FnDsa512SecretKey,
+    strong_digest: &Checksum256,
+    strong: bool,
+) -> Result<PqQcVoteSignature, FinalityError> {
+    let (buf, len) = vote_digest_bytes(strong_digest, strong);
+    let sig = secret_key
+        .sign(&buf[..len])
+        .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
+    Ok(PqQcVoteSignature::FnDsa512(Box::new(*sig.as_bytes())))
+}
+
+/// Signs a Savanna strong or weak vote digest using a draft FIPS 206 FN-DSA-1024 finalizer secret key.
+pub fn pq_sign_vote_fndsa1024(
+    secret_key: &FnDsa1024SecretKey,
+    strong_digest: &Checksum256,
+    strong: bool,
+) -> Result<PqQcVoteSignature, FinalityError> {
+    let (buf, len) = vote_digest_bytes(strong_digest, strong);
+    let sig = secret_key
+        .sign(&buf[..len])
+        .map_err(|_| FinalityError::InvalidQcSignature { block_num: 0 })?;
+    Ok(PqQcVoteSignature::FnDsa1024(Box::new(*sig.as_bytes())))
+}
+
 /// Signs a Savanna strong or weak vote digest using a stateful RFC 8554 LMS secret state.
 ///
 /// Callers MUST persist the monotonic leaf advance via `PqSafetyStore::persist_pq_before_vote`
@@ -1565,10 +1607,150 @@ fn verify_single_pq_vote_signature(
         (WireFinalizerPublicKey::MlDsa87(pk), PqQcVoteSignature::MlDsa87(sig)) => {
             mldsa_verify_bytes(pk.as_slice(), msg, sig.as_slice()).unwrap_or(false)
         }
+        (WireFinalizerPublicKey::MlDsa65(pk), PqQcVoteSignature::MlDsa65(sig)) => {
+            mldsa65_verify_bytes(pk.as_slice(), msg, sig.as_slice()).unwrap_or(false)
+        }
+        (WireFinalizerPublicKey::FnDsa512(pk), PqQcVoteSignature::FnDsa512(sig)) => {
+            fndsa512_verify_bytes(pk.as_slice(), msg, sig.as_slice()).unwrap_or(false)
+        }
+        (WireFinalizerPublicKey::FnDsa1024(pk), PqQcVoteSignature::FnDsa1024(sig)) => {
+            fndsa1024_verify_bytes(pk.as_slice(), msg, sig.as_slice()).unwrap_or(false)
+        }
         (WireFinalizerPublicKey::LmsHss(pk), PqQcVoteSignature::LmsHss(sig)) => {
             lms_verify_bytes(pk.as_slice(), msg, sig.as_slice()).unwrap_or(false)
         }
         _ => false,
+    }
+}
+
+/// Computes `SHA-256(fc::raw::pack(qc))` for cryptographic binding inside [`VerifiedPqQcProof`].
+fn compute_pq_qc_digest(qc: &PqQc) -> Result<Checksum256, FinalityError> {
+    Ok(sha256(&qc.to_fc_bytes()?))
+}
+
+/// Opaque, unforgeable proof that a [`PqQc`] has already passed complete cryptographic
+/// verification against an exact `(block_num, active_policy, pending_policy, finality_digest)`
+/// tuple.
+///
+/// All fields are strictly private (and `Serialize`/`Deserialize`/`Default` are deliberately not
+/// implemented) so callers outside `antelope-finality` cannot forge or mutate a proof. A
+/// [`VerifiedPqQcProof`] can ONLY be obtained via:
+/// 1. [`verify_pq_qc_returning_proof`] / [`verify_pq_qc_resolved_returning_proof`],
+/// 2. [`AggregatingPqQc::extract_best_pq_qc_with_proof`] /
+///    [`AggregatingPqQc::extract_active_only_pq_qc_with_proof`], or
+/// 3. [`AggregatingPqQc::try_verify_incoming_pq_qc_from_votes`] /
+///    [`AggregatingPqQc::verify_incoming_pq_qc_using_cache`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VerifiedPqQcProof {
+    block_num: u32,
+    active_policy_hash: Checksum256,
+    pending_policy_hash: Option<Checksum256>,
+    finality_digest: Checksum256,
+    pq_qc_digest: Checksum256,
+}
+
+impl VerifiedPqQcProof {
+    fn compute_binding(
+        qc: &PqQc,
+        active_policy: &PqFinalizerPolicy,
+        pending_policy: Option<&PqFinalizerPolicy>,
+        finality_digest: Checksum256,
+    ) -> Result<Self, FinalityError> {
+        let active_policy_hash = active_policy.digest()?;
+        let pending_policy_hash = match pending_policy {
+            Some(pending) => Some(pending.digest()?),
+            None => None,
+        };
+        Self::from_policy_hashes(qc, active_policy_hash, pending_policy_hash, finality_digest)
+    }
+
+    fn from_policy_hashes(
+        qc: &PqQc,
+        active_policy_hash: Checksum256,
+        pending_policy_hash: Option<Checksum256>,
+        finality_digest: Checksum256,
+    ) -> Result<Self, FinalityError> {
+        let pq_qc_digest = compute_pq_qc_digest(qc)?;
+        Ok(Self {
+            block_num: qc.block_num,
+            active_policy_hash,
+            pending_policy_hash,
+            finality_digest,
+            pq_qc_digest,
+        })
+    }
+
+    /// Returns `true` iff ALL 5 bound consensus fields match
+    /// `(qc, active_policy, pending_policy, finality_digest)` identically.
+    pub fn matches(
+        &self,
+        qc: &PqQc,
+        active_policy: &PqFinalizerPolicy,
+        pending_policy: Option<&PqFinalizerPolicy>,
+        finality_digest: &Checksum256,
+    ) -> Result<bool, FinalityError> {
+        if self.block_num != qc.block_num
+            || self.finality_digest != *finality_digest
+            || self.pending_policy_hash.is_some() != pending_policy.is_some()
+        {
+            return Ok(false);
+        }
+        let active_policy_hash = active_policy.digest()?;
+        if self.active_policy_hash != active_policy_hash {
+            return Ok(false);
+        }
+        if let (Some(expected_pending), Some(pending_pol)) =
+            (self.pending_policy_hash, pending_policy)
+            && expected_pending != pending_pol.digest()?
+        {
+            return Ok(false);
+        }
+        let pq_qc_digest = compute_pq_qc_digest(qc)?;
+        Ok(self.pq_qc_digest == pq_qc_digest)
+    }
+
+    /// Convenience matcher against [`ResolvedPqFinalizerPolicies`].
+    pub fn matches_resolved(
+        &self,
+        qc: &PqQc,
+        policies: &ResolvedPqFinalizerPolicies,
+    ) -> Result<bool, FinalityError> {
+        self.matches(
+            qc,
+            &policies.active_policy,
+            policies.pending_policy.as_deref(),
+            &policies.finality_digest,
+        )
+    }
+
+    /// Block number certified by this proof.
+    #[must_use]
+    pub const fn block_num(&self) -> u32 {
+        self.block_num
+    }
+
+    /// `SHA-256(fc::raw::pack(active_policy))` bound to this proof.
+    #[must_use]
+    pub const fn active_policy_hash(&self) -> Checksum256 {
+        self.active_policy_hash
+    }
+
+    /// Optional `SHA-256(fc::raw::pack(pending_policy))` bound to this proof.
+    #[must_use]
+    pub const fn pending_policy_hash(&self) -> Option<Checksum256> {
+        self.pending_policy_hash
+    }
+
+    /// Strong finality digest (`strong_digest`) bound to this proof.
+    #[must_use]
+    pub const fn finality_digest(&self) -> Checksum256 {
+        self.finality_digest
+    }
+
+    /// `SHA-256(fc::raw::pack(qc))` bound to this proof.
+    #[must_use]
+    pub const fn pq_qc_digest(&self) -> Checksum256 {
+        self.pq_qc_digest
     }
 }
 
@@ -1826,49 +2008,78 @@ pub fn verify_pq_qc_basic(
     Ok(())
 }
 
-fn verify_pq_policy_leg_crypto(
+struct PqSigVerifyJob<'a> {
+    key_hint: [u8; WIRE_PQ_KEY_HINT_LEN],
+    voted_strong: bool,
+    public_key: &'a WireFinalizerPublicKey,
+    signature: &'a PqQcVoteSignature,
+}
+
+fn verify_pq_bls_leg_crypto(
     block_num: u32,
     policy_sig: &PqQcPolicySig,
     policy: &PqFinalizerPolicy,
-    signatures: &[PqQcSignatureEntry],
+    bls_agg_sig: WireBlsSignature,
     finality_digest: &Checksum256,
-    verified_entries: &mut [Option<bool>],
+) -> Result<(), FinalityError> {
+    let mut strong_keys: Vec<BlsPublicKey> = Vec::new();
+    let mut weak_keys: Vec<BlsPublicKey> = Vec::new();
+    for (idx, fin) in policy.finalizers.iter().enumerate() {
+        let pk = fin
+            .as_bls_public_key()
+            .ok_or(FinalityError::InvalidQcSignature { block_num })?;
+        if policy_sig
+            .strong_votes
+            .as_ref()
+            .is_some_and(|bs| bs.get(idx) == Some(true))
+        {
+            strong_keys.push(pk);
+        } else if policy_sig
+            .weak_votes
+            .as_ref()
+            .is_some_and(|bs| bs.get(idx) == Some(true))
+        {
+            weak_keys.push(pk);
+        }
+    }
+    let strong_refs: Vec<&BlsPublicKey> = strong_keys.iter().collect();
+    let weak_refs: Vec<&BlsPublicKey> = weak_keys.iter().collect();
+    let bls_sig = BlsSignature::from(bls_agg_sig);
+    let ok = bls_verify_qc_sig_refs(&strong_refs, finality_digest, &weak_refs, &bls_sig)
+        .map_err(|_| FinalityError::InvalidQcSignature { block_num })?;
+    if !ok {
+        return Err(FinalityError::InvalidQcSignature { block_num });
+    }
+    Ok(())
+}
+
+/// Validates and collects all unique PQ signature verification jobs across one policy leg,
+/// verifying any pure-BLS aggregate leg immediately and enforcing `DualPolicyMismatch` &
+/// missing-voter checks strictly before cryptographic execution.
+fn collect_pq_policy_leg_jobs<'a>(
+    block_num: u32,
+    policy_sig: &'a PqQcPolicySig,
+    policy: &'a PqFinalizerPolicy,
+    signatures: &'a [PqQcSignatureEntry],
+    finality_digest: &Checksum256,
+    seen_entries: &mut [Option<bool>],
+    jobs: &mut Vec<PqSigVerifyJob<'a>>,
 ) -> Result<(), FinalityError> {
     if let Some(bls_agg_sig) = policy_sig.bls_aggregate_sig {
-        let mut strong_keys: Vec<BlsPublicKey> = Vec::new();
-        let mut weak_keys: Vec<BlsPublicKey> = Vec::new();
-        for (idx, fin) in policy.finalizers.iter().enumerate() {
-            let pk = fin
-                .as_bls_public_key()
-                .ok_or(FinalityError::InvalidQcSignature { block_num })?;
-            if policy_sig
-                .strong_votes
-                .as_ref()
-                .is_some_and(|bs| bs.get(idx) == Some(true))
-            {
-                strong_keys.push(pk);
-            } else if policy_sig
-                .weak_votes
-                .as_ref()
-                .is_some_and(|bs| bs.get(idx) == Some(true))
-            {
-                weak_keys.push(pk);
-            }
-        }
-        let strong_refs: Vec<&BlsPublicKey> = strong_keys.iter().collect();
-        let weak_refs: Vec<&BlsPublicKey> = weak_keys.iter().collect();
-        let bls_sig = BlsSignature::from(bls_agg_sig);
-        let ok = bls_verify_qc_sig_refs(&strong_refs, finality_digest, &weak_refs, &bls_sig)
-            .map_err(|_| FinalityError::InvalidQcSignature { block_num })?;
-        if !ok {
-            return Err(FinalityError::InvalidQcSignature { block_num });
-        }
-        return Ok(());
+        return verify_pq_bls_leg_crypto(
+            block_num,
+            policy_sig,
+            policy,
+            bls_agg_sig,
+            finality_digest,
+        );
     }
 
     // Build expected voter map (`key_hint -> (voted_strong, &WireFinalizerPublicKey)`).
-    let mut expected_voters: BTreeMap<[u8; WIRE_PQ_KEY_HINT_LEN], (bool, &WireFinalizerPublicKey)> =
-        BTreeMap::new();
+    let mut expected_voters: BTreeMap<
+        [u8; WIRE_PQ_KEY_HINT_LEN],
+        (bool, &'a WireFinalizerPublicKey),
+    > = BTreeMap::new();
     for (idx, fin) in policy.finalizers.iter().enumerate() {
         let is_strong = policy_sig
             .strong_votes
@@ -1903,18 +2114,21 @@ fn verify_pq_policy_leg_crypto(
                     ),
                 })?;
 
-        if let Some(prev_strong) = verified_entries[pos] {
+        if let Some(prev_strong) = seen_entries[pos] {
             if prev_strong != voted_strong {
                 return Err(FinalityError::DualPolicyMismatch { block_num });
             }
-            // Shared dual-policy voter already cryptographically verified!
+            // Shared dual-policy voter already queued once!
             continue;
         }
 
-        if !verify_single_pq_vote_signature(pk, finality_digest, voted_strong, &entry.signature) {
-            return Err(FinalityError::InvalidQcSignature { block_num });
-        }
-        verified_entries[pos] = Some(voted_strong);
+        seen_entries[pos] = Some(voted_strong);
+        jobs.push(PqSigVerifyJob {
+            key_hint: entry.key_hint,
+            voted_strong,
+            public_key: pk,
+            signature: &entry.signature,
+        });
     }
 
     if !expected_voters.is_empty() {
@@ -1930,42 +2144,239 @@ fn verify_pq_policy_leg_crypto(
     Ok(())
 }
 
+fn execute_pq_verify_jobs_sequential(
+    block_num: u32,
+    jobs: &[PqSigVerifyJob<'_>],
+    finality_digest: &Checksum256,
+) -> Result<(), FinalityError> {
+    for job in jobs {
+        if !verify_single_pq_vote_signature(
+            job.public_key,
+            finality_digest,
+            job.voted_strong,
+            job.signature,
+        ) {
+            return Err(FinalityError::InvalidQcSignature { block_num });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn estimated_pq_verify_job_us(sig: &PqQcVoteSignature) -> usize {
+    match sig {
+        PqQcVoteSignature::FnDsa512(_) => 15,
+        PqQcVoteSignature::FnDsa1024(_) => 28,
+        // W8 LMS signatures are compact (<= ~2.4 KiB) but iterate up to 255 SHA-256 chain steps;
+        // W4 signatures are larger (~2.9-3.3 KiB) with 15-step chains (~25 us).
+        PqQcVoteSignature::LmsHss(raw) => {
+            if raw.len() <= 2_400 {
+                170
+            } else {
+                25
+            }
+        }
+        PqQcVoteSignature::MlDsa65(_) => 180,
+        PqQcVoteSignature::MlDsa87(_) => 300,
+        PqQcVoteSignature::Bls(_) => 1_000,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn execute_pq_verify_jobs_parallel(
+    block_num: u32,
+    jobs: &[PqSigVerifyJob<'_>],
+    finality_digest: &Checksum256,
+) -> Result<(), FinalityError> {
+    if jobs.len() < 4 {
+        return execute_pq_verify_jobs_sequential(block_num, jobs, finality_digest);
+    }
+    let estimated_us: usize = jobs
+        .iter()
+        .map(|j| estimated_pq_verify_job_us(j.signature))
+        .sum();
+    // Skip OS thread spawn when the entire batch verifies faster sequentially (< ~1.2 ms)
+    // than thread-pool startup latency (e.g. 15-of-21 FN-DSA-512, FN-DSA-1024, or LMS W4).
+    if estimated_us < 1_200 {
+        return execute_pq_verify_jobs_sequential(block_num, jobs, finality_digest);
+    }
+    let target_workers = (estimated_us / 600).clamp(2, 6);
+    let threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(jobs.len())
+        .min(target_workers);
+    if threads <= 1 {
+        return execute_pq_verify_jobs_sequential(block_num, jobs, finality_digest);
+    }
+    let chunk_size = jobs.len().div_ceil(threads);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut chunks = jobs.chunks(chunk_size);
+        let first_chunk = chunks.next().unwrap_or(&[]);
+        for chunk in chunks {
+            let failed_ref = &failed;
+            scope.spawn(move || {
+                for job in chunk {
+                    if failed_ref.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if !verify_single_pq_vote_signature(
+                        job.public_key,
+                        finality_digest,
+                        job.voted_strong,
+                        job.signature,
+                    ) {
+                        failed_ref.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            });
+        }
+        // Participate on caller thread as worker 0 to avoid extra spawn overhead.
+        for job in first_chunk {
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            if !verify_single_pq_vote_signature(
+                job.public_key,
+                finality_digest,
+                job.voted_strong,
+                job.signature,
+            ) {
+                failed.store(true, Ordering::Release);
+                break;
+            }
+        }
+    });
+    if failed.load(Ordering::Acquire) {
+        return Err(FinalityError::InvalidQcSignature { block_num });
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn execute_pq_verify_jobs_parallel(
+    block_num: u32,
+    jobs: &[PqSigVerifyJob<'_>],
+    finality_digest: &Checksum256,
+) -> Result<(), FinalityError> {
+    execute_pq_verify_jobs_sequential(block_num, jobs, finality_digest)
+}
+
+fn verify_pq_qc_inner(
+    qc: &PqQc,
+    active_policy: &PqFinalizerPolicy,
+    pending_policy: Option<&PqFinalizerPolicy>,
+    finality_digest: &Checksum256,
+    parallel: bool,
+) -> Result<(), FinalityError> {
+    verify_pq_qc_basic(qc, active_policy, pending_policy)?;
+
+    let mut seen_entries: Vec<Option<bool>> = vec![None; qc.signatures.len()];
+    let mut jobs: Vec<PqSigVerifyJob<'_>> = Vec::with_capacity(qc.signatures.len());
+
+    collect_pq_policy_leg_jobs(
+        qc.block_num,
+        &qc.active_policy_sig,
+        active_policy,
+        &qc.signatures,
+        finality_digest,
+        &mut seen_entries,
+        &mut jobs,
+    )?;
+
+    if let (Some(pending_sig), Some(pending_pol)) = (&qc.pending_policy_sig, pending_policy) {
+        collect_pq_policy_leg_jobs(
+            qc.block_num,
+            pending_sig,
+            pending_pol,
+            &qc.signatures,
+            finality_digest,
+            &mut seen_entries,
+            &mut jobs,
+        )?;
+    }
+
+    if parallel {
+        execute_pq_verify_jobs_parallel(qc.block_num, &jobs, finality_digest)
+    } else {
+        execute_pq_verify_jobs_sequential(qc.block_num, &jobs, finality_digest)
+    }
+}
+
+/// Runs complete Savanna post-quantum / dual-policy [`PqQc`] verification sequentially on the
+/// current thread (useful for deterministic single-core benchmarking and `wasm32` parity).
+pub fn verify_pq_qc_sequential(
+    qc: &PqQc,
+    active_policy: &PqFinalizerPolicy,
+    pending_policy: Option<&PqFinalizerPolicy>,
+    finality_digest: &Checksum256,
+) -> Result<(), FinalityError> {
+    verify_pq_qc_inner(qc, active_policy, pending_policy, finality_digest, false)
+}
+
+/// Runs complete Savanna post-quantum / dual-policy [`PqQc`] verification using bounded
+/// `std::thread::scope` parallelism across CPU cores on native builds (sequential on `wasm32`,
+/// zero nested Rayon, zero `unsafe`).
+pub fn verify_pq_qc_parallel(
+    qc: &PqQc,
+    active_policy: &PqFinalizerPolicy,
+    pending_policy: Option<&PqFinalizerPolicy>,
+    finality_digest: &Checksum256,
+) -> Result<(), FinalityError> {
+    verify_pq_qc_inner(qc, active_policy, pending_policy, finality_digest, true)
+}
+
 /// Runs complete Savanna post-quantum / dual-policy [`PqQc`] verification:
 /// - `SB-01` pending-policy format & weight validation strictly BEFORE dual-voter comparison,
 /// - `SB-02` checked 64-bit weight sums,
 /// - Shared dual-policy voter deduplication (`PqQcSignatureEntry`),
-/// - Full cryptographic verification of every BLS12-381 aggregate leg, ML-DSA-87 vote, and
-///   stateful LMS/HSS vote.
+/// - Full cryptographic verification of every BLS12-381 aggregate leg, ML-DSA-87, ML-DSA-65,
+///   FN-DSA-512, FN-DSA-1024, and stateful LMS/HSS vote (parallelized via `std::thread::scope`
+///   on native builds).
 pub fn verify_pq_qc(
     qc: &PqQc,
     active_policy: &PqFinalizerPolicy,
     pending_policy: Option<&PqFinalizerPolicy>,
     finality_digest: &Checksum256,
 ) -> Result<(), FinalityError> {
+    verify_pq_qc_parallel(qc, active_policy, pending_policy, finality_digest)
+}
+
+/// Runs complete [`verify_pq_qc`] and returns an opaque [`VerifiedPqQcProof`] cryptographically
+/// bound to all 5 consensus inputs.
+pub fn verify_pq_qc_returning_proof(
+    qc: &PqQc,
+    active_policy: &PqFinalizerPolicy,
+    pending_policy: Option<&PqFinalizerPolicy>,
+    finality_digest: &Checksum256,
+) -> Result<VerifiedPqQcProof, FinalityError> {
+    verify_pq_qc(qc, active_policy, pending_policy, finality_digest)?;
+    VerifiedPqQcProof::compute_binding(qc, active_policy, pending_policy, *finality_digest)
+}
+
+/// Verifies a Savanna [`PqQc`] against `(active_policy, pending_policy, finality_digest)`,
+/// skipping redundant PQ/BLS signature verification **only** when `proof` is `Some(p)` and ALL 5
+/// bound consensus fields match identically.
+///
+/// Always executes [`verify_pq_qc_basic`] synchronously (`SB-01` format, `SB-02` weights, and
+/// dual-finalizer consistency). On `None` or **any** binding mismatch, falls back **fail-closed**
+/// to full [`verify_pq_qc`].
+pub fn verify_pq_qc_with_proof(
+    qc: &PqQc,
+    active_policy: &PqFinalizerPolicy,
+    pending_policy: Option<&PqFinalizerPolicy>,
+    finality_digest: &Checksum256,
+    proof: Option<&VerifiedPqQcProof>,
+) -> Result<(), FinalityError> {
     verify_pq_qc_basic(qc, active_policy, pending_policy)?;
-
-    let mut verified_entries: Vec<Option<bool>> = vec![None; qc.signatures.len()];
-    verify_pq_policy_leg_crypto(
-        qc.block_num,
-        &qc.active_policy_sig,
-        active_policy,
-        &qc.signatures,
-        finality_digest,
-        &mut verified_entries,
-    )?;
-
-    if let (Some(pending_sig), Some(pending_pol)) = (&qc.pending_policy_sig, pending_policy) {
-        verify_pq_policy_leg_crypto(
-            qc.block_num,
-            pending_sig,
-            pending_pol,
-            &qc.signatures,
-            finality_digest,
-            &mut verified_entries,
-        )?;
+    if let Some(p) = proof
+        && p.matches(qc, active_policy, pending_policy, finality_digest)?
+    {
+        return Ok(());
     }
-
-    Ok(())
+    verify_pq_qc(qc, active_policy, pending_policy, finality_digest)
 }
 
 /// Convenience wrapper verifying a [`PqQc`] against [`ResolvedPqFinalizerPolicies`].
@@ -1978,6 +2389,36 @@ pub fn verify_pq_qc_resolved(
         &policies.active_policy,
         policies.pending_policy.as_deref(),
         &policies.finality_digest,
+    )
+}
+
+/// Convenience wrapper verifying a [`PqQc`] against [`ResolvedPqFinalizerPolicies`] and returning
+/// an opaque [`VerifiedPqQcProof`].
+pub fn verify_pq_qc_resolved_returning_proof(
+    qc: &PqQc,
+    policies: &ResolvedPqFinalizerPolicies,
+) -> Result<VerifiedPqQcProof, FinalityError> {
+    verify_pq_qc_returning_proof(
+        qc,
+        &policies.active_policy,
+        policies.pending_policy.as_deref(),
+        &policies.finality_digest,
+    )
+}
+
+/// Convenience wrapper verifying a [`PqQc`] against [`ResolvedPqFinalizerPolicies`] with an
+/// optional [`VerifiedPqQcProof`] fast path (fail-closed on any mismatch).
+pub fn verify_pq_qc_resolved_with_proof(
+    qc: &PqQc,
+    policies: &ResolvedPqFinalizerPolicies,
+    proof: Option<&VerifiedPqQcProof>,
+) -> Result<(), FinalityError> {
+    verify_pq_qc_with_proof(
+        qc,
+        &policies.active_policy,
+        policies.pending_policy.as_deref(),
+        &policies.finality_digest,
+        proof,
     )
 }
 
@@ -2050,6 +2491,31 @@ impl PqQcPolicyAggregator {
     #[must_use]
     pub fn has_voted(&self, index: usize) -> bool {
         self.strong_bits.get(index) == Some(true) || self.weak_bits.get(index) == Some(true)
+    }
+
+    /// Returns `true` iff this aggregator has already cryptographically verified the exact vote
+    /// `(key_hint, voted_strong, signature)` during live vote gossip.
+    #[must_use]
+    fn has_cached_verified_vote(
+        &self,
+        key_hint: &[u8; WIRE_PQ_KEY_HINT_LEN],
+        voted_strong: bool,
+        signature: &PqQcVoteSignature,
+    ) -> bool {
+        let Some(idx) = self
+            .policy
+            .finalizers
+            .iter()
+            .position(|f| f.key_hint() == *key_hint)
+        else {
+            return false;
+        };
+        let cached = if voted_strong {
+            self.strong_sigs.get(&idx)
+        } else {
+            self.weak_sigs.get(&idx)
+        };
+        cached.is_some_and(|s| s == signature)
     }
 
     /// Aggregates a verified vote for finalizer `index` using `SB-02` checked 64-bit arithmetic
@@ -2250,9 +2716,11 @@ impl PqQcPolicyAggregator {
 }
 
 /// Dual-policy Savanna post-quantum / hybrid vote aggregator supporting:
-/// - **BLS12-381 -> ML-DSA-87 / LMS hot-swap** (active leg uses 192-byte BLS aggregate signature,
-///   pending leg uses `PqQc::signatures` table),
+/// - **BLS12-381 -> PQ (`ML-DSA-87`/`ML-DSA-65`/`FN-DSA-512`/`FN-DSA-1024`/`LMS`) hot-swap**
+///   (active leg uses 192-byte BLS aggregate signature, pending leg uses `PqQc::signatures` table),
 /// - **PQ -> PQ rotation** with automatic cross-policy voter signature deduplication,
+/// - **Gossip-vote verification cache** (`try_verify_incoming_pq_qc_from_votes`,
+///   `verify_incoming_pq_qc_using_cache`) eliminating redundant PQ verification on hot-path blocks,
 /// - **Aborted-cutover fallback** (extracting active-only QC if pending PQ never reaches quorum).
 #[derive(Debug, Clone)]
 pub struct AggregatingPqQc {
@@ -2261,6 +2729,10 @@ pub struct AggregatingPqQc {
     active_agg: PqQcPolicyAggregator,
     pending_policy: Option<Arc<PqFinalizerPolicy>>,
     pending_agg: Option<PqQcPolicyAggregator>,
+    active_policy_hash: OnceLock<Checksum256>,
+    pending_policy_hash: OnceLock<Option<Checksum256>>,
+    received_qc: Option<PqQc>,
+    received_qc_proof: Option<VerifiedPqQcProof>,
 }
 
 impl AggregatingPqQc {
@@ -2282,13 +2754,73 @@ impl AggregatingPqQc {
             active_agg,
             pending_policy,
             pending_agg,
+            active_policy_hash: OnceLock::new(),
+            pending_policy_hash: OnceLock::new(),
+            received_qc: None,
+            received_qc_proof: None,
         })
+    }
+
+    fn active_policy_hash(&self) -> Result<Checksum256, FinalityError> {
+        if let Some(&h) = self.active_policy_hash.get() {
+            return Ok(h);
+        }
+        let h = self.active_policy.digest()?;
+        let _ = self.active_policy_hash.set(h);
+        Ok(h)
+    }
+
+    fn pending_policy_hash(&self) -> Result<Option<Checksum256>, FinalityError> {
+        if let Some(&h) = self.pending_policy_hash.get() {
+            return Ok(h);
+        }
+        let h = match &self.pending_policy {
+            Some(pending) => Some(pending.digest()?),
+            None => None,
+        };
+        let _ = self.pending_policy_hash.set(h);
+        Ok(h)
     }
 
     /// Returns the strong finality digest tracked by this aggregator.
     #[must_use]
     pub const fn strong_digest(&self) -> Checksum256 {
         self.strong_digest
+    }
+
+    /// Returns `true` iff the finalizer identified by `key_hint` has already voted in the active
+    /// or pending policy aggregator.
+    #[must_use]
+    pub fn has_voted_hint(&self, key_hint: &[u8; WIRE_PQ_KEY_HINT_LEN]) -> bool {
+        let active_voted = self
+            .active_policy
+            .finalizers
+            .iter()
+            .position(|f| f.key_hint() == *key_hint)
+            .is_some_and(|idx| self.active_agg.has_voted(idx));
+        let pending_voted = match (&self.pending_policy, &self.pending_agg) {
+            (Some(pol), Some(agg)) => pol
+                .finalizers
+                .iter()
+                .position(|f| f.key_hint() == *key_hint)
+                .is_some_and(|idx| agg.has_voted(idx)),
+            _ => false,
+        };
+        active_voted || pending_voted
+    }
+
+    fn has_cached_verified_vote(
+        &self,
+        key_hint: &[u8; WIRE_PQ_KEY_HINT_LEN],
+        voted_strong: bool,
+        signature: &PqQcVoteSignature,
+    ) -> bool {
+        self.active_agg
+            .has_cached_verified_vote(key_hint, voted_strong, signature)
+            || self
+                .pending_agg
+                .as_ref()
+                .is_some_and(|p| p.has_cached_verified_vote(key_hint, voted_strong, signature))
     }
 
     /// Returns `true` iff the active policy alone has reached quorum (even if a pending PQ policy
@@ -2301,6 +2833,9 @@ impl AggregatingPqQc {
     /// Returns `true` iff both active and (if present) pending policies have reached quorum.
     #[must_use]
     pub fn is_quorum_met(&self) -> bool {
+        if self.received_qc.is_some() {
+            return true;
+        }
         let active_met = self.active_agg.is_quorum_met();
         let pending_met = self
             .pending_agg
@@ -2312,12 +2847,191 @@ impl AggregatingPqQc {
     /// Returns `true` iff both active and (if present) pending policies have reached Strong quorum.
     #[must_use]
     pub fn is_strong_met(&self) -> bool {
+        if self.received_qc.as_ref().is_some_and(PqQc::is_strong) {
+            return true;
+        }
         let active_strong = self.active_agg.state() == QcAggregatorState::Strong;
         let pending_strong = self
             .pending_agg
             .as_ref()
             .is_none_or(|p| p.state() == QcAggregatorState::Strong);
         active_strong && pending_strong
+    }
+
+    /// Attempts to verify an incoming remote [`PqQc`] with **zero** PQ signature re-verifications
+    /// by checking whether EVERY voter signature entry `(key_hint, voted_strong, signature)` in
+    /// `incoming_qc` was already individually verified during live vote gossip.
+    ///
+    /// - Always executes [`verify_pq_qc_basic`] first (`SB-01` & `SB-02`).
+    /// - Verifies any pure-BLS aggregate leg cryptographically.
+    /// - Returns `Ok(Some(VerifiedPqQcProof))` ONLY when 100% of PQ signature entries hit the
+    ///   gossip-verified cache bit-for-bit.
+    /// - Returns `Ok(None)` if even one signature entry was not seen via gossip (so the caller
+    ///   can call [`Self::verify_incoming_pq_qc_using_cache`] or fall back to [`verify_pq_qc`]).
+    pub fn try_verify_incoming_pq_qc_from_votes(
+        &self,
+        incoming_qc: &PqQc,
+    ) -> Result<Option<VerifiedPqQcProof>, FinalityError> {
+        let effective_pending = if incoming_qc.pending_policy_sig.is_some() {
+            self.pending_policy.as_deref()
+        } else {
+            None
+        };
+        verify_pq_qc_basic(incoming_qc, &self.active_policy, effective_pending)?;
+
+        let mut seen_entries: Vec<Option<bool>> = vec![None; incoming_qc.signatures.len()];
+        let mut jobs: Vec<PqSigVerifyJob<'_>> = Vec::with_capacity(incoming_qc.signatures.len());
+        collect_pq_policy_leg_jobs(
+            incoming_qc.block_num,
+            &incoming_qc.active_policy_sig,
+            &self.active_policy,
+            &incoming_qc.signatures,
+            &self.strong_digest,
+            &mut seen_entries,
+            &mut jobs,
+        )?;
+        if let (Some(pending_sig), Some(pending_pol)) =
+            (&incoming_qc.pending_policy_sig, effective_pending)
+        {
+            collect_pq_policy_leg_jobs(
+                incoming_qc.block_num,
+                pending_sig,
+                pending_pol,
+                &incoming_qc.signatures,
+                &self.strong_digest,
+                &mut seen_entries,
+                &mut jobs,
+            )?;
+        }
+
+        if jobs.iter().all(|job| {
+            self.has_cached_verified_vote(&job.key_hint, job.voted_strong, job.signature)
+        }) {
+            let pending_hash = if effective_pending.is_some() {
+                self.pending_policy_hash()?
+            } else {
+                None
+            };
+            let proof = VerifiedPqQcProof::from_policy_hashes(
+                incoming_qc,
+                self.active_policy_hash()?,
+                pending_hash,
+                self.strong_digest,
+            )?;
+            Ok(Some(proof))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Verifies an incoming remote [`PqQc`] skipping every voter signature entry already verified
+    /// during live vote gossip and cryptographically verifying ONLY the uncached delta (in
+    /// parallel via `std::thread::scope` when `>= 4` uncached signatures remain).
+    ///
+    /// Returns `(VerifiedPqQcProof, cache_hits, uncached_verified)` for direct telemetry/auditing.
+    pub fn verify_incoming_pq_qc_using_cache(
+        &self,
+        incoming_qc: &PqQc,
+    ) -> Result<(VerifiedPqQcProof, usize, usize), FinalityError> {
+        let effective_pending = if incoming_qc.pending_policy_sig.is_some() {
+            self.pending_policy.as_deref()
+        } else {
+            None
+        };
+        verify_pq_qc_basic(incoming_qc, &self.active_policy, effective_pending)?;
+
+        let mut seen_entries: Vec<Option<bool>> = vec![None; incoming_qc.signatures.len()];
+        let mut jobs: Vec<PqSigVerifyJob<'_>> = Vec::with_capacity(incoming_qc.signatures.len());
+        collect_pq_policy_leg_jobs(
+            incoming_qc.block_num,
+            &incoming_qc.active_policy_sig,
+            &self.active_policy,
+            &incoming_qc.signatures,
+            &self.strong_digest,
+            &mut seen_entries,
+            &mut jobs,
+        )?;
+        if let (Some(pending_sig), Some(pending_pol)) =
+            (&incoming_qc.pending_policy_sig, effective_pending)
+        {
+            collect_pq_policy_leg_jobs(
+                incoming_qc.block_num,
+                pending_sig,
+                pending_pol,
+                &incoming_qc.signatures,
+                &self.strong_digest,
+                &mut seen_entries,
+                &mut jobs,
+            )?;
+        }
+
+        let total = jobs.len();
+        let uncached: Vec<PqSigVerifyJob<'_>> = jobs
+            .into_iter()
+            .filter(|job| {
+                !self.has_cached_verified_vote(&job.key_hint, job.voted_strong, job.signature)
+            })
+            .collect();
+        let uncached_count = uncached.len();
+        let cache_hits = total - uncached_count;
+
+        execute_pq_verify_jobs_parallel(incoming_qc.block_num, &uncached, &self.strong_digest)?;
+
+        let pending_hash = if effective_pending.is_some() {
+            self.pending_policy_hash()?
+        } else {
+            None
+        };
+        let proof = VerifiedPqQcProof::from_policy_hashes(
+            incoming_qc,
+            self.active_policy_hash()?,
+            pending_hash,
+            self.strong_digest,
+        )?;
+        Ok((proof, cache_hits, uncached_count))
+    }
+
+    /// Records a received [`PqQc`] together with an optional [`VerifiedPqQcProof`], upgrading
+    /// atomically when no received QC is stored or a Strong QC supersedes a Weak QC.
+    ///
+    /// Always runs [`verify_pq_qc_basic`]; if `proof` is `None` or does not match, uses
+    /// [`Self::verify_incoming_pq_qc_using_cache`] so stored proofs are always authentic.
+    pub fn set_received_pq_qc_with_proof(
+        &mut self,
+        qc: &PqQc,
+        proof: Option<&VerifiedPqQcProof>,
+    ) -> Result<bool, FinalityError> {
+        let effective_pending = if qc.pending_policy_sig.is_some() {
+            self.pending_policy.as_deref()
+        } else {
+            None
+        };
+        verify_pq_qc_basic(qc, &self.active_policy, effective_pending)?;
+        let verified_proof = match proof {
+            Some(p)
+                if p.matches(
+                    qc,
+                    &self.active_policy,
+                    effective_pending,
+                    &self.strong_digest,
+                )? =>
+            {
+                p.clone()
+            }
+            _ => self.verify_incoming_pq_qc_using_cache(qc)?.0,
+        };
+
+        let replace = match &self.received_qc {
+            None => true,
+            Some(prev) => !prev.is_strong() && qc.is_strong(),
+        };
+        if replace {
+            self.received_qc = Some(qc.clone());
+            self.received_qc_proof = Some(verified_proof);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Verifies and aggregates one [`PqVoteMessage`] into active and/or pending aggregators.
@@ -2387,8 +3101,17 @@ impl AggregatingPqQc {
     }
 
     /// Extracts the strongest valid [`PqQc`] covering active (and optional pending) policies with
-    /// deduplicated shared voter signatures.
+    /// deduplicated shared voter signatures, preferring strong over weak (including any verified
+    /// received [`PqQc`]).
     pub fn extract_best_pq_qc(&self, block_num: u32) -> Result<Option<PqQc>, FinalityError> {
+        if let Some(rec) = &self.received_qc
+            && rec.is_strong()
+        {
+            let mut out = rec.clone();
+            out.block_num = block_num;
+            return Ok(Some(out));
+        }
+
         let try_build = |include_weak_even_if_strong: bool| -> Result<Option<PqQc>, FinalityError> {
             let mut sig_table = Vec::new();
             let mut hint_to_idx = BTreeMap::new();
@@ -2428,10 +3151,59 @@ impl AggregatingPqQc {
             }
         };
 
-        if let Some(qc) = try_build(false)? {
-            return Ok(Some(qc));
+        let local = if let Some(qc) = try_build(false)? {
+            Some(qc)
+        } else {
+            try_build(true)?
+        };
+        match (local, &self.received_qc) {
+            (Some(loc), _) if loc.is_strong() => Ok(Some(loc)),
+            (_, Some(rec)) => {
+                let mut out = rec.clone();
+                out.block_num = block_num;
+                Ok(Some(out))
+            }
+            (Some(loc), None) => Ok(Some(loc)),
+            (None, None) => Ok(None),
         }
-        try_build(true)
+    }
+
+    /// Extracts the strongest valid [`PqQc`] for `block_num` together with an opaque
+    /// [`VerifiedPqQcProof`] — minting the proof directly without redundant PQ/BLS signature
+    /// verification when assembled from locally verified votes!
+    pub fn extract_best_pq_qc_with_proof(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<(PqQc, VerifiedPqQcProof)>, FinalityError> {
+        let Some(qc) = self.extract_best_pq_qc(block_num)? else {
+            return Ok(None);
+        };
+        let effective_pending = if qc.pending_policy_sig.is_some() {
+            self.pending_policy.as_deref()
+        } else {
+            None
+        };
+        verify_pq_qc_basic(&qc, &self.active_policy, effective_pending)?;
+        if let Some(ref p) = self.received_qc_proof
+            && p.matches(
+                &qc,
+                &self.active_policy,
+                effective_pending,
+                &self.strong_digest,
+            )?
+        {
+            return Ok(Some((qc, p.clone())));
+        }
+        if let Some(proof) = self.try_verify_incoming_pq_qc_from_votes(&qc)? {
+            return Ok(Some((qc, proof)));
+        }
+        let proof = verify_pq_qc_returning_proof(
+            &qc,
+            &self.active_policy,
+            effective_pending,
+            &self.strong_digest,
+        )?;
+        Ok(Some((qc, proof)))
     }
 
     /// Extracts an active-policy-only [`PqQc`] (ignoring any stalled pending policy). Used during
@@ -2454,6 +3226,24 @@ impl AggregatingPqQc {
         };
         verify_pq_qc_basic(&qc, &self.active_policy, None)?;
         Ok(Some(qc))
+    }
+
+    /// Extracts an active-policy-only [`PqQc`] together with a [`VerifiedPqQcProof`] bound to
+    /// `(active_policy, pending_policy = None)`.
+    pub fn extract_active_only_pq_qc_with_proof(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<(PqQc, VerifiedPqQcProof)>, FinalityError> {
+        let Some(qc) = self.extract_active_only_pq_qc(block_num)? else {
+            return Ok(None);
+        };
+        let proof = VerifiedPqQcProof::from_policy_hashes(
+            &qc,
+            self.active_policy_hash()?,
+            None,
+            self.strong_digest,
+        )?;
+        Ok(Some((qc, proof)))
     }
 
     /// Extracts a classical BLS12-381 [`Qc`] from the active leg alone when `active_policy` is

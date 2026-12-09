@@ -182,6 +182,9 @@ fn real_live_blocks_reject_tampered_bls_qc_producer_sig_and_wrong_timing() {
         WireSignature::Em(bytes) => bytes[32] ^= 0x01,
         WireSignature::Ed(bytes) => bytes[32] ^= 0x01,
         WireSignature::MlDsa { sig, .. } => sig[32] ^= 0x01,
+        WireSignature::MlDsa65 { sig, .. } => sig[32] ^= 0x01,
+        WireSignature::FnDsa512 { sig, .. } => sig[32] ^= 0x01,
+        WireSignature::FnDsa1024 { sig, .. } => sig[32] ^= 0x01,
         WireSignature::Lms { sig, .. } => {
             if let Some(b) = sig.get_mut(32) {
                 *b ^= 0x01;

@@ -16,18 +16,19 @@ use std::time::{Duration, Instant};
 use antelope_crypto::BlockSigner;
 use antelope_finality::{
     FinalizerPolicy, LIGHT_HEADER_PROTOCOL_VERSION_MAJOR, LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
-    NextHeaderBuildInput, QcClaim, SavannaBlockHeaderState, SavannaBootstrapState, VerifiedQcProof,
+    NextHeaderBuildInput, PqFinalityState, PqFinalizerPolicy, QcClaim, SavannaBlockHeaderState,
+    SavannaBootstrapState, VerifiedPqQcProof, VerifiedQcProof, verify_pq_qc_with_proof,
     verify_qc_with_proof,
 };
 use antelope_host::HostRuntime;
 use antelope_primitives::{
     Action, ActionReceipt, AdditionalBlockSignaturesExtension, BlockExtension, BlockSlot,
     ChainSpec, Checksum256, FcDecode, FcEncode, FcReader, FcWriter, FinalityLeafNode,
-    HeaderExtension, IncrementalMerkleTree, Name, PackedTransaction, PermissionLevel,
-    ProducerAuthority, ProducerAuthoritySchedule, ProposerPolicy, Qc, QuorumCertificateExtension,
-    SavannaValidState, SignedBlock, SignedBlockHeader, Transaction, TransactionHeader,
-    TransactionReceipt, TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus,
-    VarUint32, WirePublicKey, WireSignature, savanna_merkle_root,
+    HeaderExtension, IncrementalMerkleTree, Name, PackedTransaction, PermissionLevel, PqQc,
+    PqQuorumCertificateExtension, ProducerAuthority, ProducerAuthoritySchedule, ProposerPolicy, Qc,
+    QuorumCertificateExtension, SavannaValidState, SignedBlock, SignedBlockHeader, Transaction,
+    TransactionHeader, TransactionReceipt, TransactionReceiptHeader, TransactionReceiptTrx,
+    TransactionStatus, VarUint32, WirePublicKey, WireSignature, savanna_merkle_root,
 };
 use antelope_state::backend::FinalizedBackend;
 use antelope_state::iterators::ActionIteratorCaches;
@@ -1140,6 +1141,7 @@ struct ReversibleBlockUndo {
     prev_header_state: SavannaBlockHeaderState,
     prev_valid_state: SavannaValidState,
     prev_features: Option<FeatureSet>,
+    prev_pq_finality: Option<PqFinalityState>,
 }
 
 /// Policy proposals surfaced from `set_proposed_producers*` / `set_finalizers` during action execution.
@@ -1170,6 +1172,7 @@ pub struct SavannaChainController<B: FinalizedBackend> {
     state: ChainState<B>,
     header_state: SavannaBlockHeaderState,
     valid_state: SavannaValidState,
+    pq_finality: Option<PqFinalityState>,
     reversible_history: Vec<ReversibleBlockUndo>,
     reversible_write_sets: BTreeMap<u32, BlockWriteSet>,
     commitment_hook: Option<Box<dyn StateCommitmentHook>>,
@@ -1291,6 +1294,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             state,
             header_state,
             valid_state,
+            pq_finality: None,
             reversible_history: Vec::new(),
             reversible_write_sets: BTreeMap::new(),
             commitment_hook: None,
@@ -1339,6 +1343,57 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         self.emit_ship_deltas = enabled;
     }
 
+    /// Installs a post-quantum Savanna [`PqFinalizerPolicy`] anchored at the current controller
+    /// head block so subsequent blocks may attach and verify `BlockExtension::PqQuorumCertificate`
+    /// (ID 4).
+    ///
+    /// Strictly gated on `PQ_SAVANNA_FINALITY` activation (`ChainSpec.extensions.custom_features`);
+    /// existing non-PQ chains fail closed.
+    pub fn install_pq_finality_policy(
+        &mut self,
+        active_policy: PqFinalizerPolicy,
+    ) -> Result<(), ChainError> {
+        if !self.features.is_pq_savanna_finality_enabled() {
+            return Err(ChainError::ValidationFailed {
+                block_num: self.header_state.block_num(),
+                reason: "install_pq_finality_policy requires PQ_SAVANNA_FINALITY activation"
+                    .to_owned(),
+            });
+        }
+        let pq_state = PqFinalityState::from_genesis(
+            self.header_state.block_id(),
+            self.header_state.timestamp(),
+            self.header_state.strong_digest(),
+            active_policy,
+        )?;
+        self.pq_finality = Some(pq_state);
+        Ok(())
+    }
+
+    /// Stages a pending [`PqFinalizerPolicy`] on the installed [`PqFinalityState`] for live
+    /// dual-policy hot-swap (e.g., BLS -> FN-DSA-512 / ML-DSA-65 / ML-DSA-87 / LMS).
+    pub fn stage_pending_pq_finality_policy(
+        &mut self,
+        pending_policy: PqFinalizerPolicy,
+    ) -> Result<(), ChainError> {
+        let Some(ref mut pq_state) = self.pq_finality else {
+            return Err(ChainError::ValidationFailed {
+                block_num: self.header_state.block_num(),
+                reason: "stage_pending_pq_finality_policy requires an installed PQ finality policy"
+                    .to_owned(),
+            });
+        };
+        pq_state.stage_pending_policy(pending_policy)?;
+        Ok(())
+    }
+
+    /// Returns the installed [`PqFinalityState`] (if `PQ_SAVANNA_FINALITY` is active and a PQ
+    /// finalizer policy has been installed).
+    #[must_use]
+    pub const fn pq_finality_state(&self) -> Option<&PqFinalityState> {
+        self.pq_finality.as_ref()
+    }
+
     /// Pops the current reversible head block atomically across `ChainState`,
     /// `SavannaBlockHeaderState`, `SavannaValidState`, and `FeatureSet`.
     ///
@@ -1375,6 +1430,9 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         self.valid_state = undo.prev_valid_state;
         if let Some(prev_features) = undo.prev_features {
             self.features = prev_features;
+        }
+        if undo.prev_pq_finality.is_some() {
+            self.pq_finality = undo.prev_pq_finality;
         }
         if !self.reversible_write_sets.is_empty() {
             self.reversible_write_sets.remove(&state_bn);
@@ -2115,7 +2173,9 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
             let lookup = StatePermissionLookup(&tx_session);
             let sync_recovered_keys;
-            let recovered_keys: &BTreeSet<WirePublicKey> = if let Some(pre) = matched_pre {
+            let recovered_keys: &BTreeSet<WirePublicKey> = if let Some(pre) = matched_pre
+                && pre.pq_bindings_still_valid(&lookup, cfg.max_authority_depth)
+            {
                 pre.recovered_keys()
             } else {
                 sync_recovered_keys = resolve_transaction_keys_for_spec(
@@ -2341,6 +2401,24 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         self.apply_block_with_sink_and_hints(raw_signed_block, sink, qc_proof, None)
     }
 
+    /// Validates and applies one raw `fc::raw`-encoded `signed_block` carrying an optional
+    /// post-quantum [`PqQc`] (`BlockExtension::PqQuorumCertificate`, ID 4) and optional
+    /// cryptographically-bound [`VerifiedPqQcProof`] + [`PreRecoveredBlock`] hints.
+    pub fn apply_block_detailed_with_pq_qc(
+        &mut self,
+        raw_signed_block: &[u8],
+        pq_qc_proof: Option<&VerifiedPqQcProof>,
+        pre_recovered: Option<&PreRecoveredBlock>,
+    ) -> Result<DetailedBlockOutcome, ChainError> {
+        let block = SignedBlock::from_fc_bytes(raw_signed_block).map_err(|e| {
+            ChainError::ValidationFailed {
+                block_num: self.header_state.block_num().saturating_add(1),
+                reason: format!("failed decoding SignedBlock: {e}"),
+            }
+        })?;
+        self.apply_parsed_block_inner(&block, None, None, pq_qc_proof, pre_recovered)
+    }
+
     /// Validates and applies one already-decoded [`SignedBlock`] (paired with its canonical
     /// raw `fc::raw` bytes) through the full 5-layer Antelope consensus pipeline, avoiding
     /// redundant `SignedBlock::from_fc_bytes` decoding on the single writer thread.
@@ -2353,7 +2431,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         pre_recovered: Option<&PreRecoveredBlock>,
     ) -> Result<DetailedBlockOutcome, ChainError> {
         let _ = raw_signed_block;
-        self.apply_parsed_block_inner(block, sink, qc_proof, pre_recovered)
+        self.apply_parsed_block_inner(block, sink, qc_proof, None, pre_recovered)
     }
 
     /// Validates and applies one raw `fc::raw`-encoded `signed_block` through the full
@@ -2373,7 +2451,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 reason: format!("failed decoding SignedBlock: {e}"),
             }
         })?;
-        self.apply_parsed_block_inner(&block, sink, qc_proof, pre_recovered)
+        self.apply_parsed_block_inner(&block, sink, qc_proof, None, pre_recovered)
     }
 
     fn apply_parsed_block_inner(
@@ -2381,6 +2459,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         block: &SignedBlock,
         sink: Option<&mut dyn DeltaSink>,
         qc_proof: Option<&VerifiedQcProof>,
+        pq_qc_proof: Option<&VerifiedPqQcProof>,
         pre_recovered: Option<&PreRecoveredBlock>,
     ) -> Result<DetailedBlockOutcome, ChainError> {
         let block_t0 = Instant::now();
@@ -2427,33 +2506,89 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let state_ref = &self.state;
         let effective_qc_proof =
             qc_proof.or_else(|| pre_recovered.and_then(PreRecoveredBlock::verified_qc));
-        let applied = self
-            .header_state
-            .apply_block_header_with_feature_validator_and_verified_qc(
-                &block.signed_header,
-                &block.block_extensions,
-                &self.spec.timing,
-                effective_qc_proof,
-                |parent_slot, cur_activated, new_features| {
-                    if new_features.is_empty() {
-                        return Ok(());
-                    }
-                    let parent_time_us = timing
-                        .slot_to_timestamp_us(parent_slot)
-                        .map_err(|e| e.to_string())?;
-                    let mut combined = cur_activated.clone();
-                    if let Ok(Some(ps)) = state_ref.get_protocol_state() {
-                        combined.extend(
-                            ps.activated_protocol_features
-                                .iter()
-                                .map(|f| Checksum256::from_bytes(f.feature_digest)),
-                        );
-                    }
-                    features_ref
-                        .validate_header_activations(parent_time_us, &combined, new_features)
-                        .map_err(|e| e.to_string())
-                },
-            )?;
+        let effective_pq_qc_proof =
+            pq_qc_proof.or_else(|| pre_recovered.and_then(PreRecoveredBlock::verified_pq_qc));
+        let block_pq_qc: Option<PqQc> = block.block_extensions.iter().find_map(|ext| {
+            if let Ok(BlockExtension::PqQuorumCertificate(boxed)) =
+                BlockExtension::from_extension(ext)
+            {
+                Some(boxed.qc)
+            } else {
+                None
+            }
+        });
+        let applied = if self.features.is_pq_savanna_finality_enabled()
+            && let Some(ref pq_state) = self.pq_finality
+        {
+            self.header_state
+                .apply_block_header_with_feature_validator_and_pq_qc(
+                    &block.signed_header,
+                    &block.block_extensions,
+                    &self.spec.timing,
+                    effective_qc_proof,
+                    |pq_qc| {
+                        let resolved = pq_state.policies_for_block(pq_qc.block_num)?;
+                        let effective_pending = if pq_qc.pending_policy_sig.is_some() {
+                            resolved.pending_policy.as_deref()
+                        } else {
+                            None
+                        };
+                        verify_pq_qc_with_proof(
+                            pq_qc,
+                            &resolved.active_policy,
+                            effective_pending,
+                            &resolved.finality_digest,
+                            effective_pq_qc_proof,
+                        )
+                    },
+                    |parent_slot, cur_activated, new_features| {
+                        if new_features.is_empty() {
+                            return Ok(());
+                        }
+                        let parent_time_us = timing
+                            .slot_to_timestamp_us(parent_slot)
+                            .map_err(|e| e.to_string())?;
+                        let mut combined = cur_activated.clone();
+                        if let Ok(Some(ps)) = state_ref.get_protocol_state() {
+                            combined.extend(
+                                ps.activated_protocol_features
+                                    .iter()
+                                    .map(|f| Checksum256::from_bytes(f.feature_digest)),
+                            );
+                        }
+                        features_ref
+                            .validate_header_activations(parent_time_us, &combined, new_features)
+                            .map_err(|e| e.to_string())
+                    },
+                )?
+        } else {
+            self.header_state
+                .apply_block_header_with_feature_validator_and_verified_qc(
+                    &block.signed_header,
+                    &block.block_extensions,
+                    &self.spec.timing,
+                    effective_qc_proof,
+                    |parent_slot, cur_activated, new_features| {
+                        if new_features.is_empty() {
+                            return Ok(());
+                        }
+                        let parent_time_us = timing
+                            .slot_to_timestamp_us(parent_slot)
+                            .map_err(|e| e.to_string())?;
+                        let mut combined = cur_activated.clone();
+                        if let Ok(Some(ps)) = state_ref.get_protocol_state() {
+                            combined.extend(
+                                ps.activated_protocol_features
+                                    .iter()
+                                    .map(|f| Checksum256::from_bytes(f.feature_digest)),
+                            );
+                        }
+                        features_ref
+                            .validate_header_activations(parent_time_us, &combined, new_features)
+                            .map_err(|e| e.to_string())
+                    },
+                )?
+        };
         let prev_lib = self.header_state.last_final_block_num();
         let prev_block_id = self.header_state.block_id();
         let prev_header = self.header_state.header();
@@ -3155,12 +3290,27 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let prev_features = updated_features
             .take()
             .map(|nf| std::mem::replace(&mut self.features, nf));
+        let prev_pq_finality = if let Some(ref mut pq_state) = self.pq_finality {
+            let snapshot = pq_state.clone();
+            pq_state.apply_block_with_proof(
+                applied.block_id,
+                pending_slot,
+                applied.strong_digest,
+                block_pq_qc.as_ref(),
+                effective_pq_qc_proof,
+                None,
+            )?;
+            Some(snapshot)
+        } else {
+            None
+        };
         let undo_entry = ReversibleBlockUndo {
             block_num,
             block_id: applied.block_id,
             prev_header_state: std::mem::replace(&mut self.header_state, applied.state),
             prev_valid_state: std::mem::replace(&mut self.valid_state, next_valid),
             prev_features,
+            prev_pq_finality,
         };
         self.reversible_history.push(undo_entry);
         let new_lib = applied.new_lib;
@@ -3347,6 +3497,22 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         signer: &dyn BlockSigner,
         sink: Option<&mut dyn DeltaSink>,
     ) -> Result<ProducedBlockOutcome, ChainError> {
+        self.produce_block_with_pq_qc(req, None, None, pre_recovered_txs, signer, sink)
+    }
+
+    /// Produces, signs, and commits one Proper Savanna Block at `req.slot` extending the current
+    /// controller head, optionally attaching a post-quantum [`PqQc`]
+    /// (`BlockExtension::PqQuorumCertificate`, ID 4) when `PQ_SAVANNA_FINALITY` is active and a
+    /// PQ finalizer policy is installed.
+    pub fn produce_block_with_pq_qc(
+        &mut self,
+        req: ProduceBlockRequest,
+        pq_qc: Option<PqQc>,
+        pq_qc_proof: Option<&VerifiedPqQcProof>,
+        pre_recovered_txs: &[PreRecoveredTx],
+        signer: &dyn BlockSigner,
+        sink: Option<&mut dyn DeltaSink>,
+    ) -> Result<ProducedBlockOutcome, ChainError> {
         let block_t0 = Instant::now();
         let wasm_before = self.wasm_cache.stats();
         let block_num = self
@@ -3393,18 +3559,57 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         }
 
         // 2. Select & validate QC claim (`controller.cpp:673-699`) and compute `finality_mroot_claim`.
-        let (qc_claim, attached_qc) = match req.qc {
-            Some(qc) => {
+        let (qc_claim, attached_qc, attached_pq_qc) = match (req.qc, pq_qc) {
+            (Some(_), Some(_)) => {
+                return Err(ChainError::ValidationFailed {
+                    block_num,
+                    reason: "cannot attach both classical Qc and PqQc in the same block".into(),
+                });
+            }
+            (None, Some(pqc)) => {
+                if !self.features.is_pq_savanna_finality_enabled() {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: "PqQc attachment requires PQ_SAVANNA_FINALITY activation".into(),
+                    });
+                }
+                let Some(ref pq_state) = self.pq_finality else {
+                    return Err(ChainError::ValidationFailed {
+                        block_num,
+                        reason: "PqQc attachment requires an installed PQ finalizer policy".into(),
+                    });
+                };
+                let claim = QcClaim::from(pqc.to_qc_claim());
+                if self.header_state.is_qc_claim_needed(claim) {
+                    let resolved = pq_state.policies_for_block(pqc.block_num)?;
+                    let effective_pending = if pqc.pending_policy_sig.is_some() {
+                        resolved.pending_policy.as_deref()
+                    } else {
+                        None
+                    };
+                    verify_pq_qc_with_proof(
+                        &pqc,
+                        &resolved.active_policy,
+                        effective_pending,
+                        &resolved.finality_digest,
+                        pq_qc_proof,
+                    )?;
+                    (claim, None, Some(pqc))
+                } else {
+                    (self.header_state.latest_qc_claim(), None, None)
+                }
+            }
+            (Some(qc), None) => {
                 let claim = QcClaim::from(qc.to_qc_claim());
                 if self.header_state.is_qc_claim_needed(claim) {
                     let policies = self.header_state.get_finalizer_policies(qc.block_num)?;
                     verify_qc_with_proof(&qc, &policies, req.qc_proof.as_ref())?;
-                    (claim, Some(qc))
+                    (claim, Some(qc), None)
                 } else {
-                    (self.header_state.latest_qc_claim(), None)
+                    (self.header_state.latest_qc_claim(), None, None)
                 }
             }
-            None => (self.header_state.latest_qc_claim(), None),
+            (None, None) => (self.header_state.latest_qc_claim(), None, None),
         };
         let header_finality_mroot = self
             .header_state
@@ -3863,6 +4068,18 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         reason: format!("encode QuorumCertificateExtension: {e}"),
                     })?,
             );
+        } else if let Some(ref pqc) = attached_pq_qc {
+            // Extension ID 4: PqQuorumCertificate (strictly > ID 2, gated on PQ_SAVANNA_FINALITY)
+            block_extensions.push(
+                BlockExtension::PqQuorumCertificate(Box::new(PqQuorumCertificateExtension {
+                    qc: pqc.clone(),
+                }))
+                .to_extension()
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("encode PqQuorumCertificateExtension: {e}"),
+                })?,
+            );
         }
 
         let signed_block = SignedBlock {
@@ -4011,12 +4228,27 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let prev_features = updated_features
             .take()
             .map(|nf| std::mem::replace(&mut self.features, nf));
+        let prev_pq_finality = if let Some(ref mut pq_state) = self.pq_finality {
+            let snapshot = pq_state.clone();
+            pq_state.apply_block_with_proof(
+                applied.block_id,
+                pending_slot,
+                applied.strong_digest,
+                attached_pq_qc.as_ref(),
+                pq_qc_proof,
+                None,
+            )?;
+            Some(snapshot)
+        } else {
+            None
+        };
         let undo_entry = ReversibleBlockUndo {
             block_num,
             block_id: applied.block_id,
             prev_header_state: std::mem::replace(&mut self.header_state, applied.state),
             prev_valid_state: std::mem::replace(&mut self.valid_state, next_valid),
             prev_features,
+            prev_pq_finality,
         };
         self.reversible_history.push(undo_entry);
         let lib_block_id = if new_lib > prev_lib && self.deep_event_sink.is_some() {
@@ -4381,7 +4613,7 @@ impl<'a> BlockExecEnv<'a> {
                 .extensions
                 .custom_intrinsics
                 .iter()
-                .any(|n| n == "mldsa_verify" || n == "lms_verify");
+                .any(|n| n == "mldsa_verify" || n == "lms_verify" || n == "fndsa_verify");
         Self {
             spec,
             timing: spec.timing,
@@ -5141,7 +5373,9 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
     // verify all action authorizations (`SB-08`: explicit gate!).
     let lookup = CachedPermissionLookup { state, env };
     let sync_recovered_keys;
-    let recovered_keys: &BTreeSet<WirePublicKey> = if let Some(pre) = matched_pre {
+    let recovered_keys: &BTreeSet<WirePublicKey> = if let Some(pre) = matched_pre
+        && pre.pq_bindings_still_valid(&lookup, cfg.max_authority_depth)
+    {
         pre.recovered_keys()
     } else {
         sync_recovered_keys = resolve_transaction_keys_for_spec(
@@ -5276,7 +5510,9 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
 
     let lookup = CachedPermissionLookup { state, env };
     let sync_recovered_keys;
-    let recovered_keys: &BTreeSet<WirePublicKey> = if let Some(pre) = verified_pre {
+    let recovered_keys: &BTreeSet<WirePublicKey> = if let Some(pre) = verified_pre
+        && pre.pq_bindings_still_valid(&lookup, cfg.max_authority_depth)
+    {
         pre.recovered_keys()
     } else {
         sync_recovered_keys = resolve_transaction_keys_for_spec(

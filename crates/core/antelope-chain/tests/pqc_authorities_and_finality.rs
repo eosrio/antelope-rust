@@ -1835,3 +1835,511 @@ fn pq_devnet_wasm_contract_executes_mldsa_verify_and_lms_verify_end_to_end() {
     peer.apply_block_detailed(&b2.raw_signed_block)
         .expect("peer replays WASM PQ verification block deterministically");
 }
+
+#[test]
+fn pq_devnet_off_thread_pq_pre_verification_and_mid_block_updateauth_invalidation() {
+    use std::collections::BTreeMap;
+
+    use antelope_chain::{
+        PermissionLookup, PermissionRecord, PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool,
+    };
+    use antelope_crypto::{FnDsa512SecretKey, MlDsa65SecretKey};
+    use antelope_primitives::{FcEncode, FcWriter};
+
+    struct MapLookup {
+        perms: BTreeMap<PermissionLevel, PermissionRecord>,
+    }
+    impl PermissionLookup for MapLookup {
+        fn find_permission(&self, level: PermissionLevel) -> Option<PermissionRecord> {
+            self.perms.get(&level).cloned()
+        }
+        fn find_linked_permission(
+            &self,
+            _account: Name,
+            _code: Name,
+            _action: Name,
+        ) -> Option<Name> {
+            None
+        }
+    }
+
+    let spec = ChainSpec::from_toml_str(PQ_DEVNET_TOML).expect("pq-devnet spec");
+    let chain_id = spec.network.chain_id;
+
+    let (k1_sk, k1_pk) = deterministic_k1(80);
+    let alice_f512_a = FnDsa512SecretKey::generate_from_seed(&sha256(b"ALICE_F512_A").0);
+    let alice_f512_b = FnDsa512SecretKey::generate_from_seed(&sha256(b"ALICE_F512_B").0);
+    let bob_m65 = MlDsa65SecretKey::generate_from_seed(&sha256(b"BOB_M65").0);
+
+    let prod = ProducerAuthority {
+        producer_name: EOSIO_ACCOUNT,
+        authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: k1_pk.clone(),
+                weight: 1,
+            }],
+        }),
+    };
+    let eosio_auth = sorted_authority(
+        1,
+        vec![KeyWeight {
+            key: k1_pk,
+            weight: 1,
+        }],
+    );
+    let alice_auth_a = sorted_authority(
+        1,
+        vec![KeyWeight {
+            key: alice_f512_a.public_key().to_wire(),
+            weight: 1,
+        }],
+    );
+    let alice_auth_b = sorted_authority(
+        1,
+        vec![KeyWeight {
+            key: alice_f512_b.public_key().to_wire(),
+            weight: 1,
+        }],
+    );
+    let bob_auth = sorted_authority(
+        1,
+        vec![KeyWeight {
+            key: bob_m65.public_key().to_wire(),
+            weight: 1,
+        }],
+    );
+
+    let accounts = vec![
+        (EOSIO_ACCOUNT, eosio_auth.clone(), eosio_auth, true),
+        (
+            n("alice"),
+            alice_auth_a.clone(),
+            alice_auth_a.clone(),
+            false,
+        ),
+        (n("bob"), bob_auth.clone(), bob_auth.clone(), false),
+    ];
+    let (mut ctrl, genesis_id, genesis_slot) =
+        build_controller(spec.clone(), vec![prod.clone()], accounts.clone());
+    let (mut peer, _, _) = build_controller(spec.clone(), vec![prod], accounts);
+
+    let mut ks = LocalKeyStore::new();
+    ks.insert_block_key(PrivateKey::K1(k1_sk));
+
+    let mut snapshot = MapLookup {
+        perms: BTreeMap::new(),
+    };
+    snapshot.perms.insert(
+        PermissionLevel {
+            actor: n("alice"),
+            permission: n("active"),
+        },
+        PermissionRecord {
+            owner: n("alice"),
+            name: n("active"),
+            parent: Some(n("owner")),
+            auth: alice_auth_a.clone(),
+        },
+    );
+    snapshot.perms.insert(
+        PermissionLevel {
+            actor: n("alice"),
+            permission: n("owner"),
+        },
+        PermissionRecord {
+            owner: n("alice"),
+            name: n("owner"),
+            parent: None,
+            auth: alice_auth_a.clone(),
+        },
+    );
+    snapshot.perms.insert(
+        PermissionLevel {
+            actor: n("bob"),
+            permission: n("active"),
+        },
+        PermissionRecord {
+            owner: n("bob"),
+            name: n("active"),
+            parent: Some(n("owner")),
+            auth: bob_auth.clone(),
+        },
+    );
+
+    let slot1 = BlockSlot::new(genesis_slot.as_u32() + 1);
+    let make_noop = |actor: Name, nonce: u8| {
+        make_tx(
+            &spec,
+            slot1,
+            100,
+            genesis_id,
+            vec![Action {
+                account: n("bob"),
+                name: n("ping"),
+                authorization: vec![PermissionLevel {
+                    actor,
+                    permission: n("active"),
+                }],
+                data: vec![nonce],
+            }],
+        )
+    };
+
+    // 1. Pre-verify FN-DSA-512 & ML-DSA-65 transactions off-thread in parallel via PreRecoveryPool!
+    let tx_alice = {
+        let trx = make_noop(n("alice"), 1);
+        let d = trx.sig_digest(&chain_id, &[]).unwrap();
+        let sig = alice_f512_a.sign_wire(d.as_bytes()).unwrap();
+        pack_signed(trx, vec![sig])
+    };
+    let tx_bob = {
+        let trx = make_noop(n("bob"), 2);
+        let d = trx.sig_digest(&chain_id, &[]).unwrap();
+        let sig = bob_m65.sign_wire(d.as_bytes()).unwrap();
+        pack_signed(trx, vec![sig])
+    };
+
+    let pool = PreRecoveryPool::new(4);
+    let pre_txs: Vec<PreRecoveredTx> = pool
+        .pre_verify_transactions_with_pq(
+            chain_id,
+            &spec,
+            &[tx_alice.clone(), tx_bob.clone()],
+            &snapshot,
+            6,
+        )
+        .into_iter()
+        .map(|r| r.expect("off-thread PQ pre-verification succeeds"))
+        .collect();
+    assert_eq!(pre_txs.len(), 2);
+    assert!(pre_txs[0].has_pq_bindings());
+    assert!(pre_txs[1].has_pq_bindings());
+
+    let b1 = ctrl
+        .produce_block_with_pre_recovered(
+            ProduceBlockRequest {
+                slot: slot1,
+                expected_producer: Some(EOSIO_ACCOUNT),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![tx_alice, tx_bob],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: Some(150_000),
+                production_deadline: None,
+            },
+            &pre_txs,
+            &ks,
+            None,
+        )
+        .expect("produce block with off-thread PQ pre-verified txs");
+    assert!(b1.rejected_transactions.is_empty());
+    assert_eq!(b1.included_trx_ids.len(), 2);
+
+    // Peer pre-verifies entire SignedBlock off-thread & applies cleanly!
+    let pre_block = pool.pre_verify_signed_block_with_pq(
+        chain_id,
+        &spec,
+        &b1.signed_block,
+        &snapshot,
+        6,
+        peer.pq_finality_state(),
+    );
+    assert_eq!(pre_block.recovered_count(), 2);
+    peer.apply_block_detailed_with_pq_qc(&b1.raw_signed_block, None, Some(&pre_block))
+        .expect("peer applies off-thread PQ pre-verified block");
+
+    // 2. Adversarial mid-block `updateauth` soundness test!
+    //    Tx 0 rotates BOTH alice@active AND alice@owner from FN-DSA-512 key A -> key B.
+    //    Tx 1 is signed by OLD key A, pre-verified off-thread against the pre-block snapshot
+    //    (where key A WAS valid!). At apply time, `pq_bindings_still_valid` MUST detect the
+    //    authority mutation and reject Tx 1 fail-closed!
+    let slot2 = BlockSlot::new(slot1.as_u32() + 1);
+    let ref_id = b1.detailed.outcome.block_id;
+    let encode_updateauth = |account: Name, perm: Name, parent: Name, auth: &Authority| -> Action {
+        let mut w = FcWriter::new();
+        account.fc_encode(&mut w).unwrap();
+        perm.fc_encode(&mut w).unwrap();
+        parent.fc_encode(&mut w).unwrap();
+        auth.fc_encode(&mut w).unwrap();
+        Action {
+            account: EOSIO_ACCOUNT,
+            name: n("updateauth"),
+            authorization: vec![PermissionLevel {
+                actor: account,
+                permission: n("owner"),
+            }],
+            data: w.into_bytes(),
+        }
+    };
+    let rotate_tx = {
+        let trx = make_tx(
+            &spec,
+            slot2,
+            101,
+            ref_id,
+            vec![
+                encode_updateauth(n("alice"), n("active"), n("owner"), &alice_auth_b),
+                encode_updateauth(n("alice"), n("owner"), Name::default(), &alice_auth_b),
+            ],
+        );
+        let d = trx.sig_digest(&chain_id, &[]).unwrap();
+        let sig = alice_f512_a.sign_wire(d.as_bytes()).unwrap();
+        pack_signed(trx, vec![sig])
+    };
+    let stale_tx = {
+        let trx = make_tx(
+            &spec,
+            slot2,
+            101,
+            ref_id,
+            vec![Action {
+                account: n("bob"),
+                name: n("ping"),
+                authorization: vec![PermissionLevel {
+                    actor: n("alice"),
+                    permission: n("active"),
+                }],
+                data: vec![99],
+            }],
+        );
+        let d = trx.sig_digest(&chain_id, &[]).unwrap();
+        let sig = alice_f512_a.sign_wire(d.as_bytes()).unwrap();
+        pack_signed(trx, vec![sig])
+    };
+
+    // Both txs pre-verify as VALID against the pre-block snapshot!
+    let stale_pre_txs: Vec<PreRecoveredTx> = pool
+        .pre_verify_transactions_with_pq(
+            chain_id,
+            &spec,
+            &[rotate_tx.clone(), stale_tx.clone()],
+            &snapshot,
+            6,
+        )
+        .into_iter()
+        .map(|r| r.expect("pre-block snapshot sees key A as valid"))
+        .collect();
+    assert_eq!(stale_pre_txs.len(), 2);
+
+    // During block production, Tx 0 commits key rotation; Tx 1 MUST BE REJECTED despite its
+    // pre-verified hint because `pq_bindings_still_valid` checks live authority state!
+    let b2 = ctrl
+        .produce_block_with_pre_recovered(
+            ProduceBlockRequest {
+                slot: slot2,
+                expected_producer: Some(EOSIO_ACCOUNT),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![rotate_tx, stale_tx],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: Some(150_000),
+                production_deadline: None,
+            },
+            &stale_pre_txs,
+            &ks,
+            None,
+        )
+        .expect("produce block with rotation");
+    assert_eq!(
+        b2.included_trx_ids.len(),
+        1,
+        "only rotation tx may succeed; stale PQ tx after updateauth MUST be rejected!"
+    );
+    assert_eq!(b2.rejected_transactions.len(), 1);
+    assert!(b2.rejected_transactions[0].permanent);
+    let _ = PreRecoveredBlock::from_entries(chain_id, &spec, vec![Some(stale_pre_txs[0].clone())]);
+}
+
+#[test]
+fn pq_devnet_live_pq_qc_extension_id4_two_chain_lib_and_vaulta_rejection() {
+    use std::sync::Arc;
+
+    use antelope_crypto::FnDsa512SecretKey;
+    use antelope_finality::{
+        AggregatingPqQc, PqFinalizerAuthority, PqFinalizerPolicy, PqVoteMessage,
+        pq_sign_vote_fndsa512,
+    };
+    use antelope_primitives::{BlockExtension, WireFinalizerPublicKey};
+
+    let spec = ChainSpec::from_toml_str(PQ_DEVNET_TOML).expect("pq-devnet spec");
+    let (k1_sk, k1_pk) = deterministic_k1(90);
+    let prod = ProducerAuthority {
+        producer_name: EOSIO_ACCOUNT,
+        authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+            threshold: 1,
+            keys: vec![KeyWeight {
+                key: k1_pk.clone(),
+                weight: 1,
+            }],
+        }),
+    };
+    let eosio_auth = sorted_authority(
+        1,
+        vec![KeyWeight {
+            key: k1_pk,
+            weight: 1,
+        }],
+    );
+    let accounts = vec![(EOSIO_ACCOUNT, eosio_auth.clone(), eosio_auth, true)];
+
+    let (mut producer, _, genesis_slot) =
+        build_controller(spec.clone(), vec![prod.clone()], accounts.clone());
+    let (mut peer, _, _) = build_controller(spec.clone(), vec![prod.clone()], accounts.clone());
+
+    // Build 5-finalizer FN-DSA-512 policy (W=5, T=4).
+    let mut f512_sks = Vec::new();
+    let mut f512_fins = Vec::new();
+    for i in 0..5u8 {
+        let sk = FnDsa512SecretKey::generate_from_seed(
+            &sha256(&[b"LIVE_F512".as_slice(), &[i]].concat()).0,
+        );
+        f512_fins.push(PqFinalizerAuthority {
+            description: format!("fndsa512-fin-{i}"),
+            weight: 1,
+            public_key: WireFinalizerPublicKey::FnDsa512(sk.public_key().into_boxed()),
+        });
+        f512_sks.push(sk);
+    }
+    let pq_policy = PqFinalizerPolicy {
+        generation: 1,
+        threshold: 4,
+        finalizers: f512_fins,
+    };
+    producer
+        .install_pq_finality_policy(pq_policy.clone())
+        .expect("install FN-DSA-512 policy on pq-devnet");
+    peer.install_pq_finality_policy(pq_policy.clone())
+        .expect("install FN-DSA-512 policy on pq-devnet peer");
+
+    // Non-Goal #2: Vaulta controller MUST reject installing a PQ finality policy!
+    let vaulta_spec = ChainSpec::from_toml_str(VAULTA_TOML).expect("vaulta spec");
+    let (mut vaulta_ctrl, _, _) = build_controller(vaulta_spec, vec![prod], accounts);
+    assert!(
+        vaulta_ctrl
+            .install_pq_finality_policy(pq_policy.clone())
+            .is_err(),
+        "Vaulta MUST strictly reject PQ_SAVANNA_FINALITY policy installation!"
+    );
+
+    let mut ks = LocalKeyStore::new();
+    ks.insert_block_key(PrivateKey::K1(k1_sk));
+
+    // Produce 4 blocks with real FN-DSA-512 PqQCs (Extension ID 4) advancing 2-chain Savanna LIB!
+    let mut prev_qc: Option<(
+        antelope_primitives::PqQc,
+        antelope_finality::VerifiedPqQcProof,
+    )> = None;
+    let mut last_lib = producer.header_state().last_final_block_num();
+    let mut raw_block_with_pq_qc = Vec::new();
+
+    for step in 1u32..=4 {
+        let slot = BlockSlot::new(genesis_slot.as_u32() + step);
+        let (qc_opt, proof_opt) = match prev_qc.take() {
+            Some((q, p)) => (Some(q), Some(p)),
+            None => (None, None),
+        };
+        let produced = producer
+            .produce_block_with_pq_qc(
+                ProduceBlockRequest {
+                    slot,
+                    expected_producer: Some(EOSIO_ACCOUNT),
+                    qc: None,
+                    qc_proof: None,
+                    candidate_transactions: vec![],
+                    additional_protocol_feature_activations: vec![],
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: None,
+                    production_deadline: None,
+                },
+                qc_opt.clone(),
+                proof_opt.as_ref(),
+                &[],
+                &ks,
+                None,
+            )
+            .expect("produce PQ-QC Savanna block");
+
+        if qc_opt.is_some() {
+            // Confirm Extension ID 4 (`BlockExtension::PqQuorumCertificate`) is on the wire!
+            let has_id4 = produced.signed_block.block_extensions.iter().any(|ext| {
+                matches!(
+                    BlockExtension::from_extension(ext),
+                    Ok(BlockExtension::PqQuorumCertificate(_))
+                )
+            });
+            assert!(has_id4, "block {step} must carry Extension ID 4 PqQc");
+            if raw_block_with_pq_qc.is_empty() {
+                raw_block_with_pq_qc = produced.raw_signed_block.clone();
+            }
+        }
+
+        // Peer applies block (using VerifiedPqQcProof on step 3 and cold verification on step 2/4).
+        let peer_out = peer
+            .apply_block_detailed_with_pq_qc(
+                &produced.raw_signed_block,
+                if step == 3 { proof_opt.as_ref() } else { None },
+                None,
+            )
+            .expect("peer applies PQ-QC block");
+        assert_eq!(
+            peer_out.outcome.block_id,
+            produced.detailed.outcome.block_id
+        );
+        assert_eq!(
+            peer_out.outcome.last_irreversible_block_num,
+            produced.detailed.outcome.last_irreversible_block_num
+        );
+        last_lib = peer_out.outcome.last_irreversible_block_num;
+
+        // Collect 4-of-5 FN-DSA-512 strong votes over this newly produced block!
+        let mut agg = AggregatingPqQc::new(
+            produced.detailed.strong_digest,
+            Arc::new(pq_policy.clone()),
+            None,
+        )
+        .unwrap();
+        for (i, sk) in f512_sks.iter().enumerate().take(4) {
+            let sig = pq_sign_vote_fndsa512(sk, &produced.detailed.strong_digest, true).unwrap();
+            agg.ingest_vote(&PqVoteMessage {
+                block_id: produced.detailed.outcome.block_id,
+                strong: true,
+                key_hint: pq_policy.finalizers[i].key_hint(),
+                signature: sig,
+            })
+            .unwrap();
+        }
+        prev_qc = agg
+            .extract_best_pq_qc_with_proof(produced.detailed.outcome.block_num)
+            .unwrap();
+    }
+
+    assert!(
+        last_lib >= 102,
+        "2-chain FN-DSA-512 PqQc finality must advance LIB to >= 102, got {last_lib}"
+    );
+    assert_eq!(
+        peer.pq_finality_state().unwrap().last_final_block_num(),
+        last_lib
+    );
+
+    // Popping a reversible head block above LIB restores pq_finality_state atomically!
+    let head_before_pop = peer.header_state().block_num();
+    let popped = peer.pop_head_block().expect("pop reversible head");
+    assert!(popped.is_some());
+    assert_eq!(peer.header_state().block_num(), head_before_pop - 1);
+    assert_eq!(
+        peer.pq_finality_state().unwrap().head_block_num(),
+        head_before_pop - 1
+    );
+
+    // Non-Goal #2: Vaulta MUST reject any block carrying Extension ID 4!
+    assert!(
+        vaulta_ctrl
+            .apply_block_detailed(&raw_block_with_pq_qc)
+            .is_err(),
+        "Vaulta MUST reject BlockExtension::PqQuorumCertificate (ID 4)!"
+    );
+}

@@ -31,16 +31,20 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use antelope_finality::{
-    NextHeaderBuildInput, QcClaim, ResolvedFinalizerPolicies, SavannaBlockHeaderState,
-    VerifiedQcProof, verify_qc_returning_proof,
+    NextHeaderBuildInput, PqFinalityState, QcClaim, ResolvedFinalizerPolicies,
+    SavannaBlockHeaderState, VerifiedPqQcProof, VerifiedQcProof, verify_pq_qc_returning_proof,
+    verify_qc_returning_proof,
 };
 use antelope_primitives::{
     BlockExtension, ChainSpec, Checksum256, CodecError, FcDecode, FcSha256Writer, HeaderExtension,
-    MAX_NUM_ARRAY_ELEMENTS, PackedTransaction, Qc, SignedBlock, TimingSpec, Transaction,
+    MAX_NUM_ARRAY_ELEMENTS, PackedTransaction, PqQc, Qc, SignedBlock, TimingSpec, Transaction,
     TransactionReceipt, TransactionReceiptTrx, WirePublicKey,
 };
 
-use crate::authority::recover_transaction_keys_for_spec;
+use crate::authority::{
+    PermissionLookup, collect_candidate_pq_keys, recover_transaction_keys_for_spec,
+    resolve_transaction_keys_for_spec_with_pq_bindings,
+};
 use crate::controller::ChainError;
 use crate::trx::compute_block_action_mroot;
 
@@ -50,18 +54,21 @@ pub const DEFAULT_MAX_PRE_RECOVERY_WORKERS: usize = 8;
 /// Hard upper bound on OS worker threads spawned by a single [`PreRecoveryPool`].
 pub const MAX_PRE_RECOVERY_WORKERS: usize = 64;
 
-const KEY_TYPE_K1: u8 = 1 << 0;
-const KEY_TYPE_R1: u8 = 1 << 1;
-const KEY_TYPE_WA: u8 = 1 << 2;
-const KEY_TYPE_EM: u8 = 1 << 3;
-const KEY_TYPE_ED: u8 = 1 << 4;
-const KEY_TYPE_MLDSA: u8 = 1 << 5;
-const KEY_TYPE_LMS: u8 = 1 << 6;
+const KEY_TYPE_K1: u16 = 1 << 0;
+const KEY_TYPE_R1: u16 = 1 << 1;
+const KEY_TYPE_WA: u16 = 1 << 2;
+const KEY_TYPE_EM: u16 = 1 << 3;
+const KEY_TYPE_ED: u16 = 1 << 4;
+const KEY_TYPE_MLDSA: u16 = 1 << 5;
+const KEY_TYPE_LMS: u16 = 1 << 6;
+const KEY_TYPE_MLDSA65: u16 = 1 << 7;
+const KEY_TYPE_FNDSA512: u16 = 1 << 8;
+const KEY_TYPE_FNDSA1024: u16 = 1 << 9;
 
 /// Captures the exact set of transaction signature key types permitted by `spec`.
 #[inline]
-pub(crate) fn spec_key_types_mask(spec: &ChainSpec) -> u8 {
-    let mut mask = 0u8;
+pub(crate) fn spec_key_types_mask(spec: &ChainSpec) -> u16 {
+    let mut mask = 0u16;
     if spec.supports_key_type("K1") {
         mask |= KEY_TYPE_K1;
     }
@@ -83,12 +90,21 @@ pub(crate) fn spec_key_types_mask(spec: &ChainSpec) -> u8 {
     if spec.supports_key_type("LMS") {
         mask |= KEY_TYPE_LMS;
     }
+    if spec.supports_key_type("MLDSA65") {
+        mask |= KEY_TYPE_MLDSA65;
+    }
+    if spec.supports_key_type("FNDSA512") {
+        mask |= KEY_TYPE_FNDSA512;
+    }
+    if spec.supports_key_type("FNDSA1024") {
+        mask |= KEY_TYPE_FNDSA1024;
+    }
     mask
 }
 
 /// Returns `true` iff `spec_mask` enables fork wallet key extensions (`EM` or `ED`).
 #[inline]
-const fn mask_allows_em_ed_keys(spec_mask: u8) -> bool {
+const fn mask_allows_em_ed_keys(spec_mask: u16) -> bool {
     (spec_mask & (KEY_TYPE_EM | KEY_TYPE_ED)) != 0
 }
 
@@ -127,12 +143,14 @@ pub fn packed_transaction_sha256(packed: &PackedTransaction) -> Result<Checksum2
 pub struct PreRecoveredTx {
     chain_id: Checksum256,
     allow_em_ed_keys: bool,
-    spec_key_types_mask: u8,
+    spec_key_types_mask: u16,
     packed_trx_sha256: Checksum256,
     tx_id: Checksum256,
     unpacked_trx: Transaction,
     context_free_data: Vec<Vec<u8>>,
     recovered_keys: BTreeSet<WirePublicKey>,
+    verified_pq_keys: Vec<([u8; 32], WirePublicKey)>,
+    pq_authority_depth: u16,
 }
 
 impl PreRecoveredTx {
@@ -142,13 +160,100 @@ impl PreRecoveredTx {
     ///
     /// Returns `Err` if unpacking fails, any signature is malformed, non-canonical, duplicated,
     /// disallowed by `spec.extensions.key_types`, or a non-recoverable post-quantum signature
-    /// (`MLDSA`/`LMS`, which require live state lookup during synchronous execution).
+    /// (`MLDSA`/`MLDSA65`/`FNDSA512`/`FNDSA1024`/`LMS`, which require [`Self::recover_with_pq_lookup`]).
     pub fn recover(
         chain_id: Checksum256,
         spec: &ChainSpec,
         packed: &PackedTransaction,
     ) -> Result<Self, ChainError> {
         Self::recover_at_block(chain_id, spec, packed, 0)
+    }
+
+    /// Unpacks `packed` and verifies BOTH classical recoverable signatures AND non-recoverable
+    /// post-quantum signatures (`ML-DSA-87`, `ML-DSA-65`, `FN-DSA-512`, `FN-DSA-1024`, `LMS`)
+    /// off-thread against a read-only `lookup` authority snapshot.
+    ///
+    /// Every verified PQ `(key_hint, WirePublicKey)` binding and `max_authority_depth` are stored
+    /// privately inside the returned [`PreRecoveredTx`]. Inside [`crate::SavannaChainController`],
+    /// [`Self::pq_bindings_still_valid`] checks live authority state at apply time and falls back
+    /// **fail-closed** to synchronous verification if an earlier transaction in the same block
+    /// mutated any referenced authority (e.g., via `eosio::updateauth`).
+    pub fn recover_with_pq_lookup(
+        chain_id: Checksum256,
+        spec: &ChainSpec,
+        packed: &PackedTransaction,
+        lookup: &dyn PermissionLookup,
+        max_authority_depth: u16,
+    ) -> Result<Self, ChainError> {
+        Self::recover_with_pq_lookup_at_block(
+            chain_id,
+            spec,
+            packed,
+            lookup,
+            max_authority_depth,
+            0,
+        )
+    }
+
+    pub(crate) fn recover_with_pq_lookup_at_block(
+        chain_id: Checksum256,
+        spec: &ChainSpec,
+        packed: &PackedTransaction,
+        lookup: &dyn PermissionLookup,
+        max_authority_depth: u16,
+        block_num: u32,
+    ) -> Result<Self, ChainError> {
+        let packed_trx_sha256 =
+            packed_transaction_sha256(packed).map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("failed hashing packed_transaction: {e}"),
+            })?;
+        let unpacked_trx =
+            packed
+                .unpack_transaction()
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("failed unpacking packed_transaction: {e}"),
+                })?;
+        let context_free_data =
+            packed
+                .unpack_context_free_data()
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("failed unpacking packed_context_free_data: {e}"),
+                })?;
+        let tx_id = unpacked_trx
+            .id()
+            .map_err(|e| ChainError::ValidationFailed {
+                block_num,
+                reason: format!("failed computing transaction id: {e}"),
+            })?;
+        let (recovered_keys, verified_pq_keys) =
+            resolve_transaction_keys_for_spec_with_pq_bindings(
+                lookup,
+                &unpacked_trx,
+                &packed.signatures,
+                &chain_id,
+                &context_free_data,
+                false,
+                max_authority_depth,
+                spec,
+                block_num,
+            )?;
+        let spec_mask = spec_key_types_mask(spec);
+        let allow_em_ed_keys = mask_allows_em_ed_keys(spec_mask);
+        Ok(Self {
+            chain_id,
+            allow_em_ed_keys,
+            spec_key_types_mask: spec_mask,
+            packed_trx_sha256,
+            tx_id,
+            unpacked_trx,
+            context_free_data,
+            recovered_keys,
+            verified_pq_keys,
+            pq_authority_depth: max_authority_depth,
+        })
     }
 
     pub(crate) fn recover_at_block(
@@ -202,7 +307,40 @@ impl PreRecoveredTx {
             unpacked_trx,
             context_free_data,
             recovered_keys,
+            verified_pq_keys: Vec::new(),
+            pq_authority_depth: 0,
         })
+    }
+
+    /// Returns `true` iff this pre-recovered transaction includes any state-bound PQ signature
+    /// verifications.
+    #[must_use]
+    pub fn has_pq_bindings(&self) -> bool {
+        !self.verified_pq_keys.is_empty()
+    }
+
+    /// Verifies fail-closed that EVERY off-thread PQ `(key_hint -> WirePublicKey)` binding is
+    /// still present identically in the live `lookup` authority graph at `max_authority_depth`.
+    ///
+    /// For classical-only transactions (`verified_pq_keys.is_empty()`), returns `true` in O(1)
+    /// without touching `lookup`.
+    #[must_use]
+    pub fn pq_bindings_still_valid(
+        &self,
+        lookup: &dyn PermissionLookup,
+        max_authority_depth: u16,
+    ) -> bool {
+        if self.verified_pq_keys.is_empty() {
+            return true;
+        }
+        if self.pq_authority_depth != max_authority_depth {
+            return false;
+        }
+        let live_candidates =
+            collect_candidate_pq_keys(lookup, &self.unpacked_trx.actions, max_authority_depth);
+        self.verified_pq_keys
+            .iter()
+            .all(|(hint, expected_pk)| live_candidates.get(hint) == Some(expected_pk))
     }
 
     /// Returns `true` iff ALL bound cryptographic fields (`chain_id`, `allow_em_ed_keys`, exact
@@ -235,7 +373,7 @@ impl PreRecoveredTx {
     pub(crate) fn matches_prehashed(
         &self,
         chain_id: &Checksum256,
-        spec_mask: u8,
+        spec_mask: u16,
         packed_trx_sha256: &Checksum256,
     ) -> bool {
         let allow_em_ed = mask_allows_em_ed_keys(spec_mask);
@@ -298,13 +436,14 @@ impl PreRecoveredTx {
 pub struct PreRecoveredBlock {
     chain_id: Checksum256,
     allow_em_ed_keys: bool,
-    spec_key_types_mask: u8,
+    spec_key_types_mask: u16,
     block_num: u32,
     block_id: Option<Checksum256>,
     is_proper_svnn: bool,
     precomputed_tx_mroot: Option<Checksum256>,
     verified_receipts: Option<Arc<Vec<TransactionReceipt>>>,
     verified_qc: Option<VerifiedQcProof>,
+    verified_pq_qc: Option<VerifiedPqQcProof>,
     entries: Vec<Option<PreRecoveredTx>>,
     by_digest: HashMap<Checksum256, usize>,
 }
@@ -327,6 +466,7 @@ impl PreRecoveredBlock {
             precomputed_tx_mroot: None,
             verified_receipts: None,
             verified_qc: None,
+            verified_pq_qc: None,
             entries: Vec::new(),
             by_digest: HashMap::new(),
         }
@@ -358,6 +498,33 @@ impl PreRecoveredBlock {
         verified_qc: Option<VerifiedQcProof>,
         entries: Vec<Option<PreRecoveredTx>>,
     ) -> Self {
+        Self::from_parts_with_pq(
+            chain_id,
+            spec,
+            block_num,
+            block_id,
+            is_proper_svnn,
+            precomputed_tx_mroot,
+            verified_receipts,
+            verified_qc,
+            None,
+            entries,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts_with_pq(
+        chain_id: Checksum256,
+        spec: &ChainSpec,
+        block_num: u32,
+        block_id: Option<Checksum256>,
+        is_proper_svnn: bool,
+        precomputed_tx_mroot: Option<Checksum256>,
+        verified_receipts: Option<Arc<Vec<TransactionReceipt>>>,
+        verified_qc: Option<VerifiedQcProof>,
+        verified_pq_qc: Option<VerifiedPqQcProof>,
+        entries: Vec<Option<PreRecoveredTx>>,
+    ) -> Self {
         let spec_mask = spec_key_types_mask(spec);
         let allow_em_ed_keys = mask_allows_em_ed_keys(spec_mask);
         let mut by_digest = HashMap::with_capacity(entries.len());
@@ -380,6 +547,7 @@ impl PreRecoveredBlock {
             precomputed_tx_mroot,
             verified_receipts,
             verified_qc,
+            verified_pq_qc,
             entries,
             by_digest,
         }
@@ -395,6 +563,13 @@ impl PreRecoveredBlock {
     #[must_use]
     pub const fn verified_qc(&self) -> Option<&VerifiedQcProof> {
         self.verified_qc.as_ref()
+    }
+
+    /// Returns the cryptographically-bound off-thread Savanna post-quantum [`VerifiedPqQcProof`]
+    /// verified for this block, if present.
+    #[must_use]
+    pub const fn verified_pq_qc(&self) -> Option<&VerifiedPqQcProof> {
+        self.verified_pq_qc.as_ref()
     }
 
     /// Returns `true` iff this opaque [`PreRecoveredBlock`] was produced from the EXACT same
@@ -982,6 +1157,228 @@ impl PreRecoveryPool {
             precomputed_tx_mroot,
             Some(verified_receipts),
             verified_qc,
+            entries,
+        )
+    }
+
+    /// Pre-verifies a slice of [`PackedTransaction`]s (supporting BOTH classical recoverable and
+    /// post-quantum `ML-DSA-87`/`ML-DSA-65`/`FN-DSA-512`/`FN-DSA-1024`/`LMS` signatures) in
+    /// parallel using bounded `std::thread::scope` against a shared read-only `lookup` snapshot.
+    #[must_use]
+    pub fn pre_verify_transactions_with_pq<L: PermissionLookup + Sync>(
+        &self,
+        chain_id: Checksum256,
+        spec: &ChainSpec,
+        txs: &[PackedTransaction],
+        lookup: &L,
+        max_authority_depth: u16,
+    ) -> Vec<Result<PreRecoveredTx, ChainError>> {
+        if txs.is_empty() {
+            return Vec::new();
+        }
+        let workers = self.worker_count.min(txs.len()).max(1);
+        if workers <= 1 || txs.len() == 1 {
+            return txs
+                .iter()
+                .map(|p| {
+                    PreRecoveredTx::recover_with_pq_lookup(
+                        chain_id,
+                        spec,
+                        p,
+                        lookup,
+                        max_authority_depth,
+                    )
+                })
+                .collect();
+        }
+        let next = AtomicUsize::new(0);
+        let results: Mutex<Vec<Option<Result<PreRecoveredTx, ChainError>>>> =
+            Mutex::new((0..txs.len()).map(|_| None).collect());
+        thread::scope(|scope| {
+            for _ in 0..workers.saturating_sub(1) {
+                let next_ref = &next;
+                let res_ref = &results;
+                scope.spawn(move || {
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= txs.len() {
+                            break;
+                        }
+                        let r = PreRecoveredTx::recover_with_pq_lookup(
+                            chain_id,
+                            spec,
+                            &txs[idx],
+                            lookup,
+                            max_authority_depth,
+                        );
+                        res_ref.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(r);
+                    }
+                });
+            }
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= txs.len() {
+                    break;
+                }
+                let r = PreRecoveredTx::recover_with_pq_lookup(
+                    chain_id,
+                    spec,
+                    &txs[idx],
+                    lookup,
+                    max_authority_depth,
+                );
+                results.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(r);
+            }
+        });
+        results
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .into_iter()
+            .map(|opt| opt.expect("every tx slot populated"))
+            .collect()
+    }
+
+    /// Pre-verifies all input transactions (classical AND post-quantum) in `block` in parallel
+    /// across `self.worker_count` scoped threads against a read-only `lookup` snapshot, and
+    /// optionally verifies any attached `BlockExtension::PqQuorumCertificate` (ID 4) against
+    /// `parent_pq_finality` into an opaque [`VerifiedPqQcProof`].
+    #[must_use]
+    pub fn pre_verify_signed_block_with_pq<L: PermissionLookup + Sync>(
+        &self,
+        chain_id: Checksum256,
+        spec: &ChainSpec,
+        block: &SignedBlock,
+        lookup: &L,
+        max_authority_depth: u16,
+        parent_pq_finality: Option<&PqFinalityState>,
+    ) -> PreRecoveredBlock {
+        let block_num = block.block_num();
+        let block_id = block.signed_header.header.block_id().ok();
+        let is_proper_svnn = block.is_proper_svnn_block();
+        let receipts = Arc::new(block.transactions.clone());
+        let tx_count = receipts.len();
+
+        let verified_pq_qc = parent_pq_finality.and_then(|pq_state| {
+            let pq_qc: PqQc = block.block_extensions.iter().find_map(|ext| {
+                if let Ok(BlockExtension::PqQuorumCertificate(boxed)) =
+                    BlockExtension::from_extension(ext)
+                {
+                    Some(boxed.qc)
+                } else {
+                    None
+                }
+            })?;
+            let resolved = pq_state.policies_for_block(pq_qc.block_num).ok()?;
+            let effective_pending = if pq_qc.pending_policy_sig.is_some() {
+                resolved.pending_policy.as_deref()
+            } else {
+                None
+            };
+            verify_pq_qc_returning_proof(
+                &pq_qc,
+                &resolved.active_policy,
+                effective_pending,
+                &resolved.finality_digest,
+            )
+            .ok()
+        });
+
+        let mut entries: Vec<Option<PreRecoveredTx>> = vec![None; tx_count];
+        let mut precomputed_tx_mroot: Option<Checksum256> = None;
+        if tx_count > 0 {
+            let workers = self.worker_count.min(tx_count).max(1);
+            let next = AtomicUsize::new(0);
+            let out_slots: Mutex<Vec<Option<PreRecoveredTx>>> = Mutex::new(vec![None; tx_count]);
+            let receipt_digests: Mutex<Vec<Option<Checksum256>>> = Mutex::new(vec![None; tx_count]);
+            thread::scope(|scope| {
+                for _ in 0..workers.saturating_sub(1) {
+                    let next_ref = &next;
+                    let slots_ref = &out_slots;
+                    let digests_ref = &receipt_digests;
+                    let receipts_ref = &receipts;
+                    scope.spawn(move || {
+                        loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= tx_count {
+                                break;
+                            }
+                            let receipt = &receipts_ref[idx];
+                            let d = receipt.digest().ok();
+                            let pre = match &receipt.trx {
+                                TransactionReceiptTrx::Packed(packed) => {
+                                    PreRecoveredTx::recover_with_pq_lookup_at_block(
+                                        chain_id,
+                                        spec,
+                                        packed,
+                                        lookup,
+                                        max_authority_depth,
+                                        block_num,
+                                    )
+                                    .ok()
+                                }
+                                TransactionReceiptTrx::Id(_) => None,
+                            };
+                            if let Some(dig) = d {
+                                digests_ref.lock().unwrap_or_else(|e| e.into_inner())[idx] =
+                                    Some(dig);
+                            }
+                            slots_ref.lock().unwrap_or_else(|e| e.into_inner())[idx] = pre;
+                        }
+                    });
+                }
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= tx_count {
+                        break;
+                    }
+                    let receipt = &receipts[idx];
+                    let d = receipt.digest().ok();
+                    let pre = match &receipt.trx {
+                        TransactionReceiptTrx::Packed(packed) => {
+                            PreRecoveredTx::recover_with_pq_lookup_at_block(
+                                chain_id,
+                                spec,
+                                packed,
+                                lookup,
+                                max_authority_depth,
+                                block_num,
+                            )
+                            .ok()
+                        }
+                        TransactionReceiptTrx::Id(_) => None,
+                    };
+                    if let Some(dig) = d {
+                        receipt_digests.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(dig);
+                    }
+                    out_slots.lock().unwrap_or_else(|e| e.into_inner())[idx] = pre;
+                }
+            });
+            entries = out_slots.into_inner().unwrap_or_else(|e| e.into_inner());
+            let digs = receipt_digests
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner());
+            if digs.iter().all(Option::is_some) {
+                let all_digs: Vec<Checksum256> = digs.into_iter().flatten().collect();
+                precomputed_tx_mroot = match all_digs.as_slice() {
+                    [] => Some(Checksum256::ZERO),
+                    [only] => Some(*only),
+                    many => Some(compute_block_action_mroot(many, is_proper_svnn)),
+                };
+            }
+        } else {
+            precomputed_tx_mroot = Some(Checksum256::ZERO);
+        }
+
+        PreRecoveredBlock::from_parts_with_pq(
+            chain_id,
+            spec,
+            block_num,
+            block_id,
+            is_proper_svnn,
+            precomputed_tx_mroot,
+            Some(receipts),
+            None,
+            verified_pq_qc,
             entries,
         )
     }
