@@ -25,4 +25,5 @@ pub mod segment_catalog;
 pub mod shadow;
 pub mod ship_server;
 pub mod ship_store;
+pub mod ship_store_spring;
 pub mod wormwire;
