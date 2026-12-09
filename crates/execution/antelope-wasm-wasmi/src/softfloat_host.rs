@@ -610,9 +610,9 @@ fn register_memory_grow<T: InjectedHostState>(linker: &mut Linker<T>) -> Result<
         .func_wrap(
             INJECTED_MODULE_NAME,
             MEMORY_GROW_IMPORT,
-            |mut caller: Caller<'_, T>, delta: i32| -> i32 {
+            |mut caller: Caller<'_, T>, delta: i32| -> Result<i32, WasmiError> {
                 let Some(mem) = find_memory(&mut caller) else {
-                    return -1;
+                    return Ok(-1);
                 };
                 let old_pages = caller.data().logical_pages();
                 let effective_max = caller
@@ -620,18 +620,27 @@ fn register_memory_grow<T: InjectedHostState>(linker: &mut Linker<T>) -> Result<
                     .max_pages()
                     .min(caller.data().declared_max_pages().unwrap_or(u32::MAX));
 
+                let mem_bytes_global = caller.data().cached_mem_bytes_global().or_else(|| {
+                    let glob_name = caller.data().mem_bytes_global_name()?.to_owned();
+                    let g = caller
+                        .get_export(&glob_name)
+                        .and_then(wasmi::Extern::into_global)?;
+                    caller.data_mut().set_cached_mem_bytes_global(g);
+                    Some(g)
+                });
+
                 let new_pages = if delta >= 0 {
                     let Some(target) = old_pages.checked_add(delta as u32) else {
-                        return -1;
+                        return Ok(-1);
                     };
                     if target > effective_max {
-                        return -1;
+                        return Ok(-1);
                     }
                     let backing_pages = mem.size(&caller) as u32;
                     if target > backing_pages {
                         let extra = u64::from(target - backing_pages);
                         if mem.grow(&mut caller, extra).is_err() {
-                            return -1;
+                            return Ok(-1);
                         }
                     }
                     // Guarantee newly visible pages (including previously shrunk pages) are zeroed.
@@ -645,7 +654,17 @@ fn register_memory_grow<T: InjectedHostState>(linker: &mut Linker<T>) -> Result<
                 } else {
                     let shrink = delta.unsigned_abs();
                     if shrink > old_pages {
-                        return -1;
+                        return Ok(-1);
+                    }
+                    // Mirror `wasmtime/src/softfloat_host.rs`: if a module rewritten without
+                    // software memory-bounds guards (`for_native_compiled()`) attempts a real
+                    // negative shrink, signal `NegativeMemoryGrowFallback` so the caller rolls
+                    // back and retries with software bounds.
+                    if shrink > 0 && mem_bytes_global.is_none() {
+                        caller
+                            .data_mut()
+                            .record_trap(TrapKind::NegativeMemoryGrowFallback);
+                        return Err(WasmiError::from(TrapCode::UnreachableCodeReached));
                     }
                     let target = old_pages - shrink;
                     // Immediately zero shrunk pages so re-growth always starts clean.
@@ -659,19 +678,11 @@ fn register_memory_grow<T: InjectedHostState>(linker: &mut Linker<T>) -> Result<
                 };
 
                 caller.data_mut().set_logical_pages(new_pages);
-                let mem_bytes_global = caller.data().cached_mem_bytes_global().or_else(|| {
-                    let glob_name = caller.data().mem_bytes_global_name()?.to_owned();
-                    let g = caller
-                        .get_export(&glob_name)
-                        .and_then(wasmi::Extern::into_global)?;
-                    caller.data_mut().set_cached_mem_bytes_global(g);
-                    Some(g)
-                });
                 if let Some(mem_bytes_global) = mem_bytes_global {
                     let new_bytes = (i64::from(new_pages)) * (WASM_PAGE_BYTES as i64);
                     let _ = mem_bytes_global.set(&mut caller, Val::I64(new_bytes));
                 }
-                old_pages as i32
+                Ok(old_pages as i32)
             },
         )
         .map_err(|e| map_linker_err(MEMORY_GROW_IMPORT, e))?;

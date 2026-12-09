@@ -98,6 +98,12 @@ pub struct InternalExportNames {
     /// Synthetic export for `() -> i32` returning `1` when a high-arity `call_indirect`
     /// trapped due to an original pre-spilling signature mismatch (Audit #08 Fork #2).
     pub get_bad_sig: Option<String>,
+    /// Synthetic export for `() -> ()` invoking the module's original WebAssembly `start`
+    /// function (`section 8`), stripped from the emitted `start` section so downstream engines
+    /// configure dynamic `max_call_depth` and arm resumable fuel/deadline budgets BEFORE
+    /// executing `start` (PRR-033).
+    #[serde(default)]
+    pub start: Option<String>,
 }
 
 /// Active linear-memory data segment in original application order, captured so engines
@@ -522,10 +528,26 @@ struct CallIndirectSigPlan {
     check_fn: u32,
     bad_sig_global: u32,
     get_bad_sig_fn: u32,
-    /// Canonical non-zero structural signature ID (`1..`) for each original `orig.types` entry.
+    /// Canonical non-zero `eos-vm` alias signature ID (`1..`) for each original `orig.types` entry.
     orig_type_canon_ids: Vec<u32>,
     /// Sorted, non-overlapping populated table-0 runs `(start..=end_incl) -> sig_id`.
     runs: Vec<TableSigRun>,
+}
+
+/// Trampoline metadata for `eos-vm` `call_indirect` non-void return-type aliasing (PRR-029).
+///
+/// `eos-vm`'s `operator==(func_type, func_type)` ignores `return_type` whenever both sides
+/// have `return_count == 1`, passing return values in 64-bit `%rax` (zero-extended for 32-bit
+/// `i32`/`f32` values). When a module has a `call_indirect` site and a populated table entry
+/// sharing identical params and `return_count == 1` with different result valtypes, the
+/// rewriter canonicalizes that alias class's table-dispatch signature to `(params) -> i64`,
+/// wraps non-`i64` table entries in Q7-exempt boxing trampolines, and unboxes at the call site.
+/// Modules without cross-return-type aliasing incur zero overhead.
+struct AliasedReturnTrampoline {
+    ty_idx: u32,
+    orig_func_idx: u32,
+    narrowed_param_count: usize,
+    actual_ret: WasmValType,
 }
 
 fn softfloat_wasm_sig(op: SoftFloatOp) -> (Vec<WasmValType>, Vec<WasmValType>) {
@@ -684,14 +706,34 @@ fn rewrite_mvp_bytes(
     });
 
     // Plan parameter spilling for any function type exceeding MAX_DIRECT_ENGINE_PARAMS (Fork #10).
+    // Always narrow every type entry in the type section so downstream MVP engines accept unused
+    // >999-param types (PRR-010), while only allocating spill globals for types actually used by
+    // defined functions, imports, or `call_indirect` sites.
+    let mut used_type_indices: BTreeSet<u32> = BTreeSet::new();
+    for imp in &orig.imports {
+        used_type_indices.insert(imp.type_idx);
+    }
+    for &ty_idx in &orig.func_type_indices {
+        used_type_indices.insert(ty_idx);
+    }
+    for body in &orig.bodies {
+        for instr in &body.instructions {
+            if let MvpInstr::CallIndirect(ty_idx) = *instr {
+                used_type_indices.insert(ty_idx);
+            }
+        }
+    }
+
     let orig_type_params: Vec<Vec<WasmValType>> =
         orig.types.iter().map(|t| t.params.clone()).collect();
     let mut narrowed_types: Vec<MvpFuncType> = orig.types.clone();
     let mut needed_spill_slots: BTreeSet<(usize, WasmValType)> = BTreeSet::new();
-    for ty in &mut narrowed_types {
+    for (ty_idx, ty) in narrowed_types.iter_mut().enumerate() {
         if ty.params.len() > MAX_DIRECT_ENGINE_PARAMS {
-            for (slot, &vt) in ty.params[MAX_DIRECT_ENGINE_PARAMS..].iter().enumerate() {
-                needed_spill_slots.insert((slot, vt));
+            if used_type_indices.contains(&(ty_idx as u32)) {
+                for (slot, &vt) in ty.params[MAX_DIRECT_ENGINE_PARAMS..].iter().enumerate() {
+                    needed_spill_slots.insert((slot, vt));
+                }
             }
             ty.params.truncate(MAX_DIRECT_ENGINE_PARAMS);
         }
@@ -916,15 +958,20 @@ fn rewrite_mvp_bytes(
     });
     let call_indirect_plan =
         if spill_plan.has_spilled_types() && !orig.tables.is_empty() && uses_call_indirect {
-            let mut canon_map: HashMap<MvpFuncType, u32> = HashMap::with_capacity(orig.types.len());
+            // Key canonical IDs using `eos-vm`'s `operator==(func_type, func_type)` (PRR-029):
+            // same original params and same `return_count` (ignoring result valtype when non-void).
+            let mut canon_map: HashMap<(&[WasmValType], bool), u32> =
+                HashMap::with_capacity(orig.types.len());
             let mut orig_type_canon_ids = Vec::with_capacity(orig.types.len());
             let mut next_canon_id = 1u32;
             for ty in &orig.types {
-                let id = *canon_map.entry(ty.clone()).or_insert_with(|| {
-                    let assigned = next_canon_id;
-                    next_canon_id += 1;
-                    assigned
-                });
+                let id = *canon_map
+                    .entry((ty.params.as_slice(), !ty.results.is_empty()))
+                    .or_insert_with(|| {
+                        let assigned = next_canon_id;
+                        next_canon_id += 1;
+                        assigned
+                    });
                 orig_type_canon_ids.push(id);
             }
 
@@ -992,6 +1039,90 @@ fn rewrite_mvp_bytes(
             None
         };
 
+    // `eos-vm` `call_indirect` non-void result-type aliasing (PRR-029):
+    // Detect parameter classes where a `call_indirect` site expects `(P) -> R1` and a populated
+    // table entry has `(P) -> R2` with `R1 != R2`. Only those classes get canonicalized through
+    // `(narrowed(P)) -> i64` trampolines + call-site unboxing; normal contracts pay zero cost.
+    let mut aliased_call_indirect_ty: HashMap<u32, (u32, WasmValType)> = HashMap::new();
+    let mut table_func_override: HashMap<u32, u32> = HashMap::new();
+    let mut aliased_trampolines: Vec<AliasedReturnTrampoline> = Vec::new();
+    if !orig.tables.is_empty() && uses_call_indirect {
+        let mut ci_rets_by_params: HashMap<&[WasmValType], BTreeSet<WasmValType>> = HashMap::new();
+        for body in &orig.bodies {
+            for instr in &body.instructions {
+                if let MvpInstr::CallIndirect(ty_idx) = *instr {
+                    let ty = &orig.types[ty_idx as usize];
+                    if let [ret] = ty.results.as_slice() {
+                        ci_rets_by_params
+                            .entry(ty.params.as_slice())
+                            .or_default()
+                            .insert(*ret);
+                    }
+                }
+            }
+        }
+        let mut tbl_rets_by_params: HashMap<&[WasmValType], BTreeSet<WasmValType>> = HashMap::new();
+        for elem in &orig.elements {
+            for &orig_fidx in &elem.func_indices {
+                let ty = &orig.types[orig_func_type_idx(&orig, orig_fidx) as usize];
+                if let [ret] = ty.results.as_slice() {
+                    tbl_rets_by_params
+                        .entry(ty.params.as_slice())
+                        .or_default()
+                        .insert(*ret);
+                }
+            }
+        }
+
+        let mut aliased_class_canon_ty: HashMap<&[WasmValType], u32> = HashMap::new();
+        for (params, ci_rets) in &ci_rets_by_params {
+            if let Some(tbl_rets) = tbl_rets_by_params.get(params) {
+                let has_mismatch = ci_rets
+                    .iter()
+                    .any(|r_ci| tbl_rets.iter().any(|r_tbl| r_tbl != r_ci));
+                if has_mismatch {
+                    let narrowed_p = params[..params.len().min(MAX_DIRECT_ENGINE_PARAMS)].to_vec();
+                    let canon_ty = type_pool.intern(narrowed_p, vec![WasmValType::I64]);
+                    aliased_class_canon_ty.insert(*params, canon_ty);
+                }
+            }
+        }
+
+        if !aliased_class_canon_ty.is_empty() {
+            for (ty_idx, ty) in orig.types.iter().enumerate() {
+                if let [expected_ret] = ty.results.as_slice()
+                    && let Some(&canon_ty) = aliased_class_canon_ty.get(ty.params.as_slice())
+                {
+                    aliased_call_indirect_ty.insert(ty_idx as u32, (canon_ty, *expected_ret));
+                }
+            }
+
+            let mut visited_table_funcs: BTreeSet<u32> = BTreeSet::new();
+            for elem in &orig.elements {
+                for &orig_fidx in &elem.func_indices {
+                    if !visited_table_funcs.insert(orig_fidx) {
+                        continue;
+                    }
+                    let ty = &orig.types[orig_func_type_idx(&orig, orig_fidx) as usize];
+                    if let [actual_ret] = ty.results.as_slice()
+                        && let Some(&canon_ty) = aliased_class_canon_ty.get(ty.params.as_slice())
+                        && *actual_ret != WasmValType::I64
+                    {
+                        let tramp_fn = next_def_func;
+                        next_def_func += 1;
+                        table_func_override.insert(orig_fidx, tramp_fn);
+                        aliased_trampolines.push(AliasedReturnTrampoline {
+                            ty_idx: canon_ty,
+                            orig_func_idx: orig_fidx,
+                            narrowed_param_count: ty.params.len().min(MAX_DIRECT_ENGINE_PARAMS),
+                            actual_ret: *actual_ret,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     // Synthesize `reset_globals() -> ()` whenever ANY mutable global exists (contract globals,
     // Fork #10 spill globals, Q7 depth globals, memory-shrink globals, or bad-sig global) so
     // engines reusing instances across `apply()` calls reset every mutable global in one call.
@@ -1028,6 +1159,9 @@ fn rewrite_mvp_bytes(
     if let Some((_, (ci_chk_ty, ci_get_ty))) = &call_indirect_plan {
         new_func_types.push(*ci_chk_ty);
         new_func_types.push(*ci_get_ty);
+    }
+    for tramp in &aliased_trampolines {
+        new_func_types.push(tramp.ty_idx);
     }
     if let Some((_, reset_ty)) = reset_globals_spec {
         new_func_types.push(reset_ty);
@@ -1138,8 +1272,20 @@ fn rewrite_mvp_bytes(
         internal_exports.reset_globals = Some(reset_name);
     }
 
+    // Rewrite `start` section into a collision-free internal export (PRR-033) so engines
+    // initialize dynamic `max_call_depth` and arm resumable fuel/deadline budgets BEFORE
+    // running the module's start function (after memory/table/elem/data initialization).
     let has_start = orig.start.is_some();
-    let new_start = orig.start.map(remap_func);
+    let new_start = None;
+    if let Some(orig_start_fn) = orig.start {
+        let start_name = allocate_fresh_export(&mut taken_exports, "__antelope_internal_start");
+        new_exports.push(MvpExport {
+            name: start_name.clone(),
+            kind: MvpExportKind::Func,
+            index: remap_func(orig_start_fn),
+        });
+        internal_exports.start = Some(start_name);
+    }
 
     let initial_data_segments: Vec<ActiveDataSegment> = orig
         .data
@@ -1156,22 +1302,39 @@ fn rewrite_mvp_bytes(
         .map(|el| crate::validator::MvpElemSegment {
             table_idx: el.table_idx,
             offset: el.offset,
-            func_indices: el.func_indices.iter().map(|&f| remap_func(f)).collect(),
+            func_indices: el
+                .func_indices
+                .iter()
+                .map(|&f| {
+                    table_func_override
+                        .get(&f)
+                        .copied()
+                        .unwrap_or_else(|| remap_func(f))
+                })
+                .collect(),
         })
         .collect();
 
     // Chunk active data segments > 512 KiB so downstream engines (wasmi 1 MB cap) never reject
-    // legal Antelope modules with large data segments (Fork #10).
+    // legal Antelope modules with large data segments (Fork #10). Avoid u32 wrap-around on
+    // deferred out-of-bounds segments (PRR-008) so instantiation still traps cleanly.
     let mut new_data = Vec::with_capacity(orig.data.len());
     for seg in &orig.data {
         if seg.bytes.len() <= MAX_ENGINE_DATA_SEGMENT_BYTES {
             new_data.push(seg.clone());
         } else {
+            let base = seg.offset as u32;
             for (chunk_idx, chunk) in seg.bytes.chunks(MAX_ENGINE_DATA_SEGMENT_BYTES).enumerate() {
-                let delta = (chunk_idx * MAX_ENGINE_DATA_SEGMENT_BYTES) as i32;
+                let Some(delta) = u32::try_from(chunk_idx * MAX_ENGINE_DATA_SEGMENT_BYTES).ok()
+                else {
+                    break;
+                };
+                let Some(chunk_off) = base.checked_add(delta) else {
+                    break;
+                };
                 new_data.push(MvpDataSegment {
                     memory_idx: seg.memory_idx,
-                    offset: seg.offset.wrapping_add(delta),
+                    offset: chunk_off as i32,
                     bytes: chunk.to_vec(),
                 });
             }
@@ -1208,6 +1371,7 @@ fn rewrite_mvp_bytes(
                 depth_max_global,
                 mem_plan_ref,
                 ci_plan_ref,
+                &aliased_call_indirect_ty,
             )
         };
         new_bodies.push(body);
@@ -1327,6 +1491,48 @@ fn rewrite_mvp_bytes(
         new_bodies.push(MvpFuncBody {
             local_runs: Vec::new(),
             instructions: vec![MvpInstr::GlobalGet(ci.bad_sig_global), MvpInstr::End],
+        });
+    }
+
+    // Append `eos-vm` `call_indirect` non-void result-type boxing trampolines (PRR-029, exempt
+    // from Q7 since contract targets carry their own Q7 prologue and `env.*` targets check below).
+    for tramp in &aliased_trampolines {
+        let mut instrs = Vec::with_capacity(tramp.narrowed_param_count + 16);
+        if options.call_depth_policy.count_env_host_calls
+            && env_imported_funcs.contains(&tramp.orig_func_idx)
+        {
+            instrs.push(MvpInstr::GlobalGet(depth_cur_global));
+            instrs.push(MvpInstr::GlobalGet(depth_max_global));
+            instrs.push(MvpInstr::Numeric(0x4F)); // i32.ge_u
+            instrs.push(MvpInstr::If(None));
+            instrs.push(MvpInstr::GlobalGet(depth_max_global));
+            instrs.push(MvpInstr::I32Const(1));
+            instrs.push(MvpInstr::Numeric(0x6A)); // i32.add
+            instrs.push(MvpInstr::GlobalSet(depth_cur_global));
+            instrs.push(MvpInstr::Unreachable);
+            instrs.push(MvpInstr::End);
+        }
+        for p in 0..tramp.narrowed_param_count {
+            instrs.push(MvpInstr::LocalGet(p as u32));
+        }
+        instrs.push(MvpInstr::Call(remap_func(tramp.orig_func_idx)));
+        match tramp.actual_ret {
+            WasmValType::I32 => {
+                instrs.push(MvpInstr::Numeric(0xAD)); // i64.extend_i32_u
+            }
+            WasmValType::F32 => {
+                instrs.push(MvpInstr::Numeric(0xBC)); // i32.reinterpret_f32
+                instrs.push(MvpInstr::Numeric(0xAD)); // i64.extend_i32_u
+            }
+            WasmValType::F64 => {
+                instrs.push(MvpInstr::Numeric(0xBD)); // i64.reinterpret_f64
+            }
+            WasmValType::I64 => {}
+        }
+        instrs.push(MvpInstr::End);
+        new_bodies.push(MvpFuncBody {
+            local_runs: Vec::new(),
+            instructions: instrs,
         });
     }
 
@@ -1459,6 +1665,7 @@ fn rewrite_contract_body(
     depth_max_global: u32,
     mem_plan: Option<&MemRewritePlan>,
     call_indirect_plan: Option<&CallIndirectSigPlan>,
+    aliased_call_indirect_ty: &HashMap<u32, (u32, WasmValType)>,
 ) -> MvpFuncBody {
     let orig_ty = &orig_module.types[orig_ty_idx as usize];
     let result_type = orig_ty.results.first().copied();
@@ -1781,7 +1988,26 @@ fn rewrite_contract_body(
                         out.push(MvpInstr::LocalGet(tmp));
                     }
                 }
-                out.push(MvpInstr::CallIndirect(orig_ty_idx));
+                if let Some(&(canon_ty_idx, expected_ret)) =
+                    aliased_call_indirect_ty.get(&orig_ty_idx)
+                {
+                    out.push(MvpInstr::CallIndirect(canon_ty_idx));
+                    match expected_ret {
+                        WasmValType::I64 => {}
+                        WasmValType::I32 => {
+                            out.push(MvpInstr::Numeric(0xA7)); // i32.wrap_i64
+                        }
+                        WasmValType::F32 => {
+                            out.push(MvpInstr::Numeric(0xA7)); // i32.wrap_i64
+                            out.push(MvpInstr::Numeric(0xBE)); // f32.reinterpret_i32
+                        }
+                        WasmValType::F64 => {
+                            out.push(MvpInstr::Numeric(0xBF)); // f64.reinterpret_i64
+                        }
+                    }
+                } else {
+                    out.push(MvpInstr::CallIndirect(orig_ty_idx));
+                }
             }
             _ => out.push(instr.clone()),
         }

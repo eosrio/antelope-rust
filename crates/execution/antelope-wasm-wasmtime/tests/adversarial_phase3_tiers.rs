@@ -148,6 +148,21 @@ fn make_invocation(action: u64, cfg: &WasmConfig, deadline_us: u64) -> ApplyInvo
     }
 }
 
+fn run_on_native_stack<F, R>(cfg: &WasmConfig, f: F) -> R
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let stack = WinchConfig::required_os_thread_stack_bytes(cfg).max(16 * 1024 * 1024);
+    thread::Builder::new()
+        .name("wasmtime-phase3-native".into())
+        .stack_size(stack)
+        .spawn(f)
+        .expect("spawn native-stack test thread")
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
 fn make_wasmi_engine(cfg: &WasmConfig) -> WasmiEngine {
     let wasmi_cfg = WasmiEngineConfig {
         max_stack_frames: cfg.max_call_depth + WasmiEngineConfig::SOFTFLOAT_FRAME_HEADROOM,
@@ -874,67 +889,82 @@ fn tiers_concurrent_epoch_interrupt_isolation_winch_and_cranelift() {
     let barrier = Arc::new(Barrier::new(6));
     let mut handles = Vec::new();
 
+    let stack = WinchConfig::required_os_thread_stack_bytes(&cfg).max(16 * 1024 * 1024);
     for (pair_idx, use_cranelift) in [(0usize, false), (1, false), (2, true)] {
         // Thread A: Infinite loop with tight 15 ms deadline -> MUST trap DeadlineExceeded every round!
         let inf_mod = Arc::clone(&inf_rewritten);
         let b_a = Arc::clone(&barrier);
         let cfg_a = cfg;
-        handles.push(thread::spawn(move || {
-            let engine = if use_cranelift {
-                make_cranelift_engine(&cfg_a, 30_000)
-            } else {
-                WasmtimeEngine::winch(&cfg_a).unwrap()
-            };
-            let prepared = engine.prepare(&inf_mod).unwrap();
-            b_a.wait();
-            for round in 0..4 {
-                let mut host = RecordingHost::default();
-                let t0 = Instant::now();
-                let out = engine
-                    .execute(&prepared, &make_invocation(0, &cfg_a, 15_000), &mut host)
-                    .unwrap();
-                assert_eq!(
-                    out,
-                    ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded),
-                    "pair {pair_idx} round {round}: infinite loop MUST trap DeadlineExceeded"
-                );
-                assert!(
-                    t0.elapsed() < Duration::from_secs(2),
-                    "pair {pair_idx} round {round}: deadline interrupt took too long ({:?})",
-                    t0.elapsed()
-                );
-            }
-        }));
+        handles.push(
+            thread::Builder::new()
+                .name(format!("epoch-inf-{pair_idx}"))
+                .stack_size(stack)
+                .spawn(move || {
+                    let engine = if use_cranelift {
+                        make_cranelift_engine(&cfg_a, 30_000)
+                    } else {
+                        WasmtimeEngine::winch(&cfg_a).unwrap()
+                    };
+                    let prepared = engine.prepare(&inf_mod).unwrap();
+                    b_a.wait();
+                    for round in 0..4 {
+                        let mut host = RecordingHost::default();
+                        let t0 = Instant::now();
+                        let out = engine
+                            .execute(&prepared, &make_invocation(0, &cfg_a, 15_000), &mut host)
+                            .unwrap();
+                        assert_eq!(
+                            out,
+                            ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded),
+                            "pair {pair_idx} round {round}: infinite loop MUST trap DeadlineExceeded"
+                        );
+                        assert!(
+                            t0.elapsed() < Duration::from_secs(2),
+                            "pair {pair_idx} round {round}: deadline interrupt took too long ({:?})",
+                            t0.elapsed()
+                        );
+                    }
+                    assert_eq!(engine.stack_fallback_count(), 0);
+                })
+                .expect("spawn epoch-inf"),
+        );
 
         // Thread B: Finite compute loop with generous 5 s deadline -> MUST NEVER be falsely killed!
         let fin_mod = Arc::clone(&fin_rewritten);
         let b_b = Arc::clone(&barrier);
         let cfg_b = cfg;
-        handles.push(thread::spawn(move || {
-            let engine = if use_cranelift {
-                make_cranelift_engine(&cfg_b, 30_000)
-            } else {
-                WasmtimeEngine::winch(&cfg_b).unwrap()
-            };
-            let prepared = engine.prepare(&fin_mod).unwrap();
-            b_b.wait();
-            for round in 0..4 {
-                let mut host = RecordingHost::default();
-                let out = engine
-                    .execute(
-                        &prepared,
-                        &make_invocation(ITERATIONS, &cfg_b, 5_000_000),
-                        &mut host,
-                    )
-                    .unwrap();
-                assert_eq!(
-                    out,
-                    ExecutionOutcome::Completed,
-                    "pair {pair_idx} round {round}: finite worker MUST NOT suffer false epoch kill!"
-                );
-                assert_eq!(host.printed_i64, vec![expected_checksum]);
-            }
-        }));
+        handles.push(
+            thread::Builder::new()
+                .name(format!("epoch-fin-{pair_idx}"))
+                .stack_size(stack)
+                .spawn(move || {
+                    let engine = if use_cranelift {
+                        make_cranelift_engine(&cfg_b, 30_000)
+                    } else {
+                        WasmtimeEngine::winch(&cfg_b).unwrap()
+                    };
+                    let prepared = engine.prepare(&fin_mod).unwrap();
+                    b_b.wait();
+                    for round in 0..4 {
+                        let mut host = RecordingHost::default();
+                        let out = engine
+                            .execute(
+                                &prepared,
+                                &make_invocation(ITERATIONS, &cfg_b, 5_000_000),
+                                &mut host,
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            out,
+                            ExecutionOutcome::Completed,
+                            "pair {pair_idx} round {round}: finite worker MUST NOT suffer false epoch kill!"
+                        );
+                        assert_eq!(host.printed_i64, vec![expected_checksum]);
+                    }
+                    assert_eq!(engine.stack_fallback_count(), 0);
+                })
+                .expect("spawn epoch-fin"),
+        );
     }
 
     for h in handles {
@@ -1666,100 +1696,104 @@ fn build_stateful_clean_slate_wasm() -> Vec<u8> {
 #[test]
 fn tiers_cross_action_clean_slate_pool_isolation_after_every_trap_kind() {
     let cfg = WasmConfig::default();
-    let wasm = build_stateful_clean_slate_wasm();
-    let rewritten = rewrite_approach_b(&wasm, &cfg);
+    run_on_native_stack(&cfg, move || {
+        let wasm = build_stateful_clean_slate_wasm();
+        let rewritten = rewrite_approach_b(&wasm, &cfg);
 
-    let engines = [
-        ("winch", WasmtimeEngine::winch(&cfg).unwrap()),
-        ("cranelift", make_cranelift_engine(&cfg, 30_000)),
-    ];
+        let engines = [
+            ("winch", WasmtimeEngine::winch(&cfg).unwrap()),
+            ("cranelift", make_cranelift_engine(&cfg, 30_000)),
+        ];
 
-    for (label, engine) in engines {
-        assert!(engine.config().winch.reuse_instances);
-        let prepared = engine.prepare(&rewritten).unwrap();
-        if label == "cranelift" {
-            assert_eq!(prepared.compiled_tier(), WasmtimeTier::CraneliftOptimizing);
-        }
+        for (label, engine) in engines {
+            assert!(engine.config().winch.reuse_instances);
+            let prepared = engine.prepare(&rewritten).unwrap();
+            if label == "cranelift" {
+                assert_eq!(prepared.compiled_tier(), WasmtimeTier::CraneliftOptimizing);
+            }
 
-        let assert_pristine = |step: &str| {
+            let assert_pristine = |step: &str| {
+                let mut h = RecordingHost::default();
+                let out = engine
+                    .execute(&prepared, &make_invocation(0, &cfg, 5_000_000), &mut h)
+                    .unwrap();
+                assert_eq!(out, ExecutionOutcome::Completed, "{label} {step}");
+                assert_eq!(
+                    h.printed_i64,
+                    vec![42, 999, 0, 1],
+                    "{label} {step}: globals, zero page, or memory.size leaked!"
+                );
+                assert_eq!(
+                    h.printed_bytes,
+                    vec![b"PRISTINE_DATA_SEGMENT".to_vec()],
+                    "{label} {step}: active data segment leaked across actions!"
+                );
+            };
+
+            // Initial clean run (mutates state at end of Action 0!)
+            assert_pristine("initial");
+            assert_eq!(engine.stack_fallback_count(), 0);
+            assert!(
+                prepared.cached_instance_count() >= 1,
+                "{label}: pooled instance must be cached after normal execution"
+            );
+            // Immediate second Action 0 proves normal completion resets clean-slate!
+            assert_pristine("after-normal-mutation");
+
+            // Action 1: Unreachable trap -> must reset clean-slate!
             let mut h = RecordingHost::default();
-            let out = engine
-                .execute(&prepared, &make_invocation(0, &cfg, 5_000_000), &mut h)
-                .unwrap();
-            assert_eq!(out, ExecutionOutcome::Completed, "{label} {step}");
             assert_eq!(
-                h.printed_i64,
-                vec![42, 999, 0, 1],
-                "{label} {step}: globals, zero page, or memory.size leaked!"
+                engine
+                    .execute(&prepared, &make_invocation(1, &cfg, 5_000_000), &mut h)
+                    .unwrap(),
+                ExecutionOutcome::Trapped(TrapKind::Unreachable)
             );
+            assert_pristine("after-unreachable");
+
+            // Action 2: HostAbort -> must reset clean-slate!
+            let mut h = RecordingHost::default();
+            assert!(matches!(
+                engine
+                    .execute(&prepared, &make_invocation(2, &cfg, 5_000_000), &mut h)
+                    .unwrap(),
+                ExecutionOutcome::Trapped(TrapKind::HostAbort { .. })
+            ));
+            assert_pristine("after-host-abort");
+
+            // Action 3: DeadlineExceeded -> must reset clean-slate!
+            let mut h = RecordingHost::default();
             assert_eq!(
-                h.printed_bytes,
-                vec![b"PRISTINE_DATA_SEGMENT".to_vec()],
-                "{label} {step}: active data segment leaked across actions!"
+                engine
+                    .execute(&prepared, &make_invocation(3, &cfg, 15_000), &mut h)
+                    .unwrap(),
+                ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded)
             );
-        };
+            assert_pristine("after-deadline-exceeded");
 
-        // Initial clean run (mutates state at end of Action 0!)
-        assert_pristine("initial");
-        assert!(
-            prepared.cached_instance_count() >= 1,
-            "{label}: pooled instance must be cached after normal execution"
-        );
-        // Immediate second Action 0 proves normal completion resets clean-slate!
-        assert_pristine("after-normal-mutation");
+            // Action 4: CallDepthExceeded -> must reset clean-slate!
+            let mut h = RecordingHost::default();
+            assert_eq!(
+                engine
+                    .execute(&prepared, &make_invocation(4, &cfg, 5_000_000), &mut h)
+                    .unwrap(),
+                ExecutionOutcome::Trapped(TrapKind::CallDepthExceeded {
+                    limit: cfg.max_call_depth
+                })
+            );
+            assert_pristine("after-call-depth-exceeded");
 
-        // Action 1: Unreachable trap -> must reset clean-slate!
-        let mut h = RecordingHost::default();
-        assert_eq!(
-            engine
-                .execute(&prepared, &make_invocation(1, &cfg, 5_000_000), &mut h)
-                .unwrap(),
-            ExecutionOutcome::Trapped(TrapKind::Unreachable)
-        );
-        assert_pristine("after-unreachable");
-
-        // Action 2: HostAbort -> must reset clean-slate!
-        let mut h = RecordingHost::default();
-        assert!(matches!(
-            engine
-                .execute(&prepared, &make_invocation(2, &cfg, 5_000_000), &mut h)
-                .unwrap(),
-            ExecutionOutcome::Trapped(TrapKind::HostAbort { .. })
-        ));
-        assert_pristine("after-host-abort");
-
-        // Action 3: DeadlineExceeded -> must reset clean-slate!
-        let mut h = RecordingHost::default();
-        assert_eq!(
-            engine
-                .execute(&prepared, &make_invocation(3, &cfg, 15_000), &mut h)
-                .unwrap(),
-            ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded)
-        );
-        assert_pristine("after-deadline-exceeded");
-
-        // Action 4: CallDepthExceeded -> must reset clean-slate!
-        let mut h = RecordingHost::default();
-        assert_eq!(
-            engine
-                .execute(&prepared, &make_invocation(4, &cfg, 5_000_000), &mut h)
-                .unwrap(),
-            ExecutionOutcome::Trapped(TrapKind::CallDepthExceeded {
-                limit: cfg.max_call_depth
-            })
-        );
-        assert_pristine("after-call-depth-exceeded");
-
-        // Action 5: eosio_exit(0) -> must reset clean-slate!
-        let mut h = RecordingHost::default();
-        assert_eq!(
-            engine
-                .execute(&prepared, &make_invocation(5, &cfg, 5_000_000), &mut h)
-                .unwrap(),
-            ExecutionOutcome::Exited { code: 0 }
-        );
-        assert_pristine("after-eosio-exit");
-    }
+            // Action 5: eosio_exit(0) -> must reset clean-slate!
+            let mut h = RecordingHost::default();
+            assert_eq!(
+                engine
+                    .execute(&prepared, &make_invocation(5, &cfg, 5_000_000), &mut h)
+                    .unwrap(),
+                ExecutionOutcome::Exited { code: 0 }
+            );
+            assert_pristine("after-eosio-exit");
+            assert_eq!(engine.stack_fallback_count(), 0);
+        }
+    });
 }
 
 // =============================================================================
@@ -2010,4 +2044,677 @@ fn tiers_lockstep_divergence_detection_and_cwasm_cache_persistence() {
         ExecutionOutcome::Completed
     );
     assert_eq!(h_fallback.printed_i64, vec![42]);
+}
+
+// =============================================================================
+// 9. PRR-008, PRR-029 & PRR-033: Full 3-Tier Lockstep Parity
+// =============================================================================
+
+#[test]
+fn prr008_prr029_prr033_lockstep_parity_wasmi_winch_cranelift() {
+    let cfg = WasmConfig {
+        max_call_depth: 1_024,
+        ..WasmConfig::default()
+    };
+    let stack = WinchConfig::required_os_thread_stack_bytes(&cfg).max(32 * 1024 * 1024);
+    thread::Builder::new()
+        .name("prr-008-029-033-lockstep".into())
+        .stack_size(stack)
+        .spawn(move || {
+            let lockstep = LockstepEngine::with_cranelift(
+                make_wasmi_engine(&cfg),
+                WasmtimeEngine::winch(&cfg).expect("winch"),
+                make_cranelift_engine(&cfg, 30_000),
+            );
+
+            // --- PRR-008a: Out-of-bounds active data segment -> MemoryOutOfBounds ---
+            {
+                let mut m = Module::new();
+                let mut types = TypeSection::new();
+                types
+                    .ty()
+                    .function([ValType::I64, ValType::I64, ValType::I64], []);
+                m.section(&types);
+                let mut funcs = FunctionSection::new();
+                funcs.function(0);
+                m.section(&funcs);
+                let mut mems = MemorySection::new();
+                mems.memory(MemoryType {
+                    minimum: 0,
+                    maximum: Some(1),
+                    memory64: false,
+                    shared: false,
+                    page_size_log2: None,
+                });
+                m.section(&mems);
+                let mut exports = ExportSection::new();
+                exports.export("apply", ExportKind::Func, 0);
+                m.section(&exports);
+                let mut code = CodeSection::new();
+                let mut body = Function::new([]);
+                body.instruction(&Instruction::End);
+                code.function(&body);
+                m.section(&code);
+                let mut data = DataSection::new();
+                data.active(0, &ConstExpr::i32_const(0), b"OOB!".iter().copied());
+                m.section(&data);
+
+                let rw = rewrite_approach_b(&m.finish(), &cfg);
+                let prep = lockstep.prepare(&rw).expect("prepare OOB data");
+                let mut host = RecordingHost::default();
+                let out = lockstep
+                    .execute(&prep, &make_invocation(0, &cfg, 5_000_000), &mut host)
+                    .expect("all 3 tiers must trap identically on OOB data segment");
+                assert!(
+                    matches!(
+                        out,
+                        ExecutionOutcome::Trapped(TrapKind::MemoryOutOfBounds { .. })
+                    ),
+                    "expected MemoryOutOfBounds, got {out:?}"
+                );
+            }
+
+            // --- PRR-008b: Out-of-bounds active elem segment -> UndefinedTableElement ---
+            {
+                let mut m = Module::new();
+                let mut types = TypeSection::new();
+                types
+                    .ty()
+                    .function([ValType::I64, ValType::I64, ValType::I64], []);
+                m.section(&types);
+                let mut funcs = FunctionSection::new();
+                funcs.function(0);
+                m.section(&funcs);
+                let mut tables = TableSection::new();
+                tables.table(TableType {
+                    element_type: RefType::FUNCREF,
+                    minimum: 1,
+                    maximum: Some(4),
+                    table64: false,
+                    shared: false,
+                });
+                m.section(&tables);
+                let mut exports = ExportSection::new();
+                exports.export("apply", ExportKind::Func, 0);
+                m.section(&exports);
+                let mut elems = ElementSection::new();
+                elems.active(
+                    None,
+                    &ConstExpr::i32_const(2),
+                    Elements::Functions(Cow::Borrowed(&[0u32])),
+                );
+                m.section(&elems);
+                let mut code = CodeSection::new();
+                let mut body = Function::new([]);
+                body.instruction(&Instruction::End);
+                code.function(&body);
+                m.section(&code);
+
+                let rw = rewrite_approach_b(&m.finish(), &cfg);
+                let prep = lockstep.prepare(&rw).expect("prepare OOB elem");
+                let mut host = RecordingHost::default();
+                let out = lockstep
+                    .execute(&prep, &make_invocation(0, &cfg, 5_000_000), &mut host)
+                    .expect("all 3 tiers must trap identically on OOB elem segment");
+                assert_eq!(
+                    out,
+                    ExecutionOutcome::Trapped(TrapKind::UndefinedTableElement)
+                );
+            }
+
+            // --- PRR-008c: Active data segment with non-zero mem_idx = 1 -> succeeds ---
+            {
+                let mut m = Module::new();
+                let mut types = TypeSection::new();
+                types.ty().function([ValType::I32, ValType::I32], []); // 0: prints_l
+                types
+                    .ty()
+                    .function([ValType::I64, ValType::I64, ValType::I64], []); // 1: apply
+                m.section(&types);
+                let mut imports = ImportSection::new();
+                imports.import("env", "prints_l", EntityType::Function(0));
+                m.section(&imports);
+                let mut funcs = FunctionSection::new();
+                funcs.function(1);
+                m.section(&funcs);
+                let mut mems = MemorySection::new();
+                mems.memory(MemoryType {
+                    minimum: 1,
+                    maximum: Some(1),
+                    memory64: false,
+                    shared: false,
+                    page_size_log2: None,
+                });
+                m.section(&mems);
+                let mut exports = ExportSection::new();
+                exports.export("apply", ExportKind::Func, 1);
+                m.section(&exports);
+                let mut code = CodeSection::new();
+                let mut body = Function::new([]);
+                body.instruction(&Instruction::I32Const(32));
+                body.instruction(&Instruction::I32Const(4));
+                body.instruction(&Instruction::Call(0));
+                body.instruction(&Instruction::End);
+                code.function(&body);
+                m.section(&code);
+                let raw_data: &[u8] = &[1, 1, 0x41, 32, 0x0B, 4, b'M', b'1', b'O', b'K'];
+                m.section(&wasm_encoder::RawSection {
+                    id: 11,
+                    data: raw_data,
+                });
+
+                let rw = rewrite_approach_b(&m.finish(), &cfg);
+                let prep = lockstep.prepare(&rw).expect("prepare mem_idx=1");
+                let mut host = RecordingHost::default();
+                let out = lockstep
+                    .execute(&prep, &make_invocation(0, &cfg, 5_000_000), &mut host)
+                    .expect("all 3 tiers must execute mem_idx=1 identically");
+                assert_eq!(out, ExecutionOutcome::Completed);
+                assert_eq!(host.printed_bytes, vec![b"M1OK".to_vec()]);
+            }
+
+            // --- PRR-029: Cross-return-type call_indirect aliasing across all 3 tiers ---
+            {
+                let mut m = Module::new();
+                let mut types = TypeSection::new();
+                types.ty().function([ValType::I64], []); // 0: printi
+                types
+                    .ty()
+                    .function([ValType::I64, ValType::I64, ValType::I64], []); // 1: apply
+                types.ty().function([ValType::I32], [ValType::I64]); // 2
+                types.ty().function([ValType::I32], [ValType::I32]); // 3
+                types.ty().function([ValType::I32], [ValType::F32]); // 4
+                types.ty().function([ValType::I32], [ValType::F64]); // 5
+                types.ty().function([ValType::I32], []); // 6: void
+                m.section(&types);
+
+                let mut imports = ImportSection::new();
+                imports.import("env", "printi", EntityType::Function(0));
+                m.section(&imports);
+
+                let mut funcs = FunctionSection::new();
+                funcs.function(1); // fn 1 = apply
+                funcs.function(2); // fn 2 = f_i64
+                funcs.function(3); // fn 3 = f_i32
+                funcs.function(4); // fn 4 = f_f32
+                funcs.function(5); // fn 5 = f_f64
+                funcs.function(6); // fn 6 = f_void
+                m.section(&funcs);
+
+                let mut tables = TableSection::new();
+                tables.table(TableType {
+                    element_type: RefType::FUNCREF,
+                    minimum: 5,
+                    maximum: Some(5),
+                    table64: false,
+                    shared: false,
+                });
+                m.section(&tables);
+
+                let mut exports = ExportSection::new();
+                exports.export("apply", ExportKind::Func, 1);
+                m.section(&exports);
+
+                let mut elems = ElementSection::new();
+                elems.active(
+                    None,
+                    &ConstExpr::i32_const(0),
+                    Elements::Functions(Cow::Borrowed(&[2u32, 3, 4, 5, 6])),
+                );
+                m.section(&elems);
+
+                let mut code = CodeSection::new();
+                let mut apply = Function::new([]);
+                apply.instruction(&Instruction::LocalGet(2));
+                apply.instruction(&Instruction::I64Const(1));
+                apply.instruction(&Instruction::I64Eq);
+                apply.instruction(&Instruction::If(BlockType::Empty));
+                // action 1: void target called as non-void -> IndirectCallTypeMismatch
+                apply.instruction(&Instruction::I32Const(0));
+                apply.instruction(&Instruction::I32Const(4));
+                apply.instruction(&Instruction::CallIndirect {
+                    type_index: 3,
+                    table_index: 0,
+                });
+                apply.instruction(&Instruction::Drop);
+                apply.instruction(&Instruction::Else);
+                // 1) slot 0 (i64) called as (i32)->i32 -> zero-extend to printi -> 0x5566_7788
+                apply.instruction(&Instruction::I32Const(0));
+                apply.instruction(&Instruction::I32Const(0));
+                apply.instruction(&Instruction::CallIndirect {
+                    type_index: 3,
+                    table_index: 0,
+                });
+                apply.instruction(&Instruction::I64ExtendI32U);
+                apply.instruction(&Instruction::Call(0));
+                // 2) slot 1 (i32 = 0x8000_0042) called as (i32)->i64 -> 0x0000_0000_8000_0042
+                apply.instruction(&Instruction::I32Const(0));
+                apply.instruction(&Instruction::I32Const(1));
+                apply.instruction(&Instruction::CallIndirect {
+                    type_index: 2,
+                    table_index: 0,
+                });
+                apply.instruction(&Instruction::Call(0));
+                // 3) slot 2 (f32 = 1.0) called as (i32)->i32 -> 0x3F80_0000
+                apply.instruction(&Instruction::I32Const(0));
+                apply.instruction(&Instruction::I32Const(2));
+                apply.instruction(&Instruction::CallIndirect {
+                    type_index: 3,
+                    table_index: 0,
+                });
+                apply.instruction(&Instruction::I64ExtendI32U);
+                apply.instruction(&Instruction::Call(0));
+                // 4) slot 3 (f64 = -2.5) called as (i32)->i64 -> (-2.5f64).to_bits()
+                apply.instruction(&Instruction::I32Const(0));
+                apply.instruction(&Instruction::I32Const(3));
+                apply.instruction(&Instruction::CallIndirect {
+                    type_index: 2,
+                    table_index: 0,
+                });
+                apply.instruction(&Instruction::Call(0));
+                apply.instruction(&Instruction::End);
+                apply.instruction(&Instruction::End);
+                code.function(&apply);
+
+                let mut f_i64 = Function::new([]);
+                f_i64.instruction(&Instruction::I64Const(0x1122_3344_5566_7788u64 as i64));
+                f_i64.instruction(&Instruction::End);
+                code.function(&f_i64);
+
+                let mut f_i32 = Function::new([]);
+                f_i32.instruction(&Instruction::I32Const(0x8000_0042u32 as i32));
+                f_i32.instruction(&Instruction::End);
+                code.function(&f_i32);
+
+                let mut f_f32 = Function::new([]);
+                f_f32.instruction(&Instruction::F32Const(1.0f32.into()));
+                f_f32.instruction(&Instruction::End);
+                code.function(&f_f32);
+
+                let mut f_f64 = Function::new([]);
+                f_f64.instruction(&Instruction::F64Const((-2.5f64).into()));
+                f_f64.instruction(&Instruction::End);
+                code.function(&f_f64);
+
+                let mut f_void = Function::new([]);
+                f_void.instruction(&Instruction::End);
+                code.function(&f_void);
+                m.section(&code);
+
+                let rw = rewrite_approach_b(&m.finish(), &cfg);
+                let prep = lockstep.prepare(&rw).expect("prepare PRR-029");
+                let mut host_ok = RecordingHost::default();
+                let out_ok = lockstep
+                    .execute(&prep, &make_invocation(0, &cfg, 5_000_000), &mut host_ok)
+                    .expect("PRR-029 non-void aliasing must match across all 3 tiers");
+                assert_eq!(out_ok, ExecutionOutcome::Completed);
+                assert_eq!(
+                    host_ok.printed_i64,
+                    vec![
+                        0x5566_7788,
+                        0x0000_0000_8000_0042,
+                        0x3F80_0000,
+                        (-2.5f64).to_bits(),
+                    ]
+                );
+
+                let mut host_void = RecordingHost::default();
+                let out_void = lockstep
+                    .execute(&prep, &make_invocation(1, &cfg, 5_000_000), &mut host_void)
+                    .expect("PRR-029 void mismatch must trap identically across all 3 tiers");
+                assert_eq!(
+                    out_void,
+                    ExecutionOutcome::Trapped(TrapKind::IndirectCallTypeMismatch)
+                );
+            }
+
+            // --- PRR-033: `start` honors dynamic `max_call_depth` + >150k fuel across all 3 tiers ---
+            {
+                let mut m = Module::new();
+                let mut types = TypeSection::new();
+                types.ty().function([ValType::I64], []); // 0: printi
+                types.ty().function([], []); // 1: start
+                types.ty().function([ValType::I32], []); // 2: rec(n)
+                types
+                    .ty()
+                    .function([ValType::I64, ValType::I64, ValType::I64], []); // 3: apply
+                m.section(&types);
+
+                let mut imports = ImportSection::new();
+                imports.import("env", "printi", EntityType::Function(0));
+                m.section(&imports);
+
+                let mut funcs = FunctionSection::new();
+                funcs.function(1); // fn 1 = start
+                funcs.function(2); // fn 2 = rec
+                funcs.function(3); // fn 3 = apply
+                m.section(&funcs);
+
+                let mut globals = GlobalSection::new();
+                globals.global(
+                    GlobalType {
+                        val_type: ValType::I64,
+                        mutable: true,
+                        shared: false,
+                    },
+                    &ConstExpr::i64_const(0),
+                );
+                m.section(&globals);
+
+                let mut exports = ExportSection::new();
+                exports.export("apply", ExportKind::Func, 3);
+                m.section(&exports);
+                m.section(&wasm_encoder::StartSection { function_index: 1 });
+
+                let mut code = CodeSection::new();
+                // start: run 35,000-iter loop (> 150k fuel in wasmi!) AND recurse 300 deep (> 251!).
+                let mut start_fn = Function::new([(1, ValType::I32)]);
+                start_fn.instruction(&Instruction::I32Const(35_000));
+                start_fn.instruction(&Instruction::LocalSet(0));
+                start_fn.instruction(&Instruction::Loop(BlockType::Empty));
+                start_fn.instruction(&Instruction::GlobalGet(0));
+                start_fn.instruction(&Instruction::I64Const(1));
+                start_fn.instruction(&Instruction::I64Add);
+                start_fn.instruction(&Instruction::GlobalSet(0));
+                start_fn.instruction(&Instruction::LocalGet(0));
+                start_fn.instruction(&Instruction::I32Const(1));
+                start_fn.instruction(&Instruction::I32Sub);
+                start_fn.instruction(&Instruction::LocalTee(0));
+                start_fn.instruction(&Instruction::BrIf(0));
+                start_fn.instruction(&Instruction::End);
+                start_fn.instruction(&Instruction::I32Const(300));
+                start_fn.instruction(&Instruction::Call(2));
+                start_fn.instruction(&Instruction::End);
+                code.function(&start_fn);
+
+                let mut rec_fn = Function::new([]);
+                rec_fn.instruction(&Instruction::LocalGet(0));
+                rec_fn.instruction(&Instruction::I32Const(0));
+                rec_fn.instruction(&Instruction::I32GtS);
+                rec_fn.instruction(&Instruction::If(BlockType::Empty));
+                rec_fn.instruction(&Instruction::LocalGet(0));
+                rec_fn.instruction(&Instruction::I32Const(1));
+                rec_fn.instruction(&Instruction::I32Sub);
+                rec_fn.instruction(&Instruction::Call(2));
+                rec_fn.instruction(&Instruction::End);
+                rec_fn.instruction(&Instruction::End);
+                code.function(&rec_fn);
+
+                let mut apply_fn = Function::new([]);
+                apply_fn.instruction(&Instruction::GlobalGet(0));
+                apply_fn.instruction(&Instruction::Call(0));
+                apply_fn.instruction(&Instruction::End);
+                code.function(&apply_fn);
+                m.section(&code);
+
+                let rw = rewrite_approach_b(&m.finish(), &cfg);
+                let prep = lockstep.prepare(&rw).expect("prepare PRR-033");
+
+                // max_call_depth = 1024 -> PASSES across wasmi, Winch, and Cranelift!
+                let mut inv_high = make_invocation(0, &cfg, 5_000_000);
+                inv_high.max_call_depth = 1_024;
+                let mut host_high = RecordingHost::default();
+                let out_high = lockstep
+                    .execute(&prep, &inv_high, &mut host_high)
+                    .expect("PRR-033 start depth 300 with limit 1024 must succeed on all 3 tiers");
+                assert_eq!(out_high, ExecutionOutcome::Completed);
+                assert_eq!(host_high.printed_i64, vec![35_000]);
+
+                // max_call_depth = 100 -> TRAPS CallDepthExceeded { limit: 100 } on all 3 tiers!
+                let mut inv_low = make_invocation(0, &cfg, 5_000_000);
+                inv_low.max_call_depth = 100;
+                let mut host_low = RecordingHost::default();
+                let out_low = lockstep
+                    .execute(&prep, &inv_low, &mut host_low)
+                    .expect("PRR-033 start depth 300 with limit 100 must trap on all 3 tiers");
+                assert_eq!(
+                    out_low,
+                    ExecutionOutcome::Trapped(TrapKind::CallDepthExceeded { limit: 100 })
+                );
+            }
+
+            assert_eq!(lockstep.winch().stack_fallback_count(), 0);
+            assert_eq!(lockstep.cranelift().unwrap().stack_fallback_count(), 0);
+        })
+        .expect("spawn prr lockstep thread")
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
+// =============================================================================
+// 10. PRR-011 & PRR-075: Winch Parameter-Heavy Recursion & OS Stack Guard
+// =============================================================================
+
+/// Builds a recursive contract where `rec` accepts `param_count` parameters of type `val_ty`
+/// (with `param_0` acting as countdown depth and all remaining params passed straight through to
+/// the recursive call), forcing worst-case Winch outgoing `arg_stack_space` (`999 * 8 = 7,992 B`
+/// for `999 × i64`, or global spill for `2,048 × i32`).
+fn build_param_heavy_recursion_wasm(param_count: usize, val_ty: ValType) -> Vec<u8> {
+    let mut m = Module::new();
+    let mut types = TypeSection::new();
+    types.ty().function([ValType::I64], []); // 0: printi
+    types
+        .ty()
+        .function([ValType::I64, ValType::I64, ValType::I64], []); // 1: apply
+    types
+        .ty()
+        .function(vec![val_ty; param_count], [ValType::I64]); // 2: rec
+    m.section(&types);
+
+    let mut imports = ImportSection::new();
+    imports.import("env", "printi", EntityType::Function(0));
+    m.section(&imports);
+
+    let mut funcs = FunctionSection::new();
+    funcs.function(1); // fn 1 = apply
+    funcs.function(2); // fn 2 = rec
+    m.section(&funcs);
+
+    let mut exports = ExportSection::new();
+    exports.export("apply", ExportKind::Func, 1);
+    m.section(&exports);
+
+    let mut code = CodeSection::new();
+
+    // apply(r, c, action): call rec(action, 1, 2, ..., param_count-1) -> printi
+    let mut apply = Function::new([]);
+    match val_ty {
+        ValType::I64 => {
+            apply.instruction(&Instruction::LocalGet(2));
+            for i in 1..param_count {
+                apply.instruction(&Instruction::I64Const(i as i64));
+            }
+        }
+        ValType::I32 => {
+            apply.instruction(&Instruction::LocalGet(2));
+            apply.instruction(&Instruction::I32WrapI64);
+            for i in 1..param_count {
+                apply.instruction(&Instruction::I32Const(i as i32));
+            }
+        }
+        _ => unreachable!(),
+    }
+    apply.instruction(&Instruction::Call(2));
+    apply.instruction(&Instruction::Call(0));
+    apply.instruction(&Instruction::End);
+    code.function(&apply);
+
+    // rec(depth, p1, ..., p_{N-1}) -> i64
+    let mut rec = Function::new([]);
+    rec.instruction(&Instruction::LocalGet(0));
+    match val_ty {
+        ValType::I64 => {
+            rec.instruction(&Instruction::I64Eqz);
+            rec.instruction(&Instruction::If(BlockType::Result(ValType::I64)));
+            rec.instruction(&Instruction::LocalGet((param_count - 1) as u32));
+            rec.instruction(&Instruction::Else);
+            rec.instruction(&Instruction::LocalGet(0));
+            rec.instruction(&Instruction::I64Const(1));
+            rec.instruction(&Instruction::I64Sub);
+            for i in 1..param_count {
+                rec.instruction(&Instruction::LocalGet(i as u32));
+            }
+            rec.instruction(&Instruction::Call(2));
+            rec.instruction(&Instruction::End);
+        }
+        ValType::I32 => {
+            rec.instruction(&Instruction::I32Eqz);
+            rec.instruction(&Instruction::If(BlockType::Result(ValType::I64)));
+            rec.instruction(&Instruction::LocalGet((param_count - 1) as u32));
+            rec.instruction(&Instruction::I64ExtendI32U);
+            rec.instruction(&Instruction::Else);
+            rec.instruction(&Instruction::LocalGet(0));
+            rec.instruction(&Instruction::I32Const(1));
+            rec.instruction(&Instruction::I32Sub);
+            for i in 1..param_count {
+                rec.instruction(&Instruction::LocalGet(i as u32));
+            }
+            rec.instruction(&Instruction::Call(2));
+            rec.instruction(&Instruction::End);
+        }
+        _ => unreachable!(),
+    }
+    rec.instruction(&Instruction::End);
+    code.function(&rec);
+    m.section(&code);
+    m.finish()
+}
+
+#[test]
+fn prr011_winch_parameter_heavy_recursion_999_i64_at_depth_1024_all_three_tiers() {
+    let cfg = WasmConfig {
+        max_call_depth: 1_024,
+        ..WasmConfig::default()
+    };
+    let stack = WinchConfig::required_os_thread_stack_bytes(&cfg).max(32 * 1024 * 1024);
+    thread::Builder::new()
+        .name("prr011-999-i64-depth-1024".into())
+        .stack_size(stack)
+        .spawn(move || {
+            let lockstep = LockstepEngine::with_cranelift(
+                make_wasmi_engine(&cfg),
+                WasmtimeEngine::winch(&cfg).expect("winch"),
+                make_cranelift_engine(&cfg, 30_000),
+            );
+
+            for (label, param_count, val_ty) in [
+                ("999x_i64_direct", 999usize, ValType::I64),
+                ("2048x_i32_spilled", 2_048usize, ValType::I32),
+            ] {
+                let wasm = build_param_heavy_recursion_wasm(param_count, val_ty);
+                let rw = rewrite_approach_b(&wasm, &cfg);
+                let prep = lockstep
+                    .prepare(&rw)
+                    .expect("prepare param-heavy recursion");
+
+                // Note: apply (1) + rec(depth) called depth+1 times => total depth = depth + 2.
+                // At depth = 1022: max depth = 1024 == max_call_depth -> MUST SUCCEED on all 3 tiers!
+                let mut host_ok = RecordingHost::default();
+                let out_ok = lockstep
+                    .execute(
+                        &prep,
+                        &make_invocation(1_022, &cfg, 15_000_000),
+                        &mut host_ok,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "PRR-011 ({label}): legal depth 1024 MUST pass on all 3 tiers: {e:?}"
+                        )
+                    });
+                assert_eq!(out_ok, ExecutionOutcome::Completed, "PRR-011 ({label})");
+                assert_eq!(host_ok.printed_i64, vec![(param_count - 1) as u64]);
+
+                // At depth = 1023: max depth = 1025 > max_call_depth -> MUST TRAP CallDepthExceeded { limit: 1024 }!
+                let mut host_trap = RecordingHost::default();
+                let out_trap = lockstep
+                    .execute(
+                        &prep,
+                        &make_invocation(1_023, &cfg, 15_000_000),
+                        &mut host_trap,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "PRR-011 ({label}): depth 1025 MUST trap cleanly on all 3 tiers: {e:?}"
+                        )
+                    });
+                assert_eq!(
+                    out_trap,
+                    ExecutionOutcome::Trapped(TrapKind::CallDepthExceeded { limit: 1_024 }),
+                    "PRR-011 ({label})"
+                );
+            }
+
+            assert_eq!(
+                lockstep.winch().stack_fallback_count(),
+                0,
+                "32 MiB thread MUST execute Winch natively without fallback"
+            );
+            assert_eq!(
+                lockstep.cranelift().unwrap().stack_fallback_count(),
+                0,
+                "32 MiB thread MUST execute Cranelift natively without fallback"
+            );
+        })
+        .expect("spawn PRR-011 32 MiB thread")
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
+#[test]
+fn prr075_undersized_os_thread_stack_never_crashes_and_strict_mode_rejects() {
+    let cfg_1024 = WasmConfig {
+        max_call_depth: 1_024,
+        ..WasmConfig::default()
+    };
+
+    // 1. Validate MAX_NATIVE_WASM_STACK_BYTES hard cap (PRR-075).
+    let mut too_large = WinchConfig::for_wasm_config(&cfg_1024);
+    too_large.max_wasm_stack_bytes = WinchConfig::MAX_NATIVE_WASM_STACK_BYTES + 1024 * 1024;
+    too_large.async_stack_size_bytes = too_large.max_wasm_stack_bytes;
+    assert!(matches!(
+        too_large.validate(&cfg_1024),
+        Err(WasmtimeConfigError::StackTooLarge { .. })
+    ));
+
+    let wasm = build_param_heavy_recursion_wasm(999, ValType::I64);
+    let rw = rewrite_approach_b(&wasm, &cfg_1024);
+
+    // 2. Spawn an intentionally small 2 MiB OS thread while Wasmtime needs 22 MiB:
+    //    MUST NOT SIGSEGV! Default engine falls back transparently to heap-stacked `wasmi`,
+    //    while `with_strict_thread_stack_check(true)` returns a clean EngineError.
+    thread::Builder::new()
+        .name("prr075-small-2mib".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let winch = WasmtimeEngine::winch(&cfg_1024).expect("winch");
+            assert!(
+                winch.verify_current_thread_stack().is_err(),
+                "2 MiB OS thread must fail stack sufficiency check for 22 MiB Wasmtime config"
+            );
+            let prep = winch.prepare(&rw).expect("prepare");
+            let mut host = RecordingHost::default();
+            let out = winch
+                .execute(&prep, &make_invocation(1_022, &cfg_1024, 15_000_000), &mut host)
+                .expect("undersized thread must transparently execute via wasmi fallback without SIGSEGV");
+            assert_eq!(out, ExecutionOutcome::Completed);
+            assert_eq!(host.printed_i64, vec![998]);
+            assert_eq!(winch.stack_fallback_count(), 1);
+
+            let strict = WasmtimeEngine::winch(&cfg_1024)
+                .expect("strict winch")
+                .with_strict_thread_stack_check(true);
+            let strict_prep = strict.prepare(&rw).expect("prepare strict");
+            let mut strict_host = RecordingHost::default();
+            let err = strict
+                .execute(
+                    &strict_prep,
+                    &make_invocation(1_022, &cfg_1024, 15_000_000),
+                    &mut strict_host,
+                )
+                .expect_err("strict_thread_stack_check must reject undersized OS thread");
+            assert!(matches!(err, EngineError::InstantiationFailed { .. }));
+        })
+        .expect("spawn 2 MiB thread")
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e));
 }

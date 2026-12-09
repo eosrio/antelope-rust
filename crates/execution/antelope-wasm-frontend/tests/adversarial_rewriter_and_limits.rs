@@ -846,13 +846,15 @@ fn apply_vs_setcode_legacy_relaxations_and_trailing_code_rejection() {
         )
         .expect("Apply mode MUST allow legacy u32 limits flags");
 
-    // Relaxation 2: zero-count local entry -> rejected in Setcode, accepted in Apply.
-    let empty_local_set = build_minimal(0x00, &[(0, VAL_I32)], &[0x0B]);
+    // Relaxation 2: zero-count local entry with INVALID type byte (0x00) -> rejected in Setcode,
+    // accepted in Apply; zero-count local entry with VALID valtype (e.g. i32) -> accepted in BOTH
+    // Setcode and Apply per W3C MVP & eos-vm `parse_function_body` (PRR-007).
+    let invalid_empty_local_set = build_minimal(0x00, &[(0, 0x00)], &[0x0B]);
     assert!(
         frontend
             .validate(
-                sha256_hash(&empty_local_set),
-                &empty_local_set,
+                sha256_hash(&invalid_empty_local_set),
+                &invalid_empty_local_set,
                 ValidationMode::Setcode,
                 &config,
                 &whitelist
@@ -861,13 +863,30 @@ fn apply_vs_setcode_legacy_relaxations_and_trailing_code_rejection() {
     );
     frontend
         .validate_and_rewrite(
-            sha256_hash(&empty_local_set),
-            &empty_local_set,
+            sha256_hash(&invalid_empty_local_set),
+            &invalid_empty_local_set,
             ValidationMode::Apply,
             &config,
             &whitelist,
         )
-        .expect("Apply mode MUST allow legacy empty local set");
+        .expect("Apply mode MUST allow legacy invalid empty local set");
+
+    for valid_ty in [VAL_I32, VAL_I64, 0x7D, 0x7C] {
+        let valid_empty_local_set = build_minimal(0x00, &[(0, valid_ty)], &[0x0B]);
+        for mode in [ValidationMode::Setcode, ValidationMode::Apply] {
+            frontend
+                .validate_and_rewrite(
+                    sha256_hash(&valid_empty_local_set),
+                    &valid_empty_local_set,
+                    mode,
+                    &config,
+                    &whitelist,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("PRR-007: zero-count local entry (0, 0x{valid_ty:02x}) MUST be accepted in {mode:?}: {e}")
+                });
+        }
+    }
 
     // Relaxation 3: 0x00 empty blocktype -> rejected in Setcode, accepted in Apply.
     let zero_blocktype = build_minimal(0x00, &[], &[0x02, 0x00, 0x0B, 0x0B]);
@@ -907,5 +926,649 @@ fn apply_vs_setcode_legacy_relaxations_and_trailing_code_rejection() {
                 .is_err(),
             "trailing bytecode after function `end` MUST be rejected in {mode:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PRR-008: `data` & `elem` segment Setcode parity with `eos-vm`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prr008_data_and_elem_segment_setcode_matches_eos_vm() {
+    let config = WasmConfig::default();
+    let whitelist = whitelisted_intrinsics_for_mask(FEAT_ALL);
+    let frontend = WasmFrontend::new(SoftFloatPlacement::InModulePureWasm);
+
+    let build_with_data =
+        |include_mem: bool, mem_initial: u32, mem_idx: u32, offset: i32, bytes: &[u8]| {
+            let mut wasm = WASM_HEADER.to_vec();
+            let mut types = Vec::new();
+            push_leb_u32(&mut types, 1);
+            encode_func_type(&mut types, &[VAL_I64, VAL_I64, VAL_I64], &[]);
+            push_section(&mut wasm, SEC_TYPE, &types);
+
+            let mut funcs = Vec::new();
+            push_leb_u32(&mut funcs, 1);
+            push_leb_u32(&mut funcs, 0);
+            push_section(&mut wasm, SEC_FUNCTION, &funcs);
+
+            if include_mem {
+                let mut mems = Vec::new();
+                push_leb_u32(&mut mems, 1);
+                mems.push(0x00);
+                push_leb_u32(&mut mems, mem_initial);
+                push_section(&mut wasm, SEC_MEMORY, &mems);
+            }
+
+            let mut exports = Vec::new();
+            push_leb_u32(&mut exports, 1);
+            encode_export(&mut exports, "apply", KIND_FUNC, 0);
+            push_section(&mut wasm, SEC_EXPORT, &exports);
+
+            let mut code = Vec::new();
+            push_leb_u32(&mut code, 1);
+            encode_body(&mut code, &[], &[]);
+            push_section(&mut wasm, SEC_CODE, &code);
+
+            let mut data = Vec::new();
+            push_leb_u32(&mut data, 1);
+            push_leb_u32(&mut data, mem_idx);
+            data.push(0x41); // i32.const
+            push_leb_i64(&mut data, i64::from(offset));
+            data.push(0x0B); // end
+            push_leb_u32(&mut data, bytes.len() as u32);
+            data.extend_from_slice(bytes);
+            push_section(&mut wasm, SEC_DATA, &data);
+            wasm
+        };
+
+    // 1. Out-of-bounds active data segment (memory initial = 0, 4 bytes at offset 0) -> ACCEPTED
+    //    at Setcode (deferred to instantiation trap, matching eos-vm).
+    let oob_data_mem0 = build_with_data(true, 0, 0, 0, b"TEST");
+    let rw_oob = frontend
+        .validate_and_rewrite(
+            sha256_hash(&oob_data_mem0),
+            &oob_data_mem0,
+            ValidationMode::Setcode,
+            &config,
+            &whitelist,
+        )
+        .expect("PRR-008: OOB active data segment within max_linear_memory_init MUST pass Setcode");
+    assert_eq!(&rw_oob.wasm_bytes[..8], &WASM_HEADER);
+
+    // 2. Active data segment with non-zero `mem_idx` (both 1 and multi-byte LEB128 129) ->
+    //    ACCEPTED at Setcode and canonicalized to memory 0 in rewritten bytes.
+    for mem_idx in [1u32, 129u32] {
+        let nonzero_idx = build_with_data(true, 1, mem_idx, 16, b"HELLO");
+        let rw = frontend
+            .validate_and_rewrite(
+                sha256_hash(&nonzero_idx),
+                &nonzero_idx,
+                ValidationMode::Setcode,
+                &config,
+                &whitelist,
+            )
+            .unwrap_or_else(|e| {
+                panic!("PRR-008: data segment with mem_idx={mem_idx} MUST pass Setcode: {e}")
+            });
+        // Verify rewritten data section has canonical mem_idx == 0!
+        let mut pos = 8usize;
+        let mut checked_data = false;
+        while pos < rw.wasm_bytes.len() {
+            let sec_id = rw.wasm_bytes[pos];
+            pos += 1;
+            let sec_len = read_leb_u32(&rw.wasm_bytes, &mut pos).unwrap() as usize;
+            let end = pos + sec_len;
+            if sec_id == SEC_DATA {
+                let mut p = pos;
+                let count = read_leb_u32(&rw.wasm_bytes, &mut p).unwrap();
+                assert_eq!(count, 1);
+                let out_mem_idx = read_leb_u32(&rw.wasm_bytes, &mut p).unwrap();
+                assert_eq!(
+                    out_mem_idx, 0,
+                    "rewritten data segment with input mem_idx={mem_idx} must canonicalize to mem 0"
+                );
+                checked_data = true;
+            }
+            pos = end;
+        }
+        assert!(checked_data, "rewritten bytes must contain a data section");
+    }
+
+    // 3. Data segment exceeding `max_linear_memory_init` MUST STILL be rejected at Setcode.
+    let exceeds_init_cap = build_with_data(true, 2, 0, config.max_linear_memory_init as i32, b"X");
+    assert!(
+        frontend
+            .validate(
+                sha256_hash(&exceeds_init_cap),
+                &exceeds_init_cap,
+                ValidationMode::Setcode,
+                &config,
+                &whitelist,
+            )
+            .is_err(),
+        "data segment exceeding max_linear_memory_init must still be rejected"
+    );
+
+    // 4. Data segment with NO memory section MUST STILL be rejected at Setcode.
+    let no_memory = build_with_data(false, 0, 0, 0, b"X");
+    assert!(
+        frontend
+            .validate(
+                sha256_hash(&no_memory),
+                &no_memory,
+                ValidationMode::Setcode,
+                &config,
+                &whitelist,
+            )
+            .is_err(),
+        "data segment without a memory section must still be rejected"
+    );
+
+    // 5. Out-of-bounds active `elem` segment (table initial=1, offset=2, and elem_count >
+    //    max_table_elements) -> ACCEPTED at Setcode (deferred to instantiation, matching eos-vm).
+    let cfg_small_table = WasmConfig {
+        max_table_elements: 4,
+        ..WasmConfig::default()
+    };
+    let mut elem_wasm = WASM_HEADER.to_vec();
+    let mut types = Vec::new();
+    push_leb_u32(&mut types, 1);
+    encode_func_type(&mut types, &[VAL_I64, VAL_I64, VAL_I64], &[]);
+    push_section(&mut elem_wasm, SEC_TYPE, &types);
+
+    let mut funcs = Vec::new();
+    push_leb_u32(&mut funcs, 1);
+    push_leb_u32(&mut funcs, 0);
+    push_section(&mut elem_wasm, SEC_FUNCTION, &funcs);
+
+    let mut tables = Vec::new();
+    push_leb_u32(&mut tables, 1);
+    tables.push(0x70); // funcref
+    tables.push(0x00); // no max
+    push_leb_u32(&mut tables, 1); // initial = 1
+    push_section(&mut elem_wasm, SEC_TABLE, &tables);
+
+    let mut exports = Vec::new();
+    push_leb_u32(&mut exports, 1);
+    encode_export(&mut exports, "apply", KIND_FUNC, 0);
+    push_section(&mut elem_wasm, SEC_EXPORT, &exports);
+
+    let mut elems = Vec::new();
+    push_leb_u32(&mut elems, 1);
+    push_leb_u32(&mut elems, 0); // table 0
+    elems.push(0x41); // i32.const 2 (past table.initial=1!)
+    push_leb_i64(&mut elems, 2);
+    elems.push(0x0B);
+    push_leb_u32(&mut elems, 5); // 5 > max_table_elements(4)
+    for _ in 0..5 {
+        push_leb_u32(&mut elems, 0);
+    }
+    push_section(&mut elem_wasm, SEC_ELEMENT, &elems);
+
+    let mut code = Vec::new();
+    push_leb_u32(&mut code, 1);
+    encode_body(&mut code, &[], &[]);
+    push_section(&mut elem_wasm, SEC_CODE, &code);
+
+    let rw_elem = frontend
+        .validate_and_rewrite(
+            sha256_hash(&elem_wasm),
+            &elem_wasm,
+            ValidationMode::Setcode,
+            &cfg_small_table,
+            &whitelist,
+        )
+        .expect("PRR-008: OOB active elem segment MUST pass Setcode");
+    assert_eq!(&rw_elem.wasm_bytes[..8], &WASM_HEADER);
+}
+
+// ---------------------------------------------------------------------------
+// PRR-009 + PRR-030: `eos-vm` operand-stack byte accounting & unreachable_depth
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prr009_prr030_eos_vm_operand_stack_and_unreachable_depth_parity() {
+    let config = WasmConfig::default(); // max_func_local_bytes = 8_192
+    let whitelist = whitelisted_intrinsics_for_mask(FEAT_ALL);
+    let frontend = WasmFrontend::new(SoftFloatPlacement::InModulePureWasm);
+
+    let build_body_module = |helper_results: &[u8], locals: &[(u32, u8)], body_ops: &[u8]| {
+        let mut wasm = WASM_HEADER.to_vec();
+        let mut types = Vec::new();
+        push_leb_u32(&mut types, 2);
+        encode_func_type(&mut types, &[VAL_I64, VAL_I64, VAL_I64], &[]); // 0: apply
+        encode_func_type(&mut types, &[], helper_results); // 1: helper
+        push_section(&mut wasm, SEC_TYPE, &types);
+
+        let mut funcs = Vec::new();
+        push_leb_u32(&mut funcs, 2);
+        push_leb_u32(&mut funcs, 0);
+        push_leb_u32(&mut funcs, 1);
+        push_section(&mut wasm, SEC_FUNCTION, &funcs);
+
+        let mut exports = Vec::new();
+        push_leb_u32(&mut exports, 1);
+        encode_export(&mut exports, "apply", KIND_FUNC, 0);
+        push_section(&mut wasm, SEC_EXPORT, &exports);
+
+        let mut code = Vec::new();
+        push_leb_u32(&mut code, 2);
+        encode_body(&mut code, &[], &[]);
+        encode_body(&mut code, locals, body_ops);
+        push_section(&mut wasm, SEC_CODE, &code);
+        wasm
+    };
+
+    // PRR-009a: `unreachable; block; (i64.const 0) x 1025; (drop) x 1025; end`
+    // In eos-vm, unreachable_depth == 1 suppresses push_operand counting even inside nested block!
+    let mut ops_9a = vec![0x00, 0x02, 0x40]; // unreachable; block void
+    for _ in 0..1025 {
+        ops_9a.extend_from_slice(&[0x42, 0x00]); // i64.const 0
+    }
+    ops_9a.extend(std::iter::repeat_n(0x1A, 1025)); // drop
+    ops_9a.push(0x0B); // end block
+    let m9a = build_body_module(&[], &[], &ops_9a);
+    frontend
+        .validate(sha256_hash(&m9a), &m9a, ValidationMode::Setcode, &config, &whitelist)
+        .expect("PRR-009a: pushes inside block nested under unreachable must not charge max_func_local_bytes");
+
+    // PRR-009b: `block; unreachable; unreachable; end; (i64.const 0) x 1025; (drop) x 1025`
+    // Function-wide unreachable_depth goes 0 -> 1 -> 2 -> 1 at inner `end`, staying unreachable!
+    let mut ops_9b = vec![0x02, 0x40, 0x00, 0x00, 0x0B];
+    for _ in 0..1025 {
+        ops_9b.extend_from_slice(&[0x42, 0x00]);
+    }
+    ops_9b.extend(std::iter::repeat_n(0x1A, 1025));
+    let m9b = build_body_module(&[], &[], &ops_9b);
+    frontend
+        .validate(
+            sha256_hash(&m9b),
+            &m9b,
+            ValidationMode::Setcode,
+            &config,
+            &whitelist,
+        )
+        .expect("PRR-009b: function-wide unreachable_depth >= 1 must persist past inner block end");
+
+    // PRR-030a: `(block; i64.const 0; br 0; end) x N`
+    // Each `br 0` leaves 8 leaked bytes in `eos-vm` `max_func_local_bytes_stack_checker`:
+    // N = 1024 -> 8,192 B (PASS); N = 1025 -> 8,200 B (FAIL).
+    let make_br_void_leak = |n: usize| {
+        let mut ops = Vec::with_capacity(n * 6);
+        for _ in 0..n {
+            ops.extend_from_slice(&[0x02, 0x40, 0x42, 0x00, 0x0C, 0x00, 0x0B]);
+        }
+        build_body_module(&[], &[], &ops)
+    };
+    let m30a_ok = make_br_void_leak(1024);
+    frontend
+        .validate(
+            sha256_hash(&m30a_ok),
+            &m30a_ok,
+            ValidationMode::Setcode,
+            &config,
+            &whitelist,
+        )
+        .expect("PRR-030a: 1024 x 8B = 8192B br-discarded bytes must pass");
+    let m30a_fail = make_br_void_leak(1025);
+    assert!(
+        frontend
+            .validate(
+                sha256_hash(&m30a_fail),
+                &m30a_fail,
+                ValidationMode::Setcode,
+                &config,
+                &whitelist
+            )
+            .is_err(),
+        "PRR-030a: 1025 x 8B = 8200B br-discarded bytes must fail matching eos-vm"
+    );
+
+    // PRR-030b: `(block (result i64); i64.const 0; br 0; end; drop) x N`
+    // In eos-vm, `br 0` calls `top(i64)` (pop+push) BEFORE `start_unreachable()`, so the branch
+    // value's 8 bytes remain leaked even though `end` pushes an i64 and `drop` pops it!
+    // At block 1024: leaked=1023*8=8184, push i64 => 8192, end pushes i64 => 8200 (> 8192)!
+    // At block 1023: max is 1022*8 + 8 + 8 = 8192 (PASS); at 1024: 8200 (FAIL).
+    let make_br_result_leak = |n: usize| {
+        let mut ops = Vec::with_capacity(n * 8);
+        for _ in 0..n {
+            ops.extend_from_slice(&[0x02, VAL_I64, 0x42, 0x00, 0x0C, 0x00, 0x0B, 0x1A]);
+        }
+        build_body_module(&[], &[], &ops)
+    };
+    let m30b_ok = make_br_result_leak(1023);
+    frontend
+        .validate(
+            sha256_hash(&m30b_ok),
+            &m30b_ok,
+            ValidationMode::Setcode,
+            &config,
+            &whitelist,
+        )
+        .expect("PRR-030b: 1023 typed-block br iterations peak at 8192B and must pass");
+    let m30b_fail = make_br_result_leak(1024);
+    assert!(
+        frontend
+            .validate(
+                sha256_hash(&m30b_fail),
+                &m30b_fail,
+                ValidationMode::Setcode,
+                &config,
+                &whitelist
+            )
+            .is_err(),
+        "PRR-030b: 1024 typed-block br iterations peak at 8200B and must fail"
+    );
+
+    // PRR-030c: Function exit `pop_scope` charges the function's return value width when
+    // `unreachable_depth` drops to 0.
+    // `(func (result i32) (local i32 x 2048) unreachable)` -> 8192 + 4 = 8196 > 8192 -> FAIL.
+    let m30c_fail = build_body_module(&[VAL_I32], &[(2048, VAL_I32)], &[0x00]);
+    assert!(
+        frontend
+            .validate(
+                sha256_hash(&m30c_fail),
+                &m30c_fail,
+                ValidationMode::Setcode,
+                &config,
+                &whitelist
+            )
+            .is_err(),
+        "PRR-030c: 8192B locals + i32 function return at final end (8196B > 8192B) must fail"
+    );
+    // `(func (result i32) (local i32 x 2047) unreachable)` -> 8188 + 4 = 8192 -> PASS.
+    let m30c_ok = build_body_module(&[VAL_I32], &[(2047, VAL_I32)], &[0x00]);
+    frontend
+        .validate(
+            sha256_hash(&m30c_ok),
+            &m30c_ok,
+            ValidationMode::Setcode,
+            &config,
+            &whitelist,
+        )
+        .expect("PRR-030c: 8188B locals + i32 function return (8192B) must pass");
+    // `(func (result i32) (local i32 x 2048) unreachable unreachable)` -> depth 2->1 at final end,
+    // so `pop_scope` does NOT charge the return value -> PASS!
+    let m30c_double_unreach = build_body_module(&[VAL_I32], &[(2048, VAL_I32)], &[0x00, 0x00]);
+    frontend
+        .validate(
+            sha256_hash(&m30c_double_unreach),
+            &m30c_double_unreach,
+            ValidationMode::Setcode,
+            &config,
+            &whitelist,
+        )
+        .expect(
+            "PRR-030c: double unreachable leaves unreachable_depth=1 at final end and must pass",
+        );
+}
+
+// ---------------------------------------------------------------------------
+// PRR-010: Uncapped function type `param_count`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prr010_type_param_count_not_capped_by_max_section_elements() {
+    let config = WasmConfig::default(); // max_section_elements = 8_192
+    let whitelist = whitelisted_intrinsics_for_mask(FEAT_ALL);
+    let frontend = WasmFrontend::new(SoftFloatPlacement::InModulePureWasm);
+
+    let param_count = (config.max_section_elements as usize) + 1; // 8_193 > 8_192!
+    let mut wasm = WASM_HEADER.to_vec();
+    let mut types = Vec::new();
+    push_leb_u32(&mut types, 2);
+    encode_func_type(&mut types, &[VAL_I64, VAL_I64, VAL_I64], &[]); // 0: apply
+    encode_func_type(&mut types, &vec![VAL_I32; param_count], &[]); // 1: unused 8193-param type
+    push_section(&mut wasm, SEC_TYPE, &types);
+
+    let mut funcs = Vec::new();
+    push_leb_u32(&mut funcs, 1);
+    push_leb_u32(&mut funcs, 0);
+    push_section(&mut wasm, SEC_FUNCTION, &funcs);
+
+    let mut exports = Vec::new();
+    push_leb_u32(&mut exports, 1);
+    encode_export(&mut exports, "apply", KIND_FUNC, 0);
+    push_section(&mut wasm, SEC_EXPORT, &exports);
+
+    let mut code = Vec::new();
+    push_leb_u32(&mut code, 1);
+    encode_body(&mut code, &[], &[]);
+    push_section(&mut wasm, SEC_CODE, &code);
+
+    let rewritten = frontend
+        .validate_and_rewrite(
+            sha256_hash(&wasm),
+            &wasm,
+            ValidationMode::Setcode,
+            &config,
+            &whitelist,
+        )
+        .expect("PRR-010: function type with > max_section_elements params MUST pass Setcode");
+    assert_eq!(&rewritten.wasm_bytes[..8], &WASM_HEADER);
+    assert!(
+        rewritten.wasm_bytes.len() < 16_384,
+        "unused 8193-param type must NOT allocate 7,194 spill globals (got {} bytes)",
+        rewritten.wasm_bytes.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PRR-031: Exact `eos-vm` off-by-one `max_nested_structures`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prr031_max_nested_structures_exact_eos_vm_off_by_one() {
+    let whitelist = whitelisted_intrinsics_for_mask(FEAT_ALL);
+    let frontend = WasmFrontend::new(SoftFloatPlacement::InModulePureWasm);
+
+    let build_nested = |depth: usize| {
+        let mut wasm = WASM_HEADER.to_vec();
+        let mut types = Vec::new();
+        push_leb_u32(&mut types, 1);
+        encode_func_type(&mut types, &[VAL_I64, VAL_I64, VAL_I64], &[]);
+        push_section(&mut wasm, SEC_TYPE, &types);
+        let mut funcs = Vec::new();
+        push_leb_u32(&mut funcs, 1);
+        push_leb_u32(&mut funcs, 0);
+        push_section(&mut wasm, SEC_FUNCTION, &funcs);
+        let mut exports = Vec::new();
+        push_leb_u32(&mut exports, 1);
+        encode_export(&mut exports, "apply", KIND_FUNC, 0);
+        push_section(&mut wasm, SEC_EXPORT, &exports);
+        let mut ops = Vec::with_capacity(depth * 3);
+        for _ in 0..depth {
+            ops.extend_from_slice(&[0x02, 0x40]); // block void
+        }
+        ops.extend(std::iter::repeat_n(0x0B, depth)); // end
+        let mut code = Vec::new();
+        push_leb_u32(&mut code, 1);
+        encode_body(&mut code, &[], &ops);
+        push_section(&mut wasm, SEC_CODE, &code);
+        wasm
+    };
+
+    for limit in [1u32, 2u32, 1024u32] {
+        let cfg = WasmConfig {
+            max_nested_structures: limit,
+            ..WasmConfig::default()
+        };
+        let ok_wasm = build_nested((limit - 1) as usize);
+        frontend
+            .validate(
+                sha256_hash(&ok_wasm),
+                &ok_wasm,
+                ValidationMode::Setcode,
+                &cfg,
+                &whitelist,
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "PRR-031: limit={limit} MUST accept {} nested blocks: {e}",
+                    limit - 1
+                )
+            });
+
+        let fail_wasm = build_nested(limit as usize);
+        assert!(
+            frontend
+                .validate(
+                    sha256_hash(&fail_wasm),
+                    &fail_wasm,
+                    ValidationMode::Setcode,
+                    &cfg,
+                    &whitelist
+                )
+                .is_err(),
+            "PRR-031: limit={limit} MUST reject {limit} nested blocks matching eos-vm"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PRR-032: Single raw byte function `result_count` (reject overlong LEB128)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prr032_overlong_leb128_function_result_count_rejected_in_both_modes() {
+    let config = WasmConfig::default();
+    let whitelist = whitelisted_intrinsics_for_mask(FEAT_ALL);
+    let frontend = WasmFrontend::new(SoftFloatPlacement::InModulePureWasm);
+
+    let build_with_raw_type_payload = |type_entry: &[u8]| {
+        let mut wasm = WASM_HEADER.to_vec();
+        let mut types = Vec::new();
+        push_leb_u32(&mut types, 2);
+        encode_func_type(&mut types, &[VAL_I64, VAL_I64, VAL_I64], &[]);
+        types.extend_from_slice(type_entry);
+        push_section(&mut wasm, SEC_TYPE, &types);
+
+        let mut funcs = Vec::new();
+        push_leb_u32(&mut funcs, 1);
+        push_leb_u32(&mut funcs, 0);
+        push_section(&mut wasm, SEC_FUNCTION, &funcs);
+
+        let mut exports = Vec::new();
+        push_leb_u32(&mut exports, 1);
+        encode_export(&mut exports, "apply", KIND_FUNC, 0);
+        push_section(&mut wasm, SEC_EXPORT, &exports);
+
+        let mut code = Vec::new();
+        push_leb_u32(&mut code, 1);
+        encode_body(&mut code, &[], &[]);
+        push_section(&mut wasm, SEC_CODE, &code);
+        wasm
+    };
+
+    // Overlong LEB128 `0` (0x80, 0x00) and overlong LEB128 `1` (0x81, 0x00) as result_count.
+    let overlong_zero = build_with_raw_type_payload(&[0x60, 0x00, 0x80, 0x00]);
+    let overlong_one = build_with_raw_type_payload(&[0x60, 0x00, 0x81, 0x00, VAL_I32]);
+
+    for (label, wasm) in [("overlong_0", overlong_zero), ("overlong_1", overlong_one)] {
+        for mode in [ValidationMode::Setcode, ValidationMode::Apply] {
+            assert!(
+                frontend
+                    .validate(sha256_hash(&wasm), &wasm, mode, &config, &whitelist)
+                    .is_err(),
+                "PRR-032: {label} result_count MUST be rejected in {mode:?} matching eos-vm raw byte read"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PRR-033: `start` section rewritten into collision-free internal export
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prr033_start_section_rewritten_to_collision_free_internal_export() {
+    const SEC_START: u8 = 8;
+    let config = WasmConfig::default();
+    let whitelist = whitelisted_intrinsics_for_mask(FEAT_ALL);
+    let frontend = WasmFrontend::new(SoftFloatPlacement::InModulePureWasm);
+
+    for collide in [false, true] {
+        let mut wasm = WASM_HEADER.to_vec();
+        let mut types = Vec::new();
+        push_leb_u32(&mut types, 2);
+        encode_func_type(&mut types, &[VAL_I64, VAL_I64, VAL_I64], &[]); // 0: apply
+        encode_func_type(&mut types, &[], &[]); // 1: start
+        push_section(&mut wasm, SEC_TYPE, &types);
+
+        let mut funcs = Vec::new();
+        push_leb_u32(&mut funcs, 2);
+        push_leb_u32(&mut funcs, 0);
+        push_leb_u32(&mut funcs, 1);
+        push_section(&mut wasm, SEC_FUNCTION, &funcs);
+
+        let mut exports = Vec::new();
+        push_leb_u32(&mut exports, if collide { 2 } else { 1 });
+        encode_export(&mut exports, "apply", KIND_FUNC, 0);
+        if collide {
+            encode_export(&mut exports, "__antelope_internal_start", KIND_FUNC, 1);
+        }
+        push_section(&mut wasm, SEC_EXPORT, &exports);
+
+        let mut start = Vec::new();
+        push_leb_u32(&mut start, 1);
+        push_section(&mut wasm, SEC_START, &start);
+
+        let mut code = Vec::new();
+        push_leb_u32(&mut code, 2);
+        encode_body(&mut code, &[], &[]);
+        encode_body(&mut code, &[], &[]);
+        push_section(&mut wasm, SEC_CODE, &code);
+
+        let rewritten = frontend
+            .validate_and_rewrite(
+                sha256_hash(&wasm),
+                &wasm,
+                ValidationMode::Setcode,
+                &config,
+                &whitelist,
+            )
+            .expect("start module must validate and rewrite");
+        assert!(rewritten.has_start);
+        let start_export = rewritten
+            .internal_exports
+            .start
+            .as_deref()
+            .expect("PRR-033: rewritten start module must expose internal start export");
+        if collide {
+            assert_ne!(start_export, "__antelope_internal_start");
+        } else {
+            assert_eq!(start_export, "__antelope_internal_start");
+        }
+
+        // Verify emitted WASM has NO StartSection and exports `start_export` cleanly with zero duplicates!
+        let mut saw_start_section = false;
+        let mut pos = 8usize;
+        while pos < rewritten.wasm_bytes.len() {
+            let sec_id = rewritten.wasm_bytes[pos];
+            pos += 1;
+            let sec_len = read_leb_u32(&rewritten.wasm_bytes, &mut pos).unwrap() as usize;
+            if sec_id == SEC_START {
+                saw_start_section = true;
+            }
+            pos += sec_len;
+        }
+        assert!(
+            !saw_start_section,
+            "PRR-033: rewritten WASM must strip section 8 so engines configure $depth_max before start"
+        );
+        let parsed_exports = parse_wasm_exports(&rewritten.wasm_bytes).expect("parse exports");
+        let mut exported_names = BTreeSet::new();
+        for exp in parsed_exports {
+            assert!(
+                exported_names.insert(exp.name.clone()),
+                "duplicate export `{}`",
+                exp.name
+            );
+        }
+        assert!(exported_names.contains(start_export));
+        if collide {
+            assert!(exported_names.contains("__antelope_internal_start"));
+        }
     }
 }

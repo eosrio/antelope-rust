@@ -158,6 +158,7 @@ impl InjectedWasmtimeState for CachedStoreState {
 #[derive(Clone)]
 pub(crate) struct PreResolvedExports {
     pub apply: Option<ModuleExport>,
+    pub start: Option<ModuleExport>,
     pub memory: Option<ModuleExport>,
     pub depth_cur_global: Option<ModuleExport>,
     pub depth_max_global: Option<ModuleExport>,
@@ -173,6 +174,10 @@ impl PreResolvedExports {
     pub(crate) fn from_module(module: &Module, internal_exports: &InternalExportNames) -> Self {
         Self {
             apply: module.get_export_index("apply"),
+            start: internal_exports
+                .start
+                .as_deref()
+                .and_then(|n| module.get_export_index(n)),
             memory: internal_exports
                 .memory
                 .as_deref()
@@ -219,6 +224,7 @@ pub(crate) struct CachedInstance {
     pub exports: PreResolvedExports,
     pub memory: Option<Memory>,
     pub apply_fn: TypedFunc<(i64, i64, i64), ()>,
+    pub start_fn: Option<TypedFunc<(), ()>>,
     pub set_max_depth_fn: Option<TypedFunc<i32, ()>>,
     pub reset_globals_fn: Option<TypedFunc<(), ()>>,
     pub reset_globals_resolved: bool,
@@ -1739,7 +1745,11 @@ pub(crate) fn instantiate_fresh(
     store.limiter(|s| &mut s.limiter);
     store.epoch_deadline_trap();
 
-    let instance_res = if has_start {
+    // Rewritten modules expose their start function as `exports.start` (PRR-033) and strip
+    // `section 8` so instantiation only initializes memory/tables/elems/data, while `start`
+    // runs inside `execute_on_instance` AFTER dynamic `max_call_depth` is configured. Keep the
+    // legacy scoped-host instantiation path only for unrewritten modules with raw `section 8`.
+    let instance_res = if has_start && exports.start.is_none() {
         let (_epoch_guard, ticks) = epoch_driver.arm(invocation.deadline_us);
         store.set_epoch_deadline(ticks);
         with_scoped_host(&mut store, host, |s| instance_pre.instantiate(s))
@@ -1759,7 +1769,10 @@ pub(crate) fn instantiate_fresh(
             if let Some(trap) = store.data_mut().recorded_trap.take() {
                 return Ok(InstantiateOutcome::Trapped(ExecutionOutcome::Trapped(trap)));
             }
-            if let Some(trap) = err.downcast_ref::<Trap>() {
+            if let Some(trap) = err
+                .downcast_ref::<Trap>()
+                .or_else(|| err.chain().find_map(|cause| cause.downcast_ref::<Trap>()))
+            {
                 return Ok(InstantiateOutcome::Trapped(ExecutionOutcome::Trapped(
                     map_wasmtime_trap(*trap, invocation.max_call_depth),
                 )));
@@ -1771,6 +1784,22 @@ pub(crate) fn instantiate_fresh(
             {
                 return Ok(InstantiateOutcome::PoolExhausted(format!(
                     "wasmtime pooling allocator concurrency limit reached: {err}"
+                )));
+            }
+            // PRR-008: Deferred out-of-bounds active data/element segments may fail instantiation
+            // with a descriptive error rather than a raw `Trap`; normalize them to deterministic
+            // consensus traps matching `WasmiEngine` and `eos-vm::execution_context::reset`.
+            let err_msg = err.to_string();
+            if err_msg.contains("data segment does not fit") {
+                return Ok(InstantiateOutcome::Trapped(ExecutionOutcome::Trapped(
+                    TrapKind::MemoryOutOfBounds { offset: 0, len: 0 },
+                )));
+            }
+            if err_msg.contains("element segment does not fit")
+                || err_msg.contains("elements segment does not fit")
+            {
+                return Ok(InstantiateOutcome::Trapped(ExecutionOutcome::Trapped(
+                    TrapKind::UndefinedTableElement,
                 )));
             }
             return Err(EngineError::InstantiationFailed {
@@ -1825,12 +1854,29 @@ pub(crate) fn instantiate_fresh(
             reason: format!("ill-typed `apply(i64, i64, i64) -> ()`: {err}"),
         })?;
 
+    let start_fn = match exports.start.as_ref() {
+        Some(idx) => Some(
+            instance
+                .get_module_export(&mut store, idx)
+                .and_then(Extern::into_func)
+                .ok_or_else(|| EngineError::InstantiationFailed {
+                    reason: "missing internal `start() -> ()` export".to_owned(),
+                })?
+                .typed::<(), ()>(&store)
+                .map_err(|err| EngineError::InstantiationFailed {
+                    reason: format!("ill-typed internal `start() -> ()`: {err}"),
+                })?,
+        ),
+        None => None,
+    };
+
     Ok(InstantiateOutcome::Ready(Box::new(CachedInstance {
         store,
         instance,
         exports: exports.clone(),
         memory,
         apply_fn,
+        start_fn,
         set_max_depth_fn: None,
         reset_globals_fn: None,
         reset_globals_resolved: false,
@@ -1976,17 +2022,20 @@ pub(crate) fn execute_on_instance(
     let (_epoch_guard, ticks) = epoch_driver.arm(invocation.deadline_us);
     inst.store.set_epoch_deadline(ticks);
 
-    let call_res = with_scoped_host(&mut inst.store, host, |s| inst.apply_fn.call(s, params));
+    // PRR-033: Run rewritten `start` export (if any) AFTER dynamic `max_call_depth` has been
+    // installed above and under the SAME armed epoch deadline as `apply`.
+    let start_fn = &inst.start_fn;
+    let apply_fn = &inst.apply_fn;
+    let call_res = with_scoped_host(&mut inst.store, host, |s| {
+        if let Some(start) = start_fn {
+            start.call(&mut *s, ())?;
+        }
+        apply_fn.call(s, params)
+    });
 
     match call_res {
         Ok(()) => Ok(ExecutionOutcome::Completed),
-        Err(err) => Ok(classify_execution_trap(
-            inst,
-            &err,
-            invocation,
-            may_shrink_memory,
-            host,
-        )),
+        Err(err) => classify_execution_trap(inst, &err, invocation, may_shrink_memory, host),
     }
 }
 
@@ -1996,20 +2045,20 @@ fn classify_execution_trap(
     invocation: &ApplyInvocation,
     may_shrink_memory: bool,
     host: &dyn HostContext,
-) -> ExecutionOutcome {
+) -> Result<ExecutionOutcome, EngineError> {
     // 1. Clean early exit via `env.eosio_exit(code)` takes highest precedence.
     if let Some(code) = inst.store.data().exited_code.or_else(|| host.exit_code()) {
-        return ExecutionOutcome::Exited { code };
+        return Ok(ExecutionOutcome::Exited { code });
     }
 
     // 2. Structured trap captured by a host callback, Q7 env depth guard, or SoftFloat trunc.
     if let Some(trap) = inst.store.data_mut().recorded_trap.take() {
-        return ExecutionOutcome::Trapped(trap);
+        return Ok(ExecutionOutcome::Trapped(trap));
     }
 
     // 3. Asynchronous epoch interruption deadline timeout.
     if err.downcast_ref::<Trap>() == Some(&Trap::Interrupt) {
-        return ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded);
+        return Ok(ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded));
     }
 
     // 4. Q7 instrumented call-depth overflow (`$depth_cur > max_call_depth`).
@@ -2024,9 +2073,9 @@ fn classify_execution_trap(
         if let Ok(depth) = get_depth.call(&mut inst.store, ())
             && (depth as u32) > invocation.max_call_depth
         {
-            return ExecutionOutcome::Trapped(TrapKind::CallDepthExceeded {
+            return Ok(ExecutionOutcome::Trapped(TrapKind::CallDepthExceeded {
                 limit: invocation.max_call_depth,
-            });
+            }));
         }
     }
 
@@ -2049,12 +2098,14 @@ fn classify_execution_trap(
                 .memory
                 .map_or(logical_pages, |m| m.size(&inst.store) as u32);
             if page >= logical_pages && page < backing_pages {
-                return ExecutionOutcome::Trapped(TrapKind::ShrunkPageAccess { page });
+                return Ok(ExecutionOutcome::Trapped(TrapKind::ShrunkPageAccess {
+                    page,
+                }));
             }
-            return ExecutionOutcome::Trapped(TrapKind::MemoryOutOfBounds {
+            return Ok(ExecutionOutcome::Trapped(TrapKind::MemoryOutOfBounds {
                 offset: u64::from(page) * (WASM_PAGE_BYTES as u64),
                 len: 1,
-            });
+            }));
         }
     }
 
@@ -2070,18 +2121,35 @@ fn classify_execution_trap(
         if let Ok(flag) = get_bad_sig.call(&mut inst.store, ())
             && flag != 0
         {
-            return ExecutionOutcome::Trapped(TrapKind::IndirectCallTypeMismatch);
+            return Ok(ExecutionOutcome::Trapped(
+                TrapKind::IndirectCallTypeMismatch,
+            ));
         }
     }
 
     // 7. Standard WebAssembly trap code mapping.
+    // PRR-011 defense-in-depth: if Q7 depth instrumentation is active (`exports.get_depth` is
+    // present) and step 4 confirmed `$depth_cur <= invocation.max_call_depth`, a native
+    // `Trap::StackOverflow` indicates an undersized native stack rather than a legal consensus
+    // call-depth violation; surface it as an engine fault instead of silently diverging!
     if let Some(trap) = err.downcast_ref::<Trap>() {
-        return ExecutionOutcome::Trapped(map_wasmtime_trap(*trap, invocation.max_call_depth));
+        if *trap == Trap::StackOverflow && inst.exports.get_depth.is_some() {
+            return Err(EngineError::InstantiationFailed {
+                reason: format!(
+                    "native WASM stack exhausted before Q7 max_call_depth ({}) was reached; ensure max_wasm_stack_bytes and host thread stack are sized via WinchConfig::for_wasm_config / required_os_thread_stack_bytes",
+                    invocation.max_call_depth
+                ),
+            });
+        }
+        return Ok(ExecutionOutcome::Trapped(map_wasmtime_trap(
+            *trap,
+            invocation.max_call_depth,
+        )));
     }
 
-    ExecutionOutcome::Trapped(TrapKind::Other {
+    Ok(ExecutionOutcome::Trapped(TrapKind::Other {
         detail: err.to_string(),
-    })
+    }))
 }
 
 fn map_wasmtime_trap(trap: Trap, max_call_depth: u32) -> TrapKind {

@@ -22,7 +22,6 @@ use crate::signatures::{WasmValType, lookup_host_signature};
 const WASM_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6D];
 const WASM_VERSION_1: [u8; 4] = [0x01, 0x00, 0x00, 0x00];
 const WASM_MAX_LINEAR_PAGES: u32 = 65_536;
-const WASM_PAGE_BYTES: u64 = 65_536;
 const MAX_INITIAL_PREALLOC: usize = 4_096;
 
 /// Output of validating a raw Antelope `(0, 0)` WebAssembly module.
@@ -648,17 +647,18 @@ fn decode_and_validate_mvp(
                         return Err(val_err(format!("invalid function type form 0x{form:02x}")));
                     }
                     let param_count = sc.read_varu32()?;
-                    check_section_elements(
-                        param_count,
-                        enforce_deploy_caps,
-                        config,
-                        "type params",
-                    )?;
+                    if param_count as usize > sc.remaining() {
+                        return Err(val_err(
+                            "function type parameter count exceeds remaining section bytes",
+                        ));
+                    }
                     let mut params = Vec::with_capacity(capped_prealloc(param_count as usize));
                     for _ in 0..param_count {
                         params.push(sc.read_val_type()?);
                     }
-                    let result_count = sc.read_varu32()?;
+                    // Match `eos-vm` `parse_func_type`: `return_count` is decoded as a single
+                    // raw byte (`< 2`), NOT a multi-byte LEB128 varuint32 (PRR-032).
+                    let result_count = sc.read_u8()?;
                     if result_count > 1 {
                         return Err(val_err(
                             "WebAssembly 1.0 MVP allows at most one function result",
@@ -932,11 +932,10 @@ fn decode_and_validate_mvp(
                         _ => return Err(val_err("element segment offset must be i32")),
                     };
                     let elem_count = sc.read_varu32()?;
-                    if enforce_deploy_caps && elem_count > config.max_table_elements {
-                        return Err(val_err(format!(
-                            "element segment count {elem_count} exceeds max_table_elements ({})",
-                            config.max_table_elements
-                        )));
+                    if elem_count as usize > sc.remaining() {
+                        return Err(val_err(
+                            "element segment count exceeds remaining section bytes",
+                        ));
                     }
                     let mut func_indices = Vec::with_capacity(capped_prealloc(elem_count as usize));
                     for _ in 0..elem_count {
@@ -948,16 +947,9 @@ fn decode_and_validate_mvp(
                         }
                         func_indices.push(fidx);
                     }
-                    let end_slot = u64::from(offset as u32).saturating_add(u64::from(elem_count));
-                    if enforce_deploy_caps && end_slot > u64::from(config.max_table_elements) {
-                        return Err(val_err(format!(
-                            "element segment end {end_slot} exceeds max_table_elements ({})",
-                            config.max_table_elements
-                        )));
-                    }
-                    if end_slot > u64::from(module.tables[0].initial) {
-                        return Err(val_err("element segment exceeds table initial length"));
-                    }
+                    // Match `eos-vm` `parse_elem_segment` (PRR-008): out-of-range element
+                    // segments against `table.initial` (and `max_table_elements`) are deferred
+                    // from Setcode validation to instantiation (`execution_context::reset`).
                     module.elements.push(MvpElemSegment {
                         table_idx,
                         offset,
@@ -1006,9 +998,16 @@ fn decode_and_validate_mvp(
                 check_section_elements(count, enforce_deploy_caps, config, "data")?;
                 module.data.reserve(capped_prealloc(count as usize));
                 for _ in 0..count {
-                    let mem_idx = sc.read_varu32()?;
-                    if mem_idx != 0 || module.memories.is_empty() {
+                    // Match `eos-vm` `parse_data_segment` (PRR-008): require a declared memory,
+                    // parse and ignore `mem_idx` (always targeting memory 0 at instantiation),
+                    // enforce only `max_linear_memory_init` at Setcode, and defer bounds checks
+                    // against `memories[0].initial` to instantiation.
+                    if module.memories.is_empty() {
                         return Err(val_err("data segment references non-existent memory"));
+                    }
+                    let mem_idx = sc.read_varu32()?;
+                    if mem_idx != 0 {
+                        needs_canonical_reencode = true;
                     }
                     let offset = match sc.read_const_init_expr()? {
                         MvpConstExpr::I32(v) => v,
@@ -1022,13 +1021,9 @@ fn decode_and_validate_mvp(
                             config.max_linear_memory_init
                         )));
                     }
-                    let mem_bytes = u64::from(module.memories[0].initial) * WASM_PAGE_BYTES;
-                    if end_byte > mem_bytes {
-                        return Err(val_err("data segment exceeds initial linear memory size"));
-                    }
                     let bytes = sc.read_exact(seg_len as usize)?.to_vec();
                     module.data.push(MvpDataSegment {
-                        memory_idx: mem_idx,
+                        memory_idx: 0,
                         offset,
                         bytes,
                     });
@@ -1133,6 +1128,14 @@ enum StackVal {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum StackEntry {
+    Val(WasmValType),
+    Any,
+    UnreachableTag,
+    ScopeTag,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum FrameKind {
     Function,
     Block,
@@ -1144,9 +1147,7 @@ enum FrameKind {
 #[derive(Copy, Clone, Debug)]
 struct ControlFrame {
     kind: FrameKind,
-    start_height: usize,
     result: Option<WasmValType>,
-    unreachable: bool,
 }
 
 impl ControlFrame {
@@ -1158,12 +1159,25 @@ impl ControlFrame {
     }
 }
 
+/// Exact clean-room port of `eos-vm`'s `operand_stack_type_tracker` paired with
+/// `detail::max_func_local_bytes_stack_checker` (PRR-009, PRR-030, PRR-031).
+///
+/// Key `eos-vm` invariants reproduced verbatim:
+/// - A single function-wide `unreachable_depth` counter incremented on every
+///   `start_unreachable()` (`unreachable`/`br`/`br_table`/`return`) and decremented once
+///   when `pop_scope()` removes a scope's `UnreachableTag`.
+/// - `push_stack` / `pop_stack` are no-ops whenever `unreachable_depth != 0`.
+/// - Values discarded by `start_unreachable()` (including branch arguments after `top()`)
+///   are NOT subtracted from `cur_bytes`.
+/// - `pop_scope(expected_result)` pushes `expected_result` as a counted `push_stack`
+///   (including on the function's own terminating `end`).
+/// - `frames` starts with the implicit `Function` frame (`len == 1`) and the instruction
+///   loop asserts `frames.len() <= max_nested_structures` before every opcode.
 struct TypeChecker {
-    operands: Vec<StackVal>,
+    state: Vec<StackEntry>,
     frames: Vec<ControlFrame>,
-    non_param_local_bytes: u64,
-    peak_operand_bytes: u64,
-    cur_operand_bytes: u64,
+    cur_bytes: u64,
+    unreachable_depth: u32,
     max_func_local_bytes: Option<u64>,
     max_nested_structures: Option<usize>,
 }
@@ -1183,25 +1197,16 @@ impl TypeChecker {
             )));
         }
         Ok(Self {
-            operands: Vec::new(),
+            state: vec![StackEntry::ScopeTag],
             frames: vec![ControlFrame {
                 kind: FrameKind::Function,
-                start_height: 0,
                 result: func_result,
-                unreachable: false,
             }],
-            non_param_local_bytes,
-            peak_operand_bytes: 0,
-            cur_operand_bytes: 0,
+            cur_bytes: non_param_local_bytes,
+            unreachable_depth: 0,
             max_func_local_bytes,
             max_nested_structures,
         })
-    }
-
-    fn current_frame(&self) -> Result<&ControlFrame, FrontendError> {
-        self.frames
-            .last()
-            .ok_or_else(|| val_err("control stack underflow"))
     }
 
     fn current_frame_mut(&mut self) -> Result<&mut ControlFrame, FrontendError> {
@@ -1210,28 +1215,38 @@ impl TypeChecker {
             .ok_or_else(|| val_err("control stack underflow"))
     }
 
-    fn push_val(&mut self, val: StackVal) -> Result<(), FrontendError> {
-        let width = match val {
-            StackVal::Known(t) => u64::from(val_type_width(t)),
-            StackVal::Unknown => 0,
-        };
-        self.operands.push(val);
-        let unreachable = self.current_frame()?.unreachable;
-        self.cur_operand_bytes = self.cur_operand_bytes.saturating_add(width);
-        if !unreachable && self.cur_operand_bytes > self.peak_operand_bytes {
-            self.peak_operand_bytes = self.cur_operand_bytes;
-            if let Some(limit) = self.max_func_local_bytes {
-                let total = self
-                    .non_param_local_bytes
-                    .saturating_add(self.peak_operand_bytes);
-                if total > limit {
-                    return Err(val_err(format!(
-                        "function local + stack bytes ({total}) exceed max_func_local_bytes ({limit})"
-                    )));
-                }
+    fn push_stack_bytes(&mut self, entry: StackEntry) -> Result<(), FrontendError> {
+        if self.unreachable_depth == 0 {
+            let size = match entry {
+                StackEntry::Val(t) => u64::from(val_type_width(t)),
+                StackEntry::Any | StackEntry::UnreachableTag | StackEntry::ScopeTag => 0,
+            };
+            self.cur_bytes = self.cur_bytes.saturating_add(size);
+            if let Some(limit) = self.max_func_local_bytes
+                && self.cur_bytes > limit
+            {
+                return Err(val_err(format!(
+                    "function local + stack bytes ({}) exceed max_func_local_bytes ({limit})",
+                    self.cur_bytes
+                )));
             }
         }
         Ok(())
+    }
+
+    fn pop_stack_bytes(&mut self, ty: WasmValType) {
+        if self.unreachable_depth == 0 {
+            self.cur_bytes = self.cur_bytes.saturating_sub(u64::from(val_type_width(ty)));
+        }
+    }
+
+    fn push_val(&mut self, val: StackVal) -> Result<(), FrontendError> {
+        let entry = match val {
+            StackVal::Known(t) => StackEntry::Val(t),
+            StackVal::Unknown => StackEntry::Any,
+        };
+        self.state.push(entry);
+        self.push_stack_bytes(entry)
     }
 
     fn push_known(&mut self, ty: WasmValType) -> Result<(), FrontendError> {
@@ -1239,27 +1254,36 @@ impl TypeChecker {
     }
 
     fn pop_any(&mut self) -> Result<StackVal, FrontendError> {
-        let frame = *self.current_frame()?;
-        if self.operands.len() == frame.start_height {
-            if frame.unreachable {
-                return Ok(StackVal::Unknown);
+        match self.state.last().copied() {
+            None | Some(StackEntry::ScopeTag) => Err(val_err("operand stack underflow")),
+            Some(StackEntry::UnreachableTag) => Ok(StackVal::Unknown),
+            Some(StackEntry::Any) => {
+                self.state.pop();
+                Ok(StackVal::Unknown)
             }
-            return Err(val_err("operand stack underflow"));
+            Some(StackEntry::Val(ty)) => {
+                self.state.pop();
+                self.pop_stack_bytes(ty);
+                Ok(StackVal::Known(ty))
+            }
         }
-        let popped = self.operands.pop().expect("len > start_height");
-        let width = match popped {
-            StackVal::Known(t) => u64::from(val_type_width(t)),
-            StackVal::Unknown => 0,
-        };
-        self.cur_operand_bytes = self.cur_operand_bytes.saturating_sub(width);
-        Ok(popped)
     }
 
     fn pop_expect(&mut self, expected: WasmValType) -> Result<WasmValType, FrontendError> {
-        match self.pop_any()? {
-            StackVal::Unknown => Ok(expected),
-            StackVal::Known(actual) if actual == expected => Ok(actual),
-            StackVal::Known(actual) => Err(val_err(format!(
+        match self.state.last().copied() {
+            None | Some(StackEntry::ScopeTag) => Err(val_err("operand stack underflow")),
+            Some(StackEntry::UnreachableTag) => Ok(expected),
+            Some(StackEntry::Val(actual)) if actual == expected => {
+                self.pop_stack_bytes(expected);
+                self.state.pop();
+                Ok(expected)
+            }
+            Some(StackEntry::Any) => {
+                self.pop_stack_bytes(expected);
+                self.state.pop();
+                Ok(expected)
+            }
+            Some(StackEntry::Val(actual)) => Err(val_err(format!(
                 "operand type mismatch: expected {expected:?}, got {actual:?}"
             ))),
         }
@@ -1279,44 +1303,49 @@ impl TypeChecker {
         Ok(())
     }
 
-    fn truncate_operands(&mut self, new_len: usize) {
-        while self.operands.len() > new_len {
-            if let Some(StackVal::Known(t)) = self.operands.pop() {
-                self.cur_operand_bytes = self
-                    .cur_operand_bytes
-                    .saturating_sub(u64::from(val_type_width(t)));
+    fn top_optional(&mut self, expected: Option<WasmValType>) -> Result<(), FrontendError> {
+        if let Some(ty) = expected {
+            self.pop_expect(ty)?;
+            self.push_known(ty)?;
+        }
+        Ok(())
+    }
+
+    fn start_unreachable(&mut self) {
+        while let Some(&top) = self.state.last() {
+            if top == StackEntry::ScopeTag {
+                break;
             }
+            self.state.pop();
         }
+        self.unreachable_depth = self.unreachable_depth.saturating_add(1);
+        self.state.push(StackEntry::UnreachableTag);
     }
 
-    fn mark_unreachable(&mut self) -> Result<(), FrontendError> {
-        let start = self.current_frame()?.start_height;
-        self.truncate_operands(start);
-        self.current_frame_mut()?.unreachable = true;
+    fn push_scope(&mut self) {
+        self.state.push(StackEntry::ScopeTag);
+    }
+
+    fn pop_scope(&mut self, expected_result: Option<WasmValType>) -> Result<(), FrontendError> {
+        self.pop_optional(expected_result)?;
+        if self.state.is_empty() {
+            return Err(val_err("unexpected end of block"));
+        }
+        if self.state.last() == Some(&StackEntry::UnreachableTag) {
+            self.unreachable_depth = self.unreachable_depth.saturating_sub(1);
+            self.state.pop();
+        }
+        if self.state.last() != Some(&StackEntry::ScopeTag) {
+            return Err(val_err("unexpected leftover values at end of block"));
+        }
+        self.state.pop();
+        self.push_optional(expected_result)?;
         Ok(())
     }
 
-    fn push_frame(
-        &mut self,
-        kind: FrameKind,
-        result: Option<WasmValType>,
-    ) -> Result<(), FrontendError> {
-        // Count structured control blocks excluding the implicit function frame.
-        let nested = self.frames.len(); // after push, nested = frames.len() (excluding frame 0)
-        if let Some(limit) = self.max_nested_structures
-            && nested > limit
-        {
-            return Err(val_err(format!(
-                "nested control structures ({nested}) exceed max_nested_structures ({limit})"
-            )));
-        }
-        self.frames.push(ControlFrame {
-            kind,
-            start_height: self.operands.len(),
-            result,
-            unreachable: false,
-        });
-        Ok(())
+    fn push_frame(&mut self, kind: FrameKind, result: Option<WasmValType>) {
+        self.frames.push(ControlFrame { kind, result });
+        self.push_scope();
     }
 
     fn label_frame(&self, depth: u32) -> Result<ControlFrame, FrontendError> {
@@ -1327,16 +1356,6 @@ impl TypeChecker {
             )));
         }
         Ok(self.frames[self.frames.len() - 1 - d])
-    }
-
-    fn pop_frame(&mut self) -> Result<ControlFrame, FrontendError> {
-        let frame = *self.current_frame()?;
-        self.pop_optional(frame.result)?;
-        if self.operands.len() != frame.start_height {
-            return Err(val_err("unexpected leftover values at end of block"));
-        }
-        self.frames.pop();
-        Ok(frame)
     }
 
     fn check_unop(&mut self, ty: WasmValType) -> Result<(), FrontendError> {
@@ -1367,6 +1386,61 @@ impl TypeChecker {
     }
 }
 
+/// Run-length local type lookup matching `eos-vm` `local_types_t` (`O(runs)` memory,
+/// `O(log runs)` lookup, safe against large `count` values without materializing a flat Vec).
+struct LocalTypeTable<'a> {
+    params: &'a [WasmValType],
+    boundaries: Vec<u32>,
+    run_types: Vec<WasmValType>,
+}
+
+impl<'a> LocalTypeTable<'a> {
+    fn new(params: &'a [WasmValType], run_cap: usize) -> Result<Self, FrontendError> {
+        let param_len =
+            u32::try_from(params.len()).map_err(|_| val_err("too many function parameters"))?;
+        let mut boundaries = Vec::with_capacity(run_cap.saturating_add(1));
+        boundaries.push(param_len);
+        Ok(Self {
+            params,
+            boundaries,
+            run_types: Vec::with_capacity(run_cap),
+        })
+    }
+
+    fn push_run(&mut self, count: u32, val_type: WasmValType) -> Result<(), FrontendError> {
+        let prev = *self.boundaries.last().expect("at least param boundary");
+        let next = prev
+            .checked_add(count)
+            .ok_or_else(|| val_err("function local count exceeds u32::MAX"))?;
+        self.boundaries.push(next);
+        self.run_types.push(val_type);
+        Ok(())
+    }
+
+    fn get(&self, local_idx: u32) -> Result<WasmValType, FrontendError> {
+        let total = *self.boundaries.last().expect("at least param boundary");
+        if local_idx >= total {
+            return Err(val_err("local index out of bounds"));
+        }
+        let pos = self.boundaries.partition_point(|&b| b <= local_idx);
+        if pos == 0 {
+            Ok(self.params[local_idx as usize])
+        } else {
+            Ok(self.run_types[pos - 1])
+        }
+    }
+}
+
+fn decode_val_type_byte(raw: u8) -> Option<WasmValType> {
+    match raw {
+        0x7F => Some(WasmValType::I32),
+        0x7E => Some(WasmValType::I64),
+        0x7D => Some(WasmValType::F32),
+        0x7C => Some(WasmValType::F64),
+        _ => None,
+    }
+}
+
 fn decode_and_validate_body(
     body_bytes: &[u8],
     type_idx: u32,
@@ -1380,39 +1454,37 @@ fn decode_and_validate_body(
 
     // 1. Decode local declarations (§5.5.13).
     let run_count = cur.read_varu32()?;
-    let mut local_runs = Vec::with_capacity(capped_prealloc(run_count as usize));
-    let mut all_locals: Vec<WasmValType> =
-        Vec::with_capacity(capped_prealloc(func_ty.params.len()));
-    all_locals.extend_from_slice(&func_ty.params);
+    if (run_count as usize).saturating_mul(2) > cur.remaining() {
+        return Err(val_err(
+            "local declaration count exceeds remaining function body bytes",
+        ));
+    }
+    let prealloc = capped_prealloc(run_count as usize);
+    let mut local_runs = Vec::with_capacity(prealloc);
+    let mut all_locals = LocalTypeTable::new(&func_ty.params, prealloc)?;
 
-    let mut non_param_local_count: u64 = 0;
     let mut non_param_local_bytes: u64 = 0;
     let mut used_relaxation = false;
     for _ in 0..run_count {
         let count = cur.read_varu32()?;
+        let raw_ty = cur.read_u8()?;
+        let parsed_ty = decode_val_type_byte(raw_ty);
         if count == 0 {
+            // Match `eos-vm` `parse_function_body` (PRR-007):
+            // - `(0, valid_valtype)` is valid in BOTH strict Setcode and Apply modes.
+            // - `(0, invalid_byte)` is accepted ONLY when `allow_invalid_empty_local_set` is on.
+            if parsed_ty.is_some() {
+                continue;
+            }
             if relaxations.allow_invalid_empty_local_set {
-                let _raw_ty = cur.read_u8()?;
                 used_relaxation = true;
                 continue;
             }
-            let _val_type = cur.read_val_type()?;
-            return Err(val_err(
-                "empty local declaration run (count == 0) is invalid",
-            ));
+            return Err(val_err(format!("invalid MVP value type 0x{raw_ty:02x}")));
         }
-        let val_type = cur.read_val_type()?;
-        non_param_local_count = non_param_local_count.saturating_add(u64::from(count));
-        if enforce_deploy_caps && non_param_local_count > u64::from(config.max_section_elements) {
-            return Err(val_err(format!(
-                "function local count {non_param_local_count} exceeds max_section_elements ({})",
-                config.max_section_elements
-            )));
-        }
-        // Bound non-param local vector in Apply mode too (must fit within body/spec u32 max).
-        if non_param_local_count > u64::from(u32::MAX) {
-            return Err(val_err("function local count exceeds u32::MAX"));
-        }
+        let val_type =
+            parsed_ty.ok_or_else(|| val_err(format!("invalid MVP value type 0x{raw_ty:02x}")))?;
+        all_locals.push_run(count, val_type)?;
         let run_bytes = u64::from(count).saturating_mul(u64::from(val_type_width(val_type)));
         non_param_local_bytes = non_param_local_bytes.saturating_add(run_bytes);
         if enforce_deploy_caps && non_param_local_bytes > u64::from(config.max_func_local_bytes) {
@@ -1422,11 +1494,6 @@ fn decode_and_validate_body(
             )));
         }
         local_runs.push((count, val_type));
-        // Only materialize up to a safe cap per step (in Setcode already <= max_section_elements).
-        if non_param_local_count > 1_000_000 {
-            return Err(val_err("excessive function local declarations"));
-        }
-        all_locals.extend(std::iter::repeat_n(val_type, count as usize));
     }
 
     let mut tc = TypeChecker::new(
@@ -1444,55 +1511,67 @@ fn decode_and_validate_body(
     let mut uses_memory_grow = false;
 
     while !cur.is_eof() {
+        // Match `eos-vm` `parse_function_body_code` loop-head nesting check (PRR-031):
+        // `pc_stack` starts at size 1 (the function frame), so `pc_stack.size() <= limit`
+        // accepts at most `limit - 1` nested structured blocks.
+        if let Some(limit) = tc.max_nested_structures
+            && tc.frames.len() > limit
+        {
+            return Err(val_err(format!(
+                "nested control structures ({}) exceed max_nested_structures ({limit})",
+                tc.frames.len()
+            )));
+        }
+
         let op = cur.read_u8()?;
         let instr = match op {
             0x00 => {
-                tc.mark_unreachable()?;
+                tc.start_unreachable();
                 MvpInstr::Unreachable
             }
             0x01 => MvpInstr::Nop,
             0x02 => {
                 let bt =
                     cur.read_block_type(relaxations.allow_zero_blocktype, &mut used_relaxation)?;
-                tc.push_frame(FrameKind::Block, bt)?;
+                tc.push_frame(FrameKind::Block, bt);
                 MvpInstr::Block(bt)
             }
             0x03 => {
                 let bt =
                     cur.read_block_type(relaxations.allow_zero_blocktype, &mut used_relaxation)?;
-                tc.push_frame(FrameKind::Loop, bt)?;
+                tc.push_frame(FrameKind::Loop, bt);
                 MvpInstr::Loop(bt)
             }
             0x04 => {
                 let bt =
                     cur.read_block_type(relaxations.allow_zero_blocktype, &mut used_relaxation)?;
                 tc.pop_expect(WasmValType::I32)?;
-                tc.push_frame(FrameKind::If, bt)?;
+                tc.push_frame(FrameKind::If, bt);
                 MvpInstr::If(bt)
             }
             0x05 => {
-                let frame = tc.pop_frame()?;
+                let frame = tc.current_frame_mut()?;
                 if frame.kind != FrameKind::If {
                     return Err(val_err("`else` instruction without matching `if`"));
                 }
-                tc.frames.push(ControlFrame {
-                    kind: FrameKind::Else,
-                    start_height: frame.start_height,
-                    result: frame.result,
-                    unreachable: false,
-                });
+                let expected = frame.result;
+                frame.kind = FrameKind::Else;
+                tc.pop_optional(expected)?;
+                tc.pop_scope(None)?;
+                tc.push_scope();
                 MvpInstr::Else
             }
             0x0B => {
-                let frame = tc.pop_frame()?;
+                let frame = tc
+                    .frames
+                    .pop()
+                    .ok_or_else(|| val_err("control stack underflow"))?;
                 if frame.kind == FrameKind::If && frame.result.is_some() {
                     return Err(val_err(
                         "`if` block with a result type requires an `else` branch",
                     ));
                 }
-                if !tc.frames.is_empty() {
-                    tc.push_optional(frame.result)?;
-                }
+                tc.pop_scope(frame.result)?;
                 instructions.push(MvpInstr::End);
                 if tc.frames.is_empty() {
                     break;
@@ -1502,16 +1581,15 @@ fn decode_and_validate_body(
             0x0C => {
                 let depth = cur.read_varu32()?;
                 let target = tc.label_frame(depth)?;
-                tc.pop_optional(target.label_type())?;
-                tc.mark_unreachable()?;
+                tc.top_optional(target.label_type())?;
+                tc.start_unreachable();
                 MvpInstr::Br(depth)
             }
             0x0D => {
                 let depth = cur.read_varu32()?;
                 tc.pop_expect(WasmValType::I32)?;
                 let target = tc.label_frame(depth)?;
-                tc.pop_optional(target.label_type())?;
-                tc.push_optional(target.label_type())?;
+                tc.top_optional(target.label_type())?;
                 MvpInstr::BrIf(depth)
             }
             0x0E => {
@@ -1521,29 +1599,37 @@ fn decode_and_validate_body(
                         "br_table target count exceeds remaining body bytes",
                     ));
                 }
-                let mut targets = Vec::with_capacity(capped_prealloc(target_count as usize));
-                for _ in 0..target_count {
-                    targets.push(cur.read_varu32()?);
-                }
-                let default = cur.read_varu32()?;
                 tc.pop_expect(WasmValType::I32)?;
-                let default_ty = tc.label_frame(default)?.label_type();
-                for &t in &targets {
-                    let t_ty = tc.label_frame(t)?.label_type();
-                    if t_ty != default_ty {
+                let mut targets = Vec::with_capacity(capped_prealloc(target_count as usize));
+                let mut result_ty: Option<WasmValType> = None;
+                for i in 0..target_count {
+                    let label = cur.read_varu32()?;
+                    let one_ty = tc.label_frame(label)?.label_type();
+                    tc.top_optional(one_ty)?;
+                    if i == 0 {
+                        result_ty = one_ty;
+                    } else if result_ty != one_ty {
                         return Err(val_err(
                             "br_table target label types do not match default target",
                         ));
                     }
+                    targets.push(label);
                 }
-                tc.pop_optional(default_ty)?;
-                tc.mark_unreachable()?;
+                let default = cur.read_varu32()?;
+                let default_ty = tc.label_frame(default)?.label_type();
+                tc.top_optional(default_ty)?;
+                if target_count > 0 && result_ty != default_ty {
+                    return Err(val_err(
+                        "br_table target label types do not match default target",
+                    ));
+                }
+                tc.start_unreachable();
                 MvpInstr::BrTable { targets, default }
             }
             0x0F => {
                 let ret_ty = tc.frames[0].result;
-                tc.pop_optional(ret_ty)?;
-                tc.mark_unreachable()?;
+                tc.top_optional(ret_ty)?;
+                tc.start_unreachable();
                 MvpInstr::Return
             }
             0x10 => {
@@ -1602,25 +1688,19 @@ fn decode_and_validate_body(
             }
             0x20 => {
                 let idx = cur.read_varu32()?;
-                let ty = *all_locals
-                    .get(idx as usize)
-                    .ok_or_else(|| val_err("local.get index out of bounds"))?;
+                let ty = all_locals.get(idx)?;
                 tc.push_known(ty)?;
                 MvpInstr::LocalGet(idx)
             }
             0x21 => {
                 let idx = cur.read_varu32()?;
-                let ty = *all_locals
-                    .get(idx as usize)
-                    .ok_or_else(|| val_err("local.set index out of bounds"))?;
+                let ty = all_locals.get(idx)?;
                 tc.pop_expect(ty)?;
                 MvpInstr::LocalSet(idx)
             }
             0x22 => {
                 let idx = cur.read_varu32()?;
-                let ty = *all_locals
-                    .get(idx as usize)
-                    .ok_or_else(|| val_err("local.tee index out of bounds"))?;
+                let ty = all_locals.get(idx)?;
                 tc.pop_expect(ty)?;
                 tc.push_known(ty)?;
                 MvpInstr::LocalTee(idx)

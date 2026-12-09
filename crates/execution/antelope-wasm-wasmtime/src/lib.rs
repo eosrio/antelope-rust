@@ -26,6 +26,7 @@ mod lockstep;
 mod oop_compiler;
 mod scoped_host;
 mod softfloat_host;
+mod stack_probe;
 mod tiered;
 
 use std::collections::VecDeque;
@@ -57,7 +58,9 @@ use crate::host_bridge::{
     PreparedDataSegment, WASM_PAGE_BYTES, build_module_linker, execute_on_instance,
     instantiate_fresh,
 };
-use crate::oop_compiler::{OopCraneliftCache, compile_out_of_process, lookup_cached_cwasm};
+use crate::oop_compiler::{
+    CwasmCacheKey, OopCraneliftCache, compile_out_of_process, lookup_cached_cwasm,
+};
 use crate::tiered::{PromotionOutcome, TieredCompileJob, TieredCompilerWorker};
 
 pub use crate::config_builder::WASMTIME_VERSION;
@@ -65,7 +68,11 @@ pub use crate::lockstep::{
     LOCKSTEP_ENGINE_ID, LockstepEngine, LockstepPair, LockstepPairPreparedModule,
     LockstepPreparedModule, verify_lockstep_pair,
 };
-pub use crate::oop_compiler::CRANELIFT_COMPILER_BIN_ENV;
+pub use crate::oop_compiler::{
+    CRANELIFT_COMPILER_BIN_ENV, DEFAULT_OOP_CACHE_MAX_BYTES, DEFAULT_OOP_CACHE_MAX_MODULES,
+    DEFAULT_OOP_NEGATIVE_CACHE_MAX_ENTRIES, OopCacheStats,
+};
+pub use crate::stack_probe::current_thread_stack_remaining_bytes;
 pub use crate::tiered::TieredCompileStats;
 
 /// Internal IPC protocol & config-builder exports shared exclusively with the
@@ -112,6 +119,9 @@ pub enum WasmtimeConfigError {
     /// Native stack ceiling is smaller than the worst-case legal `wasm_config` call chain.
     #[error("max_wasm_stack_bytes ({configured}) is below minimum safe size ({minimum})")]
     StackTooSmall { configured: usize, minimum: usize },
+    /// Native stack ceiling exceeds the hard safety limit for synchronous OS thread stacks (PRR-075).
+    #[error("max_wasm_stack_bytes ({configured}) exceeds maximum safe native stack ({maximum})")]
+    StackTooLarge { configured: usize, maximum: usize },
     /// Wasmtime 51+ requires `async_stack_size >= max_wasm_stack` whenever `max_wasm_stack > 2 MiB`.
     #[error(
         "async_stack_size_bytes ({configured}) must be >= max_wasm_stack_bytes ({max_wasm_stack}) when max_wasm_stack_bytes exceeds 2 MiB"
@@ -172,23 +182,65 @@ pub struct WinchConfig {
 
 impl WinchConfig {
     /// Conservative per-frame native overhead allowance in bytes for Winch prologues,
-    /// saved registers, and spill slots beyond `wasm_config.max_func_local_bytes`.
+    /// saved registers, alignment, and rewriter scratch locals beyond `max_func_local_bytes`
+    /// and the outgoing call-argument area.
     pub const PER_FRAME_OVERHEAD_BYTES: usize = 1024;
+
+    /// Worst-case Winch outgoing stack-argument area (`arg_stack_space`) after
+    /// `antelope-wasm-frontend` spills parameters `>= 999` to globals (`999 * 8 = 7,992 B`, PRR-011).
+    pub const MAX_CALL_ARG_AREA_BYTES: usize = 999 * 8;
+
+    /// Recommended OS thread-stack headroom (2 MiB) reserved above `max_wasm_stack_bytes`
+    /// for Rust caller/host frames and OS guard pages when spawning execution threads (PRR-075).
+    pub const HOST_STACK_HEADROOM_BYTES: usize = 2 * 1024 * 1024;
+
+    /// Minimum remaining OS thread stack headroom (512 KiB) required above `max_wasm_stack_bytes`
+    /// at `WasmtimeEngine::execute()` entry so Wasmtime's software stack check always triggers
+    /// strictly before the OS thread guard page (PRR-075).
+    pub const MIN_EXEC_HOST_HEADROOM_BYTES: usize = 512 * 1024;
+
+    /// Hard upper bound (64 MiB) on synchronous native `max_wasm_stack_bytes` so unbounded
+    /// governance `wasm_config` bumps cannot request arbitrary multi-gigabyte native stacks.
+    pub const MAX_NATIVE_WASM_STACK_BYTES: usize = 64 * 1024 * 1024;
 
     /// Wasmtime's default `async_stack_size` threshold (`2 MiB`) above which
     /// `async_stack_size_bytes` must be explicitly raised to at least `max_wasm_stack_bytes`.
     pub const WASMTIME_ASYNC_STACK_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
 
-    /// Computes the minimum safe `max_wasm_stack_bytes` for the given `wasm_cfg`.
+    /// Computes the minimum safe `max_wasm_stack_bytes` for the given `wasm_cfg` (PRR-011),
+    /// accounting for Winch's spilled operand stack + outgoing call-argument spill area
+    /// (`arg_stack_space`) alongside `max_func_local_bytes` and frame prologue overhead.
+    ///
+    /// Example sizing:
+    /// - `SPRING_DEFAULT` (`max_call_depth = 251`, `max_func_local_bytes = 8,192`):
+    ///   `251 * 17,408 = 4,369,408 B` (~4.17 MiB; `for_wasm_config` -> `6 MiB`).
+    /// - Vaulta mainnet (`max_call_depth = 1,024`, `max_func_local_bytes = 8,192`):
+    ///   `1,024 * 17,408 = 17,825,792 B` (~17.0 MiB; `for_wasm_config` -> `22 MiB`).
     pub const fn min_safe_stack_bytes(wasm_cfg: &WasmConfig) -> usize {
-        let per_frame =
-            (wasm_cfg.max_func_local_bytes as usize).saturating_add(Self::PER_FRAME_OVERHEAD_BYTES);
+        let local_bytes = wasm_cfg.max_func_local_bytes as usize;
+        // Winch spills the entire operand stack before a call AND allocates a separate
+        // outgoing stack-argument area (up to 999 direct params * 8 B = 7,992 B, or 2x
+        // `local_bytes` when 4-byte i32/f32 args occupy 8-byte ABI slots). Functions with
+        // >999 params materialize spilled params as locals (bounded by `local_bytes`).
+        let call_arg_spill = if local_bytes >= Self::MAX_CALL_ARG_AREA_BYTES {
+            local_bytes
+        } else {
+            let doubled = local_bytes.saturating_mul(2);
+            if doubled < Self::MAX_CALL_ARG_AREA_BYTES {
+                doubled
+            } else {
+                Self::MAX_CALL_ARG_AREA_BYTES
+            }
+        };
+        let per_frame = local_bytes
+            .saturating_add(call_arg_spill)
+            .saturating_add(Self::PER_FRAME_OVERHEAD_BYTES);
         (wasm_cfg.max_call_depth as usize).saturating_mul(per_frame)
     }
 
     /// Constructs a [`WinchConfig`] with `max_wasm_stack_bytes` and `async_stack_size_bytes`
-    /// dynamically sized with generous headroom for `wasm_cfg` (e.g., `251 -> 4 MiB`,
-    /// `1,024 -> 12 MiB`).
+    /// dynamically sized with generous headroom for `wasm_cfg` (e.g., `251 -> 6 MiB`,
+    /// `1,024 -> 22 MiB`).
     #[must_use]
     pub fn for_wasm_config(wasm_cfg: &WasmConfig) -> Self {
         let min_safe = Self::min_safe_stack_bytes(wasm_cfg);
@@ -201,6 +253,22 @@ impl WinchConfig {
             async_stack_size_bytes: stack_bytes,
             ..Self::default()
         }
+    }
+
+    /// Minimum OS thread stack size (in bytes) required on any thread executing this
+    /// [`WinchConfig`] natively so Wasmtime's `max_wasm_stack_bytes` trap always fires
+    /// strictly before the OS thread guard page (PRR-075).
+    #[must_use]
+    pub const fn required_thread_stack_bytes(&self) -> usize {
+        self.max_wasm_stack_bytes
+            .saturating_add(Self::HOST_STACK_HEADROOM_BYTES)
+    }
+
+    /// Minimum OS thread stack size (in bytes) required for `WinchConfig::for_wasm_config(wasm_cfg)`
+    /// (e.g., `8 MiB` for `SPRING_DEFAULT`, `24 MiB` for Vaulta `max_call_depth = 1,024`).
+    #[must_use]
+    pub fn required_os_thread_stack_bytes(wasm_cfg: &WasmConfig) -> usize {
+        Self::for_wasm_config(wasm_cfg).required_thread_stack_bytes()
     }
 
     /// Validates all Winch invariants against `wasm_cfg`.
@@ -224,6 +292,12 @@ impl WinchConfig {
                 minimum,
             });
         }
+        if self.max_wasm_stack_bytes > Self::MAX_NATIVE_WASM_STACK_BYTES {
+            return Err(WasmtimeConfigError::StackTooLarge {
+                configured: self.max_wasm_stack_bytes,
+                maximum: Self::MAX_NATIVE_WASM_STACK_BYTES,
+            });
+        }
         if self.max_wasm_stack_bytes > Self::WASMTIME_ASYNC_STACK_THRESHOLD_BYTES
             && self.async_stack_size_bytes < self.max_wasm_stack_bytes
         {
@@ -243,9 +317,9 @@ impl Default for WinchConfig {
             table_lazy_init: true,
             epoch_interruption: true,
             dedicated_engine_per_thread: true,
-            // 4 MiB exceeds default 251 * (8192 + 1024) = 2,313,216 B with generous headroom.
-            max_wasm_stack_bytes: 4 * 1024 * 1024,
-            async_stack_size_bytes: 4 * 1024 * 1024,
+            // 6 MiB exceeds default 251 * (8192 + 8192 + 1024) = 4,369,408 B with headroom.
+            max_wasm_stack_bytes: 6 * 1024 * 1024,
+            async_stack_size_bytes: 6 * 1024 * 1024,
             memory_shrink_strategy: MemoryShrinkStrategy::SoftwareBoundsGuard,
             reuse_instances: true,
         }
@@ -784,6 +858,8 @@ pub struct WasmtimePreparedModule {
     initial_data_segments: Arc<Vec<ActiveDataSegment>>,
     backend: Arc<PreparedBackend>,
     promotion_slot: Option<Arc<OnceLock<PromotionOutcome>>>,
+    stack_fallback_source: Arc<Mutex<Option<Box<RewrittenModule>>>>,
+    stack_fallback_wasmi: Arc<OnceLock<Result<WasmiPreparedModule, EngineError>>>,
 }
 
 impl fmt::Debug for WasmtimePreparedModule {
@@ -947,6 +1023,24 @@ impl WasmtimePreparedModule {
         matches!(&*self.backend, PreparedBackend::InterpreterFallback { .. })
     }
 
+    fn get_or_prepare_stack_fallback(
+        &self,
+        wasmi_engine: &WasmiEngine,
+    ) -> Result<&WasmiPreparedModule, EngineError> {
+        let res = self.stack_fallback_wasmi.get_or_init(|| {
+            let source = self
+                .stack_fallback_source
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .ok_or_else(|| EngineError::InstantiationFailed {
+                    reason: "stack-fallback WASM source unavailable".to_owned(),
+                })?;
+            wasmi_engine.prepare(&source)
+        });
+        res.as_ref().map_err(Clone::clone)
+    }
+
     /// Returns the number of currently pooled reusable `wasmtime::Store` instances for this
     /// module's active backend.
     #[must_use]
@@ -1018,6 +1112,8 @@ pub struct WasmtimeEngine {
     last_reaped_tiered_completions: Arc<AtomicU64>,
     compiler_bin: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
+    strict_thread_stack_check: bool,
+    stack_fallback_count: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for WasmtimeEngine {
@@ -1129,6 +1225,8 @@ impl WasmtimeEngine {
             last_reaped_tiered_completions: Arc::new(AtomicU64::new(0)),
             compiler_bin: None,
             cache_dir: None,
+            strict_thread_stack_check: false,
+            stack_fallback_count: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -1160,6 +1258,67 @@ impl WasmtimeEngine {
     pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.cache_dir = Some(dir.into());
         self
+    }
+
+    /// Configures bounded LRU capacity limits for the in-memory OOP Cranelift module cache
+    /// (`max_modules`, `max_bytes`) and the bounded negative cache (`max_negative_entries`)
+    /// (PRR-038, PRR-076).
+    #[must_use]
+    pub fn with_oop_cache_limits(
+        self,
+        max_modules: usize,
+        max_bytes: usize,
+        max_negative_entries: usize,
+    ) -> Self {
+        self.oop_cache
+            .reconfigure_limits(max_modules, max_bytes, max_negative_entries);
+        self
+    }
+
+    /// When `true`, `execute()` returns `Err(EngineError::InstantiationFailed)` instead of
+    /// transparently falling back to `wasmi` whenever the calling OS thread has less remaining
+    /// stack than `max_wasm_stack_bytes + MIN_EXEC_HOST_HEADROOM_BYTES` (PRR-075).
+    #[must_use]
+    pub const fn with_strict_thread_stack_check(mut self, strict: bool) -> Self {
+        self.strict_thread_stack_check = strict;
+        self
+    }
+
+    /// Returns a snapshot of the bounded OOP Cranelift positive and negative cache telemetry.
+    #[must_use]
+    pub fn oop_cache_stats(&self) -> OopCacheStats {
+        self.oop_cache.stats()
+    }
+
+    /// Returns the cumulative number of `execute()` invocations routed to the heap-stacked
+    /// `wasmi` fallback because the calling OS thread's remaining stack was below
+    /// `max_wasm_stack_bytes + MIN_EXEC_HOST_HEADROOM_BYTES` (PRR-075).
+    #[must_use]
+    pub fn stack_fallback_count(&self) -> u64 {
+        self.stack_fallback_count.load(Ordering::Acquire)
+    }
+
+    /// Verifies that the calling OS thread currently has enough remaining stack space for
+    /// safe native Wasmtime execution (`max_wasm_stack_bytes + MIN_EXEC_HOST_HEADROOM_BYTES`),
+    /// returning the remaining stack bytes on success or a descriptive `EngineError` (PRR-075).
+    pub fn verify_current_thread_stack(&self) -> Result<usize, EngineError> {
+        let min_remaining = self
+            .config
+            .winch
+            .max_wasm_stack_bytes
+            .saturating_add(WinchConfig::MIN_EXEC_HOST_HEADROOM_BYTES);
+        match current_thread_stack_remaining_bytes() {
+            Some(remaining) if remaining < min_remaining => Err(EngineError::InstantiationFailed {
+                reason: format!(
+                    "calling OS thread has only {remaining} B stack remaining, below safe minimum {min_remaining} B (max_wasm_stack_bytes={} + host_headroom={}); spawn execution thread with at least {} B stack (`WinchConfig::required_os_thread_stack_bytes`)",
+                    self.config.winch.max_wasm_stack_bytes,
+                    WinchConfig::MIN_EXEC_HOST_HEADROOM_BYTES,
+                    self.config.winch.required_thread_stack_bytes(),
+                ),
+            }),
+            Some(remaining) => Ok(remaining),
+            None => Ok(min_remaining),
+        }
     }
 
     /// Returns the validated configuration.
@@ -1344,9 +1503,13 @@ impl WasmEngine for WasmtimeEngine {
                 initial_data_segments: Arc::new(module.initial_data_segments.clone()),
                 backend: Arc::new(PreparedBackend::InterpreterFallback { wasmi_module }),
                 promotion_slot: None,
+                stack_fallback_source: Arc::new(Mutex::new(None)),
+                stack_fallback_wasmi: Arc::new(OnceLock::new()),
             });
         }
 
+        let stack_fallback_source = Arc::new(Mutex::new(Some(Box::new(module.clone()))));
+        let stack_fallback_wasmi = Arc::new(OnceLock::new());
         let internal_exports = Arc::new(module.internal_exports.clone());
         let initial_data_segments = Arc::new(module.initial_data_segments.clone());
         let initial_data: Arc<Vec<PreparedDataSegment>> = Arc::new(
@@ -1392,6 +1555,8 @@ impl WasmEngine for WasmtimeEngine {
                     initial_data_segments,
                     backend: Arc::new(PreparedBackend::Compiled(backend)),
                     promotion_slot: None,
+                    stack_fallback_source,
+                    stack_fallback_wasmi,
                 })
             }
             WasmtimeTier::CraneliftOptimizing => {
@@ -1476,6 +1641,8 @@ impl WasmEngine for WasmtimeEngine {
                     initial_data_segments,
                     backend: Arc::new(PreparedBackend::Compiled(backend)),
                     promotion_slot: None,
+                    stack_fallback_source,
+                    stack_fallback_wasmi,
                 })
             }
             WasmtimeTier::Tiered => {
@@ -1533,6 +1700,8 @@ impl WasmEngine for WasmtimeEngine {
                         initial_data_segments,
                         backend: Arc::new(PreparedBackend::Compiled(backend)),
                         promotion_slot: None,
+                        stack_fallback_source,
+                        stack_fallback_wasmi,
                     });
                 }
 
@@ -1550,6 +1719,37 @@ impl WasmEngine for WasmtimeEngine {
                     &internal_exports,
                     Arc::clone(&initial_data),
                 )?;
+
+                // PRR-038: If this exact `(code_hash, rewritten_sha256, config_fingerprint)`
+                // already failed or timed out in OOP Cranelift, stay immediately on Winch
+                // without re-enqueueing or burning worker queue capacity.
+                let cache_key = CwasmCacheKey::new(
+                    module.code_hash,
+                    &module.wasm_bytes,
+                    self.config_fingerprint,
+                );
+                if let Some(neg_reason) = self.oop_cache.get_negative(&cache_key) {
+                    worker.record_fallback();
+                    return Ok(WasmtimePreparedModule {
+                        code_hash: module.code_hash,
+                        profile: module.profile,
+                        engine_id: self.engine_id(),
+                        compiled_tier: WasmtimeTier::WinchBaseline,
+                        fell_back_to_winch: true,
+                        fallback_reason: Some(neg_reason),
+                        may_shrink_memory: module.may_shrink_memory,
+                        has_start: module.has_start,
+                        env_import_in_table: module.env_import_in_table,
+                        softfloat_placement: module.softfloat_placement,
+                        call_depth_policy: module.call_depth_policy,
+                        internal_exports,
+                        initial_data_segments,
+                        backend: Arc::new(PreparedBackend::Compiled(winch_backend)),
+                        promotion_slot: None,
+                        stack_fallback_source,
+                        stack_fallback_wasmi,
+                    });
+                }
 
                 let winch_pool = Arc::clone(&winch_backend.instance_pool);
                 let winch_holder = Arc::new(TieredWinchHolder::new(winch_backend));
@@ -1588,6 +1788,8 @@ impl WasmEngine for WasmtimeEngine {
                     initial_data_segments,
                     backend: Arc::new(PreparedBackend::TieredCold(winch_holder)),
                     promotion_slot,
+                    stack_fallback_source,
+                    stack_fallback_wasmi,
                 })
             }
         }
@@ -1604,6 +1806,24 @@ impl WasmEngine for WasmtimeEngine {
         }
 
         self.reap_promoted_winch_backends();
+
+        // PRR-075: Never enter synchronous native Wasmtime code on an OS thread whose remaining
+        // stack is smaller than `max_wasm_stack_bytes + MIN_EXEC_HOST_HEADROOM_BYTES` (which could
+        // cross the OS stack guard page and SIGSEGV/abort on deep recursion). Either fail cleanly
+        // when strict mode is requested, or transparently route to the heap-stacked `wasmi`
+        // fallback so consensus execution remains 100% deterministic and crash-free on any thread!
+        if !matches!(
+            &*module.backend,
+            PreparedBackend::InterpreterFallback { .. }
+        ) && let Err(stack_err) = self.verify_current_thread_stack()
+        {
+            if self.strict_thread_stack_check {
+                return Err(stack_err);
+            }
+            self.stack_fallback_count.fetch_add(1, Ordering::Relaxed);
+            let wasmi_mod = module.get_or_prepare_stack_fallback(&self.wasmi_fallback)?;
+            return self.wasmi_fallback.execute(wasmi_mod, invocation, host);
+        }
 
         let (active, running_pre_promotion_winch) = match &*module.backend {
             PreparedBackend::InterpreterFallback { wasmi_module } => {
@@ -1813,6 +2033,23 @@ mod tests {
             .expect("validate and rewrite")
     }
 
+    /// Runs a Wasmtime test body on an OS thread sized for `WinchConfig::required_os_thread_stack_bytes`
+    /// so PRR-075's thread-stack guard executes natively instead of routing through `wasmi_fallback`.
+    fn run_on_native_stack<F, R>(cfg: &WasmConfig, f: F) -> R
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let stack = WinchConfig::required_os_thread_stack_bytes(cfg).max(16 * 1024 * 1024);
+        thread::Builder::new()
+            .name("wasmtime-native-unit".into())
+            .stack_size(stack)
+            .spawn(f)
+            .expect("spawn native-stack unit test thread")
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
     #[test]
     fn default_winch_and_cranelift_configs_validate() {
         let wasm_cfg = WasmConfig::default();
@@ -1825,7 +2062,7 @@ mod tests {
             winch.memory_shrink_strategy(),
             MemoryShrinkStrategy::SoftwareBoundsGuard
         );
-        assert_eq!(winch.config().winch.async_stack_size_bytes, 4 * 1024 * 1024);
+        assert_eq!(winch.config().winch.async_stack_size_bytes, 6 * 1024 * 1024);
 
         let cranelift = WasmtimeEngine::new(WasmtimeEngineConfig::cranelift_default(), &wasm_cfg)
             .expect("default cranelift config is valid");
@@ -1837,7 +2074,7 @@ mod tests {
         assert_eq!(tiered.engine_id(), TIERED_ENGINE_ID);
         assert_eq!(tiered.tiered_stats(), TieredCompileStats::default());
 
-        // Vaulta-style 1,024 call depth dynamically scales stack to 12 MiB.
+        // Vaulta-style 1,024 call depth dynamically scales stack to 22 MiB (PRR-011).
         let vaulta_cfg = WasmConfig {
             max_call_depth: 1_024,
             ..WasmConfig::default()
@@ -1847,9 +2084,15 @@ mod tests {
             winch_vaulta.config().winch.max_wasm_stack_bytes
                 >= WinchConfig::min_safe_stack_bytes(&vaulta_cfg)
         );
+        assert!(winch_vaulta.config().winch.max_wasm_stack_bytes >= 20 * 1024 * 1024);
         assert_eq!(
             winch_vaulta.config().winch.async_stack_size_bytes,
             winch_vaulta.config().winch.max_wasm_stack_bytes
+        );
+        assert_eq!(
+            WinchConfig::required_os_thread_stack_bytes(&vaulta_cfg),
+            winch_vaulta.config().winch.max_wasm_stack_bytes
+                + WinchConfig::HOST_STACK_HEADROOM_BYTES
         );
     }
 
@@ -1891,7 +2134,18 @@ mod tests {
             small_async_stack.validate(&wasm_cfg),
             Err(WasmtimeConfigError::AsyncStackTooSmall {
                 configured: 2 * 1024 * 1024,
-                max_wasm_stack: 4 * 1024 * 1024,
+                max_wasm_stack: 6 * 1024 * 1024,
+            })
+        );
+
+        let mut huge_stack = WasmtimeEngineConfig::winch_default();
+        huge_stack.winch.max_wasm_stack_bytes = WinchConfig::MAX_NATIVE_WASM_STACK_BYTES + 1;
+        huge_stack.winch.async_stack_size_bytes = huge_stack.winch.max_wasm_stack_bytes;
+        assert_eq!(
+            huge_stack.validate(&wasm_cfg),
+            Err(WasmtimeConfigError::StackTooLarge {
+                configured: WinchConfig::MAX_NATIVE_WASM_STACK_BYTES + 1,
+                maximum: WinchConfig::MAX_NATIVE_WASM_STACK_BYTES,
             })
         );
 
@@ -2130,37 +2384,43 @@ mod tests {
         m.section(&data);
 
         let cfg = WasmConfig::default();
-        let rewritten = rewrite(&m.finish(), SoftFloatPlacement::InModulePureWasm, &cfg);
-        let winch = WasmtimeEngine::winch(&cfg).expect("winch");
-        let prep = winch.prepare(&rewritten).expect("prepare");
+        let wasm_bytes = m.finish();
+        run_on_native_stack(&cfg, move || {
+            let rewritten = rewrite(&wasm_bytes, SoftFloatPlacement::InModulePureWasm, &cfg);
+            let winch = WasmtimeEngine::winch(&cfg).expect("winch");
+            let prep = winch.prepare(&rewritten).expect("prepare");
 
-        // Run 1: normal
-        let inv_ok = test_invocation("alice", "ok", &cfg);
-        let mut rt1 = HostRuntime::new(InMemoryHostBackend::new(inv_ok.receiver));
-        assert_eq!(
-            winch.execute(&prep, &inv_ok, &mut rt1).unwrap(),
-            ExecutionOutcome::Completed
-        );
-        assert_eq!(prep.cached_instance_count(), 1);
-        let expected = [100u32.to_le_bytes(), 0x1122_3344u32.to_le_bytes()].concat();
-        assert_eq!(rt1.backend().return_value.as_slice(), expected.as_slice());
+            // Run 1: normal
+            let inv_ok = test_invocation("alice", "ok", &cfg);
+            let mut rt1 = HostRuntime::new(InMemoryHostBackend::new(inv_ok.receiver));
+            assert_eq!(
+                winch.execute(&prep, &inv_ok, &mut rt1).unwrap(),
+                ExecutionOutcome::Completed
+            );
+            assert_eq!(winch.stack_fallback_count(), 0);
+            assert_eq!(prep.cached_instance_count(), 1);
+            let expected = [100u32.to_le_bytes(), 0x1122_3344u32.to_le_bytes()].concat();
+            assert_eq!(rt1.backend().return_value.as_slice(), expected.as_slice());
 
-        // Run 2: traps AFTER dirtying global + memory
-        let inv_trap = test_invocation("alice", "trap", &cfg);
-        let mut rt2 = HostRuntime::new(InMemoryHostBackend::new(inv_trap.receiver));
-        assert_eq!(
-            winch.execute(&prep, &inv_trap, &mut rt2).unwrap(),
-            ExecutionOutcome::Trapped(TrapKind::Unreachable)
-        );
-        assert_eq!(prep.cached_instance_count(), 1);
+            // Run 2: traps AFTER dirtying global + memory
+            let inv_trap = test_invocation("alice", "trap", &cfg);
+            let mut rt2 = HostRuntime::new(InMemoryHostBackend::new(inv_trap.receiver));
+            assert_eq!(
+                winch.execute(&prep, &inv_trap, &mut rt2).unwrap(),
+                ExecutionOutcome::Trapped(TrapKind::Unreachable)
+            );
+            assert_eq!(winch.stack_fallback_count(), 0);
+            assert_eq!(prep.cached_instance_count(), 1);
 
-        // Run 3: reuses pooled instance, MUST observe pristine initial global + data segment!
-        let mut rt3 = HostRuntime::new(InMemoryHostBackend::new(inv_ok.receiver));
-        assert_eq!(
-            winch.execute(&prep, &inv_ok, &mut rt3).unwrap(),
-            ExecutionOutcome::Completed
-        );
-        assert_eq!(rt3.backend().return_value.as_slice(), expected.as_slice());
+            // Run 3: reuses pooled instance, MUST observe pristine initial global + data segment!
+            let mut rt3 = HostRuntime::new(InMemoryHostBackend::new(inv_ok.receiver));
+            assert_eq!(
+                winch.execute(&prep, &inv_ok, &mut rt3).unwrap(),
+                ExecutionOutcome::Completed
+            );
+            assert_eq!(winch.stack_fallback_count(), 0);
+            assert_eq!(rt3.backend().return_value.as_slice(), expected.as_slice());
+        });
     }
 
     #[test]
@@ -2312,23 +2572,35 @@ mod tests {
         let ba = Arc::clone(&barrier);
         let bb = Arc::clone(&barrier);
 
-        let ta = thread::spawn(move || {
-            let mut inv = test_invocation("alice", "spin", &cfg);
-            inv.deadline_us = 10_000; // 10 ms hard timeout
-            let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
-            ba.wait();
-            let t0 = Instant::now();
-            let out = engine_a.execute(&prep_a, &inv, &mut rt).expect("exec A");
-            (out, t0.elapsed())
-        });
+        let stack = WinchConfig::required_os_thread_stack_bytes(&cfg).max(16 * 1024 * 1024);
+        let ta = thread::Builder::new()
+            .name("epoch-spin-a".into())
+            .stack_size(stack)
+            .spawn(move || {
+                let mut inv = test_invocation("alice", "spin", &cfg);
+                inv.deadline_us = 10_000; // 10 ms hard timeout
+                let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+                ba.wait();
+                let t0 = Instant::now();
+                let out = engine_a.execute(&prep_a, &inv, &mut rt).expect("exec A");
+                assert_eq!(engine_a.stack_fallback_count(), 0);
+                (out, t0.elapsed())
+            })
+            .expect("spawn A");
 
-        let tb = thread::spawn(move || {
-            let mut inv = test_invocation("bob", "work", &cfg);
-            inv.deadline_us = 5_000_000; // 5 s budget
-            let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
-            bb.wait();
-            engine_b.execute(&prep_b, &inv, &mut rt).expect("exec B")
-        });
+        let tb = thread::Builder::new()
+            .name("epoch-work-b".into())
+            .stack_size(stack)
+            .spawn(move || {
+                let mut inv = test_invocation("bob", "work", &cfg);
+                inv.deadline_us = 5_000_000; // 5 s budget
+                let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+                bb.wait();
+                let out = engine_b.execute(&prep_b, &inv, &mut rt).expect("exec B");
+                assert_eq!(engine_b.stack_fallback_count(), 0);
+                out
+            })
+            .expect("spawn B");
 
         let (out_a, elapsed_a) = ta.join().expect("join A");
         let out_b = tb.join().expect("join B");
@@ -2976,69 +3248,72 @@ mod tests {
     #[test]
     fn pooling_engine_evicts_idle_instances_across_more_contracts_than_pool_slots() {
         let cfg = WasmConfig::default();
-        let winch = WasmtimeEngine::winch(&cfg).expect("winch");
-        let total_contracts = (DEFAULT_POOL_SLOTS as usize) + 16;
+        run_on_native_stack(&cfg, move || {
+            let winch = WasmtimeEngine::winch(&cfg).expect("winch");
+            let total_contracts = (DEFAULT_POOL_SLOTS as usize) + 16;
 
-        let mut prepared = Vec::with_capacity(total_contracts);
-        for i in 0..total_contracts {
-            let mut m = EncModule::new();
-            let mut types = TypeSection::new();
-            types.ty().function([EncValType::I32, EncValType::I32], []); // 0: set_action_return_value
-            types
-                .ty()
-                .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 1: apply
-            m.section(&types);
-            let mut imports = ImportSection::new();
-            imports.import("env", "set_action_return_value", EntityType::Function(0));
-            m.section(&imports);
-            let mut funcs = FunctionSection::new();
-            funcs.function(1);
-            m.section(&funcs);
-            let mut mems = MemorySection::new();
-            mems.memory(MemoryType {
-                minimum: 1,
-                maximum: Some(2),
-                memory64: false,
-                shared: false,
-                page_size_log2: None,
-            });
-            m.section(&mems);
-            let mut exports = ExportSection::new();
-            exports.export("apply", ExportKind::Func, 1);
-            exports.export("memory", ExportKind::Memory, 0);
-            m.section(&exports);
-            let mut code = CodeSection::new();
-            let mut body = Function::new([]);
-            body.instruction(&Instruction::I32Const(0));
-            body.instruction(&Instruction::I32Const(i as i32));
-            body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
-            body.instruction(&Instruction::I32Const(0));
-            body.instruction(&Instruction::I32Const(4));
-            body.instruction(&Instruction::Call(0));
-            body.instruction(&Instruction::End);
-            code.function(&body);
-            m.section(&code);
+            let mut prepared = Vec::with_capacity(total_contracts);
+            for i in 0..total_contracts {
+                let mut m = EncModule::new();
+                let mut types = TypeSection::new();
+                types.ty().function([EncValType::I32, EncValType::I32], []); // 0: set_action_return_value
+                types
+                    .ty()
+                    .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 1: apply
+                m.section(&types);
+                let mut imports = ImportSection::new();
+                imports.import("env", "set_action_return_value", EntityType::Function(0));
+                m.section(&imports);
+                let mut funcs = FunctionSection::new();
+                funcs.function(1);
+                m.section(&funcs);
+                let mut mems = MemorySection::new();
+                mems.memory(MemoryType {
+                    minimum: 1,
+                    maximum: Some(2),
+                    memory64: false,
+                    shared: false,
+                    page_size_log2: None,
+                });
+                m.section(&mems);
+                let mut exports = ExportSection::new();
+                exports.export("apply", ExportKind::Func, 1);
+                exports.export("memory", ExportKind::Memory, 0);
+                m.section(&exports);
+                let mut code = CodeSection::new();
+                let mut body = Function::new([]);
+                body.instruction(&Instruction::I32Const(0));
+                body.instruction(&Instruction::I32Const(i as i32));
+                body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+                body.instruction(&Instruction::I32Const(0));
+                body.instruction(&Instruction::I32Const(4));
+                body.instruction(&Instruction::Call(0));
+                body.instruction(&Instruction::End);
+                code.function(&body);
+                m.section(&code);
 
-            let rw = rewrite(&m.finish(), SoftFloatPlacement::InModulePureWasm, &cfg);
-            prepared.push(winch.prepare(&rw).expect("prepare contract"));
-        }
-
-        // Execute every distinct contract twice (exceeding DEFAULT_POOL_SLOTS), proving idle
-        // eviction prevents PoolConcurrencyLimitError and preserves exact per-contract results.
-        for _round in 0..2 {
-            for (i, prep) in prepared.iter().enumerate() {
-                let inv = test_invocation("alice", "ping", &cfg);
-                let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
-                assert_eq!(
-                    winch.execute(prep, &inv, &mut rt).expect("execute"),
-                    ExecutionOutcome::Completed
-                );
-                assert_eq!(
-                    rt.backend().return_value.as_slice(),
-                    &(i as u32).to_le_bytes()
-                );
+                let rw = rewrite(&m.finish(), SoftFloatPlacement::InModulePureWasm, &cfg);
+                prepared.push(winch.prepare(&rw).expect("prepare contract"));
             }
-        }
+
+            // Execute every distinct contract twice (exceeding DEFAULT_POOL_SLOTS), proving idle
+            // eviction prevents PoolConcurrencyLimitError and preserves exact per-contract results.
+            for _round in 0..2 {
+                for (i, prep) in prepared.iter().enumerate() {
+                    let inv = test_invocation("alice", "ping", &cfg);
+                    let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+                    assert_eq!(
+                        winch.execute(prep, &inv, &mut rt).expect("execute"),
+                        ExecutionOutcome::Completed
+                    );
+                    assert_eq!(
+                        rt.backend().return_value.as_slice(),
+                        &(i as u32).to_le_bytes()
+                    );
+                }
+            }
+            assert_eq!(winch.stack_fallback_count(), 0);
+        });
     }
 
     #[test]
@@ -3471,29 +3746,33 @@ mod tests {
 
         let default_cfg = WasmConfig::default();
         assert_eq!(default_cfg.max_pages, 528);
-        let rw = rewrite(
-            &m.finish(),
-            SoftFloatPlacement::InModulePureWasm,
-            &default_cfg,
-        );
+        let wasm_bytes = m.finish();
+        run_on_native_stack(&default_cfg, move || {
+            let rw = rewrite(
+                &wasm_bytes,
+                SoftFloatPlacement::InModulePureWasm,
+                &default_cfg,
+            );
 
-        // Verify both direct Winch (native pooled) and Lockstep (`wasmi == Winch`) agree 100%!
-        let lockstep = LockstepEngine::new_wasmi_winch(&default_cfg).expect("lockstep");
-        let prep = lockstep.prepare(&rw).expect("prepare");
-        let mut inv = test_invocation("alice", "grow4k", &default_cfg);
-        inv.max_pages = 4_096;
+            // Verify both direct Winch (native pooled) and Lockstep (`wasmi == Winch`) agree 100%!
+            let lockstep = LockstepEngine::new_wasmi_winch(&default_cfg).expect("lockstep");
+            let prep = lockstep.prepare(&rw).expect("prepare");
+            let mut inv = test_invocation("alice", "grow4k", &default_cfg);
+            inv.max_pages = 4_096;
 
-        let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
-        assert_eq!(
-            lockstep.execute(&prep, &inv, &mut rt).expect("execute"),
-            ExecutionOutcome::Completed
-        );
-        let ret = &rt.backend().return_value;
-        assert_eq!(ret.len(), 16);
-        assert_eq!(i32::from_le_bytes(ret[0..4].try_into().unwrap()), 1);
-        assert_eq!(i32::from_le_bytes(ret[4..8].try_into().unwrap()), 2_500);
-        assert_eq!(i32::from_le_bytes(ret[8..12].try_into().unwrap()), -1);
-        assert_eq!(i32::from_le_bytes(ret[12..16].try_into().unwrap()), 4_096);
+            let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+            assert_eq!(
+                lockstep.execute(&prep, &inv, &mut rt).expect("execute"),
+                ExecutionOutcome::Completed
+            );
+            assert_eq!(lockstep.winch().stack_fallback_count(), 0);
+            let ret = &rt.backend().return_value;
+            assert_eq!(ret.len(), 16);
+            assert_eq!(i32::from_le_bytes(ret[0..4].try_into().unwrap()), 1);
+            assert_eq!(i32::from_le_bytes(ret[4..8].try_into().unwrap()), 2_500);
+            assert_eq!(i32::from_le_bytes(ret[8..12].try_into().unwrap()), -1);
+            assert_eq!(i32::from_le_bytes(ret[12..16].try_into().unwrap()), 4_096);
+        });
     }
 
     fn build_tagged_return_contract(tag: u32) -> Vec<u8> {
@@ -3600,218 +3879,227 @@ mod tests {
         };
 
         let cfg = WasmConfig::default();
-        let rw_active = rewrite(
-            &build_tagged_return_contract(0xA11C_0001),
-            SoftFloatPlacement::InModulePureWasm,
-            &cfg,
-        );
-        let rw_idle = rewrite(
-            &build_tagged_return_contract(0xA11C_0002),
-            SoftFloatPlacement::InModulePureWasm,
-            &cfg,
-        );
+        run_on_native_stack(&cfg, move || {
+            let rw_active = rewrite(
+                &build_tagged_return_contract(0xA11C_0001),
+                SoftFloatPlacement::InModulePureWasm,
+                &cfg,
+            );
+            let rw_idle = rewrite(
+                &build_tagged_return_contract(0xA11C_0002),
+                SoftFloatPlacement::InModulePureWasm,
+                &cfg,
+            );
 
-        let mut tiered_cfg = WasmtimeEngineConfig::tiered_for(&cfg);
-        tiered_cfg.cranelift.compile_timeout_ms = 30_000;
-        let tiered = WasmtimeEngine::new(tiered_cfg, &cfg)
-            .expect("tiered engine")
-            .with_compiler_bin(bin);
+            let mut tiered_cfg = WasmtimeEngineConfig::tiered_for(&cfg);
+            tiered_cfg.cranelift.compile_timeout_ms = 30_000;
+            let tiered = WasmtimeEngine::new(tiered_cfg, &cfg)
+                .expect("tiered engine")
+                .with_compiler_bin(bin);
 
-        let prep_active = tiered.prepare(&rw_active).expect("prepare active");
-        let prep_idle = tiered.prepare(&rw_idle).expect("prepare idle");
-        assert!(prep_active.has_live_winch_backend());
-        assert!(prep_idle.has_live_winch_backend());
+            let prep_active = tiered.prepare(&rw_active).expect("prepare active");
+            let prep_idle = tiered.prepare(&rw_idle).expect("prepare idle");
+            assert!(prep_active.has_live_winch_backend());
+            assert!(prep_idle.has_live_winch_backend());
 
-        let weak_active_winch = prep_active
-            .winch_backend_weak()
-            .expect("tiered cold module holds Winch backend pre-promotion");
-        let weak_idle_winch = prep_idle
-            .winch_backend_weak()
-            .expect("idle tiered cold module holds Winch backend pre-promotion");
-        assert!(weak_active_winch.strong_count() >= 1);
-        assert!(weak_idle_winch.strong_count() >= 1);
+            let weak_active_winch = prep_active
+                .winch_backend_weak()
+                .expect("tiered cold module holds Winch backend pre-promotion");
+            let weak_idle_winch = prep_idle
+                .winch_backend_weak()
+                .expect("idle tiered cold module holds Winch backend pre-promotion");
+            assert!(weak_active_winch.strong_count() >= 1);
+            assert!(weak_idle_winch.strong_count() >= 1);
 
-        // Execute `prep_active` pre-promotion on Winch so a Winch pooled instance is live.
-        let inv = test_invocation("alice", "ping", &cfg);
-        let mut rt_pre = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
-        assert_eq!(
-            tiered.execute(&prep_active, &inv, &mut rt_pre).unwrap(),
-            ExecutionOutcome::Completed
-        );
-        assert_eq!(
-            rt_pre.backend().return_value.as_slice(),
-            &0xA11C_0001u32.to_le_bytes()
-        );
+            // Execute `prep_active` pre-promotion on Winch so a Winch pooled instance is live.
+            let inv = test_invocation("alice", "ping", &cfg);
+            let mut rt_pre = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+            assert_eq!(
+                tiered.execute(&prep_active, &inv, &mut rt_pre).unwrap(),
+                ExecutionOutcome::Completed
+            );
+            assert_eq!(tiered.stack_fallback_count(), 0);
+            assert_eq!(
+                rt_pre.backend().return_value.as_slice(),
+                &0xA11C_0001u32.to_le_bytes()
+            );
 
-        // Wait for background OOP Cranelift promotion of BOTH contracts.
-        let deadline = Instant::now() + std::time::Duration::from_secs(20);
-        while Instant::now() < deadline && tiered.tiered_stats().promoted < 2 {
-            thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(
-            tiered.tiered_stats().promoted >= 2,
-            "expected both contracts promoted, stats={:?}",
-            tiered.tiered_stats()
-        );
+            // Wait for background OOP Cranelift promotion of BOTH contracts.
+            let deadline = Instant::now() + std::time::Duration::from_secs(20);
+            while Instant::now() < deadline && tiered.tiered_stats().promoted < 2 {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(
+                tiered.tiered_stats().promoted >= 2,
+                "expected both contracts promoted, stats={:?}",
+                tiered.tiered_stats()
+            );
 
-        // Even BEFORE executing `prep_idle` again, `tiered_stats()` reaped its superseded Winch
-        // backend so BOTH Winch `CompiledBackend`s (`InstancePre` + Winch `Module` + pool) are gone!
-        assert_eq!(
-            weak_idle_winch.strong_count(),
-            0,
-            "idle promoted contract must drop superseded Winch CompiledBackend immediately"
-        );
-        assert_eq!(
-            weak_active_winch.strong_count(),
-            0,
-            "active promoted contract must drop superseded Winch CompiledBackend immediately"
-        );
-        assert!(!prep_active.has_live_winch_backend());
-        assert!(!prep_idle.has_live_winch_backend());
-        assert!(prep_active.is_cranelift_promoted());
-        assert!(prep_idle.is_cranelift_promoted());
-        assert_eq!(
-            tiered.winch_pool_registry.live_cached_count(),
-            0,
-            "all lean Winch pooling slots must be released after promotion"
-        );
+            // Even BEFORE executing `prep_idle` again, `tiered_stats()` reaped its superseded Winch
+            // backend so BOTH Winch `CompiledBackend`s (`InstancePre` + Winch `Module` + pool) are gone!
+            assert_eq!(
+                weak_idle_winch.strong_count(),
+                0,
+                "idle promoted contract must drop superseded Winch CompiledBackend immediately"
+            );
+            assert_eq!(
+                weak_active_winch.strong_count(),
+                0,
+                "active promoted contract must drop superseded Winch CompiledBackend immediately"
+            );
+            assert!(!prep_active.has_live_winch_backend());
+            assert!(!prep_idle.has_live_winch_backend());
+            assert!(prep_active.is_cranelift_promoted());
+            assert!(prep_idle.is_cranelift_promoted());
+            assert_eq!(
+                tiered.winch_pool_registry.live_cached_count(),
+                0,
+                "all lean Winch pooling slots must be released after promotion"
+            );
 
-        // Subsequent execution runs on promoted Cranelift with identical output and zero Winch slots.
-        let mut rt_post = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
-        assert_eq!(
-            tiered.execute(&prep_active, &inv, &mut rt_post).unwrap(),
-            ExecutionOutcome::Completed
-        );
-        assert_eq!(
-            rt_post.backend().return_value.as_slice(),
-            &0xA11C_0001u32.to_le_bytes()
-        );
-        assert_eq!(tiered.winch_pool_registry.live_cached_count(), 0);
-        assert_eq!(
-            tiered
-                .cranelift_pool_registry
-                .as_ref()
-                .expect("cl reg")
-                .live_cached_count(),
-            1
-        );
+            // Subsequent execution runs on promoted Cranelift with identical output and zero Winch slots.
+            let mut rt_post = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+            assert_eq!(
+                tiered.execute(&prep_active, &inv, &mut rt_post).unwrap(),
+                ExecutionOutcome::Completed
+            );
+            assert_eq!(tiered.stack_fallback_count(), 0);
+            assert_eq!(
+                rt_post.backend().return_value.as_slice(),
+                &0xA11C_0001u32.to_le_bytes()
+            );
+            assert_eq!(tiered.winch_pool_registry.live_cached_count(), 0);
+            assert_eq!(
+                tiered
+                    .cranelift_pool_registry
+                    .as_ref()
+                    .expect("cl reg")
+                    .live_cached_count(),
+                1
+            );
+        });
     }
 
     #[test]
     fn tiered_lean_winch_pool_evicts_over_32_contracts_and_grows_above_1mib_keep_resident() {
         let cfg = WasmConfig::default();
-        // Point compiler binary to a nonexistent path so all 48 contracts stay on Tiered's lean
-        // 4-slot x 256 KiB Winch pool (12x oversubscription!), proving eviction never errors.
-        let tiered = WasmtimeEngine::tiered(&cfg)
-            .expect("tiered engine")
-            .with_compiler_bin("/nonexistent/antelope-cranelift-compiler");
-        let total_contracts = (DEFAULT_POOL_SLOTS as usize) + 16;
+        run_on_native_stack(&cfg, move || {
+            // Point compiler binary to a nonexistent path so all 48 contracts stay on Tiered's lean
+            // 4-slot x 256 KiB Winch pool (12x oversubscription!), proving eviction never errors.
+            let tiered = WasmtimeEngine::tiered(&cfg)
+                .expect("tiered engine")
+                .with_compiler_bin("/nonexistent/antelope-cranelift-compiler");
+            let total_contracts = (DEFAULT_POOL_SLOTS as usize) + 16;
 
-        let prepared: Vec<WasmtimePreparedModule> = (0..total_contracts)
-            .map(|i| {
-                let rw = rewrite(
-                    &build_tagged_return_contract(0xB000_0000 + i as u32),
-                    SoftFloatPlacement::InModulePureWasm,
-                    &cfg,
-                );
-                tiered.prepare(&rw).expect("prepare tiered contract")
-            })
-            .collect();
+            let prepared: Vec<WasmtimePreparedModule> = (0..total_contracts)
+                .map(|i| {
+                    let rw = rewrite(
+                        &build_tagged_return_contract(0xB000_0000 + i as u32),
+                        SoftFloatPlacement::InModulePureWasm,
+                        &cfg,
+                    );
+                    tiered.prepare(&rw).expect("prepare tiered contract")
+                })
+                .collect();
 
-        for _round in 0..2 {
-            for (i, prep) in prepared.iter().enumerate() {
-                let inv = test_invocation("alice", "ping", &cfg);
-                let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+            for _round in 0..2 {
+                for (i, prep) in prepared.iter().enumerate() {
+                    let inv = test_invocation("alice", "ping", &cfg);
+                    let mut rt = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
+                    assert_eq!(
+                        tiered.execute(prep, &inv, &mut rt).expect("execute"),
+                        ExecutionOutcome::Completed
+                    );
+                    assert_eq!(
+                        rt.backend().return_value.as_slice(),
+                        &(0xB000_0000 + i as u32).to_le_bytes()
+                    );
+                    assert!(
+                        tiered.winch_pool_registry.live_cached_count()
+                            <= tiered.winch_pool_registry.max_cached(),
+                        "lean Winch live cached instances must stay within max_cached budget"
+                    );
+                }
+            }
+            assert_eq!(tiered.stack_fallback_count(), 0);
+
+            // Verify repeated `pbench::mem`-style `memory.grow` past `POOL_LINEAR_MEMORY_KEEP_RESIDENT`
+            // (growing 1 -> 32 pages = 2 MiB, writing high page, and asserting clean zero-fill on next call).
+            let mut grow_m = EncModule::new();
+            let mut types = TypeSection::new();
+            types.ty().function([EncValType::I32, EncValType::I32], []); // 0: set_action_return_value
+            types
+                .ty()
+                .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 1: apply
+            grow_m.section(&types);
+            let mut imports = ImportSection::new();
+            imports.import("env", "set_action_return_value", EntityType::Function(0));
+            grow_m.section(&imports);
+            let mut funcs = FunctionSection::new();
+            funcs.function(1);
+            grow_m.section(&funcs);
+            let mut mems = MemorySection::new();
+            mems.memory(MemoryType {
+                minimum: 1,
+                maximum: Some(64),
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            });
+            grow_m.section(&mems);
+            let mut exports = ExportSection::new();
+            exports.export("apply", ExportKind::Func, 1);
+            exports.export("memory", ExportKind::Memory, 0);
+            grow_m.section(&exports);
+            let mut code = CodeSection::new();
+            let mut body = Function::new([]);
+            // Grow by 31 pages (total 32 pages = 2 MiB > 1 MiB keep_resident), read word at 2 MiB - 4
+            // (must be 0 on every fresh run!), then dirty it with 0xDEAD_BEEF and return the prior word + new size.
+            let high_addr: i32 = 32 * 65_536 - 4;
+            body.instruction(&Instruction::I32Const(31));
+            body.instruction(&Instruction::MemoryGrow(0));
+            body.instruction(&Instruction::Drop);
+            body.instruction(&Instruction::I32Const(0));
+            body.instruction(&Instruction::I32Const(high_addr));
+            body.instruction(&Instruction::I32Load(mem_arg(0, 2)));
+            body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+            body.instruction(&Instruction::I32Const(high_addr));
+            body.instruction(&Instruction::I32Const(0xDEAD_BEEFu32 as i32));
+            body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+            body.instruction(&Instruction::I32Const(4));
+            body.instruction(&Instruction::MemorySize(0));
+            body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
+            body.instruction(&Instruction::I32Const(0));
+            body.instruction(&Instruction::I32Const(8));
+            body.instruction(&Instruction::Call(0));
+            body.instruction(&Instruction::End);
+            code.function(&body);
+            grow_m.section(&code);
+
+            let grow_rw = rewrite(&grow_m.finish(), SoftFloatPlacement::InModulePureWasm, &cfg);
+            let winch_primary = WasmtimeEngine::winch(&cfg).expect("winch");
+            let prep_winch = winch_primary.prepare(&grow_rw).expect("prep grow winch");
+            let prep_tiered = tiered.prepare(&grow_rw).expect("prep grow tiered");
+            let inv = test_invocation("alice", "mem", &cfg);
+            let expected = [0u32.to_le_bytes(), 32u32.to_le_bytes()].concat();
+            for _ in 0..4 {
+                let mut rt_w = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
                 assert_eq!(
-                    tiered.execute(prep, &inv, &mut rt).expect("execute"),
+                    winch_primary.execute(&prep_winch, &inv, &mut rt_w).unwrap(),
                     ExecutionOutcome::Completed
                 );
+                assert_eq!(rt_w.backend().return_value.as_slice(), expected.as_slice());
+
+                let mut rt_t = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
                 assert_eq!(
-                    rt.backend().return_value.as_slice(),
-                    &(0xB000_0000 + i as u32).to_le_bytes()
+                    tiered.execute(&prep_tiered, &inv, &mut rt_t).unwrap(),
+                    ExecutionOutcome::Completed
                 );
-                assert!(
-                    tiered.winch_pool_registry.live_cached_count()
-                        <= tiered.winch_pool_registry.max_cached(),
-                    "lean Winch live cached instances must stay within max_cached budget"
-                );
+                assert_eq!(rt_t.backend().return_value.as_slice(), expected.as_slice());
             }
-        }
-
-        // Verify repeated `pbench::mem`-style `memory.grow` past `POOL_LINEAR_MEMORY_KEEP_RESIDENT`
-        // (growing 1 -> 32 pages = 2 MiB, writing high page, and asserting clean zero-fill on next call).
-        let mut grow_m = EncModule::new();
-        let mut types = TypeSection::new();
-        types.ty().function([EncValType::I32, EncValType::I32], []); // 0: set_action_return_value
-        types
-            .ty()
-            .function([EncValType::I64, EncValType::I64, EncValType::I64], []); // 1: apply
-        grow_m.section(&types);
-        let mut imports = ImportSection::new();
-        imports.import("env", "set_action_return_value", EntityType::Function(0));
-        grow_m.section(&imports);
-        let mut funcs = FunctionSection::new();
-        funcs.function(1);
-        grow_m.section(&funcs);
-        let mut mems = MemorySection::new();
-        mems.memory(MemoryType {
-            minimum: 1,
-            maximum: Some(64),
-            memory64: false,
-            shared: false,
-            page_size_log2: None,
+            assert_eq!(winch_primary.stack_fallback_count(), 0);
+            assert_eq!(tiered.stack_fallback_count(), 0);
         });
-        grow_m.section(&mems);
-        let mut exports = ExportSection::new();
-        exports.export("apply", ExportKind::Func, 1);
-        exports.export("memory", ExportKind::Memory, 0);
-        grow_m.section(&exports);
-        let mut code = CodeSection::new();
-        let mut body = Function::new([]);
-        // Grow by 31 pages (total 32 pages = 2 MiB > 1 MiB keep_resident), read word at 2 MiB - 4
-        // (must be 0 on every fresh run!), then dirty it with 0xDEAD_BEEF and return the prior word + new size.
-        let high_addr: i32 = 32 * 65_536 - 4;
-        body.instruction(&Instruction::I32Const(31));
-        body.instruction(&Instruction::MemoryGrow(0));
-        body.instruction(&Instruction::Drop);
-        body.instruction(&Instruction::I32Const(0));
-        body.instruction(&Instruction::I32Const(high_addr));
-        body.instruction(&Instruction::I32Load(mem_arg(0, 2)));
-        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
-        body.instruction(&Instruction::I32Const(high_addr));
-        body.instruction(&Instruction::I32Const(0xDEAD_BEEFu32 as i32));
-        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
-        body.instruction(&Instruction::I32Const(4));
-        body.instruction(&Instruction::MemorySize(0));
-        body.instruction(&Instruction::I32Store(mem_arg(0, 2)));
-        body.instruction(&Instruction::I32Const(0));
-        body.instruction(&Instruction::I32Const(8));
-        body.instruction(&Instruction::Call(0));
-        body.instruction(&Instruction::End);
-        code.function(&body);
-        grow_m.section(&code);
-
-        let grow_rw = rewrite(&grow_m.finish(), SoftFloatPlacement::InModulePureWasm, &cfg);
-        let winch_primary = WasmtimeEngine::winch(&cfg).expect("winch");
-        let prep_winch = winch_primary.prepare(&grow_rw).expect("prep grow winch");
-        let prep_tiered = tiered.prepare(&grow_rw).expect("prep grow tiered");
-        let inv = test_invocation("alice", "mem", &cfg);
-        let expected = [0u32.to_le_bytes(), 32u32.to_le_bytes()].concat();
-        for _ in 0..4 {
-            let mut rt_w = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
-            assert_eq!(
-                winch_primary.execute(&prep_winch, &inv, &mut rt_w).unwrap(),
-                ExecutionOutcome::Completed
-            );
-            assert_eq!(rt_w.backend().return_value.as_slice(), expected.as_slice());
-
-            let mut rt_t = HostRuntime::new(InMemoryHostBackend::new(inv.receiver));
-            assert_eq!(
-                tiered.execute(&prep_tiered, &inv, &mut rt_t).unwrap(),
-                ExecutionOutcome::Completed
-            );
-            assert_eq!(rt_t.backend().return_value.as_slice(), expected.as_slice());
-        }
     }
 
     #[test]

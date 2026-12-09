@@ -228,6 +228,11 @@ impl TieredCompilerWorker {
         self.stats.record_cache_hit();
     }
 
+    /// Records an immediate negative-cache fallback during `prepare()` (PRR-038).
+    pub(crate) fn record_fallback(&self) {
+        self.stats.record_fallback();
+    }
+
     /// Returns a consistent telemetry snapshot of background tiering activity.
     #[must_use]
     pub(crate) fn stats(&self) -> TieredCompileStats {

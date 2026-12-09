@@ -10,7 +10,7 @@
 //!   config_fingerprint, code_hash, cwasm_sha256)` and verified BEFORE entering the single
 //!   `#[allow(unsafe_code)]` [`deserialize_verified_cwasm`] boundary.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -303,23 +303,247 @@ impl CwasmCacheKey {
     }
 }
 
-/// Thread-safe in-memory + optional on-disk cache for OOP Cranelift `.cwasm` modules.
-#[derive(Default)]
+/// Default maximum compiled Cranelift modules retained in [`OopCraneliftCache`] RAM (PRR-076).
+pub const DEFAULT_OOP_CACHE_MAX_MODULES: usize = 512;
+
+/// Default maximum cumulative `.cwasm` bytes retained in [`OopCraneliftCache`] RAM (256 MiB, PRR-076).
+pub const DEFAULT_OOP_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default maximum failed/timed-out OOP Cranelift keys retained in the negative cache (PRR-038).
+pub const DEFAULT_OOP_NEGATIVE_CACHE_MAX_ENTRIES: usize = 1_024;
+
+/// Telemetry snapshot for [`OopCraneliftCache`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct OopCacheStats {
+    /// Compiled Cranelift modules currently resident in the bounded in-memory LRU cache.
+    pub modules: usize,
+    /// Cumulative `.cwasm` byte size of currently resident modules.
+    pub bytes: usize,
+    /// Cumulative LRU evictions from the positive in-memory cache.
+    pub evictions: u64,
+    /// Failed/timed-out keys currently resident in the bounded negative cache.
+    pub negative_entries: usize,
+    /// Cumulative negative-cache hits that bypassed re-spawning the OOP compiler.
+    pub negative_hits: u64,
+}
+
+struct CachedModuleEntry {
+    module: Arc<Module>,
+    cwasm_bytes: usize,
+    seq: u64,
+}
+
+struct NegativeCacheEntry {
+    reason: Arc<str>,
+    seq: u64,
+}
+
+struct OopCacheInner {
+    entries: HashMap<CwasmCacheKey, CachedModuleEntry>,
+    lru_order: VecDeque<(CwasmCacheKey, u64)>,
+    total_bytes: usize,
+    max_modules: usize,
+    max_bytes: usize,
+    evictions: u64,
+    negative: HashMap<CwasmCacheKey, NegativeCacheEntry>,
+    negative_order: VecDeque<(CwasmCacheKey, u64)>,
+    max_negative_entries: usize,
+    negative_hits: u64,
+    next_seq: u64,
+}
+
+impl OopCacheInner {
+    fn new(max_modules: usize, max_bytes: usize, max_negative_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            lru_order: VecDeque::new(),
+            total_bytes: 0,
+            max_modules,
+            max_bytes,
+            evictions: 0,
+            negative: HashMap::new(),
+            negative_order: VecDeque::new(),
+            max_negative_entries,
+            negative_hits: 0,
+            next_seq: 1,
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let s = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        s
+    }
+
+    fn evict_positive_to_budget(&mut self) {
+        while self.entries.len() > self.max_modules
+            || (!self.entries.is_empty() && self.total_bytes > self.max_bytes)
+        {
+            let Some((key, seq)) = self.lru_order.pop_front() else {
+                break;
+            };
+            let is_live = self.entries.get(&key).is_some_and(|e| e.seq == seq);
+            if is_live && let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.cwasm_bytes);
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+        if self.lru_order.len() > self.entries.len().saturating_mul(4).max(64) {
+            self.lru_order
+                .retain(|(k, seq)| self.entries.get(k).is_some_and(|e| e.seq == *seq));
+        }
+    }
+
+    fn evict_negative_to_budget(&mut self) {
+        while self.negative.len() > self.max_negative_entries {
+            let Some((key, seq)) = self.negative_order.pop_front() else {
+                break;
+            };
+            let is_live = self.negative.get(&key).is_some_and(|e| e.seq == seq);
+            if is_live {
+                self.negative.remove(&key);
+            }
+        }
+        if self.negative_order.len() > self.negative.len().saturating_mul(4).max(64) {
+            self.negative_order
+                .retain(|(k, seq)| self.negative.get(k).is_some_and(|e| e.seq == *seq));
+        }
+    }
+}
+
+/// Thread-safe bounded LRU in-memory + negative cache for OOP Cranelift `.cwasm` modules
+/// (PRR-038, PRR-076).
 pub(crate) struct OopCraneliftCache {
-    memory: Mutex<HashMap<CwasmCacheKey, Arc<Module>>>,
+    inner: Mutex<OopCacheInner>,
+}
+
+impl Default for OopCraneliftCache {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_OOP_CACHE_MAX_MODULES,
+            DEFAULT_OOP_CACHE_MAX_BYTES,
+            DEFAULT_OOP_NEGATIVE_CACHE_MAX_ENTRIES,
+        )
+    }
 }
 
 impl OopCraneliftCache {
-    pub(crate) fn get_in_memory(&self, key: &CwasmCacheKey) -> Option<Arc<Module>> {
-        self.memory
-            .lock()
-            .ok()
-            .and_then(|map| map.get(key).cloned())
+    pub(crate) fn new(max_modules: usize, max_bytes: usize, max_negative_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(OopCacheInner::new(
+                max_modules,
+                max_bytes,
+                max_negative_entries,
+            )),
+        }
     }
 
-    pub(crate) fn insert_in_memory(&self, key: CwasmCacheKey, module: Arc<Module>) {
-        if let Ok(mut map) = self.memory.lock() {
-            map.insert(key, module);
+    pub(crate) fn reconfigure_limits(
+        &self,
+        max_modules: usize,
+        max_bytes: usize,
+        max_negative_entries: usize,
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.max_modules = max_modules;
+            guard.max_bytes = max_bytes;
+            guard.max_negative_entries = max_negative_entries;
+            guard.evict_positive_to_budget();
+            guard.evict_negative_to_budget();
+        }
+    }
+
+    pub(crate) fn get_in_memory(&self, key: &CwasmCacheKey) -> Option<Arc<Module>> {
+        let mut guard = self.inner.lock().ok()?;
+        let inner = &mut *guard;
+        let seq = inner.alloc_seq();
+        let module = {
+            let entry = inner.entries.get_mut(key)?;
+            entry.seq = seq;
+            Arc::clone(&entry.module)
+        };
+        inner.lru_order.push_back((*key, seq));
+        if inner.lru_order.len() > inner.entries.len().saturating_mul(4).max(64) {
+            let entries = &inner.entries;
+            inner
+                .lru_order
+                .retain(|(k, s)| entries.get(k).is_some_and(|e| e.seq == *s));
+        }
+        Some(module)
+    }
+
+    pub(crate) fn insert_in_memory(
+        &self,
+        key: CwasmCacheKey,
+        module: Arc<Module>,
+        cwasm_bytes: usize,
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.negative.remove(&key);
+            if guard.max_modules == 0 || cwasm_bytes > guard.max_bytes {
+                return;
+            }
+            let seq = guard.alloc_seq();
+            if let Some(prev) = guard.entries.insert(
+                key,
+                CachedModuleEntry {
+                    module,
+                    cwasm_bytes,
+                    seq,
+                },
+            ) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(prev.cwasm_bytes);
+            }
+            guard.total_bytes = guard.total_bytes.saturating_add(cwasm_bytes);
+            guard.lru_order.push_back((key, seq));
+            guard.evict_positive_to_budget();
+        }
+    }
+
+    pub(crate) fn get_negative(&self, key: &CwasmCacheKey) -> Option<Arc<str>> {
+        let mut guard = self.inner.lock().ok()?;
+        let inner = &mut *guard;
+        let seq = inner.alloc_seq();
+        let reason = {
+            let entry = inner.negative.get_mut(key)?;
+            entry.seq = seq;
+            Arc::clone(&entry.reason)
+        };
+        inner.negative_hits = inner.negative_hits.saturating_add(1);
+        inner.negative_order.push_back((*key, seq));
+        if inner.negative_order.len() > inner.negative.len().saturating_mul(4).max(64) {
+            let neg = &inner.negative;
+            inner
+                .negative_order
+                .retain(|(k, s)| neg.get(k).is_some_and(|e| e.seq == *s));
+        }
+        Some(reason)
+    }
+
+    pub(crate) fn insert_negative(&self, key: CwasmCacheKey, reason: Arc<str>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.max_negative_entries == 0 {
+                return;
+            }
+            let seq = guard.alloc_seq();
+            guard
+                .negative
+                .insert(key, NegativeCacheEntry { reason, seq });
+            guard.negative_order.push_back((key, seq));
+            guard.evict_negative_to_budget();
+        }
+    }
+
+    pub(crate) fn stats(&self) -> OopCacheStats {
+        match self.inner.lock() {
+            Ok(guard) => OopCacheStats {
+                modules: guard.entries.len(),
+                bytes: guard.total_bytes,
+                evictions: guard.evictions,
+                negative_entries: guard.negative.len(),
+                negative_hits: guard.negative_hits,
+            },
+            Err(_) => OopCacheStats::default(),
         }
     }
 }
@@ -406,8 +630,9 @@ pub(crate) fn lookup_cached_cwasm(
     )
     .ok()?;
 
+    let cwasm_bytes = env.cwasm_bytes.len();
     let arc = Arc::new(module);
-    cache.insert_in_memory(key, Arc::clone(&arc));
+    cache.insert_in_memory(key, Arc::clone(&arc), cwasm_bytes);
     Some(arc)
 }
 
@@ -471,14 +696,27 @@ pub(crate) fn compile_out_of_process_cancellable(
     }
 
     let key = CwasmCacheKey::new(code_hash, rewritten_wasm, expected_config_fingerprint);
+    // PRR-038: Short-circuit previously failed or timed-out compile bombs immediately without
+    // spawning a child compiler process or stalling the consensus thread.
+    if let Some(neg_reason) = cache.get_negative(&key) {
+        return Err(neg_reason.to_string());
+    }
+
     let bin_path = resolve_compiler_binary(compiler_bin)?;
 
-    let mut child = Command::new(&bin_path)
+    let mut child = match Command::new(&bin_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to spawn OOP compiler `{}`: {e}", bin_path.display()))?;
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let reason = format!("failed to spawn OOP compiler `{}`: {e}", bin_path.display());
+            cache.insert_negative(key, Arc::from(reason.as_str()));
+            return Err(reason);
+        }
+    };
 
     let req = CompileRequest {
         settings,
@@ -540,9 +778,10 @@ pub(crate) fn compile_out_of_process_cancellable(
                     let _ = writer_handle.join();
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
-                    return Err(format!(
-                        "OOP Cranelift compile timeout exceeded ({compile_timeout_ms} ms)"
-                    ));
+                    let reason =
+                        format!("OOP Cranelift compile timeout exceeded ({compile_timeout_ms} ms)");
+                    cache.insert_negative(key, Arc::from(reason.as_str()));
+                    return Err(reason);
                 }
                 thread::sleep(Duration::from_millis(2));
             }
@@ -552,7 +791,9 @@ pub(crate) fn compile_out_of_process_cancellable(
                 let _ = writer_handle.join();
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
-                return Err(format!("failed polling OOP compiler process: {e}"));
+                let reason = format!("failed polling OOP compiler process: {e}");
+                cache.insert_negative(key, Arc::from(reason.as_str()));
+                return Err(reason);
             }
         }
     };
@@ -571,28 +812,45 @@ pub(crate) fn compile_out_of_process_cancellable(
 
     if !exit_status.success() {
         let err_tail = String::from_utf8_lossy(&stderr_bytes);
-        if !stdout_bytes.is_empty()
+        let reason = if !stdout_bytes.is_empty()
             && let Err(msg) = read_compile_response(&mut stdout_bytes.as_slice())
         {
-            return Err(format!("OOP compiler exited with {exit_status}: {msg}"));
-        }
-        return Err(format!(
-            "OOP compiler exited with {exit_status}: {}",
-            err_tail.trim()
-        ));
+            format!("OOP compiler exited with {exit_status}: {msg}")
+        } else {
+            format!(
+                "OOP compiler exited with {exit_status}: {}",
+                err_tail.trim()
+            )
+        };
+        cache.insert_negative(key, Arc::from(reason.as_str()));
+        return Err(reason);
     }
 
     if let Err(e) = write_res {
-        return Err(format!("failed writing request to OOP compiler: {e}"));
+        let reason = format!("failed writing request to OOP compiler: {e}");
+        cache.insert_negative(key, Arc::from(reason.as_str()));
+        return Err(reason);
     }
 
-    let envelope = read_compile_response(&mut stdout_bytes.as_slice())?;
-    let module = deserialize_verified_cwasm(
+    let envelope = match read_compile_response(&mut stdout_bytes.as_slice()) {
+        Ok(env) => env,
+        Err(reason) => {
+            cache.insert_negative(key, Arc::from(reason.as_str()));
+            return Err(reason);
+        }
+    };
+    let module = match deserialize_verified_cwasm(
         cranelift_engine,
         &envelope,
         expected_config_fingerprint,
         key.rewritten_sha256,
-    )?;
+    ) {
+        Ok(m) => m,
+        Err(reason) => {
+            cache.insert_negative(key, Arc::from(reason.as_str()));
+            return Err(reason);
+        }
+    };
 
     // Persist verified envelope atomically to cache_dir if configured.
     if let Some(dir) = cache_dir
@@ -618,8 +876,9 @@ pub(crate) fn compile_out_of_process_cancellable(
         }
     }
 
+    let cwasm_bytes = envelope.cwasm_bytes.len();
     let arc = Arc::new(module);
-    cache.insert_in_memory(key, Arc::clone(&arc));
+    cache.insert_in_memory(key, Arc::clone(&arc), cwasm_bytes);
     Ok(arc)
 }
 
@@ -665,4 +924,71 @@ pub(crate) fn deserialize_verified_cwasm(
     // 3. No untrusted external bytes are ever passed to `Module::deserialize`.
     unsafe { Module::deserialize(cranelift_engine, &envelope.cwasm_bytes) }
         .map_err(|err| format!("Wasmtime Module::deserialize failed: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_module(engine: &Engine) -> Arc<Module> {
+        let wasm = [0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+        Arc::new(Module::new(engine, wasm).expect("compile empty wasm"))
+    }
+
+    fn key_for(tag: u8) -> CwasmCacheKey {
+        CwasmCacheKey::new(Checksum256::from_bytes([tag; 32]), &[tag], [tag; 32])
+    }
+
+    #[test]
+    fn prr076_oop_cache_enforces_lru_module_count_byte_budget_and_negative_cap() {
+        let engine = Engine::default();
+        let m1 = minimal_module(&engine);
+        let m2 = minimal_module(&engine);
+        let m3 = minimal_module(&engine);
+        let k1 = key_for(1);
+        let k2 = key_for(2);
+        let k3 = key_for(3);
+
+        // 1. Module-count LRU eviction (max_modules = 2).
+        let cache = OopCraneliftCache::new(2, 1024 * 1024, 2);
+        cache.insert_in_memory(k1, Arc::clone(&m1), 100);
+        cache.insert_in_memory(k2, Arc::clone(&m2), 100);
+        // Touch k1 so k2 becomes the LRU victim.
+        assert!(cache.get_in_memory(&k1).is_some());
+        cache.insert_in_memory(k3, Arc::clone(&m3), 100);
+        assert!(cache.get_in_memory(&k1).is_some(), "MRU entry k1 must stay");
+        assert!(cache.get_in_memory(&k3).is_some(), "new entry k3 must stay");
+        assert!(
+            cache.get_in_memory(&k2).is_none(),
+            "LRU entry k2 must be evicted"
+        );
+        let st = cache.stats();
+        assert_eq!(st.modules, 2);
+        assert_eq!(st.bytes, 200);
+        assert_eq!(st.evictions, 1);
+
+        // 2. Byte-budget LRU eviction + oversized module skip.
+        cache.reconfigure_limits(16, 150, 2);
+        assert!(cache.stats().bytes <= 150);
+        assert_eq!(cache.stats().modules, 1);
+        // Oversized entry (> max_bytes = 150) is safely skipped without wiping existing entry.
+        cache.insert_in_memory(k2, Arc::clone(&m2), 999);
+        assert!(cache.get_in_memory(&k2).is_none());
+        assert_eq!(cache.stats().modules, 1);
+        assert!(cache.stats().bytes <= 150);
+
+        // 3. Bounded negative LRU cache (max_negative_entries = 2) + positive insert invalidation.
+        cache.insert_negative(k1, Arc::from("timeout-1"));
+        cache.insert_negative(k2, Arc::from("timeout-2"));
+        assert_eq!(cache.get_negative(&k1).as_deref(), Some("timeout-1"));
+        assert_eq!(cache.stats().negative_hits, 1);
+        // Inserting k3 evicts k2 (LRU negative entry), keeping k1 and k3.
+        cache.insert_negative(k3, Arc::from("timeout-3"));
+        assert_eq!(cache.stats().negative_entries, 2);
+        assert!(cache.get_negative(&k2).is_none());
+        assert_eq!(cache.get_negative(&k1).as_deref(), Some("timeout-1"));
+        // Positive insert for k1 clears its negative cache entry.
+        cache.insert_in_memory(k1, Arc::clone(&m1), 100);
+        assert!(cache.get_negative(&k1).is_none());
+    }
 }

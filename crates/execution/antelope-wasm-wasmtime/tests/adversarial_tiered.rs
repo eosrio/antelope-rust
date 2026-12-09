@@ -35,7 +35,7 @@ use antelope_wasm_frontend::{
 use antelope_wasm_wasmi::{WasmiEngine, WasmiEngineConfig};
 use antelope_wasm_wasmtime::{
     TIERED_ENGINE_ID, TieredCompileStats, WasmtimeConfigError, WasmtimeEngine,
-    WasmtimeEngineConfig, WasmtimeTier, verify_lockstep_pair,
+    WasmtimeEngineConfig, WasmtimeTier, WinchConfig, verify_lockstep_pair,
 };
 use sha2::{Digest, Sha256};
 use wasm_encoder::{
@@ -113,6 +113,21 @@ fn make_invocation(action: u64, cfg: &WasmConfig, deadline_us: u64) -> ApplyInvo
         max_call_depth: cfg.max_call_depth,
         deadline_us,
     }
+}
+
+fn run_on_native_stack<F, R>(cfg: &WasmConfig, f: F) -> R
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let stack = WinchConfig::required_os_thread_stack_bytes(cfg).max(16 * 1024 * 1024);
+    thread::Builder::new()
+        .name("wasmtime-tiered-native".into())
+        .stack_size(stack)
+        .spawn(f)
+        .expect("spawn native-stack tiered test thread")
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
 fn make_wasmi_engine(cfg: &WasmConfig) -> WasmiEngine {
@@ -498,180 +513,185 @@ fn tiered_config_validation_and_engine_metadata() {
 #[test]
 fn tiered_cold_winch_readiness_and_background_cranelift_promotion_bit_exact() {
     let cfg = WasmConfig::default();
-    let wasm = build_stateful_softfloat_contract(7);
-    let rewritten = rewrite_approach_b(&wasm, &cfg);
+    run_on_native_stack(&cfg, move || {
+        let wasm = build_stateful_softfloat_contract(7);
+        let rewritten = rewrite_approach_b(&wasm, &cfg);
 
-    let wasmi = make_wasmi_engine(&cfg);
-    let winch = WasmtimeEngine::winch(&cfg).expect("winch engine");
-    let wasmi_mod = wasmi.prepare(&rewritten).expect("wasmi prepare");
-    let t_winch = Instant::now();
-    let winch_mod = winch.prepare(&rewritten).expect("winch prepare");
-    let winch_elapsed = t_winch.elapsed();
+        let wasmi = make_wasmi_engine(&cfg);
+        let winch = WasmtimeEngine::winch(&cfg).expect("winch engine");
+        let wasmi_mod = wasmi.prepare(&rewritten).expect("wasmi prepare");
+        let t_winch = Instant::now();
+        let winch_mod = winch.prepare(&rewritten).expect("winch prepare");
+        let winch_elapsed = t_winch.elapsed();
 
-    let mut tiered_cfg = WasmtimeEngineConfig::tiered_for(&cfg);
-    tiered_cfg.cranelift.compile_timeout_ms = 30_000;
-    let tiered = WasmtimeEngine::new(tiered_cfg, &cfg)
-        .expect("tiered engine")
-        .with_compiler_bin(compiler_bin_path());
+        let mut tiered_cfg = WasmtimeEngineConfig::tiered_for(&cfg);
+        tiered_cfg.cranelift.compile_timeout_ms = 30_000;
+        let tiered = WasmtimeEngine::new(tiered_cfg, &cfg)
+            .expect("tiered engine")
+            .with_compiler_bin(compiler_bin_path());
 
-    // Cold prepare MUST compile immediately on Winch without waiting for OOP Cranelift!
-    // In release builds Winch compiles this ~40 KiB SoftFloat contract in < 15 ms; under
-    // unoptimized debug builds (`opt-level = 0`), bound relative to Winch baseline latency.
-    let t0 = Instant::now();
-    let prepared = tiered.prepare(&rewritten).expect("tiered prepare");
-    let prepare_elapsed = t0.elapsed();
-    let max_prepare = if cfg!(debug_assertions) {
-        winch_elapsed
-            .saturating_mul(4)
-            .max(Duration::from_millis(100))
-    } else {
-        Duration::from_millis(15)
-    };
-    assert!(
-        prepare_elapsed < max_prepare,
-        "cold tiered prepare() MUST return immediately via Winch (limit={max_prepare:?}, winch={winch_elapsed:?}), took {prepare_elapsed:?}"
-    );
-    assert_eq!(prepared.engine_id(), TIERED_ENGINE_ID);
-    assert!(!prepared.is_cranelift_promoted());
-    assert!(prepared.has_live_winch_backend());
-    assert_eq!(prepared.compiled_tier(), WasmtimeTier::WinchBaseline);
-    assert!(!prepared.fell_back_to_winch());
-    assert_eq!(tiered.tiered_stats().queued, 1);
+        // Cold prepare MUST compile immediately on Winch without waiting for OOP Cranelift!
+        // In release builds Winch compiles this ~40 KiB SoftFloat contract in < 15 ms; under
+        // unoptimized debug builds (`opt-level = 0`), bound relative to Winch baseline latency.
+        let t0 = Instant::now();
+        let prepared = tiered.prepare(&rewritten).expect("tiered prepare");
+        let prepare_elapsed = t0.elapsed();
+        let max_prepare = if cfg!(debug_assertions) {
+            winch_elapsed
+                .saturating_mul(4)
+                .max(Duration::from_millis(100))
+        } else {
+            Duration::from_millis(15)
+        };
+        assert!(
+            prepare_elapsed < max_prepare,
+            "cold tiered prepare() MUST return immediately via Winch (limit={max_prepare:?}, winch={winch_elapsed:?}), took {prepare_elapsed:?}"
+        );
+        assert_eq!(prepared.engine_id(), TIERED_ENGINE_ID);
+        assert!(!prepared.is_cranelift_promoted());
+        assert!(prepared.has_live_winch_backend());
+        assert_eq!(prepared.compiled_tier(), WasmtimeTier::WinchBaseline);
+        assert!(!prepared.fell_back_to_winch());
+        assert_eq!(tiered.tiered_stats().queued, 1);
 
-    // Clone handle BEFORE promotion to prove promotion propagates transparently across clones.
-    let prepared_clone = prepared.clone();
+        // Clone handle BEFORE promotion to prove promotion propagates transparently across clones.
+        let prepared_clone = prepared.clone();
 
-    // Execute immediately while running on Winch: MUST match `wasmi` & `Winch` bit-for-bit!
-    let inv_ok = make_invocation(1, &cfg, 5_000_000);
-    let mut host_pre = RecordingHost::default();
-    let out_pre = verify_lockstep_pair(
-        &wasmi,
-        &wasmi_mod,
-        &tiered,
-        &prepared,
-        &inv_ok,
-        &mut host_pre,
-    )
-    .expect("pre-promotion Winch execution must match wasmi bit-for-bit");
-    assert_eq!(out_pre, ExecutionOutcome::Completed);
-    assert_eq!(host_pre.printed_i64.len(), 2);
-    assert_eq!(host_pre.printed_bytes.len(), 1);
-    assert_eq!(host_pre.printed_bytes[0].len(), 24);
+        // Execute immediately while running on Winch: MUST match `wasmi` & `Winch` bit-for-bit!
+        let inv_ok = make_invocation(1, &cfg, 5_000_000);
+        let mut host_pre = RecordingHost::default();
+        let out_pre = verify_lockstep_pair(
+            &wasmi,
+            &wasmi_mod,
+            &tiered,
+            &prepared,
+            &inv_ok,
+            &mut host_pre,
+        )
+        .expect("pre-promotion Winch execution must match wasmi bit-for-bit");
+        assert_eq!(out_pre, ExecutionOutcome::Completed);
+        assert_eq!(tiered.stack_fallback_count(), 0);
+        assert_eq!(host_pre.printed_i64.len(), 2);
+        assert_eq!(host_pre.printed_bytes.len(), 1);
+        assert_eq!(host_pre.printed_bytes[0].len(), 24);
 
-    // Wait for background OOP Cranelift worker to finish promoting and recording telemetry.
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            prepared.is_cranelift_promoted() && tiered.tiered_stats().promoted >= 1
-        }),
-        "background OOP Cranelift promotion did not complete in time; stats={:?}, fallback={:?}",
-        tiered.tiered_stats(),
-        prepared.fallback_reason()
-    );
+        // Wait for background OOP Cranelift worker to finish promoting and recording telemetry.
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                prepared.is_cranelift_promoted() && tiered.tiered_stats().promoted >= 1
+            }),
+            "background OOP Cranelift promotion did not complete in time; stats={:?}, fallback={:?}",
+            tiered.tiered_stats(),
+            prepared.fallback_reason()
+        );
 
-    assert!(prepared.is_cranelift_promoted());
-    assert!(
-        !prepared.has_live_winch_backend(),
-        "promoted Tiered module must release superseded Winch CompiledBackend immediately"
-    );
-    assert!(
-        !prepared_clone.has_live_winch_backend(),
-        "cloned Tiered module must observe released Winch CompiledBackend immediately"
-    );
-    assert!(
-        prepared_clone.is_cranelift_promoted(),
-        "cloned WasmtimePreparedModule handle MUST observe background promotion immediately"
-    );
-    assert_eq!(prepared.compiled_tier(), WasmtimeTier::CraneliftOptimizing);
-    assert!(!prepared.fell_back_to_winch());
-    assert!(prepared.fallback_reason().is_none());
-    assert_eq!(
-        tiered.tiered_stats(),
-        TieredCompileStats {
-            queued: 1,
-            promoted: 1,
-            fallbacks: 0,
-            cache_hits: 0,
-        }
-    );
+        assert!(prepared.is_cranelift_promoted());
+        assert!(
+            !prepared.has_live_winch_backend(),
+            "promoted Tiered module must release superseded Winch CompiledBackend immediately"
+        );
+        assert!(
+            !prepared_clone.has_live_winch_backend(),
+            "cloned Tiered module must observe released Winch CompiledBackend immediately"
+        );
+        assert!(
+            prepared_clone.is_cranelift_promoted(),
+            "cloned WasmtimePreparedModule handle MUST observe background promotion immediately"
+        );
+        assert_eq!(prepared.compiled_tier(), WasmtimeTier::CraneliftOptimizing);
+        assert!(!prepared.fell_back_to_winch());
+        assert!(prepared.fallback_reason().is_none());
+        assert_eq!(
+            tiered.tiered_stats(),
+            TieredCompileStats {
+                queued: 1,
+                promoted: 1,
+                fallbacks: 0,
+                cache_hits: 0,
+            }
+        );
 
-    // Post-promotion execution MUST run on Cranelift with bit-exact output & linear memory
-    // matching BOTH `wasmi` AND `Winch`!
-    let mut host_post_wasmi = RecordingHost::default();
-    let out_post_wasmi = verify_lockstep_pair(
-        &wasmi,
-        &wasmi_mod,
-        &tiered,
-        &prepared,
-        &inv_ok,
-        &mut host_post_wasmi,
-    )
-    .expect("promoted Cranelift execution must match wasmi bit-for-bit");
-    assert_eq!(out_post_wasmi, ExecutionOutcome::Completed);
-    assert_eq!(host_post_wasmi, host_pre);
-    assert_eq!(
-        prepared.cached_instance_count(),
-        1,
-        "promoted Cranelift backend must maintain its own reusable Store pool"
-    );
+        // Post-promotion execution MUST run on Cranelift with bit-exact output & linear memory
+        // matching BOTH `wasmi` AND `Winch`!
+        let mut host_post_wasmi = RecordingHost::default();
+        let out_post_wasmi = verify_lockstep_pair(
+            &wasmi,
+            &wasmi_mod,
+            &tiered,
+            &prepared,
+            &inv_ok,
+            &mut host_post_wasmi,
+        )
+        .expect("promoted Cranelift execution must match wasmi bit-for-bit");
+        assert_eq!(out_post_wasmi, ExecutionOutcome::Completed);
+        assert_eq!(host_post_wasmi, host_pre);
+        assert_eq!(tiered.stack_fallback_count(), 0);
+        assert_eq!(
+            prepared.cached_instance_count(),
+            1,
+            "promoted Cranelift backend must maintain its own reusable Store pool"
+        );
 
-    let mut host_post_winch = RecordingHost::default();
-    let out_post_winch = verify_lockstep_pair(
-        &winch,
-        &winch_mod,
-        &tiered,
-        &prepared_clone,
-        &inv_ok,
-        &mut host_post_winch,
-    )
-    .expect("promoted Cranelift execution must match Winch bit-for-bit");
-    assert_eq!(out_post_winch, ExecutionOutcome::Completed);
-    assert_eq!(host_post_winch, host_pre);
+        let mut host_post_winch = RecordingHost::default();
+        let out_post_winch = verify_lockstep_pair(
+            &winch,
+            &winch_mod,
+            &tiered,
+            &prepared_clone,
+            &inv_ok,
+            &mut host_post_winch,
+        )
+        .expect("promoted Cranelift execution must match Winch bit-for-bit");
+        assert_eq!(out_post_winch, ExecutionOutcome::Completed);
+        assert_eq!(host_post_winch, host_pre);
+        assert_eq!(winch.stack_fallback_count(), 0);
 
-    // Dirty globals + memory and trap on promoted Cranelift, then verify next pooled execution
-    // still observes pristine clean-slate globals and active data segments!
-    let inv_trap = make_invocation(99, &cfg, 5_000_000);
-    let mut host_trap = RecordingHost::default();
-    let out_trap = verify_lockstep_pair(
-        &wasmi,
-        &wasmi_mod,
-        &tiered,
-        &prepared,
-        &inv_trap,
-        &mut host_trap,
-    )
-    .expect("promoted Cranelift trap must match wasmi bit-for-bit");
-    assert_eq!(out_trap, ExecutionOutcome::Trapped(TrapKind::Unreachable));
-    assert_eq!(prepared.cached_instance_count(), 1);
+        // Dirty globals + memory and trap on promoted Cranelift, then verify next pooled execution
+        // still observes pristine clean-slate globals and active data segments!
+        let inv_trap = make_invocation(99, &cfg, 5_000_000);
+        let mut host_trap = RecordingHost::default();
+        let out_trap = verify_lockstep_pair(
+            &wasmi,
+            &wasmi_mod,
+            &tiered,
+            &prepared,
+            &inv_trap,
+            &mut host_trap,
+        )
+        .expect("promoted Cranelift trap must match wasmi bit-for-bit");
+        assert_eq!(out_trap, ExecutionOutcome::Trapped(TrapKind::Unreachable));
+        assert_eq!(prepared.cached_instance_count(), 1);
 
-    let mut host_after_trap = RecordingHost::default();
-    let out_after_trap = verify_lockstep_pair(
-        &wasmi,
-        &wasmi_mod,
-        &tiered,
-        &prepared,
-        &inv_ok,
-        &mut host_after_trap,
-    )
-    .expect("promoted Cranelift pooled reuse after trap must reset globals & memory cleanly");
-    assert_eq!(out_after_trap, ExecutionOutcome::Completed);
-    assert_eq!(host_after_trap, host_pre);
+        let mut host_after_trap = RecordingHost::default();
+        let out_after_trap = verify_lockstep_pair(
+            &wasmi,
+            &wasmi_mod,
+            &tiered,
+            &prepared,
+            &inv_ok,
+            &mut host_after_trap,
+        )
+        .expect("promoted Cranelift pooled reuse after trap must reset globals & memory cleanly");
+        assert_eq!(out_after_trap, ExecutionOutcome::Completed);
+        assert_eq!(host_after_trap, host_pre);
 
-    // Re-preparing the same contract on the same engine hits in-memory Cranelift cache immediately!
-    let prep_again = tiered.prepare(&rewritten).expect("prepare cache hit");
-    assert!(prep_again.is_cranelift_promoted());
-    assert_eq!(
-        prep_again.compiled_tier(),
-        WasmtimeTier::CraneliftOptimizing
-    );
-    assert_eq!(
-        tiered.tiered_stats(),
-        TieredCompileStats {
-            queued: 1,
-            promoted: 1,
-            fallbacks: 0,
-            cache_hits: 1,
-        }
-    );
+        // Re-preparing the same contract on the same engine hits in-memory Cranelift cache immediately!
+        let prep_again = tiered.prepare(&rewritten).expect("prepare cache hit");
+        assert!(prep_again.is_cranelift_promoted());
+        assert_eq!(
+            prep_again.compiled_tier(),
+            WasmtimeTier::CraneliftOptimizing
+        );
+        assert_eq!(
+            tiered.tiered_stats(),
+            TieredCompileStats {
+                queued: 1,
+                promoted: 1,
+                fallbacks: 0,
+                cache_hits: 1,
+            }
+        );
+    });
 }
 
 // =============================================================================
@@ -1122,63 +1142,67 @@ fn tiered_may_shrink_memory_routes_to_interpreter_fallback_without_queueing() {
 
 #[test]
 fn tiered_epoch_deadline_interruption_works_before_and_after_promotion() {
-    let mut module = Module::new();
-    let mut types = TypeSection::new();
-    types
-        .ty()
-        .function([ValType::I64, ValType::I64, ValType::I64], []);
-    module.section(&types);
-    let mut funcs = FunctionSection::new();
-    funcs.function(0);
-    module.section(&funcs);
-    let mut exports = ExportSection::new();
-    exports.export("apply", ExportKind::Func, 0);
-    module.section(&exports);
-    let mut code = CodeSection::new();
-    let mut body = Function::new([]);
-    body.instruction(&Instruction::Loop(BlockType::Empty));
-    body.instruction(&Instruction::Br(0));
-    body.instruction(&Instruction::End);
-    body.instruction(&Instruction::End);
-    code.function(&body);
-    module.section(&code);
-
     let cfg = WasmConfig::default();
-    let rewritten = rewrite_approach_b(&module.finish(), &cfg);
+    run_on_native_stack(&cfg, move || {
+        let mut module = Module::new();
+        let mut types = TypeSection::new();
+        types
+            .ty()
+            .function([ValType::I64, ValType::I64, ValType::I64], []);
+        module.section(&types);
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        module.section(&funcs);
+        let mut exports = ExportSection::new();
+        exports.export("apply", ExportKind::Func, 0);
+        module.section(&exports);
+        let mut code = CodeSection::new();
+        let mut body = Function::new([]);
+        body.instruction(&Instruction::Loop(BlockType::Empty));
+        body.instruction(&Instruction::Br(0));
+        body.instruction(&Instruction::End);
+        body.instruction(&Instruction::End);
+        code.function(&body);
+        module.section(&code);
 
-    let mut tiered_cfg = WasmtimeEngineConfig::tiered_for(&cfg);
-    tiered_cfg.cranelift.compile_timeout_ms = 30_000;
-    let tiered = WasmtimeEngine::new(tiered_cfg, &cfg)
-        .expect("tiered engine")
-        .with_compiler_bin(compiler_bin_path());
-    let prepared = tiered.prepare(&rewritten).expect("prepare infinite loop");
+        let rewritten = rewrite_approach_b(&module.finish(), &cfg);
 
-    // Pre-promotion (Winch) deadline interruption:
-    let tight_inv = make_invocation(1, &cfg, 10_000); // 10 ms
-    let mut host1 = RecordingHost::default();
-    let out1 = tiered
-        .execute(&prepared, &tight_inv, &mut host1)
-        .expect("winch epoch interrupt");
-    assert_eq!(out1, ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded));
+        let mut tiered_cfg = WasmtimeEngineConfig::tiered_for(&cfg);
+        tiered_cfg.cranelift.compile_timeout_ms = 30_000;
+        let tiered = WasmtimeEngine::new(tiered_cfg, &cfg)
+            .expect("tiered engine")
+            .with_compiler_bin(compiler_bin_path());
+        let prepared = tiered.prepare(&rewritten).expect("prepare infinite loop");
 
-    // Wait for background Cranelift promotion:
-    assert!(
-        wait_until(Duration::from_secs(20), || prepared.is_cranelift_promoted()),
-        "infinite-loop module must promote to Cranelift"
-    );
+        // Pre-promotion (Winch) deadline interruption:
+        let tight_inv = make_invocation(1, &cfg, 10_000); // 10 ms
+        let mut host1 = RecordingHost::default();
+        let out1 = tiered
+            .execute(&prepared, &tight_inv, &mut host1)
+            .expect("winch epoch interrupt");
+        assert_eq!(out1, ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded));
+        assert_eq!(tiered.stack_fallback_count(), 0);
 
-    // Post-promotion (Cranelift) deadline interruption:
-    let mut host2 = RecordingHost::default();
-    let t0 = Instant::now();
-    let out2 = tiered
-        .execute(&prepared, &tight_inv, &mut host2)
-        .expect("cranelift epoch interrupt");
-    assert_eq!(out2, ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded));
-    assert!(
-        t0.elapsed() < Duration::from_secs(1),
-        "promoted Cranelift epoch interrupt must fire promptly, took {:?}",
-        t0.elapsed()
-    );
+        // Wait for background Cranelift promotion:
+        assert!(
+            wait_until(Duration::from_secs(20), || prepared.is_cranelift_promoted()),
+            "infinite-loop module must promote to Cranelift"
+        );
+
+        // Post-promotion (Cranelift) deadline interruption:
+        let mut host2 = RecordingHost::default();
+        let t0 = Instant::now();
+        let out2 = tiered
+            .execute(&prepared, &tight_inv, &mut host2)
+            .expect("cranelift epoch interrupt");
+        assert_eq!(out2, ExecutionOutcome::Trapped(TrapKind::DeadlineExceeded));
+        assert_eq!(tiered.stack_fallback_count(), 0);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "promoted Cranelift epoch interrupt must fire promptly, took {:?}",
+            t0.elapsed()
+        );
+    });
 }
 
 // =============================================================================
@@ -1222,54 +1246,159 @@ fn tiered_drop_shuts_down_worker_and_cancels_inflight_compile_promptly() {
 #[test]
 fn tiered_and_cranelift_evict_pooling_slots_across_more_than_32_contracts() {
     let cfg = WasmConfig::default();
-    let cache_dir = TempDirGuard::new("pool_evict_36");
-    let count = 36usize;
+    run_on_native_stack(&cfg, move || {
+        let cache_dir = TempDirGuard::new("pool_evict_36");
+        let count = 36usize;
 
-    let rws: Vec<RewrittenModule> = (0..count)
-        .map(|i| rewrite_approach_b(&build_small_unique_contract(10_000 + i as u64), &cfg))
-        .collect();
+        let rws: Vec<RewrittenModule> = (0..count)
+            .map(|i| rewrite_approach_b(&build_small_unique_contract(10_000 + i as u64), &cfg))
+            .collect();
 
-    // Compile 36 distinct tiny contracts (> 32 pool slots) via OOP Cranelift with `.aclr` cache,
-    // then load all 36 immediately onto `WasmtimeEngine::tiered` via verified `.aclr` hits so
-    // ALL 36 run on Cranelift's 32-slot x 1 MiB pool and force idle slot eviction!
-    let mut cl_cfg = WasmtimeEngineConfig::cranelift_for(&cfg);
-    cl_cfg.cranelift.compile_timeout_ms = 30_000;
-    let cl_engine = WasmtimeEngine::new(cl_cfg, &cfg)
-        .expect("cranelift engine")
-        .with_compiler_bin(compiler_bin_path())
-        .with_cache_dir(cache_dir.path());
+        // Compile 36 distinct tiny contracts (> 32 pool slots) via OOP Cranelift with `.aclr` cache,
+        // then load all 36 immediately onto `WasmtimeEngine::tiered` via verified `.aclr` hits so
+        // ALL 36 run on Cranelift's 32-slot x 1 MiB pool and force idle slot eviction!
+        let mut cl_cfg = WasmtimeEngineConfig::cranelift_for(&cfg);
+        cl_cfg.cranelift.compile_timeout_ms = 30_000;
+        let cl_engine = WasmtimeEngine::new(cl_cfg, &cfg)
+            .expect("cranelift engine")
+            .with_compiler_bin(compiler_bin_path())
+            .with_cache_dir(cache_dir.path());
 
-    for rw in &rws {
-        let p = cl_engine.prepare(rw).expect("prepare cranelift contract");
-        assert_eq!(p.compiled_tier(), WasmtimeTier::CraneliftOptimizing);
-    }
-    drop(cl_engine);
-
-    let tiered = WasmtimeEngine::tiered(&cfg)
-        .expect("tiered engine")
-        .with_compiler_bin("/nonexistent/must-use-aclr-cache")
-        .with_cache_dir(cache_dir.path());
-
-    let prepared: Vec<_> = rws
-        .iter()
-        .map(|rw| {
-            let p = tiered.prepare(rw).expect("tiered prepare from .aclr");
-            assert!(p.is_cranelift_promoted());
-            assert!(!p.has_live_winch_backend());
-            p
-        })
-        .collect();
-    assert_eq!(tiered.tiered_stats().cache_hits, count as u64);
-
-    let inv = make_invocation(55, &cfg, 5_000_000);
-    for _round in 0..2 {
-        for (i, prep) in prepared.iter().enumerate() {
-            let mut host = RecordingHost::default();
-            let out = tiered
-                .execute(prep, &inv, &mut host)
-                .expect("execute >32 pooled Cranelift contracts");
-            assert_eq!(out, ExecutionOutcome::Completed);
-            assert_eq!(host.printed_i64, vec![55 ^ (10_000 + i as u64)]);
+        for rw in &rws {
+            let p = cl_engine.prepare(rw).expect("prepare cranelift contract");
+            assert_eq!(p.compiled_tier(), WasmtimeTier::CraneliftOptimizing);
         }
+        drop(cl_engine);
+
+        let tiered = WasmtimeEngine::tiered(&cfg)
+            .expect("tiered engine")
+            .with_compiler_bin("/nonexistent/must-use-aclr-cache")
+            .with_cache_dir(cache_dir.path());
+
+        let prepared: Vec<_> = rws
+            .iter()
+            .map(|rw| {
+                let p = tiered.prepare(rw).expect("tiered prepare from .aclr");
+                assert!(p.is_cranelift_promoted());
+                assert!(!p.has_live_winch_backend());
+                p
+            })
+            .collect();
+        assert_eq!(tiered.tiered_stats().cache_hits, count as u64);
+
+        let inv = make_invocation(55, &cfg, 5_000_000);
+        for _round in 0..2 {
+            for (i, prep) in prepared.iter().enumerate() {
+                let mut host = RecordingHost::default();
+                let out = tiered
+                    .execute(prep, &inv, &mut host)
+                    .expect("execute >32 pooled Cranelift contracts");
+                assert_eq!(out, ExecutionOutcome::Completed);
+                assert_eq!(host.printed_i64, vec![55 ^ (10_000 + i as u64)]);
+            }
+        }
+        assert_eq!(tiered.stack_fallback_count(), 0);
+    });
+}
+
+// =============================================================================
+// 11. PRR-038 & PRR-076: Negative Compile-Bomb Cache & Bounded OOP Cache LRU
+// =============================================================================
+
+#[test]
+fn prr038_prr076_negative_cache_blocks_repeat_compile_bomb_stalls_and_caps_oop_cache() {
+    let cfg = WasmConfig::default();
+    let bomb_rw = rewrite_approach_b(&build_nested_block_bomb_173kib(), &cfg);
+
+    // Part A: `WasmtimeTier::CraneliftOptimizing` negative-caches the timed-out compile bomb so
+    // subsequent `prepare()` calls return immediately without re-spawning or stalling!
+    {
+        let mut cl_cfg = WasmtimeEngineConfig::cranelift_for(&cfg);
+        cl_cfg.cranelift.compile_timeout_ms = 80;
+        let cl = WasmtimeEngine::new(cl_cfg, &cfg)
+            .expect("cranelift engine")
+            .with_compiler_bin(compiler_bin_path());
+
+        let first = cl.prepare(&bomb_rw).expect("first bomb prepare falls back");
+        assert!(first.fell_back_to_winch());
+        assert_eq!(first.compiled_tier(), WasmtimeTier::WinchBaseline);
+        let st1 = cl.oop_cache_stats();
+        assert_eq!(st1.negative_entries, 1);
+        assert_eq!(st1.negative_hits, 0);
+
+        let t_second = Instant::now();
+        let second = cl
+            .prepare(&bomb_rw)
+            .expect("second bomb prepare hits negative cache");
+        let second_elapsed = t_second.elapsed();
+        assert!(second.fell_back_to_winch());
+        assert_eq!(second.compiled_tier(), WasmtimeTier::WinchBaseline);
+        let st2 = cl.oop_cache_stats();
+        assert_eq!(st2.negative_entries, 1);
+        assert_eq!(st2.negative_hits, 1);
+        // Note: Winch compilation of the 173 KiB bomb still runs, so allow generous debug margin
+        // while verifying `negative_hits == 1` proved the OOP compiler child was NOT re-spawned.
+        assert!(
+            second_elapsed < Duration::from_secs(2),
+            "second bomb prepare unexpectedly stalled: {second_elapsed:?}"
+        );
+    }
+
+    // Part B: `WasmtimeTier::Tiered` checks the negative cache before queueing a background job.
+    {
+        let mut tiered_cfg = WasmtimeEngineConfig::tiered_for(&cfg);
+        tiered_cfg.cranelift.compile_timeout_ms = 20;
+        let tiered = WasmtimeEngine::new(tiered_cfg, &cfg)
+            .expect("tiered engine")
+            .with_compiler_bin(compiler_bin_path());
+
+        let _p1 = tiered.prepare(&bomb_rw).expect("first tiered bomb");
+        assert_eq!(tiered.tiered_stats().queued, 1);
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                tiered.tiered_stats().fallbacks >= 1
+                    && tiered.oop_cache_stats().negative_entries >= 1
+            }),
+            "expected first bomb timeout to populate negative cache; stats={:?}, cache={:?}",
+            tiered.tiered_stats(),
+            tiered.oop_cache_stats()
+        );
+
+        // Second prepare of the exact same bomb MUST NOT enqueue another background job!
+        let p2 = tiered.prepare(&bomb_rw).expect("second tiered bomb");
+        assert!(p2.fell_back_to_winch());
+        assert_eq!(p2.compiled_tier(), WasmtimeTier::WinchBaseline);
+        assert_eq!(
+            tiered.tiered_stats().queued,
+            1,
+            "PRR-038: negative-cached bomb must NOT re-enqueue background OOP compile"
+        );
+        assert_eq!(tiered.tiered_stats().fallbacks, 2);
+        assert_eq!(tiered.oop_cache_stats().negative_hits, 1);
+    }
+
+    // Part C: `with_oop_cache_limits` enforces hard LRU eviction cap (PRR-076).
+    {
+        let mut cl_cfg = WasmtimeEngineConfig::cranelift_for(&cfg);
+        cl_cfg.cranelift.compile_timeout_ms = 30_000;
+        let cl = WasmtimeEngine::new(cl_cfg, &cfg)
+            .expect("bounded cranelift")
+            .with_compiler_bin(compiler_bin_path())
+            .with_oop_cache_limits(2, 64 * 1024 * 1024, 4);
+
+        for i in 0..4u64 {
+            let rw = rewrite_approach_b(&build_small_unique_contract(50_000 + i), &cfg);
+            let prep = cl.prepare(&rw).expect("prepare small contract");
+            assert_eq!(prep.compiled_tier(), WasmtimeTier::CraneliftOptimizing);
+        }
+        let st = cl.oop_cache_stats();
+        assert_eq!(
+            st.modules, 2,
+            "PRR-076: OOP Cranelift cache must never exceed configured max_modules=2"
+        );
+        assert!(
+            st.evictions >= 2,
+            "PRR-076: inserting 4 modules into 2-slot cache must record >= 2 evictions, got {st:?}"
+        );
     }
 }
