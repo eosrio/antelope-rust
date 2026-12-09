@@ -18,7 +18,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use antelope_crypto::{MeshIdentityPublic, MeshIdentitySecret};
 use antelope_light_wasm::verifier::LightClientStatus;
@@ -56,7 +56,15 @@ use crate::kdf::{
 };
 use crate::keystore::{NodeKeyBundle, load_encrypted_vault, save_encrypted_vault};
 use crate::observer::{ObserverConfig, SavannaMpcObserver, SignRequestProofEnvelope};
-use crate::peer_transport::EncryptedPeerStream;
+use crate::peer_transport::{
+    EncryptedPeerStream, PEER_CONNECT_TIMEOUT, PEER_PROBE_CONNECT_TIMEOUT,
+};
+
+/// Duration to skip retrying a recently unreachable peer during high-frequency block sync fan-out.
+///
+/// Liveness discovery (`/v1/mpc/status` and signing quorum selection) still probes all configured
+/// peers in parallel with [`PEER_PROBE_CONNECT_TIMEOUT`] so restarted peers rejoin immediately.
+const DEAD_PEER_BACKOFF: Duration = Duration::from_secs(5);
 use crate::service::{
     DOMAIN_CKD_BLS12381, DOMAIN_ECDSA_SECP256K1, DOMAIN_FROST_ED25519, DomainStatus,
     MAX_CACHED_RESPONSES, SignedResponse, ThresholdOutput, percent_decode,
@@ -667,6 +675,7 @@ struct NodeContext {
     peer_pubkeys: BTreeMap<u16, MeshIdentityPublic>,
     vault_path: PathBuf,
     vault_passphrase: String,
+    peer_backoff: Mutex<BTreeMap<u16, Instant>>,
     state: Mutex<NodeState>,
 }
 
@@ -803,6 +812,7 @@ impl MpcNetNode {
             peer_pubkeys,
             vault_path,
             vault_passphrase,
+            peer_backoff: Mutex::new(BTreeMap::new()),
             state: Mutex::new(NodeState {
                 keys,
                 triples: BTreeMap::new(),
@@ -905,7 +915,41 @@ impl Drop for MpcNetNode {
 // Peer RPC dispatch (self-shortcut or mutually authenticated encrypted TCP)
 // ===============================================================================================
 
+fn peer_in_backoff(ctx: &NodeContext, target_id: u16) -> bool {
+    if target_id == ctx.config.participant_id {
+        return false;
+    }
+    let Ok(map) = ctx.peer_backoff.lock() else {
+        return false;
+    };
+    map.get(&target_id)
+        .is_some_and(|failed_at| failed_at.elapsed() < DEAD_PEER_BACKOFF)
+}
+
+fn note_peer_reachable(ctx: &NodeContext, target_id: u16) {
+    if let Ok(mut map) = ctx.peer_backoff.lock() {
+        map.remove(&target_id);
+    }
+}
+
+fn note_peer_unreachable(ctx: &NodeContext, target_id: u16) {
+    if target_id != ctx.config.participant_id
+        && let Ok(mut map) = ctx.peer_backoff.lock()
+    {
+        map.insert(target_id, Instant::now());
+    }
+}
+
 fn call_peer(ctx: &Arc<NodeContext>, target_id: u16, req: PeerRequest) -> MpcResult<PeerResponse> {
+    call_peer_with_timeout(ctx, target_id, req, PEER_CONNECT_TIMEOUT)
+}
+
+fn call_peer_with_timeout(
+    ctx: &Arc<NodeContext>,
+    target_id: u16,
+    req: PeerRequest,
+    connect_timeout: Duration,
+) -> MpcResult<PeerResponse> {
     if target_id == ctx.config.participant_id {
         return handle_peer_rpc(ctx, target_id, req);
     }
@@ -917,20 +961,60 @@ fn call_peer(ctx: &Arc<NodeContext>, target_id: u16, req: PeerRequest) -> MpcRes
         .peer_pubkeys
         .get(&target_id)
         .ok_or_else(|| MpcError::InvalidParameters(format!("missing pubkey for {target_id}")))?;
-    let mut ch = EncryptedPeerStream::connect(
+    let mut ch = match EncryptedPeerStream::connect_with_timeout(
         addr,
         &ctx.config.cluster_id,
         ctx.config.participant_id,
         &ctx.identity_secret,
         target_id,
         pk,
-    )?;
+        connect_timeout,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            note_peer_unreachable(ctx, target_id);
+            return Err(e);
+        }
+    };
+    note_peer_reachable(ctx, target_id);
     ch.write_json(&req)?;
     let resp: PeerResponse = ch.read_json()?;
     if let PeerResponse::Err(msg) = resp {
         return Err(MpcError::Protocol(format!("peer {target_id}: {msg}")));
     }
     Ok(resp)
+}
+
+/// Fans out one RPC per target peer concurrently via scoped threads, preserving `targets` order.
+fn call_peers_parallel<F>(
+    ctx: &Arc<NodeContext>,
+    targets: &[u16],
+    connect_timeout: Duration,
+    make_req: F,
+) -> Vec<(u16, MpcResult<PeerResponse>)>
+where
+    F: Fn(u16) -> PeerRequest + Sync,
+{
+    thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
+            .map(|&id| {
+                let req = make_req(id);
+                let c = Arc::clone(ctx);
+                let h = scope.spawn(move || call_peer_with_timeout(&c, id, req, connect_timeout));
+                (id, h)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(id, h)| {
+                let res = h
+                    .join()
+                    .unwrap_or_else(|_| Err(MpcError::Protocol(format!("peer {id} worker panic"))));
+                (id, res)
+            })
+            .collect()
+    })
 }
 
 fn handle_peer_conn(stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<()> {
@@ -2057,14 +2141,17 @@ fn random_session_id(prefix: &str) -> MpcResult<String> {
 }
 
 fn discover_live_peers(ctx: &Arc<NodeContext>) -> Vec<(u16, bool, u64, Vec<[u8; 32]>)> {
+    let results = call_peers_parallel(ctx, &ctx.participants, PEER_PROBE_CONNECT_TIMEOUT, |_| {
+        PeerRequest::Ping
+    });
     let mut live = Vec::new();
-    for &id in &ctx.participants {
+    for (_id, reply) in results {
         if let Ok(PeerResponse::Pong {
             participant_id,
             has_keys,
             epoch,
             triple_ids_hex,
-        }) = call_peer(ctx, id, PeerRequest::Ping)
+        }) = reply
         {
             let tids: Vec<[u8; 32]> = triple_ids_hex
                 .iter()
@@ -2400,49 +2487,46 @@ fn orchestrate_sign(
             let session_id = random_session_id("ecdsa")?;
 
             let mut r1_msgs = Vec::with_capacity(signers.len());
-            for &sid in &signers {
-                match call_peer(
-                    ctx,
-                    sid,
-                    PeerRequest::EcdsaR1 {
-                        session_id: session_id.clone(),
-                        signers: signers.clone(),
-                        triple1_id_hex: hex::encode(t1_id),
-                        triple2_id_hex: hex::encode(t2_id),
-                        caller: caller.to_string(),
-                        path: path.to_owned(),
-                        msg_hash_hex: hex::encode(msg_hash),
-                        proof_gate: proof_gate.clone(),
-                    },
-                )? {
+            let r1_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+                PeerRequest::EcdsaR1 {
+                    session_id: session_id.clone(),
+                    signers: signers.clone(),
+                    triple1_id_hex: hex::encode(t1_id),
+                    triple2_id_hex: hex::encode(t2_id),
+                    caller: caller.to_string(),
+                    path: path.to_owned(),
+                    msg_hash_hex: hex::encode(msg_hash),
+                    proof_gate: proof_gate.clone(),
+                }
+            });
+            for (_, reply) in r1_replies {
+                match reply? {
                     PeerResponse::EcdsaR1Reply(m) => r1_msgs.push(m),
                     _ => return Err(MpcError::Protocol("unexpected EcdsaR1 reply".into())),
                 }
             }
             let mut r2_msgs = Vec::with_capacity(signers.len());
-            for &sid in &signers {
-                match call_peer(
-                    ctx,
-                    sid,
-                    PeerRequest::EcdsaR2 {
-                        session_id: session_id.clone(),
-                        r1_msgs: r1_msgs.clone(),
-                    },
-                )? {
+            let r2_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+                PeerRequest::EcdsaR2 {
+                    session_id: session_id.clone(),
+                    r1_msgs: r1_msgs.clone(),
+                }
+            });
+            for (_, reply) in r2_replies {
+                match reply? {
                     PeerResponse::EcdsaR2Reply(m) => r2_msgs.push(m),
                     _ => return Err(MpcError::Protocol("unexpected EcdsaR2 reply".into())),
                 }
             }
             let mut r3_outs = Vec::with_capacity(signers.len());
-            for &sid in &signers {
-                match call_peer(
-                    ctx,
-                    sid,
-                    PeerRequest::EcdsaR3 {
-                        session_id: session_id.clone(),
-                        r2_msgs: r2_msgs.clone(),
-                    },
-                )? {
+            let r3_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+                PeerRequest::EcdsaR3 {
+                    session_id: session_id.clone(),
+                    r2_msgs: r2_msgs.clone(),
+                }
+            });
+            for (_, reply) in r3_replies {
+                match reply? {
                     PeerResponse::EcdsaR3Reply(o) => r3_outs.push(o.to_out()?),
                     _ => return Err(MpcError::Protocol("unexpected EcdsaR3 reply".into())),
                 }
@@ -2470,32 +2554,30 @@ fn orchestrate_sign(
         DOMAIN_FROST_ED25519 => {
             let session_id = random_session_id("frost")?;
             let mut wire_coms = Vec::with_capacity(signers.len());
-            for &sid in &signers {
-                match call_peer(
-                    ctx,
-                    sid,
-                    PeerRequest::FrostR1 {
-                        session_id: session_id.clone(),
-                    },
-                )? {
+            let r1_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+                PeerRequest::FrostR1 {
+                    session_id: session_id.clone(),
+                }
+            });
+            for (_, reply) in r1_replies {
+                match reply? {
                     PeerResponse::FrostR1Reply(c) => wire_coms.push(c),
                     _ => return Err(MpcError::Protocol("unexpected FrostR1 reply".into())),
                 }
             }
             let mut sig_shares = Vec::with_capacity(signers.len());
-            for &sid in &signers {
-                match call_peer(
-                    ctx,
-                    sid,
-                    PeerRequest::FrostR2 {
-                        session_id: session_id.clone(),
-                        commitments: wire_coms.clone(),
-                        caller: caller.to_string(),
-                        path: path.to_owned(),
-                        message_hex: hex::encode(payload_bytes),
-                        proof_gate: proof_gate.clone(),
-                    },
-                )? {
+            let r2_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+                PeerRequest::FrostR2 {
+                    session_id: session_id.clone(),
+                    commitments: wire_coms.clone(),
+                    caller: caller.to_string(),
+                    path: path.to_owned(),
+                    message_hex: hex::encode(payload_bytes),
+                    proof_gate: proof_gate.clone(),
+                }
+            });
+            for (_, reply) in r2_replies {
+                match reply? {
                     PeerResponse::FrostR2Reply {
                         participant_id,
                         z_share_hex,
@@ -2546,19 +2628,18 @@ fn orchestrate_sign(
             })?;
             let caller_key = parse_ckd_blinding_key(&a_g1_hex, &a_g2_hex)?;
             let mut partials = Vec::with_capacity(signers.len());
-            for &sid in &signers {
-                match call_peer(
-                    ctx,
-                    sid,
-                    PeerRequest::CkdEval {
-                        signers: signers.clone(),
-                        caller: caller.to_string(),
-                        path: path.to_owned(),
-                        a_g1_hex: a_g1_hex.clone(),
-                        a_g2_hex: a_g2_hex.clone(),
-                        proof_gate: proof_gate.clone(),
-                    },
-                )? {
+            let ckd_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+                PeerRequest::CkdEval {
+                    signers: signers.clone(),
+                    caller: caller.to_string(),
+                    path: path.to_owned(),
+                    a_g1_hex: a_g1_hex.clone(),
+                    a_g2_hex: a_g2_hex.clone(),
+                    proof_gate: proof_gate.clone(),
+                }
+            });
+            for (_, reply) in ckd_replies {
+                match reply? {
                     PeerResponse::CkdEvalReply {
                         participant_id,
                         big_y_i_hex,
@@ -2720,18 +2801,23 @@ fn handle_http_conn(mut stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<
             }
             match serde_json::from_slice::<Req>(&body) {
                 Ok(r) => {
-                    let live = discover_live_peers(ctx);
-                    let mut synced = Vec::new();
-                    let mut last_err = None;
-                    for (id, _, _, _) in live {
-                        match call_peer(
-                            ctx,
-                            id,
+                    let targets: Vec<u16> = ctx
+                        .participants
+                        .iter()
+                        .copied()
+                        .filter(|&id| !peer_in_backoff(ctx, id))
+                        .collect();
+                    let replies =
+                        call_peers_parallel(ctx, &targets, PEER_PROBE_CONNECT_TIMEOUT, |_| {
                             PeerRequest::SyncBlock {
                                 raw_signed_block_hex: r.raw_signed_block_hex.clone(),
                                 block_num: r.block_num,
-                            },
-                        ) {
+                            }
+                        });
+                    let mut synced = Vec::new();
+                    let mut last_err = None;
+                    for (id, res) in replies {
+                        match res {
                             Ok(_) => synced.push(id),
                             Err(e) => last_err = Some(e.to_string()),
                         }

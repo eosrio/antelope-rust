@@ -470,6 +470,28 @@ fn three_process_networked_mpc_dkg_ot_savanna_cross_chain_failover_vault_restart
     let st: NetNodeStatus = serde_json::from_str(&status_body).unwrap();
     assert_eq!(st.reachable_peers, vec![1, 2]);
 
+    // Dead-peer backoff + parallel sync_block: syncing 6 consecutive Savanna blocks while Node 3
+    // is down must not stall per block on connect retries!
+    let sync_start = Instant::now();
+    for _ in 0..6 {
+        let b = devnet.produce_block(Vec::new(), true).unwrap();
+        let raw_hex = hex::encode(&b.raw_signed_block);
+        let (sc, sb) = http_call(
+            &http_addrs[0],
+            "POST",
+            "/v1/mpc/sync_block",
+            Some(&serde_json::json!({ "raw_signed_block_hex": raw_hex }).to_string()),
+        );
+        assert_eq!(sc, 200, "sync_block with dead peer failed: {sb}");
+        let sv: serde_json::Value = serde_json::from_str(&sb).unwrap();
+        assert_eq!(sv["synced_peers"], serde_json::json!([1, 2]));
+    }
+    assert!(
+        sync_start.elapsed() < Duration::from_secs(4),
+        "dead-peer sync_block stalled too long: {:?}",
+        sync_start.elapsed()
+    );
+
     let direct_eth = serde_json::json!({
         "domain_id": 0,
         "caller": "alice",

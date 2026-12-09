@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use antelope_crypto::{
@@ -35,6 +35,10 @@ pub const MAX_PEER_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_HANDSHAKE_SKEW_MS: u64 = 30_000;
 /// Peer socket I/O timeout (`15 seconds`).
 pub const PEER_IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded TCP connect timeout for standard peer RPC rounds (`2 seconds`).
+pub const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Fast TCP connect timeout for peer liveness probes and block-sync fan-out (`350 ms`).
+pub const PEER_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(350);
 
 const CLIENT_HELLO_DST: &[u8] = b"antelope-mpc-p2p-v1-client-hello";
 const SERVER_HELLO_DST: &[u8] = b"antelope-mpc-p2p-v1-server-hello";
@@ -61,7 +65,7 @@ pub struct EncryptedPeerStream {
 
 impl EncryptedPeerStream {
     /// Connects to `addr`, authenticates against `expected_peer_id` + `expected_peer_pk`, and
-    /// establishes forward-secret `ChaCha20-Poly1305` session keys.
+    /// establishes forward-secret `ChaCha20-Poly1305` session keys using [`PEER_CONNECT_TIMEOUT`].
     pub fn connect(
         addr: &str,
         cluster_id: &str,
@@ -70,8 +74,58 @@ impl EncryptedPeerStream {
         expected_peer_id: u16,
         expected_peer_pk: &MeshIdentityPublic,
     ) -> MpcResult<Self> {
-        let mut stream = TcpStream::connect(addr).map_err(|e| {
-            MpcError::Protocol(format!("peer {expected_peer_id} connect {addr}: {e}"))
+        Self::connect_with_timeout(
+            addr,
+            cluster_id,
+            my_id,
+            my_secret,
+            expected_peer_id,
+            expected_peer_pk,
+            PEER_CONNECT_TIMEOUT,
+        )
+    }
+
+    /// Connects to `addr` with an explicit TCP `connect_timeout`, authenticates against
+    /// `expected_peer_id` + `expected_peer_pk`, and establishes forward-secret `ChaCha20-Poly1305`
+    /// session keys.
+    pub fn connect_with_timeout(
+        addr: &str,
+        cluster_id: &str,
+        my_id: u16,
+        my_secret: &MeshIdentitySecret,
+        expected_peer_id: u16,
+        expected_peer_pk: &MeshIdentityPublic,
+        connect_timeout: Duration,
+    ) -> MpcResult<Self> {
+        let sock_addrs: Vec<_> = addr
+            .to_socket_addrs()
+            .map_err(|e| {
+                MpcError::Protocol(format!("peer {expected_peer_id} resolve {addr}: {e}"))
+            })?
+            .collect();
+        if sock_addrs.is_empty() {
+            return Err(MpcError::Protocol(format!(
+                "peer {expected_peer_id} resolve {addr}: no socket addresses"
+            )));
+        }
+        let mut last_err = None;
+        let mut stream_opt = None;
+        for sa in sock_addrs {
+            match TcpStream::connect_timeout(&sa, connect_timeout) {
+                Ok(s) => {
+                    stream_opt = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut stream = stream_opt.ok_or_else(|| {
+            MpcError::Protocol(format!(
+                "peer {expected_peer_id} connect {addr}: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "connect failed".into())
+            ))
         })?;
         configure_stream(&stream)?;
 
