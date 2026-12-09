@@ -470,6 +470,10 @@ pub struct MonitorSnapshot {
     /// Prometheus `/metrics` when account queries are enabled.
     #[serde(skip_serializing)]
     pub account_query_index: Option<crate::account_query_index::AccountQueryIndexStats>,
+    /// Finalized read view counters (`[http] read_mode = "irreversible"`, PRR-045), exported
+    /// on Prometheus `/metrics` when that mode is on.
+    #[serde(skip_serializing)]
+    pub read_view: Option<crate::read_view::ReadViewStatsSnapshot>,
     pub peers: Vec<PeerTelemetryView>,
     pub top_actions: Vec<ActionProfileView>,
     pub timeseries: Vec<TimeseriesPoint>,
@@ -617,6 +621,7 @@ struct TelemetryInner {
     peer_registry: Option<Arc<PeerRegistry>>,
     api_queue: Option<Arc<crate::api_queue::ApiQueueMetrics>>,
     account_query_index: Option<Arc<crate::account_query_index::AccountQueryIndex>>,
+    read_view: Option<Arc<crate::read_view::ReadViewMetrics>>,
 }
 
 /// Lock-minimal shared node telemetry & profiling hub.
@@ -740,6 +745,7 @@ impl TelemetryHub {
                 peer_registry: None,
                 api_queue: None,
                 account_query_index: None,
+                read_view: None,
             }),
         })
     }
@@ -973,6 +979,16 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.account_query_index = Some(index);
+    }
+
+    /// Attaches the finalized read view counters so Prometheus `/metrics` exports them
+    /// (`[http] read_mode = "irreversible"`, PRR-045).
+    pub fn attach_read_view_metrics(&self, metrics: Arc<crate::read_view::ReadViewMetrics>) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.read_view = Some(metrics);
     }
 
     /// Attaches the live `[ha_mesh]` handle so Prometheus `/metrics` exports HA lease/quorum series.
@@ -1841,6 +1857,7 @@ impl TelemetryHub {
             p2p_guard: g.peer_registry.as_ref().map(|r| r.stats()),
             api_queue: g.api_queue.as_ref().map(|m| m.snapshot()),
             account_query_index: g.account_query_index.as_ref().map(|i| i.stats()),
+            read_view: g.read_view.as_ref().map(|m| m.snapshot()),
             peers,
             top_actions,
             timeseries,
@@ -2141,6 +2158,59 @@ fn render_api_queue_metrics(out: &mut String, s: &crate::api_queue::ApiQueueStat
             );
         }
     }
+}
+
+/// Renders the finalized read view series (`[http] read_mode = "irreversible"`, PRR-045).
+fn render_read_view_metrics(
+    out: &mut String,
+    s: &crate::read_view::ReadViewStatsSnapshot,
+    head_block_num: u32,
+) {
+    let lag = if s.last_block == 0 {
+        0
+    } else {
+        u64::from(head_block_num).saturating_sub(s.last_block)
+    };
+    let series: [(&str, &str, &str, u64); 4] = [
+        (
+            "antelope_read_view_in_use",
+            "gauge",
+            "HTTP chain reads holding a pinned finalized state snapshot (irreversible read mode).",
+            s.in_use,
+        ),
+        (
+            "antelope_read_view_block",
+            "gauge",
+            "Finalized block the last irreversible-mode HTTP chain read reflected.",
+            s.last_block,
+        ),
+        (
+            "antelope_read_view_lag_blocks",
+            "gauge",
+            "Head block minus the finalized block of the last irreversible-mode HTTP chain read.",
+            lag,
+        ),
+        (
+            "antelope_read_view_budget_stops_total",
+            "counter",
+            "Irreversible-mode HTTP chain reads stopped at their request deadline or cancellation.",
+            s.budget_stops,
+        ),
+    ];
+    for (name, kind, help, value) in series {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        let _ = writeln!(out, "{name} {value}");
+    }
+    let name = "antelope_read_view_requests_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Irreversible-mode HTTP chain reads, by result (ok, unavailable = 503, deadline = 408)."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter");
+    let _ = writeln!(out, "{name}{{result=\"ok\"}} {}", s.served);
+    let _ = writeln!(out, "{name}{{result=\"unavailable\"}} {}", s.unavailable);
+    let _ = writeln!(out, "{name}{{result=\"deadline\"}} {}", s.deadline);
 }
 
 /// Renders the `get_accounts_by_authorizers` index series (PRR-044).
@@ -2460,6 +2530,9 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
     }
     if let Some(index) = s.account_query_index {
         render_account_query_index_metrics(&mut out, &index);
+    }
+    if let Some(view) = s.read_view {
+        render_read_view_metrics(&mut out, &view, s.head_block_num);
     }
 
     let _ = writeln!(
@@ -5057,5 +5130,47 @@ mod prr044_account_query_index_metrics_tests {
         assert!(prom.contains(
             "antelope_account_query_index_buffer_drops_total{buffer=\"pending_changes\"} 0"
         ));
+    }
+}
+
+#[cfg(test)]
+mod prr045_read_view_metrics_tests {
+    use super::tests::test_init;
+    use super::*;
+    use crate::read_view::{ReadViewMetrics, ReadViewStatsSnapshot};
+
+    #[test]
+    fn prr045_prometheus_exports_read_view_series() {
+        let hub = TelemetryHub::new(test_init());
+        let without = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(!without.contains("antelope_read_view"));
+        hub.attach_read_view_metrics(Arc::new(ReadViewMetrics::default()));
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(
+            prom.contains("# TYPE antelope_read_view_in_use gauge"),
+            "{prom}"
+        );
+        assert!(prom.contains("antelope_read_view_lag_blocks 0"), "{prom}");
+        assert!(prom.contains("antelope_read_view_requests_total{result=\"ok\"} 0"));
+
+        let mut out = String::new();
+        render_read_view_metrics(
+            &mut out,
+            &ReadViewStatsSnapshot {
+                in_use: 2,
+                served: 9,
+                unavailable: 1,
+                deadline: 3,
+                budget_stops: 1,
+                last_block: 100,
+            },
+            103,
+        );
+        assert!(out.contains("antelope_read_view_in_use 2"), "{out}");
+        assert!(out.contains("antelope_read_view_block 100"));
+        assert!(out.contains("antelope_read_view_lag_blocks 3"));
+        assert!(out.contains("antelope_read_view_budget_stops_total 1"));
+        assert!(out.contains("antelope_read_view_requests_total{result=\"deadline\"} 3"));
+        assert!(out.contains("antelope_read_view_requests_total{result=\"unavailable\"} 1"));
     }
 }

@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
 
 use antelope_chain::{AccountQueryInfo, Asset, ChainError, SavannaChainController};
-use antelope_primitives::Name;
+use antelope_primitives::{BlockSlot, Name, TimingSpec};
 use antelope_state::{ChainState, FinalizedBackend};
 use rs_abieos::AbiHandle;
 use serde_json::Value;
@@ -213,6 +213,47 @@ pub fn read_account_details<B: FinalizedBackend>(
     };
     let eosio_any_linked_actions = ctrl.get_account_eosio_any_linked_actions(query.account)?;
     let system = read_account_system_rows(ctrl.state(), query.account, query.expected_core_symbol)?;
+    Ok(Some(AccountDetails {
+        info,
+        eosio_any_linked_actions,
+        system,
+    }))
+}
+
+/// The block a [`read_account_details_at`] read treats as head: it decays CPU and NET usage
+/// to this block, as Spring does with its head (the LIB in `read-mode = irreversible`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountReadHead {
+    /// Block number.
+    pub block_num: u32,
+    /// Block timestamp slot.
+    pub slot: BlockSlot,
+    /// Block timestamp in microseconds since the Unix epoch.
+    pub time_us: i64,
+}
+
+/// [`read_account_details`] against any chain state, at `head` (PRR-045 phase 2: the
+/// finalized read view of `read_mode = irreversible`).
+pub fn read_account_details_at<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    query: &AccountDetailsQuery,
+    head: AccountReadHead,
+    timing: TimingSpec,
+) -> Result<Option<AccountDetails>, ChainError> {
+    let Some(info) = antelope_chain::get_account_info(
+        state,
+        query.account,
+        head.block_num,
+        head.slot,
+        head.time_us,
+        timing,
+    )?
+    else {
+        return Ok(None);
+    };
+    let eosio_any_linked_actions =
+        antelope_chain::get_account_eosio_any_linked_actions(state, query.account)?;
+    let system = read_account_system_rows(state, query.account, query.expected_core_symbol)?;
     Ok(Some(AccountDetails {
         info,
         eosio_any_linked_actions,

@@ -257,6 +257,13 @@ pub struct HttpConfigSection {
     /// Rows `get_currency_balance` and `get_currency_stats` may scan in one request (default
     /// `100000`, must be `>= 1`; PRR-045). `get_accounts_by_authorizers` uses an index (PRR-044).
     pub max_scanned_rows: Option<u64>,
+    /// Where HTTP chain reads come from: `"head"` (default, on the chain writer) or
+    /// `"irreversible"` (Spring `read-mode = irreversible` for API reads: finalized state,
+    /// off the chain writer; needs the mdbx or redb backend; PRR-045).
+    pub read_mode: Option<crate::read_view::HttpReadMode>,
+    /// Reads that may hold a pinned finalized snapshot at once in `irreversible` read mode
+    /// (default `8`, `1..=31`; PRR-045).
+    pub read_view_concurrency: Option<u32>,
 }
 
 /// Retention setting accepted in `[ship].retain_blocks` (TOML) and `--ship-retain-blocks` (CLI).
@@ -1046,6 +1053,7 @@ pub struct RunCliOverrides {
     pub read_only_read_window_time_us: Option<u32>,
     pub http_max_response_time_ms: Option<i64>,
     pub http_max_scanned_rows: Option<u64>,
+    pub http_read_mode: Option<crate::read_view::HttpReadMode>,
 }
 
 impl fmt::Debug for RunCliOverrides {
@@ -1132,6 +1140,7 @@ impl fmt::Debug for RunCliOverrides {
             )
             .field("http_max_response_time_ms", &self.http_max_response_time_ms)
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
+            .field("http_read_mode", &self.http_read_mode)
             .finish()
     }
 }
@@ -1222,6 +1231,10 @@ pub struct ResolvedRunOptions {
     pub http_max_response_time_ms: i64,
     /// `[http] max_scanned_rows`.
     pub http_max_scanned_rows: u64,
+    /// `[http] read_mode` (PRR-045 phase 2).
+    pub http_read_mode: crate::read_view::HttpReadMode,
+    /// `[http] read_view_concurrency`.
+    pub http_read_view_concurrency: u32,
 }
 
 impl ResolvedRunOptions {
@@ -1355,6 +1368,11 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("read_only_trx", &self.read_only_trx)
             .field("http_max_response_time_ms", &self.http_max_response_time_ms)
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
+            .field("http_read_mode", &self.http_read_mode)
+            .field(
+                "http_read_view_concurrency",
+                &self.http_read_view_concurrency,
+            )
             .finish()
     }
 }
@@ -1649,6 +1667,17 @@ pub fn resolve_run_options(
         http_max_scanned_rows >= 1,
         "[http] max_scanned_rows must be >= 1 (got {http_max_scanned_rows})"
     );
+    // PRR-045 phase 2: the finalized read view of `read_mode = irreversible`.
+    let http_read_mode = cli
+        .http_read_mode
+        .or(cfg.http.read_mode)
+        .unwrap_or_default();
+    let http_read_view_concurrency = cfg
+        .http
+        .read_view_concurrency
+        .unwrap_or(crate::read_view::DEFAULT_READ_VIEW_CONCURRENCY);
+    crate::read_view::validate_read_view_concurrency(http_read_view_concurrency)
+        .map_err(|e| anyhow::anyhow!("[http] {e}"))?;
 
     Ok(ResolvedRunOptions {
         spec,
@@ -1778,6 +1807,8 @@ pub fn resolve_run_options(
         read_only_trx,
         http_max_response_time_ms,
         http_max_scanned_rows,
+        http_read_mode,
+        http_read_view_concurrency,
     })
 }
 
@@ -2729,6 +2760,48 @@ finality_data_history = false
 
     /// PRR-045: Spring `http-max-response-time-ms` (default 15, -1 unlimited, < -1 rejected)
     /// and the whole-scope scan cap (default 100000, 0 rejected); CLI wins over TOML.
+    /// PRR-045 phase 2: `[http] read_mode` defaults to `head`, takes Spring's `irreversible`
+    /// from TOML or `--http-read-mode`, and `read_view_concurrency` is bounded.
+    #[test]
+    fn prr045_read_mode_and_read_view_concurrency_resolution() {
+        use crate::read_view::HttpReadMode;
+        let resolved = resolve_toml("", RunCliOverrides::default()).unwrap();
+        assert_eq!(resolved.http_read_mode, HttpReadMode::Head);
+        assert_eq!(resolved.http_read_view_concurrency, 8);
+
+        let toml = "[http]\nread_mode = \"irreversible\"\nread_view_concurrency = 4\n";
+        let resolved = resolve_toml(toml, RunCliOverrides::default()).unwrap();
+        assert_eq!(resolved.http_read_mode, HttpReadMode::Irreversible);
+        assert_eq!(resolved.http_read_view_concurrency, 4);
+        let cli = RunCliOverrides {
+            http_read_mode: Some(HttpReadMode::Head),
+            ..RunCliOverrides::default()
+        };
+        assert_eq!(
+            resolve_toml(toml, cli).unwrap().http_read_mode,
+            HttpReadMode::Head
+        );
+
+        assert!(
+            resolve_toml(
+                "[http]\nread_mode = \"speculative\"\n",
+                RunCliOverrides::default()
+            )
+            .is_err()
+        );
+        for bad in [0, 32] {
+            let err = resolve_toml(
+                &format!("[http]\nread_view_concurrency = {bad}\n"),
+                RunCliOverrides::default(),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("read_view_concurrency"),
+                "{err:#}"
+            );
+        }
+    }
+
     #[test]
     fn prr045_http_max_response_time_and_scan_cap_resolution() {
         let resolved = resolve_toml("", RunCliOverrides::default()).unwrap();

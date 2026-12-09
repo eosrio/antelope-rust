@@ -161,6 +161,12 @@ pub struct ProducerNodeConfig {
     /// Rows `get_currency_balance`, `get_currency_stats` and `get_accounts_by_authorizers` may
     /// scan in one request (`[http] max_scanned_rows`, default `100000`, PRR-045).
     pub http_max_scanned_rows: u64,
+    /// Where HTTP chain reads come from (`[http] read_mode`, default `head`). `irreversible`
+    /// serves them from finalized state off the chain writer (PRR-045 phase 2).
+    pub http_read_mode: crate::read_view::HttpReadMode,
+    /// Reads that may hold a pinned finalized snapshot at once in `irreversible` read mode
+    /// (`[http] read_view_concurrency`, default `8`, `1..=31`).
+    pub http_read_view_concurrency: u32,
     /// Read-only transaction options (Spring `read-only-threads` and window options, PRR-012).
     /// Unset threads resolve to `3` on a non-producer node with the HTTP API, `0` otherwise.
     pub read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions,
@@ -197,6 +203,11 @@ impl fmt::Debug for ProducerNodeConfig {
             )
             .field("http_max_response_time_ms", &self.http_max_response_time_ms)
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
+            .field("http_read_mode", &self.http_read_mode)
+            .field(
+                "http_read_view_concurrency",
+                &self.http_read_view_concurrency,
+            )
             .field("read_only_trx", &self.read_only_trx)
             .field(
                 "production_pause_vote_timeout_ms",
@@ -230,6 +241,8 @@ impl Default for ProducerNodeConfig {
             abi_serializer_max_time_ms: crate::http_api::DEFAULT_ABI_SERIALIZER_MAX_TIME_MS,
             http_max_response_time_ms: crate::http_api::DEFAULT_HTTP_MAX_RESPONSE_TIME_MS,
             http_max_scanned_rows: crate::http_api::DEFAULT_HTTP_MAX_SCANNED_ROWS,
+            http_read_mode: crate::read_view::HttpReadMode::Head,
+            http_read_view_concurrency: crate::read_view::DEFAULT_READ_VIEW_CONCURRENCY,
             read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions::default(),
         }
     }

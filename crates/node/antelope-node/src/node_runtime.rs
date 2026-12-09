@@ -54,7 +54,10 @@ use tokio::task::JoinHandle;
 use crate::account_query_index::{
     AccountQueryIndex, AccountQueryIndexStats, AccountQuerySeeder, FanoutCommitmentHook,
 };
-use crate::account_system_rows::{AccountDetails, AccountDetailsQuery, read_account_details};
+use crate::account_system_rows::{
+    AccountDetails, AccountDetailsQuery, AccountReadHead, read_account_details,
+    read_account_details_at,
+};
 use crate::api_queue::{
     ApiDrainHost, ApiEnvelope, ApiJob, ApiLane, ApiQueue, ApiQueueCapacities, ApiQueueCloseGuard,
     ApiSkip, DoorbellError, EnqueueError, ReadWindowPolicy,
@@ -114,6 +117,7 @@ use crate::producer::{
     is_safe_to_drain_now, plan_wall_clock_production, scheduled_producer_at, unix_us_to_slot,
     wire_vote_to_finality,
 };
+use crate::read_view::{FinalizedReadView, HeaderFacts, HeaderSource, HttpReadMode, ReadViewScope};
 use crate::replay::ReplayBackendKind;
 use crate::reversible_wal::{ReversibleWalGuard, ReversibleWalSettings, open_node_reversible_wal};
 use crate::shadow::export_snapshot_v8_atomic;
@@ -2599,6 +2603,51 @@ struct RuntimeChainApiService {
     /// Authorizer index behind `get_accounts_by_authorizers` (`None` unless
     /// `enable_account_queries`, PRR-044).
     account_query_index: Option<Arc<AccountQueryIndex>>,
+    /// Finalized read view serving chain reads off the writer when `[http] read_mode =
+    /// "irreversible"` (`None` in the default `head` mode, PRR-045 phase 2).
+    read_view: Option<Arc<FinalizedReadView>>,
+}
+
+/// Header facts of a finalized block for the [`FinalizedReadView`] (PRR-045 phase 2): the
+/// writer's published head when it is that block (right after startup from a snapshot, before
+/// any block is applied), else the block log or the recent block cache, checked by id.
+struct RuntimeHeaderSource {
+    provider: Arc<RuntimeBlockProvider>,
+    published_chain_info: PublishedChainInfo,
+    timing: TimingSpec,
+}
+
+impl HeaderSource for RuntimeHeaderSource {
+    fn header_by_id(&self, id: &Checksum256) -> Option<HeaderFacts> {
+        let published = self
+            .published_chain_info
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(info) = published
+            && info.head_block_id == *id
+        {
+            return Some(HeaderFacts {
+                slot: info.head_block_slot,
+                time_us: info.head_block_time_us,
+                producer: info.head_block_producer,
+            });
+        }
+        let raw = self.provider.get_raw_block_by_id(id)?;
+        let header =
+            <antelope_primitives::BlockHeader as antelope_primitives::FcDecode>::from_fc_bytes(
+                &raw,
+            )
+            .ok()?;
+        if header.block_id().ok()? != *id {
+            return None;
+        }
+        Some(HeaderFacts {
+            slot: header.timestamp,
+            time_us: self.timing.slot_to_timestamp_us(header.timestamp).ok()?,
+            producer: header.producer,
+        })
+    }
 }
 
 /// `get_accounts_by_authorizers` from the authorizer index (PRR-044): HTTP 503 while it is
@@ -2615,6 +2664,55 @@ fn account_queries_from_index(
 }
 
 impl RuntimeChainApiService {
+    /// The calling HTTP request's deadline and cancel flag, or the default API timeout
+    /// outside a request.
+    fn request_context(&self) -> crate::http_api::RequestContext {
+        crate::http_api::current_request_context().unwrap_or_else(|| {
+            crate::http_api::RequestContext {
+                deadline: Instant::now() + self.default_api_timeout,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        })
+    }
+
+    /// Runs `f` in the finalized read view on this HTTP worker thread, bounded by the
+    /// request's deadline and cancel flag (PRR-045 phase 2). No writer work.
+    fn in_view<T>(
+        &self,
+        view: &FinalizedReadView,
+        f: impl FnOnce(&ReadViewScope<'_>, &crate::http_api::RequestContext) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        let ctx = self.request_context();
+        view.with_view(ctx.deadline, &ctx.cancel, |scope| f(scope, &ctx))
+    }
+
+    /// Spring's row-walk budget of `get_table_rows` / `get_producers` for a read view query:
+    /// `time_limit` from now, never past the request deadline.
+    fn row_walk_budget(
+        ctx: &crate::http_api::RequestContext,
+        time_limit: Option<Duration>,
+    ) -> QueryBudget {
+        let started = Instant::now();
+        QueryBudget {
+            deadline: Some(
+                time_limit.map_or(ctx.deadline, |limit| (started + limit).min(ctx.deadline)),
+            ),
+            max_scanned_rows: None,
+            cancel: Some(Arc::clone(&ctx.cancel)),
+        }
+    }
+
+    /// Budget of a whole-scope scan in the read view: `max_scanned_rows` and the request
+    /// deadline. Off the writer it needs no `max_response_time_ms` slice (Spring runs these
+    /// scans on a read-only thread without a time limit).
+    fn scan_budget(&self, ctx: &crate::http_api::RequestContext) -> QueryBudget {
+        QueryBudget {
+            deadline: Some(ctx.deadline),
+            max_scanned_rows: Some(self.max_scanned_rows),
+            cancel: Some(Arc::clone(&ctx.cancel)),
+        }
+    }
+
     fn call_sync<T>(
         &self,
         build: impl FnOnce(std_mpsc::SyncSender<T>) -> WriterCommand,
@@ -2828,11 +2926,17 @@ impl ChainApiService for RuntimeChainApiService {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        published.map(|info| (*info).clone()).ok_or_else(|| {
+        let info = published.ok_or_else(|| {
             ApiError::Spring(SpringRpcError::ServiceUnavailable(
                 "chain info is not available until the chain writer has started".into(),
             ))
-        })
+        })?;
+        // `read_mode = irreversible`: the finalized block is head, as in Spring.
+        if let Some(view) = &self.read_view {
+            let ctx = self.request_context();
+            return view.chain_info(&info, ctx.deadline, &ctx.cancel);
+        }
+        Ok((*info).clone())
     }
 
     fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
@@ -2873,9 +2977,26 @@ impl ChainApiService for RuntimeChainApiService {
     }
 
     fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
-        let maybe = self
-            .call_api(|reply| WriterApiJob::GetAccount { account, reply })?
-            .map_err(ApiError::from)?;
+        let maybe = if let Some(view) = &self.read_view {
+            let timing = self.timing;
+            self.in_view(view, |scope, _| {
+                let Some((slot, time_us)) = scope.head_time() else {
+                    return Err(scope.missing_head_header());
+                };
+                antelope_chain::get_account_info(
+                    scope.state,
+                    account,
+                    scope.watermark.lib_block_num,
+                    slot,
+                    time_us,
+                    timing,
+                )
+                .map_err(ApiError::from)
+            })?
+        } else {
+            self.call_api(|reply| WriterApiJob::GetAccount { account, reply })?
+                .map_err(ApiError::from)?
+        };
         maybe.ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
     }
 
@@ -2883,30 +3004,59 @@ impl ChainApiService for RuntimeChainApiService {
     /// from the same head (PRR-064).
     fn get_account_details(&self, query: &AccountDetailsQuery) -> Result<AccountDetails, ApiError> {
         let query = *query;
-        let maybe = self
-            .call_api(|reply| WriterApiJob::GetAccountDetails { query, reply })?
-            .map_err(ApiError::from)?;
+        let maybe = if let Some(view) = &self.read_view {
+            let timing = self.timing;
+            self.in_view(view, |scope, _| {
+                let Some((slot, time_us)) = scope.head_time() else {
+                    return Err(scope.missing_head_header());
+                };
+                let head = AccountReadHead {
+                    block_num: scope.watermark.lib_block_num,
+                    slot,
+                    time_us,
+                };
+                read_account_details_at(scope.state, &query, head, timing).map_err(ApiError::from)
+            })?
+        } else {
+            self.call_api(|reply| WriterApiJob::GetAccountDetails { query, reply })?
+                .map_err(ApiError::from)?
+        };
         maybe.ok_or_else(|| ApiError::UnknownAccount(query.account.to_string()))
     }
 
     fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
-        let maybe = self
-            .call_api(|reply| WriterApiJob::GetAbi { account, reply })?
-            .map_err(ApiError::from)?;
+        let maybe = if let Some(view) = &self.read_view {
+            self.in_view(view, |scope, _| {
+                antelope_chain::get_abi_bytes(scope.state, account).map_err(ApiError::from)
+            })?
+        } else {
+            self.call_api(|reply| WriterApiJob::GetAbi { account, reply })?
+                .map_err(ApiError::from)?
+        };
         maybe.ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
     }
 
     fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError> {
-        let maybe = self
-            .call_api(|reply| WriterApiJob::GetCodeHash { account, reply })?
-            .map_err(ApiError::from)?;
+        let maybe = if let Some(view) = &self.read_view {
+            self.in_view(view, |scope, _| {
+                antelope_chain::get_code_hash(scope.state, account).map_err(ApiError::from)
+            })?
+        } else {
+            self.call_api(|reply| WriterApiJob::GetCodeHash { account, reply })?
+                .map_err(ApiError::from)?
+        };
         maybe.ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
     }
 
     fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
-        let maybe = self
-            .call_api(|reply| WriterApiJob::GetRawCodeAndAbi { account, reply })?
-            .map_err(ApiError::from)?;
+        let maybe = if let Some(view) = &self.read_view {
+            self.in_view(view, |scope, _| {
+                antelope_chain::get_raw_code_and_abi(scope.state, account).map_err(ApiError::from)
+            })?
+        } else {
+            self.call_api(|reply| WriterApiJob::GetRawCodeAndAbi { account, reply })?
+                .map_err(ApiError::from)?
+        };
         maybe.ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
     }
 
@@ -2919,6 +3069,12 @@ impl ChainApiService for RuntimeChainApiService {
         req: &TableRowsRequest,
         time_limit: Option<Duration>,
     ) -> Result<TableRowsRawResult, ApiError> {
+        if let Some(view) = &self.read_view {
+            return self.in_view(view, |scope, ctx| {
+                let budget = Self::row_walk_budget(ctx, time_limit);
+                table_rows_with_progress(scope.state, req, &budget).map_err(ApiError::from)
+            });
+        }
         self.call_api(|reply| WriterApiJob::GetTableRows {
             req: req.clone(),
             time_limit,
@@ -2933,11 +3089,22 @@ impl ChainApiService for RuntimeChainApiService {
         account: Name,
         symbol_filter: Option<&str>,
     ) -> Result<Vec<Asset>, ApiError> {
-        let filter = symbol_filter.map(str::to_owned);
         let max_scanned_rows = self.max_scanned_rows;
-        let time_limit = self.scan_time_limit;
-        let res = self
-            .call_api(|reply| WriterApiJob::GetCurrencyBalance {
+        let res = if let Some(view) = &self.read_view {
+            self.in_view(view, |scope, ctx| {
+                antelope_chain::get_currency_balance_budgeted(
+                    scope.state,
+                    code,
+                    account,
+                    symbol_filter,
+                    &self.scan_budget(ctx),
+                )
+                .map_err(ApiError::from)
+            })?
+        } else {
+            let filter = symbol_filter.map(str::to_owned);
+            let time_limit = self.scan_time_limit;
+            self.call_api(|reply| WriterApiJob::GetCurrencyBalance {
                 code,
                 account,
                 symbol_filter: filter,
@@ -2945,7 +3112,8 @@ impl ChainApiService for RuntimeChainApiService {
                 max_scanned_rows,
                 reply,
             })?
-            .map_err(ApiError::from)?;
+            .map_err(ApiError::from)?
+        };
         if res.more {
             return Err(scan_budget_exceeded(
                 "get_currency_balance",
@@ -2960,18 +3128,29 @@ impl ChainApiService for RuntimeChainApiService {
         code: Name,
         symbol: &str,
     ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
-        let sym = symbol.to_owned();
         let max_scanned_rows = self.max_scanned_rows;
-        let time_limit = self.scan_time_limit;
-        let res = self
-            .call_api(|reply| WriterApiJob::GetCurrencyStats {
+        let res = if let Some(view) = &self.read_view {
+            self.in_view(view, |scope, ctx| {
+                antelope_chain::get_currency_stats_budgeted(
+                    scope.state,
+                    code,
+                    symbol,
+                    &self.scan_budget(ctx),
+                )
+                .map_err(ApiError::from)
+            })?
+        } else {
+            let sym = symbol.to_owned();
+            let time_limit = self.scan_time_limit;
+            self.call_api(|reply| WriterApiJob::GetCurrencyStats {
                 code,
                 symbol: sym,
                 time_limit,
                 max_scanned_rows,
                 reply,
             })?
-            .map_err(ApiError::from)?;
+            .map_err(ApiError::from)?
+        };
         if res.more {
             return Err(scan_budget_exceeded("get_currency_stats", max_scanned_rows));
         }
@@ -2990,6 +3169,12 @@ impl ChainApiService for RuntimeChainApiService {
         req: &ProducersQueryRequest,
         time_limit: Option<Duration>,
     ) -> Result<ProducersQueryResult, ApiError> {
+        if let Some(view) = &self.read_view {
+            return self.in_view(view, |scope, ctx| {
+                let budget = Self::row_walk_budget(ctx, time_limit);
+                producers_with_progress(scope.state, req, &budget).map_err(ApiError::from)
+            });
+        }
         self.call_api(|reply| WriterApiJob::GetProducers {
             req: req.clone(),
             time_limit,
@@ -2998,6 +3183,9 @@ impl ChainApiService for RuntimeChainApiService {
         .map_err(ApiError::from)
     }
 
+    /// Always on the writer's query lane, also in `irreversible` read mode: the check needs
+    /// the controller's activated protocol features, which finalized state alone does not
+    /// carry. It is bounded by the transaction's authorizations.
     fn get_required_keys(
         &self,
         trx: &Transaction,
@@ -4612,6 +4800,18 @@ impl NodeRuntime {
         );
         let http_max_scanned_rows =
             usize::try_from(producer_cfg.http_max_scanned_rows).unwrap_or(usize::MAX);
+        // PRR-045 phase 2: `irreversible` read mode reads finalized state from pinned backend
+        // snapshots; the in-memory backend has none, so it is refused rather than torn.
+        crate::read_view::validate_read_view_concurrency(producer_cfg.http_read_view_concurrency)
+            .map_err(|e| anyhow!("invalid HTTP API options: {e}"))?;
+        let http_read_mode = producer_cfg.http_read_mode;
+        if http_read_mode == HttpReadMode::Irreversible
+            && matches!(config.backend, ReplayBackendKind::Mem)
+        {
+            bail!(
+                "[http] read_mode = \"irreversible\" needs the mdbx or redb state backend (the mem backend has no snapshot reads)"
+            );
+        }
         let read_only_trx = producer_cfg
             .read_only_trx
             .resolve(
@@ -5340,6 +5540,32 @@ impl NodeRuntime {
             if allow_snapshot_api {
                 http_cfg.request_timeout = config.io_timeout.max(Duration::from_secs(10));
             }
+            let read_view = match http_read_mode {
+                HttpReadMode::Head => None,
+                HttpReadMode::Irreversible => {
+                    let headers: Arc<dyn HeaderSource> = Arc::new(RuntimeHeaderSource {
+                        provider: Arc::clone(&writer_client.provider),
+                        published_chain_info: Arc::clone(&writer_client.published_chain_info),
+                        timing: config.spec.timing,
+                    });
+                    let view = FinalizedReadView::new(
+                        Arc::clone(&shared_backend),
+                        producer_cfg.http_read_view_concurrency,
+                        config.spec.timing,
+                        headers,
+                    )
+                    .map_err(|e| anyhow!("invalid HTTP API options: {e}"))?;
+                    telemetry.attach_read_view_metrics(view.metrics());
+                    Some(Arc::new(view))
+                }
+            };
+            tracing::info!(
+                read_mode = http_read_mode.as_str(),
+                read_view_concurrency = read_view
+                    .as_ref()
+                    .map(|_| producer_cfg.http_read_view_concurrency),
+                "HTTP chain reads: head reads run on the chain writer query lane; irreversible reads run off the writer on pinned finalized snapshots"
+            );
             tracing::info!(
                 max_response_time_ms = ?http_max_response_time.map(|d| d.as_millis()),
                 max_scanned_rows = http_max_scanned_rows,
@@ -5361,6 +5587,7 @@ impl NodeRuntime {
                 max_scanned_rows: http_max_scanned_rows,
                 scan_time_limit: http_max_response_time,
                 account_query_index: account_query_index.clone(),
+                read_view,
             });
             let handle = HttpApiServer::bind(http_cfg, api_service)
                 .await
@@ -7783,11 +8010,11 @@ impl<B: FinalizedBackend> ApiDrainHost<WriterApiJob> for WriterApiHost<'_, B> {
 /// walk before it returned anything, one row is read without the time limit so paging
 /// clients always progress.
 fn table_rows_with_progress<B: FinalizedBackend>(
-    ctrl: &SavannaChainController<B>,
+    state: &ChainState<B>,
     req: &TableRowsRequest,
     budget: &QueryBudget,
 ) -> Result<TableRowsRawResult, ChainError> {
-    let res = ctrl.get_table_rows_raw_budgeted(req, budget)?;
+    let res = antelope_chain::get_table_rows_raw_budgeted(state, req, budget)?;
     if !res.rows.is_empty()
         || !res.more
         || budget
@@ -7801,16 +8028,16 @@ fn table_rows_with_progress<B: FinalizedBackend>(
         limit: 1,
         ..req.clone()
     };
-    ctrl.get_table_rows_raw(&one)
+    antelope_chain::get_table_rows_raw(state, &one)
 }
 
 /// [`table_rows_with_progress`] for `get_producers`.
 fn producers_with_progress<B: FinalizedBackend>(
-    ctrl: &SavannaChainController<B>,
+    state: &ChainState<B>,
     req: &ProducersQueryRequest,
     budget: &QueryBudget,
 ) -> Result<ProducersQueryResult, ChainError> {
-    let res = ctrl.get_producers_raw_budgeted(req, budget)?;
+    let res = antelope_chain::get_producers_raw_budgeted(state, req, budget)?;
     if !res.rows.is_empty()
         || res.more.is_none()
         || budget
@@ -7820,10 +8047,13 @@ fn producers_with_progress<B: FinalizedBackend>(
     {
         return Ok(res);
     }
-    ctrl.get_producers_raw(&ProducersQueryRequest {
-        limit: 1,
-        ..req.clone()
-    })
+    antelope_chain::get_producers_raw(
+        state,
+        &ProducersQueryRequest {
+            limit: 1,
+            ..req.clone()
+        },
+    )
 }
 
 /// Runs one HTTP API job on the writer (PRR-012, PRR-045). Queries get a [`QueryBudget`]:
@@ -7870,7 +8100,11 @@ fn run_api_job<B: FinalizedBackend>(
             reply,
         } => {
             let budget = budget(time_limit, None);
-            let _ = reply.send(Ok(table_rows_with_progress(&ctx.ctrl, &req, &budget)));
+            let _ = reply.send(Ok(table_rows_with_progress(
+                ctx.ctrl.state(),
+                &req,
+                &budget,
+            )));
         }
         WriterApiJob::GetCurrencyBalance {
             code,
@@ -7906,7 +8140,7 @@ fn run_api_job<B: FinalizedBackend>(
             reply,
         } => {
             let budget = budget(time_limit, None);
-            let _ = reply.send(Ok(producers_with_progress(&ctx.ctrl, &req, &budget)));
+            let _ = reply.send(Ok(producers_with_progress(ctx.ctrl.state(), &req, &budget)));
         }
         WriterApiJob::GetRequiredKeys {
             trx,
@@ -19614,6 +19848,7 @@ mod prr012_prr045_api_queue_tests {
             max_scanned_rows,
             scan_time_limit,
             account_query_index: None,
+            read_view: None,
         })
     }
 
@@ -19803,6 +20038,7 @@ mod prr012_prr045_api_queue_tests {
             max_scanned_rows: 100_000,
             scan_time_limit: None,
             account_query_index: None,
+            read_view: None,
         });
         let release = hold_writer(&handle).await;
         let call = {
@@ -20047,6 +20283,142 @@ mod prr012_prr045_api_queue_tests {
         );
         drop(release);
         handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// PRR-045 phase 2: with `[http] read_mode = "irreversible"` the chain reads come from the
+    /// finalized backend on the HTTP worker. With the chain writer parked, `get_info`,
+    /// `get_account`, `get_table_rows`, `get_currency_balance`, `get_abi`, `get_code_hash` and
+    /// `get_producers` all answer, no API work reaches the writer, and every response reports
+    /// the finalized block as head (Spring irreversible mode). Before, the node had no
+    /// irreversible read mode and every one of these reads (but `get_info`) was writer work that
+    /// timed out while the writer was busy.
+    #[tokio::test]
+    async fn prr045_irreversible_reads_need_no_writer_work() {
+        for backend in [ReplayBackendKind::Mdbx, ReplayBackendKind::Redb] {
+            let tmp = TempDir::new().expect("temp dir");
+            let mut cfg = test_config(tmp.path().join("node-data"), backend);
+            cfg.http_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+            let handle = NodeRuntime::start_with_producer(
+                cfg,
+                ProducerNodeConfig {
+                    http_read_mode: HttpReadMode::Irreversible,
+                    ..ProducerNodeConfig::default()
+                },
+            )
+            .await
+            .expect("start NodeRuntime");
+            let base = format!("http://{}", handle.http_local_addr().expect("http addr"));
+            let client = reqwest::Client::new();
+
+            let (status, info) = post(&client, &base, "/v1/chain/get_info", json!({})).await;
+            assert_eq!(status, 200, "{backend:?}: {info}");
+            assert_eq!(
+                info["head_block_num"], info["last_irreversible_block_num"],
+                "{backend:?}: the finalized block is head: {info}"
+            );
+            assert_eq!(info["head_block_id"], info["last_irreversible_block_id"]);
+            let head = info["head_block_num"].as_u64().expect("head");
+            assert!(
+                info["fork_db_head_block_num"]
+                    .as_u64()
+                    .expect("fork db head")
+                    >= head
+            );
+
+            let executed = || {
+                handle
+                    .writer
+                    .api_queue
+                    .metrics()
+                    .snapshot()
+                    .lane(ApiLane::Query)
+                    .executed
+            };
+            let executed_before = executed();
+            let release = hold_writer(&handle).await;
+            let reads = [
+                ("/v1/chain/get_info", json!({})),
+                (
+                    "/v1/chain/get_account",
+                    json!({ "account_name": "bp.alcor" }),
+                ),
+                (
+                    "/v1/chain/get_table_rows",
+                    json!({ "code": "eosio", "scope": "eosio", "table": "producers", "limit": 10 }),
+                ),
+                (
+                    "/v1/chain/get_currency_balance",
+                    json!({ "code": "eosio.token", "account": "bp.alcor", "symbol": "TLOS" }),
+                ),
+                (
+                    "/v1/chain/get_abi",
+                    json!({ "account_name": "eosio.token" }),
+                ),
+                (
+                    "/v1/chain/get_code_hash",
+                    json!({ "account_name": "eosio.token" }),
+                ),
+                (
+                    "/v1/chain/get_producers",
+                    json!({ "json": true, "limit": 5 }),
+                ),
+            ];
+            let mut answers = Vec::new();
+            for (route, body) in reads {
+                let (status, value) = post(&client, &base, route, body).await;
+                assert_eq!(status, 200, "{backend:?} {route}: {value}");
+                answers.push(value);
+            }
+            assert_eq!(answers[0]["head_block_num"].as_u64(), Some(head));
+            assert_eq!(
+                answers[1]["head_block_num"].as_u64(),
+                Some(head),
+                "get_account reports the finalized head: {}",
+                answers[1]
+            );
+            assert_eq!(answers[1]["account_name"], "bp.alcor");
+            assert!(
+                answers[2]["rows"].as_array().is_some_and(|r| !r.is_empty()),
+                "{}",
+                answers[2]
+            );
+            assert!(
+                answers[3].as_array().is_some_and(
+                    |b| b.len() == 1 && b[0].as_str().is_some_and(|s| s.ends_with(" TLOS"))
+                ),
+                "{}",
+                answers[3]
+            );
+            assert!(answers[4]["abi"]["tables"].is_array(), "{}", answers[4]);
+            assert_eq!(answers[5]["account_name"], "eosio.token");
+            assert_eq!(
+                executed(),
+                executed_before,
+                "{backend:?}: no API work may reach the writer"
+            );
+            drop(release);
+            handle.wait_stopped().await.expect("clean shutdown");
+        }
+    }
+
+    /// The in-memory backend has no snapshot reads, so `irreversible` read mode refuses to
+    /// start instead of serving head state, or torn reads, as finalized.
+    #[tokio::test]
+    async fn prr045_irreversible_read_mode_refuses_the_mem_backend() {
+        let tmp = TempDir::new().expect("temp dir");
+        let mut cfg = test_config(tmp.path().join("node-data"), ReplayBackendKind::Mem);
+        cfg.http_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        let err = NodeRuntime::start_with_producer(
+            cfg,
+            ProducerNodeConfig {
+                http_read_mode: HttpReadMode::Irreversible,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await
+        .err()
+        .expect("mem backend refused");
+        assert!(err.to_string().contains("read_mode"), "{err:#}");
     }
 
     async fn post(client: &reqwest::Client, base: &str, route: &str, body: Value) -> (u16, Value) {

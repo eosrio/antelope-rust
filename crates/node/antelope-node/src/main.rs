@@ -1201,6 +1201,12 @@ pub struct RunNodeArgs {
     /// 100000; must be >= 1).
     #[arg(long, value_name = "ROWS")]
     pub http_max_scanned_rows: Option<u64>,
+
+    /// Where HTTP chain reads come from: `head` (default, on the chain writer) or
+    /// `irreversible` (finalized state off the chain writer, as Spring's
+    /// `read-mode = irreversible` reports it; needs the mdbx or redb backend).
+    #[arg(long, value_name = "MODE")]
+    pub http_read_mode: Option<antelope_node::read_view::HttpReadMode>,
 }
 
 impl RunNodeArgs {
@@ -1286,6 +1292,7 @@ impl RunNodeArgs {
             read_only_read_window_time_us: self.read_only_read_window_time_us,
             http_max_response_time_ms: self.http_max_response_time_ms,
             http_max_scanned_rows: self.http_max_scanned_rows,
+            http_read_mode: self.http_read_mode,
         };
         let resolved = resolve_run_options(file_cfg, overrides)?;
         Ok((config_path, resolved))
@@ -1378,6 +1385,7 @@ impl std::fmt::Debug for RunNodeArgs {
             )
             .field("http_max_response_time_ms", &self.http_max_response_time_ms)
             .field("http_max_scanned_rows", &self.http_max_scanned_rows)
+            .field("http_read_mode", &self.http_read_mode)
             .finish()
     }
 }
@@ -1942,6 +1950,8 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         abi_serializer_max_time_ms: opts.abi_serializer_max_time_ms,
         http_max_response_time_ms: opts.http_max_response_time_ms,
         http_max_scanned_rows: opts.http_max_scanned_rows,
+        http_read_mode: opts.http_read_mode,
+        http_read_view_concurrency: opts.http_read_view_concurrency,
         read_only_trx: antelope_node::trx_time_limits::ReadOnlyTrxOptions {
             threads: Some(opts.read_only_trx.threads),
             write_window_time_us: opts.read_only_trx.write_window_time_us,
@@ -3358,6 +3368,14 @@ mod tests {
         .expect("http limit flags");
         assert_eq!(http.http_max_response_time_ms, Some(-1));
         assert_eq!(http.http_max_scanned_rows, Some(250));
+        // PRR-045 phase 2: the finalized read view.
+        assert_eq!(none.http_read_mode, None);
+        let mode = parse(&["--http-read-mode", "irreversible"]).expect("read mode flag");
+        assert_eq!(
+            mode.http_read_mode,
+            Some(antelope_node::read_view::HttpReadMode::Irreversible)
+        );
+        assert!(parse(&["--http-read-mode", "speculative"]).is_err());
 
         // Bare flag means true, even when followed by another flag.
         let bare = parse(&["--enable-account-queries", "--max-transaction-time", "-1"])
