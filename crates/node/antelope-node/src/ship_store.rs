@@ -2472,6 +2472,7 @@ impl ShipHistoryBackend for NativeV2ShipStore {
         last_irreversible: BlockPosition,
         sync: bool,
     ) -> Result<(), ShipStoreError> {
+        NativeV1ShipStore::validate_record(record)?;
         self.inner_mut()?
             .append_ship_record(record, last_irreversible, sync)?;
         self.refresh_sealed_zidx_cache(false);
@@ -2483,6 +2484,7 @@ impl ShipHistoryBackend for NativeV2ShipStore {
         record: &ShipBlockRecord,
         last_irreversible: BlockPosition,
     ) -> Result<bool, ShipStoreError> {
+        NativeV1ShipStore::validate_record(record)?;
         let sync = self.options.sync_on_append;
         let rewound = {
             let zstd = self.inner_mut()?;
@@ -2490,7 +2492,7 @@ impl ShipHistoryBackend for NativeV2ShipStore {
                 .last_block_num()
                 .is_some_and(|last| record.block_num <= last);
             if rewound {
-                zstd.truncate_from(record.block_num.max(1))?;
+                zstd.truncate_from(record.block_num)?;
             }
             zstd.append_ship_record(record, last_irreversible, sync)?;
             rewound
@@ -2912,7 +2914,10 @@ impl HybridShipStore {
                     manifest_path.display()
                 )));
             }
-            if let Some(req_spring_dir) = options.spring_dir.as_deref()
+            if let Some(req_spring_dir) = options
+                .spring_dir
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty())
                 && !paths_refer_to_same_dir(req_spring_dir, &manifest.spring_dir)
             {
                 return Err(ShipStoreError::Corrupt(format!(
@@ -2956,11 +2961,20 @@ impl HybridShipStore {
 
             let spring_retained = resolve_spring_retained_dir_opt(
                 &manifest.spring_dir,
-                manifest
-                    .spring_retained_dir
-                    .as_deref()
-                    .or(options.spring_retained_dir.as_deref()),
+                manifest.spring_retained_dir.as_deref(),
             );
+            if let Some(req_retained) = options.spring_retained_dir.as_deref() {
+                let manifest_resolved = resolve_subdir(&manifest.spring_dir, &spring_retained);
+                let req_resolved = resolve_subdir(&manifest.spring_dir, req_retained);
+                if !paths_refer_to_same_dir(&req_resolved, &manifest_resolved) {
+                    return Err(ShipStoreError::Corrupt(format!(
+                        "configured spring_retained_dir {} contradicts {} ({})",
+                        req_resolved.display(),
+                        manifest_path.display(),
+                        manifest_resolved.display()
+                    )));
+                }
+            }
             let spring_cfg = SpringShipStoreConfig {
                 catalog: SpringShipCatalogConfig {
                     retained_dir: spring_retained,
@@ -3009,12 +3023,16 @@ impl HybridShipStore {
         }
 
         // First mount of a brand-new Hybrid directory.
-        let spring_dir = options.spring_dir.clone().ok_or_else(|| {
-            ShipStoreError::InvalidConfig(
-                "Hybrid SHiP format requires `spring_dir` pointing to an existing Spring state-history directory"
-                    .into(),
-            )
-        })?;
+        let spring_dir = options
+            .spring_dir
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                ShipStoreError::InvalidConfig(
+                    "Hybrid SHiP format requires `spring_dir` pointing to an existing Spring state-history directory"
+                        .into(),
+                )
+            })?;
         if !spring_dir.is_dir() {
             return Err(ShipStoreError::InvalidConfig(format!(
                 "Hybrid `spring_dir` does not exist or is not a directory: {}",
@@ -3333,6 +3351,7 @@ impl ShipHistoryBackend for HybridShipStore {
         last_irreversible: BlockPosition,
         sync: bool,
     ) -> Result<(), ShipStoreError> {
+        NativeV1ShipStore::validate_record(record)?;
         if self.native.last_block_num().is_none() {
             let expected = self
                 .cutoff_block
@@ -3354,6 +3373,7 @@ impl ShipHistoryBackend for HybridShipStore {
         record: &ShipBlockRecord,
         last_irreversible: BlockPosition,
     ) -> Result<bool, ShipStoreError> {
+        NativeV1ShipStore::validate_record(record)?;
         if record.block_num <= self.cutoff_block {
             return Err(ShipStoreError::RewindBelowCutoff {
                 requested: record.block_num,
@@ -3579,6 +3599,32 @@ impl ShipDiskStore {
             }
             (explicit, _) => explicit,
         };
+
+        if chosen != ShipStorageFormat::Hybrid {
+            if options
+                .spring_dir
+                .as_ref()
+                .is_some_and(|p| !p.as_os_str().is_empty())
+            {
+                return Err(ShipStoreError::InvalidConfig(format!(
+                    "`spring_dir` is only valid with ShipStorageFormat::Hybrid (resolved format: {chosen:?})"
+                )));
+            }
+            if options
+                .spring_retained_dir
+                .as_ref()
+                .is_some_and(|p| !p.as_os_str().is_empty())
+            {
+                return Err(ShipStoreError::InvalidConfig(format!(
+                    "`spring_retained_dir` is only valid with ShipStorageFormat::Hybrid (resolved format: {chosen:?})"
+                )));
+            }
+            if options.hybrid_cutoff_block.is_some() {
+                return Err(ShipStoreError::InvalidConfig(format!(
+                    "`hybrid_cutoff_block` is only valid with ShipStorageFormat::Hybrid (resolved format: {chosen:?})"
+                )));
+            }
+        }
 
         let backend = match chosen {
             ShipStorageFormat::NativeV1 => {
@@ -4191,11 +4237,21 @@ fn scan_sealed_zidx_bytes(retained_dir: &Path) -> u64 {
     total
 }
 
-fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => a == b,
+fn normalize_dir_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
     }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    normalize_dir_path(a) == normalize_dir_path(b)
 }
 
 fn cleanup_stale_hybrid_tmp_files(dir: &Path) {
@@ -6148,5 +6204,309 @@ mod tests {
         assert!(f_only.traces.is_none());
         assert!(f_only.deltas.is_none());
         assert!(f_only.finality_data.is_none());
+    }
+
+    #[test]
+    fn native_v2_rejects_invalid_replace_or_append_without_truncating_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = ShipDiskStoreOptions {
+            format: ShipStorageFormat::NativeV2,
+            frame_blocks: 8,
+            stride: 16,
+            sync_on_append: false,
+            ..ShipDiskStoreOptions::default()
+        };
+
+        // Test directly against `NativeV2ShipStore` (backend trait) AND via `ShipDiskStore`!
+        {
+            let mut backend = NativeV2ShipStore::open(tmp.path(), opts.clone(), false).unwrap();
+            for bn in 10u32..=19 {
+                let rec = make_realistic_ship_record(bn, 0x3C);
+                backend
+                    .append_with_sync(
+                        &rec,
+                        BlockPosition {
+                            block_num: bn.saturating_sub(1),
+                            block_id: fake_id(bn.saturating_sub(1), 0x3C),
+                        },
+                        false,
+                    )
+                    .unwrap();
+            }
+            let stats_before = backend.stats();
+
+            // 1. `block_num == 0` satisfies `0 <= last` — MUST reject with `Corrupt` BEFORE
+            //    touching `truncate_from` so zero blocks are wiped!
+            let bad_zero = ShipBlockRecord {
+                block_num: 0,
+                block_id: fake_id(0, 0xEE),
+                prev_block_id: None,
+                raw_block: Some(vec![0x01]),
+                traces: Some(vec![0x02]),
+                deltas: Some(vec![0x03]),
+                finality_data: Some(vec![0x04]),
+            };
+            assert!(matches!(
+                backend.replace_or_append_with_lib(&bad_zero, BlockPosition::default()),
+                Err(ShipStoreError::Corrupt(_))
+            ));
+            assert!(matches!(
+                backend.append_with_sync(&bad_zero, BlockPosition::default(), false),
+                Err(ShipStoreError::Corrupt(_))
+            ));
+            assert_eq!(backend.stats(), stats_before);
+            assert_eq!(backend.first_block_num(), Some(10));
+            assert_eq!(backend.last_block_num(), Some(19));
+
+            // 2. Oversized record (> 256 MiB combined payload) at a rewind height (`15 <= 19`)
+            //    MUST fail validation BEFORE truncating blocks 15..=19!
+            let oversized = ShipBlockRecord {
+                block_num: 15,
+                block_id: fake_id(15, 0xEE),
+                prev_block_id: Some(fake_id(14, 0x3C)),
+                raw_block: Some(vec![0u8; MAX_SHIP_RECORD_PAYLOAD_BYTES / 2 + 1]),
+                traces: Some(vec![0u8; MAX_SHIP_RECORD_PAYLOAD_BYTES / 2]),
+                deltas: None,
+                finality_data: None,
+            };
+            assert!(matches!(
+                backend.replace_or_append_with_lib(&oversized, BlockPosition::default()),
+                Err(ShipStoreError::Corrupt(_))
+            ));
+            assert_eq!(backend.stats(), stats_before);
+            for bn in 10u32..=19 {
+                assert_eq!(
+                    backend.get_block_filtered(bn, ShipStreamMask::ALL).unwrap(),
+                    Some(make_realistic_ship_record(bn, 0x3C))
+                );
+            }
+            backend.sync_all().unwrap();
+        }
+
+        // Also test via public `ShipDiskStore` facade + cold reopen verification.
+        {
+            let mut store = ShipDiskStore::open_with_options(tmp.path(), opts).unwrap();
+            assert_eq!(store.block_count(), 10);
+            let bad_zero = make_record(0, 0xFF);
+            assert!(matches!(
+                store.replace_or_append_with_lib(&bad_zero, BlockPosition::default()),
+                Err(ShipStoreError::Corrupt(_))
+            ));
+            assert_eq!(store.block_count(), 10);
+            assert_eq!(store.first_block_num(), Some(10));
+            assert_eq!(store.last_block_num(), Some(19));
+        }
+
+        let reopened = ShipDiskStore::open(tmp.path()).unwrap();
+        assert_eq!(reopened.format(), ShipStorageFormat::NativeV2);
+        assert_eq!(reopened.block_count(), 10);
+        for bn in 10u32..=19 {
+            assert_eq!(
+                reopened.get_block(bn).unwrap(),
+                Some(make_realistic_ship_record(bn, 0x3C))
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_hybrid_only_options_for_non_hybrid_and_spring_retained_dir_contradiction() {
+        // Seed existing non-Hybrid directories (NativeV1, NativeV2, Spring) + an empty dir.
+        let empty_dir = tempfile::tempdir().unwrap();
+        let v1_dir = tempfile::tempdir().unwrap();
+        let v2_dir = tempfile::tempdir().unwrap();
+        let spring_dir = tempfile::tempdir().unwrap();
+
+        {
+            let mut s = ShipDiskStore::open(v1_dir.path()).unwrap();
+            s.append(&make_record(1, 0x11)).unwrap();
+        }
+        {
+            let mut s =
+                ShipDiskStore::open_with_options(v2_dir.path(), ShipDiskStoreOptions::default())
+                    .unwrap();
+            s.append(&make_record(1, 0x22)).unwrap();
+        }
+        {
+            let mut s = ShipDiskStore::open_with_options(
+                spring_dir.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Spring,
+                    stride: 8,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .unwrap();
+            for bn in 1u32..=12 {
+                s.append(&make_record(bn, 0x33)).unwrap();
+            }
+        }
+
+        let fake_spring_path = spring_dir.path().to_path_buf();
+
+        // 1. `Auto` + Hybrid-only options on BOTH empty dir and existing non-Hybrid dirs MUST fail
+        //    with `InvalidConfig` (and must NOT create files in `empty_dir`!).
+        for dir in [
+            empty_dir.path(),
+            v1_dir.path(),
+            v2_dir.path(),
+            spring_dir.path(),
+        ] {
+            assert!(matches!(
+                ShipDiskStore::open_with_options(
+                    dir,
+                    ShipDiskStoreOptions {
+                        format: ShipStorageFormat::Auto,
+                        spring_dir: Some(fake_spring_path.clone()),
+                        ..ShipDiskStoreOptions::default()
+                    },
+                ),
+                Err(ShipStoreError::InvalidConfig(_))
+            ));
+            assert!(matches!(
+                ShipDiskStore::open_with_options(
+                    dir,
+                    ShipDiskStoreOptions {
+                        format: ShipStorageFormat::Auto,
+                        spring_retained_dir: Some(PathBuf::from("retained")),
+                        ..ShipDiskStoreOptions::default()
+                    },
+                ),
+                Err(ShipStoreError::InvalidConfig(_))
+            ));
+            assert!(matches!(
+                ShipDiskStore::open_with_options(
+                    dir,
+                    ShipDiskStoreOptions {
+                        format: ShipStorageFormat::Auto,
+                        hybrid_cutoff_block: Some(5),
+                        ..ShipDiskStoreOptions::default()
+                    },
+                ),
+                Err(ShipStoreError::InvalidConfig(_))
+            ));
+        }
+        assert_eq!(detect_ship_storage_format(empty_dir.path()).unwrap(), None);
+
+        // 2. Explicit non-Hybrid formats (`NativeV1`, `NativeV2`, `Spring`) + Hybrid-only options
+        //    MUST fail fast with `InvalidConfig`.
+        for (dir, fmt) in [
+            (v1_dir.path(), ShipStorageFormat::NativeV1),
+            (v2_dir.path(), ShipStorageFormat::NativeV2),
+            (spring_dir.path(), ShipStorageFormat::Spring),
+        ] {
+            assert!(matches!(
+                ShipDiskStore::open_with_options(
+                    dir,
+                    ShipDiskStoreOptions {
+                        format: fmt,
+                        spring_dir: Some(fake_spring_path.clone()),
+                        ..ShipDiskStoreOptions::default()
+                    },
+                ),
+                Err(ShipStoreError::InvalidConfig(_))
+            ));
+            assert!(matches!(
+                ShipDiskStore::open_with_options(
+                    dir,
+                    ShipDiskStoreOptions {
+                        format: fmt,
+                        spring_retained_dir: Some(PathBuf::from("custom_ret")),
+                        ..ShipDiskStoreOptions::default()
+                    },
+                ),
+                Err(ShipStoreError::InvalidConfig(_))
+            ));
+            assert!(matches!(
+                ShipDiskStore::open_with_options(
+                    dir,
+                    ShipDiskStoreOptions {
+                        format: fmt,
+                        hybrid_cutoff_block: Some(10),
+                        ..ShipDiskStoreOptions::default()
+                    },
+                ),
+                Err(ShipStoreError::InvalidConfig(_))
+            ));
+        }
+
+        // 3. Hybrid reopen: contradicting `spring_retained_dir` fails fast with `Corrupt`, while
+        //    equivalent relative AND absolute `spring_retained_dir` paths succeed!
+        let hybrid_dir = tempfile::tempdir().unwrap();
+        {
+            let mut h = ShipDiskStore::open_with_options(
+                hybrid_dir.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Hybrid,
+                    spring_dir: Some(fake_spring_path.clone()),
+                    spring_retained_dir: Some(PathBuf::from("retained")),
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .unwrap();
+            h.append(&make_record(13, 0x44)).unwrap();
+        }
+
+        // Contradicting relative `spring_retained_dir` -> `Corrupt`.
+        assert!(matches!(
+            ShipDiskStore::open_with_options(
+                hybrid_dir.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Hybrid,
+                    spring_retained_dir: Some(PathBuf::from("other_retained")),
+                    ..ShipDiskStoreOptions::default()
+                },
+            ),
+            Err(ShipStoreError::Corrupt(_))
+        ));
+        // Contradicting empty `spring_retained_dir = ""` (root dir instead of `retained`) -> `Corrupt`.
+        assert!(matches!(
+            ShipDiskStore::open_with_options(
+                hybrid_dir.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Hybrid,
+                    spring_retained_dir: Some(PathBuf::new()),
+                    ..ShipDiskStoreOptions::default()
+                },
+            ),
+            Err(ShipStoreError::Corrupt(_))
+        ));
+        // Contradicting absolute path -> `Corrupt`.
+        assert!(matches!(
+            ShipDiskStore::open_with_options(
+                hybrid_dir.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Hybrid,
+                    spring_retained_dir: Some(spring_dir.path().join("wrong")),
+                    ..ShipDiskStoreOptions::default()
+                },
+            ),
+            Err(ShipStoreError::Corrupt(_))
+        ));
+        // Matching relative `"retained"` succeeds.
+        {
+            let ok_rel = ShipDiskStore::open_with_options(
+                hybrid_dir.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Hybrid,
+                    spring_retained_dir: Some(PathBuf::from("retained")),
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(ok_rel.last_block_num(), Some(13));
+        }
+        // Matching absolute `<spring_dir>/retained` succeeds.
+        {
+            let ok_abs = ShipDiskStore::open_with_options(
+                hybrid_dir.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Hybrid,
+                    spring_retained_dir: Some(spring_dir.path().join("retained")),
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(ok_abs.last_block_num(), Some(13));
+        }
     }
 }
