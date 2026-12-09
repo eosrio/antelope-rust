@@ -1042,6 +1042,34 @@ pub fn encode_spring_payload(raw_payload: &[u8], level: u8) -> Result<Vec<u8>, S
     Ok(framed)
 }
 
+/// `Write` adapter counting the bytes accepted by `inner` (PRR-061 streaming appends).
+pub(crate) struct CountingWriter<W: Write> {
+    inner: W,
+    pub(crate) count: u64,
+}
+
+impl<W: Write> CountingWriter<W> {
+    pub(crate) const fn new(inner: W) -> Self {
+        Self { inner, count: 0 }
+    }
+
+    pub(crate) fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.count += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Decodes any of the 3 Spring / Leap / EOSIO payload sub-header generations with strict
 /// `Read::take(limit + 1)` decompression-bomb protection, returning `(generation, raw_bytes)`.
 pub fn decode_spring_payload(
@@ -2200,7 +2228,103 @@ impl SpringShipCatalog {
                 log_file.sync_data()?;
             }
         }
+        self.commit_written_entry(block_num, entry_start_offset, total_entry_len as u64, sync)
+    }
 
+    /// Streams one contiguous entry whose uncompressed payload `write_payload` produces, without
+    /// materializing it (PRR-061, Spring `log.hpp` `pack_and_write_entry`): the `tag == 1`
+    /// sub-header is reserved, the payload is zlib-compressed at the catalog's level straight
+    /// into the log, then `payload_size` and `uncompressed_size` are patched in, followed by
+    /// the `u64` trailer and the index slot. The bytes on disk are the same as
+    /// [`Self::append_with_sync`] with the same payload. Returns the uncompressed length.
+    ///
+    /// Used for the initial full-state `chain_state_history` entry, which can exceed the
+    /// in-memory record ceiling. Refuses pruned and read-only catalogs like every append. If
+    /// writing fails, the log is cut back to its previous length.
+    pub fn append_streaming(
+        &mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        sync: bool,
+        write_payload: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<u64, SpringShipError> {
+        self.ensure_writable()?;
+        validate_block_id(block_num, &block_id)?;
+        if let Some(last) = self.last_block_num() {
+            let expected = last.checked_add(1).ok_or_else(|| {
+                SpringShipError::Corrupt(format!("{}: block_num overflow", self.stream.name()))
+            })?;
+            if block_num != expected {
+                return Err(SpringShipError::NonContiguous {
+                    stream: self.stream.name(),
+                    expected,
+                    actual: block_num,
+                });
+            }
+        }
+        let entry_start_offset = self.active_log_bytes;
+        let level = self.compression_level;
+        let written = (|| -> Result<(u64, u64), SpringShipError> {
+            let log_file = self.active_log_mut()?;
+            let payload_start = entry_start_offset + SPRING_LOG_HEADER_BYTES as u64;
+            log_file.seek(SeekFrom::Start(payload_start))?;
+            let mut sub_header = [0u8; 12];
+            sub_header[0..4].copy_from_slice(&SPRING_PAYLOAD_TAG_SPRING.to_le_bytes());
+            log_file.write_all(&sub_header)?;
+            let compressed = CountingWriter::new(BufWriter::with_capacity(1 << 20, &mut *log_file));
+            let mut encoder = ZlibEncoder::new(compressed, Compression::new(u32::from(level)));
+            let uncompressed = {
+                let mut raw = CountingWriter::new(&mut encoder);
+                write_payload(&mut raw)?;
+                raw.count
+            };
+            let mut compressed = encoder.finish()?;
+            compressed.flush()?;
+            let compressed_len = compressed.count;
+            drop(compressed);
+            let payload_size = 12 + compressed_len;
+            let header = SpringLogHeader {
+                magic: ship_magic(SHIP_MAGIC_VERSION, 0),
+                block_id,
+                payload_size,
+            };
+            // The header goes in last, once the payload is whole: until then the entry has
+            // no valid header and the next open discards it (see the pending manifest).
+            log_file.seek(SeekFrom::Start(payload_start + 4))?;
+            log_file.write_all(&uncompressed.to_le_bytes())?;
+            log_file.seek(SeekFrom::Start(entry_start_offset))?;
+            log_file.write_all(&header.encode())?;
+            log_file.seek(SeekFrom::Start(payload_start + payload_size))?;
+            log_file.write_all(&entry_start_offset.to_le_bytes())?;
+            if sync {
+                log_file.sync_data()?;
+            }
+            Ok((uncompressed, payload_size))
+        })();
+        let (uncompressed, payload_size) = match written {
+            Ok(sizes) => sizes,
+            Err(err) => {
+                if let Ok(log_file) = self.active_log_mut() {
+                    let _ = log_file.set_len(entry_start_offset);
+                }
+                return Err(err);
+            }
+        };
+        let entry_len =
+            SPRING_LOG_HEADER_BYTES as u64 + payload_size + SPRING_ENTRY_TRAILER_BYTES as u64;
+        self.commit_written_entry(block_num, entry_start_offset, entry_len, sync)?;
+        Ok(uncompressed)
+    }
+
+    /// Records an entry already written at `entry_start_offset` of the active log: writes its
+    /// index slot, advances the catalog range, then applies stride rotation and retention.
+    fn commit_written_entry(
+        &mut self,
+        block_num: u32,
+        entry_start_offset: u64,
+        entry_len: u64,
+        sync: bool,
+    ) -> Result<(), SpringShipError> {
         let idx_slot = if self.active_begin == 0 {
             0u64
         } else {
@@ -2221,7 +2345,7 @@ impl SpringShipCatalog {
             self.active_index_begin = block_num;
         }
         self.active_end = block_num.saturating_add(1);
-        self.active_log_bytes = entry_start_offset + (total_entry_len as u64);
+        self.active_log_bytes = entry_start_offset + entry_len;
         self.active_index_bytes = idx_offset + (SPRING_INDEX_ENTRY_BYTES as u64);
 
         if self.stride > 0 && block_num.is_multiple_of(self.stride) {
@@ -4847,6 +4971,47 @@ impl SpringShipStore {
     ) -> Result<(), SpringShipError> {
         self.validate_record(record, false)?;
         self.append_inner(record, last_irreversible, Some(sync), None)
+    }
+
+    /// Streams the initial full-state entry of `block_num` into the empty `chain_state_history`
+    /// catalog (PRR-061, Spring `store_chain_state` with `fresh == true`); see
+    /// [`SpringShipCatalog::append_streaming`]. The other catalogs are not written: their next
+    /// entry is `block_num + 1`. Requires the chain state catalog to be enabled and empty, and
+    /// every other catalog to be empty or to end at `block_num`. Returns the uncompressed
+    /// length.
+    pub fn append_initial_chain_state(
+        &mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        write_payload: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<u64, SpringShipError> {
+        if self.read_only {
+            return Err(SpringShipError::ReadOnly(
+                "cannot append to a read-only Spring SHiP store",
+            ));
+        }
+        if let Some(tip) = self.max_catalog_tip()
+            && tip != block_num
+        {
+            return Err(SpringShipError::NonContiguous {
+                stream: SpringShipStream::ChainStateHistory.name(),
+                expected: tip.saturating_add(1),
+                actual: block_num,
+            });
+        }
+        let cat = self.deltas.as_mut().ok_or(SpringShipError::ReadOnly(
+            "the chain_state_history catalog is disabled",
+        ))?;
+        if let Some(last) = cat.last_block_num() {
+            return Err(SpringShipError::NonContiguous {
+                stream: SpringShipStream::ChainStateHistory.name(),
+                expected: last.saturating_add(1),
+                actual: block_num,
+            });
+        }
+        let len = cat.append_streaming(block_num, block_id, true, write_payload)?;
+        self.refresh_head()?;
+        Ok(len)
     }
 
     /// Fork-safely truncates all open catalogs from `from_block_num` onward (including

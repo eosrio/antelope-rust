@@ -3002,7 +3002,8 @@ async fn prr074_reset_from_snapshot_keeps_ship_history_up_to_snapshot_head() {
             .expect("open SHiP store");
         (store.first_block_num(), store.last_block_num())
     };
-    assert_eq!(ship_tip(&node_dir), (Some(101), Some(130)));
+    // PRR-061: the history starts with the initial full-state entry at the snapshot head #100.
+    assert_eq!(ship_tip(&node_dir), (Some(100), Some(130)));
 
     // A snapshot whose #120 differs from SHiP's #120 refuses without touching the history.
     let err = match start_ship_node(&fixture, &node_dir, Some(&snap_b), true, false).await {
@@ -3011,7 +3012,7 @@ async fn prr074_reset_from_snapshot_keeps_ship_history_up_to_snapshot_head() {
     };
     assert!(err.contains("different fork or chain"), "{err}");
     assert!(err.contains("--delete-state-history"), "{err}");
-    assert_eq!(ship_tip(&node_dir), (Some(101), Some(130)));
+    assert_eq!(ship_tip(&node_dir), (Some(100), Some(130)));
 
     // The matching snapshot keeps #101..=#120 and regenerates the rest.
     let node = start_ship_node(&fixture, &node_dir, Some(&snap_a), true, false)
@@ -3042,12 +3043,434 @@ async fn prr074_reset_from_snapshot_keeps_ship_history_up_to_snapshot_head() {
     let archive = node.ship_archive().expect("SHiP enabled").clone();
     archive.flush();
     assert!(archive.get_block(101).is_none(), "history must be deleted");
-    assert!(archive.get_block(120).is_none(), "history must be deleted");
+    // PRR-061: the rebuilt history starts with a new initial full-state entry at the snapshot
+    // head, which carries no traces.
+    let initial = archive
+        .get_block(120)
+        .expect("initial full-state entry at #120");
+    assert_eq!(initial.block_id, blocks[19].block_id);
+    assert!(initial.deltas.is_some());
+    assert!(initial.traces.is_none());
+    assert_eq!(archive.initial_state().map(|s| s.block_num), Some(120));
     drop(archive);
     node.wait_stopped().await.expect("stop deleted node");
     let (first, _) = ship_tip(&node_dir);
-    assert!(
-        first.is_none_or(|first| first > 120),
-        "only blocks above the snapshot head may be regenerated, first #{first:?}"
+    assert_eq!(
+        first,
+        Some(120),
+        "only blocks from the snapshot head on may be regenerated"
     );
+}
+
+// =============================================================================
+// PRR-061: the initial full-state chain_state entry (Spring `store_chain_state` on startup)
+// =============================================================================
+
+async fn start_ship_node_with(
+    fixture: &TestChainFixture,
+    node_dir: &Path,
+    snapshot: Option<&Path>,
+    storage: NodeStorageConfig,
+) -> anyhow::Result<antelope_node::node_runtime::NodeRuntimeHandle> {
+    let mut cfg = fixture.mdbx_runtime_config(
+        node_dir.to_path_buf(),
+        snapshot.map(|p| p.to_string_lossy().into_owned()),
+        None,
+        None,
+    );
+    cfg.ship_dir = Some(node_dir.join("ship"));
+    NodeRuntime::start_with_storage_options(cfg, storage).await
+}
+
+/// The full-state entry of the fixture's genesis snapshot state at #100, written by the core
+/// writer over an independent in-memory load of the snapshot.
+fn expected_initial_state(fixture: &TestChainFixture) -> Vec<u8> {
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    state
+        .load_from_v8_snapshot(SnapshotInput::Path(&fixture.snapshot_path))
+        .expect("load genesis snapshot");
+    let mut out = Vec::new();
+    antelope_chain::write_ship_full_state_deltas(&state, 100, &mut out, &mut |_, _| {})
+        .expect("core full-state writer");
+    out
+}
+
+/// `(lib_num, lib_id, previous)` of the snapshot head, derived the way Spring's controller
+/// reports them for a node booted from that snapshot.
+fn snapshot_head_lib_and_previous(fixture: &TestChainFixture) -> (u32, Checksum256, Checksum256) {
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    state
+        .load_from_v8_snapshot(SnapshotInput::Path(&fixture.snapshot_path))
+        .expect("load genesis snapshot");
+    let ctrl =
+        SavannaChainController::from_chain_state(fixture.spec.clone(), state).expect("init ctrl");
+    let head = ctrl.head();
+    let lib_num = head.last_irreversible_block_num;
+    let lib_id = ctrl
+        .header_state()
+        .core()
+        .get_block_reference(lib_num)
+        .map_or(head.block_id, |r| r.block_id);
+    (lib_num, lib_id, ctrl.header_state().header().previous)
+}
+
+fn read_varuint(bytes: &[u8], pos: &mut usize) -> u64 {
+    let mut value = 0u64;
+    let mut shift = 0;
+    loop {
+        let b = bytes[*pos];
+        *pos += 1;
+        value |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return value;
+        }
+        shift += 7;
+    }
+}
+
+/// Decodes a SHiP `vector<table_delta>` into `(table, rows)`, checking every row is
+/// `present = true` (a full-state entry deletes nothing).
+fn decode_table_deltas(bytes: &[u8]) -> Vec<(String, usize)> {
+    let mut pos = 0;
+    let count = read_varuint(bytes, &mut pos);
+    let mut tables = Vec::new();
+    for _ in 0..count {
+        assert_eq!(read_varuint(bytes, &mut pos), 0, "table_delta_v0");
+        let name_len = usize::try_from(read_varuint(bytes, &mut pos)).unwrap();
+        let name = String::from_utf8(bytes[pos..pos + name_len].to_vec()).unwrap();
+        pos += name_len;
+        let rows = usize::try_from(read_varuint(bytes, &mut pos)).unwrap();
+        for _ in 0..rows {
+            assert_eq!(bytes[pos], 1, "full-state rows are present");
+            pos += 1;
+            let len = usize::try_from(read_varuint(bytes, &mut pos)).unwrap();
+            pos += len;
+        }
+        tables.push((name, rows));
+    }
+    assert_eq!(pos, bytes.len(), "no trailing bytes");
+    tables
+}
+
+fn assert_full_state_entry(deltas: &[u8], expected: &[u8]) {
+    assert_eq!(
+        deltas, expected,
+        "the entry is the core full-state encoding of the committed state"
+    );
+    let tables = decode_table_deltas(deltas);
+    let order: Vec<&str> = antelope_chain::SHIP_TABLE_ORDER
+        .iter()
+        .filter_map(|t| t.ship_table_name())
+        .collect();
+    let positions: Vec<usize> = tables
+        .iter()
+        .map(|(name, _)| {
+            order
+                .iter()
+                .position(|o| o == name)
+                .unwrap_or_else(|| panic!("unknown SHiP table {name}"))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|w| w[0] < w[1]),
+        "tables follow SHIP_TABLE_ORDER: {tables:?}"
+    );
+    assert!(tables.iter().all(|(_, rows)| *rows > 0), "{tables:?}");
+    let rows = |name: &str| tables.iter().find(|(n, _)| n == name).map(|(_, r)| *r);
+    assert_eq!(rows("account"), Some(2), "eosio and proda: {tables:?}");
+    assert!(rows("permission").is_some_and(|r| r >= 4), "{tables:?}");
+    assert_eq!(rows("global_property"), Some(1), "{tables:?}");
+}
+
+fn initial_state_file_names(ship_dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(ship_dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .filter(|n| n.starts_with("ship_initial_state"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// PRR-061: a node started from a snapshot on an empty SHiP directory stores every row of the
+/// committed state at the snapshot head as the first chain_state entry, as Spring does, before
+/// it records any block. Blocks above it get normal diffs, and a restart neither rewrites nor
+/// loses the entry. Before the fix the history started at #101 with only that block's changes.
+#[tokio::test]
+async fn prr061_ship_initial_state_written_on_fresh_store_at_base_head() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x61);
+    let blocks = fixture.produce_blocks(
+        6,
+        |bn| bn >= 102,
+        |bn| (bn == 103).then(|| acct_for_block("initacct", bn)),
+    );
+    let expected = expected_initial_state(&fixture);
+    let node_dir = tmp.path().join("ship-initial-state");
+    let ship_dir = node_dir.join("ship");
+
+    let node = start_ship_node(&fixture, &node_dir, None, false, false)
+        .await
+        .expect("start node");
+    let archive = node.ship_archive().expect("SHiP enabled").clone();
+    let (lib_num, lib_id, previous) = snapshot_head_lib_and_previous(&fixture);
+    assert!(lib_num > 0 && lib_num <= 100, "snapshot LIB #{lib_num}");
+    let status = archive.status_v1().base;
+    assert_eq!(status.head.block_num, 100);
+    // The initial-state entry carries no LIB: get_status reports the controller LIB, as
+    // Spring does, not the empty store's default position.
+    assert_eq!(
+        (
+            status.last_irreversible.block_num,
+            status.last_irreversible.block_id
+        ),
+        (lib_num, lib_id)
+    );
+    assert_eq!(
+        (status.chain_state_begin_block, status.chain_state_end_block),
+        (100, 101)
+    );
+    assert_eq!((status.trace_begin_block, status.trace_end_block), (0, 0));
+    let initial = archive.get_block(100).expect("initial full-state entry");
+    assert_full_state_entry(initial.deltas.as_deref().expect("deltas"), &expected);
+    assert!(initial.traces.is_none(), "traces begin at the next block");
+    assert_eq!(initial.prev_block_id, Some(previous));
+    let state = archive.initial_state().expect("initial state");
+    assert_eq!(state.block_num, 100);
+    assert_eq!(state.uncompressed_len, expected.len() as u64);
+
+    for blk in &blocks {
+        node.apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply");
+    }
+    archive.flush();
+    for blk in &blocks {
+        let rec = archive.get_block(blk.block_num).expect("SHiP record");
+        assert_eq!(rec.block_id, blk.block_id);
+        assert!(rec.traces.is_some(), "#{}", blk.block_num);
+        let deltas = rec.deltas.expect("per-block diff");
+        assert!(
+            deltas.len() < expected.len(),
+            "#{} carries a diff, not a full state",
+            blk.block_num
+        );
+    }
+    let status = archive.status_v1().base;
+    assert_eq!(
+        (status.chain_state_begin_block, status.chain_state_end_block),
+        (100, 107)
+    );
+    assert_eq!(
+        (status.trace_begin_block, status.trace_end_block),
+        (101, 107)
+    );
+    drop(archive);
+    node.wait_stopped().await.expect("stop");
+    let files = initial_state_file_names(&ship_dir);
+    assert_eq!(files.len(), 2, "manifest and sidecar: {files:?}");
+
+    // A restart keeps the entry and does not write another.
+    let mut cfg = fixture.mdbx_runtime_config(node_dir.clone(), None, None, None);
+    cfg.ship_dir = Some(ship_dir.clone());
+    let resumed = NodeRuntime::start(cfg).await.expect("restart");
+    let archive = resumed.ship_archive().expect("SHiP enabled").clone();
+    assert_eq!(archive.initial_state(), Some(state));
+    let initial = archive.get_block(100).expect("initial entry after restart");
+    assert_eq!(initial.deltas.as_deref(), Some(expected.as_slice()));
+    assert_eq!(archive.status_v1().base.chain_state_begin_block, 100);
+    drop(archive);
+    resumed.wait_stopped().await.expect("stop");
+    assert_eq!(initial_state_file_names(&ship_dir), files);
+}
+
+/// PRR-061: in the Spring format the entry is the first `chain_state_history` log entry, as
+/// Spring writes it, while the trace and finality logs start at the next block.
+#[tokio::test]
+async fn prr061_spring_format_initial_state_is_first_chain_state_entry() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x62);
+    let blocks = fixture.produce_blocks(3, |bn| bn >= 102, |_| None);
+    let expected = expected_initial_state(&fixture);
+    let node_dir = tmp.path().join("ship-initial-state-spring");
+    let storage = NodeStorageConfig {
+        ship_format: antelope_node::ship_store::ShipStorageFormat::Spring,
+        ..NodeStorageConfig::default()
+    };
+    let (lib_num, lib_id, _) = snapshot_head_lib_and_previous(&fixture);
+    assert!(lib_num > 0 && lib_num <= 100, "snapshot LIB #{lib_num}");
+    let assert_lib_after_initial_state = |node: &antelope_node::node_runtime::NodeRuntimeHandle| {
+        let status = node.ship_archive().expect("SHiP enabled").status_v1().base;
+        assert_eq!(status.head.block_num, 100);
+        assert_eq!(
+            (
+                status.last_irreversible.block_num,
+                status.last_irreversible.block_id
+            ),
+            (lib_num, lib_id),
+            "get_status reports the controller LIB, not the empty store's default"
+        );
+        assert_eq!(status.chain_state_begin_block, 100);
+    };
+    let node = start_ship_node_with(
+        &fixture,
+        &node_dir,
+        Some(&fixture.snapshot_path),
+        storage.clone(),
+    )
+    .await
+    .expect("start node");
+    assert_lib_after_initial_state(&node);
+    node.wait_stopped().await.expect("stop");
+
+    // A restart whose store holds only the initial-state entry (stopped before #101) still
+    // reports the controller LIB.
+    let node = start_ship_node_with(&fixture, &node_dir, None, storage)
+        .await
+        .expect("restart node");
+    assert_lib_after_initial_state(&node);
+    for blk in &blocks {
+        node.apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply");
+    }
+    let archive = node.ship_archive().expect("SHiP enabled").clone();
+    archive.flush();
+    let status = archive.status_v1();
+    assert_eq!(
+        (
+            status.base.chain_state_begin_block,
+            status.base.chain_state_end_block
+        ),
+        (100, 104)
+    );
+    assert_eq!(
+        (status.base.trace_begin_block, status.base.trace_end_block),
+        (101, 104)
+    );
+    let initial = archive.get_block(100).expect("entry #100");
+    assert_full_state_entry(initial.deltas.as_deref().expect("deltas"), &expected);
+    assert!(initial.traces.is_none());
+    drop(archive);
+    node.wait_stopped().await.expect("stop");
+
+    // Spring `log.hpp` entry 0: header, `tag == 1`, uncompressed size, then the zlib stream.
+    let log = std::fs::read(node_dir.join("ship").join("chain_state_history.log")).unwrap();
+    assert_eq!(
+        u64::from_le_bytes(log[52..60].try_into().unwrap()),
+        expected.len() as u64
+    );
+    let payload_size =
+        usize::try_from(u64::from_le_bytes(log[40..48].try_into().unwrap())).unwrap();
+    let (_, decoded) =
+        antelope_node::ship_store_spring::decode_spring_payload(&log[48..48 + payload_size], 100)
+            .unwrap();
+    assert_eq!(decoded, expected);
+}
+
+/// PRR-061: a Spring directory whose trace and finality logs already end at the snapshot head
+/// but hold another fork's block there is refused, instead of storing the full-state entry
+/// next to the foreign block. Before the check the entry was written at #100 with the
+/// committed id while the trace log kept the other id.
+#[tokio::test]
+async fn prr061_spring_initial_state_refuses_foreign_block_at_base_head() {
+    use antelope_node::ship_server::ShipBlockRecord;
+    use antelope_node::ship_store::{
+        ShipDiskStore, ShipDiskStoreOptions, ShipStorageFormat, ShipStreamMask,
+    };
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x64);
+    let node_dir = tmp.path().join("ship-initial-state-foreign");
+    let ship_dir = node_dir.join("ship");
+    let foreign_id = |num: u32| {
+        let mut bytes = [0xA5u8; 32];
+        bytes[0..4].copy_from_slice(&num.to_be_bytes());
+        Checksum256::from_bytes(bytes)
+    };
+    {
+        let mut store = ShipDiskStore::open_with_options(
+            &ship_dir,
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Spring,
+                streams: ShipStreamMask {
+                    raw_block: false,
+                    traces: true,
+                    deltas: false,
+                    finality_data: true,
+                },
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("create Spring store");
+        store
+            .append(&ShipBlockRecord {
+                block_num: 100,
+                block_id: foreign_id(100),
+                prev_block_id: Some(foreign_id(99)),
+                raw_block: None,
+                traces: Some(vec![0]),
+                deltas: None,
+                finality_data: Some(vec![0; 8]),
+            })
+            .expect("append foreign #100");
+    }
+    let storage = NodeStorageConfig {
+        ship_format: ShipStorageFormat::Spring,
+        ..NodeStorageConfig::default()
+    };
+    let err = match start_ship_node_with(&fixture, &node_dir, Some(&fixture.snapshot_path), storage)
+        .await
+    {
+        Ok(node) => {
+            node.wait_stopped().await.ok();
+            panic!("a foreign block at the snapshot head must refuse the initial-state write");
+        }
+        Err(err) => format!("{err:#}"),
+    };
+    assert!(err.contains("another fork"), "{err}");
+    assert!(
+        initial_state_file_names(&ship_dir).is_empty(),
+        "no initial-state marker is written"
+    );
+    assert_eq!(
+        std::fs::metadata(ship_dir.join("chain_state_history.log"))
+            .map(|m| m.len())
+            .unwrap_or(0),
+        0,
+        "no chain_state entry is written"
+    );
+}
+
+/// PRR-061: `[ship] initial_state = "none"` keeps the previous behaviour: chain_state history
+/// starts at the next block with only its changes.
+#[tokio::test]
+async fn prr061_initial_state_none_writes_no_entry() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x63);
+    let blocks = fixture.produce_blocks(1, |_| false, |_| None);
+    let node_dir = tmp.path().join("ship-initial-state-none");
+    let storage = NodeStorageConfig {
+        ship_initial_state: antelope_node::config::ShipInitialStateMode::None,
+        ..NodeStorageConfig::legacy_default()
+    };
+    let node = start_ship_node_with(&fixture, &node_dir, Some(&fixture.snapshot_path), storage)
+        .await
+        .expect("start node");
+    let archive = node.ship_archive().expect("SHiP enabled").clone();
+    assert!(archive.initial_state().is_none());
+    assert_eq!(archive.status_v1().base.chain_state_begin_block, 0);
+    node.apply_raw_block(blocks[0].raw_bytes.clone())
+        .await
+        .expect("apply");
+    archive.flush();
+    let status = archive.status_v1().base;
+    assert_eq!(
+        (status.chain_state_begin_block, status.chain_state_end_block),
+        (101, 102)
+    );
+    assert!(archive.get_block(100).is_none());
+    drop(archive);
+    node.wait_stopped().await.expect("stop");
+    assert!(initial_state_file_names(&node_dir.join("ship")).is_empty());
 }

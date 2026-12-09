@@ -1616,6 +1616,30 @@ impl ShipServedBlock {
     }
 }
 
+impl ShipServedBlock {
+    /// Serves an initial-state sidecar above the inline limit as a streamed `deltas`
+    /// payload (PRR-061). Its block has no traces or finality data.
+    fn from_initial_state(state: crate::ship_initial_state::ShipInitialState) -> Self {
+        let block_num = state.block_num;
+        let block_id = state.block_id;
+        let prev_block_id = Some(state.prev_block_id);
+        let len = state.uncompressed_len;
+        let state = Arc::new(state);
+        let open: ShipStreamOpen =
+            Arc::new(move || crate::ship_initial_state::open_sidecar_reader(&state));
+        Self {
+            block_id,
+            prev_block_id,
+            raw_block: None,
+            traces: None,
+            deltas: Some(ShipDeltaPayload::Streamed(ShipStreamHandle::new(
+                block_num, block_id, len, open,
+            ))),
+            finality_data: None,
+        }
+    }
+}
+
 /// Copy of a RAM-cached record with the streams `mask` does not request left out.
 fn filter_ram_record(rec: &ShipBlockRecord, mask: ShipStreamMask) -> ShipBlockRecord {
     ShipBlockRecord {
@@ -2696,6 +2720,61 @@ impl ShipArchive {
         }
     }
 
+    /// Writes the initial full-state `chain_state_history` entry of `block_num` into the
+    /// backing [`ShipDiskStore`] (PRR-061, Spring `store_chain_state` on an empty log); see
+    /// [`ShipDiskStore::write_initial_state`]. Call it before the SHiP writer starts: it holds
+    /// the archive write lock while the whole state streams to disk.
+    pub fn write_initial_state(
+        &self,
+        block_num: u32,
+        block_id: Checksum256,
+        prev_block_id: Checksum256,
+        write_payload: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+    ) -> Result<crate::ship_initial_state::ShipInitialState, ShipStoreError> {
+        self.flush();
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let disk = guard.disk.as_mut().ok_or_else(|| {
+            ShipStoreError::InvalidConfig(
+                "a memory-only SHiP archive cannot hold an initial full-state entry".to_owned(),
+            )
+        })?;
+        let state = disk.write_initial_state(block_num, block_id, prev_block_id, write_payload)?;
+        let disk_head = disk.head();
+        let durable = disk.last_block_num().unwrap_or(0);
+        if guard.head.block_num <= disk_head.block_num {
+            guard.head = disk_head;
+            self.progress
+                .head_block_num
+                .store(disk_head.block_num, Ordering::Release);
+        }
+        self.progress
+            .durable_block_num
+            .store(durable, Ordering::Release);
+        guard.block_ids.insert(block_num, block_id);
+        guard
+            .block_ids
+            .insert(block_num.saturating_sub(1), prev_block_id);
+        self.publish_status(&guard);
+        Ok(state)
+    }
+
+    /// Returns the initial full-state entry the backing [`ShipDiskStore`] holds (PRR-061).
+    #[must_use]
+    pub fn initial_state(&self) -> Option<crate::ship_initial_state::ShipInitialState> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .disk
+            .as_ref()
+            .and_then(ShipDiskStore::initial_state)
+            .cloned()
+    }
+
     /// Fallible variant of [`ShipArchive::record_block`] that propagates [`ShipStoreError`]
     /// from the optional backing [`ShipDiskStore`] without mutating in-memory state on error.
     pub fn try_record_block(
@@ -3125,7 +3204,17 @@ impl ShipArchive {
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sources = guard.disk.as_ref()?.open_entry_sources(block_num, mask);
+        let disk = guard.disk.as_ref()?;
+        if let Some(state) = disk.initial_state_source(block_num, mask) {
+            drop(guard);
+            tracing::debug!(
+                block_num,
+                len = state.uncompressed_len,
+                "SHiP initial full-state entry exceeds the inline limit; streaming it"
+            );
+            return Some(ShipServedBlock::from_initial_state(state));
+        }
+        let sources = disk.open_entry_sources(block_num, mask);
         drop(guard);
         let served = sources.and_then(|sources| {
             sources
@@ -8230,6 +8319,158 @@ mod tests {
                 .await
                 .expect("socket closes")
                 .is_none()
+        );
+        server.shutdown();
+        server.wait_stopped().await;
+    }
+
+    /// A native store holding an initial-state sidecar of `big` at block 5 and block 6.
+    fn prr061_native_initial_state(
+        dir: &std::path::Path,
+        big: &[u8],
+    ) -> (ShipArchive, crate::ship_initial_state::ShipInitialState) {
+        use crate::ship_store::{ShipDiskStoreOptions, ShipStorageFormat};
+        let mut disk = ShipDiskStore::open_with_options(
+            dir,
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV2,
+                sync_on_append: false,
+                max_inline_payload_bytes: PRR061_INLINE,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("open NativeV2 store");
+        let state = disk
+            .write_initial_state(5, prr061_id(5, 0x61), prr061_id(4, 0x61), &mut |out| {
+                out.write_all(big)
+            })
+            .expect("write initial state");
+        disk.append(&prr061_record(6, vec![6; 100]))
+            .expect("append 6");
+        let archive = ShipArchive::with_disk_store(test_id(0x63), 0, true, true, true, disk);
+        (archive, state)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prr061_initial_state_sidecar_streams_as_fragmented_message() {
+        let dir = tempfile::tempdir().expect("dir");
+        let big = prr061_noise(PRR061_BIG, 13);
+        let (archive, _) = prr061_native_initial_state(dir.path(), &big);
+        let status = archive.status_v1();
+        assert_eq!(status.base.chain_state_begin_block, 5);
+        assert_eq!(status.base.chain_state_end_block, 7);
+        assert_eq!(status.base.trace_begin_block, 6);
+        assert_eq!(status.finality_data_begin_block, 6);
+
+        let server = ShipServer::bind(
+            ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            archive.clone(),
+        )
+        .await
+        .expect("bind");
+        let (mut ws, _) = ShipWsClient::connect(
+            server.local_addr(),
+            Duration::from_secs(10),
+            2 * 1024 * 1024,
+        )
+        .await
+        .expect("connect");
+        ws.send_request(&prr061_get_blocks(5, 7))
+            .await
+            .expect("send");
+
+        let (frames, bytes) = prr061_raw_message(&mut ws).await;
+        let ShipResult::GetBlocksV1(r) = ShipResult::decode_fc(&bytes).expect("decode") else {
+            panic!("expected get_blocks_result_v1");
+        };
+        prr061_assert_fragmented(&frames, bytes.len());
+        assert_eq!(
+            ShipResult::GetBlocksV1(r.clone()).encode_fc().unwrap(),
+            bytes,
+            "the reassembled message is the exact inline encoding"
+        );
+        assert_eq!(r.base.this_block.map(|p| p.block_num), Some(5));
+        assert_eq!(
+            r.base.prev_block,
+            Some(BlockPosition {
+                block_num: 4,
+                block_id: prr061_id(4, 0x61),
+            })
+        );
+        assert!(r.base.deltas.as_deref() == Some(big.as_slice()));
+        assert_eq!(r.base.traces, None, "traces begin at the next block");
+        assert_eq!(r.finality_data, None);
+
+        let (frames, bytes) = prr061_raw_message(&mut ws).await;
+        assert_eq!(frames, vec![(true, WS_OP_BINARY, bytes.len())]);
+        let ShipResult::GetBlocksV1(r) = ShipResult::decode_fc(&bytes).expect("decode") else {
+            panic!("expected get_blocks_result_v1");
+        };
+        assert_eq!(r.base.this_block.map(|p| p.block_num), Some(6));
+        assert_eq!(r.base.deltas, Some(vec![6; 100]));
+        // Streaming never fills the hot RAM cache.
+        assert_eq!(archive.retained_len(), 0);
+        assert_eq!(archive.writer_progress().read_errors_total, 0);
+        ws.close().await.expect("close");
+        server.shutdown();
+        server.wait_stopped().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prr061_corrupt_initial_state_sidecar_mid_message_closes_1011() {
+        let dir = tempfile::tempdir().expect("dir");
+        let big = prr061_noise(PRR061_BIG, 14);
+        let (archive, state) = prr061_native_initial_state(dir.path(), &big);
+        // Flip a byte near the end of the stored data after the store opened: the reader
+        // notices only after the first fragments went out.
+        let path = state.sidecar_path.clone().expect("sidecar");
+        let mut stored = std::fs::read(&path).unwrap();
+        let at = stored.len() - 200;
+        stored[at] ^= 0xFF;
+        {
+            use std::io::{Seek as _, Write as _};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(&stored).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let server = ShipServer::bind(
+            ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            archive.clone(),
+        )
+        .await
+        .expect("bind");
+        let (mut ws, _) = ShipWsClient::connect(
+            server.local_addr(),
+            Duration::from_secs(10),
+            2 * 1024 * 1024,
+        )
+        .await
+        .expect("connect");
+        ws.send_request(&prr061_get_blocks(5, 7))
+            .await
+            .expect("send");
+        let mut data_frames = Vec::new();
+        let close = loop {
+            let (fin, op, payload) =
+                tokio::time::timeout(Duration::from_secs(60), prr061_raw_frame(&mut ws))
+                    .await
+                    .expect("frame in time")
+                    .expect("server closes with a Close frame");
+            if op == WS_OP_CLOSE {
+                break payload;
+            }
+            data_frames.push((fin, op, payload.len()));
+        };
+        assert_eq!(close, 1011u16.to_be_bytes().to_vec(), "close code 1011");
+        assert!(
+            !data_frames.is_empty(),
+            "fragments were sent before the failure"
+        );
+        assert!(
+            data_frames.iter().all(|(fin, _, _)| !fin),
+            "a partial message never completes: {data_frames:?}"
         );
         server.shutdown();
         server.wait_stopped().await;

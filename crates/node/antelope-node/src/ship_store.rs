@@ -52,6 +52,9 @@ use flate2::write::ZlibEncoder;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ship_initial_state::{
+    self as initial_state, ShipInitialState, ShipInitialStateLocation,
+};
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
 use crate::ship_store_spring::{
     DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES, DEFAULT_SPRING_RETAINED_DIR,
@@ -369,6 +372,17 @@ pub enum ShipStoreError {
         expected: Checksum256,
         /// The record's `prev_block_id`.
         actual: Checksum256,
+    },
+    /// A truncate would remove the initial full-state `chain_state_history` entry (PRR-061).
+    /// Fork rewinds stay above LIB and never reach it; only `--delete-state-history` removes it.
+    #[error(
+        "cannot truncate the SHiP history from block {requested}: it would remove the initial full-state chain_state entry at block {initial_state_block}; pass --delete-state-history to delete the SHiP history"
+    )]
+    WouldRemoveInitialState {
+        /// Requested first block to remove.
+        requested: u32,
+        /// Block of the initial full-state entry.
+        initial_state_block: u32,
     },
     /// A stored entry is larger than the inline-materialization limit (PRR-061). It is valid
     /// and is served through [`ShipDiskStore::open_entry_sources`] as a streamed payload.
@@ -2910,6 +2924,12 @@ enum RawShipReadKind {
         mask: ShipStreamMask,
     },
     Spring(SpringFramedBlock),
+    /// The initial full-state sidecar entry (PRR-061), inflated by `decode`.
+    InitialState {
+        state: Box<ShipInitialState>,
+        mask: ShipStreamMask,
+        limit: usize,
+    },
 }
 
 impl RawShipRead {
@@ -2930,8 +2950,35 @@ impl RawShipRead {
                 mask,
             } => NativeV1ShipStore::decode_raw_record(block_num, entry, &buf, mask),
             RawShipReadKind::Spring(framed) => Ok(framed.decode()?),
+            RawShipReadKind::InitialState { state, mask, limit } => {
+                initial_state_record(&state, mask, limit)
+            }
         }
     }
+}
+
+/// The record a SHiP read returns for the block of an initial-state sidecar (PRR-061): its
+/// ids and, when requested, the full-state `deltas`. Traces and finality data start at the
+/// next block, as in Spring's logs.
+fn initial_state_record(
+    state: &ShipInitialState,
+    mask: ShipStreamMask,
+    limit: usize,
+) -> Result<ShipBlockRecord, ShipStoreError> {
+    let deltas = if mask.deltas {
+        Some(initial_state::read_sidecar_inline(state, limit)?)
+    } else {
+        None
+    };
+    Ok(ShipBlockRecord {
+        block_num: state.block_num,
+        block_id: state.block_id,
+        prev_block_id: Some(state.prev_block_id),
+        raw_block: None,
+        traces: None,
+        deltas,
+        finality_data: None,
+    })
 }
 
 // ============================================================================
@@ -4438,6 +4485,14 @@ pub fn detect_ship_storage_format(
 #[derive(Debug)]
 pub struct ShipDiskStore {
     backend: ShipBackend,
+    /// Initial full-state `chain_state_history` entry, when the store holds one (PRR-061).
+    initial_state: Option<ShipInitialState>,
+    /// Largest uncompressed initial-state sidecar a read materializes in memory (PRR-061).
+    max_inline_payload_bytes: usize,
+    /// zlib level of new initial-state sidecars (PRR-061).
+    zlib_level: u32,
+    /// Chain id recorded in the initial-state manifest (PRR-061).
+    chain_id: Option<Checksum256>,
 }
 
 impl ShipDiskStore {
@@ -4548,6 +4603,12 @@ impl ShipDiskStore {
             }
         }
 
+        if chosen == ShipStorageFormat::Spring {
+            discard_pending_spring_initial_state(dir, &options)?;
+        }
+        let max_inline_payload_bytes = options.max_inline_payload_bytes.max(1);
+        let zlib_level = options.zlib_level.min(u32::from(MAX_SPRING_ZLIB_LEVEL));
+        let chain_id = options.chain_id;
         let backend = match chosen {
             ShipStorageFormat::NativeV1 => {
                 ShipBackend::NativeV1(Box::new(NativeV1ShipStore::open(
@@ -4572,7 +4633,15 @@ impl ShipDiskStore {
             ShipStorageFormat::Auto => unreachable!("Auto always resolves to a concrete format"),
         };
 
-        Ok(Self { backend })
+        let mut store = Self {
+            backend,
+            initial_state: None,
+            max_inline_payload_bytes,
+            zlib_level,
+            chain_id,
+        };
+        store.load_initial_state()?;
+        Ok(store)
     }
 
     fn backend(&self) -> &dyn ShipHistoryBackend {
@@ -4631,11 +4700,13 @@ impl ShipDiskStore {
     /// Flushes ready irreversible columnar Zstd chunks up to `up_to_block_num` for `NativeV2` and
     /// `Hybrid` stores (returns `Ok(0)` for `NativeV1` and `Spring`).
     pub fn flush_irreversible(&mut self, up_to_block_num: u32) -> Result<usize, ShipStoreError> {
-        match &mut self.backend {
+        let result = match &mut self.backend {
             ShipBackend::NativeV2(v2) => v2.flush_irreversible(up_to_block_num),
             ShipBackend::Hybrid(h) => h.flush_irreversible(up_to_block_num),
             _ => Ok(0),
-        }
+        };
+        self.evict_initial_state_if_expired();
+        result
     }
 
     /// Returns the root directory of this SHiP disk store.
@@ -4644,42 +4715,54 @@ impl ShipDiskStore {
         self.backend().dir()
     }
 
-    /// Returns the first physical block number stored, or `None` if empty.
+    /// Returns the first physical block number stored, or `None` if empty. An initial-state
+    /// sidecar counts as the first block (PRR-061).
     #[must_use]
     pub fn first_block_num(&self) -> Option<u32> {
-        self.backend().first_block_num()
+        match self.sidecar() {
+            Some(sidecar) => Some(sidecar.block_num),
+            None => self.backend().first_block_num(),
+        }
     }
 
     /// Returns the highest block number stored, or `None` if empty.
     #[must_use]
     pub fn last_block_num(&self) -> Option<u32> {
-        self.backend().last_block_num()
+        let last = self.backend().last_block_num();
+        last.or_else(|| self.sidecar().map(|s| s.block_num))
     }
 
     /// Returns the inclusive first block number visible inside the active retention window,
     /// or `0` if the store is empty.
     #[must_use]
     pub fn begin_block(&self) -> u32 {
-        self.backend().begin_block()
+        match self.sidecar() {
+            Some(sidecar) => sidecar.block_num,
+            None => self.backend().begin_block(),
+        }
     }
 
     /// Returns the exclusive one-past-last block number visible inside the active retention
     /// window, or `0` if the store is empty.
     #[must_use]
     pub fn end_block(&self) -> u32 {
-        self.backend().end_block()
+        let end = self.backend().end_block();
+        match self.sidecar() {
+            Some(sidecar) if end == 0 => sidecar.block_num.saturating_add(1),
+            _ => end,
+        }
     }
 
     /// Returns the total physical number of blocks stored.
     #[must_use]
     pub fn block_count(&self) -> u64 {
-        self.backend().block_count()
+        self.backend().block_count() + u64::from(self.sidecar().is_some())
     }
 
     /// Returns the number of blocks currently visible inside `[begin_block, end_block)`.
     #[must_use]
     pub fn retained_block_count(&self) -> u64 {
-        self.backend().retained_block_count()
+        self.backend().retained_block_count() + u64::from(self.sidecar().is_some())
     }
 
     /// Returns the configured sliding retention window (`None` = unlimited).
@@ -4691,7 +4774,9 @@ impl ShipDiskStore {
     /// Updates the sliding `retain_blocks` window (`None` or `Some(0)` = unlimited) and reclaims
     /// expired segments / triggers compaction as appropriate for the active backend.
     pub fn set_retain_blocks(&mut self, retain_blocks: Option<u32>) -> Result<(), ShipStoreError> {
-        self.backend_mut().set_retain_blocks(retain_blocks)
+        let result = self.backend_mut().set_retain_blocks(retain_blocks);
+        self.evict_initial_state_if_expired();
+        result
     }
 
     /// Configures an explicit compaction slack threshold (extra expired blocks above
@@ -4714,13 +4799,21 @@ impl ShipDiskStore {
     /// the number of expired physical blocks reclaimed (`0` for stride-segmented backends that
     /// evict segments in `O(1)` automatically).
     pub fn compact_retained(&mut self) -> Result<u64, ShipStoreError> {
-        self.backend_mut().compact_retained()
+        let result = self.backend_mut().compact_retained();
+        self.evict_initial_state_if_expired();
+        result
     }
 
     /// Returns the current head [`BlockPosition`] (default zero position when empty).
     #[must_use]
     pub fn head(&self) -> BlockPosition {
-        self.backend().head()
+        match self.sidecar() {
+            Some(sidecar) if self.backend().last_block_num().is_none() => BlockPosition {
+                block_num: sidecar.block_num,
+                block_id: sidecar.block_id,
+            },
+            _ => self.backend().head(),
+        }
     }
 
     /// Returns the persisted last-irreversible [`BlockPosition`] from the tip record
@@ -4737,9 +4830,17 @@ impl ShipDiskStore {
     }
 
     /// Returns `(chain_state_begin_block, chain_state_end_block)` (`[begin, end)` half-open, or `(0, 0)`).
+    /// An initial-state sidecar begins the range (PRR-061).
     #[must_use]
     pub fn delta_block_range(&self) -> (u32, u32) {
-        self.backend().delta_block_range()
+        let (begin, end) = self.backend().delta_block_range();
+        match self.sidecar() {
+            Some(sidecar) => (
+                sidecar.block_num,
+                end.max(sidecar.block_num.saturating_add(1)),
+            ),
+            None => (begin, end),
+        }
     }
 
     /// Returns `(finality_data_begin_block, finality_data_end_block)` (`[begin, end)` half-open, or `(0, 0)`).
@@ -4752,7 +4853,21 @@ impl ShipDiskStore {
     /// crash-recovery counters.
     #[must_use]
     pub fn stats(&self) -> ShipStoreStats {
-        self.backend().stats()
+        let mut stats = self.backend().stats();
+        if let Some(sidecar) = self.sidecar() {
+            let block = sidecar.block_num;
+            stats.first_block_num = block;
+            stats.begin_block_num = block;
+            if stats.end_block_num == 0 {
+                stats.end_block_num = block.saturating_add(1);
+            }
+            stats.last_block_num = stats.last_block_num.max(block);
+            stats.max_catalog_last_block_num = stats.max_catalog_last_block_num.max(block);
+            stats.total_block_count += 1;
+            stats.retained_block_count += 1;
+            stats.log_bytes += sidecar.stored_len;
+        }
+        stats
     }
 
     /// Validates that `record` satisfies `ShipDiskStore` invariants (`block_num >= 1` and
@@ -4777,8 +4892,11 @@ impl ShipDiskStore {
         if self.already_holds_or_check_link(record)? {
             return Ok(false);
         }
-        self.backend_mut()
-            .replace_or_append_with_lib(record, last_irreversible)
+        let rewound = self
+            .backend_mut()
+            .replace_or_append_with_lib(record, last_irreversible);
+        self.evict_initial_state_if_expired();
+        rewound
     }
 
     /// Spring `pack_and_write_entry` append rules (PRR-074), run before a rewind or append:
@@ -4793,6 +4911,10 @@ impl ShipDiskStore {
         &self,
         record: &ShipBlockRecord,
     ) -> Result<bool, ShipStoreError> {
+        // Runs before the dedupe below, so even an identical copy of a block at or below the
+        // initial-state entry is refused. Startup guarantees replay begins above the entry
+        // (`base_head >= H`); a future path that re-records older blocks must skip them first.
+        self.check_initial_state_link(record)?;
         let Some(last) = self.backend().last_block_num() else {
             return Ok(false);
         };
@@ -4819,10 +4941,12 @@ impl ShipDiskStore {
                 return Ok(true);
             }
         }
+        // The facade lookup also resolves the initial-state block, so a rewind record right
+        // above it is checked against the entry's id (PRR-061).
         if block_num > 1
             && block_num <= last.saturating_add(1)
             && let Some(prev) = record.prev_block_id
-            && let Some(stored) = self.backend().get_block_id(block_num - 1)?
+            && let Some(stored) = self.get_block_id(block_num - 1)?
             && stored != prev
         {
             return Err(ShipStoreError::ForkMismatch {
@@ -4894,9 +5018,22 @@ impl ShipDiskStore {
             return Ok(false);
         }
         let lib = prepared.last_irreversible;
-        if prepared.block_num != record.block_num || prepared.block_id != record.block_id {
-            return self.backend_mut().replace_or_append_with_lib(record, lib);
-        }
+        let rewound =
+            if prepared.block_num != record.block_num || prepared.block_id != record.block_id {
+                self.backend_mut().replace_or_append_with_lib(record, lib)
+            } else {
+                self.commit_prepared_payload(record, prepared, lib)
+            };
+        self.evict_initial_state_if_expired();
+        rewound
+    }
+
+    fn commit_prepared_payload(
+        &mut self,
+        record: &ShipBlockRecord,
+        prepared: &PreparedShipRecord,
+        lib: BlockPosition,
+    ) -> Result<bool, ShipStoreError> {
         match (&mut self.backend, &prepared.payload) {
             (ShipBackend::NativeV1(v1), PreparedShipPayload::NativeV1(p)) => {
                 v1.replace_or_append_prepared(p)
@@ -4920,6 +5057,15 @@ impl ShipDiskStore {
         block_num: u32,
         mask: ShipStreamMask,
     ) -> Result<Option<RawShipRead>, ShipStoreError> {
+        if let Some(sidecar) = self.sidecar_at(block_num) {
+            return Ok(Some(RawShipRead {
+                kind: RawShipReadKind::InitialState {
+                    state: Box::new(sidecar.clone()),
+                    mask,
+                    limit: self.max_inline_payload_bytes,
+                },
+            }));
+        }
         match &self.backend {
             ShipBackend::NativeV1(v1) => v1.read_block_raw(block_num, mask),
             ShipBackend::Spring(b) => Ok(b
@@ -5020,13 +5166,15 @@ impl ShipDiskStore {
         &mut self,
         staged: StagedShipCompaction,
     ) -> Result<ShipCompactionOutcome, ShipCompactionError> {
-        match &mut self.backend {
+        let outcome = match &mut self.backend {
             ShipBackend::NativeV1(v1) => v1.finish_background_compaction(staged),
             _ => {
                 staged.discard();
                 Ok(ShipCompactionOutcome::Aborted)
             }
-        }
+        };
+        self.evict_initial_state_if_expired();
+        outcome
     }
 
     /// Appends a contiguous [`ShipBlockRecord`] preserving the current `last_irreversible`
@@ -5056,8 +5204,12 @@ impl ShipDiskStore {
         sync: bool,
     ) -> Result<(), ShipStoreError> {
         Self::validate_record(record)?;
-        self.backend_mut()
-            .append_with_sync(record, last_irreversible, sync)
+        self.check_initial_state_link(record)?;
+        let result = self
+            .backend_mut()
+            .append_with_sync(record, last_irreversible, sync);
+        self.evict_initial_state_if_expired();
+        result
     }
 
     /// Cleanly truncates all stored blocks `>= from_block_num` (reversible fork rewind).
@@ -5065,7 +5217,18 @@ impl ShipDiskStore {
     /// In [`ShipStorageFormat::Hybrid`], rejects any rewind with `from_block_num <= cutoff_block`
     /// via [`ShipStoreError::RewindBelowCutoff`] without mutating either the read-only Spring
     /// layer or the writable `NativeV2` tail.
+    ///
+    /// Fails with [`ShipStoreError::WouldRemoveInitialState`], changing nothing, when the
+    /// truncate would remove the initial full-state entry (PRR-061).
     pub fn truncate_from(&mut self, from_block_num: u32) -> Result<u64, ShipStoreError> {
+        if let Some(state) = self.initial_state.as_ref()
+            && from_block_num <= state.block_num
+        {
+            return Err(ShipStoreError::WouldRemoveInitialState {
+                requested: from_block_num,
+                initial_state_block: state.block_num,
+            });
+        }
         self.backend_mut().truncate_from(from_block_num)
     }
 
@@ -5097,13 +5260,34 @@ impl ShipDiskStore {
     /// streams. Also resolves `begin_block - 1` when present for SHiP `have_positions`
     /// reconciliation.
     pub fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
-        self.backend().get_block_id(block_num)
+        if let Some(sidecar) = self.sidecar_at(block_num) {
+            return Ok(Some(sidecar.block_id));
+        }
+        let id = self.backend().get_block_id(block_num)?;
+        // The initial-state entry records its predecessor's id, which Spring serves as the
+        // entry's `prev_block` (PRR-061).
+        Ok(id.or_else(|| {
+            self.initial_state
+                .as_ref()
+                .filter(|s| s.block_num == block_num.saturating_add(1))
+                .map(|s| s.prev_block_id)
+        }))
     }
 
     /// Looks up the stored `prev_block_id` for `block_num` in `O(1)` time without reading payload
     /// streams.
     pub fn get_prev_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
-        self.backend().get_prev_block_id(block_num)
+        if let Some(state) = self.initial_state.as_ref()
+            && state.block_num == block_num
+        {
+            return Ok(Some(state.prev_block_id));
+        }
+        let prev = self.backend().get_prev_block_id(block_num)?;
+        Ok(prev.or_else(|| {
+            self.sidecar()
+                .filter(|s| s.block_num.saturating_add(1) == block_num)
+                .map(|s| s.block_id)
+        }))
     }
 
     /// Reads all stored streams for `block_num` in `O(1)` time.
@@ -5126,7 +5310,17 @@ impl ShipDiskStore {
         block_num: u32,
         mask: ShipStreamMask,
     ) -> Result<Option<ShipBlockRecord>, ShipStoreError> {
-        self.backend().get_block_filtered(block_num, mask)
+        if let Some(sidecar) = self.sidecar_at(block_num) {
+            return initial_state_record(sidecar, mask, self.max_inline_payload_bytes).map(Some);
+        }
+        let mut record = self.backend().get_block_filtered(block_num, mask)?;
+        if let (Some(rec), Some(state)) = (record.as_mut(), self.initial_state.as_ref())
+            && rec.block_num == state.block_num
+            && rec.prev_block_id.is_none()
+        {
+            rec.prev_block_id = Some(state.prev_block_id);
+        }
+        Ok(record)
     }
 
     #[cfg(test)]
@@ -5144,6 +5338,369 @@ impl ShipDiskStore {
             ))),
         }
     }
+}
+
+// ============================================================================
+// Initial Full-State `chain_state_history` Entry (PRR-061)
+// ============================================================================
+
+impl ShipDiskStore {
+    /// Returns the initial full-state `chain_state_history` entry this store holds (PRR-061),
+    /// in a sidecar (native formats) or as the first Spring `chain_state_history` entry.
+    #[must_use]
+    pub const fn initial_state(&self) -> Option<&ShipInitialState> {
+        self.initial_state.as_ref()
+    }
+
+    /// The initial state when it is a sidecar the facade serves itself.
+    fn sidecar(&self) -> Option<&ShipInitialState> {
+        self.initial_state
+            .as_ref()
+            .filter(|s| s.location == ShipInitialStateLocation::Sidecar)
+    }
+
+    fn sidecar_at(&self, block_num: u32) -> Option<&ShipInitialState> {
+        self.sidecar().filter(|s| s.block_num == block_num)
+    }
+
+    /// Writes the initial full-state `chain_state_history` entry of `block_num` (PRR-061,
+    /// Spring `store_chain_state` with `fresh == true`): `write_payload` streams the
+    /// uncompressed `vector<table_delta>` bytes, which never sit in memory as a whole.
+    ///
+    /// - `Spring`: streamed as entry 0 of the empty `chain_state_history` catalog, exactly as
+    ///   Spring stores it. Every other catalog must be empty or end at `block_num`.
+    /// - `NativeV1`, `NativeV2`, `Hybrid`: streamed into a zlib sidecar file; the store must be
+    ///   empty. Reads of `block_num` return the entry as its `deltas`, and the next record
+    ///   must be `block_num + 1`, linked to `block_id`.
+    ///
+    /// After it, [`Self::truncate_from`] refuses to remove the entry; only
+    /// [`Self::delete_initial_state`] does.
+    pub fn write_initial_state(
+        &mut self,
+        block_num: u32,
+        block_id: Checksum256,
+        prev_block_id: Checksum256,
+        write_payload: &mut dyn FnMut(&mut dyn Write) -> std::io::Result<()>,
+    ) -> Result<ShipInitialState, ShipStoreError> {
+        if let Some(existing) = self.initial_state.as_ref() {
+            return Err(ShipStoreError::InvalidConfig(format!(
+                "the SHiP history already holds an initial full-state entry at block {}",
+                existing.block_num
+            )));
+        }
+        if block_num == 0 || block_num_from_id(&block_id) != block_num {
+            return Err(ShipStoreError::InvalidConfig(format!(
+                "initial full-state entry block id {block_id} does not belong to block {block_num}"
+            )));
+        }
+        let dir = self.dir().to_path_buf();
+        let chain_id = self.chain_id;
+        let zlib_level = self.zlib_level;
+        let holds_blocks = self.backend().last_block_num().is_some();
+        let state = match &mut self.backend {
+            ShipBackend::Spring(b) => {
+                let inner = b.inner_mut()?;
+                if inner.delta_block_range() != (0, 0) {
+                    return Err(ShipStoreError::InvalidConfig(
+                        "the Spring chain_state_history catalog is not empty".to_owned(),
+                    ));
+                }
+                let mut state = ShipInitialState {
+                    block_num,
+                    block_id,
+                    prev_block_id,
+                    location: ShipInitialStateLocation::ChainStateHistory,
+                    complete: false,
+                    sidecar_path: None,
+                    uncompressed_len: 0,
+                    stored_len: 0,
+                    sha256: None,
+                };
+                // The pending manifest lets the next open discard a write a crash cut short.
+                initial_state::write_manifest(&dir, &state, chain_id)?;
+                let len = match inner.append_initial_chain_state(block_num, block_id, write_payload)
+                {
+                    Ok(len) => len,
+                    Err(err) => {
+                        let _ = initial_state::remove_manifest(&dir);
+                        return Err(err.into());
+                    }
+                };
+                state.uncompressed_len = len;
+                state.stored_len = inner.stats().delta.map_or(0, |d| d.log_bytes);
+                state.complete = true;
+                initial_state::write_manifest(&dir, &state, chain_id)?;
+                state
+            }
+            ShipBackend::NativeV1(_) | ShipBackend::NativeV2(_) | ShipBackend::Hybrid(_) => {
+                if holds_blocks {
+                    return Err(ShipStoreError::InvalidConfig(
+                        "an initial full-state sidecar needs an empty SHiP store".to_owned(),
+                    ));
+                }
+                initial_state::write_sidecar(
+                    &dir,
+                    block_num,
+                    block_id,
+                    prev_block_id,
+                    chain_id,
+                    zlib_level,
+                    write_payload,
+                )?
+            }
+        };
+        self.initial_state = Some(state.clone());
+        Ok(state)
+    }
+
+    /// Removes the initial full-state entry's sidecar and manifest (`--delete-state-history`,
+    /// PRR-061). A Spring-format entry is removed by the truncate that follows.
+    pub fn delete_initial_state(&mut self) -> Result<(), ShipStoreError> {
+        let dir = self.dir().to_path_buf();
+        initial_state::remove_manifest(&dir)?;
+        if let Some(path) = self
+            .initial_state
+            .take()
+            .and_then(|state| state.sidecar_path)
+        {
+            initial_state::remove_sidecar_file(&path);
+        }
+        Ok(())
+    }
+
+    /// Opens the initial-state sidecar of `block_num` for streaming when `mask` requests its
+    /// `deltas` (PRR-061). `None` for any other block, format or mask.
+    #[must_use]
+    pub fn initial_state_source(
+        &self,
+        block_num: u32,
+        mask: ShipStreamMask,
+    ) -> Option<ShipInitialState> {
+        if !mask.deltas {
+            return None;
+        }
+        self.sidecar_at(block_num).cloned()
+    }
+
+    /// With an initial-state sidecar and no stored record yet, the next record must be its
+    /// successor and link to it (Spring "missed a fork change"); no record may land at or
+    /// below the initial-state block, whose `chain_state_history` entry a rewrite would drop.
+    fn check_initial_state_link(&self, record: &ShipBlockRecord) -> Result<(), ShipStoreError> {
+        let Some(state) = self.initial_state.as_ref() else {
+            return Ok(());
+        };
+        if record.block_num <= state.block_num {
+            return Err(ShipStoreError::WouldRemoveInitialState {
+                requested: record.block_num,
+                initial_state_block: state.block_num,
+            });
+        }
+        if state.location != ShipInitialStateLocation::Sidecar
+            || self.backend().last_block_num().is_some()
+        {
+            return Ok(());
+        }
+        let expected = state.block_num.saturating_add(1);
+        if record.block_num != expected {
+            return Err(ShipStoreError::NonContiguous {
+                expected,
+                actual: record.block_num,
+            });
+        }
+        if let Some(prev) = record.prev_block_id
+            && prev != state.block_id
+        {
+            return Err(ShipStoreError::ForkMismatch {
+                block_num: record.block_num,
+                expected: state.block_id,
+                actual: prev,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates the manifest on open: a sidecar must exist with its recorded length and sit
+    /// below every stored record; a Spring-format marker must name the catalog's entry, and a
+    /// pending one whose entry was written completely is completed. Unreferenced sidecars and
+    /// temp files are removed.
+    fn load_initial_state(&mut self) -> Result<(), ShipStoreError> {
+        let dir = self.dir().to_path_buf();
+        let Some((mut state, manifest_chain_id)) =
+            initial_state::read_manifest_with_chain_id(&dir)?
+        else {
+            initial_state::cleanup_orphans(&dir, None);
+            return Ok(());
+        };
+        if let (Some(recorded), Some(expected)) = (manifest_chain_id, self.chain_id)
+            && recorded != expected
+        {
+            return Err(ShipStoreError::Corrupt(format!(
+                "the SHiP initial full-state entry at {} belongs to chain {recorded}, not {expected} (pass --delete-state-history to rebuild the history)",
+                dir.display()
+            )));
+        }
+        match state.location {
+            ShipInitialStateLocation::Sidecar => {
+                if matches!(self.backend, ShipBackend::Spring(_)) {
+                    return Err(ShipStoreError::Corrupt(format!(
+                        "the Spring-format SHiP directory {} holds an initial-state sidecar manifest",
+                        dir.display()
+                    )));
+                }
+                initial_state::verify_sidecar_file(&state)?;
+                if let Some(first) = self.backend().first_block_num()
+                    && first <= state.block_num
+                {
+                    return Err(ShipStoreError::Corrupt(format!(
+                        "the SHiP history at {} holds block {first}, at or below its initial full-state entry at block {}",
+                        dir.display(),
+                        state.block_num
+                    )));
+                }
+                initial_state::cleanup_orphans(&dir, state.sidecar_path.as_deref());
+                self.initial_state = Some(state);
+                self.evict_initial_state_if_expired();
+            }
+            ShipInitialStateLocation::ChainStateHistory => {
+                initial_state::cleanup_orphans(&dir, None);
+                let ShipBackend::Spring(b) = &self.backend else {
+                    return Err(ShipStoreError::Corrupt(format!(
+                        "the {:?} SHiP directory {} holds a Spring chain_state initial-state manifest",
+                        self.format(),
+                        dir.display()
+                    )));
+                };
+                let Some(cat) = b.inner_ref()?.catalog(SpringShipStream::ChainStateHistory) else {
+                    // chain_state_history is disabled, so its log is not open: keep the marker
+                    // so the entry is verified and protected again once it is re-enabled.
+                    tracing::info!(
+                        block_num = state.block_num,
+                        "chain_state_history is disabled; keeping the SHiP initial full-state marker for when it is enabled again"
+                    );
+                    return Ok(());
+                };
+                let stored = cat.get_block_id(state.block_num)?;
+                if stored != Some(state.block_id) {
+                    tracing::info!(
+                        block_num = state.block_num,
+                        "the Spring chain_state_history catalog no longer holds the initial full-state entry; dropping its marker"
+                    );
+                    initial_state::remove_manifest(&dir)?;
+                    return Ok(());
+                }
+                if !state.complete {
+                    state.complete = true;
+                    initial_state::write_manifest(&dir, &state, self.chain_id)?;
+                }
+                self.initial_state = Some(state);
+                self.evict_initial_state_if_expired();
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the initial-state entry once retention has moved past it (Spring prunes it like
+    /// any other entry). A sidecar a reader still holds is unlinked by the next open.
+    fn evict_initial_state_if_expired(&mut self) {
+        let Some(state) = self.initial_state.as_ref() else {
+            return;
+        };
+        let expired = match state.location {
+            ShipInitialStateLocation::Sidecar => {
+                let begin = self.backend().begin_block();
+                begin > state.block_num.saturating_add(1)
+            }
+            ShipInitialStateLocation::ChainStateHistory => {
+                let (begin, end) = self.backend().delta_block_range();
+                begin == 0 || end <= begin || begin > state.block_num
+            }
+        };
+        if !expired {
+            return;
+        }
+        let block_num = state.block_num;
+        let sidecar_path = state.sidecar_path.clone();
+        let dir = self.dir().to_path_buf();
+        if let Err(err) = initial_state::remove_manifest(&dir) {
+            tracing::warn!(
+                block_num,
+                error = %err,
+                "failed removing the expired SHiP initial-state manifest"
+            );
+            return;
+        }
+        self.initial_state = None;
+        if let Some(path) = sidecar_path {
+            initial_state::remove_sidecar_file(&path);
+        }
+        tracing::info!(
+            block_num,
+            "SHiP retention moved past the initial full-state chain_state entry; removed it"
+        );
+    }
+}
+
+/// A crash while streaming a Spring-format initial state (PRR-061) leaves a pending manifest
+/// and a torn first entry in the active `chain_state_history` log. The catalog was empty
+/// before that write, so its active log and index are cut back to empty before the catalog
+/// opens (crash recovery would otherwise refuse the large torn entry), and the startup writes
+/// the entry again. A sealed `chain_state_history` segment means the entry was complete
+/// (stride rotation runs only after a whole entry); the open then completes the manifest.
+fn discard_pending_spring_initial_state(
+    dir: &Path,
+    options: &ShipDiskStoreOptions,
+) -> Result<(), ShipStoreError> {
+    let Some(state) = initial_state::read_manifest(dir)? else {
+        return Ok(());
+    };
+    if state.location != ShipInitialStateLocation::ChainStateHistory || state.complete {
+        return Ok(());
+    }
+    // The truncation is destructive, so it runs only while this process holds the exclusive
+    // `.antelope.lock`: a second opener of a directory whose writer is still streaming the
+    // entry must fail with the lock error and leave the live log, index and manifest alone.
+    // The guard drops at return, before the Spring backend acquires the same lock to open.
+    let _lock = crate::segment_catalog::DirLock::acquire(dir).map_err(|err| match err {
+        crate::segment_catalog::SegmentCatalogError::Io(io) => ShipStoreError::Io(io),
+        other => ShipStoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("SHiP directory lock already held: {other}"),
+        )),
+    })?;
+    // Re-read under the lock: the previous holder may have completed the entry meanwhile.
+    match initial_state::read_manifest(dir)? {
+        Some(current)
+            if current.location == ShipInitialStateLocation::ChainStateHistory
+                && !current.complete => {}
+        _ => return Ok(()),
+    }
+    let stream = SpringShipStream::ChainStateHistory;
+    let retained = resolve_spring_retained_dir_opt(dir, options.retained_dir.as_deref());
+    let sealed = fs::read_dir(&retained).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| parse_segment_filename(stream.name(), n, "log").is_some())
+        })
+    });
+    if sealed {
+        return Ok(());
+    }
+    for name in [stream.active_log_filename(), stream.active_index_filename()] {
+        let path = dir.join(name);
+        if path.is_file() {
+            let file = OpenOptions::new().write(true).open(&path)?;
+            file.set_len(0)?;
+            file.sync_all()?;
+        }
+    }
+    initial_state::remove_manifest(dir)?;
+    tracing::warn!(
+        block_num = state.block_num,
+        dir = %dir.display(),
+        "discarded an interrupted SHiP initial full-state chain_state entry; startup writes it again"
+    );
+    Ok(())
 }
 
 // ============================================================================
@@ -8961,5 +9518,659 @@ mod tail_recovery_tests {
         let store = open_v1(tmp.path()).expect("full scan");
         assert_eq!(verified_bytes(), all_bytes - u64::from(last.record_len));
         assert_eq!(store.block_count(), 299);
+    }
+}
+
+#[cfg(test)]
+mod initial_state_tests {
+    //! PRR-061: the initial full-state `chain_state_history` entry.
+    use super::*;
+    use crate::ship_initial_state::{
+        SHIP_INITIAL_STATE_MANIFEST_FILENAME, ShipInitialStateManifest,
+    };
+    use crate::ship_store_spring::{SpringShipCatalog, decode_spring_payload};
+
+    const H: u32 = 100;
+
+    fn id(num: u32, salt: u8) -> Checksum256 {
+        let mut bytes = [salt; 32];
+        bytes[0..4].copy_from_slice(&num.to_be_bytes());
+        Checksum256::from_bytes(bytes)
+    }
+
+    fn record(num: u32) -> ShipBlockRecord {
+        ShipBlockRecord {
+            block_num: num,
+            block_id: id(num, 7),
+            prev_block_id: Some(id(num - 1, 7)),
+            raw_block: Some(format!("block-{num}").into_bytes()),
+            traces: Some(format!("traces-{num}").into_bytes()),
+            deltas: Some(format!("deltas-{num}").into_bytes()),
+            finality_data: Some(format!("finality-{num}").into_bytes()),
+        }
+    }
+
+    /// Deterministic payload, partly compressible.
+    fn payload(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|i| {
+                if i % 3 == 0 {
+                    return (i % 251) as u8;
+                }
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn opts(format: ShipStorageFormat) -> ShipDiskStoreOptions {
+        ShipDiskStoreOptions {
+            format,
+            sync_on_append: false,
+            chain_id: Some(id(0, 0xC1)),
+            ..ShipDiskStoreOptions::default()
+        }
+    }
+
+    /// Writes `data` as the initial state of `H`, in chunks like the core writer.
+    fn write_initial(store: &mut ShipDiskStore, data: &[u8]) -> ShipInitialState {
+        store
+            .write_initial_state(H, id(H, 7), id(H - 1, 7), &mut |out| {
+                for chunk in data.chunks(4093) {
+                    out.write_all(chunk)?;
+                }
+                Ok(())
+            })
+            .expect("write initial state")
+    }
+
+    fn initial_state_files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .filter(|n| n.starts_with("ship_initial_state"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn assert_sidecar_view(store: &ShipDiskStore, data: &[u8], last: u32) {
+        assert_eq!(store.first_block_num(), Some(H));
+        assert_eq!(store.begin_block(), H);
+        assert_eq!(store.last_block_num(), Some(last));
+        assert_eq!(store.end_block(), last + 1);
+        assert_eq!(store.block_count(), u64::from(last - H + 1));
+        assert_eq!(store.delta_block_range(), (H, last + 1));
+        if last == H {
+            assert_eq!(store.trace_block_range(), (0, 0));
+            assert_eq!(store.head().block_num, H);
+            assert_eq!(store.head().block_id, id(H, 7));
+        } else {
+            assert_eq!(store.trace_block_range(), (H + 1, last + 1));
+        }
+        let stats = store.stats();
+        assert_eq!(stats.first_block_num, H);
+        assert_eq!(stats.last_block_num, last);
+        assert_eq!(stats.total_block_count, u64::from(last - H + 1));
+        let rec = store.get_block(H).unwrap().expect("initial state block");
+        assert_eq!(rec.block_id, id(H, 7));
+        assert_eq!(rec.prev_block_id, Some(id(H - 1, 7)));
+        assert_eq!(rec.deltas.as_deref(), Some(data));
+        assert_eq!(rec.traces, None);
+        assert_eq!(rec.finality_data, None);
+        assert_eq!(store.get_block_id(H).unwrap(), Some(id(H, 7)));
+        assert_eq!(store.get_block_id(H - 1).unwrap(), Some(id(H - 1, 7)));
+        assert_eq!(store.get_prev_block_id(H).unwrap(), Some(id(H - 1, 7)));
+        let raw = store
+            .read_block_raw(H, ShipStreamMask::ALL)
+            .unwrap()
+            .expect("raw read")
+            .decode()
+            .unwrap();
+        assert_eq!(raw, rec);
+    }
+
+    #[test]
+    fn native_sidecar_served_and_counted() {
+        for format in [ShipStorageFormat::NativeV1, ShipStorageFormat::NativeV2] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = payload(300_000, 1);
+            {
+                let mut store = ShipDiskStore::open_with_options(tmp.path(), opts(format)).unwrap();
+                let state = write_initial(&mut store, &data);
+                assert_eq!(state.location, ShipInitialStateLocation::Sidecar);
+                assert_eq!(state.uncompressed_len, data.len() as u64);
+                assert_sidecar_view(&store, &data, H);
+
+                // The next record must be `H + 1` and link to the initial-state block.
+                let mut skip = record(H + 2);
+                skip.prev_block_id = Some(id(H + 1, 7));
+                assert!(matches!(
+                    store.replace_or_append_with_lib(&skip, BlockPosition::default()),
+                    Err(ShipStoreError::NonContiguous { expected, actual })
+                        if expected == H + 1 && actual == H + 2
+                ));
+                let mut fork = record(H + 1);
+                fork.prev_block_id = Some(id(H, 9));
+                assert!(matches!(
+                    store.replace_or_append_with_lib(&fork, BlockPosition::default()),
+                    Err(ShipStoreError::ForkMismatch { .. })
+                ));
+                for bn in H + 1..=H + 3 {
+                    store
+                        .replace_or_append_with_lib(&record(bn), BlockPosition::default())
+                        .unwrap();
+                }
+                assert_sidecar_view(&store, &data, H + 3);
+                assert_eq!(store.get_prev_block_id(H + 1).unwrap(), Some(id(H, 7)));
+                // A rewind record right above the entry must still link to it.
+                let mut rewind = record(H + 1);
+                rewind.block_id = id(H + 1, 9);
+                rewind.prev_block_id = Some(id(H, 9));
+                assert!(matches!(
+                    store.replace_or_append_with_lib(&rewind, BlockPosition::default()),
+                    Err(ShipStoreError::ForkMismatch { block_num, expected, actual })
+                        if block_num == H + 1 && expected == id(H, 7) && actual == id(H, 9)
+                ));
+                assert_sidecar_view(&store, &data, H + 3);
+                store.sync_all().unwrap();
+            }
+            // A restart keeps the entry and does not need another one.
+            let store = ShipDiskStore::open_with_options(tmp.path(), opts(format)).unwrap();
+            assert_sidecar_view(&store, &data, H + 3);
+            assert_eq!(
+                store.initial_state().map(|s| s.block_num),
+                Some(H),
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_truncate_at_or_below_initial_state_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = payload(10_000, 2);
+        let mut store =
+            ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV2))
+                .unwrap();
+        write_initial(&mut store, &data);
+        for bn in H + 1..=H + 4 {
+            store.append(&record(bn)).unwrap();
+        }
+        for from in [1, H - 1, H] {
+            assert!(matches!(
+                store.truncate_from(from),
+                Err(ShipStoreError::WouldRemoveInitialState { requested, initial_state_block })
+                    if requested == from && initial_state_block == H
+            ));
+        }
+        assert_eq!(store.last_block_num(), Some(H + 4), "nothing was removed");
+        // A record at the initial-state block would rewrite its chain_state entry.
+        assert!(matches!(
+            store.replace_or_append_with_lib(&record(H), BlockPosition::default()),
+            Err(ShipStoreError::WouldRemoveInitialState { .. })
+        ));
+        // A fork rewind above it works and keeps it.
+        assert_eq!(store.truncate_from(H + 1).unwrap(), 4);
+        assert_sidecar_view(&store, &data, H);
+
+        // The archive refuses too, and keeps RAM and disk unchanged.
+        let archive = crate::ship_server::ShipArchive::with_disk_store(
+            id(0, 0xC1),
+            0,
+            true,
+            true,
+            true,
+            store,
+        );
+        assert!(matches!(
+            archive.truncate_from(H),
+            Err(ShipStoreError::WouldRemoveInitialState { .. })
+        ));
+        assert_eq!(archive.status_v1().base.chain_state_begin_block, H);
+        assert_eq!(archive.status_v1().base.head.block_num, H);
+    }
+
+    #[test]
+    fn delete_initial_state_removes_sidecar_and_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store =
+            ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV1))
+                .unwrap();
+        write_initial(&mut store, &payload(5_000, 3));
+        store.append(&record(H + 1)).unwrap();
+        assert_eq!(initial_state_files(tmp.path()).len(), 2);
+        store.delete_initial_state().unwrap();
+        assert_eq!(store.truncate_from(1).unwrap(), 1);
+        assert!(initial_state_files(tmp.path()).is_empty());
+        assert_eq!(store.last_block_num(), None);
+        assert_eq!(store.delta_block_range(), (0, 0));
+        drop(store);
+        let store = ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV1))
+            .unwrap();
+        assert!(store.initial_state().is_none());
+    }
+
+    #[test]
+    fn crash_leftovers_are_removed_and_a_damaged_sidecar_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A crash before the manifest named the sidecar leaves only orphans.
+        fs::write(
+            tmp.path().join("ship_initial_state-100-dead.bin.tmp"),
+            b"partial",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("ship_initial_state-100-beef.bin"),
+            b"orphan",
+        )
+        .unwrap();
+        let mut store =
+            ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV2))
+                .unwrap();
+        assert!(store.initial_state().is_none());
+        assert!(initial_state_files(tmp.path()).is_empty());
+        let state = write_initial(&mut store, &payload(50_000, 4));
+        drop(store);
+
+        // A sidecar whose length disagrees with its manifest is never served.
+        let path = state.sidecar_path.expect("sidecar");
+        let f = OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(state.stored_len / 2).unwrap();
+        drop(f);
+        assert!(matches!(
+            ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV2)),
+            Err(ShipStoreError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn retention_drops_the_initial_state_once_the_window_moves_past_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut options = opts(ShipStorageFormat::NativeV1);
+        options.retain_blocks = Some(3);
+        let mut store = ShipDiskStore::open_with_options(tmp.path(), options).unwrap();
+        write_initial(&mut store, &payload(5_000, 5));
+        for bn in H + 1..=H + 3 {
+            store.append(&record(bn)).unwrap();
+        }
+        assert_eq!(store.begin_block(), H, "the window still starts at H + 1");
+        store.append(&record(H + 4)).unwrap();
+        assert!(store.initial_state().is_none());
+        assert!(initial_state_files(tmp.path()).is_empty());
+        assert_eq!(store.delta_block_range(), (H + 2, H + 5));
+        assert_eq!(store.get_block(H).unwrap(), None);
+    }
+
+    fn spring_opts() -> ShipDiskStoreOptions {
+        ShipDiskStoreOptions {
+            stride: 0,
+            zlib_level: 1,
+            ..opts(ShipStorageFormat::Spring)
+        }
+    }
+
+    #[test]
+    fn spring_format_initial_entry_is_spring_readable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = payload(400_000, 6);
+        {
+            let mut store = ShipDiskStore::open_with_options(tmp.path(), spring_opts()).unwrap();
+            let state = write_initial(&mut store, &data);
+            assert_eq!(state.location, ShipInitialStateLocation::ChainStateHistory);
+            assert!(state.complete);
+            assert_eq!(state.uncompressed_len, data.len() as u64);
+            store.sync_all().unwrap();
+        }
+
+        // Spring `log.hpp` layout: header, `tag == 1`, uncompressed size, zlib, trailer.
+        let log = fs::read(tmp.path().join("chain_state_history.log")).unwrap();
+        let magic = u64::from_le_bytes(log[0..8].try_into().unwrap());
+        assert!(crate::ship_store_spring::is_ship_magic(magic));
+        assert_eq!(&log[8..40], id(H, 7).as_bytes());
+        let payload_size =
+            usize::try_from(u64::from_le_bytes(log[40..48].try_into().unwrap())).unwrap();
+        assert_eq!(log.len(), 48 + payload_size + 8);
+        assert_eq!(u32::from_le_bytes(log[48..52].try_into().unwrap()), 1);
+        assert_eq!(
+            u64::from_le_bytes(log[52..60].try_into().unwrap()),
+            data.len() as u64
+        );
+        assert_eq!(
+            u64::from_le_bytes(log[48 + payload_size..].try_into().unwrap()),
+            0
+        );
+        let (_, decoded) = decode_spring_payload(&log[48..48 + payload_size], H).unwrap();
+        assert_eq!(decoded, data);
+        assert_eq!(
+            fs::read(tmp.path().join("chain_state_history.index")).unwrap(),
+            0u64.to_le_bytes()
+        );
+        // Byte for byte what a regular Spring append of the same payload writes.
+        let other = tempfile::tempdir().unwrap();
+        {
+            let mut cat = SpringShipCatalog::open_rw(
+                other.path(),
+                SpringShipStream::ChainStateHistory,
+                SpringShipCatalogConfig {
+                    stride: 0,
+                    compression_level: 1,
+                    ..SpringShipCatalogConfig::default()
+                },
+            )
+            .unwrap();
+            cat.append_with_sync(H, id(H, 7), &data, true).unwrap();
+        }
+        assert_eq!(
+            fs::read(other.path().join("chain_state_history.log")).unwrap(),
+            log
+        );
+        assert!(
+            !tmp.path().join("trace_history.index").exists() || {
+                fs::read(tmp.path().join("trace_history.index"))
+                    .unwrap()
+                    .is_empty()
+            }
+        );
+
+        // A crash after entry H, before H + 1: chain_state begins at H, the other catalogs
+        // are empty. The store opens, serves H and appends H + 1 normally.
+        let mut store = ShipDiskStore::open_with_options(tmp.path(), spring_opts()).unwrap();
+        assert_eq!(store.initial_state().map(|s| s.block_num), Some(H));
+        assert_eq!(store.delta_block_range(), (H, H + 1));
+        assert_eq!(store.trace_block_range(), (0, 0));
+        assert_eq!(store.finality_data_block_range(), (0, 0));
+        assert_eq!(store.last_block_num(), Some(H));
+        let rec = store.get_block(H).unwrap().expect("entry H");
+        assert_eq!(rec.deltas.as_deref(), Some(data.as_slice()));
+        assert_eq!(rec.traces, None);
+        assert_eq!(rec.prev_block_id, Some(id(H - 1, 7)));
+        assert_eq!(store.reconcile_streams(H).unwrap().trimmed.len(), 0);
+        store
+            .replace_or_append_with_lib(&record(H + 1), BlockPosition::default())
+            .unwrap();
+        assert_eq!(store.delta_block_range(), (H, H + 2));
+        assert_eq!(store.trace_block_range(), (H + 1, H + 2));
+        assert!(matches!(
+            store.truncate_from(H),
+            Err(ShipStoreError::WouldRemoveInitialState { .. })
+        ));
+        drop(store);
+        let store = ShipDiskStore::open_with_options(tmp.path(), spring_opts()).unwrap();
+        assert_eq!(store.initial_state().map(|s| s.block_num), Some(H));
+        assert_eq!(store.last_block_num(), Some(H + 1));
+        drop(store);
+
+        // With chain_state_history disabled its log is not open; the marker survives, so the
+        // entry is protected again once the stream is re-enabled.
+        let manifest_path = tmp.path().join(SHIP_INITIAL_STATE_MANIFEST_FILENAME);
+        let no_deltas = ShipDiskStoreOptions {
+            streams: ShipStreamMask {
+                deltas: false,
+                ..ShipStreamMask::SHIP_DEFAULT
+            },
+            ..spring_opts()
+        };
+        let store = ShipDiskStore::open_with_options(tmp.path(), no_deltas).unwrap();
+        assert!(store.initial_state().is_none());
+        drop(store);
+        assert!(manifest_path.is_file(), "the marker is kept");
+        let mut store = ShipDiskStore::open_with_options(tmp.path(), spring_opts()).unwrap();
+        assert_eq!(store.initial_state().map(|s| s.block_num), Some(H));
+        assert!(matches!(
+            store.truncate_from(H),
+            Err(ShipStoreError::WouldRemoveInitialState { .. })
+        ));
+    }
+
+    #[test]
+    fn spring_interrupted_initial_entry_is_discarded_on_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Poorly compressible and larger than the torn-tail window, so crash recovery alone
+        // would refuse the torn entry.
+        let data: Vec<u8> = payload(9 * 1024 * 1024, 7)
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if i % 3 == 0 {
+                    b ^ (i as u8).rotate_left(3)
+                } else {
+                    b
+                }
+            })
+            .collect();
+        {
+            let mut store = ShipDiskStore::open_with_options(tmp.path(), spring_opts()).unwrap();
+            write_initial(&mut store, &data);
+        }
+        // Simulate a crash mid-write: the manifest is still pending and the entry is torn.
+        let manifest_path = tmp.path().join(SHIP_INITIAL_STATE_MANIFEST_FILENAME);
+        let mut manifest: ShipInitialStateManifest =
+            toml::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest.complete = false;
+        fs::write(&manifest_path, toml::to_string(&manifest).unwrap()).unwrap();
+        let log_path = tmp.path().join("chain_state_history.log");
+        let log_len = fs::metadata(&log_path).unwrap().len();
+        let torn = log_len / 2;
+        let mut log = fs::read(&log_path).unwrap();
+        log.truncate(usize::try_from(torn).unwrap());
+        // The header is written last, once the payload is complete.
+        log[..48].fill(0);
+        fs::write(&log_path, &log).unwrap();
+        fs::write(tmp.path().join("chain_state_history.index"), b"").unwrap();
+        let torn_copy = tempfile::tempdir().unwrap();
+        for name in ["chain_state_history.log", "chain_state_history.index"] {
+            fs::copy(tmp.path().join(name), torn_copy.path().join(name)).unwrap();
+        }
+
+        let mut store = ShipDiskStore::open_with_options(tmp.path(), spring_opts())
+            .expect("an interrupted initial-state write is discarded, not refused");
+        assert!(store.initial_state().is_none());
+        assert_eq!(store.delta_block_range(), (0, 0));
+        assert!(!manifest_path.exists());
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
+        // The startup writes it again.
+        write_initial(&mut store, &data[..1000]);
+        assert_eq!(store.delta_block_range(), (H, H + 1));
+
+        // Without the pending manifest the same torn log is refused by crash recovery.
+        assert!(
+            ShipDiskStore::open_with_options(torn_copy.path(), spring_opts()).is_err(),
+            "a large torn entry 0 is not a bounded torn tail"
+        );
+    }
+
+    #[test]
+    fn spring_pending_initial_entry_is_untouched_while_another_writer_holds_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = payload(64 * 1024, 11);
+        {
+            let mut store = ShipDiskStore::open_with_options(tmp.path(), spring_opts()).unwrap();
+            write_initial(&mut store, &data);
+        }
+        // A live writer is still streaming the entry: the manifest is pending.
+        let manifest_path = tmp.path().join(SHIP_INITIAL_STATE_MANIFEST_FILENAME);
+        let mut manifest: ShipInitialStateManifest =
+            toml::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest.complete = false;
+        let manifest_text = toml::to_string(&manifest).unwrap();
+        fs::write(&manifest_path, &manifest_text).unwrap();
+        let log_path = tmp.path().join("chain_state_history.log");
+        let index_path = tmp.path().join("chain_state_history.index");
+        let log_len = fs::metadata(&log_path).unwrap().len();
+        let index_len = fs::metadata(&index_path).unwrap().len();
+        assert!(log_len > 0 && index_len > 0);
+
+        let writer_lock = crate::segment_catalog::DirLock::acquire(tmp.path()).unwrap();
+        let err = ShipDiskStore::open_with_options(tmp.path(), spring_opts())
+            .expect_err("a second opener must not open a locked directory");
+        assert!(
+            matches!(&err, ShipStoreError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), log_len);
+        assert_eq!(fs::metadata(&index_path).unwrap().len(), index_len);
+        assert_eq!(fs::read_to_string(&manifest_path).unwrap(), manifest_text);
+        drop(writer_lock);
+
+        // Once the writer is gone, the pending entry is discarded as after a crash.
+        let store = ShipDiskStore::open_with_options(tmp.path(), spring_opts()).unwrap();
+        assert!(store.initial_state().is_none());
+        assert!(!manifest_path.exists());
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn initial_state_of_another_chain_is_refused_on_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = payload(10_000, 5);
+        {
+            let mut store =
+                ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV2))
+                    .unwrap();
+            write_initial(&mut store, &data);
+        }
+        let other_chain = ShipDiskStoreOptions {
+            chain_id: Some(id(0, 0xC2)),
+            ..opts(ShipStorageFormat::NativeV2)
+        };
+        let err = ShipDiskStore::open_with_options(tmp.path(), other_chain)
+            .expect_err("an entry recorded for another chain is refused");
+        assert!(
+            matches!(&err, ShipStoreError::Corrupt(msg) if msg.contains("belongs to chain")),
+            "{err}"
+        );
+        // The recorded chain still opens it.
+        let store = ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV2))
+            .unwrap();
+        assert_eq!(store.initial_state().map(|s| s.block_num), Some(H));
+    }
+
+    #[test]
+    fn delete_state_history_cleanup_recovers_a_damaged_initial_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = payload(10_000, 6);
+        let sidecar = {
+            let mut store =
+                ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV2))
+                    .unwrap();
+            write_initial(&mut store, &data).sidecar_path.unwrap()
+        };
+        fs::remove_file(&sidecar).unwrap();
+        assert!(matches!(
+            ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV2)),
+            Err(ShipStoreError::Corrupt(msg)) if msg.contains("--delete-state-history")
+        ));
+
+        initial_state::remove_for_delete_state_history(tmp.path()).unwrap();
+        assert!(initial_state_files(tmp.path()).is_empty());
+        let store = ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV2))
+            .expect("the store opens once the damaged marker is gone");
+        assert!(store.initial_state().is_none());
+
+        // A malformed manifest is removed too.
+        fs::write(
+            tmp.path().join(SHIP_INITIAL_STATE_MANIFEST_FILENAME),
+            "not toml [",
+        )
+        .unwrap();
+        drop(store);
+        assert!(
+            ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV2))
+                .is_err()
+        );
+        initial_state::remove_for_delete_state_history(tmp.path()).unwrap();
+        assert!(initial_state_files(tmp.path()).is_empty());
+        ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV2)).unwrap();
+    }
+
+    #[test]
+    fn delete_state_history_cleanup_keeps_a_pending_spring_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let mut store = ShipDiskStore::open_with_options(tmp.path(), spring_opts()).unwrap();
+            write_initial(&mut store, &payload(10_000, 8));
+        }
+        let manifest_path = tmp.path().join(SHIP_INITIAL_STATE_MANIFEST_FILENAME);
+        let mut manifest: ShipInitialStateManifest =
+            toml::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest.complete = false;
+        fs::write(&manifest_path, toml::to_string(&manifest).unwrap()).unwrap();
+
+        initial_state::remove_for_delete_state_history(tmp.path()).unwrap();
+        assert!(
+            manifest_path.exists(),
+            "the open needs it to discard the torn entry"
+        );
+        let store = ShipDiskStore::open_with_options(tmp.path(), spring_opts()).unwrap();
+        assert!(store.initial_state().is_none());
+        assert!(!manifest_path.exists());
+    }
+
+    #[test]
+    fn write_initial_state_preconditions() {
+        // A native store that already holds blocks gets no sidecar.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store =
+            ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV2))
+                .unwrap();
+        store.append(&record(H)).unwrap();
+        assert!(matches!(
+            store.write_initial_state(H, id(H, 7), id(H - 1, 7), &mut |_| Ok(())),
+            Err(ShipStoreError::InvalidConfig(_))
+        ));
+        assert!(initial_state_files(tmp.path()).is_empty());
+
+        // A failing generator leaves nothing behind.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store =
+            ShipDiskStore::open_with_options(tmp.path(), opts(ShipStorageFormat::NativeV1))
+                .unwrap();
+        let err = store
+            .write_initial_state(H, id(H, 7), id(H - 1, 7), &mut |out| {
+                out.write_all(&[1; 1000])?;
+                Err(std::io::Error::other("generator failed"))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("generator failed"), "{err}");
+        assert!(store.initial_state().is_none());
+        assert!(initial_state_files(tmp.path()).is_empty());
+        assert_eq!(store.last_block_num(), None);
+
+        // Spring: the chain_state catalog must be empty and the other catalogs must end at H.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = ShipDiskStore::open_with_options(tmp.path(), spring_opts()).unwrap();
+        let err = store
+            .write_initial_state(H, id(H, 7), id(H - 1, 7), &mut |out| {
+                out.write_all(&[2; 70_000])?;
+                Err(std::io::Error::other("generator failed"))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("generator failed"), "{err}");
+        assert_eq!(
+            fs::metadata(tmp.path().join("chain_state_history.log"))
+                .unwrap()
+                .len(),
+            0,
+            "a failed streaming append cuts the log back"
+        );
+        assert!(
+            !tmp.path()
+                .join(SHIP_INITIAL_STATE_MANIFEST_FILENAME)
+                .exists()
+        );
+        let mut traces_only = record(H - 5);
+        traces_only.deltas = None;
+        traces_only.prev_block_id = None;
+        store.append(&traces_only).unwrap();
+        assert!(
+            store
+                .write_initial_state(H, id(H, 7), id(H - 1, 7), &mut |_| Ok(()))
+                .is_err()
+        );
     }
 }

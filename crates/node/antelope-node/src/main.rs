@@ -1108,6 +1108,11 @@ pub struct RunNodeArgs {
     #[arg(long, default_value_t = false)]
     pub no_ship_chain_state_history: bool,
 
+    /// Initial full-state chain_state_history entry when the node starts on an empty chain
+    /// state log: `full` (default, as Spring) or `none`.
+    #[arg(long, value_name = "full|none")]
+    pub ship_initial_state: Option<antelope_node::config::ShipInitialStateMode>,
+
     /// Optional isolated local TCP address for read-only operator WebUI (`/`), SSE (`/api/stream`),
     /// JSON snapshot (`/api/snapshot`), and Prometheus `/metrics` (e.g. `127.0.0.1:9090`).
     #[arg(long, value_name = "ADDR:PORT")]
@@ -1346,6 +1351,7 @@ impl RunNodeArgs {
             ship_trace_history: self.no_ship_trace_history.then_some(false),
             ship_trace_history_debug_mode: self.trace_history_debug_mode.then_some(true),
             ship_chain_state_history: self.no_ship_chain_state_history.then_some(false),
+            ship_initial_state: self.ship_initial_state,
             ship_spring_dir: self.ship_spring_dir,
             ship_spring_retained_dir: self.ship_spring_retained_dir,
             ship_hybrid_cutoff_block: self.ship_hybrid_cutoff_block,
@@ -1444,6 +1450,7 @@ impl std::fmt::Debug for RunNodeArgs {
                 "no_ship_chain_state_history",
                 &self.no_ship_chain_state_history,
             )
+            .field("ship_initial_state", &self.ship_initial_state)
             .field("monitor_listen", &self.monitor_listen)
             .field("deep_api_listen", &self.deep_api_listen)
             .field("wormdb_endpoint", &self.wormdb_endpoint)
@@ -4056,6 +4063,8 @@ finality_data_history = false
             "legacy/state-history",
             "--no-ship-trace-history",
             "--no-ship-chain-state-history",
+            "--ship-initial-state",
+            "NONE",
             "--trace-history-debug-mode",
         ])
         .expect("all storage run flags must parse");
@@ -4092,6 +4101,14 @@ finality_data_history = false
                 assert!(!sc.ship_chain_state_history);
                 assert!(resolved.ship_trace_history_debug_mode);
                 assert!(sc.ship_trace_history_debug_mode);
+                assert_eq!(
+                    resolved.ship_initial_state,
+                    antelope_node::config::ShipInitialStateMode::None
+                );
+                assert_eq!(
+                    sc.ship_initial_state,
+                    antelope_node::config::ShipInitialStateMode::None
+                );
             }
             _ => panic!("expected Run subcommand"),
         }

@@ -394,6 +394,34 @@ impl<'de> Deserialize<'de> for ShipRetainBlocks {
     }
 }
 
+/// `[ship].initial_state` / `--ship-initial-state` (PRR-061): whether the node writes the
+/// initial full-state `chain_state_history` entry when it starts on an empty chain state log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShipInitialStateMode {
+    /// Write every row of the committed state at the startup head as the first
+    /// `chain_state_history` entry, as Spring does (default).
+    #[default]
+    Full,
+    /// Write no initial entry: `chain_state_history` starts at the next block with only its
+    /// changes (a WARN says so).
+    None,
+}
+
+impl std::str::FromStr for ShipInitialStateMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Full),
+            "none" => Ok(Self::None),
+            other => Err(format!(
+                "invalid SHiP initial state mode `{other}` (expected `full` or `none`)"
+            )),
+        }
+    }
+}
+
 /// Multi-format on-disk storage selector accepted in `[blocks].format` and `[ship].format`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -515,6 +543,9 @@ pub struct ShipConfigSection {
     pub trace_history_debug_mode: Option<bool>,
     /// Capture and serve SHiP chain state table deltas (default: `true`).
     pub chain_state_history: Option<bool>,
+    /// Initial full-state `chain_state_history` entry on an empty log (`"full"` or `"none"`;
+    /// default: `"full"`, as Spring).
+    pub initial_state: Option<ShipInitialStateMode>,
     /// Serve Savanna `finality_data` on SHiP v1 `get_blocks_request_v1` (default: `true`).
     pub finality_data_history: Option<bool>,
     /// Maximum recent blocks retained by SHiP (`"unlimited"`, `"all"`, `-1`, or legacy `0` =
@@ -575,6 +606,9 @@ pub struct NodeStorageConfig {
     pub ship_trace_history_debug_mode: bool,
     /// Capture and serve SHiP chain state table deltas (default `true`).
     pub ship_chain_state_history: bool,
+    /// Initial full-state `chain_state_history` entry on an empty log (default
+    /// [`ShipInitialStateMode::Full`], PRR-061).
+    pub ship_initial_state: ShipInitialStateMode,
     /// Existing Spring `state-history/` directory mounted strictly read-only (`Hybrid` only).
     pub ship_spring_dir: Option<PathBuf>,
     /// Optional Spring `retained_dir` override (`Hybrid` only).
@@ -626,6 +660,7 @@ impl Default for NodeStorageConfig {
             ship_trace_history: true,
             ship_trace_history_debug_mode: false,
             ship_chain_state_history: true,
+            ship_initial_state: ShipInitialStateMode::Full,
             ship_spring_dir: None,
             ship_spring_retained_dir: None,
             ship_hybrid_cutoff_block: None,
@@ -1059,6 +1094,7 @@ pub struct RunCliOverrides {
     pub ship_trace_history: Option<bool>,
     pub ship_trace_history_debug_mode: Option<bool>,
     pub ship_chain_state_history: Option<bool>,
+    pub ship_initial_state: Option<ShipInitialStateMode>,
     pub ship_spring_dir: Option<PathBuf>,
     pub ship_spring_retained_dir: Option<PathBuf>,
     pub ship_hybrid_cutoff_block: Option<u32>,
@@ -1150,6 +1186,7 @@ impl fmt::Debug for RunCliOverrides {
                 &self.ship_trace_history_debug_mode,
             )
             .field("ship_chain_state_history", &self.ship_chain_state_history)
+            .field("ship_initial_state", &self.ship_initial_state)
             .field("ship_spring_dir", &self.ship_spring_dir)
             .field("ship_spring_retained_dir", &self.ship_spring_retained_dir)
             .field("ship_hybrid_cutoff_block", &self.ship_hybrid_cutoff_block)
@@ -1241,6 +1278,7 @@ pub struct ResolvedRunOptions {
     pub ship_trace_history: bool,
     pub ship_trace_history_debug_mode: bool,
     pub ship_chain_state_history: bool,
+    pub ship_initial_state: ShipInitialStateMode,
     pub ship_spring_dir: Option<PathBuf>,
     pub ship_spring_retained_dir: Option<PathBuf>,
     pub ship_hybrid_cutoff_block: Option<u32>,
@@ -1318,6 +1356,7 @@ impl ResolvedRunOptions {
             ship_trace_history: self.ship_trace_history,
             ship_trace_history_debug_mode: self.ship_trace_history_debug_mode,
             ship_chain_state_history: self.ship_chain_state_history,
+            ship_initial_state: self.ship_initial_state,
             ship_spring_dir: self.ship_spring_dir.clone(),
             ship_spring_retained_dir: self.ship_spring_retained_dir.clone(),
             ship_hybrid_cutoff_block: self.ship_hybrid_cutoff_block,
@@ -1379,6 +1418,7 @@ impl fmt::Debug for ResolvedRunOptions {
                 &self.ship_trace_history_debug_mode,
             )
             .field("ship_chain_state_history", &self.ship_chain_state_history)
+            .field("ship_initial_state", &self.ship_initial_state)
             .field("ship_spring_dir", &self.ship_spring_dir)
             .field("ship_spring_retained_dir", &self.ship_spring_retained_dir)
             .field("ship_hybrid_cutoff_block", &self.ship_hybrid_cutoff_block)
@@ -1605,6 +1645,10 @@ pub fn resolve_run_options(
         .ship_chain_state_history
         .or(cfg.ship.chain_state_history)
         .unwrap_or(true);
+    let ship_initial_state = cli
+        .ship_initial_state
+        .or(cfg.ship.initial_state)
+        .unwrap_or_default();
     let ship_spring_dir = non_empty_path(cli.ship_spring_dir.or(cfg.ship.spring_dir));
     let ship_spring_retained_dir = non_empty_path(
         cli.ship_spring_retained_dir
@@ -1835,6 +1879,7 @@ pub fn resolve_run_options(
         ship_trace_history,
         ship_trace_history_debug_mode,
         ship_chain_state_history,
+        ship_initial_state,
         ship_spring_dir,
         ship_spring_retained_dir,
         ship_hybrid_cutoff_block,
@@ -2390,6 +2435,59 @@ produce_block_offset_ms = -1
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn prr061_ship_initial_state_defaults_to_full_and_is_overridable() {
+        let base = "[chain]
+spec = \"specs/x.toml\"
+";
+        let resolve = |toml: &str, cli: Option<ShipInitialStateMode>| {
+            resolve_run_options(
+                Some(NodeConfigFile::from_toml_str(toml).unwrap()),
+                RunCliOverrides {
+                    ship_initial_state: cli,
+                    ..RunCliOverrides::default()
+                },
+            )
+            .unwrap()
+        };
+        let default = resolve(base, None);
+        assert_eq!(default.ship_initial_state, ShipInitialStateMode::Full);
+        assert_eq!(
+            default.storage_config().ship_initial_state,
+            ShipInitialStateMode::Full
+        );
+        assert_eq!(
+            NodeStorageConfig::default().ship_initial_state,
+            ShipInitialStateMode::Full
+        );
+
+        let none = format!(
+            "{base}[ship]
+initial_state = \"none\"
+"
+        );
+        let resolved = resolve(&none, None);
+        assert_eq!(resolved.ship_initial_state, ShipInitialStateMode::None);
+        assert_eq!(
+            resolved.storage_config().ship_initial_state,
+            ShipInitialStateMode::None
+        );
+        // The CLI wins over the file.
+        assert_eq!(
+            resolve(&none, Some(ShipInitialStateMode::Full)).ship_initial_state,
+            ShipInitialStateMode::Full
+        );
+        assert_eq!("none".parse(), Ok(ShipInitialStateMode::None));
+        assert_eq!("full".parse(), Ok(ShipInitialStateMode::Full));
+        assert!("partial".parse::<ShipInitialStateMode>().is_err());
+        let bad = format!(
+            "{base}[ship]
+initial_state = \"partial\"
+"
+        );
+        assert!(NodeConfigFile::from_toml_str(&bad).is_err());
     }
 
     #[test]

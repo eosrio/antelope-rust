@@ -7921,6 +7921,17 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     &ship_opts,
                     initial_committed_lib,
                 )?;
+                // PRR-061: a damaged initial-state marker or sidecar would fail the open below,
+                // so `--delete-state-history` removes them first; the history goes right after.
+                if storage_cfg.ship_delete_state_history && ship_dir.is_dir() {
+                    crate::ship_initial_state::remove_for_delete_state_history(ship_dir)
+                        .with_context(|| {
+                            format!(
+                                "failed removing the SHiP initial-state entry at {} on --delete-state-history",
+                                ship_dir.display()
+                            )
+                        })?;
+                }
                 let mut disk_store = ShipDiskStore::open_with_options(ship_dir, ship_opts)
                     .with_context(|| {
                         format!("failed opening SHiP disk store at {}", ship_dir.display())
@@ -7988,10 +7999,29 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         st.last_block_num.saturating_add(1),
                     );
                 }
+                // PRR-061: Spring stores the whole committed state as the first entry of an
+                // empty chain_state log before it serves or records anything else.
+                if storage_cfg.ship_chain_state_history {
+                    write_ship_initial_state_at_startup(
+                        &archive,
+                        ctrl.state(),
+                        &base_head,
+                        ctrl.header_state().header().previous,
+                        storage_cfg.ship_initial_state,
+                        ship_dir,
+                    )?;
+                }
                 // PRR-074: an empty store accepts only the block right above the committed
                 // state as its first record, so it can never start above it with a hole.
                 archive.set_expected_next_block(base_head.block_num.saturating_add(1));
-                if archive.status_v1().base.head.block_num < base_head.block_num {
+                // The initial-state entry moves the head to `base_head` but carries no LIB, so
+                // a store whose head is exactly `base_head` still takes the controller LIB
+                // (Spring reports the controller LIB in get_status).
+                let st = archive.status_v1().base;
+                if st.head.block_num < base_head.block_num
+                    || (st.head.block_num == base_head.block_num
+                        && st.last_irreversible.block_num < base_lib_num)
+                {
                     archive.set_initial_head(
                         BlockPosition {
                             block_num: base_head.block_num,
@@ -8058,7 +8088,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 Duration::from_secs(storage_cfg.ship_compaction_min_interval_secs),
             )?;
             // SHIP-FRESH-STATE: Spring places every table row of the state in the first entry
-            // of an empty chain_state log; this node does not yet, so say so.
+            // of an empty chain_state log. PRR-061 writes it above for an on-disk archive; a
+            // memory-only archive, `[ship] initial_state = "none"` or a history that already
+            // holds blocks without chain state starts without it, so say so.
             if storage_cfg.ship_chain_state_history {
                 let status = archive.status_v1().base;
                 let missing_base = status.chain_state_begin_block >= status.chain_state_end_block;
@@ -8867,10 +8899,164 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     let _ = ctx.fork_db.persist();
 }
 
+/// How often the initial full-state SHiP write logs its progress (PRR-061).
+const SHIP_INITIAL_STATE_PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Counts the bytes written through it into a shared cell, so a progress callback can read
+/// the count while the writer is borrowed.
+struct SharedCountingWriter<'a> {
+    inner: &'a mut dyn Write,
+    bytes: &'a std::cell::Cell<u64>,
+}
+
+impl Write for SharedCountingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes.set(self.bytes.get() + n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// PRR-061, Spring `state_history_plugin::plugin_startup`: when chain state history is enabled
+/// and its log is empty, store every row of every SHiP table of the committed state at
+/// `base_head` as the first `chain_state_history` entry ("Storing initial state on startup"),
+/// before the SHiP writer starts and before replay records `base_head + 1` onward. Blocks
+/// startup for as long as the state takes to stream, with a progress log every 15 s.
+///
+/// Skipped, with a WARN, when the history already holds blocks other than through
+/// `base_head` (a native store must be empty), or when the committed state still has
+/// reversible changes. Returns whether the entry was written. A write failure fails startup.
+fn write_ship_initial_state_at_startup<B: FinalizedBackend>(
+    archive: &ShipArchive,
+    state: &ChainState<B>,
+    base_head: &HeadState,
+    prev_block_id: Checksum256,
+    mode: crate::config::ShipInitialStateMode,
+    ship_dir: &Path,
+) -> Result<bool> {
+    let block_num = base_head.block_num;
+    if mode == crate::config::ShipInitialStateMode::None
+        || block_num == 0
+        || archive.initial_state().is_some()
+    {
+        return Ok(false);
+    }
+    let status = archive.status_v1().base;
+    if status.chain_state_begin_block < status.chain_state_end_block {
+        return Ok(false);
+    }
+    let Some(stats) = archive.disk_stats() else {
+        return Ok(false);
+    };
+    let spring = archive.disk_format() == Some(ShipStorageFormat::Spring);
+    let eligible = stats.total_block_count == 0
+        || (spring
+            && stats.last_block_num == block_num
+            && stats.max_catalog_last_block_num == block_num);
+    if !eligible {
+        tracing::warn!(
+            block_num,
+            ship_last_block = stats.last_block_num,
+            "SHiP chain_state_history is empty but the SHiP history at {} already holds blocks; no initial full-state entry is written (pass --delete-state-history to rebuild the history with one)",
+            ship_dir.display()
+        );
+        return Ok(false);
+    }
+    // The Spring path writes entry `block_num` next to trace/finality entries that already end
+    // there; they must hold the committed block, not a block of another fork.
+    if stats.total_block_count > 0 {
+        let stored = archive.get_block_id(block_num);
+        if stored != Some(base_head.block_id) {
+            bail!(
+                "the SHiP history at {} holds block #{block_num} with id {} but committed chain state has {}; refusing to write the initial full-state entry next to another fork's block (pass --delete-state-history to rebuild the history)",
+                ship_dir.display(),
+                stored.map_or_else(|| "<none>".to_owned(), |id| id.to_string()),
+                base_head.block_id,
+            );
+        }
+    }
+    if !state.is_overlay_empty() {
+        tracing::warn!(
+            block_num,
+            "the chain state at startup still holds reversible changes; no initial full-state SHiP entry is written"
+        );
+        return Ok(false);
+    }
+    tracing::info!(
+        block_num,
+        approx_state_bytes = state.backend().disk_bytes(),
+        dir = %ship_dir.display(),
+        "Storing initial state on startup, this can take a considerable amount of time"
+    );
+    let started = Instant::now();
+    let mut last_log = started;
+    let mut summary = None;
+    let written =
+        archive.write_initial_state(block_num, base_head.block_id, prev_block_id, &mut |out| {
+            let bytes = std::cell::Cell::new(0u64);
+            let mut sink = SharedCountingWriter {
+                inner: out,
+                bytes: &bytes,
+            };
+            let mut progress = |table: &'static str, rows: u64| {
+                if last_log.elapsed() >= SHIP_INITIAL_STATE_PROGRESS_INTERVAL {
+                    last_log = Instant::now();
+                    tracing::info!(
+                        block_num,
+                        table,
+                        rows,
+                        uncompressed_bytes = bytes.get(),
+                        elapsed_secs = started.elapsed().as_secs(),
+                        "storing SHiP initial state"
+                    );
+                }
+            };
+            let result = antelope_chain::write_ship_full_state_deltas(
+                state,
+                block_num,
+                &mut sink,
+                &mut progress,
+            )
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+            summary = Some(result);
+            Ok(())
+        });
+    let written = written.with_context(|| {
+        format!(
+            "failed storing the initial full-state SHiP chain_state entry at #{block_num} in {} (free disk space, or set [ship] initial_state = \"none\" to start without it)",
+            ship_dir.display()
+        )
+    })?;
+    let rows: u64 = summary
+        .as_ref()
+        .map_or(0, |s| s.tables.iter().map(|(_, n)| *n).sum());
+    tracing::info!(
+        block_num,
+        tables = summary.as_ref().map_or(0, |s| s.tables.len()),
+        rows,
+        uncompressed_bytes = written.uncompressed_len,
+        stored_bytes = written.stored_len,
+        elapsed_secs = started.elapsed().as_secs(),
+        "Done storing initial state on startup"
+    );
+    Ok(true)
+}
+
 /// `--delete-state-history` (PRR-074, Spring `state_history_plugin`): removes every stored SHiP
 /// block. The read-only Spring side of a `Hybrid` store cannot be deleted; only its writable
 /// tail above the cutoff is removed.
 fn delete_ship_state_history(disk_store: &mut ShipDiskStore, ship_dir: &Path) -> Result<()> {
+    // PRR-061: the initial full-state entry goes with the history.
+    disk_store.delete_initial_state().with_context(|| {
+        format!(
+            "failed deleting the SHiP initial-state entry at {} on --delete-state-history",
+            ship_dir.display()
+        )
+    })?;
     let removed = match disk_store.truncate_from(1) {
         Err(crate::ship_store::ShipStoreError::RewindBelowCutoff { cutoff, .. }) => {
             tracing::warn!(
@@ -15434,8 +15620,10 @@ mod tests {
             .expect("ship archive")
             .disk_stats()
             .expect("disk store stats");
-        assert_eq!(disk_stats.total_block_count, 2);
-        assert_eq!(disk_stats.begin_block_num, 458_494_129);
+        // PRR-061: the initial full-state chain_state entry at the snapshot head #458,494,128
+        // comes first.
+        assert_eq!(disk_stats.total_block_count, 3);
+        assert_eq!(disk_stats.begin_block_num, 458_494_128);
         assert_eq!(disk_stats.last_block_num, 458_494_130);
         handle.wait_stopped().await.expect("clean shutdown");
 
@@ -15600,7 +15788,9 @@ mod tests {
             .expect("ship archive")
             .disk_stats()
             .expect("disk stats");
-        assert_eq!(st.total_block_count, 1);
+        // PRR-061: the rebuilt history starts with a new initial full-state entry at #458,494,128.
+        assert_eq!(st.total_block_count, 2);
+        assert_eq!(st.begin_block_num, 458_494_128);
         assert_eq!(st.last_block_num, 458_494_129);
         recovered
             .wait_stopped()
