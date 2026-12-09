@@ -1560,3 +1560,123 @@ fn prr061_chain_state_slot_entry_count_and_overlay_empty_check() {
     assert!(state.is_overlay_empty());
     assert_eq!(state.slot_entry_count(StorageSlot::KeyValue).unwrap(), 3);
 }
+
+#[test]
+fn prr079_pop_reversible_block_with_restore_reconstructs_exact_pre_images() {
+    use std::collections::BTreeMap;
+
+    fn run_case<B: FinalizedBackend>(mut state: ChainState<B>) {
+        let mut mirror: BTreeMap<(ChainbaseTable, Vec<u8>), Vec<u8>> = BTreeMap::new();
+        let apply_muts = |mirror: &mut BTreeMap<(ChainbaseTable, Vec<u8>), Vec<u8>>,
+                          muts: &[TableMutation]| {
+            for m in muts {
+                match m {
+                    TableMutation::Upsert { table, key, value } => {
+                        mirror.insert((*table, key.clone()), value.clone());
+                    }
+                    TableMutation::Delete { table, key } => {
+                        mirror.remove(&(*table, key.clone()));
+                    }
+                }
+            }
+        };
+
+        // Block 1 (finalized): k1="fin1", k2="fin2", k3="fin3"
+        {
+            let mut b1 = state.open_block_session().unwrap();
+            b1.kv_store(10, 1, 1, 10, 1, b"fin1").unwrap();
+            b1.kv_store(10, 1, 1, 10, 2, b"fin2").unwrap();
+            b1.kv_store(10, 1, 1, 10, 3, b"fin3").unwrap();
+            let ws1 = b1.commit_block(1, block_id_for(1)).unwrap();
+            apply_muts(&mut mirror, &ws1.mutations);
+        }
+        state.commit_irreversible(1).unwrap();
+        let mirror_at_1 = mirror.clone();
+
+        // Block 2 (reversible):
+        // - k1 updated ("fin1" -> "rev2_k1")
+        // - k2 deleted (tombstone shadowing finalized "fin2")
+        // - k4 newly created ("rev2_k4")
+        {
+            let mut b2 = state.open_block_session().unwrap();
+            b2.kv_update(10, 1, 1, 1, 10, b"rev2_k1").unwrap();
+            b2.kv_remove(10, 1, 1, 2).unwrap();
+            b2.kv_store(10, 1, 1, 10, 4, b"rev2_k4").unwrap();
+            let ws2 = b2.commit_block(2, block_id_for(2)).unwrap();
+            apply_muts(&mut mirror, &ws2.mutations);
+        }
+        let mirror_at_2 = mirror.clone();
+
+        // Block 3 (reversible):
+        // - k1 written MULTIPLE times in one block ("rev3_tmp" -> "rev3_final")
+        // - k2 re-created ("rev3_reborn") over block 2's tombstone!
+        // - k3 modified directly from finalized ("fin3" -> "rev3_k3")
+        // - k4 deleted
+        // - k5 newly created ("rev3_k5")
+        {
+            let mut b3 = state.open_block_session().unwrap();
+            b3.kv_update(10, 1, 1, 1, 10, b"rev3_tmp").unwrap();
+            b3.kv_update(10, 1, 1, 1, 10, b"rev3_final").unwrap();
+            b3.kv_store(10, 1, 1, 10, 2, b"rev3_reborn").unwrap();
+            b3.kv_update(10, 1, 1, 3, 10, b"rev3_k3").unwrap();
+            b3.kv_remove(10, 1, 1, 4).unwrap();
+            b3.kv_store(10, 1, 1, 10, 5, b"rev3_k5").unwrap();
+            let ws3 = b3.commit_block(3, block_id_for(3)).unwrap();
+            apply_muts(&mut mirror, &ws3.mutations);
+        }
+
+        // Pop block 3 with `collect_restore = true`: mirror must equal exact `mirror_at_2`!
+        let (bn3, id3, restore3) = state
+            .pop_reversible_block_with_restore(true)
+            .unwrap()
+            .expect("pop 3");
+        assert_eq!((bn3, id3), (3, block_id_for(3)));
+        assert!(!restore3.is_empty());
+        apply_muts(&mut mirror, &restore3);
+        assert_eq!(
+            mirror, mirror_at_2,
+            "popping block 3 must restore exact pre-block-3 state including tombstones & multi-writes"
+        );
+
+        // Pop block 2 with `collect_restore = true`: mirror must equal exact finalized `mirror_at_1`!
+        let (bn2, id2, restore2) = state
+            .pop_reversible_block_with_restore(true)
+            .unwrap()
+            .expect("pop 2");
+        assert_eq!((bn2, id2), (2, block_id_for(2)));
+        apply_muts(&mut mirror, &restore2);
+        assert_eq!(
+            mirror, mirror_at_1,
+            "popping block 2 must restore finalized backend values and remove block-2 inserts"
+        );
+
+        // Verify `collect_restore = false` returns empty Vec with zero work.
+        {
+            let mut b2b = state.open_block_session().unwrap();
+            b2b.kv_store(10, 1, 1, 10, 99, b"ephemeral").unwrap();
+            b2b.commit_block(2, block_id_for(22)).unwrap();
+        }
+        let (_, _, empty_restore) = state
+            .pop_reversible_block_with_restore(false)
+            .unwrap()
+            .expect("pop 2b");
+        assert!(empty_restore.is_empty());
+    }
+
+    // Exercise across MemBackend, RedbBackend, and MdbxBackend!
+    let tmp = TempDir::new().unwrap();
+    run_case(ChainState::with_backend(
+        MemBackend::new(),
+        ReversibleLimits::default(),
+    ));
+    run_case(ChainState::with_backend(
+        RedbBackend::open_or_create(tmp.path().join("restore.redb"), DurabilityMode::Deferred)
+            .unwrap(),
+        ReversibleLimits::default(),
+    ));
+    run_case(ChainState::with_backend(
+        MdbxBackend::open_or_create(tmp.path().join("restore_mdbx"), DurabilityMode::NoMetaSync)
+            .unwrap(),
+        ReversibleLimits::default(),
+    ));
+}

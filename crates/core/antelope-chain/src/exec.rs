@@ -1351,8 +1351,11 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         if top.block_num <= self.header_state.last_final_block_num() {
             return Ok(None);
         }
-        let popped_state = self.state.pop_reversible_block()?;
-        let Some((state_bn, state_id)) = popped_state else {
+        let collect_restore = self.deep_event_sink.is_some();
+        let popped_state = self
+            .state
+            .pop_reversible_block_with_restore(collect_restore)?;
+        let Some((state_bn, state_id, restore)) = popped_state else {
             return Ok(None);
         };
         let undo = self
@@ -1382,6 +1385,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 block_id: state_id,
                 new_head_block_num: self.header_state.block_num(),
                 new_head_block_id: self.header_state.block_id(),
+                restore,
             })?;
         }
         Ok(Some((state_bn, state_id)))

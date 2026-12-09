@@ -7,7 +7,7 @@
 //! finality / state-commitment transitions (`IrreversibleAdvanced`).
 
 use antelope_primitives::Checksum256;
-use antelope_state::BlockWriteSet;
+use antelope_state::{BlockWriteSet, TableMutation};
 use serde::{Deserialize, Serialize};
 
 use crate::controller::ChainError;
@@ -40,6 +40,7 @@ pub struct DeepActionEvent {
 
 /// Structured, rollback-aware block lifecycle event emitted by [`crate::SavannaChainController`]
 /// when a [`DeepEventSink`] is installed.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeepBlockEvent {
     /// Emitted once a block has been validated and committed to reversible state.
@@ -71,6 +72,10 @@ pub enum DeepBlockEvent {
         new_head_block_num: u32,
         /// Restored head block ID immediately after popping.
         new_head_block_id: Checksum256,
+        /// Deterministic chainbase pre-image mutations restoring downstream state mirrors
+        /// (e.g., WormDB / deep indexers) to the exact state prior to `block_num` (`PRR-079`).
+        #[serde(default)]
+        restore: Vec<TableMutation>,
     },
     /// Emitted whenever Savanna consensus finality advances LIB (`new_lib > prev_lib`).
     IrreversibleAdvanced {
@@ -354,6 +359,17 @@ mod tests {
                 block_id: Checksum256([0xAA; 32]),
                 new_head_block_num: 104,
                 new_head_block_id: Checksum256([0x99; 32]),
+                restore: vec![
+                    TableMutation::Upsert {
+                        table: ChainbaseTable::KeyValue,
+                        key: vec![1, 2, 3],
+                        value: vec![0, 0, 1],
+                    },
+                    TableMutation::Delete {
+                        table: ChainbaseTable::KeyValue,
+                        key: vec![9, 9, 9],
+                    },
+                ],
             },
             DeepBlockEvent::IrreversibleAdvanced {
                 lib_block_num: 103,
@@ -365,5 +381,28 @@ mod tests {
         let encoded = serde_json::to_string(&events).expect("serialize events");
         let decoded: Vec<DeepBlockEvent> = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(decoded, events);
+
+        // Legacy JSON without `"restore"` must deserialize cleanly with `restore: []`.
+        let legacy_json = serde_json::json!({
+            "BlockReverted": {
+                "block_num": 105,
+                "block_id": Checksum256([0xAA; 32]),
+                "new_head_block_num": 104,
+                "new_head_block_id": Checksum256([0x99; 32]),
+            }
+        })
+        .to_string();
+        let legacy_decoded: DeepBlockEvent =
+            serde_json::from_str(&legacy_json).expect("legacy BlockReverted deserializes");
+        assert_eq!(
+            legacy_decoded,
+            DeepBlockEvent::BlockReverted {
+                block_num: 105,
+                block_id: Checksum256([0xAA; 32]),
+                new_head_block_num: 104,
+                new_head_block_id: Checksum256([0x99; 32]),
+                restore: Vec::new(),
+            }
+        );
     }
 }

@@ -1221,6 +1221,25 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// Pops and reverts the head reversible block (for Savanna / DPoS fork switches),
     /// returning `(popped_block_num, popped_block_id)` or `None` if no reversible blocks exist.
     pub fn pop_reversible_block(&mut self) -> Result<Option<(u32, Checksum256)>, StateError> {
+        Ok(self
+            .pop_reversible_block_with_restore(false)?
+            .map(|(bn, id, _)| (bn, id)))
+    }
+
+    /// Pops and reverts the head reversible block (for Savanna / DPoS fork switches), optionally
+    /// collecting exact post-rollback chainbase pre-images (`Vec<TableMutation>`) for every
+    /// chainbase key touched by the popped block (`PRR-079`).
+    ///
+    /// When `collect_restore == false`, returns an empty `Vec` with zero extra allocations or
+    /// backend reads. When `collect_restore == true`, returns deterministic `(slot, key)`-ordered
+    /// [`TableMutation::Upsert`] / [`TableMutation::Delete`] operations restoring a downstream
+    /// mirror (e.g., WormDB / deep indexers) to the exact pre-block state — including keys written
+    /// multiple times in the popped block, keys shadowing finalized state, and tombstoned deletes.
+    #[allow(clippy::type_complexity)]
+    pub fn pop_reversible_block_with_restore(
+        &mut self,
+        collect_restore: bool,
+    ) -> Result<Option<(u32, Checksum256, Vec<TableMutation>)>, StateError> {
         if !self.undo_frames.is_empty() || !self.dirty_entries.is_empty() {
             return Err(StateError::InvalidOperation(
                 "cannot pop reversible block while uncommitted mutations or undo sessions are active"
@@ -1230,9 +1249,20 @@ impl<B: FinalizedBackend> ChainState<B> {
         let Some(blk) = self.reversible.pop_head_block()? else {
             return Ok(None);
         };
+        let mut touched_chainbase: Vec<(StorageSlot, ChainbaseTable, Vec<u8>)> = if collect_restore
+        {
+            Vec::with_capacity(blk.reverse_ops.len())
+        } else {
+            Vec::new()
+        };
         {
             let skips = self.tombstone_skips.get_mut();
             for rec in blk.reverse_ops.into_iter().rev() {
+                let maybe_table = if collect_restore {
+                    rec.slot.as_chainbase_table()
+                } else {
+                    None
+                };
                 match rec.prev_entry {
                     None => {
                         overlay_remove_tracked(
@@ -1244,6 +1274,9 @@ impl<B: FinalizedBackend> ChainState<B> {
                             rec.slot,
                             &rec.key,
                         );
+                        if let Some(table) = maybe_table {
+                            touched_chainbase.push((rec.slot, table, rec.key));
+                        }
                     }
                     Some(prev) => {
                         // If `prev` belonged to an already-finalized block (<= committed_lib),
@@ -1261,7 +1294,15 @@ impl<B: FinalizedBackend> ChainState<B> {
                                 rec.slot,
                                 &rec.key,
                             );
+                            if let Some(table) = maybe_table {
+                                touched_chainbase.push((rec.slot, table, rec.key));
+                            }
                         } else {
+                            let key_for_restore = if maybe_table.is_some() {
+                                Some(rec.key.clone())
+                            } else {
+                                None
+                            };
                             overlay_insert_tracked(
                                 &mut self.live_overlay,
                                 &mut self.live_overlay_live,
@@ -1273,13 +1314,31 @@ impl<B: FinalizedBackend> ChainState<B> {
                                 StackKey::from_vec(rec.key),
                                 prev,
                             );
+                            if let (Some(table), Some(key_vec)) = (maybe_table, key_for_restore) {
+                                touched_chainbase.push((rec.slot, table, key_vec));
+                            }
                         }
                     }
                 }
             }
         }
         self.clear_tombstone_skips();
-        Ok(Some((blk.block_num, blk.block_id)))
+
+        let mut restore = Vec::new();
+        if collect_restore && !touched_chainbase.is_empty() {
+            // `blk.reverse_ops` was iterated in reverse; restore deterministic ascending `(slot, key)` order.
+            touched_chainbase.reverse();
+            let _read_scope = self.begin_read_scope()?;
+            restore.reserve(touched_chainbase.len());
+            for (slot, table, key) in touched_chainbase {
+                match self.get_slot(slot, &key)? {
+                    Some(value) => restore.push(TableMutation::Upsert { table, key, value }),
+                    None => restore.push(TableMutation::Delete { table, key }),
+                }
+            }
+        }
+
+        Ok(Some((blk.block_num, blk.block_id, restore)))
     }
 
     /// Persists finalized blocks through `lib_block_num` into the finalized backend, optionally

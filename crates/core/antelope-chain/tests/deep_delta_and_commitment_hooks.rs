@@ -1514,6 +1514,12 @@ fn savanna_fork_rollback_emits_block_reverted_and_never_leaks_to_commitment_hook
 
     // Clean reference controller that ONLY applies the winning branch (never sees losing fork).
     let mut reference = build_harness();
+    let ref_events = SharedEvents::new();
+    reference
+        .controller
+        .set_deep_event_sink(Some(Box::new(RecordingDeepSink {
+            events: Arc::clone(&ref_events.0),
+        })));
     let (ref_hook, ref_rec) = DeterministicRollingHook::new();
     reference
         .controller
@@ -1571,8 +1577,9 @@ fn savanna_fork_rollback_emits_block_reverted_and_never_leaks_to_commitment_hook
     assert_eq!(main.controller.head().block_id, out_103.outcome.block_id);
     assert_eq!(main.controller.reversible_write_sets_len(), 2); // 102, 103 only!
 
-    // Verify exact reverse-order BlockReverted events with exact (block_num, block_id, new_head).
-    let reverts: Vec<(u32, Checksum256, u32, Checksum256)> = main_events
+    // Verify exact reverse-order BlockReverted events with exact (block_num, block_id, new_head)
+    // and non-empty `restore` pre-images (`PRR-079`).
+    let reverts: Vec<(u32, Checksum256, u32, Checksum256, usize)> = main_events
         .snapshot()
         .into_iter()
         .filter_map(|ev| match ev {
@@ -1581,12 +1588,28 @@ fn savanna_fork_rollback_emits_block_reverted_and_never_leaks_to_commitment_hook
                 block_id,
                 new_head_block_num,
                 new_head_block_id,
-            } => Some((block_num, block_id, new_head_block_num, new_head_block_id)),
+                restore,
+            } => Some((
+                block_num,
+                block_id,
+                new_head_block_num,
+                new_head_block_id,
+                restore.len(),
+            )),
             _ => None,
         })
         .collect();
+    assert_eq!(reverts.len(), 3);
+    assert!(
+        reverts.iter().all(|(_, _, _, _, rlen)| *rlen > 0),
+        "PRR-079: every BlockReverted event must carry non-empty pre-image restore mutations"
+    );
+    let reverts_meta: Vec<(u32, Checksum256, u32, Checksum256)> = reverts
+        .into_iter()
+        .map(|(bn, id, nh, nhid, _)| (bn, id, nh, nhid))
+        .collect();
     assert_eq!(
-        reverts,
+        reverts_meta,
         vec![
             (
                 106,
@@ -1674,6 +1697,37 @@ fn savanna_fork_rollback_emits_block_reverted_and_never_leaks_to_commitment_hook
     assert_eq!(
         main_rec.lock().unwrap().latest,
         ref_rec.lock().unwrap().latest
+    );
+
+    // PRR-079: Replaying every DeepBlockEvent (BlockApplied + BlockReverted.restore) onto a
+    // shadow mirror must yield 100% bit-identical chainbase state to the clean reference mirror!
+    let replay_mirror = |evs: &[DeepBlockEvent]| {
+        let mut m: std::collections::BTreeMap<(ChainbaseTable, Vec<u8>), Vec<u8>> =
+            std::collections::BTreeMap::new();
+        for ev in evs {
+            let muts = match ev {
+                DeepBlockEvent::BlockApplied { write_set, .. } => write_set.mutations.as_slice(),
+                DeepBlockEvent::BlockReverted { restore, .. } => restore.as_slice(),
+                _ => continue,
+            };
+            for mu in muts {
+                match mu {
+                    TableMutation::Upsert { table, key, value } => {
+                        m.insert((*table, key.clone()), value.clone());
+                    }
+                    TableMutation::Delete { table, key } => {
+                        m.remove(&(*table, key.clone()));
+                    }
+                }
+            }
+        }
+        m
+    };
+    let main_mirror = replay_mirror(&main_events.snapshot());
+    let ref_mirror = replay_mirror(&ref_events.snapshot());
+    assert_eq!(
+        main_mirror, ref_mirror,
+        "PRR-079: shadow mirror replaying BlockApplied + BlockReverted.restore must match clean reference bit-for-bit across all tables"
     );
 
     // Pop remaining reversible blocks down to LIB floor (105): popping AT LIB returns Ok(None)
