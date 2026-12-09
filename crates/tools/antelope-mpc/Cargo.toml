@@ -1,0 +1,39 @@
+[package]
+name = "antelope-mpc"
+description = "Companion threshold MPC / Chain Signatures engine for Antelope Savanna: chain-bound SHA3 KDF, Pedersen/Feldman DKG with proactive refresh, presignature-free threshold secp256k1 ECDSA, RFC 9591 FROST Ed25519, BLS12-381 confidential key derivation, and a SavannaActionProof-verified light-client request observer."
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "antelope-mpc"
+path = "src/main.rs"
+
+[dependencies]
+antelope-primitives.workspace = true
+antelope-crypto.workspace = true
+antelope-finality.workspace = true
+antelope-light-wasm = { path = "../antelope-light-wasm" }
+anyhow.workspace = true
+bls12_381 = { version = "0.9", features = ["experimental", "pairings", "alloc"] }
+clap.workspace = true
+curve25519-dalek = "5"
+ed25519-dalek = "3"
+getrandom = "0.4"
+hex.workspace = true
+k256 = { version = "0.14", features = ["ecdsa"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha3 = "0.10"
+thiserror.workspace = true
+
+[lints]
+workspace = true
