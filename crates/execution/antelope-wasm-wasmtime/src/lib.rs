@@ -1209,10 +1209,21 @@ impl WasmtimeEngine {
                     None => true,
                 }
             });
-            pending.push(PendingWinchPromotion {
-                slot: Arc::downgrade(slot),
-                holder: Arc::downgrade(holder),
-            });
+            // Re-check `slot.get()` *under* the `pending_winch_promotions` mutex so a concurrent
+            // background promotion + `reap_promoted_winch_backends` advancing
+            // `last_reaped_tiered_completions` cannot race past insertion and orphan `holder`.
+            match slot.get() {
+                Some(PromotionOutcome::Promoted(_)) => {
+                    to_release.push(Arc::clone(holder));
+                }
+                Some(PromotionOutcome::Failed(_)) => {}
+                None => {
+                    pending.push(PendingWinchPromotion {
+                        slot: Arc::downgrade(slot),
+                        holder: Arc::downgrade(holder),
+                    });
+                }
+            }
             self.pending_winch_count
                 .store(pending.len(), Ordering::Release);
         }
@@ -1225,7 +1236,7 @@ impl WasmtimeEngine {
     /// modules whose background OOP Cranelift promotion completed.
     #[inline]
     fn reap_promoted_winch_backends(&self) {
-        if self.pending_winch_count.load(Ordering::Relaxed) == 0 {
+        if self.pending_winch_count.load(Ordering::Acquire) == 0 {
             return;
         }
         let Some(ref worker) = self.tiered_worker else {
@@ -3801,5 +3812,124 @@ mod tests {
             );
             assert_eq!(rt_t.backend().return_value.as_slice(), expected.as_slice());
         }
+    }
+
+    #[test]
+    fn register_pending_winch_promotion_rechecks_slot_under_lock_without_orphaning() {
+        // Deterministically reproduces the concurrent `register_pending_winch_promotion` vs
+        // `reap_promoted_winch_backends` interleaving: a registration passes the fast pre-lock
+        // `slot.get() == None` check, then blocks on `pending_winch_promotions.lock()` while
+        // promotion finishes and `last_reaped_tiered_completions` advances. Under the lock it
+        // MUST re-check `slot.get()`, release the superseded Winch backend, and never orphan it.
+        let cfg = WasmConfig::default();
+        let rw = rewrite(
+            &build_tagged_return_contract(0xCAFE_1234),
+            SoftFloatPlacement::InModulePureWasm,
+            &cfg,
+        );
+        let tiered = WasmtimeEngine::tiered(&cfg).expect("tiered engine");
+        let internal_exports = Arc::new(rw.internal_exports.clone());
+        let initial_data = Arc::new(Vec::new());
+
+        let build_winch_backend = || {
+            let compiled = Module::new(&tiered.winch_engine, &rw.wasm_bytes).expect("winch mod");
+            build_compiled_backend(
+                &tiered.winch_engine,
+                &tiered.winch_pool_registry,
+                Arc::new(compiled),
+                &internal_exports,
+                Arc::clone(&initial_data),
+            )
+            .expect("winch backend")
+        };
+
+        // Case 1: Promotion completes while Thread B is stalled waiting on `pending` mutex.
+        let winch_backend = build_winch_backend();
+        let promoted_backend = build_winch_backend();
+        let holder = Arc::new(TieredWinchHolder::new(winch_backend));
+        let weak_winch = holder.downgrade_winch().expect("live winch weak");
+        let slot: Arc<OnceLock<PromotionOutcome>> = Arc::new(OnceLock::new());
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let guard = tiered
+            .pending_winch_promotions
+            .lock()
+            .expect("lock pending");
+
+        let t_engine = tiered.clone();
+        let t_slot = Arc::clone(&slot);
+        let t_holder = Arc::clone(&holder);
+        let t_barrier = Arc::clone(&barrier);
+        let handle = thread::spawn(move || {
+            t_barrier.wait();
+            t_engine.register_pending_winch_promotion(&t_slot, &t_holder);
+        });
+
+        barrier.wait();
+        // Give Thread B time to pass the pre-lock `slot.get() == None` check and block on mutex.
+        thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            slot.set(PromotionOutcome::Promoted(Box::new(promoted_backend)))
+                .is_ok()
+        );
+        tiered
+            .last_reaped_tiered_completions
+            .fetch_max(1, Ordering::Release);
+        drop(guard);
+
+        handle.join().expect("register thread finished");
+        assert!(
+            holder.is_dropped(),
+            "superseded Winch holder must be released when promoted before lock acquisition"
+        );
+        assert_eq!(
+            weak_winch.strong_count(),
+            0,
+            "superseded Winch CompiledBackend must have zero strong references"
+        );
+        assert_eq!(
+            tiered.pending_winch_count.load(Ordering::Acquire),
+            0,
+            "already-promoted entry must never be orphaned in pending_winch_promotions"
+        );
+
+        // Case 2: Promotion fails while Thread B is stalled waiting on `pending` mutex ->
+        // keep Winch alive (`is_dropped == false`), do NOT orphan in `pending_winch_promotions`.
+        let failed_holder = Arc::new(TieredWinchHolder::new(build_winch_backend()));
+        let failed_slot: Arc<OnceLock<PromotionOutcome>> = Arc::new(OnceLock::new());
+        let barrier2 = Arc::new(std::sync::Barrier::new(2));
+        let guard2 = tiered
+            .pending_winch_promotions
+            .lock()
+            .expect("lock pending 2");
+
+        let t_engine2 = tiered.clone();
+        let t_slot2 = Arc::clone(&failed_slot);
+        let t_holder2 = Arc::clone(&failed_holder);
+        let t_barrier2 = Arc::clone(&barrier2);
+        let handle2 = thread::spawn(move || {
+            t_barrier2.wait();
+            t_engine2.register_pending_winch_promotion(&t_slot2, &t_holder2);
+        });
+
+        barrier2.wait();
+        thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            failed_slot
+                .set(PromotionOutcome::Failed(Arc::from("simulated timeout")))
+                .is_ok()
+        );
+        drop(guard2);
+
+        handle2.join().expect("register thread 2 finished");
+        assert!(
+            !failed_holder.is_dropped(),
+            "failed promotion must keep Winch fallback backend live"
+        );
+        assert_eq!(
+            tiered.pending_winch_count.load(Ordering::Acquire),
+            0,
+            "failed promotion must not be orphaned in pending_winch_promotions"
+        );
     }
 }
