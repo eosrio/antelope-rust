@@ -1957,7 +1957,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             tx_budget_us,
             true,
         );
-        let tx_deadline = TxDeadline::from_budget(tx_start, tx_budget_us);
+        let tx_deadline = TxDeadline::from_budget(tx_start, tx_budget_us, None);
         let billing_mode = if read_only {
             TxCpuBillingMode::ReadOnly
         } else {
@@ -2311,7 +2311,9 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 false, // scheduled
                 false, // read_only
                 0,     // initial_net_usage
-                TxDeadline::from_budget(Instant::now(), exec_env.deadline_us),
+                // Spring block validation (`explicit_billed_cpu_time == true`,
+                // `transaction_context.cpp:243-263`): never fail consensus validation on local wall clock.
+                TxDeadline::unbounded(),
                 TxCpuBillingMode::ImplicitOnblock,
             ) {
                 Ok((trace, digests, proposals, tx_pending_limits)) => {
@@ -2393,7 +2395,9 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         true,
                         false,
                         0,
-                        TxDeadline::from_budget(Instant::now(), exec_env.deadline_us),
+                        // Spring block validation (`explicit_billed_cpu_time == true`):
+                        // consensus validity never depends on local wall-clock speed.
+                        TxDeadline::unbounded(),
                         TxCpuBillingMode::ValidateReceipt(&receipt.header),
                     ) {
                         Ok((trace, digests, proposals, tx_pending_limits)) => {
@@ -3017,7 +3021,11 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 false, // scheduled
                 false, // read_only
                 0,
-                TxDeadline::from_budget(Instant::now(), self.validation_deadline_us),
+                TxDeadline::from_budget(
+                    Instant::now(),
+                    self.validation_deadline_us,
+                    req.production_deadline,
+                ),
                 TxCpuBillingMode::ImplicitOnblock,
             ) {
                 Ok((trace, digests, proposals, tx_pending_limits)) => {
@@ -4250,31 +4258,121 @@ fn peek_setcode_profile(act: &Action) -> ProfileId {
     ProfileId::LEGACY
 }
 
-/// Single absolute per-transaction wall-clock execution deadline shared across every action,
+/// Unbounded engine timeout (~1 year in microseconds) used during deterministic block validation
+/// (`explicit_billed_cpu_time == true`, matching Spring `transaction_context.cpp:243-263` where
+/// `_deadline = time_point::maximum()`). Large enough to never fire on any real block while
+/// avoiding `u64::MAX` arithmetic wraps in engine timers.
+const UNBOUNDED_ENGINE_DEADLINE_US: u64 = 365 * 24 * 3600 * 1_000_000;
+
+/// Single per-transaction wall-clock execution deadline shared across every action,
 /// notification, and inline action within one transaction (`PRR-012` / `PRR-039`).
+///
+/// Mirrors Spring `transaction_context` (`transaction_context.cpp:243-263`,
+/// `wasm_interface.cpp` `pause_billing_timer` / `resume_billing_timer`):
+/// - During deterministic block validation (`ValidateReceipt` / `ImplicitOnblock` inside
+///   `apply_block`), [`Self::unbounded`] leaves the wall-clock timer unarmed so consensus
+///   validity never depends on local machine speed or Wasmi fallback latency; objective CPU
+///   limits are enforced strictly against each block receipt's `cpu_usage_us`.
+/// - During speculative admission (`push_transaction`, `send_read_only_transaction`) and
+///   block production (`produce_block`), [`Self::from_budget`] enforces a single shared
+///   deadline and supports pausing the billing clock across one-time cold WASM compilation
+///   (`prepare_on_miss` / `reprepare_software_bounds_fallback`) without ever extending past
+///   any `hard_cap` (`production_deadline`).
 #[derive(Debug, Clone, Copy)]
 struct TxDeadline {
-    deadline: Instant,
+    deadline: Option<Instant>,
+    hard_cap: Option<Instant>,
+    paused: Duration,
 }
 
 impl TxDeadline {
     #[inline]
-    fn from_budget(start: Instant, budget_us: u64) -> Self {
+    fn unbounded() -> Self {
         Self {
-            deadline: start
-                .checked_add(Duration::from_micros(budget_us))
-                .unwrap_or(start + Duration::from_secs(86_400)),
+            deadline: None,
+            hard_cap: None,
+            paused: Duration::ZERO,
         }
     }
 
     #[inline]
-    fn remaining_us(&self) -> u64 {
-        let rem = self
-            .deadline
-            .saturating_duration_since(Instant::now())
-            .as_micros();
-        u64::try_from(rem).unwrap_or(u64::MAX)
+    fn from_budget(start: Instant, budget_us: u64, hard_cap: Option<Instant>) -> Self {
+        let raw = start
+            .checked_add(Duration::from_micros(budget_us))
+            .unwrap_or(start + Duration::from_secs(86_400));
+        let deadline = match hard_cap {
+            Some(cap) => raw.min(cap),
+            None => raw,
+        };
+        Self {
+            deadline: Some(deadline),
+            hard_cap,
+            paused: Duration::ZERO,
+        }
     }
+
+    #[inline]
+    fn is_expired(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    #[inline]
+    fn host_deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    #[inline]
+    fn remaining_engine_us(&self) -> u64 {
+        match self.deadline {
+            None => UNBOUNDED_ENGINE_DEADLINE_US,
+            Some(d) => {
+                let rem = d.saturating_duration_since(Instant::now()).as_micros();
+                u64::try_from(rem).unwrap_or(u64::MAX)
+            }
+        }
+    }
+
+    /// Pauses transaction billing and extends the active deadline by `dur` (clamped by
+    /// `hard_cap`, matching Spring `pause_billing_timer` / `resume_billing_timer`).
+    #[inline]
+    fn pause_for(&mut self, dur: Duration) {
+        self.paused = self.paused.saturating_add(dur);
+        if let Some(ref mut d) = self.deadline {
+            let extended = d.checked_add(dur).unwrap_or(*d);
+            *d = match self.hard_cap {
+                Some(cap) => extended.min(cap),
+                None => extended,
+            };
+        }
+    }
+
+    /// Elapsed active execution time in microseconds (excluding paused cold-compile windows).
+    #[inline]
+    fn billed_elapsed_us(&self, tx_start: Instant) -> u64 {
+        let active = tx_start.elapsed().saturating_sub(self.paused).as_micros();
+        u64::try_from(active).unwrap_or(u64::MAX)
+    }
+}
+
+fn classify_deadline_err(
+    billing_mode: &TxCpuBillingMode<'_>,
+    tx_deadline: &TxDeadline,
+    block_num: u32,
+    reason: String,
+) -> TxExecError {
+    let err = ChainError::ValidationFailed { block_num, reason };
+    if let TxCpuBillingMode::Producing {
+        tx_start,
+        tx_self_cap_us,
+        ..
+    } = billing_mode
+    {
+        let elapsed_us = tx_deadline.billed_elapsed_us(*tx_start);
+        if elapsed_us < *tx_self_cap_us {
+            return TxExecError::TransientBudget(err);
+        }
+    }
+    TxExecError::Permanent(err)
 }
 
 /// Typed transaction execution failure distinguishing permanent errors (bad auth, trap,
@@ -4523,7 +4621,9 @@ fn execute_packed_input_transaction<B: FinalizedBackend>(
         false, // not scheduled
         false, // not read-only
         initial_net_usage,
-        TxDeadline::from_budget(Instant::now(), env.deadline_us),
+        // Spring block validation (`explicit_billed_cpu_time == true`):
+        // consensus validity never depends on local wall-clock speed.
+        TxDeadline::unbounded(),
         TxCpuBillingMode::ValidateReceipt(expected_receipt),
     )
     .map_err(TxExecError::into_chain_error)
@@ -4700,7 +4800,7 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
         .min(remaining_block_cpu_us)
         .min(remaining_prod_us)
         .max(1);
-    let tx_deadline = TxDeadline::from_budget(tx_start, effective_budget_us);
+    let tx_deadline = TxDeadline::from_budget(tx_start, effective_budget_us, production_deadline);
 
     execute_transaction_body(
         state,
@@ -4736,7 +4836,7 @@ fn execute_transaction_body<B: FinalizedBackend>(
     is_scheduled: bool,
     read_only: bool,
     initial_net_usage: u64,
-    tx_deadline: TxDeadline,
+    mut tx_deadline: TxDeadline,
     billing_mode: TxCpuBillingMode<'_>,
 ) -> Result<ExecutedTxOutput, TxExecError> {
     let trx_id = match precomputed_trx_id {
@@ -4761,25 +4861,6 @@ fn execute_transaction_body<B: FinalizedBackend>(
     let mut tx_pending_limits: BTreeMap<u64, antelope_state::types::ResourceLimitsRow> =
         BTreeMap::new();
 
-    let classify_deadline_err = |reason: String| -> TxExecError {
-        let err = ChainError::ValidationFailed {
-            block_num: env.block_num,
-            reason,
-        };
-        if let TxCpuBillingMode::Producing {
-            tx_start,
-            tx_self_cap_us,
-            ..
-        } = billing_mode
-        {
-            let elapsed_us = u64::try_from(tx_start.elapsed().as_micros()).unwrap_or(u64::MAX);
-            if elapsed_us < tx_self_cap_us {
-                return TxExecError::TransientBudget(err);
-            }
-        }
-        TxExecError::Permanent(err)
-    };
-
     // 1. Execute pre-scheduled context-free actions first (ordinals `1..=cfa_len`).
     for (idx, act) in trx.context_free_actions.iter().enumerate() {
         let first_ordinal = (idx as u32) + 1;
@@ -4799,8 +4880,8 @@ fn execute_transaction_body<B: FinalizedBackend>(
             0,
             0,
             0,
-            tx_deadline,
-            &classify_deadline_err,
+            &mut tx_deadline,
+            &billing_mode,
             &mut action_traces,
             &mut receipt_digests,
             &mut validate_ram_usage,
@@ -4828,8 +4909,8 @@ fn execute_transaction_body<B: FinalizedBackend>(
             0,
             0,
             0,
-            tx_deadline,
-            &classify_deadline_err,
+            &mut tx_deadline,
+            &billing_mode,
             &mut action_traces,
             &mut receipt_digests,
             &mut validate_ram_usage,
@@ -4906,7 +4987,7 @@ fn execute_transaction_body<B: FinalizedBackend>(
             max_time_us,
         } => {
             let cfg = env.chain_config(state)?;
-            let elapsed_us = u64::try_from(tx_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let elapsed_us = tx_deadline.billed_elapsed_us(tx_start);
             let billed_us = elapsed_us.max(u64::from(cfg.min_transaction_cpu_usage));
             if billed_us > max_time_us {
                 return Err(TxExecError::Permanent(ChainError::ValidationFailed {
@@ -4947,7 +5028,7 @@ fn execute_transaction_body<B: FinalizedBackend>(
             remaining_block_cpu_us,
             production_deadline,
         } => {
-            let elapsed_us = u64::try_from(tx_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let elapsed_us = tx_deadline.billed_elapsed_us(tx_start);
             let billed_us = elapsed_us.max(u64::from(min_cpu_us));
             if billed_us > tx_self_cap_us {
                 return Err(TxExecError::Permanent(ChainError::ValidationFailed {
@@ -5098,8 +5179,8 @@ fn execute_action_tree<B: FinalizedBackend>(
     creator_ordinal: u32,
     closest_unnotified_ordinal: u32,
     recurse_depth: u16,
-    tx_deadline: TxDeadline,
-    classify_deadline_err: &dyn Fn(String) -> TxExecError,
+    tx_deadline: &mut TxDeadline,
+    billing_mode: &TxCpuBillingMode<'_>,
     action_traces: &mut Vec<Option<ActionTrace>>,
     receipt_digests: &mut Vec<Checksum256>,
     validate_ram_usage: &mut BTreeSet<Name>,
@@ -5247,12 +5328,16 @@ fn execute_action_tree<B: FinalizedBackend>(
             notified_queue.get(idx);
         idx += 1;
 
-        let remaining_deadline_us = tx_deadline.remaining_us();
-        if remaining_deadline_us == 0 {
-            return Err(classify_deadline_err(format!(
-                "transaction deadline exceeded before executing {cur_receiver} <= {}::{}",
-                act.account, act.name
-            )));
+        if tx_deadline.is_expired() {
+            return Err(classify_deadline_err(
+                billing_mode,
+                tx_deadline,
+                env.block_num,
+                format!(
+                    "transaction deadline exceeded before executing {cur_receiver} <= {}::{}",
+                    act.account, act.name
+                ),
+            ));
         }
 
         let mut executed_wasm = false;
@@ -5396,6 +5481,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     .iter()
                     .map(String::as_str)
                     .collect();
+                let compile_t0 = Instant::now();
                 let (slot, savepoint) = env.with_whitelisted_intrinsics(state, |wl_refs| {
                     wasm_cache.prepare_on_miss(
                         code_hash,
@@ -5409,16 +5495,22 @@ fn execute_action_tree<B: FinalizedBackend>(
                         env.block_num,
                     )
                 })?;
+                tx_deadline.pause_for(compile_t0.elapsed());
                 (slot, savepoint, false)
             };
 
-            let invocation_deadline_us = tx_deadline.remaining_us();
-            if invocation_deadline_us == 0 {
-                return Err(classify_deadline_err(format!(
-                    "transaction deadline exceeded before WASM apply on {cur_receiver} <= {}::{}",
-                    act.account, act.name
-                )));
+            if tx_deadline.is_expired() {
+                return Err(classify_deadline_err(
+                    billing_mode,
+                    tx_deadline,
+                    env.block_num,
+                    format!(
+                        "transaction deadline exceeded before WASM apply on {cur_receiver} <= {}::{}",
+                        act.account, act.name
+                    ),
+                ));
             }
+            let invocation_deadline_us = tx_deadline.remaining_engine_us();
             let invocation = ApplyInvocation {
                 receiver: cur_receiver,
                 code: act.account,
@@ -5476,8 +5568,11 @@ fn execute_action_tree<B: FinalizedBackend>(
                 .with_num_supported_key_types(num_key_types)
                 .with_already_notified_slice(notified_names.as_slice())
                 .with_auth_cache(&env.auth_cache)
-                .with_execution_deadline(tx_deadline.deadline)
                 .with_pending_limits(tx_pending_limits, &block_pending_ref);
+                let backend = match tx_deadline.host_deadline() {
+                    Some(d) => backend.with_execution_deadline(d),
+                    None => backend,
+                };
                 let mut runtime = HostRuntime::new(backend);
                 let res = wasm_cache.execute_cached_slot(
                     slot_idx,
@@ -5544,6 +5639,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     .iter()
                     .map(String::as_str)
                     .collect();
+                let fb_compile_t0 = Instant::now();
                 let fb_slot = env.with_whitelisted_intrinsics(state, |wl_refs| {
                     wasm_cache.reprepare_software_bounds_fallback(
                         code_hash,
@@ -5556,13 +5652,19 @@ fn execute_action_tree<B: FinalizedBackend>(
                         env.block_num,
                     )
                 })?;
-                let retry_deadline_us = tx_deadline.remaining_us();
-                if retry_deadline_us == 0 {
-                    return Err(classify_deadline_err(format!(
-                        "transaction deadline exceeded before fallback retry on {cur_receiver} <= {}::{}",
-                        act.account, act.name
-                    )));
+                tx_deadline.pause_for(fb_compile_t0.elapsed());
+                if tx_deadline.is_expired() {
+                    return Err(classify_deadline_err(
+                        billing_mode,
+                        tx_deadline,
+                        env.block_num,
+                        format!(
+                            "transaction deadline exceeded before fallback retry on {cur_receiver} <= {}::{}",
+                            act.account, act.name
+                        ),
+                    ));
                 }
+                let retry_deadline_us = tx_deadline.remaining_engine_us();
                 let retry_invocation = ApplyInvocation {
                     deadline_us: retry_deadline_us,
                     ..invocation
@@ -5599,8 +5701,11 @@ fn execute_action_tree<B: FinalizedBackend>(
                 .with_num_supported_key_types(num_key_types)
                 .with_already_notified_slice(notified_names.as_slice())
                 .with_auth_cache(&env.auth_cache)
-                .with_execution_deadline(tx_deadline.deadline)
                 .with_pending_limits(tx_pending_limits, &block_pending_ref);
+                let backend = match tx_deadline.host_deadline() {
+                    Some(d) => backend.with_execution_deadline(d),
+                    None => backend,
+                };
                 let mut runtime = HostRuntime::new(backend);
                 let res = wasm_cache.execute_cached_slot(
                     fb_slot,
@@ -5636,10 +5741,15 @@ fn execute_action_tree<B: FinalizedBackend>(
             match exec_res {
                 ExecutionOutcome::Completed | ExecutionOutcome::Exited { .. } => {}
                 ExecutionOutcome::Trapped(antelope_wasm_engine::TrapKind::DeadlineExceeded) => {
-                    return Err(classify_deadline_err(format!(
-                        "WASM trap on {cur_receiver} <= {}::{}: DeadlineExceeded",
-                        act.account, act.name
-                    )));
+                    return Err(classify_deadline_err(
+                        billing_mode,
+                        tx_deadline,
+                        env.block_num,
+                        format!(
+                            "WASM trap on {cur_receiver} <= {}::{}: DeadlineExceeded",
+                            act.account, act.name
+                        ),
+                    ));
                 }
                 ExecutionOutcome::Trapped(trap) => {
                     return Err(TxExecError::Permanent(ChainError::ValidationFailed {
@@ -5882,7 +5992,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 cfa_closest_unnotified,
                 recurse_depth + 1,
                 tx_deadline,
-                classify_deadline_err,
+                billing_mode,
                 action_traces,
                 receipt_digests,
                 validate_ram_usage,
@@ -5910,7 +6020,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 inl_closest_unnotified,
                 recurse_depth + 1,
                 tx_deadline,
-                classify_deadline_err,
+                billing_mode,
                 action_traces,
                 receipt_digests,
                 validate_ram_usage,

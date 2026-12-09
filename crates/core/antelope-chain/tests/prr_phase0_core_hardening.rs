@@ -1675,10 +1675,6 @@ fn prr019_negative_memory_grow_fallback_restores_iterator_cache_on_winch() {
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let mut env = build_e2e_env(tier);
-                // Debug-build cold Winch compilation can exceed the default 30 ms speculative
-                // deadline before `apply` even starts; raise the test's subjective cap so we
-                // exercise the actual `NegativeMemoryGrowFallback` retry path deterministically.
-                env.ctrl.set_max_transaction_time_us(500_000);
                 let alice = n("alice");
                 deploy_direct(&mut env.ctrl, alice, &wasm_bytes);
                 // Seed row pk=1 AND account `ram_usage` so `db_remove_i64` refunds RAM cleanly!
@@ -1915,5 +1911,114 @@ fn prr020_multi_action_notify_and_inline_from_notify_match_spring_ordinals() {
             (5, 2, 2, bob, n("second")),
         ],
         "PRR-020: action ordinals, ancestor links, and trace ordering must match Spring bit-for-bit!"
+    );
+}
+
+/// Finite busy-loop WASM contract (`iters` iterations) for verifying that deterministic
+/// `apply_block` (`ValidateReceipt`) ignores local wall-clock deadlines while speculative
+/// admission strictly enforces `max_transaction_time_us`.
+fn build_finite_busy_contract(iters: i32) -> Vec<u8> {
+    let mut wasm = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+    push_wasm_sec(&mut wasm, 1, &[1, 0x60, 3, 0x7E, 0x7E, 0x7E, 0]);
+    push_wasm_sec(&mut wasm, 3, &[1, 0]);
+    push_wasm_sec(&mut wasm, 5, &[1, 0x00, 1]);
+    let mut exp = vec![2];
+    push_wasm_str(&mut exp, "apply");
+    exp.extend_from_slice(&[0x00, 0]);
+    push_wasm_str(&mut exp, "memory");
+    exp.extend_from_slice(&[0x02, 0]);
+    push_wasm_sec(&mut wasm, 7, &exp);
+    // local 3: i32 = iters; loop { local 3 -= 1; br_if 0 (local 3 > 0) }
+    let mut ops = vec![0x41];
+    push_i32_leb(&mut ops, iters);
+    ops.extend_from_slice(&[
+        0x21, 3, // local.set 3
+        0x03, 0x40, // loop
+        0x20, 3, // local.get 3
+        0x41, 1,    // i32.const 1
+        0x6B, // i32.sub
+        0x22, 3, // local.tee 3
+        0x0D, 0x00, // br_if 0
+        0x0B, // end loop
+        0x0B, // end func
+    ]);
+    let mut body = vec![1, 1, 0x7F];
+    body.extend_from_slice(&ops);
+    let mut code = vec![1];
+    push_u32_leb(&mut code, body.len() as u32);
+    code.extend_from_slice(&body);
+    push_wasm_sec(&mut wasm, 10, &code);
+    wasm
+}
+
+#[test]
+fn validate_receipt_block_apply_ignores_local_wall_clock_deadline() {
+    let wasm = build_finite_busy_contract(200_000);
+    let alice = n("alice");
+
+    // Producer produces a valid block carrying a real finite-loop tx.
+    let mut prod = build_e2e_env(ExecutionTier::Wasmi);
+    deploy_direct(&mut prod.ctrl, alice, &wasm);
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::K1(prod.eosio_sk));
+    let packed = sign_pack_trx(
+        &prod,
+        vec![Action {
+            account: alice,
+            name: n("busy"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: n("active"),
+            }],
+            data: vec![],
+        }],
+        &[prod.alice_sk],
+    );
+    let produced = prod
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(prod.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![packed.clone()],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: Some(200_000),
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .expect("producer must include finite busy tx");
+    assert_eq!(produced.signed_block.transactions.len(), 1);
+
+    // Validator with a 1-microsecond subjective limit MUST still reject the tx speculatively
+    // (PRR-012) AND MUST still accept the signed block during consensus `apply_block`
+    // (Spring `explicit_billed_cpu_time == true`: wall clock never fails block validation).
+    let mut val = build_e2e_env(ExecutionTier::Wasmi);
+    deploy_direct(&mut val.ctrl, alice, &wasm);
+    val.ctrl.set_max_transaction_time_us(1);
+
+    let spec_err = val
+        .ctrl
+        .push_transaction_speculative(&packed, false)
+        .expect_err("speculative 1us limit must reject finite busy tx");
+    let spec_msg = spec_err.to_string();
+    assert!(
+        spec_msg.contains("deadline")
+            || spec_msg.contains("DeadlineExceeded")
+            || spec_msg.contains("exceeded max transaction time"),
+        "expected deadline/max-time rejection, got: {spec_msg}"
+    );
+
+    let applied = val
+        .ctrl
+        .apply_block_detailed(&produced.raw_signed_block)
+        .expect("consensus apply_block must ignore local wall-clock deadline");
+    assert_eq!(
+        applied.outcome.block_num,
+        produced.detailed.outcome.block_num
     );
 }
