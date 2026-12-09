@@ -27,6 +27,10 @@ use crate::error::MpcError;
 /// Exact epsilon (tweak) derivation prefix shared with the on-chain `mpc.signer` contract.
 pub const EPSILON_DERIVATION_PREFIX: &str = "antelope-mpc v0.1.0 epsilon derivation:";
 
+/// Domain-isolated epsilon (tweak) derivation prefix for Domain 3 (Bitcoin Taproot BIP-340
+/// Schnorr / FROST on secp256k1), ensuring derived Taproot keys never reuse Domain 0 ECDSA keys.
+pub const TAPROOT_EPSILON_DERIVATION_PREFIX: &str = "antelope-mpc v0.1.0 taproot derivation:";
+
 /// Exact CKD `app_id` derivation prefix.
 pub const APP_ID_DERIVATION_PREFIX: &str = "antelope-mpc v0.1.0 app_id derivation:";
 
@@ -47,11 +51,26 @@ fn derivation_preimage(prefix: &str, chain_id: &Checksum256, caller: Name, path:
     pre
 }
 
-/// Raw 32-byte SHA3-256 epsilon tweak for `(chain_id, caller, path)`.
+/// Raw 32-byte SHA3-256 epsilon tweak for `(chain_id, caller, path)` (Domains 0 & 1).
 #[must_use]
 pub fn derive_tweak(chain_id: &Checksum256, caller: Name, path: &str) -> [u8; 32] {
     Sha3_256::digest(derivation_preimage(
         EPSILON_DERIVATION_PREFIX,
+        chain_id,
+        caller,
+        path,
+    ))
+    .into()
+}
+
+/// Raw 32-byte SHA3-256 domain-isolated epsilon tweak for Domain 3 (Taproot BIP-340 Schnorr).
+///
+/// Using a distinct prefix guarantees cryptographic domain separation between Domain 0 ECDSA and
+/// Domain 3 BIP-340 Schnorr keys derived from the same shared `secp256k1` threshold root key.
+#[must_use]
+pub fn derive_taproot_tweak(chain_id: &Checksum256, caller: Name, path: &str) -> [u8; 32] {
+    Sha3_256::digest(derivation_preimage(
+        TAPROOT_EPSILON_DERIVATION_PREFIX,
         chain_id,
         caller,
         path,
@@ -168,6 +187,11 @@ mod tests {
         );
         assert_ne!(t, derive_tweak(&c, alice, "eth/1"));
         assert_ne!(t, derive_app_id(&c, alice, "eth/0"));
+        assert_ne!(t, derive_taproot_tweak(&c, alice, "eth/0"));
+        assert_ne!(
+            derive_taproot_tweak(&c, alice, "btc/0"),
+            derive_tweak(&c, alice, "btc/0")
+        );
     }
 
     #[test]

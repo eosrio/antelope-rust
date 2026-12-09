@@ -1,0 +1,2013 @@
+//! Production-grade Reference Relayer for `mpc.signer` on Antelope Savanna chains.
+//!
+//! Closes the end-to-end relay loop between an on-chain `mpc.signer` contract, a companion
+//! `antelope-mpc node`, and optional foreign-chain RPC broadcasters:
+//!
+//! 1. **Poll pending requests:** Queries `/v1/chain/get_info` and `/v1/chain/get_table_rows`
+//!    (`table = "requests"`, `status == 0`) with pagination, enforcing finality
+//!    (`created_block <= last_irreversible_block_num` when `require_irreversible = true`) and
+//!    an atomically persisted idempotent cursor + dedup set so restarts never double-submit or
+//!    stall.
+//! 2. **Collect threshold signature:** Calls the MPC node's authenticated `POST /v1/mpc/sign`
+//!    with `Authorization: Bearer <token>` (or `POST /v1/mpc/observe_and_sign` with a finalized
+//!    `SignRequestProofEnvelope` when `use_action_proofs = true`). Auth failures (`401`/`403`)
+//!    fail closed immediately without mutating cursor state.
+//! 3. **Pack, sign, and push `mpc.signer::respond`:** Encodes exact `fc::raw` bytes for
+//!    `respond(responder, request_id, derived_pubkey, signature)`, computes `tx.sig_digest`,
+//!    signs with a dedicated relayer private key loaded strictly from file or environment variable
+//!    (never hardcoded), formats canonical `SIG_K1_`/`SIG_R1_`, and submits via
+//!    `/v1/chain/push_transaction` with bounded exponential-backoff retry on transient failures.
+//! 4. **Optional target-chain broadcast hook:** Pluggable [`TargetChainBroadcaster`] trait
+//!    (built-in EVM `eth_sendRawTransaction`, Solana `sendTransaction`, Bitcoin
+//!    `sendrawtransaction`, or webhook), defaulting safely to Antelope `respond`-only mode.
+//! 5. **Observability:** Prometheus text exposition metrics (`GET /metrics` + `GET /healthz`)
+//!    and structured JSON logs on `stderr` (never emitting bearer tokens or private keys).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use antelope_crypto::{PrivateKey, base58_encode};
+use antelope_primitives::{
+    Action, Checksum256, FcDecode, FcEncode, FcReader, FcWriter, Name, PermissionLevel,
+    Transaction, TransactionHeader, VarUint32, WireSignature,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use zeroize::Zeroize;
+
+use crate::error::{MpcError, MpcResult};
+use crate::net_node::ADMIN_TOKEN_ENV;
+use crate::observer::{DEFAULT_MPC_CONTRACT, SignRequestProofEnvelope};
+use crate::service::{
+    DOMAIN_ECDSA_SECP256K1, DOMAIN_FROST_ED25519, DOMAIN_TAPROOT_BIP340, SignedResponse,
+    ThresholdOutput,
+};
+
+/// Default environment variable holding the dedicated relayer Antelope signing private key
+/// (`PVT_K1_...`, `PVT_R1_...`, or legacy WIF `5...`).
+pub const RELAYER_KEY_ENV: &str = "ANTELOPE_MPC_RELAYER_KEY";
+/// On-chain `requests.status` value for pending requests (`contracts/mpc-signer/src/lib.rs`).
+pub const REQUEST_STATUS_PENDING: u8 = 0;
+/// Maximum HTTP response body accepted by the relayer's RPC client (16 MiB).
+const MAX_RELAYER_HTTP_BYTES: usize = 16 * 1024 * 1024;
+/// Default connect timeout per HTTP request.
+const RELAYER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default total wall-clock timeout per HTTP request.
+const RELAYER_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Classified error returned by relayer operations so callers and retry loops distinguish
+/// fail-closed authentication errors, permanent contract/input errors, and retryable transient
+/// transport/server faults.
+#[derive(Debug, Error)]
+pub enum RelayerError {
+    /// HTTP `401` / `403` authentication or authorization rejection (never retried).
+    #[error("authentication failed (HTTP {status}): {body}")]
+    AuthFailed {
+        /// HTTP status code (`401` or `403`).
+        status: u16,
+        /// Response body snippet.
+        body: String,
+    },
+    /// Permanent non-retryable failure (invalid config, `4xx` contract rejection, bad payload).
+    #[error("permanent relayer error: {0}")]
+    Permanent(String),
+    /// Transient transport, timeout, or `5xx`/`429` error eligible for bounded backoff retry.
+    #[error("transient relayer error: {0}")]
+    Transient(String),
+}
+
+impl RelayerError {
+    /// Returns `true` iff this failure is transient and safe to retry with exponential backoff.
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient(_))
+    }
+
+    /// Returns `true` iff this failure was an authentication / authorization rejection.
+    #[must_use]
+    pub const fn is_auth_failed(&self) -> bool {
+        matches!(self, Self::AuthFailed { .. })
+    }
+}
+
+/// Optional target-chain JSON-RPC broadcaster settings (defaults to safe `respond`-only mode).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetChainBroadcastConfig {
+    /// Optional EVM JSON-RPC endpoint for `eth_sendRawTransaction` (only invoked if a raw tx is provided).
+    #[serde(default)]
+    pub evm_rpc_url: Option<String>,
+    /// Optional Solana JSON-RPC endpoint for `sendTransaction` (Base64 wire tx).
+    #[serde(default)]
+    pub solana_rpc_url: Option<String>,
+    /// Optional Bitcoin JSON-RPC endpoint for `sendrawtransaction`.
+    #[serde(default)]
+    pub bitcoin_rpc_url: Option<String>,
+    /// Optional webhook URL receiving `{request, signed}` JSON notifications after `respond`.
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+}
+
+/// Configuration for [`MpcRelayer`] (TOML-serializable; secrets are loaded from files or env vars).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayerConfig {
+    /// Antelope node HTTP RPC base URL (e.g., `"http://127.0.0.1:8888"`).
+    pub antelope_rpc_url: String,
+    /// Companion `antelope-mpc node` HTTP API base URL (e.g., `"http://127.0.0.1:8787"`).
+    pub mpc_node_url: String,
+    /// On-chain MPC signer contract account (default `"mpc.signer"`).
+    #[serde(default = "default_mpc_contract")]
+    pub mpc_contract: String,
+    /// Optional pinned 64-hex Antelope `chain_id` (checked against `/v1/chain/get_info`).
+    #[serde(default)]
+    pub chain_id: Option<String>,
+    /// Authorized committee responder account submitting `mpc.signer::respond`.
+    pub responder: String,
+    /// Permission name used on the `respond` action (default `"active"`).
+    #[serde(default = "default_permission")]
+    pub responder_permission: String,
+    /// Path to file containing the relayer's private key (`PVT_K1_...`, `PVT_R1_...`, or WIF).
+    /// When omitted, loaded from `relayer_key_env` (default `ANTELOPE_MPC_RELAYER_KEY`).
+    #[serde(default)]
+    pub relayer_key_file: Option<String>,
+    /// Environment variable name for the relayer private key (default `ANTELOPE_MPC_RELAYER_KEY`).
+    #[serde(default = "default_relayer_key_env")]
+    pub relayer_key_env: String,
+    /// Optional file containing the MPC node's admin bearer token (mode `0600`).
+    /// When omitted, loaded from `mpc_admin_token_env` (default `ANTELOPE_MPC_ADMIN_TOKEN`).
+    #[serde(default)]
+    pub mpc_admin_token_file: Option<String>,
+    /// Environment variable name for the MPC bearer token (default `ANTELOPE_MPC_ADMIN_TOKEN`).
+    #[serde(default = "default_admin_token_env")]
+    pub mpc_admin_token_env: String,
+    /// Optional path to persist the idempotent JSON cursor and dedup set across restarts.
+    #[serde(default)]
+    pub state_path: Option<String>,
+    /// Polling interval in milliseconds when running in daemon loop mode (default `500`).
+    #[serde(default = "default_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    /// Maximum rows fetched per `/v1/chain/get_table_rows` batch (default `100`).
+    #[serde(default = "default_table_batch_limit")]
+    pub table_batch_limit: u32,
+    /// Wait until `request.created_block <= last_irreversible_block_num` before signing (default `true`).
+    #[serde(default = "default_true")]
+    pub require_irreversible: bool,
+    /// When `true`, fetches finalized [`SignRequestProofEnvelope`]s and calls
+    /// `POST /v1/mpc/observe_and_sign`; when `false` (default), calls authenticated
+    /// `POST /v1/mpc/sign`.
+    #[serde(default)]
+    pub use_action_proofs: bool,
+    /// When `true`, requests EOSIO-canonical signatures on Domain 0 (`secp256k1` ECDSA).
+    #[serde(default)]
+    pub eosio_canonical: bool,
+    /// Antelope transaction expiration offset in seconds added to `head_block_time` (default `60`).
+    #[serde(default = "default_tx_expiration_secs")]
+    pub tx_expiration_secs: u32,
+    /// Maximum retries on transient HTTP/network errors per RPC call (default `3`).
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    /// Initial exponential backoff delay in milliseconds (default `250`).
+    #[serde(default = "default_initial_backoff_ms")]
+    pub initial_backoff_ms: u64,
+    /// Maximum capped exponential backoff delay in milliseconds (default `5000`).
+    #[serde(default = "default_max_backoff_ms")]
+    pub max_backoff_ms: u64,
+    /// Optional loopback listen address (`host:port`) exposing Prometheus `GET /metrics` and `GET /healthz`.
+    #[serde(default)]
+    pub metrics_listen: Option<String>,
+    /// Optional target-chain broadcaster hooks (defaults to Antelope `respond`-only mode).
+    #[serde(default)]
+    pub target_chain: TargetChainBroadcastConfig,
+}
+
+impl fmt::Debug for RelayerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayerConfig")
+            .field("antelope_rpc_url", &self.antelope_rpc_url)
+            .field("mpc_node_url", &self.mpc_node_url)
+            .field("mpc_contract", &self.mpc_contract)
+            .field("chain_id", &self.chain_id)
+            .field("responder", &self.responder)
+            .field("responder_permission", &self.responder_permission)
+            .field("relayer_key_file", &self.relayer_key_file)
+            .field("relayer_key_env", &self.relayer_key_env)
+            .field("mpc_admin_token_file", &self.mpc_admin_token_file)
+            .field("mpc_admin_token_env", &self.mpc_admin_token_env)
+            .field("state_path", &self.state_path)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("require_irreversible", &self.require_irreversible)
+            .field("use_action_proofs", &self.use_action_proofs)
+            .field("eosio_canonical", &self.eosio_canonical)
+            .field("metrics_listen", &self.metrics_listen)
+            .finish()
+    }
+}
+
+fn default_mpc_contract() -> String {
+    DEFAULT_MPC_CONTRACT.to_owned()
+}
+fn default_permission() -> String {
+    "active".to_owned()
+}
+fn default_relayer_key_env() -> String {
+    RELAYER_KEY_ENV.to_owned()
+}
+fn default_admin_token_env() -> String {
+    ADMIN_TOKEN_ENV.to_owned()
+}
+const fn default_poll_interval_ms() -> u64 {
+    500
+}
+const fn default_table_batch_limit() -> u32 {
+    100
+}
+const fn default_true() -> bool {
+    true
+}
+const fn default_tx_expiration_secs() -> u32 {
+    60
+}
+const fn default_max_retries() -> u32 {
+    3
+}
+const fn default_initial_backoff_ms() -> u64 {
+    250
+}
+const fn default_max_backoff_ms() -> u64 {
+    5_000
+}
+
+/// On-chain pending request row decoded from `mpc.signer`'s `requests` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingContractRequest {
+    /// Monotonic primary key in `mpc.signer::requests`.
+    pub request_id: u64,
+    /// Authenticated caller Antelope account name.
+    pub caller: String,
+    /// Target MPC domain ID (`0`, `1`, `2`, `3`).
+    pub domain_id: u64,
+    /// Caller derivation path.
+    pub path: String,
+    /// 32-byte payload hash hex.
+    pub payload_hash: String,
+    /// On-chain computed SHA3-256 tweak hex (optional in minimal mocks).
+    #[serde(default)]
+    pub tweak: String,
+    /// Mode 1 callback contract (`""` for Mode 2).
+    #[serde(default)]
+    pub callback_contract: String,
+    /// Mode 1 callback action (`""` for Mode 2).
+    #[serde(default)]
+    pub callback_action: String,
+    /// Request status (`0 = pending`, `1 = fulfilled`, `2 = cancelled`).
+    pub status: u8,
+    /// Block number in which `sign` executed.
+    #[serde(default)]
+    pub created_block: u32,
+    /// Optional action index inside `created_block` (used when `use_action_proofs = true`).
+    #[serde(default)]
+    pub action_index: Option<usize>,
+    /// Optional raw unsigned foreign transaction hex attached by an external solver/bridge.
+    #[serde(default)]
+    pub raw_foreign_tx_hex: Option<String>,
+}
+
+/// Canonical `fc::raw` payload of `mpc.signer::respond(responder, request_id, derived_pubkey, signature)`.
+///
+/// Layout matches `contracts/mpc-signer/src/lib.rs:51,869-875` byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RespondActionPayload {
+    /// Active committee responder account (`require_auth(responder)` on-chain).
+    pub responder: Name,
+    /// Primary key of the fulfilled request in `mpc.signer::requests`.
+    pub request_id: u64,
+    /// Derived public key bytes (33-byte SEC1 for Domain 0, 32-byte Ed25519/x-only for Domains 1/3).
+    pub derived_pubkey: Vec<u8>,
+    /// Threshold signature bytes (65-byte compact K1 for Domain 0, 64-byte FROST/BIP-340 for Domains 1/3).
+    pub signature: Vec<u8>,
+}
+
+impl RespondActionPayload {
+    /// Encodes canonically into Antelope `fc::raw` action data bytes.
+    pub fn to_fc_bytes(&self) -> MpcResult<Vec<u8>> {
+        let mut w = FcWriter::new();
+        self.responder
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        self.request_id
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        w.write_bytes(&self.derived_pubkey)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        w.write_bytes(&self.signature)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        Ok(w.into_bytes())
+    }
+
+    /// Decodes strictly from Antelope `fc::raw` action data bytes (rejecting trailing garbage).
+    pub fn from_fc_bytes(bytes: &[u8]) -> MpcResult<Self> {
+        let mut r = FcReader::new(bytes);
+        let responder = Name::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        let request_id = u64::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        let derived_pubkey = r
+            .read_bytes()
+            .map_err(|e| MpcError::Encoding(e.to_string()))?
+            .to_vec();
+        let signature = r
+            .read_bytes()
+            .map_err(|e| MpcError::Encoding(e.to_string()))?
+            .to_vec();
+        if r.remaining() != 0 {
+            return Err(MpcError::Encoding(format!(
+                "trailing {} bytes in RespondActionPayload",
+                r.remaining()
+            )));
+        }
+        Ok(Self {
+            responder,
+            request_id,
+            derived_pubkey,
+            signature,
+        })
+    }
+}
+
+/// Persisted idempotent cursor and deduplication state saved atomically across relayer restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayerState {
+    /// Next `request_id` lower bound for `/v1/chain/get_table_rows` polling.
+    pub cursor_next_request_id: u64,
+    /// Set of `request_id`s already submitted to `mpc.signer::respond` (prevents duplicate pushes).
+    pub submitted_request_ids: BTreeSet<u64>,
+    /// Cumulative count of successfully relayed requests persisted across restarts.
+    pub total_relayed: u64,
+}
+
+impl RelayerState {
+    /// Loads persisted state from `path` if it exists, or returns empty initial state.
+    pub fn load_or_default(path: &Path) -> Result<Self, RelayerError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path).map_err(|e| {
+            RelayerError::Permanent(format!("read relayer state {}: {e}", path.display()))
+        })?;
+        serde_json::from_str(&raw).map_err(|e| {
+            RelayerError::Permanent(format!("corrupt relayer state {}: {e}", path.display()))
+        })
+    }
+
+    /// Atomically persists state via temporary file write + rename.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), RelayerError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                RelayerError::Permanent(format!("create state directory {}: {e}", parent.display()))
+            })?;
+        }
+        let mut tmp_name = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| "relayer.state.json".into());
+        tmp_name.push(".tmp");
+        let tmp_path = path.with_file_name(tmp_name);
+        let data = serde_json::to_vec_pretty(self)
+            .map_err(|e| RelayerError::Permanent(format!("serialize relayer state: {e}")))?;
+        fs::write(&tmp_path, data).map_err(|e| {
+            RelayerError::Permanent(format!("write temp state {}: {e}", tmp_path.display()))
+        })?;
+        fs::rename(&tmp_path, path).map_err(|e| {
+            RelayerError::Permanent(format!("rename temp state to {}: {e}", path.display()))
+        })
+    }
+
+    /// Advances `cursor_next_request_id` past contiguous submitted IDs starting at the cursor.
+    fn advance_contiguous_cursor(&mut self) {
+        if self.cursor_next_request_id == 0 {
+            self.cursor_next_request_id = 1;
+        }
+        while self
+            .submitted_request_ids
+            .contains(&self.cursor_next_request_id)
+        {
+            self.cursor_next_request_id = self.cursor_next_request_id.saturating_add(1);
+        }
+    }
+}
+
+/// Prometheus-compatible atomic counters exposed by [`MpcRelayer`].
+#[derive(Debug, Default)]
+pub struct RelayerMetrics {
+    /// Total poll cycles executed.
+    pub polls_total: AtomicU64,
+    /// Total pending rows inspected from `mpc.signer::requests`.
+    pub requests_seen_total: AtomicU64,
+    /// Requests skipped because they were already recorded in the idempotent dedup set.
+    pub requests_skipped_dedup_total: AtomicU64,
+    /// Requests deferred because `created_block > last_irreversible_block_num`.
+    pub requests_skipped_unfinalized_total: AtomicU64,
+    /// Successful MPC threshold signatures obtained.
+    pub mpc_sign_ok_total: AtomicU64,
+    /// Non-auth MPC signing errors.
+    pub mpc_sign_err_total: AtomicU64,
+    /// Fail-closed HTTP 401/403 MPC authentication errors.
+    pub mpc_auth_err_total: AtomicU64,
+    /// Successful `mpc.signer::respond` Antelope transactions pushed.
+    pub respond_push_ok_total: AtomicU64,
+    /// Failed `mpc.signer::respond` pushes.
+    pub respond_push_err_total: AtomicU64,
+    /// Successful optional target-chain broadcasts.
+    pub target_broadcast_ok_total: AtomicU64,
+    /// Failed optional target-chain broadcasts.
+    pub target_broadcast_err_total: AtomicU64,
+    /// Transient HTTP retry attempts performed.
+    pub retries_total: AtomicU64,
+    /// Highest `request_id` successfully relayed.
+    pub last_processed_request_id: AtomicU64,
+}
+
+impl RelayerMetrics {
+    /// Formats all counters in standard Prometheus text exposition format (`0.0.4`).
+    #[must_use]
+    pub fn render_prometheus(&self) -> String {
+        format!(
+            "# HELP antelope_mpc_relayer_polls_total Total table polling cycles executed.\n\
+             # TYPE antelope_mpc_relayer_polls_total counter\n\
+             antelope_mpc_relayer_polls_total {}\n\
+             # HELP antelope_mpc_relayer_requests_seen_total Pending mpc.signer requests inspected.\n\
+             # TYPE antelope_mpc_relayer_requests_seen_total counter\n\
+             antelope_mpc_relayer_requests_seen_total {}\n\
+             # HELP antelope_mpc_relayer_requests_skipped_dedup_total Requests skipped by idempotent cursor/dedup state.\n\
+             # TYPE antelope_mpc_relayer_requests_skipped_dedup_total counter\n\
+             antelope_mpc_relayer_requests_skipped_dedup_total {}\n\
+             # HELP antelope_mpc_relayer_requests_skipped_unfinalized_total Requests deferred awaiting Savanna LIB finality.\n\
+             # TYPE antelope_mpc_relayer_requests_skipped_unfinalized_total counter\n\
+             antelope_mpc_relayer_requests_skipped_unfinalized_total {}\n\
+             # HELP antelope_mpc_relayer_mpc_sign_ok_total Successful threshold MPC signatures fetched.\n\
+             # TYPE antelope_mpc_relayer_mpc_sign_ok_total counter\n\
+             antelope_mpc_relayer_mpc_sign_ok_total {}\n\
+             # HELP antelope_mpc_relayer_mpc_sign_err_total Failed MPC signing attempts (non-auth).\n\
+             # TYPE antelope_mpc_relayer_mpc_sign_err_total counter\n\
+             antelope_mpc_relayer_mpc_sign_err_total {}\n\
+             # HELP antelope_mpc_relayer_mpc_auth_err_total Fail-closed HTTP 401/403 MPC auth failures.\n\
+             # TYPE antelope_mpc_relayer_mpc_auth_err_total counter\n\
+             antelope_mpc_relayer_mpc_auth_err_total {}\n\
+             # HELP antelope_mpc_relayer_respond_push_ok_total Successful mpc.signer::respond pushes.\n\
+             # TYPE antelope_mpc_relayer_respond_push_ok_total counter\n\
+             antelope_mpc_relayer_respond_push_ok_total {}\n\
+             # HELP antelope_mpc_relayer_respond_push_err_total Failed mpc.signer::respond pushes.\n\
+             # TYPE antelope_mpc_relayer_respond_push_err_total counter\n\
+             antelope_mpc_relayer_respond_push_err_total {}\n\
+             # HELP antelope_mpc_relayer_target_broadcast_ok_total Successful optional target-chain broadcasts.\n\
+             # TYPE antelope_mpc_relayer_target_broadcast_ok_total counter\n\
+             antelope_mpc_relayer_target_broadcast_ok_total {}\n\
+             # HELP antelope_mpc_relayer_target_broadcast_err_total Failed optional target-chain broadcasts.\n\
+             # TYPE antelope_mpc_relayer_target_broadcast_err_total counter\n\
+             antelope_mpc_relayer_target_broadcast_err_total {}\n\
+             # HELP antelope_mpc_relayer_retries_total Transient RPC retry attempts.\n\
+             # TYPE antelope_mpc_relayer_retries_total counter\n\
+             antelope_mpc_relayer_retries_total {}\n\
+             # HELP antelope_mpc_relayer_last_processed_request_id Highest request_id relayed.\n\
+             # TYPE antelope_mpc_relayer_last_processed_request_id gauge\n\
+             antelope_mpc_relayer_last_processed_request_id {}\n",
+            self.polls_total.load(Ordering::Relaxed),
+            self.requests_seen_total.load(Ordering::Relaxed),
+            self.requests_skipped_dedup_total.load(Ordering::Relaxed),
+            self.requests_skipped_unfinalized_total
+                .load(Ordering::Relaxed),
+            self.mpc_sign_ok_total.load(Ordering::Relaxed),
+            self.mpc_sign_err_total.load(Ordering::Relaxed),
+            self.mpc_auth_err_total.load(Ordering::Relaxed),
+            self.respond_push_ok_total.load(Ordering::Relaxed),
+            self.respond_push_err_total.load(Ordering::Relaxed),
+            self.target_broadcast_ok_total.load(Ordering::Relaxed),
+            self.target_broadcast_err_total.load(Ordering::Relaxed),
+            self.retries_total.load(Ordering::Relaxed),
+            self.last_processed_request_id.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Optional pluggable hook invoked after an Antelope `mpc.signer::respond` push succeeds,
+/// allowing operators to forward signed foreign-chain transactions to EVM/Solana/Bitcoin RPCs
+/// or custom solver webhooks. Defaults safely to [`NoopBroadcaster`] (`respond`-only mode).
+pub trait TargetChainBroadcaster: Send + Sync {
+    /// Short human-readable name for logging.
+    fn name(&self) -> &'static str;
+
+    /// Optionally broadcasts the signed foreign transaction and returns a target tx hash/ID.
+    fn broadcast(
+        &self,
+        request: &PendingContractRequest,
+        signed: &SignedResponse,
+    ) -> Result<Option<String>, RelayerError>;
+}
+
+/// Safe default broadcaster: Antelope `respond`-only mode (performs no external broadcasts).
+#[derive(Debug, Default)]
+pub struct NoopBroadcaster;
+
+impl TargetChainBroadcaster for NoopBroadcaster {
+    fn name(&self) -> &'static str {
+        "noop"
+    }
+
+    fn broadcast(
+        &self,
+        _request: &PendingContractRequest,
+        _signed: &SignedResponse,
+    ) -> Result<Option<String>, RelayerError> {
+        Ok(None)
+    }
+}
+
+/// Built-in target-chain JSON-RPC / webhook broadcaster configured via [`TargetChainBroadcastConfig`].
+#[derive(Debug, Clone)]
+pub struct RpcTargetBroadcaster {
+    config: TargetChainBroadcastConfig,
+}
+
+impl RpcTargetBroadcaster {
+    /// Creates a new configured target-chain broadcaster.
+    #[must_use]
+    pub const fn new(config: TargetChainBroadcastConfig) -> Self {
+        Self { config }
+    }
+}
+
+impl TargetChainBroadcaster for RpcTargetBroadcaster {
+    fn name(&self) -> &'static str {
+        "rpc_target_broadcaster"
+    }
+
+    fn broadcast(
+        &self,
+        request: &PendingContractRequest,
+        signed: &SignedResponse,
+    ) -> Result<Option<String>, RelayerError> {
+        if let Some(webhook) = &self.config.webhook_url {
+            let body = serde_json::json!({
+                "request": request,
+                "signed": signed,
+            })
+            .to_string();
+            let resp = http_request_json("POST", webhook, "", None, Some(&body))?;
+            return Ok(Some(resp));
+        }
+
+        let Some(raw_tx_hex) = request
+            .raw_foreign_tx_hex
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+
+        match signed.domain_id {
+            DOMAIN_ECDSA_SECP256K1 => {
+                if let Some(url) = &self.config.evm_rpc_url {
+                    let prefixed = if raw_tx_hex.starts_with("0x") {
+                        raw_tx_hex.to_owned()
+                    } else {
+                        format!("0x{raw_tx_hex}")
+                    };
+                    let body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request.request_id,
+                        "method": "eth_sendRawTransaction",
+                        "params": [prefixed],
+                    })
+                    .to_string();
+                    let resp = http_request_json("POST", url, "", None, Some(&body))?;
+                    let v: Value = serde_json::from_str(&resp)
+                        .map_err(|e| RelayerError::Transient(format!("EVM RPC JSON: {e}")))?;
+                    if let Some(err) = v.get("error")
+                        && !err.is_null()
+                    {
+                        return Err(RelayerError::Transient(format!("EVM RPC error: {err}")));
+                    }
+                    return Ok(v
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned));
+                }
+            }
+            DOMAIN_FROST_ED25519 => {
+                if let Some(url) = &self.config.solana_rpc_url {
+                    let raw_bytes = hex::decode(raw_tx_hex).map_err(|e| {
+                        RelayerError::Permanent(format!("invalid Solana raw_foreign_tx_hex: {e}"))
+                    })?;
+                    let b64 = base64_encode_std(&raw_bytes);
+                    let body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request.request_id,
+                        "method": "sendTransaction",
+                        "params": [b64, { "encoding": "base64" }],
+                    })
+                    .to_string();
+                    let resp = http_request_json("POST", url, "", None, Some(&body))?;
+                    let v: Value = serde_json::from_str(&resp)
+                        .map_err(|e| RelayerError::Transient(format!("Solana RPC JSON: {e}")))?;
+                    if let Some(err) = v.get("error")
+                        && !err.is_null()
+                    {
+                        return Err(RelayerError::Transient(format!("Solana RPC error: {err}")));
+                    }
+                    return Ok(v
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned));
+                }
+            }
+            DOMAIN_TAPROOT_BIP340 => {
+                if let Some(url) = &self.config.bitcoin_rpc_url {
+                    let body = serde_json::json!({
+                        "jsonrpc": "1.0",
+                        "id": request.request_id,
+                        "method": "sendrawtransaction",
+                        "params": [raw_tx_hex],
+                    })
+                    .to_string();
+                    let resp = http_request_json("POST", url, "", None, Some(&body))?;
+                    let v: Value = serde_json::from_str(&resp)
+                        .map_err(|e| RelayerError::Transient(format!("Bitcoin RPC JSON: {e}")))?;
+                    if let Some(err) = v.get("error")
+                        && !err.is_null()
+                    {
+                        return Err(RelayerError::Transient(format!("Bitcoin RPC error: {err}")));
+                    }
+                    return Ok(v
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned));
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}
+
+fn base64_encode_std(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Summary of one `MpcRelayer::poll_once` cycle.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollCycleReport {
+    /// Pending rows inspected during this poll.
+    pub seen: usize,
+    /// Requests successfully signed & pushed to `mpc.signer::respond`.
+    pub relayed_request_ids: Vec<u64>,
+    /// Requests skipped because they were already in the idempotent dedup set.
+    pub skipped_dedup: usize,
+    /// Requests deferred awaiting LIB finality (`created_block > lib`).
+    pub skipped_unfinalized: usize,
+    /// Optional target-chain tx IDs returned by the broadcaster hook, keyed by `request_id`.
+    pub target_broadcasts: BTreeMap<u64, String>,
+    /// Per-request non-auth errors encountered during this poll.
+    pub errors: BTreeMap<u64, String>,
+}
+
+/// Lightweight HTTP server exposing Prometheus `GET /metrics` and `GET /healthz`.
+pub struct RelayerMetricsServer {
+    local_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl RelayerMetricsServer {
+    /// Starts the metrics HTTP server on `bind_addr`.
+    pub fn start(bind_addr: &str, metrics: Arc<RelayerMetrics>) -> Result<Self, RelayerError> {
+        let listener = TcpListener::bind(bind_addr).map_err(|e| {
+            RelayerError::Permanent(format!("bind metrics listener {bind_addr}: {e}"))
+        })?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| RelayerError::Permanent(e.to_string()))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| RelayerError::Permanent(e.to_string()))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let join = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req_line = std::str::from_utf8(&buf[..n])
+                            .unwrap_or("")
+                            .lines()
+                            .next()
+                            .unwrap_or("");
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                        let (status, ct, body) = match path {
+                            "/metrics" => (
+                                "200 OK",
+                                "text/plain; version=0.0.4",
+                                metrics.render_prometheus(),
+                            ),
+                            "/healthz" => ("200 OK", "application/json", r#"{"ok":true}"#.into()),
+                            _ => (
+                                "404 Not Found",
+                                "application/json",
+                                r#"{"error":"not found"}"#.into(),
+                            ),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            local_addr,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    /// Actual bound socket address.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Stops the metrics HTTP listener thread cleanly.
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for RelayerMetricsServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Stateful Reference Relayer polling `mpc.signer::requests`, authenticating against an
+/// `antelope-mpc node`, pushing signed `mpc.signer::respond` transactions, and invoking optional
+/// target-chain broadcasters.
+pub struct MpcRelayer {
+    config: RelayerConfig,
+    mpc_contract: Name,
+    responder: Name,
+    responder_permission: Name,
+    pinned_chain_id: Option<Checksum256>,
+    relayer_key: PrivateKey,
+    mpc_admin_token: String,
+    state_path: Option<PathBuf>,
+    state: RelayerState,
+    metrics: Arc<RelayerMetrics>,
+    broadcaster: Box<dyn TargetChainBroadcaster>,
+    metrics_server: Option<RelayerMetricsServer>,
+}
+
+impl Drop for MpcRelayer {
+    fn drop(&mut self) {
+        self.mpc_admin_token.zeroize();
+    }
+}
+
+impl MpcRelayer {
+    /// Constructs a relayer loading the signing private key and MPC admin bearer token from the
+    /// configured files or environment variables (never hardcoded).
+    pub fn from_config(config: RelayerConfig) -> Result<Self, RelayerError> {
+        let mut raw_key = load_secret_from_file_or_env(
+            config.relayer_key_file.as_deref(),
+            &config.relayer_key_env,
+            "relayer signing key",
+        )?;
+        let relayer_key = PrivateKey::parse_str(&raw_key).map_err(|e| {
+            raw_key.zeroize();
+            RelayerError::Permanent(format!("invalid relayer private key: {e}"))
+        })?;
+        raw_key.zeroize();
+
+        let mpc_admin_token = load_secret_from_file_or_env(
+            config.mpc_admin_token_file.as_deref(),
+            &config.mpc_admin_token_env,
+            "MPC admin bearer token",
+        )?;
+        Self::new(config, relayer_key, mpc_admin_token)
+    }
+
+    /// Constructs a relayer with explicitly supplied `relayer_key` and `mpc_admin_token`.
+    pub fn new(
+        config: RelayerConfig,
+        relayer_key: PrivateKey,
+        mpc_admin_token: String,
+    ) -> Result<Self, RelayerError> {
+        let mpc_contract = Name::from_str(&config.mpc_contract).map_err(|e| {
+            RelayerError::Permanent(format!(
+                "invalid mpc_contract '{}': {e}",
+                config.mpc_contract
+            ))
+        })?;
+        let responder = Name::from_str(&config.responder).map_err(|e| {
+            RelayerError::Permanent(format!("invalid responder '{}': {e}", config.responder))
+        })?;
+        let responder_permission = Name::from_str(&config.responder_permission).map_err(|e| {
+            RelayerError::Permanent(format!(
+                "invalid responder_permission '{}': {e}",
+                config.responder_permission
+            ))
+        })?;
+        let pinned_chain_id = match config.chain_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(h) => Some(Checksum256::from_str(h).map_err(|e| {
+                RelayerError::Permanent(format!("invalid pinned chain_id '{h}': {e}"))
+            })?),
+            None => None,
+        };
+        if mpc_admin_token.trim().is_empty() && !config.use_action_proofs {
+            return Err(RelayerError::Permanent(
+                "MPC admin bearer token must not be empty for direct /v1/mpc/sign".into(),
+            ));
+        }
+
+        let state_path = config.state_path.as_ref().map(PathBuf::from);
+        let state = match &state_path {
+            Some(p) => RelayerState::load_or_default(p)?,
+            None => RelayerState::default(),
+        };
+        let metrics = Arc::new(RelayerMetrics::default());
+        let metrics_server = match config.metrics_listen.as_deref().filter(|s| !s.is_empty()) {
+            Some(addr) => Some(RelayerMetricsServer::start(addr, Arc::clone(&metrics))?),
+            None => None,
+        };
+        let has_target_cfg = config.target_chain.evm_rpc_url.is_some()
+            || config.target_chain.solana_rpc_url.is_some()
+            || config.target_chain.bitcoin_rpc_url.is_some()
+            || config.target_chain.webhook_url.is_some();
+        let broadcaster: Box<dyn TargetChainBroadcaster> = if has_target_cfg {
+            Box::new(RpcTargetBroadcaster::new(config.target_chain.clone()))
+        } else {
+            Box::new(NoopBroadcaster)
+        };
+
+        Ok(Self {
+            config,
+            mpc_contract,
+            responder,
+            responder_permission,
+            pinned_chain_id,
+            relayer_key,
+            mpc_admin_token,
+            state_path,
+            state,
+            metrics,
+            broadcaster,
+            metrics_server,
+        })
+    }
+
+    /// Replaces the target-chain broadcaster hook (defaults to [`NoopBroadcaster`] or configured RPC).
+    pub fn with_broadcaster(mut self, broadcaster: Box<dyn TargetChainBroadcaster>) -> Self {
+        self.broadcaster = broadcaster;
+        self
+    }
+
+    /// Shared handle to Prometheus counters.
+    #[must_use]
+    pub fn metrics(&self) -> Arc<RelayerMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Bound address of the Prometheus `/metrics` listener, if enabled.
+    #[must_use]
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_server
+            .as_ref()
+            .map(RelayerMetricsServer::local_addr)
+    }
+
+    /// Current persisted cursor & deduplication state snapshot.
+    #[must_use]
+    pub const fn state(&self) -> &RelayerState {
+        &self.state
+    }
+
+    /// Runs one complete poll -> authenticated MPC sign -> `mpc.signer::respond` push -> optional
+    /// target broadcast cycle.
+    ///
+    /// Authentication failures (`401`/`403`) fail closed immediately as `Err(RelayerError::AuthFailed)`
+    /// without advancing the cursor or marking any request as submitted.
+    pub fn poll_once(&mut self) -> Result<PollCycleReport, RelayerError> {
+        self.metrics.polls_total.fetch_add(1, Ordering::Relaxed);
+        let mut report = PollCycleReport::default();
+
+        let info = self.fetch_chain_info()?;
+        if let Some(pinned) = &self.pinned_chain_id
+            && &info.chain_id != pinned
+        {
+            return Err(RelayerError::Permanent(format!(
+                "Antelope RPC chain_id {} != pinned {}",
+                info.chain_id, pinned
+            )));
+        }
+
+        let rows = self.fetch_pending_requests()?;
+        for req in rows {
+            if req.status != REQUEST_STATUS_PENDING {
+                // Non-pending row already finalized/cancelled on-chain; safe to advance cursor if contiguous.
+                if req.request_id == self.state.cursor_next_request_id {
+                    self.state.cursor_next_request_id = req.request_id.saturating_add(1);
+                }
+                continue;
+            }
+            report.seen += 1;
+            self.metrics
+                .requests_seen_total
+                .fetch_add(1, Ordering::Relaxed);
+
+            if self.state.submitted_request_ids.contains(&req.request_id) {
+                report.skipped_dedup += 1;
+                self.metrics
+                    .requests_skipped_dedup_total
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+
+            if self.config.require_irreversible
+                && req.created_block > info.last_irreversible_block_num
+            {
+                report.skipped_unfinalized += 1;
+                self.metrics
+                    .requests_skipped_unfinalized_total
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+
+            let signed = match self.request_mpc_signature(&req) {
+                Ok(resp) => {
+                    self.metrics
+                        .mpc_sign_ok_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    resp
+                }
+                Err(e @ RelayerError::AuthFailed { .. }) => {
+                    self.metrics
+                        .mpc_auth_err_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    log_json(
+                        "ERROR",
+                        "mpc_auth_failed",
+                        serde_json::json!({
+                            "request_id": req.request_id,
+                            "domain_id": req.domain_id,
+                            "error": e.to_string(),
+                        }),
+                    );
+                    // Fail closed immediately on auth error without touching cursor/dedup state.
+                    return Err(e);
+                }
+                Err(e) => {
+                    self.metrics
+                        .mpc_sign_err_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    log_json(
+                        "WARN",
+                        "mpc_sign_failed",
+                        serde_json::json!({
+                            "request_id": req.request_id,
+                            "domain_id": req.domain_id,
+                            "error": e.to_string(),
+                        }),
+                    );
+                    report.errors.insert(req.request_id, e.to_string());
+                    continue;
+                }
+            };
+
+            let (derived_pubkey, signature) = match extract_respond_wire_bytes(&signed) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.metrics
+                        .respond_push_err_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    report.errors.insert(req.request_id, e.to_string());
+                    continue;
+                }
+            };
+
+            let tx_id = match self.push_respond_tx(&info, req.request_id, derived_pubkey, signature)
+            {
+                Ok(id) => {
+                    self.metrics
+                        .respond_push_ok_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    id
+                }
+                Err(e) => {
+                    self.metrics
+                        .respond_push_err_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    log_json(
+                        "WARN",
+                        "respond_push_failed",
+                        serde_json::json!({
+                            "request_id": req.request_id,
+                            "domain_id": req.domain_id,
+                            "error": e.to_string(),
+                        }),
+                    );
+                    report.errors.insert(req.request_id, e.to_string());
+                    continue;
+                }
+            };
+
+            // Persist idempotent state immediately after `respond` succeeds so a crash before
+            // the optional target-chain broadcast never causes a duplicate Antelope push.
+            self.state.submitted_request_ids.insert(req.request_id);
+            self.state.total_relayed = self.state.total_relayed.saturating_add(1);
+            self.state.advance_contiguous_cursor();
+            self.metrics
+                .last_processed_request_id
+                .fetch_max(req.request_id, Ordering::Relaxed);
+            if let Some(path) = &self.state_path {
+                self.state.save_atomic(path)?;
+            }
+
+            report.relayed_request_ids.push(req.request_id);
+            log_json(
+                "INFO",
+                "respond_pushed",
+                serde_json::json!({
+                    "request_id": req.request_id,
+                    "domain_id": req.domain_id,
+                    "tx_id": tx_id,
+                    "epoch": signed.epoch,
+                }),
+            );
+
+            match self.broadcaster.broadcast(&req, &signed) {
+                Ok(Some(foreign_tx_id)) => {
+                    self.metrics
+                        .target_broadcast_ok_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    log_json(
+                        "INFO",
+                        "target_chain_broadcast",
+                        serde_json::json!({
+                            "request_id": req.request_id,
+                            "broadcaster": self.broadcaster.name(),
+                            "target_tx_id": foreign_tx_id,
+                        }),
+                    );
+                    report
+                        .target_broadcasts
+                        .insert(req.request_id, foreign_tx_id);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.metrics
+                        .target_broadcast_err_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    log_json(
+                        "WARN",
+                        "target_chain_broadcast_failed",
+                        serde_json::json!({
+                            "request_id": req.request_id,
+                            "broadcaster": self.broadcaster.name(),
+                            "error": e.to_string(),
+                        }),
+                    );
+                }
+            }
+        }
+
+        if let Some(path) = &self.state_path {
+            self.state.save_atomic(path)?;
+        }
+        Ok(report)
+    }
+
+    /// Runs the polling daemon loop until `stop` becomes `true` (or an unrecoverable auth error
+    /// occurs).
+    pub fn run_loop(&mut self, stop: &AtomicBool) -> Result<(), RelayerError> {
+        let interval = Duration::from_millis(self.config.poll_interval_ms.max(50));
+        while !stop.load(Ordering::Relaxed) {
+            match self.poll_once() {
+                Ok(_) => {}
+                Err(e) if e.is_auth_failed() => return Err(e),
+                Err(e) => {
+                    log_json(
+                        "WARN",
+                        "poll_cycle_failed",
+                        serde_json::json!({ "error": e.to_string() }),
+                    );
+                }
+            }
+            let slept_until = Instant::now() + interval;
+            while Instant::now() < slept_until && !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(25).min(interval));
+            }
+        }
+        Ok(())
+    }
+
+    fn with_retry<T, F>(&self, mut op: F) -> Result<T, RelayerError>
+    where
+        F: FnMut() -> Result<T, RelayerError>,
+    {
+        let mut attempt = 0u32;
+        let mut delay_ms = self.config.initial_backoff_ms.max(1);
+        let max_delay_ms = self.config.max_backoff_ms.max(delay_ms);
+        loop {
+            match op() {
+                Ok(v) => return Ok(v),
+                Err(e) if e.is_transient() && attempt < self.config.max_retries => {
+                    attempt += 1;
+                    self.metrics.retries_total.fetch_add(1, Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(delay_ms));
+                    delay_ms = delay_ms.saturating_mul(2).min(max_delay_ms);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn fetch_chain_info(&self) -> Result<AntelopeChainInfo, RelayerError> {
+        let raw = self.with_retry(|| {
+            http_request_json(
+                "GET",
+                &self.config.antelope_rpc_url,
+                "/v1/chain/get_info",
+                None,
+                None,
+            )
+        })?;
+        let v: Value = serde_json::from_str(&raw)
+            .map_err(|e| RelayerError::Transient(format!("invalid get_info JSON: {e}")))?;
+        let chain_id_str = v["chain_id"]
+            .as_str()
+            .ok_or_else(|| RelayerError::Permanent("get_info missing chain_id".into()))?;
+        let chain_id = Checksum256::from_str(chain_id_str)
+            .map_err(|e| RelayerError::Permanent(format!("invalid get_info chain_id: {e}")))?;
+        let head_block_num = v["head_block_num"].as_u64().unwrap_or(0) as u32;
+        let head_block_id_str = v["head_block_id"]
+            .as_str()
+            .ok_or_else(|| RelayerError::Permanent("get_info missing head_block_id".into()))?;
+        let head_block_id = Checksum256::from_str(head_block_id_str)
+            .map_err(|e| RelayerError::Permanent(format!("invalid head_block_id: {e}")))?;
+        let lib_num = v["last_irreversible_block_num"]
+            .as_u64()
+            .unwrap_or(u64::from(head_block_num)) as u32;
+        let tapos_block_id = v["last_irreversible_block_id"]
+            .as_str()
+            .and_then(|s| Checksum256::from_str(s).ok())
+            .unwrap_or(head_block_id);
+        let head_block_time_sec = match v["head_block_time"].as_str() {
+            Some(ts) => parse_antelope_iso8601_secs(ts)?,
+            None => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as u32,
+        };
+        Ok(AntelopeChainInfo {
+            chain_id,
+            head_block_num,
+            last_irreversible_block_num: lib_num,
+            tapos_block_id,
+            head_block_time_sec,
+        })
+    }
+
+    fn fetch_pending_requests(&self) -> Result<Vec<PendingContractRequest>, RelayerError> {
+        let mut all = Vec::new();
+        let mut lower_bound = self.state.cursor_next_request_id.to_string();
+        let limit = self.config.table_batch_limit.clamp(1, 1000);
+        // Bounded pagination cap prevents an infinite loop if a buggy node returns `more = true`
+        // with an unchanged `next_key`.
+        for _page in 0..64 {
+            let body = serde_json::json!({
+                "code": self.config.mpc_contract,
+                "scope": self.config.mpc_contract,
+                "table": "requests",
+                "json": true,
+                "lower_bound": lower_bound,
+                "limit": limit,
+            })
+            .to_string();
+            let raw = self.with_retry(|| {
+                http_request_json(
+                    "POST",
+                    &self.config.antelope_rpc_url,
+                    "/v1/chain/get_table_rows",
+                    None,
+                    Some(&body),
+                )
+            })?;
+            let resp: TableRowsResponse = serde_json::from_str(&raw).map_err(|e| {
+                RelayerError::Transient(format!("invalid get_table_rows JSON: {e}"))
+            })?;
+            all.extend(resp.rows);
+            if !resp.more || resp.next_key.is_empty() || resp.next_key == lower_bound {
+                break;
+            }
+            lower_bound = resp.next_key;
+        }
+        Ok(all)
+    }
+
+    fn request_mpc_signature(
+        &self,
+        req: &PendingContractRequest,
+    ) -> Result<SignedResponse, RelayerError> {
+        let token = (!self.mpc_admin_token.is_empty()).then_some(self.mpc_admin_token.as_str());
+        if self.config.use_action_proofs {
+            // Sync block header onto MPC committee and submit the finalized SignRequestProofEnvelope.
+            let sync_body = serde_json::json!({ "block_num": req.created_block }).to_string();
+            let _ = self.with_retry(|| {
+                http_request_json(
+                    "POST",
+                    &self.config.mpc_node_url,
+                    "/v1/mpc/sync_block",
+                    token,
+                    Some(&sync_body),
+                )
+            });
+            let proof_req = serde_json::json!({
+                "block_num_or_id": req.created_block,
+                "action_index": req.action_index.unwrap_or(0),
+            })
+            .to_string();
+            let env_raw = self.with_retry(|| {
+                http_request_json(
+                    "POST",
+                    &self.config.antelope_rpc_url,
+                    "/v1/chain/get_action_proof",
+                    None,
+                    Some(&proof_req),
+                )
+            })?;
+            let envelope: SignRequestProofEnvelope =
+                serde_json::from_str(&env_raw).map_err(|e| {
+                    RelayerError::Permanent(format!(
+                        "invalid SignRequestProofEnvelope from RPC: {e}"
+                    ))
+                })?;
+            let body = serde_json::json!({
+                "envelope": envelope,
+                "eosio_canonical": self.config.eosio_canonical && req.domain_id == DOMAIN_ECDSA_SECP256K1,
+            })
+            .to_string();
+            let resp_raw = self.with_retry(|| {
+                http_request_json(
+                    "POST",
+                    &self.config.mpc_node_url,
+                    "/v1/mpc/observe_and_sign",
+                    token,
+                    Some(&body),
+                )
+            })?;
+            serde_json::from_str(&resp_raw).map_err(|e| {
+                RelayerError::Permanent(format!("invalid observe_and_sign response JSON: {e}"))
+            })
+        } else {
+            let body = serde_json::json!({
+                "domain_id": req.domain_id,
+                "caller": req.caller,
+                "path": req.path,
+                "payload_hex": req.payload_hash,
+                "eosio_canonical": self.config.eosio_canonical && req.domain_id == DOMAIN_ECDSA_SECP256K1,
+            })
+            .to_string();
+            let resp_raw = self.with_retry(|| {
+                http_request_json(
+                    "POST",
+                    &self.config.mpc_node_url,
+                    "/v1/mpc/sign",
+                    token,
+                    Some(&body),
+                )
+            })?;
+            serde_json::from_str(&resp_raw)
+                .map_err(|e| RelayerError::Permanent(format!("invalid /v1/mpc/sign JSON: {e}")))
+        }
+    }
+
+    fn push_respond_tx(
+        &self,
+        info: &AntelopeChainInfo,
+        request_id: u64,
+        derived_pubkey: Vec<u8>,
+        signature: Vec<u8>,
+    ) -> Result<String, RelayerError> {
+        let payload = RespondActionPayload {
+            responder: self.responder,
+            request_id,
+            derived_pubkey,
+            signature,
+        };
+        let expiration = info
+            .head_block_time_sec
+            .saturating_add(self.config.tx_expiration_secs);
+        let (tx_id, body_json) = build_signed_respond_tx(
+            &info.chain_id,
+            &info.tapos_block_id,
+            expiration,
+            self.mpc_contract,
+            self.responder,
+            self.responder_permission,
+            &payload,
+            &self.relayer_key,
+        )
+        .map_err(|e| RelayerError::Permanent(format!("build respond tx: {e}")))?;
+        let body = body_json.to_string();
+        let resp_raw = self.with_retry(|| {
+            http_request_json(
+                "POST",
+                &self.config.antelope_rpc_url,
+                "/v1/chain/push_transaction",
+                None,
+                Some(&body),
+            )
+        })?;
+        let resp_val: Value = serde_json::from_str(&resp_raw).unwrap_or(Value::Null);
+        Ok(resp_val
+            .get("transaction_id")
+            .and_then(Value::as_str)
+            .map_or(tx_id, ToOwned::to_owned))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AntelopeChainInfo {
+    chain_id: Checksum256,
+    #[allow(dead_code)]
+    head_block_num: u32,
+    last_irreversible_block_num: u32,
+    tapos_block_id: Checksum256,
+    head_block_time_sec: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct TableRowsResponse {
+    #[serde(default)]
+    rows: Vec<PendingContractRequest>,
+    #[serde(default)]
+    more: bool,
+    #[serde(default)]
+    next_key: String,
+}
+
+/// Extracts `(derived_pubkey_bytes, signature_bytes)` formatted for `mpc.signer::respond` from a
+/// [`SignedResponse`].
+pub fn extract_respond_wire_bytes(
+    resp: &SignedResponse,
+) -> Result<(Vec<u8>, Vec<u8>), RelayerError> {
+    let derived_pk = hex::decode(&resp.derived_public_key_hex)
+        .map_err(|e| RelayerError::Permanent(format!("invalid derived_public_key_hex: {e}")))?;
+    let sig_bytes = match &resp.output {
+        ThresholdOutput::EcdsaSecp256k1 {
+            antelope_compact_hex,
+            ..
+        } => hex::decode(antelope_compact_hex)
+            .map_err(|e| RelayerError::Permanent(format!("invalid antelope_compact_hex: {e}")))?,
+        ThresholdOutput::FrostEd25519 { signature_hex, .. }
+        | ThresholdOutput::TaprootBip340 { signature_hex, .. } => hex::decode(signature_hex)
+            .map_err(|e| RelayerError::Permanent(format!("invalid signature_hex: {e}")))?,
+        ThresholdOutput::CkdBls12381 { output } => serde_json::to_vec(output)
+            .map_err(|e| RelayerError::Permanent(format!("encode CKD wire output: {e}")))?,
+    };
+    Ok((derived_pk, sig_bytes))
+}
+
+/// Builds, signs, and JSON-encodes a canonical `/v1/chain/push_transaction` payload for
+/// `mpc.signer::respond`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_signed_respond_tx(
+    chain_id: &Checksum256,
+    ref_block_id: &Checksum256,
+    expiration_sec: u32,
+    mpc_contract: Name,
+    responder: Name,
+    responder_permission: Name,
+    payload: &RespondActionPayload,
+    relayer_key: &PrivateKey,
+) -> MpcResult<(String, Value)> {
+    let mut header = TransactionHeader {
+        expiration: expiration_sec,
+        ref_block_num: 0,
+        ref_block_prefix: 0,
+        max_net_usage_words: VarUint32(0),
+        max_cpu_usage_ms: 0,
+        delay_sec: VarUint32(0),
+    };
+    header.set_reference_block(ref_block_id);
+    let action = Action {
+        account: mpc_contract,
+        name: Name::from_str("respond").expect("valid static action name"),
+        authorization: vec![PermissionLevel {
+            actor: responder,
+            permission: responder_permission,
+        }],
+        data: payload.to_fc_bytes()?,
+    };
+    let tx = Transaction {
+        header,
+        context_free_actions: Vec::new(),
+        actions: vec![action],
+        transaction_extensions: Vec::new(),
+    };
+    let tx_id = tx
+        .id()
+        .map_err(|e| MpcError::Encoding(format!("tx id: {e}")))?;
+    let digest = tx
+        .sig_digest(chain_id, &[])
+        .map_err(|e| MpcError::Encoding(format!("tx sig_digest: {e}")))?;
+    let sig = relayer_key
+        .sign_digest(&digest)
+        .map_err(|e| MpcError::Protocol(format!("sign respond tx: {e}")))?;
+    let sig_str = format_wire_signature(&sig)?;
+    let packed_trx = tx
+        .to_fc_bytes()
+        .map_err(|e| MpcError::Encoding(format!("pack tx: {e}")))?;
+    let push_json = serde_json::json!({
+        "signatures": [sig_str],
+        "compression": "none",
+        "packed_context_free_data": "",
+        "packed_trx": hex::encode(packed_trx),
+    });
+    Ok((tx_id.to_string(), push_json))
+}
+
+/// Formats an Antelope [`WireSignature`] (`K1` or `R1`) into canonical Spring `SIG_K1_...` /
+/// `SIG_R1_...` Base58Check-RIPEMD160 notation (zero external crates).
+pub fn format_wire_signature(sig: &WireSignature) -> MpcResult<String> {
+    let (prefix, raw, suffix): (&str, &[u8; 65], &[u8]) = match sig {
+        WireSignature::K1(b) => ("SIG_K1_", b, b"K1"),
+        WireSignature::R1(b) => ("SIG_R1_", b, b"R1"),
+        _ => {
+            return Err(MpcError::Encoding(
+                "relayer only supports K1 and R1 Antelope transaction signatures".into(),
+            ));
+        }
+    };
+    let mut check_input = Vec::with_capacity(raw.len() + suffix.len());
+    check_input.extend_from_slice(raw);
+    check_input.extend_from_slice(suffix);
+    let digest = ripemd160(&check_input);
+    let mut payload = Vec::with_capacity(raw.len() + 4);
+    payload.extend_from_slice(raw);
+    payload.extend_from_slice(&digest[..4]);
+    Ok(format!("{prefix}{}", base58_encode(&payload)))
+}
+
+fn load_secret_from_file_or_env(
+    file_path: Option<&str>,
+    env_var: &str,
+    label: &str,
+) -> Result<String, RelayerError> {
+    if let Some(path) = file_path.filter(|s| !s.is_empty()) {
+        let raw = fs::read_to_string(path).map_err(|e| {
+            RelayerError::Permanent(format!("failed to read {label} file '{path}': {e}"))
+        })?;
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(RelayerError::Permanent(format!(
+                "{label} file '{path}' is empty"
+            )));
+        }
+        return Ok(trimmed);
+    }
+    if let Ok(val) = std::env::var(env_var) {
+        let trimmed = val.trim().to_owned();
+        if !trimmed.is_empty() {
+            return Ok(trimmed);
+        }
+    }
+    Err(RelayerError::Permanent(format!(
+        "missing {label}: set file path in config or environment variable {env_var}"
+    )))
+}
+
+fn log_json(level: &str, event: &str, fields: Value) {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let entry = serde_json::json!({
+        "ts_ms": ts_ms,
+        "level": level,
+        "component": "antelope-mpc-relayer",
+        "event": event,
+        "data": fields,
+    });
+    eprintln!("{entry}");
+}
+
+/// Parses an Antelope ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff]`) into Unix seconds.
+pub fn parse_antelope_iso8601_secs(ts: &str) -> Result<u32, RelayerError> {
+    let base = ts.trim().trim_end_matches('Z');
+    let base = base.split('.').next().unwrap_or(base);
+    let (date, time) = base
+        .split_once('T')
+        .ok_or_else(|| RelayerError::Permanent(format!("invalid Antelope timestamp '{ts}'")))?;
+    let mut dparts = date.split('-');
+    let year: i64 = dparts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| RelayerError::Permanent(format!("invalid year in '{ts}'")))?;
+    let month: u32 = dparts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| RelayerError::Permanent(format!("invalid month in '{ts}'")))?;
+    let day: u32 = dparts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| RelayerError::Permanent(format!("invalid day in '{ts}'")))?;
+    let mut tparts = time.split(':');
+    let hour: u32 = tparts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| RelayerError::Permanent(format!("invalid hour in '{ts}'")))?;
+    let min: u32 = tparts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| RelayerError::Permanent(format!("invalid minute in '{ts}'")))?;
+    let sec: u32 = tparts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| RelayerError::Permanent(format!("invalid second in '{ts}'")))?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return Err(RelayerError::Permanent(format!(
+            "out-of-range Antelope timestamp '{ts}'"
+        )));
+    }
+    // Howard Hinnant's proleptic Gregorian days-from-civil algorithm (exact since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let total_secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec);
+    u32::try_from(total_secs)
+        .map_err(|_| RelayerError::Permanent(format!("timestamp '{ts}' out of u32 range")))
+}
+
+/// Pure-std HTTP/1.1 JSON client with optional `Authorization: Bearer` header, bounded response
+/// size, chunked transfer-encoding decoding, and strict error classification.
+fn http_request_json(
+    method: &str,
+    base_url: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    body: Option<&str>,
+) -> Result<String, RelayerError> {
+    let deadline = Instant::now() + RELAYER_HTTP_TIMEOUT;
+    let trimmed = base_url.strip_prefix("http://").ok_or_else(|| {
+        RelayerError::Permanent(format!(
+            "only http:// URLs are supported directly (place a local TLS reverse proxy for HTTPS): '{base_url}'"
+        ))
+    })?;
+    let (host_port, base_path) = match trimmed.find('/') {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim_end_matches('/')),
+        None => (trimmed, ""),
+    };
+    let full_path = if path.is_empty() {
+        if base_path.is_empty() {
+            "/".to_owned()
+        } else {
+            base_path.to_owned()
+        }
+    } else {
+        format!("{base_path}{path}")
+    };
+
+    let addrs: Vec<_> = host_port
+        .to_socket_addrs()
+        .map_err(|e| RelayerError::Transient(format!("resolve {host_port}: {e}")))?
+        .collect();
+    let mut stream = None;
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, RELAYER_CONNECT_TIMEOUT) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        RelayerError::Transient(format!(
+            "connect {host_port}: {}",
+            last_err.map_or_else(|| "no addresses".to_owned(), |e| e.to_string())
+        ))
+    })?;
+
+    let remaining = |deadline: Instant| -> Result<Duration, RelayerError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(RelayerError::Transient(format!(
+                "HTTP {method} {full_path} timed out"
+            )));
+        }
+        Ok(left)
+    };
+    stream
+        .set_write_timeout(Some(remaining(deadline)?))
+        .map_err(|e| RelayerError::Transient(e.to_string()))?;
+
+    let mut req = format!("{method} {full_path} HTTP/1.1\r\nHost: {host_port}\r\n");
+    if let Some(tok) = bearer_token {
+        req.push_str("Authorization: Bearer ");
+        req.push_str(tok);
+        req.push_str("\r\n");
+    }
+    if let Some(b) = body {
+        req.push_str("Content-Type: application/json\r\nContent-Length: ");
+        req.push_str(&b.len().to_string());
+        req.push_str("\r\nConnection: close\r\n\r\n");
+        req.push_str(b);
+    } else {
+        req.push_str("Connection: close\r\n\r\n");
+    }
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| RelayerError::Transient(format!("HTTP write {full_path}: {e}")))?;
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        stream
+            .set_read_timeout(Some(remaining(deadline)?))
+            .map_err(|e| RelayerError::Transient(e.to_string()))?;
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                remaining(deadline)?;
+                continue;
+            }
+            Err(e) => {
+                return Err(RelayerError::Transient(format!(
+                    "HTTP read {full_path}: {e}"
+                )));
+            }
+        };
+        if raw.len() + n > MAX_RELAYER_HTTP_BYTES {
+            return Err(RelayerError::Permanent(format!(
+                "HTTP response from {full_path} exceeded {MAX_RELAYER_HTTP_BYTES} bytes"
+            )));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| RelayerError::Transient("malformed HTTP response".into()))?;
+    let head = std::str::from_utf8(&raw[..sep])
+        .map_err(|e| RelayerError::Transient(format!("non-UTF-8 HTTP headers: {e}")))?;
+    let body_bytes = &raw[sep + 4..];
+    let is_chunked = head.lines().any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let decoded_body = if is_chunked {
+        decode_chunked_body(body_bytes)?
+    } else {
+        body_bytes.to_vec()
+    };
+    let resp_body = String::from_utf8(decoded_body)
+        .map_err(|e| RelayerError::Transient(format!("non-UTF-8 HTTP body: {e}")))?;
+
+    let status_line = head.lines().next().unwrap_or("");
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if (200..300).contains(&code) {
+        return Ok(resp_body);
+    }
+    if code == 401 || code == 403 {
+        return Err(RelayerError::AuthFailed {
+            status: code,
+            body: resp_body,
+        });
+    }
+    if code == 408 || code == 429 || code >= 500 || code == 0 {
+        return Err(RelayerError::Transient(format!(
+            "HTTP {code} from {full_path}: {resp_body}"
+        )));
+    }
+    Err(RelayerError::Permanent(format!(
+        "HTTP {code} from {full_path}: {resp_body}"
+    )))
+}
+
+fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, RelayerError> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
+            return Err(RelayerError::Transient(
+                "truncated chunked HTTP body".into(),
+            ));
+        };
+        let len_str = std::str::from_utf8(&data[..pos])
+            .map_err(|_| RelayerError::Transient("non-UTF-8 chunk length".into()))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(len_str, 16)
+            .map_err(|_| RelayerError::Transient("invalid hex chunk length".into()))?;
+        data = &data[pos + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if data.len() < chunk_len + 2 {
+            return Err(RelayerError::Transient("truncated chunk payload".into()));
+        }
+        out.extend_from_slice(&data[..chunk_len]);
+        data = &data[chunk_len + 2..];
+    }
+    Ok(out)
+}
+
+// ===============================================================================================
+// Pure-Rust ISO/IEC 10118-3 RIPEMD-160 (zero external dependencies; for Spring SIG_K1_/SIG_R1_)
+// ===============================================================================================
+
+#[allow(clippy::many_single_char_names)]
+fn ripemd160(msg: &[u8]) -> [u8; 20] {
+    const RL: [usize; 80] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9,
+        5, 2, 14, 11, 8, 3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12, 1, 9, 11, 10, 0, 8,
+        12, 4, 13, 3, 7, 15, 14, 5, 6, 2, 4, 0, 5, 9, 7, 12, 2, 10, 14, 1, 3, 8, 11, 6, 15, 13,
+    ];
+    const RR: [usize; 80] = [
+        5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12, 6, 11, 3, 7, 0, 13, 5, 10, 14, 15, 8,
+        12, 4, 9, 1, 2, 15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13, 8, 6, 4, 1, 3, 11,
+        15, 0, 5, 12, 2, 13, 9, 7, 10, 14, 12, 15, 10, 4, 1, 5, 8, 7, 6, 2, 13, 14, 0, 3, 9, 11,
+    ];
+    const SL: [u32; 80] = [
+        11, 14, 15, 12, 5, 8, 7, 9, 11, 13, 14, 15, 6, 7, 9, 8, 7, 6, 8, 13, 11, 9, 7, 15, 7, 12,
+        15, 9, 11, 7, 13, 12, 11, 13, 6, 7, 14, 9, 13, 15, 14, 8, 13, 6, 5, 12, 7, 5, 11, 12, 14,
+        15, 14, 15, 9, 8, 9, 14, 5, 6, 8, 6, 5, 12, 9, 15, 5, 11, 6, 8, 13, 12, 5, 12, 13, 14, 11,
+        8, 5, 6,
+    ];
+    const SR: [u32; 80] = [
+        8, 9, 9, 11, 13, 15, 15, 5, 7, 7, 8, 11, 14, 14, 12, 6, 9, 13, 15, 7, 12, 8, 9, 11, 7, 7,
+        12, 7, 6, 15, 13, 11, 9, 7, 15, 11, 8, 6, 6, 14, 12, 13, 5, 14, 13, 13, 7, 5, 15, 5, 8, 11,
+        14, 14, 6, 14, 6, 9, 12, 9, 12, 5, 15, 8, 8, 5, 12, 9, 12, 5, 14, 6, 8, 13, 6, 5, 15, 13,
+        11, 11,
+    ];
+    const KL: [u32; 5] = [
+        0x0000_0000,
+        0x5a82_7999,
+        0x6ed9_eba1,
+        0x8f1b_bcdc,
+        0xa953_fd4e,
+    ];
+    const KR: [u32; 5] = [
+        0x50a2_8be6,
+        0x5c4d_d124,
+        0x6d70_3ef3,
+        0x7a6d_76e9,
+        0x0000_0000,
+    ];
+
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(msg.len() + 72);
+    padded.extend_from_slice(msg);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    for block in padded.as_chunks::<64>().0 {
+        let mut x = [0u32; 16];
+        for (i, w) in block.as_chunks::<4>().0.iter().enumerate() {
+            x[i] = u32::from_le_bytes(*w);
+        }
+        let (mut al, mut bl, mut cl, mut dl, mut el) = (h[0], h[1], h[2], h[3], h[4]);
+        let (mut ar, mut br, mut cr, mut dr, mut er) = (h[0], h[1], h[2], h[3], h[4]);
+
+        for j in 0..80 {
+            let fl = match j {
+                0..=15 => bl ^ cl ^ dl,
+                16..=31 => (bl & cl) | (!bl & dl),
+                32..=47 => (bl | !cl) ^ dl,
+                48..=63 => (bl & dl) | (cl & !dl),
+                _ => bl ^ (cl | !dl),
+            };
+            let t = al
+                .wrapping_add(fl)
+                .wrapping_add(x[RL[j]])
+                .wrapping_add(KL[j / 16])
+                .rotate_left(SL[j])
+                .wrapping_add(el);
+            al = el;
+            el = dl;
+            dl = cl.rotate_left(10);
+            cl = bl;
+            bl = t;
+
+            let fr = match j {
+                0..=15 => br ^ (cr | !dr),
+                16..=31 => (br & dr) | (cr & !dr),
+                32..=47 => (br | !cr) ^ dr,
+                48..=63 => (br & cr) | (!br & dr),
+                _ => br ^ cr ^ dr,
+            };
+            let t = ar
+                .wrapping_add(fr)
+                .wrapping_add(x[RR[j]])
+                .wrapping_add(KR[j / 16])
+                .rotate_left(SR[j])
+                .wrapping_add(er);
+            ar = er;
+            er = dr;
+            dr = cr.rotate_left(10);
+            cr = br;
+            br = t;
+        }
+        let t = h[1].wrapping_add(cl).wrapping_add(dr);
+        h[1] = h[2].wrapping_add(dl).wrapping_add(er);
+        h[2] = h[3].wrapping_add(el).wrapping_add(ar);
+        h[3] = h[4].wrapping_add(al).wrapping_add(br);
+        h[4] = h[0].wrapping_add(bl).wrapping_add(cr);
+        h[0] = t;
+    }
+
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[4 * i..4 * (i + 1)].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use antelope_crypto::{CanonicalCheckMode, base58_decode, format_ecdsa_public_key, recover_k1};
+    use antelope_primitives::WirePublicKey;
+
+    use super::*;
+
+    #[test]
+    fn pure_rust_ripemd160_matches_official_iso_vectors_and_antelope_crypto() {
+        let vectors = [
+            ("", "9c1185a5c5e9fc54612808977ee8f548b2258d31"),
+            ("a", "0bdc9d2d256b3ee9daae347be6f4dc835a467ffe"),
+            ("abc", "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"),
+            ("message digest", "5d0689ef49d2fae572b881b123a85ffa21595f36"),
+            (
+                "abcdefghijklmnopqrstuvwxyz",
+                "f71c27109c692c1b56bbdceb5b9d2865b3708dbc",
+            ),
+        ];
+        for (input, expected) in vectors {
+            assert_eq!(hex::encode(ripemd160(input.as_bytes())), expected);
+        }
+
+        // Cross-check our RIPEMD-160 checksum against antelope_crypto::format_ecdsa_public_key!
+        let sk = PrivateKey::from_k1_bytes([0x17; 32]).unwrap();
+        let pk = sk.public_key();
+        let WirePublicKey::K1(raw33) = pk else {
+            panic!("expected K1 pubkey");
+        };
+        let crypto_fmt = format_ecdsa_public_key(&pk).unwrap();
+        let mut chk_in = Vec::with_capacity(35);
+        chk_in.extend_from_slice(&raw33);
+        chk_in.extend_from_slice(b"K1");
+        let chk = &ripemd160(&chk_in)[..4];
+        let mut payload = Vec::with_capacity(37);
+        payload.extend_from_slice(&raw33);
+        payload.extend_from_slice(chk);
+        assert_eq!(crypto_fmt, format!("PUB_K1_{}", base58_encode(&payload)));
+    }
+
+    #[test]
+    fn respond_tx_packing_signing_and_recovery_matches_antelope_spec() {
+        let sk = PrivateKey::from_k1_bytes([0x29; 32]).unwrap();
+        let WirePublicKey::K1(expected_pk) = sk.public_key() else {
+            panic!("expected K1");
+        };
+        let chain_id = Checksum256([0xab; 32]);
+        let mut ref_id = [0u8; 32];
+        ref_id[0..4].copy_from_slice(&42u32.to_be_bytes());
+        ref_id[8..12].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        let ref_block_id = Checksum256(ref_id);
+
+        let payload = RespondActionPayload {
+            responder: Name::from_str("relayer.mpc").unwrap(),
+            request_id: 7,
+            derived_pubkey: vec![0x02; 33],
+            signature: vec![0x1f; 65],
+        };
+        assert_eq!(
+            RespondActionPayload::from_fc_bytes(&payload.to_fc_bytes().unwrap()).unwrap(),
+            payload
+        );
+
+        let exp = parse_antelope_iso8601_secs("2026-12-09T20:30:00.500").unwrap() + 60;
+        let (_tx_id, push_json) = build_signed_respond_tx(
+            &chain_id,
+            &ref_block_id,
+            exp,
+            Name::from_str("mpc.signer").unwrap(),
+            Name::from_str("relayer.mpc").unwrap(),
+            Name::from_str("active").unwrap(),
+            &payload,
+            &sk,
+        )
+        .unwrap();
+
+        let sig_str = push_json["signatures"][0].as_str().unwrap();
+        assert!(sig_str.starts_with("SIG_K1_"));
+        let decoded = base58_decode(sig_str.strip_prefix("SIG_K1_").unwrap()).unwrap();
+        assert_eq!(decoded.len(), 69);
+        let sig65: [u8; 65] = decoded[..65].try_into().unwrap();
+        let mut check_in = Vec::with_capacity(67);
+        check_in.extend_from_slice(&sig65);
+        check_in.extend_from_slice(b"K1");
+        assert_eq!(&decoded[65..69], &ripemd160(&check_in)[..4]);
+
+        let raw_trx = hex::decode(push_json["packed_trx"].as_str().unwrap()).unwrap();
+        let trx = Transaction::from_fc_bytes(&raw_trx).unwrap();
+        assert_eq!(trx.header.ref_block_num, 42);
+        assert_eq!(trx.header.ref_block_prefix, 0x1122_3344);
+        assert_eq!(trx.header.expiration, exp);
+        assert_eq!(trx.actions.len(), 1);
+        assert_eq!(
+            RespondActionPayload::from_fc_bytes(&trx.actions[0].data).unwrap(),
+            payload
+        );
+
+        let digest = trx.sig_digest(&chain_id, &[]).unwrap();
+        let recovered = recover_k1(&digest, &sig65, CanonicalCheckMode::EnforceCanonical).unwrap();
+        assert_eq!(recovered, expected_pk);
+    }
+
+    #[test]
+    fn relayer_state_persists_atomically_and_advances_contiguous_cursor() {
+        let dir =
+            std::env::temp_dir().join(format!("antelope-mpc-relayer-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("state.json");
+
+        let mut st = RelayerState::load_or_default(&path).unwrap();
+        assert_eq!(st.cursor_next_request_id, 0);
+        st.submitted_request_ids.insert(1);
+        st.submitted_request_ids.insert(3);
+        st.advance_contiguous_cursor();
+        // ID 2 not yet done, so cursor stops at 2 while 1 and 3 stay tracked.
+        assert_eq!(st.cursor_next_request_id, 2);
+        st.save_atomic(&path).unwrap();
+
+        let mut loaded = RelayerState::load_or_default(&path).unwrap();
+        assert_eq!(loaded, st);
+        loaded.submitted_request_ids.insert(2);
+        loaded.advance_contiguous_cursor();
+        assert_eq!(loaded.cursor_next_request_id, 4);
+        loaded.save_atomic(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

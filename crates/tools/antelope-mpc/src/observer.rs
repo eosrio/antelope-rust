@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{MpcError, MpcResult};
-use crate::kdf::{derive_app_id, derive_tweak};
+use crate::kdf::{derive_app_id, derive_taproot_tweak, derive_tweak};
 
 /// Default on-chain MPC signer contract account (`mpc.signer`).
 pub const DEFAULT_MPC_CONTRACT: &str = "mpc.signer";
@@ -632,7 +632,11 @@ impl SavannaMpcObserver {
                 ));
             }
             let expected_kdf = if rcpt.purpose == 1 { app_id } else { tweak };
-            if rcpt.tweak.as_bytes() != &expected_kdf {
+            let taproot_kdf =
+                derive_taproot_tweak(&self.config.chain_id, payload.caller, &payload.path);
+            let tweak_ok = rcpt.tweak.as_bytes() == &expected_kdf
+                || (payload.domain_id == 3 && rcpt.tweak.as_bytes() == &taproot_kdf);
+            if !tweak_ok {
                 return Err(MpcError::Observer(
                     "sign_receipt on-chain tweak != observer SHA3-256 KDF derivation".into(),
                 ));

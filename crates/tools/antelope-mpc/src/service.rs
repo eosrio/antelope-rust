@@ -26,9 +26,14 @@ use crate::ecdsa_threshold::{
     is_eosio_canonical, retry_signing, sign_threshold_ecdsa,
 };
 use crate::error::{MpcError, MpcResult};
+use crate::frost_bip340::{
+    DerivedTaprootKey, FrostBip340Signature, TaprootTweakMode, derive_taproot_key,
+    sign_frost_bip340,
+};
 use crate::frost_ed25519::{FrostEd25519Signature, sign_frost_ed25519};
 use crate::kdf::{
-    ckd_hash_to_g1, derive_app_id, derive_ed25519_child_pk, derive_secp256k1_child_pk, derive_tweak,
+    ckd_hash_to_g1, derive_app_id, derive_ed25519_child_pk, derive_secp256k1_child_pk,
+    derive_taproot_tweak, derive_tweak,
 };
 use crate::observer::{SavannaMpcObserver, SignRequestProofEnvelope};
 
@@ -38,6 +43,8 @@ pub const DOMAIN_ECDSA_SECP256K1: u64 = 0;
 pub const DOMAIN_FROST_ED25519: u64 = 1;
 /// Domain 2: 1-round threshold `BLS12-381` publicly verifiable Confidential Key Derivation.
 pub const DOMAIN_CKD_BLS12381: u64 = 2;
+/// Domain 3: Native Bitcoin Taproot (BIP-340 Schnorr / FROST on `secp256k1` + BIP-341 TapTweak).
+pub const DOMAIN_TAPROOT_BIP340: u64 = 3;
 /// Maximum cached Mode 2 responses kept in RAM (FIFO eviction prevents unbounded growth).
 pub const MAX_CACHED_RESPONSES: usize = 4096;
 
@@ -103,6 +110,21 @@ pub enum ThresholdOutput {
     CkdBls12381 {
         /// IETF compressed + Spring `BLS_PRIMITIVES2` LE wire output.
         output: CkdWireOutput,
+    },
+    /// Domain 3 native Bitcoin Taproot 64-byte BIP-340 Schnorr signature (`r_x || s`).
+    TaprootBip340 {
+        /// Structured 64-byte BIP-340 signature.
+        signature: FrostBip340Signature,
+        /// 64-byte BIP-340 signature hex (`r_x || s`).
+        signature_hex: String,
+        /// 32-byte x-only internal public key hex before BIP-341 `TapTweak`.
+        internal_public_key_hex: String,
+        /// 32-byte x-only tweaked output public key hex (BIP-340 verification key).
+        output_public_key_hex: String,
+        /// Mainnet Bech32m Taproot address (`bc1p...`).
+        taproot_address_mainnet: String,
+        /// Testnet/Signet Bech32m Taproot address (`tb1p...`).
+        taproot_address_testnet: String,
     },
 }
 
@@ -432,10 +454,39 @@ impl MpcCoordinator {
                     derived_public_key_hex: hex::encode(g1_to_spring_le(&h_app)),
                 })
             }
+            DOMAIN_TAPROOT_BIP340 => {
+                let tweak = derive_taproot_tweak(&self.chain_id, caller, path);
+                let derived = derive_taproot_key(
+                    &self.ecdsa_root_pk(),
+                    &tweak,
+                    TaprootTweakMode::KeyPathOnly,
+                )?;
+                Ok(DerivedPublicKeyResponse {
+                    chain_id: self.chain_id.to_string(),
+                    domain_id,
+                    curve: CurveKind::Secp256k1,
+                    caller: caller.to_string(),
+                    path: path.to_owned(),
+                    derivation_digest_hex: hex::encode(tweak),
+                    derived_public_key_hex: hex::encode(derived.output_xonly),
+                })
+            }
             _ => Err(MpcError::InvalidParameters(format!(
                 "unknown domain_id {domain_id}"
             ))),
         }
+    }
+
+    /// Derives the complete Domain 3 Taproot key & Bech32m addresses (`bc1p...` / `tb1p...`)
+    /// under an explicit [`TaprootTweakMode`].
+    pub fn derive_taproot_public_key(
+        &self,
+        caller: Name,
+        path: &str,
+        mode: TaprootTweakMode,
+    ) -> MpcResult<DerivedTaprootKey> {
+        let tweak = derive_taproot_tweak(&self.chain_id, caller, path);
+        derive_taproot_key(&self.ecdsa_root_pk(), &tweak, mode)
     }
 
     /// Runs Domain 0 presignature-free 3-round ECDSA signing for `signers`.
@@ -586,6 +637,43 @@ impl MpcCoordinator {
         Ok((enc, resp))
     }
 
+    /// Runs Domain 3 2-round Bitcoin Taproot BIP-340 FROST signing (`secp256k1`) for `signers`.
+    pub fn sign_taproot_bip340(
+        &mut self,
+        signers: &[u16],
+        caller: Name,
+        path: &str,
+        message: &[u8],
+        mode: TaprootTweakMode,
+        request_key: Option<String>,
+    ) -> MpcResult<(FrostBip340Signature, SignedResponse)> {
+        let tweak = derive_taproot_tweak(&self.chain_id, caller, path);
+        let (sig, derived) = sign_frost_bip340(&self.ecdsa_shares, signers, message, &tweak, mode)?;
+        let key = self.resolve_request_key(request_key);
+        let output_pk_hex = hex::encode(derived.output_xonly);
+        let resp = SignedResponse {
+            request_key: key.clone(),
+            chain_id: self.chain_id.to_string(),
+            domain_id: DOMAIN_TAPROOT_BIP340,
+            epoch: self.epoch,
+            signers: signers.to_vec(),
+            caller: caller.to_string(),
+            path: path.to_owned(),
+            derived_public_key_hex: output_pk_hex.clone(),
+            derivation_digest_hex: hex::encode(tweak),
+            output: ThresholdOutput::TaprootBip340 {
+                signature_hex: hex::encode(&sig.bytes),
+                signature: sig.clone(),
+                internal_public_key_hex: hex::encode(derived.internal_xonly),
+                output_public_key_hex: output_pk_hex,
+                taproot_address_mainnet: derived.mainnet_address,
+                taproot_address_testnet: derived.testnet_address,
+            },
+        };
+        self.cache_response(key, resp.clone());
+        Ok((sig, resp))
+    }
+
     /// Verifies a finalized `mpc.signer::sign` proof via the embedded [`SavannaMpcObserver`] and
     /// immediately executes threshold signing for the requested domain.
     ///
@@ -664,6 +752,17 @@ impl MpcCoordinator {
                 )?;
                 resp
             }
+            DOMAIN_TAPROOT_BIP340 => {
+                let (_, resp) = self.sign_taproot_bip340(
+                    signers,
+                    verified.payload.caller,
+                    &verified.payload.path,
+                    verified.payload.payload_hash.as_bytes(),
+                    TaprootTweakMode::KeyPathOnly,
+                    Some(req_key),
+                )?;
+                resp
+            }
             other => {
                 return Err(MpcError::InvalidParameters(format!(
                     "unsupported domain_id {other} in verified sign request"
@@ -714,6 +813,14 @@ impl MpcCoordinator {
                     threshold: self.threshold,
                     epoch: self.epoch,
                     root_public_key_hex: Bls12381G2::point_to_hex(&self.bls_root_pk()),
+                },
+                DomainStatus {
+                    domain_id: DOMAIN_TAPROOT_BIP340,
+                    curve: CurveKind::Secp256k1,
+                    purpose: "taproot_bip340".into(),
+                    threshold: self.threshold,
+                    epoch: self.epoch,
+                    root_public_key_hex: Secp256k1::point_to_hex(&self.ecdsa_root_pk()),
                 },
             ],
             beaver_triple_pairs_available: self.beaver_pool.len(),
@@ -838,7 +945,9 @@ fn handle_http_connection(
                 serde_json::json!({ "error": "coordinator lock poisoned" }),
             ),
         },
-        ("GET", "/v1/mpc/public_key") => handle_public_key_query(coordinator, query),
+        ("GET", "/v1/mpc/public_key") | ("GET", "/v1/mpc/derive") => {
+            handle_public_key_query(coordinator, query)
+        }
         ("GET", p) if p.starts_with("/v1/mpc/signature/") => {
             let raw_key = &p["/v1/mpc/signature/".len()..];
             let key = match percent_decode(raw_key) {
@@ -909,9 +1018,58 @@ fn handle_public_key_query(
             );
         }
     };
+    if domain_id == DOMAIN_TAPROOT_BIP340 {
+        let mode = match parse_taproot_query_mode(&params) {
+            Ok(m) => m,
+            Err(e) => return (400, serde_json::json!({ "error": e })),
+        };
+        let tweak = derive_taproot_tweak(&guard.chain_id, caller, path);
+        return match guard.derive_taproot_public_key(caller, path, mode) {
+            Ok(derived) => (
+                200,
+                serde_json::json!({
+                    "chain_id": guard.chain_id.to_string(),
+                    "domain_id": domain_id,
+                    "curve": CurveKind::Secp256k1,
+                    "caller": caller.to_string(),
+                    "path": path,
+                    "derivation_digest_hex": hex::encode(tweak),
+                    "derived_public_key_hex": hex::encode(derived.output_xonly),
+                    "internal_public_key_hex": hex::encode(derived.internal_xonly),
+                    "output_y_is_odd": derived.output_y_is_odd,
+                    "taproot_address_mainnet": derived.mainnet_address,
+                    "taproot_address_testnet": derived.testnet_address,
+                    "taproot_script_pubkey_hex": hex::encode(&derived.script_pubkey),
+                }),
+            ),
+            Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
+        };
+    }
     match guard.derive_public_key(domain_id, caller, path) {
         Ok(res) => (200, serde_json::to_value(res).expect("pk json")),
         Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) fn parse_taproot_query_mode(
+    params: &BTreeMap<String, String>,
+) -> Result<TaprootTweakMode, String> {
+    let untweaked = params
+        .get("untweaked")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if let Some(mr_hex) = params.get("merkle_root_hex").filter(|s| !s.is_empty()) {
+        if untweaked {
+            return Err("cannot set both untweaked=true and merkle_root_hex".into());
+        }
+        let raw = hex::decode(mr_hex).map_err(|e| format!("invalid merkle_root_hex: {e}"))?;
+        let merkle_root: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| "merkle_root_hex must decode to 32 bytes".to_owned())?;
+        Ok(TaprootTweakMode::ScriptTree { merkle_root })
+    } else if untweaked {
+        Ok(TaprootTweakMode::Untweaked)
+    } else {
+        Ok(TaprootTweakMode::KeyPathOnly)
     }
 }
 

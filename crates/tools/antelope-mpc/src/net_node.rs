@@ -62,12 +62,18 @@ use crate::ecdsa_threshold::{
     sign_until_eosio_canonical,
 };
 use crate::error::{MpcError, MpcResult};
+use crate::frost_bip340::{
+    FrostSecp256k1Commitment, FrostSecp256k1NonceState, FrostSecp256k1SignatureShare,
+    TaprootTweakMode, derive_taproot_key, frost_bip340_aggregate_and_verify,
+    frost_bip340_round1_commit, frost_bip340_round2_sign_share,
+};
 use crate::frost_ed25519::{
     FrostNonceState, FrostRound1Commitment, FrostSignatureShare, frost_aggregate_and_verify,
     frost_round1_commit, frost_round2_sign_share,
 };
 use crate::kdf::{
-    ckd_hash_to_g1, derive_app_id, derive_ed25519_child_pk, derive_secp256k1_child_pk, derive_tweak,
+    ckd_hash_to_g1, derive_app_id, derive_ed25519_child_pk, derive_secp256k1_child_pk,
+    derive_taproot_tweak, derive_tweak,
 };
 pub use crate::keystore::PeerEntry;
 use crate::keystore::{
@@ -84,8 +90,9 @@ use crate::peer_transport::{
 /// peers in parallel with [`PEER_PROBE_CONNECT_TIMEOUT`] so restarted peers rejoin immediately.
 const DEAD_PEER_BACKOFF: Duration = Duration::from_secs(5);
 use crate::service::{
-    DOMAIN_CKD_BLS12381, DOMAIN_ECDSA_SECP256K1, DOMAIN_FROST_ED25519, DomainStatus,
-    MAX_CACHED_RESPONSES, SignedResponse, ThresholdOutput, percent_decode,
+    DOMAIN_CKD_BLS12381, DOMAIN_ECDSA_SECP256K1, DOMAIN_FROST_ED25519, DOMAIN_TAPROOT_BIP340,
+    DomainStatus, MAX_CACHED_RESPONSES, SignedResponse, ThresholdOutput, parse_taproot_query_mode,
+    percent_decode,
 };
 
 const TRIPLE_SACRIFICE_DST: &[u8] = b"antelope-mpc/beaver-sacrifice/v1";
@@ -566,6 +573,31 @@ impl WireFrostR1 {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireTaprootR1 {
+    participant_id: u16,
+    hiding_hex: String,
+    binding_hex: String,
+}
+
+impl WireTaprootR1 {
+    fn from_com(c: &FrostSecp256k1Commitment) -> Self {
+        Self {
+            participant_id: c.participant_id,
+            hiding_hex: Secp256k1::point_to_hex(&c.hiding),
+            binding_hex: Secp256k1::point_to_hex(&c.binding),
+        }
+    }
+
+    fn to_com(&self) -> MpcResult<FrostSecp256k1Commitment> {
+        Ok(FrostSecp256k1Commitment {
+            participant_id: self.participant_id,
+            hiding: Secp256k1::point_from_hex(&self.hiding_hex)?,
+            binding: Secp256k1::point_from_hex(&self.binding_hex)?,
+        })
+    }
+}
+
 /// A round message signed by its sender's pinned `AMPC01` identity key, so a relaying coordinator
 /// can neither forge nor alter it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -809,6 +841,22 @@ enum PeerRequest {
         a_g2_hex: String,
         proof_gate: Option<WireProofGate>,
     },
+    // Domain 3 Taproot BIP-340 FROST 2-round signing (secp256k1)
+    TaprootR1 {
+        session_id: String,
+        key_fingerprint_hex: String,
+    },
+    TaprootR2 {
+        session_id: String,
+        key_fingerprint_hex: String,
+        commitments: Vec<WireTaprootR1>,
+        caller: String,
+        path: String,
+        message_hex: String,
+        #[serde(default)]
+        taproot_tweak: TaprootTweakMode,
+        proof_gate: Option<WireProofGate>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -858,6 +906,11 @@ enum PeerResponse {
         participant_id: u16,
         big_y_i_hex: String,
         big_c_i_hex: String,
+    },
+    TaprootR1Reply(WireTaprootR1),
+    TaprootR2Reply {
+        participant_id: u16,
+        z_share_hex: String,
     },
 }
 
@@ -1138,6 +1191,7 @@ struct NodeState {
     canonical_retries: BTreeMap<(u32, u64), CanonicalRetryRecord>,
     canonical_retry_order: VecDeque<(u32, u64)>,
     frost_r1: BTreeMap<String, FrostNonceState>,
+    taproot_r1: BTreeMap<String, FrostSecp256k1NonceState>,
     rekey_arm: Option<RekeyArm>,
     reshare_arm: Option<ReshareArm>,
     /// Staged-but-uncommitted key epoch (persisted; survives restarts and lock poisoning).
@@ -1170,6 +1224,7 @@ impl NodeState {
             canonical_retries: BTreeMap::new(),
             canonical_retry_order: VecDeque::new(),
             frost_r1: BTreeMap::new(),
+            taproot_r1: BTreeMap::new(),
             rekey_arm: None,
             reshare_arm: None,
             pending: None,
@@ -1189,6 +1244,7 @@ impl NodeState {
         self.ecdsa_r1.clear();
         self.ecdsa_r2.clear();
         self.frost_r1.clear();
+        self.taproot_r1.clear();
         self.rekey_arm = None;
         self.reshare_arm = None;
     }
@@ -1213,10 +1269,27 @@ fn committee_snapshot(ctx: &NodeContext) -> CommitteeView {
     lock_state(ctx).committee.clone()
 }
 
+/// Removes expired in-flight reshare sessions and expired reshare arms so stalled or crashed
+/// ceremonies can never leak uncommitted or departed peers into the `AMPC01` allowlist or
+/// endpoint table.
+fn prune_expired_reshare_state(st: &mut NodeState) {
+    let now = Instant::now();
+    if st
+        .reshare_arm
+        .as_ref()
+        .is_some_and(|arm| arm.expires_at <= now)
+    {
+        st.reshare_arm = None;
+    }
+    st.reshare_sessions
+        .retain(|_, s| s.started.elapsed() < CEREMONY_SESSION_TTL);
+}
+
 /// Returns the union of committed committee peer keys and any peer keys authorized by an active,
 /// non-expired reshare arm, reshare session, or staged reshare epoch.
 fn effective_peer_allowlist(ctx: &NodeContext) -> BTreeMap<u16, MeshIdentityPublic> {
-    let st = lock_state(ctx);
+    let mut st = lock_state(ctx);
+    prune_expired_reshare_state(&mut st);
     let mut allow = st.committee.peer_pubkeys.clone();
     if let Some(arm) = &st.reshare_arm
         && arm.expires_at > Instant::now()
@@ -1225,7 +1298,11 @@ fn effective_peer_allowlist(ctx: &NodeContext) -> BTreeMap<u16, MeshIdentityPubl
             allow.entry(id).or_insert(pk);
         }
     }
-    for sess in st.reshare_sessions.values() {
+    for sess in st
+        .reshare_sessions
+        .values()
+        .filter(|s| s.started.elapsed() < CEREMONY_SESSION_TTL)
+    {
         for (&id, &pk) in &sess.peer_pubkeys {
             allow.entry(id).or_insert(pk);
         }
@@ -1242,14 +1319,19 @@ fn effective_peer_allowlist(ctx: &NodeContext) -> BTreeMap<u16, MeshIdentityPubl
     allow
 }
 
-/// Resolves `(addr, pubkey)` for `target_id` across the committed committee and any active
-/// reshare arm / session / staged epoch.
+/// Resolves `(addr, pubkey)` for `target_id` across the committed committee and any active,
+/// non-expired reshare arm / session / staged epoch.
 fn lookup_peer_endpoint(
     ctx: &NodeContext,
     target_id: u16,
 ) -> MpcResult<(String, MeshIdentityPublic)> {
-    let st = lock_state(ctx);
-    for sess in st.reshare_sessions.values() {
+    let mut st = lock_state(ctx);
+    prune_expired_reshare_state(&mut st);
+    for sess in st
+        .reshare_sessions
+        .values()
+        .filter(|s| s.started.elapsed() < CEREMONY_SESSION_TTL)
+    {
         if let (Some(addr), Some(&pk)) = (
             sess.peer_addrs.get(&target_id),
             sess.peer_pubkeys.get(&target_id),
@@ -2040,11 +2122,139 @@ fn handle_peer_conn(stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<()> 
     Ok(())
 }
 
+/// Enforces strict peer-role authorization before dispatching any `AMPC01`-authenticated RPC.
+///
+/// Uncommitted joining peers temporarily admitted into `effective_peer_allowlist` during a
+/// reshare arm or in-flight reshare ceremony are strictly forbidden from invoking committed-
+/// committee RPCs (`Dkg*`, `Refresh*`, `Triple*`, `Ot*`, `Ecdsa*`, `Frost*`, `Taproot*`,
+/// `CkdEval`, `SyncBlock`), and cannot prematurely consume a key-holding dealer's one-shot arm.
+fn authorize_peer_rpc(ctx: &NodeContext, sender_id: u16, req: &PeerRequest) -> MpcResult<()> {
+    let mut st = lock_state(ctx);
+    prune_expired_reshare_state(&mut st);
+    let in_committed = st.committee.participants.contains(&sender_id);
+    let in_pending = st.pending.as_ref().is_some_and(|p| {
+        pending_committee_keys(&st.committee, p)
+            .map(|(participants, _)| participants.contains(&sender_id))
+            .unwrap_or(false)
+    });
+    let deny = |what: &str| {
+        Err(MpcError::Protocol(format!(
+            "unauthorized peer {sender_id} for {what} (not in authorized committee)"
+        )))
+    };
+
+    match req {
+        PeerRequest::Ping => Ok(()),
+        PeerRequest::SyncBlock { .. }
+        | PeerRequest::DkgStart { .. }
+        | PeerRequest::DkgDistribute { .. }
+        | PeerRequest::DkgEchoConfirm { .. }
+        | PeerRequest::DeliverDkgShare { .. }
+        | PeerRequest::DkgFinalize { .. }
+        | PeerRequest::RefreshStart { .. }
+        | PeerRequest::RefreshDistribute { .. }
+        | PeerRequest::RefreshEchoConfirm { .. }
+        | PeerRequest::DeliverRefreshShare { .. }
+        | PeerRequest::RefreshFinalize { .. }
+        | PeerRequest::TripleInit { .. }
+        | PeerRequest::TripleRunOt { .. }
+        | PeerRequest::OtQuery { .. }
+        | PeerRequest::OtFinish { .. }
+        | PeerRequest::TripleShareDistribute { .. }
+        | PeerRequest::DeliverTripleEval { .. }
+        | PeerRequest::TripleSacrificeOpen { .. }
+        | PeerRequest::TripleCommit { .. }
+        | PeerRequest::EcdsaR1 { .. }
+        | PeerRequest::EcdsaR2 { .. }
+        | PeerRequest::EcdsaR3 { .. }
+        | PeerRequest::FrostR1 { .. }
+        | PeerRequest::FrostR2 { .. }
+        | PeerRequest::TaprootR1 { .. }
+        | PeerRequest::TaprootR2 { .. }
+        | PeerRequest::CkdEval { .. } => {
+            if in_committed {
+                Ok(())
+            } else {
+                deny("committed-committee RPC")
+            }
+        }
+        PeerRequest::ReshareStart { .. } => {
+            if st.keys.is_some() {
+                if in_committed {
+                    Ok(())
+                } else {
+                    deny("ReshareStart on key-holding node")
+                }
+            } else if st.reshare_arm.as_ref().is_some_and(|arm| {
+                arm.expires_at > Instant::now() && arm.dealers.contains(&sender_id)
+            }) {
+                Ok(())
+            } else {
+                deny("ReshareStart on joining node")
+            }
+        }
+        PeerRequest::ReshareDistribute { session_id, .. }
+        | PeerRequest::ReshareEchoConfirm { session_id, .. }
+        | PeerRequest::ReshareFinalize { session_id } => {
+            if st
+                .reshare_sessions
+                .get(session_id)
+                .is_some_and(|s| s.all_participants.contains(&sender_id))
+            {
+                Ok(())
+            } else {
+                deny("Reshare round RPC")
+            }
+        }
+        PeerRequest::DeliverReshareShare { session_id, .. } => {
+            if st
+                .reshare_sessions
+                .get(session_id)
+                .is_some_and(|s| s.dealers.contains(&sender_id))
+            {
+                Ok(())
+            } else {
+                deny("DeliverReshareShare")
+            }
+        }
+        PeerRequest::CeremonyCommit { session_id, .. } => {
+            let in_reshare_session = st
+                .reshare_sessions
+                .get(session_id)
+                .is_some_and(|s| s.all_participants.contains(&sender_id));
+            if in_committed || in_reshare_session || in_pending {
+                Ok(())
+            } else {
+                deny("CeremonyCommit")
+            }
+        }
+        PeerRequest::CeremonyAbort { session_id } => {
+            let in_reshare_session = st
+                .reshare_sessions
+                .get(session_id)
+                .is_some_and(|s| s.all_participants.contains(&sender_id));
+            if in_committed || in_reshare_session {
+                Ok(())
+            } else {
+                deny("CeremonyAbort")
+            }
+        }
+        PeerRequest::CeremonyStatus { .. } => {
+            if in_committed || in_pending {
+                Ok(())
+            } else {
+                deny("CeremonyStatus")
+            }
+        }
+    }
+}
+
 fn handle_peer_rpc(
     ctx: &Arc<NodeContext>,
     sender_id: u16,
     req: PeerRequest,
 ) -> MpcResult<PeerResponse> {
+    authorize_peer_rpc(ctx, sender_id, &req)?;
     match req {
         PeerRequest::Ping => {
             let st = lock_state(ctx);
@@ -3027,14 +3237,26 @@ fn handle_peer_rpc(
         }
         PeerRequest::CeremonyAbort { session_id } => {
             let mut st = lock_state(ctx);
+            let in_committed = st.committee.participants.contains(&sender_id);
             // An unprepared participant aborts unilaterally (and can never prepare this session
             // afterwards). A prepared one never drops its stage on the coordinator's word alone:
-            // it asks the committee for the outcome instead.
-            st.dkg_sessions.remove(&session_id);
-            st.refresh_sessions.remove(&session_id);
-            st.reshare_sessions.remove(&session_id);
+            // it asks the committee for the outcome instead. Uncommitted reshare peers may only
+            // abort reshare sessions they participate in, never committed DKG/refresh sessions.
+            if in_committed {
+                st.dkg_sessions.remove(&session_id);
+                st.refresh_sessions.remove(&session_id);
+            }
+            if in_committed
+                || st
+                    .reshare_sessions
+                    .get(&session_id)
+                    .is_some_and(|s| s.all_participants.contains(&sender_id))
+            {
+                st.reshare_sessions.remove(&session_id);
+            }
             if let Some(p) = st.pending.as_mut()
                 && p.session_id == session_id
+                && (in_committed || p.bundle.participants.contains(&sender_id))
             {
                 p.resolve_now = true;
             }
@@ -3786,6 +4008,82 @@ fn handle_peer_rpc(
                 big_c_i_hex: hex::encode(
                     bls12_381::G1Affine::from(partial.big_c_i).to_compressed(),
                 ),
+            })
+        }
+        // ----------------------- Domain 3 Taproot BIP-340 FROST -----------------------
+        PeerRequest::TaprootR1 {
+            session_id,
+            key_fingerprint_hex,
+        } => {
+            let mut st = lock_state(ctx);
+            ensure_key_fingerprint(&st, &key_fingerprint_hex)?;
+            let ks = st
+                .keys
+                .as_ref()
+                .ok_or_else(|| MpcError::Protocol("node has no keys".into()))?
+                .ecdsa
+                .clone();
+            let (nonce_st, com) = frost_bip340_round1_commit(&ks)?;
+            st.taproot_r1.insert(session_id, nonce_st);
+            Ok(PeerResponse::TaprootR1Reply(WireTaprootR1::from_com(&com)))
+        }
+        PeerRequest::TaprootR2 {
+            session_id,
+            key_fingerprint_hex,
+            commitments,
+            caller,
+            path,
+            message_hex,
+            taproot_tweak,
+            proof_gate,
+        } => {
+            let caller_name = Name::from_str(&caller)
+                .map_err(|e| MpcError::InvalidParameters(format!("caller: {e}")))?;
+            let msg_bytes = hex::decode(&message_hex)
+                .map_err(|e| MpcError::Encoding(format!("message hex: {e}")))?;
+            let coms: Vec<FrostSecp256k1Commitment> = commitments
+                .iter()
+                .map(WireTaprootR1::to_com)
+                .collect::<MpcResult<Vec<_>>>()?;
+
+            let mut st = lock_state(ctx);
+            ensure_key_fingerprint(&st, &key_fingerprint_hex)?;
+            let pending_mark = verify_peer_proof_gate(
+                ctx,
+                &st,
+                proof_gate.as_ref(),
+                DOMAIN_TAPROOT_BIP340,
+                caller_name,
+                &path,
+                &msg_bytes,
+            )?;
+            let ks = st
+                .keys
+                .as_ref()
+                .ok_or_else(|| MpcError::Protocol("node has no keys".into()))?
+                .ecdsa
+                .clone();
+            let nonce_st = st
+                .taproot_r1
+                .remove(&session_id)
+                .ok_or_else(|| MpcError::Protocol("missing Taproot R1 nonce state".into()))?;
+            let tweak = derive_taproot_tweak(&ctx.chain_id, caller_name, &path);
+            let share = frost_bip340_round2_sign_share(
+                &ks,
+                nonce_st,
+                &coms,
+                &msg_bytes,
+                &tweak,
+                taproot_tweak,
+            )?;
+            if let Some(mark) = pending_mark
+                && let Some(obs) = st.observer.as_mut()
+            {
+                obs.mark_request_observed(mark.block_num, mark.global_sequence)?;
+            }
+            Ok(PeerResponse::TaprootR2Reply {
+                participant_id: share.participant_id,
+                z_share_hex: Secp256k1::scalar_to_hex(&share.z_share),
             })
         }
     }
@@ -4590,6 +4888,8 @@ fn commit_pending_epoch(
         st.triples.clear();
         st.triple_order.clear();
     }
+    st.frost_r1.clear();
+    st.taproot_r1.clear();
     if let Some(cv) = next_committee {
         st.committee = cv;
     }
@@ -4887,6 +5187,13 @@ fn verify_peer_proof_gate_ex(
                 return Err(MpcError::Observer(
                     "CKD blinding key is not bound to the finalized request: payload_hash must equal CkdPublicBlindingKey::request_payload_hash() of the supplied key"
                         .into(),
+                ));
+            }
+        }
+        DOMAIN_TAPROOT_BIP340 => {
+            if signing_bytes != verified.payload.payload_hash.as_bytes() {
+                return Err(MpcError::Observer(
+                    "Taproot BIP-340 message does not match finalized payload_hash".into(),
                 ));
             }
         }
@@ -5875,6 +6182,7 @@ fn orchestrate_sign(
     proof_gate: Option<WireProofGate>,
     request_key: Option<String>,
     eosio_canonical: bool,
+    taproot_tweak: TaprootTweakMode,
 ) -> MpcResult<SignedResponse> {
     let (
         committee_threshold,
@@ -5882,6 +6190,7 @@ fn orchestrate_sign(
         epoch,
         fingerprint_hex,
         root_k1,
+        ecdsa_pks,
         root_ed,
         ed_pks,
         root_bls,
@@ -5898,6 +6207,7 @@ fn orchestrate_sign(
             keys.epoch,
             hex::encode(key_fingerprint(keys)),
             keys.ecdsa.group_public_key,
+            keys.ecdsa.public_key_shares.clone(),
             keys.ed25519.group_public_key,
             keys.ed25519.public_key_shares.clone(),
             keys.bls.group_public_key,
@@ -6142,6 +6452,83 @@ fn orchestrate_sign(
                 },
             }
         }
+        DOMAIN_TAPROOT_BIP340 => {
+            let session_id = random_session_id("taproot")?;
+            let mut wire_coms = Vec::with_capacity(signers.len());
+            let r1_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+                PeerRequest::TaprootR1 {
+                    session_id: session_id.clone(),
+                    key_fingerprint_hex: fingerprint_hex.clone(),
+                }
+            });
+            for (_, reply) in r1_replies {
+                match reply? {
+                    PeerResponse::TaprootR1Reply(c) => wire_coms.push(c),
+                    _ => return Err(MpcError::Protocol("unexpected TaprootR1 reply".into())),
+                }
+            }
+            let mut sig_shares = Vec::with_capacity(signers.len());
+            let r2_replies = call_peers_parallel(ctx, &signers, PEER_CONNECT_TIMEOUT, |_| {
+                PeerRequest::TaprootR2 {
+                    session_id: session_id.clone(),
+                    key_fingerprint_hex: fingerprint_hex.clone(),
+                    commitments: wire_coms.clone(),
+                    caller: caller.to_string(),
+                    path: path.to_owned(),
+                    message_hex: hex::encode(payload_bytes),
+                    taproot_tweak,
+                    proof_gate: proof_gate.clone(),
+                }
+            });
+            for (_, reply) in r2_replies {
+                match reply? {
+                    PeerResponse::TaprootR2Reply {
+                        participant_id,
+                        z_share_hex,
+                    } => sig_shares.push(FrostSecp256k1SignatureShare {
+                        participant_id,
+                        z_share: Secp256k1::scalar_from_hex(&z_share_hex)?,
+                    }),
+                    _ => return Err(MpcError::Protocol("unexpected TaprootR2 reply".into())),
+                }
+            }
+            let coms: Vec<FrostSecp256k1Commitment> = wire_coms
+                .iter()
+                .map(WireTaprootR1::to_com)
+                .collect::<MpcResult<Vec<_>>>()?;
+            let tweak = derive_taproot_tweak(&ctx.chain_id, caller, path);
+            let (sig, derived) = frost_bip340_aggregate_and_verify(
+                &root_k1,
+                &ecdsa_pks,
+                committee_threshold,
+                &committee_participants,
+                &coms,
+                &sig_shares,
+                payload_bytes,
+                &tweak,
+                taproot_tweak,
+            )?;
+            let output_pk_hex = hex::encode(derived.output_xonly);
+            SignedResponse {
+                request_key: req_key.clone(),
+                chain_id: ctx.chain_id.to_string(),
+                domain_id,
+                epoch,
+                signers,
+                caller: caller.to_string(),
+                path: path.to_owned(),
+                derived_public_key_hex: output_pk_hex.clone(),
+                derivation_digest_hex: hex::encode(tweak),
+                output: ThresholdOutput::TaprootBip340 {
+                    signature_hex: hex::encode(&sig.bytes),
+                    signature: sig,
+                    internal_public_key_hex: hex::encode(derived.internal_xonly),
+                    output_public_key_hex: output_pk_hex,
+                    taproot_address_mainnet: derived.mainnet_address,
+                    taproot_address_testnet: derived.testnet_address,
+                },
+            }
+        }
         other => {
             return Err(MpcError::InvalidParameters(format!(
                 "unsupported domain_id {other}"
@@ -6197,7 +6584,7 @@ fn handle_http_conn(mut stream: TcpStream, ctx: &Arc<NodeContext>) -> MpcResult<
     }
     let (code, payload) = match (method.as_str(), path) {
         ("GET", "/v1/mpc/status") => http_status(ctx),
-        ("GET", "/v1/mpc/public_key") => http_public_key(ctx, query),
+        ("GET", "/v1/mpc/public_key") | ("GET", "/v1/mpc/derive") => http_public_key(ctx, query),
         ("GET", p) if p.starts_with("/v1/mpc/signature/") => {
             let raw_key = &p["/v1/mpc/signature/".len()..];
             match percent_decode(raw_key) {
@@ -6647,6 +7034,14 @@ fn http_status(ctx: &Arc<NodeContext>) -> (u16, serde_json::Value) {
                     epoch: k.epoch,
                     root_public_key_hex: Bls12381G2::point_to_hex(&k.bls.group_public_key),
                 },
+                DomainStatus {
+                    domain_id: DOMAIN_TAPROOT_BIP340,
+                    curve: CurveKind::Secp256k1,
+                    purpose: "taproot_bip340".into(),
+                    threshold: k.threshold,
+                    epoch: k.epoch,
+                    root_public_key_hex: Secp256k1::point_to_hex(&k.ecdsa.group_public_key),
+                },
             ],
         ),
         None => (false, 0, Vec::new()),
@@ -6760,10 +7155,60 @@ fn http_public_key(ctx: &Arc<NodeContext>, query: &str) -> (u16, serde_json::Val
                 }),
             )
         }
+        DOMAIN_TAPROOT_BIP340 => {
+            let mode = match parse_taproot_query_mode(&params) {
+                Ok(m) => m,
+                Err(e) => return (400, serde_json::json!({ "error": e })),
+            };
+            let tweak = derive_taproot_tweak(&ctx.chain_id, caller, path);
+            match derive_taproot_key(&keys.ecdsa.group_public_key, &tweak, mode) {
+                Ok(derived) => (
+                    200,
+                    serde_json::json!({
+                        "chain_id": ctx.chain_id.to_string(),
+                        "domain_id": domain_id,
+                        "curve": "secp256k1",
+                        "caller": caller.to_string(),
+                        "path": path,
+                        "derivation_digest_hex": hex::encode(tweak),
+                        "derived_public_key_hex": hex::encode(derived.output_xonly),
+                        "internal_public_key_hex": hex::encode(derived.internal_xonly),
+                        "output_y_is_odd": derived.output_y_is_odd,
+                        "taproot_address_mainnet": derived.mainnet_address,
+                        "taproot_address_testnet": derived.testnet_address,
+                        "taproot_script_pubkey_hex": hex::encode(&derived.script_pubkey),
+                    }),
+                ),
+                Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
+            }
+        }
         _ => (
             400,
             serde_json::json!({ "error": format!("unknown domain_id {domain_id}") }),
         ),
+    }
+}
+
+fn parse_taproot_body_mode(
+    merkle_root_hex: Option<&str>,
+    untweaked: bool,
+) -> Result<TaprootTweakMode, String> {
+    if let Some(mr_hex) = merkle_root_hex.filter(|s| !s.is_empty()) {
+        if untweaked {
+            return Err(
+                "cannot set both taproot_untweaked=true and taproot_merkle_root_hex".into(),
+            );
+        }
+        let raw =
+            hex::decode(mr_hex).map_err(|e| format!("invalid taproot_merkle_root_hex: {e}"))?;
+        let merkle_root: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| "taproot_merkle_root_hex must decode to 32 bytes".to_owned())?;
+        Ok(TaprootTweakMode::ScriptTree { merkle_root })
+    } else if untweaked {
+        Ok(TaprootTweakMode::Untweaked)
+    } else {
+        Ok(TaprootTweakMode::KeyPathOnly)
     }
 }
 
@@ -6782,6 +7227,12 @@ fn http_direct_sign(ctx: &Arc<NodeContext>, body: &[u8]) -> (u16, serde_json::Va
         /// Domain 0 only: require an EOSIO-canonical signature (default `false`).
         #[serde(default)]
         eosio_canonical: bool,
+        /// Domain 3 only: optional 32-byte BIP-341 Tapscript Merkle root hex.
+        #[serde(default)]
+        taproot_merkle_root_hex: Option<String>,
+        /// Domain 3 only: sign raw untweaked BIP-340 on internal key (default `false`, uses BIP-341 key-path TapTweak).
+        #[serde(default)]
+        taproot_untweaked: bool,
     }
     let req: Req = match serde_json::from_slice(body) {
         Ok(r) => r,
@@ -6810,6 +7261,13 @@ fn http_direct_sign(ctx: &Arc<NodeContext>, body: &[u8]) -> (u16, serde_json::Va
             );
         }
     };
+    let taproot_mode = match parse_taproot_body_mode(
+        req.taproot_merkle_root_hex.as_deref(),
+        req.taproot_untweaked,
+    ) {
+        Ok(m) => m,
+        Err(e) => return (400, serde_json::json!({ "error": e })),
+    };
     let ckd_pair = req.ckd_a_g1_hex.zip(req.ckd_a_g2_hex);
     match orchestrate_sign(
         ctx,
@@ -6821,6 +7279,7 @@ fn http_direct_sign(ctx: &Arc<NodeContext>, body: &[u8]) -> (u16, serde_json::Va
         None,
         None,
         req.eosio_canonical,
+        taproot_mode,
     ) {
         Ok(resp) => (200, serde_json::to_value(resp).expect("resp json")),
         Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
@@ -6844,19 +7303,33 @@ fn http_observe_and_sign(ctx: &Arc<NodeContext>, body: &[u8]) -> (u16, serde_jso
         /// causes (`CanonicalRetryRecord`).
         #[serde(default)]
         eosio_canonical: bool,
+        /// Domain 3 only: optional 32-byte BIP-341 Tapscript Merkle root hex.
+        #[serde(default)]
+        taproot_merkle_root_hex: Option<String>,
+        /// Domain 3 only: sign raw untweaked BIP-340 on internal key (default `false`).
+        #[serde(default)]
+        taproot_untweaked: bool,
     }
-    let (envelope, ed_msg_hex, ckd_pair, eosio_canonical) = if let Ok(w) =
+    let (envelope, ed_msg_hex, ckd_pair, eosio_canonical, taproot_mode) = if let Ok(w) =
         serde_json::from_slice::<Wrapper>(body)
     {
+        let taproot_mode = match parse_taproot_body_mode(
+            w.taproot_merkle_root_hex.as_deref(),
+            w.taproot_untweaked,
+        ) {
+            Ok(m) => m,
+            Err(e) => return (400, serde_json::json!({ "error": e })),
+        };
         (
             w.envelope,
             w.ed25519_message_hex,
             w.ckd_a_g1_hex.zip(w.ckd_a_g2_hex),
             w.eosio_canonical,
+            taproot_mode,
         )
     } else {
         match serde_json::from_slice::<SignRequestProofEnvelope>(body) {
-            Ok(env) => (env, None, None, false),
+            Ok(env) => (env, None, None, false, TaprootTweakMode::KeyPathOnly),
             Err(e) => {
                 return (
                     400,
@@ -6914,6 +7387,7 @@ fn http_observe_and_sign(ctx: &Arc<NodeContext>, body: &[u8]) -> (u16, serde_jso
         Some(gate),
         Some(req_key),
         eosio_canonical,
+        taproot_mode,
     ) {
         Ok(resp) => (200, serde_json::to_value(resp).expect("resp json")),
         Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
@@ -9055,6 +9529,218 @@ mod tests {
             assert_eq!(st.committee.participants, vec![1, 2, 3]);
             assert_eq!(st.keys.as_ref().map(key_fingerprint), Some(old_fp));
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prr_audit_uncommitted_reshare_peer_cannot_invoke_committed_committee_rpcs() {
+        let dir = test_dir("prr-audit-uncommitted-peer");
+        let ctx = test_ctx(&dir);
+        let c = committee(0);
+        let root_keys = root_keys_of(&c[0]);
+        let bundle = NodeKeyBundle {
+            participant_id: 1,
+            threshold: 2,
+            participants: vec![1, 2, 3],
+            epoch: 0,
+            committee_peers: five_peers()[..3].to_vec(),
+            ecdsa: c[0].ecdsa.clone(),
+            ed25519: c[0].ed25519.clone(),
+            bls: c[0].bls.clone(),
+        };
+        let fp_hex = hex::encode(key_fingerprint(&bundle));
+        let k1_commits: Vec<String> = bundle
+            .ecdsa
+            .feldman_commitments
+            .iter()
+            .map(Secp256k1::point_to_hex)
+            .collect();
+        let ed_commits: Vec<String> = bundle
+            .ed25519
+            .feldman_commitments
+            .iter()
+            .map(Ed25519::point_to_hex)
+            .collect();
+        let bls_commits: Vec<String> = bundle
+            .bls
+            .feldman_commitments
+            .iter()
+            .map(Bls12381G2::point_to_hex)
+            .collect();
+        lock_state(&ctx).keys = Some(bundle);
+
+        // Arm Node 1 for a reshare onboarding uncommitted joining peers 4 and 5.
+        let new_peers = five_peers();
+        let plan = ResharePlan {
+            target_epoch: 1,
+            old_threshold: Some(2),
+            dealers: vec![1, 2, 3],
+            new_threshold: 3,
+            new_peers: new_peers.clone(),
+            old_peers: Vec::new(),
+            expected_root_keys: Some(root_keys),
+            confirm: true,
+        };
+        let (code, body) = http_reshare_arm(&ctx, serde_json::to_string(&plan).unwrap().as_bytes());
+        assert_eq!(code, 200, "reshare arm failed: {body}");
+
+        // Peer 4 is now in the temporary AMPC01 allowlist (Ping succeeds), ...
+        assert!(effective_peer_allowlist(&ctx).contains_key(&4));
+        assert!(matches!(
+            handle_peer_rpc(&ctx, 4, PeerRequest::Ping),
+            Ok(PeerResponse::Pong { .. })
+        ));
+
+        // ... but MUST be rejected on every committed-committee RPC AND on ReshareStart
+        // (cannot prematurely consume dealer 1's one-shot arm!).
+        let forbidden: Vec<PeerRequest> = vec![
+            PeerRequest::SyncBlock {
+                raw_signed_block_hex: None,
+                block_num: Some(101),
+            },
+            PeerRequest::DkgStart {
+                session_id: "evil-dkg".into(),
+                epoch: 1,
+            },
+            PeerRequest::RefreshStart {
+                session_id: "evil-ref".into(),
+                new_threshold: 2,
+                base_fingerprint_hex: fp_hex.clone(),
+            },
+            PeerRequest::TripleInit {
+                session_id: "evil-triple".into(),
+            },
+            PeerRequest::FrostR1 {
+                session_id: "evil-frost".into(),
+                key_fingerprint_hex: fp_hex.clone(),
+            },
+            PeerRequest::TaprootR1 {
+                session_id: "evil-taproot".into(),
+                key_fingerprint_hex: fp_hex.clone(),
+            },
+            PeerRequest::CeremonyAbort {
+                session_id: "other-session".into(),
+            },
+            PeerRequest::CeremonyStatus {
+                session_id: "other-session".into(),
+                fingerprint_hex: fp_hex,
+            },
+            PeerRequest::ReshareStart {
+                session_id: "evil-reshare".into(),
+                target_epoch: 1,
+                old_threshold: 2,
+                old_participants: vec![1, 2, 3],
+                dealers: vec![1, 2, 3],
+                new_threshold: 3,
+                new_peers,
+                old_ecdsa_commitments_hex: k1_commits,
+                old_ed25519_commitments_hex: ed_commits,
+                old_bls_commitments_hex: bls_commits,
+            },
+        ];
+        for req in forbidden {
+            let err = handle_peer_rpc(&ctx, 4, req).unwrap_err();
+            assert!(
+                err.to_string().contains("unauthorized peer 4"),
+                "expected unauthorized error for peer 4, got {err}"
+            );
+        }
+        // Dealer 1's one-shot reshare arm must still be intact after peer 4's rejected attempts!
+        assert!(lock_state(&ctx).reshare_arm.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prr_audit_expired_reshare_session_is_pruned_from_allowlist_and_endpoint_lookup() {
+        let dir = test_dir("prr-audit-expired-reshare");
+        let ctx = test_ctx(&dir);
+        let c = committee(0);
+        let root_keys = root_keys_of(&c[0]);
+        let bundle = NodeKeyBundle {
+            participant_id: 1,
+            threshold: 2,
+            participants: vec![1, 2, 3],
+            epoch: 0,
+            committee_peers: five_peers()[..3].to_vec(),
+            ecdsa: c[0].ecdsa.clone(),
+            ed25519: c[0].ed25519.clone(),
+            bls: c[0].bls.clone(),
+        };
+        let k1_commits: Vec<String> = bundle
+            .ecdsa
+            .feldman_commitments
+            .iter()
+            .map(Secp256k1::point_to_hex)
+            .collect();
+        let ed_commits: Vec<String> = bundle
+            .ed25519
+            .feldman_commitments
+            .iter()
+            .map(Ed25519::point_to_hex)
+            .collect();
+        let bls_commits: Vec<String> = bundle
+            .bls
+            .feldman_commitments
+            .iter()
+            .map(Bls12381G2::point_to_hex)
+            .collect();
+        lock_state(&ctx).keys = Some(bundle);
+
+        let new_peers = five_peers();
+        let plan = ResharePlan {
+            target_epoch: 1,
+            old_threshold: Some(2),
+            dealers: vec![1, 2, 3],
+            new_threshold: 3,
+            new_peers: new_peers.clone(),
+            old_peers: Vec::new(),
+            expected_root_keys: Some(root_keys),
+            confirm: true,
+        };
+        let (code, body) = http_reshare_arm(&ctx, serde_json::to_string(&plan).unwrap().as_bytes());
+        assert_eq!(code, 200, "arm failed: {body}");
+
+        // Committed peer 2 starts the reshare session, consuming the arm and adding peers 4 & 5.
+        handle_peer_rpc(
+            &ctx,
+            2,
+            PeerRequest::ReshareStart {
+                session_id: "stalled-reshare".into(),
+                target_epoch: 1,
+                old_threshold: 2,
+                old_participants: vec![1, 2, 3],
+                dealers: vec![1, 2, 3],
+                new_threshold: 3,
+                new_peers,
+                old_ecdsa_commitments_hex: k1_commits,
+                old_ed25519_commitments_hex: ed_commits,
+                old_bls_commitments_hex: bls_commits,
+            },
+        )
+        .unwrap();
+
+        assert!(effective_peer_allowlist(&ctx).contains_key(&4));
+        assert!(lookup_peer_endpoint(&ctx, 4).is_ok());
+
+        // Age the stalled session past CEREMONY_SESSION_TTL -> both allowlist and endpoint lookup
+        // must immediately prune and reject uncommitted peer 4!
+        {
+            let mut st = lock_state(&ctx);
+            let sess = st.reshare_sessions.get_mut("stalled-reshare").unwrap();
+            sess.started = Instant::now() - CEREMONY_SESSION_TTL - Duration::from_secs(1);
+        }
+        assert!(
+            !effective_peer_allowlist(&ctx).contains_key(&4),
+            "expired reshare session leaked peer 4 into AMPC01 allowlist"
+        );
+        assert!(
+            lookup_peer_endpoint(&ctx, 4).is_err(),
+            "expired reshare session leaked peer 4 into lookup_peer_endpoint"
+        );
+        assert!(
+            lock_state(&ctx).reshare_sessions.is_empty(),
+            "expired reshare session was not pruned"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

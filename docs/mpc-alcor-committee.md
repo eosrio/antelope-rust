@@ -1,6 +1,6 @@
 # Multi-Operator `antelope-mpc` Committee Guide (Alcor Testnet)
 
-This guide covers end-to-end operator setup, `peer-keygen` key exchange, TOML configuration, bearer-token admin authentication, initial `2-of-3` DKG bootstrap, and live **zero-address-change dynamic committee resharing** (`2-of-3 -> 3-of-5` expansion and `3-of-5 -> 2-of-3` operator removal) for a multi-operator committee (for example, **Alcor + EOS Rio + 3 Block Producers** on Alcor Testnet).
+This guide covers end-to-end operator setup, `peer-keygen` key exchange, TOML configuration, bearer-token admin authentication, initial `2-of-3` DKG bootstrap, live **zero-address-change dynamic committee resharing** (`2-of-3 -> 3-of-5` expansion and `3-of-5 -> 2-of-3` operator removal), **Domain 3 Native Bitcoin Taproot (BIP-340 FROST + BIP-341 TapTweak + Bech32m `bc1p...`/`tb1p...`)**, and the **Reference Relayer (`antelope-mpc relayer`)** for a multi-operator committee (for example, **Alcor + EOS Rio + 3 Block Producers** on Alcor Testnet).
 
 > **Note:** Every hostname (`*.example.net`), chain ID, and key hex in this document is a synthetic example placeholder. Never reuse example keys or tokens.
 
@@ -11,10 +11,11 @@ This guide covers end-to-end operator setup, `peer-keygen` key exchange, TOML co
 Each operator runs an independent `antelope-mpc node` OS process with:
 
 - **Mutually authenticated, forward-secret P2P transport (`AMPC01`):** Static pinned Ed25519 peer identities (`ed25519:<64-hex>`), ephemeral X25519 Diffie-Hellman per connection, `±30 s` anti-replay window, and directional `ChaCha20-Poly1305` AEAD.
-- **Encrypted per-node key-share vault:** `ChaCha20-Poly1305` + `PBKDF2-HMAC-SHA256` (`100,000` iterations) storing **only** that node's threshold shares across all three active domains plus the authenticated committee peer directory:
-  - **Domain 0 (`0_secp256k1`):** Presignature-free 3-round `t-of-n` ECDSA (EVM, Antelope K1 with `eosio_canonical`, Bitcoin).
+- **Encrypted per-node key-share vault:** `ChaCha20-Poly1305` + `PBKDF2-HMAC-SHA256` (`100,000` iterations) storing **only** that node's threshold shares across all four active domains plus the authenticated committee peer directory:
+  - **Domain 0 (`0_secp256k1`):** Presignature-free 3-round `t-of-n` ECDSA (EVM, Antelope K1 with `eosio_canonical`, legacy Bitcoin).
   - **Domain 1 (`1_ed25519`):** RFC 9591 2-round `t-of-n` FROST Ed25519 (Solana, Ed25519 chains).
   - **Domain 2 (`2_bls12381_g2`):** 1-round `t-of-n` publicly verifiable BLS12-381 Confidential Key Derivation (CKD).
+  - **Domain 3 (`3_taproot_bip340`):** Native Bitcoin Taproot 2-round `t-of-n` BIP-340 Schnorr / FROST on `secp256k1` with BIP-341 `TapTweak` and BIP-350 Bech32m (`bc1p...` / `tb1p...`), sharing the `secp256k1` threshold root key with strict KDF domain isolation (`"antelope-mpc v0.1.0 taproot derivation:"`).
 - **Embedded Savanna light client:** Verifies finalized Savanna BLS12-381 QCs and `SavannaActionProof` action receipts from a pinned `[trust_anchor]`.
 - **Two-phase epoch commit with echo broadcast:** Every relayed round is signed by its sender's pinned identity key, echo-confirmed committee-wide before any secret share leaves a process, staged in `<vault_path>.pending`, and switched atomically only on a commit certificate signed by all target committee members.
 
@@ -426,4 +427,165 @@ antelope-mpc reshare-demo \
   --new-threshold 3 --new-total 5
 ```
 
-This runs an offline 3-domain DKG, reshares `2-of-3 -> 3-of-5`, asserts bit-for-bit root public key equality across `Secp256k1`, `Ed25519`, and `Bls12381G2`, and prints sample derived EVM EIP-55, Solana Base58, and Antelope K1 keys.
+This runs an offline 3-curve / 4-domain DKG, reshares `2-of-3 -> 3-of-5`, asserts bit-for-bit root public key equality across `Secp256k1`, `Ed25519`, and `Bls12381G2`, and prints sample derived EVM EIP-55, Solana Base58, Antelope K1, and Bitcoin Taproot (`bc1p...` / `tb1p...`) addresses.
+
+---
+
+## 9. Domain 3 — Native Bitcoin Taproot (BIP-340 FROST + BIP-341 TapTweak + Bech32m)
+
+Domain 3 (`domain_id = 3`) produces standard 64-byte **BIP-340 Schnorr** signatures (`r_x || s`) over `secp256k1` using 2-round threshold FROST with:
+
+- **Strict cryptographic domain isolation:** Derives the internal key with `"antelope-mpc v0.1.0 taproot derivation:"` so Domain 3 Taproot keys never reuse Domain 0 ECDSA keys for the same `(chain_id, caller, path)`.
+- **Full even-Y parity normalization:** Handles even-Y lifting on the internal key `P`, the BIP-341 tweaked output key `Q`, and the aggregated nonce `R`, using BIP-340 tagged hashes (`BIP0340/aux`, `BIP0340/nonce`, `BIP0340/challenge`, and `TapTweak`).
+- **Zero-change compatibility with dynamic resharing:** Because Domain 3 re-uses the shared `secp256k1` threshold root key, every derived `bc1p...` / `tb1p...` Taproot deposit address stays **bit-for-bit identical** across `2-of-3 -> 3-of-5` and `3-of-5 -> 2-of-3` resharing ceremonies, and requires **no Beaver triples**.
+
+### 9.1 Deriving Taproot Addresses (`GET /v1/mpc/derive` or `antelope-mpc derive`)
+
+Query any node over HTTP (`GET /v1/mpc/derive` is an alias for `GET /v1/mpc/public_key`) or via the CLI:
+
+```bash
+# Default: BIP-341 key-path-only spend (TapTweak with empty script tree)
+antelope-mpc derive \
+  --node-url http://127.0.0.1:8787 \
+  --domain-id 3 \
+  --caller alice \
+  --path btc/0
+
+# Optional: commit to a 32-byte Tapscript Merkle root
+antelope-mpc derive \
+  --node-url http://127.0.0.1:8787 \
+  --domain-id 3 \
+  --caller alice \
+  --path btc/0 \
+  --merkle-root-hex <64-hex-merkle-root>
+
+# Optional: raw untweaked BIP-340 internal key (no BIP-341 TapTweak)
+antelope-mpc derive \
+  --node-url http://127.0.0.1:8787 \
+  --domain-id 3 \
+  --caller alice \
+  --path btc/0 \
+  --untweaked
+```
+
+Example JSON response:
+
+```json
+{
+  "chain_id": "0000...",
+  "domain_id": 3,
+  "curve": "secp256k1",
+  "caller": "alice",
+  "path": "btc/0",
+  "derivation_digest_hex": "...",
+  "derived_public_key_hex": "<32-byte-tweaked-xonly-pubkey>",
+  "internal_public_key_hex": "<32-byte-internal-xonly-pubkey>",
+  "output_y_is_odd": false,
+  "taproot_address_mainnet": "bc1p...",
+  "taproot_address_testnet": "tb1p...",
+  "taproot_script_pubkey_hex": "5120<32-byte-tweaked-xonly-pubkey>"
+}
+```
+
+### 9.2 Signing a 32-Byte Taproot Sighash (`POST /v1/mpc/sign` or `/v1/mpc/observe_and_sign`)
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8787/v1/mpc/sign \
+  -H "Authorization: Bearer ${ANTELOPE_MPC_ADMIN_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "domain_id": 3,
+    "caller": "alice",
+    "path": "btc/0",
+    "payload_hex": "<64-hex-taproot-sighash>"
+  }'
+```
+
+Optional Domain 3 request fields (same on `POST /v1/mpc/observe_and_sign`):
+- `"taproot_merkle_root_hex": "<64-hex>"` — spend key-path of a Tapscript-committed output.
+- `"taproot_untweaked": true` — sign raw untweaked BIP-340 Schnorr against `internal_public_key_hex`.
+
+Every signature is verified fail-closed by `verify_schnorr_bip340` (`k256::schnorr::VerifyingKey::verify_raw`) before the MPC coordinator returns `output.kind = "taproot_bip340"`.
+
+---
+
+## 10. Reference Relayer Deployment (`antelope-mpc relayer`)
+
+The built-in reference relayer (`antelope-mpc relayer`) closes the on-chain request/response loop for `mpc.signer`:
+
+1. Polls `/v1/chain/get_info` and `/v1/chain/get_table_rows` (`mpc.signer::requests`, `status == 0`) with pagination.
+2. Enforces Savanna finality (`created_block <= last_irreversible_block_num` when `require_irreversible = true`) and persists an atomic JSON cursor/dedup state file (`state_path`) so restarts never double-submit or stall.
+3. Calls the local MPC node's authenticated `POST /v1/mpc/sign` with `Authorization: Bearer <token>` (or `POST /v1/mpc/observe_and_sign` when `use_action_proofs = true`). HTTP `401`/`403` auth errors fail closed immediately without mutating cursor state.
+4. Packs exact `fc::raw` bytes for `mpc.signer::respond(responder, request_id, derived_pubkey, signature)`, signs with a dedicated relayer key loaded strictly from file or environment variable, and pushes `/v1/chain/push_transaction` with bounded exponential-backoff retry on transient `5xx`/`429`/network errors.
+5. Defaults safely to **Antelope `respond`-only mode**; optional `[target_chain]` broadcasters can forward signed foreign transactions to EVM (`eth_sendRawTransaction`), Solana (`sendTransaction`), Bitcoin (`sendrawtransaction`), or a custom webhook.
+
+### 10.1 Provisioning Dedicated Relayer Credentials
+
+1. Create a dedicated Antelope account/permission registered as an active member in `mpc.signer::committee` (`setmember`).
+2. Store its private key (`PVT_K1_...`, `PVT_R1_...`, or legacy WIF) in a `chmod 0600` file (e.g., `/etc/antelope-mpc/relayer.key`) OR inject via `ANTELOPE_MPC_RELAYER_KEY`. **Never commit or hardcode private keys in TOML or source code.**
+3. Inject the local MPC node's admin bearer token via `ANTELOPE_MPC_ADMIN_TOKEN` (or `mpc_admin_token_file` with mode `0600`).
+
+### 10.2 Example `relayer.toml` Schema
+
+```toml
+antelope_rpc_url = "http://127.0.0.1:8888"
+mpc_node_url = "http://127.0.0.1:8787"
+mpc_contract = "mpc.signer"
+
+# Optional: pin 64-hex Alcor Testnet chain_id (checked against /v1/chain/get_info)
+chain_id = "0000000000000000000000000000000000000000000000000000000000000000"
+
+# Active committee responder account submitting mpc.signer::respond
+responder = "relayer.mpc"
+responder_permission = "active"
+
+# Dedicated relayer key file (chmod 0600); omit to read ANTELOPE_MPC_RELAYER_KEY env var
+relayer_key_file = "/etc/antelope-mpc/relayer.key"
+relayer_key_env = "ANTELOPE_MPC_RELAYER_KEY"
+
+# MPC bearer token loaded from env var ANTELOPE_MPC_ADMIN_TOKEN (or set mpc_admin_token_file)
+mpc_admin_token_env = "ANTELOPE_MPC_ADMIN_TOKEN"
+
+# Atomic cursor & dedup persistence path (prevents duplicate responds across restarts)
+state_path = "/var/lib/antelope-mpc/relayer.state.json"
+
+poll_interval_ms = 500
+table_batch_limit = 100
+require_irreversible = true
+use_action_proofs = false
+eosio_canonical = false
+tx_expiration_secs = 60
+
+# Bounded retry with exponential backoff on transient 5xx/429/network faults
+max_retries = 3
+initial_backoff_ms = 250
+max_backoff_ms = 5000
+
+# Optional loopback Prometheus /metrics and /healthz server
+metrics_listen = "127.0.0.1:9109"
+
+# Optional target-chain broadcasters (omit all keys for safe Antelope respond-only mode)
+[target_chain]
+# evm_rpc_url = "http://127.0.0.1:8545"
+# solana_rpc_url = "http://127.0.0.1:8899"
+# bitcoin_rpc_url = "http://127.0.0.1:8332"
+# webhook_url = "http://127.0.0.1:9000/hook"
+```
+
+### 10.3 Running the Relayer & Scraping Metrics
+
+```bash
+# Single poll cycle dry-run (prints JSON PollCycleReport and exits)
+export ANTELOPE_MPC_ADMIN_TOKEN="<operator-local-admin-token>"
+antelope-mpc relayer --config /etc/antelope-mpc/relayer.toml --once
+
+# Continuous daemon mode (emits structured JSON logs to stderr)
+antelope-mpc relayer --config /etc/antelope-mpc/relayer.toml
+```
+
+Verify liveness and Prometheus counters (including `antelope_mpc_relayer_polls_total`, `antelope_mpc_relayer_mpc_sign_ok_total`, `antelope_mpc_relayer_mpc_auth_err_total`, `antelope_mpc_relayer_respond_push_ok_total`, `antelope_mpc_relayer_retries_total`, and `antelope_mpc_relayer_last_processed_request_id`):
+
+```bash
+curl -fsS http://127.0.0.1:9109/healthz
+curl -fsS http://127.0.0.1:9109/metrics
+```

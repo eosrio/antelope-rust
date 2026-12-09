@@ -522,7 +522,7 @@ fn http_service_serves_status_derived_keys_observed_signatures_and_enforces_refr
     let (code, body) = http_request(&addr, "GET", "/v1/mpc/status", None);
     assert_eq!(code, 200);
     let status: CoordinatorStatus = serde_json::from_str(&body).unwrap();
-    assert_eq!(status.domains.len(), 3);
+    assert_eq!(status.domains.len(), 4);
     assert_eq!(status.threshold, 2);
     assert_eq!(
         status
