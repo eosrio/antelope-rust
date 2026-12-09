@@ -27,6 +27,10 @@
 //!   by at least `D` on every node, then roll the new `lease_ttl_ms`, then restore the margin.
 //! - Heartbeats are accepted only from the producer they name as leader; a coordinated
 //!   `HandoffTransfer` only from the current leader at the current epoch.
+//! - Replicated `safety.dat` bytes are merged only from the current leader at the current epoch
+//!   (`FsiReplicate`, `HandoffTransfer`) or from a voter granting this node's own campaign
+//!   (`VoteResponse`), and only after every record passed the wall-clock and ordering bounds
+//!   (PRR-068). A refused `FsiReplicate` never raises the local epoch.
 //! - The `fsi_seq` replication counter lives in memory and is persisted lazily with the next
 //!   fence write (it only orders FSI ACKs within one epoch).
 //!
@@ -36,6 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use antelope_crypto::{BlsPublicKey, BlsSignature};
@@ -44,7 +49,11 @@ use antelope_primitives::Checksum256;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{HaMeshConfig, HaNodeRole, HaPeerStatus, HaRoleState, MAX_LEASE_TTL_MS};
+use super::fsi_store::{FsiWallBounds, validate_inbound_safety_bytes};
+use super::{
+    FsiMergeRejectReason, HaClock, HaMeshConfig, HaNodeRole, HaPeerStatus, HaRejectCounters,
+    HaRoleState, MAX_LEASE_TTL_MS, SystemWallClock,
+};
 
 /// Durable fence file magic (`"HAMSH1\0\1"`).
 const FENCE_MAGIC: u64 = 0x4841_4D53_4831_0001;
@@ -308,7 +317,13 @@ pub enum HaWireMessage {
         reason: Option<String>,
     },
     /// Track P5 Phase 2: Active leader requesting `t - 1` remote partial BLS12-381 vote shares
-    /// with embedded `proposed_fsi` so each cosigner independently enforces `SB-04` before signing.
+    /// with embedded `proposed_fsi`.
+    ///
+    /// A cosigner accepts it only from the producer it recognises as leader of its current
+    /// epoch, bounds the proposed timestamps by its own wall clock, and persists `proposed_fsi`
+    /// with `SB-04` monotonicity before signing. It does not see or validate the block, so it
+    /// cannot stop a compromised leader from sending conflicting requests to disjoint cosigner
+    /// sets (see `threshold.rs` for the resulting guarantee).
     ThresholdSignRequest {
         epoch: u64,
         request_id: u64,
@@ -489,6 +504,8 @@ struct PeerTracker {
     lease_ttl_mismatch_warned_ms: Option<u64>,
     /// Engine time of the last refused-heartbeat warning (rate limit).
     heartbeat_refusal_warned_ms: Option<u64>,
+    /// Engine time of the last refused-safety-bytes warning (rate limit).
+    fsi_reject_warned_ms: Option<u64>,
 }
 
 impl PeerTracker {
@@ -505,6 +522,7 @@ impl PeerTracker {
             advertised_lease_ttl_ms: None,
             lease_ttl_mismatch_warned_ms: None,
             heartbeat_refusal_warned_ms: None,
+            fsi_reject_warned_ms: None,
         }
     }
 }
@@ -556,6 +574,10 @@ pub struct HaQuorumEngine {
     /// Local chain health updated by `NodeRuntime`.
     local_head_block_num: u32,
     local_head_age_ms: u64,
+    /// Wall clock (Unix ms) bounding inbound replicated vote timestamps (PRR-068).
+    wall_clock: Arc<dyn HaClock>,
+    /// Refused cosign / replicated-FSI counters shared with the service.
+    rejects: Arc<HaRejectCounters>,
 }
 
 impl HaQuorumEngine {
@@ -588,6 +610,94 @@ impl HaQuorumEngine {
             handoff_target_epoch: None,
             local_head_block_num: 0,
             local_head_age_ms: 0,
+            wall_clock: Arc::new(SystemWallClock),
+            rejects: Arc::default(),
+        }
+    }
+
+    /// Replaces the wall clock (Unix ms) used to bound inbound replicated vote timestamps.
+    pub fn set_wall_clock(&mut self, wall_clock: Arc<dyn HaClock>) {
+        self.wall_clock = wall_clock;
+    }
+
+    /// Shares `rejects` as this engine's refusal counters.
+    pub fn set_reject_counters(&mut self, rejects: Arc<HaRejectCounters>) {
+        self.rejects = rejects;
+    }
+
+    /// Refused cosign / replicated-FSI counters.
+    #[must_use]
+    pub const fn reject_counters(&self) -> &Arc<HaRejectCounters> {
+        &self.rejects
+    }
+
+    /// Whether `peer_id` is a configured producer (eligible to lead).
+    #[must_use]
+    pub fn peer_can_lead(&self, peer_id: &str) -> bool {
+        self.peers.get(peer_id).is_some_and(|p| p.role.can_lead())
+    }
+
+    /// Whether `from_peer` is the producer this node recognises as the current leader.
+    #[must_use]
+    pub fn is_current_leader(&self, from_peer: &str) -> bool {
+        self.leader_id.as_deref() == Some(from_peer) && self.peer_can_lead(from_peer)
+    }
+
+    /// Counts and (rate-limited per peer) logs one refused replicated `safety.dat` frame.
+    fn record_fsi_reject(
+        &mut self,
+        from_peer: &str,
+        frame: &'static str,
+        reason: FsiMergeRejectReason,
+        detail: &str,
+        now_ms: u64,
+    ) {
+        self.rejects.record_fsi_merge(reason);
+        let warn_now = self.peers.get_mut(from_peer).is_none_or(|p| {
+            let due = p
+                .fsi_reject_warned_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= HA_PEER_WARN_INTERVAL_MS);
+            if due {
+                p.fsi_reject_warned_ms = Some(now_ms);
+            }
+            due
+        });
+        if warn_now {
+            tracing::warn!(
+                target: "ha_mesh",
+                from_peer,
+                frame,
+                reason = reason.as_str(),
+                detail,
+                "refused replicated [ha_mesh] safety.dat bytes"
+            );
+        }
+    }
+
+    /// Checks inbound replicated `safety.dat` bytes against the wall-clock and ordering bounds,
+    /// counting and logging a refusal.
+    fn check_inbound_safety_bytes(
+        &mut self,
+        from_peer: &str,
+        frame: &'static str,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> bool {
+        let bounds = FsiWallBounds {
+            timing: self.config.chain_timing,
+            wall_now_ms: self.wall_clock.now_ms(),
+            max_future_ms: self.config.max_future_vote_ms,
+        };
+        match validate_inbound_safety_bytes(bytes, &bounds) {
+            Ok(()) => true,
+            Err(violation) => {
+                let detail = match violation.skew_ahead_ms() {
+                    Some(skew) => format!("{violation} (observed skew {skew} ms)"),
+                    None => violation.to_string(),
+                };
+                self.record_fsi_reject(from_peer, frame, violation.merge_reason(), &detail, now_ms);
+                false
+            }
         }
     }
 
@@ -767,6 +877,11 @@ impl HaQuorumEngine {
                 .heartbeat_refusals
                 .not_sender
                 .saturating_add(self.heartbeat_refusals.not_producer),
+            // Filled by the service, which owns the threshold share.
+            threshold_compromise_tolerant: false,
+            threshold_crash_tolerance: None,
+            cosign_requests_rejected: self.rejects.cosign_counts().iter().sum(),
+            fsi_merges_rejected: self.rejects.fsi_merge_counts().iter().sum(),
         }
     }
 
@@ -1328,6 +1443,34 @@ impl HaQuorumEngine {
                 }
 
                 if !safety_bytes.is_empty() {
+                    // Only a grant for this node's own campaign in the current epoch carries
+                    // watermarks it must absorb; anything else is unsolicited.
+                    let own_campaign = vote_granted
+                        && epoch == self.current_epoch()
+                        && self.fence.state().voted_for_epoch == epoch
+                        && self.fence.state().voted_for_node.as_deref()
+                            == Some(self.config.node_id.as_str());
+                    if !own_campaign {
+                        self.record_fsi_reject(
+                            from_peer,
+                            "vote_response",
+                            FsiMergeRejectReason::NonLeader,
+                            "safety bytes in a vote response that is not a grant for this node's current campaign",
+                            now_ms,
+                        );
+                        return Ok((actions, events));
+                    }
+                    // A grant whose watermarks cannot be absorbed is not counted: becoming
+                    // leader without them could let this node vote against a vote the voter
+                    // already signed with the same key.
+                    if !self.check_inbound_safety_bytes(
+                        from_peer,
+                        "vote_response",
+                        &safety_bytes,
+                        now_ms,
+                    ) {
+                        return Ok((actions, events));
+                    }
                     events.push(QuorumEvent::MergeSafetyBytes {
                         from_peer: from_peer.to_owned(),
                         epoch,
@@ -1393,7 +1536,37 @@ impl HaQuorumEngine {
                 safety_bytes,
             } => {
                 let cur = self.current_epoch();
-                if epoch < cur {
+                // PRR-068: merge only the current leader's replication of the current epoch.
+                // A higher epoch is never adopted from this frame (a new leader announces itself
+                // with a heartbeat first), so a peer cannot raise the epoch or push watermarks
+                // by replicating.
+                let refusal = if epoch != cur {
+                    self.record_fsi_reject(
+                        from_peer,
+                        "fsi_replicate",
+                        FsiMergeRejectReason::Epoch,
+                        &format!("frame epoch {epoch} != local epoch {cur}"),
+                        now_ms,
+                    );
+                    true
+                } else if !self.is_current_leader(from_peer) {
+                    self.record_fsi_reject(
+                        from_peer,
+                        "fsi_replicate",
+                        FsiMergeRejectReason::NonLeader,
+                        &format!("sender is not the current leader {:?}", self.leader_id),
+                        now_ms,
+                    );
+                    true
+                } else {
+                    !self.check_inbound_safety_bytes(
+                        from_peer,
+                        "fsi_replicate",
+                        &safety_bytes,
+                        now_ms,
+                    )
+                };
+                if refusal {
                     actions.push(QuorumAction::SendTo {
                         peer_id: from_peer.to_owned(),
                         msg: HaWireMessage::FsiReplicateAck {
@@ -1405,11 +1578,6 @@ impl HaQuorumEngine {
                         },
                     });
                     return Ok((actions, events));
-                }
-                if epoch > cur {
-                    let mut st = self.fence.state().clone();
-                    st.current_epoch = epoch;
-                    self.persist_fence(st)?;
                 }
                 self.record_local_fsi_seq(fsi_seq);
                 events.push(QuorumEvent::MergeSafetyBytes {
@@ -1500,6 +1668,29 @@ impl HaQuorumEngine {
                             target_id: self.config.node_id.clone(),
                             accepted: false,
                             reason: Some("node is not the designated producer target".to_owned()),
+                        },
+                    });
+                    return Ok((actions, events));
+                }
+
+                // The handoff leader's final safety.dat must pass the bounds: campaigning without
+                // it could let this node vote against the old leader's last votes.
+                if !self.check_inbound_safety_bytes(
+                    from_peer,
+                    "handoff_transfer",
+                    &safety_bytes,
+                    now_ms,
+                ) {
+                    actions.push(QuorumAction::SendTo {
+                        peer_id: from_peer.to_owned(),
+                        msg: HaWireMessage::HandoffAck {
+                            next_epoch,
+                            target_id: self.config.node_id.clone(),
+                            accepted: false,
+                            reason: Some(
+                                "handoff safety.dat failed the wall-clock or ordering bounds"
+                                    .to_owned(),
+                            ),
                         },
                     });
                     return Ok((actions, events));
@@ -1599,6 +1790,8 @@ mod tests {
                 allow_non_durable_state: true,
                 threshold_bls_share_file: None,
                 threshold_sign_timeout_ms: 120,
+                chain_timing: None,
+                max_future_vote_ms: 5_000,
                 peers,
             }
         })
@@ -1752,6 +1945,8 @@ mod tests {
             allow_non_durable_state: true,
             threshold_bls_share_file: None,
             threshold_sign_timeout_ms: 120,
+            chain_timing: None,
+            max_future_vote_ms: 5_000,
             peers: vec![HaMeshPeerConfig {
                 id: peer_id.to_owned(),
                 address: "127.0.0.1:0".to_owned(),
@@ -2403,20 +2598,30 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut nodes = three_engines(tmp.path());
         let state_file = nodes[W].config().state_file.clone();
+        // Replication is merged only from the recognised leader of the current epoch.
+        nodes[W]
+            .on_message("prod-1", heartbeat(1, "prod-1", 600, 900), 900, Vec::new())
+            .unwrap();
         let before = nodes[W].fence_persist_count();
+        let empty_file =
+            antelope_finality::encode_safety_file_v1(&std::collections::BTreeMap::new()).unwrap();
         for seq in 1..=100u64 {
-            nodes[W]
+            let (_, events) = nodes[W]
                 .on_message(
                     "prod-1",
                     HaWireMessage::FsiReplicate {
-                        epoch: 0,
+                        epoch: 1,
                         fsi_seq: seq,
-                        safety_bytes: vec![1, 2, 3],
+                        safety_bytes: empty_file.clone(),
                     },
                     1_000,
                     Vec::new(),
                 )
                 .unwrap();
+            assert!(matches!(
+                events.as_slice(),
+                [QuorumEvent::MergeSafetyBytes { .. }]
+            ));
         }
         for _ in 0..100 {
             nodes[W].next_fsi_seq();
@@ -2431,7 +2636,7 @@ mod tests {
         nodes[W]
             .on_message(
                 "prod-1",
-                heartbeat(1, "prod-1", 600, 1_000),
+                heartbeat(2, "prod-1", 600, 1_000),
                 1_000,
                 Vec::new(),
             )

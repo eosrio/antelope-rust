@@ -32,10 +32,12 @@ use std::time::{Duration, Instant};
 
 use antelope_crypto::BlsPublicKey;
 use antelope_finality::{
-    FileSafetyStore, FinalizerSafetyInfo, SafetyStore, SafetyStoreError, encode_safety_file_v1,
+    FileSafetyStore, FinalizerSafetyInfo, SafetyStore, SafetyStoreError, decode_safety_file_v2,
+    encode_safety_file_v1,
 };
+use antelope_primitives::BlockSlot;
 
-use super::{FsiSyncMode, HaSigningGate};
+use super::{FsiSyncMode, HaChainTiming, HaSigningGate};
 
 /// Vote refusal of a closed `[ha_mesh]` signing gate (fenced or standby).
 pub(crate) const FSI_GATE_REFUSED_MSG: &str =
@@ -510,6 +512,180 @@ impl SafetyStore for HaSafetyStore {
     }
 }
 
+/// Wall-clock bounds applied to every proposed or replicated finalizer safety record before it
+/// is persisted or merged (PRR-068).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsiWallBounds {
+    /// Chain timing mapping slots to Unix milliseconds. Without it only the ordering checks run.
+    pub timing: Option<HaChainTiming>,
+    /// Local wall-clock time (Unix milliseconds).
+    pub wall_now_ms: u64,
+    /// Largest accepted distance of a slot start ahead of `wall_now_ms`.
+    pub max_future_ms: u64,
+}
+
+/// Why a safety record failed [`check_fsi_bounds`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsiBoundsViolation {
+    /// A record timestamp starts more than `max_future_ms` after the local wall clock.
+    FutureSlot {
+        /// Field holding the timestamp (`last_vote`, `lock`, `other_branch_latest_time`).
+        field: &'static str,
+        /// Offending slot.
+        slot: u32,
+        /// Unix milliseconds at which that slot starts.
+        slot_unix_ms: u64,
+        /// Local wall-clock time.
+        wall_now_ms: u64,
+        /// Configured bound.
+        max_future_ms: u64,
+    },
+    /// The lock or other-branch time is newer than the record's last vote, which no honest
+    /// Savanna vote decision produces.
+    LockOrder {
+        /// Field that is newer than `last_vote` (`lock` or `other_branch_latest_time`).
+        field: &'static str,
+        /// Its slot.
+        slot: u32,
+        /// Slot of `last_vote`.
+        last_vote_slot: u32,
+    },
+    /// The bytes do not decode as a `safety.dat` file.
+    Malformed(String),
+}
+
+impl FsiBoundsViolation {
+    /// How far (ms) the offending slot lies ahead of the local wall clock, for diagnostics.
+    #[must_use]
+    pub const fn skew_ahead_ms(&self) -> Option<u64> {
+        match self {
+            Self::FutureSlot {
+                slot_unix_ms,
+                wall_now_ms,
+                ..
+            } => Some(slot_unix_ms.saturating_sub(*wall_now_ms)),
+            _ => None,
+        }
+    }
+
+    /// Stable reason label of a replicated-FSI merge refusal.
+    #[must_use]
+    pub const fn merge_reason(&self) -> super::FsiMergeRejectReason {
+        match self {
+            Self::FutureSlot { .. } => super::FsiMergeRejectReason::FutureSlot,
+            Self::LockOrder { .. } => super::FsiMergeRejectReason::LockOrder,
+            Self::Malformed(_) => super::FsiMergeRejectReason::Malformed,
+        }
+    }
+
+    /// Stable reason label of a cosign refusal.
+    #[must_use]
+    pub const fn cosign_reason(&self) -> super::CosignRejectReason {
+        match self {
+            Self::FutureSlot { .. } => super::CosignRejectReason::FutureSlot,
+            Self::LockOrder { .. } => super::CosignRejectReason::LockOrder,
+            Self::Malformed(_) => super::CosignRejectReason::Binding,
+        }
+    }
+}
+
+impl std::fmt::Display for FsiBoundsViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FutureSlot {
+                field,
+                slot,
+                slot_unix_ms,
+                wall_now_ms,
+                max_future_ms,
+            } => write!(
+                f,
+                "{field} slot {slot} starts at {slot_unix_ms} ms, {} ms ahead of local wall clock {wall_now_ms} ms (max_future_vote_ms {max_future_ms})",
+                slot_unix_ms.saturating_sub(*wall_now_ms)
+            ),
+            Self::LockOrder {
+                field,
+                slot,
+                last_vote_slot,
+            } => write!(
+                f,
+                "{field} slot {slot} is newer than last_vote slot {last_vote_slot}"
+            ),
+            Self::Malformed(err) => write!(f, "malformed safety.dat bytes: {err}"),
+        }
+    }
+}
+
+/// Checks one finalizer safety record against the wall clock and the ordering every honest
+/// Savanna vote decision keeps (`lock` and `other_branch_latest_time` never newer than
+/// `last_vote`).
+///
+/// A record far in the future would permanently block the key from voting (one record at slot
+/// `u32::MAX - 1` bricks `safety.dat`), and a future slot lets a leader obtain a second vote for
+/// a conflicting block at a real slot.
+pub fn check_fsi_bounds(
+    fsi: &FinalizerSafetyInfo,
+    bounds: &FsiWallBounds,
+) -> Result<(), FsiBoundsViolation> {
+    let mut stamps: Vec<(&'static str, BlockSlot)> = Vec::with_capacity(3);
+    if let Some(last_vote) = &fsi.last_vote {
+        stamps.push(("last_vote", last_vote.timestamp));
+    }
+    if let Some(lock) = &fsi.lock {
+        stamps.push(("lock", lock.timestamp));
+    }
+    if fsi.other_branch_latest_time != BlockSlot::ZERO {
+        stamps.push(("other_branch_latest_time", fsi.other_branch_latest_time));
+    }
+    if let Some(timing) = &bounds.timing {
+        let limit = bounds.wall_now_ms.saturating_add(bounds.max_future_ms);
+        for (field, slot) in &stamps {
+            let slot_unix_ms = timing.slot_unix_ms(*slot);
+            if slot_unix_ms > limit {
+                return Err(FsiBoundsViolation::FutureSlot {
+                    field,
+                    slot: slot.as_u32(),
+                    slot_unix_ms,
+                    wall_now_ms: bounds.wall_now_ms,
+                    max_future_ms: bounds.max_future_ms,
+                });
+            }
+        }
+    }
+    if let Some(last_vote) = &fsi.last_vote {
+        for (field, slot) in stamps.iter().skip(1) {
+            if *slot > last_vote.timestamp {
+                return Err(FsiBoundsViolation::LockOrder {
+                    field,
+                    slot: slot.as_u32(),
+                    last_vote_slot: last_vote.timestamp.as_u32(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decodes replicated `safety.dat` bytes and checks every BLS and PQ record with
+/// [`check_fsi_bounds`]. One bad record rejects the whole frame. Empty bytes are accepted.
+pub fn validate_inbound_safety_bytes(
+    bytes: &[u8],
+    bounds: &FsiWallBounds,
+) -> Result<(), FsiBoundsViolation> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let decoded =
+        decode_safety_file_v2(bytes).map_err(|e| FsiBoundsViolation::Malformed(e.to_string()))?;
+    for fsi in decoded.bls_records.values() {
+        check_fsi_bounds(fsi, bounds)?;
+    }
+    for rec in decoded.pq_records.values() {
+        check_fsi_bounds(&rec.safety, bounds)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +714,83 @@ mod tests {
             lock: Some(br),
             other_branch_latest_time: BlockSlot::ZERO,
         }
+    }
+
+    #[test]
+    fn inbound_safety_bytes_bounds_cover_bls_and_pq_records() {
+        use antelope_finality::{
+            PqFinalizerKeyId, PqLeafState, PqSafetyRecord, encode_safety_file_v2,
+        };
+        let timing = HaChainTiming {
+            block_timestamp_epoch_ms: 946_684_800_000,
+            block_interval_ms: 500,
+        };
+        let now_slot = 1_000_000;
+        let bounds = FsiWallBounds {
+            timing: Some(timing),
+            wall_now_ms: timing.slot_unix_ms(BlockSlot::new(now_slot)),
+            max_future_ms: 5_000,
+        };
+        let bls = |slot| BTreeMap::from([(sample_pk(), sample_fsi(slot))]);
+        let pq = |slot| {
+            BTreeMap::from([(
+                PqFinalizerKeyId::from_bytes([3u8; 32]),
+                PqSafetyRecord {
+                    safety: sample_fsi(slot),
+                    leaf_state: PqLeafState::default(),
+                },
+            )])
+        };
+
+        assert_eq!(validate_inbound_safety_bytes(&[], &bounds), Ok(()));
+        let ok = encode_safety_file_v2(&bls(now_slot), &pq(now_slot + 10)).unwrap();
+        assert_eq!(validate_inbound_safety_bytes(&ok, &bounds), Ok(()));
+
+        // 10 slots (5 s) ahead is the edge; 11 slots is beyond it.
+        let edge = encode_safety_file_v1(&bls(now_slot + 10)).unwrap();
+        assert_eq!(validate_inbound_safety_bytes(&edge, &bounds), Ok(()));
+        let ahead = encode_safety_file_v1(&bls(now_slot + 11)).unwrap();
+        let err = validate_inbound_safety_bytes(&ahead, &bounds).unwrap_err();
+        assert_eq!(err.skew_ahead_ms(), Some(5_500));
+        assert_eq!(
+            err.merge_reason(),
+            super::super::FsiMergeRejectReason::FutureSlot
+        );
+
+        // One bad PQ record rejects the whole frame.
+        let bad_pq = encode_safety_file_v2(&bls(now_slot), &pq(u32::MAX - 1)).unwrap();
+        assert!(matches!(
+            validate_inbound_safety_bytes(&bad_pq, &bounds),
+            Err(FsiBoundsViolation::FutureSlot { .. })
+        ));
+
+        // Ordering is checked even without chain timing.
+        let mut disordered = sample_fsi(now_slot);
+        disordered.other_branch_latest_time = BlockSlot::new(now_slot + 1);
+        let bytes = encode_safety_file_v1(&BTreeMap::from([(sample_pk(), disordered)])).unwrap();
+        let untimed = FsiWallBounds {
+            timing: None,
+            ..bounds
+        };
+        assert!(matches!(
+            validate_inbound_safety_bytes(&bytes, &untimed),
+            Err(FsiBoundsViolation::LockOrder {
+                field: "other_branch_latest_time",
+                ..
+            })
+        ));
+        // Without timing a far-future but ordered record passes (witness without timing).
+        assert_eq!(validate_inbound_safety_bytes(&ahead, &untimed), Ok(()));
+
+        let mut corrupt = ok;
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xFF;
+        assert_eq!(
+            validate_inbound_safety_bytes(&corrupt, &bounds)
+                .unwrap_err()
+                .merge_reason(),
+            super::super::FsiMergeRejectReason::Malformed
+        );
     }
 
     #[test]

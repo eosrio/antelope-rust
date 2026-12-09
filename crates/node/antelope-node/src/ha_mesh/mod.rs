@@ -27,6 +27,15 @@
 //!   [`HaSafetyStore`] persists `safety.dat` locally and awaits quorum peer `fsync` ACKs
 //!   strictly *before* returning from `persist_before_vote`, blocking BLS signing if quorum
 //!   is lost.
+//! - **`HA-04` (Threshold BLS, honest scope):** with `threshold_bls_share_file`, no node holds
+//!   the full finalizer key. Every cosigner accepts a `ThresholdSignRequest` only from the
+//!   producer it recognises as leader of its current epoch, bounds the proposed vote
+//!   timestamps by its own wall clock ([`HaChainTiming`], `max_future_vote_ms`) and persists the
+//!   proposed safety record with `SB-04` monotonicity before signing its share. A cosigner does
+//!   NOT validate the block itself (it never sees it), so a compromised leader can still route
+//!   conflicting requests to disjoint cosigner sets. Layouts such as `2` producers + `1`
+//!   witness or `3` producers are crash-fault tolerant with the key split at rest, not
+//!   compromise tolerant; [`ThresholdTolerance`] reports which guarantee a layout has.
 //! - **Zero `unsafe` code throughout.**
 
 pub mod clock;
@@ -44,19 +53,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use antelope_crypto::MeshIdentityPublic;
+use antelope_primitives::{BlockSlot, TimingSpec};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 #[doc(hidden)]
 pub use clock::ManualClock;
-pub use clock::{HaClock, MonotonicClock};
-pub use fsi_store::{FastForwardGuard, FsiReplicationDispatcher, HaSafetyStore};
+pub use clock::{HaClock, MonotonicClock, SystemWallClock};
+pub use fsi_store::{
+    FastForwardGuard, FsiBoundsViolation, FsiReplicationDispatcher, FsiWallBounds, HaSafetyStore,
+    check_fsi_bounds, validate_inbound_safety_bytes,
+};
 pub use gated::{HA_BLOCK_SIGNING_REFUSED_MSG, HaGatedBlockSigner, HaGatedLocalBlsSigner};
 pub use protocol::{HaFenceStore, HaQuorumEngine, HaWireMessage, QuorumAction, QuorumEvent};
 pub use service::{HaChainHealth, HaMeshHandle, HaMeshService, HaRoleEvent};
 pub use threshold::{
-    DEFAULT_THRESHOLD_SIGN_TIMEOUT_MS, ThresholdBlsVoteSigner, ThresholdCosigner,
-    ThresholdSignCommand,
+    CosignBounds, CosignRejection, DEFAULT_THRESHOLD_SIGN_TIMEOUT_MS, ThresholdBlsVoteSigner,
+    ThresholdCosigner, ThresholdSignCommand,
 };
 pub use witness::run_witness_daemon;
 
@@ -77,6 +90,66 @@ pub const DEFAULT_MAX_HEAD_LAG_MS: u64 = 5_000;
 pub const DEFAULT_MAX_CLOCK_DRIFT_PPM: u64 = 1_000;
 /// Default cluster name when omitted.
 pub const DEFAULT_CLUSTER_ID: &str = "antelope-ha";
+/// Default bound (ms) on how far a cosigned or replicated vote timestamp may lie ahead of the
+/// local wall clock (PRR-068).
+pub const DEFAULT_MAX_FUTURE_VOTE_MS: u64 = 5_000;
+/// Largest accepted `max_future_vote_ms`.
+pub const MAX_MAX_FUTURE_VOTE_MS: u64 = 600_000;
+/// Largest accepted `chain_timing.block_interval_ms`.
+pub const MAX_CHAIN_BLOCK_INTERVAL_MS: u64 = 60_000;
+/// Share holders that derive the safety record they persist from their own validated chain
+/// state. Zero today: a cosigner signs whatever in-bounds record the leader proposes, so every
+/// share holder counts as non-validating in [`ThresholdTolerance`].
+pub const VALIDATING_THRESHOLD_COSIGNERS: u16 = 0;
+
+/// Chain block-timestamp timing used by `[ha_mesh]` to map vote slots to wall-clock time.
+///
+/// Producer nodes fill it from the chain spec; a threshold witness (which has no chain spec)
+/// must configure it explicitly, because a wrong block interval makes the wall-clock bound on
+/// cosigned votes meaningless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HaChainTiming {
+    /// Chain block-timestamp epoch in Unix milliseconds (`946684800000` on most Antelope chains).
+    pub block_timestamp_epoch_ms: u64,
+    /// Duration of one block slot in milliseconds (`500` on most Antelope chains).
+    pub block_interval_ms: u64,
+}
+
+impl HaChainTiming {
+    /// Converts the chain spec timing.
+    pub fn from_timing_spec(spec: &TimingSpec) -> Result<Self> {
+        let Ok(block_timestamp_epoch_ms) = u64::try_from(spec.epoch_ms) else {
+            bail!(
+                "chain timing epoch_ms ({}) is before the Unix epoch",
+                spec.epoch_ms
+            );
+        };
+        let timing = Self {
+            block_timestamp_epoch_ms,
+            block_interval_ms: spec.block_interval_ms,
+        };
+        timing.validate()?;
+        Ok(timing)
+    }
+
+    /// Unix milliseconds at which `slot` starts (saturating).
+    #[must_use]
+    pub fn slot_unix_ms(&self, slot: BlockSlot) -> u64 {
+        self.block_timestamp_epoch_ms
+            .saturating_add(u64::from(slot.as_u32()).saturating_mul(self.block_interval_ms))
+    }
+
+    /// Checks the interval bounds.
+    pub fn validate(&self) -> Result<()> {
+        if self.block_interval_ms == 0 || self.block_interval_ms > MAX_CHAIN_BLOCK_INTERVAL_MS {
+            bail!(
+                "ha_mesh.chain_timing.block_interval_ms ({}) must be in 1..={MAX_CHAIN_BLOCK_INTERVAL_MS}",
+                self.block_interval_ms
+            );
+        }
+        Ok(())
+    }
+}
 
 /// Static role of a node participating in `[ha_mesh]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -251,6 +324,15 @@ pub struct HaMeshConfig {
     /// Timeout in milliseconds for collecting `t - 1` remote cosigner partial shares (default `120`).
     #[serde(default = "default_threshold_sign_timeout_ms")]
     pub threshold_sign_timeout_ms: u64,
+    /// Chain block timing used to bound cosigned and replicated vote timestamps by wall-clock
+    /// time (PRR-068). Filled from the chain spec on producer nodes (an explicit value must match
+    /// it); REQUIRED on a witness holding a `threshold_bls_share_file`.
+    #[serde(default)]
+    pub chain_timing: Option<HaChainTiming>,
+    /// Largest distance (ms) a cosigned or replicated vote timestamp may lie ahead of the local
+    /// wall clock (default `5000`). Hosts must be NTP-synchronised well within this bound.
+    #[serde(default = "default_max_future_vote_ms")]
+    pub max_future_vote_ms: u64,
     /// Pinned peer list (excluding self).
     #[serde(default)]
     pub peers: Vec<HaMeshPeerConfig>,
@@ -282,6 +364,9 @@ const fn default_max_head_lag_ms() -> u64 {
 }
 const fn default_threshold_sign_timeout_ms() -> u64 {
     DEFAULT_THRESHOLD_SIGN_TIMEOUT_MS
+}
+const fn default_max_future_vote_ms() -> u64 {
+    DEFAULT_MAX_FUTURE_VOTE_MS
 }
 
 impl HaMeshConfig {
@@ -322,6 +407,19 @@ impl HaMeshConfig {
     pub fn signing_lease_window_ms(&self) -> u64 {
         self.lease_ttl_ms
             .saturating_sub(self.effective_lease_safety_margin_ms())
+    }
+
+    /// Binds `chain_timing` to the node's chain spec timing (producer nodes): fills it when
+    /// absent and fails when an explicit value disagrees with the spec.
+    pub fn bind_chain_timing(&mut self, spec: &TimingSpec) -> Result<()> {
+        let from_spec = HaChainTiming::from_timing_spec(spec)?;
+        match self.chain_timing {
+            Some(explicit) if explicit != from_spec => bail!(
+                "ha_mesh.chain_timing {explicit:?} disagrees with the chain spec timing {from_spec:?}"
+            ),
+            _ => self.chain_timing = Some(from_spec),
+        }
+        Ok(())
     }
 
     /// Validates all structural, cryptographic, and safety timing invariants.
@@ -400,6 +498,30 @@ impl HaMeshConfig {
         }
         if self.threshold_sign_timeout_ms < 10 {
             bail!("ha_mesh.threshold_sign_timeout_ms must be >= 10 ms");
+        }
+        if self.max_future_vote_ms == 0 || self.max_future_vote_ms > MAX_MAX_FUTURE_VOTE_MS {
+            bail!(
+                "ha_mesh.max_future_vote_ms ({}) must be in 1..={MAX_MAX_FUTURE_VOTE_MS}",
+                self.max_future_vote_ms
+            );
+        }
+        if let Some(timing) = &self.chain_timing {
+            timing.validate()?;
+            let min_future = timing.block_interval_ms.saturating_mul(2);
+            if self.max_future_vote_ms < min_future {
+                bail!(
+                    "ha_mesh.max_future_vote_ms ({}) must be >= 2 * chain_timing.block_interval_ms ({min_future}): blocks are produced up to one interval ahead of their timestamp",
+                    self.max_future_vote_ms
+                );
+            }
+        }
+        if self.role == HaNodeRole::Witness
+            && self.threshold_bls_share_file.is_some()
+            && self.chain_timing.is_none()
+        {
+            bail!(
+                "ha_mesh.chain_timing (block_timestamp_epoch_ms, block_interval_ms) is required on a witness with threshold_bls_share_file: without it the cosigner cannot bound vote timestamps"
+            );
         }
 
         let mut seen = BTreeSet::new();
@@ -588,6 +710,196 @@ impl HaSigningGate {
     }
 }
 
+/// Reason a remote `ThresholdSignRequest` was refused by this cosigner
+/// (`antelope_ha_cosign_rejected_total{reason}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CosignRejectReason {
+    /// The sender is not the producer this node recognises as leader.
+    NonLeader,
+    /// The request epoch differs from this node's current epoch.
+    Epoch,
+    /// This node is itself Active, Draining or a Candidate.
+    LocalState,
+    /// A proposed vote timestamp lies beyond the wall-clock bound.
+    FutureSlot,
+    /// The proposed lock or other-branch time is newer than the proposed vote.
+    LockOrder,
+    /// Group key or `(block_id, finality_digest)` binding mismatch.
+    Binding,
+    /// The local `SB-04` safety store refused the record (regression, equivocation, I/O).
+    Monotonicity,
+    /// This node holds no threshold share.
+    NoShare,
+}
+
+impl CosignRejectReason {
+    /// Every reason, in metric export order.
+    pub const ALL: [Self; 8] = [
+        Self::NonLeader,
+        Self::Epoch,
+        Self::LocalState,
+        Self::FutureSlot,
+        Self::LockOrder,
+        Self::Binding,
+        Self::Monotonicity,
+        Self::NoShare,
+    ];
+
+    /// Stable metric label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NonLeader => "non_leader",
+            Self::Epoch => "epoch",
+            Self::LocalState => "local_state",
+            Self::FutureSlot => "future_slot",
+            Self::LockOrder => "lock_order",
+            Self::Binding => "binding",
+            Self::Monotonicity => "monotonicity",
+            Self::NoShare => "no_share",
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Reason inbound replicated `safety.dat` bytes were not merged
+/// (`antelope_ha_fsi_merge_rejected_total{reason}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FsiMergeRejectReason {
+    /// The sender is not the current leader (or the vote response was not for our campaign).
+    NonLeader,
+    /// The frame's epoch differs from the current epoch.
+    Epoch,
+    /// A record timestamp lies beyond the wall-clock bound.
+    FutureSlot,
+    /// A record's lock or other-branch time is newer than its last vote.
+    LockOrder,
+    /// The bytes do not decode as a `safety.dat` file.
+    Malformed,
+}
+
+impl FsiMergeRejectReason {
+    /// Every reason, in metric export order.
+    pub const ALL: [Self; 5] = [
+        Self::NonLeader,
+        Self::Epoch,
+        Self::FutureSlot,
+        Self::LockOrder,
+        Self::Malformed,
+    ];
+
+    /// Stable metric label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NonLeader => "non_leader",
+            Self::Epoch => "epoch",
+            Self::FutureSlot => "future_slot",
+            Self::LockOrder => "lock_order",
+            Self::Malformed => "malformed",
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Number of [`CosignRejectReason`] values.
+pub const COSIGN_REJECT_REASONS: usize = CosignRejectReason::ALL.len();
+/// Number of [`FsiMergeRejectReason`] values.
+pub const FSI_MERGE_REJECT_REASONS: usize = FsiMergeRejectReason::ALL.len();
+
+/// Shared lock-free counters of refused cosign requests and replicated-FSI merges.
+#[derive(Debug, Default)]
+pub struct HaRejectCounters {
+    cosign: [AtomicU64; COSIGN_REJECT_REASONS],
+    fsi_merge: [AtomicU64; FSI_MERGE_REJECT_REASONS],
+}
+
+impl HaRejectCounters {
+    /// Counts one refused cosign request.
+    pub fn record_cosign(&self, reason: CosignRejectReason) {
+        self.cosign[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one refused replicated-FSI merge.
+    pub fn record_fsi_merge(&self, reason: FsiMergeRejectReason) {
+        self.fsi_merge[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Refused cosign requests for `reason`.
+    #[must_use]
+    pub fn cosign(&self, reason: CosignRejectReason) -> u64 {
+        self.cosign[reason.index()].load(Ordering::Relaxed)
+    }
+
+    /// Refused replicated-FSI merges for `reason`.
+    #[must_use]
+    pub fn fsi_merge(&self, reason: FsiMergeRejectReason) -> u64 {
+        self.fsi_merge[reason.index()].load(Ordering::Relaxed)
+    }
+
+    /// Per-reason cosign refusals in [`CosignRejectReason::ALL`] order.
+    #[must_use]
+    pub fn cosign_counts(&self) -> [u64; COSIGN_REJECT_REASONS] {
+        CosignRejectReason::ALL.map(|r| self.cosign(r))
+    }
+
+    /// Per-reason merge refusals in [`FsiMergeRejectReason::ALL`] order.
+    #[must_use]
+    pub fn fsi_merge_counts(&self) -> [u64; FSI_MERGE_REJECT_REASONS] {
+        FsiMergeRejectReason::ALL.map(|r| self.fsi_merge(r))
+    }
+}
+
+/// Fault tolerance of a threshold BLS layout (Stage C of PRR-068).
+///
+/// With `n` shares, threshold `t` and `V` share holders that validate the block themselves
+/// (`W_eff = n - V` sign whatever in-bounds record the leader proposes), a single compromised
+/// node can only be prevented from collecting two conflicting signatures when any two signing
+/// sets share an honest validating node: `2t > n + 1 + W_eff`. Crash tolerance is `n - t`.
+///
+/// No cosigner validates blocks today (`V = 0`), so no layout is compromise tolerant: `2P+1W`
+/// and `3P` at `t = 2` are crash-fault tolerant with the key split at rest. Even with
+/// validating cosigners, `n = 3` can never be both compromise tolerant and live (that needs
+/// `t = 3`, crash tolerance `0`); the smallest layout with both is 4 validating producers at
+/// `t = 3`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThresholdTolerance {
+    /// Total shares `n`.
+    pub total_shares: u16,
+    /// Signing threshold `t`.
+    pub threshold: u16,
+    /// Share holders that validate the block before cosigning (`V`).
+    pub validating_shares: u16,
+    /// `2t > n + 1 + (n - V)`.
+    pub compromise_tolerant: bool,
+    /// `n - t`: share holders that may be down while signing still succeeds.
+    pub crash_tolerance: u16,
+}
+
+impl ThresholdTolerance {
+    /// Computes the tolerance of `t`-of-`n` with `validating_shares` validating holders.
+    #[must_use]
+    pub fn compute(total_shares: u16, threshold: u16, validating_shares: u16) -> Self {
+        let n = u32::from(total_shares);
+        let t = u32::from(threshold);
+        let v = u32::from(validating_shares.min(total_shares));
+        let w_eff = n - v;
+        Self {
+            total_shares,
+            threshold,
+            validating_shares: validating_shares.min(total_shares),
+            compromise_tolerant: 2 * t > n + 1 + w_eff,
+            crash_tolerance: total_shares.saturating_sub(threshold),
+        }
+    }
+}
+
 /// Per-peer live health view exposed via `/v1/ha/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HaPeerStatus {
@@ -633,6 +945,19 @@ pub struct HaMeshStatus {
     /// Heartbeats refused because the sender was not the claimed leader or not a producer.
     #[serde(default)]
     pub heartbeats_refused: u64,
+    /// Whether the threshold layout tolerates one compromised node (see [`ThresholdTolerance`];
+    /// `false` for every layout until cosigners validate blocks).
+    #[serde(default)]
+    pub threshold_compromise_tolerant: bool,
+    /// Threshold share holders that may be down while signing still succeeds (`n - t`).
+    #[serde(default)]
+    pub threshold_crash_tolerance: Option<u16>,
+    /// Remote cosign requests this node refused since start.
+    #[serde(default)]
+    pub cosign_requests_rejected: u64,
+    /// Inbound replicated `safety.dat` frames this node refused to merge since start.
+    #[serde(default)]
+    pub fsi_merges_rejected: u64,
 }
 
 /// Request body for `POST /v1/ha/handoff`.
@@ -691,6 +1016,12 @@ pub struct HaMetricsSnapshot {
     pub heartbeat_refused_not_producer: u64,
     /// Peers whose advertised `lease_ttl_ms` differs from the local value.
     pub peer_lease_ttl_mismatch: u64,
+    /// Refused remote cosign requests per [`CosignRejectReason::ALL`].
+    pub cosign_rejected: [u64; COSIGN_REJECT_REASONS],
+    /// Refused replicated-FSI merges per [`FsiMergeRejectReason::ALL`].
+    pub fsi_merge_rejected: [u64; FSI_MERGE_REJECT_REASONS],
+    /// Fault tolerance of the loaded threshold share (`None` without a share).
+    pub threshold_tolerance: Option<ThresholdTolerance>,
 }
 
 /// Current wall-clock time as unsigned Unix epoch milliseconds.
@@ -705,6 +1036,173 @@ pub fn current_unix_ms_u64() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn witness_cfg_toml(extra: &str) -> String {
+        let pk = antelope_crypto::MeshIdentitySecret::generate()
+            .unwrap()
+            .public_key()
+            .to_prefixed_hex();
+        format!(
+            r#"
+enabled = true
+node_id = "witness-1"
+role = "witness"
+listen = "127.0.0.1:0"
+identity_key_file = "w.key"
+state_file = "w_state.dat"
+threshold_bls_share_file = "share-3.json"
+{extra}
+
+[[peers]]
+id = "prod-1"
+address = "127.0.0.1:1"
+public_key = "{pk}"
+role = "producer"
+"#
+        )
+    }
+
+    #[test]
+    fn witness_with_share_requires_chain_timing() {
+        let cfg: HaMeshConfig = toml::from_str(&witness_cfg_toml("")).unwrap();
+        assert_eq!(cfg.chain_timing, None);
+        assert_eq!(cfg.max_future_vote_ms, DEFAULT_MAX_FUTURE_VOTE_MS);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("chain_timing"), "{err}");
+
+        let cfg: HaMeshConfig = toml::from_str(&witness_cfg_toml(
+            "max_future_vote_ms = 3000
+[chain_timing]
+block_timestamp_epoch_ms = 1735689600000
+block_interval_ms = 200",
+        ))
+        .unwrap();
+        cfg.validate().expect("witness with chain timing");
+        assert_eq!(
+            cfg.chain_timing,
+            Some(HaChainTiming {
+                block_timestamp_epoch_ms: 1_735_689_600_000,
+                block_interval_ms: 200,
+            })
+        );
+
+        // A bound shorter than two block intervals would refuse honest early-produced blocks.
+        let mut tight = cfg.clone();
+        tight.max_future_vote_ms = 300;
+        assert!(tight.validate().is_err());
+        let mut zero_interval = cfg;
+        zero_interval.chain_timing = Some(HaChainTiming {
+            block_timestamp_epoch_ms: 0,
+            block_interval_ms: 0,
+        });
+        assert!(zero_interval.validate().is_err());
+
+        // A producer without the key fills it from the chain spec at startup instead.
+        let mut producer: HaMeshConfig = toml::from_str(&witness_cfg_toml("")).unwrap();
+        producer.role = HaNodeRole::Producer;
+        producer
+            .validate()
+            .expect("producer timing comes from the spec");
+    }
+
+    #[test]
+    fn producer_chain_timing_is_bound_to_the_chain_spec() {
+        let mut cfg: HaMeshConfig = toml::from_str(&witness_cfg_toml("")).unwrap();
+        cfg.role = HaNodeRole::Producer;
+        cfg.bind_chain_timing(&TimingSpec::ALCOR_200MS).unwrap();
+        assert_eq!(
+            cfg.chain_timing,
+            Some(HaChainTiming {
+                block_timestamp_epoch_ms: 1_735_689_600_000,
+                block_interval_ms: 200,
+            })
+        );
+        // Re-binding to the same spec is fine; a disagreeing explicit value is refused.
+        cfg.bind_chain_timing(&TimingSpec::ALCOR_200MS).unwrap();
+        let err = cfg
+            .bind_chain_timing(&TimingSpec::ANTELOPE_500MS)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("disagrees"), "{err}");
+    }
+
+    #[test]
+    fn tolerance_formula() {
+        // 2 producers + 1 witness, t = 2, nobody validates (today): crash tolerant only.
+        let t = ThresholdTolerance::compute(3, 2, 0);
+        assert!(!t.compromise_tolerant);
+        assert_eq!(t.crash_tolerance, 1);
+        // Even if both producers validated, 2P+1W at t = 2 is not compromise tolerant.
+        assert!(!ThresholdTolerance::compute(3, 2, 2).compromise_tolerant);
+        // 3 validating producers at t = 2: two signing sets can meet only at the leader.
+        assert!(!ThresholdTolerance::compute(3, 2, 3).compromise_tolerant);
+        // 3 validating producers at t = 3: tolerant but no crash tolerance.
+        let t = ThresholdTolerance::compute(3, 3, 3);
+        assert!(t.compromise_tolerant);
+        assert_eq!(t.crash_tolerance, 0);
+        // 4 validating producers at t = 3: tolerant and live with one node down.
+        let t = ThresholdTolerance::compute(4, 3, 4);
+        assert!(t.compromise_tolerant);
+        assert_eq!(t.crash_tolerance, 1);
+        // 4 producers + 1 witness needs t = 4 of 5.
+        assert!(!ThresholdTolerance::compute(5, 3, 4).compromise_tolerant);
+        assert!(ThresholdTolerance::compute(5, 4, 4).compromise_tolerant);
+        // Before validating cosigners exist, no layout is compromise tolerant.
+        for n in 2..=8u16 {
+            for t in 2..=n {
+                assert!(
+                    !ThresholdTolerance::compute(n, t, VALIDATING_THRESHOLD_COSIGNERS)
+                        .compromise_tolerant,
+                    "{t}-of-{n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ha_status_deserializes_legacy_json_without_new_fields() {
+        let legacy = serde_json::json!({
+            "enabled": true,
+            "cluster_id": "c",
+            "node_id": "prod-1",
+            "static_role": "producer",
+            "state": "standby",
+            "epoch": 3,
+            "leader_id": null,
+            "quorum_size": 2,
+            "connected_voting_nodes": 1,
+            "signing_allowed": false,
+            "lease_remaining_ms": 0,
+            "fsi_sync_mode": "quorum",
+            "fsi_seq": 0,
+            "threshold_bls_enabled": false,
+            "threshold_share_index": null,
+            "threshold_group_public_key": null,
+            "pending_handoff_target": null,
+            "peers": []
+        });
+        let st: HaMeshStatus = serde_json::from_value(legacy).unwrap();
+        assert!(!st.threshold_compromise_tolerant);
+        assert_eq!(st.threshold_crash_tolerance, None);
+        assert_eq!(st.cosign_requests_rejected, 0);
+        assert_eq!(st.fsi_merges_rejected, 0);
+        assert_eq!(st.heartbeats_refused, 0);
+    }
+
+    #[test]
+    fn reject_counters_count_per_reason() {
+        let c = HaRejectCounters::default();
+        c.record_cosign(CosignRejectReason::FutureSlot);
+        c.record_cosign(CosignRejectReason::FutureSlot);
+        c.record_fsi_merge(FsiMergeRejectReason::Malformed);
+        assert_eq!(c.cosign(CosignRejectReason::FutureSlot), 2);
+        assert_eq!(c.cosign_counts().iter().sum::<u64>(), 2);
+        assert_eq!(c.fsi_merge_counts()[4], 1);
+        assert_eq!(
+            FsiMergeRejectReason::ALL[4],
+            FsiMergeRejectReason::Malformed
+        );
+    }
 
     #[test]
     fn signing_gate_uses_injected_monotonic_clock() {

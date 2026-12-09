@@ -3567,9 +3567,64 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         let _ = writeln!(out, "# TYPE antelope_ha_fsi_seq counter");
         let _ = writeln!(out, "antelope_ha_fsi_seq {}", ha.fsi_seq);
         write_ha_lease_metrics(&mut out, &ha);
+        write_ha_cosign_metrics(&mut out, &ha);
     }
 
     out
+}
+
+/// `[ha_mesh]` threshold cosign and replicated-FSI admission metrics (PRR-068).
+fn write_ha_cosign_metrics(out: &mut String, ha: &HaMetricsSnapshot) {
+    use crate::ha_mesh::{CosignRejectReason, FsiMergeRejectReason};
+    let _ = writeln!(
+        out,
+        "# HELP antelope_ha_cosign_rejected_total Remote threshold cosign requests refused by this node, by reason."
+    );
+    let _ = writeln!(out, "# TYPE antelope_ha_cosign_rejected_total counter");
+    for (reason, count) in CosignRejectReason::ALL.iter().zip(ha.cosign_rejected) {
+        let _ = writeln!(
+            out,
+            "antelope_ha_cosign_rejected_total{{reason=\"{}\"}} {count}",
+            reason.as_str()
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP antelope_ha_fsi_merge_rejected_total Replicated safety.dat frames this node refused to merge, by reason."
+    );
+    let _ = writeln!(out, "# TYPE antelope_ha_fsi_merge_rejected_total counter");
+    for (reason, count) in FsiMergeRejectReason::ALL.iter().zip(ha.fsi_merge_rejected) {
+        let _ = writeln!(
+            out,
+            "antelope_ha_fsi_merge_rejected_total{{reason=\"{}\"}} {count}",
+            reason.as_str()
+        );
+    }
+    if let Some(tol) = ha.threshold_tolerance {
+        let _ = writeln!(
+            out,
+            "# HELP antelope_ha_threshold_compromise_tolerant Whether the threshold BLS layout tolerates one compromised node (1) or is only crash-fault tolerant (0)."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE antelope_ha_threshold_compromise_tolerant gauge"
+        );
+        let _ = writeln!(
+            out,
+            "antelope_ha_threshold_compromise_tolerant {}",
+            u8::from(tol.compromise_tolerant)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP antelope_ha_threshold_crash_tolerance Threshold share holders that may be down while signing still succeeds (n - t)."
+        );
+        let _ = writeln!(out, "# TYPE antelope_ha_threshold_crash_tolerance gauge");
+        let _ = writeln!(
+            out,
+            "antelope_ha_threshold_crash_tolerance {}",
+            tol.crash_tolerance
+        );
+    }
 }
 
 /// `[ha_mesh]` lease-safety metrics (PRR-067).
@@ -4800,6 +4855,49 @@ mod tests {
         ] {
             assert!(prom.contains(line), "missing `{line}` in:\n{prom}");
         }
+    }
+
+    #[test]
+    fn prr068_prometheus_exports_cosign_rejections_and_threshold_tolerance() {
+        use crate::ha_mesh::{COSIGN_REJECT_REASONS, FSI_MERGE_REJECT_REASONS, ThresholdTolerance};
+        let hub = TelemetryHub::new(test_init());
+        let mut snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        let mut cosign = [0u64; COSIGN_REJECT_REASONS];
+        cosign[0] = 3; // non_leader
+        cosign[3] = 2; // future_slot
+        let mut merges = [0u64; FSI_MERGE_REJECT_REASONS];
+        merges[1] = 4; // epoch
+        snap.ha_metrics = Some(HaMetricsSnapshot {
+            enabled: true,
+            cosign_rejected: cosign,
+            fsi_merge_rejected: merges,
+            ..HaMetricsSnapshot::default()
+        });
+        let prom = render_prometheus_metrics(&snap);
+        for line in [
+            "# TYPE antelope_ha_cosign_rejected_total counter",
+            "antelope_ha_cosign_rejected_total{reason=\"non_leader\"} 3",
+            "antelope_ha_cosign_rejected_total{reason=\"future_slot\"} 2",
+            "antelope_ha_cosign_rejected_total{reason=\"lock_order\"} 0",
+            "antelope_ha_fsi_merge_rejected_total{reason=\"epoch\"} 4",
+            "antelope_ha_fsi_merge_rejected_total{reason=\"malformed\"} 0",
+        ] {
+            assert!(
+                prom.contains(line),
+                "missing `{line}` in:
+{prom}"
+            );
+        }
+        assert!(!prom.contains("antelope_ha_threshold_compromise_tolerant"));
+
+        snap.ha_metrics = Some(HaMetricsSnapshot {
+            enabled: true,
+            threshold_tolerance: Some(ThresholdTolerance::compute(3, 2, 0)),
+            ..HaMetricsSnapshot::default()
+        });
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("antelope_ha_threshold_compromise_tolerant 0"));
+        assert!(prom.contains("antelope_ha_threshold_crash_tolerance 1"));
     }
 
     #[test]

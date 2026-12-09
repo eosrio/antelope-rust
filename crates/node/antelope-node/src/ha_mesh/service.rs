@@ -7,6 +7,11 @@
 //! ordered `ha-safety-worker` thread whose completions return to the loop. An `FsiReplicateAck`
 //! is sent only after its merge is durable (PRR-067).
 //!
+//! A remote `ThresholdSignRequest` reaches the safety worker only when its sender is the
+//! producer this node recognises as leader of the current epoch and this node is not itself
+//! leading or campaigning; the cosigner then bounds the proposed vote by its wall clock
+//! (PRR-068).
+//!
 //! Zero `unsafe` code throughout.
 
 use std::collections::{BTreeSet, HashMap};
@@ -28,11 +33,14 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::fsi_store::{FsiReplicateCommand, FsiReplicationDispatcher, HaSafetyStore};
 use super::protocol::{HaFenceStore, HaQuorumEngine, HaWireMessage, QuorumAction, QuorumEvent};
-use super::threshold::{ThresholdBlsVoteSigner, ThresholdCosigner, ThresholdSignCommand};
+use super::threshold::{
+    CosignBounds, CosignRejection, ThresholdBlsVoteSigner, ThresholdCosigner, ThresholdSignCommand,
+};
 use super::transport::{MeshReader, MeshWriter, accept_authenticated, connect_authenticated};
 use super::{
-    HaClock, HaHandoffRequest, HaHandoffResponse, HaMeshConfig, HaMeshStatus, HaMetricsSnapshot,
-    HaRoleState, HaSigningGate, HaSigningKind, MonotonicClock,
+    CosignRejectReason, HaClock, HaHandoffRequest, HaHandoffResponse, HaMeshConfig, HaMeshStatus,
+    HaMetricsSnapshot, HaRejectCounters, HaRoleState, HaSigningGate, HaSigningKind, MonotonicClock,
+    SystemWallClock, ThresholdTolerance, VALIDATING_THRESHOLD_COSIGNERS,
 };
 
 /// Tick interval driving lease heartbeats, self-fencing, and standby election checks.
@@ -383,15 +391,17 @@ fn run_safety_job(
             let (share_index, result) = match cosigner {
                 Some(cosigner) => (
                     cosigner.share().share_index,
-                    cosigner.evaluate_and_cosign(
-                        job.epoch,
-                        job.local_epoch.max(live_epoch),
-                        &job.group_public_key,
-                        job.block_id,
-                        job.finality_digest,
-                        job.strong,
-                        &job.proposed_fsi,
-                    ),
+                    cosigner
+                        .evaluate_and_cosign(
+                            job.epoch,
+                            job.local_epoch.max(live_epoch),
+                            &job.group_public_key,
+                            job.block_id,
+                            job.finality_digest,
+                            job.strong,
+                            &job.proposed_fsi,
+                        )
+                        .map_err(|rej| rej.to_string()),
                 ),
                 None => (
                     0,
@@ -419,6 +429,8 @@ pub struct HaMeshHandle {
     ctrl_tx: mpsc::UnboundedSender<ServiceControl>,
     metrics_rx: watch::Receiver<HaMetricsSnapshot>,
     shutdown_tx: watch::Sender<bool>,
+    rejects: Arc<HaRejectCounters>,
+    threshold_tolerance: Option<ThresholdTolerance>,
 }
 
 impl std::fmt::Debug for HaMeshHandle {
@@ -467,7 +479,16 @@ impl HaMeshHandle {
         snap.signing_refused_vote = self.gate.refusal_count(HaSigningKind::Vote);
         snap.signing_refused_threshold = self.gate.refusal_count(HaSigningKind::Threshold);
         snap.safety_persist_latency_ms = self.safety_store.last_persist_latency_ms();
+        snap.cosign_rejected = self.rejects.cosign_counts();
+        snap.fsi_merge_rejected = self.rejects.fsi_merge_counts();
+        snap.threshold_tolerance = self.threshold_tolerance;
         snap
+    }
+
+    /// Refused cosign / replicated-FSI counters of this service.
+    #[must_use]
+    pub fn reject_counters(&self) -> Arc<HaRejectCounters> {
+        Arc::clone(&self.rejects)
     }
 
     /// Updates local chain head height & age for chain-aware failover eligibility.
@@ -571,6 +592,19 @@ impl HaMeshService {
         safety_file: FileSafetyStore,
         clock: Arc<dyn HaClock>,
     ) -> Result<(HaMeshHandle, mpsc::UnboundedReceiver<HaRoleEvent>)> {
+        Self::start_with_clocks(config, safety_file, clock, Arc::new(SystemWallClock)).await
+    }
+
+    /// Same as [`Self::start_with_clock`], but the wall-clock bound on cosigned and replicated
+    /// vote timestamps (PRR-068) reads `wall_clock` (Unix epoch milliseconds) instead of the
+    /// system time. Test-only entry point.
+    #[doc(hidden)]
+    pub async fn start_with_clocks(
+        config: HaMeshConfig,
+        safety_file: FileSafetyStore,
+        clock: Arc<dyn HaClock>,
+        wall_clock: Arc<dyn HaClock>,
+    ) -> Result<(HaMeshHandle, mpsc::UnboundedReceiver<HaRoleEvent>)> {
         config.validate()?;
 
         let secret_raw = fs::read_to_string(&config.identity_key_file).with_context(|| {
@@ -634,12 +668,54 @@ impl HaMeshService {
             HaSafetyStore::managed(safety_file, gate.clone(), dispatcher)
         };
 
+        let rejects = Arc::new(HaRejectCounters::default());
+        if config.chain_timing.is_none() {
+            tracing::warn!(
+                target: "ha_mesh",
+                node_id = %config.node_id,
+                "ha_mesh.chain_timing is not set: replicated safety.dat bytes are checked for ordering only, not bounded by wall-clock time"
+            );
+        }
+        let threshold_tolerance = loaded_share.as_ref().map(|share| {
+            ThresholdTolerance::compute(
+                share.total_shares,
+                share.threshold,
+                VALIDATING_THRESHOLD_COSIGNERS,
+            )
+        });
+        if let Some(tol) = threshold_tolerance
+            && !tol.compromise_tolerant
+        {
+            tracing::warn!(
+                target: "ha_mesh",
+                total_shares = tol.total_shares,
+                threshold = tol.threshold,
+                validating_shares = tol.validating_shares,
+                crash_tolerance = tol.crash_tolerance,
+                "threshold BLS layout is crash-fault tolerant with the key split at rest, NOT compromise tolerant: a compromised leader can collect conflicting signatures from disjoint cosigner sets"
+            );
+        }
+
         let (threshold_cosigner, threshold_signer): (
             Option<ThresholdCosigner>,
             Option<Arc<dyn FinalizerVoteSigner>>,
         ) = match loaded_share {
             Some(share) => {
-                let cosigner = ThresholdCosigner::new(Arc::clone(&share), safety_store.clone());
+                let Some(timing) = config.chain_timing else {
+                    anyhow::bail!(
+                        "ha_mesh.chain_timing is required with threshold_bls_share_file (producer nodes fill it from the chain spec)"
+                    );
+                };
+                let cosigner = ThresholdCosigner::new(
+                    Arc::clone(&share),
+                    safety_store.clone(),
+                    CosignBounds {
+                        timing,
+                        max_future_vote_ms: config.max_future_vote_ms,
+                        wall_clock: Arc::clone(&wall_clock),
+                    },
+                    Arc::clone(&rejects),
+                );
                 let signer: Option<Arc<dyn FinalizerVoteSigner>> = if config.role.can_lead() {
                     Some(Arc::new(ThresholdBlsVoteSigner::new(
                         share,
@@ -780,7 +856,9 @@ impl HaMeshService {
             threshold_cosigner.clone(),
             safety_done_tx,
         )?;
-        let engine = HaQuorumEngine::new(config, fence, gate.now_ms());
+        let mut engine = HaQuorumEngine::new(config, fence, gate.now_ms());
+        engine.set_wall_clock(wall_clock);
+        engine.set_reject_counters(Arc::clone(&rejects));
         let gate_loop = gate.clone();
         let safety_loop = safety_store.clone();
         let links_loop = Arc::clone(&active_peer_links);
@@ -816,6 +894,8 @@ impl HaMeshService {
                 ctrl_tx,
                 metrics_rx,
                 shutdown_tx,
+                rejects,
+                threshold_tolerance,
             },
             role_rx,
         ))
@@ -1215,6 +1295,51 @@ async fn run_quorum_loop(
                                 strong,
                                 proposed_fsi,
                             } => {
+                                // PRR-068: sender and epoch binding before anything is queued.
+                                if let Some(rej) = cosign_request_refusal(
+                                    &engine,
+                                    &inb.peer_id,
+                                    epoch,
+                                    threshold_cosigner.is_some(),
+                                ) {
+                                    engine.reject_counters().record_cosign(rej.reason);
+                                    if rej.reason == CosignRejectReason::NonLeader {
+                                        tracing::warn!(
+                                            target: "ha_mesh",
+                                            from_peer = %inb.peer_id,
+                                            request_epoch = epoch,
+                                            detail = %rej.detail,
+                                            "refused threshold cosign request"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            target: "ha_mesh",
+                                            from_peer = %inb.peer_id,
+                                            request_epoch = epoch,
+                                            reason = rej.reason.as_str(),
+                                            detail = %rej.detail,
+                                            "refused threshold cosign request"
+                                        );
+                                    }
+                                    dispatch_actions(
+                                        &peer_senders,
+                                        vec![QuorumAction::SendTo {
+                                            peer_id: inb.peer_id.clone(),
+                                            msg: HaWireMessage::ThresholdSignResponse {
+                                                epoch,
+                                                request_id,
+                                                peer_id: engine.config().node_id.clone(),
+                                                share_index: threshold_cosigner
+                                                    .as_ref()
+                                                    .map_or(0, |c| c.share().share_index),
+                                                partial_sig: None,
+                                                error: Some(rej.to_string()),
+                                            },
+                                        }],
+                                    );
+                                    publish_metrics(&engine, &gate, &metrics_tx, now, loop_lag_ms);
+                                    continue;
+                                }
                                 // The cosigner's `SB-04` persist (fsync) runs on the safety
                                 // worker; the partial signature is sent on completion.
                                 safety_worker.submit(SafetyJob::Cosign(Box::new(CosignJob {
@@ -1420,10 +1545,18 @@ async fn run_quorum_loop(
                     ServiceControl::GetStatus(reply) => {
                         let mut st = engine.status(now, gate.is_signing_allowed_at(now));
                         if let Some(cosigner) = threshold_cosigner.as_ref() {
+                            let share = cosigner.share();
                             st.threshold_bls_enabled = true;
-                            st.threshold_share_index = Some(cosigner.share().share_index);
+                            st.threshold_share_index = Some(share.share_index);
                             st.threshold_group_public_key =
-                                Some(bls_public_key_to_str(&cosigner.share().group_public_key));
+                                Some(bls_public_key_to_str(&share.group_public_key));
+                            let tol = ThresholdTolerance::compute(
+                                share.total_shares,
+                                share.threshold,
+                                VALIDATING_THRESHOLD_COSIGNERS,
+                            );
+                            st.threshold_compromise_tolerant = tol.compromise_tolerant;
+                            st.threshold_crash_tolerance = Some(tol.crash_tolerance);
                         }
                         let _ = reply.send(st);
                     }
@@ -1495,6 +1628,55 @@ async fn run_quorum_loop(
         }
         safety_worker.publish_epoch(engine.current_epoch());
     }
+}
+
+/// PRR-068 sender and epoch binding of a remote `ThresholdSignRequest`, checked on the quorum
+/// loop before the request is queued for the safety worker. `None` admits the request.
+///
+/// Admitted only when this node holds a share, the sender is the producer this node recognises
+/// as leader, the request epoch is exactly the local epoch (a higher one is never adopted from a
+/// cosign request), and this node is not itself Active, Draining or a Candidate.
+fn cosign_request_refusal(
+    engine: &HaQuorumEngine,
+    from_peer: &str,
+    req_epoch: u64,
+    has_share: bool,
+) -> Option<CosignRejection> {
+    if !has_share {
+        return Some(CosignRejection::new(
+            CosignRejectReason::NoShare,
+            "peer does not hold a threshold BLS share",
+        ));
+    }
+    if !engine.is_current_leader(from_peer) {
+        return Some(CosignRejection::new(
+            CosignRejectReason::NonLeader,
+            format!(
+                "sender '{from_peer}' is not the current leader producer ({:?})",
+                engine.leader_id()
+            ),
+        ));
+    }
+    let cur = engine.current_epoch();
+    if req_epoch != cur {
+        return Some(CosignRejection::new(
+            CosignRejectReason::Epoch,
+            format!("leader epoch {req_epoch} != local epoch {cur}"),
+        ));
+    }
+    if matches!(
+        engine.state(),
+        HaRoleState::Active | HaRoleState::Draining | HaRoleState::Candidate
+    ) {
+        return Some(CosignRejection::new(
+            CosignRejectReason::LocalState,
+            format!(
+                "local node is '{}' and does not cosign for another leader",
+                engine.state().as_str()
+            ),
+        ));
+    }
+    None
 }
 
 /// Applies a finished safety-worker job: sends the `FsiReplicateAck` (only now that the merge
@@ -1846,7 +2028,9 @@ fn publish_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ha_mesh::{FsiSyncMode, HaMeshPeerConfig, HaNodeRole, ManualClock};
+    use crate::ha_mesh::{
+        FsiMergeRejectReason, FsiSyncMode, HaChainTiming, HaMeshPeerConfig, HaNodeRole, ManualClock,
+    };
     use antelope_crypto::bls_public_key_from_secret;
     use antelope_finality::{BlockRef, FinalizerSafetyInfo, SafetyStore};
     use antelope_primitives::{BlockSlot, Checksum256};
@@ -1957,6 +2141,8 @@ mod tests {
                 allow_non_durable_state: true,
                 threshold_bls_share_file: None,
                 threshold_sign_timeout_ms: 120,
+                chain_timing: None,
+                max_future_vote_ms: 5_000,
                 peers,
             }
         };
@@ -2416,6 +2602,18 @@ mod tests {
         HashMap<String, ActivePeerLink>,
         mpsc::UnboundedReceiver<Vec<u8>>,
     ) {
+        offline_prod2_engine_with(dir, None)
+    }
+
+    /// [`offline_prod2_engine`] with `chain_timing` configured.
+    fn offline_prod2_engine_with(
+        dir: &std::path::Path,
+        chain_timing: Option<HaChainTiming>,
+    ) -> (
+        HaQuorumEngine,
+        HashMap<String, ActivePeerLink>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
         let peers = [
             ("prod-1", HaNodeRole::Producer),
             ("witness-1", HaNodeRole::Witness),
@@ -2452,6 +2650,8 @@ mod tests {
             allow_non_durable_state: true,
             threshold_bls_share_file: None,
             threshold_sign_timeout_ms: 120,
+            chain_timing,
+            max_future_vote_ms: 5_000,
             peers,
         };
         let fence = HaFenceStore::open_for_test(cfg.state_file.clone());
@@ -2647,6 +2847,317 @@ mod tests {
         );
     }
 
+    const ANTELOPE_500MS: HaChainTiming = HaChainTiming {
+        block_timestamp_epoch_ms: 946_684_800_000,
+        block_interval_ms: 500,
+    };
+    /// Wall-clock slot of the bounded-engine tests (any recent slot works).
+    const NOW_SLOT: u32 = 1_000_000;
+
+    fn test_cosigner(
+        share: antelope_crypto::BlsKeyShare,
+        store: HaSafetyStore,
+        wall_clock: Arc<dyn HaClock>,
+    ) -> ThresholdCosigner {
+        ThresholdCosigner::new(
+            Arc::new(share),
+            store,
+            CosignBounds {
+                timing: ANTELOPE_500MS,
+                max_future_vote_ms: crate::ha_mesh::DEFAULT_MAX_FUTURE_VOTE_MS,
+                wall_clock,
+            },
+            Arc::default(),
+        )
+    }
+
+    /// `prod-2` engine with 500 ms chain timing and a wall clock at the start of [`NOW_SLOT`].
+    fn bounded_prod2_engine(
+        dir: &std::path::Path,
+    ) -> (
+        HaQuorumEngine,
+        HashMap<String, ActivePeerLink>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
+        let (mut engine, links, rx) = offline_prod2_engine_with(dir, Some(ANTELOPE_500MS));
+        engine.set_wall_clock(Arc::new(ManualClock::new(
+            ANTELOPE_500MS.slot_unix_ms(BlockSlot::new(NOW_SLOT)),
+        )));
+        (engine, links, rx)
+    }
+
+    fn safety_bytes_at(slot: u32) -> Vec<u8> {
+        let (pk, fsi) = sample_vote(slot);
+        antelope_finality::encode_safety_file_v1(&std::collections::BTreeMap::from([(pk, fsi)]))
+            .unwrap()
+    }
+
+    fn heartbeat_from(leader: &str, epoch: u64, sent_at_ms: u64) -> HaWireMessage {
+        HaWireMessage::Heartbeat {
+            epoch,
+            leader_id: leader.to_owned(),
+            head_block_num: 0,
+            head_age_ms: 0,
+            fsi_seq: 0,
+            lease_ttl_ms: TEST_LEASE_TTL_MS,
+            sent_at_ms,
+        }
+    }
+
+    fn fsi_replicate(epoch: u64, safety_bytes: Vec<u8>) -> HaWireMessage {
+        HaWireMessage::FsiReplicate {
+            epoch,
+            fsi_seq: 3,
+            safety_bytes,
+        }
+    }
+
+    fn merges(events: &[QuorumEvent]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, QuorumEvent::MergeSafetyBytes { .. }))
+            .count()
+    }
+
+    fn fsi_ack(actions: &[QuorumAction]) -> Option<(bool, u64)> {
+        actions.iter().find_map(|a| match a {
+            QuorumAction::SendTo {
+                msg:
+                    HaWireMessage::FsiReplicateAck {
+                        persisted,
+                        current_epoch,
+                        ..
+                    },
+                ..
+            } => Some((*persisted, *current_epoch)),
+            _ => None,
+        })
+    }
+
+    fn handoff_ack(actions: &[QuorumAction]) -> Option<bool> {
+        actions.iter().find_map(|a| match a {
+            QuorumAction::SendTo {
+                msg: HaWireMessage::HandoffAck { accepted, .. },
+                ..
+            } => Some(*accepted),
+            _ => None,
+        })
+    }
+
+    /// PRR-068: a cosign request is admitted only from the producer recognised as leader of
+    /// the current epoch, and never while this node leads or campaigns itself. Before, any
+    /// authenticated peer (a witness included) at any epoch >= the local one was cosigned.
+    #[test]
+    fn cosigner_rejects_request_from_non_leader_peer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut engine, _links, _rx) = offline_prod2_engine(tmp.path());
+        engine.set_peer_connected("prod-1", true);
+        engine.set_peer_connected("witness-1", true);
+        let reason = |engine: &HaQuorumEngine, from: &str, epoch: u64| {
+            cosign_request_refusal(engine, from, epoch, true).map(|r| r.reason)
+        };
+
+        // No leader known yet.
+        assert_eq!(
+            reason(&engine, "prod-1", 0),
+            Some(CosignRejectReason::NonLeader)
+        );
+        assert_eq!(
+            cosign_request_refusal(&engine, "prod-1", 0, false).map(|r| r.reason),
+            Some(CosignRejectReason::NoShare)
+        );
+
+        // prod-1 announces itself as leader of epoch 1.
+        engine
+            .on_message("prod-1", heartbeat_from("prod-1", 1, 100), 100, Vec::new())
+            .unwrap();
+        assert_eq!(
+            reason(&engine, "prod-1", 1),
+            None,
+            "leader request admitted"
+        );
+        assert_eq!(
+            reason(&engine, "witness-1", 1),
+            Some(CosignRejectReason::NonLeader),
+            "a witness can never request a cosignature"
+        );
+        assert_eq!(
+            reason(&engine, "prod-1", 2),
+            Some(CosignRejectReason::Epoch),
+            "a higher epoch is never adopted from a cosign request"
+        );
+        assert_eq!(engine.current_epoch(), 1);
+        assert_eq!(
+            reason(&engine, "prod-1", 0),
+            Some(CosignRejectReason::Epoch)
+        );
+
+        // While this node campaigns it cosigns for nobody.
+        let t = 100 + TEST_ELECTION_TIMEOUT_MS + TEST_LEASE_TTL_MS * 2;
+        engine.on_tick(t).unwrap();
+        assert_eq!(engine.state(), HaRoleState::Candidate);
+        let epoch = engine.current_epoch();
+        assert_eq!(
+            reason(&engine, "prod-1", epoch),
+            Some(CosignRejectReason::LocalState)
+        );
+    }
+
+    /// PRR-068: `FsiReplicate` from a peer that is not the current leader, or for another
+    /// epoch, is neither merged nor allowed to raise the local epoch. Before, any peer at a
+    /// higher epoch raised the epoch durably and had its bytes merged.
+    #[test]
+    fn fsi_replicate_from_non_leader_is_not_merged_and_does_not_raise_epoch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut engine, _links, _rx) = bounded_prod2_engine(tmp.path());
+        let bytes = safety_bytes_at(NOW_SLOT);
+
+        let (actions, events) = engine
+            .on_message("witness-1", fsi_replicate(5, bytes.clone()), 10, Vec::new())
+            .unwrap();
+        assert_eq!(fsi_ack(&actions), Some((false, 0)));
+        assert_eq!(merges(&events), 0);
+        assert_eq!(engine.current_epoch(), 0, "epoch must not be raised");
+
+        engine
+            .on_message("prod-1", heartbeat_from("prod-1", 1, 20), 20, Vec::new())
+            .unwrap();
+        let rejects = Arc::clone(engine.reject_counters());
+
+        // The witness is still not the leader, even at the right epoch.
+        let (actions, events) = engine
+            .on_message("witness-1", fsi_replicate(1, bytes.clone()), 30, Vec::new())
+            .unwrap();
+        assert_eq!(fsi_ack(&actions), Some((false, 1)));
+        assert_eq!(merges(&events), 0);
+        // The leader cannot push a later epoch through replication either.
+        let (actions, events) = engine
+            .on_message("prod-1", fsi_replicate(2, bytes.clone()), 40, Vec::new())
+            .unwrap();
+        assert_eq!(fsi_ack(&actions), Some((false, 1)));
+        assert_eq!(merges(&events), 0);
+        assert_eq!(engine.current_epoch(), 1);
+
+        // The leader's current-epoch replication is merged (and acked once durable).
+        let (actions, events) = engine
+            .on_message("prod-1", fsi_replicate(1, bytes), 50, Vec::new())
+            .unwrap();
+        assert_eq!(fsi_ack(&actions), None, "acked by the safety worker");
+        assert_eq!(merges(&events), 1);
+
+        assert_eq!(rejects.fsi_merge(FsiMergeRejectReason::NonLeader), 1);
+        assert_eq!(rejects.fsi_merge(FsiMergeRejectReason::Epoch), 2);
+    }
+
+    /// PRR-068: replicated safety bytes holding a record beyond the wall-clock bound are
+    /// refused on every inbound path: `FsiReplicate`, a `VoteResponse` grant and a
+    /// `HandoffTransfer`. Before, all three were merged, so one record at `u32::MAX - 1`
+    /// permanently blocked the key from voting.
+    #[test]
+    fn inbound_safety_bytes_with_future_timestamp_rejected() {
+        let future = safety_bytes_at(u32::MAX - 1);
+        let in_bounds = safety_bytes_at(NOW_SLOT);
+
+        // FsiReplicate from the current leader.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut engine, _links, _rx) = bounded_prod2_engine(tmp.path());
+        engine
+            .on_message("prod-1", heartbeat_from("prod-1", 1, 10), 10, Vec::new())
+            .unwrap();
+        let (actions, events) = engine
+            .on_message("prod-1", fsi_replicate(1, future.clone()), 20, Vec::new())
+            .unwrap();
+        assert_eq!(fsi_ack(&actions), Some((false, 1)));
+        assert_eq!(merges(&events), 0);
+        assert_eq!(
+            engine
+                .reject_counters()
+                .fsi_merge(FsiMergeRejectReason::FutureSlot),
+            1
+        );
+
+        // HandoffTransfer from the current leader: refused, and no campaign starts.
+        let handoff = |bytes: Vec<u8>| HaWireMessage::HandoffTransfer {
+            from_epoch: 1,
+            next_epoch: 2,
+            from_leader: "prod-1".to_owned(),
+            target_id: "prod-2".to_owned(),
+            fsi_seq: 4,
+            safety_bytes: bytes,
+        };
+        let (actions, events) = engine
+            .on_message("prod-1", handoff(future.clone()), 30, Vec::new())
+            .unwrap();
+        assert_eq!(handoff_ack(&actions), Some(false));
+        assert_eq!(merges(&events), 0);
+        assert_eq!(engine.state(), HaRoleState::Standby);
+        assert_eq!(engine.current_epoch(), 1);
+        let (actions, events) = engine
+            .on_message("prod-1", handoff(in_bounds.clone()), 40, Vec::new())
+            .unwrap();
+        assert_eq!(handoff_ack(&actions), Some(true));
+        assert_eq!(merges(&events), 1);
+        assert_eq!(engine.state(), HaRoleState::Candidate);
+        assert_eq!(
+            engine
+                .reject_counters()
+                .fsi_merge(FsiMergeRejectReason::FutureSlot),
+            2
+        );
+
+        // VoteResponse grants for this node's own campaign.
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut engine, _links, _rx) = bounded_prod2_engine(tmp.path());
+        engine.set_peer_connected("prod-1", true);
+        engine.set_peer_connected("witness-1", true);
+        engine.on_tick(10_000).unwrap();
+        assert_eq!(engine.state(), HaRoleState::Candidate);
+        let epoch = engine.current_epoch();
+        let grant = |voter: &str, epoch: u64, bytes: Vec<u8>| HaWireMessage::VoteResponse {
+            epoch,
+            voter_id: voter.to_owned(),
+            vote_granted: true,
+            current_epoch: epoch,
+            fsi_seq: 0,
+            safety_bytes: bytes,
+        };
+        // Unsolicited bytes (a grant for an older epoch than this campaign) are ignored.
+        let mut stale_grant = grant("witness-1", epoch, in_bounds.clone());
+        if let HaWireMessage::VoteResponse { epoch: e, .. } = &mut stale_grant {
+            *e = epoch - 1;
+        }
+        let (_, events) = engine
+            .on_message("witness-1", stale_grant, 10_000, Vec::new())
+            .unwrap();
+        assert_eq!(merges(&events), 0);
+        assert_eq!(engine.current_epoch(), epoch);
+        // A grant with out-of-bounds bytes is not merged and not counted.
+        let (_, events) = engine
+            .on_message(
+                "witness-1",
+                grant("witness-1", epoch, future),
+                10_000,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(merges(&events), 0);
+        assert_eq!(engine.state(), HaRoleState::Candidate, "grant not counted");
+        // A grant with in-bounds bytes wins the election and is merged.
+        let (_, events) = engine
+            .on_message(
+                "prod-1",
+                grant("prod-1", epoch, in_bounds),
+                10_000,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(merges(&events), 1);
+        assert_eq!(engine.state(), HaRoleState::Active);
+        let rejects = engine.reject_counters();
+        assert_eq!(rejects.fsi_merge(FsiMergeRejectReason::FutureSlot), 1);
+        assert_eq!(rejects.fsi_merge(FsiMergeRejectReason::NonLeader), 1);
+    }
+
     #[test]
     fn safety_worker_fences_cosign_on_the_epoch_at_execution_time() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2657,7 +3168,7 @@ mod tests {
             .unwrap()
             .remove(0);
         let group_public_key = share.group_public_key;
-        let cosigner = ThresholdCosigner::new(Arc::new(share), store.clone());
+        let cosigner = test_cosigner(share, store.clone(), Arc::new(SystemWallClock));
         let (_, fsi) = sample_vote(10);
         let last_vote = fsi.last_vote.clone().unwrap();
         let job = || {
@@ -2697,10 +3208,7 @@ mod tests {
             job(),
         ))
         .unwrap_err();
-        assert!(
-            err.contains("stale leader epoch 4 < local epoch 5"),
-            "{err}"
-        );
+        assert!(err.contains("leader epoch 4 != local epoch 5"), "{err}");
 
         // Without an epoch change the same request is cosigned.
         let live_epoch = AtomicU64::new(4);
@@ -2796,6 +3304,8 @@ mod tests {
             allow_non_durable_state: true,
             threshold_bls_share_file: None,
             threshold_sign_timeout_ms: 120,
+            chain_timing: None,
+            max_future_vote_ms: 5_000,
             peers: vec![HaMeshPeerConfig {
                 id: peer_id.to_owned(),
                 address: peer_addr,
@@ -3048,6 +3558,8 @@ mod tests {
             allow_non_durable_state: true,
             threshold_bls_share_file: None,
             threshold_sign_timeout_ms: 120,
+            chain_timing: None,
+            max_future_vote_ms: 5_000,
             peers: vec![HaMeshPeerConfig {
                 id: "alpha".to_owned(),
                 address: format!("127.0.0.1:{port_a}"),
@@ -3076,6 +3588,8 @@ mod tests {
             allow_non_durable_state: true,
             threshold_bls_share_file: None,
             threshold_sign_timeout_ms: 120,
+            chain_timing: None,
+            max_future_vote_ms: 5_000,
             peers: vec![HaMeshPeerConfig {
                 id: "beta".to_owned(),
                 address: format!("127.0.0.1:{port_b}"),

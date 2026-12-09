@@ -4989,7 +4989,12 @@ impl NodeRuntime {
         // lock-free `HaSigningGate`.
         let (ha_mesh_handle, ha_role_rx, ha_gate, ha_safety_store, ha_threshold_signer) =
             match producer_cfg.ha_mesh.clone() {
-                Some(ha_cfg) if ha_cfg.enabled => {
+                Some(mut ha_cfg) if ha_cfg.enabled => {
+                    // PRR-068: cosigned and replicated vote timestamps are bounded by wall-clock
+                    // time through the chain's own block timing.
+                    ha_cfg
+                        .bind_chain_timing(&config.spec.timing)
+                        .context("invalid [ha_mesh] chain_timing")?;
                     let safety_path = producer_cfg
                         .safety_file
                         .clone()

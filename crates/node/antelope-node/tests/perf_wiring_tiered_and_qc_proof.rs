@@ -1312,6 +1312,8 @@ async fn prr069_ha_standby_applies_blocks_whose_qc_needs_fsi_fast_forward() {
                 allow_non_durable_state: true,
                 threshold_bls_share_file: None,
                 threshold_sign_timeout_ms: 50,
+                chain_timing: None,
+                max_future_vote_ms: 5_000,
                 peers: vec![
                     peer("other-producer", HaNodeRole::Producer),
                     peer("witness", HaNodeRole::Witness),

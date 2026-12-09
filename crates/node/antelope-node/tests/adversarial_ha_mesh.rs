@@ -17,11 +17,17 @@ use antelope_finality::{BlockRef, FileSafetyStore, FinalizerSafetyInfo, SafetySt
 use antelope_node::config::{NodeConfigFile, RunCliOverrides, resolve_run_options};
 use antelope_node::ha_mesh::witness::load_witness_config_file;
 use antelope_node::ha_mesh::{
-    FsiSyncMode, HaHandoffRequest, HaMeshConfig, HaMeshPeerConfig, HaMeshService, HaNodeRole,
-    HaRoleState,
+    FsiSyncMode, HaChainTiming, HaHandoffRequest, HaMeshConfig, HaMeshPeerConfig, HaMeshService,
+    HaNodeRole, HaRoleState,
 };
 use antelope_primitives::{BlockSlot, Checksum256};
 use tokio::net::TcpListener;
+
+/// Standard 500 ms Antelope block timing (epoch 2000-01-01T00:00:00Z).
+const ANTELOPE_500MS_TIMING: HaChainTiming = HaChainTiming {
+    block_timestamp_epoch_ms: 946_684_800_000,
+    block_interval_ms: 500,
+};
 
 async fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -126,6 +132,8 @@ fn rejects_unsafe_ha_mesh_timing_where_election_overlaps_lease() {
         allow_non_durable_state: true,
         threshold_bls_share_file: None,
         threshold_sign_timeout_ms: 120,
+        chain_timing: None,
+        max_future_vote_ms: 5_000,
         peers: vec![HaMeshPeerConfig {
             id: "prod-2".to_owned(),
             address: "127.0.0.1:19444".to_owned(),
@@ -183,6 +191,8 @@ async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_fa
         allow_non_durable_state: true,
         threshold_bls_share_file: None,
         threshold_sign_timeout_ms: 120,
+        chain_timing: None,
+        max_future_vote_ms: 5_000,
         peers: (0..3)
             .filter(|&j| j != idx)
             .map(|j| HaMeshPeerConfig {
@@ -354,6 +364,8 @@ async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivoc
         allow_non_durable_state: true,
         threshold_bls_share_file: Some(share_files[idx].clone()),
         threshold_sign_timeout_ms: 400,
+        chain_timing: Some(ANTELOPE_500MS_TIMING),
+        max_future_vote_ms: 5_000,
         peers: (0..3)
             .filter(|&j| j != idx)
             .map(|j| HaMeshPeerConfig {
@@ -387,6 +399,9 @@ async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivoc
         if st.state == HaRoleState::Active && st.signing_allowed {
             assert!(st.threshold_bls_enabled);
             assert_eq!(st.threshold_share_index, Some(1));
+            // PRR-068: 2P+1W at t = 2 is crash tolerant, not compromise tolerant.
+            assert!(!st.threshold_compromise_tolerant);
+            assert_eq!(st.threshold_crash_tolerance, Some(1));
             active = true;
             break;
         }
@@ -476,6 +491,71 @@ async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivoc
     handles[0].shutdown();
 }
 
+/// PRR-068: a node loading a threshold share must know the chain's block timing, otherwise
+/// its cosigner cannot bound proposed vote timestamps by wall-clock time.
+#[tokio::test]
+async fn threshold_share_without_chain_timing_refuses_to_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let master_sk = bls_secret_key_from_seed(&[0x19; 32]).unwrap();
+    let shares = split_bls_secret_key(&master_sk, 2, 3).unwrap();
+    let share_path = tmp.path().join("share-1.json");
+    fs::write(&share_path, shares[0].to_json_pretty().unwrap()).unwrap();
+    let sk = MeshIdentitySecret::generate().unwrap();
+    let key_path = tmp.path().join("prod.key");
+    fs::write(&key_path, sk.to_prefixed_hex()).unwrap();
+    let peer_pk = MeshIdentitySecret::generate()
+        .unwrap()
+        .public_key()
+        .to_prefixed_hex();
+    let cfg = HaMeshConfig {
+        enabled: true,
+        cluster_id: "no-timing".to_owned(),
+        node_id: "prod-1".to_owned(),
+        role: HaNodeRole::Producer,
+        listen: "127.0.0.1:0".to_owned(),
+        identity_key_file: key_path,
+        state_file: tmp.path().join("ha.dat"),
+        safety_mirror_file: None,
+        priority: 10,
+        heartbeat_interval_ms: 50,
+        lease_ttl_ms: 250,
+        election_timeout_ms: 350,
+        lease_safety_margin_ms: None,
+        max_clock_drift_ppm: 1_000,
+        fsi_sync_mode: FsiSyncMode::Quorum,
+        fsi_sync_timeout_ms: 150,
+        max_head_lag_ms: 5_000,
+        allow_non_durable_state: true,
+        threshold_bls_share_file: Some(share_path),
+        threshold_sign_timeout_ms: 120,
+        chain_timing: None,
+        max_future_vote_ms: 5_000,
+        peers: vec![HaMeshPeerConfig {
+            id: "prod-2".to_owned(),
+            address: "127.0.0.1:0".to_owned(),
+            public_key: peer_pk,
+            role: HaNodeRole::Producer,
+        }],
+    };
+    let open =
+        || FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("safety.dat")).unwrap();
+    let err = HaMeshService::start(cfg.clone(), open())
+        .await
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("chain_timing"), "{err}");
+
+    let mut with_timing = cfg;
+    with_timing.chain_timing = Some(ANTELOPE_500MS_TIMING);
+    let (handle, _rx) = HaMeshService::start(with_timing, open()).await.unwrap();
+    let snap = handle.metrics_snapshot();
+    let tol = snap.threshold_tolerance.expect("threshold share loaded");
+    assert!(!tol.compromise_tolerant);
+    assert_eq!(tol.crash_tolerance, 1);
+    handle.shutdown();
+}
+
 #[tokio::test]
 async fn nat_firewall_fallback_dial_achieves_full_mesh_failover_and_dvt_signing() {
     let tmp = tempfile::tempdir().unwrap();
@@ -542,6 +622,8 @@ async fn nat_firewall_fallback_dial_achieves_full_mesh_failover_and_dvt_signing(
         allow_non_durable_state: true,
         threshold_bls_share_file: Some(share_files[idx].clone()),
         threshold_sign_timeout_ms: 600,
+        chain_timing: Some(ANTELOPE_500MS_TIMING),
+        max_future_vote_ms: 5_000,
         peers: (0..3)
             .filter(|&j| j != idx)
             .map(|j| {

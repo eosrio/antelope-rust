@@ -10,7 +10,9 @@
 //! expiry and election timeouts become deterministic under arbitrary CPU contention.
 //!
 //! Chain-time math (block slots, head age) and the transport handshake skew check keep using
-//! the wall clock; only lease-local intervals use this clock.
+//! the wall clock; only lease-local intervals use this clock. The wall-clock bound on cosigned
+//! and replicated vote timestamps (PRR-068) reads a separate [`HaClock`] that returns Unix epoch
+//! milliseconds: [`SystemWallClock`] in production, a `ManualClock` in tests.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -43,6 +45,19 @@ impl HaClock for MonotonicClock {
         let (base, wall_at_base) = monotonic_anchor();
         let elapsed = u64::try_from(base.elapsed().as_millis()).unwrap_or(u64::MAX);
         wall_at_base.saturating_add(elapsed)
+    }
+}
+
+/// Wall clock returning the current Unix epoch milliseconds (`SystemTime`).
+///
+/// Used only to bound vote timestamps against real chain time (PRR-068), never for lease
+/// timing: it can step when the host clock is corrected.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemWallClock;
+
+impl HaClock for SystemWallClock {
+    fn now_ms(&self) -> u64 {
+        super::current_unix_ms_u64()
     }
 }
 
