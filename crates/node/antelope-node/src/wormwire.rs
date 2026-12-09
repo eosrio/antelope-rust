@@ -3155,6 +3155,9 @@ pub struct WormDbPushWorker {
     /// Last block delivered intact (applied head, or new head after a revert).
     last_good_block: u32,
     probe_done: bool,
+    /// The persisted `meta:gap` was handled by a completed probe: a later re-probe reads only
+    /// `meta:head` and `meta:lib` (it must not delete or restore a marker this run wrote).
+    gap_probe_done: bool,
     first_gap_persisted: bool,
     /// Reversible undo journal (KV modes with `irreversible_only = false`).
     undo: UndoJournal,
@@ -3471,6 +3474,7 @@ impl WormDbPushWorker {
             tracker: ContinuityTracker::default(),
             last_good_block: 0,
             probe_done: false,
+            gap_probe_done: false,
             first_gap_persisted: false,
             undo: UndoJournal::default(),
         };
@@ -4606,11 +4610,12 @@ impl WormDbPushWorker {
         let gap_key = format!("{prefix}meta:gap");
         let head_key = format!("{prefix}meta:head");
         let lib_key = format!("{prefix}meta:lib");
+        let probe_gap = !self.gap_probe_done;
         let probe_head = self.config.writes_kv();
         let probe_lib = self.undo.enabled;
         let mut frames = Vec::with_capacity(3);
         for key in [
-            Some(&gap_key),
+            probe_gap.then_some(&gap_key),
             probe_head.then_some(&head_key),
             probe_lib.then_some(&lib_key),
         ]
@@ -4622,6 +4627,10 @@ impl WormDbPushWorker {
                 Err(_) => return true,
             }
         }
+        if frames.is_empty() {
+            self.probe_done = true;
+            return true;
+        }
         let Some(responses) = self.send_meta_frames(&frames).await else {
             return false;
         };
@@ -4629,30 +4638,37 @@ impl WormDbPushWorker {
         if responses.len() != frames.len() {
             return true;
         }
+        let head_index = usize::from(probe_gap);
 
-        match &responses[0] {
-            WormWireResponse::Value(raw) => {
-                if !self.on_persisted_gap(raw, &gap_key).await {
-                    return false;
+        if probe_gap {
+            match &responses[0] {
+                WormWireResponse::Value(raw) => {
+                    if !self.on_persisted_gap(raw, &gap_key).await {
+                        // The marker delete may or may not have run, and the stored head was
+                        // not used yet: the next connection probes everything again.
+                        self.probe_done = false;
+                        return false;
+                    }
                 }
+                WormWireResponse::Null => {}
+                other => tracing::warn!(
+                    endpoint = %self.config.endpoint,
+                    response_kind = other.kind_name(),
+                    "unexpected WormDB response probing meta:gap; persisted gap check skipped"
+                ),
             }
-            WormWireResponse::Null => {}
-            other => tracing::warn!(
-                endpoint = %self.config.endpoint,
-                response_kind = other.kind_name(),
-                "unexpected WormDB response probing meta:gap; persisted gap check skipped"
-            ),
+            self.gap_probe_done = true;
         }
 
         if probe_head {
-            match &responses[1] {
+            match &responses[head_index] {
                 WormWireResponse::Value(raw) => {
                     match serde_json::from_slice::<WormDbHeadWatermark>(raw) {
                         Ok(head) => {
                             self.tracker.startup_head = Some((head.block_num, head.block_id));
                             self.last_good_block = head.block_num;
                             if probe_lib {
-                                let stored_lib = match &responses[2] {
+                                let stored_lib = match &responses[head_index + 1] {
                                     WormWireResponse::Value(raw) => {
                                         serde_json::from_slice::<WormDbLibWatermark>(raw)
                                             .map_or(0, |lib| lib.lib_block_num)
@@ -5494,6 +5510,17 @@ impl WormDbPushWorker {
         }
     }
 
+    /// A transport failure while startup writes were in flight: WormDB may have executed any
+    /// prefix of the burst (a block fully unwound, its `undo:{n}` deleted and `meta:head` moved
+    /// to its parent), so the in-memory window no longer describes it. The next connection
+    /// re-probes `meta:head` and `meta:lib` and reloads the undo records from what WormDB really
+    /// holds; a block unwound twice gets the same values written again.
+    fn restart_startup_probe(&mut self) {
+        self.probe_done = false;
+        self.undo.startup_headers = None;
+        self.undo.clear_startup_records();
+    }
+
     /// Rolls WormDB back from `top` down to `lo` (inclusive) with the persisted undo records, so
     /// it ends at block `lo - 1`. Per block: rows, action keys, `meta:head` (its parent), then
     /// the `undo:{n}` key, so a stop part-way leaves at most one record above `meta:head`, which
@@ -5541,6 +5568,9 @@ impl WormDbPushWorker {
             let new_head_id = chunk.last().map_or(Checksum256::ZERO, |r| r.previous_id);
             drop(chunk);
             if let Err(step) = written {
+                if matches!(step, StartupStep::Retry) {
+                    self.restart_startup_probe();
+                }
                 self.publish_undo_stats();
                 return step;
             }
