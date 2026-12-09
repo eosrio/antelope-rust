@@ -242,6 +242,11 @@ fn decode_fence_bytes(bytes: &[u8]) -> Result<HaFenceState> {
     serde_json::from_slice(&body[16..16 + json_len]).context("decode HaFenceState JSON")
 }
 
+/// Largest raw signed block carried in a `ThresholdSignRequest` trailer: one mesh frame minus
+/// room for the JSON header.
+pub const MAX_COSIGN_BLOCK_TRAILER_BYTES: usize =
+    super::transport::MAX_MESH_FRAME_BYTES - 64 * 1024;
+
 /// Wire RPC messages exchanged over the authenticated encrypted `[ha_mesh]` channels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -320,10 +325,15 @@ pub enum HaWireMessage {
     /// with embedded `proposed_fsi`.
     ///
     /// A cosigner accepts it only from the producer it recognises as leader of its current
-    /// epoch, bounds the proposed timestamps by its own wall clock, and persists `proposed_fsi`
-    /// with `SB-04` monotonicity before signing. It does not see or validate the block, so it
-    /// cannot stop a compromised leader from sending conflicting requests to disjoint cosigner
-    /// sets (see `threshold.rs` for the resulting guarantee).
+    /// epoch and bounds the proposed timestamps by its own wall clock. A validating cosigner (a
+    /// standby producer, PRR-068 Stage B) then cosigns only a block it validated itself and
+    /// persists the safety record it derives from its own state; `proposed_fsi` is only
+    /// cross-checked. A witness cannot validate and persists `proposed_fsi` (see `threshold.rs`
+    /// for the resulting guarantee).
+    ///
+    /// With `has_block` the raw signed block travels in the frame's raw trailer
+    /// (`raw_block`, never in the JSON header), so a standby that has not applied the block yet
+    /// can validate it first. Older receivers ignore both the field and the trailer.
     ThresholdSignRequest {
         epoch: u64,
         request_id: u64,
@@ -332,6 +342,10 @@ pub enum HaWireMessage {
         finality_digest: Checksum256,
         strong: bool,
         proposed_fsi: FinalizerSafetyInfo,
+        #[serde(default)]
+        has_block: bool,
+        #[serde(skip)]
+        raw_block: Vec<u8>,
     },
     /// Track P5 Phase 2: Remote cosigner reply carrying its partial BLS12-381 signature share
     /// (or explicit rejection reason if `SB-04` / epoch / binding checks failed).
@@ -399,6 +413,37 @@ impl HaWireMessage {
                 },
                 Some(safety_bytes.as_slice()),
             ),
+            Self::ThresholdSignRequest {
+                epoch,
+                request_id,
+                group_public_key,
+                block_id,
+                finality_digest,
+                strong,
+                proposed_fsi,
+                has_block,
+                raw_block,
+            } => {
+                // A block too large for one frame is dropped from the request; a cosigner that
+                // lacks it then waits for it through P2P instead.
+                let with_block = *has_block
+                    && !raw_block.is_empty()
+                    && raw_block.len() <= MAX_COSIGN_BLOCK_TRAILER_BYTES;
+                (
+                    Self::ThresholdSignRequest {
+                        epoch: *epoch,
+                        request_id: *request_id,
+                        group_public_key: *group_public_key,
+                        block_id: *block_id,
+                        finality_digest: *finality_digest,
+                        strong: *strong,
+                        proposed_fsi: proposed_fsi.clone(),
+                        has_block: with_block,
+                        raw_block: Vec::new(),
+                    },
+                    with_block.then_some(raw_block.as_slice()),
+                )
+            }
             other => (other.clone(), None),
         };
 
@@ -433,6 +478,17 @@ impl HaWireMessage {
             | Self::FsiReplicate { safety_bytes, .. }
             | Self::HandoffTransfer { safety_bytes, .. } => {
                 safety_bytes.extend_from_slice(raw);
+            }
+            Self::ThresholdSignRequest {
+                has_block,
+                raw_block,
+                ..
+            } => {
+                if *has_block && !raw.is_empty() {
+                    raw_block.extend_from_slice(raw);
+                } else {
+                    *has_block = false;
+                }
             }
             _ => {}
         }
@@ -879,6 +935,7 @@ impl HaQuorumEngine {
                 .saturating_add(self.heartbeat_refusals.not_producer),
             // Filled by the service, which owns the threshold share.
             threshold_compromise_tolerant: false,
+            threshold_validating_cosigner: false,
             threshold_crash_tolerance: None,
             cosign_requests_rejected: self.rejects.cosign_counts().iter().sum(),
             fsi_merges_rejected: self.rejects.fsi_merge_counts().iter().sum(),
@@ -1737,6 +1794,82 @@ mod tests {
     use crate::ha_mesh::{FsiSyncMode, HaMeshPeerConfig};
     use antelope_crypto::MeshIdentitySecret;
 
+    fn sign_request(raw_block: Vec<u8>) -> HaWireMessage {
+        let br = antelope_finality::BlockRef::new(
+            Checksum256::from_bytes([3; 32]),
+            antelope_primitives::BlockSlot::new(42),
+            Checksum256::from_bytes([4; 32]),
+            1,
+            0,
+        );
+        HaWireMessage::ThresholdSignRequest {
+            epoch: 2,
+            request_id: 9,
+            group_public_key: antelope_crypto::bls_public_key_from_secret(&[7u8; 32]).unwrap(),
+            block_id: br.block_id,
+            finality_digest: br.finality_digest,
+            strong: true,
+            proposed_fsi: FinalizerSafetyInfo {
+                last_vote: Some(br.clone()),
+                lock: Some(br),
+                other_branch_latest_time: antelope_primitives::BlockSlot::ZERO,
+            },
+            has_block: !raw_block.is_empty(),
+            raw_block,
+        }
+    }
+
+    /// PRR-068 Stage B: the raw block rides in the frame trailer (never base64 in the JSON
+    /// header), round-trips exactly, and a request without it still decodes as before.
+    #[test]
+    fn threshold_sign_request_carries_raw_block_in_trailer() {
+        let raw = vec![0xA5u8; 3_000];
+        let msg = sign_request(raw.clone());
+        let bytes = msg.encode().unwrap();
+        let hdr_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        let raw_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        assert_eq!(raw_len, raw.len(), "block sent as the raw trailer");
+        assert!(hdr_len < 2_000, "block not embedded in the JSON header");
+        let header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + hdr_len]).unwrap();
+        assert_eq!(header["has_block"], serde_json::json!(true));
+        assert!(header.get("raw_block").is_none());
+        assert_eq!(HaWireMessage::decode(&bytes).unwrap(), msg);
+
+        // A request without the block (and one from a sender that predates the field) decodes
+        // with `has_block = false` and no trailer.
+        let plain = sign_request(Vec::new());
+        let bytes = plain.encode().unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 0);
+        assert_eq!(HaWireMessage::decode(&bytes).unwrap(), plain);
+        let mut legacy: serde_json::Value = serde_json::from_slice(&bytes[8..]).unwrap();
+        legacy.as_object_mut().unwrap().remove("has_block");
+        let legacy_hdr = serde_json::to_vec(&legacy).unwrap();
+        let mut legacy_frame = (legacy_hdr.len() as u32).to_le_bytes().to_vec();
+        legacy_frame.extend_from_slice(&0u32.to_le_bytes());
+        legacy_frame.extend_from_slice(&legacy_hdr);
+        assert_eq!(HaWireMessage::decode(&legacy_frame).unwrap(), plain);
+    }
+
+    /// A block larger than one mesh frame is dropped from the request instead of making the
+    /// whole request unsendable.
+    #[test]
+    fn threshold_sign_request_drops_oversized_block() {
+        let msg = sign_request(vec![1u8; MAX_COSIGN_BLOCK_TRAILER_BYTES + 1]);
+        let bytes = msg.encode().unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 0);
+        match HaWireMessage::decode(&bytes).unwrap() {
+            HaWireMessage::ThresholdSignRequest {
+                has_block,
+                raw_block,
+                ..
+            } => {
+                assert!(!has_block);
+                assert!(raw_block.is_empty());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
     fn make_3node_configs(dir: &Path) -> [HaMeshConfig; 3] {
         let keys = [
             MeshIdentitySecret::generate()
@@ -1790,6 +1923,7 @@ mod tests {
                 allow_non_durable_state: true,
                 threshold_bls_share_file: None,
                 threshold_sign_timeout_ms: 120,
+                threshold_cosign_wait_ms: None,
                 chain_timing: None,
                 max_future_vote_ms: 5_000,
                 peers,
@@ -1945,6 +2079,7 @@ mod tests {
             allow_non_durable_state: true,
             threshold_bls_share_file: None,
             threshold_sign_timeout_ms: 120,
+            threshold_cosign_wait_ms: None,
             chain_timing: None,
             max_future_vote_ms: 5_000,
             peers: vec![HaMeshPeerConfig {

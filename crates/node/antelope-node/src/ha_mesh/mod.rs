@@ -29,15 +29,19 @@
 //!   is lost.
 //! - **`HA-04` (Threshold BLS, honest scope):** with `threshold_bls_share_file`, no node holds
 //!   the full finalizer key. Every cosigner accepts a `ThresholdSignRequest` only from the
-//!   producer it recognises as leader of its current epoch, bounds the proposed vote
-//!   timestamps by its own wall clock ([`HaChainTiming`], `max_future_vote_ms`) and persists the
-//!   proposed safety record with `SB-04` monotonicity before signing its share. A cosigner does
-//!   NOT validate the block itself (it never sees it), so a compromised leader can still route
-//!   conflicting requests to disjoint cosigner sets. Layouts such as `2` producers + `1`
-//!   witness or `3` producers are crash-fault tolerant with the key split at rest, not
-//!   compromise tolerant; [`ThresholdTolerance`] reports which guarantee a layout has.
+//!   producer it recognises as leader of its current epoch and bounds the vote timestamps by its
+//!   own wall clock ([`HaChainTiming`], `max_future_vote_ms`). A standby producer is a
+//!   *validating* cosigner (PRR-068 Stage B): like a Spring finalizer it signs only a block its
+//!   own chain writer validated ([`HaValidatedBlockIndex`]; the request carries the raw block so
+//!   a lagging standby can apply it first), and persists the safety record it derives itself
+//!   with `decide_vote_for_core` on its own `safety.dat`. A stateless witness cannot validate
+//!   and persists the leader's proposed record (bounded) instead. [`ThresholdTolerance`] reports
+//!   whether a layout tolerates a compromised leader: with `V` validating holders that needs
+//!   `2t > n + 1 + (n - V)`, e.g. 4 producers at `t = 3`. `2` producers + `1` witness and `3`
+//!   producers at `t = 2` remain crash-fault tolerant with the key split at rest only.
 //! - **Zero `unsafe` code throughout.**
 
+pub mod block_index;
 pub mod clock;
 pub mod fsi_store;
 pub mod gated;
@@ -57,6 +61,10 @@ use antelope_primitives::{BlockSlot, TimingSpec};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+pub use block_index::{
+    HA_VALIDATED_BLOCK_INDEX_CAP, HaBlockIngest, HaBlockIngestSlot, HaIngestFuture,
+    HaValidatedBlockIndex,
+};
 #[doc(hidden)]
 pub use clock::ManualClock;
 pub use clock::{HaClock, MonotonicClock, SystemWallClock};
@@ -97,10 +105,17 @@ pub const DEFAULT_MAX_FUTURE_VOTE_MS: u64 = 5_000;
 pub const MAX_MAX_FUTURE_VOTE_MS: u64 = 600_000;
 /// Largest accepted `chain_timing.block_interval_ms`.
 pub const MAX_CHAIN_BLOCK_INTERVAL_MS: u64 = 60_000;
-/// Share holders that derive the safety record they persist from their own validated chain
-/// state. Zero today: a cosigner signs whatever in-bounds record the leader proposes, so every
-/// share holder counts as non-validating in [`ThresholdTolerance`].
-pub const VALIDATING_THRESHOLD_COSIGNERS: u16 = 0;
+/// Fallback `threshold_cosign_wait_ms` without `chain_timing` (two 500 ms blocks).
+pub const DEFAULT_THRESHOLD_COSIGN_WAIT_MS: u64 = 1_000;
+/// Largest accepted `threshold_cosign_wait_ms`.
+pub const MAX_THRESHOLD_COSIGN_WAIT_MS: u64 = 60_000;
+/// Round-trip allowance per cosign hop added to the cosign wait for the default
+/// `threshold_sign_timeout_ms` (`threshold_cosign_wait_ms + 2 * this`).
+pub const COSIGN_RTT_ALLOWANCE_MS: u64 = 100;
+/// Longest age of a block a validating cosigner still cosigns. Matches this node's own local
+/// voter window (`vote_only_when_live`, 15 s), so leader and cosigner agree; it is stricter
+/// than Spring `block_state::is_recent()` (30 s).
+pub const COSIGN_MAX_BLOCK_AGE_MS: u64 = 15_000;
 
 /// Chain block-timestamp timing used by `[ha_mesh]` to map vote slots to wall-clock time.
 ///
@@ -321,9 +336,15 @@ pub struct HaMeshConfig {
     /// cosigning over `[ha_mesh]` with per-cosigner independent `SB-04` `safety.dat` enforcement.
     #[serde(default)]
     pub threshold_bls_share_file: Option<PathBuf>,
-    /// Timeout in milliseconds for collecting `t - 1` remote cosigner partial shares (default `120`).
-    #[serde(default = "default_threshold_sign_timeout_ms")]
+    /// Timeout in milliseconds for collecting `t - 1` remote cosigner partial shares. `0` (the
+    /// default) derives it as `threshold_cosign_wait_ms + 2 * COSIGN_RTT_ALLOWANCE_MS`: the
+    /// leader's cosigning wait runs on the finalizer thread, never on the chain writer.
+    #[serde(default)]
     pub threshold_sign_timeout_ms: u64,
+    /// How long a validating cosigner waits for the requested block to be validated locally
+    /// before refusing the request (PRR-068). Default `2 * chain_timing.block_interval_ms`.
+    #[serde(default)]
+    pub threshold_cosign_wait_ms: Option<u64>,
     /// Chain block timing used to bound cosigned and replicated vote timestamps by wall-clock
     /// time (PRR-068). Filled from the chain spec on producer nodes (an explicit value must match
     /// it); REQUIRED on a witness holding a `threshold_bls_share_file`.
@@ -361,9 +382,6 @@ const fn default_fsi_sync_timeout_ms() -> u64 {
 }
 const fn default_max_head_lag_ms() -> u64 {
     DEFAULT_MAX_HEAD_LAG_MS
-}
-const fn default_threshold_sign_timeout_ms() -> u64 {
-    DEFAULT_THRESHOLD_SIGN_TIMEOUT_MS
 }
 const fn default_max_future_vote_ms() -> u64 {
     DEFAULT_MAX_FUTURE_VOTE_MS
@@ -407,6 +425,51 @@ impl HaMeshConfig {
     pub fn signing_lease_window_ms(&self) -> u64 {
         self.lease_ttl_ms
             .saturating_sub(self.effective_lease_safety_margin_ms())
+    }
+
+    /// Effective cosign wait of a validating cosigner: `threshold_cosign_wait_ms`, else two block
+    /// intervals of `chain_timing` (at most [`MAX_THRESHOLD_COSIGN_WAIT_MS`], the bound of the
+    /// explicit key), else [`DEFAULT_THRESHOLD_COSIGN_WAIT_MS`].
+    #[must_use]
+    pub fn effective_threshold_cosign_wait_ms(&self) -> u64 {
+        self.threshold_cosign_wait_ms.unwrap_or_else(|| {
+            self.chain_timing
+                .map_or(DEFAULT_THRESHOLD_COSIGN_WAIT_MS, |t| {
+                    t.block_interval_ms
+                        .saturating_mul(2)
+                        .min(MAX_THRESHOLD_COSIGN_WAIT_MS)
+                })
+        })
+    }
+
+    /// Effective leader-side cosigning timeout: `threshold_sign_timeout_ms` when set (non-zero),
+    /// else `effective_threshold_cosign_wait_ms() + 2 * COSIGN_RTT_ALLOWANCE_MS`.
+    #[must_use]
+    pub fn effective_threshold_sign_timeout_ms(&self) -> u64 {
+        if self.threshold_sign_timeout_ms != 0 {
+            return self.threshold_sign_timeout_ms;
+        }
+        self.effective_threshold_cosign_wait_ms()
+            .saturating_add(COSIGN_RTT_ALLOWANCE_MS.saturating_mul(2))
+    }
+
+    /// Threshold share holders assumed to validate blocks before cosigning (`V` of
+    /// [`ThresholdTolerance`]): the producers of the mesh (standby producers are validating
+    /// cosigners, PRR-068 Stage B), at most `total_shares`. Witnesses never validate. The
+    /// figure counts configured producers, not actual share holders: it is optimistic when a
+    /// producer holds no share (a witness then holds it) or runs a version that does not
+    /// validate before cosigning, so `V` may be smaller than reported.
+    #[must_use]
+    pub fn validating_threshold_share_holders(&self, total_shares: u16) -> u16 {
+        let producers = usize::from(self.role == HaNodeRole::Producer)
+            + self
+                .peers
+                .iter()
+                .filter(|p| p.role == HaNodeRole::Producer)
+                .count();
+        u16::try_from(producers)
+            .unwrap_or(u16::MAX)
+            .min(total_shares)
     }
 
     /// Binds `chain_timing` to the node's chain spec timing (producer nodes): fills it when
@@ -496,8 +559,26 @@ impl HaMeshConfig {
         if self.fsi_sync_timeout_ms < 10 {
             bail!("ha_mesh.fsi_sync_timeout_ms must be >= 10 ms");
         }
-        if self.threshold_sign_timeout_ms < 10 {
-            bail!("ha_mesh.threshold_sign_timeout_ms must be >= 10 ms");
+        if self.threshold_sign_timeout_ms != 0 && self.threshold_sign_timeout_ms < 10 {
+            bail!("ha_mesh.threshold_sign_timeout_ms must be 0 (derived) or >= 10 ms");
+        }
+        if let Some(wait) = self.threshold_cosign_wait_ms
+            && !(1..=MAX_THRESHOLD_COSIGN_WAIT_MS).contains(&wait)
+        {
+            bail!(
+                "ha_mesh.threshold_cosign_wait_ms ({wait}) must be in 1..={MAX_THRESHOLD_COSIGN_WAIT_MS}"
+            );
+        }
+        if self.threshold_bls_share_file.is_some()
+            && self.effective_threshold_sign_timeout_ms()
+                <= self.effective_threshold_cosign_wait_ms()
+        {
+            tracing::warn!(
+                target: "ha_mesh",
+                threshold_sign_timeout_ms = self.effective_threshold_sign_timeout_ms(),
+                threshold_cosign_wait_ms = self.effective_threshold_cosign_wait_ms(),
+                "ha_mesh.threshold_sign_timeout_ms does not exceed threshold_cosign_wait_ms: a leader gives up before a cosigner still applying the block can answer"
+            );
         }
         if self.max_future_vote_ms == 0 || self.max_future_vote_ms > MAX_MAX_FUTURE_VOTE_MS {
             bail!(
@@ -730,11 +811,20 @@ pub enum CosignRejectReason {
     Monotonicity,
     /// This node holds no threshold share.
     NoShare,
+    /// A validating cosigner has not validated the block (or its QC-claim block) in time.
+    UnknownBlock,
+    /// The requested finality digest is not the validated block's strong digest.
+    DigestMismatch,
+    /// The validated block is older than [`COSIGN_MAX_BLOCK_AGE_MS`].
+    NotRecent,
+    /// The cosigner's own Savanna vote decision differs from the requested one (no vote, or
+    /// strong vs weak).
+    DecisionMismatch,
 }
 
 impl CosignRejectReason {
     /// Every reason, in metric export order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::NonLeader,
         Self::Epoch,
         Self::LocalState,
@@ -743,6 +833,10 @@ impl CosignRejectReason {
         Self::Binding,
         Self::Monotonicity,
         Self::NoShare,
+        Self::UnknownBlock,
+        Self::DigestMismatch,
+        Self::NotRecent,
+        Self::DecisionMismatch,
     ];
 
     /// Stable metric label.
@@ -757,6 +851,10 @@ impl CosignRejectReason {
             Self::Binding => "binding",
             Self::Monotonicity => "monotonicity",
             Self::NoShare => "no_share",
+            Self::UnknownBlock => "unknown_block",
+            Self::DigestMismatch => "digest_mismatch",
+            Self::NotRecent => "not_recent",
+            Self::DecisionMismatch => "decision_mismatch",
         }
     }
 
@@ -863,11 +961,11 @@ impl HaRejectCounters {
 /// node can only be prevented from collecting two conflicting signatures when any two signing
 /// sets share an honest validating node: `2t > n + 1 + W_eff`. Crash tolerance is `n - t`.
 ///
-/// No cosigner validates blocks today (`V = 0`), so no layout is compromise tolerant: `2P+1W`
-/// and `3P` at `t = 2` are crash-fault tolerant with the key split at rest. Even with
-/// validating cosigners, `n = 3` can never be both compromise tolerant and live (that needs
-/// `t = 3`, crash tolerance `0`); the smallest layout with both is 4 validating producers at
-/// `t = 3`.
+/// Standby producers validate (PRR-068 Stage B, `V` from
+/// [`HaMeshConfig::validating_threshold_share_holders`]); witnesses do not. `2P+1W` and `3P` at
+/// `t = 2` are crash-fault tolerant with the key split at rest, not compromise tolerant. `n = 3`
+/// can never be both compromise tolerant and live (that needs `t = 3`, crash tolerance `0`); the
+/// smallest layout with both is 4 validating producers at `t = 3`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThresholdTolerance {
     /// Total shares `n`.
@@ -945,10 +1043,13 @@ pub struct HaMeshStatus {
     /// Heartbeats refused because the sender was not the claimed leader or not a producer.
     #[serde(default)]
     pub heartbeats_refused: u64,
-    /// Whether the threshold layout tolerates one compromised node (see [`ThresholdTolerance`];
-    /// `false` for every layout until cosigners validate blocks).
+    /// Whether the threshold layout tolerates one compromised node (see [`ThresholdTolerance`]).
     #[serde(default)]
     pub threshold_compromise_tolerant: bool,
+    /// Whether this node validates a block before cosigning it (a producer holding a share,
+    /// PRR-068 Stage B); `false` on witnesses.
+    #[serde(default)]
+    pub threshold_validating_cosigner: bool,
     /// Threshold share holders that may be down while signing still succeeds (`n - t`).
     #[serde(default)]
     pub threshold_crash_tolerance: Option<u16>,
@@ -1147,16 +1248,94 @@ block_interval_ms = 200",
         // 4 producers + 1 witness needs t = 4 of 5.
         assert!(!ThresholdTolerance::compute(5, 3, 4).compromise_tolerant);
         assert!(ThresholdTolerance::compute(5, 4, 4).compromise_tolerant);
-        // Before validating cosigners exist, no layout is compromise tolerant.
+        // Without validating cosigners (witness-only share holders), no layout is tolerant.
         for n in 2..=8u16 {
             for t in 2..=n {
                 assert!(
-                    !ThresholdTolerance::compute(n, t, VALIDATING_THRESHOLD_COSIGNERS)
-                        .compromise_tolerant,
+                    !ThresholdTolerance::compute(n, t, 0).compromise_tolerant,
                     "{t}-of-{n}"
                 );
             }
         }
+    }
+
+    /// PRR-068 Stage B: `V` counts the mesh producers (validating cosigners), never witnesses.
+    #[test]
+    fn validating_share_holders_count_mesh_producers() {
+        let mut cfg: HaMeshConfig = toml::from_str(&witness_cfg_toml("")).unwrap();
+        let producer_peer = cfg.peers[0].clone();
+        // A witness plus one producer peer: 1 validating holder.
+        assert_eq!(cfg.validating_threshold_share_holders(3), 1);
+        // 2P + 1W seen from a producer.
+        cfg.role = HaNodeRole::Producer;
+        cfg.peers.push(HaMeshPeerConfig {
+            id: "witness-9".to_owned(),
+            role: HaNodeRole::Witness,
+            ..producer_peer.clone()
+        });
+        assert_eq!(cfg.validating_threshold_share_holders(3), 2);
+        let tol = ThresholdTolerance::compute(3, 2, cfg.validating_threshold_share_holders(3));
+        assert!(!tol.compromise_tolerant);
+        // 4 producers at t = 3: tolerant.
+        cfg.peers.retain(|p| p.role == HaNodeRole::Producer);
+        for id in ["prod-7", "prod-8"] {
+            cfg.peers.push(HaMeshPeerConfig {
+                id: id.to_owned(),
+                ..producer_peer.clone()
+            });
+        }
+        assert_eq!(cfg.validating_threshold_share_holders(4), 4);
+        assert!(ThresholdTolerance::compute(4, 3, 4).compromise_tolerant);
+        // Never more than the shares.
+        assert_eq!(cfg.validating_threshold_share_holders(2), 2);
+    }
+
+    /// PRR-068 Stage B: the cosign wait and the leader timeout follow the chain's block
+    /// interval unless set explicitly.
+    #[test]
+    fn cosign_wait_and_sign_timeout_follow_block_interval() {
+        let mut cfg: HaMeshConfig = toml::from_str(&witness_cfg_toml(
+            "[chain_timing]
+block_timestamp_epoch_ms = 1735689600000
+block_interval_ms = 200",
+        ))
+        .unwrap();
+        assert_eq!(cfg.threshold_sign_timeout_ms, 0, "derived by default");
+        assert_eq!(cfg.threshold_cosign_wait_ms, None);
+        assert_eq!(cfg.effective_threshold_cosign_wait_ms(), 400);
+        assert_eq!(
+            cfg.effective_threshold_sign_timeout_ms(),
+            400 + 2 * COSIGN_RTT_ALLOWANCE_MS
+        );
+        cfg.chain_timing = Some(HaChainTiming {
+            block_timestamp_epoch_ms: 946_684_800_000,
+            block_interval_ms: 500,
+        });
+        assert_eq!(cfg.effective_threshold_cosign_wait_ms(), 1_000);
+        assert_eq!(cfg.effective_threshold_sign_timeout_ms(), 1_200);
+        // The derived wait never exceeds the bound of the explicit key (60 s blocks -> 60 s).
+        cfg.chain_timing = Some(HaChainTiming {
+            block_timestamp_epoch_ms: 946_684_800_000,
+            block_interval_ms: MAX_CHAIN_BLOCK_INTERVAL_MS,
+        });
+        assert_eq!(
+            cfg.effective_threshold_cosign_wait_ms(),
+            MAX_THRESHOLD_COSIGN_WAIT_MS
+        );
+        cfg.chain_timing = Some(HaChainTiming {
+            block_timestamp_epoch_ms: 946_684_800_000,
+            block_interval_ms: 500,
+        });
+        cfg.threshold_cosign_wait_ms = Some(300);
+        cfg.threshold_sign_timeout_ms = 450;
+        assert_eq!(cfg.effective_threshold_cosign_wait_ms(), 300);
+        assert_eq!(cfg.effective_threshold_sign_timeout_ms(), 450);
+        cfg.validate().expect("explicit values");
+        cfg.threshold_cosign_wait_ms = Some(0);
+        assert!(cfg.validate().is_err());
+        cfg.threshold_cosign_wait_ms = None;
+        cfg.threshold_sign_timeout_ms = 5;
+        assert!(cfg.validate().is_err());
     }
 
     #[test]
@@ -1183,6 +1362,7 @@ block_interval_ms = 200",
         });
         let st: HaMeshStatus = serde_json::from_value(legacy).unwrap();
         assert!(!st.threshold_compromise_tolerant);
+        assert!(!st.threshold_validating_cosigner);
         assert_eq!(st.threshold_crash_tolerance, None);
         assert_eq!(st.cosign_requests_rejected, 0);
         assert_eq!(st.fsi_merges_rejected, 0);

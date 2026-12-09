@@ -4,23 +4,30 @@
 //! What it guarantees (`HA-04`, PRR-068):
 //! - No single node holds a full Savanna finalizer secret key (`PVT_BLS_...`): the key is split
 //!   at rest, so a stolen disk or a single compromised host cannot sign alone.
-//! - A cosigner (Standby producer or the stateless `antelope-node witness`) signs a share only
-//!   for a request from the producer it recognises as leader of its current epoch, and only
-//!   after bounding the proposed vote timestamps by its own wall clock and persisting the
-//!   proposed safety record with `SB-04` monotonicity (strict slot monotonicity, atomic `fsync`).
-//!   Hence a compromised leader cannot get a second share from the SAME cosigner for an
-//!   already-voted slot, cannot claim a slot far in the future, and cannot brick a cosigner's
-//!   `safety.dat` with an out-of-range timestamp.
+//! - A cosigner signs a share only for a request from the producer it recognises as leader of
+//!   its current epoch, and never for a vote timestamp beyond its own wall clock plus
+//!   `max_future_vote_ms`, so an out-of-range record can never brick its `safety.dat`.
+//! - A *validating* cosigner (a standby producer, Stage B) behaves like a Spring finalizer
+//!   (`finalizer::decide_vote`): it cosigns only a block its own chain writer validated
+//!   ([`super::HaValidatedBlockIndex`]; the request's raw block trailer lets a lagging standby
+//!   apply it first), only if the requested digest is that block's strong digest, the block is
+//!   recent and its QC-claim block is known, and only if its OWN vote decision on its OWN
+//!   `safety.dat` record (`decide_vote_for_core`) matches the requested strong/weak vote. It
+//!   persists the record it derived (`SB-04`), never the leader's `proposed_fsi`. So a
+//!   compromised leader can neither lie about a block's slot nor obtain a second vote at a slot
+//!   from it.
+//! - A stateless witness cannot validate: it persists the leader's in-bounds `proposed_fsi` with
+//!   `SB-04` monotonicity (strict slot monotonicity, atomic `fsync`), which only stops a second
+//!   share for an already-voted slot from that witness.
 //!
 //! What it does NOT guarantee:
-//! - A cosigner never sees the block. It cannot check that the proposed slot is the block's real
-//!   slot (only that it is not beyond `wall clock + max_future_vote_ms`), nor that the vote
-//!   follows Savanna's voting rules.
-//! - A compromised leader can route conflicting requests to disjoint cosigner sets: with
-//!   `2` producers + `1` witness or `3` producers at `t = 2`, `{leader, S1}` and `{leader, S2}`
-//!   both reach the threshold. These layouts are crash-fault tolerant with the key split at rest,
-//!   NOT compromise tolerant. [`super::ThresholdTolerance`] (`threshold_compromise_tolerant` in
-//!   `/v1/ha/status`) reports the guarantee of the configured layout.
+//! - A compromised leader can route conflicting blocks to disjoint cosigner sets. Each set
+//!   validates its own block, so both reach the threshold unless any two signing sets share an
+//!   honest validating cosigner: `2t > n + 1 + (n - V)` with `V` validating share holders.
+//!   `2` producers + `1` witness or `3` producers at `t = 2` are crash-fault tolerant with the
+//!   key split at rest, NOT compromise tolerant; 4 validating producers at `t = 3` are both.
+//!   [`super::ThresholdTolerance`] (`threshold_compromise_tolerant` in `/v1/ha/status`) reports
+//!   the guarantee of the configured layout.
 //!
 //! Zero `unsafe` code throughout.
 
@@ -33,15 +40,20 @@ use antelope_crypto::{
 };
 use antelope_finality::{
     FinalityError, FinalizerSafetyInfo, FinalizerVoteSigner, SafetyStoreError,
+    SavannaBlockHeaderState, VoteDecision, decide_vote_for_core,
 };
 use antelope_primitives::{BlockHeader, Checksum256};
 
 use super::fsi_store::{FsiWallBounds, HaSafetyStore, check_fsi_bounds};
+use super::protocol::MAX_COSIGN_BLOCK_TRAILER_BYTES;
 use super::{
-    CosignRejectReason, HaChainTiming, HaClock, HaRejectCounters, HaSigningGate, HaSigningKind,
+    COSIGN_MAX_BLOCK_AGE_MS, CosignRejectReason, HaBlockIngestSlot, HaChainTiming, HaClock,
+    HaRejectCounters, HaSigningGate, HaSigningKind, HaValidatedBlockIndex,
 };
 
-/// Default timeout in milliseconds for collecting `t - 1` remote cosigner partial shares.
+/// Former fixed default (ms) of `threshold_sign_timeout_ms`. The default is now derived from
+/// the cosign wait (`HaMeshConfig::effective_threshold_sign_timeout_ms`); this value remains a
+/// reasonable explicit setting for a mesh without validating cosigners.
 pub const DEFAULT_THRESHOLD_SIGN_TIMEOUT_MS: u64 = 120;
 
 /// Vote refusal of a closed `[ha_mesh]` signing gate on the threshold BLS path.
@@ -67,6 +79,8 @@ pub struct ThresholdSignCommand {
     pub finality_digest: Checksum256,
     pub strong: bool,
     pub proposed_fsi: FinalizerSafetyInfo,
+    /// Raw signed block voted on, sent as the request's raw trailer (PRR-068 Stage B).
+    pub raw_block: Option<Vec<u8>>,
     pub local_partial: BlsPartialSignature,
     pub reply_tx: std::sync::mpsc::SyncSender<Result<Vec<BlsPartialSignature>, String>>,
 }
@@ -79,6 +93,7 @@ pub struct ThresholdBlsVoteSigner {
     gate: HaSigningGate,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<ThresholdSignCommand>,
     timeout: Duration,
+    block_source: HaBlockIngestSlot,
 }
 
 impl std::fmt::Debug for ThresholdBlsVoteSigner {
@@ -95,7 +110,7 @@ impl std::fmt::Debug for ThresholdBlsVoteSigner {
 impl ThresholdBlsVoteSigner {
     /// Creates a new distributed [`FinalizerVoteSigner`] bound to `share`, `gate`, and `cmd_tx`.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         share: Arc<BlsKeyShare>,
         gate: HaSigningGate,
         cmd_tx: tokio::sync::mpsc::UnboundedSender<ThresholdSignCommand>,
@@ -106,7 +121,16 @@ impl ThresholdBlsVoteSigner {
             gate,
             cmd_tx,
             timeout,
+            block_source: HaBlockIngestSlot::default(),
         }
+    }
+
+    /// Reads the raw block voted on from `source` (once installed) and sends it with every
+    /// cosign request, so a validating cosigner that has not applied it yet can (PRR-068).
+    #[must_use]
+    pub fn with_block_source(mut self, source: HaBlockIngestSlot) -> Self {
+        self.block_source = source;
+        self
     }
 
     /// Returns the loaded Feldman-verified [`BlsKeyShare`].
@@ -144,6 +168,12 @@ impl FinalizerVoteSigner for ThresholdBlsVoteSigner {
         })?;
 
         // 3. Collect `threshold - 1` verified remote cosigner partial shares over `[ha_mesh]`.
+        //    The raw block rides along so a validating cosigner can validate it first.
+        let raw_block = self
+            .block_source
+            .get()
+            .and_then(|source| source.raw_block(&block_id))
+            .filter(|raw| raw.len() <= MAX_COSIGN_BLOCK_TRAILER_BYTES);
         let request_epoch = self.gate.current_epoch();
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         self.cmd_tx
@@ -154,6 +184,7 @@ impl FinalizerVoteSigner for ThresholdBlsVoteSigner {
                 finality_digest: *finality_digest,
                 strong,
                 proposed_fsi: proposed_fsi.clone(),
+                raw_block,
                 local_partial,
                 reply_tx,
             })
@@ -262,14 +293,38 @@ impl std::fmt::Display for CosignRejection {
 /// Independent per-node cosigner enforcing local `SB-04` `safety.dat` monotonicity strictly
 /// BEFORE signing any partial BLS12-381 share (`HA-04`).
 ///
-/// Runs identically on Standby producers AND on the stateless `antelope-node witness`. It
-/// does not validate the block (see the module docs for what that leaves open).
+/// With a [`HaValidatedBlockIndex`] (standby producers) it is a validating cosigner that
+/// decides the vote on its own state like a Spring finalizer; without one (the stateless
+/// `antelope-node witness`) it persists the leader's bounded `proposed_fsi` (see the module
+/// docs for what each guarantees).
 #[derive(Clone)]
 pub struct ThresholdCosigner {
     share: Arc<BlsKeyShare>,
     safety_store: HaSafetyStore,
     bounds: CosignBounds,
     rejects: Arc<HaRejectCounters>,
+    validated_blocks: Option<HaValidatedBlockIndex>,
+}
+
+/// One remote cosign request as the cosigner evaluates it.
+#[derive(Debug, Clone, Copy)]
+pub struct CosignRequest<'a> {
+    /// Epoch the leader signed the request in.
+    pub req_epoch: u64,
+    /// This node's current epoch when the request is evaluated.
+    pub current_epoch: u64,
+    /// Threshold group key the request is for.
+    pub group_public_key: &'a BlsPublicKey,
+    /// Block voted on.
+    pub block_id: Checksum256,
+    /// Requested vote digest (the block's strong digest).
+    pub finality_digest: Checksum256,
+    /// Requested strong (`true`) or weak vote.
+    pub strong: bool,
+    /// The leader's proposed safety record (persisted by a non-validating cosigner only).
+    pub proposed_fsi: &'a FinalizerSafetyInfo,
+    /// Header state of `block_id` from this node's [`HaValidatedBlockIndex`], if validated.
+    pub validated: Option<&'a SavannaBlockHeaderState>,
 }
 
 impl ThresholdCosigner {
@@ -287,7 +342,22 @@ impl ThresholdCosigner {
             safety_store,
             bounds,
             rejects,
+            validated_blocks: None,
         }
+    }
+
+    /// Makes this a validating cosigner (PRR-068 Stage B) backed by the node's own validated
+    /// blocks.
+    #[must_use]
+    pub fn with_validated_block_index(mut self, index: HaValidatedBlockIndex) -> Self {
+        self.validated_blocks = Some(index);
+        self
+    }
+
+    /// The validated block index of a validating cosigner (`None` on a witness).
+    #[must_use]
+    pub const fn validated_block_index(&self) -> Option<&HaValidatedBlockIndex> {
+        self.validated_blocks.as_ref()
     }
 
     /// Loaded Feldman-verified key share.
@@ -335,23 +405,30 @@ impl ThresholdCosigner {
     /// 3. Verifies `proposed_fsi.last_vote` is bound to exact `(block_id, finality_digest)`.
     /// 4. Bounds the proposed timestamps by the local wall clock and requires
     ///    `lock <= last_vote` and `other_branch_latest_time <= last_vote` (PRR-068).
-    /// 5. Enforces independent local `SB-04` strict monotonicity & atomic `fsync` on `safety.dat`.
+    /// 5. A validating cosigner then requires the block in its own validated index, its strong
+    ///    digest, a recent block with a known QC-claim block, and its own vote decision on its
+    ///    own record to equal the requested vote; it persists that derived record. A witness
+    ///    persists `proposed_fsi`. Both use strict `SB-04` monotonicity and an atomic `fsync`.
     /// 6. Signs and returns this cosigner's partial BLS12-381 signature share.
     ///
     /// Every refusal is counted (`antelope_ha_cosign_rejected_total{reason}`); nothing is
     /// persisted unless all checks pass.
-    #[allow(clippy::too_many_arguments)]
     pub fn evaluate_and_cosign(
         &self,
-        req_epoch: u64,
-        current_epoch: u64,
-        group_public_key: &BlsPublicKey,
-        block_id: Checksum256,
-        finality_digest: Checksum256,
-        strong: bool,
-        proposed_fsi: &FinalizerSafetyInfo,
+        req: &CosignRequest<'_>,
     ) -> Result<BlsPartialSignature, CosignRejection> {
-        let res = self.evaluate_inner(
+        let res = self.evaluate_inner(req);
+        if let Err(rej) = &res {
+            self.rejects.record_cosign(rej.reason);
+        }
+        res
+    }
+
+    fn evaluate_inner(
+        &self,
+        req: &CosignRequest<'_>,
+    ) -> Result<BlsPartialSignature, CosignRejection> {
+        let CosignRequest {
             req_epoch,
             current_epoch,
             group_public_key,
@@ -359,24 +436,8 @@ impl ThresholdCosigner {
             finality_digest,
             strong,
             proposed_fsi,
-        );
-        if let Err(rej) = &res {
-            self.rejects.record_cosign(rej.reason);
-        }
-        res
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn evaluate_inner(
-        &self,
-        req_epoch: u64,
-        current_epoch: u64,
-        group_public_key: &BlsPublicKey,
-        block_id: Checksum256,
-        finality_digest: Checksum256,
-        strong: bool,
-        proposed_fsi: &FinalizerSafetyInfo,
-    ) -> Result<BlsPartialSignature, CosignRejection> {
+            validated: _,
+        } = *req;
         if req_epoch != current_epoch {
             return Err(CosignRejection::new(
                 CosignRejectReason::Epoch,
@@ -405,9 +466,10 @@ impl ThresholdCosigner {
         // PRR-068: the leader chooses every timestamp in `proposed_fsi`. Bound them by the
         // local wall clock BEFORE the persist, so an out-of-range slot can neither buy a second
         // vote at a real slot nor permanently brick this cosigner's `safety.dat`.
+        let wall_now_ms = self.bounds.wall_clock.now_ms();
         let bounds = FsiWallBounds {
             timing: Some(self.bounds.timing),
-            wall_now_ms: self.bounds.wall_clock.now_ms(),
+            wall_now_ms,
             max_future_ms: self.bounds.max_future_vote_ms,
         };
         if let Err(violation) = check_fsi_bounds(proposed_fsi, &bounds) {
@@ -424,16 +486,21 @@ impl ThresholdCosigner {
             ));
         }
 
-        // HA-04 / SB-04 CRITICAL BARRIER: strictly persist monotonic watermark locally BEFORE
-        // touching `secret_share`! Any slot <= prior voted slot or conflicting lock fails closed.
-        self.safety_store
-            .persist_cosigner_vote_strict(&self.share.group_public_key, proposed_fsi)
-            .map_err(|e| {
-                CosignRejection::new(
-                    CosignRejectReason::Monotonicity,
-                    format!("cosigner SB-04 safety guard rejected vote: {e}"),
-                )
-            })?;
+        if self.validated_blocks.is_some() {
+            self.persist_validated_vote(req, &bounds)?;
+        } else {
+            // HA-04 / SB-04 CRITICAL BARRIER: strictly persist monotonic watermark locally
+            // BEFORE touching `secret_share`! Any slot <= prior voted slot or conflicting lock
+            // fails closed.
+            self.safety_store
+                .persist_cosigner_vote_strict(&self.share.group_public_key, proposed_fsi)
+                .map_err(|e| {
+                    CosignRejection::new(
+                        CosignRejectReason::Monotonicity,
+                        format!("cosigner SB-04 safety guard rejected vote: {e}"),
+                    )
+                })?;
+        }
 
         let vote_msg = vote_message_bytes(&finality_digest, strong);
         bls_partial_sign(&self.share, &vote_msg).map_err(|e| {
@@ -442,6 +509,148 @@ impl ThresholdCosigner {
                 format!("partial BLS sign failed: {e}"),
             )
         })
+    }
+
+    /// Stage B: decides the vote on this node's own validated header state and own safety
+    /// record (Spring `finalizer::decide_vote`), and persists the derived record (`SB-04`).
+    fn persist_validated_vote(
+        &self,
+        req: &CosignRequest<'_>,
+        bounds: &FsiWallBounds,
+    ) -> Result<(), CosignRejection> {
+        let block_num = BlockHeader::num_from_id(&req.block_id);
+        let Some(hs) = req.validated.filter(|hs| hs.block_id() == req.block_id) else {
+            return Err(CosignRejection::new(
+                CosignRejectReason::UnknownBlock,
+                format!(
+                    "block #{block_num} {} is not validated by this cosigner",
+                    req.block_id
+                ),
+            ));
+        };
+        if hs.strong_digest() != req.finality_digest {
+            return Err(CosignRejection::new(
+                CosignRejectReason::DigestMismatch,
+                format!(
+                    "requested digest {} is not the strong digest {} of block #{block_num}",
+                    req.finality_digest,
+                    hs.strong_digest()
+                ),
+            ));
+        }
+        let candidate = hs.make_block_ref();
+        if req
+            .proposed_fsi
+            .last_vote
+            .as_ref()
+            .is_none_or(|lv| lv.timestamp != candidate.timestamp)
+        {
+            return Err(CosignRejection::new(
+                CosignRejectReason::Binding,
+                format!(
+                    "proposed last_vote slot differs from block #{block_num} slot {}",
+                    candidate.timestamp.as_u32()
+                ),
+            ));
+        }
+        let slot_ms = self.bounds.timing.slot_unix_ms(candidate.timestamp);
+        let age_ms = bounds.wall_now_ms.saturating_sub(slot_ms);
+        if age_ms > COSIGN_MAX_BLOCK_AGE_MS {
+            return Err(CosignRejection::new(
+                CosignRejectReason::NotRecent,
+                format!("block #{block_num} is {age_ms} ms old (max {COSIGN_MAX_BLOCK_AGE_MS} ms)"),
+            ));
+        }
+        // Spring `consider_voting` votes only when `latest_qc_claim().block_num > 0` and the
+        // QC-claim block is validated (`fork_db_validated_block_exists(previous, claim_id)`).
+        // `hs` came from this node's own index, i.e. its chain writer applied it, which it only
+        // does on top of a parent it applied: the whole ancestry of `hs`, the QC-claim block
+        // included, is validated. No index lookup of the claim block is needed (one would fail
+        // after the claim block is evicted by the index cap during a finality stall, or after a
+        // restart, and stop the cosigner from voting until finality moves).
+        let claim = hs.latest_qc_claim();
+        if claim.block_num == 0 {
+            return Err(CosignRejection::new(
+                CosignRejectReason::UnknownBlock,
+                format!("block #{block_num} carries no QC claim"),
+            ));
+        }
+
+        let requested = if req.strong {
+            VoteDecision::Strong
+        } else {
+            VoteDecision::Weak
+        };
+        // The record under the group key is this node's own: a threshold `[ha_mesh]` store is
+        // built without a replication dispatcher (`HaSafetyStore::managed_threshold`), so the
+        // leader's per-vote record never reaches a cosigner before its cosign request (it is
+        // only merged at an election grant or a handoff, which is what keeps a promoted leader
+        // from voting against a share it already cosigned).
+        let persisted = self.safety_store.persist_cosigner_vote_derived(
+            &self.share.group_public_key,
+            |current| {
+                let local = match current {
+                    Some(fsi) => fsi,
+                    // No record yet: start from the block's last irreversible block, like a
+                    // finalizer pool starting at its head (`FinalizerVoterPool`).
+                    None => FinalizerSafetyInfo {
+                        last_vote: None,
+                        lock: Some(
+                            hs.core()
+                                .get_block_reference(hs.last_final_block_num())
+                                .map_err(|e| {
+                                    CosignRejection::new(
+                                        CosignRejectReason::UnknownBlock,
+                                        format!("cannot resolve the initial lock: {e}"),
+                                    )
+                                })?
+                                .clone(),
+                        ),
+                        other_branch_latest_time: antelope_primitives::BlockSlot::ZERO,
+                    },
+                };
+                let eval = decide_vote_for_core(&local, &candidate, hs.core());
+                if !eval.monotony_check {
+                    return Err(CosignRejection::new(
+                        CosignRejectReason::Monotonicity,
+                        format!(
+                            "already voted at or after slot {} of block #{block_num}",
+                            candidate.timestamp.as_u32()
+                        ),
+                    ));
+                }
+                if eval.decision != requested {
+                    return Err(CosignRejection::new(
+                        CosignRejectReason::DecisionMismatch,
+                        format!(
+                            "own vote decision on block #{block_num} is {:?}, the leader requested {requested:?}",
+                            eval.decision
+                        ),
+                    ));
+                }
+                if let Err(violation) = check_fsi_bounds(&eval.updated_fsi, bounds) {
+                    return Err(CosignRejection::new(
+                        violation.cosign_reason(),
+                        format!("derived safety record is out of bounds: {violation}"),
+                    ));
+                }
+                Ok(eval.updated_fsi)
+            },
+            |err| {
+                CosignRejection::new(
+                    CosignRejectReason::Monotonicity,
+                    format!("cosigner SB-04 safety guard rejected vote: {err}"),
+                )
+            },
+        )?;
+        tracing::debug!(
+            target: "ha_mesh",
+            block_num,
+            strong = req.strong,
+            lock_slot = persisted.lock.as_ref().map(|l| l.timestamp.as_u32()),
+            "validating cosigner persisted its own vote decision"
+        );
+        Ok(())
     }
 }
 
@@ -599,15 +808,16 @@ mod tests {
         fsi: &FinalizerSafetyInfo,
     ) -> Result<BlsPartialSignature, CosignRejection> {
         let lv = fsi.last_vote.clone().unwrap();
-        fx.cosigner.evaluate_and_cosign(
+        fx.cosigner.evaluate_and_cosign(&CosignRequest {
             req_epoch,
-            local_epoch,
-            &fx.group_pk,
-            lv.block_id,
-            lv.finality_digest,
-            true,
-            fsi,
-        )
+            current_epoch: local_epoch,
+            group_public_key: &fx.group_pk,
+            block_id: lv.block_id,
+            finality_digest: lv.finality_digest,
+            strong: true,
+            proposed_fsi: fsi,
+            validated: None,
+        })
     }
 
     #[test]
@@ -710,5 +920,250 @@ mod tests {
             }
             assert_eq!(gate.refusal_count(HaSigningKind::Threshold), 1);
         }
+    }
+
+    /// Stage B fixture: a validating cosigner whose index holds genesis `G` (slot 100), `A`
+    /// (101, child of G), `A2` (102, child of A) and the conflicting `C` (102, child of G),
+    /// with its wall clock at slot 103.
+    struct ValidatingFixture {
+        fx: CosignFixture,
+        index: HaValidatedBlockIndex,
+        g: Arc<SavannaBlockHeaderState>,
+        a: Arc<SavannaBlockHeaderState>,
+        a2: Arc<SavannaBlockHeaderState>,
+        c: Arc<SavannaBlockHeaderState>,
+    }
+
+    fn validating_fixture() -> ValidatingFixture {
+        use crate::producer::tests::{build_genesis_state, sign_empty_child};
+        let timing = antelope_primitives::TimingSpec::ANTELOPE_500MS;
+        let (g, g_valid, _, sk, _) = build_genesis_state();
+        let (a, a_valid, _) = sign_empty_child(&g, BlockSlot(101), &sk, None, &g_valid, &timing);
+        let (a2, _, _) = sign_empty_child(&a, BlockSlot(102), &sk, None, &a_valid, &timing);
+        let (c, _, _) = sign_empty_child(&g, BlockSlot(102), &sk, None, &g_valid, &timing);
+        let mut fx = cosign_fixture(ANTELOPE_500MS, 103);
+        let index = HaValidatedBlockIndex::new();
+        fx.cosigner = fx.cosigner.with_validated_block_index(index.clone());
+        let [g, a, a2, c] = [g, a, a2, c].map(Arc::new);
+        for hs in [&g, &a, &a2, &c] {
+            index.insert(Arc::clone(hs));
+        }
+        ValidatingFixture {
+            fx,
+            index,
+            g,
+            a,
+            a2,
+            c,
+        }
+    }
+
+    /// What a (possibly lying) leader proposes for `hs`: its block reference with the slot
+    /// replaced by `claimed_slot`.
+    fn claimed(hs: &SavannaBlockHeaderState, claimed_slot: u32) -> FinalizerSafetyInfo {
+        let mut br = hs.make_block_ref();
+        br.timestamp = BlockSlot::new(claimed_slot);
+        FinalizerSafetyInfo {
+            last_vote: Some(br.clone()),
+            lock: Some(br),
+            other_branch_latest_time: BlockSlot::ZERO,
+        }
+    }
+
+    fn validated_cosign(
+        vf: &ValidatingFixture,
+        hs: &SavannaBlockHeaderState,
+        strong: bool,
+        proposed: &FinalizerSafetyInfo,
+    ) -> Result<BlsPartialSignature, CosignRejection> {
+        let validated = vf.index.get(&hs.block_id());
+        vf.fx.cosigner.evaluate_and_cosign(&CosignRequest {
+            req_epoch: 1,
+            current_epoch: 1,
+            group_public_key: &vf.fx.group_pk,
+            block_id: hs.block_id(),
+            finality_digest: proposed.last_vote.as_ref().unwrap().finality_digest,
+            strong,
+            proposed_fsi: proposed,
+            validated: validated.as_deref(),
+        })
+    }
+
+    /// PRR-068 Stage B: a validating cosigner signs only its own vote decision on a block it
+    /// validated and persists the record it derived, never the leader's `proposed_fsi`.
+    #[test]
+    fn validating_cosigner_persists_locally_derived_fsi() {
+        let vf = validating_fixture();
+        let a_slot = vf.a.timestamp().as_u32();
+
+        // A leader declaring a later slot for A than A's real slot is refused (accepted and
+        // persisted before Stage B, which only bounded the slot by the wall clock).
+        let err = validated_cosign(&vf, &vf.a, true, &claimed(&vf.a, a_slot + 1)).unwrap_err();
+        assert_eq!(err.reason, CosignRejectReason::Binding, "{err}");
+        assert!(vf.fx.store.snapshot_bytes().is_empty(), "nothing persisted");
+
+        // The honest request is cosigned; the leader's bogus lock is not what gets persisted.
+        let mut proposed = claimed(&vf.a, a_slot);
+        proposed.lock = Some(vf.a.make_block_ref());
+        validated_cosign(&vf, &vf.a, true, &proposed).expect("own decision is strong");
+        let stored = vf.fx.store.load(&vf.fx.group_pk).unwrap().expect("record");
+        assert_ne!(
+            stored, proposed,
+            "the leader's proposed_fsi is never persisted"
+        );
+        assert_eq!(stored.last_vote, Some(vf.a.make_block_ref()));
+        let expected = decide_vote_for_core(
+            &FinalizerSafetyInfo {
+                last_vote: None,
+                lock: Some(
+                    vf.a.core()
+                        .get_block_reference(vf.a.last_final_block_num())
+                        .unwrap()
+                        .clone(),
+                ),
+                other_branch_latest_time: BlockSlot::ZERO,
+            },
+            &vf.a.make_block_ref(),
+            vf.a.core(),
+        );
+        assert_eq!(expected.decision, VoteDecision::Strong);
+        assert_eq!(stored, expected.updated_fsi, "the locally derived record");
+        assert_eq!(
+            stored.lock.as_ref().map(|l| l.block_id),
+            Some(vf.g.block_id())
+        );
+
+        // C (slot 102) conflicts with A: the cosigner's own decision is weak, so a strong
+        // request is refused and the record is unchanged.
+        let err = validated_cosign(&vf, &vf.c, true, &claimed(&vf.c, 102)).unwrap_err();
+        assert_eq!(err.reason, CosignRejectReason::DecisionMismatch, "{err}");
+        assert_eq!(
+            vf.fx.store.load(&vf.fx.group_pk).unwrap(),
+            Some(stored.clone())
+        );
+        assert_eq!(
+            vf.fx
+                .cosigner
+                .reject_counters()
+                .cosign(CosignRejectReason::DecisionMismatch),
+            1
+        );
+    }
+
+    /// PRR-068 Stage B: a compromised leader cannot get a second vote at a slot from the same
+    /// validating cosigner by lying about the slot (signed before Stage B).
+    #[test]
+    fn validating_cosigner_refuses_a_conflicting_block_at_a_voted_slot() {
+        let vf = validating_fixture();
+        validated_cosign(&vf, &vf.a, true, &claimed(&vf.a, 101)).expect("A");
+        validated_cosign(&vf, &vf.a2, true, &claimed(&vf.a2, 102)).expect("A2");
+        let after_a2 = vf.fx.store.snapshot_bytes();
+        // C really sits at slot 102, already voted: as itself, and with a fake later slot.
+        let err = validated_cosign(&vf, &vf.c, false, &claimed(&vf.c, 102)).unwrap_err();
+        assert_eq!(err.reason, CosignRejectReason::Monotonicity, "{err}");
+        let err = validated_cosign(&vf, &vf.c, false, &claimed(&vf.c, 103)).unwrap_err();
+        assert_eq!(err.reason, CosignRejectReason::Binding, "{err}");
+        assert_eq!(
+            vf.fx.store.snapshot_bytes(),
+            after_a2,
+            "safety.dat unchanged"
+        );
+    }
+
+    /// PRR-068 Stage B (Spring `consider_voting`): a validated block is cosigned even when its
+    /// QC-claim block is not in the index (evicted by the cap during a finality stall, or
+    /// applied before a restart): validating `B` implies its ancestry was validated.
+    #[test]
+    fn validating_cosigner_signs_when_the_claim_block_is_not_indexed() {
+        use crate::producer::tests::{build_genesis_state, sign_empty_child};
+        use antelope_primitives::{DynamicBitset, Qc, QcSig, WireBlsSignature};
+        let timing = antelope_primitives::TimingSpec::ANTELOPE_500MS;
+        let (g, g_valid, _, sk, _) = build_genesis_state();
+        let (a, a_valid, _) = sign_empty_child(&g, BlockSlot(101), &sk, None, &g_valid, &timing);
+        // B claims a strong QC on A (the QC signature itself is not checked by the builder).
+        let qc_on_a = Qc {
+            block_num: a.block_num(),
+            active_policy_sig: QcSig {
+                strong_votes: Some(DynamicBitset::new(3)),
+                weak_votes: None,
+                sig: WireBlsSignature([0u8; WireBlsSignature::LEN]),
+            },
+            pending_policy_sig: None,
+        };
+        let (b, _, _) = sign_empty_child(&a, BlockSlot(102), &sk, Some(qc_on_a), &a_valid, &timing);
+        let b = Arc::new(b);
+        assert_eq!(b.latest_qc_claim().block_num, a.block_num());
+
+        let mut fx = cosign_fixture(ANTELOPE_500MS, 103);
+        let index = HaValidatedBlockIndex::new();
+        fx.cosigner = fx.cosigner.with_validated_block_index(index.clone());
+        index.insert(Arc::clone(&b));
+        assert!(!index.contains(&a.block_id()), "claim block not indexed");
+        assert!(a.block_num() > index.lib_floor(), "claim block above LIB");
+
+        let proposed = {
+            let br = b.make_block_ref();
+            FinalizerSafetyInfo {
+                last_vote: Some(br.clone()),
+                lock: Some(br),
+                other_branch_latest_time: BlockSlot::ZERO,
+            }
+        };
+        let validated = index.get(&b.block_id());
+        fx.cosigner
+            .evaluate_and_cosign(&CosignRequest {
+                req_epoch: 1,
+                current_epoch: 1,
+                group_public_key: &fx.group_pk,
+                block_id: b.block_id(),
+                finality_digest: b.strong_digest(),
+                strong: true,
+                proposed_fsi: &proposed,
+                validated: validated.as_deref(),
+            })
+            .expect("cosigned without an index entry for the QC-claim block");
+        assert_eq!(
+            fx.store
+                .load(&fx.group_pk)
+                .unwrap()
+                .and_then(|f| f.last_vote),
+            Some(b.make_block_ref())
+        );
+    }
+
+    /// PRR-068 Stage B: unknown blocks, wrong digests and stale blocks are refused before any
+    /// persist.
+    #[test]
+    fn validating_cosigner_refuses_unknown_mismatched_and_stale_blocks() {
+        let vf = validating_fixture();
+        // Not validated (no header state handed in).
+        let proposed = claimed(&vf.a, 101);
+        let err = vf
+            .fx
+            .cosigner
+            .evaluate_and_cosign(&CosignRequest {
+                req_epoch: 1,
+                current_epoch: 1,
+                group_public_key: &vf.fx.group_pk,
+                block_id: vf.a.block_id(),
+                finality_digest: vf.a.strong_digest(),
+                strong: true,
+                proposed_fsi: &proposed,
+                validated: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.reason, CosignRejectReason::UnknownBlock);
+        // A digest other than the block's strong digest.
+        let mut wrong = proposed.clone();
+        if let Some(lv) = wrong.last_vote.as_mut() {
+            lv.finality_digest = Checksum256::from_bytes([0x5E; 32]);
+        }
+        let err = validated_cosign(&vf, &vf.a, true, &wrong).unwrap_err();
+        assert_eq!(err.reason, CosignRejectReason::DigestMismatch);
+        // Older than 15 s by the cosigner's wall clock.
+        vf.fx.wall.advance(COSIGN_MAX_BLOCK_AGE_MS + 1_000);
+        let err = validated_cosign(&vf, &vf.a, true, &proposed).unwrap_err();
+        assert_eq!(err.reason, CosignRejectReason::NotRecent);
+        assert!(vf.fx.store.snapshot_bytes().is_empty(), "nothing persisted");
     }
 }

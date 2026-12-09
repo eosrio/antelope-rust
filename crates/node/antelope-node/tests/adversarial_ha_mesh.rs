@@ -6,21 +6,32 @@
 //!
 //! Zero `unsafe` code throughout.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::sync::Arc;
 use std::time::Duration;
 
 use antelope_crypto::{
-    MeshIdentitySecret, bls_public_key_from_secret, bls_secret_key_from_seed, bls_sign, bls_verify,
-    savanna_weak_digest, split_bls_secret_key,
+    BlsPublicKey, BlsSignature, MeshIdentitySecret, PrivateKey, bls_public_key_from_secret,
+    bls_secret_key_from_seed, bls_sign, bls_verify, savanna_weak_digest, split_bls_secret_key,
 };
-use antelope_finality::{BlockRef, FileSafetyStore, FinalizerSafetyInfo, SafetyStore};
+use antelope_finality::{
+    BlockRef, BlsSecretKey, FileSafetyStore, FinalityError, FinalizerAuthority, FinalizerPolicy,
+    FinalizerSafetyInfo, FinalizerVoteSigner, NextHeaderBuildInput, SafetyStore,
+    SavannaBlockHeaderState, VoteDecision, decide_vote_for_core,
+};
 use antelope_node::config::{NodeConfigFile, RunCliOverrides, resolve_run_options};
 use antelope_node::ha_mesh::witness::load_witness_config_file;
 use antelope_node::ha_mesh::{
-    FsiSyncMode, HaChainTiming, HaHandoffRequest, HaMeshConfig, HaMeshPeerConfig, HaMeshService,
-    HaNodeRole, HaRoleState,
+    CosignRejectReason, FsiSyncMode, HaBlockIngest, HaChainTiming, HaHandoffRequest,
+    HaIngestFuture, HaMeshConfig, HaMeshHandle, HaMeshPeerConfig, HaMeshService, HaNodeRole,
+    HaRoleState, HaSafetyStore, HaValidatedBlockIndex, ManualClock, MonotonicClock,
 };
-use antelope_primitives::{BlockSlot, Checksum256};
+use antelope_primitives::{
+    BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, Checksum256, FcEncode,
+    FinalityExtension, HeaderExtension, KeyWeight, Name, ProducerAuthority,
+    ProducerAuthoritySchedule, TimingSpec,
+};
 use tokio::net::TcpListener;
 
 /// Standard 500 ms Antelope block timing (epoch 2000-01-01T00:00:00Z).
@@ -132,6 +143,7 @@ fn rejects_unsafe_ha_mesh_timing_where_election_overlaps_lease() {
         allow_non_durable_state: true,
         threshold_bls_share_file: None,
         threshold_sign_timeout_ms: 120,
+        threshold_cosign_wait_ms: None,
         chain_timing: None,
         max_future_vote_ms: 5_000,
         peers: vec![HaMeshPeerConfig {
@@ -191,6 +203,7 @@ async fn quorum_fsi_replication_fails_closed_when_quorum_lost_and_recovers_on_fa
         allow_non_durable_state: true,
         threshold_bls_share_file: None,
         threshold_sign_timeout_ms: 120,
+        threshold_cosign_wait_ms: None,
         chain_timing: None,
         max_future_vote_ms: 5_000,
         peers: (0..3)
@@ -363,7 +376,8 @@ async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivoc
         max_head_lag_ms: 5_000,
         allow_non_durable_state: true,
         threshold_bls_share_file: Some(share_files[idx].clone()),
-        threshold_sign_timeout_ms: 400,
+        threshold_sign_timeout_ms: 600,
+        threshold_cosign_wait_ms: Some(150),
         chain_timing: Some(ANTELOPE_500MS_TIMING),
         max_future_vote_ms: 5_000,
         peers: (0..3)
@@ -377,13 +391,31 @@ async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivoc
             .collect(),
     };
 
+    // Validated header states: genesis G (slot 100), X1 (101), the conflicting F1 (101), X2
+    // (102, child of X1), the conflicting W3 (103, child of X1) and X4 (104, child of X2). The
+    // cosigners' wall clock sits at slot 105, so all of them are recent.
+    let g = test_genesis();
+    let x1 = test_child(&g, 101, 0);
+    let f1 = test_child(&g, 101, 0xF1);
+    let x2 = test_child(&x1, 102, 0);
+    let w3 = test_child(&x1, 103, 0);
+    let x4 = test_child(&x2, 104, 0);
+    let wall = ManualClock::new(ANTELOPE_500MS_TIMING.slot_unix_ms(BlockSlot::new(105)));
+
     let mut handles = Vec::new();
     for (i, id) in ids.iter().enumerate() {
         let sf = FileSafetyStore::open_without_dir_sync_for_dev(
             tmp.path().join(format!("{id}_safety.dat")),
         )
         .unwrap();
-        let (h, _rx) = HaMeshService::start(make_cfg(i), sf).await.unwrap();
+        let (h, _rx) = HaMeshService::start_with_clocks(
+            make_cfg(i),
+            sf,
+            Arc::new(MonotonicClock),
+            Arc::new(wall.clone()),
+        )
+        .await
+        .unwrap();
         handles.push(h);
     }
 
@@ -391,6 +423,9 @@ async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivoc
     assert!(handles[0].threshold_signer().is_some());
     assert!(handles[1].threshold_signer().is_some());
     assert!(handles[2].threshold_signer().is_none());
+    // PRR-068 Stage B: the standby producer validates, the witness cannot.
+    assert!(handles[1].validated_block_index().is_some());
+    assert!(handles[2].validated_block_index().is_none());
 
     let mut active = false;
     for _ in 0..60 {
@@ -399,6 +434,7 @@ async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivoc
         if st.state == HaRoleState::Active && st.signing_allowed {
             assert!(st.threshold_bls_enabled);
             assert_eq!(st.threshold_share_index, Some(1));
+            assert!(st.threshold_validating_cosigner);
             // PRR-068: 2P+1W at t = 2 is crash tolerant, not compromise tolerant.
             assert!(!st.threshold_compromise_tolerant);
             assert_eq!(st.threshold_crash_tolerance, Some(1));
@@ -407,88 +443,638 @@ async fn phase2_threshold_bls_2_of_3_dvt_signs_spring_exact_votes_blocks_equivoc
         }
     }
     assert!(active, "dvt-prod-1 should win Active lease");
-
-    let mk_block = |slot: u32, salt: u8| {
-        let mut bid = [salt; 32];
-        bid[0..4].copy_from_slice(&slot.to_be_bytes());
-        let mut fdig = [salt.wrapping_add(1); 32];
-        fdig[0..4].copy_from_slice(&slot.to_be_bytes());
-        let block_id = Checksum256::from_bytes(bid);
-        let finality_digest = Checksum256::from_bytes(fdig);
-        let br = BlockRef::new(block_id, BlockSlot::new(slot), finality_digest, 1, 0);
-        let fsi = FinalizerSafetyInfo {
-            last_vote: Some(br.clone()),
-            lock: Some(br),
-            other_branch_latest_time: BlockSlot::ZERO,
-        };
-        (block_id, finality_digest, fsi)
-    };
-
-    // 2. Sign STRONG vote at slot 2000 over encrypted [ha_mesh] -> matches single-key Spring BLS bit-for-bit!
-    let signer1 = handles[0].threshold_signer().unwrap();
-    let (bid_2000, fdig_2000, fsi_2000) = mk_block(2000, 0x11);
-    let s1 = signer1.clone();
-    let sig_2000 =
-        tokio::task::spawn_blocking(move || s1.sign_vote(bid_2000, &fdig_2000, true, &fsi_2000))
+    assert!(
+        !handles[2]
+            .status()
             .await
             .unwrap()
-            .expect("2-of-3 strong vote at slot 2000 must succeed");
-    let expected_2000 = bls_sign(&master_sk, fdig_2000.as_bytes()).unwrap();
+            .threshold_validating_cosigner
+    );
+
+    // The standby producer validated these blocks itself (its chain writer feeds the index).
+    let prod2_index = handles[1].validated_block_index().unwrap();
+    for hs in [&g, &x1, &f1, &x2, &w3] {
+        prod2_index.insert(Arc::clone(hs));
+    }
+
+    // 2. Sign STRONG vote on X1 over encrypted [ha_mesh] -> matches single-key Spring BLS bit-for-bit!
+    let signer1 = handles[0].threshold_signer().unwrap();
+    let sig_x1 = threshold_sign(&signer1, &x1, true, 101)
+        .await
+        .expect("2-of-3 strong vote on X1 must succeed");
+    let x1_digest = x1.strong_digest();
     assert_eq!(
-        sig_2000, expected_2000,
+        sig_x1,
+        bls_sign(&master_sk, x1_digest.as_bytes()).unwrap(),
         "2-of-3 threshold strong signature MUST match single-key Spring BLS bit-for-bit"
     );
-    bls_verify(&group_pk, fdig_2000.as_bytes(), &sig_2000).unwrap();
+    bls_verify(&group_pk, x1_digest.as_bytes(), &sig_x1).unwrap();
 
-    // Wait briefly so BOTH remote cosigners (prod-2 and witness-3) finish persisting slot 2000.
+    // Wait briefly so BOTH remote cosigners (prod-2 and witness-3) finish persisting slot 101.
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // 3. HA-04 BYZANTINE EQUIVOCATION ATTACK:
-    //    Suppose dvt-prod-1 is compromised and attempts to double-sign a COMPETING fork at the
-    //    EXACT SAME slot 2000! Both dvt-prod-2 AND dvt-witness-3 independently enforce SB-04 on
-    //    their local safety.dat and MUST REFUSE to issue a 2nd share!
-    let (bid_fork, fdig_fork, fsi_fork) = mk_block(2000, 0xEE);
-    let s1_evil = signer1.clone();
-    let equiv_res = tokio::task::spawn_blocking(move || {
-        s1_evil.sign_vote(bid_fork, &fdig_fork, true, &fsi_fork)
-    })
-    .await
-    .unwrap();
+    // 3. HA-04 BYZANTINE EQUIVOCATION ATTACK: a compromised dvt-prod-1 asks for a vote on the
+    //    competing F1 at the SAME slot 101. dvt-prod-2 (own vote decision on its own record)
+    //    and dvt-witness-3 (SB-04 on the proposed record) both refuse a second share.
     assert!(
-        equiv_res.is_err(),
-        "HA-04 VIOLATION: remote cosigners MUST cryptographically block same-slot equivocation!"
+        threshold_sign(&signer1, &f1, true, 101).await.is_err(),
+        "HA-04 VIOLATION: cosigners MUST refuse same-slot equivocation"
     );
 
-    // 4. Kill dvt-witness-3 (1 node down): remaining 2-of-3 {prod-1, prod-2} STILL sign WEAK vote at slot 2001!
+    // 4. Kill dvt-witness-3 (1 node down): {prod-1, prod-2} still sign. prod-2 validates each
+    //    block and decides the vote itself: strong on X2 (extends X1), weak on W3 (conflicts
+    //    with X2, which it voted).
     handles[2].shutdown();
     tokio::time::sleep(Duration::from_millis(80)).await;
-    let (bid_2001, fdig_2001, fsi_2001) = mk_block(2001, 0x22);
-    let s1_weak = signer1.clone();
-    let sig_2001 = tokio::task::spawn_blocking(move || {
-        s1_weak.sign_vote(bid_2001, &fdig_2001, false, &fsi_2001)
-    })
-    .await
-    .unwrap()
-    .expect("2-of-3 weak vote at slot 2001 must succeed with witness down");
-    let weak_bytes = savanna_weak_digest(&fdig_2001);
-    assert_eq!(sig_2001, bls_sign(&master_sk, &weak_bytes).unwrap());
-    bls_verify(&group_pk, &weak_bytes, &sig_2001).unwrap();
+    let sig_x2 = threshold_sign(&signer1, &x2, true, 102)
+        .await
+        .expect("2-of-3 strong vote on X2 must succeed with witness down");
+    bls_verify(&group_pk, x2.strong_digest().as_bytes(), &sig_x2).unwrap();
+    assert!(
+        threshold_sign(&signer1, &w3, true, 103).await.is_err(),
+        "prod-2's own decision on the conflicting W3 is weak, never strong"
+    );
+    let sig_w3 = threshold_sign(&signer1, &w3, false, 103)
+        .await
+        .expect("2-of-3 weak vote on W3 must succeed with witness down");
+    let weak_bytes = savanna_weak_digest(&w3.strong_digest());
+    assert_eq!(sig_w3, bls_sign(&master_sk, &weak_bytes).unwrap());
+    bls_verify(&group_pk, &weak_bytes, &sig_w3).unwrap();
+    let prod2_record = handles[1]
+        .safety_store()
+        .load(&group_pk)
+        .unwrap()
+        .expect("prod-2 persisted its own record");
+    assert_eq!(prod2_record.last_vote, Some(w3.make_block_ref()));
+    assert_eq!(
+        prod2_record.other_branch_latest_time,
+        BlockSlot::new(102),
+        "the record prod-2 derived itself, not the leader's proposal"
+    );
 
-    // 5. Kill dvt-prod-2 too (only 1 < 2 share left): dvt-prod-1 MUST fail closed on slot 2002!
+    // 5. Kill dvt-prod-2 too (only 1 < 2 share left): dvt-prod-1 MUST fail closed on X4!
     handles[1].shutdown();
     tokio::time::sleep(Duration::from_millis(120)).await;
-    let (bid_2002, fdig_2002, fsi_2002) = mk_block(2002, 0x33);
-    let fail_res = tokio::task::spawn_blocking(move || {
-        signer1.sign_vote(bid_2002, &fdig_2002, true, &fsi_2002)
-    })
-    .await
-    .unwrap();
     assert!(
-        fail_res.is_err(),
+        threshold_sign(&signer1, &x4, true, 104).await.is_err(),
         "single remaining share (1 < 2) MUST fail closed and never emit a vote"
     );
 
     handles[0].shutdown();
+}
+
+/// Genesis Savanna header state (slot 100, one producer) of the validating-cosigner tests.
+fn test_genesis() -> Arc<SavannaBlockHeaderState> {
+    let producer: Name = "proda".parse().unwrap();
+    let block_key = PrivateKey::from_k1_bytes([0x11u8; 32]).unwrap();
+    let fin_sk = BlsSecretKey::from_seed(&[23u8; 32]).unwrap();
+    let fin_pol = FinalizerPolicy {
+        generation: 1,
+        threshold: 1,
+        finalizers: vec![FinalizerAuthority {
+            description: "fin-0".to_owned(),
+            weight: 1,
+            public_key: fin_sk.public_key(),
+        }],
+    };
+    let schedule = ProducerAuthoritySchedule {
+        version: 1,
+        producers: vec![ProducerAuthority {
+            producer_name: producer,
+            authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                threshold: 1,
+                keys: vec![KeyWeight {
+                    key: block_key.public_key(),
+                    weight: 1,
+                }],
+            }),
+        }],
+    };
+    let mut prev_id = [0u8; 32];
+    prev_id[0..4].copy_from_slice(&99u32.to_be_bytes());
+    let fin_ext = FinalityExtension {
+        qc_claim: antelope_primitives::QcClaim {
+            block_num: 100,
+            is_strong_qc: false,
+        },
+        new_finalizer_policy_diff: Some(FinalizerPolicy::default().create_diff(&fin_pol).unwrap()),
+        new_proposer_policy_diff: None,
+    };
+    let header = BlockHeader {
+        timestamp: BlockSlot::new(100),
+        producer,
+        confirmed: 0,
+        previous: Checksum256::from_bytes(prev_id),
+        transaction_mroot: Checksum256::ZERO,
+        action_mroot: Checksum256::ZERO,
+        schedule_version: 1,
+        new_producers: None,
+        header_extensions: vec![HeaderExtension::Finality(fin_ext).to_extension().unwrap()],
+    };
+    Arc::new(
+        SavannaBlockHeaderState::from_savanna_genesis(header, BTreeSet::new(), schedule).unwrap(),
+    )
+}
+
+/// Child of `parent` at `slot`; `salt` changes the transaction root so siblings at the same
+/// slot are distinct, conflicting blocks.
+fn test_child(
+    parent: &SavannaBlockHeaderState,
+    slot: u32,
+    salt: u8,
+) -> Arc<SavannaBlockHeaderState> {
+    let timing = TimingSpec::ANTELOPE_500MS;
+    let slot = BlockSlot::new(slot);
+    let applied = parent
+        .build_next_header_state(
+            NextHeaderBuildInput {
+                timestamp: slot,
+                producer: parent
+                    .producer_for_block_at(slot, &timing)
+                    .unwrap()
+                    .producer_name,
+                transaction_mroot: Checksum256::from_bytes([salt; 32]),
+                qc_claim: parent.latest_qc_claim(),
+                finality_mroot_claim: Checksum256::ZERO,
+                new_protocol_feature_activations: Vec::new(),
+                new_proposer_policy: None,
+                new_finalizer_policy: None,
+            },
+            &timing,
+        )
+        .unwrap();
+    Arc::new(applied.state)
+}
+
+/// Asks the leader's threshold signer for a vote on `hs`, proposing `hs` as last vote and lock
+/// at `claimed_slot` (a compromised leader may lie about it).
+async fn threshold_sign(
+    signer: &Arc<dyn FinalizerVoteSigner>,
+    hs: &SavannaBlockHeaderState,
+    strong: bool,
+    claimed_slot: u32,
+) -> Result<BlsSignature, FinalityError> {
+    let mut br = hs.make_block_ref();
+    br.timestamp = BlockSlot::new(claimed_slot);
+    let fsi = FinalizerSafetyInfo {
+        last_vote: Some(br.clone()),
+        lock: Some(br),
+        other_branch_latest_time: BlockSlot::ZERO,
+    };
+    let (block_id, digest) = (hs.block_id(), hs.strong_digest());
+    let signer = Arc::clone(signer);
+    tokio::task::spawn_blocking(move || signer.sign_vote(block_id, &digest, strong, &fsi))
+        .await
+        .unwrap()
+}
+
+/// A mesh of `n` producers (no witness), each holding one share of a `threshold`-of-`n` split
+/// key, with the cosigners' wall clock at `wall`. `prod-0` (lowest priority value) leads.
+struct ProducerMesh {
+    _tmp: tempfile::TempDir,
+    handles: Vec<HaMeshHandle>,
+    master_sk: [u8; 32],
+}
+
+async fn start_producer_mesh(
+    cluster: &str,
+    n: usize,
+    threshold: u16,
+    wall: &ManualClock,
+) -> ProducerMesh {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ports = Vec::new();
+    for _ in 0..n {
+        ports.push(free_port().await);
+    }
+    let ids: Vec<String> = (0..n).map(|i| format!("prod-{i}")).collect();
+    let master_sk = bls_secret_key_from_seed(&[0x3C; 32]).unwrap();
+    let shares = split_bls_secret_key(&master_sk, threshold, u16::try_from(n).unwrap()).unwrap();
+    let mut pubs = Vec::new();
+    let mut id_keys = Vec::new();
+    let mut share_files = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let sk = MeshIdentitySecret::generate().unwrap();
+        let kp = tmp.path().join(format!("{id}.key"));
+        fs::write(&kp, sk.to_prefixed_hex()).unwrap();
+        pubs.push(sk.public_key().to_prefixed_hex());
+        id_keys.push(kp);
+        let sp = tmp.path().join(format!("{id}-share.json"));
+        fs::write(&sp, shares[i].to_json_pretty().unwrap()).unwrap();
+        share_files.push(sp);
+    }
+    let mut handles = Vec::new();
+    for idx in 0..n {
+        let cfg = HaMeshConfig {
+            enabled: true,
+            cluster_id: cluster.to_owned(),
+            node_id: ids[idx].clone(),
+            role: HaNodeRole::Producer,
+            listen: format!("127.0.0.1:{}", ports[idx]),
+            identity_key_file: id_keys[idx].clone(),
+            state_file: tmp.path().join(format!("{}_ha.dat", ids[idx])),
+            safety_mirror_file: None,
+            // Widely spaced election timeouts (`election_timeout_ms + 2 * priority`) so the
+            // candidates never split the vote.
+            priority: if idx == 0 {
+                10
+            } else {
+                150 * u32::try_from(idx).unwrap()
+            },
+            heartbeat_interval_ms: 50,
+            lease_ttl_ms: 250,
+            election_timeout_ms: 350,
+            lease_safety_margin_ms: None,
+            max_clock_drift_ppm: 1_000,
+            fsi_sync_mode: FsiSyncMode::Quorum,
+            fsi_sync_timeout_ms: 200,
+            max_head_lag_ms: 5_000,
+            allow_non_durable_state: true,
+            threshold_bls_share_file: Some(share_files[idx].clone()),
+            threshold_sign_timeout_ms: 800,
+            threshold_cosign_wait_ms: Some(150),
+            chain_timing: Some(ANTELOPE_500MS_TIMING),
+            max_future_vote_ms: 5_000,
+            peers: (0..n)
+                .filter(|&j| j != idx)
+                .map(|j| HaMeshPeerConfig {
+                    id: ids[j].clone(),
+                    address: format!("127.0.0.1:{}", ports[j]),
+                    public_key: pubs[j].clone(),
+                    role: HaNodeRole::Producer,
+                })
+                .collect(),
+        };
+        let sf = FileSafetyStore::open_without_dir_sync_for_dev(
+            tmp.path().join(format!("{}_safety.dat", ids[idx])),
+        )
+        .unwrap();
+        let (h, _rx) = HaMeshService::start_with_clocks(
+            cfg,
+            sf,
+            Arc::new(MonotonicClock),
+            Arc::new(wall.clone()),
+        )
+        .await
+        .unwrap();
+        handles.push(h);
+    }
+    let mut ready = false;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let st = handles[0].status().await.unwrap();
+        if st.state == HaRoleState::Active && st.signing_allowed && st.connected_voting_nodes == n {
+            ready = true;
+            break;
+        }
+    }
+    if !ready {
+        let mut statuses = Vec::new();
+        for h in &handles {
+            statuses.push(h.status().await.map_err(|e| e.to_string()));
+        }
+        panic!("prod-0 should lead a fully connected {n}-producer mesh: {statuses:#?}");
+    }
+    ProducerMesh {
+        _tmp: tmp,
+        handles,
+        master_sk,
+    }
+}
+
+/// PRR-068 Stage B, disjoint routing: a compromised leader sends conflicting blocks A and B
+/// (same slot) to disjoint cosigners. With 3 validating producers at `t = 2` both combine,
+/// which is the documented limit of that layout (reported as not compromise tolerant); with 4
+/// validating producers at `t = 3` the second signature is impossible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leader_routes_conflicting_requests_to_disjoint_cosigners() {
+    let g = test_genesis();
+    let a = test_child(&g, 101, 0x0A);
+    let b = test_child(&g, 101, 0x0B);
+    let wall = ManualClock::new(ANTELOPE_500MS_TIMING.slot_unix_ms(BlockSlot::new(103)));
+
+    // 3 validating producers, t = 2: {L, S1} signs A and {L, S2} signs B.
+    let mesh = start_producer_mesh("disjoint-3p", 3, 2, &wall).await;
+    let st = mesh.handles[0].status().await.unwrap();
+    assert!(st.threshold_validating_cosigner);
+    assert!(
+        !st.threshold_compromise_tolerant,
+        "3 producers at t = 2 cannot stop disjoint routing"
+    );
+    let index = |i: usize| mesh.handles[i].validated_block_index().unwrap();
+    for hs in [&g, &a] {
+        index(1).insert(Arc::clone(hs));
+    }
+    for hs in [&g, &b] {
+        index(2).insert(Arc::clone(hs));
+    }
+    let leader = mesh.handles[0].threshold_signer().unwrap();
+    let sig_a = threshold_sign(&leader, &a, true, 101)
+        .await
+        .expect("A via S1");
+    let sig_b = threshold_sign(&leader, &b, true, 101)
+        .await
+        .expect("B via S2");
+    assert_eq!(
+        sig_a,
+        bls_sign(&mesh.master_sk, a.strong_digest().as_bytes()).unwrap()
+    );
+    assert_eq!(
+        sig_b,
+        bls_sign(&mesh.master_sk, b.strong_digest().as_bytes()).unwrap()
+    );
+    for h in &mesh.handles {
+        h.shutdown();
+    }
+
+    // 4 validating producers, t = 3: A reaches {S1, S2}, B reaches {S2, S3}. S2 voted A at
+    // slot 101 itself, so B gets at most {L, S3}.
+    let mesh = start_producer_mesh("disjoint-4p", 4, 3, &wall).await;
+    let st = mesh.handles[0].status().await.unwrap();
+    assert!(
+        st.threshold_compromise_tolerant,
+        "4 validating producers at t = 3 are compromise tolerant"
+    );
+    assert_eq!(st.threshold_crash_tolerance, Some(1));
+    let index = |i: usize| mesh.handles[i].validated_block_index().unwrap();
+    for i in [1, 2] {
+        index(i).insert(Arc::clone(&g));
+        index(i).insert(Arc::clone(&a));
+    }
+    for i in [2, 3] {
+        index(i).insert(Arc::clone(&g));
+        index(i).insert(Arc::clone(&b));
+    }
+    let leader = mesh.handles[0].threshold_signer().unwrap();
+    let sig_a = threshold_sign(&leader, &a, true, 101)
+        .await
+        .expect("A via S1, S2");
+    bls_verify(
+        &bls_public_key_from_secret(&mesh.master_sk).unwrap(),
+        a.strong_digest().as_bytes(),
+        &sig_a,
+    )
+    .unwrap();
+    // Let S2 finish persisting its vote on A.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // The leader also lies about B's slot (102), which a non-validating S2 would accept as a
+    // newer vote: S2 checks B's real slot and refuses either way.
+    assert!(
+        threshold_sign(&leader, &b, true, 102).await.is_err(),
+        "the conflicting B must not reach 3 shares with a fake slot"
+    );
+    assert!(
+        threshold_sign(&leader, &b, true, 101).await.is_err(),
+        "the conflicting B must not reach 3 shares at its real slot"
+    );
+    let rejected = mesh.handles[2].metrics_snapshot().cosign_rejected;
+    let count = |reason: CosignRejectReason| {
+        rejected[CosignRejectReason::ALL
+            .iter()
+            .position(|r| *r == reason)
+            .unwrap()]
+    };
+    assert!(
+        count(CosignRejectReason::Binding) >= 1,
+        "S2 refused B's fake slot"
+    );
+    assert!(
+        count(CosignRejectReason::Monotonicity) >= 1,
+        "S2 refused B at its voted slot"
+    );
+    for h in &mesh.handles {
+        h.shutdown();
+    }
+}
+
+/// Test block network: the leader reads raw blocks from it (sent as request trailers) and a
+/// cosigner "applies" a trailer block by indexing its header state after `delay`.
+#[derive(Clone)]
+struct TestBlockNet {
+    blocks: Arc<std::sync::Mutex<HashMap<Checksum256, Arc<SavannaBlockHeaderState>>>>,
+    index: Option<HaValidatedBlockIndex>,
+    delay: Duration,
+    ingested: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl HaBlockIngest for TestBlockNet {
+    /// The block's `fc::raw` header: a cosigner checks that it hashes to the requested id
+    /// before ingesting it (the rest of a signed block is not needed by this test net).
+    fn raw_block(&self, block_id: &Checksum256) -> Option<Vec<u8>> {
+        let hs = self.blocks.lock().unwrap().get(block_id).cloned()?;
+        Some(hs.header().to_fc_bytes().unwrap())
+    }
+
+    fn ingest_raw_block(&self, raw_signed_block: Vec<u8>) -> HaIngestFuture {
+        self.ingested
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id =
+            antelope_node::block_log_spring::compute_block_id_from_raw(&raw_signed_block).unwrap();
+        let hs = self.blocks.lock().unwrap().get(&id).cloned();
+        let (index, delay) = (self.index.clone(), self.delay);
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            match (index, hs) {
+                (Some(index), Some(hs)) => {
+                    index.insert(hs);
+                    Ok(())
+                }
+                _ => Err("unknown block".to_owned()),
+            }
+        })
+    }
+}
+
+/// PRR-068 Stage B, same-cosigner variant: a compromised leader that already got votes at a
+/// slot cannot obtain one for a conflicting block there by declaring a later slot (signed
+/// before Stage B, which persisted the leader's claimed slot). The blocks reach the standbys
+/// only through the request's raw block trailer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dvt_compromised_leader_cannot_equivocate_by_lying_about_slot() {
+    let g = test_genesis();
+    let x1 = test_child(&g, 101, 0);
+    let x2 = test_child(&x1, 102, 0);
+    let c = test_child(&x1, 102, 0xCC);
+    let wall = ManualClock::new(ANTELOPE_500MS_TIMING.slot_unix_ms(BlockSlot::new(104)));
+    let mesh = start_producer_mesh("lying-slot-3p", 3, 2, &wall).await;
+    let blocks = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    for hs in [&g, &x1, &x2, &c] {
+        blocks.lock().unwrap().insert(hs.block_id(), Arc::clone(hs));
+    }
+    let mut nets = Vec::new();
+    for h in &mesh.handles {
+        let net = TestBlockNet {
+            blocks: Arc::clone(&blocks),
+            index: h.validated_block_index(),
+            delay: Duration::from_millis(60),
+            ingested: Arc::default(),
+        };
+        assert!(h.set_block_ingest(Arc::new(net.clone())));
+        nets.push(net);
+        // Each standby knows only genesis; X1, X2 and C arrive in request trailers.
+        h.validated_block_index().unwrap().insert(Arc::clone(&g));
+    }
+    let leader = mesh.handles[0].threshold_signer().unwrap();
+    threshold_sign(&leader, &x1, true, 101)
+        .await
+        .expect("X1, applied from the trailer");
+    threshold_sign(&leader, &x2, true, 102)
+        .await
+        .expect("X2, applied from the trailer");
+    assert!(
+        nets[1].ingested.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "the standby applied a trailer block"
+    );
+    // Let both standbys finish persisting X2.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // C really sits at slot 102: lying about its slot is refused, and so is the truth.
+    assert!(
+        threshold_sign(&leader, &c, true, 103).await.is_err(),
+        "a conflicting block with a fake later slot must not be cosigned"
+    );
+    assert!(
+        threshold_sign(&leader, &c, false, 102).await.is_err(),
+        "a conflicting block at an already voted slot must not be cosigned"
+    );
+    for h in &mesh.handles[1..] {
+        let record = h
+            .safety_store()
+            .load(&bls_public_key_from_secret(&mesh.master_sk).unwrap());
+        assert_eq!(
+            record.unwrap().and_then(|r| r.last_vote),
+            Some(x2.make_block_ref()),
+            "each standby's last vote stays on X2"
+        );
+    }
+    for h in &mesh.handles {
+        h.shutdown();
+    }
+}
+
+/// Leader side of one vote through the real finalizer path (`FinalizerVoterPool::maybe_vote`):
+/// decide on the leader's own group-key record, persist it through the `[ha_mesh]` safety store
+/// (`persist_before_vote`), then sign with the threshold signer. Runs on a blocking thread like
+/// the finalizer worker.
+async fn leader_real_vote(
+    store: &HaSafetyStore,
+    signer: &Arc<dyn FinalizerVoteSigner>,
+    group_pk: BlsPublicKey,
+    hs: &Arc<SavannaBlockHeaderState>,
+) -> Result<BlsSignature, FinalityError> {
+    let (mut store, signer, hs) = (store.clone(), Arc::clone(signer), Arc::clone(hs));
+    tokio::task::spawn_blocking(move || {
+        let local = store
+            .load(&group_pk)?
+            .unwrap_or_else(|| FinalizerSafetyInfo {
+                last_vote: None,
+                lock: Some(
+                    hs.core()
+                        .get_block_reference(hs.last_final_block_num())
+                        .unwrap()
+                        .clone(),
+                ),
+                other_branch_latest_time: BlockSlot::ZERO,
+            });
+        let eval = decide_vote_for_core(&local, &hs.make_block_ref(), hs.core());
+        if !eval.monotony_check || eval.decision == VoteDecision::NoVote {
+            return Err(FinalityError::Safety(
+                antelope_finality::SafetyStoreError::Io(format!(
+                    "leader would not vote: {:?}",
+                    eval.decision
+                )),
+            ));
+        }
+        store.persist_before_vote(&group_pk, &eval.updated_fsi)?;
+        signer.sign_vote(
+            hs.block_id(),
+            &hs.strong_digest(),
+            eval.decision == VoteDecision::Strong,
+            &eval.updated_fsi,
+        )
+    })
+    .await
+    .unwrap()
+}
+
+/// PRR-068 Stage B regression: the leader votes through the real path (its `[ha_mesh]` safety
+/// store persists the group-key record before the threshold signer asks for shares) with
+/// `fsi_sync_mode = quorum`. That record must not reach the validating standbys ahead of the
+/// cosign request (they would refuse every honest vote as `monotonicity`): each standby decides
+/// on its own record and the vote reaches the threshold, while a conflicting block at the
+/// voted slot is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leader_real_vote_path_reaches_threshold_on_validating_standbys() {
+    let g = test_genesis();
+    let x1 = test_child(&g, 101, 0);
+    let x2 = test_child(&x1, 102, 0);
+    let c = test_child(&x1, 102, 0xCC);
+    let wall = ManualClock::new(ANTELOPE_500MS_TIMING.slot_unix_ms(BlockSlot::new(104)));
+    let mesh = start_producer_mesh("real-path-3p", 3, 2, &wall).await;
+    let group_pk = bls_public_key_from_secret(&mesh.master_sk).unwrap();
+    for h in &mesh.handles[1..] {
+        for hs in [&g, &x1, &x2, &c] {
+            h.validated_block_index().unwrap().insert(Arc::clone(hs));
+        }
+    }
+    let leader_store = mesh.handles[0].safety_store();
+    let leader = mesh.handles[0].threshold_signer().unwrap();
+    let monotonicity_refusals = |h: &HaMeshHandle| {
+        h.metrics_snapshot().cosign_rejected[CosignRejectReason::ALL
+            .iter()
+            .position(|r| *r == CosignRejectReason::Monotonicity)
+            .unwrap()]
+    };
+
+    for hs in [&x1, &x2] {
+        let sig = leader_real_vote(&leader_store, &leader, group_pk, hs)
+            .await
+            .unwrap_or_else(|e| panic!("honest vote on #{} must combine: {e}", hs.block_num()));
+        bls_verify(&group_pk, hs.strong_digest().as_bytes(), &sig).unwrap();
+    }
+    for h in &mesh.handles[1..] {
+        assert_eq!(
+            monotonicity_refusals(h),
+            0,
+            "no honest vote is refused as monotonicity"
+        );
+    }
+    // Wait until both standbys persisted their own vote on X2.
+    for h in &mesh.handles[1..] {
+        let mut persisted = false;
+        for _ in 0..200 {
+            let last = h
+                .safety_store()
+                .load(&group_pk)
+                .unwrap()
+                .and_then(|r| r.last_vote);
+            if last == Some(x2.make_block_ref()) {
+                persisted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(persisted, "each standby's own record holds X2");
+    }
+
+    // C conflicts with X2 at slot 102: the leader's own record refuses it, and a compromised
+    // leader skipping that record cannot get the standbys' shares either.
+    assert!(
+        leader_real_vote(&leader_store, &leader, group_pk, &c)
+            .await
+            .is_err(),
+        "the leader's own record refuses the conflicting block"
+    );
+    assert!(
+        threshold_sign(&leader, &c, false, 102).await.is_err(),
+        "the standbys refuse the conflicting block at the voted slot"
+    );
+    for h in &mesh.handles[1..] {
+        assert!(monotonicity_refusals(h) >= 1, "refused as monotonicity");
+    }
+    for h in &mesh.handles {
+        h.shutdown();
+    }
 }
 
 /// PRR-068: a node loading a threshold share must know the chain's block timing, otherwise
@@ -528,6 +1114,7 @@ async fn threshold_share_without_chain_timing_refuses_to_start() {
         allow_non_durable_state: true,
         threshold_bls_share_file: Some(share_path),
         threshold_sign_timeout_ms: 120,
+        threshold_cosign_wait_ms: None,
         chain_timing: None,
         max_future_vote_ms: 5_000,
         peers: vec![HaMeshPeerConfig {
@@ -622,6 +1209,7 @@ async fn nat_firewall_fallback_dial_achieves_full_mesh_failover_and_dvt_signing(
         allow_non_durable_state: true,
         threshold_bls_share_file: Some(share_files[idx].clone()),
         threshold_sign_timeout_ms: 600,
+        threshold_cosign_wait_ms: None,
         chain_timing: Some(ANTELOPE_500MS_TIMING),
         max_future_vote_ms: 5_000,
         peers: (0..3)

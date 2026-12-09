@@ -322,6 +322,35 @@ impl HaSafetyStore {
         Ok(())
     }
 
+    /// Validating-cosigner persist (PRR-068 Stage B): under the store lock, loads this node's
+    /// own record for `group_public_key`, lets `derive` compute the next record from it (Spring
+    /// `finalizer::decide_vote` on the cosigner's own state), then persists that record with the
+    /// same strict `SB-04` checks as [`Self::persist_cosigner_vote_strict`]. Holding the lock
+    /// across load and persist keeps a concurrent merge or fast-forward from interleaving.
+    pub fn persist_cosigner_vote_derived<E>(
+        &self,
+        group_public_key: &BlsPublicKey,
+        derive: impl FnOnce(Option<FinalizerSafetyInfo>) -> Result<FinalizerSafetyInfo, E>,
+        store_err: impl FnOnce(SafetyStoreError) -> E,
+    ) -> Result<FinalizerSafetyInfo, E> {
+        let mut guard = match self.lock_inner() {
+            Ok(guard) => guard,
+            Err(err) => return Err(store_err(err)),
+        };
+        let started = Instant::now();
+        let current = match guard.load(group_public_key) {
+            Ok(current) => current,
+            Err(err) => return Err(store_err(err)),
+        };
+        let next = derive(current)?;
+        if let Err(err) = guard.persist_before_vote(group_public_key, &next) {
+            return Err(store_err(err));
+        }
+        self.snapshot.refresh_from(&guard);
+        self.snapshot.record_latency(started);
+        Ok(next)
+    }
+
     /// Exports current persisted `safety.dat` bytes (empty if no record has been persisted yet).
     ///
     /// Takes the store lock (and so waits behind an in-flight `fsync`); the `[ha_mesh]` quorum

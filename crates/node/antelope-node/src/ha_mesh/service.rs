@@ -10,14 +10,18 @@
 //! A remote `ThresholdSignRequest` reaches the safety worker only when its sender is the
 //! producer this node recognises as leader of the current epoch and this node is not itself
 //! leading or campaigning; the cosigner then bounds the proposed vote by its wall clock
-//! (PRR-068).
+//! (PRR-068). A validating cosigner (standby producer) first waits, on its own task and never
+//! on the quorum loop or the safety worker, up to `threshold_cosign_wait_ms` for its chain
+//! writer to validate the block (submitting the request's raw block trailer through the node's
+//! [`HaBlockIngest`] when it lacks it), then re-checks the sender binding and decides the vote
+//! on its own state (PRR-068 Stage B).
 //!
 //! Zero `unsafe` code throughout.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,7 +29,9 @@ use antelope_crypto::{
     BlsKeyShare, BlsPartialSignature, BlsPublicKey, MeshIdentityPublic, MeshIdentitySecret,
     bls_public_key_to_str,
 };
-use antelope_finality::{FileSafetyStore, FinalizerSafetyInfo, FinalizerVoteSigner};
+use antelope_finality::{
+    FileSafetyStore, FinalizerSafetyInfo, FinalizerVoteSigner, SavannaBlockHeaderState,
+};
 use antelope_primitives::Checksum256;
 use anyhow::{Context, Result};
 use tokio::net::{TcpListener, TcpStream};
@@ -34,13 +40,15 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::fsi_store::{FsiReplicateCommand, FsiReplicationDispatcher, HaSafetyStore};
 use super::protocol::{HaFenceStore, HaQuorumEngine, HaWireMessage, QuorumAction, QuorumEvent};
 use super::threshold::{
-    CosignBounds, CosignRejection, ThresholdBlsVoteSigner, ThresholdCosigner, ThresholdSignCommand,
+    CosignBounds, CosignRejection, CosignRequest, ThresholdBlsVoteSigner, ThresholdCosigner,
+    ThresholdSignCommand,
 };
 use super::transport::{MeshReader, MeshWriter, accept_authenticated, connect_authenticated};
 use super::{
-    CosignRejectReason, HaClock, HaHandoffRequest, HaHandoffResponse, HaMeshConfig, HaMeshStatus,
-    HaMetricsSnapshot, HaRejectCounters, HaRoleState, HaSigningGate, HaSigningKind, MonotonicClock,
-    SystemWallClock, ThresholdTolerance, VALIDATING_THRESHOLD_COSIGNERS,
+    COSIGN_MAX_BLOCK_AGE_MS, CosignRejectReason, HaBlockIngest, HaBlockIngestSlot, HaClock,
+    HaHandoffRequest, HaHandoffResponse, HaMeshConfig, HaMeshStatus, HaMetricsSnapshot, HaNodeRole,
+    HaRejectCounters, HaRoleState, HaSigningGate, HaSigningKind, HaValidatedBlockIndex,
+    MonotonicClock, SystemWallClock, ThresholdTolerance,
 };
 
 /// Tick interval driving lease heartbeats, self-fencing, and standby election checks.
@@ -65,6 +73,14 @@ const FALLBACK_LINK_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// dial can only arrive if the remote peer no longer holds the primary link (e.g. restarted
 /// behind NAT leaving a half-open socket), so replacing it heals connectivity cleanly.
 const SIMULTANEOUS_DIAL_TIEBREAK_WINDOW: Duration = super::transport::HANDSHAKE_TIMEOUT;
+
+/// Most cosign requests a validating cosigner keeps waiting for their block at once; further
+/// requests are refused as `unknown_block` until one resolves.
+const MAX_PENDING_COSIGN_RESOLUTIONS: usize = 16;
+/// Most raw-block trailers a validating cosigner submits to its chain writer at once. A
+/// trailer ingest can outlive its request's wait (slow writer), so it is bounded separately;
+/// when full, the request still waits for the block to arrive over P2P.
+const MAX_IN_FLIGHT_COSIGN_INGESTS: usize = 2;
 
 /// Local chain health published from `NodeRuntime` to `[ha_mesh]` for chain-aware elections.
 #[derive(Debug, Clone, Copy, Default)]
@@ -212,8 +228,49 @@ struct PendingThresholdWaiter {
     threshold: usize,
     partials: Vec<BlsPartialSignature>,
     seen_share_indices: BTreeSet<u16>,
+    /// Peers the request was sent to.
+    asked: BTreeSet<String>,
+    /// Asked peers that answered with a verified partial signature.
+    answered: BTreeSet<String>,
+    /// Asked peers that refused it (each at most once, never after a partial), with their
+    /// reasons.
+    refusals: Vec<(String, String)>,
     reply_tx: std::sync::mpsc::SyncSender<Result<Vec<BlsPartialSignature>, String>>,
     deadline_ms: u64,
+}
+
+impl PendingThresholdWaiter {
+    /// Records that `peer` answered with a verified partial signature.
+    fn record_partial_from(&mut self, peer: &str) {
+        if self.asked.contains(peer) {
+            self.answered.insert(peer.to_owned());
+        }
+    }
+
+    /// Records a refusal from `peer`. Only a peer the request was sent to counts, once, and
+    /// only if it has not already answered with a partial signature; returns whether it
+    /// counted.
+    fn record_refusal(&mut self, peer: &str, reason: String) -> bool {
+        if !self.asked.contains(peer)
+            || self.answered.contains(peer)
+            || self.refusals.iter().any(|(p, _)| p == peer)
+        {
+            return false;
+        }
+        self.refusals.push((peer.to_owned(), reason));
+        true
+    }
+
+    /// Whether the threshold can no longer be reached: the shares collected plus the asked
+    /// peers that have not answered yet fall short of it.
+    fn unreachable(&self) -> bool {
+        let outstanding = self
+            .asked
+            .len()
+            .saturating_sub(self.answered.len())
+            .saturating_sub(self.refusals.len());
+        self.partials.len() + outstanding < self.threshold
+    }
 }
 
 /// Safety-store write handed from the quorum loop to the `ha-safety-worker` thread.
@@ -240,6 +297,8 @@ struct CosignJob {
     finality_digest: Checksum256,
     strong: bool,
     proposed_fsi: FinalizerSafetyInfo,
+    /// Header state of `block_id` this node validated (validating cosigners, PRR-068 Stage B).
+    validated: Option<Arc<SavannaBlockHeaderState>>,
 }
 
 /// Result of a [`SafetyJob`] returned to the quorum loop.
@@ -392,15 +451,16 @@ fn run_safety_job(
                 Some(cosigner) => (
                     cosigner.share().share_index,
                     cosigner
-                        .evaluate_and_cosign(
-                            job.epoch,
-                            job.local_epoch.max(live_epoch),
-                            &job.group_public_key,
-                            job.block_id,
-                            job.finality_digest,
-                            job.strong,
-                            &job.proposed_fsi,
-                        )
+                        .evaluate_and_cosign(&CosignRequest {
+                            req_epoch: job.epoch,
+                            current_epoch: job.local_epoch.max(live_epoch),
+                            group_public_key: &job.group_public_key,
+                            block_id: job.block_id,
+                            finality_digest: job.finality_digest,
+                            strong: job.strong,
+                            proposed_fsi: &job.proposed_fsi,
+                            validated: job.validated.as_deref(),
+                        })
                         .map_err(|rej| rej.to_string()),
                 ),
                 None => (
@@ -431,6 +491,8 @@ pub struct HaMeshHandle {
     shutdown_tx: watch::Sender<bool>,
     rejects: Arc<HaRejectCounters>,
     threshold_tolerance: Option<ThresholdTolerance>,
+    validated_block_index: Option<HaValidatedBlockIndex>,
+    block_ingest: HaBlockIngestSlot,
 }
 
 impl std::fmt::Debug for HaMeshHandle {
@@ -466,6 +528,21 @@ impl HaMeshHandle {
     #[must_use]
     pub fn threshold_signer(&self) -> Option<Arc<dyn FinalizerVoteSigner>> {
         self.threshold_signer.clone()
+    }
+
+    /// Validated block index of this node's validating cosigner (PRR-068 Stage B): the node
+    /// runtime feeds it every committed block's header state. `None` unless this node is a
+    /// producer holding a threshold share.
+    #[must_use]
+    pub fn validated_block_index(&self) -> Option<HaValidatedBlockIndex> {
+        self.validated_block_index.clone()
+    }
+
+    /// Installs the node's block hooks: the leader attaches the raw block it votes on to each
+    /// cosign request, and a validating cosigner applies a block it lacks from that trailer.
+    /// Only the first installation takes effect (`false` afterwards).
+    pub fn set_block_ingest(&self, ingest: Arc<dyn HaBlockIngest>) -> bool {
+        self.block_ingest.install(ingest)
     }
 
     /// Latest lightweight HA metrics snapshot for Prometheus `/metrics`.
@@ -680,7 +757,7 @@ impl HaMeshService {
             ThresholdTolerance::compute(
                 share.total_shares,
                 share.threshold,
-                VALIDATING_THRESHOLD_COSIGNERS,
+                config.validating_threshold_share_holders(share.total_shares),
             )
         });
         if let Some(tol) = threshold_tolerance
@@ -692,9 +769,25 @@ impl HaMeshService {
                 threshold = tol.threshold,
                 validating_shares = tol.validating_shares,
                 crash_tolerance = tol.crash_tolerance,
-                "threshold BLS layout is crash-fault tolerant with the key split at rest, NOT compromise tolerant: a compromised leader can collect conflicting signatures from disjoint cosigner sets"
+                "threshold BLS layout is crash-fault tolerant with the key split at rest, NOT compromise tolerant: a compromised leader can collect conflicting signatures from disjoint cosigner sets (needs 2t > n + 1 + (n - validating shares))"
             );
         }
+
+        // PRR-068 Stage B: a producer holding a share is a validating cosigner. Its index is
+        // fed by the node runtime and its raw block hooks are installed once the writer runs.
+        let block_ingest = HaBlockIngestSlot::default();
+        // Blocks more than twice the cosign age bound behind the newest one can never be
+        // cosigned; dropping them bounds the index during a finality stall.
+        let validated_block_index = (loaded_share.is_some() && config.role.can_lead()).then(|| {
+            config
+                .chain_timing
+                .map_or_else(HaValidatedBlockIndex::new, |t| {
+                    let slots = (2 * COSIGN_MAX_BLOCK_AGE_MS).div_ceil(t.block_interval_ms.max(1));
+                    HaValidatedBlockIndex::with_max_slot_age(
+                        u32::try_from(slots).unwrap_or(u32::MAX),
+                    )
+                })
+        });
 
         let (threshold_cosigner, threshold_signer): (
             Option<ThresholdCosigner>,
@@ -706,7 +799,7 @@ impl HaMeshService {
                         "ha_mesh.chain_timing is required with threshold_bls_share_file (producer nodes fill it from the chain spec)"
                     );
                 };
-                let cosigner = ThresholdCosigner::new(
+                let mut cosigner = ThresholdCosigner::new(
                     Arc::clone(&share),
                     safety_store.clone(),
                     CosignBounds {
@@ -716,13 +809,19 @@ impl HaMeshService {
                     },
                     Arc::clone(&rejects),
                 );
+                if let Some(index) = validated_block_index.as_ref() {
+                    cosigner = cosigner.with_validated_block_index(index.clone());
+                }
                 let signer: Option<Arc<dyn FinalizerVoteSigner>> = if config.role.can_lead() {
-                    Some(Arc::new(ThresholdBlsVoteSigner::new(
-                        share,
-                        gate.clone(),
-                        thresh_tx,
-                        Duration::from_millis(config.threshold_sign_timeout_ms),
-                    )))
+                    Some(Arc::new(
+                        ThresholdBlsVoteSigner::new(
+                            share,
+                            gate.clone(),
+                            thresh_tx,
+                            Duration::from_millis(config.effective_threshold_sign_timeout_ms()),
+                        )
+                        .with_block_source(block_ingest.clone()),
+                    ))
                 } else {
                     None
                 };
@@ -735,6 +834,7 @@ impl HaMeshService {
         let (role_tx, role_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (cosign_ready_tx, cosign_ready_rx) = mpsc::unbounded_channel();
 
         let init_metrics = HaMetricsSnapshot {
             enabled: true,
@@ -863,6 +963,13 @@ impl HaMeshService {
         let safety_loop = safety_store.clone();
         let links_loop = Arc::clone(&active_peer_links);
         let sd_loop = shutdown_rx.clone();
+        let resolver = CosignResolver {
+            ready_tx: cosign_ready_tx,
+            ingest: block_ingest.clone(),
+            wait: Duration::from_millis(engine.config().effective_threshold_cosign_wait_ms()),
+            pending: Arc::new(AtomicUsize::new(0)),
+            ingests: Arc::new(AtomicUsize::new(0)),
+        };
         tokio::spawn(async move {
             run_quorum_loop(
                 engine,
@@ -870,6 +977,7 @@ impl HaMeshService {
                 safety_loop,
                 safety_worker,
                 threshold_cosigner,
+                resolver,
                 links_loop,
                 QuorumLoopInputs {
                     inbound_rx,
@@ -877,6 +985,7 @@ impl HaMeshService {
                     thresh_rx,
                     ctrl_rx,
                     safety_done_rx,
+                    cosign_ready_rx,
                 },
                 role_tx,
                 metrics_tx,
@@ -896,6 +1005,8 @@ impl HaMeshService {
                 shutdown_tx,
                 rejects,
                 threshold_tolerance,
+                validated_block_index,
+                block_ingest,
             },
             role_rx,
         ))
@@ -1147,6 +1258,133 @@ struct QuorumLoopInputs {
     thresh_rx: mpsc::UnboundedReceiver<ThresholdSignCommand>,
     ctrl_rx: mpsc::UnboundedReceiver<ServiceControl>,
     safety_done_rx: mpsc::UnboundedReceiver<SafetyCompletion>,
+    /// Cosign requests whose block a validating cosigner resolved (or gave up on).
+    cosign_ready_rx: mpsc::UnboundedReceiver<Box<CosignJob>>,
+}
+
+/// Resolves the block of an admitted cosign request off the quorum loop (PRR-068 Stage B).
+struct CosignResolver {
+    ready_tx: mpsc::UnboundedSender<Box<CosignJob>>,
+    ingest: HaBlockIngestSlot,
+    wait: Duration,
+    pending: Arc<AtomicUsize>,
+    /// Trailer ingests still running (at most [`MAX_IN_FLIGHT_COSIGN_INGESTS`]).
+    ingests: Arc<AtomicUsize>,
+}
+
+/// One of the [`MAX_IN_FLIGHT_COSIGN_INGESTS`] trailer-ingest slots, released on drop.
+struct CosignIngestPermit(Arc<AtomicUsize>);
+
+impl CosignIngestPermit {
+    fn try_acquire(in_flight: &Arc<AtomicUsize>) -> Option<Self> {
+        if in_flight.fetch_add(1, Ordering::AcqRel) >= MAX_IN_FLIGHT_COSIGN_INGESTS {
+            in_flight.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(Arc::clone(in_flight)))
+    }
+}
+
+impl Drop for CosignIngestPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl CosignResolver {
+    /// Waits (on its own task) up to `self.wait` for `job.block_id` to be validated locally,
+    /// first submitting `raw_block` through the node's block ingest if the block is unknown,
+    /// then hands the job back to the quorum loop with the header state (or without it, which
+    /// the cosigner refuses as `unknown_block`). `false` when too many requests already wait.
+    ///
+    /// The trailer is ingested only when its header hashes to `job.block_id` (the leader cannot
+    /// make a standby validate an unrelated block) and only while fewer than
+    /// [`MAX_IN_FLIGHT_COSIGN_INGESTS`] trailer ingests run; otherwise the request just waits
+    /// for the block to arrive over P2P.
+    fn spawn(
+        &self,
+        index: HaValidatedBlockIndex,
+        mut job: Box<CosignJob>,
+        raw_block: Vec<u8>,
+    ) -> bool {
+        if self.pending.fetch_add(1, Ordering::AcqRel) >= MAX_PENDING_COSIGN_RESOLUTIONS {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        let pending = Arc::clone(&self.pending);
+        let ready_tx = self.ready_tx.clone();
+        let ingest = self.ingest.get().cloned();
+        let ingests = Arc::clone(&self.ingests);
+        let wait = self.wait;
+        tokio::spawn(async move {
+            if !raw_block.is_empty()
+                && !index.contains(&job.block_id)
+                && let Some(ingest) = ingest
+            {
+                start_trailer_ingest(&ingest, &ingests, &job, raw_block);
+            }
+            job.validated = index.wait_for(&job.block_id, wait).await;
+            pending.fetch_sub(1, Ordering::AcqRel);
+            let _ = ready_tx.send(job);
+        });
+        true
+    }
+}
+
+/// Submits the raw-block trailer of a cosign request to the node's block ingest on its own
+/// task, holding a [`CosignIngestPermit`] until the ingest finishes. Skipped (the request then
+/// waits for P2P) when the trailer is not the requested block or every permit is taken.
+fn start_trailer_ingest(
+    ingest: &Arc<dyn HaBlockIngest>,
+    in_flight: &Arc<AtomicUsize>,
+    job: &CosignJob,
+    raw_block: Vec<u8>,
+) {
+    let block_num = antelope_primitives::BlockHeader::num_from_id(&job.block_id);
+    match crate::block_log_spring::compute_block_id_from_raw(&raw_block) {
+        Ok(id) if id == job.block_id => {}
+        Ok(id) => {
+            tracing::warn!(
+                target: "ha_mesh",
+                peer = %job.from_peer,
+                block_num,
+                requested = %job.block_id,
+                trailer = %id,
+                "ignored cosign request trailer: it is not the requested block"
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(
+                target: "ha_mesh",
+                peer = %job.from_peer,
+                block_num,
+                error = %err,
+                "ignored cosign request trailer: undecodable block header"
+            );
+            return;
+        }
+    }
+    let Some(permit) = CosignIngestPermit::try_acquire(in_flight) else {
+        tracing::debug!(
+            target: "ha_mesh",
+            block_num,
+            "cosign request trailer not ingested: ingest slots busy, waiting for P2P"
+        );
+        return;
+    };
+    let fut = ingest.ingest_raw_block(raw_block);
+    tokio::spawn(async move {
+        let _permit = permit;
+        if let Err(err) = fut.await {
+            tracing::debug!(
+                target: "ha_mesh",
+                block_num,
+                error = %err,
+                "cosign request block from the leader did not apply locally"
+            );
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1156,6 +1394,7 @@ async fn run_quorum_loop(
     safety_store: HaSafetyStore,
     safety_worker: HaSafetyWorker,
     threshold_cosigner: Option<ThresholdCosigner>,
+    cosign_resolver: CosignResolver,
     active_links: Arc<Mutex<BTreeSet<String>>>,
     inputs: QuorumLoopInputs,
     role_tx: mpsc::UnboundedSender<HaRoleEvent>,
@@ -1168,6 +1407,7 @@ async fn run_quorum_loop(
         mut thresh_rx,
         mut ctrl_rx,
         mut safety_done_rx,
+        mut cosign_ready_rx,
     } = inputs;
     let mut peer_senders: HashMap<String, ActivePeerLink> = HashMap::new();
     let mut pending_fsi: Vec<PendingFsiWaiter> = Vec::new();
@@ -1294,6 +1534,8 @@ async fn run_quorum_loop(
                                 finality_digest,
                                 strong,
                                 proposed_fsi,
+                                has_block: _,
+                                raw_block,
                             } => {
                                 // PRR-068: sender and epoch binding before anything is queued.
                                 if let Some(rej) = cosign_request_refusal(
@@ -1302,47 +1544,19 @@ async fn run_quorum_loop(
                                     epoch,
                                     threshold_cosigner.is_some(),
                                 ) {
-                                    engine.reject_counters().record_cosign(rej.reason);
-                                    if rej.reason == CosignRejectReason::NonLeader {
-                                        tracing::warn!(
-                                            target: "ha_mesh",
-                                            from_peer = %inb.peer_id,
-                                            request_epoch = epoch,
-                                            detail = %rej.detail,
-                                            "refused threshold cosign request"
-                                        );
-                                    } else {
-                                        tracing::debug!(
-                                            target: "ha_mesh",
-                                            from_peer = %inb.peer_id,
-                                            request_epoch = epoch,
-                                            reason = rej.reason.as_str(),
-                                            detail = %rej.detail,
-                                            "refused threshold cosign request"
-                                        );
-                                    }
-                                    dispatch_actions(
+                                    refuse_cosign_request(
+                                        &engine,
                                         &peer_senders,
-                                        vec![QuorumAction::SendTo {
-                                            peer_id: inb.peer_id.clone(),
-                                            msg: HaWireMessage::ThresholdSignResponse {
-                                                epoch,
-                                                request_id,
-                                                peer_id: engine.config().node_id.clone(),
-                                                share_index: threshold_cosigner
-                                                    .as_ref()
-                                                    .map_or(0, |c| c.share().share_index),
-                                                partial_sig: None,
-                                                error: Some(rej.to_string()),
-                                            },
-                                        }],
+                                        threshold_cosigner.as_ref(),
+                                        &inb.peer_id,
+                                        epoch,
+                                        request_id,
+                                        &rej,
                                     );
                                     publish_metrics(&engine, &gate, &metrics_tx, now, loop_lag_ms);
                                     continue;
                                 }
-                                // The cosigner's `SB-04` persist (fsync) runs on the safety
-                                // worker; the partial signature is sent on completion.
-                                safety_worker.submit(SafetyJob::Cosign(Box::new(CosignJob {
+                                let mut job = Box::new(CosignJob {
                                     from_peer: inb.peer_id.clone(),
                                     epoch,
                                     local_epoch: engine.current_epoch(),
@@ -1352,7 +1566,39 @@ async fn run_quorum_loop(
                                     finality_digest,
                                     strong,
                                     proposed_fsi,
-                                })));
+                                    validated: None,
+                                });
+                                // PRR-068 Stage B: a validating cosigner needs its own header
+                                // state of the block; wait for it off the loop if it is not
+                                // validated yet.
+                                if let Some(index) = threshold_cosigner
+                                    .as_ref()
+                                    .and_then(ThresholdCosigner::validated_block_index)
+                                {
+                                    job.validated = index.get(&block_id);
+                                    if job.validated.is_none() {
+                                        if !cosign_resolver.spawn(index.clone(), job, raw_block) {
+                                            let rej = CosignRejection::new(
+                                                CosignRejectReason::UnknownBlock,
+                                                "too many cosign requests waiting for their block",
+                                            );
+                                            refuse_cosign_request(
+                                                &engine,
+                                                &peer_senders,
+                                                threshold_cosigner.as_ref(),
+                                                &inb.peer_id,
+                                                epoch,
+                                                request_id,
+                                                &rej,
+                                            );
+                                        }
+                                        publish_metrics(&engine, &gate, &metrics_tx, now, loop_lag_ms);
+                                        continue;
+                                    }
+                                }
+                                // The cosigner's `SB-04` persist (fsync) runs on the safety
+                                // worker; the partial signature is sent on completion.
+                                safety_worker.submit(SafetyJob::Cosign(job));
                             }
                             HaWireMessage::ThresholdSignResponse {
                                 epoch,
@@ -1388,6 +1634,8 @@ async fn run_quorum_loop(
                                                 .seen_share_indices
                                                 .insert(share_index);
                                             pending_thresh[idx].partials.push(partial.clone());
+                                            pending_thresh[idx]
+                                                .record_partial_from(&inb.peer_id);
                                             if pending_thresh[idx].partials.len()
                                                 >= pending_thresh[idx].threshold
                                             {
@@ -1404,6 +1652,28 @@ async fn run_quorum_loop(
                                         inb.peer_id,
                                         request_id
                                     );
+                                    // Fail fast once the threshold can no longer be reached,
+                                    // instead of holding the finalizer until the timeout.
+                                    if let Some(idx) = pending_thresh.iter().position(|w| {
+                                        w.epoch == epoch && w.request_id == request_id
+                                    }) && pending_thresh[idx]
+                                        .record_refusal(&inb.peer_id, err_msg)
+                                        && pending_thresh[idx].unreachable()
+                                    {
+                                        let w = pending_thresh.remove(idx);
+                                        let reasons = w
+                                            .refusals
+                                            .iter()
+                                            .map(|(p, e)| format!("{p}: {e}"))
+                                            .collect::<Vec<_>>()
+                                            .join("; ");
+                                        let _ = w.reply_tx.send(Err(format!(
+                                            "{} of {} cosigners refused, threshold {} unreachable: {reasons}",
+                                            w.refusals.len(),
+                                            w.asked.len(),
+                                            w.threshold
+                                        )));
+                                    }
                                 }
                             }
                             other_msg => {
@@ -1433,6 +1703,31 @@ async fn run_quorum_loop(
                             }
                         }
                     }
+                }
+                publish_metrics(&engine, &gate, &metrics_tx, now, loop_lag_ms);
+            }
+            Some(job) = cosign_ready_rx.recv() => {
+                let now = gate.now_ms();
+                // The leader or epoch may have changed while the block was awaited.
+                if let Some(rej) = cosign_request_refusal(
+                    &engine,
+                    &job.from_peer,
+                    job.epoch,
+                    threshold_cosigner.is_some(),
+                ) {
+                    refuse_cosign_request(
+                        &engine,
+                        &peer_senders,
+                        threshold_cosigner.as_ref(),
+                        &job.from_peer,
+                        job.epoch,
+                        job.request_id,
+                        &rej,
+                    );
+                } else {
+                    let mut job = job;
+                    job.local_epoch = engine.current_epoch();
+                    safety_worker.submit(SafetyJob::Cosign(job));
                 }
                 publish_metrics(&engine, &gate, &metrics_tx, now, loop_lag_ms);
             }
@@ -1523,12 +1818,18 @@ async fn run_quorum_loop(
                     threshold,
                     partials: vec![tcmd.local_partial],
                     seen_share_indices: seen,
+                    asked: peer_senders.keys().cloned().collect(),
+                    answered: BTreeSet::new(),
+                    refusals: Vec::new(),
                     reply_tx: tcmd.reply_tx,
-                    deadline_ms: now.saturating_add(engine.config().threshold_sign_timeout_ms),
+                    deadline_ms: now
+                        .saturating_add(engine.config().effective_threshold_sign_timeout_ms()),
                 });
-                dispatch_actions(
+                let raw_block = tcmd.raw_block.unwrap_or_default();
+                dispatch_threshold_sign_request(
                     &peer_senders,
-                    vec![QuorumAction::Broadcast(HaWireMessage::ThresholdSignRequest {
+                    engine.config(),
+                    &HaWireMessage::ThresholdSignRequest {
                         epoch: tcmd.epoch,
                         request_id,
                         group_public_key: tcmd.group_public_key,
@@ -1536,7 +1837,9 @@ async fn run_quorum_loop(
                         finality_digest: tcmd.finality_digest,
                         strong: tcmd.strong,
                         proposed_fsi: tcmd.proposed_fsi,
-                    })],
+                        has_block: !raw_block.is_empty(),
+                        raw_block,
+                    },
                 );
             }
             Some(ctrl) = ctrl_rx.recv() => {
@@ -1553,9 +1856,13 @@ async fn run_quorum_loop(
                             let tol = ThresholdTolerance::compute(
                                 share.total_shares,
                                 share.threshold,
-                                VALIDATING_THRESHOLD_COSIGNERS,
+                                engine
+                                    .config()
+                                    .validating_threshold_share_holders(share.total_shares),
                             );
                             st.threshold_compromise_tolerant = tol.compromise_tolerant;
+                            st.threshold_validating_cosigner =
+                                cosigner.validated_block_index().is_some();
                             st.threshold_crash_tolerance = Some(tol.crash_tolerance);
                         }
                         let _ = reply.send(st);
@@ -1628,6 +1935,51 @@ async fn run_quorum_loop(
         }
         safety_worker.publish_epoch(engine.current_epoch());
     }
+}
+
+/// Counts, logs and answers a refused remote cosign request.
+fn refuse_cosign_request(
+    engine: &HaQuorumEngine,
+    peer_senders: &HashMap<String, ActivePeerLink>,
+    cosigner: Option<&ThresholdCosigner>,
+    from_peer: &str,
+    epoch: u64,
+    request_id: u64,
+    rej: &CosignRejection,
+) {
+    engine.reject_counters().record_cosign(rej.reason);
+    if rej.reason == CosignRejectReason::NonLeader {
+        tracing::warn!(
+            target: "ha_mesh",
+            from_peer = %from_peer,
+            request_epoch = epoch,
+            detail = %rej.detail,
+            "refused threshold cosign request"
+        );
+    } else {
+        tracing::debug!(
+            target: "ha_mesh",
+            from_peer = %from_peer,
+            request_epoch = epoch,
+            reason = rej.reason.as_str(),
+            detail = %rej.detail,
+            "refused threshold cosign request"
+        );
+    }
+    dispatch_actions(
+        peer_senders,
+        vec![QuorumAction::SendTo {
+            peer_id: from_peer.to_owned(),
+            msg: HaWireMessage::ThresholdSignResponse {
+                epoch,
+                request_id,
+                peer_id: engine.config().node_id.clone(),
+                share_index: cosigner.map_or(0, |c| c.share().share_index),
+                partial_sig: None,
+                error: Some(rej.to_string()),
+            },
+        }],
+    );
 }
 
 /// PRR-068 sender and epoch binding of a remote `ThresholdSignRequest`, checked on the quorum
@@ -1874,6 +2226,50 @@ fn fill_vote_grant_safety_bytes(actions: &mut [QuorumAction], safety_store: &HaS
             let bytes = snapshot.get_or_insert_with(|| safety_store.snapshot_bytes());
             *safety_bytes = bytes.as_ref().clone();
         }
+    }
+}
+
+/// Sends a `ThresholdSignRequest` to every connected peer. The raw block trailer (up to
+/// [`super::protocol::MAX_COSIGN_BLOCK_TRAILER_BYTES`]) goes only to producer peers: a witness
+/// cannot validate a block and never reads it, so it gets the request without the trailer.
+fn dispatch_threshold_sign_request(
+    peer_senders: &HashMap<String, ActivePeerLink>,
+    config: &HaMeshConfig,
+    request: &HaWireMessage,
+) {
+    let HaWireMessage::ThresholdSignRequest {
+        has_block: true, ..
+    } = request
+    else {
+        dispatch_actions(peer_senders, vec![QuorumAction::Broadcast(request.clone())]);
+        return;
+    };
+    let witnesses: BTreeSet<&str> = config
+        .peers
+        .iter()
+        .filter(|p| p.role == HaNodeRole::Witness)
+        .map(|p| p.id.as_str())
+        .collect();
+    let mut without_block = request.clone();
+    if let HaWireMessage::ThresholdSignRequest {
+        has_block,
+        raw_block,
+        ..
+    } = &mut without_block
+    {
+        *has_block = false;
+        *raw_block = Vec::new();
+    }
+    let (Ok(with_bytes), Ok(without_bytes)) = (request.encode(), without_block.encode()) else {
+        return;
+    };
+    for (peer_id, link) in peer_senders {
+        let bytes = if witnesses.contains(peer_id.as_str()) {
+            &without_bytes
+        } else {
+            &with_bytes
+        };
+        let _ = link.tx.send(bytes.clone());
     }
 }
 
@@ -2141,6 +2537,7 @@ mod tests {
                 allow_non_durable_state: true,
                 threshold_bls_share_file: None,
                 threshold_sign_timeout_ms: 120,
+                threshold_cosign_wait_ms: None,
                 chain_timing: None,
                 max_future_vote_ms: 5_000,
                 peers,
@@ -2650,6 +3047,7 @@ mod tests {
             allow_non_durable_state: true,
             threshold_bls_share_file: None,
             threshold_sign_timeout_ms: 120,
+            threshold_cosign_wait_ms: None,
             chain_timing,
             max_future_vote_ms: 5_000,
             peers,
@@ -3183,6 +3581,7 @@ mod tests {
                 finality_digest: last_vote.finality_digest,
                 strong: true,
                 proposed_fsi: fsi.clone(),
+                validated: None,
             }))
         };
         let result = |done| match done {
@@ -3219,6 +3618,385 @@ mod tests {
             job(),
         ))
         .unwrap();
+    }
+
+    /// Test ingest that "validates" a trailer block after `delay` by indexing its header state.
+    struct DelayedIngest {
+        index: HaValidatedBlockIndex,
+        hs: Arc<SavannaBlockHeaderState>,
+        delay: Duration,
+        received: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl HaBlockIngest for DelayedIngest {
+        fn raw_block(&self, _block_id: &Checksum256) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn ingest_raw_block(&self, raw_signed_block: Vec<u8>) -> super::super::HaIngestFuture {
+            self.received.lock().unwrap().push(raw_signed_block);
+            let (index, hs, delay) = (self.index.clone(), Arc::clone(&self.hs), self.delay);
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                index.insert(hs);
+                Ok(())
+            })
+        }
+    }
+
+    fn cosign_job_for(
+        hs: &SavannaBlockHeaderState,
+        group_public_key: BlsPublicKey,
+    ) -> Box<CosignJob> {
+        let br = hs.make_block_ref();
+        Box::new(CosignJob {
+            from_peer: "prod-1".to_owned(),
+            epoch: 1,
+            local_epoch: 1,
+            request_id: 7,
+            group_public_key,
+            block_id: hs.block_id(),
+            finality_digest: hs.strong_digest(),
+            strong: true,
+            proposed_fsi: FinalizerSafetyInfo {
+                last_vote: Some(br.clone()),
+                lock: Some(br),
+                other_branch_latest_time: BlockSlot::ZERO,
+            },
+            validated: None,
+        })
+    }
+
+    /// PRR-068 Stage B: a standby that has not applied the block yet applies it from the
+    /// request's raw trailer and cosigns once it validated it, within the cosign wait, even
+    /// when the apply is slow. Without the block (no trailer) it refuses as `unknown_block`.
+    #[tokio::test]
+    async fn cosigner_applies_trailer_block_then_signs() {
+        use crate::producer::tests::{build_genesis_state, sign_empty_child};
+        let timing = antelope_primitives::TimingSpec::ANTELOPE_500MS;
+        let (g, g_valid, _, sk, _) = build_genesis_state();
+        let (a, _, raw_a) = sign_empty_child(&g, BlockSlot(101), &sk, None, &g_valid, &timing);
+        let a = Arc::new(a);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = HaSafetyStore::standalone(
+            FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("safety.dat")).unwrap(),
+        );
+        let share = antelope_crypto::generate_threshold_bls_dealer(2, 3)
+            .unwrap()
+            .remove(1);
+        let group_public_key = share.group_public_key;
+        let index = HaValidatedBlockIndex::new();
+        index.insert(Arc::new(g.clone()));
+        let wall = ManualClock::new(ANTELOPE_500MS.slot_unix_ms(BlockSlot::new(102)));
+        let cosigner = test_cosigner(share, store.clone(), Arc::new(wall))
+            .with_validated_block_index(index.clone());
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let slot = HaBlockIngestSlot::default();
+        assert!(slot.install(Arc::new(DelayedIngest {
+            index: index.clone(),
+            hs: Arc::clone(&a),
+            delay: Duration::from_millis(300),
+            received: Arc::clone(&received),
+        })));
+        let (ready_tx, mut ready_rx) = mpsc::unbounded_channel();
+        let resolver = CosignResolver {
+            ready_tx,
+            ingest: slot,
+            // `2 * block_interval_ms` on a 500 ms chain.
+            wait: Duration::from_millis(1_000),
+            pending: Arc::new(AtomicUsize::new(0)),
+            ingests: Arc::new(AtomicUsize::new(0)),
+        };
+
+        // 1. The block arrives only in the trailer; the slow apply still lands in the window.
+        assert!(resolver.spawn(
+            index.clone(),
+            cosign_job_for(&a, group_public_key),
+            raw_a.clone()
+        ));
+        let job = ready_rx.recv().await.expect("resolved job");
+        assert_eq!(received.lock().unwrap().as_slice(), &[raw_a]);
+        assert_eq!(
+            job.validated.as_ref().map(|hs| hs.block_id()),
+            Some(a.block_id())
+        );
+        let done = run_safety_job(&store, Some(&cosigner), 1, SafetyJob::Cosign(job));
+        let SafetyCompletion::Cosigned { result, .. } = done else {
+            panic!("wrong completion kind");
+        };
+        result.expect("cosigned after applying the trailer block");
+        assert_eq!(
+            store
+                .load(&group_public_key)
+                .unwrap()
+                .and_then(|f| f.last_vote),
+            Some(a.make_block_ref())
+        );
+
+        // 2. A request for a block that never validates locally (no trailer) is refused after
+        //    the wait, without persisting anything.
+        let (b, _, _) = sign_empty_child(&a, BlockSlot(102), &sk, None, &g_valid, &timing);
+        let short = CosignResolver {
+            wait: Duration::from_millis(30),
+            ..resolver
+        };
+        assert!(short.spawn(
+            index.clone(),
+            cosign_job_for(&b, group_public_key),
+            Vec::new()
+        ));
+        let job = ready_rx.recv().await.expect("resolved job");
+        assert!(job.validated.is_none());
+        let before = store.snapshot_bytes();
+        let done = run_safety_job(&store, Some(&cosigner), 1, SafetyJob::Cosign(job));
+        let SafetyCompletion::Cosigned { result, .. } = done else {
+            panic!("wrong completion kind");
+        };
+        let err = result.unwrap_err();
+        assert!(err.contains("unknown_block"), "{err}");
+        assert_eq!(store.snapshot_bytes(), before);
+        assert_eq!(received.lock().unwrap().len(), 1, "no trailer, no ingest");
+    }
+
+    /// Trailers handed to a [`DelayedIngest`].
+    type ReceivedTrailers = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    /// Resolver for the trailer tests: `delay` is how long the test ingest takes to "apply".
+    fn trailer_resolver(
+        index: &HaValidatedBlockIndex,
+        hs: &Arc<SavannaBlockHeaderState>,
+        delay: Duration,
+        wait: Duration,
+    ) -> (
+        CosignResolver,
+        mpsc::UnboundedReceiver<Box<CosignJob>>,
+        ReceivedTrailers,
+    ) {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let slot = HaBlockIngestSlot::default();
+        assert!(slot.install(Arc::new(DelayedIngest {
+            index: index.clone(),
+            hs: Arc::clone(hs),
+            delay,
+            received: Arc::clone(&received),
+        })));
+        let (ready_tx, ready_rx) = mpsc::unbounded_channel();
+        let resolver = CosignResolver {
+            ready_tx,
+            ingest: slot,
+            wait,
+            pending: Arc::new(AtomicUsize::new(0)),
+            ingests: Arc::new(AtomicUsize::new(0)),
+        };
+        (resolver, ready_rx, received)
+    }
+
+    /// PRR-068 Stage B: a trailer whose header is not the requested block is never submitted
+    /// to the chain writer (the leader cannot make standbys validate unrelated blocks); the
+    /// request resolves without a header state (`unknown_block`).
+    #[tokio::test]
+    async fn cosign_resolver_ignores_a_trailer_for_another_block() {
+        use crate::producer::tests::{build_genesis_state, sign_empty_child};
+        let timing = antelope_primitives::TimingSpec::ANTELOPE_500MS;
+        let (g, g_valid, _, sk, _) = build_genesis_state();
+        let (a, _, raw_a) = sign_empty_child(&g, BlockSlot(101), &sk, None, &g_valid, &timing);
+        let (c, _, _) = sign_empty_child(&g, BlockSlot(102), &sk, None, &g_valid, &timing);
+        let (a, c) = (Arc::new(a), Arc::new(c));
+        let index = HaValidatedBlockIndex::new();
+        let (resolver, mut ready_rx, received) =
+            trailer_resolver(&index, &a, Duration::ZERO, Duration::from_millis(50));
+        let gpk = sample_vote(10).0;
+
+        // Request for C carrying A's bytes, then a request carrying garbage.
+        assert!(resolver.spawn(index.clone(), cosign_job_for(&c, gpk), raw_a));
+        let job = ready_rx.recv().await.expect("resolved job");
+        assert!(job.validated.is_none());
+        assert!(resolver.spawn(index.clone(), cosign_job_for(&c, gpk), vec![0xAB; 16]));
+        let job = ready_rx.recv().await.expect("resolved job");
+        assert!(job.validated.is_none());
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "no mismatched trailer reaches the block ingest"
+        );
+        assert!(!index.contains(&a.block_id()));
+        assert_eq!(resolver.ingests.load(Ordering::Acquire), 0);
+    }
+
+    /// PRR-068 Stage B: trailer ingests that outlive their request's wait (slow or stalled
+    /// writer) are bounded; once [`MAX_IN_FLIGHT_COSIGN_INGESTS`] run, further requests skip
+    /// the ingest and only wait for the block over P2P.
+    #[tokio::test]
+    async fn cosign_resolver_bounds_in_flight_trailer_ingests() {
+        use crate::producer::tests::{build_genesis_state, sign_empty_child};
+        let timing = antelope_primitives::TimingSpec::ANTELOPE_500MS;
+        let (g, g_valid, _, sk, _) = build_genesis_state();
+        let (a, _, raw_a) = sign_empty_child(&g, BlockSlot(101), &sk, None, &g_valid, &timing);
+        let a = Arc::new(a);
+        let index = HaValidatedBlockIndex::new();
+        let (resolver, mut ready_rx, received) = trailer_resolver(
+            &index,
+            &a,
+            Duration::from_secs(3_600),
+            Duration::from_millis(20),
+        );
+        let gpk = sample_vote(10).0;
+        for _ in 0..MAX_IN_FLIGHT_COSIGN_INGESTS + 3 {
+            assert!(resolver.spawn(index.clone(), cosign_job_for(&a, gpk), raw_a.clone()));
+            let job = ready_rx.recv().await.expect("resolved job");
+            assert!(job.validated.is_none(), "the stalled ingest never applies");
+        }
+        // Every request resolved (its slot is free again) while the ingests still run.
+        assert_eq!(resolver.pending.load(Ordering::Acquire), 0);
+        assert_eq!(
+            resolver.ingests.load(Ordering::Acquire),
+            MAX_IN_FLIGHT_COSIGN_INGESTS
+        );
+        assert_eq!(
+            received.lock().unwrap().len(),
+            MAX_IN_FLIGHT_COSIGN_INGESTS,
+            "ingests beyond the bound are skipped"
+        );
+    }
+
+    /// PRR-068 Stage B: the number of cosign requests waiting for their block is bounded.
+    #[tokio::test]
+    async fn cosign_resolver_bounds_pending_requests() {
+        let (ready_tx, _ready_rx) = mpsc::unbounded_channel();
+        let resolver = CosignResolver {
+            ready_tx,
+            ingest: HaBlockIngestSlot::default(),
+            wait: Duration::from_secs(30),
+            pending: Arc::new(AtomicUsize::new(0)),
+            ingests: Arc::new(AtomicUsize::new(0)),
+        };
+        let index = HaValidatedBlockIndex::new();
+        let (_, fsi) = sample_vote(10);
+        let lv = fsi.last_vote.clone().unwrap();
+        let job = || {
+            Box::new(CosignJob {
+                from_peer: "prod-1".to_owned(),
+                epoch: 1,
+                local_epoch: 1,
+                request_id: 1,
+                group_public_key: sample_vote(10).0,
+                block_id: lv.block_id,
+                finality_digest: lv.finality_digest,
+                strong: true,
+                proposed_fsi: fsi.clone(),
+                validated: None,
+            })
+        };
+        for _ in 0..MAX_PENDING_COSIGN_RESOLUTIONS {
+            assert!(resolver.spawn(index.clone(), job(), Vec::new()));
+        }
+        assert!(!resolver.spawn(index.clone(), job(), Vec::new()));
+        assert_eq!(
+            resolver.pending.load(Ordering::Acquire),
+            MAX_PENDING_COSIGN_RESOLUTIONS
+        );
+    }
+
+    /// PRR-068 Stage B: the raw block trailer of a cosign request goes to producer peers only;
+    /// a witness (which cannot validate it) gets the same request without the trailer.
+    #[test]
+    fn threshold_sign_request_trailer_goes_to_producer_peers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, mut links, mut producer_rx) = offline_prod2_engine(dir.path());
+        let (tx, mut witness_rx) = mpsc::unbounded_channel();
+        let (close_tx, _close_rx) = oneshot::channel();
+        links.insert(
+            "witness-1".to_owned(),
+            ActivePeerLink {
+                conn_id: 2,
+                tx,
+                _close_tx: close_tx,
+                primary_initiated: true,
+                connected_at: tokio::time::Instant::now(),
+            },
+        );
+        let br = BlockRef::new(
+            Checksum256::from_bytes([0x11; 32]),
+            BlockSlot::new(42),
+            Checksum256::from_bytes([0x22; 32]),
+            1,
+            0,
+        );
+        let raw = vec![0xAB; 4_096];
+        let request = HaWireMessage::ThresholdSignRequest {
+            epoch: 3,
+            request_id: 9,
+            group_public_key: bls_public_key_from_secret(&[0x42; 32]).unwrap(),
+            block_id: br.block_id,
+            finality_digest: br.finality_digest,
+            strong: true,
+            proposed_fsi: FinalizerSafetyInfo {
+                last_vote: Some(br.clone()),
+                lock: Some(br),
+                other_branch_latest_time: BlockSlot::ZERO,
+            },
+            has_block: true,
+            raw_block: raw.clone(),
+        };
+        dispatch_threshold_sign_request(&links, engine.config(), &request);
+        let to_producer = HaWireMessage::decode(&producer_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(to_producer, request, "the producer gets the trailer");
+        let witness_bytes = witness_rx.try_recv().unwrap();
+        assert!(witness_bytes.len() < raw.len(), "no trailer to the witness");
+        match HaWireMessage::decode(&witness_bytes).unwrap() {
+            HaWireMessage::ThresholdSignRequest {
+                request_id,
+                has_block,
+                raw_block,
+                ..
+            } => {
+                assert_eq!(request_id, 9);
+                assert!(!has_block);
+                assert!(raw_block.is_empty());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// PRR-068 Stage B: the leader stops waiting as soon as enough cosigners refused that the
+    /// threshold cannot be reached.
+    #[test]
+    fn threshold_waiter_fails_fast_once_unreachable() {
+        let (reply_tx, _reply_rx) = std::sync::mpsc::sync_channel(1);
+        let mut w = PendingThresholdWaiter {
+            epoch: 1,
+            request_id: 1,
+            finality_digest: Checksum256::ZERO,
+            strong: true,
+            threshold: 3,
+            partials: vec![BlsPartialSignature {
+                share_index: 1,
+                signature: antelope_crypto::BlsSignature([0u8; antelope_crypto::BLS_SIGNATURE_LEN]),
+            }],
+            seen_share_indices: BTreeSet::new(),
+            asked: ["s1", "s2", "s3"].map(str::to_owned).into(),
+            answered: BTreeSet::new(),
+            refusals: Vec::new(),
+            reply_tx,
+            deadline_ms: 0,
+        };
+        assert!(!w.unreachable(), "1 local + 3 outstanding");
+        assert!(w.record_refusal("s1", "unknown_block".to_owned()));
+        assert!(!w.unreachable(), "1 + 2 outstanding still reach 3");
+        // A repeated refusal, one from a peer that was not asked (connected after the
+        // broadcast) and one from a peer that already sent its partial do not count.
+        assert!(!w.record_refusal("s1", "again".to_owned()));
+        assert!(!w.record_refusal("late", "not asked".to_owned()));
+        w.partials.push(BlsPartialSignature {
+            share_index: 3,
+            signature: antelope_crypto::BlsSignature([0u8; antelope_crypto::BLS_SIGNATURE_LEN]),
+        });
+        w.record_partial_from("s3");
+        assert!(!w.record_refusal("s3", "after partial".to_owned()));
+        assert!(!w.unreachable(), "2 shares + s2 outstanding still reach 3");
+        assert!(w.record_refusal("s2", "decision_mismatch".to_owned()));
+        assert!(w.unreachable(), "2 shares + 0 outstanding cannot reach 3");
     }
 
     #[test]
@@ -3304,6 +4082,7 @@ mod tests {
             allow_non_durable_state: true,
             threshold_bls_share_file: None,
             threshold_sign_timeout_ms: 120,
+            threshold_cosign_wait_ms: None,
             chain_timing: None,
             max_future_vote_ms: 5_000,
             peers: vec![HaMeshPeerConfig {
@@ -3558,6 +4337,7 @@ mod tests {
             allow_non_durable_state: true,
             threshold_bls_share_file: None,
             threshold_sign_timeout_ms: 120,
+            threshold_cosign_wait_ms: None,
             chain_timing: None,
             max_future_vote_ms: 5_000,
             peers: vec![HaMeshPeerConfig {
@@ -3588,6 +4368,7 @@ mod tests {
             allow_non_durable_state: true,
             threshold_bls_share_file: None,
             threshold_sign_timeout_ms: 120,
+            threshold_cosign_wait_ms: None,
             chain_timing: None,
             max_future_vote_ms: 5_000,
             peers: vec![HaMeshPeerConfig {

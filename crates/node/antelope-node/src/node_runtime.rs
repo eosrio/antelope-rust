@@ -84,8 +84,9 @@ use crate::finalizer_worker::{
     FinalizerJob, FinalizerJobMode, FinalizerWorker, FinalizerWorkerProbe,
 };
 use crate::ha_mesh::{
-    HaChainHealth, HaGatedBlockSigner, HaGatedLocalBlsSigner, HaHandoffRequest, HaHandoffResponse,
-    HaMeshHandle, HaMeshService, HaMeshStatus, HaRoleEvent, HaSafetyStore, HaSigningGate,
+    HaBlockIngest, HaChainHealth, HaGatedBlockSigner, HaGatedLocalBlsSigner, HaHandoffRequest,
+    HaHandoffResponse, HaIngestFuture, HaMeshHandle, HaMeshService, HaMeshStatus, HaRoleEvent,
+    HaSafetyStore, HaSigningGate, HaValidatedBlockIndex,
 };
 use crate::http_api::{
     ActionProofResponse, ApiError, BlockLookup, ChainApiService, HttpApiConfig, HttpApiHandle,
@@ -1475,6 +1476,39 @@ struct WriterClient {
 /// HTTP API serves `get_info` without a writer round trip (PRR-045, Spring `get_info_db`).
 /// `None` until the writer finishes startup.
 type PublishedChainInfo = Arc<RwLock<Option<Arc<ChainInfoSnapshot>>>>;
+
+/// `[ha_mesh]` block hooks of the threshold cosigning path (PRR-068 Stage B).
+struct NodeHaBlockIngest {
+    writer: WriterClient,
+    gossip: GossipHub,
+}
+
+impl HaBlockIngest for NodeHaBlockIngest {
+    fn raw_block(&self, block_id: &Checksum256) -> Option<Vec<u8>> {
+        self.writer.provider.get_raw_block_by_id(block_id)
+    }
+
+    /// Applies a block received in a cosign request trailer like any other block (full
+    /// validation by the chain writer) and relays it, with its votes, when it was new.
+    fn ingest_raw_block(&self, raw_signed_block: Vec<u8>) -> HaIngestFuture {
+        let writer = self.writer.clone();
+        let gossip = self.gossip.clone();
+        Box::pin(async move {
+            let relay = raw_signed_block.clone();
+            let res = writer
+                .apply_raw_block(raw_signed_block)
+                .await
+                .map_err(|err| format!("{err:#}"))?;
+            if res.newly_applied {
+                gossip.broadcast_raw_signed_block(relay);
+            }
+            for vote in &res.emitted_votes {
+                gossip.broadcast_vote(vote);
+            }
+            Ok(())
+        })
+    }
+}
 
 /// One inbound peer block queued for the chain writer (PRR-047, PRR-050).
 struct InboundBlockItem {
@@ -5035,6 +5069,10 @@ impl NodeRuntime {
                     None,
                 ),
             };
+        // PRR-068 Stage B: the validating cosigner's index, fed by the writer.
+        let ha_block_index = ha_mesh_handle
+            .as_ref()
+            .and_then(HaMeshHandle::validated_block_index);
 
         let writer_cfg = config.clone();
         let writer_prod_cfg = producer_cfg.clone();
@@ -5099,6 +5137,7 @@ impl NodeRuntime {
                             writer_ha_gate,
                             ha_safety_store,
                             ha_threshold_signer,
+                            ha_block_index,
                             ha_handoff_ready_tx,
                             cmd_rx,
                             writer_api_queue,
@@ -5156,6 +5195,16 @@ impl NodeRuntime {
             published_chain_info: Arc::clone(&startup.published_chain_info),
             api_queue,
         };
+
+        // PRR-068 Stage B: the threshold cosigning path reads the raw block a leader votes on
+        // and lets a validating cosigner apply a block it lacks through the normal validation
+        // path.
+        if let Some(ha) = ha_mesh_handle.as_ref() {
+            ha.set_block_ingest(Arc::new(NodeHaBlockIngest {
+                writer: writer_client.clone(),
+                gossip: gossip.clone(),
+            }));
+        }
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut background_tasks: Vec<JoinHandle<()>> = Vec::new();
@@ -5959,6 +6008,7 @@ fn run_writer_thread(
     ha_gate: HaSigningGate,
     ha_safety_store: Option<HaSafetyStore>,
     ha_threshold_signer: Option<Arc<dyn antelope_finality::FinalizerVoteSigner>>,
+    ha_block_index: Option<HaValidatedBlockIndex>,
     ha_handoff_ready_tx: watch::Sender<Option<String>>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
     api_queue: Arc<WriterApiQueue>,
@@ -5996,6 +6046,7 @@ fn run_writer_thread(
                 ha_gate,
                 ha_safety_store,
                 ha_threshold_signer,
+                ha_block_index,
                 ha_handoff_ready_tx,
                 *state,
                 cmd_rx,
@@ -6031,6 +6082,7 @@ fn run_writer_thread(
                 ha_gate,
                 ha_safety_store,
                 ha_threshold_signer,
+                ha_block_index,
                 ha_handoff_ready_tx,
                 *state,
                 cmd_rx,
@@ -6066,6 +6118,7 @@ fn run_writer_thread(
                 ha_gate,
                 ha_safety_store,
                 ha_threshold_signer,
+                ha_block_index,
                 ha_handoff_ready_tx,
                 *state,
                 cmd_rx,
@@ -6388,6 +6441,9 @@ struct WriterContext<B: FinalizedBackend> {
     ha_gate: HaSigningGate,
     ha_handoff_armed: Option<(String, u32)>,
     ha_handoff_ready_tx: watch::Sender<Option<String>>,
+    /// Validated block index of the `[ha_mesh]` validating cosigner (PRR-068 Stage B), fed with
+    /// every committed block's header state from the local finalizer job stream.
+    ha_block_index: Option<HaValidatedBlockIndex>,
     /// `[ha_mesh]` production floor (PRR-067): on the first production attempt of a new lease
     /// epoch, wall-clock production skips every slot up to `slot_of(now + lease_ttl_ms)`, so
     /// a new leader never signs a slot the previous leader may still have been signing.
@@ -6793,6 +6849,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     ha_gate: HaSigningGate,
     ha_safety_store: Option<HaSafetyStore>,
     ha_threshold_signer: Option<Arc<dyn antelope_finality::FinalizerVoteSigner>>,
+    ha_block_index: Option<HaValidatedBlockIndex>,
     ha_handoff_ready_tx: watch::Sender<Option<String>>,
     mut state: ChainState<B>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
@@ -7328,6 +7385,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             ha_gate,
             ha_handoff_armed: None,
             ha_handoff_ready_tx,
+            ha_block_index,
             scheduled_features: Vec::new(),
             timing,
             provider: Arc::clone(&provider),
@@ -8873,6 +8931,12 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     }
 
     let latest_hs = if ctx.replaying_startup_fork_db {
+        // PRR-068 Stage B: blocks replayed from `fork_db.dat` were validated before the
+        // restart (Spring treats them as validated), so the `[ha_mesh]` cosigner may cosign
+        // them; they are not voted on locally.
+        if let Some(index) = ctx.ha_block_index.as_ref() {
+            index.insert(Arc::new(header_state.clone()));
+        }
         None
     } else {
         let hs_arc = Arc::new(header_state.clone());
@@ -9189,6 +9253,11 @@ const LOCAL_VOTE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// strong QC (`maybe_update_fsi_from_block_qc`) without casting stale votes; the worker does
 /// the same when the `[ha_mesh]` gate is closed by the time the job runs.
 fn submit_local_finalizer_job<B: FinalizedBackend>(ctx: &mut WriterContext<B>, job: LocalVoteJob) {
+    // PRR-068 Stage B: every committed block's header state (a pointer copy) also reaches the
+    // `[ha_mesh]` validating cosigner, which cosigns only blocks this node validated.
+    if let (Some(index), Some(hs)) = (ctx.ha_block_index.as_ref(), job.latest_hs.as_ref()) {
+        index.insert(Arc::clone(hs));
+    }
     let vote_now_us = ctx.clock_now();
     let Some(worker) = ctx.finalizer_worker.as_ref() else {
         return;
