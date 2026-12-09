@@ -21,6 +21,7 @@ use antelope_state::{ChainbaseTable, StorageSlot};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, de};
 
+use crate::block_log::BlockLogFormat;
 use crate::deep_api::{
     DEFAULT_DEEP_ARCHIVE_CAPACITY, DEFAULT_DEEP_IO_TIMEOUT_SECS, DEFAULT_DEEP_MAX_CLIENTS,
     DEFAULT_DEEP_MAX_FRAME_BYTES, DEFAULT_DEEP_MAX_SCAN_LIMIT, DEFAULT_DEEP_SEND_QUEUE_CAPACITY,
@@ -32,11 +33,14 @@ use crate::p2p_server::IpCidr;
 use crate::producer::DEFAULT_MAX_MEMPOOL_TRXS;
 use crate::replay::ReplayBackendKind;
 use crate::ship_server::DEFAULT_SHIP_ARCHIVE_CAPACITY;
+use crate::ship_store::ShipStorageFormat;
+use crate::ship_store_spring::{DEFAULT_SPRING_ZLIB_LEVEL, MAX_SPRING_ZLIB_LEVEL};
 use crate::wormwire::{
     CMD_AUTH, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_INITIAL_BACKOFF_MS, DEFAULT_IO_TIMEOUT_MS,
     DEFAULT_MAX_BACKOFF_MS, DEFAULT_QUEUE_CAPACITY, DEFAULT_WORMDB_KEY_PREFIX,
     MAX_WORMWIRE_FRAME_BYTES, WormDbPushConfig, WormDbPushMode,
 };
+use crate::zstd_segment::DEFAULT_STRIDE;
 
 /// Default node data directory when neither CLI nor config specifies one.
 pub const DEFAULT_DATA_DIR: &str = "node-data";
@@ -46,6 +50,13 @@ pub const DEFAULT_IO_TIMEOUT_SECS: u64 = 15;
 
 /// Default block production CPU effort percentage (`1..=100`).
 pub const DEFAULT_CPU_EFFORT_PERCENT: u32 = 80;
+
+/// Default block stride length for segmented `[blocks]` and `[ship]` stores (`1_000_000` blocks;
+/// `0` disables automatic stride rotation).
+pub const DEFAULT_STORAGE_STRIDE: u32 = DEFAULT_STRIDE;
+
+/// Default RFC 1950 zlib compression level (`0..=9`) for Spring SHiP storage (`1` = fast ~5x).
+pub const DEFAULT_SHIP_ZLIB_LEVEL: u32 = DEFAULT_SPRING_ZLIB_LEVEL as u32;
 
 /// Storage backend selector accepted in `[node].backend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -319,21 +330,219 @@ impl<'de> Deserialize<'de> for ShipRetainBlocks {
     }
 }
 
+/// Multi-format on-disk storage selector accepted in `[blocks].format` and `[ship].format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConfigStorageFormat {
+    /// Auto-detect existing on-disk layout (`hybrid_cutoff.toml` -> `hybrid`,
+    /// `ANTBLKZ2`/`ANTSHPZ2` -> `native-v2`, Spring logs -> `spring`, `ANTBLKLG`/`ANTSHIPL` ->
+    /// `native-v1`), defaulting to `native-v2` on empty configured directories.
+    #[default]
+    Auto,
+    /// Legacy single-file CRC-32 `antelope-rust` format (`ANTBLKLG` / `ANTSHIPL`).
+    NativeV1,
+    /// Multi-TB 64-block columnar Zstd stride-segment format (`ANTBLKZ2` / `ANTSHPZ2`).
+    NativeV2,
+    /// Drop-in `AntelopeIO/spring` format (`blocks.log` v1/v2/v3 or 3-catalog `state-history/`).
+    Spring,
+    /// Zero-copy hybrid migration: read-only Spring history `<= cutoff_block` + writable
+    /// `native-v2` columnar Zstd stride segments `> cutoff_block`.
+    Hybrid,
+}
+
+impl From<ConfigStorageFormat> for BlockLogFormat {
+    fn from(value: ConfigStorageFormat) -> Self {
+        match value {
+            ConfigStorageFormat::Auto => Self::Auto,
+            ConfigStorageFormat::NativeV1 => Self::NativeV1,
+            ConfigStorageFormat::NativeV2 => Self::NativeV2,
+            ConfigStorageFormat::Spring => Self::Spring,
+            ConfigStorageFormat::Hybrid => Self::Hybrid,
+        }
+    }
+}
+
+impl From<ConfigStorageFormat> for ShipStorageFormat {
+    fn from(value: ConfigStorageFormat) -> Self {
+        match value {
+            ConfigStorageFormat::Auto => Self::Auto,
+            ConfigStorageFormat::NativeV1 => Self::NativeV1,
+            ConfigStorageFormat::NativeV2 => Self::NativeV2,
+            ConfigStorageFormat::Spring => Self::Spring,
+            ConfigStorageFormat::Hybrid => Self::Hybrid,
+        }
+    }
+}
+
+impl fmt::Display for ConfigStorageFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::NativeV1 => f.write_str("native-v1"),
+            Self::NativeV2 => f.write_str("native-v2"),
+            Self::Spring => f.write_str("spring"),
+            Self::Hybrid => f.write_str("hybrid"),
+        }
+    }
+}
+
+impl FromStr for ConfigStorageFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "native-v1" => Ok(Self::NativeV1),
+            "native-v2" => Ok(Self::NativeV2),
+            "spring" => Ok(Self::Spring),
+            "hybrid" => Ok(Self::Hybrid),
+            other => Err(format!(
+                "invalid storage format '{other}': expected one of auto, native-v1, native-v2, spring, hybrid"
+            )),
+        }
+    }
+}
+
+/// `[blocks]` section of an `antelope-node` TOML configuration file.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BlocksConfigSection {
+    /// On-disk block log format (`"auto"`, `"native-v1"`, `"native-v2"`, `"spring"`, or
+    /// `"hybrid"`; default: `"auto"`).
+    pub format: Option<ConfigStorageFormat>,
+    /// Block stride length for segment rotation (default: `1_000_000`; `0` = single unrotated file).
+    pub stride: Option<u32>,
+    /// Optional cap on retained rotated block-log segments (`None` = unlimited).
+    pub max_retained_files: Option<u32>,
+    /// Optional cold archive directory for evicted rotated block-log segments.
+    pub archive_dir: Option<PathBuf>,
+    /// Existing Spring `blocks/` directory mounted strictly read-only (`hybrid` only).
+    pub spring_dir: Option<PathBuf>,
+    /// Optional Spring `retained_dir` override for read-only Spring segments (`hybrid` only).
+    pub spring_retained_dir: Option<PathBuf>,
+    /// Optional explicit inclusive cutoff block for initial `hybrid` mount (`hybrid` only).
+    pub hybrid_cutoff_block: Option<u32>,
+}
+
 /// `[ship]` section of an `antelope-node` TOML configuration file.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShipConfigSection {
     /// Optional local TCP address for pure-Rust RFC 6455 SHiP v1 WebSocket server.
     pub listen: Option<SocketAddr>,
-    /// Optional directory for persistent crash-safe indexed on-disk SHiP v1 history archive
-    /// (`ship_history.log` + `ship_history.index`). When omitted, SHiP retains blocks only in memory.
+    /// Optional directory for persistent crash-safe indexed on-disk SHiP v1 history archive.
+    /// When omitted, SHiP retains blocks only in memory.
     pub dir: Option<PathBuf>,
+    /// On-disk SHiP storage format (`"auto"`, `"native-v1"`, `"native-v2"`, `"spring"`, or
+    /// `"hybrid"`; default: `"auto"`).
+    pub format: Option<ConfigStorageFormat>,
+    /// Block stride length for segment rotation (default: `1_000_000`; `0` = single unrotated file).
+    pub stride: Option<u32>,
+    /// Optional cap on retained rotated SHiP segments (`None` = unlimited).
+    pub max_retained_files: Option<u32>,
+    /// Optional cold archive directory for evicted rotated SHiP segments.
+    pub archive_dir: Option<PathBuf>,
+    /// RFC 1950 zlib compression level (`0..=9`, default: `1`) for Spring SHiP output.
+    pub zlib_level: Option<u32>,
+    /// Capture and serve SHiP transaction/action traces (default: `true`).
+    pub trace_history: Option<bool>,
+    /// Capture and serve SHiP chain state table deltas (default: `true`).
+    pub chain_state_history: Option<bool>,
     /// Serve Savanna `finality_data` on SHiP v1 `get_blocks_request_v1` (default: `true`).
     pub finality_data_history: Option<bool>,
     /// Maximum recent blocks retained by SHiP (`"unlimited"`, `"all"`, `-1`, or legacy `0` =
     /// unlimited on disk when `dir` is set; defaults to unlimited on disk when `dir` is set,
     /// or `4096` in memory-only mode).
     pub retain_blocks: Option<ShipRetainBlocks>,
+    /// Existing Spring `state-history/` directory mounted strictly read-only (`hybrid` only).
+    pub spring_dir: Option<PathBuf>,
+    /// Optional Spring `retained_dir` override for read-only Spring segments (`hybrid` only).
+    pub spring_retained_dir: Option<PathBuf>,
+    /// Optional explicit inclusive cutoff block for initial `hybrid` mount (`hybrid` only).
+    pub hybrid_cutoff_block: Option<u32>,
+}
+
+/// Multi-format `[blocks]` and `[ship]` runtime storage configuration consumed by
+/// [`crate::node_runtime::NodeRuntime::start_with_storage_options`] and
+/// [`crate::node_runtime::NodeRuntime::start_with_producer_and_storage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeStorageConfig {
+    /// Block log storage format (`Auto`, `NativeV1`, `NativeV2`, `Spring`, or `Hybrid`).
+    pub blocks_format: BlockLogFormat,
+    /// Block log stride in blocks (`0` = single unrotated file; default `1_000_000`).
+    pub blocks_stride: u32,
+    /// Optional cap on retained rotated block-log segments (`None` = unlimited).
+    pub blocks_max_retained_files: Option<u32>,
+    /// Optional cold archive directory for evicted block-log segments.
+    pub blocks_archive_dir: Option<PathBuf>,
+    /// Existing Spring `blocks/` directory mounted strictly read-only (`Hybrid` only).
+    pub blocks_spring_dir: Option<PathBuf>,
+    /// Optional Spring `retained_dir` override (`Hybrid` only).
+    pub blocks_spring_retained_dir: Option<PathBuf>,
+    /// Optional explicit inclusive cutoff block for initial `Hybrid` block-log mount.
+    pub blocks_hybrid_cutoff_block: Option<u32>,
+    /// SHiP disk store format (`Auto`, `NativeV1`, `NativeV2`, `Spring`, or `Hybrid`).
+    pub ship_format: ShipStorageFormat,
+    /// SHiP stride in blocks (`0` = single unrotated file; default `1_000_000`).
+    pub ship_stride: u32,
+    /// Optional cap on retained rotated SHiP segments (`None` = unlimited).
+    pub ship_max_retained_files: Option<u32>,
+    /// Optional cold archive directory for evicted SHiP segments.
+    pub ship_archive_dir: Option<PathBuf>,
+    /// RFC 1950 zlib compression level (`0..=9`, default `1`) for Spring SHiP output.
+    pub ship_zlib_level: u32,
+    /// Capture and serve SHiP transaction/action traces (default `true`).
+    pub ship_trace_history: bool,
+    /// Capture and serve SHiP chain state table deltas (default `true`).
+    pub ship_chain_state_history: bool,
+    /// Existing Spring `state-history/` directory mounted strictly read-only (`Hybrid` only).
+    pub ship_spring_dir: Option<PathBuf>,
+    /// Optional Spring `retained_dir` override (`Hybrid` only).
+    pub ship_spring_retained_dir: Option<PathBuf>,
+    /// Optional explicit inclusive cutoff block for initial `Hybrid` SHiP mount.
+    pub ship_hybrid_cutoff_block: Option<u32>,
+    /// When `true` (used internally by legacy `NodeRuntime::start` / `start_with_producer`),
+    /// empty directories opened under `Auto` default to `NativeV1` while existing directories
+    /// still auto-detect `NativeV1` / `NativeV2` / `Spring` / `Hybrid`.
+    pub legacy_v1_empty_default: bool,
+}
+
+impl Default for NodeStorageConfig {
+    fn default() -> Self {
+        Self {
+            blocks_format: BlockLogFormat::Auto,
+            blocks_stride: DEFAULT_STORAGE_STRIDE,
+            blocks_max_retained_files: None,
+            blocks_archive_dir: None,
+            blocks_spring_dir: None,
+            blocks_spring_retained_dir: None,
+            blocks_hybrid_cutoff_block: None,
+            ship_format: ShipStorageFormat::Auto,
+            ship_stride: DEFAULT_STORAGE_STRIDE,
+            ship_max_retained_files: None,
+            ship_archive_dir: None,
+            ship_zlib_level: DEFAULT_SHIP_ZLIB_LEVEL,
+            ship_trace_history: true,
+            ship_chain_state_history: true,
+            ship_spring_dir: None,
+            ship_spring_retained_dir: None,
+            ship_hybrid_cutoff_block: None,
+            legacy_v1_empty_default: false,
+        }
+    }
+}
+
+impl NodeStorageConfig {
+    /// Default storage options preserving legacy `NativeV1` empty-directory creation semantics
+    /// for callers invoking [`crate::node_runtime::NodeRuntime::start`] directly without explicit
+    /// multi-format storage configuration.
+    #[must_use]
+    pub fn legacy_default() -> Self {
+        Self {
+            legacy_v1_empty_default: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// `[monitor]` section of an `antelope-node` TOML configuration file.
@@ -561,6 +770,8 @@ pub struct NodeConfigFile {
     pub chain: ChainConfigSection,
     /// Core node runtime storage and execution configuration.
     pub node: NodeConfigSection,
+    /// Multi-format block-log storage (`NativeV1`, `NativeV2`, `Spring`, `Hybrid`) configuration.
+    pub blocks: BlocksConfigSection,
     /// Inbound/outbound Antelope P2P networking configuration.
     pub p2p: P2pConfigSection,
     /// Off-thread HTTP/1.1 Chain API configuration.
@@ -627,6 +838,13 @@ pub struct RunCliOverrides {
     pub data_dir: Option<PathBuf>,
     pub redb_path: Option<PathBuf>,
     pub mdbx_path: Option<PathBuf>,
+    pub blocks_format: Option<ConfigStorageFormat>,
+    pub blocks_stride: Option<u32>,
+    pub blocks_max_retained_files: Option<u32>,
+    pub blocks_archive_dir: Option<PathBuf>,
+    pub blocks_spring_dir: Option<PathBuf>,
+    pub blocks_spring_retained_dir: Option<PathBuf>,
+    pub blocks_hybrid_cutoff_block: Option<u32>,
     pub engine: Option<ConfigEngine>,
     pub p2p_listen: Option<SocketAddr>,
     pub p2p_peers: Vec<String>,
@@ -638,6 +856,16 @@ pub struct RunCliOverrides {
     pub http_listen: Option<SocketAddr>,
     pub ship_listen: Option<SocketAddr>,
     pub ship_dir: Option<PathBuf>,
+    pub ship_format: Option<ConfigStorageFormat>,
+    pub ship_stride: Option<u32>,
+    pub ship_max_retained_files: Option<u32>,
+    pub ship_archive_dir: Option<PathBuf>,
+    pub ship_zlib_level: Option<u32>,
+    pub ship_trace_history: Option<bool>,
+    pub ship_chain_state_history: Option<bool>,
+    pub ship_spring_dir: Option<PathBuf>,
+    pub ship_spring_retained_dir: Option<PathBuf>,
+    pub ship_hybrid_cutoff_block: Option<u32>,
     pub monitor_listen: Option<SocketAddr>,
     pub deep_api_listen: Option<SocketAddr>,
     pub wormdb_endpoint: Option<String>,
@@ -673,6 +901,19 @@ impl fmt::Debug for RunCliOverrides {
             .field("snapshot", &self.snapshot)
             .field("backend", &self.backend)
             .field("data_dir", &self.data_dir)
+            .field("blocks_format", &self.blocks_format)
+            .field("blocks_stride", &self.blocks_stride)
+            .field("blocks_max_retained_files", &self.blocks_max_retained_files)
+            .field("blocks_archive_dir", &self.blocks_archive_dir)
+            .field("blocks_spring_dir", &self.blocks_spring_dir)
+            .field(
+                "blocks_spring_retained_dir",
+                &self.blocks_spring_retained_dir,
+            )
+            .field(
+                "blocks_hybrid_cutoff_block",
+                &self.blocks_hybrid_cutoff_block,
+            )
             .field("engine", &self.engine)
             .field("p2p_listen", &self.p2p_listen)
             .field("p2p_peers", &self.p2p_peers)
@@ -684,6 +925,16 @@ impl fmt::Debug for RunCliOverrides {
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
             .field("ship_dir", &self.ship_dir)
+            .field("ship_format", &self.ship_format)
+            .field("ship_stride", &self.ship_stride)
+            .field("ship_max_retained_files", &self.ship_max_retained_files)
+            .field("ship_archive_dir", &self.ship_archive_dir)
+            .field("ship_zlib_level", &self.ship_zlib_level)
+            .field("ship_trace_history", &self.ship_trace_history)
+            .field("ship_chain_state_history", &self.ship_chain_state_history)
+            .field("ship_spring_dir", &self.ship_spring_dir)
+            .field("ship_spring_retained_dir", &self.ship_spring_retained_dir)
+            .field("ship_hybrid_cutoff_block", &self.ship_hybrid_cutoff_block)
             .field("monitor_listen", &self.monitor_listen)
             .field("deep_api_listen", &self.deep_api_listen)
             .field("wormdb_endpoint", &self.wormdb_endpoint)
@@ -719,6 +970,13 @@ pub struct ResolvedRunOptions {
     pub data_dir: PathBuf,
     pub redb_path: Option<PathBuf>,
     pub mdbx_path: Option<PathBuf>,
+    pub blocks_format: ConfigStorageFormat,
+    pub blocks_stride: u32,
+    pub blocks_max_retained_files: Option<u32>,
+    pub blocks_archive_dir: Option<PathBuf>,
+    pub blocks_spring_dir: Option<PathBuf>,
+    pub blocks_spring_retained_dir: Option<PathBuf>,
+    pub blocks_hybrid_cutoff_block: Option<u32>,
     pub engine: ConfigEngine,
     pub p2p_listen: Option<SocketAddr>,
     pub p2p_peers: Vec<String>,
@@ -730,6 +988,16 @@ pub struct ResolvedRunOptions {
     pub http_listen: Option<SocketAddr>,
     pub ship_listen: Option<SocketAddr>,
     pub ship_dir: Option<PathBuf>,
+    pub ship_format: ConfigStorageFormat,
+    pub ship_stride: u32,
+    pub ship_max_retained_files: Option<u32>,
+    pub ship_archive_dir: Option<PathBuf>,
+    pub ship_zlib_level: u32,
+    pub ship_trace_history: bool,
+    pub ship_chain_state_history: bool,
+    pub ship_spring_dir: Option<PathBuf>,
+    pub ship_spring_retained_dir: Option<PathBuf>,
+    pub ship_hybrid_cutoff_block: Option<u32>,
     pub monitor_listen: Option<SocketAddr>,
     pub deep_api: Option<DeepApiRuntimeConfig>,
     pub wormdb: Option<WormDbPushConfig>,
@@ -758,6 +1026,34 @@ pub struct ResolvedRunOptions {
     pub ha_mesh: Option<HaMeshConfig>,
 }
 
+impl ResolvedRunOptions {
+    /// Extracts the resolved multi-format `[blocks]` and `[ship]` storage options for
+    /// [`crate::node_runtime::NodeRuntime::start_with_producer_and_storage`].
+    #[must_use]
+    pub fn storage_config(&self) -> NodeStorageConfig {
+        NodeStorageConfig {
+            blocks_format: self.blocks_format.into(),
+            blocks_stride: self.blocks_stride,
+            blocks_max_retained_files: self.blocks_max_retained_files,
+            blocks_archive_dir: self.blocks_archive_dir.clone(),
+            blocks_spring_dir: self.blocks_spring_dir.clone(),
+            blocks_spring_retained_dir: self.blocks_spring_retained_dir.clone(),
+            blocks_hybrid_cutoff_block: self.blocks_hybrid_cutoff_block,
+            ship_format: self.ship_format.into(),
+            ship_stride: self.ship_stride,
+            ship_max_retained_files: self.ship_max_retained_files,
+            ship_archive_dir: self.ship_archive_dir.clone(),
+            ship_zlib_level: self.ship_zlib_level,
+            ship_trace_history: self.ship_trace_history,
+            ship_chain_state_history: self.ship_chain_state_history,
+            ship_spring_dir: self.ship_spring_dir.clone(),
+            ship_spring_retained_dir: self.ship_spring_retained_dir.clone(),
+            ship_hybrid_cutoff_block: self.ship_hybrid_cutoff_block,
+            legacy_v1_empty_default: false,
+        }
+    }
+}
+
 impl fmt::Debug for ResolvedRunOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolvedRunOptions")
@@ -766,6 +1062,19 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("snapshot", &self.snapshot)
             .field("backend", &self.backend)
             .field("data_dir", &self.data_dir)
+            .field("blocks_format", &self.blocks_format)
+            .field("blocks_stride", &self.blocks_stride)
+            .field("blocks_max_retained_files", &self.blocks_max_retained_files)
+            .field("blocks_archive_dir", &self.blocks_archive_dir)
+            .field("blocks_spring_dir", &self.blocks_spring_dir)
+            .field(
+                "blocks_spring_retained_dir",
+                &self.blocks_spring_retained_dir,
+            )
+            .field(
+                "blocks_hybrid_cutoff_block",
+                &self.blocks_hybrid_cutoff_block,
+            )
             .field("engine", &self.engine)
             .field("p2p_listen", &self.p2p_listen)
             .field("p2p_peers", &self.p2p_peers)
@@ -777,6 +1086,16 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
             .field("ship_dir", &self.ship_dir)
+            .field("ship_format", &self.ship_format)
+            .field("ship_stride", &self.ship_stride)
+            .field("ship_max_retained_files", &self.ship_max_retained_files)
+            .field("ship_archive_dir", &self.ship_archive_dir)
+            .field("ship_zlib_level", &self.ship_zlib_level)
+            .field("ship_trace_history", &self.ship_trace_history)
+            .field("ship_chain_state_history", &self.ship_chain_state_history)
+            .field("ship_spring_dir", &self.ship_spring_dir)
+            .field("ship_spring_retained_dir", &self.ship_spring_retained_dir)
+            .field("ship_hybrid_cutoff_block", &self.ship_hybrid_cutoff_block)
             .field("monitor_listen", &self.monitor_listen)
             .field("deep_api", &self.deep_api)
             .field("wormdb", &self.wormdb)
@@ -888,7 +1207,77 @@ pub fn resolve_run_options(
         parse_p2p_tx_isolated_peer(entry)?;
     }
 
-    let ship_dir = cli.ship_dir.or(cfg.ship.dir);
+    let blocks_format = cli
+        .blocks_format
+        .or(cfg.blocks.format)
+        .unwrap_or(ConfigStorageFormat::Auto);
+    let blocks_stride = cli
+        .blocks_stride
+        .or(cfg.blocks.stride)
+        .unwrap_or(DEFAULT_STORAGE_STRIDE);
+    let blocks_max_retained_files = cli
+        .blocks_max_retained_files
+        .or(cfg.blocks.max_retained_files);
+    let blocks_archive_dir = non_empty_path(cli.blocks_archive_dir.or(cfg.blocks.archive_dir));
+    let blocks_spring_dir = non_empty_path(cli.blocks_spring_dir.or(cfg.blocks.spring_dir));
+    let blocks_spring_retained_dir = non_empty_path(
+        cli.blocks_spring_retained_dir
+            .or(cfg.blocks.spring_retained_dir),
+    );
+    let blocks_hybrid_cutoff_block = cli
+        .blocks_hybrid_cutoff_block
+        .or(cfg.blocks.hybrid_cutoff_block);
+    validate_hybrid_storage_options(
+        "[blocks]",
+        blocks_format,
+        blocks_spring_dir.as_deref(),
+        blocks_spring_retained_dir.as_deref(),
+        blocks_hybrid_cutoff_block,
+    )?;
+
+    let ship_dir = non_empty_path(cli.ship_dir.or(cfg.ship.dir));
+    let ship_format = cli
+        .ship_format
+        .or(cfg.ship.format)
+        .unwrap_or(ConfigStorageFormat::Auto);
+    let ship_stride = cli
+        .ship_stride
+        .or(cfg.ship.stride)
+        .unwrap_or(DEFAULT_STORAGE_STRIDE);
+    let ship_max_retained_files = cli.ship_max_retained_files.or(cfg.ship.max_retained_files);
+    let ship_archive_dir = non_empty_path(cli.ship_archive_dir.or(cfg.ship.archive_dir));
+    let ship_zlib_level = cli
+        .ship_zlib_level
+        .or(cfg.ship.zlib_level)
+        .unwrap_or(DEFAULT_SHIP_ZLIB_LEVEL);
+    anyhow::ensure!(
+        ship_zlib_level <= u32::from(MAX_SPRING_ZLIB_LEVEL),
+        "[ship].zlib_level ({ship_zlib_level}) must be in 0..={MAX_SPRING_ZLIB_LEVEL}"
+    );
+    let ship_trace_history = cli
+        .ship_trace_history
+        .or(cfg.ship.trace_history)
+        .unwrap_or(true);
+    let ship_chain_state_history = cli
+        .ship_chain_state_history
+        .or(cfg.ship.chain_state_history)
+        .unwrap_or(true);
+    let ship_spring_dir = non_empty_path(cli.ship_spring_dir.or(cfg.ship.spring_dir));
+    let ship_spring_retained_dir = non_empty_path(
+        cli.ship_spring_retained_dir
+            .or(cfg.ship.spring_retained_dir),
+    );
+    let ship_hybrid_cutoff_block = cli
+        .ship_hybrid_cutoff_block
+        .or(cfg.ship.hybrid_cutoff_block);
+    validate_hybrid_storage_options(
+        "[ship]",
+        ship_format,
+        ship_spring_dir.as_deref(),
+        ship_spring_retained_dir.as_deref(),
+        ship_hybrid_cutoff_block,
+    )?;
+
     let ship_retain_blocks = cli
         .ship_retain_blocks
         .or(cfg.ship.retain_blocks)
@@ -969,6 +1358,13 @@ pub fn resolve_run_options(
             .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR)),
         redb_path: cli.redb_path.or(cfg.node.redb_path),
         mdbx_path: cli.mdbx_path.or(cfg.node.mdbx_path),
+        blocks_format,
+        blocks_stride,
+        blocks_max_retained_files,
+        blocks_archive_dir,
+        blocks_spring_dir,
+        blocks_spring_retained_dir,
+        blocks_hybrid_cutoff_block,
         engine: cli
             .engine
             .or(cfg.node.engine)
@@ -983,6 +1379,16 @@ pub fn resolve_run_options(
         http_listen: cli.http_listen.or(cfg.http.listen),
         ship_listen: cli.ship_listen.or(cfg.ship.listen),
         ship_dir,
+        ship_format,
+        ship_stride,
+        ship_max_retained_files,
+        ship_archive_dir,
+        ship_zlib_level,
+        ship_trace_history,
+        ship_chain_state_history,
+        ship_spring_dir,
+        ship_spring_retained_dir,
+        ship_hybrid_cutoff_block,
         monitor_listen: cli.monitor_listen.or(cfg.monitor.listen),
         deep_api,
         wormdb,
@@ -1038,6 +1444,42 @@ pub fn resolve_run_options(
         last_block_time_offset_us,
         ha_mesh,
     })
+}
+
+fn non_empty_path(path: Option<PathBuf>) -> Option<PathBuf> {
+    path.filter(|p| !p.as_os_str().is_empty())
+}
+
+fn validate_hybrid_storage_options(
+    section: &str,
+    format: ConfigStorageFormat,
+    spring_dir: Option<&Path>,
+    spring_retained_dir: Option<&Path>,
+    hybrid_cutoff_block: Option<u32>,
+) -> Result<()> {
+    if hybrid_cutoff_block == Some(0) {
+        bail!("{section}.hybrid_cutoff_block must be >= 1");
+    }
+    let explicitly_non_hybrid = matches!(
+        format,
+        ConfigStorageFormat::NativeV1 | ConfigStorageFormat::NativeV2 | ConfigStorageFormat::Spring
+    );
+    if explicitly_non_hybrid {
+        if spring_dir.is_some() {
+            bail!("{section}.spring_dir is only valid when format = \"hybrid\" (got \"{format}\")");
+        }
+        if spring_retained_dir.is_some() {
+            bail!(
+                "{section}.spring_retained_dir is only valid when format = \"hybrid\" (got \"{format}\")"
+            );
+        }
+        if hybrid_cutoff_block.is_some() {
+            bail!(
+                "{section}.hybrid_cutoff_block is only valid when format = \"hybrid\" (got \"{format}\")"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn resolve_deep_api_config(
@@ -1995,5 +2437,236 @@ finality_data_history = true
                 "TOML must reject negative retain_blocks integer {bad_int}"
             );
         }
+    }
+
+    #[test]
+    fn parses_blocks_and_extended_ship_storage_config_and_validates_constraints() {
+        // 1. Defaults when `[blocks]` and extended `[ship]` keys are omitted.
+        let minimal =
+            NodeConfigFile::from_toml_str("[chain]\nspec = \"specs/alcor-testnet.toml\"\n")
+                .expect("minimal config parses");
+        let resolved_defaults =
+            resolve_run_options(Some(minimal), RunCliOverrides::default()).expect("resolves");
+        assert_eq!(resolved_defaults.blocks_format, ConfigStorageFormat::Auto);
+        assert_eq!(resolved_defaults.blocks_stride, 1_000_000);
+        assert_eq!(resolved_defaults.blocks_max_retained_files, None);
+        assert_eq!(resolved_defaults.blocks_archive_dir, None);
+        assert_eq!(resolved_defaults.blocks_spring_dir, None);
+        assert_eq!(resolved_defaults.blocks_spring_retained_dir, None);
+        assert_eq!(resolved_defaults.blocks_hybrid_cutoff_block, None);
+        assert_eq!(resolved_defaults.ship_format, ConfigStorageFormat::Auto);
+        assert_eq!(resolved_defaults.ship_stride, 1_000_000);
+        assert_eq!(resolved_defaults.ship_max_retained_files, None);
+        assert_eq!(resolved_defaults.ship_archive_dir, None);
+        assert_eq!(resolved_defaults.ship_zlib_level, 1);
+        assert!(resolved_defaults.ship_trace_history);
+        assert!(resolved_defaults.ship_chain_state_history);
+        assert!(resolved_defaults.finality_data_history);
+        assert_eq!(resolved_defaults.ship_spring_dir, None);
+        assert_eq!(resolved_defaults.ship_spring_retained_dir, None);
+        assert_eq!(resolved_defaults.ship_hybrid_cutoff_block, None);
+
+        // 2. All 5 storage format variants roundtrip via TOML, FromStr, Display, and engine enums.
+        for (raw, expected, blk_fmt, ship_fmt) in [
+            (
+                "auto",
+                ConfigStorageFormat::Auto,
+                BlockLogFormat::Auto,
+                ShipStorageFormat::Auto,
+            ),
+            (
+                "native-v1",
+                ConfigStorageFormat::NativeV1,
+                BlockLogFormat::NativeV1,
+                ShipStorageFormat::NativeV1,
+            ),
+            (
+                "native-v2",
+                ConfigStorageFormat::NativeV2,
+                BlockLogFormat::NativeV2,
+                ShipStorageFormat::NativeV2,
+            ),
+            (
+                "spring",
+                ConfigStorageFormat::Spring,
+                BlockLogFormat::Spring,
+                ShipStorageFormat::Spring,
+            ),
+            (
+                "hybrid",
+                ConfigStorageFormat::Hybrid,
+                BlockLogFormat::Hybrid,
+                ShipStorageFormat::Hybrid,
+            ),
+        ] {
+            let toml_text = format!(
+                "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[blocks]\nformat = \"{raw}\"\n[ship]\nformat = \"{raw}\"\n"
+            );
+            let parsed = NodeConfigFile::from_toml_str(&toml_text)
+                .unwrap_or_else(|e| panic!("format {raw} must parse: {e:#}"));
+            let res = resolve_run_options(Some(parsed), RunCliOverrides::default())
+                .unwrap_or_else(|e| panic!("format {raw} must resolve: {e:#}"));
+            assert_eq!(res.blocks_format, expected);
+            assert_eq!(res.ship_format, expected);
+            assert_eq!(expected.to_string(), raw);
+            assert_eq!(ConfigStorageFormat::from_str(raw).unwrap(), expected);
+            let sc = res.storage_config();
+            assert_eq!(sc.blocks_format, blk_fmt);
+            assert_eq!(sc.ship_format, ship_fmt);
+            assert!(!sc.legacy_v1_empty_default);
+        }
+
+        // 3. Full Hybrid `[blocks]` + `[ship]` TOML plus CLI overrides.
+        let hybrid_toml = r#"
+[chain]
+spec = "specs/alcor-testnet.toml"
+
+[blocks]
+format = "hybrid"
+stride = 500000
+max_retained_files = 12
+archive_dir = "cold/blocks-archive"
+spring_dir = "legacy/blocks"
+spring_retained_dir = "legacy/blocks-retained"
+hybrid_cutoff_block = 420000000
+
+[ship]
+listen = "127.0.0.1:8080"
+dir = "data/ship"
+format = "hybrid"
+stride = 250000
+max_retained_files = 8
+archive_dir = "cold/ship-archive"
+zlib_level = 6
+trace_history = true
+chain_state_history = false
+finality_data_history = true
+retain_blocks = "unlimited"
+spring_dir = "legacy/state-history"
+spring_retained_dir = "retained"
+hybrid_cutoff_block = 420000000
+"#;
+        let hybrid_cfg = NodeConfigFile::from_toml_str(hybrid_toml).expect("valid hybrid config");
+        let resolved = resolve_run_options(Some(hybrid_cfg.clone()), RunCliOverrides::default())
+            .expect("hybrid config resolves");
+        assert_eq!(resolved.blocks_format, ConfigStorageFormat::Hybrid);
+        assert_eq!(resolved.blocks_stride, 500_000);
+        assert_eq!(resolved.blocks_max_retained_files, Some(12));
+        assert_eq!(
+            resolved.blocks_archive_dir,
+            Some(PathBuf::from("cold/blocks-archive"))
+        );
+        assert_eq!(
+            resolved.blocks_spring_dir,
+            Some(PathBuf::from("legacy/blocks"))
+        );
+        assert_eq!(
+            resolved.blocks_spring_retained_dir,
+            Some(PathBuf::from("legacy/blocks-retained"))
+        );
+        assert_eq!(resolved.blocks_hybrid_cutoff_block, Some(420_000_000));
+
+        assert_eq!(resolved.ship_format, ConfigStorageFormat::Hybrid);
+        assert_eq!(resolved.ship_stride, 250_000);
+        assert_eq!(resolved.ship_max_retained_files, Some(8));
+        assert_eq!(
+            resolved.ship_archive_dir,
+            Some(PathBuf::from("cold/ship-archive"))
+        );
+        assert_eq!(resolved.ship_zlib_level, 6);
+        assert!(resolved.ship_trace_history);
+        assert!(!resolved.ship_chain_state_history);
+        assert!(resolved.finality_data_history);
+        assert_eq!(
+            resolved.ship_spring_dir,
+            Some(PathBuf::from("legacy/state-history"))
+        );
+        assert_eq!(
+            resolved.ship_spring_retained_dir,
+            Some(PathBuf::from("retained"))
+        );
+        assert_eq!(resolved.ship_hybrid_cutoff_block, Some(420_000_000));
+
+        // CLI overrides supersede TOML scalars.
+        let overridden = resolve_run_options(
+            Some(hybrid_cfg),
+            RunCliOverrides {
+                blocks_stride: Some(0),
+                blocks_max_retained_files: Some(4),
+                ship_stride: Some(100_000),
+                ship_zlib_level: Some(9),
+                ship_trace_history: Some(false),
+                ship_chain_state_history: Some(true),
+                ..RunCliOverrides::default()
+            },
+        )
+        .expect("CLI overrides resolve");
+        assert_eq!(overridden.blocks_stride, 0);
+        assert_eq!(overridden.blocks_max_retained_files, Some(4));
+        assert_eq!(overridden.ship_stride, 100_000);
+        assert_eq!(overridden.ship_zlib_level, 9);
+        assert!(!overridden.ship_trace_history);
+        assert!(overridden.ship_chain_state_history);
+
+        // 4. Validation failures: zlib_level > 9, hybrid_cutoff_block == 0, Hybrid-only keys on
+        //    non-Hybrid formats, and unknown keys under `[blocks]` / `[ship]`.
+        let bad_zlib = NodeConfigFile::from_toml_str(
+            "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[ship]\nzlib_level = 10\n",
+        )
+        .expect("parses TOML");
+        assert!(
+            format!(
+                "{:#}",
+                resolve_run_options(Some(bad_zlib), RunCliOverrides::default())
+                    .expect_err("zlib_level=10 must fail")
+            )
+            .contains("zlib_level")
+        );
+
+        let zero_cutoff_blocks = NodeConfigFile::from_toml_str(
+            "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[blocks]\nformat = \"hybrid\"\nhybrid_cutoff_block = 0\n",
+        )
+        .expect("parses TOML");
+        assert!(resolve_run_options(Some(zero_cutoff_blocks), RunCliOverrides::default()).is_err());
+
+        let zero_cutoff_ship = NodeConfigFile::from_toml_str(
+            "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[ship]\nformat = \"hybrid\"\nhybrid_cutoff_block = 0\n",
+        )
+        .expect("parses TOML");
+        assert!(resolve_run_options(Some(zero_cutoff_ship), RunCliOverrides::default()).is_err());
+
+        for non_hybrid in ["native-v1", "native-v2", "spring"] {
+            for field in [
+                r#"spring_dir = "legacy/dir""#,
+                r#"spring_retained_dir = "retained""#,
+                "hybrid_cutoff_block = 100",
+            ] {
+                let bad_blocks = NodeConfigFile::from_toml_str(&format!(
+                    "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[blocks]\nformat = \"{non_hybrid}\"\n{field}\n"
+                ))
+                .expect("parses TOML");
+                assert!(
+                    resolve_run_options(Some(bad_blocks), RunCliOverrides::default()).is_err(),
+                    "expected [blocks] {non_hybrid} + {field} to fail"
+                );
+                let bad_ship = NodeConfigFile::from_toml_str(&format!(
+                    "[chain]\nspec = \"specs/alcor-testnet.toml\"\n[ship]\nformat = \"{non_hybrid}\"\n{field}\n"
+                ))
+                .expect("parses TOML");
+                assert!(
+                    resolve_run_options(Some(bad_ship), RunCliOverrides::default()).is_err(),
+                    "expected [ship] {non_hybrid} + {field} to fail"
+                );
+            }
+        }
+
+        assert!(
+            NodeConfigFile::from_toml_str("[blocks]\nunknown_key = 123\n").is_err(),
+            "[blocks] must enforce deny_unknown_fields"
+        );
+        assert!(
+            NodeConfigFile::from_toml_str("[ship]\nunknown_ship_key = 123\n").is_err(),
+            "[ship] must enforce deny_unknown_fields"
+        );
     }
 }

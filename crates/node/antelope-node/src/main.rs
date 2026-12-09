@@ -18,8 +18,9 @@ use antelope_crypto::{
 };
 use antelope_finality::QuorumThresholds;
 use antelope_node::config::{
-    ConfigBackend, ConfigEngine, NodeConfigFile, ResolvedRunOptions, RunCliOverrides,
-    ShipRetainBlocks, resolve_run_options,
+    ConfigBackend, ConfigEngine, ConfigStorageFormat, DEFAULT_SHIP_ZLIB_LEVEL,
+    DEFAULT_STORAGE_STRIDE, NodeConfigFile, ResolvedRunOptions, RunCliOverrides, ShipRetainBlocks,
+    resolve_run_options,
 };
 use antelope_node::light_client::{self, LightClientConfig, LightClientRunOptions};
 use antelope_node::manifest::{
@@ -31,6 +32,9 @@ use antelope_node::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
 use antelope_node::producer::{
     DEFAULT_DRAIN_MIN_QUIET_SECONDS, ProducerDrainRequest, ProducerDrainState, ProducerDrainStatus,
     ProducerNodeConfig, ProducerRuntimeOptions, current_unix_us,
+};
+use antelope_node::repack::{
+    RepackBlocksOptions, RepackFormat, RepackReport, RepackShipOptions, repack_blocks, repack_ship,
 };
 use antelope_node::replay::{self, ReplayBackendKind, ReplayConfig, ReplaySource};
 use antelope_node::shadow::{self, ShadowConfig, ShadowTableCheck};
@@ -72,6 +76,232 @@ pub enum Commands {
     Witness(WitnessArgs),
     /// Manage `[ha_mesh]` identities, cluster quorum status, and zero-missed-blocks leadership handoff.
     Ha(HaArgs),
+    /// Offline block-log maintenance commands (streaming format conversion and verification).
+    Blocks(BlocksArgs),
+    /// Offline State History (SHiP) archive maintenance commands (streaming format conversion and verification).
+    Ship(ShipArgs),
+}
+
+/// CLI selector for `[blocks].format` and `[ship].format` in `antelope-node run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StorageFormatArg {
+    /// Auto-detect existing on-disk format (defaults to `native-v2` on empty directory).
+    #[value(name = "auto")]
+    Auto,
+    /// Legacy single-file CRC-32 `antelope-rust` format (`ANTBLKLG` / `ANTSHIPL`).
+    #[value(name = "native-v1")]
+    NativeV1,
+    /// Multi-TB 64-block columnar Zstd stride-segment format (`ANTBLKZ2` / `ANTSHPZ2`).
+    #[value(name = "native-v2")]
+    NativeV2,
+    /// Drop-in `AntelopeIO/spring` format (`blocks.log` v1/v2/v3 or 3-catalog `state-history/`).
+    #[value(name = "spring")]
+    Spring,
+    /// Zero-copy hybrid migration (RO Spring `<= cutoff` + RW `native-v2` `> cutoff`).
+    #[value(name = "hybrid")]
+    Hybrid,
+}
+
+impl From<StorageFormatArg> for ConfigStorageFormat {
+    fn from(value: StorageFormatArg) -> Self {
+        match value {
+            StorageFormatArg::Auto => Self::Auto,
+            StorageFormatArg::NativeV1 => Self::NativeV1,
+            StorageFormatArg::NativeV2 => Self::NativeV2,
+            StorageFormatArg::Spring => Self::Spring,
+            StorageFormatArg::Hybrid => Self::Hybrid,
+        }
+    }
+}
+
+/// CLI selector for `--from` source format in `blocks repack` / `ship repack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RepackSourceFormatArg {
+    /// Automatically detect source format from on-disk magic headers.
+    #[value(name = "auto")]
+    Auto,
+    /// Legacy single-file CRC-32 `antelope-rust` format (`ANTBLKLG` / `ANTSHIPL`).
+    #[value(name = "native-v1")]
+    NativeV1,
+    /// Multi-TB 64-block columnar Zstd stride-segment format (`ANTBLKZ2` / `ANTSHPZ2`).
+    #[value(name = "native-v2")]
+    NativeV2,
+    /// Drop-in `AntelopeIO/spring` format (`blocks.log` v1/v2/v3 or 3-catalog `state-history/`).
+    #[value(name = "spring")]
+    Spring,
+}
+
+impl From<RepackSourceFormatArg> for RepackFormat {
+    fn from(value: RepackSourceFormatArg) -> Self {
+        match value {
+            RepackSourceFormatArg::Auto => Self::Auto,
+            RepackSourceFormatArg::NativeV1 => Self::NativeV1,
+            RepackSourceFormatArg::NativeV2 => Self::NativeV2,
+            RepackSourceFormatArg::Spring => Self::Spring,
+        }
+    }
+}
+
+/// CLI selector for `--to` destination format in `blocks repack` / `ship repack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RepackTargetFormatArg {
+    /// Legacy single-file CRC-32 `antelope-rust` format (`ANTBLKLG` / `ANTSHIPL`).
+    #[value(name = "native-v1")]
+    NativeV1,
+    /// Multi-TB 64-block columnar Zstd stride-segment format (`ANTBLKZ2` / `ANTSHPZ2`).
+    #[value(name = "native-v2")]
+    NativeV2,
+    /// Drop-in `AntelopeIO/spring` format (`blocks.log` v3 or 3-catalog `state-history/`).
+    #[value(name = "spring")]
+    Spring,
+}
+
+impl From<RepackTargetFormatArg> for RepackFormat {
+    fn from(value: RepackTargetFormatArg) -> Self {
+        match value {
+            RepackTargetFormatArg::NativeV1 => Self::NativeV1,
+            RepackTargetFormatArg::NativeV2 => Self::NativeV2,
+            RepackTargetFormatArg::Spring => Self::Spring,
+        }
+    }
+}
+
+/// CLI arguments for `antelope-node blocks`.
+#[derive(Debug, Args)]
+pub struct BlocksArgs {
+    /// Offline block-log maintenance subcommand.
+    #[command(subcommand)]
+    pub command: BlocksCommands,
+}
+
+/// Subcommands under `antelope-node blocks`.
+#[derive(Debug, Subcommand)]
+pub enum BlocksCommands {
+    /// Streamingly convert and optionally verify a block-log directory across storage formats.
+    Repack(BlocksRepackArgs),
+}
+
+/// CLI arguments for `antelope-node blocks repack`.
+#[derive(Debug, Args)]
+pub struct BlocksRepackArgs {
+    /// Source block-log directory (opened strictly read-only).
+    #[arg(long, value_name = "DIR")]
+    pub src: PathBuf,
+
+    /// Destination block-log directory (must not exist yet or must be empty).
+    #[arg(long, value_name = "DIR")]
+    pub dst: PathBuf,
+
+    /// Target destination storage format (`native-v2`, `spring`, or `native-v1`).
+    #[arg(long, value_enum)]
+    pub to: RepackTargetFormatArg,
+
+    /// Source storage format (`auto`, `native-v1`, `native-v2`, or `spring`; default: `auto`).
+    #[arg(long, value_enum, default_value_t = RepackSourceFormatArg::Auto)]
+    pub from: RepackSourceFormatArg,
+
+    /// Optional inclusive start block number to slice from the source archive.
+    #[arg(long, value_name = "N")]
+    pub from_block: Option<u32>,
+
+    /// Optional inclusive end block number to slice from the source archive.
+    #[arg(long, value_name = "N")]
+    pub to_block: Option<u32>,
+
+    /// Segment rotation stride in blocks (`0` = single unrotated file; default: `1_000_000`).
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_STORAGE_STRIDE)]
+    pub stride: u32,
+
+    /// Optional cap on retained rotated destination segments (`None` = unlimited).
+    #[arg(long, value_name = "N")]
+    pub max_retained_files: Option<u32>,
+
+    /// Optional cold archive directory for evicted rotated destination segments.
+    #[arg(long, value_name = "DIR")]
+    pub archive_dir: Option<PathBuf>,
+
+    /// Optional 64-character hex chain ID (embedded/verified in Spring v3 `blocks.log` preambles).
+    #[arg(long, value_name = "HEX")]
+    pub chain_id: Option<String>,
+
+    /// Re-open destination read-only and verify every retained block's ID and SHA-256 digest.
+    #[arg(long, default_value_t = false)]
+    pub verify: bool,
+
+    /// Emit machine-readable JSON summary on stdout.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// CLI arguments for `antelope-node ship`.
+#[derive(Debug, Args)]
+pub struct ShipArgs {
+    /// Offline State History (SHiP) maintenance subcommand.
+    #[command(subcommand)]
+    pub command: ShipCommands,
+}
+
+/// Subcommands under `antelope-node ship`.
+#[derive(Debug, Subcommand)]
+pub enum ShipCommands {
+    /// Streamingly convert and optionally verify a SHiP archive directory across storage formats.
+    Repack(ShipRepackArgs),
+}
+
+/// CLI arguments for `antelope-node ship repack`.
+#[derive(Debug, Args)]
+pub struct ShipRepackArgs {
+    /// Source SHiP directory (opened strictly read-only).
+    #[arg(long, value_name = "DIR")]
+    pub src: PathBuf,
+
+    /// Destination SHiP directory (must not exist yet or must be empty).
+    #[arg(long, value_name = "DIR")]
+    pub dst: PathBuf,
+
+    /// Target destination storage format (`native-v2`, `spring`, or `native-v1`).
+    #[arg(long, value_enum)]
+    pub to: RepackTargetFormatArg,
+
+    /// Source storage format (`auto`, `native-v1`, `native-v2`, or `spring`; default: `auto`).
+    #[arg(long, value_enum, default_value_t = RepackSourceFormatArg::Auto)]
+    pub from: RepackSourceFormatArg,
+
+    /// Optional inclusive start block number to slice from the source archive.
+    #[arg(long, value_name = "N")]
+    pub from_block: Option<u32>,
+
+    /// Optional inclusive end block number to slice from the source archive.
+    #[arg(long, value_name = "N")]
+    pub to_block: Option<u32>,
+
+    /// Segment rotation stride in blocks (`0` = single unrotated file; default: `1_000_000`).
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_STORAGE_STRIDE)]
+    pub stride: u32,
+
+    /// Optional cap on retained rotated destination segments (`None` = unlimited).
+    #[arg(long, value_name = "N")]
+    pub max_retained_files: Option<u32>,
+
+    /// Optional cold archive directory for evicted rotated destination segments.
+    #[arg(long, value_name = "DIR")]
+    pub archive_dir: Option<PathBuf>,
+
+    /// RFC 1950 zlib compression level (`0..=9`, default: `1`) for Spring SHiP output.
+    #[arg(long, value_name = "0..9", default_value_t = DEFAULT_SHIP_ZLIB_LEVEL)]
+    pub zlib_level: u32,
+
+    /// Omit duplicate `raw_block` bytes from `native-v1`/`native-v2` SHiP output.
+    #[arg(long, default_value_t = false)]
+    pub no_raw_block: bool,
+
+    /// Re-open destination read-only and verify every retained block's ID and per-stream SHA-256.
+    #[arg(long, default_value_t = false)]
+    pub verify: bool,
+
+    /// Emit machine-readable JSON summary on stdout.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 /// CLI arguments for `antelope-node witness`.
@@ -519,6 +749,34 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "DIR")]
     pub mdbx_path: Option<PathBuf>,
 
+    /// Block log storage format (`auto`, `native-v1`, `native-v2`, `spring`, or `hybrid`; default: `auto`).
+    #[arg(long, value_enum)]
+    pub blocks_format: Option<StorageFormatArg>,
+
+    /// Block log segment rotation stride in blocks (`0` = single unrotated file; default: `1_000_000`).
+    #[arg(long, value_name = "N")]
+    pub blocks_stride: Option<u32>,
+
+    /// Optional cap on retained rotated block-log segments (`None` = unlimited).
+    #[arg(long, value_name = "N")]
+    pub blocks_max_retained_files: Option<u32>,
+
+    /// Optional cold archive directory for evicted rotated block-log segments.
+    #[arg(long, value_name = "DIR")]
+    pub blocks_archive_dir: Option<PathBuf>,
+
+    /// Existing Spring `blocks/` directory mounted strictly read-only (`--blocks-format hybrid`).
+    #[arg(long, value_name = "DIR")]
+    pub blocks_spring_dir: Option<PathBuf>,
+
+    /// Optional Spring `retained_dir` override for read-only Spring block-log segments (`hybrid`).
+    #[arg(long, value_name = "DIR")]
+    pub blocks_spring_retained_dir: Option<PathBuf>,
+
+    /// Optional explicit inclusive cutoff block for initial `hybrid` block-log mount.
+    #[arg(long, value_name = "N")]
+    pub blocks_hybrid_cutoff_block: Option<u32>,
+
     /// WASM contract execution engine (`wasmi`, `winch`, `cranelift`, `tiered`, or `lockstep`; default: `winch`).
     #[arg(long, value_enum)]
     pub engine: Option<ReplayEngineArg>,
@@ -562,6 +820,46 @@ pub struct RunNodeArgs {
     /// Optional directory for persistent crash-safe indexed on-disk SHiP v1 history archive.
     #[arg(long, value_name = "DIR")]
     pub ship_dir: Option<PathBuf>,
+
+    /// On-disk SHiP storage format (`auto`, `native-v1`, `native-v2`, `spring`, or `hybrid`; default: `auto`).
+    #[arg(long, value_enum)]
+    pub ship_format: Option<StorageFormatArg>,
+
+    /// SHiP segment rotation stride in blocks (`0` = single unrotated file; default: `1_000_000`).
+    #[arg(long, value_name = "N")]
+    pub ship_stride: Option<u32>,
+
+    /// Optional cap on retained rotated SHiP segments (`None` = unlimited).
+    #[arg(long, value_name = "N")]
+    pub ship_max_retained_files: Option<u32>,
+
+    /// Optional cold archive directory for evicted rotated SHiP segments.
+    #[arg(long, value_name = "DIR")]
+    pub ship_archive_dir: Option<PathBuf>,
+
+    /// RFC 1950 zlib compression level (`0..=9`, default: `1`) for Spring SHiP output.
+    #[arg(long, value_name = "0..9")]
+    pub ship_zlib_level: Option<u32>,
+
+    /// Existing Spring `state-history/` directory mounted strictly read-only (`--ship-format hybrid`).
+    #[arg(long, value_name = "DIR")]
+    pub ship_spring_dir: Option<PathBuf>,
+
+    /// Optional Spring `retained_dir` override for read-only Spring SHiP segments (`hybrid`).
+    #[arg(long, value_name = "DIR")]
+    pub ship_spring_retained_dir: Option<PathBuf>,
+
+    /// Optional explicit inclusive cutoff block for initial `hybrid` SHiP mount.
+    #[arg(long, value_name = "N")]
+    pub ship_hybrid_cutoff_block: Option<u32>,
+
+    /// Disable SHiP transaction/action trace history capture and serialization on the hot path.
+    #[arg(long, default_value_t = false)]
+    pub no_ship_trace_history: bool,
+
+    /// Disable SHiP chain state table delta capture and serialization on the hot path.
+    #[arg(long, default_value_t = false)]
+    pub no_ship_chain_state_history: bool,
 
     /// Optional isolated local TCP address for read-only operator WebUI (`/`), SSE (`/api/stream`),
     /// JSON snapshot (`/api/snapshot`), and Prometheus `/metrics` (e.g. `127.0.0.1:9090`).
@@ -686,6 +984,13 @@ impl RunNodeArgs {
             data_dir: self.data_dir,
             redb_path: self.redb_path,
             mdbx_path: self.mdbx_path,
+            blocks_format: self.blocks_format.map(Into::into),
+            blocks_stride: self.blocks_stride,
+            blocks_max_retained_files: self.blocks_max_retained_files,
+            blocks_archive_dir: self.blocks_archive_dir,
+            blocks_spring_dir: self.blocks_spring_dir,
+            blocks_spring_retained_dir: self.blocks_spring_retained_dir,
+            blocks_hybrid_cutoff_block: self.blocks_hybrid_cutoff_block,
             engine: self.engine.map(Into::into),
             p2p_listen: self.p2p_listen,
             p2p_peers: self.p2p_peers,
@@ -697,6 +1002,16 @@ impl RunNodeArgs {
             http_listen: self.http_listen,
             ship_listen: self.ship_listen,
             ship_dir: self.ship_dir,
+            ship_format: self.ship_format.map(Into::into),
+            ship_stride: self.ship_stride,
+            ship_max_retained_files: self.ship_max_retained_files,
+            ship_archive_dir: self.ship_archive_dir,
+            ship_zlib_level: self.ship_zlib_level,
+            ship_trace_history: self.no_ship_trace_history.then_some(false),
+            ship_chain_state_history: self.no_ship_chain_state_history.then_some(false),
+            ship_spring_dir: self.ship_spring_dir,
+            ship_spring_retained_dir: self.ship_spring_retained_dir,
+            ship_hybrid_cutoff_block: self.ship_hybrid_cutoff_block,
             monitor_listen: self.monitor_listen,
             deep_api_listen: self.deep_api_listen,
             wormdb_endpoint: self.wormdb_endpoint,
@@ -737,6 +1052,19 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("snapshot", &self.snapshot)
             .field("backend", &self.backend)
             .field("data_dir", &self.data_dir)
+            .field("blocks_format", &self.blocks_format)
+            .field("blocks_stride", &self.blocks_stride)
+            .field("blocks_max_retained_files", &self.blocks_max_retained_files)
+            .field("blocks_archive_dir", &self.blocks_archive_dir)
+            .field("blocks_spring_dir", &self.blocks_spring_dir)
+            .field(
+                "blocks_spring_retained_dir",
+                &self.blocks_spring_retained_dir,
+            )
+            .field(
+                "blocks_hybrid_cutoff_block",
+                &self.blocks_hybrid_cutoff_block,
+            )
             .field("engine", &self.engine)
             .field("p2p_listen", &self.p2p_listen)
             .field("p2p_peers", &self.p2p_peers)
@@ -748,6 +1076,19 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("http_listen", &self.http_listen)
             .field("ship_listen", &self.ship_listen)
             .field("ship_dir", &self.ship_dir)
+            .field("ship_format", &self.ship_format)
+            .field("ship_stride", &self.ship_stride)
+            .field("ship_max_retained_files", &self.ship_max_retained_files)
+            .field("ship_archive_dir", &self.ship_archive_dir)
+            .field("ship_zlib_level", &self.ship_zlib_level)
+            .field("ship_spring_dir", &self.ship_spring_dir)
+            .field("ship_spring_retained_dir", &self.ship_spring_retained_dir)
+            .field("ship_hybrid_cutoff_block", &self.ship_hybrid_cutoff_block)
+            .field("no_ship_trace_history", &self.no_ship_trace_history)
+            .field(
+                "no_ship_chain_state_history",
+                &self.no_ship_chain_state_history,
+            )
             .field("monitor_listen", &self.monitor_listen)
             .field("deep_api_listen", &self.deep_api_listen)
             .field("wormdb_endpoint", &self.wormdb_endpoint)
@@ -1250,6 +1591,8 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         None => None,
     };
 
+    let storage_cfg = opts.storage_config();
+
     let cfg = NodeRuntimeConfig {
         spec,
         chain_id,
@@ -1321,7 +1664,8 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         ..ProducerNodeConfig::default()
     };
 
-    let handle = NodeRuntime::start_with_producer(cfg, producer_cfg).await?;
+    let handle =
+        NodeRuntime::start_with_producer_and_storage(cfg, producer_cfg, storage_cfg).await?;
     let initial = handle.head_state().await?;
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
@@ -1696,7 +2040,105 @@ async fn main() -> Result<()> {
         Some(Commands::Drain(args)) => run_drain_cmd(args).await,
         Some(Commands::Witness(args)) => run_witness_cmd(args).await,
         Some(Commands::Ha(args)) => run_ha_cmd(args).await,
+        Some(Commands::Blocks(args)) => run_blocks_cmd(args),
+        Some(Commands::Ship(args)) => run_ship_cmd(args),
         None => run_scaffold(cli),
+    }
+}
+
+fn format_repack_summary(
+    kind: &str,
+    from: RepackFormat,
+    to: RepackFormat,
+    report: &RepackReport,
+) -> String {
+    format!(
+        "REPACK {kind} ({from} -> {to})\n\
+         blocks_processed:  {} (#{}..=#{})\n\
+         bytes:             {} -> {}\n\
+         compression_ratio: {:.2}x\n\
+         verified_blocks:   {}\n\
+         elapsed_ms:        {}",
+        report.blocks_processed,
+        report.first_block_num,
+        report.last_block_num,
+        report.src_bytes,
+        report.dst_bytes,
+        report.compression_ratio,
+        report.verified_blocks,
+        report.elapsed_ms,
+    )
+}
+
+fn run_blocks_cmd(args: BlocksArgs) -> Result<()> {
+    match args.command {
+        BlocksCommands::Repack(repack_args) => {
+            let chain_id = match &repack_args.chain_id {
+                Some(hex_id) => Some(
+                    Checksum256::from_str(hex_id)
+                        .with_context(|| format!("invalid --chain-id hex '{hex_id}'"))?,
+                ),
+                None => None,
+            };
+            let src_format: RepackFormat = repack_args.from.into();
+            let dst_format: RepackFormat = repack_args.to.into();
+            let opts = RepackBlocksOptions {
+                src_dir: repack_args.src,
+                dst_dir: repack_args.dst,
+                src_format,
+                dst_format,
+                from_block: repack_args.from_block,
+                to_block: repack_args.to_block,
+                stride: repack_args.stride,
+                max_retained_files: repack_args.max_retained_files,
+                archive_dir: repack_args.archive_dir,
+                chain_id,
+                verify_after: repack_args.verify,
+            };
+            let report = repack_blocks(&opts).context("blocks repack failed")?;
+            if repack_args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{}",
+                    format_repack_summary("blocks", src_format, dst_format, &report)
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_ship_cmd(args: ShipArgs) -> Result<()> {
+    match args.command {
+        ShipCommands::Repack(repack_args) => {
+            let src_format: RepackFormat = repack_args.from.into();
+            let dst_format: RepackFormat = repack_args.to.into();
+            let opts = RepackShipOptions {
+                src_dir: repack_args.src,
+                dst_dir: repack_args.dst,
+                src_format,
+                dst_format,
+                from_block: repack_args.from_block,
+                to_block: repack_args.to_block,
+                stride: repack_args.stride,
+                max_retained_files: repack_args.max_retained_files,
+                archive_dir: repack_args.archive_dir,
+                zlib_level: repack_args.zlib_level,
+                include_raw_block: !repack_args.no_raw_block,
+                verify_after: repack_args.verify,
+            };
+            let report = repack_ship(&opts).context("ship repack failed")?;
+            if repack_args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{}",
+                    format_repack_summary("ship", src_format, dst_format, &report)
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2602,5 +3044,303 @@ finality_data_history = false
                 "expected --ship-retain-blocks {bad} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn parses_run_storage_flags_and_executes_blocks_and_ship_repack_cli() {
+        use antelope_node::block_log::{BlockLog, BlockLogFormat};
+        use antelope_node::ship_server::{BlockPosition, ShipBlockRecord};
+        use antelope_node::ship_store::{ShipDiskStore, ShipStorageFormat};
+        use antelope_primitives::{
+            BlockHeader, BlockSlot, FcEncode, SignedBlock, SignedBlockHeader,
+        };
+
+        // 1. Parse all new `run` `[blocks]` and `[ship]` CLI flags and verify resolution.
+        let run_cli = Cli::try_parse_from([
+            "antelope-node",
+            "run",
+            "--spec",
+            "specs/alcor-testnet.toml",
+            "--blocks-format",
+            "hybrid",
+            "--blocks-stride",
+            "500000",
+            "--blocks-max-retained-files",
+            "10",
+            "--blocks-archive-dir",
+            "cold/blocks",
+            "--blocks-spring-dir",
+            "legacy/blocks",
+            "--ship-dir",
+            "data/ship",
+            "--ship-format",
+            "hybrid",
+            "--ship-stride",
+            "250000",
+            "--ship-max-retained-files",
+            "6",
+            "--ship-archive-dir",
+            "cold/ship",
+            "--ship-zlib-level",
+            "4",
+            "--ship-spring-dir",
+            "legacy/state-history",
+            "--no-ship-trace-history",
+            "--no-ship-chain-state-history",
+        ])
+        .expect("all storage run flags must parse");
+        match run_cli.command {
+            Some(Commands::Run(args)) => {
+                let (_, resolved) = (*args).resolve().expect("storage run flags resolve");
+                assert_eq!(resolved.blocks_format, ConfigStorageFormat::Hybrid);
+                assert_eq!(resolved.blocks_stride, 500_000);
+                assert_eq!(resolved.blocks_max_retained_files, Some(10));
+                assert_eq!(
+                    resolved.blocks_archive_dir,
+                    Some(PathBuf::from("cold/blocks"))
+                );
+                assert_eq!(
+                    resolved.blocks_spring_dir,
+                    Some(PathBuf::from("legacy/blocks"))
+                );
+                assert_eq!(resolved.ship_format, ConfigStorageFormat::Hybrid);
+                assert_eq!(resolved.ship_stride, 250_000);
+                assert_eq!(resolved.ship_max_retained_files, Some(6));
+                assert_eq!(resolved.ship_archive_dir, Some(PathBuf::from("cold/ship")));
+                assert_eq!(resolved.ship_zlib_level, 4);
+                assert_eq!(
+                    resolved.ship_spring_dir,
+                    Some(PathBuf::from("legacy/state-history"))
+                );
+                assert!(!resolved.ship_trace_history);
+                assert!(!resolved.ship_chain_state_history);
+
+                let sc = resolved.storage_config();
+                assert_eq!(sc.blocks_format, BlockLogFormat::Hybrid);
+                assert_eq!(sc.ship_format, ShipStorageFormat::Hybrid);
+                assert!(!sc.ship_trace_history);
+                assert!(!sc.ship_chain_state_history);
+            }
+            _ => panic!("expected Run subcommand"),
+        }
+
+        // 2. Parse & execute `antelope-node blocks repack` end-to-end (`NativeV1 -> NativeV2 -> Spring`).
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let blk_v1 = tmp.path().join("blocks-v1");
+        let blk_v2 = tmp.path().join("blocks-v2");
+        let blk_spring = tmp.path().join("blocks-spring");
+        let chain_id = Checksum256::from_bytes([0x5Au8; 32]);
+        let chain_id_hex = chain_id.to_string();
+
+        {
+            let mut log = BlockLog::open(&blk_v1).expect("open NativeV1 blocks");
+            let mut prev = {
+                let mut bytes = [0x11u8; 32];
+                bytes[0..4].copy_from_slice(&99u32.to_be_bytes());
+                Checksum256::from_bytes(bytes)
+            };
+            for bn in 100u32..=109 {
+                let mut sb = SignedBlock {
+                    signed_header: SignedBlockHeader {
+                        header: BlockHeader {
+                            timestamp: BlockSlot::new(1000 + bn),
+                            producer: Name::from_str("proda").unwrap(),
+                            confirmed: 0,
+                            previous: prev,
+                            transaction_mroot: Checksum256::ZERO,
+                            action_mroot: Checksum256::ZERO,
+                            schedule_version: 1,
+                            new_producers: None,
+                            header_extensions: Vec::new(),
+                        },
+                        producer_signature: antelope_primitives::WireSignature::K1([0u8; 65]),
+                    },
+                    transactions: Vec::new(),
+                    block_extensions: Vec::new(),
+                };
+                sb.signed_header.header.confirmed = (bn - 100) as u16;
+                let raw = sb.to_fc_bytes().expect("encode block");
+                let id = sb.block_id().expect("block id");
+                log.append_raw(bn, id, &raw).expect("append block");
+                prev = id;
+            }
+        }
+
+        let blk_cli_v2 = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            blk_v1.to_str().unwrap(),
+            "--dst",
+            blk_v2.to_str().unwrap(),
+            "--to",
+            "native-v2",
+            "--from",
+            "native-v1",
+            "--from-block",
+            "100",
+            "--to-block",
+            "109",
+            "--stride",
+            "0",
+            "--verify",
+        ])
+        .expect("blocks repack v1->v2 CLI must parse");
+        match blk_cli_v2.command {
+            Some(Commands::Blocks(args)) => run_blocks_cmd(args).expect("blocks repack v1->v2"),
+            _ => panic!("expected Blocks subcommand"),
+        }
+        assert_eq!(
+            BlockLog::open(&blk_v2).expect("reopen v2").format(),
+            BlockLogFormat::NativeV2
+        );
+
+        let blk_cli_spring = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repack",
+            "--src",
+            blk_v2.to_str().unwrap(),
+            "--dst",
+            blk_spring.to_str().unwrap(),
+            "--to",
+            "spring",
+            "--from",
+            "auto",
+            "--stride",
+            "0",
+            "--chain-id",
+            &chain_id_hex,
+            "--verify",
+        ])
+        .expect("blocks repack v2->spring CLI must parse");
+        match blk_cli_spring.command {
+            Some(Commands::Blocks(args)) => run_blocks_cmd(args).expect("blocks repack v2->spring"),
+            _ => panic!("expected Blocks subcommand"),
+        }
+        assert_eq!(
+            BlockLog::open(&blk_spring).expect("reopen spring").format(),
+            BlockLogFormat::Spring
+        );
+
+        // 3. Parse & execute `antelope-node ship repack` end-to-end (`NativeV1 -> NativeV2 -> Spring`).
+        let ship_v1 = tmp.path().join("ship-v1");
+        let ship_v2 = tmp.path().join("ship-v2");
+        let ship_spring = tmp.path().join("ship-spring");
+        {
+            let mut store = ShipDiskStore::open(&ship_v1).expect("open NativeV1 ship");
+            for bn in 10u32..=19 {
+                let mut id_bytes = [0x33u8; 32];
+                id_bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+                let mut prev_bytes = [0x33u8; 32];
+                prev_bytes[0..4].copy_from_slice(&(bn - 1).to_be_bytes());
+                let id = Checksum256::from_bytes(id_bytes);
+                let rec = ShipBlockRecord {
+                    block_num: bn,
+                    block_id: id,
+                    prev_block_id: Some(Checksum256::from_bytes(prev_bytes)),
+                    raw_block: Some(vec![0x11; 64]),
+                    traces: Some(vec![0x22; 128]),
+                    deltas: Some(vec![0x33; 256]),
+                    finality_data: Some(vec![0x44; 48]),
+                };
+                let pos = BlockPosition {
+                    block_num: bn,
+                    block_id: id,
+                };
+                store
+                    .replace_or_append_with_lib(&rec, pos)
+                    .expect("append ship block");
+            }
+            store.sync_all().expect("sync v1 ship");
+        }
+
+        let ship_cli_v2 = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "repack",
+            "--src",
+            ship_v1.to_str().unwrap(),
+            "--dst",
+            ship_v2.to_str().unwrap(),
+            "--to",
+            "native-v2",
+            "--from",
+            "auto",
+            "--from-block",
+            "10",
+            "--to-block",
+            "19",
+            "--stride",
+            "0",
+            "--no-raw-block",
+            "--verify",
+        ])
+        .expect("ship repack v1->v2 CLI must parse");
+        match ship_cli_v2.command {
+            Some(Commands::Ship(args)) => run_ship_cmd(args).expect("ship repack v1->v2"),
+            _ => panic!("expected Ship subcommand"),
+        }
+        {
+            let reopened = ShipDiskStore::open(&ship_v2).expect("reopen v2 ship");
+            assert_eq!(reopened.format(), ShipStorageFormat::NativeV2);
+            let rec10 = reopened.get_block(10).expect("get 10").expect("present");
+            assert_eq!(rec10.raw_block, None, "--no-raw-block must omit raw_block");
+            assert_eq!(rec10.traces.as_deref(), Some(&[0x22; 128][..]));
+        }
+
+        let ship_cli_spring = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "repack",
+            "--src",
+            ship_v2.to_str().unwrap(),
+            "--dst",
+            ship_spring.to_str().unwrap(),
+            "--to",
+            "spring",
+            "--from",
+            "native-v2",
+            "--stride",
+            "0",
+            "--zlib-level",
+            "1",
+            "--verify",
+        ])
+        .expect("ship repack v2->spring CLI must parse");
+        match ship_cli_spring.command {
+            Some(Commands::Ship(args)) => run_ship_cmd(args).expect("ship repack v2->spring"),
+            _ => panic!("expected Ship subcommand"),
+        }
+        assert_eq!(
+            ShipDiskStore::open(&ship_spring)
+                .expect("reopen spring ship")
+                .format(),
+            ShipStorageFormat::Spring
+        );
+
+        // 4. Verify structured summary output contains all required fields.
+        let sample_report = RepackReport {
+            blocks_processed: 10,
+            first_block_num: 100,
+            last_block_num: 109,
+            src_bytes: 100_000,
+            dst_bytes: 12_500,
+            compression_ratio: 8.0,
+            verified_blocks: 10,
+            elapsed_ms: 42,
+        };
+        let summary = format_repack_summary(
+            "blocks",
+            RepackFormat::Spring,
+            RepackFormat::NativeV2,
+            &sample_report,
+        );
+        assert!(summary.contains("blocks_processed:  10"));
+        assert!(summary.contains("100000 -> 12500"));
+        assert!(summary.contains("compression_ratio: 8.00x"));
+        assert!(summary.contains("verified_blocks:   10"));
+        assert!(summary.contains("elapsed_ms:        42"));
     }
 }

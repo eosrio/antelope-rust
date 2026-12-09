@@ -50,9 +50,15 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc as tokio_mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::block_log::{BlockLog, ForkDbEntry, ForkDbStore};
-pub use crate::config::DeepApiRuntimeConfig;
+use crate::block_log::{
+    BlockLog, BlockLogConfig, BlockLogFormat, ForkDbEntry, ForkDbStore,
+    HYBRID_CUTOFF_FILENAME as BLOCKS_HYBRID_CUTOFF_FILENAME,
+    HybridCutoffManifest as BlocksHybridCutoffManifest,
+    detect_on_disk_format as detect_block_log_format,
+};
+use crate::block_log_spring::{SpringBlockLog, SpringBlockLogConfig};
 use crate::config::parse_p2p_tx_isolated_peer;
+pub use crate::config::{DeepApiRuntimeConfig, NodeStorageConfig};
 use crate::deep_api::{
     DeepActionRecord, DeepApiError, DeepApiServer, DeepApiStats, DeepApiStatsSnapshot,
     DeepApiStatus, DeepDeltaArchive, DeepMutationRecord, DeepScanResult, DeepScanRow,
@@ -91,10 +97,17 @@ use crate::replay::ReplayBackendKind;
 use crate::shadow::export_snapshot_v8_atomic;
 use crate::ship_server::{
     BlockPosition, DEFAULT_SHIP_ARCHIVE_CAPACITY, DEFAULT_SHIP_DISK_HOT_RAM_CAPACITY, ShipArchive,
-    ShipBlockRecord, ShipServer, ShipServerConfig, ShipServerHandle, ShipWriteBarrier,
-    pack_ship_traces,
+    ShipBlockLookup, ShipBlockRecord, ShipServer, ShipServerConfig, ShipServerHandle,
+    ShipWriteBarrier, pack_ship_traces,
 };
-use crate::ship_store::{ShipDiskStore, ShipDiskStoreConfig};
+use crate::ship_store::{
+    HYBRID_CUTOFF_FILENAME as SHIP_HYBRID_CUTOFF_FILENAME, ShipDiskStore, ShipDiskStoreOptions,
+    ShipStorageFormat, ShipStreamMask, detect_ship_storage_format,
+};
+use crate::ship_store_spring::{
+    DEFAULT_SPRING_RETAINED_DIR, MAX_SPRING_ZLIB_LEVEL, SpringShipCatalogConfig, SpringShipStore,
+    SpringShipStoreConfig,
+};
 use crate::wormwire::{
     WormDbActionRecord, WormDbMutationRecord, WormDbPushConfig, WormDbPushEvent, WormDbPushHandle,
     WormDbPushSender, WormDbPushWorker, WormDbSinkStats, WormDbSinkStatsSnapshot,
@@ -753,6 +766,14 @@ impl RuntimeBlockProvider {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         log.last_block_num().unwrap_or(0)
+    }
+
+    fn block_log_format(&self) -> BlockLogFormat {
+        let log = self
+            .block_log
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        log.format()
     }
 }
 
@@ -2094,6 +2115,12 @@ impl NodeRuntimeHandle {
         &self.boot_mode
     }
 
+    /// Active on-disk [`BlockLogFormat`] resolved for `<data_dir>/blocks`.
+    #[must_use]
+    pub fn block_log_format(&self) -> BlockLogFormat {
+        self.writer.provider.block_log_format()
+    }
+
     /// Snapshot of Track P2 fast-path hit/miss counters (`VerifiedQcProof` exact/subset hits vs
     /// misses and off-thread `PreRecoveryPool` block/tx/mempool dispatch statistics).
     #[must_use]
@@ -2703,7 +2730,22 @@ impl NodeRuntime {
     /// thread, and binds configured P2P, HTTP, and SHiP servers + outbound P2P sync peers
     /// in non-producing validating mode.
     pub async fn start(config: NodeRuntimeConfig) -> Result<NodeRuntimeHandle> {
-        Self::start_with_producer(config, ProducerNodeConfig::default()).await
+        Self::start_with_producer_and_storage(
+            config,
+            ProducerNodeConfig::default(),
+            NodeStorageConfig::legacy_default(),
+        )
+        .await
+    }
+
+    /// Bootstraps state from `config.snapshot` with explicit multi-format `[blocks]` and `[ship]`
+    /// [`NodeStorageConfig`] options in non-producing validating mode.
+    pub async fn start_with_storage_options(
+        config: NodeRuntimeConfig,
+        storage_cfg: NodeStorageConfig,
+    ) -> Result<NodeRuntimeHandle> {
+        Self::start_with_producer_and_storage(config, ProducerNodeConfig::default(), storage_cfg)
+            .await
     }
 
     /// Bootstraps state from `config.snapshot`, loads optional block-producer & active Savanna
@@ -2714,6 +2756,21 @@ impl NodeRuntime {
         config: NodeRuntimeConfig,
         producer_cfg: ProducerNodeConfig,
     ) -> Result<NodeRuntimeHandle> {
+        Self::start_with_producer_and_storage(
+            config,
+            producer_cfg,
+            NodeStorageConfig::legacy_default(),
+        )
+        .await
+    }
+
+    /// Full runtime entrypoint accepting explicit [`NodeRuntimeConfig`], [`ProducerNodeConfig`],
+    /// and multi-format [`NodeStorageConfig`] options (`[blocks]` + extended `[ship]`).
+    pub async fn start_with_producer_and_storage(
+        config: NodeRuntimeConfig,
+        producer_cfg: ProducerNodeConfig,
+        storage_cfg: NodeStorageConfig,
+    ) -> Result<NodeRuntimeHandle> {
         config
             .spec
             .validate()
@@ -2721,6 +2778,19 @@ impl NodeRuntime {
         anyhow::ensure!(
             config.chain_id != Checksum256::ZERO,
             "chain_id must not be all zeros"
+        );
+        anyhow::ensure!(
+            storage_cfg.ship_zlib_level <= u32::from(MAX_SPRING_ZLIB_LEVEL),
+            "ship_zlib_level ({}) must be in 0..={MAX_SPRING_ZLIB_LEVEL}",
+            storage_cfg.ship_zlib_level
+        );
+        anyhow::ensure!(
+            storage_cfg.blocks_hybrid_cutoff_block != Some(0),
+            "blocks_hybrid_cutoff_block must be >= 1"
+        );
+        anyhow::ensure!(
+            storage_cfg.ship_hybrid_cutoff_block != Some(0),
+            "ship_hybrid_cutoff_block must be >= 1"
         );
         if !config.allow_chain_id_override && config.chain_id != config.spec.network.chain_id {
             bail!(
@@ -2874,6 +2944,15 @@ impl NodeRuntime {
                 .collect(),
             finalizer_keys_count,
         });
+        let blocks_extra_dirs = resolve_telemetry_extra_dirs(
+            storage_cfg.blocks_spring_dir.as_deref(),
+            storage_cfg.blocks_spring_retained_dir.as_deref(),
+        );
+        let ship_extra_dirs = resolve_telemetry_extra_dirs(
+            storage_cfg.ship_spring_dir.as_deref(),
+            storage_cfg.ship_spring_retained_dir.as_deref(),
+        );
+        telemetry.set_storage_dirs(config.ship_dir.clone(), blocks_extra_dirs, ship_extra_dirs);
 
         let deep_archive: Option<Arc<DeepDeltaArchive>> = config
             .deep_api
@@ -2950,6 +3029,7 @@ impl NodeRuntime {
 
         let writer_cfg = config.clone();
         let writer_prod_cfg = producer_cfg.clone();
+        let writer_storage_cfg = storage_cfg.clone();
         let snap_for_thread = snapshot_path.clone();
         let snap_dir_for_thread = default_snapshot_dir.clone();
         let writer_gossip = gossip.clone();
@@ -2967,6 +3047,7 @@ impl NodeRuntime {
                 run_writer_thread(
                     writer_cfg,
                     writer_prod_cfg,
+                    writer_storage_cfg,
                     key_store,
                     opened_state,
                     snap_for_thread,
@@ -3603,6 +3684,7 @@ impl NodeRuntime {
 fn run_writer_thread(
     config: NodeRuntimeConfig,
     producer_cfg: ProducerNodeConfig,
+    storage_cfg: NodeStorageConfig,
     key_store: LocalKeyStore,
     opened_state: OpenedChainState,
     snapshot_path: Option<PathBuf>,
@@ -3633,6 +3715,7 @@ fn run_writer_thread(
             run_writer_loop(
                 config,
                 producer_cfg,
+                storage_cfg,
                 key_store,
                 snapshot_path,
                 blocks_dir,
@@ -3663,6 +3746,7 @@ fn run_writer_thread(
             run_writer_loop(
                 config,
                 producer_cfg,
+                storage_cfg,
                 key_store,
                 snapshot_path,
                 blocks_dir,
@@ -3693,6 +3777,7 @@ fn run_writer_thread(
             run_writer_loop(
                 config,
                 producer_cfg,
+                storage_cfg,
                 key_store,
                 snapshot_path,
                 blocks_dir,
@@ -3719,17 +3804,17 @@ fn run_writer_thread(
 }
 
 /// Ordered background job sent from `antelope-chain-writer` to `antelope-ship-writer`
-/// so SHiP binary trace/delta/finality serialization, Zlib compression, and `ShipDiskStore`
+/// so SHiP binary trace/delta/finality serialization, compression, and `ShipDiskStore`
 /// writes never burn consensus writer CPU.
 struct ShipWriterJob {
     seq: u64,
     block_num: u32,
     block_id: Checksum256,
     prev_block_id: Checksum256,
-    raw_block: Arc<[u8]>,
+    raw_block: Option<Arc<[u8]>>,
     onblock_trace: Option<TransactionTrace>,
     transaction_traces: Vec<TransactionTrace>,
-    ship_deltas: ShipBlockDeltas,
+    ship_deltas: Option<ShipBlockDeltas>,
     finality_data: Option<BlockFinalityData>,
     head: BlockPosition,
     last_irreversible: BlockPosition,
@@ -3744,7 +3829,13 @@ struct ShipWriterHandle {
 }
 
 impl ShipWriterHandle {
-    fn spawn(archive: ShipArchive, barrier: Arc<ShipWriteBarrier>) -> Result<Self> {
+    fn spawn(
+        archive: ShipArchive,
+        barrier: Arc<ShipWriteBarrier>,
+        enable_traces: bool,
+        enable_deltas: bool,
+        enable_finality_data: bool,
+    ) -> Result<Self> {
         let (tx, rx) = std_mpsc::sync_channel::<ShipWriterJob>(SHIP_WRITER_CHANNEL_CAPACITY);
         let thread_barrier = Arc::clone(&barrier);
         let thread = std::thread::Builder::new()
@@ -3759,21 +3850,28 @@ impl ShipWriterHandle {
                 thread_barrier.register_writer_thread();
                 let _close_guard = CloseBarrierOnExit(Arc::clone(&thread_barrier));
                 while let Ok(job) = rx.recv() {
-                    let traces_bytes = pack_ship_traces(
-                        job.onblock_trace.as_ref(),
-                        &job.transaction_traces,
-                        false,
-                    )
-                    .ok();
-                    let deltas_bytes = job.ship_deltas.to_ship_bytes().ok();
-                    let finality_bytes = job
-                        .finality_data
-                        .and_then(|fd| fd.to_ship_finality_data_bytes().ok());
+                    let traces_bytes = if enable_traces {
+                        pack_ship_traces(job.onblock_trace.as_ref(), &job.transaction_traces, false)
+                            .ok()
+                    } else {
+                        None
+                    };
+                    let deltas_bytes = if enable_deltas {
+                        job.ship_deltas.and_then(|d| d.to_ship_bytes().ok())
+                    } else {
+                        None
+                    };
+                    let finality_bytes = if enable_finality_data {
+                        job.finality_data
+                            .and_then(|fd| fd.to_ship_finality_data_bytes().ok())
+                    } else {
+                        None
+                    };
                     let record = ShipBlockRecord {
                         block_num: job.block_num,
                         block_id: job.block_id,
                         prev_block_id: Some(job.prev_block_id),
-                        raw_block: Some(job.raw_block.to_vec()),
+                        raw_block: job.raw_block.map(|b| b.to_vec()),
                         traces: traces_bytes,
                         deltas: deltas_bytes,
                         finality_data: finality_bytes,
@@ -3834,7 +3932,7 @@ const fn ship_disk_hot_ram_capacity(ship_retain_blocks: usize) -> usize {
 struct ShipSideEffectPayload {
     onblock_trace: Option<TransactionTrace>,
     transaction_traces: Vec<TransactionTrace>,
-    ship_deltas: ShipBlockDeltas,
+    ship_deltas: Option<ShipBlockDeltas>,
     finality_data: Option<BlockFinalityData>,
 }
 
@@ -3888,6 +3986,8 @@ impl SideEffectDetailed {
     fn from_owned(
         detailed: DetailedBlockOutcome,
         need_ship: bool,
+        need_traces: bool,
+        need_deltas: bool,
         need_finality: bool,
         monitor_enabled: bool,
     ) -> Self {
@@ -3900,9 +4000,17 @@ impl SideEffectDetailed {
             monitor_enabled,
         );
         let ship_payload = need_ship.then(|| ShipSideEffectPayload {
-            onblock_trace: detailed.onblock_trace,
-            transaction_traces: detailed.transaction_traces,
-            ship_deltas: detailed.ship_deltas,
+            onblock_trace: if need_traces {
+                detailed.onblock_trace
+            } else {
+                None
+            },
+            transaction_traces: if need_traces {
+                detailed.transaction_traces
+            } else {
+                Vec::new()
+            },
+            ship_deltas: need_deltas.then_some(detailed.ship_deltas),
             finality_data: need_finality.then_some(detailed.finality_data),
         });
         Self {
@@ -3922,6 +4030,8 @@ impl SideEffectDetailed {
     fn from_borrowed(
         detailed: &DetailedBlockOutcome,
         need_ship: bool,
+        need_traces: bool,
+        need_deltas: bool,
         need_finality: bool,
         monitor_enabled: bool,
     ) -> Self {
@@ -3934,9 +4044,17 @@ impl SideEffectDetailed {
             monitor_enabled,
         );
         let ship_payload = need_ship.then(|| ShipSideEffectPayload {
-            onblock_trace: detailed.onblock_trace.clone(),
-            transaction_traces: detailed.transaction_traces.clone(),
-            ship_deltas: detailed.ship_deltas.clone(),
+            onblock_trace: if need_traces {
+                detailed.onblock_trace.clone()
+            } else {
+                None
+            },
+            transaction_traces: if need_traces {
+                detailed.transaction_traces.clone()
+            } else {
+                Vec::new()
+            },
+            ship_deltas: need_deltas.then(|| detailed.ship_deltas.clone()),
             finality_data: need_finality.then(|| detailed.finality_data.clone()),
         });
         Self {
@@ -3981,7 +4099,10 @@ struct WriterContext<B: FinalizedBackend> {
     fast_path_counters: Arc<FastPathCounters>,
     ship_archive: Option<ShipArchive>,
     ship_writer: Option<ShipWriterHandle>,
+    ship_trace_history: bool,
+    ship_chain_state_history: bool,
     ship_finality_data_history: bool,
+    ship_store_raw_block: bool,
     snapshot_dir: PathBuf,
     snapshot_interval_blocks: Option<u64>,
     applied_since_boot: u64,
@@ -4003,10 +4124,179 @@ struct WriterContext<B: FinalizedBackend> {
 /// sync, and `FileSafetyStore` (`safety.dat`) voting durability (`SB-04`) is NEVER batched.
 const RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS: u32 = 25;
 
+fn read_blocks_hybrid_cutoff(blocks_dir: &Path) -> Result<Option<u32>> {
+    let path = blocks_dir.join(BLOCKS_HYBRID_CUTOFF_FILENAME);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw =
+        fs::read_to_string(&path).with_context(|| format!("failed reading {}", path.display()))?;
+    let manifest: BlocksHybridCutoffManifest =
+        toml::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))?;
+    Ok(Some(manifest.cutoff_block))
+}
+
+fn verify_initial_hybrid_blocks_cutoff_le_lib(
+    blocks_dir: &Path,
+    cfg: &BlockLogConfig,
+    committed_lib: u32,
+) -> Result<()> {
+    if cfg.format != BlockLogFormat::Hybrid
+        || blocks_dir.join(BLOCKS_HYBRID_CUTOFF_FILENAME).is_file()
+    {
+        return Ok(());
+    }
+    if let Some(req_cutoff) = cfg.hybrid_cutoff_block {
+        anyhow::ensure!(
+            req_cutoff <= committed_lib,
+            "Hybrid BlockLog cutoff block #{req_cutoff} is ahead of committed LIB #{committed_lib}; cutoff must be <= committed LIB so forks cannot cross into read-only Spring history"
+        );
+        return Ok(());
+    }
+    if let Some(ref spring_dir) = cfg.spring_dir
+        && !spring_dir.as_os_str().is_empty()
+        && spring_dir.exists()
+    {
+        let mut scfg = SpringBlockLogConfig::new(spring_dir);
+        if let Some(ref ret) = cfg.spring_retained_dir
+            && !ret.as_os_str().is_empty()
+        {
+            scfg.retained_dir = ret.clone();
+        }
+        scfg.chain_id = cfg.chain_id;
+        if let Ok(spring_ro) = SpringBlockLog::open_ro(scfg)
+            && let Some(spring_last) = spring_ro.last_block_num()
+        {
+            anyhow::ensure!(
+                spring_last <= committed_lib,
+                "Hybrid BlockLog Spring source {} ends at block #{spring_last} which is ahead of committed LIB #{committed_lib}; set [blocks].hybrid_cutoff_block <= {committed_lib} or advance LIB first",
+                spring_dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn resolve_telemetry_extra_dirs(
+    spring_dir: Option<&Path>,
+    spring_retained_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let active_spring = spring_dir.filter(|p| !p.as_os_str().is_empty());
+    if let Some(sp) = active_spring {
+        dirs.push(sp.to_path_buf());
+    }
+    if let Some(ret) = spring_retained_dir.filter(|p| !p.as_os_str().is_empty()) {
+        if ret.is_absolute() {
+            dirs.push(ret.to_path_buf());
+        } else if let Some(sp) = active_spring {
+            dirs.push(sp.join(ret));
+        }
+        // When `spring_retained_dir` is relative and `spring_dir` is unset (e.g. resuming an
+        // existing Hybrid store via `hybrid_cutoff.toml`), never pass an unresolved CWD-relative
+        // path; `monitor.rs` resolves `spring_retained_dir` against `hybrid_cutoff.toml`'s
+        // `spring_dir`.
+    }
+    dirs
+}
+
+fn has_rotated_spring_ship_segments_in_dir(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path().is_file()
+            && e.file_name().to_str().is_some_and(|name| {
+                [
+                    "trace_history",
+                    "chain_state_history",
+                    "finality_data_history",
+                ]
+                .into_iter()
+                .any(|prefix| {
+                    crate::segment_catalog::parse_segment_filename(name, prefix, "log").is_some()
+                })
+            })
+    })
+}
+
+fn verify_initial_hybrid_ship_cutoff_le_lib(
+    ship_dir: &Path,
+    opts: &ShipDiskStoreOptions,
+    committed_lib: u32,
+) -> Result<()> {
+    if opts.format != ShipStorageFormat::Hybrid
+        || ship_dir.join(SHIP_HYBRID_CUTOFF_FILENAME).is_file()
+    {
+        return Ok(());
+    }
+    if let Some(req_cutoff) = opts.hybrid_cutoff_block {
+        anyhow::ensure!(
+            req_cutoff <= committed_lib,
+            "Hybrid SHiP cutoff block #{req_cutoff} is ahead of committed LIB #{committed_lib}; cutoff must be <= committed LIB so forks cannot cross into read-only Spring history"
+        );
+        return Ok(());
+    }
+    if let Some(ref spring_dir) = opts.spring_dir
+        && !spring_dir.as_os_str().is_empty()
+        && spring_dir.is_dir()
+    {
+        let explicit_retained = opts
+            .spring_retained_dir
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty());
+        let primary_retained = match explicit_retained.clone() {
+            Some(ret) => ret,
+            // Match `HybridShipStore::open` (`resolve_spring_retained_dir_opt`): when rotated
+            // `<stream>-*-*.log` segments sit directly in `spring_dir` root (and not in
+            // `spring_dir/retained/`), probe `spring_dir` root (`PathBuf::new()`).
+            None if has_rotated_spring_ship_segments_in_dir(spring_dir)
+                && !has_rotated_spring_ship_segments_in_dir(
+                    &spring_dir.join(DEFAULT_SPRING_RETAINED_DIR),
+                ) =>
+            {
+                PathBuf::new()
+            }
+            None => PathBuf::from(DEFAULT_SPRING_RETAINED_DIR),
+        };
+        let probe_last = |retained_dir: PathBuf| -> Option<u32> {
+            let scfg = SpringShipStoreConfig {
+                catalog: SpringShipCatalogConfig {
+                    retained_dir,
+                    retain_blocks: None,
+                    ..SpringShipCatalogConfig::default()
+                },
+                store_traces: true,
+                store_deltas: true,
+                store_finality_data: true,
+            };
+            SpringShipStore::open_ro(spring_dir, scfg)
+                .ok()
+                .and_then(|spring_ro| spring_ro.last_block_num())
+        };
+        let mut spring_last = probe_last(primary_retained.clone());
+        if spring_last.is_none()
+            && explicit_retained.is_none()
+            && !primary_retained.as_os_str().is_empty()
+        {
+            spring_last = probe_last(PathBuf::new());
+        }
+        if let Some(spring_last) = spring_last {
+            anyhow::ensure!(
+                spring_last <= committed_lib,
+                "Hybrid SHiP Spring source {} ends at block #{spring_last} which is ahead of committed LIB #{committed_lib}; set [ship].hybrid_cutoff_block <= {committed_lib} or advance LIB first",
+                spring_dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_writer_loop<B: FinalizedBackend + Send>(
     config: NodeRuntimeConfig,
     producer_cfg: ProducerNodeConfig,
+    storage_cfg: NodeStorageConfig,
     key_store: LocalKeyStore,
     snapshot_path: Option<PathBuf>,
     blocks_dir: PathBuf,
@@ -4099,8 +4389,53 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             })));
         }
 
-        let block_log = BlockLog::open(&blocks_dir)
+        let initial_committed_lib = ctrl.state().committed_lib_block_num();
+        let blocks_effective_format = if storage_cfg.legacy_v1_empty_default
+            && storage_cfg.blocks_format == BlockLogFormat::Auto
+        {
+            match detect_block_log_format(&blocks_dir, None).with_context(|| {
+                format!(
+                    "failed detecting BlockLog format at {}",
+                    blocks_dir.display()
+                )
+            })? {
+                Some(_) => BlockLogFormat::Auto,
+                None => BlockLogFormat::NativeV1,
+            }
+        } else {
+            storage_cfg.blocks_format
+        };
+        let block_log_cfg = BlockLogConfig {
+            format: blocks_effective_format,
+            stride: storage_cfg.blocks_stride,
+            max_retained_files: storage_cfg.blocks_max_retained_files.map(|n| n as usize),
+            archive_dir: storage_cfg.blocks_archive_dir.clone(),
+            chain_id: Some(config.chain_id),
+            spring_dir: storage_cfg.blocks_spring_dir.clone(),
+            spring_retained_dir: storage_cfg.blocks_spring_retained_dir.clone(),
+            hybrid_cutoff_block: storage_cfg.blocks_hybrid_cutoff_block,
+            ..BlockLogConfig::default()
+        };
+        verify_initial_hybrid_blocks_cutoff_le_lib(
+            &blocks_dir,
+            &block_log_cfg,
+            initial_committed_lib,
+        )?;
+        let block_log = BlockLog::open_with_config(&blocks_dir, block_log_cfg)
             .with_context(|| format!("failed opening BlockLog at {}", blocks_dir.display()))?;
+        let blocks_hybrid_cutoff = if block_log.format() == BlockLogFormat::Hybrid {
+            read_blocks_hybrid_cutoff(&blocks_dir)?
+        } else {
+            None
+        };
+        if resumed_checkpoint.is_none()
+            && let Some(cutoff) = blocks_hybrid_cutoff
+        {
+            anyhow::ensure!(
+                cutoff <= initial_committed_lib,
+                "Hybrid BlockLog cutoff block #{cutoff} is ahead of committed LIB #{initial_committed_lib}; cutoff must be <= committed LIB so forks cannot cross into read-only Spring history"
+            );
+        }
         let (fork_db, fork_db_corrupt) = ForkDbStore::open_or_recover(&fork_db_path)
             .with_context(|| format!("failed opening ForkDbStore at {}", fork_db_path.display()))?;
         if let Some(reason) = fork_db_corrupt {
@@ -4183,6 +4518,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             ctrl.header_state().to_bootstrap(),
         ));
 
+        let mut ship_hybrid_cutoff: Option<u32> = None;
+        let mut ship_store_raw_block = true;
         let (ship_archive, ship_writer) = if config.ship_listen.is_some()
             || config.ship_dir.is_some()
         {
@@ -4192,22 +4529,66 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 } else {
                     Some(u32::try_from(config.ship_retain_blocks).unwrap_or(u32::MAX))
                 };
-                let disk_store = ShipDiskStore::open_with_config(
-                    ship_dir,
-                    ShipDiskStoreConfig {
-                        retain_blocks,
-                        sync_on_append: false,
+                let ship_effective_format = if storage_cfg.legacy_v1_empty_default
+                    && storage_cfg.ship_format == ShipStorageFormat::Auto
+                {
+                    match detect_ship_storage_format(ship_dir).with_context(|| {
+                        format!("failed detecting SHiP format at {}", ship_dir.display())
+                    })? {
+                        Some(_) => ShipStorageFormat::Auto,
+                        None => ShipStorageFormat::NativeV1,
+                    }
+                } else {
+                    storage_cfg.ship_format
+                };
+                let ship_opts = ShipDiskStoreOptions {
+                    format: ship_effective_format,
+                    retain_blocks,
+                    sync_on_append: false,
+                    stride: storage_cfg.ship_stride,
+                    max_retained_files: storage_cfg.ship_max_retained_files,
+                    archive_dir: storage_cfg.ship_archive_dir.clone(),
+                    zlib_level: storage_cfg.ship_zlib_level,
+                    spring_dir: storage_cfg.ship_spring_dir.clone(),
+                    spring_retained_dir: storage_cfg.ship_spring_retained_dir.clone(),
+                    hybrid_cutoff_block: storage_cfg.ship_hybrid_cutoff_block,
+                    chain_id: Some(config.chain_id),
+                    streams: ShipStreamMask {
+                        raw_block: true,
+                        traces: storage_cfg.ship_trace_history,
+                        deltas: storage_cfg.ship_chain_state_history,
+                        finality_data: config.finality_data_history,
                     },
-                )
-                .with_context(|| {
-                    format!("failed opening SHiP disk store at {}", ship_dir.display())
-                })?;
+                    ..ShipDiskStoreOptions::default()
+                };
+                verify_initial_hybrid_ship_cutoff_le_lib(
+                    ship_dir,
+                    &ship_opts,
+                    initial_committed_lib,
+                )?;
+                let disk_store = ShipDiskStore::open_with_options(ship_dir, ship_opts)
+                    .with_context(|| {
+                        format!("failed opening SHiP disk store at {}", ship_dir.display())
+                    })?;
+                ship_hybrid_cutoff = disk_store.hybrid_cutoff().map(|m| m.cutoff_block);
+                if resumed_checkpoint.is_none()
+                    && let Some(cutoff) = ship_hybrid_cutoff
+                {
+                    anyhow::ensure!(
+                        cutoff <= initial_committed_lib,
+                        "Hybrid SHiP cutoff block #{cutoff} is ahead of committed LIB #{initial_committed_lib}; cutoff must be <= committed LIB so forks cannot cross into read-only Spring history"
+                    );
+                }
+                // Spring `state-history/` never stores `signed_block` on disk; skip duplicating
+                // raw block bytes in SHiP hot RAM and serve `fetch_block = true` via the attached
+                // `RuntimeBlockProvider` fallback (`BlockLog` / `ReversibleBlockCache`).
+                ship_store_raw_block = disk_store.format() != ShipStorageFormat::Spring;
                 let hot_ram_cap = ship_disk_hot_ram_capacity(config.ship_retain_blocks);
                 let archive = ShipArchive::with_disk_store(
                     config.chain_id,
                     hot_ram_cap,
-                    true,
-                    true,
+                    storage_cfg.ship_trace_history,
+                    storage_cfg.ship_chain_state_history,
                     config.finality_data_history,
                     disk_store,
                 );
@@ -4250,8 +4631,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 let archive = ShipArchive::new(
                     config.chain_id,
                     cap,
-                    true,
-                    true,
+                    storage_cfg.ship_trace_history,
+                    storage_cfg.ship_chain_state_history,
                     config.finality_data_history,
                 );
                 archive.set_initial_head(
@@ -4266,9 +4647,20 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 );
                 archive
             };
+            let provider_for_ship = Arc::clone(&provider);
+            let block_lookup: ShipBlockLookup =
+                Arc::new(move |bn: u32| provider_for_ship.get_raw_block_by_num(bn));
             let barrier = ShipWriteBarrier::new();
-            let archive = archive.with_write_barrier(Arc::clone(&barrier));
-            let writer = ShipWriterHandle::spawn(archive.clone(), barrier)?;
+            let archive = archive
+                .with_block_lookup(block_lookup)
+                .with_write_barrier(Arc::clone(&barrier));
+            let writer = ShipWriterHandle::spawn(
+                archive.clone(),
+                barrier,
+                storage_cfg.ship_trace_history,
+                storage_cfg.ship_chain_state_history,
+                config.finality_data_history,
+            )?;
             (Some(archive), Some(writer))
         } else {
             (None, None)
@@ -4308,7 +4700,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             fast_path_counters,
             ship_archive: ship_archive.clone(),
             ship_writer,
+            ship_trace_history: storage_cfg.ship_trace_history,
+            ship_chain_state_history: storage_cfg.ship_chain_state_history,
             ship_finality_data_history: config.finality_data_history,
+            ship_store_raw_block,
             snapshot_dir,
             snapshot_interval_blocks: config.snapshot_interval_blocks,
             applied_since_boot: 0,
@@ -4331,7 +4726,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         ctx.ctrl
             .set_lib_sync_interval(RUNTIME_DURABLE_SYNC_INTERVAL_BLOCKS);
         ctx.ctrl.set_async_periodic_sync(true);
-        ctx.ctrl.set_emit_ship_deltas(ctx.ship_archive.is_some());
+        ctx.ctrl
+            .set_emit_ship_deltas(ctx.ship_archive.is_some() && ctx.ship_chain_state_history);
 
         let init_policy = ctx.ctrl.header_state().active_proposer_policy().clone();
         sync_telemetry_active_schedule(&mut ctx, &init_policy);
@@ -4406,14 +4802,15 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             if let Ok(mut guard) = ctx.latest_header_state.write() {
                 *guard = Arc::new(ctx.ctrl.header_state().clone());
             }
+            let committed_lib = ctx.ctrl.state().committed_lib_block_num();
             if ctx.finalized_since_durable_sync > 0 {
                 let _ = ctx.provider.sync_block_log();
                 if let Some(archive) = ctx.ship_archive.as_ref() {
+                    let _ = archive.flush_irreversible(committed_lib);
                     let _ = archive.sync_disk();
                 }
                 ctx.finalized_since_durable_sync = 0;
             }
-            let committed_lib = ctx.ctrl.state().committed_lib_block_num();
             let pruned = ctx.fork_db.prune_irreversible(committed_lib);
             if pruned > 0 {
                 let _ = ctx.fork_db.persist();
@@ -4428,6 +4825,33 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 block_num: base_head.block_num,
             }
         };
+
+        // Enforce Hybrid `cutoff <= committed_lib` safety guard (after crash-recovery replay on
+        // persistent resume so any deferred LIB blocks already flushed to `BlockLog` advance
+        // `committed_lib` cleanly, while still failing fast whenever any Hybrid cutoff exceeds
+        // committed LIB so live forks can never cross into read-only Spring history).
+        if blocks_hybrid_cutoff.is_some() || ship_hybrid_cutoff.is_some() {
+            if ctx.ctrl.head().last_irreversible_block_num
+                > ctx.ctrl.state().committed_lib_block_num()
+            {
+                ctx.ctrl.flush_irreversible().context(
+                    "failed flushing replayed irreversible blocks for Hybrid cutoff guard",
+                )?;
+            }
+            let committed_lib = ctx.ctrl.state().committed_lib_block_num();
+            if let Some(cutoff) = blocks_hybrid_cutoff {
+                anyhow::ensure!(
+                    cutoff <= committed_lib,
+                    "Hybrid BlockLog cutoff block #{cutoff} is ahead of committed LIB #{committed_lib}; cutoff must be <= committed LIB so forks cannot cross into read-only Spring history"
+                );
+            }
+            if let Some(cutoff) = ship_hybrid_cutoff {
+                anyhow::ensure!(
+                    cutoff <= committed_lib,
+                    "Hybrid SHiP cutoff block #{cutoff} is ahead of committed LIB #{committed_lib}; cutoff must be <= committed LIB so forks cannot cross into read-only Spring history"
+                );
+            }
+        }
 
         let initial_head = ctx.ctrl.head();
         if let Some(archive) = ctx.ship_archive.as_ref() {
@@ -4743,10 +5167,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     if let Some(ship_writer) = ctx.ship_writer.take() {
         ship_writer.shutdown_and_join();
     }
+    let committed_lib = ctx.ctrl.state().committed_lib_block_num();
     if let Some(archive) = ctx.ship_archive.as_ref() {
+        let _ = archive.flush_irreversible(committed_lib);
         let _ = archive.sync_disk();
     }
-    let committed_lib = ctx.ctrl.state().committed_lib_block_num();
     let _ = ctx.fork_db.prune_irreversible(committed_lib);
     let _ = ctx.fork_db.persist();
 }
@@ -4981,6 +5406,7 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     if do_durable_checkpoint {
         let _ = ctx.provider.sync_block_log();
         if let Some(archive) = ctx.ship_archive.as_ref() {
+            let _ = archive.flush_irreversible(committed_lib);
             let _ = archive.sync_disk();
         }
         let _ = ctx.fork_db.persist();
@@ -5003,7 +5429,8 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         head_block_num: block_num,
         head_block_id: block_id,
     };
-    let ship_raw_block = ctx.ship_writer.is_some().then(|| Arc::clone(&raw_shared));
+    let ship_raw_block =
+        (ctx.ship_writer.is_some() && ctx.ship_store_raw_block).then(|| Arc::clone(&raw_shared));
     ctx.provider
         .record_applied_block(block_num, block_id, raw_shared, new_head_info);
     ctx.provider.record_light_proof(
@@ -5020,19 +5447,15 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         },
     );
 
-    // 5. Offload exact Spring SHiP v1 trace/delta/finality serialization, Zlib compression, and
+    // 5. Offload exact Spring SHiP v1 trace/delta/finality serialization, compression, and
     //    `ShipDiskStore` persistence onto the bounded ordered `antelope-ship-writer` thread.
-    if let (Some(ship_writer), Some(payload), Some(raw_block)) = (
-        ctx.ship_writer.as_ref(),
-        detailed.ship_payload,
-        ship_raw_block,
-    ) {
+    if let (Some(ship_writer), Some(payload)) = (ctx.ship_writer.as_ref(), detailed.ship_payload) {
         ship_writer.enqueue(ShipWriterJob {
             seq: 0,
             block_num,
             block_id,
             prev_block_id: prev_id,
-            raw_block,
+            raw_block: ship_raw_block,
             onblock_trace: payload.onblock_trace,
             transaction_traces: payload.transaction_traces,
             ship_deltas: payload.ship_deltas,
@@ -5302,6 +5725,8 @@ fn apply_block_in_writer<B: FinalizedBackend>(
         let side_effects = SideEffectDetailed::from_owned(
             detailed,
             ctx.ship_writer.is_some(),
+            ctx.ship_trace_history,
+            ctx.ship_chain_state_history,
             ctx.ship_finality_data_history,
             ctx.monitor_enabled,
         );
@@ -5577,6 +6002,8 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                         let side_effects = SideEffectDetailed::from_owned(
                             entry.detailed,
                             ctx.ship_writer.is_some(),
+                            ctx.ship_trace_history,
+                            ctx.ship_chain_state_history,
                             ctx.ship_finality_data_history,
                             ctx.monitor_enabled,
                         );
@@ -5639,6 +6066,8 @@ fn apply_block_in_writer<B: FinalizedBackend>(
                 let side_effects = SideEffectDetailed::from_owned(
                     entry.detailed,
                     ctx.ship_writer.is_some(),
+                    ctx.ship_trace_history,
+                    ctx.ship_chain_state_history,
                     ctx.ship_finality_data_history,
                     ctx.monitor_enabled,
                 );
@@ -6039,6 +6468,8 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     let side_effects = SideEffectDetailed::from_borrowed(
         &produced.detailed,
         ctx.ship_writer.is_some(),
+        ctx.ship_trace_history,
+        ctx.ship_chain_state_history,
         ctx.ship_finality_data_history,
         ctx.monitor_enabled,
     );
@@ -8315,5 +8746,774 @@ mod tests {
             "ReversibleBlockCache must share one Arc<[u8]> between by_num and by_id"
         );
         assert!(Arc::ptr_eq(by_num_arc, &shared));
+    }
+
+    #[tokio::test]
+    async fn runtime_wires_native_v2_spring_block_lookup_stream_skips_and_hybrid_lib_guard() {
+        use crate::replay::read_blocks_file;
+        use crate::ship_server::{
+            GetBlocksRequestV0, GetBlocksRequestV1, ShipRequest, ShipResult, ShipWsClient,
+        };
+        use antelope_primitives::{BlockHeader, SignedBlockHeader, WireSignature};
+
+        let root = workspace_root();
+        let spec = ChainSpec::from_toml_file(root.join("specs/telos-testnet.toml"))
+            .expect("load telos-testnet spec");
+        let snap_path = root.join(
+            "crates/core/antelope-chain/tests/fixtures/telos_testnet_458494128_minimal.bin.gz",
+        );
+        let blocks_path = root.join(
+            "crates/core/antelope-chain/tests/fixtures/telos_testnet_blocks_458494129_458494130.json",
+        );
+        let raw_blocks = read_blocks_file(&blocks_path).expect("read golden blocks");
+        assert_eq!(raw_blocks.len(), 2);
+        let sb129 = SignedBlock::from_fc_bytes(&raw_blocks[0]).expect("decode #458494129");
+        let sb130 = SignedBlock::from_fc_bytes(&raw_blocks[1]).expect("decode #458494130");
+        let id128 = sb129.signed_header.header.previous;
+        let id129 = sb129.block_id().expect("id129");
+        let id130 = sb130.block_id().expect("id130");
+
+        let tmp = TempDir::new().expect("tempdir");
+
+        let mk_runtime_cfg =
+            |name: &str,
+             ship_dir: Option<PathBuf>,
+             finality_data_history: bool,
+             snapshot: Option<String>| NodeRuntimeConfig {
+                chain_id: spec.network.chain_id,
+                spec: spec.clone(),
+                allow_chain_id_override: false,
+                snapshot,
+                reset_from_snapshot: false,
+                snapshot_sha256: None,
+                allow_insecure_http: false,
+                backend: ReplayBackendKind::Mdbx,
+                data_dir: tmp.path().join(name),
+                redb_path: None,
+                mdbx_path: None,
+                engine: ExecutionTier::Wasmi,
+                p2p_listen: None,
+                p2p_peers: Vec::new(),
+                p2p_suppress_tx_gossip: false,
+                p2p_tx_isolated_peers: Vec::new(),
+                http_listen: None,
+                ship_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                ship_dir,
+                monitor_listen: None,
+                deep_api: None,
+                wormdb: None,
+                state_commitment_hook: false,
+                finality_data_history,
+                ship_retain_blocks: 0,
+                snapshot_dir: None,
+                snapshot_interval_blocks: None,
+                enable_admin_snapshot_api: false,
+                io_timeout: Duration::from_secs(10),
+                max_frame_bytes: crate::p2p::DEFAULT_MAX_FRAME_BYTES,
+                sync_batch_size: 16,
+                contracts_console: false,
+            };
+
+        // -------------------------------------------------------------------------
+        // 1. NativeV2 boot + hot-path stream skips (`deltas=false`, `finality=false`).
+        // -------------------------------------------------------------------------
+        let v2_ship_dir = tmp.path().join("v2-ship");
+        let v2_storage = NodeStorageConfig {
+            blocks_format: BlockLogFormat::NativeV2,
+            ship_format: ShipStorageFormat::NativeV2,
+            ship_trace_history: true,
+            ship_chain_state_history: false,
+            ..NodeStorageConfig::default()
+        };
+        let v2_handle = NodeRuntime::start_with_storage_options(
+            mk_runtime_cfg(
+                "node-v2",
+                Some(v2_ship_dir.clone()),
+                false,
+                Some(snap_path.display().to_string()),
+            ),
+            v2_storage,
+        )
+        .await
+        .expect("start NativeV2 runtime");
+        assert_eq!(v2_handle.block_log_format(), BlockLogFormat::NativeV2);
+        assert_eq!(
+            v2_handle.ship_archive().unwrap().disk_format(),
+            Some(ShipStorageFormat::NativeV2)
+        );
+        for raw in &raw_blocks {
+            v2_handle
+                .apply_raw_block(raw.clone())
+                .await
+                .expect("apply golden block on NativeV2");
+        }
+        let v2_ship_addr = v2_handle.ship_local_addr().expect("v2 ship addr");
+        let (mut v2_ws, _) =
+            ShipWsClient::connect(v2_ship_addr, Duration::from_secs(5), 4 * 1024 * 1024)
+                .await
+                .expect("connect v2 ship");
+        v2_ws
+            .send_request(&ShipRequest::GetStatusV1)
+            .await
+            .expect("v2 status");
+        match v2_ws.recv_result().await.expect("v2 status reply") {
+            ShipResult::GetStatusV1(st) => {
+                assert_eq!(st.base.trace_begin_block, 458_494_129);
+                assert_eq!(st.base.trace_end_block, 458_494_131);
+                assert_eq!(st.base.chain_state_begin_block, 0);
+                assert_eq!(st.base.chain_state_end_block, 0);
+                assert_eq!(st.finality_data_begin_block, 0);
+                assert_eq!(st.finality_data_end_block, 0);
+            }
+            other => panic!("expected GetStatusV1, got {other:?}"),
+        }
+        v2_ws
+            .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: 458_494_129,
+                    end_block_num: 458_494_131,
+                    max_messages_in_flight: 2,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: true,
+                },
+                fetch_finality_data: true,
+            }))
+            .await
+            .expect("v2 get_blocks_v1");
+        for (i, expected_bn) in [458_494_129u32, 458_494_130u32].into_iter().enumerate() {
+            match v2_ws.recv_result().await.expect("recv v2 block") {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, expected_bn);
+                    assert_eq!(r.base.block.as_deref(), Some(raw_blocks[i].as_slice()));
+                    assert!(r.base.traces.as_ref().is_some_and(|v| !v.is_empty()));
+                    assert_eq!(
+                        r.base.deltas, None,
+                        "disabled chain_state_history must be skipped on hot path"
+                    );
+                    assert_eq!(
+                        r.finality_data, None,
+                        "disabled finality_data_history must be skipped on hot path"
+                    );
+                }
+                other => panic!("expected GetBlocksV1, got {other:?}"),
+            }
+        }
+        v2_ws.close().await.expect("close v2 ws");
+        v2_handle.wait_stopped().await.expect("stop v2 runtime");
+        assert!(
+            !v2_ship_dir
+                .join(crate::ship_store::SHIP_LOG_FILENAME)
+                .exists(),
+            "NativeV2 SHiP must not create legacy NativeV1 ship_history.log"
+        );
+
+        // Synthetic block #458,494,128 used to seed irreversible Spring `blocks.log` headers
+        // (matching snapshot height) for cold Auto-detect resume and Hybrid cross-cutoff tests.
+        let mut prev127 = [0x11u8; 32];
+        prev127[0..4].copy_from_slice(&458_494_127u32.to_be_bytes());
+        let sb128 = SignedBlock {
+            signed_header: SignedBlockHeader {
+                header: BlockHeader {
+                    timestamp: BlockSlot::new(10_000),
+                    producer: "eosio".parse::<Name>().unwrap(),
+                    confirmed: 0,
+                    previous: Checksum256::from_bytes(prev127),
+                    transaction_mroot: Checksum256::ZERO,
+                    action_mroot: Checksum256::ZERO,
+                    schedule_version: 1,
+                    new_producers: None,
+                    header_extensions: Vec::new(),
+                },
+                producer_signature: WireSignature::K1([0u8; 65]),
+            },
+            transactions: Vec::new(),
+            block_extensions: Vec::new(),
+        };
+        let raw128 = sb128.to_fc_bytes().expect("encode synthetic #458494128");
+        let synthetic_id128 = sb128.block_id().expect("synthetic id128");
+
+        // -------------------------------------------------------------------------
+        // 2. Spring boot + `fetch_block = true` fallback via `RuntimeBlockProvider`
+        //    (live + across cold Auto-detect restart).
+        // -------------------------------------------------------------------------
+        let spring_ship_dir = tmp.path().join("spring-ship");
+        {
+            // Seed irreversible Spring `blocks.log` at snapshot height #458,494,128 so `blocks/`
+            // is non-empty on disk (Spring creates `blocks.log` lazily on first irreversible block)
+            // and cold `Auto` resume auto-detects `BlockLogFormat::Spring`.
+            let spring_blocks_dir = tmp.path().join("node-spring").join("blocks");
+            let mut log = BlockLog::open_with_config(
+                &spring_blocks_dir,
+                BlockLogConfig::spring().with_chain_id(spec.network.chain_id),
+            )
+            .expect("seed node-spring blocks");
+            log.append_raw(458_494_128, synthetic_id128, &raw128)
+                .expect("append #458494128 to node-spring blocks");
+        }
+        let spring_storage = NodeStorageConfig {
+            blocks_format: BlockLogFormat::Spring,
+            ship_format: ShipStorageFormat::Spring,
+            ship_zlib_level: 1,
+            ..NodeStorageConfig::default()
+        };
+        let sp_handle = NodeRuntime::start_with_storage_options(
+            mk_runtime_cfg(
+                "node-spring",
+                Some(spring_ship_dir.clone()),
+                true,
+                Some(snap_path.display().to_string()),
+            ),
+            spring_storage,
+        )
+        .await
+        .expect("start Spring runtime");
+        assert_eq!(sp_handle.block_log_format(), BlockLogFormat::Spring);
+        assert_eq!(
+            sp_handle.ship_archive().unwrap().disk_format(),
+            Some(ShipStorageFormat::Spring)
+        );
+        for raw in &raw_blocks {
+            sp_handle
+                .apply_raw_block(raw.clone())
+                .await
+                .expect("apply golden block on Spring");
+        }
+        // Spring SHiP stores `raw_block == None` on disk & hot cache; verify `fetch_block = true`
+        // serves exact signed_block bytes via attached `RuntimeBlockProvider` fallback.
+        assert_eq!(
+            sp_handle
+                .ship_archive()
+                .unwrap()
+                .get_block(458_494_129)
+                .unwrap()
+                .raw_block,
+            None
+        );
+        let sp_ship_addr = sp_handle.ship_local_addr().expect("spring ship addr");
+        let (mut sp_ws, _) =
+            ShipWsClient::connect(sp_ship_addr, Duration::from_secs(5), 4 * 1024 * 1024)
+                .await
+                .expect("connect spring ship");
+        sp_ws
+            .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: 458_494_129,
+                    end_block_num: 458_494_131,
+                    max_messages_in_flight: 2,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: true,
+                },
+                fetch_finality_data: true,
+            }))
+            .await
+            .expect("spring get_blocks_v1");
+        for (i, expected_bn) in [458_494_129u32, 458_494_130u32].into_iter().enumerate() {
+            match sp_ws.recv_result().await.expect("recv spring block") {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, expected_bn);
+                    assert_eq!(
+                        r.base.block.as_deref(),
+                        Some(raw_blocks[i].as_slice()),
+                        "Spring SHiP must serve full signed_block via RuntimeBlockProvider fallback"
+                    );
+                    assert!(r.base.traces.as_ref().is_some_and(|v| !v.is_empty()));
+                    assert!(r.base.deltas.as_ref().is_some_and(|v| !v.is_empty()));
+                    assert!(r.finality_data.as_ref().is_some_and(|v| !v.is_empty()));
+                }
+                other => panic!("expected GetBlocksV1, got {other:?}"),
+            }
+        }
+        sp_ws.close().await.expect("close spring ws");
+        sp_handle.wait_stopped().await.expect("stop spring runtime");
+        assert!(spring_ship_dir.join("trace_history.log").is_file());
+        assert!(spring_ship_dir.join("chain_state_history.log").is_file());
+        assert!(spring_ship_dir.join("finality_data_history.log").is_file());
+
+        // Cold Auto-detect restart WITHOUT snapshot: Spring SHiP `fetch_block = true` continues
+        // serving full signed blocks seamlessly via `RuntimeBlockProvider`.
+        let sp_resumed = NodeRuntime::start_with_storage_options(
+            mk_runtime_cfg("node-spring", Some(spring_ship_dir.clone()), true, None),
+            NodeStorageConfig::default(),
+        )
+        .await
+        .expect("resume Spring runtime with Auto format");
+        assert_eq!(sp_resumed.block_log_format(), BlockLogFormat::Spring);
+        assert_eq!(
+            sp_resumed.ship_archive().unwrap().disk_format(),
+            Some(ShipStorageFormat::Spring)
+        );
+        let (mut sp_ws2, _) = ShipWsClient::connect(
+            sp_resumed.ship_local_addr().unwrap(),
+            Duration::from_secs(5),
+            4 * 1024 * 1024,
+        )
+        .await
+        .expect("connect resumed spring ship");
+        sp_ws2
+            .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: 458_494_129,
+                    end_block_num: 458_494_131,
+                    max_messages_in_flight: 2,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: false,
+                },
+                fetch_finality_data: false,
+            }))
+            .await
+            .expect("resumed spring get_blocks_v1");
+        for (i, expected_bn) in [458_494_129u32, 458_494_130u32].into_iter().enumerate() {
+            match sp_ws2
+                .recv_result()
+                .await
+                .expect("recv resumed spring block")
+            {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, expected_bn);
+                    assert_eq!(r.base.block.as_deref(), Some(raw_blocks[i].as_slice()));
+                }
+                other => panic!("expected GetBlocksV1, got {other:?}"),
+            }
+        }
+        sp_ws2.close().await.expect("close resumed spring ws");
+        sp_resumed
+            .wait_stopped()
+            .await
+            .expect("stop resumed spring runtime");
+
+        // -------------------------------------------------------------------------
+        // 3. Hybrid `cutoff <= committed_lib` startup guard + valid Hybrid boot.
+        // -------------------------------------------------------------------------
+        // 3a. Seed RO Spring blocks & SHiP ending at #458,494,130 (> committed LIB #458,494,128).
+        let ahead_spring_blocks = tmp.path().join("ahead-spring-blocks");
+        {
+            let mut log = BlockLog::open_with_config(
+                &ahead_spring_blocks,
+                BlockLogConfig::spring().with_chain_id(spec.network.chain_id),
+            )
+            .expect("seed ahead spring blocks");
+            log.append_raw(458_494_129, id129, &raw_blocks[0])
+                .expect("append 129");
+            log.append_raw(458_494_130, id130, &raw_blocks[1])
+                .expect("append 130");
+        }
+        let bad_hybrid_blocks_dir = tmp.path().join("node-hybrid-bad-blocks");
+        let err_blk = match NodeRuntime::start_with_storage_options(
+            mk_runtime_cfg(
+                "node-hybrid-bad-blocks",
+                None,
+                true,
+                Some(snap_path.display().to_string()),
+            ),
+            NodeStorageConfig {
+                blocks_format: BlockLogFormat::Hybrid,
+                blocks_spring_dir: Some(ahead_spring_blocks.clone()),
+                ..NodeStorageConfig::default()
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("Hybrid blocks cutoff > committed LIB must fail fast"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err_blk:#}").contains("ahead of committed LIB"),
+            "unexpected Hybrid blocks cutoff error: {err_blk:#}"
+        );
+        assert!(
+            !bad_hybrid_blocks_dir
+                .join("blocks")
+                .join(BLOCKS_HYBRID_CUTOFF_FILENAME)
+                .exists(),
+            "failing Hybrid blocks guard must not persist hybrid_cutoff.toml"
+        );
+
+        let bad_hybrid_ship_dir = tmp.path().join("hybrid-bad-ship");
+        let err_ship = match NodeRuntime::start_with_storage_options(
+            mk_runtime_cfg(
+                "node-hybrid-bad-ship",
+                Some(bad_hybrid_ship_dir.clone()),
+                true,
+                Some(snap_path.display().to_string()),
+            ),
+            NodeStorageConfig {
+                ship_format: ShipStorageFormat::Hybrid,
+                ship_spring_dir: Some(spring_ship_dir.clone()),
+                ..NodeStorageConfig::default()
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("Hybrid SHiP cutoff > committed LIB must fail fast"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err_ship:#}").contains("ahead of committed LIB"),
+            "unexpected Hybrid SHiP cutoff error: {err_ship:#}"
+        );
+        assert!(
+            !bad_hybrid_ship_dir
+                .join(SHIP_HYBRID_CUTOFF_FILENAME)
+                .exists(),
+            "failing Hybrid SHiP guard must not persist hybrid_cutoff.toml"
+        );
+
+        // 3a-ii. Frozen rotated Spring SHiP segments sitting directly in `spring_dir` root
+        //        (no active `.log`, no `retained/` subdir, `spring_retained_dir = None`) ahead of
+        //        committed LIB must also reject before persisting `hybrid_cutoff.toml`.
+        let root_rotated_spring_ship = tmp.path().join("root-rotated-spring-ship");
+        {
+            let mut ship = ShipDiskStore::open_with_options(
+                &root_rotated_spring_ship,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Spring,
+                    stride: 2,
+                    retained_dir: Some(PathBuf::new()),
+                    zlib_level: 1,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .expect("seed root-rotated spring ship");
+            for (bn, bid, prev) in [
+                (458_494_129u32, id129, id128),
+                (458_494_130u32, id130, id129),
+                (
+                    458_494_131u32,
+                    Checksum256::from_bytes({
+                        let mut b = [0x31u8; 32];
+                        b[0..4].copy_from_slice(&458_494_131u32.to_be_bytes());
+                        b
+                    }),
+                    id130,
+                ),
+            ] {
+                let pos = BlockPosition {
+                    block_num: bn,
+                    block_id: bid,
+                };
+                ship.replace_or_append_with_lib(
+                    &ShipBlockRecord {
+                        block_num: bn,
+                        block_id: bid,
+                        prev_block_id: Some(prev),
+                        raw_block: None,
+                        traces: Some(vec![0x00]),
+                        deltas: Some(vec![0x00]),
+                        finality_data: Some(vec![0x01]),
+                    },
+                    pos,
+                )
+                .expect("append root-rotated spring ship block");
+            }
+            ship.sync_all().expect("sync root-rotated spring ship");
+        }
+        // Strip active `.log`/`.index` files so ONLY frozen rotated `<stream>-*-*.log` files
+        // remain directly in `spring_dir` root (and no `retained/` subdirectory exists).
+        for prefix in [
+            "trace_history",
+            "chain_state_history",
+            "finality_data_history",
+        ] {
+            let _ = fs::remove_file(root_rotated_spring_ship.join(format!("{prefix}.log")));
+            let _ = fs::remove_file(root_rotated_spring_ship.join(format!("{prefix}.index")));
+        }
+        assert!(
+            !root_rotated_spring_ship
+                .join(DEFAULT_SPRING_RETAINED_DIR)
+                .exists()
+        );
+        assert!(has_rotated_spring_ship_segments_in_dir(
+            &root_rotated_spring_ship
+        ));
+        let bad_root_hybrid_ship_dir = tmp.path().join("hybrid-bad-root-ship");
+        let err_root_ship = match NodeRuntime::start_with_storage_options(
+            mk_runtime_cfg(
+                "node-hybrid-bad-root-ship",
+                Some(bad_root_hybrid_ship_dir.clone()),
+                true,
+                Some(snap_path.display().to_string()),
+            ),
+            NodeStorageConfig {
+                ship_format: ShipStorageFormat::Hybrid,
+                ship_spring_dir: Some(root_rotated_spring_ship),
+                ship_spring_retained_dir: None,
+                ..NodeStorageConfig::default()
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("Hybrid SHiP root-rotated cutoff > committed LIB must fail fast"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err_root_ship:#}").contains("ahead of committed LIB"),
+            "unexpected Hybrid SHiP root-rotated cutoff error: {err_root_ship:#}"
+        );
+        assert!(
+            !bad_root_hybrid_ship_dir
+                .join(SHIP_HYBRID_CUTOFF_FILENAME)
+                .exists(),
+            "failing Hybrid SHiP root-rotated guard must not persist hybrid_cutoff.toml"
+        );
+
+        // 3b. Valid Hybrid boot (`cutoff == committed_lib == 458,494,128`): RO Spring #458,494,128
+        //     + RW NativeV2 #458,494,129..=#458,494,130 streamed seamlessly over SHiP WebSocket.
+        let valid_spring_blocks = tmp.path().join("valid-spring-blocks");
+        let valid_spring_ship = tmp.path().join("valid-spring-ship");
+        {
+            let mut log = BlockLog::open_with_config(
+                &valid_spring_blocks,
+                BlockLogConfig::spring().with_chain_id(spec.network.chain_id),
+            )
+            .expect("seed valid spring blocks");
+            log.append_raw(458_494_128, synthetic_id128, &raw128)
+                .expect("append #458494128");
+        }
+        {
+            let mut ship = ShipDiskStore::open_with_options(
+                &valid_spring_ship,
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Spring,
+                    zlib_level: 1,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .expect("seed valid spring ship");
+            let pos128 = BlockPosition {
+                block_num: 458_494_128,
+                block_id: id128,
+            };
+            ship.replace_or_append_with_lib(
+                &ShipBlockRecord {
+                    block_num: 458_494_128,
+                    block_id: id128,
+                    prev_block_id: Some(Checksum256::from_bytes(prev127)),
+                    raw_block: None,
+                    traces: Some(vec![0x00]),
+                    deltas: Some(vec![0x00]),
+                    finality_data: Some(vec![0x01, 0x02]),
+                },
+                pos128,
+            )
+            .expect("append spring ship #458494128");
+            ship.sync_all().expect("sync valid spring ship");
+        }
+
+        let hybrid_ship_dir = tmp.path().join("hybrid-ship");
+        let hyb_handle = NodeRuntime::start_with_storage_options(
+            mk_runtime_cfg(
+                "node-hybrid-ok",
+                Some(hybrid_ship_dir.clone()),
+                true,
+                Some(snap_path.display().to_string()),
+            ),
+            NodeStorageConfig {
+                blocks_format: BlockLogFormat::Hybrid,
+                blocks_spring_dir: Some(valid_spring_blocks),
+                blocks_hybrid_cutoff_block: Some(458_494_128),
+                ship_format: ShipStorageFormat::Hybrid,
+                ship_spring_dir: Some(valid_spring_ship),
+                ship_hybrid_cutoff_block: Some(458_494_128),
+                ..NodeStorageConfig::default()
+            },
+        )
+        .await
+        .expect("valid Hybrid runtime (cutoff == committed LIB) must start cleanly");
+        assert_eq!(hyb_handle.block_log_format(), BlockLogFormat::Hybrid);
+        assert_eq!(
+            hyb_handle.ship_archive().unwrap().disk_format(),
+            Some(ShipStorageFormat::Hybrid)
+        );
+        for raw in &raw_blocks {
+            hyb_handle
+                .apply_raw_block(raw.clone())
+                .await
+                .expect("apply golden block on Hybrid");
+        }
+        let (mut hyb_ws, _) = ShipWsClient::connect(
+            hyb_handle.ship_local_addr().unwrap(),
+            Duration::from_secs(5),
+            4 * 1024 * 1024,
+        )
+        .await
+        .expect("connect Hybrid ship");
+        hyb_ws
+            .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: 458_494_128,
+                    end_block_num: 458_494_131,
+                    max_messages_in_flight: 3,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: true,
+                },
+                fetch_finality_data: true,
+            }))
+            .await
+            .expect("hybrid cross-cutoff get_blocks_v1");
+        let expected_blocks: [(u32, &[u8]); 3] = [
+            (458_494_128, raw128.as_slice()),
+            (458_494_129, raw_blocks[0].as_slice()),
+            (458_494_130, raw_blocks[1].as_slice()),
+        ];
+        for (expected_bn, expected_raw) in expected_blocks {
+            match hyb_ws.recv_result().await.expect("recv Hybrid block") {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, expected_bn);
+                    assert_eq!(
+                        r.base.block.as_deref(),
+                        Some(expected_raw),
+                        "Hybrid SHiP must serve block #{expected_bn} seamlessly across cutoff"
+                    );
+                    assert!(r.base.traces.is_some());
+                    assert!(r.base.deltas.is_some());
+                    assert!(r.finality_data.is_some());
+                }
+                other => panic!("expected GetBlocksV1, got {other:?}"),
+            }
+        }
+        hyb_ws.close().await.expect("close Hybrid ws");
+        hyb_handle
+            .wait_stopped()
+            .await
+            .expect("stop Hybrid runtime");
+        assert!(hybrid_ship_dir.join(SHIP_HYBRID_CUTOFF_FILENAME).is_file());
+    }
+
+    #[test]
+    fn resolve_telemetry_extra_dirs_resolves_relative_spring_retained_against_spring_dir() {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("node");
+        let blocks_dir = data_dir.join("blocks");
+        let ship_dir = data_dir.join("ship");
+        let spring_blocks_dir = tmp.path().join("spring-blocks");
+        let spring_blocks_sibling_ret = tmp.path().join("spring-blocks-retained");
+        let spring_ship_dir = tmp.path().join("spring-ship");
+        let spring_ship_nested_ret = spring_ship_dir.join("retained");
+        let abs_ret = tmp.path().join("abs-retained");
+
+        fs::create_dir_all(&blocks_dir).unwrap();
+        fs::create_dir_all(&ship_dir).unwrap();
+        fs::create_dir_all(&spring_blocks_dir).unwrap();
+        fs::create_dir_all(&spring_blocks_sibling_ret).unwrap();
+        fs::create_dir_all(&spring_ship_nested_ret).unwrap();
+        fs::create_dir_all(&abs_ret).unwrap();
+
+        // 1. Direct unit checks for relative (`retained`, `../...`), absolute, and unset `spring_dir`.
+        assert_eq!(
+            resolve_telemetry_extra_dirs(
+                Some(&spring_blocks_dir),
+                Some(Path::new("../spring-blocks-retained")),
+            ),
+            vec![
+                spring_blocks_dir.clone(),
+                spring_blocks_dir.join("../spring-blocks-retained"),
+            ]
+        );
+        assert_eq!(
+            resolve_telemetry_extra_dirs(Some(&spring_ship_dir), Some(Path::new("retained"))),
+            vec![spring_ship_dir.clone(), spring_ship_dir.join("retained")]
+        );
+        assert_eq!(
+            resolve_telemetry_extra_dirs(Some(&spring_blocks_dir), Some(&abs_ret)),
+            vec![spring_blocks_dir.clone(), abs_ret]
+        );
+        assert!(
+            resolve_telemetry_extra_dirs(None, Some(Path::new("retained"))).is_empty(),
+            "relative spring_retained_dir without spring_dir must never leak CWD-relative path"
+        );
+
+        // 2. End-to-end TelemetryHub byte accounting with sibling `../spring-blocks-retained`
+        //    and nested `retained` (deduplicated against `spring_ship_dir` recursion).
+        fs::write(blocks_dir.join("blocks_active.zblk"), vec![0x11; 100]).unwrap();
+        fs::write(spring_blocks_dir.join("blocks.log"), vec![0x22; 200]).unwrap();
+        fs::write(
+            spring_blocks_sibling_ret.join("blocks-1-10.log"),
+            vec![0x33; 300],
+        )
+        .unwrap();
+        fs::write(
+            spring_blocks_sibling_ret.join("blocks-1-10.index"),
+            vec![0x44; 40],
+        )
+        .unwrap();
+
+        fs::write(ship_dir.join("ship_active.zseg"), vec![0x55; 500]).unwrap();
+        fs::write(
+            spring_ship_nested_ret.join("trace_history-1-10.log"),
+            vec![0x66; 600],
+        )
+        .unwrap();
+        fs::write(
+            spring_ship_nested_ret.join("trace_history-1-10.index"),
+            vec![0x77; 70],
+        )
+        .unwrap();
+
+        let telemetry = TelemetryHub::new(TelemetryInit {
+            network: "test-net".to_owned(),
+            chain_id: Checksum256::ZERO,
+            backend: "mdbx",
+            engine: "wasmi",
+            timing: antelope_primitives::TimingSpec {
+                block_interval_ms: 500,
+                epoch_ms: 946_684_800_000,
+                blocks_per_round: 12,
+            },
+            boot_mode_label: "snapshot".to_owned(),
+            data_dir: data_dir.clone(),
+            state_path: None,
+            blocks_dir,
+            fork_db_path: data_dir.join("fork_db.dat"),
+            configured_peers: Vec::new(),
+            http_listen: None,
+            ship_listen: None,
+            p2p_listen: None,
+            monitor_listen: None,
+            deep_api_listen: None,
+            wormdb_endpoint: None,
+            producer_names: Vec::new(),
+            finalizer_keys_count: 0,
+        });
+        telemetry.set_storage_dirs(
+            Some(ship_dir),
+            resolve_telemetry_extra_dirs(
+                Some(&spring_blocks_dir),
+                Some(Path::new("../spring-blocks-retained")),
+            ),
+            resolve_telemetry_extra_dirs(Some(&spring_ship_dir), Some(Path::new("retained"))),
+        );
+        telemetry.sample_1hz_tick();
+
+        let snap = telemetry.snapshot(0, 0, 0);
+        assert_eq!(
+            snap.storage.block_log_bytes,
+            100 + 200 + 300,
+            "sibling ../spring-blocks-retained .log must be counted"
+        );
+        assert_eq!(
+            snap.storage.block_index_bytes, 40,
+            "sibling ../spring-blocks-retained .index must be counted"
+        );
+        assert_eq!(
+            snap.storage.ship_log_bytes,
+            500 + 600,
+            "nested spring_ship/retained .log must be counted once without double counting"
+        );
+        assert_eq!(
+            snap.storage.ship_index_bytes, 70,
+            "nested spring_ship/retained .index must be counted once"
+        );
     }
 }

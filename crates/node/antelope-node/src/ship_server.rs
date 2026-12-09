@@ -29,7 +29,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::ship_store::{ShipDiskStore, ShipStoreError, ShipStoreStats};
+use crate::ship_store::{ShipDiskStore, ShipStoreError, ShipStoreStats, ShipStreamMask};
+use crate::zstd_segment::ZstdReadMetrics;
 
 /// Default maximum accepted incoming client WebSocket frame/message size (`4 MiB`).
 pub const DEFAULT_SHIP_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -1508,6 +1509,20 @@ pub struct ShipBlockRecord {
     pub finality_data: Option<Vec<u8>>,
 }
 
+/// Optional fallback callback returning raw `fc::raw`-encoded `SignedBlock` bytes by block
+/// number (typically backed by `BlockLog` + reversible cache) when SHiP storage omits
+/// `raw_block` (such as Spring `state-history/` format or deduplicated `NativeV2`).
+pub type ShipBlockLookup = Arc<dyn Fn(u32) -> Option<Vec<u8>> + Send + Sync>;
+
+#[derive(Clone)]
+struct DebugBlockLookup(ShipBlockLookup);
+
+impl std::fmt::Debug for DebugBlockLookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ShipBlockLookup(<fn>)")
+    }
+}
+
 #[derive(Debug)]
 struct ShipArchiveInner {
     chain_id: Checksum256,
@@ -1523,6 +1538,10 @@ struct ShipArchiveInner {
     block_ids: BTreeMap<u32, Checksum256>,
     /// Optional persistent on-disk SHiP archive backing historical lookups across restarts.
     disk: Option<ShipDiskStore>,
+    /// Optional fallback block-byte lookup (`BlockLog` / reversible cache) used when a SHiP
+    /// record omits `raw_block` (e.g. Spring `state-history/` mode) and the client requests
+    /// `fetch_block = true`.
+    block_lookup: Option<DebugBlockLookup>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1680,6 +1699,7 @@ impl ShipArchive {
                 blocks: BTreeMap::new(),
                 block_ids: BTreeMap::new(),
                 disk: None,
+                block_lookup: None,
             })),
             block_tx,
             event_tx,
@@ -1727,6 +1747,7 @@ impl ShipArchive {
                 blocks: BTreeMap::new(),
                 block_ids,
                 disk: Some(disk_store),
+                block_lookup: None,
             })),
             block_tx,
             event_tx,
@@ -1740,6 +1761,39 @@ impl ShipArchive {
     pub(crate) fn with_write_barrier(mut self, barrier: Arc<ShipWriteBarrier>) -> Self {
         self.write_barrier = Some(barrier);
         self
+    }
+
+    /// Attaches an optional [`ShipBlockLookup`] fallback callback used to serve
+    /// `fetch_block = true` when a stored SHiP record omits `raw_block` (such as Spring
+    /// `state-history/` format or deduplicated `NativeV2`).
+    #[must_use]
+    pub fn with_block_lookup(self, lookup: ShipBlockLookup) -> Self {
+        self.set_block_lookup(Some(lookup));
+        self
+    }
+
+    /// Installs, replaces, or clears the optional [`ShipBlockLookup`] fallback callback on this
+    /// [`ShipArchive`].
+    pub fn set_block_lookup(&self, lookup: Option<ShipBlockLookup>) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.block_lookup = lookup.map(DebugBlockLookup);
+    }
+
+    /// Resolves raw `fc::raw`-encoded `SignedBlock` bytes through the attached
+    /// [`ShipBlockLookup`] fallback without holding the archive lock.
+    #[must_use]
+    fn lookup_raw_block(&self, block_num: u32) -> Option<Vec<u8>> {
+        let lookup = {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.block_lookup.as_ref().map(|l| Arc::clone(&l.0))
+        }?;
+        (lookup)(block_num)
     }
 
     /// Blocks until every asynchronously queued SHiP block record (when a background writer is
@@ -1985,6 +2039,22 @@ impl ShipArchive {
         Ok(removed)
     }
 
+    /// Flushes ready irreversible columnar Zstd chunks up to `up_to_block_num` in the backing
+    /// [`ShipDiskStore`] (`NativeV2` / `Hybrid`; returns `Ok(0)` for `NativeV1`, `Spring`, or
+    /// memory-only archives).
+    pub fn flush_irreversible(&self, up_to_block_num: u32) -> Result<usize, ShipStoreError> {
+        self.flush();
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(disk) = guard.disk.as_mut() {
+            disk.flush_irreversible(up_to_block_num)
+        } else {
+            Ok(0)
+        }
+    }
+
     /// Durably flushes the backing [`ShipDiskStore`] if one is configured.
     pub fn sync_disk(&self) -> Result<(), ShipStoreError> {
         self.flush();
@@ -2008,6 +2078,43 @@ impl ShipArchive {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.disk.as_ref().map(ShipDiskStore::stats)
+    }
+
+    /// Returns the concrete on-disk storage format of the backing [`ShipDiskStore`], or `None`
+    /// if this archive is in-memory only.
+    #[must_use]
+    pub fn disk_format(&self) -> Option<crate::ship_store::ShipStorageFormat> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.disk.as_ref().map(ShipDiskStore::format)
+    }
+
+    /// Returns Zstd selective-stream decompression & LRU cache metrics from the backing
+    /// [`ShipDiskStore`] (`NativeV2` / `Hybrid`), or `None` otherwise.
+    #[must_use]
+    pub fn disk_zstd_read_metrics(&self) -> Option<ZstdReadMetrics> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .disk
+            .as_ref()
+            .and_then(ShipDiskStore::zstd_read_metrics)
+    }
+
+    /// Resets Zstd selective-stream decompression & LRU cache metrics on the backing
+    /// [`ShipDiskStore`] (no-op for non-Zstd or memory-only archives).
+    pub fn reset_disk_zstd_read_metrics(&self) {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(disk) = guard.disk.as_ref() {
+            disk.reset_zstd_read_metrics();
+        }
     }
 
     /// Returns the current Spring SHiP `get_status_result_v1` snapshot.
@@ -2094,26 +2201,53 @@ impl ShipArchive {
     #[must_use]
     pub fn get_block(&self, block_num: u32) -> Option<ShipBlockRecord> {
         self.flush();
-        self.get_block_now(block_num)
+        self.get_block_filtered_now(block_num, ShipStreamMask::ALL)
     }
 
-    fn get_block_now(&self, block_num: u32) -> Option<ShipBlockRecord> {
+    /// Fetches only the streams selected by `mask` for `block_num`, skipping decompression of
+    /// unrequested streams in columnar `NativeV2` / `Spring` / `Hybrid` disk stores.
+    #[must_use]
+    pub fn get_block_filtered(
+        &self,
+        block_num: u32,
+        mask: ShipStreamMask,
+    ) -> Option<ShipBlockRecord> {
+        self.flush();
+        self.get_block_filtered_now(block_num, mask)
+    }
+
+    fn get_block_filtered_now(
+        &self,
+        block_num: u32,
+        mask: ShipStreamMask,
+    ) -> Option<ShipBlockRecord> {
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(rec) = guard.blocks.get(&block_num) {
-            return Some(rec.clone());
+            return Some(ShipBlockRecord {
+                block_num: rec.block_num,
+                block_id: rec.block_id,
+                prev_block_id: rec.prev_block_id,
+                raw_block: mask.raw_block.then(|| rec.raw_block.clone()).flatten(),
+                traces: mask.traces.then(|| rec.traces.clone()).flatten(),
+                deltas: mask.deltas.then(|| rec.deltas.clone()).flatten(),
+                finality_data: mask
+                    .finality_data
+                    .then(|| rec.finality_data.clone())
+                    .flatten(),
+            });
         }
         if let Some(disk) = guard.disk.as_ref() {
-            match disk.get_block(block_num) {
+            match disk.get_block_filtered(block_num, mask) {
                 Ok(Some(rec)) => return Some(rec),
                 Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(
                         block_num,
                         error = %err,
-                        "SHiP disk store read failed"
+                        "SHiP disk store filtered read failed"
                     );
                 }
             }
@@ -3089,6 +3223,16 @@ fn build_blocks_result(
 ) -> ShipResult {
     let block_num = req.next_block_cursor;
     let (traces_enabled, deltas_enabled, archive_finality_enabled) = archive.flags();
+    let want_traces = req.fetch_traces && traces_enabled;
+    let want_deltas = req.fetch_deltas && deltas_enabled;
+    let want_finality =
+        req.is_v1 && req.fetch_finality_data && server_finality_enabled && archive_finality_enabled;
+    let mask = ShipStreamMask {
+        raw_block: req.fetch_block,
+        traces: want_traces,
+        deltas: want_deltas,
+        finality_data: want_finality,
+    };
 
     let mut base = GetBlocksResultV0 {
         head: status.base.head,
@@ -3101,7 +3245,7 @@ fn build_blocks_result(
     };
     let mut finality_data: Option<Vec<u8>> = None;
 
-    if let Some(rec) = archive.get_block_now(block_num) {
+    if let Some(rec) = archive.get_block_filtered_now(block_num, mask) {
         base.this_block = Some(BlockPosition {
             block_num,
             block_id: rec.block_id,
@@ -3118,19 +3262,17 @@ fn build_blocks_result(
             }
         }
         if req.fetch_block {
-            base.block = rec.raw_block;
+            base.block = rec
+                .raw_block
+                .or_else(|| archive.lookup_raw_block(block_num));
         }
-        if req.fetch_traces && traces_enabled {
+        if want_traces {
             base.traces = rec.traces;
         }
-        if req.fetch_deltas && deltas_enabled {
+        if want_deltas {
             base.deltas = rec.deltas;
         }
-        if req.is_v1
-            && req.fetch_finality_data
-            && server_finality_enabled
-            && archive_finality_enabled
-        {
+        if want_finality {
             finality_data = rec.finality_data;
         }
     } else if let Some(block_id) = archive.get_block_id_now(block_num) {
@@ -3145,6 +3287,9 @@ fn build_blocks_result(
                 block_num: block_num - 1,
                 block_id: prev_id,
             });
+        }
+        if req.fetch_block {
+            base.block = archive.lookup_raw_block(block_num);
         }
     }
 
@@ -4172,5 +4317,241 @@ mod tests {
         server.wait_stopped().await;
         drop(tx);
         writer_thread.join().expect("join writer");
+    }
+
+    #[tokio::test]
+    async fn ship_server_spring_block_lookup_fallback_and_zstd_selective_stream_mask() {
+        use crate::ship_store::{ShipDiskStoreOptions, ShipStorageFormat};
+
+        let make_rec = |bn: u32, with_raw: bool| -> ShipBlockRecord {
+            let mut id_bytes = [0x42u8; 32];
+            id_bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+            let mut prev_bytes = [0x42u8; 32];
+            prev_bytes[0..4].copy_from_slice(&bn.saturating_sub(1).to_be_bytes());
+            ShipBlockRecord {
+                block_num: bn,
+                block_id: Checksum256::from_bytes(id_bytes),
+                prev_block_id: (bn > 1).then(|| Checksum256::from_bytes(prev_bytes)),
+                raw_block: with_raw.then(|| vec![(bn & 0xff) as u8; 96]),
+                traces: Some(vec![0xAA; 128]),
+                deltas: Some(vec![0xBB; 512]),
+                finality_data: Some(vec![0xCC; 64]),
+            }
+        };
+
+        // 1. Spring `state-history/` mode omits `raw_block` on disk; verify live WebSocket
+        //    `fetch_block = true` falls back seamlessly to attached `ShipBlockLookup`.
+        let spring_tmp = tempfile::tempdir().expect("spring tempdir");
+        let chain_id = test_id(0x88);
+        let spring_disk = ShipDiskStore::open_with_options(
+            spring_tmp.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Spring,
+                zlib_level: 1,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("open Spring SHiP store");
+        let fallback_blocks: Arc<BTreeMap<u32, Vec<u8>>> = Arc::new(
+            (1u32..=4)
+                .map(|bn| (bn, vec![0xD0u8.wrapping_add(bn as u8); 80]))
+                .collect(),
+        );
+        let lookup_map = Arc::clone(&fallback_blocks);
+        let spring_archive = ShipArchive::with_disk_store(
+            chain_id,
+            0, // force every read through Spring disk store
+            true,
+            true,
+            true,
+            spring_disk,
+        )
+        .with_block_lookup(Arc::new(move |bn| lookup_map.get(&bn).cloned()));
+        assert_eq!(
+            spring_archive.disk_format(),
+            Some(ShipStorageFormat::Spring)
+        );
+
+        for bn in 1u32..=4 {
+            let rec = make_rec(bn, false);
+            let pos = BlockPosition {
+                block_num: bn,
+                block_id: rec.block_id,
+            };
+            spring_archive
+                .try_record_block(rec, pos, pos)
+                .expect("record Spring SHiP block");
+        }
+        // Raw disk record has `raw_block == None` (Spring never stores signed_block).
+        assert_eq!(spring_archive.get_block(2).unwrap().raw_block, None);
+
+        let spring_server = ShipServer::bind(
+            ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            spring_archive.clone(),
+        )
+        .await
+        .expect("bind Spring ShipServer");
+        let (mut ws, _) = ShipWsClient::connect(
+            spring_server.local_addr(),
+            Duration::from_secs(5),
+            1024 * 1024,
+        )
+        .await
+        .expect("connect Spring ShipServer");
+        ws.send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+            base: GetBlocksRequestV0 {
+                start_block_num: 1,
+                end_block_num: 5,
+                max_messages_in_flight: 4,
+                have_positions: vec![],
+                irreversible_only: false,
+                fetch_block: true,
+                fetch_traces: true,
+                fetch_deltas: false,
+            },
+            fetch_finality_data: true,
+        }))
+        .await
+        .expect("send GetBlocksV1");
+        for bn in 1u32..=4 {
+            match ws.recv_result().await.expect("recv Spring block") {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, bn);
+                    assert_eq!(
+                        r.base.block.as_deref(),
+                        Some(fallback_blocks[&bn].as_slice()),
+                        "Spring SHiP fetch_block=true must fall back to ShipBlockLookup"
+                    );
+                    assert_eq!(r.base.traces.as_deref(), Some(&[0xAA; 128][..]));
+                    assert_eq!(r.base.deltas, None);
+                    assert_eq!(r.finality_data.as_deref(), Some(&[0xCC; 64][..]));
+                }
+                other => panic!("expected GetBlocksV1, got {other:?}"),
+            }
+        }
+        // Detaching lookup restores `block == None` cleanly.
+        spring_archive.set_block_lookup(None);
+        ws.send_request(&ShipRequest::GetBlocksV0(GetBlocksRequestV0 {
+            start_block_num: 1,
+            end_block_num: 2,
+            max_messages_in_flight: 1,
+            have_positions: vec![],
+            irreversible_only: false,
+            fetch_block: true,
+            fetch_traces: false,
+            fetch_deltas: false,
+        }))
+        .await
+        .expect("send GetBlocksV0");
+        match ws.recv_result().await.expect("recv after detach") {
+            ShipResult::GetBlocksV0(r) => {
+                assert_eq!(r.this_block.unwrap().block_num, 1);
+                assert_eq!(r.block, None);
+            }
+            other => panic!("expected GetBlocksV0, got {other:?}"),
+        }
+        ws.close().await.expect("close Spring ws");
+        spring_server.wait_stopped().await;
+
+        // 2. NativeV2 columnar Zstd selective reading via `ShipStreamMask`: trace-only consumer
+        //    over live WebSocket must decompress ONLY trace frames (zero deltas/raw/finality).
+        let v2_tmp = tempfile::tempdir().expect("v2 tempdir");
+        let v2_disk = ShipDiskStore::open_with_options(
+            v2_tmp.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV2,
+                frame_blocks: 4,
+                stride: 64,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("open NativeV2 SHiP store");
+        let v2_archive = ShipArchive::with_disk_store(
+            chain_id, 0, // bypass hot RAM so WebSocket reads hit Zstd columnar chunks
+            true, true, true, v2_disk,
+        );
+        assert_eq!(v2_archive.disk_format(), Some(ShipStorageFormat::NativeV2));
+
+        for bn in 1u32..=8 {
+            let rec = make_rec(bn, true);
+            let pos = BlockPosition {
+                block_num: bn,
+                block_id: rec.block_id,
+            };
+            // Keep blocks reversible in `ship_tip.wal` first so `flush_irreversible(8)` is
+            // explicitly exercised to seal both 4-block columnar Zstd chunks.
+            v2_archive
+                .try_record_block(rec, pos, BlockPosition::default())
+                .expect("record NativeV2 SHiP block");
+        }
+        let flushed = v2_archive
+            .flush_irreversible(8)
+            .expect("flush irreversible Zstd chunks");
+        assert!(
+            flushed >= 2,
+            "expected >= 2 4-block chunks flushed, got {flushed}"
+        );
+        v2_archive.reset_disk_zstd_read_metrics();
+
+        let v2_server = ShipServer::bind(
+            ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            v2_archive.clone(),
+        )
+        .await
+        .expect("bind NativeV2 ShipServer");
+        let (mut v2_ws, _) =
+            ShipWsClient::connect(v2_server.local_addr(), Duration::from_secs(5), 1024 * 1024)
+                .await
+                .expect("connect NativeV2 ShipServer");
+        v2_ws
+            .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: 1,
+                    end_block_num: 9,
+                    max_messages_in_flight: 8,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: false,
+                    fetch_traces: true,
+                    fetch_deltas: false,
+                },
+                fetch_finality_data: false,
+            }))
+            .await
+            .expect("send trace-only GetBlocksV1");
+        for bn in 1u32..=8 {
+            match v2_ws.recv_result().await.expect("recv trace-only block") {
+                ShipResult::GetBlocksV1(r) => {
+                    assert_eq!(r.base.this_block.unwrap().block_num, bn);
+                    assert_eq!(r.base.block, None);
+                    assert_eq!(r.base.traces.as_deref(), Some(&[0xAA; 128][..]));
+                    assert_eq!(r.base.deltas, None);
+                    assert_eq!(r.finality_data, None);
+                }
+                other => panic!("expected GetBlocksV1, got {other:?}"),
+            }
+        }
+        let metrics = v2_archive
+            .disk_zstd_read_metrics()
+            .expect("NativeV2 Zstd read metrics");
+        assert!(
+            metrics.trace_frames_decompressed >= 2,
+            "trace-only stream must decompress trace frames: {metrics:?}"
+        );
+        assert_eq!(
+            metrics.delta_frames_decompressed, 0,
+            "trace-only stream must skip decompressing delta frames: {metrics:?}"
+        );
+        assert_eq!(
+            metrics.finality_frames_decompressed, 0,
+            "trace-only stream must skip decompressing finality frames: {metrics:?}"
+        );
+        assert_eq!(
+            metrics.raw_frames_decompressed, 0,
+            "trace-only stream must skip decompressing raw_block frames: {metrics:?}"
+        );
+
+        v2_ws.close().await.expect("close NativeV2 ws");
+        v2_server.wait_stopped().await;
     }
 }

@@ -13,11 +13,11 @@
 //!   Prometheus text exposition at `/metrics`.
 //! - **Zero `unsafe` code.**
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -286,6 +286,8 @@ pub struct StorageView {
     pub state_bytes: u64,
     pub block_log_bytes: u64,
     pub block_index_bytes: u64,
+    pub ship_log_bytes: u64,
+    pub ship_index_bytes: u64,
     pub fork_db_bytes: u64,
     pub block_log_first: u32,
     pub block_log_last: u32,
@@ -427,6 +429,8 @@ struct DiskSizes {
     state_bytes: u64,
     block_log_bytes: u64,
     block_index_bytes: u64,
+    ship_log_bytes: u64,
+    ship_index_bytes: u64,
     fork_db_bytes: u64,
 }
 
@@ -482,6 +486,9 @@ struct TelemetryInner {
     peers: BTreeMap<String, PeerStateInternal>,
     events: VecDeque<NodeEventView>,
     disk_sizes: DiskSizes,
+    ship_dir: Option<PathBuf>,
+    blocks_extra_dirs: Vec<PathBuf>,
+    ship_extra_dirs: Vec<PathBuf>,
     last_block_wall: Instant,
     tls_hybrid_pq_enabled: bool,
     finalizer_pq_leaves_remaining: Option<u64>,
@@ -583,6 +590,9 @@ impl TelemetryHub {
                 peers,
                 events,
                 disk_sizes: DiskSizes::default(),
+                ship_dir: None,
+                blocks_extra_dirs: Vec::new(),
+                ship_extra_dirs: Vec::new(),
                 last_block_wall: now,
                 tls_hybrid_pq_enabled: crate::pq_tls::is_hybrid_pq_tls_active(),
                 finalizer_pq_leaves_remaining: None,
@@ -649,6 +659,23 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.ha_handle = ha_handle;
+    }
+
+    /// Attaches optional persistent SHiP and Hybrid read-only Spring directories for off-thread
+    /// 1 Hz multi-segment disk byte telemetry (`.zseg`/`.zblk`/`.zidx`/`.log`/`.index`/`*tip.wal`).
+    pub fn set_storage_dirs(
+        &self,
+        ship_dir: Option<PathBuf>,
+        blocks_extra_dirs: Vec<PathBuf>,
+        ship_extra_dirs: Vec<PathBuf>,
+    ) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.ship_dir = ship_dir;
+        g.blocks_extra_dirs = blocks_extra_dirs;
+        g.ship_extra_dirs = ship_extra_dirs;
     }
 
     /// Updates boot description and resolved bound listener addresses once startup finishes.
@@ -1180,9 +1207,23 @@ impl TelemetryHub {
     }
 
     fn sample_1hz_tick_at(&self, unix_ms: u64) {
+        let (ship_dir, blocks_extra_dirs, ship_extra_dirs) = {
+            let g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                g.ship_dir.clone(),
+                g.blocks_extra_dirs.clone(),
+                g.ship_extra_dirs.clone(),
+            )
+        };
         let disk_sizes = sample_disk_sizes(
             self.init.state_path.as_deref(),
             &self.init.blocks_dir,
+            &blocks_extra_dirs,
+            ship_dir.as_deref(),
+            &ship_extra_dirs,
             &self.init.fork_db_path,
         );
 
@@ -1417,6 +1458,8 @@ impl TelemetryHub {
                 state_bytes: g.disk_sizes.state_bytes,
                 block_log_bytes: g.disk_sizes.block_log_bytes,
                 block_index_bytes: g.disk_sizes.block_index_bytes,
+                ship_log_bytes: g.disk_sizes.ship_log_bytes,
+                ship_index_bytes: g.disk_sizes.ship_index_bytes,
                 fork_db_bytes: g.disk_sizes.fork_db_bytes,
                 block_log_first,
                 block_log_last,
@@ -1676,6 +1719,16 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         out,
         "antelope_storage_bytes{{component=\"block_index\"}} {}",
         s.storage.block_index_bytes
+    );
+    let _ = writeln!(
+        out,
+        "antelope_storage_bytes{{component=\"ship_log\"}} {}",
+        s.storage.ship_log_bytes
+    );
+    let _ = writeln!(
+        out,
+        "antelope_storage_bytes{{component=\"ship_index\"}} {}",
+        s.storage.ship_index_bytes
     );
     let _ = writeln!(
         out,
@@ -2384,9 +2437,12 @@ fn percentile_sorted(sorted: &[u64], pct: usize) -> u64 {
 }
 
 fn sample_disk_sizes(
-    state_path: Option<&std::path::Path>,
-    blocks_dir: &std::path::Path,
-    fork_db_path: &std::path::Path,
+    state_path: Option<&Path>,
+    blocks_dir: &Path,
+    blocks_extra_dirs: &[PathBuf],
+    ship_dir: Option<&Path>,
+    ship_extra_dirs: &[PathBuf],
+    fork_db_path: &Path,
 ) -> DiskSizes {
     let state_bytes = state_path.map_or(0, |p| {
         if p.is_dir() {
@@ -2395,15 +2451,137 @@ fn sample_disk_sizes(
             file_len(p)
         }
     });
+    let (block_log_bytes, block_index_bytes) =
+        sample_segmented_dir_bytes(Some(blocks_dir), blocks_extra_dirs);
+    let (ship_log_bytes, ship_index_bytes) = sample_segmented_dir_bytes(ship_dir, ship_extra_dirs);
     DiskSizes {
         state_bytes,
-        block_log_bytes: file_len(&blocks_dir.join("blocks.log")),
-        block_index_bytes: file_len(&blocks_dir.join("blocks.index")),
+        block_log_bytes,
+        block_index_bytes,
+        ship_log_bytes,
+        ship_index_bytes,
         fork_db_bytes: file_len(fork_db_path),
     }
 }
 
-fn file_len(path: &std::path::Path) -> u64 {
+/// Recursively sums multi-segment `(log_bytes, index_bytes)` across active, rotated, WAL, and
+/// Hybrid read-only Spring directories without following symlinks or double-counting overlapping
+/// paths.
+///
+/// Data/log extensions: `.log`, `.zblk`, `.zseg`, `.wal` (including `blocks_tip.wal`,
+/// `ship_tip.wal`, and `tip.wal`).
+/// Index extensions: `.index`, `.zidx`.
+fn sample_segmented_dir_bytes(primary: Option<&Path>, extra_dirs: &[PathBuf]) -> (u64, u64) {
+    let mut stack: Vec<PathBuf> = Vec::new();
+    if let Some(root) = primary {
+        stack.push(root.to_path_buf());
+    }
+    for extra in extra_dirs {
+        if !extra.as_os_str().is_empty() {
+            stack.push(extra.clone());
+        }
+    }
+
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut log_bytes = 0u64;
+    let mut index_bytes = 0u64;
+
+    while let Some(dir) = stack.pop() {
+        if !dir.is_dir() {
+            continue;
+        }
+        let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !visited.insert(canon) {
+            continue;
+        }
+
+        // Auto-discover Hybrid RO Spring & retained directories referenced by `hybrid_cutoff.toml`.
+        let hybrid_manifest = dir.join(crate::block_log::HYBRID_CUTOFF_FILENAME);
+        if hybrid_manifest.is_file() {
+            for extra in extract_hybrid_extra_dirs(&dir, &hybrid_manifest) {
+                stack.push(extra);
+            }
+        }
+
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                let len = entry.metadata().map_or(0, |m| m.len());
+                if ext.eq_ignore_ascii_case("log")
+                    || ext.eq_ignore_ascii_case("zblk")
+                    || ext.eq_ignore_ascii_case("zseg")
+                    || ext.eq_ignore_ascii_case("wal")
+                {
+                    log_bytes = log_bytes.saturating_add(len);
+                } else if ext.eq_ignore_ascii_case("index") || ext.eq_ignore_ascii_case("zidx") {
+                    index_bytes = index_bytes.saturating_add(len);
+                }
+            }
+        }
+    }
+
+    (log_bytes, index_bytes)
+}
+
+fn extract_hybrid_extra_dirs(base_dir: &Path, manifest_path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return out;
+    };
+    let Ok(parsed) = toml::from_str::<toml::Value>(&raw) else {
+        return out;
+    };
+    let resolve_against = |root: &Path, value: &str| -> Option<PathBuf> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let candidate = PathBuf::from(trimmed);
+        Some(if candidate.is_absolute() {
+            candidate
+        } else {
+            root.join(candidate)
+        })
+    };
+    let spring_dir = parsed
+        .get("spring_dir")
+        .and_then(toml::Value::as_str)
+        .and_then(|s| resolve_against(base_dir, s));
+    if let Some(ref sp) = spring_dir {
+        out.push(sp.clone());
+        if let Some(ret) = parsed
+            .get("spring_retained_dir")
+            .and_then(toml::Value::as_str)
+            .and_then(|s| resolve_against(sp, s))
+        {
+            out.push(ret);
+        }
+    }
+    if let Some(native_ret) = parsed
+        .get("native_retained_dir")
+        .and_then(toml::Value::as_str)
+        .and_then(|s| resolve_against(base_dir, s))
+    {
+        out.push(native_ret);
+    }
+    out
+}
+
+fn file_len(path: &Path) -> u64 {
     fs::metadata(path).map_or(0, |m| m.len())
 }
 
@@ -2899,5 +3077,88 @@ mod tests {
                 .iter()
                 .any(|b| b.block_id == Checksum256([0x22; 32]).to_string())
         );
+    }
+
+    #[test]
+    fn monitor_samples_multi_segment_blocks_and_ship_bytes_in_snapshot_and_prometheus() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let blocks_dir = tmp.path().join("blocks");
+        let blocks_retained = blocks_dir.join("retained");
+        let spring_blocks = tmp.path().join("spring-blocks");
+        let ship_dir = tmp.path().join("ship");
+        let ship_retained = ship_dir.join("retained");
+        let fork_db_path = tmp.path().join("fork_db.dat");
+
+        fs::create_dir_all(&blocks_retained).unwrap();
+        fs::create_dir_all(&spring_blocks).unwrap();
+        fs::create_dir_all(&ship_retained).unwrap();
+
+        // Write multi-segment blocks files (NativeV2 active + rotated + tip.wal + Hybrid RO Spring).
+        fs::write(blocks_dir.join("blocks_active.zblk"), vec![1u8; 1_000]).unwrap();
+        fs::write(blocks_dir.join("blocks_active.zidx"), vec![2u8; 160]).unwrap();
+        fs::write(blocks_dir.join("blocks_tip.wal"), vec![3u8; 250]).unwrap();
+        fs::write(
+            blocks_retained.join("blocks-101-200.zblk"),
+            vec![4u8; 2_000],
+        )
+        .unwrap();
+        fs::write(blocks_retained.join("blocks-101-200.zidx"), vec![5u8; 320]).unwrap();
+        fs::write(blocks_dir.join(".antelope.lock"), vec![0u8; 64]).unwrap();
+        fs::write(blocks_dir.join("ignored.tmp"), vec![0u8; 999]).unwrap();
+        // Hybrid manifest referencing RO Spring directory (auto-discovered & deduped).
+        fs::write(
+            blocks_dir.join("hybrid_cutoff.toml"),
+            format!(
+                "version = 1\nchain_id = \"{}\"\ncutoff_block = 100\ncutoff_block_id = \"{}\"\nspring_dir = {:?}\n",
+                "00".repeat(32),
+                "00".repeat(32),
+                spring_blocks.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::write(spring_blocks.join("blocks-1-100.log"), vec![6u8; 4_000]).unwrap();
+        fs::write(spring_blocks.join("blocks-1-100.index"), vec![7u8; 800]).unwrap();
+
+        // Write multi-segment SHiP files (NativeV2 active + rotated + tip.wal + Spring catalog).
+        fs::write(ship_dir.join("ship_active.zseg"), vec![8u8; 3_000]).unwrap();
+        fs::write(ship_dir.join("ship_active.zidx"), vec![9u8; 192]).unwrap();
+        fs::write(ship_dir.join("ship_tip.wal"), vec![10u8; 450]).unwrap();
+        fs::write(ship_retained.join("ship-1-100.zseg"), vec![11u8; 5_000]).unwrap();
+        fs::write(ship_retained.join("ship-1-100.zidx"), vec![12u8; 256]).unwrap();
+        fs::write(
+            ship_retained.join("trace_history-1-50.log"),
+            vec![13u8; 700],
+        )
+        .unwrap();
+        fs::write(
+            ship_retained.join("trace_history-1-50.index"),
+            vec![14u8; 400],
+        )
+        .unwrap();
+        fs::write(ship_dir.join(".antelope.lock"), vec![0u8; 32]).unwrap();
+
+        fs::write(&fork_db_path, vec![15u8; 512]).unwrap();
+
+        let mut init = test_init();
+        init.blocks_dir = blocks_dir;
+        init.fork_db_path = fork_db_path;
+        let hub = TelemetryHub::new(init);
+        // Pass `spring_blocks` explicitly too to prove canonical-path deduplication avoids double-counting.
+        hub.set_storage_dirs(Some(ship_dir), vec![spring_blocks], vec![]);
+        hub.sample_1hz_tick();
+
+        let snap = hub.snapshot(0, 1, 200);
+        assert_eq!(snap.storage.block_log_bytes, 1_000 + 250 + 2_000 + 4_000);
+        assert_eq!(snap.storage.block_index_bytes, 160 + 320 + 800);
+        assert_eq!(snap.storage.ship_log_bytes, 3_000 + 450 + 5_000 + 700);
+        assert_eq!(snap.storage.ship_index_bytes, 192 + 256 + 400);
+        assert_eq!(snap.storage.fork_db_bytes, 512);
+
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("antelope_storage_bytes{component=\"block_log\"} 7250"));
+        assert!(prom.contains("antelope_storage_bytes{component=\"block_index\"} 1280"));
+        assert!(prom.contains("antelope_storage_bytes{component=\"ship_log\"} 9150"));
+        assert!(prom.contains("antelope_storage_bytes{component=\"ship_index\"} 848"));
+        assert!(prom.contains("antelope_storage_bytes{component=\"fork_db\"} 512"));
     }
 }
