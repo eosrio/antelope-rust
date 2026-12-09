@@ -101,11 +101,7 @@ pub(crate) fn authorize_tail_truncation(
         return Ok(None);
     }
 
-    let bounded_end = tail
-        .valid_end
-        .saturating_add(TORN_TAIL_WINDOW_BYTES)
-        .max(tail.declared_record_end.unwrap_or(0))
-        .min(tail.file_len);
+    let bounded_end = bounded_end(&tail);
     if let Some(nonzero_at) = first_nonzero_byte(file, bounded_end, tail.file_len)? {
         let msg = format!(
             "{}: the record at byte offset {} is unreadable but is followed by {removed} more \
@@ -141,6 +137,26 @@ pub(crate) fn authorize_tail_truncation(
         backup.display()
     );
     Ok(Some(backup))
+}
+
+/// Returns `true` when `tail` would be authorized in [`TailRecoveryMode::Bounded`] (everything
+/// past the bounded window is zero), without logging, backing up or mutating anything.
+///
+/// Lets a store with several recovery strategies pick one that keeps more history before it
+/// commits to [`authorize_tail_truncation`].
+pub(crate) fn tail_is_bounded(file: &File, tail: TornTail<'_>) -> io::Result<bool> {
+    if tail.file_len <= tail.valid_end {
+        return Ok(true);
+    }
+    Ok(first_nonzero_byte(file, bounded_end(&tail), tail.file_len)?.is_none())
+}
+
+/// End of the region that may be truncated (and is backed up) in [`TailRecoveryMode::Bounded`].
+fn bounded_end(tail: &TornTail<'_>) -> u64 {
+    tail.valid_end
+        .saturating_add(TORN_TAIL_WINDOW_BYTES)
+        .max(tail.declared_record_end.unwrap_or(0))
+        .min(tail.file_len)
 }
 
 /// Writes `[from, to)` of `file` to a fresh backup file next to `path` and makes it durable.

@@ -50,7 +50,10 @@ use flate2::write::ZlibEncoder;
 use thiserror::Error;
 
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
-use crate::ship_store::ShipStoreError;
+use crate::ship_store::{SHIP_REPAIR_HINT, ShipStoreError};
+use crate::tail_recovery::{
+    TailRecoveryError, TailRecoveryMode, TornTail, authorize_tail_truncation, tail_is_bounded,
+};
 
 /// Base 64-bit Spring SHiP log magic (`"ship"_n.to_uint64_t()`).
 pub const SHIP_MAGIC_BASE: u64 = 0xC35D_5000_0000_0000;
@@ -425,6 +428,10 @@ pub struct SpringShipCatalogConfig {
     pub sync_on_append: bool,
     /// Maximum open file descriptors retained in the sealed-segment LRU cache (default: `8`).
     pub max_open_segment_handles: usize,
+    /// How far crash recovery on a writable open may truncate the active `<stream>.log`
+    /// (default [`TailRecoveryMode::Bounded`]: only a backed-up torn tail; deeper corruption
+    /// fails closed). [`TailRecoveryMode::Repair`] is reserved for explicit operator repairs.
+    pub tail_recovery: TailRecoveryMode,
 }
 
 impl Default for SpringShipCatalogConfig {
@@ -438,6 +445,7 @@ impl Default for SpringShipCatalogConfig {
             compression_level: DEFAULT_SPRING_ZLIB_LEVEL,
             sync_on_append: true,
             max_open_segment_handles: DEFAULT_MAX_OPEN_SEGMENT_HANDLES,
+            tail_recovery: TailRecoveryMode::Bounded,
         }
     }
 }
@@ -1157,6 +1165,7 @@ impl SpringShipCatalog {
             &active_index_path,
             stream,
             read_only,
+            config.tail_recovery,
             &mut index_rebuilt,
         )?;
 
@@ -2404,6 +2413,7 @@ fn open_and_recover_active_log(
     index_path: &Path,
     stream: SpringShipStream,
     read_only: bool,
+    recovery: TailRecoveryMode,
     index_rebuilt: &mut bool,
 ) -> Result<ActiveOpenState, SpringShipError> {
     let (mut log_file, mut index_file_opt) = if read_only {
@@ -2447,6 +2457,18 @@ fn open_and_recover_active_log(
                 stream.name()
             )));
         }
+        authorize_tail_truncation(
+            &log_file,
+            TornTail {
+                path: log_path,
+                valid_end: 0,
+                file_len: orig_log_len,
+                declared_record_end: None,
+            },
+            recovery,
+            SHIP_REPAIR_HINT,
+        )
+        .map_err(map_spring_tail_error)?;
         log_file.set_len(0)?;
         log_file.sync_all()?;
         let idx = index_file_opt.as_mut().expect("rw index");
@@ -2629,9 +2651,11 @@ fn open_and_recover_active_log(
         )));
     }
 
-    // Fast O(1) torn-tail recovery via `index.last()` (never bricks boot!).
+    // Fast O(1) torn-tail recovery via `index.last()`. Only a bounded torn tail is truncated
+    // (after a backup); anything deeper either falls back to the forward scan below (a stale
+    // index) or fails closed with the files untouched.
     let idx = index_file_opt.as_mut().expect("rw index");
-    if let Some((valid_end, last_bn, keep_slots)) = try_recover_torn_tail_from_index(
+    let index_cut = match try_recover_torn_tail_from_index(
         &mut log_file,
         orig_log_len,
         idx,
@@ -2639,6 +2663,28 @@ fn open_and_recover_active_log(
         hdr0_bn,
         stream,
     )? {
+        Some((valid_end, last_bn, keep_slots)) => {
+            let tail = TornTail {
+                path: log_path,
+                valid_end,
+                file_len: orig_log_len,
+                declared_record_end: spring_declared_entry_end(
+                    &mut log_file,
+                    valid_end,
+                    orig_log_len,
+                    hdr0_bn,
+                    Some(last_bn),
+                ),
+            };
+            spring_index_cut_is_bounded(&log_file, tail, stream)?
+                .then_some((tail, last_bn, keep_slots))
+        }
+        None => None,
+    };
+    if let Some((tail, last_bn, keep_slots)) = index_cut {
+        authorize_tail_truncation(&log_file, tail, recovery, SHIP_REPAIR_HINT)
+            .map_err(map_spring_tail_error)?;
+        let valid_end = tail.valid_end;
         let truncated_tail_bytes = orig_log_len - valid_end;
         log_file.set_len(valid_end)?;
         log_file.sync_all()?;
@@ -2668,6 +2714,21 @@ fn open_and_recover_active_log(
     // header-only forward scan (verifying Adler-32 only on the final surviving tip).
     let (valid_end, last_bn_opt, offsets) =
         recover_torn_log_forward(&mut log_file, orig_log_len, hdr0_bn, stream)?;
+    // Decide before touching anything: a deep defect fails closed.
+    let declared_record_end =
+        spring_declared_entry_end(&mut log_file, valid_end, orig_log_len, hdr0_bn, last_bn_opt);
+    authorize_tail_truncation(
+        &log_file,
+        TornTail {
+            path: log_path,
+            valid_end,
+            file_len: orig_log_len,
+            declared_record_end,
+        },
+        recovery,
+        SHIP_REPAIR_HINT,
+    )
+    .map_err(map_spring_tail_error)?;
     let truncated_tail_bytes = orig_log_len - valid_end;
     log_file.set_len(valid_end)?;
     log_file.sync_all()?;
@@ -3040,6 +3101,62 @@ fn rebuild_offsets_backward(
     rev_offsets.reverse();
     debug_assert_eq!(rev_offsets.len(), expected_count);
     Ok(rev_offsets)
+}
+
+fn map_spring_tail_error(err: TailRecoveryError) -> SpringShipError {
+    match err {
+        TailRecoveryError::Io(e) => SpringShipError::Io(e),
+        TailRecoveryError::Refused(msg) => SpringShipError::Corrupt(msg),
+    }
+}
+
+/// Returns `true` when cutting the active log at the index-anchored `tail.valid_end` removes
+/// only a bounded torn tail. Otherwise (typically an index that lags the log) the caller falls
+/// back to the forward framing scan, which keeps every framed entry.
+fn spring_index_cut_is_bounded(
+    log_file: &File,
+    tail: TornTail<'_>,
+    stream: SpringShipStream,
+) -> Result<bool, SpringShipError> {
+    if tail_is_bounded(log_file, tail)? {
+        return Ok(true);
+    }
+    tracing::warn!(
+        file = %tail.path.display(),
+        stream = stream.name(),
+        valid_end = tail.valid_end,
+        file_len = tail.file_len,
+        "Spring SHiP index-anchored torn-tail recovery would drop {} byte(s); falling back to \
+         the forward framing scan",
+        tail.file_len - tail.valid_end
+    );
+    Ok(false)
+}
+
+/// End offset declared by the entry header at `pos` when it is plausibly the final, partially
+/// written entry: a valid Spring header (magic, version, payload size within the format
+/// ceiling) whose block number continues the log (`hdr0_bn` for the first entry; at most
+/// `prev_bn + 1`, as Spring fork rewinds append lower block numbers).
+fn spring_declared_entry_end(
+    log_file: &mut File,
+    pos: u64,
+    log_len: u64,
+    hdr0_bn: u32,
+    prev_bn: Option<u32>,
+) -> Option<u64> {
+    if pos.checked_add(SPRING_LOG_HEADER_BYTES as u64)? > log_len {
+        return None;
+    }
+    let hdr = read_header_from_file(log_file, pos).ok()?;
+    let bn = hdr.validate(pos == 0).ok()?;
+    let plausible = match prev_bn {
+        Some(prev) => bn >= hdr0_bn && bn <= prev.saturating_add(1),
+        None => bn == hdr0_bn,
+    };
+    if !plausible {
+        return None;
+    }
+    pos.checked_add(hdr.total_entry_bytes()?)
 }
 
 fn try_recover_torn_tail_from_index(
@@ -3844,7 +3961,7 @@ impl SpringShipStore {
     }
 }
 
-fn stream_exists_on_disk(
+pub(crate) fn stream_exists_on_disk(
     dir: &Path,
     retained_dir: &Path,
     stream: SpringShipStream,
@@ -4413,6 +4530,7 @@ mod tests {
             compression_level: 1,
             sync_on_append: false,
             max_open_segment_handles: 8,
+            tail_recovery: TailRecoveryMode::Bounded,
         };
 
         {
@@ -5695,5 +5813,180 @@ mod tests {
         assert_eq!(reopened.delta_block_range(), (6, 18));
         assert_eq!(reopened.finality_data_block_range(), (6, 18));
         assert_eq!(reopened.head().block_num, 17);
+    }
+}
+
+#[cfg(test)]
+mod tail_recovery_tests {
+    use super::*;
+    use crate::tail_recovery::{TORN_TAIL_BACKUP_INFIX, TORN_TAIL_WINDOW_BYTES};
+
+    const STREAM: SpringShipStream = SpringShipStream::TraceHistory;
+    const ENTRIES: u32 = 100;
+    /// Incompressible payload per entry (stored zlib blocks), so 100 entries span ~6.4 MiB.
+    const PAYLOAD: usize = 64 * 1024;
+
+    fn block_id(bn: u32) -> Checksum256 {
+        let mut bytes = [0x3C; 32];
+        bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+        Checksum256::from_bytes(bytes)
+    }
+
+    fn payload(bn: u32) -> Vec<u8> {
+        let mut state = 0xD1B5_4A32_D192_ED03u64 ^ u64::from(bn);
+        (0..PAYLOAD)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    fn cfg(tail_recovery: TailRecoveryMode) -> SpringShipCatalogConfig {
+        SpringShipCatalogConfig {
+            stride: 0,
+            compression_level: 0,
+            sync_on_append: false,
+            tail_recovery,
+            ..SpringShipCatalogConfig::default()
+        }
+    }
+
+    /// Writes [`ENTRIES`] entries and returns each entry's start offset from the index.
+    fn write_catalog(dir: &Path) -> Vec<u64> {
+        let mut cat =
+            SpringShipCatalog::open_rw(dir, STREAM, cfg(TailRecoveryMode::Bounded)).unwrap();
+        for bn in 1..=ENTRIES {
+            cat.append(bn, block_id(bn), &payload(bn)).unwrap();
+        }
+        drop(cat);
+        fs::read(dir.join(STREAM.active_index_filename()))
+            .unwrap()
+            .as_chunks::<SPRING_INDEX_ENTRY_BYTES>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect()
+    }
+
+    fn append_garbage(path: &Path, len: usize) {
+        let mut f = OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(&vec![0xA7; len]).unwrap();
+    }
+
+    /// Overwrites the trailing start-offset pointer of the entry that ends at `entry_end`.
+    fn corrupt_trailer_before(path: &Path, entry_end: u64) {
+        let mut raw = fs::read(path).unwrap();
+        let at = usize::try_from(entry_end).unwrap() - SPRING_ENTRY_TRAILER_BYTES;
+        raw[at] ^= 0x55;
+        fs::write(path, raw).unwrap();
+    }
+
+    fn backups(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.contains(TORN_TAIL_BACKUP_INFIX))
+            })
+            .count()
+    }
+
+    fn assert_refused(dir: &Path, log_path: &Path) {
+        let before = fs::read(log_path).unwrap();
+        let err = SpringShipCatalog::open_rw(dir, STREAM, cfg(TailRecoveryMode::Bounded))
+            .expect_err("mid-file corruption must fail closed");
+        let msg = err.to_string();
+        assert!(matches!(err, SpringShipError::Corrupt(_)), "{msg}");
+        assert!(msg.contains("refusing to truncate"), "{msg}");
+        assert!(msg.contains("ship repair"), "{msg}");
+        assert_eq!(
+            fs::read(log_path).unwrap(),
+            before,
+            "log must stay untouched"
+        );
+        assert_eq!(backups(dir), 0);
+    }
+
+    #[test]
+    fn spring_catalog_mid_file_corruption_fails_closed_forward_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let offsets = write_catalog(tmp.path());
+        let log_path = tmp.path().join(STREAM.active_log_filename());
+        // Entry 20's trailer pointer is damaged, the tail is torn, and the index is gone.
+        corrupt_trailer_before(&log_path, offsets[20]);
+        append_garbage(&log_path, 37);
+        fs::remove_file(tmp.path().join(STREAM.active_index_filename())).unwrap();
+        assert!(fs::metadata(&log_path).unwrap().len() - offsets[20] > TORN_TAIL_WINDOW_BYTES);
+
+        assert_refused(tmp.path(), &log_path);
+
+        // The explicit repair mode truncates at the first unreadable entry.
+        let cat = SpringShipCatalog::open_rw(tmp.path(), STREAM, cfg(TailRecoveryMode::Repair))
+            .expect("repair mode truncates");
+        assert_eq!(cat.block_range(), (1, 20));
+        assert_eq!(cat.stats().log_bytes, offsets[19]);
+    }
+
+    #[test]
+    fn spring_catalog_mid_file_corruption_fails_closed_index_anchored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let offsets = write_catalog(tmp.path());
+        let log_path = tmp.path().join(STREAM.active_log_filename());
+        let index_path = tmp.path().join(STREAM.active_index_filename());
+        // A lagging index (10 slots) plus a torn tail and a damaged entry 25.
+        corrupt_trailer_before(&log_path, offsets[25]);
+        append_garbage(&log_path, 37);
+        assert!(fs::metadata(&log_path).unwrap().len() - offsets[25] > TORN_TAIL_WINDOW_BYTES);
+        OpenOptions::new()
+            .write(true)
+            .open(&index_path)
+            .unwrap()
+            .set_len(10 * SPRING_INDEX_ENTRY_BYTES as u64)
+            .unwrap();
+
+        assert_refused(tmp.path(), &log_path);
+    }
+
+    #[test]
+    fn spring_catalog_lagging_index_with_torn_tail_keeps_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let offsets = write_catalog(tmp.path());
+        let log_path = tmp.path().join(STREAM.active_log_filename());
+        let index_path = tmp.path().join(STREAM.active_index_filename());
+        let clean_len = fs::metadata(&log_path).unwrap().len();
+        append_garbage(&log_path, 37);
+        OpenOptions::new()
+            .write(true)
+            .open(&index_path)
+            .unwrap()
+            .set_len(10 * SPRING_INDEX_ENTRY_BYTES as u64)
+            .unwrap();
+
+        // The index-anchored cut would drop 90 good entries; the forward scan keeps them and
+        // only the 37 torn bytes go (backed up).
+        let cat = SpringShipCatalog::open_rw(tmp.path(), STREAM, cfg(TailRecoveryMode::Bounded))
+            .expect("torn tail with lagging index recovers");
+        assert_eq!(cat.block_range(), (1, ENTRIES + 1));
+        assert_eq!(cat.stats().truncated_tail_bytes, 37);
+        assert_eq!(cat.stats().log_bytes, clean_len);
+        assert_eq!(backups(tmp.path()), 1);
+        assert_eq!(
+            cat.get_entry(ENTRIES).unwrap(),
+            Some((block_id(ENTRIES), payload(ENTRIES)))
+        );
+        drop(cat);
+        let rebuilt: Vec<u64> = fs::read(&index_path)
+            .unwrap()
+            .as_chunks::<SPRING_INDEX_ENTRY_BYTES>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect();
+        assert_eq!(rebuilt, offsets);
     }
 }

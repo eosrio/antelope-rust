@@ -45,6 +45,7 @@ use antelope_node::ship_diff::{
     DEFAULT_SHIP_DIFF_MAX_FRAME_BYTES, DEFAULT_SHIP_DIFF_MAX_IN_FLIGHT,
     DEFAULT_SHIP_DIFF_MAX_REPORTED, ShipDiffConfig, run_ship_diff,
 };
+use antelope_node::ship_store::{ShipRepairOptions, ShipStorageFormat, repair_ship_store};
 use antelope_primitives::{ChainSpec, Checksum256, Name};
 use antelope_snapshot::SnapshotVersion;
 use anyhow::{Context, Result, bail};
@@ -320,6 +321,59 @@ pub enum ShipCommands {
     Repack(ShipRepackArgs),
     /// Live dual-client Spring vs. Rust SHiP v1 shadow comparator (exit 0 = identical, 1 = divergence, 2 = error).
     Diff(ShipDiffArgs),
+    /// Back up, then repair a SHiP history directory that fails to open because of corruption
+    /// deeper than a torn tail (truncates at the first unreadable record; the node must be
+    /// stopped).
+    Repair(ShipRepairArgs),
+}
+
+/// CLI arguments for `antelope-node ship repair`.
+#[derive(Debug, Args)]
+pub struct ShipRepairArgs {
+    /// SHiP history directory to repair (the node's `ship_dir`).
+    #[arg(long, value_name = "DIR")]
+    pub ship_dir: PathBuf,
+
+    /// Expected on-disk format (`auto`, `native-v1`, `native-v2`, `spring`, or `hybrid`).
+    #[arg(long, value_enum, default_value_t = StorageFormatArg::Auto)]
+    pub format: StorageFormatArg,
+
+    /// Retained-segment directory, if the node is configured with one.
+    #[arg(long, value_name = "DIR")]
+    pub retained_dir: Option<PathBuf>,
+
+    /// Segment rotation stride the node is configured with (default: `1_000_000`).
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_STORAGE_STRIDE)]
+    pub stride: u32,
+
+    /// Directory for copies of the original files (default: sibling
+    /// `<ship_dir>-repair-<unix_ms>`; must not exist yet).
+    #[arg(long, value_name = "DIR")]
+    pub backup_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON summary on stdout.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+impl ShipRepairArgs {
+    /// Builds library repair options from the CLI arguments.
+    #[must_use]
+    pub fn to_options(&self) -> ShipRepairOptions {
+        ShipRepairOptions {
+            dir: self.ship_dir.clone(),
+            format: match self.format {
+                StorageFormatArg::Auto => ShipStorageFormat::Auto,
+                StorageFormatArg::NativeV1 => ShipStorageFormat::NativeV1,
+                StorageFormatArg::NativeV2 => ShipStorageFormat::NativeV2,
+                StorageFormatArg::Spring => ShipStorageFormat::Spring,
+                StorageFormatArg::Hybrid => ShipStorageFormat::Hybrid,
+            },
+            retained_dir: self.retained_dir.clone(),
+            stride: self.stride,
+            backup_dir: self.backup_dir.clone(),
+        }
+    }
 }
 
 /// CLI arguments for `antelope-node ship diff`.
@@ -2542,6 +2596,7 @@ async fn run_ship_diff_cmd(args: ShipDiffArgs) -> Result<()> {
 async fn run_ship_cmd(args: ShipArgs) -> Result<()> {
     match args.command {
         ShipCommands::Diff(diff_args) => run_ship_diff_cmd(diff_args).await,
+        ShipCommands::Repair(repair_args) => run_ship_repair_cmd(&repair_args),
         ShipCommands::Repack(repack_args) => {
             let src_format: RepackFormat = repack_args.from.into();
             let dst_format: RepackFormat = repack_args.to.into();
@@ -2571,6 +2626,29 @@ async fn run_ship_cmd(args: ShipArgs) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn run_ship_repair_cmd(args: &ShipRepairArgs) -> Result<()> {
+    let opts = args.to_options();
+    let report = repair_ship_store(&opts)
+        .with_context(|| format!("ship repair failed for '{}'", opts.dir.display()))?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let range = match (report.first_block_num, report.last_block_num) {
+            (Some(first), Some(last)) => format!("blocks {first}..={last}"),
+            _ => "no blocks".to_owned(),
+        };
+        println!(
+            "ship repair: {} history in {} now holds {range} ({} block(s)); {} byte(s)              truncated; originals copied to {}",
+            report.format,
+            report.dir.display(),
+            report.block_count,
+            report.truncated_bytes,
+            report.backup_dir.display()
+        );
+    }
+    Ok(())
 }
 
 async fn run_witness_cmd(args: WitnessArgs) -> Result<()> {
@@ -3044,6 +3122,98 @@ mod tests {
         assert_eq!(
             log.get_raw_block_by_num(2).expect("read"),
             Some(vec![0x82u8; 200])
+        );
+    }
+
+    #[test]
+    fn ship_repair_cli_backs_up_then_repairs() {
+        use antelope_node::ship_server::ShipBlockRecord;
+        use antelope_node::ship_store::{
+            SHIP_INDEX_FILENAME, SHIP_LOG_FILENAME, ShipDiskStore, ShipDiskStoreConfig,
+        };
+
+        // The SHiP directory is mandatory.
+        assert!(Cli::try_parse_from(["antelope-node", "ship", "repair"]).is_err());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ship_dir = tmp.path().join("ship");
+        let id = |bn: u32| {
+            let mut bytes = [0x24u8; 32];
+            bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+            Checksum256::from_bytes(bytes)
+        };
+        {
+            let mut store = ShipDiskStore::open_with_config(
+                &ship_dir,
+                ShipDiskStoreConfig {
+                    retain_blocks: None,
+                    sync_on_append: false,
+                },
+            )
+            .expect("open NativeV1");
+            for bn in 1..=5u32 {
+                store
+                    .append(&ShipBlockRecord {
+                        block_num: bn,
+                        block_id: id(bn),
+                        prev_block_id: (bn > 1).then(|| id(bn - 1)),
+                        raw_block: Some(vec![bn as u8 | 0x80; 300]),
+                        traces: None,
+                        deltas: None,
+                        finality_data: None,
+                    })
+                    .expect("append");
+            }
+            store.sync_all().expect("sync");
+        }
+        // Damage record 3 (third 80-byte index entry holds its log offset).
+        let index = std::fs::read(ship_dir.join(SHIP_INDEX_FILENAME)).expect("read index");
+        let rec3 = u64::from_le_bytes(index[160..168].try_into().unwrap()) as usize;
+        let log_path = ship_dir.join(SHIP_LOG_FILENAME);
+        let mut bytes = std::fs::read(&log_path).expect("read log");
+        bytes[rec3 + 130] ^= 0xFF;
+        std::fs::write(&log_path, &bytes).expect("write damaged log");
+
+        let backup_dir = tmp.path().join("ship-backup");
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "repair",
+            "--ship-dir",
+            ship_dir.to_str().unwrap(),
+            "--backup-dir",
+            backup_dir.to_str().unwrap(),
+            "--format",
+            "native-v1",
+            "--json",
+        ])
+        .expect("ship repair CLI must parse");
+        match cli.command {
+            Some(Commands::Ship(args)) => {
+                let ShipCommands::Repair(repair) = &args.command else {
+                    panic!("expected ship repair");
+                };
+                let opts = repair.to_options();
+                assert_eq!(opts.dir, ship_dir);
+                assert_eq!(opts.format, ShipStorageFormat::NativeV1);
+                assert_eq!(opts.backup_dir.as_deref(), Some(backup_dir.as_path()));
+                assert_eq!(opts.stride, DEFAULT_STORAGE_STRIDE);
+                run_ship_repair_cmd(repair).expect("ship repair");
+            }
+            _ => panic!("expected Ship subcommand"),
+        }
+
+        assert_eq!(
+            std::fs::read(backup_dir.join(SHIP_LOG_FILENAME)).expect("backup copy"),
+            bytes,
+            "original (damaged) log preserved in the backup directory"
+        );
+        let store = ShipDiskStore::open(&ship_dir).expect("repaired store opens");
+        assert_eq!(store.last_block_num(), Some(2));
+        assert_eq!(store.stats().truncated_tail_bytes, 0);
+        assert_eq!(
+            store.get_block(2).expect("read").and_then(|r| r.raw_block),
+            Some(vec![0x82u8; 300])
         );
     }
 

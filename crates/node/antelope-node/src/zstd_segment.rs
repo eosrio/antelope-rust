@@ -293,10 +293,7 @@ impl SegmentKind {
     const fn repair_hint(self) -> &'static str {
         match self {
             Self::Blocks => crate::block_log::BLOCK_LOG_REPAIR_HINT,
-            Self::Ship => {
-                "Restore the SHiP archive from a backup, or move the damaged file aside and \
-                 rebuild SHiP history; the node does not truncate it automatically."
-            }
+            Self::Ship => crate::ship_store::SHIP_REPAIR_HINT,
         }
     }
 

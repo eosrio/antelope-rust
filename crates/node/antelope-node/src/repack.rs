@@ -2227,6 +2227,7 @@ impl ShipSink {
                         compression_level: opts.zlib_level as u8,
                         sync_on_append: false,
                         max_open_segment_handles: DEFAULT_MAX_OPEN_SEGMENT_HANDLES,
+                        tail_recovery: crate::tail_recovery::TailRecoveryMode::Bounded,
                     },
                     store_traces: true,
                     store_deltas: true,

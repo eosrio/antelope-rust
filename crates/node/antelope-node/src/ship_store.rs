@@ -58,6 +58,9 @@ use crate::ship_store_spring::{
     SpringShipCatalogConfig, SpringShipStore, SpringShipStoreConfig, SpringShipStream,
     SpringStreamMask, block_num_from_id, parse_segment_filename,
 };
+use crate::tail_recovery::{
+    TailRecoveryError, TailRecoveryMode, TornTail, authorize_tail_truncation,
+};
 use crate::zstd_segment::{
     DEFAULT_FRAME_BLOCKS, DEFAULT_STRIDE, MAX_FRAME_BLOCKS, SHIP_ZSEG_MAGIC, SegmentKind,
     StreamMask, ZSEG_FILE_HEADER_BYTES, ZstdReadMetrics, ZstdSegmentConfig, ZstdSegmentError,
@@ -107,6 +110,28 @@ const MAX_SHIP_RECORD_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 const MIN_RECORD_BYTES: usize = RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES;
 const MAX_RECORD_BYTES: usize =
     RECORD_HEADER_BYTES + MAX_SHIP_RECORD_PAYLOAD_BYTES + RECORD_TRAILER_BYTES;
+
+/// Number of most recent `NativeV1` records whose CRC-32 is re-verified on an index-anchored
+/// open; older records are trusted from a consistent `ship_history.index` and verified lazily
+/// on read.
+const NATIVE_V1_VERIFY_SUFFIX_RECORDS: usize = 64;
+
+/// Operator guidance appended to errors when a SHiP history file has corruption deeper than a
+/// torn tail.
+pub(crate) const SHIP_REPAIR_HINT: &str = "Stop the node and run `antelope-node ship repair      --ship-dir <SHIP_DIR>` (it copies the original files to a backup directory, then truncates      the SHiP history at the first unreadable record), or restore the SHiP history from a      backup.";
+
+pub(crate) fn map_ship_tail_error(err: TailRecoveryError) -> ShipStoreError {
+    match err {
+        TailRecoveryError::Io(e) => ShipStoreError::Io(e),
+        TailRecoveryError::Refused(msg) => ShipStoreError::Corrupt(msg),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes CRC-32-verified by the last `NativeV1` open on this thread (test instrumentation).
+    static NATIVE_V1_OPEN_VERIFIED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct StreamRanges {
@@ -412,6 +437,10 @@ pub struct ShipDiskStoreOptions {
     /// Per-stream persistence mask (`raw_block`, `traces`, `deltas`, `finality_data`).
     /// Defaults to [`ShipStreamMask::ALL`].
     pub streams: ShipStreamMask,
+    /// How far crash recovery on open may truncate the active files (default
+    /// [`TailRecoveryMode::Bounded`]: only a backed-up torn tail; deeper corruption fails
+    /// closed). [`TailRecoveryMode::Repair`] is reserved for [`repair_ship_store`].
+    pub tail_recovery: TailRecoveryMode,
 }
 
 impl Default for ShipDiskStoreOptions {
@@ -432,6 +461,7 @@ impl Default for ShipDiskStoreOptions {
             hybrid_cutoff_block: None,
             chain_id: None,
             streams: ShipStreamMask::ALL,
+            tail_recovery: TailRecoveryMode::Bounded,
         }
     }
 }
@@ -664,16 +694,209 @@ struct NativeV1ShipStore {
     index_rebuilt: bool,
 }
 
+/// Forward verification state for opening a `NativeV1` `ship_history.log`.
+struct V1OpenScan {
+    /// Index entries of the records verified (or trusted from the index) so far.
+    entries: Vec<ShipIndexEntry>,
+    first_block_num: u32,
+    header_needs_sync: bool,
+    /// Offset just past the last verified record.
+    cursor: u64,
+    head: BlockPosition,
+    last_irreversible: BlockPosition,
+    /// Record bytes CRC-32-verified by this scan.
+    verified_bytes: u64,
+}
+
+impl V1OpenScan {
+    fn new(first_block_num: u32, cursor: u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            first_block_num,
+            header_needs_sync: false,
+            cursor,
+            head: BlockPosition::default(),
+            last_irreversible: BlockPosition::default(),
+            verified_bytes: 0,
+        }
+    }
+
+    /// Block number the next record must carry (`None` when the log is empty and its header
+    /// does not pin a first block yet, so any non-zero block number is acceptable).
+    fn expected_block_num(&self) -> Option<u32> {
+        if self.entries.is_empty() {
+            (self.first_block_num != 0).then_some(self.first_block_num)
+        } else {
+            let offset = u32::try_from(self.entries.len()).ok()?;
+            self.first_block_num.checked_add(offset)
+        }
+    }
+
+    /// Verifies records from `self.cursor` forward (header, length bounds, contiguity and
+    /// CRC-32) and stops at the first record that does not read back cleanly.
+    fn run(&mut self, log_file: &mut File, file_len: u64) -> Result<(), ShipStoreError> {
+        let mut scratch: Vec<u8> = Vec::new();
+        while self.cursor < file_len {
+            let cursor = self.cursor;
+            let remaining = file_len - cursor;
+            if remaining < (RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES) as u64 {
+                break;
+            }
+            log_file.seek(SeekFrom::Start(cursor))?;
+            let mut rec_hdr_bytes = [0u8; RECORD_HEADER_BYTES];
+            if log_file.read_exact(&mut rec_hdr_bytes).is_err() {
+                break;
+            }
+            let rec_hdr = DecodedRecordHeader::decode(&rec_hdr_bytes);
+            let Some(payload_sizes) = rec_hdr.validated_payload_sizes() else {
+                break;
+            };
+            let Some(rec_total_usize) = RECORD_HEADER_BYTES
+                .checked_add(payload_sizes.on_disk)
+                .and_then(|v| v.checked_add(RECORD_TRAILER_BYTES))
+            else {
+                break;
+            };
+            let Ok(rec_total_u32) = u32::try_from(rec_total_usize) else {
+                break;
+            };
+            let rec_total = u64::from(rec_total_u32);
+            if cursor
+                .checked_add(rec_total)
+                .is_none_or(|end| end > file_len)
+            {
+                break;
+            }
+
+            if self.entries.is_empty() && self.first_block_num == 0 {
+                self.first_block_num = rec_hdr.block_num;
+                self.header_needs_sync = true;
+            } else if self.expected_block_num() != Some(rec_hdr.block_num) {
+                break;
+            }
+
+            scratch.resize(rec_total_usize, 0);
+            scratch[..RECORD_HEADER_BYTES].copy_from_slice(&rec_hdr_bytes);
+            if log_file
+                .read_exact(&mut scratch[RECORD_HEADER_BYTES..])
+                .is_err()
+            {
+                break;
+            }
+            let body_end = RECORD_HEADER_BYTES + payload_sizes.on_disk;
+            let stored_crc = u32::from_le_bytes(
+                scratch[body_end..rec_total_usize]
+                    .try_into()
+                    .expect("4 bytes"),
+            );
+            self.verified_bytes += rec_total;
+            if crc32_ieee(&scratch[..body_end]) != stored_crc {
+                break;
+            }
+
+            self.entries.push(ShipIndexEntry {
+                log_offset: cursor,
+                record_len: rec_total_u32,
+                flags: rec_hdr.flags,
+                block_id: rec_hdr.block_id,
+                prev_block_id: rec_hdr.prev_block_id,
+            });
+            self.head = BlockPosition {
+                block_num: rec_hdr.block_num,
+                block_id: rec_hdr.block_id,
+            };
+            self.last_irreversible = rec_hdr.last_irreversible;
+            self.cursor = cursor + rec_total;
+        }
+        Ok(())
+    }
+
+    /// End offset declared by the record header at `self.cursor` when it is plausibly the
+    /// final, partially written record: it carries the expected block number and payload sizes
+    /// within the format limits.
+    fn declared_record_end(&self, log_file: &mut File, file_len: u64) -> Option<u64> {
+        if self
+            .cursor
+            .checked_add(RECORD_HEADER_BYTES as u64)
+            .is_none_or(|end| end > file_len)
+        {
+            return None;
+        }
+        let mut rec_hdr_bytes = [0u8; RECORD_HEADER_BYTES];
+        log_file.seek(SeekFrom::Start(self.cursor)).ok()?;
+        log_file.read_exact(&mut rec_hdr_bytes).ok()?;
+        let rec_hdr = DecodedRecordHeader::decode(&rec_hdr_bytes);
+        let sizes = rec_hdr.validated_payload_sizes()?;
+        if self
+            .expected_block_num()
+            .is_some_and(|bn| bn != rec_hdr.block_num)
+        {
+            return None;
+        }
+        self.cursor
+            .checked_add((RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES) as u64 + sizes.on_disk as u64)
+    }
+}
+
+/// Reads `ship_history.index` when it is structurally consistent with a log of `log_len` bytes:
+/// whole entries only, the first record right after the log header, each record length within
+/// the format limits, and every record starting where the previous one ends. Returns `None`
+/// (forcing a full verifying scan) otherwise.
+fn read_consistent_v1_index(
+    index_file: &mut File,
+    index_len: u64,
+    log_len: u64,
+) -> Result<Option<Vec<ShipIndexEntry>>, ShipStoreError> {
+    if index_len == 0 || !index_len.is_multiple_of(INDEX_ENTRY_BYTES as u64) {
+        return Ok(None);
+    }
+    let Ok(index_len_usize) = usize::try_from(index_len) else {
+        return Ok(None);
+    };
+    let count = index_len_usize / INDEX_ENTRY_BYTES;
+    if u32::try_from(count).is_err() {
+        return Ok(None);
+    }
+    let mut raw = vec![0u8; index_len_usize];
+    index_file.seek(SeekFrom::Start(0))?;
+    if index_file.read_exact(&mut raw).is_err() {
+        return Ok(None);
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut expected_offset = SHIP_LOG_HEADER_BYTES;
+    for chunk in raw.as_chunks::<INDEX_ENTRY_BYTES>().0 {
+        let entry = ShipIndexEntry::decode(chunk);
+        if entry.log_offset != expected_offset
+            || !(MIN_RECORD_BYTES..=MAX_RECORD_BYTES).contains(&(entry.record_len as usize))
+        {
+            return Ok(None);
+        }
+        let Some(end) = entry
+            .log_offset
+            .checked_add(u64::from(entry.record_len))
+            .filter(|&end| end <= log_len)
+        else {
+            return Ok(None);
+        };
+        expected_offset = end;
+        entries.push(entry);
+    }
+    Ok(Some(entries))
+}
+
 impl NativeV1ShipStore {
     fn open(
         dir: impl AsRef<Path>,
         retain_blocks: Option<u32>,
         sync_on_append: bool,
         enabled_streams: ShipStreamMask,
+        tail_recovery: TailRecoveryMode,
     ) -> Result<Self, ShipStoreError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
         cleanup_compact_tmp_files(&dir)?;
+        #[cfg(test)]
+        NATIVE_V1_OPEN_VERIFIED_BYTES.with(|c| c.set(0));
 
         let retain_blocks = retain_blocks.filter(|&n| n > 0);
         let log_path = dir.join(SHIP_LOG_FILENAME);
@@ -705,7 +928,19 @@ impl NativeV1ShipStore {
         }
 
         if orig_log_len < SHIP_LOG_HEADER_BYTES {
-            // Torn header on brand-new log: reset cleanly.
+            // Torn header on brand-new log: reset cleanly (after backing up the stray bytes).
+            authorize_tail_truncation(
+                &log_file,
+                TornTail {
+                    path: &log_path,
+                    valid_end: 0,
+                    file_len: orig_log_len,
+                    declared_record_end: None,
+                },
+                tail_recovery,
+                SHIP_REPAIR_HINT,
+            )
+            .map_err(map_ship_tail_error)?;
             log_file.set_len(0)?;
             write_log_header(&mut log_file, 0)?;
             let index_rebuilt = orig_index_len != 0;
@@ -737,100 +972,71 @@ impl NativeV1ShipStore {
                 "unsupported ship_history.log version {version}"
             )));
         }
-        let mut first_block_num = u32::from_le_bytes(hdr[12..16].try_into().expect("4 bytes"));
+        let first_block_num = u32::from_le_bytes(hdr[12..16].try_into().expect("4 bytes"));
 
-        // Sequentially verify every record in `ship_history.log` without retaining or
-        // decompressing payloads in RAM.
-        let mut valid_entries: Vec<ShipIndexEntry> = Vec::new();
-        let mut scratch: Vec<u8> = Vec::new();
-        let mut cursor = SHIP_LOG_HEADER_BYTES;
-        let mut head = BlockPosition::default();
-        let mut last_irreversible = BlockPosition::default();
-        let mut header_needs_sync = false;
-
-        while cursor < orig_log_len {
-            let remaining = orig_log_len - cursor;
-            if remaining < (RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES) as u64 {
-                break;
-            }
-            log_file.seek(SeekFrom::Start(cursor))?;
-            let mut rec_hdr_bytes = [0u8; RECORD_HEADER_BYTES];
-            if log_file.read_exact(&mut rec_hdr_bytes).is_err() {
-                break;
-            }
-            let rec_hdr = DecodedRecordHeader::decode(&rec_hdr_bytes);
-            let Some(payload_sizes) = rec_hdr.validated_payload_sizes() else {
-                break;
-            };
-            let Some(rec_total_usize) = RECORD_HEADER_BYTES
-                .checked_add(payload_sizes.on_disk)
-                .and_then(|v| v.checked_add(RECORD_TRAILER_BYTES))
-            else {
-                break;
-            };
-            let Ok(rec_total_u32) = u32::try_from(rec_total_usize) else {
-                break;
-            };
-            let rec_total = u64::from(rec_total_u32);
-            if cursor
-                .checked_add(rec_total)
-                .is_none_or(|end| end > orig_log_len)
+        // Index-anchored open: when `ship_history.index` is structurally consistent with the log,
+        // trust it for all but the last NATIVE_V1_VERIFY_SUFFIX_RECORDS records and CRC-verify
+        // only that suffix plus anything appended past the indexed end. Older records are still
+        // CRC-checked on every read. Any mismatch inside the indexed suffix falls back to the
+        // full verifying scan, which an explicit repair always uses.
+        let mut scan = None;
+        if tail_recovery == TailRecoveryMode::Bounded
+            && first_block_num != 0
+            && let Some(indexed) =
+                read_consistent_v1_index(&mut index_file, orig_index_len, orig_log_len)?
+        {
+            let anchor = indexed
+                .len()
+                .saturating_sub(NATIVE_V1_VERIFY_SUFFIX_RECORDS);
+            let mut anchored = V1OpenScan::new(first_block_num, indexed[anchor].log_offset);
+            anchored.entries.extend_from_slice(&indexed[..anchor]);
+            anchored.run(&mut log_file, orig_log_len)?;
+            if anchored.entries.len() >= indexed.len()
+                && anchored.entries[anchor..indexed.len()] == indexed[anchor..]
             {
-                break;
+                scan = Some(anchored);
             }
-
-            if valid_entries.is_empty() {
-                if first_block_num == 0 {
-                    first_block_num = rec_hdr.block_num;
-                    header_needs_sync = true;
-                } else if rec_hdr.block_num != first_block_num {
-                    break;
-                }
-            } else {
-                let Ok(offset_u32) = u32::try_from(valid_entries.len()) else {
-                    break;
-                };
-                let Some(expected) = first_block_num.checked_add(offset_u32) else {
-                    break;
-                };
-                if rec_hdr.block_num != expected {
-                    break;
-                }
-            }
-
-            scratch.resize(rec_total_usize, 0);
-            scratch[..RECORD_HEADER_BYTES].copy_from_slice(&rec_hdr_bytes);
-            if log_file
-                .read_exact(&mut scratch[RECORD_HEADER_BYTES..])
-                .is_err()
-            {
-                break;
-            }
-            let body_end = RECORD_HEADER_BYTES + payload_sizes.on_disk;
-            let stored_crc = u32::from_le_bytes(
-                scratch[body_end..rec_total_usize]
-                    .try_into()
-                    .expect("4 bytes"),
-            );
-            if crc32_ieee(&scratch[..body_end]) != stored_crc {
-                break;
-            }
-
-            valid_entries.push(ShipIndexEntry {
-                log_offset: cursor,
-                record_len: rec_total_u32,
-                flags: rec_hdr.flags,
-                block_id: rec_hdr.block_id,
-                prev_block_id: rec_hdr.prev_block_id,
-            });
-            head = BlockPosition {
-                block_num: rec_hdr.block_num,
-                block_id: rec_hdr.block_id,
-            };
-            last_irreversible = rec_hdr.last_irreversible;
-            cursor += rec_total;
         }
-        drop(scratch);
+        // Full scan: sequentially verify every record without retaining or decompressing
+        // payloads in RAM.
+        let scan = match scan {
+            Some(scan) => scan,
+            None => {
+                let mut full = V1OpenScan::new(first_block_num, SHIP_LOG_HEADER_BYTES);
+                full.run(&mut log_file, orig_log_len)?;
+                full
+            }
+        };
+        #[cfg(test)]
+        NATIVE_V1_OPEN_VERIFIED_BYTES.with(|c| c.set(scan.verified_bytes));
+
+        let cursor = scan.cursor;
+        // Decide before touching anything: only a bounded torn tail is truncated (after a
+        // backup); corruption deeper in the file fails closed and leaves both files untouched.
+        if cursor < orig_log_len {
+            let declared_record_end = scan.declared_record_end(&mut log_file, orig_log_len);
+            authorize_tail_truncation(
+                &log_file,
+                TornTail {
+                    path: &log_path,
+                    valid_end: cursor,
+                    file_len: orig_log_len,
+                    declared_record_end,
+                },
+                tail_recovery,
+                SHIP_REPAIR_HINT,
+            )
+            .map_err(map_ship_tail_error)?;
+        }
+
+        let V1OpenScan {
+            entries: valid_entries,
+            mut first_block_num,
+            header_needs_sync,
+            head,
+            last_irreversible,
+            ..
+        } = scan;
 
         let mut truncated_tail_bytes = 0u64;
         if cursor < orig_log_len {
@@ -3634,6 +3840,7 @@ impl ShipDiskStore {
                     options.retain_blocks,
                     options.sync_on_append,
                     options.streams,
+                    options.tail_recovery,
                 )?))
             }
             ShipStorageFormat::NativeV2 => ShipBackend::NativeV2(Box::new(
@@ -4175,6 +4382,206 @@ fn probe_zseg_header_frame_blocks(path: &Path) -> Option<u32> {
     }
 }
 
+/// Options for [`repair_ship_store`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShipRepairOptions {
+    /// SHiP history directory to repair (the node's `ship_dir`).
+    pub dir: PathBuf,
+    /// Expected on-disk format ([`ShipStorageFormat::Auto`] accepts whatever is found).
+    pub format: ShipStorageFormat,
+    /// Retained-segment directory, if the node is configured with one.
+    pub retained_dir: Option<PathBuf>,
+    /// Segment rotation stride the node is configured with.
+    pub stride: u32,
+    /// Directory for copies of the original files (default: sibling
+    /// `<dir>-repair-<unix_ms>`; must not exist yet).
+    pub backup_dir: Option<PathBuf>,
+}
+
+/// Outcome of [`repair_ship_store`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShipRepairReport {
+    /// On-disk format that was repaired.
+    pub format: String,
+    /// Repaired SHiP directory.
+    pub dir: PathBuf,
+    /// Directory holding the copies of the original active files.
+    pub backup_dir: PathBuf,
+    /// Copies written before the repair.
+    pub backed_up_files: Vec<PathBuf>,
+    /// First block kept after the repair (`None` when empty).
+    pub first_block_num: Option<u32>,
+    /// Last block kept after the repair (`None` when empty).
+    pub last_block_num: Option<u32>,
+    /// Number of blocks kept after the repair.
+    pub block_count: u64,
+    /// Bytes removed from the active files by the repair.
+    pub truncated_bytes: u64,
+}
+
+/// Explicit offline repair for a SHiP history directory that failed to open because of
+/// corruption deeper than a torn tail.
+///
+/// Holding the directory's `.antelope.lock` while copying (so it refuses to run against a node
+/// that holds the lock), it first copies the active files (`ship_history.log`/`.index` for
+/// `NativeV1`, `ship_active.zseg`/`.zidx` and `ship_tip.wal` for `NativeV2` and the writable
+/// side of `Hybrid`, `<stream>.log`/`.index` for `Spring`) into a fresh backup directory and
+/// makes the copies durable. Only then does it reopen the store with
+/// [`TailRecoveryMode::Repair`], which truncates the active files at the first unreadable
+/// record (the `NativeV1` log is fully CRC-verified, skipping the index-anchored open) and
+/// rebuilds their indexes. Sealed or rotated segments, and the read-only Spring side of
+/// `Hybrid`, are never truncated.
+pub fn repair_ship_store(opts: &ShipRepairOptions) -> Result<ShipRepairReport, ShipStoreError> {
+    let dir = opts.dir.as_path();
+    if !dir.is_dir() {
+        return Err(ShipStoreError::InvalidConfig(format!(
+            "SHiP directory '{}' does not exist",
+            dir.display()
+        )));
+    }
+    let detected = detect_ship_storage_format_with_retained(dir, opts.retained_dir.as_deref())?
+        .ok_or_else(|| {
+            ShipStoreError::InvalidConfig(format!("no SHiP history found in '{}'", dir.display()))
+        })?;
+    if opts.format != ShipStorageFormat::Auto && opts.format != detected {
+        return Err(ShipStoreError::FormatMismatch {
+            configured: opts.format,
+            detected,
+        });
+    }
+
+    let mut streams = ShipStreamMask::ALL;
+    let candidates: Vec<String> = match detected {
+        ShipStorageFormat::NativeV1 => {
+            vec![SHIP_LOG_FILENAME.to_owned(), SHIP_INDEX_FILENAME.to_owned()]
+        }
+        ShipStorageFormat::NativeV2 | ShipStorageFormat::Hybrid => vec![
+            "ship_active.zseg".to_owned(),
+            "ship_active.zidx".to_owned(),
+            "ship_tip.wal".to_owned(),
+        ],
+        ShipStorageFormat::Spring => {
+            // Open only the catalogs present on disk, so the repair never creates new ones.
+            let retained = resolve_spring_retained_dir_opt(dir, opts.retained_dir.as_deref());
+            let retained = if retained.is_absolute() {
+                retained
+            } else {
+                dir.join(retained)
+            };
+            let present =
+                |stream| crate::ship_store_spring::stream_exists_on_disk(dir, &retained, stream);
+            streams = ShipStreamMask {
+                raw_block: false,
+                traces: present(SpringShipStream::TraceHistory)?,
+                deltas: present(SpringShipStream::ChainStateHistory)?,
+                finality_data: present(SpringShipStream::FinalityDataHistory)?,
+            };
+            [
+                SpringShipStream::TraceHistory,
+                SpringShipStream::ChainStateHistory,
+                SpringShipStream::FinalityDataHistory,
+            ]
+            .into_iter()
+            .flat_map(|s| [s.active_log_filename(), s.active_index_filename()])
+            .collect()
+        }
+        ShipStorageFormat::Auto => unreachable!("detection never returns Auto"),
+    };
+
+    let backup_dir = match &opts.backup_dir {
+        Some(p) => p.clone(),
+        None => default_ship_repair_backup_dir(dir)?,
+    };
+    if backup_dir.exists() {
+        return Err(ShipStoreError::InvalidConfig(format!(
+            "repair backup directory '{}' already exists",
+            backup_dir.display()
+        )));
+    }
+
+    // Back up under the directory lock so a running node cannot change the files mid-copy.
+    let mut backed_up_files = Vec::new();
+    let mut original_bytes = 0u64;
+    {
+        let _lock = crate::segment_catalog::DirLock::acquire(dir).map_err(|err| {
+            ShipStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                err.to_string(),
+            ))
+        })?;
+        fs::create_dir_all(&backup_dir)?;
+        for name in &candidates {
+            let src = dir.join(name);
+            if !src.is_file() {
+                continue;
+            }
+            let dst = backup_dir.join(name);
+            let copied = fs::copy(&src, &dst)?;
+            OpenOptions::new().write(true).open(&dst)?.sync_all()?;
+            original_bytes += copied;
+            backed_up_files.push(dst);
+        }
+        crate::segment_catalog::sync_dir(&backup_dir)?;
+        if let Some(parent) = backup_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::segment_catalog::sync_dir(parent)?;
+        }
+    }
+    tracing::warn!(
+        dir = %dir.display(),
+        backup_dir = %backup_dir.display(),
+        files = backed_up_files.len(),
+        bytes = original_bytes,
+        "SHiP repair: copied the original active files to the backup directory"
+    );
+
+    let options = ShipDiskStoreOptions {
+        format: ShipStorageFormat::Auto,
+        retained_dir: opts.retained_dir.clone(),
+        stride: opts.stride,
+        streams,
+        tail_recovery: TailRecoveryMode::Repair,
+        ..ShipDiskStoreOptions::default()
+    };
+    let store = ShipDiskStore::open_with_options(dir, options)?;
+    store.sync_all()?;
+    let stats = store.stats();
+    let report = ShipRepairReport {
+        format: format!("{detected:?}"),
+        dir: dir.to_path_buf(),
+        backup_dir,
+        backed_up_files,
+        first_block_num: store.first_block_num(),
+        last_block_num: store.last_block_num(),
+        block_count: store.block_count(),
+        truncated_bytes: stats.truncated_tail_bytes,
+    };
+    tracing::warn!(
+        dir = %report.dir.display(),
+        first_block_num = ?report.first_block_num,
+        last_block_num = ?report.last_block_num,
+        block_count = report.block_count,
+        truncated_bytes = report.truncated_bytes,
+        "SHiP repair finished"
+    );
+    Ok(report)
+}
+
+fn default_ship_repair_backup_dir(dir: &Path) -> Result<PathBuf, ShipStoreError> {
+    let base = if dir.file_name().is_some() {
+        dir.to_path_buf()
+    } else {
+        fs::canonicalize(dir)?
+    };
+    let name = base
+        .file_name()
+        .map_or_else(|| "ship".to_owned(), |n| n.to_string_lossy().into_owned());
+    let parent = base.parent().unwrap_or_else(|| Path::new(""));
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    Ok(parent.join(format!("{name}-repair-{unix_ms}")))
+}
+
 fn build_zstd_ship_config(options: &ShipDiskStoreOptions) -> ZstdSegmentConfig {
     let mut cfg = ZstdSegmentConfig::ship_default();
     cfg.retained_dir = options
@@ -4191,6 +4598,7 @@ fn build_zstd_ship_config(options: &ShipDiskStoreOptions) -> ZstdSegmentConfig {
     // Always leave inner `sync_on_append = true` so the per-call `sync` argument controls
     // durability faithfully for both `append_with_sync(..., true)` and `append_with_sync(..., false)`.
     cfg.sync_on_append = true;
+    cfg.tail_recovery = options.tail_recovery;
     cfg
 }
 
@@ -4208,6 +4616,7 @@ fn build_spring_ship_config(options: &ShipDiskStoreOptions) -> SpringShipStoreCo
             retain_blocks: options.retain_blocks.filter(|&n| n > 0),
             compression_level: options.zlib_level as u8,
             sync_on_append: options.sync_on_append,
+            tail_recovery: options.tail_recovery,
             ..SpringShipCatalogConfig::default()
         },
         store_traces: options.streams.traces,
@@ -6509,5 +6918,384 @@ mod tests {
             .unwrap();
             assert_eq!(ok_abs.last_block_num(), Some(13));
         }
+    }
+}
+
+#[cfg(test)]
+mod tail_recovery_tests {
+    use super::*;
+    use crate::tail_recovery::{TORN_TAIL_BACKUP_INFIX, TORN_TAIL_WINDOW_BYTES};
+
+    const FIRST: u32 = 1_000;
+    /// Incompressible payload per record, so the log grows predictably.
+    const PAYLOAD: usize = 8 * 1024;
+
+    fn fake_id(num: u32) -> Checksum256 {
+        let mut bytes = [0x5A; 32];
+        bytes[0..4].copy_from_slice(&num.to_be_bytes());
+        Checksum256::from_bytes(bytes)
+    }
+
+    fn noisy_record(bn: u32) -> ShipBlockRecord {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(bn);
+        let raw = (0..PAYLOAD)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        ShipBlockRecord {
+            block_num: bn,
+            block_id: fake_id(bn),
+            prev_block_id: Some(fake_id(bn - 1)),
+            raw_block: Some(raw),
+            traces: None,
+            deltas: None,
+            finality_data: None,
+        }
+    }
+
+    fn open_v1(dir: &Path) -> Result<ShipDiskStore, ShipStoreError> {
+        ShipDiskStore::open_with_config(
+            dir,
+            ShipDiskStoreConfig {
+                retain_blocks: None,
+                sync_on_append: false,
+            },
+        )
+    }
+
+    /// Writes `count` records starting at [`FIRST`] and returns each record's index entry.
+    fn write_v1(dir: &Path, count: u32) -> Vec<ShipIndexEntry> {
+        let mut store = open_v1(dir).expect("open fresh NativeV1");
+        for bn in FIRST..FIRST + count {
+            store.append(&noisy_record(bn)).expect("append");
+        }
+        store.sync_all().expect("sync");
+        (0..u64::from(count))
+            .map(|i| store.read_raw_index_entry(i).expect("index entry"))
+            .collect()
+    }
+
+    fn backups(dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(TORN_TAIL_BACKUP_INFIX))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn flip_byte(path: &Path, offset: u64) {
+        let mut raw = fs::read(path).unwrap();
+        raw[usize::try_from(offset).unwrap()] ^= 0xFF;
+        fs::write(path, raw).unwrap();
+    }
+
+    fn verified_bytes() -> u64 {
+        NATIVE_V1_OPEN_VERIFIED_BYTES.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn native_v1_mid_file_corruption_fails_closed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let entries = write_v1(tmp.path(), 1_100);
+        let log_path = tmp.path().join(SHIP_LOG_FILENAME);
+        let index_path = tmp.path().join(SHIP_INDEX_FILENAME);
+        let bad = &entries[100];
+        flip_byte(&log_path, bad.log_offset + RECORD_HEADER_BYTES as u64 + 10);
+        let after_bad = fs::metadata(&log_path).unwrap().len() - bad.log_offset;
+        assert!(
+            after_bad > TORN_TAIL_WINDOW_BYTES + PAYLOAD as u64,
+            "{after_bad}"
+        );
+
+        // With a consistent index the open trusts older records and keeps all history; the
+        // damaged record is still rejected by its CRC on read.
+        {
+            let store = open_v1(tmp.path()).expect("index-anchored open");
+            assert_eq!(store.block_count(), 1_100);
+            assert_eq!(store.stats().truncated_tail_bytes, 0);
+            assert!(matches!(
+                store.get_block(FIRST + 100),
+                Err(ShipStoreError::Corrupt(_))
+            ));
+            assert_eq!(
+                store.get_block(FIRST + 101).unwrap(),
+                Some(noisy_record(FIRST + 101))
+            );
+        }
+
+        // Without the index the full scan reaches the damaged record: the open must refuse
+        // instead of silently dropping the 1,000 records behind it.
+        fs::remove_file(&index_path).unwrap();
+        let log_before = fs::read(&log_path).unwrap();
+        let err = open_v1(tmp.path()).expect_err("mid-file corruption must fail closed");
+        let msg = err.to_string();
+        assert!(matches!(err, ShipStoreError::Corrupt(_)), "{msg}");
+        assert!(msg.contains("refusing to truncate"), "{msg}");
+        assert!(msg.contains("ship repair"), "{msg}");
+        assert!(msg.contains(&format!("offset {}", bad.log_offset)), "{msg}");
+        assert_eq!(fs::read(&log_path).unwrap(), log_before);
+        assert_eq!(fs::metadata(&index_path).map(|m| m.len()).unwrap_or(0), 0);
+        assert!(backups(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn native_v1_torn_final_record_is_backed_up_and_truncated() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let entries = write_v1(tmp.path(), 12);
+        let log_path = tmp.path().join(SHIP_LOG_FILENAME);
+        let last = entries.last().unwrap();
+        let cut = last.log_offset + RECORD_HEADER_BYTES as u64 + 100;
+        let original = fs::read(&log_path).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&log_path)
+            .unwrap()
+            .set_len(cut)
+            .unwrap();
+
+        let store = open_v1(tmp.path()).expect("torn final record is recovered");
+        assert_eq!(store.block_count(), 11);
+        assert_eq!(store.last_block_num(), Some(FIRST + 10));
+        assert_eq!(store.stats().truncated_tail_bytes, cut - last.log_offset);
+        assert_eq!(
+            fs::metadata(&log_path).unwrap().len(),
+            last.log_offset,
+            "log ends at the last whole record"
+        );
+        let backup = backups(tmp.path());
+        assert_eq!(backup.len(), 1, "{backup:?}");
+        let start = usize::try_from(last.log_offset).unwrap();
+        let end = usize::try_from(cut).unwrap();
+        assert_eq!(fs::read(&backup[0]).unwrap(), original[start..end]);
+    }
+
+    #[test]
+    fn native_v1_zero_filled_tail_is_truncated() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let entries = write_v1(tmp.path(), 8);
+        let log_path = tmp.path().join(SHIP_LOG_FILENAME);
+        let clean_len = fs::metadata(&log_path).unwrap().len();
+        assert_eq!(
+            clean_len,
+            entries.last().unwrap().log_offset + u64::from(entries.last().unwrap().record_len)
+        );
+        // An allocated but never written extent (e.g. after power loss) far past the window.
+        let zero_len = 2 * TORN_TAIL_WINDOW_BYTES;
+        OpenOptions::new()
+            .write(true)
+            .open(&log_path)
+            .unwrap()
+            .set_len(clean_len + zero_len)
+            .unwrap();
+
+        let store = open_v1(tmp.path()).expect("zero-filled tail is recovered");
+        assert_eq!(store.block_count(), 8);
+        assert_eq!(store.stats().truncated_tail_bytes, zero_len);
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), clean_len);
+        let backup = backups(tmp.path());
+        assert_eq!(backup.len(), 1, "{backup:?}");
+        assert_eq!(
+            fs::metadata(&backup[0]).unwrap().len(),
+            TORN_TAIL_WINDOW_BYTES,
+            "only the bounded window is backed up"
+        );
+    }
+
+    #[test]
+    fn native_v1_repair_mode_truncates_after_backup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ship_dir = tmp.path().join("ship");
+        let entries = write_v1(&ship_dir, 1_100);
+        let log_path = ship_dir.join(SHIP_LOG_FILENAME);
+        let index_path = ship_dir.join(SHIP_INDEX_FILENAME);
+        flip_byte(
+            &log_path,
+            entries[100].log_offset + RECORD_HEADER_BYTES as u64 + 10,
+        );
+        fs::remove_file(&index_path).unwrap();
+        assert!(open_v1(&ship_dir).is_err(), "normal open refuses");
+        let original_log = fs::read(&log_path).unwrap();
+
+        let backup_dir = tmp.path().join("ship-backup");
+        let report = repair_ship_store(&ShipRepairOptions {
+            dir: ship_dir.clone(),
+            format: ShipStorageFormat::NativeV1,
+            retained_dir: None,
+            stride: DEFAULT_STRIDE,
+            backup_dir: Some(backup_dir.clone()),
+        })
+        .expect("explicit repair truncates");
+        assert_eq!(report.format, "NativeV1");
+        assert_eq!(report.block_count, 100);
+        assert_eq!(report.first_block_num, Some(FIRST));
+        assert_eq!(report.last_block_num, Some(FIRST + 99));
+        assert_eq!(
+            report.truncated_bytes,
+            original_log.len() as u64 - entries[100].log_offset
+        );
+        assert_eq!(
+            fs::read(backup_dir.join(SHIP_LOG_FILENAME)).unwrap(),
+            original_log
+        );
+        assert!(
+            backups(&ship_dir).is_empty(),
+            "repair relies on the full copy"
+        );
+
+        // An existing backup directory is never overwritten.
+        assert!(
+            repair_ship_store(&ShipRepairOptions {
+                dir: ship_dir.clone(),
+                format: ShipStorageFormat::Auto,
+                retained_dir: None,
+                stride: DEFAULT_STRIDE,
+                backup_dir: Some(backup_dir),
+            })
+            .is_err()
+        );
+
+        let reopened = open_v1(&ship_dir).expect("repaired store opens normally");
+        assert_eq!(reopened.block_count(), 100);
+        assert_eq!(reopened.stats().truncated_tail_bytes, 0);
+        assert_eq!(
+            reopened.get_block(FIRST + 99).unwrap(),
+            Some(noisy_record(FIRST + 99))
+        );
+    }
+
+    #[test]
+    fn spring_repair_backs_up_and_reopens_only_present_catalogs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ship_dir = tmp.path().join("ship");
+        let options = ShipDiskStoreOptions {
+            format: ShipStorageFormat::Spring,
+            sync_on_append: false,
+            stride: 0,
+            zlib_level: 0,
+            streams: ShipStreamMask {
+                raw_block: false,
+                traces: true,
+                deltas: true,
+                finality_data: false,
+            },
+            ..ShipDiskStoreOptions::default()
+        };
+        {
+            let mut store = ShipDiskStore::open_with_options(&ship_dir, options.clone()).unwrap();
+            for bn in 1..=6u32 {
+                let mut rec = noisy_record(bn);
+                rec.traces = rec.raw_block.take();
+                rec.deltas = Some(format!("deltas-{bn}").into_bytes());
+                store.append(&rec).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+        // Damage the trace log's 4th entry framing, tear its tail and drop its index.
+        let trace_log = ship_dir.join("trace_history.log");
+        let trace_index = ship_dir.join("trace_history.index");
+        let offsets: Vec<u64> = fs::read(&trace_index)
+            .unwrap()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect();
+        flip_byte(&trace_log, offsets[4] - 8);
+        OpenOptions::new()
+            .append(true)
+            .open(&trace_log)
+            .unwrap()
+            .write_all(&[0xA7; 29])
+            .unwrap();
+        fs::remove_file(&trace_index).unwrap();
+        let damaged = fs::read(&trace_log).unwrap();
+
+        let backup_dir = tmp.path().join("ship-backup");
+        let report = repair_ship_store(&ShipRepairOptions {
+            dir: ship_dir.clone(),
+            format: ShipStorageFormat::Auto,
+            retained_dir: None,
+            stride: 0,
+            backup_dir: Some(backup_dir.clone()),
+        })
+        .expect("Spring repair");
+        assert_eq!(report.format, "Spring");
+        assert_eq!(report.truncated_bytes, damaged.len() as u64 - offsets[3]);
+        let mut copied: Vec<String> = report
+            .backed_up_files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        copied.sort();
+        assert_eq!(
+            copied,
+            [
+                "chain_state_history.index",
+                "chain_state_history.log",
+                "trace_history.log"
+            ]
+        );
+        assert_eq!(
+            fs::read(backup_dir.join("trace_history.log")).unwrap(),
+            damaged
+        );
+        assert!(
+            !ship_dir.join("finality_data_history.log").exists(),
+            "repair must not create catalogs the node never wrote"
+        );
+        assert_eq!(fs::metadata(&trace_log).unwrap().len(), offsets[3]);
+    }
+
+    #[test]
+    fn native_v1_index_anchored_open_verifies_suffix_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let entries = write_v1(tmp.path(), 300);
+        let all_bytes: u64 = entries.iter().map(|e| u64::from(e.record_len)).sum();
+        let suffix_bytes: u64 = entries[entries.len() - NATIVE_V1_VERIFY_SUFFIX_RECORDS..]
+            .iter()
+            .map(|e| u64::from(e.record_len))
+            .sum();
+
+        {
+            let store = open_v1(tmp.path()).expect("index-anchored open");
+            assert_eq!(verified_bytes(), suffix_bytes);
+            assert!(!store.stats().index_rebuilt);
+            assert_eq!(store.block_count(), 300);
+            assert_eq!(store.head().block_num, FIRST + 299);
+            assert_eq!(store.head().block_id, fake_id(FIRST + 299));
+            assert_eq!(
+                store.get_block(FIRST + 3).unwrap(),
+                Some(noisy_record(FIRST + 3))
+            );
+        }
+
+        // A damaged record inside the verified suffix forces the full scan.
+        let log_path = tmp.path().join(SHIP_LOG_FILENAME);
+        let last = *entries.last().unwrap();
+        flip_byte(&log_path, last.log_offset + RECORD_HEADER_BYTES as u64 + 1);
+        {
+            let store = open_v1(tmp.path()).expect("torn final record is recovered");
+            assert_eq!(verified_bytes(), all_bytes);
+            assert_eq!(store.block_count(), 299);
+            assert!(store.stats().index_rebuilt);
+            assert_eq!(backups(tmp.path()).len(), 1);
+        }
+
+        // A missing index always takes the full scan.
+        fs::remove_file(tmp.path().join(SHIP_INDEX_FILENAME)).unwrap();
+        let store = open_v1(tmp.path()).expect("full scan");
+        assert_eq!(verified_bytes(), all_bytes - u64::from(last.record_len));
+        assert_eq!(store.block_count(), 299);
     }
 }
