@@ -67,6 +67,8 @@ CORE_PAGES: list[DocSpec] = [
             "Keygen, 30/30 handoff lead offsets, zero-spike LIB commits, and SB-04 safety.dat."),
     DocSpec("docs/apis-and-monitoring.md", "apis-and-monitoring.html", "APIs, SHiP & Monitor", "Operations",
             "38 HTTP Chain, Light-Proof & Producer routes, SHiP v1 WebSockets, Monitor WebUI, and Prometheus metrics."),
+    DocSpec("docs/storage.md", "storage.html", "Multi-TB Storage & Efficiency", "Operations",
+            "Columnar Zstd stride segments, Spring drop-in compatibility, zero-copy Hybrid migration, offline repack, and RAM/CPU tuning."),
     DocSpec("docs/light-client.md", "light-client.html", "WASM Light Client", "Operations",
             "In-browser WebAssembly Savanna BFT & Post-Quantum light client, TypeScript SDK, action proofs, and live interactive verifier."),
     DocSpec("docs/deep-api.md", "deep-api.html", "Deep API & WormDB", "Operations",

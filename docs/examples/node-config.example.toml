@@ -46,15 +46,38 @@ listen = "127.0.0.1:8888"
 enable_admin_snapshot_api = false
 enable_producer_api = false
 
+# [blocks]
+# Multi-TB block log storage (`docs/storage.md`).
+# format = "auto"                # "auto" (default) | "native-v2" | "spring" | "hybrid" | "native-v1"
+# stride = 1_000_000             # Rotate segments every N blocks (0 disables automatic rotation)
+# max_retained_files = 10        # Optional cap on locally retained rotated segments (omit for unlimited)
+# archive_dir = "/srv/cold-archive/antelope/blocks"   # Optional cross-FS cold archive dir (omit => O(1) unlink)
+# Hybrid-only options (mount an existing Spring `blocks/` directory strictly read-only <= cutoff):
+# spring_dir = "/var/lib/spring/data/blocks"
+# spring_retained_dir = "/var/lib/spring/data/blocks/retained"
+# hybrid_cutoff_block = 420_000_000
+
 [ship]
 listen = "127.0.0.1:8080"
-# Optional persistent crash-safe on-disk SHiP v1 archive (`ship_history.log` + `ship_history.index`):
+# Optional persistent crash-safe on-disk SHiP v1 archive (`docs/storage.md`):
 # dir = "data/node-run/ship"
+# format = "auto"                # "auto" (default) | "native-v2" | "spring" | "hybrid" | "native-v1"
+# stride = 1_000_000             # Rotate SHiP segments every N blocks (0 disables automatic rotation)
+# max_retained_files = 10        # Optional cap on locally retained rotated SHiP segments
+# archive_dir = "/srv/cold-archive/antelope/ship"     # Optional cross-FS cold archive dir (omit => O(1) unlink)
+# zlib_level = 1                 # RFC 1950 zlib level (0..=9) for `spring` writes (0 = Spring L0, 1 = ~5-8x smaller)
+# Per-stream toggles (disabled streams are skipped on the hot path with zero packing overhead):
+# trace_history = true
+# chain_state_history = true
 finality_data_history = true
 # Maximum blocks retained: numeric limit, or "unlimited" / "all" / -1 for unbounded history on disk.
-# Omitting `retain_blocks` when `dir` is set defaults to unlimited on disk (default 4096 in-memory);
-# numeric `0` remains accepted for backwards compatibility.
+# Omitting `retain_blocks` when `dir` is set defaults to unlimited on disk (64-block hot RAM window;
+# 4096-block default when running in-memory without `dir`); numeric `0` remains accepted for compatibility.
 # retain_blocks = "unlimited"
+# Hybrid-only options (mount an existing Spring `state-history/` directory strictly read-only <= cutoff):
+# spring_dir = "/var/lib/spring/data/state-history"
+# spring_retained_dir = "/var/lib/spring/data/state-history/retained"
+# hybrid_cutoff_block = 420_000_000
 
 [monitor]
 # Isolated read-only operator WebUI (`/`), live SSE stream (`/api/stream`),
