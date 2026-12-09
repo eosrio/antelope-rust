@@ -9,8 +9,26 @@
 //! - Monotonic epoch voting persisted via atomic temp → `fsync` → rename → parent-dir `fsync`
 //!   with IEEE CRC-32 checksum (`ha_state.dat`) so a rebooted witness or node never grants two
 //!   votes in the same epoch.
-//! - Strict `signing_lease_window_ms < election_timeout_ms` guarantees an active leader
-//!   self-fences *before* any standby can win a new epoch.
+//! - Send-time lease anchoring (PRR-067): a leader's signing deadline is
+//!   `anchor + lease_ttl_ms - margin`, where `anchor` is the newest heartbeat *send* time
+//!   (leader clock, echoed back verbatim) acknowledged by a quorum, or the `RequestVote` send
+//!   time on promotion. Each follower that acknowledged it (or granted the vote) refuses to vote
+//!   for any other candidate, itself included, for `lease_ttl_ms` after *processing* it, so the
+//!   old lease always ends before a new leader can win, whatever the ACK delay. The margin
+//!   covers clock-rate drift between hosts.
+//! - `lease_ttl_ms` and `election_timeout_ms` must be identical on every mesh node. A voter
+//!   promises only its own `lease_ttl_ms` (or a longer one it already saw the candidate
+//!   advertise in a heartbeat): `RequestVote` carries no TTL, so a candidate whose
+//!   `lease_ttl_ms` exceeds a voter's by more than its own safety margin gets a promotion lease
+//!   that outlives that voter's promise. A follower that hears a longer leader TTL honours
+//!   `max(local, leader)`, but that only narrows the gap; a non-zero
+//!   `antelope_ha_peer_lease_ttl_mismatch` means the configuration is unsafe. To change
+//!   `lease_ttl_ms` by `D` without stopping the cluster, first raise `lease_safety_margin_ms`
+//!   by at least `D` on every node, then roll the new `lease_ttl_ms`, then restore the margin.
+//! - Heartbeats are accepted only from the producer they name as leader; a coordinated
+//!   `HandoffTransfer` only from the current leader at the current epoch.
+//! - The `fsi_seq` replication counter lives in memory and is persisted lazily with the next
+//!   fence write (it only orders FSI ACKs within one epoch).
 //!
 //! Zero `unsafe` code throughout.
 
@@ -26,7 +44,7 @@ use antelope_primitives::Checksum256;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{HaMeshConfig, HaNodeRole, HaPeerStatus, HaRoleState};
+use super::{HaMeshConfig, HaNodeRole, HaPeerStatus, HaRoleState, MAX_LEASE_TTL_MS};
 
 /// Durable fence file magic (`"HAMSH1\0\1"`).
 const FENCE_MAGIC: u64 = 0x4841_4D53_4831_0001;
@@ -49,6 +67,8 @@ pub struct HaFenceStore {
     path: PathBuf,
     state: HaFenceState,
     allow_non_durable: bool,
+    /// Number of successful durable writes since open (observability and tests).
+    persist_count: u64,
 }
 
 impl HaFenceStore {
@@ -75,6 +95,7 @@ impl HaFenceStore {
             path,
             state,
             allow_non_durable,
+            persist_count: 0,
         })
     }
 
@@ -88,6 +109,12 @@ impl HaFenceStore {
     #[must_use]
     pub const fn state(&self) -> &HaFenceState {
         &self.state
+    }
+
+    /// Number of successful durable writes since this store was opened.
+    #[must_use]
+    pub const fn persist_count(&self) -> u64 {
+        self.persist_count
     }
 
     /// Atomically persists an updated [`HaFenceState`] enforcing strict epoch monotonicity.
@@ -114,6 +141,7 @@ impl HaFenceStore {
         let payload = encode_fence_bytes(&next)?;
         self.write_atomic(&payload)?;
         self.state = next;
+        self.persist_count = self.persist_count.saturating_add(1);
         Ok(())
     }
 
@@ -448,9 +476,49 @@ struct PeerTracker {
     address: String,
     role: HaNodeRole,
     connected: bool,
+    /// Local receipt time of the last granted ACK (status only, never a lease anchor).
     last_ack_ms: Option<u64>,
+    /// Newest echoed heartbeat send time (leader clock) this peer acknowledged in the current
+    /// term. Lease deadlines are anchored on these send times.
+    last_ack_echo_ms: Option<u64>,
     last_rtt_ms: Option<u64>,
     last_fsi_seq: u64,
+    /// `lease_ttl_ms` advertised in this peer's last accepted heartbeat.
+    advertised_lease_ttl_ms: Option<u64>,
+    /// Engine time of the last `lease_ttl_ms` mismatch warning (rate limit).
+    lease_ttl_mismatch_warned_ms: Option<u64>,
+    /// Engine time of the last refused-heartbeat warning (rate limit).
+    heartbeat_refusal_warned_ms: Option<u64>,
+}
+
+impl PeerTracker {
+    fn new(cfg: &super::HaMeshPeerConfig) -> Self {
+        Self {
+            id: cfg.id.clone(),
+            address: cfg.address.clone(),
+            role: cfg.role,
+            connected: false,
+            last_ack_ms: None,
+            last_ack_echo_ms: None,
+            last_rtt_ms: None,
+            last_fsi_seq: 0,
+            advertised_lease_ttl_ms: None,
+            lease_ttl_mismatch_warned_ms: None,
+            heartbeat_refusal_warned_ms: None,
+        }
+    }
+}
+
+/// Minimum interval between two warnings of the same kind about the same peer.
+const HA_PEER_WARN_INTERVAL_MS: u64 = 60_000;
+
+/// Counters of heartbeats refused by the sender checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeartbeatRefusals {
+    /// The heartbeat named a leader other than the authenticated sender.
+    pub not_sender: u64,
+    /// The sender is not a configured producer peer.
+    pub not_producer: u64,
 }
 
 /// Deterministic Raft-lite epoch-fenced quorum engine (zero I/O, explicit timestamps).
@@ -460,8 +528,19 @@ pub struct HaQuorumEngine {
     state: HaRoleState,
     leader_id: Option<String>,
     peers: BTreeMap<String, PeerTracker>,
-    /// Last time a valid leader heartbeat arrived (or engine initialized).
+    /// Last time a valid leader heartbeat arrived, a vote was granted (or engine initialized).
     last_leader_contact_ms: u64,
+    /// Lease length promised to the leader at `last_leader_contact_ms`:
+    /// `max(local lease_ttl_ms, leader's advertised lease_ttl_ms)`.
+    promised_lease_ttl_ms: u64,
+    /// Start of the current Active term (the winning `RequestVote` send time). Echoes older
+    /// than this belong to an earlier term and never renew the lease.
+    active_since_ms: u64,
+    /// Heartbeat send time anchoring the current signing deadline.
+    lease_anchor_ms: u64,
+    /// In-memory `fsi_seq` (seeded from `ha_state.dat`, persisted lazily with fence writes).
+    fsi_seq: u64,
+    heartbeat_refusals: HeartbeatRefusals,
     /// Last time an election attempt was launched.
     last_election_attempt_ms: u64,
     /// Last time this Active leader broadcast a heartbeat.
@@ -484,20 +563,11 @@ impl HaQuorumEngine {
     pub fn new(config: HaMeshConfig, fence: HaFenceStore, now_ms: u64) -> Self {
         let mut peers = BTreeMap::new();
         for p in &config.peers {
-            peers.insert(
-                p.id.clone(),
-                PeerTracker {
-                    id: p.id.clone(),
-                    address: p.address.clone(),
-                    role: p.role,
-                    connected: false,
-                    last_ack_ms: None,
-                    last_rtt_ms: None,
-                    last_fsi_seq: 0,
-                },
-            );
+            peers.insert(p.id.clone(), PeerTracker::new(p));
         }
         let leader_id = fence.state().last_known_leader.clone();
+        let fsi_seq = fence.state().last_fsi_seq;
+        let promised_lease_ttl_ms = config.lease_ttl_ms;
         Self {
             config,
             fence,
@@ -505,6 +575,11 @@ impl HaQuorumEngine {
             leader_id,
             peers,
             last_leader_contact_ms: now_ms,
+            promised_lease_ttl_ms,
+            active_since_ms: 0,
+            lease_anchor_ms: 0,
+            fsi_seq,
+            heartbeat_refusals: HeartbeatRefusals::default(),
             last_election_attempt_ms: 0,
             last_heartbeat_sent_ms: 0,
             signing_deadline_ms: 0,
@@ -536,8 +611,61 @@ impl HaQuorumEngine {
 
     /// Current monotonic FSI replication sequence.
     #[must_use]
-    pub fn fsi_seq(&self) -> u64 {
-        self.fence.state().last_fsi_seq
+    pub const fn fsi_seq(&self) -> u64 {
+        self.fsi_seq
+    }
+
+    /// Number of durable `ha_state.dat` writes since start.
+    #[must_use]
+    pub const fn fence_persist_count(&self) -> u64 {
+        self.fence.persist_count()
+    }
+
+    /// Heartbeats refused by the sender checks since start.
+    #[must_use]
+    pub const fn heartbeat_refusals(&self) -> HeartbeatRefusals {
+        self.heartbeat_refusals
+    }
+
+    /// Age of the heartbeat send time anchoring the current lease (`None` unless Active or
+    /// Draining).
+    #[must_use]
+    pub fn lease_anchor_age_ms(&self, now_ms: u64) -> Option<u64> {
+        matches!(self.state, HaRoleState::Active | HaRoleState::Draining)
+            .then(|| now_ms.saturating_sub(self.lease_anchor_ms))
+    }
+
+    /// Highest last round-trip time across connected peers.
+    #[must_use]
+    pub fn max_peer_rtt_ms(&self) -> u64 {
+        self.peers
+            .values()
+            .filter(|p| p.connected)
+            .filter_map(|p| p.last_rtt_ms)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Number of connected peers whose last advertised `lease_ttl_ms` differs from the local
+    /// value. Disconnected peers are not counted, so the gauge clears once a misconfigured peer
+    /// is restarted with a fixed value (its stale advertisement is still kept for the vote
+    /// promise, which is the conservative choice).
+    #[must_use]
+    pub fn peer_lease_ttl_mismatches(&self) -> u64 {
+        self.peers
+            .values()
+            .filter(|p| p.connected)
+            .filter(|p| {
+                p.advertised_lease_ttl_ms
+                    .is_some_and(|ttl| ttl != self.config.lease_ttl_ms)
+            })
+            .count() as u64
+    }
+
+    /// Durably writes `next`, carrying the in-memory `fsi_seq` along (lazy persistence).
+    fn persist_fence(&mut self, mut next: HaFenceState) -> Result<()> {
+        next.last_fsi_seq = next.last_fsi_seq.max(self.fsi_seq);
+        self.fence.persist(next)
     }
 
     /// Current known cluster leader node ID, if any.
@@ -546,7 +674,7 @@ impl HaQuorumEngine {
         self.leader_id.as_deref()
     }
 
-    /// Active signing lease deadline in Unix ms (`0` when not Active).
+    /// Active signing lease deadline on the service clock (`0` when not Active).
     #[must_use]
     pub const fn signing_deadline_ms(&self) -> u64 {
         self.signing_deadline_ms
@@ -558,20 +686,19 @@ impl HaQuorumEngine {
         self.pending_handoff_target.as_deref()
     }
 
-    /// Advances local `last_fsi_seq` monotonically and persists to `ha_state.dat`.
-    pub fn record_local_fsi_seq(&mut self, seq: u64) -> Result<u64> {
-        let next_seq = self.fence.state().last_fsi_seq.max(seq);
-        if next_seq > self.fence.state().last_fsi_seq {
-            let mut st = self.fence.state().clone();
-            st.last_fsi_seq = next_seq;
-            self.fence.persist(st)?;
-        }
-        Ok(next_seq)
+    /// Advances the in-memory `fsi_seq` monotonically.
+    ///
+    /// No disk write: `fsi_seq` only pairs FSI ACKs with their request inside one epoch (vote
+    /// grants and election eligibility ignore it), and a restarted node must win a new epoch
+    /// before it can lead again. It is persisted with the next fence write.
+    pub fn record_local_fsi_seq(&mut self, seq: u64) -> u64 {
+        self.fsi_seq = self.fsi_seq.max(seq);
+        self.fsi_seq
     }
 
-    /// Allocates and persists the next monotonic `fsi_seq` for an outgoing `FsiReplicate`.
-    pub fn next_fsi_seq(&mut self) -> Result<u64> {
-        let next = self.fence.state().last_fsi_seq.saturating_add(1);
+    /// Allocates the next monotonic `fsi_seq` for an outgoing `FsiReplicate` (in memory).
+    pub fn next_fsi_seq(&mut self) -> u64 {
+        let next = self.fsi_seq.saturating_add(1);
         self.record_local_fsi_seq(next)
     }
 
@@ -608,6 +735,7 @@ impl HaQuorumEngine {
                 last_ack_age_ms: p.last_ack_ms.map(|ts| now_ms.saturating_sub(ts)),
                 last_rtt_ms: p.last_rtt_ms,
                 last_fsi_seq: p.last_fsi_seq,
+                advertised_lease_ttl_ms: p.advertised_lease_ttl_ms,
             })
             .collect();
         super::HaMeshStatus {
@@ -633,6 +761,12 @@ impl HaQuorumEngine {
             threshold_group_public_key: None,
             pending_handoff_target: self.pending_handoff_target.clone(),
             peers,
+            lease_safety_margin_ms: self.config.effective_lease_safety_margin_ms(),
+            lease_anchor_age_ms: self.lease_anchor_age_ms(now_ms),
+            heartbeats_refused: self
+                .heartbeat_refusals
+                .not_sender
+                .saturating_add(self.heartbeat_refusals.not_producer),
         }
     }
 
@@ -671,7 +805,7 @@ impl HaQuorumEngine {
         };
         let from_epoch = self.current_epoch();
         let next_epoch = from_epoch.saturating_add(1);
-        let fsi_seq = self.next_fsi_seq()?;
+        let fsi_seq = self.next_fsi_seq();
 
         // Immediately step down & revoke local signing lease BEFORE sending HandoffTransfer!
         self.state = HaRoleState::Standby;
@@ -761,12 +895,16 @@ impl HaQuorumEngine {
                 } else {
                     u64::from(self.config.priority.min(200)).saturating_mul(2)
                 };
+                // A self-vote is a vote too: never campaign while the promise this node made to
+                // the current leader (`promised_lease_ttl_ms` from the last heartbeat or grant)
+                // is still live, even when that leader advertised a longer lease than ours.
                 let effective_timeout = if is_handoff {
                     0
                 } else {
                     self.config
                         .election_timeout_ms
                         .saturating_add(priority_backoff_ms)
+                        .max(self.promised_lease_ttl_ms)
                 };
 
                 let leader_timed_out =
@@ -813,7 +951,7 @@ impl HaQuorumEngine {
         st.current_epoch = next_epoch;
         st.voted_for_epoch = next_epoch;
         st.voted_for_node = Some(self.config.node_id.clone());
-        self.fence.persist(st)?;
+        self.persist_fence(st)?;
 
         self.state = HaRoleState::Candidate;
         self.last_election_attempt_ms = now_ms;
@@ -832,10 +970,44 @@ impl HaQuorumEngine {
         Ok(())
     }
 
+    /// Re-anchors the signing lease on the newest heartbeat send time that a quorum (self plus
+    /// `quorum_size - 1` peers) has acknowledged in this term:
+    /// `deadline = anchor + lease_ttl_ms - effective_lease_safety_margin_ms()`.
+    fn maybe_renew_lease(&mut self, epoch: u64, events: &mut Vec<QuorumEvent>) {
+        let needed = self.config.quorum_size().saturating_sub(1);
+        if needed == 0 {
+            return;
+        }
+        let active_since = self.active_since_ms;
+        let mut echoes: Vec<u64> = self
+            .peers
+            .values()
+            .filter_map(|p| p.last_ack_echo_ms)
+            .filter(|&e| e >= active_since)
+            .collect();
+        if echoes.len() < needed {
+            return;
+        }
+        echoes.sort_unstable_by(|a, b| b.cmp(a));
+        let anchor = echoes[needed - 1];
+        let new_deadline = anchor.saturating_add(self.config.signing_lease_window_ms());
+        if new_deadline > self.signing_deadline_ms {
+            self.signing_deadline_ms = new_deadline;
+            self.lease_anchor_ms = anchor;
+            events.push(QuorumEvent::LeaseRenewed {
+                epoch,
+                signing_deadline_ms: new_deadline,
+            });
+        }
+    }
+
     /// Handles an authenticated message received from `from_peer`.
     ///
     /// `local_safety_bytes` supplies this node's latest CRC-32-verified `safety.dat` bytes
     /// (empty if none persisted yet) so vote grants carry up-to-date watermarks to a new leader.
+    /// The `[ha_mesh]` service passes an empty vector and fills the bytes of a granted
+    /// `VoteResponse` only after the returned events (a step-down revoking the signing gate)
+    /// were processed, so the grant cannot miss a vote signed while this call ran.
     pub fn on_message(
         &mut self,
         from_peer: &str,
@@ -855,13 +1027,63 @@ impl HaQuorumEngine {
                 epoch,
                 leader_id,
                 fsi_seq,
+                lease_ttl_ms,
                 sent_at_ms,
                 ..
             } => {
+                let cur = self.current_epoch();
+                // Only the authenticated producer that the heartbeat names as leader may renew
+                // a lease. A witness or another producer relaying (or forging) a heartbeat for
+                // someone else is refused and never resets the follower's promise.
+                let refusal = if leader_id != from_peer {
+                    self.heartbeat_refusals.not_sender =
+                        self.heartbeat_refusals.not_sender.saturating_add(1);
+                    Some("not_sender")
+                } else if !self.peers.get(from_peer).is_some_and(|p| p.role.can_lead()) {
+                    self.heartbeat_refusals.not_producer =
+                        self.heartbeat_refusals.not_producer.saturating_add(1);
+                    Some("not_producer")
+                } else {
+                    None
+                };
+                if let Some(reason) = refusal {
+                    // Rate-limited per peer: a misconfigured peer sends one every heartbeat
+                    // interval; the refusal counters carry the volume.
+                    let warn_now = self.peers.get_mut(from_peer).is_none_or(|p| {
+                        let due = p
+                            .heartbeat_refusal_warned_ms
+                            .is_none_or(|t| now_ms.saturating_sub(t) >= HA_PEER_WARN_INTERVAL_MS);
+                        if due {
+                            p.heartbeat_refusal_warned_ms = Some(now_ms);
+                        }
+                        due
+                    });
+                    if warn_now {
+                        tracing::warn!(
+                            target: "ha_mesh",
+                            from_peer,
+                            claimed_leader = %leader_id,
+                            epoch,
+                            reason,
+                            "refused [ha_mesh] heartbeat: sender is not the producer it names as leader"
+                        );
+                    }
+                    actions.push(QuorumAction::SendTo {
+                        peer_id: from_peer.to_owned(),
+                        msg: HaWireMessage::HeartbeatAck {
+                            epoch,
+                            peer_id: self.config.node_id.clone(),
+                            granted: false,
+                            current_epoch: cur,
+                            fsi_seq: self.fsi_seq(),
+                            echo_sent_at_ms: sent_at_ms,
+                        },
+                    });
+                    return Ok((actions, events));
+                }
                 if let Some(p) = self.peers.get_mut(from_peer) {
                     p.last_fsi_seq = p.last_fsi_seq.max(fsi_seq);
                 }
-                let cur = self.current_epoch();
                 if epoch < cur {
                     actions.push(QuorumAction::SendTo {
                         peer_id: from_peer.to_owned(),
@@ -882,7 +1104,7 @@ impl HaQuorumEngine {
                     let mut st = self.fence.state().clone();
                     st.current_epoch = epoch;
                     st.last_known_leader = Some(leader_id.clone());
-                    self.fence.persist(st)?;
+                    self.persist_fence(st)?;
                 }
                 if matches!(
                     self.state,
@@ -904,6 +1126,33 @@ impl HaQuorumEngine {
 
                 self.leader_id = Some(leader_id);
                 self.last_leader_contact_ms = now_ms;
+                // Honour the longer of the local and the leader's lease. This narrows, but does
+                // not close, the gap a mismatched configuration opens: voters promise only
+                // their own `lease_ttl_ms` on a vote grant (`RequestVote` carries no TTL), so
+                // every mesh node must run the same `lease_ttl_ms` (see the module docs).
+                // The advertised value is peer-controlled: it is capped at the largest value
+                // `validate()` accepts, so one misconfigured producer cannot block all votes
+                // for an unbounded time.
+                let local_ttl = self.config.lease_ttl_ms;
+                let honoured_ttl = lease_ttl_ms.min(MAX_LEASE_TTL_MS);
+                self.promised_lease_ttl_ms = local_ttl.max(honoured_ttl);
+                if let Some(p) = self.peers.get_mut(from_peer) {
+                    p.advertised_lease_ttl_ms = Some(lease_ttl_ms);
+                    if lease_ttl_ms != local_ttl
+                        && p.lease_ttl_mismatch_warned_ms
+                            .is_none_or(|t| now_ms.saturating_sub(t) >= HA_PEER_WARN_INTERVAL_MS)
+                    {
+                        p.lease_ttl_mismatch_warned_ms = Some(now_ms);
+                        tracing::warn!(
+                            target: "ha_mesh",
+                            leader = from_peer,
+                            leader_lease_ttl_ms = lease_ttl_ms,
+                            local_lease_ttl_ms = local_ttl,
+                            honoured_lease_ttl_ms = self.promised_lease_ttl_ms,
+                            "[ha_mesh] leader's lease_ttl_ms differs from the local value; unsafe configuration: every mesh node must use one lease_ttl_ms"
+                        );
+                    }
+                }
 
                 actions.push(QuorumAction::SendTo {
                     peer_id: from_peer.to_owned(),
@@ -929,7 +1178,7 @@ impl HaQuorumEngine {
                 if current_epoch > self.current_epoch() {
                     let mut st = self.fence.state().clone();
                     st.current_epoch = current_epoch;
-                    self.fence.persist(st)?;
+                    self.persist_fence(st)?;
                     if matches!(self.state, HaRoleState::Active | HaRoleState::Draining) {
                         self.state = HaRoleState::Fenced;
                         self.signing_deadline_ms = 0;
@@ -949,37 +1198,23 @@ impl HaQuorumEngine {
                     && epoch == self.current_epoch()
                     && matches!(self.state, HaRoleState::Active | HaRoleState::Draining)
                 {
+                    // The echo is this leader's own clock reading at heartbeat send time. A
+                    // value from the future or from before this term cannot anchor the lease.
+                    let echo_valid =
+                        echo_sent_at_ms <= now_ms && echo_sent_at_ms >= self.active_since_ms;
                     if let Some(p) = self.peers.get_mut(from_peer) {
                         p.last_ack_ms = Some(now_ms);
-                        p.last_rtt_ms = Some(now_ms.saturating_sub(echo_sent_at_ms));
                         p.last_fsi_seq = p.last_fsi_seq.max(fsi_seq);
-                    }
-                    // Renew signing lease if >= quorum (self + peers) ACKed within lease_ttl_ms!
-                    let window = self.config.signing_lease_window_ms();
-                    let fresh_acks = 1 + self
-                        .peers
-                        .values()
-                        .filter(|p| {
-                            p.last_ack_ms
-                                .is_some_and(|ts| now_ms.saturating_sub(ts) < window)
-                        })
-                        .count();
-                    if fresh_acks >= self.config.quorum_size() {
-                        // Compute earliest fresh quorum ack timestamp so the lease deadline
-                        // strictly reflects real quorum liveness.
-                        let mut ack_times: Vec<u64> =
-                            self.peers.values().filter_map(|p| p.last_ack_ms).collect();
-                        ack_times.push(now_ms);
-                        ack_times.sort_unstable_by(|a, b| b.cmp(a));
-                        let quorum_anchor = ack_times[self.config.quorum_size() - 1];
-                        let new_deadline = quorum_anchor.saturating_add(window);
-                        if new_deadline > self.signing_deadline_ms {
-                            self.signing_deadline_ms = new_deadline;
-                            events.push(QuorumEvent::LeaseRenewed {
-                                epoch,
-                                signing_deadline_ms: new_deadline,
-                            });
+                        if echo_valid {
+                            p.last_rtt_ms = Some(now_ms.saturating_sub(echo_sent_at_ms));
+                            p.last_ack_echo_ms = Some(
+                                p.last_ack_echo_ms
+                                    .map_or(echo_sent_at_ms, |old| old.max(echo_sent_at_ms)),
+                            );
                         }
+                    }
+                    if echo_valid {
+                        self.maybe_renew_lease(epoch, &mut events);
                     }
                 }
             }
@@ -991,11 +1226,13 @@ impl HaQuorumEngine {
                 ..
             } => {
                 let cur = self.current_epoch();
+                // The promise made to the current leader (last heartbeat processed, or last
+                // vote granted) lasts `promised_lease_ttl_ms` from that moment.
                 let active_lease_alive = !handoff_override
                     && self.leader_id.is_some()
                     && self.leader_id.as_deref() != Some(candidate_id.as_str())
                     && now_ms.saturating_sub(self.last_leader_contact_ms)
-                        < self.config.lease_ttl_ms;
+                        < self.promised_lease_ttl_ms;
 
                 let already_voted_other = self.fence.state().voted_for_epoch == epoch
                     && self
@@ -1016,7 +1253,7 @@ impl HaQuorumEngine {
                     st.voted_for_epoch = epoch;
                     st.voted_for_node = Some(candidate_id.clone());
                     st.last_known_leader = Some(candidate_id.clone());
-                    self.fence.persist(st)?;
+                    self.persist_fence(st)?;
 
                     if matches!(
                         self.state,
@@ -1032,7 +1269,21 @@ impl HaQuorumEngine {
                             reason: format!("granted vote to '{candidate_id}' in epoch {epoch}"),
                         });
                     }
+                    // A grant is a promise to the candidate: no other candidate gets a vote for
+                    // a full lease from now, so an older leader cannot win a higher epoch from
+                    // this voter before the new leader's first heartbeat arrives.
+                    // The promise covers the candidate's own lease when it advertised a longer
+                    // one in an earlier heartbeat; `RequestVote` itself carries no TTL, which is
+                    // why every node must run the same `lease_ttl_ms`.
+                    let candidate_ttl = self
+                        .peers
+                        .get(&candidate_id)
+                        .and_then(|p| p.advertised_lease_ttl_ms)
+                        .unwrap_or(0)
+                        .min(MAX_LEASE_TTL_MS);
+                    self.leader_id = Some(candidate_id.clone());
                     self.last_leader_contact_ms = now_ms;
+                    self.promised_lease_ttl_ms = self.config.lease_ttl_ms.max(candidate_ttl);
                     actions.push(QuorumAction::SendTo {
                         peer_id: from_peer.to_owned(),
                         msg: HaWireMessage::VoteResponse {
@@ -1070,7 +1321,7 @@ impl HaQuorumEngine {
                 if current_epoch > self.current_epoch() {
                     let mut st = self.fence.state().clone();
                     st.current_epoch = current_epoch;
-                    self.fence.persist(st)?;
+                    self.persist_fence(st)?;
                     self.state = HaRoleState::Standby;
                     self.votes_received.clear();
                     return Ok((actions, events));
@@ -1096,16 +1347,28 @@ impl HaQuorumEngine {
                         p.last_fsi_seq = p.last_fsi_seq.max(fsi_seq);
                     }
                     if self.votes_received.len() >= self.config.quorum_size() {
-                        // Promoted to Active leader!
+                        // Promoted to Active leader. Every voter promised its lease no earlier
+                        // than it received our RequestVote, so the deadline is anchored on the
+                        // RequestVote send time, never on the (later) vote receipt time.
+                        // Each voter promised only its own `lease_ttl_ms` (or a longer TTL it
+                        // saw us advertise), so this is safe only while our `lease_ttl_ms`
+                        // minus our safety margin does not exceed any voter's `lease_ttl_ms`:
+                        // the reason every mesh node must run the same `lease_ttl_ms`.
+                        let anchor = self.last_election_attempt_ms;
                         let signing_deadline_ms =
-                            now_ms.saturating_add(self.config.signing_lease_window_ms());
+                            anchor.saturating_add(self.config.signing_lease_window_ms());
+                        self.active_since_ms = anchor;
+                        self.lease_anchor_ms = anchor;
+                        for p in self.peers.values_mut() {
+                            p.last_ack_echo_ms = None;
+                        }
                         self.state = HaRoleState::Active;
                         self.leader_id = Some(self.config.node_id.clone());
                         self.signing_deadline_ms = signing_deadline_ms;
                         self.last_heartbeat_sent_ms = now_ms;
                         let mut st = self.fence.state().clone();
                         st.last_known_leader = Some(self.config.node_id.clone());
-                        self.fence.persist(st)?;
+                        self.persist_fence(st)?;
 
                         events.push(QuorumEvent::BecameActive {
                             epoch,
@@ -1146,9 +1409,9 @@ impl HaQuorumEngine {
                 if epoch > cur {
                     let mut st = self.fence.state().clone();
                     st.current_epoch = epoch;
-                    self.fence.persist(st)?;
+                    self.persist_fence(st)?;
                 }
-                self.record_local_fsi_seq(fsi_seq)?;
+                self.record_local_fsi_seq(fsi_seq);
                 events.push(QuorumEvent::MergeSafetyBytes {
                     from_peer: from_peer.to_owned(),
                     epoch,
@@ -1168,7 +1431,7 @@ impl HaQuorumEngine {
                 if current_epoch > self.current_epoch() {
                     let mut st = self.fence.state().clone();
                     st.current_epoch = current_epoch;
-                    self.fence.persist(st)?;
+                    self.persist_fence(st)?;
                     if matches!(self.state, HaRoleState::Active | HaRoleState::Draining) {
                         self.state = HaRoleState::Fenced;
                         self.signing_deadline_ms = 0;
@@ -1193,12 +1456,42 @@ impl HaQuorumEngine {
             }
 
             HaWireMessage::HandoffTransfer {
+                from_epoch,
                 next_epoch,
+                from_leader,
                 target_id,
                 fsi_seq,
                 safety_bytes,
-                ..
             } => {
+                // Only the current leader of the current epoch may hand its lease over: the
+                // handoff election skips every voter's lease check (`handoff_override`).
+                let sender_is_leader = from_leader == from_peer
+                    && self.leader_id.as_deref() == Some(from_peer)
+                    && from_epoch == self.current_epoch()
+                    && self.peers.get(from_peer).is_some_and(|p| p.role.can_lead());
+                if !sender_is_leader {
+                    tracing::warn!(
+                        target: "ha_mesh",
+                        from_peer,
+                        from_leader = %from_leader,
+                        from_epoch,
+                        current_epoch = self.current_epoch(),
+                        known_leader = ?self.leader_id,
+                        "refused [ha_mesh] HandoffTransfer: sender is not the current leader"
+                    );
+                    actions.push(QuorumAction::SendTo {
+                        peer_id: from_peer.to_owned(),
+                        msg: HaWireMessage::HandoffAck {
+                            next_epoch,
+                            target_id: self.config.node_id.clone(),
+                            accepted: false,
+                            reason: Some(
+                                "handoff sender is not the current leader of this epoch".to_owned(),
+                            ),
+                        },
+                    });
+                    return Ok((actions, events));
+                }
                 if target_id != self.config.node_id || !self.config.role.can_lead() {
                     actions.push(QuorumAction::SendTo {
                         peer_id: from_peer.to_owned(),
@@ -1214,7 +1507,7 @@ impl HaQuorumEngine {
 
                 // Merge the handoff leader's final safety.dat BEFORE campaigning!
                 if !safety_bytes.is_empty() {
-                    self.record_local_fsi_seq(fsi_seq)?;
+                    self.record_local_fsi_seq(fsi_seq);
                     events.push(QuorumEvent::MergeSafetyBytes {
                         from_peer: from_peer.to_owned(),
                         epoch: next_epoch,
@@ -1298,6 +1591,8 @@ mod tests {
                 heartbeat_interval_ms: 100,
                 lease_ttl_ms: 600,
                 election_timeout_ms: 800,
+                lease_safety_margin_ms: None,
+                max_clock_drift_ppm: 1_000,
                 fsi_sync_mode: FsiSyncMode::Quorum,
                 fsi_sync_timeout_ms: 100,
                 max_head_lag_ms: 5_000,
@@ -1449,6 +1744,8 @@ mod tests {
             heartbeat_interval_ms: 100,
             lease_ttl_ms: 600,
             election_timeout_ms: 800,
+            lease_safety_margin_ms: None,
+            max_clock_drift_ppm: 1_000,
             fsi_sync_mode: FsiSyncMode::Quorum,
             fsi_sync_timeout_ms: 100,
             max_head_lag_ms: 5_000,
@@ -1513,5 +1810,636 @@ mod tests {
             last_fsi_seq: 42,
         });
         assert!(err.is_err());
+    }
+
+    // ---- PRR-067 lease-safety regressions -------------------------------------------------
+
+    const P1: usize = 0;
+    const P2: usize = 1;
+    const W: usize = 2;
+
+    /// Three engines (`prod-1`, `prod-2`, `witness-1`) created at t=0 with every peer marked
+    /// connected. Messages are delivered by hand so each test controls the timing exactly.
+    fn three_engines(dir: &Path) -> Vec<HaQuorumEngine> {
+        make_3node_configs(dir)
+            .into_iter()
+            .map(|c| {
+                c.validate().unwrap();
+                let fence = HaFenceStore::open_for_test(c.state_file.clone());
+                let mut eng = HaQuorumEngine::new(c, fence, 0);
+                for pid in ["prod-1", "prod-2", "witness-1"] {
+                    eng.set_peer_connected(pid, true);
+                }
+                eng
+            })
+            .collect()
+    }
+
+    fn heartbeat(epoch: u64, leader: &str, lease_ttl_ms: u64, sent_at_ms: u64) -> HaWireMessage {
+        HaWireMessage::Heartbeat {
+            epoch,
+            leader_id: leader.to_owned(),
+            head_block_num: 0,
+            head_age_ms: 0,
+            fsi_seq: 0,
+            lease_ttl_ms,
+            sent_at_ms,
+        }
+    }
+
+    fn request_vote(epoch: u64, candidate: &str) -> HaWireMessage {
+        HaWireMessage::RequestVote {
+            epoch,
+            candidate_id: candidate.to_owned(),
+            priority: 10,
+            head_block_num: 0,
+            head_age_ms: 0,
+            fsi_seq: 0,
+            handoff_override: false,
+        }
+    }
+
+    fn granted_vote(epoch: u64, voter: &str) -> HaWireMessage {
+        HaWireMessage::VoteResponse {
+            epoch,
+            voter_id: voter.to_owned(),
+            vote_granted: true,
+            current_epoch: epoch,
+            fsi_seq: 0,
+            safety_bytes: Vec::new(),
+        }
+    }
+
+    fn ack(epoch: u64, peer: &str, echo_sent_at_ms: u64) -> HaWireMessage {
+        HaWireMessage::HeartbeatAck {
+            epoch,
+            peer_id: peer.to_owned(),
+            granted: true,
+            current_epoch: epoch,
+            fsi_seq: 0,
+            echo_sent_at_ms,
+        }
+    }
+
+    fn vote_granted(actions: &[QuorumAction]) -> Option<bool> {
+        actions.iter().find_map(|a| match a {
+            QuorumAction::SendTo {
+                msg: HaWireMessage::VoteResponse { vote_granted, .. },
+                ..
+            } => Some(*vote_granted),
+            _ => None,
+        })
+    }
+
+    fn ack_granted(actions: &[QuorumAction]) -> Option<bool> {
+        actions.iter().find_map(|a| match a {
+            QuorumAction::SendTo {
+                msg: HaWireMessage::HeartbeatAck { granted, .. },
+                ..
+            } => Some(*granted),
+            _ => None,
+        })
+    }
+
+    /// `prod-1` campaigns at `t` (its timeout `800 + 2*10` has expired since t=0) and wins with
+    /// the witness vote delivered at `vote_at`.
+    fn elect_p1(nodes: &mut [HaQuorumEngine], t: u64, vote_at: u64) {
+        let (acts, _) = nodes[P1].on_tick(t).unwrap();
+        assert!(
+            acts.iter().any(|a| matches!(
+                a,
+                QuorumAction::Broadcast(HaWireMessage::RequestVote { epoch: 1, .. })
+            )),
+            "prod-1 must campaign at t={t}"
+        );
+        let (_, events) = nodes[P1]
+            .on_message(
+                "witness-1",
+                granted_vote(1, "witness-1"),
+                vote_at,
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, QuorumEvent::BecameActive { epoch: 1, .. }))
+        );
+        assert_eq!(nodes[P1].state(), HaRoleState::Active);
+    }
+
+    #[test]
+    fn lease_window_subtracts_heartbeat_margin_and_twice_the_clock_drift() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = make_3node_configs(tmp.path())[0].clone();
+        // hb 100, ttl 600, 1000 ppm: margin = 100 + ceil(2 * 600 * 1000 / 1e6) = 102.
+        assert_eq!(cfg.effective_lease_safety_margin_ms(), 102);
+        assert_eq!(cfg.signing_lease_window_ms(), 498);
+        cfg.lease_safety_margin_ms = Some(40);
+        cfg.max_clock_drift_ppm = 0;
+        assert_eq!(cfg.signing_lease_window_ms(), 560);
+        cfg.validate().unwrap();
+        // The window must stay longer than one heartbeat interval.
+        cfg.lease_safety_margin_ms = Some(500);
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("safety margin")
+        );
+        cfg.lease_safety_margin_ms = None;
+        cfg.max_clock_drift_ppm = 200_000;
+        assert!(cfg.validate().is_err());
+        // The minimum legal lease (3 heartbeats) still validates with the default margin.
+        cfg.max_clock_drift_ppm = 1_000;
+        cfg.lease_ttl_ms = 300;
+        cfg.election_timeout_ms = 400;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn became_active_deadline_anchored_on_request_vote_send_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut nodes = three_engines(tmp.path());
+        let window = nodes[P1].config().signing_lease_window_ms();
+        // RequestVote sent at 1000, the deciding vote only arrives at 1250.
+        elect_p1(&mut nodes, 1_000, 1_250);
+        assert_eq!(
+            nodes[P1].signing_deadline_ms(),
+            1_000 + window,
+            "the lease starts when the voters could first have promised it (RequestVote send)"
+        );
+    }
+
+    #[test]
+    fn lease_deadline_anchored_on_heartbeat_send_time_not_ack_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut nodes = three_engines(tmp.path());
+        let ttl = nodes[P1].config().lease_ttl_ms;
+        let margin = nodes[P1].config().effective_lease_safety_margin_ms();
+        elect_p1(&mut nodes, 1_000, 1_000);
+
+        // Heartbeat sent at 1100; the witness ACK (echoing 1100) is delivered at 1400.
+        let (acts, _) = nodes[P1].on_tick(1_100).unwrap();
+        assert!(acts.iter().any(|a| matches!(
+            a,
+            QuorumAction::Broadcast(HaWireMessage::Heartbeat {
+                sent_at_ms: 1_100,
+                ..
+            })
+        )));
+        let (_, events) = nodes[P1]
+            .on_message("witness-1", ack(1, "witness-1", 1_100), 1_400, Vec::new())
+            .unwrap();
+        assert_eq!(nodes[P1].signing_deadline_ms(), 1_100 + ttl - margin);
+        assert!(events.contains(&QuorumEvent::LeaseRenewed {
+            epoch: 1,
+            signing_deadline_ms: 1_100 + ttl - margin,
+        }));
+        assert_eq!(nodes[P1].lease_anchor_age_ms(1_400), Some(300));
+
+        // Echoes from the future or from before this term never anchor the lease.
+        let before = nodes[P1].signing_deadline_ms();
+        nodes[P1]
+            .on_message("prod-2", ack(1, "prod-2", 9_999), 1_450, Vec::new())
+            .unwrap();
+        nodes[P1]
+            .on_message("prod-2", ack(1, "prod-2", 900), 1_450, Vec::new())
+            .unwrap();
+        assert_eq!(nodes[P1].signing_deadline_ms(), before);
+    }
+
+    #[test]
+    fn delayed_ack_never_extends_lease_past_follower_promise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut nodes = three_engines(tmp.path());
+        elect_p1(&mut nodes, 1_000, 1_000);
+        // The witness grant made its promise at 1000; prod-2 is partitioned from prod-1.
+        nodes[W]
+            .on_message("prod-1", request_vote(1, "prod-1"), 1_000, Vec::new())
+            .unwrap();
+
+        // r = 1100: prod-1's heartbeat reaches the witness at once, but the ACK takes 300 ms.
+        let r = 1_100;
+        let (acts, _) = nodes[W]
+            .on_message("prod-1", heartbeat(1, "prod-1", 600, r), r, Vec::new())
+            .unwrap();
+        assert_eq!(ack_granted(&acts), Some(true));
+        nodes[P1]
+            .on_message("witness-1", ack(1, "witness-1", r), r + 300, Vec::new())
+            .unwrap();
+
+        // The witness promise ends at r + ttl; one millisecond earlier it still refuses.
+        let ttl = nodes[W].config().lease_ttl_ms;
+        let (acts, _) = nodes[W]
+            .on_message("prod-2", request_vote(2, "prod-2"), r + ttl - 1, Vec::new())
+            .unwrap();
+        assert_eq!(vote_granted(&acts), Some(false));
+        let (acts, _) = nodes[W]
+            .on_message("prod-2", request_vote(2, "prod-2"), r + ttl, Vec::new())
+            .unwrap();
+        assert_eq!(
+            vote_granted(&acts),
+            Some(true),
+            "witness grants prod-2 at r + ttl"
+        );
+
+        // The old leader's lease must already have ended (it was 1400 + 500 before PRR-067).
+        let margin = nodes[P1].config().effective_lease_safety_margin_ms();
+        assert!(
+            nodes[P1].signing_deadline_ms() <= r + ttl - margin,
+            "deadline {} outlives the follower promise",
+            nodes[P1].signing_deadline_ms()
+        );
+        let (_, events) = nodes[P1].on_tick(r + ttl).unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            QuorumEvent::SteppedDown {
+                new_state: HaRoleState::Fenced,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn vote_grant_sets_leader_so_old_leader_cannot_reelect_within_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut nodes = three_engines(tmp.path());
+        // The witness follows prod-1 at epoch 1.
+        nodes[W]
+            .on_message(
+                "prod-1",
+                heartbeat(1, "prod-1", 600, 1_000),
+                1_000,
+                Vec::new(),
+            )
+            .unwrap();
+        // After the promise expired, prod-2 wins the witness vote for epoch 2.
+        let (acts, _) = nodes[W]
+            .on_message("prod-2", request_vote(2, "prod-2"), 1_600, Vec::new())
+            .unwrap();
+        assert_eq!(vote_granted(&acts), Some(true));
+        assert_eq!(nodes[W].leader_id(), Some("prod-2"));
+
+        // Before prod-2's first heartbeat, the old leader asks for epoch 3: refused, because
+        // the grant is itself a promise to prod-2 (granted before PRR-067).
+        let (acts, _) = nodes[W]
+            .on_message("prod-1", request_vote(3, "prod-1"), 1_700, Vec::new())
+            .unwrap();
+        assert_eq!(vote_granted(&acts), Some(false));
+        assert_eq!(nodes[W].current_epoch(), 2);
+        // A full lease after the grant, the witness may vote again.
+        let (acts, _) = nodes[W]
+            .on_message("prod-1", request_vote(3, "prod-1"), 2_200, Vec::new())
+            .unwrap();
+        assert_eq!(vote_granted(&acts), Some(true));
+    }
+
+    #[test]
+    fn heartbeat_leader_id_must_match_sender() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut nodes = three_engines(tmp.path());
+        // A witness relaying (or forging) a heartbeat that names prod-1 is refused.
+        let (acts, events) = nodes[P2]
+            .on_message(
+                "witness-1",
+                heartbeat(5, "prod-1", 600, 1_000),
+                1_000,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(ack_granted(&acts), Some(false));
+        assert!(events.is_empty());
+        assert_eq!(nodes[P2].leader_id(), None);
+        assert_eq!(
+            nodes[P2].current_epoch(),
+            0,
+            "a refused heartbeat changes nothing"
+        );
+        // ... and so is a witness naming itself: witnesses can never lead.
+        let (acts, _) = nodes[P2]
+            .on_message(
+                "witness-1",
+                heartbeat(5, "witness-1", 600, 1_000),
+                1_000,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(ack_granted(&acts), Some(false));
+        assert_eq!(
+            nodes[P2].heartbeat_refusals(),
+            HeartbeatRefusals {
+                not_sender: 1,
+                not_producer: 1,
+            }
+        );
+        // The refused heartbeats never started a promise: prod-2 still campaigns on time.
+        let (acts, _) = nodes[P2].on_tick(1_000).unwrap();
+        assert!(acts.iter().any(|a| matches!(
+            a,
+            QuorumAction::Broadcast(HaWireMessage::RequestVote { .. })
+        )));
+        // The real leader's heartbeat is accepted.
+        let (acts, _) = nodes[W]
+            .on_message(
+                "prod-1",
+                heartbeat(1, "prod-1", 600, 1_000),
+                1_000,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(ack_granted(&acts), Some(true));
+        assert_eq!(nodes[W].leader_id(), Some("prod-1"));
+    }
+
+    #[test]
+    fn self_voted_candidate_accepts_same_epoch_winner_heartbeat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut nodes = three_engines(tmp.path());
+        // prod-1 self-votes in epoch 1 ...
+        nodes[P1].on_tick(1_000).unwrap();
+        assert_eq!(nodes[P1].state(), HaRoleState::Candidate);
+        assert_eq!(nodes[P1].current_epoch(), 1);
+        // ... but prod-2 won epoch 1 (split vote): prod-1 must follow it.
+        let (acts, events) = nodes[P1]
+            .on_message(
+                "prod-2",
+                heartbeat(1, "prod-2", 600, 1_050),
+                1_050,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(ack_granted(&acts), Some(true));
+        assert_eq!(nodes[P1].state(), HaRoleState::Standby);
+        assert_eq!(nodes[P1].leader_id(), Some("prod-2"));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, QuorumEvent::SteppedDown { epoch: 1, .. }))
+        );
+    }
+
+    #[test]
+    fn follower_honours_longer_of_local_and_leader_lease_ttl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut nodes = three_engines(tmp.path());
+        assert_eq!(nodes[W].config().lease_ttl_ms, 600);
+        // The leader runs a longer lease (a mismatched, unsafe configuration): still ACKed,
+        // counted, and the longer promise is honoured.
+        let (acts, _) = nodes[W]
+            .on_message(
+                "prod-1",
+                heartbeat(1, "prod-1", 900, 1_000),
+                1_000,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(ack_granted(&acts), Some(true));
+        assert_eq!(nodes[W].peer_lease_ttl_mismatches(), 1);
+        let status = nodes[W].status(1_000, false);
+        let p1 = status.peers.iter().find(|p| p.id == "prod-1").unwrap();
+        assert_eq!(p1.advertised_lease_ttl_ms, Some(900));
+        // Past the local lease but inside the leader's: the promise still holds.
+        let (acts, _) = nodes[W]
+            .on_message("prod-2", request_vote(2, "prod-2"), 1_700, Vec::new())
+            .unwrap();
+        assert_eq!(vote_granted(&acts), Some(false));
+        let (acts, _) = nodes[W]
+            .on_message("prod-2", request_vote(2, "prod-2"), 1_900, Vec::new())
+            .unwrap();
+        assert_eq!(vote_granted(&acts), Some(true));
+        // Once the misconfigured peer disconnects (e.g. to be restarted with a fixed value),
+        // the gauge clears.
+        nodes[W].set_peer_connected("prod-1", false);
+        assert_eq!(nodes[W].peer_lease_ttl_mismatches(), 0);
+
+        // A shorter leader lease never shortens the local promise.
+        let (acts, _) = nodes[P2]
+            .on_message(
+                "prod-1",
+                heartbeat(1, "prod-1", 300, 1_000),
+                1_000,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(ack_granted(&acts), Some(true));
+        let (acts, _) = nodes[P2]
+            .on_message("witness-1", request_vote(2, "witness-1"), 1_500, Vec::new())
+            .unwrap();
+        assert_eq!(vote_granted(&acts), Some(false));
+    }
+
+    #[test]
+    fn follower_never_self_votes_inside_its_promise_to_a_longer_lease_leader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut nodes = three_engines(tmp.path());
+        // prod-2: local ttl 600, election 800 (+40 priority backoff). prod-1 advertises 1500.
+        let (acts, _) = nodes[P2]
+            .on_message(
+                "prod-1",
+                heartbeat(1, "prod-1", 1_500, 1_000),
+                1_000,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(ack_granted(&acts), Some(true));
+        // Past the local election timeout but inside the promise: a self-vote would be a vote
+        // for a rival while prod-1 may still sign.
+        let (acts, _) = nodes[P2].on_tick(1_900).unwrap();
+        assert!(
+            !acts.iter().any(|a| matches!(
+                a,
+                QuorumAction::Broadcast(HaWireMessage::RequestVote { .. })
+            )),
+            "prod-2 campaigned inside its own promise to prod-1"
+        );
+        assert_eq!(nodes[P2].state(), HaRoleState::Standby);
+        // Once the promise ended, it may campaign.
+        let (acts, _) = nodes[P2].on_tick(2_500).unwrap();
+        assert!(acts.iter().any(|a| matches!(
+            a,
+            QuorumAction::Broadcast(HaWireMessage::RequestVote { epoch: 2, .. })
+        )));
+    }
+
+    #[test]
+    fn vote_grant_promises_the_candidates_advertised_longer_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut nodes = three_engines(tmp.path());
+        // The witness saw prod-1 advertise a 1500 ms lease ...
+        nodes[W]
+            .on_message(
+                "prod-1",
+                heartbeat(1, "prod-1", 1_500, 1_000),
+                1_000,
+                Vec::new(),
+            )
+            .unwrap();
+        // ... then grants prod-1 a new term: the promise must cover prod-1's lease, not just
+        // the local 600 ms.
+        let (acts, _) = nodes[W]
+            .on_message("prod-1", request_vote(2, "prod-1"), 1_100, Vec::new())
+            .unwrap();
+        assert_eq!(vote_granted(&acts), Some(true));
+        let (acts, _) = nodes[W]
+            .on_message("prod-2", request_vote(3, "prod-2"), 2_000, Vec::new())
+            .unwrap();
+        assert_eq!(
+            vote_granted(&acts),
+            Some(false),
+            "the grant reset the promise to the shorter local lease"
+        );
+        let (acts, _) = nodes[W]
+            .on_message("prod-2", request_vote(3, "prod-2"), 2_600, Vec::new())
+            .unwrap();
+        assert_eq!(vote_granted(&acts), Some(true));
+    }
+
+    #[test]
+    fn advertised_lease_ttl_is_capped_at_the_validated_maximum() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut nodes = three_engines(tmp.path());
+        // A misconfigured producer advertises one hour.
+        nodes[W]
+            .on_message(
+                "prod-1",
+                heartbeat(1, "prod-1", 3_600_000, 1_000),
+                1_000,
+                Vec::new(),
+            )
+            .unwrap();
+        let (acts, _) = nodes[W]
+            .on_message(
+                "prod-2",
+                request_vote(2, "prod-2"),
+                1_000 + MAX_LEASE_TTL_MS - 1,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(vote_granted(&acts), Some(false));
+        let (acts, _) = nodes[W]
+            .on_message(
+                "prod-2",
+                request_vote(2, "prod-2"),
+                1_000 + MAX_LEASE_TTL_MS,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            vote_granted(&acts),
+            Some(true),
+            "one misconfigured producer must not block votes for longer than the maximum lease"
+        );
+
+        // validate() refuses a local lease above the maximum.
+        let mut cfg = make_3node_configs(tmp.path())[0].clone();
+        cfg.lease_ttl_ms = MAX_LEASE_TTL_MS + 1;
+        cfg.election_timeout_ms = MAX_LEASE_TTL_MS + 1_000;
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("must be <= 60000")
+        );
+        cfg.lease_ttl_ms = MAX_LEASE_TTL_MS;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn handoff_transfer_from_non_leader_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut nodes = three_engines(tmp.path());
+        nodes[P2]
+            .on_message(
+                "prod-1",
+                heartbeat(1, "prod-1", 600, 1_000),
+                1_000,
+                Vec::new(),
+            )
+            .unwrap();
+        let transfer = |from_epoch: u64, from_leader: &str| HaWireMessage::HandoffTransfer {
+            from_epoch,
+            next_epoch: from_epoch + 1,
+            from_leader: from_leader.to_owned(),
+            target_id: "prod-2".to_owned(),
+            fsi_seq: 0,
+            safety_bytes: Vec::new(),
+        };
+        let handoff_accepted = |acts: &[QuorumAction]| {
+            acts.iter().find_map(|a| match a {
+                QuorumAction::SendTo {
+                    msg: HaWireMessage::HandoffAck { accepted, .. },
+                    ..
+                } => Some(*accepted),
+                _ => None,
+            })
+        };
+        // A witness cannot hand the lease over (it would make every voter skip its lease check).
+        for (from, from_epoch, from_leader) in [
+            ("witness-1", 1, "witness-1"),
+            ("witness-1", 1, "prod-1"),
+            // The leader itself, but for a stale epoch.
+            ("prod-1", 0, "prod-1"),
+        ] {
+            let (acts, events) = nodes[P2]
+                .on_message(from, transfer(from_epoch, from_leader), 1_100, Vec::new())
+                .unwrap();
+            assert_eq!(handoff_accepted(&acts), Some(false), "from {from}");
+            assert!(events.is_empty());
+            assert_eq!(nodes[P2].state(), HaRoleState::Standby);
+            assert_eq!(nodes[P2].current_epoch(), 1);
+        }
+        // The current leader's transfer starts the handoff election.
+        let (acts, _) = nodes[P2]
+            .on_message("prod-1", transfer(1, "prod-1"), 1_100, Vec::new())
+            .unwrap();
+        assert_eq!(handoff_accepted(&acts), Some(true));
+        assert_eq!(nodes[P2].state(), HaRoleState::Candidate);
+        assert_eq!(nodes[P2].current_epoch(), 2);
+    }
+
+    #[test]
+    fn fsi_seq_not_persisted_per_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut nodes = three_engines(tmp.path());
+        let state_file = nodes[W].config().state_file.clone();
+        let before = nodes[W].fence_persist_count();
+        for seq in 1..=100u64 {
+            nodes[W]
+                .on_message(
+                    "prod-1",
+                    HaWireMessage::FsiReplicate {
+                        epoch: 0,
+                        fsi_seq: seq,
+                        safety_bytes: vec![1, 2, 3],
+                    },
+                    1_000,
+                    Vec::new(),
+                )
+                .unwrap();
+        }
+        for _ in 0..100 {
+            nodes[W].next_fsi_seq();
+        }
+        assert_eq!(nodes[W].fsi_seq(), 200);
+        assert_eq!(
+            nodes[W].fence_persist_count(),
+            before,
+            "no ha_state.dat fsync per replicated vote"
+        );
+        // The counter is persisted lazily with the next fence write.
+        nodes[W]
+            .on_message(
+                "prod-1",
+                heartbeat(1, "prod-1", 600, 1_000),
+                1_000,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(nodes[W].fence_persist_count(), before + 1);
+        assert_eq!(
+            HaFenceStore::open_for_test(state_file).state().last_fsi_seq,
+            200
+        );
     }
 }

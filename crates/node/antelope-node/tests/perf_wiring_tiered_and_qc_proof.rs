@@ -1298,6 +1298,8 @@ async fn prr069_ha_standby_applies_blocks_whose_qc_needs_fsi_fast_forward() {
                 heartbeat_interval_ms: 50,
                 lease_ttl_ms: 200,
                 election_timeout_ms: 300,
+                lease_safety_margin_ms: None,
+                max_clock_drift_ppm: 1_000,
                 fsi_sync_mode: FsiSyncMode::Quorum,
                 fsi_sync_timeout_ms: 50,
                 max_head_lag_ms: 5_000,

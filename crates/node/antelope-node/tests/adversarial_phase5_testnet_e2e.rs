@@ -2792,3 +2792,101 @@ async fn producer_graceful_drain_after_round_and_finalizer_pause_e2e() {
         node.wait_stopped().await.unwrap();
     }
 }
+
+/// PRR-067: in `[ha_mesh]` mode the block signer re-checks the signing lease right before the
+/// signature. A lease that expires while the block is being assembled refuses the signature
+/// with `CryptoError::SigningRefused`, and the controller (which signs before it commits)
+/// leaves head and state untouched, so the same slot can still be produced later.
+#[test]
+fn ha_gated_block_signer_aborts_production_without_state_change_when_lease_expires() {
+    use antelope_chain::ChainController;
+    use antelope_node::ha_mesh::{
+        HA_BLOCK_SIGNING_REFUSED_MSG, HaGatedBlockSigner, HaSigningGate, ManualClock,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let spec = make_spec(0x67, 12);
+    let prod_sk = PrivateKey::from_k1_bytes(deterministic_scalar(0x31)).unwrap();
+    let fin1 = deterministic_bls("ha-gated-fin-1");
+    let genesis = create_savanna_snapshot(
+        tmp.path(),
+        spec,
+        BlockSlot::new(1000),
+        vec![ProducerAuthority {
+            producer_name: n("proda"),
+            authority: BlockSigningAuthority::V0(BlockSigningAuthorityV0 {
+                threshold: 1,
+                keys: vec![KeyWeight {
+                    key: prod_sk.public_key(),
+                    weight: 1,
+                }],
+            }),
+        }],
+        FinalizerPolicy {
+            generation: 1,
+            threshold: 1,
+            finalizers: vec![FinalizerAuthority {
+                description: "fin1".into(),
+                weight: 1,
+                public_key: fin1.public_key(),
+            }],
+        },
+        vec![
+            (EOSIO_ACCOUNT, prod_sk.public_key(), true),
+            (n("proda"), prod_sk.public_key(), false),
+        ],
+    );
+    let mut keys = LocalKeyStore::new();
+    keys.insert_block_key(prod_sk);
+    let request = || ProduceBlockRequest {
+        slot: BlockSlot::new(1001),
+        expected_producer: Some(n("proda")),
+        qc: None,
+        qc_proof: None,
+        candidate_transactions: vec![],
+        additional_protocol_feature_activations: vec![],
+        max_block_cpu_budget_us: None,
+        max_transaction_time_us: None,
+        production_deadline: None,
+    };
+
+    let mut ctrl = (genesis.controller_state_builder)();
+    let head_before = ctrl.head();
+    let header_id_before = ctrl.header_state().block_id();
+
+    // The lease was valid when production started (the writer's entry check passed) but has
+    // expired by the time the block is signed.
+    let clock = ManualClock::new(5_000);
+    let gate = HaSigningGate::new_managed_standby_with_clock(Arc::new(clock.clone()));
+    gate.grant_lease(1, 5_100);
+    assert!(gate.is_signing_allowed_now());
+    clock.advance(100);
+    let signer = HaGatedBlockSigner::new(&keys, &gate);
+    let err = ctrl
+        .produce_block(request(), &signer, None)
+        .expect_err("an expired lease must refuse the block signature");
+    assert!(signer.refused());
+    assert!(
+        err.to_string().contains(HA_BLOCK_SIGNING_REFUSED_MSG),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        ctrl.head(),
+        head_before,
+        "a refused signature leaves the head untouched"
+    );
+    assert_eq!(ctrl.header_state().block_id(), header_id_before);
+
+    // With a renewed lease the very same slot is produced on the same controller.
+    gate.grant_lease(1, 10_000);
+    let signer = HaGatedBlockSigner::new(&keys, &gate);
+    let produced = ctrl
+        .produce_block(request(), &signer, None)
+        .expect("produce after the lease was renewed");
+    assert!(!signer.refused());
+    assert_eq!(
+        produced.detailed.outcome.block_num,
+        head_before.block_num + 1
+    );
+    assert_eq!(ctrl.head().block_num, head_before.block_num + 1);
+}

@@ -8,10 +8,21 @@
 //!   For `N = 3` (e.g. `2` producers + `1` witness, or `3` producers), any single failure
 //!   triggers automatic sub-second failover; for `N = 2`, partitions fail closed while
 //!   coordinated `ha handoff` works seamlessly.
-//! - **`HA-02` (Hardware-Clock Self-Fencing):** `lease_ttl_ms` and `election_timeout_ms`
-//!   enforce a strict non-overlapping gap (`signing_lease_ms < election_timeout_ms`). Every
-//!   block production slot and Savanna BLS vote checks [`HaSigningGate`] atomically against
-//!   the service's monotonic [`HaClock`] before signing.
+//! - **`HA-02` (Lease Self-Fencing):** a leader's signing lease is anchored on the *send* time of
+//!   the heartbeat (or `RequestVote`) that a quorum acknowledged, and ends
+//!   `lease_ttl_ms - lease_safety_margin` later on the leader's monotonic [`HaClock`]. Every
+//!   follower that acknowledged it refuses to vote for another candidate for at least
+//!   `lease_ttl_ms` after *processing* it, so with the margin covering clock-rate drift
+//!   (`2 * max_clock_drift_ppm`) the old lease always ends before a new leader can be elected.
+//!   This holds only when `lease_ttl_ms` and `election_timeout_ms` are identical on every mesh
+//!   node: `RequestVote` carries no TTL, so a voter promises only its own `lease_ttl_ms`. A
+//!   non-zero `antelope_ha_peer_lease_ttl_mismatch` gauge means an unsafe configuration. To
+//!   change `lease_ttl_ms` by `D` while the cluster runs, first raise `lease_safety_margin_ms`
+//!   by at least `D` on every node, then roll the new `lease_ttl_ms`, then restore the margin.
+//!   [`HaSigningGate`] is checked when production or voting starts *and* again immediately
+//!   before each block signature, local BLS vote signature and combined threshold signature.
+//!   Residual risk: a process pause between that last check and the signature itself is only
+//!   covered by the safety margin.
 //! - **`HA-03` (Synchronous Quorum `SB-04` Durability):** In default `FsiSyncMode::Quorum`,
 //!   [`HaSafetyStore`] persists `safety.dat` locally and awaits quorum peer `fsync` ACKs
 //!   strictly *before* returning from `persist_before_vote`, blocking BLS signing if quorum
@@ -20,6 +31,7 @@
 
 pub mod clock;
 pub mod fsi_store;
+pub mod gated;
 pub mod protocol;
 pub mod service;
 pub mod threshold;
@@ -39,6 +51,7 @@ use serde::{Deserialize, Serialize};
 pub use clock::ManualClock;
 pub use clock::{HaClock, MonotonicClock};
 pub use fsi_store::{FastForwardGuard, FsiReplicationDispatcher, HaSafetyStore};
+pub use gated::{HA_BLOCK_SIGNING_REFUSED_MSG, HaGatedBlockSigner, HaGatedLocalBlsSigner};
 pub use protocol::{HaFenceStore, HaQuorumEngine, HaWireMessage, QuorumAction, QuorumEvent};
 pub use service::{HaChainHealth, HaMeshHandle, HaMeshService, HaRoleEvent};
 pub use threshold::{
@@ -53,10 +66,15 @@ pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 150;
 pub const DEFAULT_LEASE_TTL_MS: u64 = 1_200;
 /// Default follower election timeout in milliseconds (must be `>= lease_ttl_ms + heartbeat_interval_ms`).
 pub const DEFAULT_ELECTION_TIMEOUT_MS: u64 = 1_500;
+/// Largest accepted `lease_ttl_ms`. A peer-advertised lease is capped at this value, so one
+/// misconfigured producer cannot make its followers refuse every vote for an unbounded time.
+pub const MAX_LEASE_TTL_MS: u64 = 60_000;
 /// Default synchronous `safety.dat` quorum replication timeout in milliseconds.
 pub const DEFAULT_FSI_SYNC_TIMEOUT_MS: u64 = 120;
 /// Default maximum local chain head lag eligible for automatic promotion.
 pub const DEFAULT_MAX_HEAD_LAG_MS: u64 = 5_000;
+/// Default assumed worst-case clock-rate drift between two mesh hosts, in parts per million.
+pub const DEFAULT_MAX_CLOCK_DRIFT_PPM: u64 = 1_000;
 /// Default cluster name when omitted.
 pub const DEFAULT_CLUSTER_ID: &str = "antelope-ha";
 
@@ -204,6 +222,15 @@ pub struct HaMeshConfig {
     /// Standby election timeout in milliseconds (`>= lease_ttl_ms + heartbeat_interval_ms`).
     #[serde(default = "default_election_timeout_ms")]
     pub election_timeout_ms: u64,
+    /// Base safety margin (ms) subtracted from `lease_ttl_ms` when the leader computes its signing
+    /// deadline. Defaults to `heartbeat_interval_ms` (the pre-existing lease window). The
+    /// effective margin adds the clock-drift allowance (see [`Self::effective_lease_safety_margin_ms`]).
+    #[serde(default)]
+    pub lease_safety_margin_ms: Option<u64>,
+    /// Assumed worst-case clock-rate drift between mesh hosts in parts per million (default
+    /// `1000`). Twice this rate over `lease_ttl_ms` is added to the lease safety margin.
+    #[serde(default = "default_max_clock_drift_ppm")]
+    pub max_clock_drift_ppm: u64,
     /// Savanna `safety.dat` replication mode (`quorum` or `async`).
     #[serde(default)]
     pub fsi_sync_mode: FsiSyncMode,
@@ -244,6 +271,9 @@ const fn default_lease_ttl_ms() -> u64 {
 const fn default_election_timeout_ms() -> u64 {
     DEFAULT_ELECTION_TIMEOUT_MS
 }
+const fn default_max_clock_drift_ppm() -> u64 {
+    DEFAULT_MAX_CLOCK_DRIFT_PPM
+}
 const fn default_fsi_sync_timeout_ms() -> u64 {
     DEFAULT_FSI_SYNC_TIMEOUT_MS
 }
@@ -267,11 +297,31 @@ impl HaMeshConfig {
         (self.total_nodes() / 2) + 1
     }
 
-    /// Active signing lease window before local self-fencing (`lease_ttl_ms - heartbeat_interval_ms`).
+    /// Effective lease safety margin in milliseconds: the base margin
+    /// (`lease_safety_margin_ms`, default `heartbeat_interval_ms`) plus
+    /// `ceil(2 * lease_ttl_ms * max_clock_drift_ppm / 1e6)`.
+    ///
+    /// The factor 2 covers a leader clock running slow while a follower clock runs fast:
+    /// `(ttl - m)(1 + r) <= ttl(1 - r)` requires `m >= 2 r ttl / (1 + r)`.
+    #[must_use]
+    pub fn effective_lease_safety_margin_ms(&self) -> u64 {
+        let base = self
+            .lease_safety_margin_ms
+            .unwrap_or(self.heartbeat_interval_ms);
+        let drift = u128::from(self.lease_ttl_ms)
+            .saturating_mul(2)
+            .saturating_mul(u128::from(self.max_clock_drift_ppm))
+            .div_ceil(1_000_000);
+        base.saturating_add(u64::try_from(drift).unwrap_or(u64::MAX))
+    }
+
+    /// Active signing lease window measured from the lease anchor
+    /// (`lease_ttl_ms - effective_lease_safety_margin_ms()`).
     /// Strictly shorter than `election_timeout_ms` to preserve a non-overlapping safety margin.
     #[must_use]
     pub fn signing_lease_window_ms(&self) -> u64 {
-        self.lease_ttl_ms.saturating_sub(self.heartbeat_interval_ms)
+        self.lease_ttl_ms
+            .saturating_sub(self.effective_lease_safety_margin_ms())
     }
 
     /// Validates all structural, cryptographic, and safety timing invariants.
@@ -301,11 +351,48 @@ impl HaMeshConfig {
                 self.lease_ttl_ms
             );
         }
+        if self.lease_ttl_ms > MAX_LEASE_TTL_MS {
+            bail!(
+                "ha_mesh.lease_ttl_ms ({}) must be <= {MAX_LEASE_TTL_MS}",
+                self.lease_ttl_ms
+            );
+        }
         let min_election = self.lease_ttl_ms.saturating_add(self.heartbeat_interval_ms);
         if self.election_timeout_ms < min_election {
             bail!(
                 "ha_mesh.election_timeout_ms ({}) must be >= lease_ttl_ms + heartbeat_interval_ms ({min_election}) to guarantee zero split-brain overlap",
                 self.election_timeout_ms
+            );
+        }
+        if self.max_clock_drift_ppm > 100_000 {
+            bail!(
+                "ha_mesh.max_clock_drift_ppm ({}) must be <= 100000",
+                self.max_clock_drift_ppm
+            );
+        }
+        let margin = self.effective_lease_safety_margin_ms();
+        if margin.saturating_add(self.heartbeat_interval_ms) >= self.lease_ttl_ms {
+            bail!(
+                "ha_mesh lease safety margin ({margin} ms incl. clock drift) must leave more than one heartbeat_interval_ms ({}) of signing window inside lease_ttl_ms ({})",
+                self.heartbeat_interval_ms,
+                self.lease_ttl_ms
+            );
+        }
+        if margin < self.heartbeat_interval_ms / 2 {
+            tracing::warn!(
+                target: "ha_mesh",
+                lease_safety_margin_ms = margin,
+                heartbeat_interval_ms = self.heartbeat_interval_ms,
+                "ha_mesh lease safety margin (incl. clock drift) is below half a heartbeat interval; a process pause between the signing-gate check and the signature has almost no slack before a rival leader can be elected"
+            );
+        }
+        let window = self.signing_lease_window_ms();
+        if window < self.heartbeat_interval_ms.saturating_mul(2) {
+            tracing::warn!(
+                target: "ha_mesh",
+                signing_window_ms = window,
+                heartbeat_interval_ms = self.heartbeat_interval_ms,
+                "ha_mesh signing window (lease_ttl_ms minus the safety margin) is shorter than two heartbeat intervals; any round-trip delay makes lease renewal marginal and the lease may flap"
             );
         }
         if self.fsi_sync_timeout_ms < 10 {
@@ -339,6 +426,36 @@ impl HaMeshConfig {
     }
 }
 
+/// Kind of signature a [`HaSigningGate`] refused at signature-creation time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaSigningKind {
+    /// Block producer signature (`HaGatedBlockSigner`).
+    Block,
+    /// Local single-key BLS finalizer vote signature (`HaGatedLocalBlsSigner`).
+    Vote,
+    /// Combined threshold BLS finalizer vote signature (`ThresholdBlsVoteSigner`).
+    Threshold,
+}
+
+impl HaSigningKind {
+    /// Stable metric label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Vote => "vote",
+            Self::Threshold => "threshold",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct HaSigningRefusals {
+    block: AtomicU64,
+    vote: AtomicU64,
+    threshold: AtomicU64,
+}
+
 /// Lock-free hardware-clock signing gate consulted synchronously by the consensus writer thread
 /// before signing any block or Savanna BLS12-381 vote (`HA-02`).
 ///
@@ -352,6 +469,7 @@ pub struct HaSigningGate {
     epoch: Arc<AtomicU64>,
     lease_deadline_ms: Arc<AtomicU64>,
     clock: Arc<dyn HaClock>,
+    refusals: Arc<HaSigningRefusals>,
 }
 
 impl HaSigningGate {
@@ -364,6 +482,7 @@ impl HaSigningGate {
             epoch: Arc::new(AtomicU64::new(0)),
             lease_deadline_ms: Arc::new(AtomicU64::new(u64::MAX)),
             clock: Arc::new(MonotonicClock),
+            refusals: Arc::default(),
         }
     }
 
@@ -383,6 +502,7 @@ impl HaSigningGate {
             epoch: Arc::new(AtomicU64::new(0)),
             lease_deadline_ms: Arc::new(AtomicU64::new(0)),
             clock,
+            refusals: Arc::default(),
         }
     }
 
@@ -435,6 +555,27 @@ impl HaSigningGate {
         self.is_signing_allowed_at(self.now_ms())
     }
 
+    /// Records that a signature of `kind` was refused at creation time because the lease had
+    /// expired (`antelope_ha_signing_refused_total{kind}`).
+    pub fn record_refusal(&self, kind: HaSigningKind) {
+        let counter = match kind {
+            HaSigningKind::Block => &self.refusals.block,
+            HaSigningKind::Vote => &self.refusals.vote,
+            HaSigningKind::Threshold => &self.refusals.threshold,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Number of signatures of `kind` refused at creation time.
+    #[must_use]
+    pub fn refusal_count(&self, kind: HaSigningKind) -> u64 {
+        match kind {
+            HaSigningKind::Block => self.refusals.block.load(Ordering::Relaxed),
+            HaSigningKind::Vote => self.refusals.vote.load(Ordering::Relaxed),
+            HaSigningKind::Threshold => self.refusals.threshold.load(Ordering::Relaxed),
+        }
+    }
+
     /// Remaining signing lease milliseconds at `now_ms` (`0` when fenced/expired).
     #[must_use]
     pub fn lease_remaining_ms(&self, now_ms: u64) -> u64 {
@@ -457,6 +598,9 @@ pub struct HaPeerStatus {
     pub last_ack_age_ms: Option<u64>,
     pub last_rtt_ms: Option<u64>,
     pub last_fsi_seq: u64,
+    /// `lease_ttl_ms` the peer advertised in its last accepted heartbeat (leaders only).
+    #[serde(default)]
+    pub advertised_lease_ttl_ms: Option<u64>,
 }
 
 /// Live cluster status snapshot exposed by `GET /v1/ha/status` and `antelope-node ha status`.
@@ -480,6 +624,15 @@ pub struct HaMeshStatus {
     pub threshold_group_public_key: Option<String>,
     pub pending_handoff_target: Option<String>,
     pub peers: Vec<HaPeerStatus>,
+    /// Effective lease safety margin (ms) subtracted from `lease_ttl_ms` (incl. clock drift).
+    #[serde(default)]
+    pub lease_safety_margin_ms: u64,
+    /// Age (ms) of the heartbeat send time that anchors the current signing lease (Active only).
+    #[serde(default)]
+    pub lease_anchor_age_ms: Option<u64>,
+    /// Heartbeats refused because the sender was not the claimed leader or not a producer.
+    #[serde(default)]
+    pub heartbeats_refused: u64,
 }
 
 /// Request body for `POST /v1/ha/handoff`.
@@ -518,6 +671,26 @@ pub struct HaMetricsSnapshot {
     pub signing_allowed: bool,
     pub lease_remaining_ms: u64,
     pub fsi_seq: u64,
+    /// Age (ms) of the heartbeat send time anchoring the current lease (`0` when not Active).
+    pub lease_anchor_age_ms: u64,
+    /// Highest last-heartbeat round-trip time (ms) across connected peers.
+    pub max_peer_rtt_ms: u64,
+    /// Lateness (ms) of the last quorum-loop tick against its 50 ms schedule.
+    pub quorum_loop_lag_ms: u64,
+    /// Duration (ms) of the last locked `safety.dat` persist or merge.
+    pub safety_persist_latency_ms: u64,
+    /// Block signatures refused at signing time because the lease had expired.
+    pub signing_refused_block: u64,
+    /// Local BLS vote signatures refused at signing time because the lease had expired.
+    pub signing_refused_vote: u64,
+    /// Combined threshold vote signatures dropped because the lease expired or changed epoch.
+    pub signing_refused_threshold: u64,
+    /// Heartbeats refused because the sender was not the leader it claimed.
+    pub heartbeat_refused_not_sender: u64,
+    /// Heartbeats refused because the sender is not a configured producer.
+    pub heartbeat_refused_not_producer: u64,
+    /// Peers whose advertised `lease_ttl_ms` differs from the local value.
+    pub peer_lease_ttl_mismatch: u64,
 }
 
 /// Current wall-clock time as unsigned Unix epoch milliseconds.

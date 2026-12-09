@@ -81,8 +81,8 @@ use crate::deep_api::{
     DeepStreamEvent, finalized_scan_contract_rows_bounded, finalized_scan_prefix_bounded,
 };
 use crate::ha_mesh::{
-    HaChainHealth, HaHandoffRequest, HaHandoffResponse, HaMeshHandle, HaMeshService, HaMeshStatus,
-    HaRoleEvent, HaSafetyStore, HaSigningGate,
+    HaChainHealth, HaGatedBlockSigner, HaGatedLocalBlsSigner, HaHandoffRequest, HaHandoffResponse,
+    HaMeshHandle, HaMeshService, HaMeshStatus, HaRoleEvent, HaSafetyStore, HaSigningGate,
 };
 use crate::http_api::{
     ActionProofResponse, ApiError, BlockLookup, ChainApiService, HttpApiConfig, HttpApiHandle,
@@ -6319,6 +6319,10 @@ struct WriterContext<B: FinalizedBackend> {
     ha_gate: HaSigningGate,
     ha_handoff_armed: Option<(String, u32)>,
     ha_handoff_ready_tx: watch::Sender<Option<String>>,
+    /// `[ha_mesh]` production floor (PRR-067): on the first production attempt of a new lease
+    /// epoch, wall-clock production skips every slot up to `slot_of(now + lease_ttl_ms)`, so
+    /// a new leader never signs a slot the previous leader may still have been signing.
+    ha_production_floor: HaProductionFloor,
     scheduled_features: Vec<Checksum256>,
     timing: TimingSpec,
     provider: Arc<RuntimeBlockProvider>,
@@ -6953,15 +6957,20 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             ctrl.valid_state().clone(),
         )?;
 
-        let custom_signers: Vec<Arc<dyn antelope_finality::FinalizerVoteSigner>> =
+        let mut custom_signers: Vec<Arc<dyn antelope_finality::FinalizerVoteSigner>> =
             ha_threshold_signer.into_iter().collect();
         let finalizer_pool = if key_store.finalizer_key_count() > 0 || !custom_signers.is_empty() {
             let mut bls_keys = Vec::with_capacity(key_store.finalizer_key_count());
             for (_, sk_bytes) in key_store.finalizer_bls_keys() {
-                bls_keys.push(
-                    BlsSecretKey::from_bytes(*sk_bytes)
-                        .map_err(|e| anyhow!("invalid BLS finalizer secret key: {e}"))?,
-                );
+                let sk = BlsSecretKey::from_bytes(*sk_bytes)
+                    .map_err(|e| anyhow!("invalid BLS finalizer secret key: {e}"))?;
+                if ha_gate.is_managed() {
+                    // `[ha_mesh]`: re-check the lease right before each vote signature, after the
+                    // safety record was persisted and replicated (PRR-067).
+                    custom_signers.push(Arc::new(HaGatedLocalBlsSigner::new(sk, ha_gate.clone())));
+                } else {
+                    bls_keys.push(sk);
+                }
             }
             let ha_store = match ha_safety_store {
                 Some(store) => store,
@@ -7232,6 +7241,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             drain_state: ProducerDrainState::Idle,
             drain_min_quiet_seconds: DEFAULT_DRAIN_MIN_QUIET_SECONDS,
             drain_trigger_tx,
+            ha_production_floor: HaProductionFloor::new(
+                producer_cfg
+                    .ha_mesh
+                    .as_ref()
+                    .filter(|c| c.enabled && ha_gate.is_managed())
+                    .map_or(0, |c| c.lease_ttl_ms),
+            ),
             ha_gate,
             ha_handoff_armed: None,
             ha_handoff_ready_tx,
@@ -9242,14 +9258,20 @@ fn classify_vote_failure(err: &antelope_finality::FinalityError) -> &'static str
     use crate::ha_mesh::fsi_store::{
         FSI_GATE_REFUSED_MSG, FSI_QUORUM_REPLICATION_PREFIX, FSI_REPLICATION_STOPPED_MSG,
     };
+    use crate::ha_mesh::gated::LOCAL_BLS_LEASE_EXPIRED_MSG;
     use crate::ha_mesh::threshold::{
         THRESHOLD_COORDINATOR_STOPPED_MSG, THRESHOLD_COSIGN_PREFIX, THRESHOLD_GATE_REFUSED_MSG,
+        THRESHOLD_LEASE_LOST_AFTER_COSIGN_MSG,
     };
     use antelope_finality::{FinalityError, SafetyStoreError};
     match err {
         FinalityError::Safety(SafetyStoreError::MonotonicityViolation { .. }) => "monotonicity",
         FinalityError::Safety(SafetyStoreError::Io(msg)) => {
-            if msg == FSI_GATE_REFUSED_MSG || msg == THRESHOLD_GATE_REFUSED_MSG {
+            if msg == FSI_GATE_REFUSED_MSG
+                || msg == THRESHOLD_GATE_REFUSED_MSG
+                || msg == LOCAL_BLS_LEASE_EXPIRED_MSG
+                || msg == THRESHOLD_LEASE_LOST_AFTER_COSIGN_MSG
+            {
                 "gate"
             } else if msg == FSI_REPLICATION_STOPPED_MSG
                 || msg.starts_with(FSI_QUORUM_REPLICATION_PREFIX)
@@ -10452,6 +10474,101 @@ fn update_max_reversible_production_gate<B: FinalizedBackend>(
     blocked
 }
 
+/// `[ha_mesh]` wall-clock production floor (PRR-067).
+///
+/// The old leader's lease always ends before a new leader is elected, but it may have signed a
+/// block for a slot that is still current (production runs ahead of the slot by up to one
+/// block interval). On the first production attempt in a new lease epoch the floor is set to
+/// `slot_of(now + lease_ttl_ms + block_interval)`, and every slot at or below it is skipped, so
+/// two leaders never sign the same slot, whatever the ratio of `lease_ttl_ms` to the block
+/// interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HaProductionFloor {
+    lease_ttl_ms: u64,
+    epoch: u64,
+    min_slot: BlockSlot,
+}
+
+impl HaProductionFloor {
+    const fn new(lease_ttl_ms: u64) -> Self {
+        Self {
+            lease_ttl_ms,
+            epoch: 0,
+            min_slot: BlockSlot::ZERO,
+        }
+    }
+
+    /// Whether wall-clock production may sign `target_slot` under lease `epoch` at `now_us`.
+    fn allows(
+        &mut self,
+        epoch: u64,
+        target_slot: BlockSlot,
+        now_us: i64,
+        timing: &TimingSpec,
+    ) -> bool {
+        if epoch != self.epoch {
+            // The old leader may have produced up to one block interval ahead of the slot
+            // that was current when its lease ended.
+            let horizon_ms = self.lease_ttl_ms.saturating_add(timing.block_interval_ms);
+            let horizon_us = i64::try_from(horizon_ms.saturating_mul(1_000)).unwrap_or(i64::MAX);
+            self.epoch = epoch;
+            self.min_slot = unix_us_to_slot(now_us.saturating_add(horizon_us), timing);
+            tracing::info!(
+                target: "ha_mesh",
+                epoch,
+                min_slot = self.min_slot.as_u32(),
+                "new [ha_mesh] lease epoch: skipping production up to the slot the previous leader may still have signed"
+            );
+        }
+        target_slot > self.min_slot
+    }
+}
+
+#[cfg(test)]
+mod ha_production_floor_tests {
+    use super::*;
+
+    #[test]
+    fn new_lease_epoch_skips_slots_the_previous_leader_may_have_signed() {
+        let timing = TimingSpec::ANTELOPE_500MS;
+        let now_us = timing.slot_to_timestamp_us(BlockSlot::new(10_000)).unwrap() + 100_000;
+        let now_slot = unix_us_to_slot(now_us, &timing);
+        let mut floor = HaProductionFloor::new(1_200);
+        // Promotion to epoch 3: slots up to now + 1.2 s + one block interval (3 slots ahead)
+        // are skipped, including the current slot the old leader may have been signing and
+        // the slot it may have produced ahead of its lease end.
+        assert!(!floor.allows(3, now_slot, now_us, &timing));
+        assert!(!floor.allows(3, BlockSlot::new(now_slot.as_u32() + 1), now_us, &timing));
+        assert!(!floor.allows(3, BlockSlot::new(now_slot.as_u32() + 2), now_us, &timing));
+        assert!(!floor.allows(3, BlockSlot::new(now_slot.as_u32() + 3), now_us, &timing));
+        assert!(floor.allows(3, BlockSlot::new(now_slot.as_u32() + 4), now_us, &timing));
+        // The floor is fixed for the epoch: later attempts do not move it.
+        let later_us = now_us + 10_000_000;
+        assert!(floor.allows(3, BlockSlot::new(now_slot.as_u32() + 4), later_us, &timing));
+        // A new epoch re-arms it from the new promotion time.
+        let later_slot = unix_us_to_slot(later_us, &timing);
+        assert!(!floor.allows(4, later_slot, later_us, &timing));
+        assert!(floor.allows(
+            4,
+            BlockSlot::new(later_slot.as_u32() + 4),
+            later_us,
+            &timing
+        ));
+    }
+
+    #[test]
+    fn floor_covers_one_block_interval_beyond_a_lease_shorter_than_a_block() {
+        // A lease shorter than one block interval: the old leader may still have produced the
+        // next slot ahead of time, so that slot must be skipped too.
+        let timing = TimingSpec::ANTELOPE_500MS;
+        let now_us = timing.slot_to_timestamp_us(BlockSlot::new(20_000)).unwrap() + 400_000;
+        let now_slot = unix_us_to_slot(now_us, &timing);
+        let mut floor = HaProductionFloor::new(60);
+        assert!(!floor.allows(7, BlockSlot::new(now_slot.as_u32() + 1), now_us, &timing));
+        assert!(floor.allows(7, BlockSlot::new(now_slot.as_u32() + 2), now_us, &timing));
+    }
+}
+
 /// Subjective limits passed to core block production.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProductionBudget {
@@ -10907,6 +11024,18 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         maybe_finish_armed_drain_on_idle(ctx, explicit_slot);
         return Ok(None);
     }
+    if explicit_slot.is_none()
+        && ctx.ha_gate.is_managed()
+        && !ctx.ha_production_floor.allows(
+            ctx.ha_gate.current_epoch(),
+            target_slot,
+            plan_now_us,
+            &ctx.timing,
+        )
+    {
+        maybe_finish_armed_drain_on_idle(ctx, None);
+        return Ok(None);
+    }
 
     let scheduled = scheduled_producer_at(ctx.ctrl.header_state(), target_slot, &ctx.timing)
         .context("failed resolving scheduled producer for target slot")?;
@@ -10982,7 +11111,16 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     }
     let additional_features = ctx.scheduled_features.clone();
     let prev_id = head.block_id;
-    let produced = ctx.ctrl.produce_block_with_pre_recovered(
+    // In `[ha_mesh]` mode the lease is checked again immediately before the block signature
+    // (PRR-067): production can outlive the lease that was valid when it started. The core
+    // signs before it commits the block, so a refusal leaves the chain state untouched.
+    let gated_signer = HaGatedBlockSigner::new(&ctx.key_store, &ctx.ha_gate);
+    let block_signer: &dyn antelope_crypto::BlockSigner = if ctx.ha_gate.is_managed() {
+        &gated_signer
+    } else {
+        &ctx.key_store
+    };
+    let produced = match ctx.ctrl.produce_block_with_pre_recovered(
         ProduceBlockRequest {
             slot: target_slot,
             expected_producer: Some(scheduled),
@@ -10995,9 +11133,23 @@ fn produce_block_in_writer<B: FinalizedBackend>(
             production_deadline,
         },
         &pre_recovered_txs,
-        &ctx.key_store,
+        block_signer,
         None,
-    )?;
+    ) {
+        Ok(produced) => produced,
+        Err(err) if gated_signer.refused() => {
+            tracing::info!(
+                target: "ha_mesh",
+                slot = target_slot.as_u32(),
+                producer = %scheduled,
+                epoch = ctx.ha_gate.current_epoch(),
+                error = %err,
+                "block not produced: the [ha_mesh] signing lease expired during production"
+            );
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
     if let Some(deadline_us) = wall_clock_deadline_us {
         record_produced_block_timing(ctx, target_slot, start_us, deadline_us);
     }

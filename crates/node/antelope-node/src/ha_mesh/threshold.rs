@@ -24,8 +24,8 @@ use antelope_finality::{
 };
 use antelope_primitives::{BlockHeader, Checksum256};
 
-use super::HaSigningGate;
 use super::fsi_store::HaSafetyStore;
+use super::{HaSigningGate, HaSigningKind};
 
 /// Default timeout in milliseconds for collecting `t - 1` remote cosigner partial shares.
 pub const DEFAULT_THRESHOLD_SIGN_TIMEOUT_MS: u64 = 120;
@@ -33,6 +33,10 @@ pub const DEFAULT_THRESHOLD_SIGN_TIMEOUT_MS: u64 = 120;
 /// Vote refusal of a closed `[ha_mesh]` signing gate on the threshold BLS path.
 pub(crate) const THRESHOLD_GATE_REFUSED_MSG: &str =
     "threshold BLS signing gate is fenced/standby; refusing vote";
+/// A combined threshold signature dropped because the lease expired (or moved to another
+/// epoch) while the cosigning round trip was in flight.
+pub(crate) const THRESHOLD_LEASE_LOST_AFTER_COSIGN_MSG: &str =
+    "threshold BLS signing lease expired or changed epoch during cosigning; dropping signature";
 /// Cosign refusal because the `[ha_mesh]` threshold signing coordinator has stopped.
 pub(crate) const THRESHOLD_COORDINATOR_STOPPED_MSG: &str =
     "ha_mesh threshold signing coordinator stopped";
@@ -126,10 +130,11 @@ impl FinalizerVoteSigner for ThresholdBlsVoteSigner {
         })?;
 
         // 3. Collect `threshold - 1` verified remote cosigner partial shares over `[ha_mesh]`.
+        let request_epoch = self.gate.current_epoch();
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         self.cmd_tx
             .send(ThresholdSignCommand {
-                epoch: self.gate.current_epoch(),
+                epoch: request_epoch,
                 group_public_key: self.share.group_public_key,
                 block_id,
                 finality_digest: *finality_digest,
@@ -165,7 +170,7 @@ impl FinalizerVoteSigner for ThresholdBlsVoteSigner {
         };
 
         // 4. Lagrange-combine & fail-closed verify against `group_public_key`!
-        bls_combine_and_verify(
+        let combined = bls_combine_and_verify(
             &self.share.group_public_key,
             &vote_msg,
             &partials,
@@ -173,7 +178,24 @@ impl FinalizerVoteSigner for ThresholdBlsVoteSigner {
         )
         .map_err(|_| FinalityError::InvalidQcSignature {
             block_num: BlockHeader::num_from_id(&block_id),
-        })
+        })?;
+
+        // 5. Re-check the lease after the cosigning wait: the combined signature only leaves
+        //    this node if the lease that requested it is still open (PRR-067).
+        if !self.gate.is_signing_allowed_now() || self.gate.current_epoch() != request_epoch {
+            self.gate.record_refusal(HaSigningKind::Threshold);
+            tracing::info!(
+                target: "ha_mesh",
+                block_num = BlockHeader::num_from_id(&block_id),
+                request_epoch,
+                current_epoch = self.gate.current_epoch(),
+                "dropped a combined threshold vote signature: the signing lease ended during cosigning"
+            );
+            return Err(FinalityError::Safety(SafetyStoreError::Io(
+                THRESHOLD_LEASE_LOST_AFTER_COSIGN_MSG.to_owned(),
+            )));
+        }
+        Ok(combined)
     }
 }
 
@@ -281,5 +303,89 @@ pub fn vote_message_bytes(finality_digest: &Checksum256, strong: bool) -> Vec<u8
         finality_digest.as_bytes().to_vec()
     } else {
         savanna_weak_digest(finality_digest).to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use antelope_crypto::{bls_secret_key_from_seed, bls_verify, split_bls_secret_key};
+    use antelope_finality::BlockRef;
+    use antelope_primitives::BlockSlot;
+
+    use super::*;
+    use crate::ha_mesh::ManualClock;
+
+    /// What the fake coordinator does to the lease while the cosigning round trip is in flight.
+    #[derive(Clone, Copy)]
+    enum DuringRpc {
+        Nothing,
+        ExpireLease,
+        NewEpoch,
+    }
+
+    fn sign_with_rpc(during: DuringRpc) -> (Result<BlsSignature, FinalityError>, HaSigningGate) {
+        let master_sk = bls_secret_key_from_seed(&[0x5Au8; 32]).unwrap();
+        let shares = split_bls_secret_key(&master_sk, 2, 3).unwrap();
+        let clock = ManualClock::new(10_000);
+        let gate = HaSigningGate::new_managed_standby_with_clock(Arc::new(clock.clone()));
+        gate.grant_lease(7, 10_200);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<ThresholdSignCommand>();
+        let signer = ThresholdBlsVoteSigner::new(
+            Arc::new(shares[0].clone()),
+            gate.clone(),
+            cmd_tx,
+            Duration::from_secs(60),
+        );
+        let remote_share = shares[1].clone();
+        let coordinator_gate = gate.clone();
+        let coordinator = std::thread::spawn(move || {
+            let cmd = cmd_rx.blocking_recv().expect("sign command");
+            assert_eq!(cmd.epoch, 7);
+            let msg = vote_message_bytes(&cmd.finality_digest, cmd.strong);
+            let remote = bls_partial_sign(&remote_share, &msg).unwrap();
+            match during {
+                DuringRpc::Nothing => {}
+                DuringRpc::ExpireLease => {
+                    clock.advance(200);
+                }
+                DuringRpc::NewEpoch => coordinator_gate.grant_lease(8, 10_500),
+            }
+            cmd.reply_tx
+                .send(Ok(vec![cmd.local_partial, remote]))
+                .unwrap();
+        });
+        let digest = Checksum256::from_bytes([0x21u8; 32]);
+        let block_id = Checksum256::from_bytes([0x11u8; 32]);
+        let br = BlockRef::new(block_id, BlockSlot::new(42), digest, 1, 0);
+        let fsi = FinalizerSafetyInfo {
+            last_vote: Some(br.clone()),
+            lock: Some(br),
+            other_branch_latest_time: BlockSlot::ZERO,
+        };
+        let res = signer.sign_vote(block_id, &digest, true, &fsi);
+        coordinator.join().unwrap();
+        let group_pk = shares[0].group_public_key;
+        if let Ok(sig) = &res {
+            assert!(bls_verify(&group_pk, digest.as_bytes(), sig).unwrap());
+        }
+        (res, gate)
+    }
+
+    #[test]
+    fn threshold_signer_drops_combined_signature_if_gate_closed_after_rpc() {
+        let (ok, gate) = sign_with_rpc(DuringRpc::Nothing);
+        assert!(ok.is_ok(), "an open lease releases the combined signature");
+        assert_eq!(gate.refusal_count(HaSigningKind::Threshold), 0);
+
+        for during in [DuringRpc::ExpireLease, DuringRpc::NewEpoch] {
+            let (res, gate) = sign_with_rpc(during);
+            match res {
+                Err(FinalityError::Safety(SafetyStoreError::Io(msg))) => {
+                    assert_eq!(msg, THRESHOLD_LEASE_LOST_AFTER_COSIGN_MSG);
+                }
+                other => panic!("expected the dropped signature, got {other:?}"),
+            }
+            assert_eq!(gate.refusal_count(HaSigningKind::Threshold), 1);
+        }
     }
 }

@@ -13,6 +13,10 @@
 //!   5. In [`FsiSyncMode::Async`], fires non-blocking replication and returns immediately.
 //! - Inbound `safety.dat` bytes from an active leader (or witness on election) monotonically
 //!   merge into the exact same [`FileSafetyStore`] via [`FileSafetyStore::merge_monotonic_from_bytes`].
+//! - Every successful write refreshes an in-memory snapshot of the exported `safety.dat` bytes
+//!   inside the same critical section, so the `[ha_mesh]` quorum loop reads the latest bytes
+//!   ([`HaSafetyStore::snapshot_bytes`]) without ever waiting on the store lock that the
+//!   writer holds across its local `fsync` (PRR-067).
 //! - While the writer holds a [`HaSafetyStore::fast_forward_scope`] (standby / fenced FSI
 //!   fast-forward from a verified strong QC, which never signs), `persist_before_vote` on that
 //!   thread bypasses the gate and replication and monotonically merges the record instead
@@ -22,9 +26,9 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use antelope_crypto::BlsPublicKey;
 use antelope_finality::{
@@ -184,6 +188,55 @@ impl Drop for FastForwardGuard {
     }
 }
 
+/// Exported bytes of a store (empty while it holds no record).
+fn export_or_empty(store: &FileSafetyStore) -> Result<Vec<u8>, SafetyStoreError> {
+    if store.records().is_empty() && store.pq_records().is_empty() {
+        return Ok(Vec::new());
+    }
+    store.export_bytes()
+}
+
+/// Lock-free-for-readers cache of the latest exported `safety.dat` bytes plus the duration of
+/// the last locked write.
+#[derive(Debug, Default)]
+struct SnapshotCache {
+    bytes: Mutex<Arc<Vec<u8>>>,
+    last_write_latency_us: AtomicU64,
+}
+
+impl SnapshotCache {
+    fn new(store: &FileSafetyStore) -> Self {
+        Self {
+            bytes: Mutex::new(Arc::new(export_or_empty(store).unwrap_or_default())),
+            last_write_latency_us: AtomicU64::new(0),
+        }
+    }
+
+    fn set(&self, bytes: Vec<u8>) {
+        *self
+            .bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(bytes);
+    }
+
+    /// Refreshes the cache from `store` (call while holding the store lock).
+    fn refresh_from(&self, store: &FileSafetyStore) {
+        match export_or_empty(store) {
+            Ok(bytes) => self.set(bytes),
+            Err(err) => tracing::warn!(
+                target: "ha_mesh",
+                error = %err,
+                "failed refreshing the cached safety.dat snapshot; keeping the previous one"
+            ),
+        }
+    }
+
+    fn record_latency(&self, started: Instant) {
+        let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.last_write_latency_us.store(us, Ordering::Relaxed);
+    }
+}
+
 /// Replicated, lease-fenced [`SafetyStore`] wrapping [`FileSafetyStore`].
 #[derive(Clone)]
 pub struct HaSafetyStore {
@@ -191,6 +244,7 @@ pub struct HaSafetyStore {
     gate: HaSigningGate,
     dispatcher: Option<FsiReplicationDispatcher>,
     fast_forward: Arc<FastForwardScopeState>,
+    snapshot: Arc<SnapshotCache>,
 }
 
 impl std::fmt::Debug for HaSafetyStore {
@@ -206,12 +260,28 @@ impl HaSafetyStore {
     /// Wraps a local [`FileSafetyStore`] in standalone pass-through mode (zero HA overhead).
     #[must_use]
     pub fn standalone(store: FileSafetyStore) -> Self {
+        Self::build(store, HaSigningGate::standalone_always_open(), None)
+    }
+
+    fn build(
+        store: FileSafetyStore,
+        gate: HaSigningGate,
+        dispatcher: Option<FsiReplicationDispatcher>,
+    ) -> Self {
+        let snapshot = Arc::new(SnapshotCache::new(&store));
         Self {
             inner: Arc::new(Mutex::new(store)),
-            gate: HaSigningGate::standalone_always_open(),
-            dispatcher: None,
+            gate,
+            dispatcher,
             fast_forward: Arc::default(),
+            snapshot,
         }
+    }
+
+    fn lock_inner(&self) -> Result<MutexGuard<'_, FileSafetyStore>, SafetyStoreError> {
+        self.inner
+            .lock()
+            .map_err(|_| SafetyStoreError::Io("HaSafetyStore lock poisoned".to_owned()))
     }
 
     /// Wraps a local [`FileSafetyStore`] with `[ha_mesh]` lease fencing and live FSI replication.
@@ -221,12 +291,7 @@ impl HaSafetyStore {
         gate: HaSigningGate,
         dispatcher: FsiReplicationDispatcher,
     ) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(store)),
-            gate,
-            dispatcher: Some(dispatcher),
-            fast_forward: Arc::default(),
-        }
+        Self::build(store, gate, Some(dispatcher))
     }
 
     /// Wraps a local [`FileSafetyStore`] with `[ha_mesh]` lease fencing, skipping Phase 1
@@ -234,12 +299,7 @@ impl HaSafetyStore {
     /// `proposed_fsi` on every remote cosigner's independent `safety.dat` during the 1-RTT sign RPC.
     #[must_use]
     pub fn managed_threshold(store: FileSafetyStore, gate: HaSigningGate) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(store)),
-            gate,
-            dispatcher: None,
-            fast_forward: Arc::default(),
-        }
+        Self::build(store, gate, None)
     }
 
     /// Strict independent `SB-04` persistence used by a remote Threshold BLS12-381 cosigner
@@ -252,23 +312,42 @@ impl HaSafetyStore {
         group_public_key: &BlsPublicKey,
         proposed_fsi: &FinalizerSafetyInfo,
     ) -> Result<(), SafetyStoreError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| SafetyStoreError::Io("HaSafetyStore lock poisoned".to_owned()))?;
-        guard.persist_before_vote(group_public_key, proposed_fsi)
+        let mut guard = self.lock_inner()?;
+        let started = Instant::now();
+        guard.persist_before_vote(group_public_key, proposed_fsi)?;
+        self.snapshot.refresh_from(&guard);
+        self.snapshot.record_latency(started);
+        Ok(())
     }
 
     /// Exports current persisted `safety.dat` bytes (empty if no record has been persisted yet).
+    ///
+    /// Takes the store lock (and so waits behind an in-flight `fsync`); the `[ha_mesh]` quorum
+    /// loop uses [`Self::snapshot_bytes`] instead.
     pub fn export_snapshot_bytes(&self) -> Result<Vec<u8>, SafetyStoreError> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| SafetyStoreError::Io("HaSafetyStore lock poisoned".to_owned()))?;
-        if guard.records().is_empty() && guard.pq_records().is_empty() {
-            return Ok(Vec::new());
-        }
-        guard.export_bytes()
+        let guard = self.lock_inner()?;
+        export_or_empty(&guard)
+    }
+
+    /// Latest exported `safety.dat` bytes as of the last completed write (empty if none).
+    ///
+    /// Never waits on the store lock: the cache is refreshed inside every write's critical
+    /// section, so a reader sees either the previous or the new complete snapshot.
+    #[must_use]
+    pub fn snapshot_bytes(&self) -> Arc<Vec<u8>> {
+        Arc::clone(
+            &self
+                .snapshot
+                .bytes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Duration in milliseconds of the last locked persist or merge.
+    #[must_use]
+    pub fn last_persist_latency_ms(&self) -> u64 {
+        self.snapshot.last_write_latency_us.load(Ordering::Relaxed) / 1_000
     }
 
     /// Monotonically merges inbound CRC-32-verified `safety.dat` bytes received from a peer or
@@ -277,11 +356,22 @@ impl HaSafetyStore {
         if bytes.is_empty() {
             return Ok(false);
         }
-        let mut guard = self
-            .inner
+        let mut guard = self.lock_inner()?;
+        let started = Instant::now();
+        let advanced = guard.merge_monotonic_from_bytes(bytes)?;
+        if advanced {
+            self.snapshot.refresh_from(&guard);
+        }
+        self.snapshot.record_latency(started);
+        Ok(advanced)
+    }
+
+    /// Holds the store lock until the returned guard drops (simulates a slow local `fsync`).
+    #[cfg(test)]
+    pub(crate) fn hold_lock_for_test(&self) -> MutexGuard<'_, FileSafetyStore> {
+        self.inner
             .lock()
-            .map_err(|_| SafetyStoreError::Io("HaSafetyStore lock poisoned".to_owned()))?;
-        guard.merge_monotonic_from_bytes(bytes)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Returns whether this store is backed by an active `[ha_mesh]` signing gate.
@@ -363,11 +453,12 @@ impl HaSafetyStore {
         info: &FinalizerSafetyInfo,
     ) -> Result<(), SafetyStoreError> {
         let bytes = encode_safety_file_v1(&BTreeMap::from([(*public_key, info.clone())]))?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| SafetyStoreError::Io("HaSafetyStore lock poisoned".to_owned()))?;
-        guard.merge_monotonic_from_bytes(&bytes)?;
+        let mut guard = self.lock_inner()?;
+        let started = Instant::now();
+        if guard.merge_monotonic_from_bytes(&bytes)? {
+            self.snapshot.refresh_from(&guard);
+        }
+        self.snapshot.record_latency(started);
         self.fast_forward.merges.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -378,10 +469,7 @@ impl SafetyStore for HaSafetyStore {
         &self,
         public_key: &BlsPublicKey,
     ) -> Result<Option<FinalizerSafetyInfo>, SafetyStoreError> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| SafetyStoreError::Io("HaSafetyStore lock poisoned".to_owned()))?;
+        let guard = self.lock_inner()?;
         guard.load(public_key)
     }
 
@@ -403,12 +491,12 @@ impl SafetyStore for HaSafetyStore {
 
         // 2. Durable local atomic-fsync first (SB-04 local barrier).
         let (encoded, epoch) = {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| SafetyStoreError::Io("HaSafetyStore lock poisoned".to_owned()))?;
+            let mut guard = self.lock_inner()?;
+            let started = Instant::now();
             guard.persist_before_vote(public_key, info)?;
             let bytes = guard.export_bytes()?;
+            self.snapshot.set(bytes.clone());
+            self.snapshot.record_latency(started);
             (bytes, self.gate.current_epoch())
         };
 

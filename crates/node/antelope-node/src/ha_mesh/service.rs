@@ -1,18 +1,26 @@
 //! Async Tokio `[ha_mesh]` networking, quorum heartbeat/election loop, synchronous `safety.dat`
 //! replication coordinator, and zero-missed-block handoff orchestration.
 //!
+//! The quorum loop never waits on the `safety.dat` store lock (which the writer holds across
+//! its local `fsync`) for heartbeats or ACKs: `RequestVote` replies read the store's cached
+//! snapshot, and replicated `FsiReplicate` merges and threshold cosign persists run on one
+//! ordered `ha-safety-worker` thread whose completions return to the loop. An `FsiReplicateAck`
+//! is sent only after its merge is durable (PRR-067).
+//!
 //! Zero `unsafe` code throughout.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use antelope_crypto::{
-    BlsKeyShare, BlsPartialSignature, MeshIdentityPublic, MeshIdentitySecret, bls_public_key_to_str,
+    BlsKeyShare, BlsPartialSignature, BlsPublicKey, MeshIdentityPublic, MeshIdentitySecret,
+    bls_public_key_to_str,
 };
-use antelope_finality::{FileSafetyStore, FinalizerVoteSigner};
+use antelope_finality::{FileSafetyStore, FinalizerSafetyInfo, FinalizerVoteSigner};
 use antelope_primitives::Checksum256;
 use anyhow::{Context, Result};
 use tokio::net::{TcpListener, TcpStream};
@@ -24,7 +32,7 @@ use super::threshold::{ThresholdBlsVoteSigner, ThresholdCosigner, ThresholdSignC
 use super::transport::{MeshReader, MeshWriter, accept_authenticated, connect_authenticated};
 use super::{
     HaClock, HaHandoffRequest, HaHandoffResponse, HaMeshConfig, HaMeshStatus, HaMetricsSnapshot,
-    HaRoleState, HaSigningGate, MonotonicClock,
+    HaRoleState, HaSigningGate, HaSigningKind, MonotonicClock,
 };
 
 /// Tick interval driving lease heartbeats, self-fencing, and standby election checks.
@@ -200,6 +208,207 @@ struct PendingThresholdWaiter {
     deadline_ms: u64,
 }
 
+/// Safety-store write handed from the quorum loop to the `ha-safety-worker` thread.
+enum SafetyJob {
+    /// Durable monotonic merge of replicated `safety.dat` bytes, answered with an
+    /// `FsiReplicateAck` once complete.
+    Merge {
+        from_peer: String,
+        epoch: u64,
+        fsi_seq: u64,
+        safety_bytes: Vec<u8>,
+    },
+    /// Threshold cosign request: independent `SB-04` persist, then the partial signature.
+    Cosign(Box<CosignJob>),
+}
+
+struct CosignJob {
+    from_peer: String,
+    epoch: u64,
+    local_epoch: u64,
+    request_id: u64,
+    group_public_key: BlsPublicKey,
+    block_id: Checksum256,
+    finality_digest: Checksum256,
+    strong: bool,
+    proposed_fsi: FinalizerSafetyInfo,
+}
+
+/// Result of a [`SafetyJob`] returned to the quorum loop.
+enum SafetyCompletion {
+    Merged {
+        from_peer: String,
+        epoch: u64,
+        fsi_seq: u64,
+        result: Result<bool, String>,
+    },
+    Cosigned {
+        from_peer: String,
+        epoch: u64,
+        request_id: u64,
+        share_index: u16,
+        result: Result<BlsPartialSignature, String>,
+    },
+}
+
+/// Ordered single-thread executor of quorum-loop safety-store writes (`ha-safety-worker`).
+///
+/// One thread keeps every peer's jobs in arrival order (FIFO), so an `FsiReplicateAck` never
+/// overtakes an earlier merge. The thread exits once the quorum loop drops the job sender.
+struct HaSafetyWorker {
+    jobs: std::sync::mpsc::Sender<SafetyJob>,
+    /// The quorum engine's current epoch, published by the quorum loop and read when a cosign
+    /// job *runs* (it may wait behind slow merges), so a stale leader's request is fenced by
+    /// the epoch at execution time rather than the one at submit time.
+    live_epoch: Arc<AtomicU64>,
+    stopped_logged: AtomicBool,
+}
+
+impl HaSafetyWorker {
+    fn spawn(
+        safety_store: HaSafetyStore,
+        cosigner: Option<ThresholdCosigner>,
+        done_tx: mpsc::UnboundedSender<SafetyCompletion>,
+    ) -> Result<Self> {
+        let (jobs, rx) = std::sync::mpsc::channel::<SafetyJob>();
+        let live_epoch = Arc::new(AtomicU64::new(0));
+        let worker_epoch = Arc::clone(&live_epoch);
+        std::thread::Builder::new()
+            .name("ha-safety-worker".to_owned())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let done = run_safety_job_guarded(
+                        &safety_store,
+                        cosigner.as_ref(),
+                        &worker_epoch,
+                        job,
+                    );
+                    if done_tx.send(done).is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("failed spawning ha-safety-worker thread")?;
+        Ok(Self {
+            jobs,
+            live_epoch,
+            stopped_logged: AtomicBool::new(false),
+        })
+    }
+
+    /// Publishes the quorum engine's current epoch to the worker.
+    fn publish_epoch(&self, epoch: u64) {
+        self.live_epoch.fetch_max(epoch, Ordering::AcqRel);
+    }
+
+    fn submit(&self, job: SafetyJob) {
+        if self.jobs.send(job).is_err() && !self.stopped_logged.swap(true, Ordering::AcqRel) {
+            tracing::error!(
+                target: "ha_mesh",
+                "ha-safety-worker stopped; replicated safety.dat merges and threshold cosigns are dropped until restart"
+            );
+        }
+    }
+}
+
+/// Runs one job, turning a panic into a failed completion so one bad job never kills the
+/// worker thread (which would silently stop every later `FsiReplicateAck` and cosign).
+fn run_safety_job_guarded(
+    safety_store: &HaSafetyStore,
+    cosigner: Option<&ThresholdCosigner>,
+    live_epoch: &AtomicU64,
+    job: SafetyJob,
+) -> SafetyCompletion {
+    let failed = |msg: String| match &job {
+        SafetyJob::Merge {
+            from_peer,
+            epoch,
+            fsi_seq,
+            ..
+        } => SafetyCompletion::Merged {
+            from_peer: from_peer.clone(),
+            epoch: *epoch,
+            fsi_seq: *fsi_seq,
+            result: Err(msg),
+        },
+        SafetyJob::Cosign(c) => SafetyCompletion::Cosigned {
+            from_peer: c.from_peer.clone(),
+            epoch: c.epoch,
+            request_id: c.request_id,
+            share_index: cosigner.map_or(0, |c| c.share().share_index),
+            result: Err(msg),
+        },
+    };
+    let fallback = failed("ha-safety-worker job panicked".to_owned());
+    let mut job = Some(job);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let job = job.take().expect("job present");
+        run_safety_job(
+            safety_store,
+            cosigner,
+            live_epoch.load(Ordering::Acquire),
+            job,
+        )
+    }));
+    outcome.unwrap_or_else(|_| {
+        tracing::error!(
+            target: "ha_mesh",
+            "ha-safety-worker job panicked; replying with a failure"
+        );
+        fallback
+    })
+}
+
+fn run_safety_job(
+    safety_store: &HaSafetyStore,
+    cosigner: Option<&ThresholdCosigner>,
+    live_epoch: u64,
+    job: SafetyJob,
+) -> SafetyCompletion {
+    match job {
+        SafetyJob::Merge {
+            from_peer,
+            epoch,
+            fsi_seq,
+            safety_bytes,
+        } => SafetyCompletion::Merged {
+            from_peer,
+            epoch,
+            fsi_seq,
+            result: safety_store
+                .merge_inbound_bytes(&safety_bytes)
+                .map_err(|e| e.to_string()),
+        },
+        SafetyJob::Cosign(job) => {
+            let (share_index, result) = match cosigner {
+                Some(cosigner) => (
+                    cosigner.share().share_index,
+                    cosigner.evaluate_and_cosign(
+                        job.epoch,
+                        job.local_epoch.max(live_epoch),
+                        &job.group_public_key,
+                        job.block_id,
+                        job.finality_digest,
+                        job.strong,
+                        &job.proposed_fsi,
+                    ),
+                ),
+                None => (
+                    0,
+                    Err("peer does not hold a threshold BLS share".to_owned()),
+                ),
+            };
+            SafetyCompletion::Cosigned {
+                from_peer: job.from_peer,
+                epoch: job.epoch,
+                request_id: job.request_id,
+                share_index,
+                result,
+            }
+        }
+    }
+}
+
 /// Cloneable control handle to a running [`HaMeshService`].
 #[derive(Clone)]
 pub struct HaMeshHandle {
@@ -254,6 +463,10 @@ impl HaMeshHandle {
         let now = self.gate.now_ms();
         snap.signing_allowed = self.gate.is_signing_allowed_at(now);
         snap.lease_remaining_ms = self.gate.lease_remaining_ms(now);
+        snap.signing_refused_block = self.gate.refusal_count(HaSigningKind::Block);
+        snap.signing_refused_vote = self.gate.refusal_count(HaSigningKind::Vote);
+        snap.signing_refused_threshold = self.gate.refusal_count(HaSigningKind::Threshold);
+        snap.safety_persist_latency_ms = self.safety_store.last_persist_latency_ms();
         snap
     }
 
@@ -456,6 +669,7 @@ impl HaMeshService {
             signing_allowed: false,
             lease_remaining_ms: 0,
             fsi_seq: fence.state().last_fsi_seq,
+            ..HaMetricsSnapshot::default()
         };
         let (metrics_tx, metrics_rx) = watch::channel(init_metrics);
 
@@ -559,7 +773,13 @@ impl HaMeshService {
             }
         }
 
-        // 3. Spawn central quorum & FSI coordinator event loop.
+        // 3. Spawn the ordered safety-store worker and the central quorum & FSI coordinator loop.
+        let (safety_done_tx, safety_done_rx) = mpsc::unbounded_channel();
+        let safety_worker = HaSafetyWorker::spawn(
+            safety_store.clone(),
+            threshold_cosigner.clone(),
+            safety_done_tx,
+        )?;
         let engine = HaQuorumEngine::new(config, fence, gate.now_ms());
         let gate_loop = gate.clone();
         let safety_loop = safety_store.clone();
@@ -570,12 +790,16 @@ impl HaMeshService {
                 engine,
                 gate_loop,
                 safety_loop,
+                safety_worker,
                 threshold_cosigner,
                 links_loop,
-                inbound_rx,
-                fsi_rx,
-                thresh_rx,
-                ctrl_rx,
+                QuorumLoopInputs {
+                    inbound_rx,
+                    fsi_rx,
+                    thresh_rx,
+                    ctrl_rx,
+                    safety_done_rx,
+                },
                 role_tx,
                 metrics_tx,
                 sd_loop,
@@ -836,25 +1060,40 @@ async fn run_peer_connection(
     });
 }
 
+/// Inbound channels of the quorum loop.
+struct QuorumLoopInputs {
+    inbound_rx: mpsc::UnboundedReceiver<PeerInbound>,
+    fsi_rx: mpsc::UnboundedReceiver<FsiReplicateCommand>,
+    thresh_rx: mpsc::UnboundedReceiver<ThresholdSignCommand>,
+    ctrl_rx: mpsc::UnboundedReceiver<ServiceControl>,
+    safety_done_rx: mpsc::UnboundedReceiver<SafetyCompletion>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_quorum_loop(
     mut engine: HaQuorumEngine,
     gate: HaSigningGate,
     safety_store: HaSafetyStore,
+    safety_worker: HaSafetyWorker,
     threshold_cosigner: Option<ThresholdCosigner>,
     active_links: Arc<Mutex<BTreeSet<String>>>,
-    mut inbound_rx: mpsc::UnboundedReceiver<PeerInbound>,
-    mut fsi_rx: mpsc::UnboundedReceiver<FsiReplicateCommand>,
-    mut thresh_rx: mpsc::UnboundedReceiver<ThresholdSignCommand>,
-    mut ctrl_rx: mpsc::UnboundedReceiver<ServiceControl>,
+    inputs: QuorumLoopInputs,
     role_tx: mpsc::UnboundedSender<HaRoleEvent>,
     metrics_tx: watch::Sender<HaMetricsSnapshot>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let QuorumLoopInputs {
+        mut inbound_rx,
+        mut fsi_rx,
+        mut thresh_rx,
+        mut ctrl_rx,
+        mut safety_done_rx,
+    } = inputs;
     let mut peer_senders: HashMap<String, ActivePeerLink> = HashMap::new();
     let mut pending_fsi: Vec<PendingFsiWaiter> = Vec::new();
     let mut pending_thresh: Vec<PendingThresholdWaiter> = Vec::new();
     let mut next_thresh_req_id: u64 = 1;
+    let mut loop_lag_ms: u64 = 0;
     let mut tick = tokio::time::interval(MESH_TICK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -864,19 +1103,31 @@ async fn run_quorum_loop(
                 gate.revoke();
                 break;
             }
-            _ = tick.tick() => {
+            scheduled = tick.tick() => {
+                loop_lag_ms = u64::try_from(
+                    tokio::time::Instant::now()
+                        .saturating_duration_since(scheduled)
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX);
                 let now = gate.now_ms();
                 run_tick(
                     now,
                     &mut engine,
                     &gate,
                     &safety_store,
+                    &safety_worker,
                     &peer_senders,
                     &mut pending_fsi,
                     &mut pending_thresh,
                     &role_tx,
                 );
-                publish_metrics(&engine, &gate, &metrics_tx, now);
+                publish_metrics(&engine, &gate, &metrics_tx, now, loop_lag_ms);
+            }
+            Some(done) = safety_done_rx.recv() => {
+                let now = gate.now_ms();
+                handle_safety_completion(&mut engine, &peer_senders, &role_tx, done);
+                publish_metrics(&engine, &gate, &metrics_tx, now, loop_lag_ms);
             }
             Some(inb) = inbound_rx.recv() => {
                 let now = gate.now_ms();
@@ -964,57 +1215,19 @@ async fn run_quorum_loop(
                                 strong,
                                 proposed_fsi,
                             } => {
-                                let reply = match threshold_cosigner.as_ref() {
-                                    Some(cosigner) => match cosigner.evaluate_and_cosign(
-                                        epoch,
-                                        engine.current_epoch(),
-                                        &group_public_key,
-                                        block_id,
-                                        finality_digest,
-                                        strong,
-                                        &proposed_fsi,
-                                    ) {
-                                        Ok(partial) => {
-                                            let _ = engine.next_fsi_seq();
-                                            let _ = role_tx.send(HaRoleEvent::SafetyUpdated {
-                                                fsi_seq: engine.fsi_seq(),
-                                            });
-                                            HaWireMessage::ThresholdSignResponse {
-                                                epoch,
-                                                request_id,
-                                                peer_id: engine.config().node_id.clone(),
-                                                share_index: partial.share_index,
-                                                partial_sig: Some(partial.signature),
-                                                error: None,
-                                            }
-                                        }
-                                        Err(err_msg) => HaWireMessage::ThresholdSignResponse {
-                                            epoch,
-                                            request_id,
-                                            peer_id: engine.config().node_id.clone(),
-                                            share_index: cosigner.share().share_index,
-                                            partial_sig: None,
-                                            error: Some(err_msg),
-                                        },
-                                    },
-                                    None => HaWireMessage::ThresholdSignResponse {
-                                        epoch,
-                                        request_id,
-                                        peer_id: engine.config().node_id.clone(),
-                                        share_index: 0,
-                                        partial_sig: None,
-                                        error: Some(
-                                            "peer does not hold a threshold BLS share".to_owned(),
-                                        ),
-                                    },
-                                };
-                                dispatch_actions(
-                                    &peer_senders,
-                                    vec![QuorumAction::SendTo {
-                                        peer_id: inb.peer_id.clone(),
-                                        msg: reply,
-                                    }],
-                                );
+                                // The cosigner's `SB-04` persist (fsync) runs on the safety
+                                // worker; the partial signature is sent on completion.
+                                safety_worker.submit(SafetyJob::Cosign(Box::new(CosignJob {
+                                    from_peer: inb.peer_id.clone(),
+                                    epoch,
+                                    local_epoch: engine.current_epoch(),
+                                    request_id,
+                                    group_public_key,
+                                    block_id,
+                                    finality_digest,
+                                    strong,
+                                    proposed_fsi,
+                                })));
                             }
                             HaWireMessage::ThresholdSignResponse {
                                 epoch,
@@ -1069,18 +1282,21 @@ async fn run_quorum_loop(
                                 }
                             }
                             other_msg => {
-                                let local_bytes =
-                                    safety_store.export_snapshot_bytes().unwrap_or_default();
-                                match engine.on_message(&inb.peer_id, other_msg, now, local_bytes) {
+                                // A vote grant's safety bytes are filled in only after the
+                                // step-down has revoked the gate (see `apply_engine_output`).
+                                match engine.on_message(&inb.peer_id, other_msg, now, Vec::new()) {
                                     Ok((actions, events)) => {
-                                        dispatch_actions(&peer_senders, actions);
-                                        process_events(
-                                            &mut engine,
+                                        // A grant may have advanced the epoch: fence queued
+                                        // cosign jobs on it right away.
+                                        safety_worker.publish_epoch(engine.current_epoch());
+                                        apply_engine_output(
                                             &gate,
                                             &safety_store,
-                                            &peer_senders,
+                                            &safety_worker,
                                             &mut pending_fsi,
                                             &role_tx,
+                                            &peer_senders,
+                                            actions,
                                             events,
                                         );
                                     }
@@ -1093,7 +1309,7 @@ async fn run_quorum_loop(
                         }
                     }
                 }
-                publish_metrics(&engine, &gate, &metrics_tx, now);
+                publish_metrics(&engine, &gate, &metrics_tx, now, loop_lag_ms);
             }
             Some(fsi_cmd) = fsi_rx.recv() => {
                 let now = gate.now_ms();
@@ -1110,45 +1326,37 @@ async fn run_quorum_loop(
                     }
                     continue;
                 }
-                match engine.next_fsi_seq() {
-                    Ok(fsi_seq) => {
-                        let required_remote = engine.config().quorum_size().saturating_sub(1);
-                        if let Some(ack_tx) = fsi_cmd.ack_tx {
-                            if required_remote == 0 {
-                                let _ = ack_tx.send(Ok(fsi_seq));
-                            } else if peer_senders.len() < required_remote {
-                                let _ = ack_tx.send(Err(format!(
-                                    "only {} connected peers, need {required_remote} for quorum FSI ACK",
-                                    peer_senders.len()
-                                )));
-                                continue;
-                            } else {
-                                pending_fsi.push(PendingFsiWaiter {
-                                    epoch: fsi_cmd.epoch,
-                                    fsi_seq,
-                                    required_remote_acks: required_remote,
-                                    acked_peers: BTreeSet::new(),
-                                    ack_tx,
-                                    deadline_ms: now.saturating_add(engine.config().fsi_sync_timeout_ms),
-                                });
-                            }
-                        }
-                        dispatch_actions(
-                            &peer_senders,
-                            vec![QuorumAction::Broadcast(HaWireMessage::FsiReplicate {
-                                epoch: fsi_cmd.epoch,
-                                fsi_seq,
-                                safety_bytes: fsi_cmd.safety_bytes,
-                            })],
-                        );
-                    }
-                    Err(err) => {
-                        if let Some(ack_tx) = fsi_cmd.ack_tx {
-                            let _ = ack_tx.send(Err(format!("failed persisting fsi_seq: {err}")));
-                        }
+                let fsi_seq = engine.next_fsi_seq();
+                let required_remote = engine.config().quorum_size().saturating_sub(1);
+                if let Some(ack_tx) = fsi_cmd.ack_tx {
+                    if required_remote == 0 {
+                        let _ = ack_tx.send(Ok(fsi_seq));
+                    } else if peer_senders.len() < required_remote {
+                        let _ = ack_tx.send(Err(format!(
+                            "only {} connected peers, need {required_remote} for quorum FSI ACK",
+                            peer_senders.len()
+                        )));
+                        continue;
+                    } else {
+                        pending_fsi.push(PendingFsiWaiter {
+                            epoch: fsi_cmd.epoch,
+                            fsi_seq,
+                            required_remote_acks: required_remote,
+                            acked_peers: BTreeSet::new(),
+                            ack_tx,
+                            deadline_ms: now.saturating_add(engine.config().fsi_sync_timeout_ms),
+                        });
                     }
                 }
-                publish_metrics(&engine, &gate, &metrics_tx, now);
+                dispatch_actions(
+                    &peer_senders,
+                    vec![QuorumAction::Broadcast(HaWireMessage::FsiReplicate {
+                        epoch: fsi_cmd.epoch,
+                        fsi_seq,
+                        safety_bytes: fsi_cmd.safety_bytes,
+                    })],
+                );
+                publish_metrics(&engine, &gate, &metrics_tx, now, loop_lag_ms);
             }
             Some(tcmd) = thresh_rx.recv() => {
                 let now = gate.now_ms();
@@ -1228,6 +1436,7 @@ async fn run_quorum_loop(
                             &mut engine,
                             &gate,
                             &safety_store,
+                            &safety_worker,
                             &peer_senders,
                             &mut pending_fsi,
                             &mut pending_thresh,
@@ -1257,17 +1466,18 @@ async fn run_quorum_loop(
                         }
                     }
                     ServiceControl::CompleteHandoffDrain { reply } => {
-                        // Revoke signing gate strictly BEFORE sending HandoffTransfer!
+                        // Revoke signing gate strictly BEFORE sending HandoffTransfer! The writer
+                        // persisted its final vote before requesting the transfer, and every
+                        // persist refreshes the cached snapshot inside its critical section.
                         gate.revoke();
-                        let safety_bytes = safety_store.export_snapshot_bytes().unwrap_or_default();
+                        let safety_bytes = safety_store.snapshot_bytes().as_ref().clone();
                         match engine.execute_handoff_transfer(safety_bytes, now) {
                             Ok((actions, events)) => {
                                 dispatch_actions(&peer_senders, actions);
                                 process_events(
-                                    &mut engine,
                                     &gate,
                                     &safety_store,
-                                    &peer_senders,
+                                    &safety_worker,
                                     &mut pending_fsi,
                                     &role_tx,
                                     events,
@@ -1280,8 +1490,95 @@ async fn run_quorum_loop(
                         }
                     }
                 }
-                publish_metrics(&engine, &gate, &metrics_tx, now);
+                publish_metrics(&engine, &gate, &metrics_tx, now, loop_lag_ms);
             }
+        }
+        safety_worker.publish_epoch(engine.current_epoch());
+    }
+}
+
+/// Applies a finished safety-worker job: sends the `FsiReplicateAck` (only now that the merge
+/// is durable) or the threshold partial-signature reply.
+fn handle_safety_completion(
+    engine: &mut HaQuorumEngine,
+    peer_senders: &HashMap<String, ActivePeerLink>,
+    role_tx: &mpsc::UnboundedSender<HaRoleEvent>,
+    done: SafetyCompletion,
+) {
+    match done {
+        SafetyCompletion::Merged {
+            from_peer,
+            epoch,
+            fsi_seq,
+            result,
+        } => {
+            let merged = match result {
+                Ok(advanced) => {
+                    if advanced {
+                        let _ = role_tx.send(HaRoleEvent::SafetyUpdated { fsi_seq });
+                    }
+                    true
+                }
+                Err(err) => {
+                    tracing::error!("ha_mesh failed persisting replicated safety.dat: {err}");
+                    false
+                }
+            };
+            // A vote for a later epoch may have been granted while this merge waited on the
+            // worker: never confirm a stale-epoch replication as persisted.
+            let persisted = merged && epoch >= engine.current_epoch();
+            dispatch_actions(
+                peer_senders,
+                vec![QuorumAction::SendTo {
+                    peer_id: from_peer,
+                    msg: HaWireMessage::FsiReplicateAck {
+                        epoch,
+                        peer_id: engine.config().node_id.clone(),
+                        fsi_seq,
+                        persisted,
+                        current_epoch: engine.current_epoch(),
+                    },
+                }],
+            );
+        }
+        SafetyCompletion::Cosigned {
+            from_peer,
+            epoch,
+            request_id,
+            share_index,
+            result,
+        } => {
+            let reply = match result {
+                Ok(partial) => {
+                    let _ = engine.next_fsi_seq();
+                    let _ = role_tx.send(HaRoleEvent::SafetyUpdated {
+                        fsi_seq: engine.fsi_seq(),
+                    });
+                    HaWireMessage::ThresholdSignResponse {
+                        epoch,
+                        request_id,
+                        peer_id: engine.config().node_id.clone(),
+                        share_index: partial.share_index,
+                        partial_sig: Some(partial.signature),
+                        error: None,
+                    }
+                }
+                Err(err_msg) => HaWireMessage::ThresholdSignResponse {
+                    epoch,
+                    request_id,
+                    peer_id: engine.config().node_id.clone(),
+                    share_index,
+                    partial_sig: None,
+                    error: Some(err_msg),
+                },
+            };
+            dispatch_actions(
+                peer_senders,
+                vec![QuorumAction::SendTo {
+                    peer_id: from_peer,
+                    msg: reply,
+                }],
+            );
         }
     }
 }
@@ -1294,6 +1591,7 @@ fn run_tick(
     engine: &mut HaQuorumEngine,
     gate: &HaSigningGate,
     safety_store: &HaSafetyStore,
+    safety_worker: &HaSafetyWorker,
     peer_senders: &HashMap<String, ActivePeerLink>,
     pending_fsi: &mut Vec<PendingFsiWaiter>,
     pending_thresh: &mut Vec<PendingThresholdWaiter>,
@@ -1322,20 +1620,77 @@ fn run_tick(
     });
     match engine.on_tick(now) {
         Ok((actions, events)) => {
-            dispatch_actions(peer_senders, actions);
+            // A campaign advances the epoch: fence queued cosign jobs on it right away.
+            safety_worker.publish_epoch(engine.current_epoch());
             process_events(
-                engine,
                 gate,
                 safety_store,
-                peer_senders,
+                safety_worker,
                 pending_fsi,
                 role_tx,
                 events,
             );
+            dispatch_actions(peer_senders, actions);
         }
         Err(err) => {
             tracing::error!("ha_mesh tick persistence error (fencing): {err}");
             gate.revoke();
+        }
+    }
+}
+
+/// Applies the output of [`HaQuorumEngine::on_message`] in the order lease safety requires:
+/// 1. events first, so a step-down (e.g. on a vote grant) revokes the signing gate;
+/// 2. then every vote grant gets this node's `safety.dat` snapshot, read only now;
+/// 3. then the actions are sent.
+///
+/// Reading the snapshot after the revoke is what makes a grant carry every vote this node
+/// signed: a vote that passed a gate check before the revoke had its persist (which refreshes
+/// the cache inside the store's critical section) finish before the gate check returned, and
+/// the gate's Release/Acquire plus the snapshot mutex order that refresh before this read. A
+/// snapshot read before the revoke could miss a vote signed in between, letting the new leader
+/// vote against it with the same finalizer key.
+#[allow(clippy::too_many_arguments)]
+fn apply_engine_output(
+    gate: &HaSigningGate,
+    safety_store: &HaSafetyStore,
+    safety_worker: &HaSafetyWorker,
+    pending_fsi: &mut Vec<PendingFsiWaiter>,
+    role_tx: &mpsc::UnboundedSender<HaRoleEvent>,
+    peer_senders: &HashMap<String, ActivePeerLink>,
+    mut actions: Vec<QuorumAction>,
+    events: Vec<QuorumEvent>,
+) {
+    process_events(
+        gate,
+        safety_store,
+        safety_worker,
+        pending_fsi,
+        role_tx,
+        events,
+    );
+    fill_vote_grant_safety_bytes(&mut actions, safety_store);
+    dispatch_actions(peer_senders, actions);
+}
+
+/// Sets the safety bytes of every granted `VoteResponse` in `actions` to the current cached
+/// `safety.dat` snapshot. Must run after the events of the same engine step were processed
+/// (see [`apply_engine_output`]).
+fn fill_vote_grant_safety_bytes(actions: &mut [QuorumAction], safety_store: &HaSafetyStore) {
+    let mut snapshot: Option<Arc<Vec<u8>>> = None;
+    for action in actions {
+        if let QuorumAction::SendTo {
+            msg:
+                HaWireMessage::VoteResponse {
+                    vote_granted: true,
+                    safety_bytes,
+                    ..
+                },
+            ..
+        } = action
+        {
+            let bytes = snapshot.get_or_insert_with(|| safety_store.snapshot_bytes());
+            *safety_bytes = bytes.as_ref().clone();
         }
     }
 }
@@ -1362,10 +1717,9 @@ fn dispatch_actions(peer_senders: &HashMap<String, ActivePeerLink>, actions: Vec
 }
 
 fn process_events(
-    engine: &mut HaQuorumEngine,
     gate: &HaSigningGate,
     safety_store: &HaSafetyStore,
-    peer_senders: &HashMap<String, ActivePeerLink>,
+    safety_worker: &HaSafetyWorker,
     pending_fsi: &mut Vec<PendingFsiWaiter>,
     role_tx: &mpsc::UnboundedSender<HaRoleEvent>,
     events: Vec<QuorumEvent>,
@@ -1405,35 +1759,33 @@ fn process_events(
                 epoch,
                 fsi_seq,
                 safety_bytes,
-                reply_ack,
+                reply_ack: true,
             } => {
-                let merge_res = safety_store.merge_inbound_bytes(&safety_bytes);
-                let persisted = match &merge_res {
-                    Ok(advanced) => {
-                        if *advanced {
-                            let _ = role_tx.send(HaRoleEvent::SafetyUpdated { fsi_seq });
-                        }
-                        true
+                // Replicated vote watermark (per-vote hot path): merged and fsynced on the
+                // safety worker, ACKed only on completion.
+                safety_worker.submit(SafetyJob::Merge {
+                    from_peer,
+                    epoch,
+                    fsi_seq,
+                    safety_bytes,
+                });
+            }
+            QuorumEvent::MergeSafetyBytes {
+                fsi_seq,
+                safety_bytes,
+                reply_ack: false,
+                ..
+            } => {
+                // Election and handoff watermarks stay synchronous so a promotion later in this
+                // same event batch always sees them (rare; never on the per-vote path).
+                match safety_store.merge_inbound_bytes(&safety_bytes) {
+                    Ok(true) => {
+                        let _ = role_tx.send(HaRoleEvent::SafetyUpdated { fsi_seq });
                     }
+                    Ok(false) => {}
                     Err(err) => {
                         tracing::error!("ha_mesh failed persisting replicated safety.dat: {err}");
-                        false
                     }
-                };
-                if reply_ack {
-                    dispatch_actions(
-                        peer_senders,
-                        vec![QuorumAction::SendTo {
-                            peer_id: from_peer,
-                            msg: HaWireMessage::FsiReplicateAck {
-                                epoch,
-                                peer_id: engine.config().node_id.clone(),
-                                fsi_seq,
-                                persisted,
-                                current_epoch: engine.current_epoch(),
-                            },
-                        }],
-                    );
                 }
             }
             QuorumEvent::FsiAckReceived {
@@ -1467,8 +1819,10 @@ fn publish_metrics(
     gate: &HaSigningGate,
     metrics_tx: &watch::Sender<HaMetricsSnapshot>,
     now: u64,
+    quorum_loop_lag_ms: u64,
 ) {
     let signing_allowed = gate.is_signing_allowed_at(now);
+    let refusals = engine.heartbeat_refusals();
     let _ = metrics_tx.send(HaMetricsSnapshot {
         enabled: true,
         role_code: engine.state().metric_code(),
@@ -1478,6 +1832,14 @@ fn publish_metrics(
         signing_allowed,
         lease_remaining_ms: gate.lease_remaining_ms(now),
         fsi_seq: engine.fsi_seq(),
+        lease_anchor_age_ms: engine.lease_anchor_age_ms(now).unwrap_or(0),
+        max_peer_rtt_ms: engine.max_peer_rtt_ms(),
+        quorum_loop_lag_ms,
+        heartbeat_refused_not_sender: refusals.not_sender,
+        heartbeat_refused_not_producer: refusals.not_producer,
+        peer_lease_ttl_mismatch: engine.peer_lease_ttl_mismatches(),
+        // Gate and safety-store counters are read live by `HaMeshHandle::metrics_snapshot`.
+        ..HaMetricsSnapshot::default()
     });
 }
 
@@ -1587,6 +1949,8 @@ mod tests {
                 heartbeat_interval_ms: TEST_HEARTBEAT_MS,
                 lease_ttl_ms: TEST_LEASE_TTL_MS,
                 election_timeout_ms: TEST_ELECTION_TIMEOUT_MS,
+                lease_safety_margin_ms: None,
+                max_clock_drift_ppm: 1_000,
                 fsi_sync_mode: FsiSyncMode::Quorum,
                 fsi_sync_timeout_ms: TEST_FSI_SYNC_TIMEOUT_MS,
                 max_head_lag_ms: 5_000,
@@ -1932,6 +2296,77 @@ mod tests {
         mesh.handles[0].shutdown();
     }
 
+    /// PRR-067: a slow local `safety.dat` fsync on the leader (the writer holds the store lock
+    /// across it) must not stall heartbeat/ACK processing. Before the fix the quorum loop read
+    /// `export_snapshot_bytes()` for every inbound message, blocked on that lock, and the leader
+    /// lost its lease. Here prod-1's store lock is held for twice the lease TTL of clock time
+    /// while heartbeats keep renewing the lease.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lease_survives_slow_safety_fsync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = ManualClock::new(MANUAL_CLOCK_START_MS);
+        let mut mesh = start_manual_clock_mesh(tmp.path(), "e2e-ha-slowfsync", &clock).await;
+        elect_prod_1(&clock, &mesh.handles, &mut mesh.events).await;
+        let margin = mesh.handles[0]
+            .status()
+            .await
+            .unwrap()
+            .lease_safety_margin_ms;
+        // With the clock frozen right after a renewal, the remaining lease is the full window.
+        let window = TEST_LEASE_TTL_MS - margin;
+
+        // Simulate the writer stuck in a long fsync inside `persist_before_vote`.
+        let store = mesh.handles[0].safety_store();
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = store.hold_lock_for_test();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+
+        // prod-2 is never blocked, so it paces the failure bound even if prod-1's loop hangs.
+        let all: Vec<&HaMeshHandle> = mesh.handles.iter().collect();
+        let pacer = &mesh.handles[1];
+        let steps = 2 * TEST_LEASE_TTL_MS / TEST_HEARTBEAT_MS;
+        for i in 0..steps {
+            bounded(pacer, step(&clock, &all, TEST_HEARTBEAT_MS))
+                .await
+                .unwrap_or_else(|| panic!("prod-1 quorum loop stalled at step {i}"));
+            let mut changes = mesh.handles[0].state_changes();
+            bounded(pacer, changes.wait_for(|s| s.lease_remaining_ms == window))
+                .await
+                .unwrap_or_else(|| {
+                    panic!("prod-1 lease not renewed at step {i} while its store lock is held")
+                })
+                .expect("ha_mesh running");
+            assert!(mesh.handles[0].signing_gate().is_signing_allowed_now());
+        }
+        let s0 = bounded(pacer, mesh.handles[0].status())
+            .await
+            .expect("status while the store lock is held")
+            .unwrap();
+        assert_eq!(s0.state, HaRoleState::Active);
+        assert_eq!(s0.epoch, 1);
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let (pk, fsi) = sample_vote(888);
+        let mut p1_store = mesh.handles[0].safety_store();
+        bounded(
+            pacer,
+            tokio::task::spawn_blocking(move || p1_store.persist_before_vote(&pk, &fsi)),
+        )
+        .await
+        .expect("no progress while waiting for persist_before_vote")
+        .unwrap()
+        .expect("the leader kept its lease through the slow fsync");
+        for h in &mesh.handles {
+            h.shutdown();
+        }
+    }
+
     /// Regression for the wall-clock flake: starving every quorum loop (single-threaded runtime
     /// blocked for 3x the lease TTL) must not expire a lease whose clock did not move. On the
     /// wall clock the same starvation expires the 240 ms signing window and `persist_before_vote`
@@ -1971,6 +2406,311 @@ mod tests {
         for h in &mesh.handles {
             h.shutdown();
         }
+    }
+
+    /// Engine for `prod-2` (no network) whose only link is a captured channel to `prod-1`.
+    fn offline_prod2_engine(
+        dir: &std::path::Path,
+    ) -> (
+        HaQuorumEngine,
+        HashMap<String, ActivePeerLink>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
+        let peers = [
+            ("prod-1", HaNodeRole::Producer),
+            ("witness-1", HaNodeRole::Witness),
+        ]
+        .into_iter()
+        .map(|(id, role)| HaMeshPeerConfig {
+            id: id.to_owned(),
+            address: "127.0.0.1:0".to_owned(),
+            public_key: MeshIdentitySecret::generate()
+                .unwrap()
+                .public_key()
+                .to_prefixed_hex(),
+            role,
+        })
+        .collect();
+        let cfg = HaMeshConfig {
+            enabled: true,
+            cluster_id: "offline".to_owned(),
+            node_id: "prod-2".to_owned(),
+            role: HaNodeRole::Producer,
+            listen: "127.0.0.1:0".to_owned(),
+            identity_key_file: dir.join("prod-2.key"),
+            state_file: dir.join("prod-2_state.dat"),
+            safety_mirror_file: None,
+            priority: 20,
+            heartbeat_interval_ms: TEST_HEARTBEAT_MS,
+            lease_ttl_ms: TEST_LEASE_TTL_MS,
+            election_timeout_ms: TEST_ELECTION_TIMEOUT_MS,
+            lease_safety_margin_ms: None,
+            max_clock_drift_ppm: 1_000,
+            fsi_sync_mode: FsiSyncMode::Quorum,
+            fsi_sync_timeout_ms: 100,
+            max_head_lag_ms: 5_000,
+            allow_non_durable_state: true,
+            threshold_bls_share_file: None,
+            threshold_sign_timeout_ms: 120,
+            peers,
+        };
+        let fence = HaFenceStore::open_for_test(cfg.state_file.clone());
+        let engine = HaQuorumEngine::new(cfg, fence, 0);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (close_tx, _close_rx) = oneshot::channel();
+        let mut links = HashMap::new();
+        links.insert(
+            "prod-1".to_owned(),
+            ActivePeerLink {
+                conn_id: 1,
+                tx,
+                _close_tx: close_tx,
+                primary_initiated: true,
+                connected_at: tokio::time::Instant::now(),
+            },
+        );
+        (engine, links, rx)
+    }
+
+    /// PRR-067: a leader that grants a higher-epoch vote steps down, and the grant's safety
+    /// bytes must include every vote it signed before that step-down revoked its gate. The
+    /// writer can persist (and then sign) a vote while the engine processes the `RequestVote`,
+    /// so the bytes must be read after the revoke, not before `on_message` (the old order,
+    /// which sent the stale snapshot here).
+    #[tokio::test]
+    async fn vote_grant_carries_safety_bytes_read_after_the_step_down_revokes_the_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut engine, links, mut rx) = offline_prod2_engine(tmp.path());
+        engine.set_peer_connected("prod-1", true);
+        engine.set_peer_connected("witness-1", true);
+        let gate = HaSigningGate::new_managed_standby_with_clock(Arc::new(ManualClock::new(0)));
+        let store = HaSafetyStore::standalone(
+            FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("safety.dat")).unwrap(),
+        );
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        let worker = HaSafetyWorker::spawn(store.clone(), None, done_tx).unwrap();
+        let (role_tx, _role_rx) = mpsc::unbounded_channel();
+        let mut pending_fsi = Vec::new();
+        let mut apply = |engine_out: (Vec<QuorumAction>, Vec<QuorumEvent>)| {
+            apply_engine_output(
+                &gate,
+                &store,
+                &worker,
+                &mut pending_fsi,
+                &role_tx,
+                &links,
+                engine_out.0,
+                engine_out.1,
+            );
+        };
+
+        // prod-2 campaigns for epoch 1 and wins it with the witness's vote.
+        let t0 = 10_000;
+        apply(engine.on_tick(t0).unwrap());
+        assert_eq!(engine.state(), HaRoleState::Candidate);
+        while rx.try_recv().is_ok() {}
+        apply(
+            engine
+                .on_message(
+                    "witness-1",
+                    HaWireMessage::VoteResponse {
+                        epoch: 1,
+                        voter_id: "witness-1".to_owned(),
+                        vote_granted: true,
+                        current_epoch: 1,
+                        fsi_seq: 0,
+                        safety_bytes: Vec::new(),
+                    },
+                    t0,
+                    Vec::new(),
+                )
+                .unwrap(),
+        );
+        assert_eq!(engine.state(), HaRoleState::Active);
+        assert!(gate.is_signing_allowed_at(t0));
+        while rx.try_recv().is_ok() {}
+
+        let (pk, signed_before) = sample_vote(10);
+        store
+            .persist_cosigner_vote_strict(&pk, &signed_before)
+            .unwrap();
+
+        // The leader's own contact is stale, so it grants prod-1's higher-epoch request and
+        // steps down.
+        let t1 = t0 + TEST_LEASE_TTL_MS;
+        let out = engine
+            .on_message(
+                "prod-1",
+                HaWireMessage::RequestVote {
+                    epoch: 2,
+                    candidate_id: "prod-1".to_owned(),
+                    priority: 10,
+                    head_block_num: 0,
+                    head_age_ms: 0,
+                    fsi_seq: 0,
+                    handoff_override: false,
+                },
+                t1,
+                Vec::new(),
+            )
+            .unwrap();
+        // The gate is still open here: the writer persists and signs one more vote.
+        assert!(gate.is_signing_allowed_at(t0));
+        let (_, signed_in_window) = sample_vote(11);
+        store
+            .persist_cosigner_vote_strict(&pk, &signed_in_window)
+            .unwrap();
+        apply(out);
+        assert!(
+            !gate.is_signing_allowed_at(t0),
+            "the step-down must revoke the gate"
+        );
+
+        let granted_bytes = match HaWireMessage::decode(&rx.try_recv().unwrap()).unwrap() {
+            HaWireMessage::VoteResponse {
+                epoch: 2,
+                vote_granted: true,
+                safety_bytes,
+                ..
+            } => safety_bytes,
+            other => panic!("expected a granted epoch-2 VoteResponse, got {other:?}"),
+        };
+        let mut received =
+            FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("received.dat"))
+                .unwrap();
+        assert!(received.merge_monotonic_from_bytes(&granted_bytes).unwrap());
+        let carried = received
+            .load(&pk)
+            .unwrap()
+            .expect("record for the finalizer key");
+        let expected = signed_in_window.last_vote.unwrap();
+        let carried_vote = carried.last_vote.unwrap();
+        assert_eq!(
+            (carried_vote.block_id, carried_vote.timestamp),
+            (expected.block_id, expected.timestamp),
+            "the grant must carry the vote signed before the gate was revoked"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_epoch_fsi_merge_is_not_acked_as_persisted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut engine, links, mut rx) = offline_prod2_engine(tmp.path());
+        let (role_tx, _role_rx) = mpsc::unbounded_channel();
+        let merged = |epoch| SafetyCompletion::Merged {
+            from_peer: "prod-1".to_owned(),
+            epoch,
+            fsi_seq: 7,
+            result: Ok(true),
+        };
+        let persisted_flag =
+            |rx: &mut mpsc::UnboundedReceiver<Vec<u8>>| match HaWireMessage::decode(
+                &rx.try_recv().unwrap(),
+            )
+            .unwrap()
+            {
+                HaWireMessage::FsiReplicateAck {
+                    persisted,
+                    current_epoch,
+                    ..
+                } => (persisted, current_epoch),
+                other => panic!("unexpected {other:?}"),
+            };
+
+        // A merge for the current epoch is confirmed.
+        handle_safety_completion(&mut engine, &links, &role_tx, merged(0));
+        assert_eq!(persisted_flag(&mut rx), (true, 0));
+
+        // While an epoch-1 merge waited on the worker, this node granted a vote for epoch 2.
+        let (_, _) = engine
+            .on_message(
+                "witness-1",
+                HaWireMessage::RequestVote {
+                    epoch: 2,
+                    candidate_id: "witness-1".to_owned(),
+                    priority: 100,
+                    head_block_num: 0,
+                    head_age_ms: 0,
+                    fsi_seq: 0,
+                    handoff_override: false,
+                },
+                1_000,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(engine.current_epoch(), 2);
+        handle_safety_completion(&mut engine, &links, &role_tx, merged(1));
+        assert_eq!(
+            persisted_flag(&mut rx),
+            (false, 2),
+            "a stale-epoch replication must never count toward the old leader's FSI quorum"
+        );
+    }
+
+    #[test]
+    fn safety_worker_fences_cosign_on_the_epoch_at_execution_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sf =
+            FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("safety.dat")).unwrap();
+        let store = HaSafetyStore::standalone(sf);
+        let share = antelope_crypto::generate_threshold_bls_dealer(2, 3)
+            .unwrap()
+            .remove(0);
+        let group_public_key = share.group_public_key;
+        let cosigner = ThresholdCosigner::new(Arc::new(share), store.clone());
+        let (_, fsi) = sample_vote(10);
+        let last_vote = fsi.last_vote.clone().unwrap();
+        let job = || {
+            SafetyJob::Cosign(Box::new(CosignJob {
+                from_peer: "prod-1".to_owned(),
+                epoch: 4,
+                // Captured when the job was queued, before the epoch advanced.
+                local_epoch: 3,
+                request_id: 9,
+                group_public_key,
+                block_id: last_vote.block_id,
+                finality_digest: last_vote.finality_digest,
+                strong: true,
+                proposed_fsi: fsi.clone(),
+            }))
+        };
+        let result = |done| match done {
+            SafetyCompletion::Cosigned {
+                from_peer,
+                epoch,
+                request_id,
+                result,
+                ..
+            } => {
+                assert_eq!((from_peer.as_str(), epoch, request_id), ("prod-1", 4, 9));
+                result
+            }
+            SafetyCompletion::Merged { .. } => panic!("wrong completion kind"),
+        };
+
+        // The epoch advanced to 5 while the job waited: the stale leader is refused.
+        let live_epoch = AtomicU64::new(5);
+        let err = result(run_safety_job_guarded(
+            &store,
+            Some(&cosigner),
+            &live_epoch,
+            job(),
+        ))
+        .unwrap_err();
+        assert!(
+            err.contains("stale leader epoch 4 < local epoch 5"),
+            "{err}"
+        );
+
+        // Without an epoch change the same request is cosigned.
+        let live_epoch = AtomicU64::new(4);
+        result(run_safety_job_guarded(
+            &store,
+            Some(&cosigner),
+            &live_epoch,
+            job(),
+        ))
+        .unwrap();
     }
 
     #[test]
@@ -2048,6 +2788,8 @@ mod tests {
             heartbeat_interval_ms: 50,
             lease_ttl_ms: 250,
             election_timeout_ms: 350,
+            lease_safety_margin_ms: None,
+            max_clock_drift_ppm: 1_000,
             fsi_sync_mode: FsiSyncMode::Quorum,
             fsi_sync_timeout_ms: 200,
             max_head_lag_ms: 5_000,
@@ -2298,6 +3040,8 @@ mod tests {
             heartbeat_interval_ms: 50,
             lease_ttl_ms: 250,
             election_timeout_ms: 350,
+            lease_safety_margin_ms: None,
+            max_clock_drift_ppm: 1_000,
             fsi_sync_mode: FsiSyncMode::Quorum,
             fsi_sync_timeout_ms: 200,
             max_head_lag_ms: 5_000,
@@ -2324,6 +3068,8 @@ mod tests {
             heartbeat_interval_ms: 50,
             lease_ttl_ms: 250,
             election_timeout_ms: 350,
+            lease_safety_margin_ms: None,
+            max_clock_drift_ppm: 1_000,
             fsi_sync_mode: FsiSyncMode::Quorum,
             fsi_sync_timeout_ms: 200,
             max_head_lag_ms: 5_000,

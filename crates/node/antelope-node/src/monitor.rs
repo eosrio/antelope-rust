@@ -3495,9 +3495,79 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         );
         let _ = writeln!(out, "# TYPE antelope_ha_fsi_seq counter");
         let _ = writeln!(out, "antelope_ha_fsi_seq {}", ha.fsi_seq);
+        write_ha_lease_metrics(&mut out, &ha);
     }
 
     out
+}
+
+/// `[ha_mesh]` lease-safety metrics (PRR-067).
+fn write_ha_lease_metrics(out: &mut String, ha: &HaMetricsSnapshot) {
+    for (name, kind, help, value) in [
+        (
+            "antelope_ha_lease_anchor_age_ms",
+            "gauge",
+            "Age of the heartbeat send time anchoring the current signing lease (0 when not active).",
+            ha.lease_anchor_age_ms,
+        ),
+        (
+            "antelope_ha_peer_rtt_max_ms",
+            "gauge",
+            "Highest last heartbeat round-trip time across connected [ha_mesh] peers.",
+            ha.max_peer_rtt_ms,
+        ),
+        (
+            "antelope_ha_quorum_loop_lag_ms",
+            "gauge",
+            "Lateness of the last [ha_mesh] quorum-loop tick against its 50 ms schedule.",
+            ha.quorum_loop_lag_ms,
+        ),
+        (
+            "antelope_ha_safety_persist_latency_ms",
+            "gauge",
+            "Duration of the last locked safety.dat persist or merge.",
+            ha.safety_persist_latency_ms,
+        ),
+        (
+            "antelope_ha_peer_lease_ttl_mismatch",
+            "gauge",
+            "Peers whose advertised lease_ttl_ms differs from the local value; non-zero is an unsafe configuration (every node must use one lease_ttl_ms).",
+            ha.peer_lease_ttl_mismatch,
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        let _ = writeln!(out, "{name} {value}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP antelope_ha_signing_refused_total Signatures refused at signing time because the [ha_mesh] lease had expired, by kind."
+    );
+    let _ = writeln!(out, "# TYPE antelope_ha_signing_refused_total counter");
+    for (kind, count) in [
+        ("block", ha.signing_refused_block),
+        ("vote", ha.signing_refused_vote),
+        ("threshold", ha.signing_refused_threshold),
+    ] {
+        let _ = writeln!(
+            out,
+            "antelope_ha_signing_refused_total{{kind=\"{kind}\"}} {count}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP antelope_ha_heartbeat_refused_total [ha_mesh] heartbeats refused by the sender checks, by reason."
+    );
+    let _ = writeln!(out, "# TYPE antelope_ha_heartbeat_refused_total counter");
+    for (reason, count) in [
+        ("not_sender", ha.heartbeat_refused_not_sender),
+        ("not_producer", ha.heartbeat_refused_not_producer),
+    ] {
+        let _ = writeln!(
+            out,
+            "antelope_ha_heartbeat_refused_total{{reason=\"{reason}\"}} {count}"
+        );
+    }
 }
 
 /// Callback returning current `(block_log_first, block_log_last)` without locking the writer thread.
@@ -4598,6 +4668,43 @@ mod tests {
         let json = serde_json::to_value(&snap).unwrap();
         assert_eq!(json["savanna_votes"]["vote_failures"]["gate"], 2);
         assert_eq!(json["savanna_votes"]["ha_fsi_ungated_fast_forwards"], 1);
+    }
+
+    #[test]
+    fn prr067_prometheus_exports_ha_lease_safety_metrics() {
+        let hub = TelemetryHub::new(test_init());
+        let mut snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert!(!render_prometheus_metrics(&snap).contains("antelope_ha_signing_refused_total"));
+        snap.ha_metrics = Some(HaMetricsSnapshot {
+            enabled: true,
+            lease_anchor_age_ms: 40,
+            max_peer_rtt_ms: 7,
+            quorum_loop_lag_ms: 3,
+            safety_persist_latency_ms: 12,
+            signing_refused_block: 2,
+            signing_refused_vote: 1,
+            signing_refused_threshold: 4,
+            heartbeat_refused_not_sender: 5,
+            heartbeat_refused_not_producer: 6,
+            peer_lease_ttl_mismatch: 1,
+            ..HaMetricsSnapshot::default()
+        });
+        let prom = render_prometheus_metrics(&snap);
+        for line in [
+            "antelope_ha_lease_anchor_age_ms 40",
+            "antelope_ha_peer_rtt_max_ms 7",
+            "antelope_ha_quorum_loop_lag_ms 3",
+            "antelope_ha_safety_persist_latency_ms 12",
+            "antelope_ha_peer_lease_ttl_mismatch 1",
+            "# TYPE antelope_ha_signing_refused_total counter",
+            "antelope_ha_signing_refused_total{kind=\"block\"} 2",
+            "antelope_ha_signing_refused_total{kind=\"vote\"} 1",
+            "antelope_ha_signing_refused_total{kind=\"threshold\"} 4",
+            "antelope_ha_heartbeat_refused_total{reason=\"not_sender\"} 5",
+            "antelope_ha_heartbeat_refused_total{reason=\"not_producer\"} 6",
+        ] {
+            assert!(prom.contains(line), "missing `{line}` in:\n{prom}");
+        }
     }
 
     #[test]
