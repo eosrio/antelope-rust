@@ -19,7 +19,9 @@ use antelope_finality::{
     AggregatingQc, BlsSecretKey, FinalityCore, FinalizerAuthority, FinalizerPolicy,
     SavannaBootstrapState, VoteIngestOutcome, VoteMessage, bls_sign_vote, verify_qc,
 };
-use antelope_node::block_log::{BlockLog, ForkDbEntry, ForkDbStore};
+use antelope_node::block_log::{
+    BlockLog, BlockLogConfig, BlockLogFormat, ForkDbEntry, ForkDbStore,
+};
 use antelope_node::node_runtime::{BootMode, NodeRuntime, NodeRuntimeConfig};
 use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
 use antelope_node::replay::ReplayBackendKind;
@@ -1484,4 +1486,166 @@ async fn runtime_fork_db_pruning_respects_committed_lib_and_snapshot_export_flus
         .wait_stopped()
         .await
         .expect("stop snapshot node");
+}
+
+// =============================================================================
+// 4. Multi-Format BlockLog (`NativeV2`, `Spring`, `Hybrid`) Crash Recovery Parity
+// =============================================================================
+
+#[tokio::test]
+async fn crash_recovery_auto_detects_native_v2_spring_and_hybrid_block_logs_with_exact_parity() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x74);
+
+    let blocks_20 = fixture.produce_blocks(
+        20,
+        |bn| bn >= 102,
+        |bn| matches!(bn, 102 | 106 | 111 | 116 | 119).then(|| acct_for_block("fmt", bn)),
+    );
+    assert_eq!(blocks_20[12].block_num, 113);
+    assert_eq!(blocks_20[19].block_num, 120);
+
+    // Uninterrupted ground-truth reference snapshot at #120.
+    let ref_dir = tmp.path().join("ref-multi-fmt");
+    let ref_handle = NodeRuntime::start(fixture.mdbx_runtime_config(
+        ref_dir,
+        Some(fixture.snapshot_path.to_string_lossy().into_owned()),
+        None,
+        None,
+    ))
+    .await
+    .expect("start ref node");
+    for blk in &blocks_20 {
+        ref_handle
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply ref block");
+    }
+    let ref_snap = ref_handle
+        .export_snapshot_now(Some(tmp.path().join("ref-multi-120.bin")))
+        .await
+        .expect("export ref snap");
+    ref_handle.wait_stopped().await.expect("stop ref node");
+
+    let seed_mdbx_at_100 = |dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut st = ChainState::open_mdbx(
+            dir.join("state-mdbx"),
+            DurabilityMode::NoMetaSync,
+            ReversibleLimits::default(),
+        )
+        .expect("open mdbx");
+        st.load_from_v8_snapshot(SnapshotInput::Path(&fixture.snapshot_path))
+            .expect("load genesis");
+        st.sync_backend().expect("sync genesis");
+    };
+
+    // Prepare 3 crashed node directories (MDBX at #100, BlockLog at #101..=#113, no fork_db.dat):
+    // 1. NativeV2 (`ANTBLKZ2`, frame_blocks=4, stride=8)
+    let dir_v2 = tmp.path().join("crash-native-v2");
+    seed_mdbx_at_100(&dir_v2);
+    {
+        let mut log = BlockLog::open_with_config(
+            dir_v2.join("blocks"),
+            BlockLogConfig::native_v2()
+                .with_frame_blocks(4)
+                .with_stride(8),
+        )
+        .expect("open NativeV2 crash log");
+        for blk in &blocks_20[..13] {
+            log.append_raw(blk.block_num, blk.block_id, &blk.raw_bytes)
+                .unwrap();
+        }
+    }
+
+    // 2. Spring v3 (`blocks.log`, stride=8)
+    let dir_spring = tmp.path().join("crash-spring");
+    seed_mdbx_at_100(&dir_spring);
+    {
+        let mut log = BlockLog::open_with_config(
+            dir_spring.join("blocks"),
+            BlockLogConfig::spring()
+                .with_chain_id(fixture.spec.network.chain_id)
+                .with_stride(8),
+        )
+        .expect("open Spring crash log");
+        for blk in &blocks_20[..13] {
+            log.append_raw(blk.block_num, blk.block_id, &blk.raw_bytes)
+                .unwrap();
+        }
+    }
+
+    // 3. Hybrid (RO Spring #101..=#107 + `hybrid_cutoff.toml` + RW NativeV2 #108..=#113)
+    let spring_ro_src = tmp.path().join("hybrid-spring-ro-src");
+    {
+        let mut sp = BlockLog::open_with_config(
+            &spring_ro_src,
+            BlockLogConfig::spring().with_chain_id(fixture.spec.network.chain_id),
+        )
+        .expect("seed RO Spring source");
+        for blk in &blocks_20[..7] {
+            sp.append_raw(blk.block_num, blk.block_id, &blk.raw_bytes)
+                .unwrap();
+        }
+    }
+    let dir_hybrid = tmp.path().join("crash-hybrid");
+    seed_mdbx_at_100(&dir_hybrid);
+    {
+        let mut log = BlockLog::open_with_config(
+            dir_hybrid.join("blocks"),
+            BlockLogConfig::hybrid(&spring_ro_src)
+                .with_chain_id(fixture.spec.network.chain_id)
+                .with_frame_blocks(4)
+                .with_stride(8),
+        )
+        .expect("open Hybrid crash log");
+        for blk in &blocks_20[7..13] {
+            log.append_raw(blk.block_num, blk.block_id, &blk.raw_bytes)
+                .unwrap();
+        }
+    }
+
+    for (label, node_dir, expected_fmt) in [
+        ("native_v2", dir_v2, BlockLogFormat::NativeV2),
+        ("spring", dir_spring, BlockLogFormat::Spring),
+        ("hybrid", dir_hybrid, BlockLogFormat::Hybrid),
+    ] {
+        // Confirm `BlockLog::open` auto-detects the expected format before runtime boot.
+        {
+            let probe = BlockLog::open(node_dir.join("blocks")).expect("probe format");
+            assert_eq!(probe.format(), expected_fmt, "format mismatch for {label}");
+            assert_eq!(probe.first_block_num(), Some(101));
+            assert_eq!(probe.last_block_num(), Some(113));
+        }
+
+        let resumed =
+            NodeRuntime::start(fixture.mdbx_runtime_config(node_dir.clone(), None, None, None))
+                .await
+                .unwrap_or_else(|e| panic!("resume {label} node failed: {e}"));
+        assert_eq!(
+            resumed.boot_mode(),
+            &BootMode::Resumed {
+                backend: "mdbx",
+                checkpoint_block_num: 100,
+                replayed_fork_db_blocks: 13,
+            },
+            "unexpected boot_mode for {label}"
+        );
+        for blk in &blocks_20[13..] {
+            resumed
+                .apply_raw_block(blk.raw_bytes.clone())
+                .await
+                .unwrap_or_else(|e| panic!("apply post-resume block on {label}: {e}"));
+        }
+        let snap = resumed
+            .export_snapshot_now(Some(tmp.path().join(format!("resumed-{label}-120.bin"))))
+            .await
+            .expect("export resumed snapshot");
+        assert_eq!(
+            snap.uncompressed_sha256, ref_snap.uncompressed_sha256,
+            "resumed {label} node must match reference snapshot SHA-256 bit-for-bit"
+        );
+        assert_eq!(snap.total_rows, ref_snap.total_rows);
+        resumed.wait_stopped().await.expect("stop resumed node");
+    }
 }

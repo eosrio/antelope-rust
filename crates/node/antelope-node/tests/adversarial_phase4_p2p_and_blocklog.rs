@@ -30,7 +30,10 @@ use std::thread;
 use std::time::Duration;
 
 use antelope_finality::{BlsSecretKey, bls_sign_vote};
-use antelope_node::block_log::{BlockLog, BlockLogError, ForkDbEntry, ForkDbStore};
+use antelope_node::block_log::{
+    BlockLog, BlockLogConfig, BlockLogError, BlockLogFormat, ForkDbEntry, ForkDbStore,
+    HYBRID_CUTOFF_FILENAME,
+};
 use antelope_node::p2p::{
     DEFAULT_MAX_FRAME_BYTES, GoAwayReason, HandshakeMessage, NetMessage, P2pClient, P2pError,
     SyncRequestMessage, TimeMessage, VoteMessage,
@@ -877,6 +880,163 @@ async fn p2p_server_adversarial_wrong_chain_sb06_oversized_malformed_and_recover
     }
 
     drop(healthy);
+    handle.shutdown();
+    handle.wait_stopped().await;
+}
+
+// =============================================================================
+// 5. Unified BlockLog Facade (NativeV2, Spring, Hybrid) with Golden Real Blocks
+// =============================================================================
+
+#[tokio::test]
+async fn block_log_unified_formats_golden_blocks_and_hybrid_p2p_sync() {
+    let (raw_129, raw_130) = load_golden_raw_blocks();
+    let (num_129, id_129) = block_num_and_id(&raw_129);
+    let (num_130, id_130) = block_num_and_id(&raw_130);
+    let chain_id = telos_chain_id();
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. NativeV2 (`ANTBLKZ2`) roundtrip + Auto reopen + format mismatch rejection.
+    let v2_dir = tmp.path().join("golden-v2");
+    {
+        let mut log =
+            BlockLog::open_with_config(&v2_dir, BlockLogConfig::native_v2().with_frame_blocks(2))
+                .expect("open NativeV2");
+        assert_eq!(log.format(), BlockLogFormat::NativeV2);
+        assert_eq!(
+            log.append_signed_block(&raw_129).unwrap(),
+            (num_129, id_129)
+        );
+        assert_eq!(
+            log.append_signed_block(&raw_130).unwrap(),
+            (num_130, id_130)
+        );
+        assert_eq!(log.stats().block_count, 2);
+        assert!(log.stats().log_bytes > 0);
+        assert!(log.stats().index_bytes > 0);
+    }
+    {
+        let reopened = BlockLog::open(&v2_dir).expect("auto reopen NativeV2");
+        assert_eq!(reopened.format(), BlockLogFormat::NativeV2);
+        assert_eq!(
+            reopened.get_raw_block_by_id(&id_129).unwrap().as_deref(),
+            Some(raw_129.as_slice())
+        );
+        assert_eq!(
+            reopened.get_raw_block_by_id(&id_130).unwrap().as_deref(),
+            Some(raw_130.as_slice())
+        );
+    }
+    assert!(BlockLog::open_with_config(&v2_dir, BlockLogConfig::spring()).is_err());
+
+    // 2. Spring v3 drop-in roundtrip containing block #458,494,129 (48B chain_id preamble).
+    let spring_dir = tmp.path().join("golden-spring");
+    {
+        let mut sp = BlockLog::open_with_config(
+            &spring_dir,
+            BlockLogConfig::spring().with_chain_id(chain_id),
+        )
+        .expect("open Spring");
+        assert_eq!(sp.format(), BlockLogFormat::Spring);
+        assert_eq!(sp.append_signed_block(&raw_129).unwrap(), (num_129, id_129));
+    }
+    let _ = std::fs::remove_file(spring_dir.join(".antelope.lock"));
+
+    // 3. Hybrid: RO Spring `#458,494,129` + `hybrid_cutoff.toml` + RW NativeV2 `#458,494,130`,
+    //    then cold-reopen via `Auto` and stream BOTH real Golden Real Blocks over loopback TCP P2P!
+    let hybrid_dir = tmp.path().join("golden-hybrid");
+    {
+        let mut hy = BlockLog::open_with_config(
+            &hybrid_dir,
+            BlockLogConfig::hybrid(&spring_dir)
+                .with_chain_id(chain_id)
+                .with_frame_blocks(2),
+        )
+        .expect("open Hybrid");
+        assert_eq!(hy.format(), BlockLogFormat::Hybrid);
+        assert!(hybrid_dir.join(HYBRID_CUTOFF_FILENAME).is_file());
+        assert_eq!(hy.first_block_num(), Some(num_129));
+        assert_eq!(hy.last_block_num(), Some(num_129));
+        assert_eq!(hy.append_signed_block(&raw_130).unwrap(), (num_130, id_130));
+        assert_eq!(hy.first_block_num(), Some(num_129));
+        assert_eq!(hy.last_block_num(), Some(num_130));
+        assert_eq!(hy.block_count(), 2);
+    }
+    // Spring directory MUST remain strictly untouched (no `.antelope.lock`).
+    assert!(!spring_dir.join(".antelope.lock").exists());
+
+    let hybrid_reopened = Arc::new(BlockLog::open(&hybrid_dir).expect("auto reopen Hybrid"));
+    assert_eq!(hybrid_reopened.format(), BlockLogFormat::Hybrid);
+    assert_eq!(
+        hybrid_reopened
+            .get_raw_block_by_id(&id_129)
+            .unwrap()
+            .as_deref(),
+        Some(raw_129.as_slice())
+    );
+    assert_eq!(
+        hybrid_reopened
+            .get_raw_block_by_id(&id_130)
+            .unwrap()
+            .as_deref(),
+        Some(raw_130.as_slice())
+    );
+
+    let provider: Arc<dyn BlockProvider> = Arc::new(BlockLogProvider {
+        chain_id,
+        head: ChainHeadInfo {
+            lib_block_num: num_129,
+            lib_block_id: id_129,
+            head_block_num: num_130,
+            head_block_id: id_130,
+        },
+        log: hybrid_reopened,
+    });
+    let cfg = P2pServerConfig::for_chain(loopback_ephemeral(), chain_id);
+    let (handle, _events_rx) = P2pServer::bind(cfg, provider)
+        .await
+        .expect("bind Hybrid P2pServer");
+    let timeout = Duration::from_secs(5);
+    let mut client = P2pClient::connect(
+        &handle.local_addr().to_string(),
+        chain_id,
+        timeout,
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
+    client
+        .handshake(
+            chain_id,
+            num_129 - 1,
+            Checksum256::default(),
+            num_129 - 1,
+            Checksum256::default(),
+            timeout,
+        )
+        .await
+        .unwrap();
+    client
+        .request_sync_blocks(num_129, num_130, timeout)
+        .await
+        .unwrap();
+    match client.recv_message(timeout).await.unwrap() {
+        NetMessage::SignedBlock(blk) => {
+            assert_eq!(blk.block_num(), num_129);
+            assert_eq!(blk.block_id().unwrap(), id_129);
+        }
+        other => panic!("expected SignedBlock #458494129 from Hybrid Spring half, got {other:?}"),
+    }
+    match client.recv_message(timeout).await.unwrap() {
+        NetMessage::SignedBlock(blk) => {
+            assert_eq!(blk.block_num(), num_130);
+            assert_eq!(blk.block_id().unwrap(), id_130);
+        }
+        other => panic!("expected SignedBlock #458494130 from Hybrid NativeV2 half, got {other:?}"),
+    }
+
+    drop(client);
     handle.shutdown();
     handle.wait_stopped().await;
 }
