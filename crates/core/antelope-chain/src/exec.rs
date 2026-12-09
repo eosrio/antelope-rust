@@ -9,7 +9,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use antelope_crypto::BlockSigner;
@@ -22,18 +23,19 @@ use antelope_host::HostRuntime;
 use antelope_primitives::{
     Action, ActionReceipt, AdditionalBlockSignaturesExtension, BlockExtension, BlockSlot,
     ChainSpec, Checksum256, FcDecode, FcEncode, FcReader, FcWriter, FinalityLeafNode,
-    HeaderExtension, IncrementalMerkleTree, Name, PackedTransaction, ProducerAuthority,
-    ProducerAuthoritySchedule, ProposerPolicy, Qc, QuorumCertificateExtension, SavannaValidState,
-    SignedBlock, SignedBlockHeader, Transaction, TransactionReceipt, TransactionReceiptHeader,
-    TransactionReceiptTrx, TransactionStatus, VarUint32, WirePublicKey, WireSignature,
-    savanna_merkle_root,
+    HeaderExtension, IncrementalMerkleTree, Name, PackedTransaction, PermissionLevel,
+    ProducerAuthority, ProducerAuthoritySchedule, ProposerPolicy, Qc, QuorumCertificateExtension,
+    SavannaValidState, SignedBlock, SignedBlockHeader, Transaction, TransactionHeader,
+    TransactionReceipt, TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus,
+    VarUint32, WirePublicKey, WireSignature, savanna_merkle_root,
 };
 use antelope_state::backend::FinalizedBackend;
 use antelope_state::iterators::ActionIteratorCaches;
 use antelope_state::state::ChainState;
 use antelope_state::types::ChainConfig;
 use antelope_state::{
-    BlockWriteSet, DeltaSink, FinalizedCheckpoint, StateCommitmentHook, StateStore, UndoSession,
+    BlockWriteSet, DeltaSink, FinalizedCheckpointV2, StateCommitmentHook, StateStore, UndoSession,
+    generated_trx_billable_size,
 };
 use antelope_wasm_engine::{ApplyInvocation, ExecutionOutcome, HostContext, WasmEngine};
 use antelope_wasm_frontend::profile::ProfileId;
@@ -46,7 +48,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::authority::{
     AuthCheckConfig, DeferredTxLookupRecord, EOSIO_ACCOUNT, PermissionLookup, PermissionRecord,
-    check_actions_authorization, resolve_transaction_keys_for_spec, well_known_name,
+    check_actions_authorization, check_actions_authorization_dry_run,
+    resolve_transaction_keys_for_spec, well_known_name,
 };
 use crate::controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
 use crate::deep_hooks::{DeepBlockEvent, DeepEventSink, extract_block_deep_actions};
@@ -60,22 +63,33 @@ use crate::prerecover::{
 };
 use crate::query::{
     AccountQueryInfo, AccountsByAuthorizersRequest, AccountsByAuthorizersResult, Asset,
-    ChainInfoSnapshot, CurrencyStats, ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi,
-    TableRowsRawResult, TableRowsRequest, get_abi_bytes as query_abi_bytes,
+    ChainInfoSnapshot, CurrencyBalanceBudgetedResult, CurrencyStats, CurrencyStatsBudgetedResult,
+    ProducersQueryRequest, ProducersQueryResult, QueryBudget, RawCodeAndAbi, TableRowsRawResult,
+    TableRowsRequest, get_abi_bytes as query_abi_bytes,
+    get_account_eosio_any_linked_actions as query_account_eosio_any_linked_actions,
     get_account_info as query_account_info,
-    get_accounts_by_authorizers as query_accounts_by_authorizers, get_code_hash as query_code_hash,
-    get_currency_balance as query_currency_balance, get_currency_stats as query_currency_stats,
-    get_producers_raw as query_producers_raw, get_raw_code_and_abi as query_raw_code_and_abi,
-    get_required_keys as query_required_keys, get_table_rows_raw as query_table_rows_raw,
+    get_accounts_by_authorizers as query_accounts_by_authorizers,
+    get_accounts_by_authorizers_budgeted as query_accounts_by_authorizers_budgeted,
+    get_code_hash as query_code_hash, get_currency_balance as query_currency_balance,
+    get_currency_balance_budgeted as query_currency_balance_budgeted,
+    get_currency_stats as query_currency_stats,
+    get_currency_stats_budgeted as query_currency_stats_budgeted,
+    get_producers_raw as query_producers_raw,
+    get_producers_raw_budgeted as query_producers_raw_budgeted,
+    get_raw_code_and_abi as query_raw_code_and_abi, get_required_keys as query_required_keys,
+    get_table_rows_raw as query_table_rows_raw,
+    get_table_rows_raw_budgeted as query_table_rows_raw_budgeted,
 };
-use crate::ship::{BlockFinalityData, ShipBlockDeltas, build_ship_block_deltas_ordered};
+use crate::ship::{
+    BlockFinalityData, ShipBlockDeltas, ShipTraceExtras, build_ship_block_deltas_ordered,
+};
 use crate::state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, StatePermissionLookup, add_pending_ram_usage,
-    apply_protocol_feature_activations_checked, compute_account_cpu_limit_with_row,
-    process_account_limit_updates, process_block_resource_usage, record_input_transaction,
-    sync_resource_limits_block_parameters, update_producers_authority,
-    validate_and_bill_transaction_resources_cached, validate_referenced_accounts,
-    validate_transaction_expiration, validate_transaction_tapos,
+    add_transaction_resource_usage, apply_protocol_feature_activations_checked,
+    compute_account_cpu_limit_with_row, process_account_limit_updates,
+    process_block_resource_usage, record_input_transaction, sync_resource_limits_block_parameters,
+    update_producers_authority, validate_and_bill_transaction_resources_cached,
+    validate_referenced_accounts, validate_transaction_expiration, validate_transaction_tapos,
     verify_account_ram_usage_with_pending,
 };
 use crate::trx::{
@@ -375,8 +389,15 @@ pub struct DetailedBlockOutcome {
     pub qc_verified: bool,
     /// Implicit `eosio::onblock` execution trace (if `onblock` succeeded).
     pub onblock_trace: Option<TransactionTrace>,
+    /// Diagnostic reason when implicit `eosio::onblock` deterministically rejected and rolled back
+    /// (`None` when `onblock` succeeded, `PRR-087`).
+    pub onblock_error: Option<String>,
+    /// Non-consensus SHiP trace extras for implicit `eosio::onblock` (`Some` when `onblock_trace` is `Some`, `PRR-059`).
+    pub onblock_trace_extras: Option<ShipTraceExtras>,
     /// Ordered traces for all transactions included in the block.
     pub transaction_traces: Vec<TransactionTrace>,
+    /// Non-consensus SHiP trace extras aligned 1:1 with [`Self::transaction_traces`] (`PRR-059`).
+    pub ship_trace_extras: Vec<ShipTraceExtras>,
     /// Ordered Savanna action-receipt leaf digests committed to `outcome.action_mroot`.
     pub action_receipt_digests: Vec<Checksum256>,
     /// Savanna Finality Merkle Tree leaf appended for this block (`valid_t::finality_leaf_node_t`).
@@ -1074,6 +1095,27 @@ pub struct RejectedMempoolTransaction {
     pub permanent: bool,
 }
 
+/// Execution options for [`SavannaChainController::push_transaction_speculative_with_options`]
+/// (`PRR-012`).
+#[derive(Debug, Clone, Default)]
+pub struct SpeculativeTrxOptions {
+    /// Read-only execution mode: skips signature/authorization verification, forbids mutating
+    /// native actions and contract DB writes, emits zero `global_sequence`/`recv_sequence`, and
+    /// performs zero CPU/NET billing.
+    pub read_only: bool,
+    /// `compute_transaction` dry-run mode: validates permission existence, special `eosio` auth
+    /// actions, and linked minimum permissions without failing on unsatisfied signatures or unused
+    /// keys (`authorization_manager.cpp:566, 581`), executes contract actions inside a fully
+    /// rolled-back undo session, and returns the resulting [`TransactionTrace`].
+    pub dry_run: bool,
+    /// Optional absolute wall-clock hard cap passed as `hard_cap` into the transaction deadline so
+    /// cold WASM compile billing pauses (`pause_for`) can never extend execution past this cutoff.
+    pub hard_deadline: Option<Instant>,
+    /// Optional cooperative cancellation flag polled between actions, before/after WASM compile,
+    /// and inside [`ApplyHostBackend::check_deadline`].
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
 /// Complete output of producing, signing, and committing one Proper Savanna Block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProducedBlockOutcome {
@@ -1270,10 +1312,24 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         self.max_speculative_transaction_time_us = max_time_us.max(1);
     }
 
+    /// Returns the configured subjective per-transaction wall-clock limit (microseconds) for
+    /// speculative signed transactions (`PRR-012`).
+    #[must_use]
+    pub const fn max_transaction_time_us(&self) -> u64 {
+        self.max_speculative_transaction_time_us
+    }
+
     /// Configures the subjective per-transaction wall-clock execution limit (microseconds) for
     /// speculative read-only transactions (`send_read_only_transaction`, default `30_000` us, PRR-012).
     pub fn set_read_only_max_transaction_time_us(&mut self, max_time_us: u64) {
         self.read_only_max_transaction_time_us = max_time_us.max(1);
+    }
+
+    /// Returns the configured subjective per-transaction wall-clock limit (microseconds) for
+    /// speculative read-only transactions (`PRR-012`).
+    #[must_use]
+    pub const fn read_only_max_transaction_time_us(&self) -> u64 {
+        self.read_only_max_transaction_time_us
     }
 
     /// Configures whether per-block 19-table SHiP delta payloads are built during block apply
@@ -1746,6 +1802,15 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         )
     }
 
+    /// Returns all `(contract, action)` pairs linked to the virtual `eosio.any` permission on
+    /// `account` (`PRR-064`).
+    pub fn get_account_eosio_any_linked_actions(
+        &self,
+        account: Name,
+    ) -> Result<Vec<(Name, Name)>, ChainError> {
+        query_account_eosio_any_linked_actions(&self.state, account)
+    }
+
     /// Reads raw ABI bytes for `account`.
     pub fn get_abi_bytes(&self, account: Name) -> Result<Option<Vec<u8>>, ChainError> {
         query_abi_bytes(&self.state, account)
@@ -1769,6 +1834,15 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         query_table_rows_raw(&self.state, req)
     }
 
+    /// Budget-bounded variant of [`Self::get_table_rows_raw`] (`PRR-045`).
+    pub fn get_table_rows_raw_budgeted(
+        &self,
+        req: &TableRowsRequest,
+        budget: &QueryBudget,
+    ) -> Result<TableRowsRawResult, ChainError> {
+        query_table_rows_raw_budgeted(&self.state, req, budget)
+    }
+
     /// Queries token balances for `(code, account)` with optional case-insensitive symbol filter.
     pub fn get_currency_balance(
         &self,
@@ -1777,6 +1851,17 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         symbol_filter: Option<&str>,
     ) -> Result<Vec<Asset>, ChainError> {
         query_currency_balance(&self.state, code, account, symbol_filter)
+    }
+
+    /// Budget-bounded variant of [`Self::get_currency_balance`] (`PRR-045`).
+    pub fn get_currency_balance_budgeted(
+        &self,
+        code: Name,
+        account: Name,
+        symbol_filter: Option<&str>,
+        budget: &QueryBudget,
+    ) -> Result<CurrencyBalanceBudgetedResult, ChainError> {
+        query_currency_balance_budgeted(&self.state, code, account, symbol_filter, budget)
     }
 
     /// Queries token statistics for `(code, symbol)`.
@@ -1788,12 +1873,31 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         query_currency_stats(&self.state, code, symbol)
     }
 
+    /// Budget-bounded variant of [`Self::get_currency_stats`] (`PRR-045`).
+    pub fn get_currency_stats_budgeted(
+        &self,
+        code: Name,
+        symbol: &str,
+        budget: &QueryBudget,
+    ) -> Result<CurrencyStatsBudgetedResult, ChainError> {
+        query_currency_stats_budgeted(&self.state, code, symbol, budget)
+    }
+
     /// Queries raw `eosio::producers` rows ordered by secondary `float64` vote weight.
     pub fn get_producers_raw(
         &self,
         req: &ProducersQueryRequest,
     ) -> Result<ProducersQueryResult, ChainError> {
         query_producers_raw(&self.state, req)
+    }
+
+    /// Budget-bounded variant of [`Self::get_producers_raw`] (`PRR-045`).
+    pub fn get_producers_raw_budgeted(
+        &self,
+        req: &ProducersQueryRequest,
+        budget: &QueryBudget,
+    ) -> Result<ProducersQueryResult, ChainError> {
+        query_producers_raw_budgeted(&self.state, req, budget)
     }
 
     /// Computes the required subset of `available_keys` needed to authorize `trx`.
@@ -1821,6 +1925,15 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         query_accounts_by_authorizers(&self.state, req)
     }
 
+    /// Budget-bounded variant of [`Self::get_accounts_by_authorizers`] (`PRR-044` / `PRR-045`).
+    pub fn get_accounts_by_authorizers_budgeted(
+        &self,
+        req: &AccountsByAuthorizersRequest,
+        budget: &QueryBudget,
+    ) -> Result<AccountsByAuthorizersResult, ChainError> {
+        query_accounts_by_authorizers_budgeted(&self.state, req, budget)
+    }
+
     /// Executes a [`PackedTransaction`] speculatively against the current head state inside a
     /// nested RAII undo session with **`is_speculative_block = true`** (enabling Spring's
     /// speculative `mod_exp` guards and read-only enforcement).
@@ -1835,7 +1948,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         packed_trx: &PackedTransaction,
         read_only: bool,
     ) -> Result<TransactionTrace, ChainError> {
-        self.push_transaction_speculative_pre_recovered(packed_trx, None, read_only)
+        self.push_transaction_speculative_with_options(
+            packed_trx,
+            None,
+            &SpeculativeTrxOptions {
+                read_only,
+                ..SpeculativeTrxOptions::default()
+            },
+        )
     }
 
     /// Executes a [`PackedTransaction`] speculatively against the current head state inside a
@@ -1848,7 +1968,45 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         pre_recovered: Option<&PreRecoveredTx>,
         read_only: bool,
     ) -> Result<TransactionTrace, ChainError> {
+        self.push_transaction_speculative_with_options(
+            packed_trx,
+            pre_recovered,
+            &SpeculativeTrxOptions {
+                read_only,
+                ..SpeculativeTrxOptions::default()
+            },
+        )
+    }
+
+    /// Full options-driven speculative transaction entry point (`PRR-012`), supporting read-only
+    /// execution, `compute_transaction` (`dry_run`) non-failing auth simulation, a hard wall-clock
+    /// cutoff capping cold-compile pauses, and cooperative cancellation (`AtomicBool`).
+    pub fn push_transaction_speculative_with_options(
+        &mut self,
+        packed_trx: &PackedTransaction,
+        pre_recovered: Option<&PreRecoveredTx>,
+        opts: &SpeculativeTrxOptions,
+    ) -> Result<TransactionTrace, ChainError> {
         let block_num = self.header_state.block_num().saturating_add(1);
+        if opts
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: "speculative transaction cancelled before execution".into(),
+            });
+        }
+        if opts.hard_deadline.is_some_and(|cap| Instant::now() >= cap) {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: "speculative transaction hard deadline already expired".into(),
+            });
+        }
+
+        let read_only = opts.read_only;
+        let dry_run = !read_only && opts.dry_run;
         let pending_slot = BlockSlot::new(self.header_state.timestamp().as_u32().saturating_add(1));
         let pending_block_time_us = self
             .spec
@@ -1979,14 +2137,25 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     .is_activated(ProtocolFeature::FixLinkauthRestriction),
                 block_num,
             };
-            check_actions_authorization(
-                &lookup,
-                &trx.actions,
-                recovered_keys,
-                &BTreeSet::new(),
-                &BTreeSet::new(),
-                &auth_cfg,
-            )?;
+            if dry_run {
+                check_actions_authorization_dry_run(
+                    &lookup,
+                    &trx.actions,
+                    recovered_keys,
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    &auth_cfg,
+                )?;
+            } else {
+                check_actions_authorization(
+                    &lookup,
+                    &trx.actions,
+                    recovered_keys,
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    &auth_cfg,
+                )?;
+            }
 
             let net_cfg = NetBillingConfig {
                 base_per_transaction_net_usage: cfg.base_per_transaction_net_usage,
@@ -2039,7 +2208,12 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             tx_budget_us,
             true,
         );
-        let tx_deadline = TxDeadline::from_budget(tx_start, tx_budget_us, None);
+        let tx_deadline = TxDeadline::from_budget_with_cancel(
+            tx_start,
+            tx_budget_us,
+            opts.hard_deadline,
+            opts.cancel.clone(),
+        );
         let billing_mode = if read_only {
             TxCpuBillingMode::ReadOnly
         } else {
@@ -2373,14 +2547,15 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             false,
         );
 
-        // 5. Execute implicit `eosio::onblock` (`controller.cpp:3365-3402`, PRR-003).
+        // 5. Execute implicit `eosio::onblock` (`controller.cpp:3365-3402`, PRR-003, PRR-087).
         let onblock_trx = build_onblock_transaction(
             prev_header,
             next_features_ref.is_activated(ProtocolFeature::NoDuplicateDeferredId),
             pending_block_time_us,
             &prev_block_id,
         )?;
-        let onblock_trace = {
+        let onblock_t0 = Instant::now();
+        let (onblock_trace, onblock_error, onblock_trace_extras) = {
             let mut tx_session = blk.begin_transaction()?;
             match execute_transaction_body(
                 &mut tx_session,
@@ -2405,13 +2580,20 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     total_actions_executed =
                         total_actions_executed.saturating_add(trace.action_traces.len() as u32);
                     block_action_receipt_digests.extend(digests);
-                    Some(trace)
+                    let extras = ship_extras_for_success(&trace, onblock_t0.elapsed(), None, None);
+                    (Some(trace), None, Some(extras))
                 }
-                Err(_) => {
-                    // Spring rolls back failed `onblock` without failing the block (`controller.cpp:3380`).
+                Err(TxExecError::Permanent(ChainError::ValidationFailed { reason, .. })) => {
+                    // Spring rolls back deterministic contract rejections in `onblock` without
+                    // failing the block (`controller.cpp:3380`).
                     tx_session.undo()?;
                     exec_env.invalidate_all_caches();
-                    None
+                    (None, Some(reason), None)
+                }
+                Err(non_det_err) => {
+                    tx_session.undo()?;
+                    exec_env.invalidate_all_caches();
+                    return Err(non_det_err.into_chain_error());
                 }
             }
         };
@@ -2423,9 +2605,11 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
 
         // 7. Execute every transaction in `block.transactions` inside nested Level 2/3 undo sessions.
         let mut transaction_traces = Vec::with_capacity(block.transactions.len());
+        let mut ship_trace_extras = Vec::with_capacity(block.transactions.len());
         for (tx_idx, receipt) in block.transactions.iter().enumerate() {
             match &receipt.trx {
                 TransactionReceiptTrx::Packed(packed) => {
+                    let tx_t0 = Instant::now();
                     let mut tx_session = blk.begin_transaction()?;
                     let (trace, digests, proposals, tx_pending_limits) =
                         execute_packed_input_transaction(
@@ -2445,10 +2629,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     total_actions_executed =
                         total_actions_executed.saturating_add(trace.action_traces.len() as u32);
                     block_action_receipt_digests.extend(digests);
+                    let extras = ship_extras_for_success(&trace, tx_t0.elapsed(), None, None);
                     transaction_traces.push(trace);
+                    ship_trace_extras.push(extras);
                 }
                 TransactionReceiptTrx::Id(trx_id) => {
-                    // Level 2 `ScheduledTx` session removes GTO; Level 3 `Transaction` executes it.
+                    // Exact Spring `push_scheduled_transaction` (`controller.cpp:2685-3029`,
+                    // `apply_block` `controller.cpp:3883-3910`, PRR-088).
+                    let sched_t0 = Instant::now();
                     let mut sched = blk.begin_scheduled_tx()?;
                     let gto = sched
                         .get_generated_transaction(trx_id.as_bytes())?
@@ -2456,7 +2644,30 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                             block_num,
                             reason: format!("scheduled transaction {trx_id} missing from state"),
                         })?;
+
+                    // 7a. Remove GTO & refund payer RAM (`remove_scheduled_transaction`, `controller.cpp:2762-2774`).
+                    let payer = Name::from_raw(gto.payer);
+                    let ram_delta = -(generated_trx_billable_size(gto.packed_trx.len()) as i64);
+                    if !payer.is_empty() && sched.get_resource_usage(gto.payer)?.is_some() {
+                        add_pending_ram_usage(&mut sched, payer, ram_delta, block_num)?;
+                    }
+                    let account_ram_delta = (!payer.is_empty()).then_some((payer, ram_delta));
                     sched.delete_generated_transaction(trx_id.as_bytes())?;
+
+                    // 7b. Enforce `delay_until <= pending_block_time` only BEFORE `DISABLE_DEFERRED_TRXS_STAGE_1`
+                    //     (`controller.cpp:2837-2840`).
+                    let stage1_active =
+                        next_features_ref.is_activated(ProtocolFeature::DisableDeferredTrxsStage1);
+                    if !stage1_active && gto.delay_until > pending_block_time_us {
+                        return Err(ChainError::ValidationFailed {
+                            block_num,
+                            reason: format!(
+                                "scheduled transaction {trx_id} is not ready: delay_until={} > pending_block_time={pending_block_time_us}",
+                                gto.delay_until
+                            ),
+                        });
+                    }
+
                     let mut tx_r = antelope_primitives::FcReader::new(&gto.packed_trx);
                     let trx = Transaction::fc_decode(&mut tx_r).map_err(|e| {
                         ChainError::ValidationFailed {
@@ -2464,25 +2675,75 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                             reason: format!("decode deferred trx {trx_id}: {e}"),
                         }
                     })?;
+                    let dtrx_partial_header =
+                        Some((trx.header, trx.transaction_extensions.clone()));
+
+                    // 7c. Retired as expired under `DISABLE_DEFERRED_TRXS_STAGE_1` OR
+                    //     `gto.expiration < pending_block_time_us` (`controller.cpp:2851-2867`).
+                    if stage1_active || gto.expiration < pending_block_time_us {
+                        if receipt.header.status != TransactionStatus::Expired
+                            || receipt.header.net_usage_words.0 != 0
+                        {
+                            return Err(ChainError::ValidationFailed {
+                                block_num,
+                                reason: format!(
+                                    "scheduled transaction {trx_id} retired as expired (stage1={stage1_active}, expiration={}, pbt={pending_block_time_us}) but block receipt is {:?}",
+                                    gto.expiration, receipt.header
+                                ),
+                            });
+                        }
+                        sched.squash()?;
+                        transaction_traces.push(TransactionTrace {
+                            id: *trx_id,
+                            block_num,
+                            block_time: pending_slot,
+                            receipt: Some(receipt.header),
+                            net_usage: 0,
+                            scheduled: true,
+                            action_traces: Vec::new(),
+                        });
+                        ship_trace_extras.push(ShipTraceExtras {
+                            partial_header: dtrx_partial_header,
+                            account_ram_delta,
+                            elapsed_us: sched_t0.elapsed().as_micros() as i64,
+                            ..ShipTraceExtras::default()
+                        });
+                        continue;
+                    }
+
+                    // 7d. Execute deferred body inside nested Level-3 `Transaction` undo session.
                     let mut inner =
                         sched.begin_undo_session(antelope_state::UndoLevel::Transaction)?;
-                    match execute_transaction_body(
+                    match execute_transaction_body_with_overrides(
                         &mut inner,
                         &mut self.wasm_cache,
                         &exec_env,
                         &trx,
                         &[],
-                        None,
+                        Some(*trx_id),
                         false,
                         true,
                         false,
                         0,
-                        // Spring block validation (`explicit_billed_cpu_time == true`):
-                        // consensus validity never depends on local wall-clock speed.
                         TxDeadline::unbounded(),
-                        TxCpuBillingMode::ValidateReceipt(&receipt.header),
+                        TxCpuBillingMode::ValidateScheduledBody {
+                            cpu_usage_us: receipt.header.cpu_usage_us,
+                        },
+                        Some(gto.published),
+                        None,
                     ) {
                         Ok((trace, digests, proposals, tx_pending_limits)) => {
+                            if receipt.header.status != TransactionStatus::Executed
+                                || receipt.header.net_usage_words.0 != 0
+                            {
+                                return Err(ChainError::ValidationFailed {
+                                    block_num,
+                                    reason: format!(
+                                        "scheduled transaction {trx_id} executed cleanly but block receipt is {:?}",
+                                        receipt.header
+                                    ),
+                                });
+                            }
                             inner.squash()?;
                             sched.squash()?;
                             exec_env.merge_pending_limits(tx_pending_limits);
@@ -2490,25 +2751,193 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                             total_actions_executed = total_actions_executed
                                 .saturating_add(trace.action_traces.len() as u32);
                             block_action_receipt_digests.extend(digests);
+                            let extras = ship_extras_for_success(
+                                &trace,
+                                sched_t0.elapsed(),
+                                dtrx_partial_header,
+                                account_ram_delta,
+                            );
                             transaction_traces.push(trace);
+                            ship_trace_extras.push(extras);
                         }
-                        Err(err) => {
-                            inner.undo()?;
-                            if receipt.header.status == TransactionStatus::HardFail {
-                                // Hard-failed deferred tx keeps GTO removal from outer `sched`!
-                                sched.squash()?;
-                                transaction_traces.push(TransactionTrace {
-                                    id: *trx_id,
-                                    block_num,
-                                    block_time: pending_slot,
-                                    receipt: Some(receipt.header),
-                                    net_usage: 0,
-                                    scheduled: true,
-                                    action_traces: Vec::new(),
-                                });
-                            } else {
-                                return Err(err.into_chain_error());
+                        Err(TxExecError::NonDeterministic(e))
+                        | Err(TxExecError::TransientBudget(e)) => {
+                            return Err(e);
+                        }
+                        Err(TxExecError::Permanent(exec_err)) => {
+                            if !matches!(exec_err, ChainError::ValidationFailed { .. }) {
+                                return Err(exec_err);
                             }
+                            inner.undo()?;
+                            exec_env.invalidate_all_caches();
+
+                            let failed_trace = TransactionTrace {
+                                id: *trx_id,
+                                block_num,
+                                block_time: pending_slot,
+                                receipt: None,
+                                net_usage: 0,
+                                scheduled: true,
+                                action_traces: Vec::new(),
+                            };
+                            let failed_extras = ShipTraceExtras {
+                                partial_header: dtrx_partial_header.clone(),
+                                except: Some(exec_err.to_string()),
+                                error_code: Some(0),
+                                elapsed_us: sched_t0.elapsed().as_micros() as i64,
+                                ..ShipTraceExtras::default()
+                            };
+
+                            // 7e. If `gto.sender != 0`, run `eosio::onerror` delivered directly to
+                            //     `gto.sender` (`controller.cpp:2685-2760, 2961-2981`).
+                            let mut outer_trx_id = *trx_id;
+                            let mut outer_partial_header = dtrx_partial_header;
+                            let mut outer_except = Some(exec_err.to_string());
+                            let mut outer_scheduled = true;
+                            let mut failed_dtrx_box = None;
+
+                            if gto.sender != 0 {
+                                let sender_name = Name::from_raw(gto.sender);
+                                let etrx = build_onerror_transaction(
+                                    sender_name,
+                                    gto.sender_id,
+                                    &gto.packed_trx,
+                                    next_features_ref
+                                        .is_activated(ProtocolFeature::NoDuplicateDeferredId),
+                                    pending_block_time_us,
+                                    &prev_block_id,
+                                    block_num,
+                                )?;
+                                let etrx_id =
+                                    etrx.id().map_err(|e| ChainError::ValidationFailed {
+                                        block_num,
+                                        reason: format!("compute onerror trx id: {e}"),
+                                    })?;
+                                let etrx_partial_header =
+                                    Some((etrx.header, etrx.transaction_extensions.clone()));
+
+                                let mut onerror_sess = sched
+                                    .begin_undo_session(antelope_state::UndoLevel::Transaction)?;
+                                match execute_transaction_body_with_overrides(
+                                    &mut onerror_sess,
+                                    &mut self.wasm_cache,
+                                    &exec_env,
+                                    &etrx,
+                                    &[],
+                                    Some(etrx_id),
+                                    true,  // implicit
+                                    false, // not scheduled
+                                    false, // not read-only
+                                    0,
+                                    TxDeadline::unbounded(),
+                                    TxCpuBillingMode::ValidateOnerror {
+                                        cpu_usage_us: receipt.header.cpu_usage_us,
+                                    },
+                                    Some(gto.published),
+                                    Some(sender_name),
+                                ) {
+                                    Ok((mut err_trace, digests, proposals, tx_pending_limits)) => {
+                                        if receipt.header.status != TransactionStatus::SoftFail
+                                            || receipt.header.net_usage_words.0 != 0
+                                        {
+                                            return Err(ChainError::ValidationFailed {
+                                                block_num,
+                                                reason: format!(
+                                                    "scheduled transaction {trx_id} soft-failed via eosio::onerror but block receipt is {:?}",
+                                                    receipt.header
+                                                ),
+                                            });
+                                        }
+                                        err_trace.receipt = Some(receipt.header);
+                                        onerror_sess.squash()?;
+                                        sched.squash()?;
+                                        exec_env.merge_pending_limits(tx_pending_limits);
+                                        block_proposals.merge_from(proposals);
+                                        total_actions_executed = total_actions_executed
+                                            .saturating_add(err_trace.action_traces.len() as u32);
+                                        block_action_receipt_digests.extend(digests);
+                                        let mut extras = ship_extras_for_success(
+                                            &err_trace,
+                                            sched_t0.elapsed(),
+                                            etrx_partial_header,
+                                            account_ram_delta,
+                                        );
+                                        extras.failed_dtrx_trace =
+                                            Some(Box::new((failed_trace, failed_extras)));
+                                        transaction_traces.push(err_trace);
+                                        ship_trace_extras.push(extras);
+                                        continue;
+                                    }
+                                    Err(TxExecError::NonDeterministic(e))
+                                    | Err(TxExecError::TransientBudget(e)) => {
+                                        return Err(e);
+                                    }
+                                    Err(TxExecError::Permanent(onerror_err)) => {
+                                        if !matches!(
+                                            onerror_err,
+                                            ChainError::ValidationFailed { .. }
+                                        ) {
+                                            return Err(onerror_err);
+                                        }
+                                        onerror_sess.undo()?;
+                                        exec_env.invalidate_all_caches();
+                                        outer_trx_id = etrx_id;
+                                        outer_partial_header = etrx_partial_header;
+                                        outer_except = Some(onerror_err.to_string());
+                                        outer_scheduled = false;
+                                        failed_dtrx_box =
+                                            Some(Box::new((failed_trace, failed_extras)));
+                                    }
+                                }
+                            }
+
+                            // 7f. Hard-fail path (`controller.cpp:2993-3019`): require receipt
+                            //     `HardFail`, bill `cpu_usage_us` to original `trx`'s billed
+                            //     accounts without failing limits, and squash outer GTO removal.
+                            if receipt.header.status != TransactionStatus::HardFail
+                                || receipt.header.net_usage_words.0 != 0
+                            {
+                                return Err(ChainError::ValidationFailed {
+                                    block_num,
+                                    reason: format!(
+                                        "scheduled transaction {trx_id} hard-failed ({}) but block receipt is {:?}",
+                                        outer_except.as_deref().unwrap_or("unknown"),
+                                        receipt.header
+                                    ),
+                                });
+                            }
+                            let billed_accounts = collect_billed_accounts(
+                                &trx,
+                                next_features_ref
+                                    .is_activated(ProtocolFeature::OnlyBillFirstAuthorizer),
+                            );
+                            add_transaction_resource_usage(
+                                &mut sched,
+                                &billed_accounts,
+                                u64::from(receipt.header.cpu_usage_us),
+                                0,
+                                pending_slot.as_u32(),
+                                block_num,
+                            )?;
+                            sched.squash()?;
+                            transaction_traces.push(TransactionTrace {
+                                id: outer_trx_id,
+                                block_num,
+                                block_time: pending_slot,
+                                receipt: Some(receipt.header),
+                                net_usage: 0,
+                                scheduled: outer_scheduled,
+                                action_traces: Vec::new(),
+                            });
+                            ship_trace_extras.push(ShipTraceExtras {
+                                partial_header: outer_partial_header,
+                                account_ram_delta,
+                                except: outer_except,
+                                error_code: Some(0),
+                                failed_dtrx_trace: failed_dtrx_box,
+                                elapsed_us: sched_t0.elapsed().as_micros() as i64,
+                                ..ShipTraceExtras::default()
+                            });
                         }
                     }
                 }
@@ -2618,9 +3047,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         blk.record_block_summary(block_num, *applied.block_id.as_bytes())?;
         let bs_bytes = encode_v8_block_state_for(&applied.state, &next_valid)?;
         blk.put_block_state_raw_staged(bs_bytes)?;
-        blk.put_checkpoint_staged(FinalizedCheckpoint {
+        blk.put_checkpoint_v2_staged(FinalizedCheckpointV2 {
             block_num,
             block_id: *applied.block_id.as_bytes(),
+            block_time_us: pending_block_time_us,
         })?;
         let ship_deltas = if self.emit_ship_deltas {
             let diffs = blk.uncommitted_table_diffs_ordered()?;
@@ -2771,7 +3201,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             strong_digest: applied.strong_digest,
             qc_verified: applied.qc_verified,
             onblock_trace,
+            onblock_error,
+            onblock_trace_extras,
             transaction_traces,
+            ship_trace_extras,
             action_receipt_digests: block_action_receipt_digests,
             finality_leaf: leaf,
             pre_validation_tree,
@@ -3084,14 +3517,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let mut total_actions_executed = 0u32;
         let mut block_proposals = TxPolicyProposals::default();
 
-        // 5. Execute implicit `eosio::onblock` (`controller.cpp:3365-3402`, PRR-003).
+        // 5. Execute implicit `eosio::onblock` (`controller.cpp:3365-3402`, PRR-003, PRR-087).
+        //    CRITICAL: Spring pushes `onblock` with `fc::time_point::maximum()` (`TxDeadline::unbounded()`)
+        //    so a slow cold compile or tight `req.production_deadline` can NEVER produce a signed
+        //    block missing `onblock` state transitions. Only deterministic contract rejections undo
+        //    and continue; non-deterministic/runtime/state errors abort block production cleanly.
         let onblock_trx = build_onblock_transaction(
             prev_header,
             next_features_ref.is_activated(ProtocolFeature::NoDuplicateDeferredId),
             pending_block_time_us,
             &prev_block_id,
         )?;
-        let onblock_trace = {
+        let onblock_t0 = Instant::now();
+        let (onblock_trace, onblock_error, onblock_trace_extras) = {
             let mut tx_session = blk.begin_transaction()?;
             match execute_transaction_body(
                 &mut tx_session,
@@ -3104,11 +3542,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 false, // scheduled
                 false, // read_only
                 0,
-                TxDeadline::from_budget(
-                    Instant::now(),
-                    self.validation_deadline_us,
-                    req.production_deadline,
-                ),
+                TxDeadline::unbounded(),
                 TxCpuBillingMode::ImplicitOnblock,
             ) {
                 Ok((trace, digests, proposals, tx_pending_limits)) => {
@@ -3118,12 +3552,19 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                     total_actions_executed =
                         total_actions_executed.saturating_add(trace.action_traces.len() as u32);
                     block_action_receipt_digests.extend(digests);
-                    Some(trace)
+                    let extras = ship_extras_for_success(&trace, onblock_t0.elapsed(), None, None);
+                    (Some(trace), None, Some(extras))
                 }
-                Err(_) => {
+                Err(TxExecError::Permanent(ChainError::ValidationFailed { reason, .. })) => {
+                    // Deterministic contract rejection ("onblock is REJECTING", `controller.cpp:3380`).
                     tx_session.undo()?;
                     exec_env.invalidate_all_caches();
-                    None
+                    (None, Some(reason), None)
+                }
+                Err(non_det_err) => {
+                    tx_session.undo()?;
+                    exec_env.invalidate_all_caches();
+                    return Err(non_det_err.into_chain_error());
                 }
             }
         };
@@ -3150,6 +3591,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let mut transaction_receipts: Vec<TransactionReceipt> =
             Vec::with_capacity(req.candidate_transactions.len());
         let mut transaction_traces: Vec<TransactionTrace> =
+            Vec::with_capacity(req.candidate_transactions.len());
+        let mut ship_trace_extras: Vec<ShipTraceExtras> =
             Vec::with_capacity(req.candidate_transactions.len());
         let mut included_trx_ids: Vec<Checksum256> =
             Vec::with_capacity(req.candidate_transactions.len());
@@ -3269,6 +3712,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 continue;
             }
 
+            let tx_t0 = Instant::now();
             let mut tx_session = blk.begin_transaction()?;
             let remaining_block_cpu = block_cpu_budget_us.saturating_sub(used_cpu_us);
             match execute_packed_input_transaction_producing(
@@ -3305,14 +3749,16 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                         trx: TransactionReceiptTrx::Packed(Box::new(packed)),
                     });
                     included_trx_ids.push(trx_id);
+                    let extras = ship_extras_for_success(&trace, tx_t0.elapsed(), None, None);
                     transaction_traces.push(trace);
+                    ship_trace_extras.push(extras);
                 }
                 Err(tx_err) => {
                     tx_session.undo()?;
                     exec_env.invalidate_all_caches();
                     let (err, is_budget_deferral) = match tx_err {
                         TxExecError::TransientBudget(e) => (e, true),
-                        TxExecError::Permanent(e) => (e, false),
+                        TxExecError::Permanent(e) | TxExecError::NonDeterministic(e) => (e, false),
                     };
                     rejected_transactions.push(RejectedMempoolTransaction {
                         trx_id,
@@ -3459,9 +3905,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         blk.record_block_summary(block_num, *applied.block_id.as_bytes())?;
         let bs_bytes = encode_v8_block_state_for(&applied.state, &next_valid)?;
         blk.put_block_state_raw_staged(bs_bytes)?;
-        blk.put_checkpoint_staged(FinalizedCheckpoint {
+        blk.put_checkpoint_v2_staged(FinalizedCheckpointV2 {
             block_num,
             block_id: *applied.block_id.as_bytes(),
+            block_time_us: pending_block_time_us,
         })?;
         let ship_deltas = if self.emit_ship_deltas {
             let diffs = blk.uncommitted_table_diffs_ordered()?;
@@ -3612,7 +4059,10 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
                 strong_digest: applied.strong_digest,
                 qc_verified: applied.qc_verified,
                 onblock_trace,
+                onblock_error,
+                onblock_trace_extras,
                 transaction_traces,
+                ship_trace_extras,
                 action_receipt_digests: block_action_receipt_digests,
                 finality_leaf: leaf,
                 pre_validation_tree,
@@ -4362,11 +4812,12 @@ const UNBOUNDED_ENGINE_DEADLINE_US: u64 = 365 * 24 * 3600 * 1_000_000;
 ///   deadline and supports pausing the billing clock across one-time cold WASM compilation
 ///   (`prepare_on_miss` / `reprepare_software_bounds_fallback`) without ever extending past
 ///   any `hard_cap` (`production_deadline`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct TxDeadline {
     deadline: Option<Instant>,
     hard_cap: Option<Instant>,
     paused: Duration,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl TxDeadline {
@@ -4376,11 +4827,22 @@ impl TxDeadline {
             deadline: None,
             hard_cap: None,
             paused: Duration::ZERO,
+            cancel: None,
         }
     }
 
     #[inline]
     fn from_budget(start: Instant, budget_us: u64, hard_cap: Option<Instant>) -> Self {
+        Self::from_budget_with_cancel(start, budget_us, hard_cap, None)
+    }
+
+    #[inline]
+    fn from_budget_with_cancel(
+        start: Instant,
+        budget_us: u64,
+        hard_cap: Option<Instant>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let raw = start
             .checked_add(Duration::from_micros(budget_us))
             .unwrap_or(start + Duration::from_secs(86_400));
@@ -4392,12 +4854,25 @@ impl TxDeadline {
             deadline: Some(deadline),
             hard_cap,
             paused: Duration::ZERO,
+            cancel,
         }
     }
 
     #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn cancel_flag(&self) -> Option<&AtomicBool> {
+        self.cancel.as_deref()
+    }
+
+    #[inline]
     fn is_expired(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
+        self.is_cancelled() || self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     #[inline]
@@ -4407,6 +4882,9 @@ impl TxDeadline {
 
     #[inline]
     fn remaining_engine_us(&self) -> u64 {
+        if self.is_cancelled() {
+            return 0;
+        }
         match self.deadline {
             None => UNBOUNDED_ENGINE_DEADLINE_US,
             Some(d) => {
@@ -4459,36 +4937,45 @@ fn classify_deadline_err(
     TxExecError::Permanent(err)
 }
 
-/// Typed transaction execution failure distinguishing permanent errors (bad auth, trap,
-/// self-CPU overrun) from genuine transient block-tail deferrals (`PRR-039`).
+/// Typed transaction execution failure distinguishing deterministic consensus rejections,
+/// genuine transient block-tail deferrals (`PRR-039`), and non-deterministic runtime/state
+/// failures that MUST abort block production rather than silently dropping `onblock` (`PRR-087`).
 enum TxExecError {
     Permanent(ChainError),
     TransientBudget(ChainError),
+    NonDeterministic(ChainError),
 }
 
 impl TxExecError {
     fn into_chain_error(self) -> ChainError {
         match self {
-            Self::Permanent(e) | Self::TransientBudget(e) => e,
+            Self::Permanent(e) | Self::TransientBudget(e) | Self::NonDeterministic(e) => e,
         }
     }
 }
 
 impl From<ChainError> for TxExecError {
     fn from(err: ChainError) -> Self {
-        Self::Permanent(err)
+        match err {
+            ChainError::State(_) => Self::NonDeterministic(err),
+            other => Self::Permanent(other),
+        }
     }
 }
 
 impl From<antelope_state::StateError> for TxExecError {
     fn from(err: antelope_state::StateError) -> Self {
-        Self::Permanent(ChainError::from(err))
+        Self::NonDeterministic(ChainError::from(err))
     }
 }
 
 enum TxCpuBillingMode<'a> {
     /// Deterministic block validation: receipt header comes directly from the signed block.
     ValidateReceipt(&'a TransactionReceiptHeader),
+    /// Deterministic scheduled (`Id` receipt) body attempt (`net = 0`, explicit `cpu_usage_us`, PRR-088).
+    ValidateScheduledBody { cpu_usage_us: u32 },
+    /// Deterministic `eosio::onerror` handler on deferred tx failure (`SoftFail`, `net = 0`, PRR-088).
+    ValidateOnerror { cpu_usage_us: u32 },
     /// Implicit `eosio::onblock`: billed `cfg.min_transaction_cpu_usage` to `eosio`, `net = 0` (PRR-003).
     ImplicitOnblock,
     /// Speculative signed admission (`push_transaction`): bill measured CPU (`>= min_cpu_us`) and
@@ -4908,6 +5395,89 @@ fn execute_packed_input_transaction_producing<B: FinalizedBackend>(
     )
 }
 
+fn ship_extras_for_success(
+    trace: &TransactionTrace,
+    elapsed: Duration,
+    partial_header: Option<(TransactionHeader, Vec<antelope_primitives::Extension>)>,
+    account_ram_delta: Option<(Name, i64)>,
+) -> ShipTraceExtras {
+    let action_count = trace.action_traces.len();
+    ShipTraceExtras {
+        partial_header,
+        account_ram_delta,
+        except: None,
+        error_code: None,
+        failed_dtrx_trace: None,
+        action_errors: vec![(None, None); action_count],
+        elapsed_us: i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX),
+        action_elapsed_us: trace
+            .action_traces
+            .iter()
+            .map(|a| i64::try_from(a.elapsed_us).unwrap_or(i64::MAX))
+            .collect(),
+    }
+}
+
+fn collect_billed_accounts(trx: &Transaction, only_bill_first_authorizer: bool) -> Vec<Name> {
+    if only_bill_first_authorizer {
+        trx.first_authorizer().into_iter().collect()
+    } else {
+        let mut set = BTreeSet::new();
+        for act in &trx.actions {
+            for auth in &act.authorization {
+                set.insert(auth.actor);
+            }
+        }
+        set.into_iter().collect()
+    }
+}
+
+fn build_onerror_transaction(
+    sender: Name,
+    sender_id: u128,
+    packed_trx: &[u8],
+    no_duplicate_deferred_id: bool,
+    pending_block_time_us: i64,
+    prev_block_id: &Checksum256,
+    block_num: u32,
+) -> Result<Transaction, ChainError> {
+    let mut data_w = FcWriter::new();
+    sender_id
+        .fc_encode(&mut data_w)
+        .map_err(|e| ChainError::ValidationFailed {
+            block_num,
+            reason: format!("encode onerror sender_id: {e}"),
+        })?;
+    data_w
+        .write_bytes(packed_trx)
+        .map_err(|e| ChainError::ValidationFailed {
+            block_num,
+            reason: format!("encode onerror sent_trx: {e}"),
+        })?;
+
+    let mut header = TransactionHeader::default();
+    if !no_duplicate_deferred_id {
+        let exp_sec = (pending_block_time_us.saturating_add(999_999)) / 1_000_000;
+        header.expiration = u32::try_from(exp_sec.max(0)).unwrap_or(u32::MAX);
+        header.set_reference_block(prev_block_id);
+    }
+
+    Ok(Transaction {
+        header,
+        context_free_actions: Vec::new(),
+        actions: vec![Action {
+            account: EOSIO_ACCOUNT,
+            name: well_known_name("onerror"),
+            authorization: vec![PermissionLevel {
+                actor: sender,
+                permission: well_known_name("active"),
+            }],
+            data: data_w.into_bytes(),
+        }],
+        transaction_extensions: Vec::new(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_transaction_body<B: FinalizedBackend>(
     state: &mut ChainState<B>,
@@ -4920,8 +5490,43 @@ fn execute_transaction_body<B: FinalizedBackend>(
     is_scheduled: bool,
     read_only: bool,
     initial_net_usage: u64,
+    tx_deadline: TxDeadline,
+    billing_mode: TxCpuBillingMode<'_>,
+) -> Result<ExecutedTxOutput, TxExecError> {
+    execute_transaction_body_with_overrides(
+        state,
+        wasm_cache,
+        env,
+        trx,
+        context_free_data,
+        precomputed_trx_id,
+        is_implicit,
+        is_scheduled,
+        read_only,
+        initial_net_usage,
+        tx_deadline,
+        billing_mode,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_transaction_body_with_overrides<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    wasm_cache: &mut PreparedCache,
+    env: &BlockExecEnv<'_>,
+    trx: &Transaction,
+    context_free_data: &[Vec<u8>],
+    precomputed_trx_id: Option<Checksum256>,
+    is_implicit: bool,
+    is_scheduled: bool,
+    read_only: bool,
+    initial_net_usage: u64,
     mut tx_deadline: TxDeadline,
     billing_mode: TxCpuBillingMode<'_>,
+    publication_time_us_override: Option<i64>,
+    initial_receiver_override: Option<Name>,
 ) -> Result<ExecutedTxOutput, TxExecError> {
     let trx_id = match precomputed_trx_id {
         Some(id) => id,
@@ -4930,6 +5535,7 @@ fn execute_transaction_body<B: FinalizedBackend>(
             reason: format!("compute trx id: {e}"),
         })?,
     };
+    let publication_time_us = publication_time_us_override.unwrap_or(env.pending_block_time_us);
 
     let cfa_len = trx.context_free_actions.len();
     let act_len = trx.actions.len();
@@ -4960,6 +5566,7 @@ fn execute_transaction_body<B: FinalizedBackend>(
             Name::EMPTY,
             true,
             read_only,
+            publication_time_us,
             first_ordinal,
             0,
             0,
@@ -4977,6 +5584,7 @@ fn execute_transaction_body<B: FinalizedBackend>(
     // 2. Execute pre-scheduled top-level actions (ordinals `cfa_len+1..=cfa_len+act_len`).
     for (idx, act) in trx.actions.iter().enumerate() {
         let first_ordinal = (cfa_len.saturating_add(idx) as u32) + 1;
+        let receiver = initial_receiver_override.unwrap_or(act.account);
         execute_action_tree(
             state,
             wasm_cache,
@@ -4985,10 +5593,11 @@ fn execute_transaction_body<B: FinalizedBackend>(
             context_free_data,
             &trx_id,
             Cow::Borrowed(act),
-            act.account,
+            receiver,
             Name::EMPTY,
             false,
             read_only,
+            publication_time_us,
             first_ordinal,
             0,
             0,
@@ -5051,6 +5660,24 @@ fn execute_transaction_body<B: FinalizedBackend>(
             }
             (*exp, true, !read_only)
         }
+        TxCpuBillingMode::ValidateScheduledBody { cpu_usage_us } => (
+            TransactionReceiptHeader {
+                status: TransactionStatus::Executed,
+                cpu_usage_us,
+                net_usage_words: VarUint32(0),
+            },
+            true,
+            true,
+        ),
+        TxCpuBillingMode::ValidateOnerror { cpu_usage_us } => (
+            TransactionReceiptHeader {
+                status: TransactionStatus::SoftFail,
+                cpu_usage_us,
+                net_usage_words: VarUint32(0),
+            },
+            true,
+            true,
+        ),
         TxCpuBillingMode::ImplicitOnblock => {
             // Spring `controller.cpp:3365-3375` + `transaction_context.cpp:444-447` (PRR-003):
             // implicit `eosio::onblock` is explicitly billed `cfg.min_transaction_cpu_usage`
@@ -5265,11 +5892,13 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     context_free: bool,
     privileged: bool,
     read_only: bool,
+    publication_time_us: i64,
     num_key_types: u32,
     notified_names: &[Name],
     tx_pending_limits: &mut BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
     block_pending_ref: &BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
     host_deadline: Option<Instant>,
+    cancel_flag: Option<&AtomicBool>,
     slot_idx: usize,
     code_hash: Checksum256,
     vm_type: u8,
@@ -5295,7 +5924,7 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
             read_only,
             block_num: env.block_num,
             pending_block_time_us: env.pending_block_time_us,
-            publication_time_us: env.pending_block_time_us,
+            publication_time_us,
             trx,
             context_free_data,
             max_action_return_value_size: cfg.max_action_return_value_size,
@@ -5313,6 +5942,10 @@ fn run_wasm_apply_slot<B: FinalizedBackend>(
     .with_pending_limits(tx_pending_limits, block_pending_ref);
     let backend = match host_deadline {
         Some(d) => backend.with_execution_deadline(d),
+        None => backend,
+    };
+    let backend = match cancel_flag {
+        Some(flag) => backend.with_cancel_flag(flag),
         None => backend,
     };
     let mut runtime = HostRuntime::new(backend);
@@ -5346,6 +5979,7 @@ fn execute_action_tree<B: FinalizedBackend>(
     sender: Name,
     context_free: bool,
     read_only: bool,
+    publication_time_us: i64,
     first_ordinal: u32,
     creator_ordinal: u32,
     closest_unnotified_ordinal: u32,
@@ -5653,19 +6287,21 @@ fn execute_action_tree<B: FinalizedBackend>(
                     .map(String::as_str)
                     .collect();
                 let compile_t0 = Instant::now();
-                let (slot, savepoint) = env.with_whitelisted_intrinsics(state, |wl_refs| {
-                    wasm_cache.prepare_on_miss(
-                        code_hash,
-                        receiver_meta_post_native.vm_type,
-                        receiver_meta_post_native.vm_version,
-                        &code_row.code,
-                        &wasm_cfg,
-                        wl_refs,
-                        &custom_refs,
-                        allow_modern_profile,
-                        env.block_num,
-                    )
-                })?;
+                let (slot, savepoint) = env
+                    .with_whitelisted_intrinsics(state, |wl_refs| {
+                        wasm_cache.prepare_on_miss(
+                            code_hash,
+                            receiver_meta_post_native.vm_type,
+                            receiver_meta_post_native.vm_version,
+                            &code_row.code,
+                            &wasm_cfg,
+                            wl_refs,
+                            &custom_refs,
+                            allow_modern_profile,
+                            env.block_num,
+                        )
+                    })
+                    .map_err(TxExecError::NonDeterministic)?;
                 tx_deadline.pause_for(compile_t0.elapsed());
                 (slot, savepoint, false)
             };
@@ -5721,11 +6357,13 @@ fn execute_action_tree<B: FinalizedBackend>(
                     context_free,
                     privileged,
                     read_only,
+                    publication_time_us,
                     num_key_types,
                     notified_names.as_slice(),
                     tx_pending_limits,
                     &block_pending_ref,
                     tx_deadline.host_deadline(),
+                    tx_deadline.cancel_flag(),
                     slot_idx,
                     code_hash,
                     receiver_meta_post_native.vm_type,
@@ -5747,7 +6385,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                             }
                             env.invalidate_all_caches();
                         }
-                        return Err(TxExecError::Permanent(e));
+                        return Err(TxExecError::NonDeterministic(e));
                     }
                 }
             };
@@ -5786,18 +6424,20 @@ fn execute_action_tree<B: FinalizedBackend>(
                     .map(String::as_str)
                     .collect();
                 let fb_compile_t0 = Instant::now();
-                let fb_slot = env.with_whitelisted_intrinsics(state, |wl_refs| {
-                    wasm_cache.reprepare_software_bounds_fallback(
-                        code_hash,
-                        receiver_meta_post_native.vm_type,
-                        receiver_meta_post_native.vm_version,
-                        &code_row.code,
-                        &wasm_cfg,
-                        wl_refs,
-                        &custom_refs,
-                        env.block_num,
-                    )
-                })?;
+                let fb_slot = env
+                    .with_whitelisted_intrinsics(state, |wl_refs| {
+                        wasm_cache.reprepare_software_bounds_fallback(
+                            code_hash,
+                            receiver_meta_post_native.vm_type,
+                            receiver_meta_post_native.vm_version,
+                            &code_row.code,
+                            &wasm_cfg,
+                            wl_refs,
+                            &custom_refs,
+                            env.block_num,
+                        )
+                    })
+                    .map_err(TxExecError::NonDeterministic)?;
                 tx_deadline.pause_for(fb_compile_t0.elapsed());
                 if tx_deadline.is_expired() {
                     return Err(classify_deadline_err(
@@ -5829,11 +6469,13 @@ fn execute_action_tree<B: FinalizedBackend>(
                     context_free,
                     privileged,
                     read_only,
+                    publication_time_us,
                     num_key_types,
                     notified_names.as_slice(),
                     tx_pending_limits,
                     &block_pending_ref,
                     tx_deadline.host_deadline(),
+                    tx_deadline.cancel_flag(),
                     fb_slot,
                     code_hash,
                     receiver_meta_post_native.vm_type,
@@ -5841,7 +6483,8 @@ fn execute_action_tree<B: FinalizedBackend>(
                     allow_modern_profile,
                     &retry_invocation,
                     true,
-                )?
+                )
+                .map_err(TxExecError::NonDeterministic)?
             } else {
                 if needs_savepoint {
                     state.squash_session()?;
@@ -6107,6 +6750,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 cfa_sender,
                 true,
                 read_only,
+                publication_time_us,
                 cfa_ordinal,
                 cfa_creator,
                 cfa_closest_unnotified,
@@ -6135,6 +6779,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                 inl_sender,
                 false,
                 read_only,
+                publication_time_us,
                 inl_ordinal,
                 inl_creator,
                 inl_closest_unnotified,

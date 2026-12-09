@@ -532,6 +532,7 @@ pub struct ApplyHostBackend<'a, B: FinalizedBackend> {
     contracts_console: bool,
     is_speculative_block: bool,
     execution_deadline: Option<std::time::Instant>,
+    cancel_flag: Option<&'a std::sync::atomic::AtomicBool>,
     cached_num_supported_key_types: Option<u32>,
     // Pending `set_resource_limits` overrides (deferred to `finish_block` totals, PRR-002):
     tx_pending_limits: Option<&'a mut BTreeMap<u64, ResourceLimitsRow>>,
@@ -695,6 +696,14 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
         self
     }
 
+    /// Attaches an optional cooperative cancellation flag checked alongside `execution_deadline`
+    /// in [`HostBackend::check_deadline`] (`PRR-012`).
+    #[must_use]
+    pub const fn with_cancel_flag(mut self, cancel: &'a std::sync::atomic::AtomicBool) -> Self {
+        self.cancel_flag = Some(cancel);
+        self
+    }
+
     /// Attaches transaction-scoped and block-scoped pending `set_resource_limits` maps so
     /// quota updates remain pending until `finish_block` (`process_account_limit_updates`, PRR-002).
     #[must_use]
@@ -745,6 +754,7 @@ impl<'a, B: FinalizedBackend> ApplyHostBackend<'a, B> {
             contracts_console: params.contracts_console,
             is_speculative_block: params.is_speculative_block,
             execution_deadline: None,
+            cancel_flag: None,
             cached_num_supported_key_types: None,
             tx_pending_limits: None,
             block_pending_limits: None,
@@ -1020,6 +1030,11 @@ impl<B: FinalizedBackend> HostBackend for ApplyHostBackend<'_, B> {
     }
 
     fn check_deadline(&self) -> Result<(), antelope_wasm_engine::TrapKind> {
+        if let Some(cancel) = self.cancel_flag
+            && cancel.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(antelope_wasm_engine::TrapKind::DeadlineExceeded);
+        }
         if let Some(deadline) = self.execution_deadline
             && std::time::Instant::now() >= deadline
         {

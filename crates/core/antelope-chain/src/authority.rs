@@ -884,6 +884,32 @@ pub fn check_actions_authorization(
         provided_permissions,
         satisfied_authorizations,
         cfg,
+        false,
+    )
+    .map_err(AuthCheckError::into_chain_error)
+}
+
+/// Dry-run (`compute_transaction`) variant of [`check_actions_authorization`] matching Spring
+/// `authorization_manager::check_authorization(..., check_but_dont_fail = true)`
+/// (`authorization_manager.cpp:566, 581`, PRR-012):
+/// verifies permission existence, special `eosio` auth rules, and linked minimum permissions,
+/// while treating unsatisfied authorizations and unused signing keys as non-fatal.
+pub fn check_actions_authorization_dry_run(
+    lookup: &dyn PermissionLookup,
+    actions: &[Action],
+    provided_keys: &BTreeSet<WirePublicKey>,
+    provided_permissions: &BTreeSet<PermissionLevel>,
+    satisfied_authorizations: &BTreeSet<PermissionLevel>,
+    cfg: &AuthCheckConfig,
+) -> Result<(), ChainError> {
+    check_actions_authorization_classified(
+        lookup,
+        actions,
+        provided_keys,
+        provided_permissions,
+        satisfied_authorizations,
+        cfg,
+        true,
     )
     .map_err(AuthCheckError::into_chain_error)
 }
@@ -911,6 +937,7 @@ pub fn check_actions_authorization_for_host(
         provided_permissions,
         satisfied_authorizations,
         cfg,
+        false,
     ) {
         Ok(()) => Ok(true),
         Err(AuthCheckError::Authorization(_)) => Ok(false),
@@ -925,6 +952,7 @@ fn check_actions_authorization_classified(
     provided_permissions: &BTreeSet<PermissionLevel>,
     satisfied_authorizations: &BTreeSet<PermissionLevel>,
     cfg: &AuthCheckConfig,
+    check_but_dont_fail: bool,
 ) -> Result<(), AuthCheckError> {
     let delay_max_us = i64::from(cfg.max_transaction_delay_sec).saturating_mul(1_000_000);
     let effective_delay_us = if cfg.provided_delay_us >= delay_max_us {
@@ -1055,7 +1083,9 @@ fn check_actions_authorization_classified(
             provided_permissions,
             effective_delay_us,
         );
-        if !checker.satisfied_permission_with_delay(declared, effective_delay_us) {
+        if !check_but_dont_fail
+            && !checker.satisfied_permission_with_delay(declared, effective_delay_us)
+        {
             return Err(AuthCheckError::Authorization(
                 ChainError::ValidationFailed {
                     block_num: cfg.block_num,
@@ -1066,7 +1096,7 @@ fn check_actions_authorization_classified(
                 },
             ));
         }
-        if !cfg.allow_unused_keys && !checker.all_keys_used() {
+        if !check_but_dont_fail && !cfg.allow_unused_keys && !checker.all_keys_used() {
             return Err(AuthCheckError::Authorization(
                 ChainError::ValidationFailed {
                     block_num: cfg.block_num,
@@ -1166,7 +1196,7 @@ fn check_actions_authorization_classified(
     }
 
     for (perm, delay_us) in permissions_to_satisfy {
-        if !checker.satisfied_permission_with_delay(perm, delay_us) {
+        if !checker.satisfied_permission_with_delay(perm, delay_us) && !check_but_dont_fail {
             return Err(AuthCheckError::Authorization(
                 ChainError::ValidationFailed {
                     block_num: cfg.block_num,
@@ -1179,7 +1209,7 @@ fn check_actions_authorization_classified(
         }
     }
 
-    if !cfg.allow_unused_keys && !checker.all_keys_used() {
+    if !check_but_dont_fail && !cfg.allow_unused_keys && !checker.all_keys_used() {
         return Err(AuthCheckError::Authorization(
             ChainError::ValidationFailed {
                 block_num: cfg.block_num,

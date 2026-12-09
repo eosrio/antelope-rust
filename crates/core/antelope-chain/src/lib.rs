@@ -20,11 +20,11 @@ pub mod trx;
 pub use authority::{
     AuthCheckConfig, Authority, AuthorityChecker, DeferredTxLookupRecord, EOSIO_ACCOUNT,
     MAX_PQ_SIG_VERIFICATIONS_PER_TX, PermissionLevelWeight, PermissionLookup, PermissionRecord,
-    WaitWeight, check_actions_authorization, check_actions_authorization_for_host,
-    check_permission_authorization, collect_candidate_pq_keys, lookup_linked_permission,
-    lookup_minimum_permission, permission_satisfies, pq_key_hint, recover_transaction_keys,
-    recover_transaction_keys_for_spec, resolve_transaction_keys_for_spec,
-    validate_authority_key_types_for_spec, well_known_name,
+    WaitWeight, check_actions_authorization, check_actions_authorization_dry_run,
+    check_actions_authorization_for_host, check_permission_authorization,
+    collect_candidate_pq_keys, lookup_linked_permission, lookup_minimum_permission,
+    permission_satisfies, pq_key_hint, recover_transaction_keys, recover_transaction_keys_for_spec,
+    resolve_transaction_keys_for_spec, validate_authority_key_types_for_spec, well_known_name,
 };
 pub use controller::{BlockApplyOutcome, ChainController, ChainError, HeadState};
 pub use deep_hooks::{
@@ -35,7 +35,7 @@ pub use exec::{
     BlockExecutionProfile, DEFAULT_EXECUTION_THREAD_STACK_BYTES, DEFAULT_READ_ONLY_TRX_TIME_US,
     DEFAULT_SPECULATIVE_TRX_TIME_US, DetailedBlockOutcome, ExecutionTier,
     MAX_NATIVE_WASM_STACK_BYTES, ProduceBlockRequest, ProducedBlockOutcome,
-    RejectedMempoolTransaction, SavannaChainController, WasmCacheStats,
+    RejectedMempoolTransaction, SavannaChainController, SpeculativeTrxOptions, WasmCacheStats,
     current_thread_stack_remaining_bytes, required_execution_thread_stack_bytes,
     verify_block_body_integrity,
 };
@@ -58,18 +58,22 @@ pub use prerecover::{
 pub use query::{
     AccountPermissionInfo, AccountQueryInfo, AccountResourceLimit, AccountsByAuthorizersCursor,
     AccountsByAuthorizersRequest, AccountsByAuthorizersResult, Asset, AuthorizedAccountEntry,
-    AuthorizerAccountFilter, AuthorizerKind, ChainInfoSnapshot, CurrencyStats,
-    DEFAULT_ACCOUNTS_BY_AUTHORIZERS_LIMIT, DEFAULT_TABLE_ROWS_LIMIT,
-    MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT, MAX_PRODUCERS_LIMIT, MAX_TABLE_ROWS_LIMIT,
-    ProducersQueryRequest, ProducersQueryResult, RawCodeAndAbi, RawTableRow, TableBoundKey,
-    TableIndexKind, TableRowsRawResult, TableRowsRequest, get_abi_bytes, get_account_info,
-    get_accounts_by_authorizers, get_code_hash, get_currency_balance, get_currency_stats,
-    get_producers_raw, get_raw_code_and_abi, get_required_keys, get_table_rows_raw,
+    AuthorizerAccountFilter, AuthorizerKind, ChainInfoSnapshot, CurrencyBalanceBudgetedResult,
+    CurrencyStats, CurrencyStatsBudgetedResult, DEFAULT_ACCOUNTS_BY_AUTHORIZERS_LIMIT,
+    DEFAULT_TABLE_ROWS_LIMIT, MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT, MAX_PRODUCERS_LIMIT,
+    MAX_TABLE_ROWS_LIMIT, ProducersQueryRequest, ProducersQueryResult, QueryBudget, RawCodeAndAbi,
+    RawTableRow, TableBoundKey, TableIndexKind, TableRowsRawResult, TableRowsRequest,
+    get_abi_bytes, get_account_eosio_any_linked_actions, get_account_info,
+    get_accounts_by_authorizers, get_accounts_by_authorizers_budgeted, get_code_hash,
+    get_currency_balance, get_currency_balance_budgeted, get_currency_stats,
+    get_currency_stats_budgeted, get_producers_raw, get_producers_raw_budgeted,
+    get_raw_code_and_abi, get_required_keys, get_table_rows_raw, get_table_rows_raw_budgeted,
     parse_index_position, symbol_code_to_u64,
 };
 pub use ship::{
-    BlockFinalityData, SHIP_TABLE_ORDER, ShipBlockDeltas, ShipRowDelta, ShipTableDelta,
-    UncommittedTableDiff, build_ship_block_deltas, build_ship_block_deltas_ordered,
+    BlockFinalityData, SHIP_TABLE_ORDER, ShipBlockDeltas, ShipFullStateSummary, ShipRowDelta,
+    ShipTableDelta, ShipTraceExtras, UncommittedTableDiff, build_ship_block_deltas,
+    build_ship_block_deltas_ordered, encode_ship_row_bytes, write_ship_full_state_deltas,
 };
 pub use state_adapter::{
     ACCOUNT_FLAG_PRIVILEGED, ChainPermissionRow, RATE_LIMITING_PRECISION, StatePermissionLookup,

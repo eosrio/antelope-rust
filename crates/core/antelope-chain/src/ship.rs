@@ -9,19 +9,24 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::io::Write;
 
 use antelope_crypto::{BlsPublicKey, bls_public_key_to_str};
 use antelope_finality::FinalizerPolicy;
 use antelope_primitives::{
-    BlockSlot, Checksum256, CodecError, FcDecode, FcEncode, FcReader, FcWriter,
-    ProducerAuthoritySchedule,
+    BlockSlot, Checksum256, CodecError, Extension, FcDecode, FcEncode, FcReader, FcWriter, Name,
+    ProducerAuthoritySchedule, TransactionHeader,
 };
-use antelope_state::{ChainbaseTable, Key256, OrderedTableDiff, decode_primary_row_key};
+use antelope_state::{
+    ChainState, ChainbaseTable, FinalizedBackend, Key256, OrderedTableDiff, StateError,
+    StorageSlot, decode_primary_row_key,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::authority::Authority;
 use crate::controller::ChainError;
 use crate::state_adapter::ACCOUNT_FLAG_PRIVILEGED;
+use crate::trx::TransactionTrace;
 
 /// Exact 19 chainbase tables emitted by Spring's `state_history::pack_deltas()`
 /// in exact `create_deltas.cpp:160-185` order.
@@ -79,6 +84,40 @@ pub struct ShipBlockDeltas {
     pub block_id: Checksum256,
     /// Non-empty table deltas in exact Spring `create_deltas.cpp:160-185` order.
     pub tables: Vec<ShipTableDelta>,
+}
+
+/// Non-consensus per-transaction SHiP trace metadata carried alongside [`TransactionTrace`]
+/// inside [`crate::DetailedBlockOutcome`] without altering [`TransactionTrace`]'s serde schema
+/// (`PRR-059`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShipTraceExtras {
+    /// Partial transaction header and extensions (populated for scheduled `Id` receipts and
+    /// `eosio::onerror` traces where the block body carries only a transaction ID).
+    pub partial_header: Option<(TransactionHeader, Vec<Extension>)>,
+    /// Transaction-level RAM delta (e.g., `(gto.payer, -(billable_size + packed_len))` on GTO removal).
+    pub account_ram_delta: Option<(Name, i64)>,
+    /// Exception diagnostic text when execution failed (`None` on clean success or when uncollected).
+    pub except: Option<String>,
+    /// Numeric Antelope error code when execution failed (`None` on success or when uncollected).
+    pub error_code: Option<u64>,
+    /// Inner failed deferred transaction trace and extras attached to `eosio::onerror` (`SoftFail`/`HardFail`).
+    pub failed_dtrx_trace: Option<Box<(TransactionTrace, ShipTraceExtras)>>,
+    /// Per-action `(except, error_code)` aligned 1:1 with [`TransactionTrace::action_traces`].
+    pub action_errors: Vec<(Option<String>, Option<u64>)>,
+    /// Total wall-clock elapsed execution time in microseconds (`0` when uncollected).
+    pub elapsed_us: i64,
+    /// Per-action wall-clock elapsed execution times in microseconds aligned 1:1 with `action_traces`.
+    pub action_elapsed_us: Vec<i64>,
+}
+
+/// Summary returned by [`write_ship_full_state_deltas`] after streaming a full-state SHiP
+/// `table_delta_v0` snapshot entry (`PRR-061`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct ShipFullStateSummary {
+    /// Non-empty emitted SHiP tables and exact row counts in [`SHIP_TABLE_ORDER`].
+    pub tables: Vec<(&'static str, u64)>,
+    /// Exact number of uncompressed wire bytes written to the output sink.
+    pub uncompressed_bytes: u64,
 }
 
 impl ShipBlockDeltas {
@@ -546,6 +585,179 @@ fn include_delta_for_table(
         }
         _ => Ok(true),
     }
+}
+
+/// Encodes a single chainbase row into exact Spring `state_history/serialization.hpp` wire bytes
+/// (`struct_version` + domain fields, including `contract_index256` 16-byte half-reversal).
+///
+/// Shared by both per-block SHiP deltas ([`build_ship_block_deltas_ordered`]) and full-state
+/// streaming SHiP snapshots ([`write_ship_full_state_deltas`], `PRR-061`).
+pub fn encode_ship_row_bytes(
+    table: ChainbaseTable,
+    key: &[u8],
+    value: &[u8],
+    block_num: u32,
+) -> Result<Vec<u8>, ChainError> {
+    encode_ship_row(table, key, value, block_num)
+}
+
+/// Streams a complete full-state Spring SHiP `table_delta_v0` snapshot entry (`create_deltas.cpp`
+/// `pack_deltas(..., full_snapshot = true)`, `PRR-061`) directly to `out` with `O(1)` extra RAM.
+///
+/// Guarantees:
+/// - Fails closed unless `state.is_overlay_empty()` (all state must be finalized in the backend).
+/// - Acquires one backend MVCC read scope (`begin_read_scope`) so table counts and row streams
+///   observe the exact same finalized snapshot.
+/// - Counts non-empty tables in `O(1)` via `ChainState::slot_entry_count` (no value reads in the
+///   count pass), emits `varuint32(non_empty_tables)`, and streams each table in
+///   [`SHIP_TABLE_ORDER`] with `varuint32(0)`, table name, `varuint32(rows)`, and per-row
+///   `0x01 + fc_bytes(encode_ship_row_bytes(...))` without applying any `include_delta` filter.
+/// - Invokes `progress(table_name, rows_written_for_table)` periodically (every 4,096 rows) and
+///   once at the end of every non-empty table.
+pub fn write_ship_full_state_deltas<B: FinalizedBackend, W: Write>(
+    state: &ChainState<B>,
+    block_num: u32,
+    out: &mut W,
+    progress: &mut dyn FnMut(&'static str, u64),
+) -> Result<ShipFullStateSummary, ChainError> {
+    if !state.is_overlay_empty() {
+        return Err(ChainError::ValidationFailed {
+            block_num,
+            reason: "write_ship_full_state_deltas requires an empty uncommitted/reversible overlay"
+                .into(),
+        });
+    }
+
+    let _read_scope = state.begin_read_scope()?;
+
+    let mut non_empty: Vec<(ChainbaseTable, &'static str, u32)> = Vec::new();
+    for table in SHIP_TABLE_ORDER {
+        let count = state.slot_entry_count(StorageSlot::from_chainbase_table(table))?;
+        if count == 0 {
+            continue;
+        }
+        let count_u32 = u32::try_from(count).map_err(|_| ChainError::ValidationFailed {
+            block_num,
+            reason: format!(
+                "SHiP full-state table '{:?}' row count {count} exceeds varuint32",
+                table
+            ),
+        })?;
+        let name = table
+            .ship_table_name()
+            .expect("SHIP_TABLE_ORDER entries always have a SHiP table name");
+        non_empty.push((table, name, count_u32));
+    }
+
+    struct CountingWriter<'a, W: Write> {
+        inner: &'a mut W,
+        written: u64,
+    }
+
+    impl<W: Write> CountingWriter<'_, W> {
+        fn write_all_tracked(&mut self, bytes: &[u8], block_num: u32) -> Result<(), ChainError> {
+            self.inner
+                .write_all(bytes)
+                .map_err(|e| ChainError::ValidationFailed {
+                    block_num,
+                    reason: format!("SHiP full-state delta write failed: {e}"),
+                })?;
+            self.written = self.written.saturating_add(bytes.len() as u64);
+            Ok(())
+        }
+    }
+
+    let mut writer = CountingWriter {
+        inner: out,
+        written: 0,
+    };
+    let mut scratch = FcWriter::new();
+
+    // Leading table count (`create_deltas.cpp:158`).
+    scratch.write_varuint32(non_empty.len() as u32);
+    writer.write_all_tracked(scratch.as_slice(), block_num)?;
+
+    const PROGRESS_STRIDE: u64 = 4_096;
+    let mut summary_tables: Vec<(&'static str, u64)> = Vec::with_capacity(non_empty.len());
+
+    for (table, table_name, expected_count) in non_empty {
+        let mut hdr = FcWriter::new();
+        hdr.write_varuint32(0); // `table_delta = variant<table_delta_v0>`
+        hdr.write_str(table_name)
+            .map_err(|e| ship_err(block_num, table, e))?;
+        hdr.write_varuint32(expected_count);
+        writer.write_all_tracked(hdr.as_slice(), block_num)?;
+
+        let mut emitted = 0u64;
+        let mut stream_err: Option<ChainError> = None;
+        let visit_res = state.for_each_finalized_in_slot(
+            StorageSlot::from_chainbase_table(table),
+            &mut |k, v| {
+                let row_bytes = match encode_ship_row_bytes(table, k, v, block_num) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        stream_err = Some(e);
+                        return Err(StateError::InvalidOperation(
+                            "ship row encode aborted".into(),
+                        ));
+                    }
+                };
+                let mut row_hdr = FcWriter::new();
+                let row_len = match u32::try_from(row_bytes.len()) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        stream_err = Some(ship_err(
+                            block_num,
+                            table,
+                            CodecError::ArrayTooLarge {
+                                len: row_bytes.len(),
+                            },
+                        ));
+                        return Err(StateError::InvalidOperation(
+                            "ship row length overflow".into(),
+                        ));
+                    }
+                };
+                row_hdr.write_raw(&[1u8]); // `present = true`
+                row_hdr.write_varuint32(row_len);
+                if let Err(e) = writer.write_all_tracked(row_hdr.as_slice(), block_num) {
+                    stream_err = Some(e);
+                    return Err(StateError::InvalidOperation("ship write aborted".into()));
+                }
+                if let Err(e) = writer.write_all_tracked(&row_bytes, block_num) {
+                    stream_err = Some(e);
+                    return Err(StateError::InvalidOperation("ship write aborted".into()));
+                }
+                emitted = emitted.saturating_add(1);
+                if emitted.is_multiple_of(PROGRESS_STRIDE) {
+                    progress(table_name, emitted);
+                }
+                Ok(())
+            },
+        );
+
+        if let Some(err) = stream_err {
+            return Err(err);
+        }
+        visit_res?;
+        if emitted != u64::from(expected_count) {
+            return Err(ChainError::ValidationFailed {
+                block_num,
+                reason: format!(
+                    "SHiP full-state table '{table_name}' count mismatch: counted {expected_count}, streamed {emitted}"
+                ),
+            });
+        }
+        if !emitted.is_multiple_of(PROGRESS_STRIDE) {
+            progress(table_name, emitted);
+        }
+        summary_tables.push((table_name, emitted));
+    }
+
+    Ok(ShipFullStateSummary {
+        tables: summary_tables,
+        uncompressed_bytes: writer.written,
+    })
 }
 
 /// Encodes one row into exact Spring `libraries/state_history/include/eosio/state_history/serialization.hpp`

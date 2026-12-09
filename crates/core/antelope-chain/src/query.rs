@@ -7,6 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use antelope_primitives::{
     BlockSlot, Checksum256, FcDecode, FcEncode, FcReader, Name, PermissionLevel, TimingSpec,
@@ -23,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::authority::{
     AuthCheckConfig, Authority, AuthorityChecker, EOSIO_ACCOUNT, PermissionLookup,
-    lookup_minimum_permission, permission_satisfies,
+    lookup_minimum_permission, permission_satisfies, well_known_name,
 };
 use crate::controller::ChainError;
 use crate::features::{FeatureSet, ProtocolFeature};
@@ -50,6 +53,68 @@ pub const MAX_ACCOUNTS_BY_AUTHORIZERS_LIMIT: u32 = 10_000;
 /// Maximum hex characters permitted for an FC-encoded key inside an
 /// [`AccountsByAuthorizersCursor`] (accommodates 2,592-byte ML-DSA keys while bounding DoS input).
 const MAX_CURSOR_KEY_HEX_LEN: usize = 8_192;
+
+/// Cooperative wall-clock, row-scan, and cancellation budget for read-only state queries
+/// (`PRR-044` / `PRR-045`).
+///
+/// Passed to `*_budgeted` query helpers so HTTP/Deep API handlers can bound scan work on
+/// off-writer snapshots and return partial results (`more = true` + cursor) when a budget hits.
+#[derive(Debug, Clone, Default)]
+pub struct QueryBudget {
+    /// Optional absolute wall-clock deadline after which scanning stops with partial results.
+    pub deadline: Option<Instant>,
+    /// Optional maximum number of storage rows scanned before stopping with partial results.
+    pub max_scanned_rows: Option<usize>,
+    /// Optional cooperative cancellation flag polled during row scans.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl QueryBudget {
+    /// Returns `true` iff the row-scan cap, wall-clock deadline, or cooperative cancel flag
+    /// has been reached.
+    #[inline]
+    #[must_use]
+    pub fn is_exhausted(&self, scanned_rows: usize) -> bool {
+        if let Some(max) = self.max_scanned_rows
+            && scanned_rows >= max
+        {
+            return true;
+        }
+        if let Some(cancel) = &self.cancel
+            && cancel.load(Ordering::Relaxed)
+        {
+            return true;
+        }
+        if let Some(deadline) = self.deadline
+            && Instant::now() >= deadline
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// Result returned by [`get_currency_balance_budgeted`] (`PRR-045`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CurrencyBalanceBudgetedResult {
+    /// Matching balances decoded before completion or budget exhaustion.
+    pub balances: Vec<Asset>,
+    /// `true` iff additional rows existed in `(code, account, "accounts")` when the budget hit.
+    pub more: bool,
+    /// Primary key of the next unread row when `more == true`.
+    pub next_key: Option<u64>,
+}
+
+/// Result returned by [`get_currency_stats_budgeted`] (`PRR-045`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CurrencyStatsBudgetedResult {
+    /// Matching token stats decoded before completion or budget exhaustion.
+    pub stats: BTreeMap<String, CurrencyStats>,
+    /// `true` iff additional rows existed in `(code, symbol_code, "stat")` when the budget hit.
+    pub more: bool,
+    /// Primary key of the next unread row when `more == true`.
+    pub next_key: Option<u64>,
+}
 
 /// Antelope fixed-point `asset` (`amount: i64`, `symbol: u64` = `precision | (ascii << 8)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,6 +792,42 @@ pub fn get_account_info<B: FinalizedBackend>(
     }))
 }
 
+/// Returns all `(contract, action)` pairs linked to the virtual `eosio.any` permission on
+/// `account` (`PRR-064`).
+///
+/// Kept as a standalone helper so existing [`AccountQueryInfo`] struct literals remain 100%
+/// source-compatible across crates.
+pub fn get_account_eosio_any_linked_actions<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    account: Name,
+) -> Result<Vec<(Name, Name)>, ChainError> {
+    let raw_acct = account.as_u64();
+    let eosio_any = well_known_name("eosio.any").as_u64();
+    let owner_be = raw_acct.to_be_bytes();
+    let mut link_cursor = encode_permission_link_key(raw_acct, 0, 0).to_vec();
+    let mut first_link = true;
+    let mut linked = Vec::new();
+    while let Some((k, _)) = if first_link {
+        first_link = false;
+        state.lower_bound_slot(StorageSlot::PermissionLink, &link_cursor)?
+    } else {
+        state.upper_bound_slot(StorageSlot::PermissionLink, &link_cursor)?
+    } {
+        if k.len() != 24 || k[0..8] != owner_be {
+            break;
+        }
+        let code_raw = u64::from_be_bytes(k[8..16].try_into().expect("8 bytes"));
+        let msg_raw = u64::from_be_bytes(k[16..24].try_into().expect("8 bytes"));
+        if let Some(link) = state.get_permission_link(raw_acct, code_raw, msg_raw)?
+            && link.required_permission == eosio_any
+        {
+            linked.push((Name::from_raw(link.code), Name::from_raw(link.message_type)));
+        }
+        link_cursor = k;
+    }
+    Ok(linked)
+}
+
 fn secondary_table_name(table: Name, index_position: u8) -> Result<u64, ChainError> {
     if !(2..=17).contains(&index_position) {
         return Err(ChainError::Spec(format!(
@@ -820,6 +921,18 @@ pub fn get_table_rows_raw<B: FinalizedBackend>(
     state: &ChainState<B>,
     req: &TableRowsRequest,
 ) -> Result<TableRowsRawResult, ChainError> {
+    get_table_rows_raw_budgeted(state, req, &QueryBudget::default())
+}
+
+/// Budget-bounded variant of [`get_table_rows_raw`] (`PRR-045`).
+///
+/// Stops scanning as soon as `budget` exhausts (deadline, `max_scanned_rows`, or `cancel`) and
+/// returns partial rows with `more = true` and `next_key` pointing at the next unscanned row.
+pub fn get_table_rows_raw_budgeted<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    req: &TableRowsRequest,
+    budget: &QueryBudget,
+) -> Result<TableRowsRawResult, ChainError> {
     let code = req.code.as_u64();
     let scope = req.scope;
     let table = req.table.as_u64();
@@ -836,26 +949,28 @@ pub fn get_table_rows_raw<B: FinalizedBackend>(
     };
 
     match kind {
-        TableIndexKind::Primary => query_primary_rows(state, code, scope, table, req, limit),
+        TableIndexKind::Primary => {
+            query_primary_rows(state, code, scope, table, req, limit, budget)
+        }
         TableIndexKind::SecondaryI64 => {
             let sec_table = secondary_table_name(req.table, req.index_position)?;
-            query_idx64_rows(state, code, scope, table, sec_table, req, limit)
+            query_idx64_rows(state, code, scope, table, sec_table, req, limit, budget)
         }
         TableIndexKind::SecondaryI128 => {
             let sec_table = secondary_table_name(req.table, req.index_position)?;
-            query_idx128_rows(state, code, scope, table, sec_table, req, limit)
+            query_idx128_rows(state, code, scope, table, sec_table, req, limit, budget)
         }
         TableIndexKind::SecondaryI256 => {
             let sec_table = secondary_table_name(req.table, req.index_position)?;
-            query_idx256_rows(state, code, scope, table, sec_table, req, limit)
+            query_idx256_rows(state, code, scope, table, sec_table, req, limit, budget)
         }
         TableIndexKind::SecondaryFloat64 => {
             let sec_table = secondary_table_name(req.table, req.index_position)?;
-            query_idx_double_rows(state, code, scope, table, sec_table, req, limit)
+            query_idx_double_rows(state, code, scope, table, sec_table, req, limit, budget)
         }
         TableIndexKind::SecondaryFloat128 => {
             let sec_table = secondary_table_name(req.table, req.index_position)?;
-            query_idx_long_double_rows(state, code, scope, table, sec_table, req, limit)
+            query_idx_long_double_rows(state, code, scope, table, sec_table, req, limit, budget)
         }
     }
 }
@@ -867,6 +982,7 @@ fn query_primary_rows<B: FinalizedBackend>(
     table: u64,
     req: &TableRowsRequest,
     limit: usize,
+    budget: &QueryBudget,
 ) -> Result<TableRowsRawResult, ChainError> {
     let lb = match &req.lower_bound {
         Some(b) => extract_u64_bound(b)?,
@@ -883,6 +999,7 @@ fn query_primary_rows<B: FinalizedBackend>(
     let mut rows = Vec::new();
     let mut more = false;
     let mut next_key = String::new();
+    let mut scanned = 0usize;
 
     if !req.reverse {
         let mut cur = state.kv_lowerbound(code, scope, table, lb)?;
@@ -890,11 +1007,12 @@ fn query_primary_rows<B: FinalizedBackend>(
             if rec.primary_key > ub {
                 break;
             }
-            if rows.len() == limit {
+            if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
                 next_key = rec.primary_key.to_string();
                 break;
             }
+            scanned += 1;
             let pk = rec.primary_key;
             rows.push(RawTableRow {
                 primary_key: pk,
@@ -916,11 +1034,12 @@ fn query_primary_rows<B: FinalizedBackend>(
             if rec.primary_key < lb {
                 break;
             }
-            if rows.len() == limit {
+            if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
                 next_key = rec.primary_key.to_string();
                 break;
             }
+            scanned += 1;
             let pk = rec.primary_key;
             rows.push(RawTableRow {
                 primary_key: pk,
@@ -938,6 +1057,7 @@ fn query_primary_rows<B: FinalizedBackend>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_idx64_rows<B: FinalizedBackend>(
     state: &ChainState<B>,
     code: u64,
@@ -946,6 +1066,7 @@ fn query_idx64_rows<B: FinalizedBackend>(
     sec_table: u64,
     req: &TableRowsRequest,
     limit: usize,
+    budget: &QueryBudget,
 ) -> Result<TableRowsRawResult, ChainError> {
     let lb = match &req.lower_bound {
         Some(b) => extract_u64_bound(b)?,
@@ -962,6 +1083,7 @@ fn query_idx64_rows<B: FinalizedBackend>(
     let mut rows = Vec::new();
     let mut more = false;
     let mut next_key = String::new();
+    let mut scanned = 0usize;
 
     if !req.reverse {
         let mut cur = state.idx64_lowerbound(code, scope, sec_table, lb)?;
@@ -969,11 +1091,12 @@ fn query_idx64_rows<B: FinalizedBackend>(
             if sec > ub {
                 break;
             }
-            if rows.len() == limit {
+            if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
                 next_key = sec.to_string();
                 break;
             }
+            scanned += 1;
             if let Some(kv) = state.kv_get(code, scope, table, pk)? {
                 rows.push(RawTableRow {
                     primary_key: pk,
@@ -996,11 +1119,12 @@ fn query_idx64_rows<B: FinalizedBackend>(
             if sec < lb {
                 break;
             }
-            if rows.len() == limit {
+            if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
                 next_key = sec.to_string();
                 break;
             }
+            scanned += 1;
             if let Some(kv) = state.kv_get(code, scope, table, pk)? {
                 rows.push(RawTableRow {
                     primary_key: pk,
@@ -1019,6 +1143,7 @@ fn query_idx64_rows<B: FinalizedBackend>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_idx128_rows<B: FinalizedBackend>(
     state: &ChainState<B>,
     code: u64,
@@ -1027,6 +1152,7 @@ fn query_idx128_rows<B: FinalizedBackend>(
     sec_table: u64,
     req: &TableRowsRequest,
     limit: usize,
+    budget: &QueryBudget,
 ) -> Result<TableRowsRawResult, ChainError> {
     let lb = match &req.lower_bound {
         Some(b) => extract_u128_bound(b)?,
@@ -1043,6 +1169,7 @@ fn query_idx128_rows<B: FinalizedBackend>(
     let mut rows = Vec::new();
     let mut more = false;
     let mut next_key = String::new();
+    let mut scanned = 0usize;
 
     if !req.reverse {
         let mut cur = state.idx128_lowerbound(code, scope, sec_table, lb)?;
@@ -1050,11 +1177,12 @@ fn query_idx128_rows<B: FinalizedBackend>(
             if sec > ub {
                 break;
             }
-            if rows.len() == limit {
+            if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
                 next_key = sec.to_string();
                 break;
             }
+            scanned += 1;
             if let Some(kv) = state.kv_get(code, scope, table, pk)? {
                 rows.push(RawTableRow {
                     primary_key: pk,
@@ -1077,11 +1205,12 @@ fn query_idx128_rows<B: FinalizedBackend>(
             if sec < lb {
                 break;
             }
-            if rows.len() == limit {
+            if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
                 next_key = sec.to_string();
                 break;
             }
+            scanned += 1;
             if let Some(kv) = state.kv_get(code, scope, table, pk)? {
                 rows.push(RawTableRow {
                     primary_key: pk,
@@ -1100,6 +1229,7 @@ fn query_idx128_rows<B: FinalizedBackend>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_idx256_rows<B: FinalizedBackend>(
     state: &ChainState<B>,
     code: u64,
@@ -1108,6 +1238,7 @@ fn query_idx256_rows<B: FinalizedBackend>(
     sec_table: u64,
     req: &TableRowsRequest,
     limit: usize,
+    budget: &QueryBudget,
 ) -> Result<TableRowsRawResult, ChainError> {
     let lb = match &req.lower_bound {
         Some(b) => extract_key256_bound(b)?,
@@ -1124,6 +1255,7 @@ fn query_idx256_rows<B: FinalizedBackend>(
     let mut rows = Vec::new();
     let mut more = false;
     let mut next_key = String::new();
+    let mut scanned = 0usize;
 
     if !req.reverse {
         let mut cur = state.idx256_lowerbound(code, scope, sec_table, lb)?;
@@ -1131,11 +1263,12 @@ fn query_idx256_rows<B: FinalizedBackend>(
             if sec > ub {
                 break;
             }
-            if rows.len() == limit {
+            if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
                 next_key = format_key256_hex(sec);
                 break;
             }
+            scanned += 1;
             if let Some(kv) = state.kv_get(code, scope, table, pk)? {
                 rows.push(RawTableRow {
                     primary_key: pk,
@@ -1158,11 +1291,12 @@ fn query_idx256_rows<B: FinalizedBackend>(
             if sec < lb {
                 break;
             }
-            if rows.len() == limit {
+            if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
                 next_key = format_key256_hex(sec);
                 break;
             }
+            scanned += 1;
             if let Some(kv) = state.kv_get(code, scope, table, pk)? {
                 rows.push(RawTableRow {
                     primary_key: pk,
@@ -1181,6 +1315,7 @@ fn query_idx256_rows<B: FinalizedBackend>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_idx_double_rows<B: FinalizedBackend>(
     state: &ChainState<B>,
     code: u64,
@@ -1189,6 +1324,7 @@ fn query_idx_double_rows<B: FinalizedBackend>(
     sec_table: u64,
     req: &TableRowsRequest,
     limit: usize,
+    budget: &QueryBudget,
 ) -> Result<TableRowsRawResult, ChainError> {
     let lb = match &req.lower_bound {
         Some(b) => extract_f64_bound(b)?,
@@ -1205,6 +1341,7 @@ fn query_idx_double_rows<B: FinalizedBackend>(
     let mut rows = Vec::new();
     let mut more = false;
     let mut next_key = String::new();
+    let mut scanned = 0usize;
 
     if !req.reverse {
         let mut cur = state.idx_double_lowerbound(code, scope, sec_table, lb)?;
@@ -1212,11 +1349,12 @@ fn query_idx_double_rows<B: FinalizedBackend>(
             if sec > ub {
                 break;
             }
-            if rows.len() == limit {
+            if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
                 next_key = sec.to_f64().to_string();
                 break;
             }
+            scanned += 1;
             if let Some(kv) = state.kv_get(code, scope, table, pk)? {
                 rows.push(RawTableRow {
                     primary_key: pk,
@@ -1239,11 +1377,12 @@ fn query_idx_double_rows<B: FinalizedBackend>(
             if sec < lb {
                 break;
             }
-            if rows.len() == limit {
+            if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
                 next_key = sec.to_f64().to_string();
                 break;
             }
+            scanned += 1;
             if let Some(kv) = state.kv_get(code, scope, table, pk)? {
                 rows.push(RawTableRow {
                     primary_key: pk,
@@ -1262,6 +1401,7 @@ fn query_idx_double_rows<B: FinalizedBackend>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_idx_long_double_rows<B: FinalizedBackend>(
     state: &ChainState<B>,
     code: u64,
@@ -1270,6 +1410,7 @@ fn query_idx_long_double_rows<B: FinalizedBackend>(
     sec_table: u64,
     req: &TableRowsRequest,
     limit: usize,
+    budget: &QueryBudget,
 ) -> Result<TableRowsRawResult, ChainError> {
     let neg_inf = Float128Key::from_u128(0xFFFF_0000_0000_0000_0000_0000_0000_0000)
         .expect("-inf valid float128 key");
@@ -1290,6 +1431,7 @@ fn query_idx_long_double_rows<B: FinalizedBackend>(
     let mut rows = Vec::new();
     let mut more = false;
     let mut next_key = String::new();
+    let mut scanned = 0usize;
 
     if !req.reverse {
         let mut cur = state.idx_long_double_lowerbound(code, scope, sec_table, lb)?;
@@ -1297,11 +1439,12 @@ fn query_idx_long_double_rows<B: FinalizedBackend>(
             if sec > ub {
                 break;
             }
-            if rows.len() == limit {
+            if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
                 next_key = format_f128_hex(sec);
                 break;
             }
+            scanned += 1;
             if let Some(kv) = state.kv_get(code, scope, table, pk)? {
                 rows.push(RawTableRow {
                     primary_key: pk,
@@ -1326,11 +1469,12 @@ fn query_idx_long_double_rows<B: FinalizedBackend>(
             if sec < lb {
                 break;
             }
-            if rows.len() == limit {
+            if rows.len() == limit || budget.is_exhausted(scanned) {
                 more = true;
                 next_key = format_f128_hex(sec);
                 break;
             }
+            scanned += 1;
             if let Some(kv) = state.kv_get(code, scope, table, pk)? {
                 rows.push(RawTableRow {
                     primary_key: pk,
@@ -1357,23 +1501,52 @@ pub fn get_currency_balance<B: FinalizedBackend>(
     account: Name,
     symbol_filter: Option<&str>,
 ) -> Result<Vec<Asset>, ChainError> {
+    Ok(
+        get_currency_balance_budgeted(
+            state,
+            code,
+            account,
+            symbol_filter,
+            &QueryBudget::default(),
+        )?
+        .balances,
+    )
+}
+
+/// Budget-bounded variant of [`get_currency_balance`] (`PRR-045`).
+pub fn get_currency_balance_budgeted<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    code: Name,
+    account: Name,
+    symbol_filter: Option<&str>,
+    budget: &QueryBudget,
+) -> Result<CurrencyBalanceBudgetedResult, ChainError> {
     let accounts_table = Name::from_str("accounts")
         .expect("valid name accounts")
         .as_u64();
     let code_u64 = code.as_u64();
     let scope_u64 = account.as_u64();
 
-    let mut out = Vec::new();
+    let mut balances = Vec::new();
+    let mut more = false;
+    let mut next_key = None;
+    let mut scanned = 0usize;
     let mut cur = state.kv_lowerbound(code_u64, scope_u64, accounts_table, 0)?;
     while let Some(rec) = cur {
         let pk = rec.primary_key;
+        if budget.is_exhausted(scanned) {
+            more = true;
+            next_key = Some(pk);
+            break;
+        }
+        scanned += 1;
         if let Some(asset) = Asset::decode_fc_bytes(&rec.value) {
             let matches = match symbol_filter {
                 Some(sym) => asset.symbol.eq_ignore_ascii_case(sym.trim()),
                 None => true,
             };
             if matches {
-                out.push(asset);
+                balances.push(asset);
                 if symbol_filter.is_some() {
                     break;
                 }
@@ -1381,7 +1554,11 @@ pub fn get_currency_balance<B: FinalizedBackend>(
         }
         cur = state.kv_upperbound(code_u64, scope_u64, accounts_table, pk)?;
     }
-    Ok(out)
+    Ok(CurrencyBalanceBudgetedResult {
+        balances,
+        more,
+        next_key,
+    })
 }
 
 /// Reads token supply/max_supply/issuer statistics from `(code, scope = symbol_code, table = "stat")`
@@ -1391,14 +1568,33 @@ pub fn get_currency_stats<B: FinalizedBackend>(
     code: Name,
     symbol: &str,
 ) -> Result<BTreeMap<String, CurrencyStats>, ChainError> {
+    Ok(get_currency_stats_budgeted(state, code, symbol, &QueryBudget::default())?.stats)
+}
+
+/// Budget-bounded variant of [`get_currency_stats`] (`PRR-045`).
+pub fn get_currency_stats_budgeted<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    code: Name,
+    symbol: &str,
+    budget: &QueryBudget,
+) -> Result<CurrencyStatsBudgetedResult, ChainError> {
     let scope_u64 = symbol_code_to_u64(symbol)?;
     let stat_table = Name::from_str("stat").expect("valid name stat").as_u64();
     let code_u64 = code.as_u64();
 
-    let mut out = BTreeMap::new();
+    let mut stats = BTreeMap::new();
+    let mut more = false;
+    let mut next_key = None;
+    let mut scanned = 0usize;
     let mut cur = state.kv_lowerbound(code_u64, scope_u64, stat_table, 0)?;
     while let Some(rec) = cur {
         let pk = rec.primary_key;
+        if budget.is_exhausted(scanned) {
+            more = true;
+            next_key = Some(pk);
+            break;
+        }
+        scanned += 1;
         if rec.value.len() >= 40 {
             let mut r = FcReader::new(&rec.value);
             if let (Some(supply), Some(max_supply)) = (
@@ -1407,7 +1603,7 @@ pub fn get_currency_stats<B: FinalizedBackend>(
             ) {
                 let _ = r.read_exact(32);
                 if let Ok(issuer) = Name::fc_decode(&mut r) {
-                    out.insert(
+                    stats.insert(
                         supply.symbol.clone(),
                         CurrencyStats {
                             supply,
@@ -1420,7 +1616,11 @@ pub fn get_currency_stats<B: FinalizedBackend>(
         }
         cur = state.kv_upperbound(code_u64, scope_u64, stat_table, pk)?;
     }
-    Ok(out)
+    Ok(CurrencyStatsBudgetedResult {
+        stats,
+        more,
+        next_key,
+    })
 }
 
 /// Reads raw `eosio::producers` rows ordered by secondary `float64` vote index (`index 0`,
@@ -1428,6 +1628,15 @@ pub fn get_currency_stats<B: FinalizedBackend>(
 pub fn get_producers_raw<B: FinalizedBackend>(
     state: &ChainState<B>,
     req: &ProducersQueryRequest,
+) -> Result<ProducersQueryResult, ChainError> {
+    get_producers_raw_budgeted(state, req, &QueryBudget::default())
+}
+
+/// Budget-bounded variant of [`get_producers_raw`] (`PRR-045`).
+pub fn get_producers_raw_budgeted<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    req: &ProducersQueryRequest,
+    budget: &QueryBudget,
 ) -> Result<ProducersQueryResult, ChainError> {
     let eosio = EOSIO_ACCOUNT.as_u64();
     let producers_tbl = Name::from_str("producers")
@@ -1464,12 +1673,14 @@ pub fn get_producers_raw<B: FinalizedBackend>(
 
     let mut rows = Vec::new();
     let mut more = None;
+    let mut scanned = 0usize;
 
     while let Some((pk, sec)) = cur {
-        if rows.len() == limit {
+        if rows.len() == limit || budget.is_exhausted(scanned) {
             more = Some(Name::from_raw(pk));
             break;
         }
+        scanned += 1;
         if let Some(kv) = state.kv_get(eosio, eosio, producers_tbl, pk)? {
             rows.push(RawTableRow {
                 primary_key: pk,
@@ -1824,6 +2035,19 @@ pub fn get_accounts_by_authorizers<B: FinalizedBackend>(
     state: &ChainState<B>,
     req: &AccountsByAuthorizersRequest,
 ) -> Result<AccountsByAuthorizersResult, ChainError> {
+    get_accounts_by_authorizers_budgeted(state, req, &QueryBudget::default())
+}
+
+/// Budget-bounded variant of [`get_accounts_by_authorizers`] (`PRR-044` / `PRR-045`).
+///
+/// Stops scanning as soon as `budget` exhausts (deadline, `max_scanned_rows`, or `cancel`) and
+/// returns partial matches with `more = Some(cursor)` positioned at the next unscanned permission
+/// so callers can resume cleanly without skipping any permissions.
+pub fn get_accounts_by_authorizers_budgeted<B: FinalizedBackend>(
+    state: &ChainState<B>,
+    req: &AccountsByAuthorizersRequest,
+    budget: &QueryBudget,
+) -> Result<AccountsByAuthorizersResult, ChainError> {
     if req.accounts.is_empty() && req.keys.is_empty() {
         return Ok(AccountsByAuthorizersResult::default());
     }
@@ -1865,6 +2089,7 @@ pub fn get_accounts_by_authorizers<B: FinalizedBackend>(
     let mut first = true;
     let mut accounts = Vec::new();
     let mut more = None;
+    let mut scanned = 0usize;
 
     'scan: loop {
         let mut decode_err: Option<ChainError> = None;
@@ -1909,6 +2134,19 @@ pub fn get_accounts_by_authorizers<B: FinalizedBackend>(
 
         let owner = Name::from_raw(row.owner);
         let perm = Name::from_raw(row.name);
+
+        if budget.is_exhausted(scanned) {
+            more = Some(match &req.lower_bound {
+                Some(lb) if lb.account_name == owner && lb.permission_name == perm => lb.clone(),
+                _ => AccountsByAuthorizersCursor {
+                    account_name: owner,
+                    permission_name: perm,
+                    authorizer: None,
+                },
+            });
+            break;
+        }
+        scanned += 1;
 
         // Deduplicate overlapping filters and establish canonical tie-breaker order
         // within a single `(account_name, permission_name)` entry.

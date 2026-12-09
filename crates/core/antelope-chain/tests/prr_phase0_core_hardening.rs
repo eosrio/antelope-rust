@@ -30,8 +30,8 @@ use antelope_chain::state_adapter::{
     verify_account_ram_usage_with_pending,
 };
 use antelope_chain::{
-    ApplyActionParams, ApplyHostBackend, ExecutionTier, FeatureSet, ProduceBlockRequest,
-    ProtocolFeature, SavannaChainController, ScheduledHostEvent,
+    ApplyActionParams, ApplyHostBackend, ChainController, ExecutionTier, FeatureSet,
+    ProduceBlockRequest, ProtocolFeature, SavannaChainController, ScheduledHostEvent,
 };
 use antelope_crypto::{
     BlsPublicKey, CanonicalCheckMode, LocalKeyStore, PrivateKey, bls_public_key_from_secret,
@@ -58,7 +58,9 @@ use antelope_state::types::{
     PublicKey as StatePubKey, Ratio, ResourceLimitsConfigRow, ResourceLimitsRow,
     ResourceLimitsStateRow, ResourceUsageRow, UsageAccumulator, WasmConfig as StateWasmConfig,
 };
-use antelope_state::{ChainState, MemBackend, ReversibleLimits, SINGLETON_KEY, StorageSlot};
+use antelope_state::{
+    ChainState, MemBackend, ReversibleLimits, SINGLETON_KEY, StateStore, StorageSlot,
+};
 
 fn n(s: &str) -> Name {
     Name::from_str(s).expect("valid antelope name")
@@ -2142,4 +2144,1694 @@ fn prr058_controller_rejects_incomplete_snapshot_load_and_prr075_stack_helper() 
         err.to_string().contains("incomplete v8 snapshot load"),
         "unexpected error: {err}"
     );
+}
+
+// ============================================================================
+// Phase 0 PRR Milestone 4 Core Hardening Regression Tests
+// (A1 PRR-087, A2 PRR-088, B1 PRR-061, B2 PRR-059, B3 PRR-012,
+//  C PRR-067 / PRR-044 / PRR-045 / PRR-064)
+// ============================================================================
+
+/// Builds a WASM contract that stores a 4-byte marker `(val: u32)` into `(receiver, receiver, tbl, pk=1)`
+/// via `db_store_i64` (payer = `receiver`) whenever `action == trigger_action`.
+fn build_db_store_marker_contract(trigger_action: Name, tbl: Name, marker: u32) -> Vec<u8> {
+    let mut wasm = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+    // types:
+    //  0: (i64, i64, i64) -> ()                     apply(receiver, code, action)
+    //  1: (i64, i64, i64, i64, i32, i32) -> (i32)   db_store_i64(scope, table, payer, id, data, len)
+    let mut ty = Vec::new();
+    push_u32_leb(&mut ty, 2);
+    ty.extend_from_slice(&[0x60, 3, 0x7E, 0x7E, 0x7E, 0]);
+    ty.extend_from_slice(&[0x60, 6, 0x7E, 0x7E, 0x7E, 0x7E, 0x7F, 0x7F, 1, 0x7F]);
+    push_wasm_sec(&mut wasm, 1, &ty);
+
+    let mut imp = vec![1];
+    push_wasm_str(&mut imp, "env");
+    push_wasm_str(&mut imp, "db_store_i64");
+    imp.extend_from_slice(&[0x00, 1]);
+    push_wasm_sec(&mut wasm, 2, &imp);
+
+    push_wasm_sec(&mut wasm, 3, &[1, 0]);
+    push_wasm_sec(&mut wasm, 5, &[1, 0x00, 1]);
+
+    let mut exp = vec![2];
+    push_wasm_str(&mut exp, "apply");
+    exp.extend_from_slice(&[0x00, 1]);
+    push_wasm_str(&mut exp, "memory");
+    exp.extend_from_slice(&[0x02, 0]);
+    push_wasm_sec(&mut wasm, 7, &exp);
+
+    // if (action == trigger_action) { drop(db_store_i64(receiver, tbl, receiver, 1, 0, 4)) }
+    let mut ops = vec![0x20, 2, 0x42];
+    push_i64_leb(&mut ops, trigger_action.as_u64() as i64);
+    ops.extend_from_slice(&[0x51, 0x04, 0x40]); // i64.eq; if
+    ops.extend_from_slice(&[0x20, 0, 0x42]); // scope = receiver, table = tbl
+    push_i64_leb(&mut ops, tbl.as_u64() as i64);
+    ops.extend_from_slice(&[0x20, 0, 0x42, 1, 0x41, 0, 0x41, 4, 0x10, 0, 0x1A]); // payer=receiver, id=1, ptr=0, len=4, call 0, drop
+    ops.extend_from_slice(&[0x0B, 0x0B]); // end if, end func
+
+    let mut body = vec![0];
+    body.extend_from_slice(&ops);
+    let mut code = vec![1];
+    push_u32_leb(&mut code, body.len() as u32);
+    code.extend_from_slice(&body);
+    push_wasm_sec(&mut wasm, 10, &code);
+
+    let marker_bytes = marker.to_le_bytes();
+    let mut data = vec![1, 0, 0x41, 0, 0x0B];
+    push_u32_leb(&mut data, marker_bytes.len() as u32);
+    data.extend_from_slice(&marker_bytes);
+    push_wasm_sec(&mut wasm, 11, &data);
+    wasm
+}
+
+/// Builds a WASM contract that traps deterministically (`unreachable`) whenever `action == trap_action`.
+fn build_trap_on_action_contract(trap_action: Name) -> Vec<u8> {
+    let mut wasm = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+    push_wasm_sec(&mut wasm, 1, &[1, 0x60, 3, 0x7E, 0x7E, 0x7E, 0]);
+    push_wasm_sec(&mut wasm, 3, &[1, 0]);
+    push_wasm_sec(&mut wasm, 5, &[1, 0x00, 1]);
+    let mut exp = vec![2];
+    push_wasm_str(&mut exp, "apply");
+    exp.extend_from_slice(&[0x00, 0]);
+    push_wasm_str(&mut exp, "memory");
+    exp.extend_from_slice(&[0x02, 0]);
+    push_wasm_sec(&mut wasm, 7, &exp);
+
+    let mut ops = vec![0x20, 2, 0x42];
+    push_i64_leb(&mut ops, trap_action.as_u64() as i64);
+    ops.extend_from_slice(&[0x51, 0x04, 0x40, 0x00, 0x0B, 0x0B]); // if (act == trap_action) { unreachable }
+    let mut body = vec![0];
+    body.extend_from_slice(&ops);
+    let mut code = vec![1];
+    push_u32_leb(&mut code, body.len() as u32);
+    code.extend_from_slice(&body);
+    push_wasm_sec(&mut wasm, 10, &code);
+    wasm
+}
+
+/// Builds a valid Savanna signed block on top of `env.ctrl`'s current head containing a single
+/// `TransactionReceiptTrx::Id(trx_id)` receipt with caller-supplied `receipt_header`.
+fn build_signed_block_with_scheduled_receipt(
+    env: &E2eEnv,
+    slot: BlockSlot,
+    trx_id: Checksum256,
+    receipt_header: antelope_primitives::TransactionReceiptHeader,
+) -> Vec<u8> {
+    use antelope_primitives::{
+        IncrementalMerkleTree, SignedBlock, SignedBlockHeader, TransactionReceipt,
+        TransactionReceiptTrx,
+    };
+
+    let receipt = TransactionReceipt {
+        header: receipt_header,
+        trx: TransactionReceiptTrx::Id(trx_id),
+    };
+    let mut trx_tree = IncrementalMerkleTree::default();
+    trx_tree.append(receipt.digest().expect("receipt digest"));
+    let transaction_mroot = trx_tree.root();
+
+    let qc_claim = env.ctrl.header_state().latest_qc_claim();
+    let header_finality_mroot = env
+        .ctrl
+        .header_state()
+        .finality_mroot_claim_for(env.ctrl.valid_state(), qc_claim)
+        .expect("compute finality_mroot_claim");
+    let applied = env
+        .ctrl
+        .header_state()
+        .build_next_header_state(
+            antelope_finality::NextHeaderBuildInput {
+                timestamp: slot,
+                producer: n("eosio"),
+                transaction_mroot,
+                qc_claim,
+                finality_mroot_claim: header_finality_mroot,
+                new_protocol_feature_activations: vec![],
+                new_proposer_policy: None,
+                new_finalizer_policy: None,
+            },
+            &env.spec.timing,
+        )
+        .expect("build next savanna header");
+
+    let producer_signature =
+        WireSignature::K1(sign_k1_compact(&env.eosio_sk, &applied.block_id).expect("sign block"));
+    let signed_block = SignedBlock {
+        signed_header: SignedBlockHeader {
+            header: applied.state.header().clone(),
+            producer_signature,
+        },
+        transactions: vec![receipt],
+        block_extensions: vec![],
+    };
+    signed_block.to_fc_bytes().expect("encode signed block")
+}
+
+#[test]
+fn prr087_onblock_unbounded_and_deterministic_vs_nondeterministic_classification() {
+    use std::time::{Duration, Instant};
+
+    let mut signer = LocalKeyStore::new();
+
+    // 1. Producer with an already-expired `production_deadline` MUST STILL execute `eosio::onblock`
+    //    to completion (unbounded!), mutating `eosio` contract state, while deferring candidate txs.
+    let mut env = build_e2e_env(ExecutionTier::Wasmi);
+    signer.insert_block_key(PrivateKey::K1(env.eosio_sk));
+    let marker_tbl = n("onblk");
+    deploy_direct(
+        &mut env.ctrl,
+        n("eosio"),
+        &build_db_store_marker_contract(n("onblock"), marker_tbl, 0xCAFE_BABE),
+    );
+    let cand_tx = sign_pack_trx(
+        &env,
+        vec![Action {
+            account: n("alice"),
+            name: n("noop"),
+            authorization: vec![PermissionLevel {
+                actor: n("alice"),
+                permission: n("active"),
+            }],
+            data: vec![],
+        }],
+        &[env.alice_sk],
+    );
+    let past_deadline = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    let produced = env
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![cand_tx],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: Some(past_deadline),
+            },
+            &signer,
+            None,
+        )
+        .expect("expired production_deadline must not abort unbounded onblock");
+    assert!(
+        produced.detailed.onblock_trace.is_some(),
+        "onblock must complete under expired production_deadline"
+    );
+    assert!(produced.detailed.onblock_error.is_none());
+    let stored = env
+        .ctrl
+        .state()
+        .kv_get(
+            n("eosio").as_u64(),
+            n("eosio").as_u64(),
+            marker_tbl.as_u64(),
+            1,
+        )
+        .unwrap()
+        .expect("onblock marker row committed");
+    assert_eq!(stored.value, 0xCAFE_BABEu32.to_le_bytes());
+    assert!(produced.included_trx_ids.is_empty());
+    assert_eq!(produced.rejected_transactions.len(), 1);
+    assert!(!produced.rejected_transactions[0].permanent);
+
+    // 2. Deterministically trapping `eosio::onblock`: producer rolls back `onblock`, records
+    //    `onblock_error = Some(...)`, `onblock_trace = None`, signs cleanly, and validator agrees.
+    let mut env_trap = build_e2e_env(ExecutionTier::Wasmi);
+    let mut val_trap = build_e2e_env(ExecutionTier::Wasmi);
+    let trap_wasm = build_trap_on_action_contract(n("onblock"));
+    deploy_direct(&mut env_trap.ctrl, n("eosio"), &trap_wasm);
+    deploy_direct(&mut val_trap.ctrl, n("eosio"), &trap_wasm);
+    let trap_prod = env_trap
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env_trap.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .expect("deterministic onblock trap must roll back and still sign block");
+    assert!(trap_prod.detailed.onblock_trace.is_none());
+    assert!(trap_prod.detailed.onblock_trace_extras.is_none());
+    assert!(
+        trap_prod.detailed.onblock_error.is_some(),
+        "PRR-087: deterministic onblock rollback must populate onblock_error"
+    );
+    let trap_applied = val_trap
+        .ctrl
+        .apply_block_detailed(&trap_prod.raw_signed_block)
+        .expect("validator must accept block with deterministic onblock rollback");
+    assert!(trap_applied.onblock_trace.is_none());
+    assert!(trap_applied.onblock_error.is_some());
+
+    // 3. Non-deterministic `onblock` failure (corrupt WASM bytecode failing frontend/engine prep):
+    //    MUST abort block production (`Err`) and leave head & state completely untouched!
+    let mut env_corrupt = build_e2e_env(ExecutionTier::Wasmi);
+    deploy_direct(&mut env_corrupt.ctrl, n("eosio"), b"not-valid-wasm-bytes");
+    let head_before = env_corrupt.ctrl.head();
+    let err = env_corrupt
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env_corrupt.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .expect_err("PRR-087: non-deterministic onblock failure must abort block production");
+    assert!(
+        err.to_string().contains("WASM") || err.to_string().contains("ValidationFailed"),
+        "unexpected non-deterministic onblock error: {err}"
+    );
+    assert_eq!(env_corrupt.ctrl.head(), head_before);
+}
+
+#[test]
+fn prr088_scheduled_transaction_receipt_id_full_state_machine() {
+    use antelope_primitives::{TransactionReceiptHeader, TransactionStatus};
+    use antelope_state::ram::generated_trx_billable_size;
+    use antelope_state::types::GeneratedTransactionRow;
+
+    let alice = n("alice");
+    let bob = n("bob");
+    let body_tbl = n("dbody");
+    let err_tbl = n("derr");
+
+    // Helper: seed a GeneratedTransactionRow + matching payer RAM usage so GTO removal refunds cleanly.
+    let seed_gto = |ctrl: &mut SavannaChainController<MemBackend>,
+                    trx: &Transaction,
+                    sender: Name,
+                    payer: Name,
+                    published: i64,
+                    delay_until: i64,
+                    expiration: i64|
+     -> (Checksum256, u64) {
+        let trx_id = trx.id().unwrap();
+        let packed = trx.to_fc_bytes().unwrap();
+        let billable = generated_trx_billable_size(packed.len());
+        ctrl.state_mut()
+            .put_generated_transaction(&GeneratedTransactionRow {
+                trx_id: *trx_id.as_bytes(),
+                sender: sender.as_u64(),
+                sender_id: 42,
+                payer: payer.as_u64(),
+                delay_until,
+                expiration,
+                published,
+                packed_trx: packed,
+            })
+            .unwrap();
+        if !payer.is_empty() {
+            let mut ru = ctrl
+                .state()
+                .get_resource_usage(payer.as_u64())
+                .unwrap()
+                .unwrap();
+            ru.ram_usage = ru.ram_usage.saturating_add(billable);
+            ctrl.state_mut().put_resource_usage(&ru).unwrap();
+        }
+        (trx_id, billable)
+    };
+
+    let next_slot_time = |env: &E2eEnv| -> (BlockSlot, i64) {
+        let slot = BlockSlot::new(env.genesis_slot.as_u32() + 1);
+        let pbt = env.spec.timing.slot_to_timestamp_us(slot).unwrap();
+        (slot, pbt)
+    };
+
+    // --- Branch 1: `DISABLE_DEFERRED_TRXS_STAGE_1` active -> retires as `Expired`, body NOT executed ---
+    {
+        let mut env = build_e2e_env(ExecutionTier::Wasmi);
+        assert!(
+            env.ctrl
+                .features()
+                .is_activated(ProtocolFeature::DisableDeferredTrxsStage1),
+            "Savanna bootstrap activates DisableDeferredTrxsStage1"
+        );
+        deploy_direct(
+            &mut env.ctrl,
+            alice,
+            &build_db_store_marker_contract(n("run"), body_tbl, 0x1111_1111),
+        );
+        let (slot, pbt) = next_slot_time(&env);
+        let trx = dummy_trx(vec![Action {
+            account: alice,
+            name: n("run"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: n("active"),
+            }],
+            data: vec![],
+        }]);
+        let (trx_id, billable) = seed_gto(
+            &mut env.ctrl,
+            &trx,
+            bob,
+            alice,
+            pbt - 2_000_000,
+            pbt - 1_000_000,
+            pbt + 60_000_000,
+        );
+        // Must REJECT `Executed` receipt under Stage 1!
+        let bad_raw = build_signed_block_with_scheduled_receipt(
+            &env,
+            slot,
+            trx_id,
+            TransactionReceiptHeader {
+                status: TransactionStatus::Executed,
+                cpu_usage_us: 100,
+                net_usage_words: VarUint32(0),
+            },
+        );
+        assert!(env.ctrl.apply_block_detailed(&bad_raw).is_err());
+
+        // Must ACCEPT `Expired` receipt, delete GTO, refund payer RAM, NOT execute body!
+        let ok_raw = build_signed_block_with_scheduled_receipt(
+            &env,
+            slot,
+            trx_id,
+            TransactionReceiptHeader {
+                status: TransactionStatus::Expired,
+                cpu_usage_us: 0,
+                net_usage_words: VarUint32(0),
+            },
+        );
+        let detailed = env
+            .ctrl
+            .apply_block_detailed(&ok_raw)
+            .expect("Stage-1 expired dtrx must succeed");
+        assert!(
+            env.ctrl
+                .state()
+                .get_generated_transaction(trx_id.as_bytes())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            env.ctrl
+                .state()
+                .kv_get(alice.as_u64(), alice.as_u64(), body_tbl.as_u64(), 1)
+                .unwrap()
+                .is_none(),
+            "Stage-1 expired dtrx must NOT execute body"
+        );
+        assert_eq!(
+            env.ctrl
+                .state()
+                .get_resource_usage(alice.as_u64())
+                .unwrap()
+                .unwrap()
+                .ram_usage,
+            0,
+            "payer RAM must be refunded on GTO removal"
+        );
+        assert_eq!(detailed.ship_trace_extras.len(), 1);
+        assert!(detailed.ship_trace_extras[0].partial_header.is_some());
+        assert_eq!(
+            detailed.ship_trace_extras[0].account_ram_delta,
+            Some((alice, -(billable as i64)))
+        );
+    }
+
+    // --- Branch 2: Pre-Stage-1 expired (`gto.expiration < pending_block_time_us`) -> `Expired` ---
+    {
+        let mut env = build_e2e_env(ExecutionTier::Wasmi);
+        env.ctrl
+            .features_mut()
+            .deactivate(ProtocolFeature::DisableDeferredTrxsStage1);
+        deploy_direct(
+            &mut env.ctrl,
+            alice,
+            &build_db_store_marker_contract(n("run"), body_tbl, 0x2222_2222),
+        );
+        let (slot, pbt) = next_slot_time(&env);
+        let trx = dummy_trx(vec![Action {
+            account: alice,
+            name: n("run"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: n("active"),
+            }],
+            data: vec![],
+        }]);
+        let (trx_id, _) = seed_gto(
+            &mut env.ctrl,
+            &trx,
+            bob,
+            alice,
+            pbt - 10_000_000,
+            pbt - 5_000_000,
+            pbt - 1,
+        );
+        let bad_raw = build_signed_block_with_scheduled_receipt(
+            &env,
+            slot,
+            trx_id,
+            TransactionReceiptHeader {
+                status: TransactionStatus::Executed,
+                cpu_usage_us: 100,
+                net_usage_words: VarUint32(0),
+            },
+        );
+        assert!(env.ctrl.apply_block_detailed(&bad_raw).is_err());
+
+        let ok_raw = build_signed_block_with_scheduled_receipt(
+            &env,
+            slot,
+            trx_id,
+            TransactionReceiptHeader {
+                status: TransactionStatus::Expired,
+                cpu_usage_us: 0,
+                net_usage_words: VarUint32(0),
+            },
+        );
+        env.ctrl
+            .apply_block_detailed(&ok_raw)
+            .expect("pre-Stage-1 expired dtrx must retire as Expired");
+        assert!(
+            env.ctrl
+                .state()
+                .kv_get(alice.as_u64(), alice.as_u64(), body_tbl.as_u64(), 1)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // --- Branch 3: Pre-Stage-1 not ready (`gto.delay_until > pending_block_time_us`) -> Err ---
+    {
+        let mut env = build_e2e_env(ExecutionTier::Wasmi);
+        env.ctrl
+            .features_mut()
+            .deactivate(ProtocolFeature::DisableDeferredTrxsStage1);
+        let (slot, pbt) = next_slot_time(&env);
+        let trx = dummy_trx(vec![Action {
+            account: alice,
+            name: n("noop"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: n("active"),
+            }],
+            data: vec![],
+        }]);
+        let (trx_id, _) = seed_gto(
+            &mut env.ctrl,
+            &trx,
+            bob,
+            alice,
+            pbt - 1_000_000,
+            pbt + 1_000_000,
+            pbt + 60_000_000,
+        );
+        let raw = build_signed_block_with_scheduled_receipt(
+            &env,
+            slot,
+            trx_id,
+            TransactionReceiptHeader {
+                status: TransactionStatus::Executed,
+                cpu_usage_us: 100,
+                net_usage_words: VarUint32(0),
+            },
+        );
+        let err = env
+            .ctrl
+            .apply_block_detailed(&raw)
+            .expect_err("unready deferred tx must fail validation");
+        assert!(
+            err.to_string().contains("not ready"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // --- Branch 4: Pre-Stage-1 healthy body -> `Executed` (rejects `SoftFail`/`HardFail`/`Expired`) ---
+    {
+        let mut env = build_e2e_env(ExecutionTier::Wasmi);
+        env.ctrl
+            .features_mut()
+            .deactivate(ProtocolFeature::DisableDeferredTrxsStage1);
+        deploy_direct(
+            &mut env.ctrl,
+            alice,
+            &build_db_store_marker_contract(n("run"), body_tbl, 0x3333_3333),
+        );
+        let (slot, pbt) = next_slot_time(&env);
+        let trx = dummy_trx(vec![Action {
+            account: alice,
+            name: n("run"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: n("active"),
+            }],
+            data: vec![],
+        }]);
+        let (trx_id, _) = seed_gto(
+            &mut env.ctrl,
+            &trx,
+            bob,
+            alice,
+            pbt - 2_000_000,
+            pbt,
+            pbt + 60_000_000,
+        );
+        for bad_status in [
+            TransactionStatus::SoftFail,
+            TransactionStatus::HardFail,
+            TransactionStatus::Expired,
+        ] {
+            let bad_raw = build_signed_block_with_scheduled_receipt(
+                &env,
+                slot,
+                trx_id,
+                TransactionReceiptHeader {
+                    status: bad_status,
+                    cpu_usage_us: 100,
+                    net_usage_words: VarUint32(0),
+                },
+            );
+            assert!(
+                env.ctrl.apply_block_detailed(&bad_raw).is_err(),
+                "healthy deferred body must reject receipt status {bad_status:?}"
+            );
+        }
+        let ok_raw = build_signed_block_with_scheduled_receipt(
+            &env,
+            slot,
+            trx_id,
+            TransactionReceiptHeader {
+                status: TransactionStatus::Executed,
+                cpu_usage_us: 150,
+                net_usage_words: VarUint32(0),
+            },
+        );
+        let detailed = env
+            .ctrl
+            .apply_block_detailed(&ok_raw)
+            .expect("healthy deferred body must execute cleanly");
+        assert_eq!(
+            env.ctrl
+                .state()
+                .kv_get(alice.as_u64(), alice.as_u64(), body_tbl.as_u64(), 1)
+                .unwrap()
+                .expect("body wrote marker")
+                .value,
+            0x3333_3333u32.to_le_bytes()
+        );
+        assert!(
+            env.ctrl
+                .state()
+                .get_generated_transaction(trx_id.as_bytes())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(detailed.transaction_traces.len(), 1);
+        assert!(detailed.transaction_traces[0].scheduled);
+        assert_eq!(
+            detailed.transaction_traces[0].receipt.unwrap().cpu_usage_us,
+            150
+        );
+    }
+
+    // --- Branch 5: Trapping body + `bob` handles `eosio::onerror` -> `SoftFail` ---
+    {
+        let mut env = build_e2e_env(ExecutionTier::Wasmi);
+        env.ctrl
+            .features_mut()
+            .deactivate(ProtocolFeature::DisableDeferredTrxsStage1);
+        deploy_direct(
+            &mut env.ctrl,
+            alice,
+            &build_trap_on_action_contract(n("boom")),
+        );
+        deploy_direct(
+            &mut env.ctrl,
+            bob,
+            &build_db_store_marker_contract(n("onerror"), err_tbl, 0x50F7_FA11),
+        );
+        let (slot, pbt) = next_slot_time(&env);
+        let trx = dummy_trx(vec![Action {
+            account: alice,
+            name: n("boom"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: n("active"),
+            }],
+            data: vec![],
+        }]);
+        let (trx_id, _) = seed_gto(
+            &mut env.ctrl,
+            &trx,
+            bob,
+            alice,
+            pbt - 2_000_000,
+            pbt,
+            pbt + 60_000_000,
+        );
+        for bad_status in [TransactionStatus::Executed, TransactionStatus::HardFail] {
+            let bad_raw = build_signed_block_with_scheduled_receipt(
+                &env,
+                slot,
+                trx_id,
+                TransactionReceiptHeader {
+                    status: bad_status,
+                    cpu_usage_us: 120,
+                    net_usage_words: VarUint32(0),
+                },
+            );
+            assert!(
+                env.ctrl.apply_block_detailed(&bad_raw).is_err(),
+                "soft-failed dtrx must reject receipt status {bad_status:?}"
+            );
+        }
+        let ok_raw = build_signed_block_with_scheduled_receipt(
+            &env,
+            slot,
+            trx_id,
+            TransactionReceiptHeader {
+                status: TransactionStatus::SoftFail,
+                cpu_usage_us: 120,
+                net_usage_words: VarUint32(0),
+            },
+        );
+        let detailed = env
+            .ctrl
+            .apply_block_detailed(&ok_raw)
+            .expect("soft-fail onerror path must succeed");
+        assert_eq!(
+            env.ctrl
+                .state()
+                .kv_get(bob.as_u64(), bob.as_u64(), err_tbl.as_u64(), 1)
+                .unwrap()
+                .expect("bob::onerror persisted side effect")
+                .value,
+            0x50F7_FA11u32.to_le_bytes()
+        );
+        assert!(
+            env.ctrl
+                .state()
+                .get_generated_transaction(trx_id.as_bytes())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            env.ctrl
+                .state()
+                .get_resource_usage(alice.as_u64())
+                .unwrap()
+                .unwrap()
+                .ram_usage,
+            0
+        );
+        assert!(
+            detailed.ship_trace_extras[0].failed_dtrx_trace.is_some(),
+            "SoftFail must attach inner failed_dtrx_trace in ShipTraceExtras"
+        );
+    }
+
+    // --- Branch 6: Trapping body AND trapping `onerror` (and `sender == EMPTY`) -> `HardFail` ---
+    for sender in [bob, Name::EMPTY] {
+        let mut env = build_e2e_env(ExecutionTier::Wasmi);
+        env.ctrl
+            .features_mut()
+            .deactivate(ProtocolFeature::DisableDeferredTrxsStage1);
+        deploy_direct(
+            &mut env.ctrl,
+            alice,
+            &build_trap_on_action_contract(n("boom")),
+        );
+        deploy_direct(
+            &mut env.ctrl,
+            bob,
+            &build_trap_on_action_contract(n("onerror")),
+        );
+        let (slot, pbt) = next_slot_time(&env);
+        let trx = dummy_trx(vec![Action {
+            account: alice,
+            name: n("boom"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: n("active"),
+            }],
+            data: vec![],
+        }]);
+        let (trx_id, _) = seed_gto(
+            &mut env.ctrl,
+            &trx,
+            sender,
+            alice,
+            pbt - 2_000_000,
+            pbt,
+            pbt + 60_000_000,
+        );
+        for bad_status in [TransactionStatus::Executed, TransactionStatus::SoftFail] {
+            let bad_raw = build_signed_block_with_scheduled_receipt(
+                &env,
+                slot,
+                trx_id,
+                TransactionReceiptHeader {
+                    status: bad_status,
+                    cpu_usage_us: 250,
+                    net_usage_words: VarUint32(0),
+                },
+            );
+            assert!(env.ctrl.apply_block_detailed(&bad_raw).is_err());
+        }
+        let ok_raw = build_signed_block_with_scheduled_receipt(
+            &env,
+            slot,
+            trx_id,
+            TransactionReceiptHeader {
+                status: TransactionStatus::HardFail,
+                cpu_usage_us: 250,
+                net_usage_words: VarUint32(0),
+            },
+        );
+        let detailed = env
+            .ctrl
+            .apply_block_detailed(&ok_raw)
+            .expect("hard-fail path must succeed");
+        assert!(
+            env.ctrl
+                .state()
+                .get_generated_transaction(trx_id.as_bytes())
+                .unwrap()
+                .is_none()
+        );
+        let alice_ru = env
+            .ctrl
+            .state()
+            .get_resource_usage(alice.as_u64())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            alice_ru.ram_usage, 0,
+            "GTO payer RAM must still be refunded"
+        );
+        assert_eq!(
+            alice_ru.cpu_usage.consumed, 250,
+            "HardFail must bill cpu_usage_us to original trx billed accounts"
+        );
+        assert!(detailed.ship_trace_extras[0].except.is_some());
+    }
+}
+
+#[test]
+fn prr061_write_ship_full_state_deltas_streams_exact_snapshot_bytes() {
+    use antelope_chain::{
+        SHIP_TABLE_ORDER, ShipBlockDeltas, encode_ship_row_bytes, write_ship_full_state_deltas,
+    };
+    use antelope_state::{ChainbaseTable, Key256};
+
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    let alice = n("alice");
+    let tbl = n("items");
+    let pk = make_k1_pk(9);
+
+    let k256 = Key256([
+        0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10,
+        0x1112_1314_1516_1718_191A_1B1C_1D1E_1F20,
+    ]);
+
+    {
+        let mut blk = state.open_block_session().unwrap();
+        seed_account(&mut blk, alice, &pk);
+        blk.put_account_metadata(&AccountMetadataRow {
+            name: alice.as_u64(),
+            recv_sequence: 7,
+            auth_sequence: 3,
+            code_sequence: 1,
+            abi_sequence: 1,
+            code_hash: [0u8; 32],
+            last_code_update: 0,
+            flags: 0,
+            vm_type: 0,
+            vm_version: 0,
+        })
+        .unwrap();
+        blk.kv_store(
+            alice.as_u64(),
+            alice.as_u64(),
+            tbl.as_u64(),
+            alice.as_u64(),
+            10,
+            b"row10",
+        )
+        .unwrap();
+        blk.kv_store(
+            alice.as_u64(),
+            alice.as_u64(),
+            tbl.as_u64(),
+            alice.as_u64(),
+            20,
+            b"row20",
+        )
+        .unwrap();
+        blk.idx256_store(
+            alice.as_u64(),
+            alice.as_u64(),
+            tbl.as_u64(),
+            alice.as_u64(),
+            10,
+            k256,
+        )
+        .unwrap();
+        blk.commit_block(1, Checksum256([0xAA; 32])).unwrap();
+    }
+
+    // 1. Must FAIL CLOSED while reversible overlay is non-empty!
+    let mut dummy_out = Vec::new();
+    let err = write_ship_full_state_deltas(&state, 1, &mut dummy_out, &mut |_, _| {})
+        .expect_err("must reject non-empty overlay");
+    assert!(
+        err.to_string()
+            .contains("empty uncommitted/reversible overlay"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Finalize block 1 -> overlay becomes empty -> streaming full-state SHiP snapshot succeeds!
+    state.commit_irreversible(1).unwrap();
+    assert!(state.is_overlay_empty());
+
+    let mut wire = Vec::new();
+    let mut progress_calls: Vec<(&'static str, u64)> = Vec::new();
+    let summary = write_ship_full_state_deltas(&state, 1, &mut wire, &mut |tbl_name, count| {
+        progress_calls.push((tbl_name, count));
+    })
+    .expect("stream full-state SHiP deltas");
+
+    assert_eq!(summary.uncompressed_bytes, wire.len() as u64);
+    assert_eq!(progress_calls, summary.tables);
+
+    // Lossless round-trip through exact Spring `pack_deltas` decoder (`ShipBlockDeltas::from_ship_bytes`)!
+    let decoded = ShipBlockDeltas::from_ship_bytes(&wire).expect("decode streamed full-state wire");
+    let decoded_names: Vec<&str> = decoded.tables.iter().map(|t| t.name.as_str()).collect();
+    let expected_order: Vec<&str> = SHIP_TABLE_ORDER
+        .iter()
+        .filter_map(|t| t.ship_table_name())
+        .filter(|name| decoded_names.contains(name))
+        .collect();
+    assert_eq!(
+        decoded_names, expected_order,
+        "emitted tables must follow exact Spring SHIP_TABLE_ORDER"
+    );
+
+    // Every full-state row must carry `present == true`.
+    for t in &decoded.tables {
+        assert!(!t.rows.is_empty());
+        assert!(t.rows.iter().all(|r| r.present));
+    }
+
+    // Verify `contract_row` has both rows and `contract_index256` carries exact 16-byte half-reversal
+    // matching `encode_ship_row_bytes` byte-for-byte!
+    assert_eq!(decoded.table("contract_row").unwrap().rows.len(), 2);
+    let idx256_rows = &decoded.table("contract_index256").unwrap().rows;
+    assert_eq!(idx256_rows.len(), 1);
+    assert_eq!(&idx256_rows[0].data[41..73], &k256.to_ship_bytes());
+
+    let mut raw_idx256 = None;
+    state
+        .for_each_finalized_in_slot(StorageSlot::Index256, &mut |k: &[u8], v: &[u8]| {
+            raw_idx256 = Some((k.to_vec(), v.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    let (rk, rv) = raw_idx256.unwrap();
+    let encoded_direct = encode_ship_row_bytes(ChainbaseTable::Index256, &rk, &rv, 1).unwrap();
+    assert_eq!(idx256_rows[0].data, encoded_direct);
+}
+
+#[test]
+fn prr059_ship_trace_extras_aligned_and_transaction_trace_serde_unchanged() {
+    let mut prod = build_e2e_env(ExecutionTier::Wasmi);
+    let mut val = build_e2e_env(ExecutionTier::Wasmi);
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::K1(prod.eosio_sk));
+
+    let packed = sign_pack_trx(
+        &prod,
+        vec![Action {
+            account: n("alice"),
+            name: n("ping"),
+            authorization: vec![PermissionLevel {
+                actor: n("alice"),
+                permission: n("active"),
+            }],
+            data: vec![],
+        }],
+        &[prod.alice_sk],
+    );
+    let produced = prod
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(prod.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![packed],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .expect("produce block");
+
+    let applied = val
+        .ctrl
+        .apply_block_detailed(&produced.raw_signed_block)
+        .expect("apply block");
+
+    for d in [&produced.detailed, &applied] {
+        assert_eq!(d.onblock_trace.is_some(), d.onblock_trace_extras.is_some());
+        assert_eq!(d.transaction_traces.len(), 1);
+        assert_eq!(d.ship_trace_extras.len(), d.transaction_traces.len());
+        let tr = &d.transaction_traces[0];
+        let ex = &d.ship_trace_extras[0];
+        assert_eq!(ex.action_elapsed_us.len(), tr.action_traces.len());
+        assert_eq!(ex.action_errors.len(), tr.action_traces.len());
+        assert!(ex.except.is_none());
+        assert!(ex.error_code.is_none());
+
+        // `TransactionTrace` serde schema MUST remain strictly identical (no extra keys).
+        let json = serde_json::to_value(tr).expect("serialize TransactionTrace");
+        let keys: BTreeSet<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected: BTreeSet<&str> = [
+            "id",
+            "block_num",
+            "block_time",
+            "receipt",
+            "net_usage",
+            "scheduled",
+            "action_traces",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(keys, expected);
+    }
+}
+
+#[test]
+fn prr012_speculative_options_dry_run_cancel_and_hard_deadline() {
+    use antelope_chain::SpeculativeTrxOptions;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let mut env = build_e2e_env(ExecutionTier::Wasmi);
+    let alice = n("alice");
+    let bob = n("bob");
+    let marker_tbl = n("drytbl");
+
+    deploy_direct(
+        &mut env.ctrl,
+        alice,
+        &build_db_store_marker_contract(n("write"), marker_tbl, 0xDEAD_BEEF),
+    );
+    deploy_direct(&mut env.ctrl, bob, &build_spin_contract());
+
+    // 1. Getters match setters.
+    env.ctrl.set_max_transaction_time_us(123_456);
+    env.ctrl.set_read_only_max_transaction_time_us(65_432);
+    assert_eq!(env.ctrl.max_transaction_time_us(), 123_456);
+    assert_eq!(env.ctrl.read_only_max_transaction_time_us(), 65_432);
+
+    // 2. `dry_run: true` executes an UNSIGNED state-mutating tx, returns trace, and rolls back ALL writes!
+    let unsigned_write = sign_pack_trx(
+        &env,
+        vec![Action {
+            account: alice,
+            name: n("write"),
+            authorization: vec![PermissionLevel {
+                actor: alice,
+                permission: n("active"),
+            }],
+            data: vec![],
+        }],
+        &[], // ZERO signatures!
+    );
+    assert!(
+        env.ctrl
+            .push_transaction_speculative(&unsigned_write, false)
+            .is_err(),
+        "normal speculative push must reject unsigned tx"
+    );
+    let dry_trace = env
+        .ctrl
+        .push_transaction_speculative_with_options(
+            &unsigned_write,
+            None,
+            &SpeculativeTrxOptions {
+                dry_run: true,
+                ..SpeculativeTrxOptions::default()
+            },
+        )
+        .expect("dry_run must execute unsigned tx");
+    assert_eq!(dry_trace.action_traces.len(), 1);
+    assert!(
+        env.ctrl
+            .state()
+            .kv_get(alice.as_u64(), alice.as_u64(), marker_tbl.as_u64(), 1)
+            .unwrap()
+            .is_none(),
+        "dry_run must roll back all DB mutations"
+    );
+
+    // `dry_run: true` MUST STILL reject non-existent declared permissions (Spring `check_but_dont_fail`).
+    let missing_perm = sign_pack_trx(
+        &env,
+        vec![Action {
+            account: alice,
+            name: n("write"),
+            authorization: vec![PermissionLevel {
+                actor: n("ghostacct"),
+                permission: n("active"),
+            }],
+            data: vec![],
+        }],
+        &[],
+    );
+    assert!(
+        env.ctrl
+            .push_transaction_speculative_with_options(
+                &missing_perm,
+                None,
+                &SpeculativeTrxOptions {
+                    dry_run: true,
+                    ..SpeculativeTrxOptions::default()
+                },
+            )
+            .is_err(),
+        "dry_run must still fail on non-existent declared permission"
+    );
+
+    // 3. Cooperative `cancel` flag: pre-set aborts immediately; mid-loop thread signal aborts spin!
+    env.ctrl.set_read_only_max_transaction_time_us(10_000_000);
+    let spin_tx = sign_pack_trx(
+        &env,
+        vec![Action {
+            account: bob,
+            name: n("spin"),
+            authorization: vec![],
+            data: vec![],
+        }],
+        &[],
+    );
+    let preset_cancel = Arc::new(AtomicBool::new(true));
+    assert!(
+        env.ctrl
+            .push_transaction_speculative_with_options(
+                &spin_tx,
+                None,
+                &SpeculativeTrxOptions {
+                    read_only: true,
+                    cancel: Some(preset_cancel),
+                    ..SpeculativeTrxOptions::default()
+                },
+            )
+            .is_err()
+    );
+
+    let live_cancel = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&live_cancel);
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        cancel_trigger.store(true, Ordering::Release);
+    });
+    let t0 = Instant::now();
+    let cancel_err = env
+        .ctrl
+        .push_transaction_speculative_with_options(
+            &spin_tx,
+            None,
+            &SpeculativeTrxOptions {
+                read_only: true,
+                cancel: Some(live_cancel),
+                ..SpeculativeTrxOptions::default()
+            },
+        )
+        .expect_err("cooperative cancel must abort spinning WASM mid-execution");
+    handle.join().unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "cancel took too long ({:?}): {cancel_err}",
+        t0.elapsed()
+    );
+
+    // 4. `hard_deadline` in the past aborts immediately.
+    let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    assert!(
+        env.ctrl
+            .push_transaction_speculative_with_options(
+                &spin_tx,
+                None,
+                &SpeculativeTrxOptions {
+                    read_only: true,
+                    hard_deadline: Some(past),
+                    ..SpeculativeTrxOptions::default()
+                },
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn prr067_and_prr044_signer_refused_atomic_and_hook_exact_once_with_checkpoint_v2() {
+    use antelope_crypto::{BlockSigner, CryptoError, bls_sign};
+    use antelope_primitives::{DynamicBitset, Qc, QcSig, WireBlsSignature};
+    use antelope_state::{BlockWriteSet, FinalizedBackend, StateCommitmentHook, StateError};
+    use std::sync::{Arc, Mutex};
+
+    // 1. PRR-067: BlockSigner returning `CryptoError::SigningRefused` leaves controller 100% untouched!
+    struct RefusingSigner;
+    impl BlockSigner for RefusingSigner {
+        fn can_satisfy(&self, _authority: &BlockSigningAuthority) -> bool {
+            true
+        }
+
+        fn sign_block_id(
+            &self,
+            _block_id: &Checksum256,
+            _authority: &BlockSigningAuthority,
+        ) -> Result<Vec<WireSignature>, CryptoError> {
+            Err(CryptoError::SigningRefused("HA lease expired".into()))
+        }
+    }
+
+    let mut env = build_e2e_env(ExecutionTier::Wasmi);
+    let head_before = env.ctrl.head();
+    let rev_before = env.ctrl.reversible_history_len();
+    let refuse_err = env
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(env.genesis_slot.as_u32() + 1),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &RefusingSigner,
+            None,
+        )
+        .expect_err("SigningRefused must fail produce_block");
+    assert!(refuse_err.to_string().contains("HA lease expired"));
+    assert_eq!(env.ctrl.head(), head_before);
+    assert_eq!(env.ctrl.reversible_history_len(), rev_before);
+
+    // 2. PRR-044 + Checkpoint v2: StateCommitmentHook under `set_defer_lib_commit(true)` +
+    //    `pop_head_block` + `commit_irreversible_up_to` fires strictly ONCE per finalized block
+    //    in ascending order (never double-fires), AND publishes `lib_block_time_us` in watermark!
+    struct RecordingHook {
+        seen: Arc<Mutex<Vec<u32>>>,
+    }
+    impl StateCommitmentHook for RecordingHook {
+        fn on_irreversible_write_set(
+            &mut self,
+            write_set: &BlockWriteSet,
+        ) -> Result<Option<Checksum256>, StateError> {
+            self.seen.lock().unwrap().push(write_set.block_num);
+            Ok(Some(write_set.block_id))
+        }
+    }
+
+    let mut prod = build_e2e_env(ExecutionTier::Wasmi);
+    let mut val = build_e2e_env(ExecutionTier::Wasmi);
+    let hook_seen = Arc::new(Mutex::new(Vec::new()));
+    val.ctrl.set_defer_lib_commit(true);
+    val.ctrl.set_commitment_hook(Some(Box::new(RecordingHook {
+        seen: Arc::clone(&hook_seen),
+    })));
+
+    let fin_sk = bls_secret_key_from_seed(b"prr-e2e-finalizer-seed-000000001").unwrap();
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::K1(prod.eosio_sk));
+
+    let mut prev_qc: Option<Qc> = None;
+    let mut raw_blocks = Vec::new();
+    let mut expected_block_times = BTreeMap::new();
+    for step in 1..=4u32 {
+        let slot = BlockSlot::new(prod.genesis_slot.as_u32() + step);
+        let produced = prod
+            .ctrl
+            .produce_block(
+                ProduceBlockRequest {
+                    slot,
+                    expected_producer: Some(n("eosio")),
+                    qc: prev_qc.take(),
+                    qc_proof: None,
+                    candidate_transactions: vec![],
+                    additional_protocol_feature_activations: vec![],
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: None,
+                    production_deadline: None,
+                },
+                &signer,
+                None,
+            )
+            .expect("produce block");
+        let bn = produced.detailed.outcome.block_num;
+        expected_block_times.insert(bn, prod.spec.timing.slot_to_timestamp_us(slot).unwrap());
+        let bls_sig = bls_sign(&fin_sk, produced.detailed.strong_digest.as_bytes()).unwrap();
+        let mut bits = DynamicBitset::new(1);
+        bits.set(0, true);
+        prev_qc = Some(Qc {
+            block_num: bn,
+            active_policy_sig: QcSig {
+                strong_votes: Some(bits),
+                weak_votes: None,
+                sig: WireBlsSignature(*bls_sig.as_bytes()),
+            },
+            pending_policy_sig: None,
+        });
+        raw_blocks.push(produced.raw_signed_block);
+    }
+
+    // Apply blocks 101..=104 (104 advances LIB to 102). Also produce an extra reversible block 105
+    // without a QC, apply it, pop 105, and confirm popped 105 never fires StateCommitmentHook,
+    // while `commit_irreversible_up_to` never double-fires and persists Checkpoint v2!
+    let mut latest_lib = 100u32;
+    for raw in &raw_blocks {
+        let applied = val.ctrl.apply_block_detailed(raw).expect("apply block");
+        latest_lib = applied.outcome.last_irreversible_block_num;
+    }
+    assert!(latest_lib >= 102, "expected LIB >= 102, got {latest_lib}");
+
+    let extra_105 = prod
+        .ctrl
+        .produce_block(
+            ProduceBlockRequest {
+                slot: BlockSlot::new(prod.genesis_slot.as_u32() + 5),
+                expected_producer: Some(n("eosio")),
+                qc: None,
+                qc_proof: None,
+                candidate_transactions: vec![],
+                additional_protocol_feature_activations: vec![],
+                max_block_cpu_budget_us: None,
+                max_transaction_time_us: None,
+                production_deadline: None,
+            },
+            &signer,
+            None,
+        )
+        .expect("produce extra reversible block 105");
+    val.ctrl
+        .apply_block_detailed(&extra_105.raw_signed_block)
+        .expect("apply reversible block 105");
+    let popped = val.ctrl.pop_head_block().unwrap().expect("pop 105");
+    assert_eq!(popped.0, 105);
+    assert!(
+        !hook_seen.lock().unwrap().contains(&105),
+        "reverted block 105 must never fire StateCommitmentHook"
+    );
+
+    // Deferred LIB commit MUST NOT double-fire the hook, and MUST publish Checkpoint v2 watermark!
+    let committed = val.ctrl.commit_irreversible_up_to(999_999, true).unwrap();
+    assert_eq!(committed, latest_lib);
+    let seen = hook_seen.lock().unwrap().clone();
+    let expected_seq: Vec<u32> = (101..=latest_lib).collect();
+    assert_eq!(
+        seen, expected_seq,
+        "StateCommitmentHook must fire strictly once per finalized block in ascending order"
+    );
+
+    let wm = val
+        .ctrl
+        .state()
+        .backend()
+        .read_watermark()
+        .expect("read watermark");
+    assert_eq!(wm.lib_block_num, latest_lib);
+    assert_eq!(
+        wm.lib_block_time_us,
+        expected_block_times.get(&latest_lib).copied(),
+        "Checkpoint v2 must publish exact lib_block_time_us"
+    );
+}
+
+#[test]
+fn prr045_and_prr064_budgeted_queries_paginate_cleanly_and_eosio_any_links() {
+    use antelope_chain::{
+        AccountsByAuthorizersRequest, Asset, ProducersQueryRequest, QueryBudget, TableBoundKey,
+        TableIndexKind, TableRowsRequest, get_account_eosio_any_linked_actions,
+        get_accounts_by_authorizers, get_accounts_by_authorizers_budgeted, get_currency_balance,
+        get_currency_balance_budgeted, get_currency_stats, get_currency_stats_budgeted,
+        get_producers_raw, get_producers_raw_budgeted, get_table_rows_raw,
+        get_table_rows_raw_budgeted, symbol_code_to_u64,
+    };
+    use antelope_state::keys::Float64Key;
+    use antelope_state::types::PermissionLinkRow;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    let alice = n("alice");
+    let bob = n("bob");
+    let token = n("eosio.token");
+    let eosio = n("eosio");
+    let pk = make_k1_pk(10);
+    seed_account(&mut state, alice, &pk);
+    seed_account(&mut state, bob, &pk);
+
+    // 1. Seed 5 contract rows in `(alice, alice, items)` for `get_table_rows_raw_budgeted`.
+    let tbl = n("items");
+    for k in 1..=5u64 {
+        state
+            .kv_store(
+                alice.as_u64(),
+                alice.as_u64(),
+                tbl.as_u64(),
+                alice.as_u64(),
+                k,
+                &k.to_le_bytes(),
+            )
+            .unwrap();
+    }
+    let full_rows = get_table_rows_raw(
+        &state,
+        &TableRowsRequest {
+            code: alice,
+            scope: alice.as_u64(),
+            table: tbl,
+            index_position: 1,
+            index_kind: TableIndexKind::Primary,
+            lower_bound: None,
+            upper_bound: None,
+            limit: 100,
+            reverse: false,
+            show_payer: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(full_rows.rows.len(), 5);
+
+    let mut paged_pks = Vec::new();
+    let mut cursor: Option<TableBoundKey> = None;
+    loop {
+        let page = get_table_rows_raw_budgeted(
+            &state,
+            &TableRowsRequest {
+                code: alice,
+                scope: alice.as_u64(),
+                table: tbl,
+                index_position: 1,
+                index_kind: TableIndexKind::Primary,
+                lower_bound: cursor.clone(),
+                upper_bound: None,
+                limit: 100,
+                reverse: false,
+                show_payer: false,
+            },
+            &QueryBudget {
+                max_scanned_rows: Some(2),
+                ..QueryBudget::default()
+            },
+        )
+        .unwrap();
+        assert!(page.rows.len() <= 2);
+        paged_pks.extend(page.rows.iter().map(|r| r.primary_key));
+        if !page.more {
+            break;
+        }
+        assert!(!page.next_key.is_empty(), "next_key set when more=true");
+        cursor = Some(TableBoundKey::U64(page.next_key.parse::<u64>().unwrap()));
+    }
+    assert_eq!(paged_pks, vec![1, 2, 3, 4, 5]);
+
+    // 2. Seed 3 balances in `(eosio.token, alice, accounts)` + 2 stat rows for currency budgeted queries.
+    let accts_tbl = n("accounts").as_u64();
+    let stat_tbl = n("stat").as_u64();
+    for (idx, sym) in ["AAA", "BBB", "CCC"].iter().enumerate() {
+        let asset = Asset {
+            amount: ((idx + 1) * 10_000) as i64,
+            precision: 4,
+            symbol: (*sym).into(),
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&asset.amount.to_le_bytes());
+        bytes.extend_from_slice(&asset.raw_symbol().to_le_bytes());
+        let sym_code = symbol_code_to_u64(sym).unwrap();
+        state
+            .kv_store(
+                token.as_u64(),
+                alice.as_u64(),
+                accts_tbl,
+                alice.as_u64(),
+                sym_code,
+                &bytes,
+            )
+            .unwrap();
+    }
+    let full_bal = get_currency_balance(&state, token, alice, None).unwrap();
+    assert_eq!(full_bal.len(), 3);
+    let capped_bal = get_currency_balance_budgeted(
+        &state,
+        token,
+        alice,
+        None,
+        &QueryBudget {
+            max_scanned_rows: Some(1),
+            ..QueryBudget::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(capped_bal.balances.len(), 1);
+    assert!(capped_bal.more);
+    assert!(capped_bal.next_key.is_some());
+
+    let tlos_scope = symbol_code_to_u64("TLOS").unwrap();
+    for (pk_val, sym) in [(1u64, "TLOS"), (2u64, "EOS")] {
+        let asset = Asset {
+            amount: 100_000,
+            precision: 4,
+            symbol: sym.into(),
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&asset.amount.to_le_bytes());
+        bytes.extend_from_slice(&asset.raw_symbol().to_le_bytes());
+        bytes.extend_from_slice(&asset.amount.to_le_bytes());
+        bytes.extend_from_slice(&asset.raw_symbol().to_le_bytes());
+        bytes.extend_from_slice(&eosio.as_u64().to_le_bytes());
+        state
+            .kv_store(
+                token.as_u64(),
+                tlos_scope,
+                stat_tbl,
+                eosio.as_u64(),
+                pk_val,
+                &bytes,
+            )
+            .unwrap();
+    }
+    let full_stats = get_currency_stats(&state, token, "TLOS").unwrap();
+    assert_eq!(full_stats.len(), 2);
+    let capped_stats = get_currency_stats_budgeted(
+        &state,
+        token,
+        "TLOS",
+        &QueryBudget {
+            max_scanned_rows: Some(1),
+            ..QueryBudget::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(capped_stats.stats.len(), 1);
+    assert!(capped_stats.more);
+    assert!(capped_stats.next_key.is_some());
+
+    // 3. Seed 3 producer rows for `get_producers_raw_budgeted`.
+    let prod_tbl = n("producers").as_u64();
+    for (name_str, votes) in [("proda", -300.0f64), ("prodb", -200.0), ("prodc", -100.0)] {
+        let pn = n(name_str);
+        state
+            .kv_store(
+                eosio.as_u64(),
+                eosio.as_u64(),
+                prod_tbl,
+                eosio.as_u64(),
+                pn.as_u64(),
+                &pn.as_u64().to_le_bytes(),
+            )
+            .unwrap();
+        state
+            .idx_double_store(
+                eosio.as_u64(),
+                eosio.as_u64(),
+                prod_tbl,
+                eosio.as_u64(),
+                pn.as_u64(),
+                Float64Key::new(votes).unwrap(),
+            )
+            .unwrap();
+    }
+    let full_prods = get_producers_raw(
+        &state,
+        &ProducersQueryRequest {
+            lower_bound: Name::EMPTY,
+            limit: 10,
+        },
+    )
+    .unwrap();
+    assert_eq!(full_prods.rows.len(), 3);
+    let mut paged_prods = Vec::new();
+    let mut prod_lb = Name::EMPTY;
+    loop {
+        let p = get_producers_raw_budgeted(
+            &state,
+            &ProducersQueryRequest {
+                lower_bound: prod_lb,
+                limit: 10,
+            },
+            &QueryBudget {
+                max_scanned_rows: Some(1),
+                ..QueryBudget::default()
+            },
+        )
+        .unwrap();
+        assert!(p.rows.len() <= 1);
+        paged_prods.extend(p.rows);
+        match p.more {
+            Some(next) => prod_lb = next,
+            None => break,
+        }
+    }
+    assert_eq!(paged_prods, full_prods.rows);
+
+    // 4. `get_accounts_by_authorizers_budgeted` paginates + respects cancel & deadline.
+    let auth_req = AccountsByAuthorizersRequest {
+        accounts: vec![],
+        keys: vec![pk],
+        limit: 100,
+        lower_bound: None,
+    };
+    let full_auth = get_accounts_by_authorizers(&state, &auth_req).unwrap();
+    assert_eq!(full_auth.accounts.len(), 4); // alice@{owner,active}, bob@{owner,active}
+    let mut paged_auth = Vec::new();
+    let mut auth_cur = None;
+    loop {
+        let p = get_accounts_by_authorizers_budgeted(
+            &state,
+            &AccountsByAuthorizersRequest {
+                lower_bound: auth_cur.clone(),
+                ..auth_req.clone()
+            },
+            &QueryBudget {
+                max_scanned_rows: Some(1),
+                ..QueryBudget::default()
+            },
+        )
+        .unwrap();
+        paged_auth.extend(p.accounts);
+        match p.more {
+            Some(c) => auth_cur = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(paged_auth, full_auth.accounts);
+
+    // Cancel flag and expired deadline stop scanning cleanly with `more = true`!
+    let cancelled = get_table_rows_raw_budgeted(
+        &state,
+        &TableRowsRequest {
+            code: alice,
+            scope: alice.as_u64(),
+            table: tbl,
+            index_position: 1,
+            index_kind: TableIndexKind::Primary,
+            lower_bound: None,
+            upper_bound: None,
+            limit: 100,
+            reverse: false,
+            show_payer: false,
+        },
+        &QueryBudget {
+            cancel: Some(Arc::new(AtomicBool::new(true))),
+            ..QueryBudget::default()
+        },
+    )
+    .unwrap();
+    assert!(cancelled.rows.is_empty());
+    assert!(cancelled.more);
+
+    let expired = get_table_rows_raw_budgeted(
+        &state,
+        &TableRowsRequest {
+            code: alice,
+            scope: alice.as_u64(),
+            table: tbl,
+            index_position: 1,
+            index_kind: TableIndexKind::Primary,
+            lower_bound: None,
+            upper_bound: None,
+            limit: 100,
+            reverse: false,
+            show_payer: false,
+        },
+        &QueryBudget {
+            deadline: Some(Instant::now().checked_sub(Duration::from_secs(1)).unwrap()),
+            ..QueryBudget::default()
+        },
+    )
+    .unwrap();
+    assert!(expired.rows.is_empty());
+    assert!(expired.more);
+
+    // 5. PRR-064: `get_account_eosio_any_linked_actions` returns exact `(code, action)` pairs
+    //    linked to `eosio.any` and ignores non-`eosio.any` links.
+    state
+        .put_permission_link(&PermissionLinkRow {
+            account: alice.as_u64(),
+            code: token.as_u64(),
+            message_type: n("transfer").as_u64(),
+            required_permission: n("eosio.any").as_u64(),
+        })
+        .unwrap();
+    state
+        .put_permission_link(&PermissionLinkRow {
+            account: alice.as_u64(),
+            code: eosio.as_u64(),
+            message_type: n("voteproducer").as_u64(),
+            required_permission: n("active").as_u64(),
+        })
+        .unwrap();
+    state
+        .put_permission_link(&PermissionLinkRow {
+            account: alice.as_u64(),
+            code: bob.as_u64(),
+            message_type: 0, // wildcard action
+            required_permission: n("eosio.any").as_u64(),
+        })
+        .unwrap();
+
+    let links = get_account_eosio_any_linked_actions(&state, alice).unwrap();
+    assert_eq!(links, vec![(bob, Name::EMPTY), (token, n("transfer"))]);
 }
