@@ -12,9 +12,14 @@
 //! | [`ckd_bls`] | Domain 2: 1-round BLS12-381 publicly verifiable confidential key derivation |
 //! | [`observer`] | `SavannaActionProof`-verified light-client observer for `mpc.signer::sign` |
 //! | [`devnet`] | Deterministic in-process Savanna chain (real BLS QCs) used by tests and demos |
-//! | [`service`] | Multi-node `MpcCoordinator` and HTTP+JSON status / signature fetch service |
+//! | [`service`] | In-process `MpcCoordinator` and HTTP+JSON status / signature fetch service |
+//! | [`cross_chain`] | Ethereum EIP-55/EIP-1559 and Solana Base58/SystemProgram tx builders |
+//! | [`keystore`] | Authenticated `ChaCha20-Poly1305` encrypted per-node key-share vault |
+//! | [`peer_transport`] | Mutually authenticated forward-secret encrypted peer TCP (`AMPC01`) |
+//! | [`net_node`] | Multi-process networked MPC committee node (`dkg`/`refresh`/`OT`/`sign`) |
 
 pub mod ckd_bls;
+pub mod cross_chain;
 pub mod curve;
 pub mod devnet;
 pub mod dkg;
@@ -22,7 +27,10 @@ pub mod ecdsa_threshold;
 pub mod error;
 pub mod frost_ed25519;
 pub mod kdf;
+pub mod keystore;
+pub mod net_node;
 pub mod observer;
+pub mod peer_transport;
 pub mod service;
 
 pub use curve::{Bls12381G2, CurveKind, Ed25519, MpcCurve, Secp256k1, lagrange_at_zero};

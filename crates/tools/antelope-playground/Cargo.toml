@@ -39,6 +39,7 @@ tracing.workspace = true
 wat.workspace = true
 
 [dev-dependencies]
+antelope-mpc = { path = "../antelope-mpc" }
 tempfile = "3"
 
 [lints]

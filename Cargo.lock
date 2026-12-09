@@ -200,6 +200,7 @@ dependencies = [
  "antelope-light-wasm",
  "antelope-primitives",
  "anyhow",
+ "base64 0.22.1",
  "bls12_381",
  "clap",
  "curve25519-dalek",
@@ -207,11 +208,14 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "k256",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sha3 0.10.9",
  "thiserror",
+ "toml",
+ "zeroize",
 ]
 
 [[package]]
@@ -258,6 +262,7 @@ dependencies = [
  "antelope-crypto",
  "antelope-finality",
  "antelope-host",
+ "antelope-mpc",
  "antelope-primitives",
  "antelope-state",
  "antelope-wasm-engine",

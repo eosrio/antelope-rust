@@ -20,6 +20,7 @@ use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::Identity;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
+use zeroize::Zeroize;
 
 use crate::curve::{Ed25519, MpcCurve, lagrange_at_zero, validate_signer_set};
 use crate::dkg::KeyShare;
@@ -101,8 +102,8 @@ pub struct FrostNonceState {
 
 impl Drop for FrostNonceState {
     fn drop(&mut self) {
-        self.hiding_nonce = Scalar::ZERO;
-        self.binding_nonce = Scalar::ZERO;
+        self.hiding_nonce.zeroize();
+        self.binding_nonce.zeroize();
     }
 }
 
@@ -221,7 +222,7 @@ fn compute_binding_factors_and_group_commitment(
 pub fn frost_round1_commit(
     key_share: &KeyShare<Ed25519>,
 ) -> MpcResult<(FrostNonceState, FrostRound1Commitment)> {
-    let sk_bytes = key_share.secret_share().to_bytes();
+    let mut sk_bytes = key_share.secret_share().to_bytes();
     let mut rnd_d = [0u8; 32];
     let mut rnd_e = [0u8; 32];
     getrandom::fill(&mut rnd_d).map_err(|e| MpcError::Rng(e.to_string()))?;
@@ -229,8 +230,9 @@ pub fn frost_round1_commit(
 
     let d_i = h3(&rnd_d, &sk_bytes);
     let e_i = h3(&rnd_e, &sk_bytes);
-    rnd_d.fill(0);
-    rnd_e.fill(0);
+    sk_bytes.zeroize();
+    rnd_d.zeroize();
+    rnd_e.zeroize();
     if d_i == Scalar::ZERO || e_i == Scalar::ZERO {
         return Err(MpcError::Protocol(
             "degenerate zero FROST nonce; retry".into(),

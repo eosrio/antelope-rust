@@ -77,3 +77,14 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+# Optimize pure-Rust elliptic-curve math crates in debug/test builds so
+# BLS12-381 finality, Savanna DST, and threshold MPC tests stay fast in CI.
+[profile.dev.package.bls12_381]
+opt-level = 2
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+
+[profile.dev.package.k256]
+opt-level = 2

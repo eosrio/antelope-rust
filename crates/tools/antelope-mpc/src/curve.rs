@@ -10,6 +10,7 @@ use core::ops::{Add, Mul, Neg, Sub};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
+use zeroize::Zeroize;
 
 use crate::error::MpcError;
 
@@ -83,6 +84,10 @@ pub trait MpcCurve: Copy + Clone + Debug + Send + Sync + 'static {
     fn point_to_bytes(p: &Self::Point) -> Vec<u8>;
     /// Strict point decoding (on-curve, prime-order subgroup).
     fn point_from_bytes(bytes: &[u8]) -> Result<Self::Point, MpcError>;
+    /// Returns `true` iff `p` lies in the prime-order subgroup (free of small-order torsion).
+    fn is_valid_subgroup_point(p: &Self::Point) -> bool;
+    /// Volatile zeroization of a secret scalar (resistant to LLVM dead-store elimination).
+    fn zeroize_scalar(s: &mut Self::Scalar);
 
     /// `s * G`.
     fn mul_base(s: &Self::Scalar) -> Self::Point {
@@ -104,7 +109,7 @@ pub trait MpcCurve: Copy + Clone + Debug + Send + Sync + 'static {
         let mut wide = [0u8; 64];
         getrandom::fill(&mut wide).map_err(|e| MpcError::Rng(e.to_string()))?;
         let s = Self::scalar_from_wide(&wide);
-        wide.fill(0);
+        wide.zeroize();
         Ok(s)
     }
 
@@ -222,6 +227,15 @@ mod secp_impl {
             Option::from(ProjectivePoint::from_bytes(&repr))
                 .ok_or_else(|| MpcError::Encoding("invalid secp256k1 point".into()))
         }
+
+        fn is_valid_subgroup_point(_p: &ProjectivePoint) -> bool {
+            // secp256k1 has cofactor 1: every curve point (including identity) is in the subgroup.
+            true
+        }
+
+        fn zeroize_scalar(s: &mut Scalar) {
+            zeroize::Zeroize::zeroize(s);
+        }
     }
 }
 
@@ -297,6 +311,14 @@ mod ed_impl {
             }
             Ok(p)
         }
+
+        fn is_valid_subgroup_point(p: &EdwardsPoint) -> bool {
+            p.is_torsion_free()
+        }
+
+        fn zeroize_scalar(s: &mut Scalar) {
+            zeroize::Zeroize::zeroize(s);
+        }
     }
 }
 
@@ -354,6 +376,17 @@ mod bls_impl {
             let aff: Option<G2Affine> = Option::from(G2Affine::from_compressed(&arr));
             aff.map(G2Projective::from)
                 .ok_or_else(|| MpcError::Encoding("invalid bls12-381 G2 point".into()))
+        }
+
+        fn is_valid_subgroup_point(p: &G2Projective) -> bool {
+            let aff = G2Affine::from(*p);
+            bool::from(aff.is_on_curve()) && bool::from(aff.is_torsion_free())
+        }
+
+        fn zeroize_scalar(s: &mut Scalar) {
+            *s = Scalar::zero();
+            std::hint::black_box(&*s);
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         }
     }
 }

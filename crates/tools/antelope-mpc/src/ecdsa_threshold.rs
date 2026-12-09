@@ -27,6 +27,7 @@ use k256::elliptic_curve::scalar::IsHigh;
 use k256::{AffinePoint, FieldBytes, ProjectivePoint, Scalar};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
+use zeroize::Zeroize;
 
 use crate::curve::{MpcCurve, Secp256k1, lagrange_at_zero, sum_points, validate_signer_set};
 use crate::dkg::{KeyShare, eval_commitments, eval_polynomial, validate_committee};
@@ -34,6 +35,7 @@ use crate::error::{MpcError, MpcResult};
 use crate::kdf::{derive_secp256k1_child_pk, secp256k1_tweak_scalar};
 
 const OT_MASK_DST: &[u8] = b"antelope-mpc/ot-mta-16/v1";
+const TRIPLE_ID_DST: &[u8] = b"antelope-mpc/triple-id/v1";
 const TRIPLE_SACRIFICE_DST: &[u8] = b"antelope-mpc/beaver-sacrifice/v1";
 const ECDSA_R1_COMMIT_DST: &[u8] = b"antelope-mpc/ecdsa-r1-commit/v1";
 
@@ -43,12 +45,15 @@ const SECP256K1_ORDER_BE: [u8; 32] = [
     0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
 ];
 
-/// A single participant's single-use share of a verified offline Beaver triple `(a, b, c)`
-/// where `c = a * b mod n`.
+/// A single participant's **non-cloneable**, single-use share of a verified offline Beaver triple
+/// `(a, b, c)` where `c = a * b mod n`.
 ///
-/// Consumed **by value** during online signing so a triple can never be reused.
-#[derive(Clone, PartialEq, Eq)]
+/// Deliberately does **not** implement `Clone` and is consumed **by value** during online signing
+/// so a triple can never be reused or self-paired (`triple1 == triple2`), preventing key recovery.
+#[derive(PartialEq, Eq)]
 pub struct BeaverTripleShare {
+    /// Deterministic commitment digest uniquely identifying this triple across all participants.
+    pub triple_id: [u8; 32],
     /// Participant ID (`1..=n`).
     pub participant_id: u16,
     /// Threshold `t`.
@@ -61,22 +66,112 @@ pub struct BeaverTripleShare {
     pub b_pub: ProjectivePoint,
     /// Public Feldman commitment `C = c * G`.
     pub c_pub: ProjectivePoint,
+    /// Per-participant public share commitments `A_j = a_j * G` (enables active R2 abort checks).
+    pub a_pub_shares: BTreeMap<u16, ProjectivePoint>,
+    /// Per-participant public share commitments `B_j = b_j * G` (enables active R2/R3 abort checks).
+    pub b_pub_shares: BTreeMap<u16, ProjectivePoint>,
+    /// Per-participant public share commitments `C_j = c_j * G`.
+    pub c_pub_shares: BTreeMap<u16, ProjectivePoint>,
     a_share: Scalar,
     b_share: Scalar,
     c_share: Scalar,
 }
 
+impl BeaverTripleShare {
+    /// Constructs a verified [`BeaverTripleShare`] from Feldman-checked components (used by both
+    /// local and networked Beaver triple ceremonies).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_verified(
+        participant_id: u16,
+        threshold: u16,
+        participants: Vec<u16>,
+        a_pub: ProjectivePoint,
+        b_pub: ProjectivePoint,
+        c_pub: ProjectivePoint,
+        a_pub_shares: BTreeMap<u16, ProjectivePoint>,
+        b_pub_shares: BTreeMap<u16, ProjectivePoint>,
+        c_pub_shares: BTreeMap<u16, ProjectivePoint>,
+        a_share: Scalar,
+        b_share: Scalar,
+        c_share: Scalar,
+    ) -> MpcResult<Self> {
+        validate_committee(threshold, &participants)?;
+        if !participants.contains(&participant_id) {
+            return Err(MpcError::InvalidParameters(format!(
+                "triple participant {participant_id} not in committee {participants:?}"
+            )));
+        }
+        let exp_a = a_pub_shares
+            .get(&participant_id)
+            .copied()
+            .ok_or_else(|| MpcError::Verification("missing a_pub_share for participant".into()))?;
+        let exp_b = b_pub_shares
+            .get(&participant_id)
+            .copied()
+            .ok_or_else(|| MpcError::Verification("missing b_pub_share for participant".into()))?;
+        let exp_c = c_pub_shares
+            .get(&participant_id)
+            .copied()
+            .ok_or_else(|| MpcError::Verification("missing c_pub_share for participant".into()))?;
+        if Secp256k1::mul_base(&a_share) != exp_a
+            || Secp256k1::mul_base(&b_share) != exp_b
+            || Secp256k1::mul_base(&c_share) != exp_c
+        {
+            return Err(MpcError::Verification(
+                "Beaver triple secret share does not match Feldman public share commitment".into(),
+            ));
+        }
+        let triple_id = compute_triple_id(&participants, &a_pub, &b_pub, &c_pub);
+        Ok(Self {
+            triple_id,
+            participant_id,
+            threshold,
+            participants,
+            a_pub,
+            b_pub,
+            c_pub,
+            a_pub_shares,
+            b_pub_shares,
+            c_pub_shares,
+            a_share,
+            b_share,
+            c_share,
+        })
+    }
+}
+
+/// Deterministic 32-byte commitment ID binding a Beaver triple's public points & committee.
+#[must_use]
+pub fn compute_triple_id(
+    participants: &[u16],
+    a_pub: &ProjectivePoint,
+    b_pub: &ProjectivePoint,
+    c_pub: &ProjectivePoint,
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(TRIPLE_ID_DST);
+    h.update((participants.len() as u64).to_be_bytes());
+    for &id in participants {
+        h.update(id.to_be_bytes());
+    }
+    h.update(Secp256k1::point_to_bytes(a_pub));
+    h.update(Secp256k1::point_to_bytes(b_pub));
+    h.update(Secp256k1::point_to_bytes(c_pub));
+    h.finalize().into()
+}
+
 impl Drop for BeaverTripleShare {
     fn drop(&mut self) {
-        self.a_share = Scalar::ZERO;
-        self.b_share = Scalar::ZERO;
-        self.c_share = Scalar::ZERO;
+        self.a_share.zeroize();
+        self.b_share.zeroize();
+        self.c_share.zeroize();
     }
 }
 
 impl fmt::Debug for BeaverTripleShare {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BeaverTripleShare")
+            .field("triple_id", &hex::encode(self.triple_id))
             .field("participant_id", &self.participant_id)
             .field("threshold", &self.threshold)
             .field("a_pub", &Secp256k1::point_to_hex(&self.a_pub))
@@ -87,21 +182,96 @@ impl fmt::Debug for BeaverTripleShare {
     }
 }
 
-/// Interactive 1-out-of-16 Chou-Orlandi Simplest-OT + Gilboa MtA for two secp256k1 scalars.
-///
-/// Sender holds `x`, receiver holds `y`; outputs `(alpha, beta)` with `alpha + beta = x * y mod n`.
-/// Processes 64 nibbles (4 bits each) using only 1 sender scalar mul + 15 point subtractions per
-/// nibble (64 total scalar muls per side).
-fn ot_gilboa_mta(session_tag: &[u8], x: Scalar, y: Scalar) -> MpcResult<(Scalar, Scalar)> {
-    // Sender setup: S = s * G, U = s * S.
-    let mut s_ot = Secp256k1::random_nonzero_scalar()?;
+/// Sender setup state for an interactive pairwise 1-out-of-16 Chou-Orlandi OT Gilboa MtA.
+pub struct OtSenderState {
+    session_tag: Vec<u8>,
+    x: Scalar,
+    s_ot: Scalar,
+    big_u: ProjectivePoint,
+}
+
+impl Drop for OtSenderState {
+    fn drop(&mut self) {
+        self.x.zeroize();
+        self.s_ot.zeroize();
+    }
+}
+
+/// Sender's public Round-1 OT setup point `S = s * G`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtSenderSetup {
+    /// Compressed 33-byte `S = s * G`.
+    pub big_s_bytes: Vec<u8>,
+}
+
+/// Receiver state held between OT query and final decryption.
+pub struct OtReceiverState {
+    session_tag: Vec<u8>,
+    big_s: ProjectivePoint,
+    rx_r_scalars: Vec<Scalar>,
+    rx_nibbles: [u8; 64],
+}
+
+impl Drop for OtReceiverState {
+    fn drop(&mut self) {
+        for r in &mut self.rx_r_scalars {
+            r.zeroize();
+        }
+        self.rx_nibbles.zeroize();
+    }
+}
+
+/// Receiver's 64 nibble choice points `R_k = r_k * G + nibble_k * S`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtReceiverQuery {
+    /// 64 compressed 33-byte points.
+    pub points_bytes: Vec<Vec<u8>>,
+}
+
+/// Sender's `64 x 16` masked scalar ciphertexts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtSenderResponse {
+    /// 64 rows of 16 32-byte canonical scalars.
+    pub ciphertexts: Vec<Vec<Vec<u8>>>,
+}
+
+/// Interactive OT Step 1 (Sender): generates `(S, state)` for multiplicand `x`.
+pub fn ot_sender_start(
+    session_tag: Vec<u8>,
+    x: Scalar,
+) -> MpcResult<(OtSenderState, OtSenderSetup)> {
+    let s_ot = Secp256k1::random_nonzero_scalar()?;
     let big_s = Secp256k1::mul_base(&s_ot);
     let big_u = big_s * s_ot;
+    let setup = OtSenderSetup {
+        big_s_bytes: Secp256k1::point_to_bytes(&big_s),
+    };
+    Ok((
+        OtSenderState {
+            session_tag,
+            x,
+            s_ot,
+            big_u,
+        },
+        setup,
+    ))
+}
 
-    // Receiver decomposes `y` into 64 4-bit nibbles (LSB-first: y = Σ nibble_k * 16^k).
-    let y_bytes = y.to_bytes();
+/// Interactive OT Step 2 (Receiver): decomposes `y` into 64 4-bit nibbles and produces `R_0..R_63`.
+pub fn ot_receiver_query(
+    session_tag: Vec<u8>,
+    setup: &OtSenderSetup,
+    y: Scalar,
+) -> MpcResult<(OtReceiverState, OtReceiverQuery)> {
+    let big_s = Secp256k1::point_from_bytes(&setup.big_s_bytes)?;
+    if big_s == ProjectivePoint::IDENTITY {
+        return Err(MpcError::Verification(
+            "OT sender setup point S cannot be identity".into(),
+        ));
+    }
+    let mut y_bytes = y.to_bytes();
     let mut rx_r_scalars = Vec::with_capacity(64);
-    let mut rx_points = Vec::with_capacity(64);
+    let mut points_bytes = Vec::with_capacity(64);
     let mut rx_nibbles = [0u8; 64];
     for (k, nibble_slot) in rx_nibbles.iter_mut().enumerate() {
         let byte = y_bytes[31 - (k / 2)];
@@ -114,45 +284,92 @@ fn ot_gilboa_mta(session_tag: &[u8], x: Scalar, y: Scalar) -> MpcResult<(Scalar,
         let r_k = Secp256k1::random_nonzero_scalar()?;
         let big_r_k = Secp256k1::mul_base(&r_k) + big_s * Scalar::from(u64::from(v));
         rx_r_scalars.push(r_k);
-        rx_points.push(big_r_k);
+        points_bytes.push(Secp256k1::point_to_bytes(&big_r_k));
     }
+    y_bytes.zeroize();
+    Ok((
+        OtReceiverState {
+            session_tag,
+            big_s,
+            rx_r_scalars,
+            rx_nibbles,
+        },
+        OtReceiverQuery { points_bytes },
+    ))
+}
 
-    // Sender computes 16 ciphertexts per nibble and accumulates its additive share `alpha`.
+/// Interactive OT Step 3 (Sender): encrypts 16 masked values per nibble and returns `(alpha, resp)`.
+pub fn ot_sender_respond(
+    state: OtSenderState,
+    query: &OtReceiverQuery,
+) -> MpcResult<(Scalar, OtSenderResponse)> {
+    if query.points_bytes.len() != 64 {
+        return Err(MpcError::Protocol(format!(
+            "expected 64 OT receiver points, got {}",
+            query.points_bytes.len()
+        )));
+    }
     let radix_step = Scalar::from(16u64);
     let mut radix = Scalar::ONE;
     let mut alpha = Scalar::ZERO;
-    let mut ciphertexts: Vec<[Scalar; 16]> = Vec::with_capacity(64);
-    for (k, &big_r_k) in rx_points.iter().enumerate() {
+    let mut ciphertexts = Vec::with_capacity(64);
+    for (k, pt_bytes) in query.points_bytes.iter().enumerate() {
+        let big_r_k = Secp256k1::point_from_bytes(pt_bytes)?;
         let mut u_k = Secp256k1::random_scalar()?;
         alpha -= u_k * radix;
-        let mut pt = big_r_k * s_ot;
-        let mut cts = [Scalar::ZERO; 16];
-        for (m, ct_slot) in cts.iter_mut().enumerate() {
-            let key = ot_derive_mask(session_tag, k as u8, &pt);
-            *ct_slot = u_k + Scalar::from(m as u64) * x + key;
-            pt -= big_u;
+        let mut pt = big_r_k * state.s_ot;
+        let mut row = Vec::with_capacity(16);
+        for m in 0..16u64 {
+            let key = ot_derive_mask(&state.session_tag, k as u8, &pt);
+            let ct = u_k + Scalar::from(m) * state.x + key;
+            row.push(Secp256k1::scalar_to_bytes(&ct));
+            pt -= state.big_u;
         }
-        u_k = Scalar::ZERO;
-        let _ = u_k;
-        ciphertexts.push(cts);
+        u_k.zeroize();
+        ciphertexts.push(row);
         radix *= radix_step;
     }
-    s_ot = Scalar::ZERO;
-    let _ = s_ot;
+    Ok((alpha, OtSenderResponse { ciphertexts }))
+}
 
-    // Receiver decrypts only its chosen nibble `v` and accumulates `beta`.
+/// Interactive OT Step 4 (Receiver): decrypts chosen nibbles and returns additive share `beta`.
+pub fn ot_receiver_finish(state: OtReceiverState, resp: &OtSenderResponse) -> MpcResult<Scalar> {
+    if resp.ciphertexts.len() != 64 {
+        return Err(MpcError::Protocol(format!(
+            "expected 64 OT ciphertext rows, got {}",
+            resp.ciphertexts.len()
+        )));
+    }
+    let radix_step = Scalar::from(16u64);
     let mut radix_rx = Scalar::ONE;
     let mut beta = Scalar::ZERO;
     for k in 0..64 {
-        let v = usize::from(rx_nibbles[k]);
-        let shared = big_s * rx_r_scalars[k];
-        let key = ot_derive_mask(session_tag, k as u8, &shared);
-        let w_k = ciphertexts[k][v] - key;
+        if resp.ciphertexts[k].len() != 16 {
+            return Err(MpcError::Protocol(format!(
+                "OT ciphertext row {k} must have 16 entries"
+            )));
+        }
+        let v = usize::from(state.rx_nibbles[k]);
+        let shared = state.big_s * state.rx_r_scalars[k];
+        let key = ot_derive_mask(&state.session_tag, k as u8, &shared);
+        let ct_v = Secp256k1::scalar_from_bytes(&resp.ciphertexts[k][v])?;
+        let w_k = ct_v - key;
         beta += w_k * radix_rx;
         radix_rx *= radix_step;
     }
-    rx_r_scalars.fill(Scalar::ZERO);
-    rx_nibbles.fill(0);
+    Ok(beta)
+}
+
+/// Interactive 1-out-of-16 Chou-Orlandi Simplest-OT + Gilboa MtA for two secp256k1 scalars.
+///
+/// Sender holds `x`, receiver holds `y`; outputs `(alpha, beta)` with `alpha + beta = x * y mod n`.
+/// Processes 64 nibbles (4 bits each) using only 1 sender scalar mul + 15 point subtractions per
+/// nibble (64 total scalar muls per side).
+fn ot_gilboa_mta(session_tag: &[u8], x: Scalar, y: Scalar) -> MpcResult<(Scalar, Scalar)> {
+    let (s_state, setup) = ot_sender_start(session_tag.to_vec(), x)?;
+    let (r_state, query) = ot_receiver_query(session_tag.to_vec(), &setup, y)?;
+    let (alpha, resp) = ot_sender_respond(s_state, &query)?;
+    let beta = ot_receiver_finish(r_state, &resp)?;
     Ok((alpha, beta))
 }
 
@@ -186,7 +403,9 @@ fn additive_to_shamir(
             let eval = eval_polynomial::<Secp256k1>(&coeffs, recipient);
             inbox.entry(recipient).or_default().push((sender, eval));
         }
-        coeffs.fill(Scalar::ZERO);
+        for c in &mut coeffs {
+            c.zeroize();
+        }
     }
 
     let mut shares = BTreeMap::new();
@@ -307,21 +526,33 @@ pub fn generate_beaver_triple(
         ));
     }
 
+    let mut a_pub_shares = BTreeMap::new();
+    let mut b_pub_shares = BTreeMap::new();
+    let mut c_pub_shares = BTreeMap::new();
+    for &id in participants {
+        a_pub_shares.insert(id, eval_commitments::<Secp256k1>(&a_commits, id));
+        b_pub_shares.insert(id, eval_commitments::<Secp256k1>(&b_commits, id));
+        c_pub_shares.insert(id, eval_commitments::<Secp256k1>(&c_commits, id));
+    }
+
     let mut out = BTreeMap::new();
     for &id in participants {
         out.insert(
             id,
-            BeaverTripleShare {
-                participant_id: id,
+            BeaverTripleShare::new_verified(
+                id,
                 threshold,
-                participants: participants.to_vec(),
+                participants.to_vec(),
                 a_pub,
                 b_pub,
                 c_pub,
-                a_share: a_shares[&id],
-                b_share: b_shares[&id],
-                c_share: c_shares[&id],
-            },
+                a_pub_shares.clone(),
+                b_pub_shares.clone(),
+                c_pub_shares.clone(),
+                a_shares[&id],
+                b_shares[&id],
+                c_shares[&id],
+            )?,
         );
     }
     Ok(out)
@@ -346,6 +577,10 @@ pub fn generate_beaver_triple_pair(
 pub struct EcdsaRound1Msg {
     /// Sender participant ID.
     pub sender: u16,
+    /// Commitment ID of offline Beaver triple #1 (must match across all signers and `!= triple2_id`).
+    pub triple1_id: [u8; 32],
+    /// Commitment ID of offline Beaver triple #2 (must match across all signers and `!= triple1_id`).
+    pub triple2_id: [u8; 32],
     /// `SHA3-256(ECDSA_R1_COMMIT_DST || session || sender || Gamma_i || salt_i)`.
     pub gamma_commitment: [u8; 32],
     /// Masked Beaver difference `k_i - λ_i a_{1,i}`.
@@ -481,6 +716,8 @@ pub struct EcdsaRound1State {
     participant_id: u16,
     signers: Vec<u16>,
     session_id: [u8; 32],
+    triple1_id: [u8; 32],
+    triple2_id: [u8; 32],
     msg_scalar: Scalar,
     k_share: Scalar,
     gamma_point: ProjectivePoint,
@@ -491,18 +728,24 @@ pub struct EcdsaRound1State {
     a2_hat: Scalar,
     b2_hat: Scalar,
     c2_hat: Scalar,
+    a1_pub_shares: BTreeMap<u16, ProjectivePoint>,
+    b1_pub_shares: BTreeMap<u16, ProjectivePoint>,
+    a2_pub_shares: BTreeMap<u16, ProjectivePoint>,
+    b2_pub_shares: BTreeMap<u16, ProjectivePoint>,
+    public_key_shares: BTreeMap<u16, ProjectivePoint>,
+    eps_point: ProjectivePoint,
 }
 
 impl Drop for EcdsaRound1State {
     fn drop(&mut self) {
-        self.k_share = Scalar::ZERO;
-        self.salt.fill(0);
-        self.a1_hat = Scalar::ZERO;
-        self.b1_hat = Scalar::ZERO;
-        self.c1_hat = Scalar::ZERO;
-        self.a2_hat = Scalar::ZERO;
-        self.b2_hat = Scalar::ZERO;
-        self.c2_hat = Scalar::ZERO;
+        self.k_share.zeroize();
+        self.salt.zeroize();
+        self.a1_hat.zeroize();
+        self.b1_hat.zeroize();
+        self.c1_hat.zeroize();
+        self.a2_hat.zeroize();
+        self.b2_hat.zeroize();
+        self.c2_hat.zeroize();
     }
 }
 
@@ -515,12 +758,14 @@ pub struct EcdsaRound2State {
     k_share: Scalar,
     sigma_share: Scalar,
     r1_commitments: BTreeMap<u16, [u8; 32]>,
+    r1_e1: BTreeMap<u16, Scalar>,
+    b1_pub_shares: BTreeMap<u16, ProjectivePoint>,
 }
 
 impl Drop for EcdsaRound2State {
     fn drop(&mut self) {
-        self.k_share = Scalar::ZERO;
-        self.sigma_share = Scalar::ZERO;
+        self.k_share.zeroize();
+        self.sigma_share.zeroize();
     }
 }
 
@@ -563,11 +808,24 @@ pub fn ecdsa_sign_round1(
             "Beaver triple threshold mismatch".into(),
         ));
     }
+    if triple1.participants != key_share.participants
+        || triple2.participants != key_share.participants
+    {
+        return Err(MpcError::InvalidParameters(
+            "Beaver triple committee mismatch".into(),
+        ));
+    }
+    if triple1.triple_id == triple2.triple_id || triple1.a_pub == triple2.a_pub {
+        return Err(MpcError::Protocol(
+            "refusing to reuse identical Beaver triple for both ECDSA multiplications".into(),
+        ));
+    }
 
     let lam = lagrange_at_zero::<Secp256k1>(id, signers)?;
     let eps = secp256k1_tweak_scalar(tweak);
+    let eps_point = Secp256k1::mul_base(&eps);
     // Additive share of `x' = x + ε` (since Σ λ_i = 1, Σ λ_i (x_i + ε) = x + ε).
-    let x_prime_hat = lam * (key_share.secret_share() + eps);
+    let mut x_prime_hat = lam * (key_share.secret_share() + eps);
 
     let a1_hat = lam * triple1.a_share;
     let b1_hat = lam * triple1.b_share;
@@ -587,14 +845,18 @@ pub fn ecdsa_sign_round1(
     let e1 = gamma_share - b1_hat;
     let d2 = k_share - a2_hat;
     let e2 = x_prime_hat - b2_hat;
-    gamma_share = Scalar::ZERO;
-    let _ = gamma_share;
+    gamma_share.zeroize();
+    x_prime_hat.zeroize();
 
     let msg_scalar = <Scalar as Reduce<FieldBytes>>::reduce(&FieldBytes::from(*msg_hash));
+    let triple1_id = triple1.triple_id;
+    let triple2_id = triple2.triple_id;
     let state = EcdsaRound1State {
         participant_id: id,
         signers: signers.to_vec(),
         session_id,
+        triple1_id,
+        triple2_id,
         msg_scalar,
         k_share,
         gamma_point,
@@ -605,9 +867,17 @@ pub fn ecdsa_sign_round1(
         a2_hat,
         b2_hat,
         c2_hat,
+        a1_pub_shares: triple1.a_pub_shares.clone(),
+        b1_pub_shares: triple1.b_pub_shares.clone(),
+        a2_pub_shares: triple2.a_pub_shares.clone(),
+        b2_pub_shares: triple2.b_pub_shares.clone(),
+        public_key_shares: key_share.public_key_shares.clone(),
+        eps_point,
     };
     let msg = EcdsaRound1Msg {
         sender: id,
+        triple1_id,
+        triple2_id,
         gamma_commitment,
         d1,
         e1,
@@ -617,8 +887,9 @@ pub fn ecdsa_sign_round1(
     Ok((state, msg))
 }
 
-/// Online Round 2: combines Beaver masks, computes private `σ_i` of `k · x'`, and opens
-/// `(Γ_i, salt_i, δ_i)`. Consumes `state` by value.
+/// Online Round 2: actively verifies every peer's Round-1 Beaver mask consistency (`k1 == k2` and
+/// honest `x_j + ε` commitment), computes private `σ_i` of `k · x'`, and opens `(Γ_i, salt_i, δ_i)`.
+/// Consumes `state` by value.
 pub fn ecdsa_sign_round2(
     state: EcdsaRound1State,
     round1_msgs: &[EcdsaRound1Msg],
@@ -631,6 +902,7 @@ pub fn ecdsa_sign_round2(
         )));
     }
     let mut r1_commitments = BTreeMap::new();
+    let mut r1_e1 = BTreeMap::new();
     let mut d1 = Scalar::ZERO;
     let mut e1 = Scalar::ZERO;
     let mut d2 = Scalar::ZERO;
@@ -652,6 +924,35 @@ pub fn ecdsa_sign_round2(
                 reason: "duplicate ECDSA round-1 message".into(),
             });
         }
+        if m.triple1_id != state.triple1_id || m.triple2_id != state.triple2_id {
+            return Err(MpcError::Misbehavior {
+                participant: m.sender,
+                reason: "ECDSA round-1 Beaver triple_id mismatch".into(),
+            });
+        }
+        let lam_j = lagrange_at_zero::<Secp256k1>(m.sender, &state.signers)?;
+        // Active check 1: verify peer used the exact same nonce share `k_j` across both triples:
+        // d1_j - d2_j = λ_j * (a2_j - a1_j) => (d1_j - d2_j)*G == (A2_j - A1_j) * λ_j.
+        let a1_j = state.a1_pub_shares[&m.sender];
+        let a2_j = state.a2_pub_shares[&m.sender];
+        if Secp256k1::mul_base(&(m.d1 - m.d2)) != (a2_j - a1_j) * lam_j {
+            return Err(MpcError::Misbehavior {
+                participant: m.sender,
+                reason: "ECDSA round-1 d1/d2 inconsistent with triple commitments (k1 != k2)"
+                    .into(),
+            });
+        }
+        // Active check 2: verify peer multiplied with its real Feldman-committed key share `x_j + ε`:
+        // e2_j * G + λ_j * B2_j == λ_j * (Y_j + ε * G).
+        let b2_j = state.b2_pub_shares[&m.sender];
+        let y_j = state.public_key_shares[&m.sender];
+        if Secp256k1::mul_base(&m.e2) + b2_j * lam_j != (y_j + state.eps_point) * lam_j {
+            return Err(MpcError::Misbehavior {
+                participant: m.sender,
+                reason: "ECDSA round-1 e2 inconsistent with Feldman public key share".into(),
+            });
+        }
+        r1_e1.insert(m.sender, m.e1);
         d1 += m.d1;
         e1 += m.e1;
         d2 += m.d2;
@@ -676,6 +977,8 @@ pub fn ecdsa_sign_round2(
         k_share: state.k_share,
         sigma_share,
         r1_commitments,
+        r1_e1,
+        b1_pub_shares: state.b1_pub_shares.clone(),
     };
     let msg = EcdsaRound2Msg {
         sender: state.participant_id,
@@ -686,8 +989,9 @@ pub fn ecdsa_sign_round2(
     Ok((next_state, msg))
 }
 
-/// Online Round 3: verifies Round 1 nonce commitments, computes `R = δ⁻¹ · Γ`, and emits `s_i`.
-/// Consumes `state` by value.
+/// Online Round 3: actively verifies Round-1 nonce commitments, non-identity `Γ_j`, and
+/// `Γ_j == e1_j·G + λ_j·B1_j`, computes `R = δ⁻¹ · Γ`, enforces `R.x < n` (`recovery_id ∈ {0, 1}`),
+/// and emits `s_i`. Consumes `state` by value.
 pub fn ecdsa_sign_round3(
     state: EcdsaRound2State,
     round2_msgs: &[EcdsaRound2Msg],
@@ -715,12 +1019,29 @@ pub fn ecdsa_sign_round3(
                 reason: "duplicate ECDSA round-2 message".into(),
             });
         }
+        if m.gamma_point == ProjectivePoint::IDENTITY {
+            return Err(MpcError::Misbehavior {
+                participant: m.sender,
+                reason: "ECDSA round-2 Gamma point cannot be identity".into(),
+            });
+        }
         let expected_com = state.r1_commitments[&m.sender];
         let actual_com = gamma_commit_hash(&state.session_id, m.sender, &m.gamma_point, &m.salt);
         if actual_com != expected_com {
             return Err(MpcError::Misbehavior {
                 participant: m.sender,
                 reason: "ECDSA round-2 Gamma opening failed commitment check".into(),
+            });
+        }
+        // Active check 3: verify opened `Γ_j = γ_j * G` matches Round-1 `e1_j = γ_j - λ_j * b1_j`.
+        let lam_j = lagrange_at_zero::<Secp256k1>(m.sender, &state.signers)?;
+        let expected_gamma =
+            Secp256k1::mul_base(&state.r1_e1[&m.sender]) + state.b1_pub_shares[&m.sender] * lam_j;
+        if m.gamma_point != expected_gamma {
+            return Err(MpcError::Misbehavior {
+                participant: m.sender,
+                reason: "ECDSA round-2 Gamma inconsistent with round-1 e1 and triple commitment"
+                    .into(),
             });
         }
         big_gamma += m.gamma_point;
@@ -739,6 +1060,11 @@ pub fn ecdsa_sign_round3(
     let r_x_fb = r_aff.x();
     let mut r_x_bytes = [0u8; 32];
     r_x_bytes.copy_from_slice(&r_x_fb);
+    if r_x_bytes >= SECP256K1_ORDER_BE {
+        return Err(MpcError::Protocol(
+            "degenerate R.x >= n (non-Ethereum recovery_id); retry signing".into(),
+        ));
+    }
     let r_scalar = <Scalar as Reduce<FieldBytes>>::reduce(&r_x_fb);
     if r_scalar == Scalar::ZERO {
         return Err(MpcError::Protocol(
@@ -746,8 +1072,7 @@ pub fn ecdsa_sign_round3(
         ));
     }
     let y_is_odd: bool = r_aff.y_is_odd().into();
-    let x_reduced = r_x_bytes >= SECP256K1_ORDER_BE;
-    let raw_recovery_id = u8::from(y_is_odd) | (u8::from(x_reduced) << 1);
+    let raw_recovery_id = u8::from(y_is_odd);
 
     let s_share = state.k_share * state.msg_scalar + r_scalar * state.sigma_share;
     let mut r_bytes = [0u8; 32];

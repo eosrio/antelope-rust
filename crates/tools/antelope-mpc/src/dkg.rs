@@ -94,14 +94,16 @@ impl<C: MpcCurve> SchnorrPok<C> {
         let r_point = C::mul_base(&r);
         let c = Self::challenge(dst, epoch, sender, &public, &r_point);
         let z = r + c * secret;
-        r = C::scalar_zero();
-        let _ = r;
+        C::zeroize_scalar(&mut r);
         Ok(Self { r_point, z })
     }
 
     /// Verifies `z * G == R + c * public`.
     pub fn verify(&self, dst: &[u8], epoch: u64, sender: u16, public: &C::Point) -> bool {
-        if *public == C::identity() {
+        if *public == C::identity()
+            || !C::is_valid_subgroup_point(public)
+            || !C::is_valid_subgroup_point(&self.r_point)
+        {
             return false;
         }
         let c = Self::challenge(dst, epoch, sender, public, &self.r_point);
@@ -148,7 +150,7 @@ pub struct KeyShare<C: MpcCurve> {
 
 impl<C: MpcCurve> Drop for KeyShare<C> {
     fn drop(&mut self) {
-        self.secret_share = C::scalar_zero();
+        C::zeroize_scalar(&mut self.secret_share);
     }
 }
 
@@ -167,6 +169,33 @@ impl<C: MpcCurve> fmt::Debug for KeyShare<C> {
 }
 
 impl<C: MpcCurve> KeyShare<C> {
+    /// Constructs a [`KeyShare`] from verified components (e.g., after loading an encrypted vault)
+    /// and immediately runs [`Self::verify_feldman`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        participant_id: u16,
+        threshold: u16,
+        participants: Vec<u16>,
+        epoch: u64,
+        group_public_key: C::Point,
+        feldman_commitments: Vec<C::Point>,
+        public_key_shares: BTreeMap<u16, C::Point>,
+        secret_share: C::Scalar,
+    ) -> MpcResult<Self> {
+        let ks = Self {
+            participant_id,
+            threshold,
+            participants,
+            epoch,
+            group_public_key,
+            feldman_commitments,
+            public_key_shares,
+            secret_share,
+        };
+        ks.verify_feldman()?;
+        Ok(ks)
+    }
+
     /// Returns this participant's private scalar share.
     #[must_use]
     pub const fn secret_share(&self) -> C::Scalar {
@@ -196,10 +225,19 @@ impl<C: MpcCurve> KeyShare<C> {
                 self.feldman_commitments.len()
             )));
         }
-        if self.group_public_key == C::identity() {
+        if self.group_public_key == C::identity()
+            || !C::is_valid_subgroup_point(&self.group_public_key)
+        {
             return Err(MpcError::Verification(
-                "group public key cannot be the identity element".into(),
+                "group public key must be a valid non-identity subgroup element".into(),
             ));
+        }
+        for c in &self.feldman_commitments {
+            if !C::is_valid_subgroup_point(c) {
+                return Err(MpcError::Verification(
+                    "Feldman commitment is not in prime-order subgroup".into(),
+                ));
+            }
         }
         if self.feldman_commitments[0] != self.group_public_key {
             return Err(MpcError::Verification(
@@ -280,7 +318,7 @@ pub fn dealer_split<C: MpcCurve>(
         raw_shares.push((id, s_i));
     }
     for c in &mut coeffs {
-        *c = C::scalar_zero();
+        C::zeroize_scalar(c);
     }
 
     let mut out = Vec::with_capacity(participants.len());
@@ -309,8 +347,7 @@ pub fn dealer_keygen<C: MpcCurve>(
 ) -> MpcResult<Vec<KeyShare<C>>> {
     let mut secret = C::random_nonzero_scalar()?;
     let res = dealer_split(secret, threshold, participants, epoch);
-    secret = C::scalar_zero();
-    let _ = secret;
+    C::zeroize_scalar(&mut secret);
     res
 }
 
@@ -338,7 +375,7 @@ pub struct DkgRound2Package<C: MpcCurve> {
 
 impl<C: MpcCurve> Drop for DkgRound2Package<C> {
     fn drop(&mut self) {
-        self.share = C::scalar_zero();
+        C::zeroize_scalar(&mut self.share);
     }
 }
 
@@ -356,7 +393,7 @@ pub struct DkgParticipant<C: MpcCurve> {
 impl<C: MpcCurve> Drop for DkgParticipant<C> {
     fn drop(&mut self) {
         for c in &mut self.coeffs {
-            *c = C::scalar_zero();
+            C::zeroize_scalar(c);
         }
     }
 }
@@ -532,6 +569,20 @@ fn verify_dkg_round1<'a, C: MpcCurve>(
                 ),
             });
         }
+        for (idx, pt) in pkg.commitments.iter().enumerate() {
+            if !C::is_valid_subgroup_point(pt) {
+                return Err(MpcError::Misbehavior {
+                    participant: pkg.sender,
+                    reason: format!("DKG commitment C_{idx} has small-order/invalid subgroup"),
+                });
+            }
+        }
+        if threshold >= 2 && *pkg.commitments.last().expect("threshold >= 2") == C::identity() {
+            return Err(MpcError::Misbehavior {
+                participant: pkg.sender,
+                reason: "DKG highest-degree commitment is identity (degree collapse)".into(),
+            });
+        }
         if !pkg
             .pok
             .verify(DKG_POK_DST, epoch, pkg.sender, &pkg.commitments[0])
@@ -600,7 +651,7 @@ pub struct RefreshParticipant<C: MpcCurve> {
 impl<C: MpcCurve> Drop for RefreshParticipant<C> {
     fn drop(&mut self) {
         for c in &mut self.delta_coeffs {
-            *c = C::scalar_zero();
+            C::zeroize_scalar(c);
         }
     }
 }
@@ -807,7 +858,21 @@ fn verify_refresh_round1<'a, C: MpcCurve>(
                 reason: "refresh constant commitment D_0 is non-zero".into(),
             });
         }
+        for (idx, pt) in pkg.commitments.iter().enumerate().skip(1) {
+            if !C::is_valid_subgroup_point(pt) {
+                return Err(MpcError::Misbehavior {
+                    participant: pkg.sender,
+                    reason: format!("refresh commitment D_{idx} has small-order/invalid subgroup"),
+                });
+            }
+        }
         if threshold >= 2 {
+            if *pkg.commitments.last().expect("threshold >= 2") == C::identity() {
+                return Err(MpcError::Misbehavior {
+                    participant: pkg.sender,
+                    reason: "refresh highest-degree commitment is identity".into(),
+                });
+            }
             let pok = pkg.pok_degree1.as_ref().ok_or(MpcError::Misbehavior {
                 participant: pkg.sender,
                 reason: "missing degree-1 PoK in refresh round 1".into(),

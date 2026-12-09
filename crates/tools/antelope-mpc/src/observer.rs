@@ -33,6 +33,126 @@ use crate::kdf::{derive_app_id, derive_tweak};
 pub const DEFAULT_MPC_CONTRACT: &str = "mpc.signer";
 /// Default on-chain signing request action name (`sign`).
 pub const DEFAULT_SIGN_ACTION: &str = "sign";
+/// Maximum allowed derivation path length matching `contracts/mpc-signer` (`MAX_PATH_LEN = 128`).
+pub const MAX_PATH_LEN: usize = 128;
+
+/// On-chain `sign_receipt` return value emitted by `mpc.signer::sign` via `set_action_return_value`.
+///
+/// Layout matches `contracts/mpc-signer/src/lib.rs` lines 817-832 byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnChainSignReceipt {
+    /// Auto-incremented on-chain `requests` primary key (used in `mpc.signer::respond`).
+    pub request_id: u64,
+    /// Authenticated caller account.
+    pub caller: Name,
+    /// Domain ID.
+    pub domain_id: u64,
+    /// Curve ID (`0 = Secp256k1`, `1 = Ed25519`, `2 = Bls12381`).
+    pub curve: u8,
+    /// Purpose ID (`0 = Sign`, `1 = Ckd`, `2 = ForeignTx`).
+    pub purpose: u8,
+    /// On-chain governance epoch when `sign` executed.
+    pub epoch: u64,
+    /// Pinned `chain_id` stored in `mpc.signer`'s `config` singleton.
+    pub chain_id: Checksum256,
+    /// Signing payload hash.
+    pub payload_hash: Checksum256,
+    /// On-chain native `env.sha3` tweak / `app_id`.
+    pub tweak: Checksum256,
+    /// Mode 1 callback contract (`Name(0)` for Mode 2).
+    pub callback_contract: Name,
+    /// Mode 1 callback action (`Name(0)` for Mode 2).
+    pub callback_action: Name,
+    /// Block number when `sign` executed.
+    pub created_block: u32,
+}
+
+impl OnChainSignReceipt {
+    /// Decodes strictly from `mpc.signer::sign`'s `fc::raw` `return_value` bytes.
+    pub fn from_fc_bytes(bytes: &[u8]) -> MpcResult<Self> {
+        let mut r = FcReader::new(bytes);
+        let request_id = u64::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        let caller = Name::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        let domain_id = u64::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        let curve = u8::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        let purpose = u8::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        let epoch = u64::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        let chain_id =
+            Checksum256::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        let payload_hash =
+            Checksum256::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        let tweak =
+            Checksum256::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        let callback_contract =
+            Name::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        let callback_action =
+            Name::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        let created_block =
+            u32::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
+        if r.remaining() != 0 {
+            return Err(MpcError::Encoding(format!(
+                "trailing {} bytes in OnChainSignReceipt",
+                r.remaining()
+            )));
+        }
+        Ok(Self {
+            request_id,
+            caller,
+            domain_id,
+            curve,
+            purpose,
+            epoch,
+            chain_id,
+            payload_hash,
+            tweak,
+            callback_contract,
+            callback_action,
+            created_block,
+        })
+    }
+
+    /// Encodes canonically into `fc::raw` wire bytes matching `mpc.signer::sign`.
+    pub fn to_fc_bytes(&self) -> MpcResult<Vec<u8>> {
+        let mut w = FcWriter::new();
+        self.request_id
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        self.caller
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        self.domain_id
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        self.curve
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        self.purpose
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        self.epoch
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        self.chain_id
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        self.payload_hash
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        self.tweak
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        self.callback_contract
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        self.callback_action
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        self.created_block
+            .fc_encode(&mut w)
+            .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        Ok(w.into_bytes())
+    }
+}
 
 /// Canonical `fc::raw`-encoded payload of `mpc.signer::sign`, matching the on-chain contract ABI:
 /// `sign(caller, domain_id, path, payload_hash, callback_contract, callback_action)`.
@@ -84,6 +204,12 @@ impl SignActionPayload {
         let path = r
             .read_string()
             .map_err(|e| MpcError::Encoding(e.to_string()))?;
+        if path.len() > MAX_PATH_LEN {
+            return Err(MpcError::Encoding(format!(
+                "SignActionPayload path exceeds {MAX_PATH_LEN} bytes ({} bytes)",
+                path.len()
+            )));
+        }
         let payload_hash =
             Checksum256::fc_decode(&mut r).map_err(|e| MpcError::Encoding(e.to_string()))?;
         let callback_contract =
@@ -139,6 +265,8 @@ pub struct VerifiedSignRequest {
     pub contract: Name,
     /// Decoded `sign(...)` action payload.
     pub payload: SignActionPayload,
+    /// Decoded & cross-verified on-chain `sign_receipt` (if `envelope.return_value` was non-empty).
+    pub sign_receipt: Option<OnChainSignReceipt>,
     /// Deterministic `chain_id`-bound SHA3-256 epsilon tweak (`[u8; 32]`).
     pub tweak: [u8; 32],
     /// Deterministic `chain_id`-bound SHA3-256 CKD `app_id` (`[u8; 32]`).
@@ -158,6 +286,8 @@ pub struct ObserverConfig {
     pub sign_action: Name,
     /// Chain timing parameters (`block_interval_ms`, `blocks_per_round`, `epoch_ms`).
     pub timing: TimingSpec,
+    /// When `true`, requires `envelope.return_value` to contain a valid [`OnChainSignReceipt`].
+    pub require_sign_receipt: bool,
 }
 
 impl ObserverConfig {
@@ -168,6 +298,7 @@ impl ObserverConfig {
             contract: Name::from_str(DEFAULT_MPC_CONTRACT).expect("valid static name"),
             sign_action: Name::from_str(DEFAULT_SIGN_ACTION).expect("valid static name"),
             timing: TimingSpec::ANTELOPE_500MS,
+            require_sign_receipt: false,
         }
     }
 }
@@ -291,12 +422,13 @@ impl SavannaMpcObserver {
         self.light_client.status()
     }
 
-    /// Trustlessly verifies a [`SignRequestProofEnvelope`] end-to-end and returns the
-    /// authenticated [`VerifiedSignRequest`] atomically (rejecting any chain mismatch, wrong
-    /// contract/action, unauthorized caller, digest mismatch, unfinalized block, tampered proof,
-    /// or duplicate replay).
-    pub fn observe_sign_request(
-        &mut self,
+    /// Read-only verification of a [`SignRequestProofEnvelope`] (does **not** mutate
+    /// `seen_requests`, so downstream signing errors never burn a replay slot).
+    ///
+    /// Call [`Self::mark_request_observed`] once threshold signing succeeds, or use
+    /// [`Self::observe_sign_request`] to verify and record in one step.
+    pub fn verify_sign_request(
+        &self,
         envelope: &SignRequestProofEnvelope,
     ) -> MpcResult<VerifiedSignRequest> {
         // 1. Strict chain_id binding.
@@ -341,6 +473,44 @@ impl SavannaMpcObserver {
             )));
         }
 
+        let tweak = derive_tweak(&self.config.chain_id, payload.caller, &payload.path);
+        let app_id = derive_app_id(&self.config.chain_id, payload.caller, &payload.path);
+
+        // 3b. If `mpc.signer::sign` emitted a `sign_receipt` return value (or config requires it),
+        //     decode and cross-check every field against `config.chain_id`, `payload`, and `tweak`.
+        let sign_receipt = if !envelope.return_value.is_empty() {
+            let rcpt = OnChainSignReceipt::from_fc_bytes(&envelope.return_value)?;
+            if rcpt.chain_id != self.config.chain_id {
+                return Err(MpcError::Observer(format!(
+                    "sign_receipt chain_id {} != expected {}",
+                    rcpt.chain_id, self.config.chain_id
+                )));
+            }
+            if rcpt.caller != payload.caller
+                || rcpt.domain_id != payload.domain_id
+                || rcpt.payload_hash != payload.payload_hash
+                || rcpt.callback_contract != payload.callback_contract
+                || rcpt.callback_action != payload.callback_action
+            {
+                return Err(MpcError::Observer(
+                    "sign_receipt fields do not match sign action payload".into(),
+                ));
+            }
+            let expected_kdf = if rcpt.purpose == 1 { app_id } else { tweak };
+            if rcpt.tweak.as_bytes() != &expected_kdf {
+                return Err(MpcError::Observer(
+                    "sign_receipt on-chain tweak != observer SHA3-256 KDF derivation".into(),
+                ));
+            }
+            Some(rcpt)
+        } else if self.config.require_sign_receipt {
+            return Err(MpcError::Observer(
+                "missing required OnChainSignReceipt in action return_value".into(),
+            ));
+        } else {
+            None
+        };
+
         // 4. Bind action + return_value -> receipt.act_digest -> receipt.digest_savanna -> proof.
         let computed_act_digest = envelope
             .action
@@ -374,18 +544,23 @@ impl SavannaMpcObserver {
                 "SavannaActionProof did not certify finalization".into(),
             ));
         }
+        if let Some(rcpt) = &sign_receipt
+            && rcpt.created_block != proof_summary.block_num
+        {
+            return Err(MpcError::Observer(format!(
+                "sign_receipt created_block {} != proven block_num {}",
+                rcpt.created_block, proof_summary.block_num
+            )));
+        }
 
-        // 6. Replay protection (atomic: only recorded after ALL cryptographic checks pass).
+        // 6. Replay check (read-only; caller records via `mark_request_observed` upon completion).
         let dedup_key = (proof_summary.block_num, envelope.receipt.global_sequence);
-        if !self.seen_requests.insert(dedup_key) {
+        if self.seen_requests.contains(&dedup_key) {
             return Err(MpcError::Observer(format!(
                 "duplicate sign request already observed at block #{} global_seq {}",
                 dedup_key.0, dedup_key.1
             )));
         }
-
-        let tweak = derive_tweak(&self.config.chain_id, payload.caller, &payload.path);
-        let app_id = derive_app_id(&self.config.chain_id, payload.caller, &payload.path);
 
         Ok(VerifiedSignRequest {
             chain_id: self.config.chain_id,
@@ -394,10 +569,32 @@ impl SavannaMpcObserver {
             global_sequence: envelope.receipt.global_sequence,
             contract: self.config.contract,
             payload,
+            sign_receipt,
             tweak,
             app_id,
             proof_summary,
         })
+    }
+
+    /// Marks `(block_num, global_sequence)` as observed for replay protection.
+    pub fn mark_request_observed(&mut self, block_num: u32, global_sequence: u64) -> MpcResult<()> {
+        if !self.seen_requests.insert((block_num, global_sequence)) {
+            return Err(MpcError::Observer(format!(
+                "duplicate sign request already observed at block #{block_num} global_seq {global_sequence}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Trustlessly verifies a [`SignRequestProofEnvelope`] end-to-end and records it in
+    /// `seen_requests` atomically.
+    pub fn observe_sign_request(
+        &mut self,
+        envelope: &SignRequestProofEnvelope,
+    ) -> MpcResult<VerifiedSignRequest> {
+        let verified = self.verify_sign_request(envelope)?;
+        self.mark_request_observed(verified.block_num, verified.global_sequence)?;
+        Ok(verified)
     }
 }
 

@@ -35,6 +35,8 @@ pub const DOMAIN_ECDSA_SECP256K1: u64 = 0;
 pub const DOMAIN_FROST_ED25519: u64 = 1;
 /// Domain 2: 1-round threshold `BLS12-381` publicly verifiable Confidential Key Derivation.
 pub const DOMAIN_CKD_BLS12381: u64 = 2;
+/// Maximum cached Mode 2 responses kept in RAM (FIFO eviction prevents unbounded growth).
+pub const MAX_CACHED_RESPONSES: usize = 4096;
 
 /// Summary of one configured signing/CKD domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +163,7 @@ pub struct MpcCoordinator {
     )>,
     observer: Option<SavannaMpcObserver>,
     responses: BTreeMap<String, SignedResponse>,
+    response_order: VecDeque<String>,
     direct_counter: u64,
 }
 
@@ -203,6 +206,7 @@ impl MpcCoordinator {
             beaver_pool: VecDeque::new(),
             observer: None,
             responses: BTreeMap::new(),
+            response_order: VecDeque::new(),
             direct_counter: 0,
         };
         if initial_triple_pairs > 0 {
@@ -375,7 +379,7 @@ impl MpcCoordinator {
                 signature: sig.clone(),
             },
         };
-        self.responses.insert(key, resp.clone());
+        self.cache_response(key, resp.clone());
         Ok((sig, resp))
     }
 
@@ -407,7 +411,7 @@ impl MpcCoordinator {
                 signature: sig.clone(),
             },
         };
-        self.responses.insert(key, resp.clone());
+        self.cache_response(key, resp.clone());
         Ok((sig, resp))
     }
 
@@ -438,12 +442,16 @@ impl MpcCoordinator {
                 output: enc.to_wire(),
             },
         };
-        self.responses.insert(key, resp.clone());
+        self.cache_response(key, resp.clone());
         Ok((enc, resp))
     }
 
     /// Verifies a finalized `mpc.signer::sign` proof via the embedded [`SavannaMpcObserver`] and
     /// immediately executes threshold signing for the requested domain.
+    ///
+    /// Atomic with respect to replay protection: `(block_num, global_sequence)` is only marked
+    /// observed **after** domain validation and threshold signing succeed, so transient failures
+    /// or missing CKD blinding keys never permanently burn a replay slot.
     pub fn observe_and_sign(
         &mut self,
         signers: &[u16],
@@ -451,13 +459,13 @@ impl MpcCoordinator {
         ckd_caller_key: Option<&CkdPublicBlindingKey>,
     ) -> MpcResult<SignedResponse> {
         let verified = {
-            let obs = self.observer.as_mut().ok_or_else(|| {
+            let obs = self.observer.as_ref().ok_or_else(|| {
                 MpcError::Observer("no SavannaMpcObserver attached to coordinator".into())
             })?;
-            obs.observe_sign_request(envelope)?
+            obs.verify_sign_request(envelope)?
         };
         let req_key = format!("{}:{}", verified.block_num, verified.global_sequence);
-        match verified.payload.domain_id {
+        let resp = match verified.payload.domain_id {
             DOMAIN_ECDSA_SECP256K1 => {
                 let (_, resp) = self.sign_ecdsa(
                     signers,
@@ -466,7 +474,7 @@ impl MpcCoordinator {
                     verified.payload.payload_hash.as_bytes(),
                     Some(req_key),
                 )?;
-                Ok(resp)
+                resp
             }
             DOMAIN_FROST_ED25519 => {
                 let (_, resp) = self.sign_frost_ed25519(
@@ -476,7 +484,7 @@ impl MpcCoordinator {
                     verified.payload.payload_hash.as_bytes(),
                     Some(req_key),
                 )?;
-                Ok(resp)
+                resp
             }
             DOMAIN_CKD_BLS12381 => {
                 let ckd_key = ckd_caller_key.ok_or_else(|| {
@@ -491,12 +499,18 @@ impl MpcCoordinator {
                     ckd_key,
                     Some(req_key),
                 )?;
-                Ok(resp)
+                resp
             }
-            other => Err(MpcError::InvalidParameters(format!(
-                "unsupported domain_id {other} in verified sign request"
-            ))),
+            other => {
+                return Err(MpcError::InvalidParameters(format!(
+                    "unsupported domain_id {other} in verified sign request"
+                )));
+            }
+        };
+        if let Some(obs) = self.observer.as_mut() {
+            obs.mark_request_observed(verified.block_num, verified.global_sequence)?;
         }
+        Ok(resp)
     }
 
     /// Looks up a cached signature/CKD response by `request_key` (Mode 2 off-chain fetch).
@@ -545,6 +559,18 @@ impl MpcCoordinator {
         }
     }
 
+    fn cache_response(&mut self, key: String, resp: SignedResponse) {
+        if !self.responses.contains_key(&key) {
+            if self.response_order.len() >= MAX_CACHED_RESPONSES
+                && let Some(evicted) = self.response_order.pop_front()
+            {
+                self.responses.remove(&evicted);
+            }
+            self.response_order.push_back(key.clone());
+        }
+        self.responses.insert(key, resp);
+    }
+
     fn resolve_request_key(&mut self, provided: Option<String>) -> String {
         match provided {
             Some(k) => k,
@@ -581,7 +607,10 @@ impl MpcHttpServer {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
-                        let _ = handle_http_connection(stream, &coordinator);
+                        let coord = Arc::clone(&coordinator);
+                        let _ = thread::spawn(move || {
+                            let _ = handle_http_connection(stream, &coord);
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -636,22 +665,37 @@ fn handle_http_connection(
 
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     let (status, payload) = match (method.as_str(), path) {
-        ("GET", "/v1/mpc/status") => {
-            let guard = coordinator.lock().expect("coordinator lock");
-            (
+        ("GET", "/v1/mpc/status") => match coordinator.lock() {
+            Ok(guard) => (
                 200,
                 serde_json::to_value(guard.status()).expect("status json"),
-            )
-        }
+            ),
+            Err(_) => (
+                500,
+                serde_json::json!({ "error": "coordinator lock poisoned" }),
+            ),
+        },
         ("GET", "/v1/mpc/public_key") => handle_public_key_query(coordinator, query),
         ("GET", p) if p.starts_with("/v1/mpc/signature/") => {
-            let key = &p["/v1/mpc/signature/".len()..];
-            let guard = coordinator.lock().expect("coordinator lock");
-            match guard.get_response(key) {
-                Some(resp) => (200, serde_json::to_value(resp).expect("resp json")),
-                None => (
-                    404,
-                    serde_json::json!({ "error": format!("signature not found for key '{key}'") }),
+            let raw_key = &p["/v1/mpc/signature/".len()..];
+            let key = match percent_decode(raw_key) {
+                Ok(k) => k,
+                Err(msg) => {
+                    write_json_response(&mut stream, 400, &serde_json::json!({ "error": msg }))?;
+                    return Ok(());
+                }
+            };
+            match coordinator.lock() {
+                Ok(guard) => match guard.get_response(&key) {
+                    Some(resp) => (200, serde_json::to_value(resp).expect("resp json")),
+                    None => (
+                        404,
+                        serde_json::json!({ "error": format!("signature not found for key '{key}'") }),
+                    ),
+                },
+                Err(_) => (
+                    500,
+                    serde_json::json!({ "error": "coordinator lock poisoned" }),
                 ),
             }
         }
@@ -669,7 +713,10 @@ fn handle_public_key_query(
     coordinator: &Arc<Mutex<MpcCoordinator>>,
     query: &str,
 ) -> (u16, serde_json::Value) {
-    let params = parse_query(query);
+    let params = match parse_query(query) {
+        Ok(p) => p,
+        Err(msg) => return (400, serde_json::json!({ "error": msg })),
+    };
     let domain_id: u64 = match params.get("domain_id").and_then(|s| s.parse().ok()) {
         Some(v) => v,
         None => {
@@ -689,29 +736,102 @@ fn handle_public_key_query(
         }
     };
     let path = params.get("path").map(String::as_str).unwrap_or("");
-    let guard = coordinator.lock().expect("coordinator lock");
+    let guard = match coordinator.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return (
+                500,
+                serde_json::json!({ "error": "coordinator lock poisoned" }),
+            );
+        }
+    };
     match guard.derive_public_key(domain_id, caller, path) {
         Ok(res) => (200, serde_json::to_value(res).expect("pk json")),
         Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
     }
 }
 
+#[derive(Deserialize)]
+struct ObserveAndSignHttpWrapper {
+    envelope: SignRequestProofEnvelope,
+    #[serde(default)]
+    ckd_a_g1_hex: Option<String>,
+    #[serde(default)]
+    ckd_a_g2_hex: Option<String>,
+}
+
 fn handle_observe_and_sign(
     coordinator: &Arc<Mutex<MpcCoordinator>>,
     body: &[u8],
 ) -> (u16, serde_json::Value) {
-    let envelope: SignRequestProofEnvelope = match serde_json::from_slice(body) {
-        Ok(env) => env,
-        Err(e) => {
+    let (envelope, ckd_key) = if let Ok(wrapper) =
+        serde_json::from_slice::<ObserveAndSignHttpWrapper>(body)
+    {
+        let key = match (wrapper.ckd_a_g1_hex, wrapper.ckd_a_g2_hex) {
+            (Some(g1_hex), Some(g2_hex)) => {
+                let g1_bytes = match hex::decode(&g1_hex) {
+                    Ok(b) if b.len() == 48 => b,
+                    _ => {
+                        return (
+                            400,
+                            serde_json::json!({ "error": "invalid ckd_a_g1_hex (expected 48-byte compressed G1 hex)" }),
+                        );
+                    }
+                };
+                let g1_arr: [u8; 48] = g1_bytes.try_into().expect("48 bytes");
+                let g1_aff: Option<bls12_381::G1Affine> =
+                    Option::from(bls12_381::G1Affine::from_compressed(&g1_arr));
+                let a_g1 = match g1_aff {
+                    Some(a) => bls12_381::G1Projective::from(a),
+                    None => {
+                        return (
+                            400,
+                            serde_json::json!({ "error": "invalid BLS12-381 G1 point" }),
+                        );
+                    }
+                };
+                let a_g2 = match Bls12381G2::point_from_hex(&g2_hex) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return (
+                            400,
+                            serde_json::json!({ "error": format!("invalid ckd_a_g2_hex: {e}") }),
+                        );
+                    }
+                };
+                Some(CkdPublicBlindingKey { a_g1, a_g2 })
+            }
+            (None, None) => None,
+            _ => {
+                return (
+                    400,
+                    serde_json::json!({ "error": "both ckd_a_g1_hex and ckd_a_g2_hex must be provided together" }),
+                );
+            }
+        };
+        (wrapper.envelope, key)
+    } else {
+        match serde_json::from_slice::<SignRequestProofEnvelope>(body) {
+            Ok(env) => (env, None),
+            Err(e) => {
+                return (
+                    400,
+                    serde_json::json!({ "error": format!("invalid SignRequestProofEnvelope JSON: {e}") }),
+                );
+            }
+        }
+    };
+    let mut guard = match coordinator.lock() {
+        Ok(g) => g,
+        Err(_) => {
             return (
-                400,
-                serde_json::json!({ "error": format!("invalid SignRequestProofEnvelope JSON: {e}") }),
+                500,
+                serde_json::json!({ "error": "coordinator lock poisoned" }),
             );
         }
     };
-    let mut guard = coordinator.lock().expect("coordinator lock");
     let signers = guard.default_signers();
-    match guard.observe_and_sign(&signers, &envelope, None) {
+    match guard.observe_and_sign(&signers, &envelope, ckd_key.as_ref()) {
         Ok(resp) => (200, serde_json::to_value(resp).expect("resp json")),
         Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
     }
@@ -735,7 +855,15 @@ fn handle_refresh(
             );
         }
     };
-    let mut guard = coordinator.lock().expect("coordinator lock");
+    let mut guard = match coordinator.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return (
+                500,
+                serde_json::json!({ "error": "coordinator lock poisoned" }),
+            );
+        }
+    };
     match guard.proactive_refresh_all(req.new_threshold) {
         Ok(epoch) => (
             200,
@@ -745,14 +873,43 @@ fn handle_refresh(
     }
 }
 
-fn parse_query(query: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            map.insert(k.to_owned(), v.to_owned());
+/// Strictly decodes RFC 3986 percent-encoded URL components (`%2F` -> `/`, `%3A` -> `:`).
+pub(crate) fn percent_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("truncated percent-encoding in URL".into());
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex digit in percent-encoding".to_owned())?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex digit in percent-encoding".to_owned())?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
     }
-    map
+    String::from_utf8(out).map_err(|_| "non-UTF-8 percent-encoded URL component".into())
+}
+
+fn parse_query(query: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(percent_decode(k)?, percent_decode(v)?);
+        }
+    }
+    Ok(map)
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>), String> {

@@ -4,10 +4,12 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use antelope_crypto::MeshIdentitySecret;
 use antelope_mpc::ckd_bls::CkdEphemeralKeypair;
 use antelope_mpc::curve::{Bls12381G2, Ed25519, MpcCurve, Secp256k1};
 use antelope_mpc::devnet::SavannaDevnet;
 use antelope_mpc::dkg::{dealer_keygen, proactive_refresh, run_pedersen_dkg};
+use antelope_mpc::net_node::{MpcNetNode, NetNodeConfig};
 use antelope_mpc::observer::{ObserverConfig, SavannaMpcObserver, SignActionPayload};
 use antelope_mpc::service::{
     DOMAIN_CKD_BLS12381, DOMAIN_ECDSA_SECP256K1, DOMAIN_FROST_ED25519, MpcCoordinator,
@@ -97,6 +99,14 @@ enum Command {
         /// Initial offline Beaver triple pairs to precompute at startup.
         #[arg(long, default_value_t = 2)]
         triple_pairs: usize,
+    },
+    /// Generate a pinned Ed25519 peer identity keypair (`ed25519:...` / `ed25519-priv:...`).
+    PeerKeygen,
+    /// Run a real networked multi-process MPC committee node from a TOML config file.
+    Node {
+        /// Path to the node's TOML configuration file.
+        #[arg(long)]
+        config: String,
     },
 }
 
@@ -296,6 +306,31 @@ fn main() -> Result<()> {
             eprintln!(
                 "antelope-mpc HTTP service listening on http://{}",
                 server.local_addr()
+            );
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        Command::PeerKeygen => {
+            let sk = MeshIdentitySecret::generate()
+                .map_err(|e| anyhow::anyhow!("peer keygen failed: {e}"))?;
+            let pk = sk.public_key();
+            let out = serde_json::json!({
+                "public_key": pk.to_prefixed_hex(),
+                "secret_key": sk.to_prefixed_hex(),
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Command::Node { config } => {
+            let raw = std::fs::read_to_string(&config)
+                .with_context(|| format!("failed to read node config {config}"))?;
+            let cfg: NetNodeConfig = toml::from_str(&raw)
+                .with_context(|| format!("invalid node config TOML {config}"))?;
+            let node = MpcNetNode::start(cfg)?;
+            eprintln!(
+                "antelope-mpc node listening p2p={} http={}",
+                node.p2p_addr(),
+                node.http_addr()
             );
             loop {
                 std::thread::sleep(Duration::from_secs(3600));

@@ -22,6 +22,7 @@ antelope-crypto.workspace = true
 antelope-finality.workspace = true
 antelope-light-wasm = { path = "../antelope-light-wasm" }
 anyhow.workspace = true
+base64 = "0.22"
 bls12_381 = { version = "0.9", features = ["experimental", "pairings", "alloc"] }
 clap.workspace = true
 curve25519-dalek = "5"
@@ -29,11 +30,14 @@ ed25519-dalek = "3"
 getrandom = "0.4"
 hex.workspace = true
 k256 = { version = "0.14", features = ["ecdsa"] }
+ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sha3 = "0.10"
 thiserror.workspace = true
+toml.workspace = true
+zeroize = "1"
 
 [lints]
 workspace = true

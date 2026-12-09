@@ -30,6 +30,7 @@ use bls12_381::{
 };
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
+use zeroize::Zeroize;
 
 use crate::curve::{Bls12381G2, MpcCurve, lagrange_at_zero, validate_signer_set};
 use crate::dkg::KeyShare;
@@ -105,7 +106,7 @@ pub struct CkdEphemeralKeypair {
 
 impl Drop for CkdEphemeralKeypair {
     fn drop(&mut self) {
-        self.secret = Scalar::zero();
+        Bls12381G2::zeroize_scalar(&mut self.secret);
     }
 }
 
@@ -173,8 +174,9 @@ pub struct CkdDerivedKey {
 
 impl Drop for CkdDerivedKey {
     fn drop(&mut self) {
-        self.compressed_g1.fill(0);
-        self.symmetric_key.fill(0);
+        self.point = G1Projective::identity();
+        self.compressed_g1.zeroize();
+        self.symmetric_key.zeroize();
     }
 }
 
@@ -277,8 +279,7 @@ pub fn ckd_partial_eval(
     let mut r_i = Bls12381G2::random_nonzero_scalar()?;
     let big_y_i = G1Projective::generator() * r_i;
     let big_c_i = caller_key.a_g1 * r_i + h_app * (lambda_i * key_share.secret_share());
-    r_i = Scalar::zero();
-    let _ = r_i;
+    Bls12381G2::zeroize_scalar(&mut r_i);
 
     Ok(CkdPartialResponse {
         participant_id: key_share.participant_id,

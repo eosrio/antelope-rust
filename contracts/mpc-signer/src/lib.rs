@@ -615,6 +615,10 @@ fn act_init(self_: u64) {
     let min_timeout_blocks = need(r.read_u32(), "missing min_timeout_blocks");
     require_auth(self_);
     check(is_account(admin), "admin account does not exist");
+    check(
+        !bytes_eq(&chain_id, &ZEROS[..32]),
+        "chain_id cannot be all zeros",
+    );
     check(min_timeout_blocks >= 1, "min_timeout_blocks must be >= 1");
     let t = TableI64::new(self_, self_, TBL_CONFIG);
     check(t.find(CONFIG_PK) < 0, "mpc.signer is already initialized");
@@ -768,6 +772,10 @@ fn act_sign(self_: u64) {
     let domain = decode_domain(read_row(&dt, ditr, &mut dbuf));
 
     if callback_contract != 0 {
+        check(
+            callback_contract != self_,
+            "callback_contract cannot be mpc.signer itself",
+        );
         check(
             is_account(callback_contract),
             "callback_contract does not exist",

@@ -1654,3 +1654,224 @@ fn mpc_signer_wasm_size_and_sign_respond_latency_benchmark() {
         avg_respond_block_us
     );
 }
+
+#[test]
+fn antelope_mpc_dkg_and_3round_ecdsa_verify_end_to_end_on_compiled_mpc_signer_wasm() {
+    use antelope_mpc::cross_chain::{Eip1559Tx, eth_address_eip55, secp256k1_to_eth_address};
+    use antelope_mpc::curve::{MpcCurve, Secp256k1};
+    use antelope_mpc::observer::OnChainSignReceipt;
+    use antelope_mpc::service::{MpcCoordinator, ThresholdOutput};
+    use antelope_primitives::{Checksum256, Name};
+    use std::str::FromStr;
+
+    let mut fx = boot_and_deploy(3);
+
+    // 1. Contract hardening checks: reject self-reentrant callback_contract == mpc.signer!
+    let self_cb = fx
+        .sb
+        .execute_action(ActionRequest::json(
+            "mpc.signer",
+            "sign",
+            "alice",
+            json!({
+                "caller": "alice",
+                "domain_id": 0,
+                "path": "reentrant/0",
+                "payload_hash": sha256(b"self-cb").to_string(),
+                "callback_contract": "mpc.signer",
+                "callback_action": "respond",
+            }),
+        ))
+        .expect("self callback attempt");
+    assert_rejected(
+        &self_cb,
+        "self-reentrant callback",
+        "callback_contract cannot be mpc.signer itself",
+    );
+
+    // 2. Real 2-of-3 dealerless Pedersen DKG inside `antelope-mpc` bound to this sandbox's chain_id.
+    let chain_id = Checksum256::from_str(&fx.chain_id_hex).expect("sandbox chain_id");
+    let mut coord = MpcCoordinator::bootstrap_dkg(chain_id, 2, 3, 2).expect("bootstrap DKG");
+    let root_k1_bytes = Secp256k1::point_to_bytes(&coord.ecdsa_root_pk());
+    assert_eq!(root_k1_bytes.len(), 33);
+
+    // 3. Register Domain 10 on compiled `mpc.signer.wasm` using the real Pedersen DKG root public key!
+    let add_dom = fx
+        .sb
+        .execute_action(ActionRequest::json(
+            "mpc.signer",
+            "adddomain",
+            "dev",
+            json!({
+                "domain_id": 10,
+                "curve": 0,
+                "purpose": 0,
+                "threshold": 2,
+                "root_pubkey": hex::encode(&root_k1_bytes),
+            }),
+        ))
+        .expect("register DKG domain");
+    assert_executed(&add_dom, "adddomain with real Pedersen DKG root_pubkey");
+
+    // 4. Derive Alice's Ethereum EIP-55 address and construct a real EIP-1559 Sepolia tx.
+    let alice = Name::from_str("alice").unwrap();
+    let pk_info = coord
+        .derive_public_key(0, alice, "ethereum/sepolia/0")
+        .expect("derive child pubkey");
+    let derived_pk_bytes: [u8; 33] = hex::decode(&pk_info.derived_public_key_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let eth_addr = secp256k1_to_eth_address(&derived_pk_bytes).unwrap();
+    let eth_tx = Eip1559Tx {
+        chain_id: 11_155_111,
+        nonce: 0,
+        max_priority_fee_per_gas: 1_500_000_000,
+        max_fee_per_gas: 25_000_000_000,
+        gas_limit: 21_000,
+        to: Some(eth_addr),
+        value: 500_000_000_000_000,
+        data: Vec::new(),
+    };
+    let eth_hash = eth_tx.signing_hash();
+
+    // 5. Alice pushes `mpc.signer::sign` on-chain -> compiled WASM computes native `env.sha3` tweak
+    //    and emits `OnChainSignReceipt` via `set_action_return_value`.
+    let sign_rep = fx
+        .sb
+        .execute_action(ActionRequest::json(
+            "mpc.signer",
+            "sign",
+            "alice",
+            json!({
+                "caller": "alice",
+                "domain_id": 10,
+                "path": "ethereum/sepolia/0",
+                "payload_hash": hex::encode(eth_hash),
+                "callback_contract": "receiver",
+                "callback_action": "onsig",
+            }),
+        ))
+        .expect("mpc.signer::sign");
+    assert_executed(&sign_rep, "mpc.signer::sign for real DKG domain");
+
+    // 6. Decode exact raw WASM `return_value` bytes using `antelope-mpc`'s `OnChainSignReceipt`
+    //    decoder and assert 100% bit-exact parity with `antelope-mpc`'s KDF tweak!
+    let raw_rv =
+        hex::decode(&sign_rep.action_traces[0].return_value_hex).expect("hex decode return_value");
+    let parsed_rcpt =
+        OnChainSignReceipt::from_fc_bytes(&raw_rv).expect("decode OnChainSignReceipt");
+    assert_eq!(parsed_rcpt.domain_id, 10);
+    assert_eq!(parsed_rcpt.caller, alice);
+    assert_eq!(parsed_rcpt.chain_id, chain_id);
+    assert_eq!(parsed_rcpt.payload_hash, Checksum256(eth_hash));
+    assert_eq!(
+        hex::encode(parsed_rcpt.tweak.as_bytes()),
+        pk_info.derivation_digest_hex,
+        "on-chain env.sha3 tweak MUST match off-chain antelope-mpc SHA3-256 tweak bit-for-bit!"
+    );
+
+    // 7. Run real presignature-free 3-round 2-of-3 OT ECDSA signing in `antelope-mpc` ({1, 2})!
+    let (sig, signed_resp) = coord
+        .sign_ecdsa(&[1, 2], alice, "ethereum/sepolia/0", &eth_hash, None)
+        .expect("threshold ECDSA sign {1,2}");
+    assert_eq!(
+        signed_resp.derived_public_key_hex,
+        pk_info.derived_public_key_hex
+    );
+    eth_tx
+        .verify_signed_sender(&sig, &eth_addr)
+        .expect("EIP-1559 ecrecover");
+
+    // 8. Submit `antelope-mpc`'s compact signature directly to compiled `mpc.signer.wasm::respond`!
+    //    Verified on-chain by Spring (0,0) dual `env.k1_recover` + dispatches Mode 1 inline callback!
+    let compact_hex = match &signed_resp.output {
+        ThresholdOutput::EcdsaSecp256k1 {
+            antelope_compact_hex,
+            ..
+        } => antelope_compact_hex.clone(),
+        _ => panic!("expected ECDSA output"),
+    };
+    let resp_rep = fx
+        .sb
+        .execute_action(ActionRequest::json(
+            "mpc.signer",
+            "respond",
+            "mpcnode1",
+            json!({
+                "responder": "mpcnode1",
+                "request_id": parsed_rcpt.request_id,
+                "derived_pubkey": signed_resp.derived_public_key_hex,
+                "signature": compact_hex,
+            }),
+        ))
+        .expect("mpc.signer::respond");
+    assert_executed(
+        &resp_rep,
+        "on-chain dual k1_recover verification of threshold ECDSA",
+    );
+    assert!(
+        resp_rep.action_traces[0]
+            .inline_traces
+            .iter()
+            .any(|t| t.receiver == "receiver" && t.action == "onsig"),
+        "Mode 1 inline callback did not fire on receiver::onsig!"
+    );
+
+    // 9. Proactive refresh (`epoch 0 -> 1`), then sign a second EIP-1559 tx with subset `{2, 3}`
+    //    and confirm compiled `mpc.signer.wasm` verifies it against the EXACT same derived address!
+    assert_eq!(
+        coord.proactive_refresh_all(2).expect("proactive refresh"),
+        1
+    );
+    let mut eth_tx2 = eth_tx.clone();
+    eth_tx2.nonce = 1;
+    let eth_hash2 = eth_tx2.signing_hash();
+    let sign2 = fx
+        .sb
+        .execute_action(ActionRequest::json(
+            "mpc.signer",
+            "sign",
+            "alice",
+            json!({
+                "caller": "alice",
+                "domain_id": 10,
+                "path": "ethereum/sepolia/0",
+                "payload_hash": hex::encode(eth_hash2),
+                "callback_contract": "",
+                "callback_action": "",
+            }),
+        ))
+        .expect("post-refresh sign");
+    assert_executed(&sign2, "post-refresh sign");
+    let rcpt2 = OnChainSignReceipt::from_fc_bytes(
+        &hex::decode(&sign2.action_traces[0].return_value_hex).unwrap(),
+    )
+    .unwrap();
+    let (sig2, resp2) = coord
+        .sign_ecdsa(&[2, 3], alice, "ethereum/sepolia/0", &eth_hash2, None)
+        .expect("post-refresh ECDSA {2,3}");
+    eth_tx2.verify_signed_sender(&sig2, &eth_addr).unwrap();
+    let respond2 = fx
+        .sb
+        .execute_action(ActionRequest::json(
+            "mpc.signer",
+            "respond",
+            "mpcnode1",
+            json!({
+                "responder": "mpcnode1",
+                "request_id": rcpt2.request_id,
+                "derived_pubkey": resp2.derived_public_key_hex,
+                "signature": hex::encode(sig2.to_antelope_compact()),
+            }),
+        ))
+        .expect("post-refresh respond");
+    assert_executed(
+        &respond2,
+        "post-refresh on-chain dual k1_recover verification",
+    );
+    println!(
+        "[antelope-mpc <-> mpc.signer.wasm bridge] verified EIP-55={} across DKG + proactive refresh",
+        eth_address_eip55(&eth_addr)
+    );
+}
