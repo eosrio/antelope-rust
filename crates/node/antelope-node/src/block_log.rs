@@ -1651,26 +1651,30 @@ impl HybridBlockLog {
             ));
         }
 
-        let effective_spring_retained = match (
-            config.spring_retained_dir.as_deref(),
-            manifest.spring_retained_dir.as_deref(),
-        ) {
-            (Some(cfg_ret), Some(man_ret)) if !cfg_ret.as_os_str().is_empty() => {
-                let man_path = Path::new(man_ret);
-                if cfg_ret != man_path {
-                    return Err(BlockLogError::Corrupt(format!(
-                        "Hybrid spring_retained_dir mismatch: config '{}', {} records '{}'",
-                        cfg_ret.display(),
-                        HYBRID_CUTOFF_FILENAME,
-                        man_ret
-                    )));
-                }
-                Some(cfg_ret.to_path_buf())
+        let man_spring_retained_resolved = resolve_catalog_dir(
+            &manifest_spring_dir,
+            Path::new(manifest.spring_retained_dir.as_deref().unwrap_or("")),
+        );
+        if let Some(cfg_ret) = config
+            .spring_retained_dir
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            let cfg_resolved = resolve_catalog_dir(&manifest_spring_dir, cfg_ret);
+            if !paths_refer_to_same_location(&cfg_resolved, &man_spring_retained_resolved) {
+                return Err(BlockLogError::Corrupt(format!(
+                    "Hybrid spring_retained_dir mismatch: config '{}', {} records '{}'",
+                    cfg_resolved.display(),
+                    HYBRID_CUTOFF_FILENAME,
+                    man_spring_retained_resolved.display()
+                )));
             }
-            (Some(cfg_ret), _) if !cfg_ret.as_os_str().is_empty() => Some(cfg_ret.to_path_buf()),
-            (_, Some(man_ret)) if !man_ret.is_empty() => Some(PathBuf::from(man_ret)),
-            _ => None,
-        };
+        }
+        let effective_spring_retained = manifest
+            .spring_retained_dir
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
 
         let mut scfg = SpringBlockLogConfig::new(&manifest_spring_dir);
         if let Some(ref ret) = effective_spring_retained {
@@ -2111,18 +2115,6 @@ impl BlockLog {
         empty_default: BlockLogFormat,
     ) -> Result<Self, BlockLogError> {
         let auto_mode = config.format == BlockLogFormat::Auto;
-        if config
-            .spring_dir
-            .as_ref()
-            .is_some_and(|p| !p.as_os_str().is_empty())
-            && !matches!(config.format, BlockLogFormat::Auto | BlockLogFormat::Hybrid)
-        {
-            return Err(BlockLogError::Corrupt(format!(
-                "spring_dir is only valid with BlockLogFormat::Hybrid (configured {:?})",
-                config.format
-            )));
-        }
-
         let detected = detect_on_disk_format(dir, config.retained_dir.as_deref())?;
         let effective = match (config.format, detected) {
             (BlockLogFormat::Auto, Some(found)) => found,
@@ -2135,6 +2127,32 @@ impl BlockLog {
             }
             (requested, _) => requested,
         };
+
+        if effective != BlockLogFormat::Hybrid {
+            if config
+                .spring_dir
+                .as_ref()
+                .is_some_and(|p| !p.as_os_str().is_empty())
+            {
+                return Err(BlockLogError::Corrupt(format!(
+                    "spring_dir is only valid with BlockLogFormat::Hybrid (resolved format: {effective:?})"
+                )));
+            }
+            if config
+                .spring_retained_dir
+                .as_ref()
+                .is_some_and(|p| !p.as_os_str().is_empty())
+            {
+                return Err(BlockLogError::Corrupt(format!(
+                    "spring_retained_dir is only valid with BlockLogFormat::Hybrid (resolved format: {effective:?})"
+                )));
+            }
+            if config.hybrid_cutoff_block.is_some() {
+                return Err(BlockLogError::Corrupt(format!(
+                    "hybrid_cutoff_block is only valid with BlockLogFormat::Hybrid (resolved format: {effective:?})"
+                )));
+            }
+        }
 
         let backend: Box<dyn BlockLogBackend> = match effective {
             BlockLogFormat::Auto => unreachable!("resolved above"),
@@ -3819,6 +3837,151 @@ mod tests {
         .unwrap();
         assert!(matches!(
             BlockLog::open(&mixed),
+            Err(BlockLogError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn hybrid_only_options_fail_fast_for_auto_and_explicit_non_hybrid_formats() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Seed existing NativeV1, NativeV2, Spring, and Hybrid directories.
+        let d_v1 = tmp.path().join("existing-v1");
+        {
+            let mut log = BlockLog::open(&d_v1).unwrap();
+            log.append_raw(1, fake_block_id(1, 1), b"v1").unwrap();
+        }
+        let d_v2 = tmp.path().join("existing-v2");
+        {
+            let mut log = BlockLog::open_with_config(&d_v2, BlockLogConfig::native_v2()).unwrap();
+            log.append_raw(1, fake_block_id(1, 2), b"v2").unwrap();
+        }
+        let d_sp = tmp.path().join("existing-spring");
+        let sp_chain = make_valid_chain(20, 3, 0x44);
+        {
+            let mut log = BlockLog::open_with_config(&d_sp, BlockLogConfig::spring()).unwrap();
+            for (bn, id, raw) in &sp_chain {
+                log.append_raw(*bn, *id, raw).unwrap();
+            }
+        }
+        let d_hy = tmp.path().join("existing-hybrid");
+        {
+            let log = BlockLog::open_with_config(&d_hy, BlockLogConfig::hybrid(&d_sp)).unwrap();
+            assert_eq!(log.format(), BlockLogFormat::Hybrid);
+        }
+
+        // 1. `Auto` + Hybrid-only options on an EMPTY directory MUST fail fast without creating files!
+        let empty_dir = tmp.path().join("empty-auto-guard");
+        let auto_with_spring_dir = BlockLogConfig {
+            spring_dir: Some(d_sp.clone()),
+            ..BlockLogConfig::default()
+        };
+        assert!(matches!(
+            BlockLog::open_with_config(&empty_dir, auto_with_spring_dir.clone()),
+            Err(BlockLogError::Corrupt(_))
+        ));
+        assert!(
+            !empty_dir.exists(),
+            "failed Auto + spring_dir open must not create or initialize directory"
+        );
+        assert!(matches!(
+            BlockLog::open_with_config(
+                &empty_dir,
+                BlockLogConfig::default().with_spring_retained_dir(Some(PathBuf::from("retained")))
+            ),
+            Err(BlockLogError::Corrupt(_))
+        ));
+        assert!(matches!(
+            BlockLog::open_with_config(
+                &empty_dir,
+                BlockLogConfig::default().with_hybrid_cutoff_block(21)
+            ),
+            Err(BlockLogError::Corrupt(_))
+        ));
+
+        // 2. `Auto` + Hybrid-only options on existing NON-Hybrid dirs (V1, V2, Spring) MUST fail fast!
+        for non_hybrid_dir in [&d_v1, &d_v2, &d_sp] {
+            assert!(matches!(
+                BlockLog::open_with_config(non_hybrid_dir, auto_with_spring_dir.clone()),
+                Err(BlockLogError::Corrupt(_))
+            ));
+            assert!(matches!(
+                BlockLog::open_with_config(
+                    non_hybrid_dir,
+                    BlockLogConfig::default()
+                        .with_spring_retained_dir(Some(PathBuf::from("retained")))
+                ),
+                Err(BlockLogError::Corrupt(_))
+            ));
+            assert!(matches!(
+                BlockLog::open_with_config(
+                    non_hybrid_dir,
+                    BlockLogConfig::default().with_hybrid_cutoff_block(21)
+                ),
+                Err(BlockLogError::Corrupt(_))
+            ));
+        }
+
+        // 3. Explicit non-Hybrid formats (`NativeV1`, `NativeV2`, `Spring`) with Hybrid-only options
+        //    (`spring_dir`, `spring_retained_dir`, `hybrid_cutoff_block`) MUST fail fast!
+        let fresh = tmp.path().join("fresh-explicit-guard");
+        for fmt in [
+            BlockLogFormat::NativeV1,
+            BlockLogFormat::NativeV2,
+            BlockLogFormat::Spring,
+        ] {
+            let with_sd = BlockLogConfig {
+                format: fmt,
+                spring_dir: Some(d_sp.clone()),
+                ..BlockLogConfig::default()
+            };
+            assert!(matches!(
+                BlockLog::open_with_config(&fresh, with_sd),
+                Err(BlockLogError::Corrupt(_))
+            ));
+
+            let with_srd = BlockLogConfig {
+                format: fmt,
+                spring_retained_dir: Some(PathBuf::from("retained")),
+                ..BlockLogConfig::default()
+            };
+            assert!(matches!(
+                BlockLog::open_with_config(&fresh, with_srd),
+                Err(BlockLogError::Corrupt(_))
+            ));
+
+            let with_cut = BlockLogConfig {
+                format: fmt,
+                hybrid_cutoff_block: Some(21),
+                ..BlockLogConfig::default()
+            };
+            assert!(matches!(
+                BlockLog::open_with_config(&fresh, with_cut),
+                Err(BlockLogError::Corrupt(_))
+            ));
+        }
+        assert!(!fresh.exists());
+
+        // 4. `Auto` + matching Hybrid options on an EXISTING `Hybrid` directory succeeds cleanly,
+        //    while contradicting `spring_retained_dir` fails fast!
+        let auto_matching = BlockLogConfig {
+            format: BlockLogFormat::Auto,
+            spring_dir: Some(d_sp.clone()),
+            hybrid_cutoff_block: Some(22),
+            ..BlockLogConfig::default()
+        };
+        let reopened = BlockLog::open_with_config(&d_hy, auto_matching)
+            .expect("Auto + matching Hybrid options on existing Hybrid dir must succeed");
+        assert_eq!(reopened.format(), BlockLogFormat::Hybrid);
+        assert_eq!(reopened.last_block_num(), Some(22));
+        drop(reopened);
+
+        assert!(matches!(
+            BlockLog::open_with_config(
+                &d_hy,
+                BlockLogConfig::hybrid(&d_sp)
+                    .with_spring_retained_dir(Some(PathBuf::from("different-retained")))
+            ),
             Err(BlockLogError::Corrupt(_))
         ));
     }
