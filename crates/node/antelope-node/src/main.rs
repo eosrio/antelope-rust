@@ -1138,15 +1138,25 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "N")]
     pub max_mempool_trxs: Option<usize>,
 
-    /// Percentage (`1..=100`) of block interval spent packing transactions (default: 80).
+    /// Spring `produce-block-offset-ms`: release the last block of a round this many
+    /// milliseconds before its timestamp; must be below one round (default: 450).
+    #[arg(long, value_name = "MS")]
+    pub produce_block_offset_ms: Option<u32>,
+
+    /// Spring `production-pause-vote-timeout-ms`: pause block production when no vote from the
+    /// relevant finalizers arrived within this many milliseconds; 0 disables (default: 6000).
+    #[arg(long, value_name = "MS")]
+    pub production_pause_vote_timeout_ms: Option<u32>,
+
+    /// Deprecated: no effect on block production timing (use --produce-block-offset-ms).
     #[arg(long, value_name = "PCT")]
     pub cpu_effort_percent: Option<u32>,
 
-    /// Block production finish offset in microseconds (negative leads slot boundary; >= -450000).
+    /// Deprecated: no effect on block production timing (use --produce-block-offset-ms).
     #[arg(long, allow_hyphen_values = true, value_name = "US")]
     pub produce_time_offset_us: Option<i32>,
 
-    /// Last block of round finish offset in microseconds (negative leads handoff block; >= -450000).
+    /// Deprecated: no effect on block production timing (use --produce-block-offset-ms).
     #[arg(long, allow_hyphen_values = true, value_name = "US")]
     pub last_block_time_offset_us: Option<i32>,
 }
@@ -1221,6 +1231,8 @@ impl RunNodeArgs {
             start_paused: self.start_paused,
             enable_stale_production: self.enable_stale_production,
             max_mempool_trxs: self.max_mempool_trxs,
+            produce_block_offset_ms: self.produce_block_offset_ms,
+            production_pause_vote_timeout_ms: self.production_pause_vote_timeout_ms,
             cpu_effort_percent: self.cpu_effort_percent,
             produce_time_offset_us: self.produce_time_offset_us,
             last_block_time_offset_us: self.last_block_time_offset_us,
@@ -1291,6 +1303,11 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
+            .field("produce_block_offset_ms", &self.produce_block_offset_ms)
+            .field(
+                "production_pause_vote_timeout_ms",
+                &self.production_pause_vote_timeout_ms,
+            )
             .field("cpu_effort_percent", &self.cpu_effort_percent)
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
@@ -1829,6 +1846,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         "--cpu-effort-percent must be in 1..=100"
     );
     let runtime_options = ProducerRuntimeOptions {
+        produce_block_offset_ms: opts.produce_block_offset_ms,
         cpu_effort_percent: opts.cpu_effort_percent,
         last_block_cpu_effort_percent: opts.cpu_effort_percent,
         produce_time_offset_us: opts.produce_time_offset_us,
@@ -1851,6 +1869,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         runtime_options,
         ha_mesh: opts.ha_mesh,
         max_reversible_blocks: opts.max_reversible_blocks,
+        production_pause_vote_timeout_ms: opts.production_pause_vote_timeout_ms,
         ..ProducerNodeConfig::default()
     };
 
@@ -3313,6 +3332,10 @@ mod tests {
             "2048",
             "--cpu-effort-percent",
             "75",
+            "--produce-block-offset-ms",
+            "300",
+            "--production-pause-vote-timeout-ms",
+            "0",
         ])
         .expect("valid producer run flags");
         match prod_run_cli.command {
@@ -3331,6 +3354,8 @@ mod tests {
                 assert!(resolved.start_paused);
                 assert_eq!(resolved.max_mempool_trxs, 2048);
                 assert_eq!(resolved.cpu_effort_percent, 75);
+                assert_eq!(resolved.produce_block_offset_ms, 300);
+                assert_eq!(resolved.production_pause_vote_timeout_ms, 0);
             }
             _ => panic!("expected Run subcommand"),
         }

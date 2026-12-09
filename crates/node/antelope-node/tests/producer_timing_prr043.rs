@@ -14,6 +14,10 @@
 //!    incoming blocks while producing); the switch happens once the round is over.
 //! 4. A better branch whose last final block is not an ancestor of the head forces an
 //!    immediate switch even mid-round (Spring `is_head_descendant_of_pending_lib`).
+//! 5. `produce_block_offset_ms` is a startup option and a runtime option of the producer API
+//!    (Spring keys accepted, out-of-range offsets rejected) and drives the schedule.
+//! 6. Spring `production-pause-vote-timeout-ms`: production pauses when no validated vote
+//!    followed a block within the timeout; a validated vote or an explicit resume lifts it.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -32,14 +36,15 @@ use antelope_crypto::{
 };
 use antelope_finality::{
     BlsSecretKey, FinalityCore, FinalizerAuthority, FinalizerPolicy, SavannaBlockHeaderState,
-    SavannaBootstrapState,
+    SavannaBootstrapState, VoteMessage, bls_sign_vote,
 };
 use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig, NodeRuntimeHandle};
 use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
 use antelope_node::producer::{
-    ProducerDrainRequest, ProducerDrainState, ProducerNodeConfig, WallClock,
+    ForkVoteOutcome, ProducerDrainRequest, ProducerDrainState, ProducerNodeConfig, WallClock,
     calculate_producing_block_deadline_us, current_unix_us, default_produce_block_cpu_effort_us,
-    extract_qc_from_signed_block, production_round_block_start_time_us,
+    extract_qc_from_signed_block, finality_vote_to_wire, produce_block_cpu_effort_us,
+    production_round_block_start_time_us,
 };
 use antelope_node::replay::ReplayBackendKind;
 use antelope_primitives::codec::{FcDecode, FcEncode, FcWriter};
@@ -203,6 +208,8 @@ struct Fixture {
     prod_sk: PrivateKey,
     prodb_sk: PrivateKey,
     fin_sk: BlsSecretKey,
+    /// Header state of the genesis block, to derive the finality digests of blocks built on it.
+    genesis_hs: SavannaBlockHeaderState,
 }
 
 /// Two-producer (`proda`, `prodb`, alternating 12-block rounds), single-finalizer chain whose
@@ -498,6 +505,7 @@ fn build_fixture(tmp_dir: &Path, chain_tag: u8) -> Fixture {
         prod_sk,
         prodb_sk,
         fin_sk,
+        genesis_hs: hs,
     }
 }
 fn runtime_cfg(
@@ -936,5 +944,272 @@ async fn prr043_better_branch_finalizing_off_our_branch_switches_immediately() {
     );
     let metrics = fetch_metrics(monitor).await;
     assert_eq!(metric_value(&metrics, DEFERRED_METRIC), Some(1));
+    stop(node).await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Step 6: produce_block_offset_ms (config and producer API)
+// ---------------------------------------------------------------------------------------------
+
+async fn post_json(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let resp = client
+        .post(format!("{base}{path}"))
+        .json(body)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {path}: {e}"));
+    let status = resp.status().as_u16();
+    let json = resp.json().await.unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prr043_produce_block_offset_ms_is_a_spring_runtime_option_that_drives_the_schedule() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fx = build_fixture(tmp.path(), 0x83);
+    let r = proda_round_after(&fx, 30);
+
+    // An offset of a whole round (12 x 100 ms) is out of Spring's range: startup error.
+    let mut bad = producer_cfg(&fx, &fx.prod_sk, "proda", false, true, true, None);
+    bad.runtime_options.produce_block_offset_ms = 1_200;
+    let started = NodeRuntime::start_with_producer(
+        runtime_cfg(&fx, tmp.path().join("bad"), false, Vec::new()),
+        bad,
+    )
+    .await;
+    assert!(
+        started.is_err(),
+        "an out-of-range produce_block_offset_ms must be a startup error"
+    );
+
+    let clock = ManualClock::new(ts(&fx, fx.genesis_slot.as_u32()) + 1_000);
+    let mut cfg = runtime_cfg(&fx, tmp.path().join("proda"), false, Vec::new());
+    cfg.http_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let mut pcfg = producer_cfg(&fx, &fx.prod_sk, "proda", false, true, true, Some(&clock));
+    pcfg.enable_producer_api = true;
+    let node = NodeRuntime::start_with_producer(cfg, pcfg)
+        .await
+        .expect("start proda");
+    let base = format!("http://{}", node.http_local_addr().expect("http addr"));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let get = "/v1/producer/get_runtime_options";
+    let update = "/v1/producer/update_runtime_options";
+
+    // Spring's default is reported. Before, the key did not exist.
+    let (status, opts) = post_json(&client, &base, get, &serde_json::json!({})).await;
+    assert_eq!(status, 200, "{opts}");
+    assert_eq!(opts["produce_block_offset_ms"], 450, "{opts}");
+
+    // Spring `set_produce_block_offset` range [0, 1200) on this chain; unknown keys rejected.
+    for rejected in [
+        serde_json::json!({ "produce_block_offset_ms": 1_200 }),
+        serde_json::json!({ "produce_block_offset_ms": -1 }),
+        serde_json::json!({ "produce_block_offset_ms": 100, "max_transaction_time": 0 }),
+        serde_json::json!({ "produce_block_offset": 100 }),
+    ] {
+        let (status, body) = post_json(&client, &base, update, &rejected).await;
+        assert_eq!(status, 400, "{rejected} must be rejected: {body}");
+    }
+    let (_, opts) = post_json(&client, &base, get, &serde_json::json!({})).await;
+    assert_eq!(opts["produce_block_offset_ms"], 450, "{opts}");
+    assert_eq!(opts["max_transaction_time"], 30, "{opts}");
+
+    // A Spring client's full payload is accepted (subjective_cpu_leeway_us and greylist_limit
+    // are ignored with a warning).
+    let spring_payload = serde_json::json!({
+        "max_transaction_time": 30,
+        "max_irreversible_block_age": -1,
+        "produce_block_offset_ms": 0,
+        "subjective_cpu_leeway_us": 0,
+        "greylist_limit": 1_000,
+    });
+    let (status, body) = post_json(&client, &base, update, &spring_payload).await;
+    assert_eq!(status, 201, "{body}");
+    let (_, opts) = post_json(&client, &base, get, &serde_json::json!({})).await;
+    assert_eq!(opts["produce_block_offset_ms"], 0, "{opts}");
+
+    // Offset 0: every block gets the whole interval, so R + 1 starts at ts(R), not at
+    // ts(R - 1) + 62.5 ms as with the default offset.
+    let effort_0 = produce_block_cpu_effort_us(&fx.spec.timing, 0).unwrap();
+    assert_eq!(
+        production_round_block_start_time_us(&fx.spec.timing, effort_0, slot(r + 1)).unwrap(),
+        ts(&fx, r)
+    );
+    assert!(start_of(&fx, r + 1) < ts(&fx, r) - 1_000);
+    clock.set(ts(&fx, r - 1) + 1_000);
+    wait_head_slot(&node, r).await;
+    clock.set(ts(&fx, r) - 1_000);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        node.head_state().await.unwrap().slot.as_u32(),
+        r,
+        "R + 1 was produced before its start for produce_block_offset_ms = 0"
+    );
+    clock.set(ts(&fx, r));
+    let head = wait_head_slot(&node, r + 1).await;
+    assert_eq!(head.slot.as_u32(), r + 1);
+    stop(node).await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Follow-up F1: production-pause-vote-timeout-ms
+// ---------------------------------------------------------------------------------------------
+
+const VOTE_TIMEOUT_GATE: &str = "antelope_production_gate{reason=\"vote_timeout\"}";
+
+/// Waits until the monitor reports the `vote_timeout` production gate as `want`.
+async fn wait_vote_timeout_gate(monitor: SocketAddr, want: i64) {
+    let deadline = Instant::now() + STEP_WAIT;
+    loop {
+        let metrics = fetch_metrics(monitor).await;
+        if metric_value(&metrics, VOTE_TIMEOUT_GATE) == Some(want) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "vote_timeout gate never became {want}:\n{metrics}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prr043_production_pauses_without_recent_votes_until_a_vote_or_resume() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fx = build_fixture(tmp.path(), 0x93);
+    let r = proda_round_after(&fx, 30);
+
+    // proda produces without a finalizer key; the only finalizer, "fin-00", is someone else.
+    let clock = ManualClock::new(ts(&fx, fx.genesis_slot.as_u32()) + 1_000);
+    let mut pcfg = producer_cfg(&fx, &fx.prod_sk, "proda", false, true, true, Some(&clock));
+    pcfg.production_pause_vote_timeout_ms = 1_000;
+    let node = NodeRuntime::start_with_producer(
+        runtime_cfg(&fx, tmp.path().join("proda"), true, Vec::new()),
+        pcfg,
+    )
+    .await
+    .expect("start proda");
+    let monitor = node.monitor_local_addr().expect("monitor addr");
+
+    // R is accepted now, more than the timeout before our next start; nobody votes on it.
+    let raw_r = produce_at(&node, slot(r)).await;
+    clock.set(start_of(&fx, r + 1));
+    wait_vote_timeout_gate(monitor, 1).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        node.head_state().await.unwrap().slot.as_u32(),
+        r,
+        "produced without a vote on a block older than production-pause-vote-timeout-ms"
+    );
+    // Spring `paused()` is `_pause_production || implicitly_paused()`.
+    assert!(
+        node.is_production_paused().await.unwrap(),
+        "/v1/producer/paused must report the vote-timeout pause"
+    );
+
+    // A validated vote from the finalizer on R lifts the pause.
+    let block_r = decode(&raw_r);
+    let applied = fx
+        .genesis_hs
+        .apply_block_header(
+            &block_r.signed_header,
+            &block_r.block_extensions,
+            &fx.spec.timing,
+        )
+        .expect("R extends genesis");
+    let vote = VoteMessage {
+        block_id: applied.block_id,
+        strong: true,
+        finalizer_key: fx.fin_sk.public_key(),
+        sig: bls_sign_vote(&fx.fin_sk, &applied.strong_digest, true).unwrap(),
+    };
+    assert!(matches!(
+        node.ingest_vote(finality_vote_to_wire(&vote))
+            .await
+            .unwrap(),
+        ForkVoteOutcome::Accepted { .. }
+    ));
+    let head = wait_head_slot(&node, r + 1).await;
+    assert_eq!(head.slot.as_u32(), r + 1);
+    wait_vote_timeout_gate(monitor, 0).await;
+    assert!(!node.is_production_paused().await.unwrap());
+
+    // Our next round: R + 24 is the first block after the vote, and nobody votes on it, so
+    // production pauses again one round later. An explicit resume lifts it (Spring `resume`).
+    produce_on_clock(&node, &fx, &clock, r + 24).await;
+    clock.set(start_of(&fx, r + 48));
+    wait_vote_timeout_gate(monitor, 1).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(node.head_state().await.unwrap().slot.as_u32(), r + 24);
+    assert!(node.is_production_paused().await.unwrap());
+    node.resume_production().await.expect("resume");
+    assert!(!node.is_production_paused().await.unwrap());
+    let head = wait_head_slot(&node, r + 48).await;
+    assert_eq!(head.slot.as_u32(), r + 48);
+    stop(node).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prr043_blocks_replayed_at_startup_do_not_pause_production() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fx = build_fixture(tmp.path(), 0xB3);
+    let r = proda_round_after(&fx, 30);
+    let dir = tmp.path().join("proda");
+    let start = |clock: &ManualClock| {
+        // proda also holds the only finalizer key, so only its own production brings votes.
+        let mut pcfg = producer_cfg(&fx, &fx.prod_sk, "proda", true, true, true, Some(clock));
+        pcfg.production_pause_vote_timeout_ms = 1_000;
+        NodeRuntime::start_with_producer(runtime_cfg(&fx, dir.clone(), true, Vec::new()), pcfg)
+    };
+
+    // First run: proda produces and votes on R..R+5; the finalized part reaches the block log.
+    let clock = ManualClock::new(ts(&fx, fx.genesis_slot.as_u32()) + 1_000);
+    let node = start(&clock).await.expect("start proda");
+    for n in r..=r + 5 {
+        produce_at(&node, slot(n)).await;
+    }
+    let lib_before = node.head_state().await.unwrap().last_irreversible_block_num;
+    assert!(lib_before > 100, "nothing became final before the restart");
+    stop(node).await;
+
+    // Restart about 30 s later: the replayed blocks are far older than the timeout and nobody
+    // voted on them in this run. They must not open a pause window (Spring connects the
+    // tracker only after the startup replay), or this producer never produces again.
+    let next = r + 13 * 2 * TEST_BLOCKS_PER_ROUND;
+    let clock = ManualClock::new(ts(&fx, next) - 2_000_000);
+    let node = start(&clock).await.expect("restart proda");
+    let monitor = node.monitor_local_addr().expect("monitor addr");
+    let head = node.head_state().await.unwrap();
+    assert!(
+        head.block_num >= lib_before,
+        "the restart did not replay the finalized blocks"
+    );
+    clock.set(start_of(&fx, next));
+    let head = wait_head_slot(&node, next).await;
+    assert_eq!(head.slot.as_u32(), next);
+    wait_vote_timeout_gate(monitor, 0).await;
+    assert!(!node.is_production_paused().await.unwrap());
+    stop(node).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prr043_disabled_vote_timeout_keeps_producing_without_votes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fx = build_fixture(tmp.path(), 0xA3);
+    let r = proda_round_after(&fx, 30);
+    // The embedder default (0) disables the pause.
+    let clock = ManualClock::new(ts(&fx, fx.genesis_slot.as_u32()) + 1_000);
+    let node = start_looping_proda(&fx, tmp.path().join("proda"), &clock, true).await;
+    produce_at(&node, slot(r)).await;
+    produce_on_clock(&node, &fx, &clock, r + 24).await;
+    produce_on_clock(&node, &fx, &clock, r + 48).await;
     stop(node).await;
 }

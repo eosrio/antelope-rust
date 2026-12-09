@@ -57,13 +57,16 @@ const MAX_MONITOR_REQ_BYTES: usize = 8 * 1024;
 /// - `stale_not_enabled`: no live block from the network applied yet (Spring "stale production
 ///   not enabled");
 /// - `irreversible_age`: the last irreversible block is older than
-///   `max_irreversible_block_age`.
-pub const PRODUCTION_GATE_REASONS: [&str; 5] = [
+///   `max_irreversible_block_age`;
+/// - `vote_timeout`: no recent vote from the checked finalizers within
+///   `production_pause_vote_timeout_ms` (Spring `production-pause-vote-timeout-ms`).
+pub const PRODUCTION_GATE_REASONS: [&str; 6] = [
     "paused",
     "max_reversible",
     "replaying_fork_db",
     "stale_not_enabled",
     "irreversible_age",
+    "vote_timeout",
 ];
 
 /// Bounded ring capacities (strict O(1) memory ceiling).

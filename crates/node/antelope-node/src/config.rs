@@ -784,13 +784,19 @@ pub struct ProducerConfigSection {
     pub enable_stale_production: Option<bool>,
     /// Maximum pending transactions retained in the mempool.
     pub max_mempool_trxs: Option<usize>,
-    /// Percentage (`1..=100`) of block interval spent packing transactions.
+    /// Spring `produce-block-offset-ms` (default `450`): the last block of a round is released
+    /// this many milliseconds before its timestamp. Must be below one round
+    /// (`blocks_per_round * block_interval_ms`), checked against the chain spec at startup.
+    pub produce_block_offset_ms: Option<u32>,
+    /// Spring `production-pause-vote-timeout-ms` (default `6000`, `0` disables): pause block
+    /// production when no validated vote from the relevant finalizers arrived within this many
+    /// milliseconds of a block received after the last vote.
+    pub production_pause_vote_timeout_ms: Option<u32>,
+    /// Deprecated (PRR-043): parsed (`1..=100`) with a startup warning, no effect on timing.
     pub cpu_effort_percent: Option<u32>,
-    /// Block production finish offset in microseconds (negative values lead the slot boundary,
-    /// matching Spring `produce-time-offset-us`; clamped to `>= -450_000`).
+    /// Deprecated (PRR-043): parsed (`>= -450_000`) with a startup warning, no effect on timing.
     pub produce_time_offset_us: Option<i32>,
-    /// Last block of round finish offset in microseconds (negative values lead the final handoff
-    /// block so the next BP receives block #30 before its first slot; clamped to `>= -450_000`).
+    /// Deprecated (PRR-043): parsed (`>= -450_000`) with a startup warning, no effect on timing.
     pub last_block_time_offset_us: Option<i32>,
     /// Pause local block production (never validation) while `head - LIB` exceeds this many
     /// blocks (Spring `max-reversible-blocks`; default `3600`, `0` disables the check).
@@ -814,6 +820,11 @@ impl fmt::Debug for ProducerConfigSection {
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
+            .field("produce_block_offset_ms", &self.produce_block_offset_ms)
+            .field(
+                "production_pause_vote_timeout_ms",
+                &self.production_pause_vote_timeout_ms,
+            )
             .field("cpu_effort_percent", &self.cpu_effort_percent)
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
@@ -950,6 +961,8 @@ pub struct RunCliOverrides {
     pub start_paused: Option<bool>,
     pub enable_stale_production: Option<bool>,
     pub max_mempool_trxs: Option<usize>,
+    pub produce_block_offset_ms: Option<u32>,
+    pub production_pause_vote_timeout_ms: Option<u32>,
     pub cpu_effort_percent: Option<u32>,
     pub produce_time_offset_us: Option<i32>,
     pub last_block_time_offset_us: Option<i32>,
@@ -1014,6 +1027,11 @@ impl fmt::Debug for RunCliOverrides {
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
+            .field("produce_block_offset_ms", &self.produce_block_offset_ms)
+            .field(
+                "production_pause_vote_timeout_ms",
+                &self.production_pause_vote_timeout_ms,
+            )
             .field("cpu_effort_percent", &self.cpu_effort_percent)
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
@@ -1088,6 +1106,8 @@ pub struct ResolvedRunOptions {
     pub start_paused: bool,
     pub enable_stale_production: bool,
     pub max_mempool_trxs: usize,
+    pub produce_block_offset_ms: u32,
+    pub production_pause_vote_timeout_ms: u32,
     pub cpu_effort_percent: u32,
     pub produce_time_offset_us: i32,
     pub last_block_time_offset_us: i32,
@@ -1202,6 +1222,11 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("start_paused", &self.start_paused)
             .field("enable_stale_production", &self.enable_stale_production)
             .field("max_mempool_trxs", &self.max_mempool_trxs)
+            .field("produce_block_offset_ms", &self.produce_block_offset_ms)
+            .field(
+                "production_pause_vote_timeout_ms",
+                &self.production_pause_vote_timeout_ms,
+            )
             .field("cpu_effort_percent", &self.cpu_effort_percent)
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
@@ -1565,6 +1590,14 @@ pub fn resolve_run_options(
             .max_mempool_trxs
             .or(cfg.producer.max_mempool_trxs)
             .unwrap_or(DEFAULT_MAX_MEMPOOL_TRXS),
+        produce_block_offset_ms: cli
+            .produce_block_offset_ms
+            .or(cfg.producer.produce_block_offset_ms)
+            .unwrap_or(crate::producer::DEFAULT_PRODUCE_BLOCK_OFFSET_MS),
+        production_pause_vote_timeout_ms: cli
+            .production_pause_vote_timeout_ms
+            .or(cfg.producer.production_pause_vote_timeout_ms)
+            .unwrap_or(crate::producer::DEFAULT_PRODUCTION_PAUSE_VOTE_TIMEOUT_MS),
         cpu_effort_percent,
         produce_time_offset_us,
         last_block_time_offset_us,
@@ -1895,6 +1928,65 @@ fn merge_trimmed_dedup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prr043_produce_block_offset_and_vote_timeout_config() {
+        // Defaults: Spring produce-block-offset-ms = 450, production-pause-vote-timeout-ms = 6000.
+        let base = "[chain]
+spec = \"specs/x.toml\"
+";
+        let resolved = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(base).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(resolved.produce_block_offset_ms, 450);
+        assert_eq!(resolved.production_pause_vote_timeout_ms, 6_000);
+
+        // TOML keys, with the legacy timing keys still parsing.
+        let custom = "[chain]
+spec = \"specs/x.toml\"
+[producer]
+produce_block_offset_ms = 300
+production_pause_vote_timeout_ms = 0
+cpu_effort_percent = 65
+produce_time_offset_us = -120000
+";
+        let resolved = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(custom).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(resolved.produce_block_offset_ms, 300);
+        assert_eq!(resolved.production_pause_vote_timeout_ms, 0);
+        assert_eq!(resolved.cpu_effort_percent, 65);
+        assert_eq!(resolved.produce_time_offset_us, -120_000);
+
+        // CLI wins over the file.
+        let resolved = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(custom).unwrap()),
+            RunCliOverrides {
+                produce_block_offset_ms: Some(0),
+                production_pause_vote_timeout_ms: Some(2_500),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved.produce_block_offset_ms, 0);
+        assert_eq!(resolved.production_pause_vote_timeout_ms, 2_500);
+
+        // A negative offset is not a valid TOML value for the key.
+        assert!(
+            NodeConfigFile::from_toml_str(
+                "[chain]
+spec = \"specs/x.toml\"
+[producer]
+produce_block_offset_ms = -1
+"
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn prr052_reversible_wal_and_max_reversible_blocks_config() {

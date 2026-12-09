@@ -97,10 +97,10 @@ use crate::p2p_server::{
 use crate::producer::{
     BranchInsertOutcome, DEFAULT_DRAIN_MIN_QUIET_SECONDS, FinalizerVoterPool, ForkVoteOutcome,
     PendingTrxPool, ProducerDrainRequest, ProducerDrainState, ProducerDrainStatus,
-    ProducerNodeConfig, ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate, ProductionPlan,
-    QcProofMatchKind, SavannaForkTree, WallClock, calculate_pending_block_slot,
-    compute_producer_window, current_unix_us, default_produce_block_cpu_effort_us,
-    extract_qc_from_signed_block, finality_vote_to_wire, is_last_block_of_round,
+    ProducerNodeConfig, ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate,
+    ProductionPauseVoteTracker, ProductionPlan, QcProofMatchKind, SavannaForkTree, VotePauseReason,
+    VotePauseStatus, WallClock, calculate_pending_block_slot, compute_producer_window,
+    current_unix_us, extract_qc_from_signed_block, finality_vote_to_wire, is_last_block_of_round,
     is_safe_to_drain_now, plan_wall_clock_production, scheduled_producer_at, unix_us_to_slot,
     wire_vote_to_finality,
 };
@@ -5625,8 +5625,11 @@ struct WriterContext<B: FinalizedBackend> {
     clock: WallClock,
     /// Whether the wall-clock production loop runs (local producers configured and enabled).
     production_loop_enabled: bool,
-    /// Spring per-block production effort for the default `produce-block-offset-ms` (PRR-043).
+    /// Spring per-block production effort for `runtime_options.produce_block_offset_ms`
+    /// (PRR-043), recomputed when the offset is updated.
     produce_block_effort_us: i64,
+    /// Spring `production-pause-vote-timeout-ms` tracker (PRR-043 F1).
+    vote_pause: ProductionPauseVoteTracker,
     /// Best fork-switch target deferred while this node produces its round (PRR-043, Spring
     /// does not apply incoming blocks while producing). Re-evaluated once the round is over.
     deferred_fork_switch: Option<Checksum256>,
@@ -5653,9 +5656,84 @@ fn warn_legacy_production_timing_options(opts: &ProducerRuntimeOptions) {
             last_block_time_offset_us = opts.last_block_time_offset_us,
             cpu_effort_percent = opts.cpu_effort_percent,
             last_block_cpu_effort_percent = opts.last_block_cpu_effort_percent,
+            produce_block_offset_ms = opts.produce_block_offset_ms,
             "PROD   produce_time_offset_us, last_block_time_offset_us, cpu_effort_percent and last_block_cpu_effort_percent no longer affect block production timing; blocks follow Spring's produce-block-offset-ms schedule ({} ms)",
-            crate::producer::DEFAULT_PRODUCE_BLOCK_OFFSET_MS
+            opts.produce_block_offset_ms
         );
+    }
+}
+
+/// `/v1/producer/update_runtime_options` on the writer (PRR-043): applies the update atomically
+/// (`produce_block_offset_ms` validated against the chain timing), then re-derives the
+/// production effort so the next block follows the new offset.
+fn update_producer_runtime_options<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    update: &ProducerRuntimeOptionsUpdate,
+) -> Result<()> {
+    ctx.runtime_options.apply_update(update, &ctx.timing)?;
+    ctx.produce_block_effort_us = crate::producer::produce_block_cpu_effort_us(
+        &ctx.timing,
+        ctx.runtime_options.produce_block_offset_ms,
+    )?;
+    if update.produce_block_offset_ms.is_some() {
+        tracing::info!(
+            produce_block_offset_ms = ctx.runtime_options.produce_block_offset_ms,
+            effort_us = ctx.produce_block_effort_us,
+            "PROD   produce_block_offset_ms set to {} ms",
+            ctx.runtime_options.produce_block_offset_ms
+        );
+    }
+    Ok(())
+}
+
+/// Spring `implicit_production_pause_vote_tracker::on_vote` (PRR-043 F1): records a validated
+/// vote (a peer vote the vote processor verified and the fork tree accepted, or this node's own
+/// vote) for the production pause, classified by the voting finalizer's authority description in
+/// the voted block's policies.
+fn record_validated_vote_for_pause<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    vote: &antelope_finality::VoteMessage,
+) {
+    let now_us = ctx.clock_now();
+    if let Some(description) = ctx
+        .fork_tree
+        .finalizer_description(&vote.block_id, &vote.finalizer_key)
+    {
+        ctx.vote_pause.on_vote(now_us, description);
+    }
+}
+
+/// Early votes the fork tree buffered until their block arrived and aggregated when it was
+/// inserted: validated votes for the vote-timeout production pause too (Spring
+/// `vote_processor` retries a vote for an unknown block and emits it once the block is known).
+fn record_drained_votes_for_pause<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    drained: &[antelope_finality::VoteMessage],
+) {
+    if ctx.replaying_startup_fork_db {
+        return;
+    }
+    for vote in drained {
+        record_validated_vote_for_pause(ctx, vote);
+    }
+}
+
+/// Spring `implicit_production_pause_vote_tracker::record_received_block` (PRR-043 F1): an
+/// accepted proper Savanna block with timestamp `block_slot`, received now. Spring records every
+/// block header accepted into its fork database, so fork candidates count as well as canonical
+/// blocks. Blocks replayed at startup are not recorded (Spring connects the tracker only after
+/// the startup replay).
+fn record_received_block_for_vote_pause<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    block_slot: BlockSlot,
+) {
+    if ctx.replaying_startup_fork_db {
+        return;
+    }
+    if let Ok(block_timestamp_us) = ctx.timing.slot_to_timestamp_us(block_slot) {
+        let now_us = ctx.clock_now();
+        ctx.vote_pause
+            .record_received_block(now_us, block_timestamp_us);
     }
 }
 
@@ -6284,20 +6362,37 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         let clock: WallClock = Arc::clone(&producer_cfg.wall_clock);
         let production_loop_enabled =
             producer_cfg.enable_production_loop && !producer_names.is_empty();
+        // PRR-043: wall-clock production follows Spring's `produce-block-offset-ms` schedule,
+        // validated against the chain timing (an out-of-range offset is a startup error).
+        let mut runtime_options = producer_cfg.runtime_options;
+        runtime_options.produce_block_offset_ms =
+            crate::producer::resolve_startup_produce_block_offset_ms(
+                &timing,
+                runtime_options.produce_block_offset_ms,
+            )?;
+        let produce_block_effort_us = crate::producer::produce_block_cpu_effort_us(
+            &timing,
+            runtime_options.produce_block_offset_ms,
+        )?;
         // PRR-041: any slot this node signed before it (re)started is at most this ceiling, so
         // the production loop never signs it again. In memory only, like Spring watermarks.
+        // The lead allowed is the larger of the configured and the default offset.
         let startup_signed_slot_ceiling = production_loop_enabled.then(|| {
             crate::producer::signed_slot_ceiling(
                 clock(),
                 &timing,
-                crate::producer::default_produce_block_offset_us(),
+                i64::from(runtime_options.produce_block_offset_ms)
+                    .saturating_mul(1_000)
+                    .max(crate::producer::default_produce_block_offset_us()),
             )
         });
-        // PRR-043: wall-clock production follows Spring's `produce-block-offset-ms` schedule.
-        let produce_block_effort_us = default_produce_block_cpu_effort_us(&timing);
         if production_loop_enabled {
-            warn_legacy_production_timing_options(&producer_cfg.runtime_options);
+            warn_legacy_production_timing_options(&runtime_options);
         }
+        let vote_pause = ProductionPauseVoteTracker::new(
+            &producer_names,
+            producer_cfg.production_pause_vote_timeout_ms,
+        );
         if let Some(ceiling) = startup_signed_slot_ceiling {
             tracing::info!(
                 "PROD   restart signing ceiling: wall-clock production skips slots up to {}",
@@ -6316,7 +6411,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             finalizer_pool,
             key_store,
             producer_names,
-            runtime_options: producer_cfg.runtime_options,
+            runtime_options,
             paused: producer_cfg.start_paused || ha_gate.is_managed(),
             finalizer_paused: ha_gate.is_managed(),
             drain_state: ProducerDrainState::Idle,
@@ -6367,6 +6462,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             clock,
             production_loop_enabled,
             produce_block_effort_us,
+            vote_pause,
             deferred_fork_switch: None,
         };
         ctx.telemetry.set_production_enabled(ctx.synced_to_live);
@@ -6589,16 +6685,23 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             WriterCommand::ProducerResumeSync { reply } => {
                 ctx.paused = false;
+                // Spring `resume()`: an explicit resume also lifts a vote-timeout pause until
+                // the timeout elapses again (PRR-043 F1).
+                ctx.vote_pause.force_unpause();
                 let _ = reply.send(());
             }
             WriterCommand::ProducerPausedSync { reply } => {
-                let _ = reply.send(ctx.paused);
+                // Spring `paused()`: `_pause_production || implicitly_paused()`, so a
+                // vote-timeout pause is reported too (PRR-043 F1).
+                let vote_paused = ctx.vote_pause.check_pause_status(ctx.clock_now()).is_some();
+                let _ = reply.send(ctx.paused || vote_paused);
             }
             WriterCommand::ProducerGetOptionsSync { reply } => {
                 let _ = reply.send(ctx.runtime_options.clone());
             }
             WriterCommand::ProducerUpdateOptionsSync { update, reply } => {
-                let _ = reply.send(ctx.runtime_options.apply_update(&update));
+                let res = update_producer_runtime_options(&mut ctx, &update);
+                let _ = reply.send(res);
             }
             WriterCommand::ProducerScheduleFeaturesSync { digests, reply } => {
                 // Spring `producer_plugin.cpp:1875-1890`: validate digests & reject
@@ -6694,7 +6797,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             }
             WriterCommand::IngestVote { vote, reply } => {
                 let fin_vote = wire_vote_to_finality(&vote);
-                let _ = reply.send(ctx.fork_tree.ingest_vote(&fin_vote));
+                let res = ctx.fork_tree.ingest_vote(&fin_vote);
+                if matches!(res, Ok(ForkVoteOutcome::Accepted { .. })) {
+                    record_validated_vote_for_pause(&mut ctx, &fin_vote);
+                }
+                let _ = reply.send(res);
             }
             WriterCommand::ApplyRawBlock {
                 raw_signed_block,
@@ -7429,6 +7536,19 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     let header_producer = header_state.header().producer;
     let finalizer_policy_gen = header_state.active_finalizer_policy().generation;
 
+    // Spring `on_accepted_block_header` for a proper Savanna block (PRR-043 F1): follow the
+    // head's finalizer policies and record the block for the vote-timeout production pause.
+    // Startup replay is skipped: Spring connects the tracker in `producer_plugin` startup,
+    // after `chain_plugin` replayed the block log and fork database, so replayed blocks
+    // (old timestamps, no votes) never open a pause window.
+    if !ctx.replaying_startup_fork_db && header_state.header().is_proper_svnn_block() {
+        ctx.vote_pause.update_active_finalizers(
+            header_state.active_finalizer_policy(),
+            header_state.pending_finalizer_policy().map(|(_, p)| p),
+        );
+        record_received_block_for_vote_pause(ctx, header_timestamp);
+    }
+
     // Extract bootstrap & publish active proposer schedule before moving `header_state` into
     // `ctx.fork_tree` (eliminates redundant deep clones on the writer hot path).
     let light_bootstrap = header_state.to_bootstrap();
@@ -7465,6 +7585,7 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         received_qc,
         received_qc_proof,
     )?;
+    record_drained_votes_for_pause(ctx, &drained_votes);
 
     // 2. Mark included transaction IDs in the mempool.
     if !detailed.included_ids.is_empty() {
@@ -7664,6 +7785,9 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
                 }
             }
             for v in local_votes {
+                // Spring `voted_block`: this node's own vote counts for the vote-timeout
+                // production pause like a peer vote (PRR-043 F1).
+                record_validated_vote_for_pause(ctx, &v);
                 if let Ok(outcome) = ctx.fork_tree.ingest_vote(&v)
                     && matches!(
                         outcome,
@@ -7958,6 +8082,7 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
         candidate_qc_claim_slot,
     );
     let emitted_votes: Vec<WireVoteMessage> = drained.iter().map(finality_vote_to_wire).collect();
+    record_drained_votes_for_pause(ctx, &drained);
 
     match branch_outcome {
         BranchInsertOutcome::Duplicate => {
@@ -7982,6 +8107,9 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
         BranchInsertOutcome::AddedNonHead {
             locked_out_by_sb05, ..
         } => {
+            if parsed.signed_header.header.is_proper_svnn_block() {
+                record_received_block_for_vote_pause(ctx, parsed.signed_header.header.timestamp);
+            }
             // Never relay blocks locked out by SB-05; non-locked-out candidates already passed
             // body integrity (`transaction_mroot`), header/producer/QC & feature validation.
             non_head_block_result(
@@ -8009,6 +8137,12 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
                 )
             {
                 defer_fork_switch(ctx, block_id);
+                if parsed.signed_header.header.is_proper_svnn_block() {
+                    record_received_block_for_vote_pause(
+                        ctx,
+                        parsed.signed_header.header.timestamp,
+                    );
+                }
                 return non_head_block_result(
                     ctx,
                     block_id,
@@ -8570,6 +8704,9 @@ enum ProductionGateReason {
     StaleProductionNotEnabled { head_age_ms: i64 },
     /// Spring `max-irreversible-block-age`: the last irreversible block is too old.
     IrreversibleBlockTooOld { age_sec: i64, max_age_sec: i32 },
+    /// Spring `production-pause-vote-timeout-ms`: no recent vote from the checked finalizers
+    /// (PRR-043 F1).
+    NoRecentVotes(VotePauseStatus),
 }
 
 impl ProductionGateReason {
@@ -8579,6 +8716,7 @@ impl ProductionGateReason {
             Self::ReplayingForkDb => "replaying_fork_db",
             Self::StaleProductionNotEnabled { .. } => "stale_not_enabled",
             Self::IrreversibleBlockTooOld { .. } => "irreversible_age",
+            Self::NoRecentVotes(_) => "vote_timeout",
         }
     }
 }
@@ -8922,7 +9060,9 @@ fn wall_clock_production_gate<B: FinalizedBackend>(
             });
         }
     }
-    None
+    ctx.vote_pause
+        .check_pause_status(now_us)
+        .map(ProductionGateReason::NoRecentVotes)
 }
 
 /// Publishes the production gate reason to telemetry when it changes. A change also re-arms
@@ -8942,7 +9082,7 @@ fn publish_production_gate<B: FinalizedBackend>(
         && let Some(prev) = previous
         && matches!(
             prev,
-            "stale_not_enabled" | "replaying_fork_db" | "irreversible_age"
+            "stale_not_enabled" | "replaying_fork_db" | "irreversible_age" | "vote_timeout"
         )
     {
         let msg = format!("resuming block production: the {prev} production gate cleared");
@@ -8982,10 +9122,40 @@ fn log_production_gate<B: FinalizedBackend>(
         } => format!(
             "Not producing block because the irreversible block is too old [age:{age_sec}s, max:{max_age_sec}s], block slot {slot} for {scheduled}"
         ),
+        ProductionGateReason::NoRecentVotes(status) => {
+            no_recent_votes_message(status, slot, scheduled)
+        }
     };
     tracing::error!("PROD   {msg}");
     if first {
         ctx.telemetry.record_event("error", "producer", msg);
+    }
+}
+
+/// Spring's "Not producing block because no recent votes" error (`production_pause_vote_tracker`
+/// pause reasons), for the vote-timeout production pause (PRR-043 F1).
+fn no_recent_votes_message(status: VotePauseStatus, slot: u32, scheduled: Name) -> String {
+    let time = crate::http_api::format_time_point_us;
+    let conflict =
+        |t: crate::producer::VoteReceivedTimes| t.conflict_block_us.map_or_else(String::new, time);
+    match status.reason {
+        VotePauseReason::OldProducerVote => format!(
+            "Not producing block because no recent votes received from configured producer, block slot {slot} for {scheduled}, last producer vote {}, conflict block {}",
+            time(status.producer.latest_vote_us),
+            conflict(status.producer)
+        ),
+        VotePauseReason::OldOtherVote => format!(
+            "Not producing block because no recent votes received from others, block slot {slot} for {scheduled}, other votes {}, conflict block {}",
+            time(status.other.latest_vote_us),
+            conflict(status.other)
+        ),
+        VotePauseReason::OldVotes => format!(
+            "Not producing block because no recent votes, block slot {slot} for {scheduled}, last producer vote {}, conflict block {}, other votes {}, conflict block {}",
+            time(status.producer.latest_vote_us),
+            conflict(status.producer),
+            time(status.other.latest_vote_us),
+            conflict(status.other)
+        ),
     }
 }
 
@@ -14008,7 +14178,7 @@ mod prr052_prr078_runtime_tests {
             epoch_ms: 946_684_800_000,
             blocks_per_round: 12,
         };
-        let effort = default_produce_block_cpu_effort_us(&timing);
+        let effort = crate::producer::default_produce_block_cpu_effort_us(&timing);
         let last = BlockSlot::new(1_200_000_011); // last block of a round
         let ts_last = timing.slot_to_timestamp_us(last).unwrap();
         let deadline =

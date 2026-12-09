@@ -143,6 +143,12 @@ pub struct ProducerNodeConfig {
     /// gates, the production latch, drain and HA handoff windows). Defaults to the system clock;
     /// embedders and tests can inject a manual clock (PRR-043).
     pub wall_clock: WallClock,
+    /// Spring `production-pause-vote-timeout-ms`: pause wall-clock production when no
+    /// validated vote from the relevant finalizers arrived within this many milliseconds of a
+    /// block received after the last vote (see [`ProductionPauseVoteTracker`]). `0` disables.
+    /// Defaults to `0` for embedders; `antelope-node run` resolves Spring's default
+    /// ([`DEFAULT_PRODUCTION_PAUSE_VOTE_TIMEOUT_MS`]).
+    pub production_pause_vote_timeout_ms: u32,
 }
 
 impl fmt::Debug for ProducerNodeConfig {
@@ -169,6 +175,10 @@ impl fmt::Debug for ProducerNodeConfig {
             .field("runtime_options", &self.runtime_options)
             .field("ha_mesh", &self.ha_mesh)
             .field("max_reversible_blocks", &self.max_reversible_blocks)
+            .field(
+                "production_pause_vote_timeout_ms",
+                &self.production_pause_vote_timeout_ms,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -192,6 +202,7 @@ impl Default for ProducerNodeConfig {
             ha_mesh: None,
             max_reversible_blocks: DEFAULT_MAX_REVERSIBLE_BLOCKS,
             wall_clock: system_wall_clock(),
+            production_pause_vote_timeout_ms: 0,
         }
     }
 }
@@ -205,16 +216,42 @@ pub struct ProducerRuntimeOptions {
     pub max_transaction_time: i32,
     /// Maximum irreversible block age in seconds (`-1` = disabled).
     pub max_irreversible_block_age: i32,
-    /// Block production finish offset in microseconds.
+    /// Spring `produce-block-offset-ms` (PRR-043): the last block of a round is released this
+    /// many milliseconds before its timestamp, and every block of the round gets
+    /// `block_interval - offset / blocks_per_round` of wall-clock production time. Must be in
+    /// `[0, blocks_per_round * block_interval_ms)`.
+    #[serde(default = "default_produce_block_offset_ms")]
+    pub produce_block_offset_ms: u32,
+    /// Deprecated (PRR-043): parsed and reported, no effect on production timing.
     pub produce_time_offset_us: i32,
-    /// Last block of round finish offset in microseconds.
+    /// Deprecated (PRR-043): parsed and reported, no effect on production timing.
     pub last_block_time_offset_us: i32,
     /// Maximum scheduled transaction time per block in milliseconds.
     pub max_scheduled_transaction_time_per_block_ms: i32,
-    /// Percentage (`1..=100`) of block interval spent packing transactions.
+    /// Deprecated (PRR-043): parsed and reported (`1..=100`), no effect on production timing.
     pub cpu_effort_percent: u32,
-    /// Percentage (`1..=100`) of last block interval spent packing transactions.
+    /// Deprecated (PRR-043): parsed and reported (`1..=100`), no effect on production timing.
     pub last_block_cpu_effort_percent: u32,
+    /// Spring `subjective_cpu_leeway_us`, reported for response-shape parity: always `null`
+    /// (Spring's value when no leeway is configured). Updates are accepted and ignored.
+    #[serde(default)]
+    pub subjective_cpu_leeway_us: Option<i32>,
+    /// Spring `greylist_limit`, reported for response-shape parity: always Spring's chain
+    /// default (`1000`, no greylisting). Updates are accepted and ignored.
+    #[serde(default = "default_greylist_limit")]
+    pub greylist_limit: u32,
+}
+
+const fn default_produce_block_offset_ms() -> u32 {
+    DEFAULT_PRODUCE_BLOCK_OFFSET_MS
+}
+
+/// Spring `config::maximum_elastic_resource_multiplier`, the controller's default
+/// `greylist_limit`.
+pub const SPRING_DEFAULT_GREYLIST_LIMIT: u32 = 1_000;
+
+const fn default_greylist_limit() -> u32 {
+    SPRING_DEFAULT_GREYLIST_LIMIT
 }
 
 impl Default for ProducerRuntimeOptions {
@@ -222,16 +259,21 @@ impl Default for ProducerRuntimeOptions {
         Self {
             max_transaction_time: 30,
             max_irreversible_block_age: -1,
+            produce_block_offset_ms: DEFAULT_PRODUCE_BLOCK_OFFSET_MS,
             produce_time_offset_us: 0,
             last_block_time_offset_us: 0,
             max_scheduled_transaction_time_per_block_ms: 100,
             cpu_effort_percent: 80,
             last_block_cpu_effort_percent: 80,
+            subjective_cpu_leeway_us: None,
+            greylist_limit: SPRING_DEFAULT_GREYLIST_LIMIT,
         }
     }
 }
 
-/// Partial update payload for `POST /v1/producer/update_runtime_options`.
+/// Partial update payload for `POST /v1/producer/update_runtime_options`. Besides this node's
+/// own keys it accepts every key of Spring's `producer_plugin::runtime_options`; unknown keys
+/// are still rejected.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProducerRuntimeOptionsUpdate {
@@ -239,54 +281,133 @@ pub struct ProducerRuntimeOptionsUpdate {
     pub max_transaction_time: Option<i32>,
     /// Updated `max_irreversible_block_age` (sec).
     pub max_irreversible_block_age: Option<i32>,
-    /// Updated `produce_time_offset_us`.
+    /// Updated Spring `produce_block_offset_ms` (negative values are rejected).
+    pub produce_block_offset_ms: Option<i32>,
+    /// Spring `subjective_cpu_leeway_us`: accepted for Spring clients, ignored with a warning.
+    pub subjective_cpu_leeway_us: Option<i32>,
+    /// Spring `greylist_limit`: accepted for Spring clients, ignored with a warning.
+    pub greylist_limit: Option<u32>,
+    /// Deprecated `produce_time_offset_us` (stored, no effect; logs a warning).
     pub produce_time_offset_us: Option<i32>,
-    /// Updated `last_block_time_offset_us`.
+    /// Deprecated `last_block_time_offset_us` (stored, no effect; logs a warning).
     pub last_block_time_offset_us: Option<i32>,
     /// Updated `max_scheduled_transaction_time_per_block_ms`.
     pub max_scheduled_transaction_time_per_block_ms: Option<i32>,
-    /// Updated `cpu_effort_percent` (`1..=100`).
+    /// Deprecated `cpu_effort_percent` (`1..=100`; stored, no effect; logs a warning).
     pub cpu_effort_percent: Option<u32>,
-    /// Updated `last_block_cpu_effort_percent` (`1..=100`).
+    /// Deprecated `last_block_cpu_effort_percent` (`1..=100`; stored, no effect; logs a
+    /// warning).
     pub last_block_cpu_effort_percent: Option<u32>,
 }
 
+impl ProducerRuntimeOptionsUpdate {
+    /// Deprecated timing keys present in this update (PRR-043): stored and reported, but
+    /// production follows `produce_block_offset_ms`.
+    #[must_use]
+    pub fn deprecated_keys(&self) -> Vec<&'static str> {
+        [
+            (
+                "produce_time_offset_us",
+                self.produce_time_offset_us.is_some(),
+            ),
+            (
+                "last_block_time_offset_us",
+                self.last_block_time_offset_us.is_some(),
+            ),
+            ("cpu_effort_percent", self.cpu_effort_percent.is_some()),
+            (
+                "last_block_cpu_effort_percent",
+                self.last_block_cpu_effort_percent.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, set)| set.then_some(key))
+        .collect()
+    }
+
+    /// Spring runtime option keys present in this update that this node accepts but ignores.
+    #[must_use]
+    pub fn ignored_spring_keys(&self) -> Vec<&'static str> {
+        [
+            (
+                "subjective_cpu_leeway_us",
+                self.subjective_cpu_leeway_us.is_some(),
+            ),
+            ("greylist_limit", self.greylist_limit.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(key, set)| set.then_some(key))
+        .collect()
+    }
+}
+
 impl ProducerRuntimeOptions {
-    /// Applies non-`None` fields from `update`, validating bounds cleanly.
-    pub fn apply_update(&mut self, update: &ProducerRuntimeOptionsUpdate) -> Result<()> {
+    /// Applies the non-`None` fields of `update` atomically: either every field is valid and
+    /// applied, or nothing changes. `produce_block_offset_ms` is validated against the chain
+    /// `timing` (Spring `set_produce_block_offset`). Deprecated and ignored Spring keys log a
+    /// warning.
+    pub fn apply_update(
+        &mut self,
+        update: &ProducerRuntimeOptionsUpdate,
+        timing: &TimingSpec,
+    ) -> Result<()> {
+        let mut next = self.clone();
         if let Some(v) = update.max_transaction_time {
             anyhow::ensure!(v > 0, "max_transaction_time must be > 0");
-            self.max_transaction_time = v;
+            next.max_transaction_time = v;
         }
         if let Some(v) = update.max_irreversible_block_age {
-            self.max_irreversible_block_age = v;
+            next.max_irreversible_block_age = v;
+        }
+        if let Some(v) = update.produce_block_offset_ms {
+            let offset_ms = u32::try_from(v)
+                .map_err(|_| anyhow::anyhow!("produce_block_offset_ms {v} must be >= 0"))?;
+            produce_block_cpu_effort_us(timing, offset_ms)?;
+            next.produce_block_offset_ms = offset_ms;
         }
         if let Some(v) = update.produce_time_offset_us {
-            self.produce_time_offset_us = v;
+            next.produce_time_offset_us = v;
         }
         if let Some(v) = update.last_block_time_offset_us {
-            self.last_block_time_offset_us = v;
+            next.last_block_time_offset_us = v;
         }
         if let Some(v) = update.max_scheduled_transaction_time_per_block_ms {
             anyhow::ensure!(
                 v >= 0,
                 "max_scheduled_transaction_time_per_block_ms must be >= 0"
             );
-            self.max_scheduled_transaction_time_per_block_ms = v;
+            next.max_scheduled_transaction_time_per_block_ms = v;
         }
         if let Some(v) = update.cpu_effort_percent {
             anyhow::ensure!(
                 (1..=100).contains(&v),
                 "cpu_effort_percent must be in 1..=100"
             );
-            self.cpu_effort_percent = v;
+            next.cpu_effort_percent = v;
         }
         if let Some(v) = update.last_block_cpu_effort_percent {
             anyhow::ensure!(
                 (1..=100).contains(&v),
                 "last_block_cpu_effort_percent must be in 1..=100"
             );
-            self.last_block_cpu_effort_percent = v;
+            next.last_block_cpu_effort_percent = v;
+        }
+        *self = next;
+        let deprecated = update.deprecated_keys();
+        if !deprecated.is_empty() {
+            tracing::warn!(
+                keys = ?deprecated,
+                "PROD   update_runtime_options: {} no longer affect block production timing; use produce_block_offset_ms",
+                deprecated.join(", ")
+            );
+        }
+        let ignored = update.ignored_spring_keys();
+        if !ignored.is_empty() {
+            tracing::warn!(
+                keys = ?ignored,
+                "PROD   update_runtime_options: {} accepted for Spring compatibility but not supported by this node; ignored",
+                ignored.join(", ")
+            );
         }
         Ok(())
     }
@@ -1406,6 +1527,32 @@ impl SavannaForkTree {
         accepted
     }
 
+    /// Authority description of the finalizer with `key` in the policies of block `block_id`:
+    /// the active policy first, then the pending one (Spring `vote_signal_params` active and
+    /// pending authorities). `None` when the block is unknown or the key is in neither.
+    #[must_use]
+    pub fn finalizer_description(
+        &self,
+        block_id: &Checksum256,
+        key: &BlsPublicKey,
+    ) -> Option<&str> {
+        fn find<'a>(
+            policy: &'a antelope_finality::FinalizerPolicy,
+            key: &BlsPublicKey,
+        ) -> Option<&'a str> {
+            policy
+                .finalizers
+                .iter()
+                .find(|f| f.public_key == *key)
+                .map(|f| f.description.as_str())
+        }
+        let hs = &self.nodes.get(block_id)?.header_state;
+        find(hs.active_finalizer_policy(), key).or_else(|| {
+            hs.pending_finalizer_policy()
+                .and_then(|(_, p)| find(p, key))
+        })
+    }
+
     /// Ingests a BLS12-381 [`FinalityVoteMessage`], strictly verifying its BLS signature before
     /// aggregation or relay. Unknown-block votes are boundedly buffered (never blindly relayed).
     pub fn ingest_vote(&mut self, vote: &FinalityVoteMessage) -> Result<ForkVoteOutcome> {
@@ -1997,6 +2144,27 @@ pub fn produce_block_cpu_effort_us(
     Ok(interval_us - i64::from(produce_block_offset_ms) * 1_000 / reps)
 }
 
+/// The `produce_block_offset_ms` a node starts with on a chain with `timing`: `configured_ms`
+/// when it is in Spring's range ([`produce_block_cpu_effort_us`]). Only the default
+/// ([`DEFAULT_PRODUCE_BLOCK_OFFSET_MS`]) falls back to `0` on a chain whose round is too short
+/// for it (the behavior of [`default_produce_block_cpu_effort_us`]); any other out-of-range
+/// value is a startup error.
+pub fn resolve_startup_produce_block_offset_ms(
+    timing: &TimingSpec,
+    configured_ms: u32,
+) -> Result<u32> {
+    match produce_block_cpu_effort_us(timing, configured_ms) {
+        Ok(_) => Ok(configured_ms),
+        Err(_)
+            if configured_ms == DEFAULT_PRODUCE_BLOCK_OFFSET_MS
+                && produce_block_cpu_effort_us(timing, 0).is_ok() =>
+        {
+            Ok(0)
+        }
+        Err(err) => Err(err.context("invalid [producer].produce_block_offset_ms")),
+    }
+}
+
 /// Spring's per-block effort for [`DEFAULT_PRODUCE_BLOCK_OFFSET_MS`]. A chain whose round is
 /// too short for the default offset (`blocks_per_round * block_interval_ms <= 450`) gets the
 /// whole block interval (offset `0`) instead of refusing to produce.
@@ -2290,6 +2458,283 @@ pub const fn default_produce_block_offset_us() -> i64 {
 #[must_use]
 pub const fn is_block_from_the_future(block_timestamp_us: i64, now_us: i64) -> bool {
     block_timestamp_us >= now_us.saturating_add(ALLOWED_CLOCK_SKEW_US)
+}
+
+/// Spring `config::default_production_pause_vote_timeout_ms` (6 s), the default of
+/// `production-pause-vote-timeout-ms` for `antelope-node run`.
+pub const DEFAULT_PRODUCTION_PAUSE_VOTE_TIMEOUT_MS: u32 = 6_000;
+
+/// Spring `production_pause_vote_tracker` default block acceptance tolerance (1 s): a block
+/// received less than this after the latest vote counts as received before it, because a vote
+/// can be signaled before its block.
+pub const PRODUCTION_PAUSE_BLOCK_ACCEPTANCE_TOLERANCE_US: i64 = 1_000_000;
+
+/// Which votes [`ProductionPauseVoteTracker`] checks (Spring
+/// `implicit_production_pause_vote_tracker::vote_track_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoteTrackMode {
+    /// Disabled by configuration (timeout `0`) or because no producer is configured.
+    Disabled,
+    /// Enabled, but no Savanna block was accepted yet to pick the votes to check.
+    Inactive,
+    /// The finalizer policies hold only other finalizers.
+    OnlyOtherVotes,
+    /// The finalizer policies hold only finalizers named after configured producers.
+    OnlyProducerVotes,
+    /// The finalizer policies hold both.
+    AllVotes,
+}
+
+/// Why [`ProductionPauseVoteTracker`] pauses production (Spring `pause_status::pause_reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VotePauseReason {
+    /// No recent vote from other finalizers.
+    OldOtherVote,
+    /// No recent vote from the finalizers of the configured producers.
+    OldProducerVote,
+    /// No recent vote from either.
+    OldVotes,
+}
+
+/// Latest vote and, when later, the earliest block received after it (Unix microseconds) for
+/// one class of finalizers (Spring `pause_status::received_times`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VoteReceivedTimes {
+    /// Receive time of the latest recorded vote (`0` = none yet).
+    pub latest_vote_us: i64,
+    /// Earliest block received after that vote, older than the timeout (the pause cause).
+    pub conflict_block_us: Option<i64>,
+}
+
+/// A pause decision of [`ProductionPauseVoteTracker::check_pause_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VotePauseStatus {
+    /// Why production pauses.
+    pub reason: VotePauseReason,
+    /// Votes from finalizers that are not configured producers.
+    pub other: VoteReceivedTimes,
+    /// Votes from finalizers named after configured producers.
+    pub producer: VoteReceivedTimes,
+}
+
+/// Spring `production_pause_vote_tracker::vote_timing` on the chain writer thread.
+#[derive(Debug, Clone, Copy, Default)]
+struct VoteTiming {
+    latest_vote_us: i64,
+    first_block_after_vote_us: i64,
+}
+
+impl VoteTiming {
+    fn record_vote(&mut self, received_us: i64) -> bool {
+        if received_us <= self.latest_vote_us {
+            return false;
+        }
+        self.latest_vote_us = received_us;
+        true
+    }
+
+    fn record_block(
+        &mut self,
+        received_us: i64,
+        block_timestamp_us: i64,
+        tolerance_us: i64,
+    ) -> bool {
+        // A block counts as received no later than its timestamp: finalizers do not vote on a
+        // late block (monotony check), so a late block must not open a pause window by itself.
+        let received = received_us.min(block_timestamp_us);
+        if received.saturating_sub(tolerance_us) <= self.latest_vote_us {
+            return false;
+        }
+        let first = self.first_block_after_vote_us;
+        if self.latest_vote_us < first && first <= received {
+            return false;
+        }
+        self.first_block_after_vote_us = received;
+        true
+    }
+
+    fn status(&self, threshold_us: i64) -> VoteReceivedTimes {
+        let conflict = (self.latest_vote_us < self.first_block_after_vote_us
+            && self.first_block_after_vote_us < threshold_us)
+            .then_some(self.first_block_after_vote_us);
+        VoteReceivedTimes {
+            latest_vote_us: self.latest_vote_us,
+            conflict_block_us: conflict,
+        }
+    }
+}
+
+/// Spring `production-pause-vote-timeout-ms` (`implicit_production_pause_vote_tracker` and
+/// `production_pause_vote_tracker`), owned by the chain writer.
+///
+/// Every validated vote is recorded at its receive time as a vote from a configured producer's
+/// finalizer (finalizer authority description equal to a configured producer name) or from
+/// another finalizer. Every accepted block is recorded at `min(receive time, block timestamp)`.
+/// Production pauses while a block was received after the latest vote of a checked class and
+/// that block is older than the timeout, so a producer partitioned from the finalizers stops
+/// extending a branch nobody votes on. Which classes are checked follows the head's finalizer
+/// policies ([`Self::update_active_finalizers`]). A validated vote, or an explicit resume
+/// ([`Self::force_unpause`]), lifts the pause.
+#[derive(Debug, Clone)]
+pub struct ProductionPauseVoteTracker {
+    mode: VoteTrackMode,
+    producers: HashSet<Name>,
+    timeout_us: i64,
+    tolerance_us: i64,
+    other: VoteTiming,
+    producer: VoteTiming,
+}
+
+impl ProductionPauseVoteTracker {
+    /// A tracker for the configured `producers` with `timeout_ms` (`0` or no producer
+    /// disables it, as in Spring `init`).
+    #[must_use]
+    pub fn new(producers: &HashSet<Name>, timeout_ms: u32) -> Self {
+        let mode = if producers.is_empty() || timeout_ms == 0 {
+            VoteTrackMode::Disabled
+        } else {
+            VoteTrackMode::Inactive
+        };
+        Self {
+            mode,
+            producers: producers.clone(),
+            timeout_us: i64::from(timeout_ms).saturating_mul(1_000),
+            tolerance_us: PRODUCTION_PAUSE_BLOCK_ACCEPTANCE_TOLERANCE_US,
+            other: VoteTiming::default(),
+            producer: VoteTiming::default(),
+        }
+    }
+
+    /// Current vote tracking mode.
+    #[must_use]
+    pub const fn mode(&self) -> VoteTrackMode {
+        self.mode
+    }
+
+    const fn is_active(&self) -> bool {
+        !matches!(self.mode, VoteTrackMode::Disabled | VoteTrackMode::Inactive)
+    }
+
+    /// Spring `name` conversion of a finalizer description without validation
+    /// (`to_account_name_safe`): longer than 12 characters gives the empty name.
+    fn description_to_name(description: &str) -> Name {
+        if description.len() > 12 {
+            return Name::EMPTY;
+        }
+        Name::from_raw(Name::encode_unchecked(description))
+    }
+
+    /// Spring `update_active_finalizers`, run for every accepted Savanna block with the head's
+    /// active and pending finalizer policies. A mode change lifts any pause.
+    pub fn update_active_finalizers(
+        &mut self,
+        active: &antelope_finality::FinalizerPolicy,
+        pending: Option<&antelope_finality::FinalizerPolicy>,
+    ) {
+        if self.mode == VoteTrackMode::Disabled {
+            return;
+        }
+        let mut has_producer = false;
+        let mut has_other = false;
+        for policy in std::iter::once(active).chain(pending) {
+            for f in &policy.finalizers {
+                if self
+                    .producers
+                    .contains(&Self::description_to_name(&f.description))
+                {
+                    has_producer = true;
+                } else {
+                    has_other = true;
+                }
+            }
+            if has_producer && has_other {
+                break;
+            }
+        }
+        let mode = match (has_producer, has_other) {
+            (true, false) => VoteTrackMode::OnlyProducerVotes,
+            (false, true) => VoteTrackMode::OnlyOtherVotes,
+            _ => VoteTrackMode::AllVotes,
+        };
+        if mode != self.mode {
+            self.mode = mode;
+            self.force_unpause();
+        }
+    }
+
+    /// Spring `on_vote` for a validated vote received at `now_us` from the finalizer whose
+    /// authority description is `description` (from the voted block's active policy, else its
+    /// pending policy). A description that is not a valid name counts for both classes, as in
+    /// Spring (a core contract that does not name finalizers after producers).
+    pub fn on_vote(&mut self, now_us: i64, description: &str) {
+        if !self.is_active() {
+            return;
+        }
+        let name = Self::description_to_name(description);
+        if name.is_empty() {
+            self.producer.record_vote(now_us);
+            self.other.record_vote(now_us);
+        } else if self.producers.contains(&name) {
+            self.producer.record_vote(now_us);
+        } else {
+            self.other.record_vote(now_us);
+        }
+    }
+
+    /// Spring `record_received_block`: a block accepted at `now_us` with timestamp
+    /// `block_timestamp_us`.
+    pub fn record_received_block(&mut self, now_us: i64, block_timestamp_us: i64) {
+        if !self.is_active() {
+            return;
+        }
+        self.other
+            .record_block(now_us, block_timestamp_us, self.tolerance_us);
+        self.producer
+            .record_block(now_us, block_timestamp_us, self.tolerance_us);
+    }
+
+    /// Spring `force_unpause` (on an explicit resume): forgets the blocks received since the
+    /// latest votes, so production continues until the timeout elapses again.
+    pub fn force_unpause(&mut self) {
+        self.other.first_block_after_vote_us = 0;
+        self.producer.first_block_after_vote_us = 0;
+    }
+
+    /// Spring `check_pause_status` at `now_us`: `Some` when production must pause.
+    #[must_use]
+    pub fn check_pause_status(&self, now_us: i64) -> Option<VotePauseStatus> {
+        let (check_other, check_producer) = match self.mode {
+            VoteTrackMode::Disabled | VoteTrackMode::Inactive => return None,
+            VoteTrackMode::OnlyOtherVotes => (true, false),
+            VoteTrackMode::OnlyProducerVotes => (false, true),
+            VoteTrackMode::AllVotes => (true, true),
+        };
+        let threshold_us = now_us.saturating_sub(self.timeout_us);
+        let other = if check_other {
+            self.other.status(threshold_us)
+        } else {
+            VoteReceivedTimes::default()
+        };
+        let producer = if check_producer {
+            self.producer.status(threshold_us)
+        } else {
+            VoteReceivedTimes::default()
+        };
+        let reason = match (
+            other.conflict_block_us.is_some(),
+            producer.conflict_block_us.is_some(),
+        ) {
+            (false, false) => return None,
+            (true, false) => VotePauseReason::OldOtherVote,
+            (false, true) => VotePauseReason::OldProducerVote,
+            (true, true) => VotePauseReason::OldVotes,
+        };
+        Some(VotePauseStatus {
+            reason,
+            other,
+            producer,
+        })
+    }
 }
 
 /// Default minimum quiet window (seconds before this node's next scheduled round)
@@ -3810,5 +4255,310 @@ mod prr041_watermark_tests {
         ));
         assert!(is_block_from_the_future(now + ALLOWED_CLOCK_SKEW_US, now));
         assert!(is_block_from_the_future(now + 16_000_000, now));
+    }
+}
+
+#[cfg(test)]
+mod prr043_step6_tests {
+    use std::str::FromStr;
+
+    use antelope_finality::{BlsSecretKey, FinalizerAuthority, FinalizerPolicy};
+
+    use super::*;
+
+    fn mainnet_timing() -> TimingSpec {
+        TimingSpec {
+            block_interval_ms: 500,
+            epoch_ms: 946_684_800_000,
+            blocks_per_round: 12,
+        }
+    }
+
+    fn update(json: &str) -> serde_json::Result<ProducerRuntimeOptionsUpdate> {
+        serde_json::from_str(json)
+    }
+
+    #[test]
+    fn runtime_options_report_and_update_spring_produce_block_offset() {
+        let t = mainnet_timing();
+        let mut opts = ProducerRuntimeOptions::default();
+        let json = serde_json::to_value(&opts).unwrap();
+        assert_eq!(json["produce_block_offset_ms"], 450);
+
+        opts.apply_update(&update(r#"{"produce_block_offset_ms":300}"#).unwrap(), &t)
+            .unwrap();
+        assert_eq!(opts.produce_block_offset_ms, 300);
+        // Spring `set_produce_block_offset` range: [0, 12 * 500).
+        opts.apply_update(&update(r#"{"produce_block_offset_ms":5999}"#).unwrap(), &t)
+            .unwrap();
+        assert_eq!(opts.produce_block_offset_ms, 5_999);
+        for bad in [
+            r#"{"produce_block_offset_ms":6000}"#,
+            r#"{"produce_block_offset_ms":-1}"#,
+        ] {
+            let before = opts.clone();
+            assert!(
+                opts.apply_update(&update(bad).unwrap(), &t).is_err(),
+                "{bad} must be rejected"
+            );
+            assert_eq!(opts, before);
+        }
+    }
+
+    #[test]
+    fn runtime_options_update_is_atomic() {
+        let t = mainnet_timing();
+        let mut opts = ProducerRuntimeOptions::default();
+        let before = opts.clone();
+        // A valid offset with an invalid max_transaction_time changes nothing.
+        let err = opts.apply_update(
+            &update(r#"{"produce_block_offset_ms":100,"max_transaction_time":0}"#).unwrap(),
+            &t,
+        );
+        assert!(err.is_err());
+        assert_eq!(opts, before);
+    }
+
+    #[test]
+    fn runtime_options_accept_every_spring_key_and_still_reject_typos() {
+        let t = mainnet_timing();
+        let spring = update(
+            r#"{"max_transaction_time":30,"max_irreversible_block_age":-1,"produce_block_offset_ms":450,"subjective_cpu_leeway_us":0,"greylist_limit":1000}"#,
+        )
+        .expect("Spring runtime_options payload");
+        assert_eq!(
+            spring.ignored_spring_keys(),
+            vec!["subjective_cpu_leeway_us", "greylist_limit"]
+        );
+        assert!(spring.deprecated_keys().is_empty());
+        let mut opts = ProducerRuntimeOptions::default();
+        opts.apply_update(&spring, &t).unwrap();
+        assert_eq!(opts, ProducerRuntimeOptions::default());
+
+        assert!(update(r#"{"produce_block_offset":300}"#).is_err());
+
+        let legacy = update(r#"{"cpu_effort_percent":65,"produce_time_offset_us":-1000}"#).unwrap();
+        assert_eq!(
+            legacy.deprecated_keys(),
+            vec!["produce_time_offset_us", "cpu_effort_percent"]
+        );
+        opts.apply_update(&legacy, &t).unwrap();
+        assert_eq!(opts.cpu_effort_percent, 65);
+        assert_eq!(opts.produce_time_offset_us, -1_000);
+    }
+
+    #[test]
+    fn runtime_options_without_offset_deserialize_with_spring_default() {
+        let json = serde_json::json!({
+            "max_transaction_time": 30,
+            "max_irreversible_block_age": -1,
+            "produce_time_offset_us": 0,
+            "last_block_time_offset_us": 0,
+            "max_scheduled_transaction_time_per_block_ms": 100,
+            "cpu_effort_percent": 80,
+            "last_block_cpu_effort_percent": 80,
+        });
+        let opts: ProducerRuntimeOptions = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            opts.produce_block_offset_ms,
+            DEFAULT_PRODUCE_BLOCK_OFFSET_MS
+        );
+    }
+
+    #[test]
+    fn startup_offset_is_validated_against_the_chain_timing() {
+        let t = mainnet_timing();
+        assert_eq!(
+            resolve_startup_produce_block_offset_ms(&t, 450).unwrap(),
+            450
+        );
+        assert_eq!(resolve_startup_produce_block_offset_ms(&t, 0).unwrap(), 0);
+        assert!(resolve_startup_produce_block_offset_ms(&t, 6_000).is_err());
+        // A 4 x 100 ms round is too short for the default: it falls back to 0, an explicit
+        // out-of-range value does not.
+        let tiny = TimingSpec {
+            block_interval_ms: 100,
+            epoch_ms: 946_684_800_000,
+            blocks_per_round: 4,
+        };
+        assert_eq!(
+            resolve_startup_produce_block_offset_ms(&tiny, 450).unwrap(),
+            0
+        );
+        assert!(resolve_startup_produce_block_offset_ms(&tiny, 400).is_err());
+        assert_eq!(
+            resolve_startup_produce_block_offset_ms(&tiny, 399).unwrap(),
+            399
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // production-pause-vote-timeout-ms (Spring `production_pause_vote_tracker`)
+    // ---------------------------------------------------------------------------------------
+
+    const S: i64 = 1_000_000;
+    const T0: i64 = 1_700_000_000 * S;
+
+    fn name(s: &str) -> Name {
+        Name::from_str(s).unwrap()
+    }
+
+    fn policy(descriptions: &[&str]) -> FinalizerPolicy {
+        FinalizerPolicy {
+            generation: 1,
+            threshold: 1,
+            finalizers: descriptions
+                .iter()
+                .enumerate()
+                .map(|(i, d)| FinalizerAuthority {
+                    description: (*d).to_owned(),
+                    weight: 1,
+                    public_key: BlsSecretKey::from_seed(
+                        format!("prr043-vote-pause-finalizer-{i:02}-seed-padding").as_bytes(),
+                    )
+                    .unwrap()
+                    .public_key(),
+                })
+                .collect(),
+        }
+    }
+
+    fn tracker(timeout_ms: u32, descriptions: &[&str]) -> ProductionPauseVoteTracker {
+        let producers: HashSet<Name> = [name("proda")].into_iter().collect();
+        let mut t = ProductionPauseVoteTracker::new(&producers, timeout_ms);
+        t.update_active_finalizers(&policy(descriptions), None);
+        t
+    }
+
+    #[test]
+    fn vote_pause_is_disabled_by_zero_timeout_or_no_producer_and_inactive_before_blocks() {
+        let producers: HashSet<Name> = [name("proda")].into_iter().collect();
+        let mut zero = ProductionPauseVoteTracker::new(&producers, 0);
+        zero.update_active_finalizers(&policy(&["other"]), None);
+        zero.record_received_block(T0, T0);
+        assert_eq!(zero.mode(), VoteTrackMode::Disabled);
+        assert_eq!(zero.check_pause_status(T0 + 60 * S), None);
+
+        let mut none = ProductionPauseVoteTracker::new(&HashSet::new(), 6_000);
+        none.update_active_finalizers(&policy(&["other"]), None);
+        none.record_received_block(T0, T0);
+        assert_eq!(none.check_pause_status(T0 + 60 * S), None);
+
+        // Enabled, but no Savanna block yet: nothing is tracked.
+        let mut inactive = ProductionPauseVoteTracker::new(&producers, 6_000);
+        assert_eq!(inactive.mode(), VoteTrackMode::Inactive);
+        inactive.record_received_block(T0, T0);
+        assert_eq!(inactive.check_pause_status(T0 + 60 * S), None);
+    }
+
+    #[test]
+    fn vote_pause_mode_follows_finalizer_descriptions() {
+        assert_eq!(
+            tracker(6_000, &["fin1", "fin2"]).mode(),
+            VoteTrackMode::OnlyOtherVotes
+        );
+        assert_eq!(
+            tracker(6_000, &["proda"]).mode(),
+            VoteTrackMode::OnlyProducerVotes
+        );
+        assert_eq!(
+            tracker(6_000, &["proda", "fin2"]).mode(),
+            VoteTrackMode::AllVotes
+        );
+        // The pending policy completes the active one.
+        let producers: HashSet<Name> = [name("proda")].into_iter().collect();
+        let mut t = ProductionPauseVoteTracker::new(&producers, 6_000);
+        t.update_active_finalizers(&policy(&["proda"]), Some(&policy(&["fin2"])));
+        assert_eq!(t.mode(), VoteTrackMode::AllVotes);
+    }
+
+    #[test]
+    fn vote_pause_pauses_when_no_vote_follows_a_block_within_the_timeout() {
+        let mut t = tracker(6_000, &["fin1", "fin2"]);
+        t.record_received_block(T0, T0);
+        assert_eq!(t.check_pause_status(T0 + 6 * S), None);
+        let paused = t.check_pause_status(T0 + 6 * S + 1).expect("paused");
+        assert_eq!(paused.reason, VotePauseReason::OldOtherVote);
+        assert_eq!(paused.other.conflict_block_us, Some(T0));
+        assert_eq!(paused.other.latest_vote_us, 0);
+
+        // A validated vote from another finalizer lifts it.
+        t.on_vote(T0 + 7 * S, "fin1");
+        assert_eq!(t.check_pause_status(T0 + 7 * S), None);
+        // A later block opens a new window; blocks within the 1 s tolerance of the vote do not.
+        t.record_received_block(T0 + 7 * S + 900_000, T0 + 8 * S);
+        assert_eq!(t.check_pause_status(T0 + 20 * S), None);
+        t.record_received_block(T0 + 9 * S, T0 + 9 * S);
+        assert_eq!(t.check_pause_status(T0 + 15 * S), None);
+        assert!(t.check_pause_status(T0 + 15 * S + 1).is_some());
+    }
+
+    #[test]
+    fn vote_pause_counts_a_late_block_at_its_timestamp() {
+        let mut t = tracker(6_000, &["fin1"]);
+        t.on_vote(T0, "fin1");
+        // Received at T0 + 30 s, but its timestamp is T0 + 5 s: the window starts at T0 + 5 s.
+        t.record_received_block(T0 + 30 * S, T0 + 5 * S);
+        let paused = t.check_pause_status(T0 + 30 * S).expect("paused");
+        assert_eq!(paused.other.conflict_block_us, Some(T0 + 5 * S));
+        // The earliest block after the vote is kept.
+        t.record_received_block(T0 + 31 * S, T0 + 31 * S);
+        assert_eq!(
+            t.check_pause_status(T0 + 40 * S)
+                .unwrap()
+                .other
+                .conflict_block_us,
+            Some(T0 + 5 * S)
+        );
+    }
+
+    #[test]
+    fn vote_pause_classifies_votes_by_finalizer_description() {
+        // Only producer finalizers: other finalizers' votes do not lift a producer pause.
+        let mut t = tracker(1_000, &["proda"]);
+        t.record_received_block(T0, T0);
+        t.on_vote(T0 + 2 * S, "fin1");
+        let paused = t.check_pause_status(T0 + 2 * S).expect("paused");
+        assert_eq!(paused.reason, VotePauseReason::OldProducerVote);
+        t.on_vote(T0 + 2 * S, "proda");
+        assert_eq!(t.check_pause_status(T0 + 2 * S), None);
+
+        // Both classes checked: each needs its own vote.
+        let mut t = tracker(1_000, &["proda", "fin1"]);
+        t.record_received_block(T0, T0);
+        assert_eq!(
+            t.check_pause_status(T0 + 2 * S).unwrap().reason,
+            VotePauseReason::OldVotes
+        );
+        t.on_vote(T0 + 2 * S, "proda");
+        assert_eq!(
+            t.check_pause_status(T0 + 2 * S).unwrap().reason,
+            VotePauseReason::OldOtherVote
+        );
+        t.on_vote(T0 + 2 * S, "fin1");
+        assert_eq!(t.check_pause_status(T0 + 2 * S), None);
+
+        // A description that is not a producer name (longer than 12 characters) counts for
+        // both, as in Spring.
+        let mut t = tracker(1_000, &["proda", "fin1"]);
+        t.record_received_block(T0, T0);
+        t.on_vote(T0 + 2 * S, "finalizer-number-one");
+        assert_eq!(t.check_pause_status(T0 + 2 * S), None);
+    }
+
+    #[test]
+    fn vote_pause_force_unpause_and_mode_change_forget_blocks() {
+        let mut t = tracker(1_000, &["fin1"]);
+        t.record_received_block(T0, T0);
+        assert!(t.check_pause_status(T0 + 2 * S).is_some());
+        t.force_unpause();
+        assert_eq!(t.check_pause_status(T0 + 2 * S), None);
+        // The next block re-arms the timeout.
+        t.record_received_block(T0 + 2 * S, T0 + 2 * S);
+        assert!(t.check_pause_status(T0 + 3 * S + 1).is_some());
+        // A finalizer policy change resets it as well.
+        t.update_active_finalizers(&policy(&["proda", "fin1"]), None);
+        assert_eq!(t.mode(), VoteTrackMode::AllVotes);
+        assert_eq!(t.check_pause_status(T0 + 3 * S + 1), None);
     }
 }
