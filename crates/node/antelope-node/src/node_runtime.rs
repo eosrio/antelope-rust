@@ -3057,14 +3057,21 @@ impl DeepEventSink for NodeDeepEventSink {
                 block_id,
                 new_head_block_num,
                 new_head_block_id,
+                restore,
                 ..
             } => {
+                // `restore` holds the exact pre-images that undo the popped block; both mirrors
+                // roll their rows back from it.
                 if let Some(archive) = self.deep_archive.as_ref() {
                     archive.push(DeepStreamEvent::BlockReverted {
                         block_num,
                         block_id,
                         new_head_block_num,
                         new_head_block_id,
+                        restore: restore
+                            .iter()
+                            .map(DeepMutationRecord::from_table_mutation)
+                            .collect(),
                     });
                 }
                 if let Some(sender) = self.wormdb_sender.as_ref() {
@@ -3073,6 +3080,14 @@ impl DeepEventSink for NodeDeepEventSink {
                         block_id,
                         new_head_block_num,
                         new_head_block_id,
+                        restore: if sender.keeps_restore() {
+                            restore
+                                .into_iter()
+                                .map(WormDbMutationRecord::from)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        },
                     });
                 }
             }

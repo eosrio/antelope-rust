@@ -206,11 +206,15 @@ const SUB_FLAG_DECODE_ABI: u8 = 0x08;
 /// naming the block the client already holds. `start_block_num` must equal `anchor_num + 1`.
 /// Servers that predate this flag reject it with [`ERR_BAD_REQUEST`].
 const SUB_FLAG_ANCHOR: u8 = 0x10;
+/// `BLOCK_REVERTED` frames carry a trailing restore list (`[4B BE count]` + mutation records in
+/// the `BLOCK_APPLIED` layout). Servers that predate this flag reject it with [`ERR_BAD_REQUEST`].
+const SUB_FLAG_INCLUDE_RESTORE: u8 = 0x20;
 const SUB_FLAGS_KNOWN_MASK: u8 = SUB_FLAG_INCLUDE_MUTATIONS
     | SUB_FLAG_INCLUDE_ACTIONS
     | SUB_FLAG_IRREVERSIBLE_ONLY
     | SUB_FLAG_DECODE_ABI
-    | SUB_FLAG_ANCHOR;
+    | SUB_FLAG_ANCHOR
+    | SUB_FLAG_INCLUDE_RESTORE;
 
 // ============================================================================
 // Errors
@@ -573,6 +577,12 @@ pub enum DeepStreamEvent {
         new_head_block_num: u32,
         /// New head block ID after reverting.
         new_head_block_id: Checksum256,
+        /// Prior values of the rows the reverted block changed (an upsert of the value before
+        /// the block, or a delete when the row did not exist), so a mirror can roll the block
+        /// back exactly. Sent only to subscribers that set `include_restore` (and
+        /// `include_mutations`), filtered like `BlockApplied` mutations; empty otherwise.
+        #[serde(default)]
+        restore: Vec<DeepMutationRecord>,
     },
     /// Last Irreversible Block (LIB) advanced, optionally carrying a state commitment digest.
     LibAdvanced {
@@ -619,6 +629,11 @@ pub struct DeepSubscriptionFilter {
     pub irreversible_only: bool,
     /// When `true`, decode `KeyValue` rows and action payloads via `rs_abieos` (zero overhead when `false`).
     pub decode_abi: bool,
+    /// When `true` (with `include_mutations`), `BlockReverted` frames carry the prior values of
+    /// the reverted block's rows (`SUBSCRIBE_DELTAS` flag `0x20`; servers that predate it reject
+    /// the flag with `400`).
+    #[serde(default)]
+    pub include_restore: bool,
 }
 
 impl Default for DeepSubscriptionFilter {
@@ -633,6 +648,7 @@ impl Default for DeepSubscriptionFilter {
             include_actions: true,
             irreversible_only: false,
             decode_abi: false,
+            include_restore: false,
         }
     }
 }
@@ -822,6 +838,7 @@ impl ContinuityGuard {
                 block_id,
                 new_head_block_num,
                 new_head_block_id,
+                ..
             } => {
                 if let Some(expected) = self.expect_next_applied
                     && block_num.checked_add(1) != Some(expected)
@@ -1430,6 +1447,35 @@ fn filter_stream_event(filter: &DeepSubscriptionFilter, event: DeepStreamEvent) 
                 actions: filtered_actions,
             }
         }
+        DeepStreamEvent::BlockReverted {
+            block_num,
+            block_id,
+            new_head_block_num,
+            new_head_block_id,
+            restore,
+        } => {
+            let restore = if filter.include_restore && filter.include_mutations {
+                restore
+                    .into_iter()
+                    .filter(|m| mutation_matches(filter, m))
+                    .map(|mut m| {
+                        if !filter.decode_abi {
+                            m.decoded_json = None;
+                        }
+                        m
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            DeepStreamEvent::BlockReverted {
+                block_num,
+                block_id,
+                new_head_block_num,
+                new_head_block_id,
+                restore,
+            }
+        }
         other => other,
     }
 }
@@ -1495,13 +1541,14 @@ fn decode_scan_rows_abi(state: &dyn DeepStateSource, slot_id: u8, result: &mut D
 }
 
 fn decode_block_applied_abi(state: &dyn DeepStateSource, event: &mut DeepStreamEvent) {
-    let DeepStreamEvent::BlockApplied {
-        mutations, actions, ..
-    } = event
-    else {
-        return;
+    let (mutations, actions) = match event {
+        DeepStreamEvent::BlockApplied {
+            mutations, actions, ..
+        } => (mutations, Some(actions)),
+        DeepStreamEvent::BlockReverted { restore, .. } => (restore, None),
+        DeepStreamEvent::LibAdvanced { .. } => return,
     };
-    if mutations.is_empty() && actions.is_empty() {
+    if mutations.is_empty() && actions.as_ref().is_none_or(|a| a.is_empty()) {
         return;
     }
     let mut decoder = DeepAbiDecoder::new(state);
@@ -1511,7 +1558,7 @@ fn decode_block_applied_abi(state: &dyn DeepStateSource, event: &mut DeepStreamE
             m.decoded_json = decoder.decode_kv_row(&m.key, &m.value);
         }
     }
-    for act in actions.iter_mut() {
+    for act in actions.into_iter().flatten() {
         if act.decoded_json.is_none() {
             act.decoded_json = decoder.decode_action(act.account, act.name, &act.data);
         }
@@ -1742,6 +1789,9 @@ pub struct DeepApiStatsSnapshot {
     /// Scans refused with `ERR_BUSY` because the global outbound byte budget stayed exhausted.
     #[serde(default)]
     pub busy_rejections_total: u64,
+    /// Row pre-images sent in `BLOCK_REVERTED` restore lists (subscribers with `include_restore`).
+    #[serde(default)]
+    pub revert_restore_rows_total: u64,
 }
 
 /// Lock-free atomic telemetry counters for [`DeepApiServer`].
@@ -1761,6 +1811,7 @@ pub struct DeepApiStats {
     scan_pages_truncated_total: AtomicU64,
     scan_denied_total: AtomicU64,
     busy_rejections_total: AtomicU64,
+    revert_restore_rows_total: AtomicU64,
     archive: Option<ArchiveFloorSource>,
 }
 
@@ -1809,6 +1860,7 @@ impl DeepApiStats {
             scan_pages_truncated_total: self.scan_pages_truncated_total.load(Ordering::Relaxed),
             scan_denied_total: self.scan_denied_total.load(Ordering::Relaxed),
             busy_rejections_total: self.busy_rejections_total.load(Ordering::Relaxed),
+            revert_restore_rows_total: self.revert_restore_rows_total.load(Ordering::Relaxed),
         }
     }
 
@@ -2771,6 +2823,9 @@ fn encode_subscribe_filter(
     if anchor.is_some() {
         flags |= SUB_FLAG_ANCHOR;
     }
+    if filter.include_restore {
+        flags |= SUB_FLAG_INCLUDE_RESTORE;
+    }
     w.write_u8(flags);
     w.write_u32(filter.tables.len() as u32);
     for &t in &filter.tables {
@@ -2863,6 +2918,7 @@ fn decode_subscribe_filter(payload: &[u8]) -> Result<SubscribeRequest, DeepApiEr
             include_actions: (flags & SUB_FLAG_INCLUDE_ACTIONS) != 0,
             irreversible_only: (flags & SUB_FLAG_IRREVERSIBLE_ONLY) != 0,
             decode_abi: (flags & SUB_FLAG_DECODE_ABI) != 0,
+            include_restore: (flags & SUB_FLAG_INCLUDE_RESTORE) != 0,
         },
         anchor,
     ))
@@ -2894,11 +2950,7 @@ fn encode_stream_event(event: &DeepStreamEvent) -> Result<RawFrame, DeepApiError
                 .map_err(|_| DeepApiError::Protocol("mutation count exceeds u32::MAX".into()))?;
             w.write_u32(m_len);
             for m in mutations {
-                w.write_bool(m.is_delete);
-                w.write_u8(m.table_id);
-                w.write_bytes(&m.key)?;
-                w.write_bytes(&m.value)?;
-                w.write_opt_str(m.decoded_json.as_deref())?;
+                write_mutation_record(&mut w, m)?;
             }
 
             let a_len = u32::try_from(actions.len())
@@ -2926,12 +2978,23 @@ fn encode_stream_event(event: &DeepStreamEvent) -> Result<RawFrame, DeepApiError
             block_id,
             new_head_block_num,
             new_head_block_id,
+            restore,
         } => {
-            let mut w = WireWriter::with_capacity(72);
+            let mut w = WireWriter::with_capacity(72 + restore.len().saturating_mul(64));
             w.write_u32(*block_num);
             w.write_checksum(block_id);
             w.write_u32(*new_head_block_num);
             w.write_checksum(new_head_block_id);
+            // The restore list is a trailing section, written only when non-empty: subscribers
+            // that did not ask for it (and older clients) see the original 72-byte frame.
+            if !restore.is_empty() {
+                let r_len = u32::try_from(restore.len())
+                    .map_err(|_| DeepApiError::Protocol("restore count exceeds u32::MAX".into()))?;
+                w.write_u32(r_len);
+                for m in restore {
+                    write_mutation_record(&mut w, m)?;
+                }
+            }
             Ok(RawFrame {
                 msg_type: MSG_BLOCK_REVERTED,
                 payload: w.into_bytes(),
@@ -2952,6 +3015,29 @@ fn encode_stream_event(event: &DeepStreamEvent) -> Result<RawFrame, DeepApiError
             })
         }
     }
+}
+
+fn write_mutation_record(w: &mut WireWriter, m: &DeepMutationRecord) -> Result<(), DeepApiError> {
+    w.write_bool(m.is_delete);
+    w.write_u8(m.table_id);
+    w.write_bytes(&m.key)?;
+    w.write_bytes(&m.value)?;
+    w.write_opt_str(m.decoded_json.as_deref())
+}
+
+fn read_mutation_record(r: &mut WireReader<'_>) -> Result<DeepMutationRecord, DeepApiError> {
+    let is_delete = r.read_bool()?;
+    let table_id = r.read_u8()?;
+    let key = r.read_bytes()?;
+    let value = r.read_bytes()?;
+    let decoded_json = r.read_opt_string()?;
+    Ok(DeepMutationRecord {
+        is_delete,
+        table_id,
+        key,
+        value,
+        decoded_json,
+    })
 }
 
 fn decode_stream_event(msg_type: u8, payload: &[u8]) -> Result<DeepStreamEvent, DeepApiError> {
@@ -2975,18 +3061,7 @@ fn decode_stream_event(msg_type: u8, payload: &[u8]) -> Result<DeepStreamEvent, 
             }
             let mut mutations = Vec::with_capacity(m_len.min(1_024));
             for _ in 0..m_len {
-                let is_delete = r.read_bool()?;
-                let table_id = r.read_u8()?;
-                let key = r.read_bytes()?;
-                let value = r.read_bytes()?;
-                let decoded_json = r.read_opt_string()?;
-                mutations.push(DeepMutationRecord {
-                    is_delete,
-                    table_id,
-                    key,
-                    value,
-                    decoded_json,
-                });
+                mutations.push(read_mutation_record(&mut r)?);
             }
 
             let a_len = r.read_u32()? as usize;
@@ -3038,12 +3113,27 @@ fn decode_stream_event(msg_type: u8, payload: &[u8]) -> Result<DeepStreamEvent, 
             let block_id = r.read_checksum()?;
             let new_head_block_num = r.read_u32()?;
             let new_head_block_id = r.read_checksum()?;
+            let mut restore = Vec::new();
+            if r.remaining() > 0 {
+                let r_len = r.read_u32()? as usize;
+                if r_len > r.remaining() / 11 {
+                    return Err(DeepApiError::Protocol(format!(
+                        "BLOCK_REVERTED restore count {r_len} impossible for {} remaining bytes",
+                        r.remaining()
+                    )));
+                }
+                restore.reserve(r_len.min(1_024));
+                for _ in 0..r_len {
+                    restore.push(read_mutation_record(&mut r)?);
+                }
+            }
             r.finish("BLOCK_REVERTED")?;
             Ok(DeepStreamEvent::BlockReverted {
                 block_num,
                 block_id,
                 new_head_block_num,
                 new_head_block_id,
+                restore,
             })
         }
         MSG_LIB_ADVANCED => {
@@ -3424,14 +3514,14 @@ async fn handle_deep_connection(
                     }
 
                     let mut filtered = filter_stream_event(&sub.filter, raw_event);
-                    if sub.filter.decode_abi
-                        && let DeepStreamEvent::BlockApplied {
-                            ref mutations,
-                            ref actions,
-                            ..
-                        } = filtered
-                        && (!mutations.is_empty() || !actions.is_empty())
-                    {
+                    let needs_decode = match &filtered {
+                        DeepStreamEvent::BlockApplied {
+                            mutations, actions, ..
+                        } => !mutations.is_empty() || !actions.is_empty(),
+                        DeepStreamEvent::BlockReverted { restore, .. } => !restore.is_empty(),
+                        DeepStreamEvent::LibAdvanced { .. } => false,
+                    };
+                    if sub.filter.decode_abi && needs_decode {
                         let state_for_decode = Arc::clone(&state);
                         filtered = match tokio::task::spawn_blocking(move || {
                             decode_block_applied_abi(state_for_decode.as_ref(), &mut filtered);
@@ -3446,6 +3536,10 @@ async fn handle_deep_connection(
                         };
                     }
 
+                    let restore_rows = match &filtered {
+                        DeepStreamEvent::BlockReverted { restore, .. } => restore.len() as u64,
+                        _ => 0,
+                    };
                     let frame = match encode_stream_event(&filtered) {
                         Ok(f) => f,
                         Err(e) => {
@@ -3468,6 +3562,11 @@ async fn handle_deep_connection(
                         ));
                         has_ready_outbound = true;
                         break;
+                    }
+                    if restore_rows > 0 {
+                        stats
+                            .revert_restore_rows_total
+                            .fetch_add(restore_rows, Ordering::Relaxed);
                     }
                     frame
                 };
@@ -4382,6 +4481,7 @@ impl DeepApiClient {
                 block_id,
                 new_head_block_num,
                 new_head_block_id,
+                ..
             } => {
                 if self.verify_continuity
                     && let Some((last_num, last_id)) = self.position.last_block
@@ -4503,6 +4603,7 @@ mod tests {
             block_id,
             new_head_block_num: n - 1,
             new_head_block_id: head_id,
+            restore: Vec::new(),
         }
     }
 
@@ -4829,6 +4930,93 @@ mod tests {
             archive.admit_subscription(51, false, Some((50, id(50)))),
             Err(SubscribeRejection::AnchorNotCanonical { anchor_num: 50 })
         ));
+    }
+
+    #[test]
+    fn block_reverted_restore_is_a_trailing_section_and_opt_in() {
+        let restore = vec![
+            DeepMutationRecord {
+                is_delete: false,
+                table_id: StorageSlot::KeyValue as u8,
+                key: vec![1, 2, 3],
+                value: b"prior".to_vec(),
+                decoded_json: Some("{\"v\":1}".to_owned()),
+            },
+            DeepMutationRecord {
+                is_delete: true,
+                table_id: StorageSlot::Account as u8,
+                key: vec![9],
+                value: Vec::new(),
+                decoded_json: None,
+            },
+        ];
+        let event = DeepStreamEvent::BlockReverted {
+            block_num: 7,
+            block_id: id(7),
+            new_head_block_num: 6,
+            new_head_block_id: id(6),
+            restore: restore.clone(),
+        };
+
+        // Without the flag the restore list is filtered out and the frame keeps its legacy size.
+        let legacy = filter_stream_event(&DeepSubscriptionFilter::default(), event.clone());
+        let frame = encode_stream_event(&legacy).expect("encode");
+        assert_eq!(frame.msg_type, MSG_BLOCK_REVERTED);
+        assert_eq!(frame.payload.len(), 72);
+        assert_eq!(
+            decode_stream_event(frame.msg_type, &frame.payload).expect("decode legacy"),
+            DeepStreamEvent::BlockReverted {
+                block_num: 7,
+                block_id: id(7),
+                new_head_block_num: 6,
+                new_head_block_id: id(6),
+                restore: Vec::new(),
+            }
+        );
+
+        // Opted in: filtered like BlockApplied mutations and round-tripped.
+        let opted = DeepSubscriptionFilter {
+            include_restore: true,
+            tables: vec![StorageSlot::KeyValue as u8],
+            ..DeepSubscriptionFilter::default()
+        };
+        let filtered = filter_stream_event(&opted, event.clone());
+        let frame = encode_stream_event(&filtered).expect("encode");
+        let decoded = decode_stream_event(frame.msg_type, &frame.payload).expect("decode");
+        let mut expected = restore[0].clone();
+        expected.decoded_json = None;
+        assert!(matches!(
+            decoded,
+            DeepStreamEvent::BlockReverted { restore: ref r, .. } if *r == vec![expected.clone()]
+        ));
+
+        // `include_restore` needs `include_mutations`.
+        let no_mutations = DeepSubscriptionFilter {
+            include_restore: true,
+            include_mutations: false,
+            ..DeepSubscriptionFilter::default()
+        };
+        assert!(matches!(
+            filter_stream_event(&no_mutations, event),
+            DeepStreamEvent::BlockReverted { restore, .. } if restore.is_empty()
+        ));
+
+        // A truncated restore section is a protocol error, not a silent empty list.
+        let mut truncated = frame.payload.clone();
+        truncated.truncate(truncated.len() - 1);
+        assert!(decode_stream_event(MSG_BLOCK_REVERTED, &truncated).is_err());
+
+        // The subscribe flag round-trips.
+        let payload = encode_subscribe_filter(&opted, None).expect("encode subscribe");
+        assert_eq!(
+            payload[8] & SUB_FLAG_INCLUDE_RESTORE,
+            SUB_FLAG_INCLUDE_RESTORE
+        );
+        let (decoded_filter, _) = decode_subscribe_filter(&payload).expect("decode subscribe");
+        assert!(decoded_filter.include_restore);
+        let plain = encode_subscribe_filter(&DeepSubscriptionFilter::default(), None)
+            .expect("encode subscribe");
+        assert_eq!(plain[8] & SUB_FLAG_INCLUDE_RESTORE, 0);
     }
 
     #[test]

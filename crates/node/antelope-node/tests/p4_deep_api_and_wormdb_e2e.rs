@@ -43,8 +43,9 @@ use antelope_node::node_runtime::{DeepApiRuntimeConfig, NodeRuntime, NodeRuntime
 use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
 use antelope_node::replay::ReplayBackendKind;
 use antelope_node::wormwire::{
-    CMD_AUTH, CMD_DEL, CMD_SET, MAX_WORMWIRE_FRAME_BYTES, RESP_ERR, RESP_NULL, RESP_OK,
-    WORMWIRE_MAGIC, WormDbHeadWatermark, WormDbLibWatermark, WormDbPushConfig, WormDbPushMode,
+    CMD_AUTH, CMD_DEL, CMD_GET, CMD_SET, MAX_WORMWIRE_FRAME_BYTES, RESP_ERR, RESP_NULL, RESP_OK,
+    RESP_VALUE, WORMWIRE_MAGIC, WormDbHeadWatermark, WormDbLibWatermark, WormDbPushConfig,
+    WormDbPushMode,
 };
 use antelope_primitives::codec::{FcEncode, FcWriter};
 use antelope_primitives::{
@@ -1160,6 +1161,21 @@ async fn handle_mock_worm_conn(
         }
 
         match cmd {
+            CMD_GET => {
+                let mut pos = 0usize;
+                let Some(k) = read_lp(&payload, &mut pos) else {
+                    let _ = write_worm_resp(&mut stream, RESP_ERR, b"malformed GET").await;
+                    continue;
+                };
+                let found = state.lock().unwrap().kv.get(&k).cloned();
+                let res = match found {
+                    Some(v) => write_worm_resp(&mut stream, RESP_VALUE, &v).await,
+                    None => write_worm_resp(&mut stream, RESP_NULL, &[]).await,
+                };
+                if res.is_err() {
+                    break;
+                }
+            }
             CMD_SET => {
                 if payload.is_empty() {
                     let _ = write_worm_resp(&mut stream, RESP_ERR, b"malformed SET").await;
@@ -1582,6 +1598,7 @@ async fn p4_full_node_mdbx_deep_api_wormdb_commitment_and_metrics_e2e() {
                 include_actions: true,
                 irreversible_only: false,
                 decode_abi: true,
+                include_restore: true,
             },
             (decoded_scan.lib_block_num, decoded_scan.lib_block_id),
         )
@@ -1758,12 +1775,26 @@ async fn p4_full_node_mdbx_deep_api_wormdb_commitment_and_metrics_e2e() {
                 block_num,
                 block_id,
                 new_head_block_num,
+                restore,
                 ..
             } => {
                 assert!(!saw_apply_130b, "BlockReverted must precede winning #130_B");
                 assert_eq!(block_num, 130);
                 assert_eq!(block_id, id130a);
                 assert_eq!(new_head_block_num, 129);
+                // PRR-079: the revert carries the exact pre-image of the row #130_A changed
+                // (id=1 back to 100), filtered and ABI-decoded like BlockApplied mutations.
+                assert_eq!(restore.len(), 1, "restore list: {restore:?}");
+                assert!(!restore[0].is_delete);
+                let r_json: Value = serde_json::from_str(
+                    restore[0]
+                        .decoded_json
+                        .as_deref()
+                        .expect("restore row decoded_json"),
+                )
+                .unwrap();
+                assert_eq!(json_u64(&r_json["id"]), 1);
+                assert_eq!(json_u64(&r_json["value"]), 100);
                 saw_revert_130a = true;
             }
             DeepStreamEvent::BlockApplied {
@@ -1891,6 +1922,47 @@ async fn p4_full_node_mdbx_deep_api_wormdb_commitment_and_metrics_e2e() {
         assert!(
             saw_revert_meta,
             "WormDB must receive rollback meta:head update for #130_A"
+        );
+
+        // PRR-079: the revert wrote row id=1 back to its pre-#130_A value before #130_B
+        // overwrote it, and the undo records up to LIB 130 are gone.
+        let row1_key = format!(
+            "p4:row:{}:{}",
+            StorageSlot::KeyValue as u8,
+            hex::encode(encode_primary_row_key(
+                contract.as_u64(),
+                contract.as_u64(),
+                items_table.as_u64(),
+                1,
+            ))
+        );
+        let row1_history: Vec<&Vec<u8>> = g
+            .set_history
+            .iter()
+            .filter(|(k, _, _)| k.as_slice() == row1_key.as_bytes())
+            .map(|(_, v, _)| v)
+            .collect();
+        assert!(
+            row1_history.len() >= 4,
+            "row id=1: initial, #130_A, restore, #130_B ({} SETs)",
+            row1_history.len()
+        );
+        let n = row1_history.len();
+        assert_eq!(
+            row1_history[n - 2],
+            row1_history[n - 4],
+            "the revert of #130_A must restore row id=1 to its prior value"
+        );
+        assert_ne!(row1_history[n - 3], row1_history[n - 4]);
+        let stale_undo: Vec<u32> =
+            g.kv.keys()
+                .filter_map(|k| k.strip_prefix(b"p4:undo:".as_slice()))
+                .filter_map(|n| std::str::from_utf8(n).ok()?.parse::<u32>().ok())
+                .filter(|&n| n <= 130)
+                .collect();
+        assert!(
+            stale_undo.is_empty(),
+            "undo records at or below LIB 130 must be deleted: {stale_undo:?}"
         );
 
         // Verify DEL for erased row id=3 and SETs for contract rows & actions!

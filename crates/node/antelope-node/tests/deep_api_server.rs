@@ -565,6 +565,7 @@ async fn multipage_scan_at_pinned_lib_watermark_and_gapless_delta_handoff() {
             include_actions: false,
             irreversible_only: false,
             decode_abi: false,
+            include_restore: false,
         })
         .await
         .expect("subscribe at lib + 1");
@@ -715,6 +716,7 @@ async fn server_side_filtering_tables_contracts_actions_and_unsubscribe() {
         include_actions: false,
         irreversible_only: false,
         decode_abi: false,
+        include_restore: false,
     })
     .await
     .expect("sub c1");
@@ -745,6 +747,7 @@ async fn server_side_filtering_tables_contracts_actions_and_unsubscribe() {
         include_actions: true,
         irreversible_only: false,
         decode_abi: false,
+        include_restore: false,
     })
     .await
     .expect("resub c1");
@@ -771,6 +774,7 @@ async fn server_side_filtering_tables_contracts_actions_and_unsubscribe() {
         include_actions: true,
         irreversible_only: false,
         decode_abi: false,
+        include_restore: false,
     })
     .await
     .expect("sub c2");
@@ -799,6 +803,7 @@ async fn server_side_filtering_tables_contracts_actions_and_unsubscribe() {
         include_actions: true,
         irreversible_only: false,
         decode_abi: false,
+        include_restore: false,
     })
     .await
     .expect("sub wildcard");
@@ -890,6 +895,7 @@ async fn fork_rollback_lib_advanced_and_irreversible_only_isolation() {
         block_id: id_202a,
         new_head_block_num: 201,
         new_head_block_id: id_201,
+        restore: Vec::new(),
     });
     archive.push(DeepStreamEvent::BlockApplied {
         block_num: 202,
@@ -940,6 +946,7 @@ async fn fork_rollback_lib_advanced_and_irreversible_only_isolation() {
             block_id,
             new_head_block_num: 201,
             new_head_block_id,
+            ..
         } if block_id == id_202a && new_head_block_id == id_201
     ));
     assert!(matches!(
@@ -1698,6 +1705,7 @@ async fn fork_churn_max_events_eviction_returns_err_lagged_not_silent_gap() {
             block_id: fork_id,
             new_head_block_num: 100,
             new_head_block_id: checksum_byte(100),
+            restore: Vec::new(),
         });
     }
     let final_101 = checksum_byte(0xF1);
@@ -1819,6 +1827,7 @@ fn reverted_event(n: u32, id: Checksum256, new_head_id: Checksum256) -> DeepStre
         block_id: id,
         new_head_block_num: n - 1,
         new_head_block_id: new_head_id,
+        restore: Vec::new(),
     }
 }
 
@@ -3230,4 +3239,113 @@ async fn non_loopback_bind_without_auth_is_refused_unless_opted_in() {
     assert!(!antelope_node::deep_api::is_loopback_bind(
         "[::]:0".parse().expect("addr")
     ));
+}
+
+// ============================================================================
+// PRR-079: exact rollback pre-images in BLOCK_REVERTED
+// ============================================================================
+
+#[tokio::test]
+async fn revert_restore_list_reaches_only_opted_in_subscribers_filtered() {
+    let archive = Arc::new(DeepDeltaArchive::new(64));
+    let kv = StorageSlot::KeyValue as u8;
+    let token = name_u64("eosio.token");
+    let other = name_u64("other.code");
+    let accounts = name_u64("accounts");
+    let token_row = encode_primary_row_key(token, token, accounts, 1).to_vec();
+    let other_row = encode_primary_row_key(other, other, accounts, 1).to_vec();
+
+    push_main_chain(&archive, 100..=100, 99);
+    let fork_101 = block_id(101, 0xA);
+    archive.push(applied_event(101, fork_101, block_id(100, 0), 99));
+    archive.push(DeepStreamEvent::BlockReverted {
+        block_num: 101,
+        block_id: fork_101,
+        new_head_block_num: 100,
+        new_head_block_id: block_id(100, 0),
+        restore: vec![
+            DeepMutationRecord {
+                is_delete: false,
+                table_id: kv,
+                key: token_row.clone(),
+                value: b"prior-balance".to_vec(),
+                decoded_json: None,
+            },
+            DeepMutationRecord {
+                is_delete: true,
+                table_id: kv,
+                key: other_row,
+                value: Vec::new(),
+                decoded_json: None,
+            },
+        ],
+    });
+    let (server, addr) = bind_test_server(&archive, 101, 99).await;
+
+    // Opted in, filtered to one contract: only that contract's pre-image arrives.
+    let mut opted = DeepApiClient::connect(addr, None).await.expect("client");
+    opted
+        .subscribe(&DeepSubscriptionFilter {
+            start_block_num: 100,
+            initial_credits: 16,
+            contract_codes: vec![token],
+            include_restore: true,
+            ..Default::default()
+        })
+        .await
+        .expect("subscribe with restore");
+    // Default subscriber: same revert, no restore list.
+    let mut plain = DeepApiClient::connect(addr, None).await.expect("client");
+    plain
+        .subscribe(&DeepSubscriptionFilter {
+            start_block_num: 100,
+            initial_credits: 16,
+            ..Default::default()
+        })
+        .await
+        .expect("subscribe");
+
+    for client in [&mut opted, &mut plain] {
+        for n in [100, 101] {
+            assert!(matches!(
+                next_event_timely(client).await.expect("applied"),
+                DeepStreamEvent::BlockApplied { block_num, .. } if block_num == n
+            ));
+        }
+    }
+    match next_event_timely(&mut opted).await.expect("revert") {
+        DeepStreamEvent::BlockReverted {
+            block_num: 101,
+            restore,
+            ..
+        } => {
+            assert_eq!(restore.len(), 1, "{restore:?}");
+            assert!(!restore[0].is_delete);
+            assert_eq!(restore[0].key, token_row);
+            assert_eq!(restore[0].value, b"prior-balance");
+        }
+        other => panic!("expected BlockReverted(101), got {other:?}"),
+    }
+    match next_event_timely(&mut plain).await.expect("revert") {
+        DeepStreamEvent::BlockReverted {
+            block_num: 101,
+            restore,
+            ..
+        } => assert!(restore.is_empty()),
+        other => panic!("expected BlockReverted(101), got {other:?}"),
+    }
+
+    // A client that predates the flag gets the original 72-byte BLOCK_REVERTED frame.
+    let mut raw = raw_connect(addr).await;
+    mock_write_frame(&mut raw, MSG_SUBSCRIBE_DELTAS, &raw_subscribe_req(100, 16)).await;
+    let reverted = loop {
+        let (t, payload) = raw_read_timely(&mut raw).await.expect("frame");
+        if t == MSG_BLOCK_REVERTED {
+            break payload;
+        }
+    };
+    assert_eq!(reverted.len(), 72);
+    assert_eq!(server.stats_snapshot().revert_restore_rows_total, 1);
+
+    server.shutdown().await.expect("shutdown");
 }

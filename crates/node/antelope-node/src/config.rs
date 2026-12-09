@@ -730,9 +730,12 @@ pub struct WormDbConfigSection {
     pub contract_codes: Vec<String>,
     /// Optional action filter allowlist (`"account::action"`, `"account::*"`, or `"*::action"`).
     pub action_filters: Vec<String>,
-    /// Hold reversible blocks until confirmed irreversible before pushing (default: `false`).
+    /// Hold reversible blocks until confirmed irreversible before pushing (default: `true`).
+    /// Set `false` explicitly to push reversible blocks; KV modes then keep an undo journal
+    /// (`<prefix>undo:{n}` keys) to roll back forks, and EXEC procedures must undo reverts.
     pub irreversible_only: Option<bool>,
-    /// Set the WORM immutable flag (`0x01`) on row and action `SET` commands (default: `false`).
+    /// Set the WORM immutable flag (`0x01`) on row and action `SET` commands (default: `false`;
+    /// refused with `irreversible_only = false` in `kv` / `kv_and_exec` modes).
     pub set_worm_flag: Option<bool>,
     /// Bounded async push queue capacity in events (default: 65536).
     pub queue_capacity: Option<usize>,
@@ -1989,7 +1992,8 @@ fn resolve_wormdb_config(
         block_timeout_ms: sec.block_timeout_ms.unwrap_or(DEFAULT_BLOCK_TIMEOUT_MS),
         clear_gap_on_start: sec.clear_gap_on_start.unwrap_or(false),
         exec_notify_gap: sec.exec_notify_gap.unwrap_or(false),
-        irreversible_only: sec.irreversible_only.unwrap_or(false),
+        // Irreversible-only is the safe operator default: reversible delivery must be opted into.
+        irreversible_only: sec.irreversible_only.unwrap_or(true),
         set_worm_flag: sec.set_worm_flag.unwrap_or(false),
         tables,
         contract_codes,
@@ -2831,6 +2835,66 @@ bad_typo = true
         assert!(format!("{err:#}").contains("exec_notify_gap"));
         let err = resolve("queue_max_bytes = 0").expect_err("zero byte budget");
         assert!(format!("{err:#}").contains("queue_max_bytes"));
+    }
+
+    #[test]
+    fn wormdb_irreversible_only_defaults_true() {
+        let resolve = |extra: &str| {
+            resolve_run_options(Some(wormdb_toml("", extra)), RunCliOverrides::default())
+                .expect("resolves")
+                .wormdb
+                .expect("wormdb")
+        };
+        let default_kv = resolve("");
+        assert!(default_kv.irreversible_only);
+        assert!(!default_kv.keeps_undo_journal());
+        let reversible = resolve("irreversible_only = false");
+        assert!(!reversible.irreversible_only);
+        assert!(reversible.keeps_undo_journal());
+        // The library struct default is unchanged.
+        assert!(!WormDbPushConfig::default().irreversible_only);
+    }
+
+    #[test]
+    fn wormdb_set_worm_flag_with_reversible_kv_rejected() {
+        let resolve = |extra: &str| {
+            resolve_run_options(Some(wormdb_toml("", extra)), RunCliOverrides::default())
+        };
+        for extra in [
+            "set_worm_flag = true
+irreversible_only = false",
+            "set_worm_flag = true
+irreversible_only = false
+mode = \"kv_and_exec\"
+exec_proc = \"apply\"",
+        ] {
+            let err = resolve(extra).expect_err("WORM rows cannot be rolled back");
+            assert!(format!("{err:#}").contains("irreversible_only"), "{err:#}");
+        }
+        // With the (default) irreversible gate the flag is fine.
+        let gated = resolve("set_worm_flag = true")
+            .expect("gated WORM resolves")
+            .wormdb
+            .expect("wormdb");
+        assert!(gated.set_worm_flag && gated.irreversible_only);
+    }
+
+    #[test]
+    fn wormdb_set_worm_flag_with_exec_only_reversible_ok() {
+        let worm = resolve_run_options(
+            Some(wormdb_toml(
+                "",
+                "mode = \"exec\"
+exec_proc = \"apply\"
+set_worm_flag = true
+irreversible_only = false",
+            )),
+            RunCliOverrides::default(),
+        )
+        .expect("exec-only mode writes no KV rows")
+        .wormdb
+        .expect("wormdb");
+        assert!(worm.set_worm_flag && !worm.irreversible_only);
     }
 
     fn deep_section(listen: &str) -> DeepApiConfigSection {

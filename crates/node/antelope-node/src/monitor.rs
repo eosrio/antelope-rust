@@ -2865,6 +2865,20 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         deep.busy_rejections_total
     );
 
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_revert_restore_rows_total Row pre-images sent in Deep API BLOCK_REVERTED restore lists."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_deep_api_revert_restore_rows_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_revert_restore_rows_total {}",
+        deep.revert_restore_rows_total
+    );
+
     let worm = s.wormdb.unwrap_or_default();
     let _ = writeln!(
         out,
@@ -2982,6 +2996,99 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
     );
     let _ = writeln!(out, "# TYPE antelope_wormdb_queued_bytes gauge");
     let _ = writeln!(out, "antelope_wormdb_queued_bytes {}", worm.queued_bytes);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_reverts_pushed_total Fork reverts rolled back in WormDB by the push worker."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_reverts_pushed_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_reverts_pushed_total {}",
+        worm.reverts_pushed
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_revert_rows_restored_total Rows written back to their prior value (or deleted) while rolling back reverted blocks."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_wormdb_revert_rows_restored_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_revert_rows_restored_total {}",
+        worm.revert_rows_restored
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_undo_commands_total Undo-journal commands (undo record SET/DEL, pre-image and record GET) sent to WormDB."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_undo_commands_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_undo_commands_total {}",
+        worm.undo_commands_sent
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_undo_records Undo records (<prefix>undo:{{n}}) the push worker holds in WormDB for reversible blocks."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_undo_records gauge");
+    let _ = writeln!(out, "antelope_wormdb_undo_records {}", worm.undo_records);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_undo_journal_bytes Approximate bytes of undo records the push worker holds in memory (capped; older records are re-read from WormDB)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_undo_journal_bytes gauge");
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_undo_journal_bytes {}",
+        worm.undo_journal_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_undo_journal_peak_bytes Highest antelope_wormdb_undo_journal_bytes since the push worker started (includes records read at startup)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_undo_journal_peak_bytes gauge");
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_undo_journal_peak_bytes {}",
+        worm.undo_journal_peak_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_undo_journal_evictions_total Undo records dropped from memory by the journal byte cap."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_wormdb_undo_journal_evictions_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_undo_journal_evictions_total {}",
+        worm.undo_journal_evictions
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_startup_unwound_blocks_total Blocks WormDB held from an abandoned fork that were unwound at startup from persisted undo records."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_wormdb_startup_unwound_blocks_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_startup_unwound_blocks_total {}",
+        worm.startup_unwound_blocks
+    );
 
     let _ = writeln!(
         out,
@@ -4073,6 +4180,51 @@ mod tests {
 
         let quiet = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
         assert!(quiet.contains("antelope_wormdb_gap_latched 0"));
+    }
+
+    #[test]
+    fn prr079_prometheus_exports_wormdb_undo_journal_and_deep_restore_metrics() {
+        let hub = TelemetryHub::new(test_init());
+        let quiet = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(quiet.contains("antelope_wormdb_undo_records 0"));
+        assert!(quiet.contains("antelope_deep_api_revert_restore_rows_total 0"));
+
+        let mut snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        snap.wormdb = Some(WormDbSinkStatsSnapshot {
+            reverts_pushed: 3,
+            revert_rows_restored: 11,
+            undo_commands_sent: 42,
+            undo_records: 5,
+            undo_journal_bytes: 4096,
+            undo_journal_peak_bytes: 8192,
+            undo_journal_evictions: 7,
+            startup_unwound_blocks: 2,
+            ..WormDbSinkStatsSnapshot::default()
+        });
+        snap.deep_api = Some(DeepApiStatsSnapshot {
+            revert_restore_rows_total: 9,
+            ..DeepApiStatsSnapshot::default()
+        });
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("# TYPE antelope_wormdb_reverts_pushed_total counter"));
+        assert!(prom.contains("antelope_wormdb_reverts_pushed_total 3"));
+        assert!(prom.contains("antelope_wormdb_revert_rows_restored_total 11"));
+        assert!(prom.contains("# TYPE antelope_wormdb_undo_commands_total counter"));
+        assert!(prom.contains("antelope_wormdb_undo_commands_total 42"));
+        assert!(prom.contains("# TYPE antelope_wormdb_undo_records gauge"));
+        assert!(prom.contains("antelope_wormdb_undo_records 5"));
+        assert!(
+            prom.contains("# HELP antelope_wormdb_undo_records Undo records (<prefix>undo:{n})")
+        );
+        assert!(prom.contains("antelope_wormdb_startup_unwound_blocks_total 2"));
+        assert!(prom.contains("# TYPE antelope_wormdb_undo_journal_bytes gauge"));
+        assert!(prom.contains("antelope_wormdb_undo_journal_bytes 4096"));
+        assert!(prom.contains("# TYPE antelope_wormdb_undo_journal_peak_bytes gauge"));
+        assert!(prom.contains("antelope_wormdb_undo_journal_peak_bytes 8192"));
+        assert!(prom.contains("# TYPE antelope_wormdb_undo_journal_evictions_total counter"));
+        assert!(prom.contains("antelope_wormdb_undo_journal_evictions_total 7"));
+        assert!(prom.contains("# TYPE antelope_deep_api_revert_restore_rows_total counter"));
+        assert!(prom.contains("antelope_deep_api_revert_restore_rows_total 9"));
     }
 
     #[test]

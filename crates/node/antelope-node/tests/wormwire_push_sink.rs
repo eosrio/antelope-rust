@@ -14,9 +14,10 @@ use antelope_node::wormwire::{
     SET_FLAG_WORM, WORMWIRE_MAGIC, WormDbActionRecord, WormDbGapMarker, WormDbGapPolicy,
     WormDbGapReason, WormDbHeadWatermark, WormDbLibWatermark, WormDbMutationRecord,
     WormDbOverflowPolicy, WormDbPubNotification, WormDbPushConfig, WormDbPushEvent, WormDbPushMode,
-    WormDbPushWorker, WormWireClient, WormWireClientOptions, WormWireError, WormWireResponse,
-    control_event_byte_limit, decode_action_record_binary, decode_exec_block_applied,
-    decode_exec_block_reverted, decode_exec_lib_advanced, is_contract_table_slot,
+    WormDbPushWorker, WormDbUndoRecord, WormWireClient, WormWireClientOptions, WormWireError,
+    WormWireResponse, control_event_byte_limit, decode_action_record_binary,
+    decode_exec_block_applied, decode_exec_block_reverted, decode_exec_lib_advanced,
+    decode_undo_record, encode_undo_record, is_contract_table_slot,
 };
 use antelope_primitives::Checksum256;
 use antelope_state::{
@@ -58,6 +59,9 @@ struct MockWormState {
     auth_failure_count: usize,
     save_count: usize,
     kv: HashMap<Vec<u8>, StoredEntry>,
+    get_history: Vec<Vec<u8>>,
+    /// Set once the `drop_after_set_key_containing` connection drop happened.
+    dropped_once: bool,
     set_history: Vec<(Vec<u8>, Vec<u8>, u8)>,
     del_history: Vec<Vec<u8>>,
     pub_history: Vec<RecordedPub>,
@@ -72,6 +76,11 @@ struct MockServerConfig {
     status_payload: Vec<u8>,
     /// `SET` of a key containing this byte string answers `ERR` (a server-side row rejection).
     reject_set_key_containing: Option<Vec<u8>>,
+    /// The first `SET` of a key containing this byte string is applied, then the connection is
+    /// closed without a response (a transport failure in the middle of a pipelined burst).
+    drop_after_set_key_containing: Option<Vec<u8>>,
+    /// `GET` of a key containing this byte string answers `ERR`.
+    reject_get_key_containing: Option<Vec<u8>>,
 }
 
 impl Default for MockServerConfig {
@@ -82,6 +91,8 @@ impl Default for MockServerConfig {
             enforce_worm_immutability: true,
             status_payload: b"wormdb-mock-v1:ok".to_vec(),
             reject_set_key_containing: None,
+            drop_after_set_key_containing: None,
+            reject_get_key_containing: None,
         }
     }
 }
@@ -278,7 +289,24 @@ async fn handle_mock_connection(
                     let _ = write_mock_response(&mut stream, RESP_ERR, b"trailing GET bytes").await;
                     continue;
                 }
-                let found = state.lock().unwrap().kv.get(&key).cloned();
+                let found = {
+                    let mut guard = state.lock().unwrap();
+                    guard.get_history.push(key.clone());
+                    guard.kv.get(&key).cloned()
+                };
+                if cfg
+                    .reject_get_key_containing
+                    .as_ref()
+                    .is_some_and(|needle| key.windows(needle.len()).any(|w| w == needle.as_slice()))
+                {
+                    if write_mock_response(&mut stream, RESP_ERR, b"read refused by policy")
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 let res = match found {
                     Some(entry) => write_mock_response(&mut stream, RESP_VALUE, &entry.value).await,
                     None => write_mock_response(&mut stream, RESP_NULL, &[]).await,
@@ -319,6 +347,7 @@ async fn handle_mock_connection(
                     }
                     continue;
                 }
+                let mut drop_now = false;
                 let immutable_conflict = {
                     let mut guard = state.lock().unwrap();
                     let conflict = cfg.enforce_worm_immutability
@@ -327,11 +356,25 @@ async fn handle_mock_connection(
                             .get(&key)
                             .is_some_and(|e| (e.flags & SET_FLAG_WORM) != 0);
                     if !conflict {
+                        if !guard.dropped_once
+                            && cfg
+                                .drop_after_set_key_containing
+                                .as_ref()
+                                .is_some_and(|needle| {
+                                    key.windows(needle.len()).any(|w| w == needle.as_slice())
+                                })
+                        {
+                            guard.dropped_once = true;
+                            drop_now = true;
+                        }
                         guard.set_history.push((key.clone(), val.clone(), flags));
                         guard.kv.insert(key, StoredEntry { value: val, flags });
                     }
                     conflict
                 };
+                if drop_now {
+                    break;
+                }
                 let res = if immutable_conflict {
                     write_mock_response(&mut stream, RESP_ERR, b"WORM key is immutable").await
                 } else {
@@ -856,12 +899,20 @@ async fn push_worker_kv_mode_applied_reverted_and_lib_advanced() {
         endpoint: server.endpoint(),
         auth_token: Some("kv-secret".to_owned()),
         key_prefix: "chain:".to_owned(),
-        set_worm_flag: true,
         mode: WormDbPushMode::Kv,
         pub_channel: Some("chain:events".to_owned()),
         ..WormDbPushConfig::default()
     };
     cfg.validate().expect("valid config");
+    // PRR-079: WORM rows cannot be rolled back, so the flag is refused with reversible KV delivery.
+    let worm_reversible = WormDbPushConfig {
+        set_worm_flag: true,
+        ..cfg.clone()
+    };
+    assert!(matches!(
+        worm_reversible.validate(),
+        Err(WormWireError::InvalidConfig(msg)) if msg.contains("irreversible_only")
+    ));
 
     let handle = WormDbPushWorker::spawn(cfg).expect("spawn worker");
     let stats = handle.stats();
@@ -906,10 +957,11 @@ async fn push_worker_kv_mode_applied_reverted_and_lib_advanced() {
         block_id: id_with_byte(0xAA),
         new_head_block_num: 99,
         new_head_block_id: id_with_byte(0x99),
+        restore: Vec::new(),
     }));
 
-    // LIB advances to 101 with a state commitment (even with `set_worm_flag = true`,
-    // `meta:head` and `meta:lib` MUST stay mutable `SET_FLAG_NONE`!).
+    // LIB advances to 101 with a state commitment (`meta:head` and `meta:lib` stay mutable
+    // `SET_FLAG_NONE`).
     assert!(handle.try_enqueue(WormDbPushEvent::IrreversibleAdvanced {
         lib_block_num: 99,
         lib_block_id: id_with_byte(0x99),
@@ -938,7 +990,7 @@ async fn push_worker_kv_mode_applied_reverted_and_lib_advanced() {
 
     handle.shutdown().await;
 
-    // Verify exact WormDB KV keys, values, WORM flags, watermarks, and PUB notifications.
+    // Verify exact WormDB KV keys, values, flags, watermarks, and PUB notifications.
     {
         let st = server.state.lock().unwrap();
         let table_id = StorageSlot::KeyValue as u8;
@@ -946,23 +998,35 @@ async fn push_worker_kv_mode_applied_reverted_and_lib_advanced() {
         let expected_del_key = format!("chain:row:{table_id}:{}", hex::encode(&key_delete));
         let expected_act_key = "chain:action:100:7001";
 
-        let row_entry = st
-            .kv
-            .get(expected_row_key.as_bytes())
-            .expect("upserted row key present");
-        assert_eq!(row_entry.value, b"canonical-row-bytes");
-        assert_eq!(row_entry.flags, SET_FLAG_WORM);
-        assert!(st.del_history.contains(&expected_del_key.into_bytes()));
+        let (_, row_value, row_flags) = st
+            .set_history
+            .iter()
+            .find(|(k, _, _)| k.as_slice() == expected_row_key.as_bytes())
+            .expect("upserted row key written");
+        assert_eq!(row_value, b"canonical-row-bytes");
+        assert_eq!(*row_flags, SET_FLAG_NONE);
+        assert!(
+            st.del_history
+                .contains(&expected_del_key.clone().into_bytes())
+        );
 
-        let act_entry = st
-            .kv
-            .get(expected_act_key.as_bytes())
-            .expect("action key present");
-        assert_eq!(act_entry.flags, SET_FLAG_WORM);
+        let (_, act_value, act_flags) = st
+            .set_history
+            .iter()
+            .find(|(k, _, _)| k.as_slice() == expected_act_key.as_bytes())
+            .expect("action key written");
+        assert_eq!(*act_flags, SET_FLAG_NONE);
         assert_eq!(
-            decode_action_record_binary(&act_entry.value).expect("decode action"),
+            decode_action_record_binary(act_value).expect("decode action"),
             action
         );
+
+        // PRR-079: reverting block 100 rolled it back. Neither row existed before it, so both
+        // are deleted; its action record and its undo record are gone too.
+        assert!(!st.kv.contains_key(expected_row_key.as_bytes()));
+        assert!(!st.kv.contains_key(expected_del_key.as_bytes()));
+        assert!(!st.kv.contains_key(expected_act_key.as_bytes()));
+        assert!(!st.kv.contains_key(b"chain:undo:100".as_slice()));
 
         let head_entry = st
             .kv
@@ -1057,6 +1121,7 @@ async fn push_worker_exec_and_kv_and_exec_modes() {
         block_id: id_with_byte(0x50),
         new_head_block_num: 49,
         new_head_block_id: id_with_byte(0x4F),
+        restore: Vec::new(),
     }));
     assert!(handle.try_enqueue(WormDbPushEvent::IrreversibleAdvanced {
         lib_block_num: 51,
@@ -1324,6 +1389,7 @@ async fn push_worker_irreversible_only_buffers_reverts_and_flushes_on_lib() {
         block_id: id_with_byte(0xA0),
         new_head_block_num: 9,
         new_head_block_id: id_with_byte(0x09),
+        restore: Vec::new(),
     }));
 
     // Apply winning fork B at block 10 and speculative block 11.
@@ -1937,6 +2003,7 @@ async fn push_worker_handles_oversized_outgoing_exec_and_worm_conflicts_without_
     let cfg2 = WormDbPushConfig {
         endpoint: server2.endpoint(),
         set_worm_flag: true,
+        irreversible_only: true,
         mode: WormDbPushMode::Kv,
         ..WormDbPushConfig::default()
     };
@@ -2904,16 +2971,24 @@ async fn worm_replay_of_identical_values_is_not_a_gap() {
     .await;
     let cfg = WormDbPushConfig {
         set_worm_flag: true,
+        irreversible_only: true,
         ..fast_reconnect_cfg(server.endpoint())
     };
     let block = || {
-        applied_block(
+        let mut event = applied_block(
             7,
             block_id(7),
             block_id(6),
             vec![kv_row(0x60, 7, b"seven")],
             vec![sample_action(700, 0x60, 0x60, 0x61)],
-        )
+        );
+        if let WormDbPushEvent::BlockApplied {
+            is_irreversible, ..
+        } = &mut event
+        {
+            *is_irreversible = true;
+        }
+        event
     };
 
     let first = WormDbPushWorker::spawn(cfg.clone()).expect("spawn");
@@ -3300,6 +3375,7 @@ async fn control_events_past_the_headroom_are_dropped_as_queue_bytes() {
             block_id: block_id(2),
             new_head_block_num: 1,
             new_head_block_id: block_id(1),
+            restore: Vec::new(),
         }
         .approximate_size_bytes(),
     )
@@ -3313,6 +3389,7 @@ async fn control_events_past_the_headroom_are_dropped_as_queue_bytes() {
             block_id: block_id(block_num),
             new_head_block_num: block_num - 1,
             new_head_block_id: block_id(block_num - 1),
+            restore: Vec::new(),
         }) {
             break;
         }
@@ -3323,6 +3400,32 @@ async fn control_events_past_the_headroom_are_dropped_as_queue_bytes() {
     assert!(snap.queued_bytes <= bound);
     assert_eq!(snap.drops.queue_bytes, 1);
     assert!(snap.gap_latched);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn revert_too_large_for_headroom_is_enqueued_without_its_restore_list() {
+    // The worker never runs while these are enqueued. A revert whose core restore list does not
+    // fit the control headroom is still enqueued, without the list (the undo journal rolls the
+    // block back), instead of being dropped as a queue-bytes gap.
+    let addr = unused_loopback_addr().await;
+    let queue_max_bytes = 4 * 1024;
+    let cfg = WormDbPushConfig {
+        queue_max_bytes,
+        ..fast_reconnect_cfg(addr.to_string())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    let bound = control_event_byte_limit(u64::try_from(queue_max_bytes).unwrap());
+    assert!(handle.try_enqueue(chained(2, vec![kv_row(0x9D, 1, b"x")])));
+    let big = vec![0u8; usize::try_from(bound).unwrap()];
+    let event = reverted(2, block_id(2), block_id(1), vec![kv_row(0x9D, 1, &big)]);
+    assert!(u64::try_from(event.approximate_size_bytes()).unwrap() > bound);
+    assert!(handle.try_enqueue(event));
+    let snap = stats.snapshot();
+    assert_eq!(snap.drops.queue_bytes, 0);
+    assert!(!snap.gap_latched);
+    assert!(snap.queued_bytes <= bound);
     handle.shutdown().await;
 }
 
@@ -3444,4 +3547,1043 @@ fn queue_capacity_above_channel_limit_is_refused() {
         cfg.validate(),
         Err(WormWireError::InvalidConfig(msg)) if msg.contains("queue_capacity")
     ));
+}
+
+// ============================================================================
+// 6. PRR-079: exact fork rollback in reversible KV mode (undo journal)
+// ============================================================================
+
+const PFX: &str = "antelope:";
+
+/// Row key relative to the prefix, as stored in undo records.
+fn rel_row(code: u64, primary_key: u64) -> String {
+    String::from_utf8(row_key("", code, primary_key)).unwrap()
+}
+
+fn full_key(rel: &str) -> Vec<u8> {
+    format!("{PFX}{rel}").into_bytes()
+}
+
+fn stored(state: &Arc<Mutex<MockWormState>>, key: &[u8]) -> Option<Vec<u8>> {
+    state.lock().unwrap().kv.get(key).map(|e| e.value.clone())
+}
+
+fn set_values(state: &Arc<Mutex<MockWormState>>, key: &[u8]) -> Vec<Vec<u8>> {
+    state
+        .lock()
+        .unwrap()
+        .set_history
+        .iter()
+        .filter(|(k, _, _)| k.as_slice() == key)
+        .map(|(_, v, _)| v.clone())
+        .collect()
+}
+
+fn get_count(state: &Arc<Mutex<MockWormState>>, key: &[u8]) -> usize {
+    state
+        .lock()
+        .unwrap()
+        .get_history
+        .iter()
+        .filter(|k| k.as_slice() == key)
+        .count()
+}
+
+fn delete_row(code: u64, primary_key: u64) -> WormDbMutationRecord {
+    WormDbMutationRecord::delete(
+        StorageSlot::KeyValue as u8,
+        encode_primary_row_key(code, 1, 1, primary_key).to_vec(),
+    )
+}
+
+fn reverted(
+    block_num: u32,
+    reverted_id: Checksum256,
+    new_head_id: Checksum256,
+    restore: Vec<WormDbMutationRecord>,
+) -> WormDbPushEvent {
+    WormDbPushEvent::BlockReverted {
+        block_num,
+        block_id: reverted_id,
+        new_head_block_num: block_num - 1,
+        new_head_block_id: new_head_id,
+        restore,
+    }
+}
+
+fn fork_id(block_num: u32, fork: u8) -> Checksum256 {
+    let mut bytes = block_id(block_num).0;
+    bytes[30] = fork;
+    Checksum256::from_bytes(bytes)
+}
+
+fn undo_entry(record: &WormDbUndoRecord) -> (String, Vec<u8>) {
+    (
+        format!("{PFX}undo:{}", record.block_num),
+        encode_undo_record(record).unwrap(),
+    )
+}
+
+async fn seeded_server(entries: &[(&str, Vec<u8>)]) -> (MockWormServer, Arc<Mutex<MockWormState>>) {
+    let state = seeded_state(entries);
+    let server = MockWormServer::start_on(
+        "127.0.0.1:0".parse().unwrap(),
+        MockServerConfig::default(),
+        Some(Arc::clone(&state)),
+    )
+    .await;
+    (server, state)
+}
+
+#[test]
+fn undo_record_codec_round_trips_and_rejects_bad_input() {
+    let record = WormDbUndoRecord {
+        block_num: 77,
+        block_id: block_id(77),
+        previous_id: block_id(76),
+        timestamp_us: -5,
+        producer: 0xAB,
+        lib_block_num: 75,
+        action_keys: vec!["action:77:1".to_owned(), "action:77:2".to_owned()],
+        row_preimages: vec![
+            (rel_row(0x10, 1), Some(b"prior".to_vec())),
+            (rel_row(0x10, 2), None),
+            (rel_row(0x10, 3), Some(Vec::new())),
+        ],
+    };
+    let bytes = encode_undo_record(&record).unwrap();
+    assert_eq!(decode_undo_record(&bytes).unwrap(), record);
+
+    let mut bad_version = bytes.clone();
+    bad_version[0] = 0x7F;
+    assert!(decode_undo_record(&bad_version).is_err());
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(decode_undo_record(&trailing).is_err());
+    assert!(decode_undo_record(&bytes[..bytes.len() - 1]).is_err());
+}
+
+#[tokio::test]
+async fn kv_revert_restores_prior_row_values_and_deletes_actions() {
+    let r_key = full_key(&rel_row(0x90, 1));
+    let k_key = full_key(&rel_row(0x90, 2));
+    let (server, state) = seeded_server(&[
+        (std::str::from_utf8(&r_key).unwrap(), b"a0".to_vec()),
+        (std::str::from_utf8(&k_key).unwrap(), b"k0".to_vec()),
+    ])
+    .await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    // Fork block 10A: updates R, deletes K, records an action. Then 10A is reverted (without
+    // core pre-images: the journal alone restores it) and the winning 10B touches other rows.
+    let id_10a = fork_id(10, 0xA);
+    assert!(handle.try_enqueue(applied_block(
+        10,
+        id_10a,
+        block_id(9),
+        vec![kv_row(0x90, 1, b"a1"), delete_row(0x90, 2)],
+        vec![sample_action(7, 0x90, 0x90, 0x91)],
+    )));
+    assert!(handle.try_enqueue(reverted(10, id_10a, block_id(9), Vec::new())));
+    assert!(handle.try_enqueue(chained(10, vec![kv_row(0x90, 3, b"other")])));
+    wait_until(Duration::from_secs(2), || {
+        let s = stats.snapshot();
+        s.blocks_pushed == 2 && s.reverts_pushed == 1
+    })
+    .await;
+
+    assert_eq!(
+        set_values(&state, &r_key),
+        vec![b"a1".to_vec(), b"a0".to_vec()]
+    );
+    assert_eq!(stored(&state, &r_key).as_deref(), Some(b"a0".as_slice()));
+    assert_eq!(stored(&state, &k_key).as_deref(), Some(b"k0".as_slice()));
+    assert!(stored(&state, &full_key("action:10:7")).is_none());
+    // `undo:10` now belongs to the winning block.
+    let undo_10 = decode_undo_record(&stored(&state, &full_key("undo:10")).unwrap()).unwrap();
+    assert_eq!(undo_10.block_id, block_id(10));
+    let snap = stats.snapshot();
+    assert!(!snap.gap_latched);
+    assert_eq!(snap.revert_rows_restored, 2);
+    assert_eq!(snap.undo_records, 1);
+    assert!(snap.undo_commands_sent > 0);
+
+    // Once irreversible, the undo record is deleted.
+    assert!(handle.try_enqueue(lib_advanced(10)));
+    wait_until(Duration::from_secs(2), || {
+        stored(&state, &full_key("undo:10")).is_none()
+    })
+    .await;
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().undo_records == 0
+    })
+    .await;
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_revert_prefers_core_restore_preimages_and_applies_filters() {
+    let r_key = full_key(&rel_row(0x90, 1));
+    let foreign_key = full_key(&rel_row(0x99, 1));
+    // WormDB holds a value the chain never had (for example written by another tool): only the
+    // core pre-image says what the row was before the block.
+    let (server, state) =
+        seeded_server(&[(std::str::from_utf8(&r_key).unwrap(), b"stale".to_vec())]).await;
+    let cfg = WormDbPushConfig {
+        contract_codes: vec![0x90],
+        ..fast_reconnect_cfg(server.endpoint())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    assert!(handle.try_enqueue(chained(20, vec![kv_row(0x90, 1, b"a1")])));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+    assert!(handle.try_enqueue(reverted(
+        20,
+        block_id(20),
+        block_id(19),
+        vec![kv_row(0x90, 1, b"a0"), kv_row(0x99, 1, b"not-mine")],
+    )));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().reverts_pushed == 1
+    })
+    .await;
+
+    assert_eq!(stored(&state, &r_key).as_deref(), Some(b"a0".as_slice()));
+    assert!(
+        stored(&state, &foreign_key).is_none(),
+        "a filtered-out contract row is never written"
+    );
+    assert!(!stats.snapshot().gap_latched);
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_revert_chained_blocks_use_local_preimages() {
+    let r_key = full_key(&rel_row(0x91, 1));
+    // Everything is queued while WormDB is down, so the four events go out as one burst.
+    let addr = unused_loopback_addr().await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(addr.to_string())).expect("spawn");
+    let stats = handle.stats();
+    assert!(handle.try_enqueue(chained(20, vec![kv_row(0x91, 1, b"b1")])));
+    assert!(handle.try_enqueue(chained(21, vec![kv_row(0x91, 1, b"b2")])));
+    assert!(handle.try_enqueue(reverted(21, block_id(21), block_id(20), Vec::new())));
+    assert!(handle.try_enqueue(reverted(20, block_id(20), block_id(19), Vec::new())));
+
+    let state = seeded_state(&[(std::str::from_utf8(&r_key).unwrap(), b"b0".to_vec())]);
+    let server =
+        MockWormServer::start_on(addr, MockServerConfig::default(), Some(Arc::clone(&state))).await;
+    wait_until(Duration::from_secs(5), || {
+        stats.snapshot().reverts_pushed == 2
+    })
+    .await;
+
+    assert_eq!(
+        set_values(&state, &r_key),
+        vec![
+            b"b1".to_vec(),
+            b"b2".to_vec(),
+            b"b1".to_vec(),
+            b"b0".to_vec()
+        ],
+        "each revert restores the value before its own block"
+    );
+    assert_eq!(
+        get_count(&state, &r_key),
+        1,
+        "the second block's pre-image comes from the first block, not from WormDB"
+    );
+    assert!(!stats.snapshot().gap_latched);
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_replay_after_reconnect_does_not_recapture_preimage() {
+    let r_key = full_key(&rel_row(0x92, 1));
+    let state = seeded_state(&[(std::str::from_utf8(&r_key).unwrap(), b"v0".to_vec())]);
+    let server = MockWormServer::start_on(
+        "127.0.0.1:0".parse().unwrap(),
+        MockServerConfig {
+            // WormDB applies R = v1, then the connection breaks before the burst completes.
+            drop_after_set_key_containing: Some(r_key.clone()),
+            ..MockServerConfig::default()
+        },
+        Some(Arc::clone(&state)),
+    )
+    .await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    assert!(handle.try_enqueue(chained(
+        30,
+        vec![kv_row(0x92, 1, b"v1"), kv_row(0x92, 2, b"s1")]
+    )));
+    wait_until(Duration::from_secs(5), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+    assert!(stats.snapshot().reconnects >= 1, "the burst was replayed");
+
+    assert!(handle.try_enqueue(reverted(30, block_id(30), block_id(29), Vec::new())));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().reverts_pushed == 1
+    })
+    .await;
+    assert_eq!(
+        stored(&state, &r_key).as_deref(),
+        Some(b"v0".as_slice()),
+        "the revert restores the value from before the first attempt"
+    );
+    assert_eq!(get_count(&state, &r_key), 1, "no second pre-image read");
+    assert!(!stats.snapshot().gap_latched);
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_revert_without_undo_latches_gap() {
+    // Neither the journal nor WormDB has an undo record for the reverted block.
+    let (server, state) = seeded_server(&[]).await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+    assert!(handle.try_enqueue(reverted(40, block_id(40), block_id(39), Vec::new())));
+    wait_until(Duration::from_secs(2), || {
+        stored_gap_marker(&state, PFX).is_some()
+    })
+    .await;
+    let snap = stats.snapshot();
+    assert!(snap.gap_latched && snap.gap_halted);
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::RevertWithoutUndo));
+    assert_eq!(snap.gap_first_missing_block, 40);
+    let marker = stored_gap_marker(&state, PFX).unwrap();
+    assert_eq!(marker.reason, WormDbGapReason::RevertWithoutUndo);
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .del_history
+            .iter()
+            .any(|k| k.starts_with(format!("{PFX}row:").as_bytes())),
+        "rows are never deleted blindly"
+    );
+    handle.shutdown().await;
+    server.stop().await;
+
+    // The record persisted by an earlier process (or evicted from memory) is read from WormDB.
+    let r_rel = rel_row(0x93, 1);
+    let record = WormDbUndoRecord {
+        block_num: 41,
+        block_id: block_id(41),
+        previous_id: block_id(40),
+        timestamp_us: 41,
+        producer: 1,
+        lib_block_num: 39,
+        action_keys: vec!["action:41:5".to_owned()],
+        row_preimages: vec![(r_rel.clone(), Some(b"r40".to_vec()))],
+    };
+    let (undo_key, undo_val) = undo_entry(&record);
+    let r_key = full_key(&r_rel);
+    let (server, state) = seeded_server(&[
+        (undo_key.as_str(), undo_val),
+        (std::str::from_utf8(&r_key).unwrap(), b"r41".to_vec()),
+        ("antelope:action:41:5", b"act".to_vec()),
+    ])
+    .await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+    assert!(handle.try_enqueue(reverted(41, block_id(41), block_id(40), Vec::new())));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().reverts_pushed == 1
+    })
+    .await;
+    assert_eq!(stored(&state, &r_key).as_deref(), Some(b"r40".as_slice()));
+    assert!(stored(&state, &full_key("action:41:5")).is_none());
+    assert!(stored(&state, undo_key.as_bytes()).is_none());
+    assert!(!stats.snapshot().gap_latched);
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+fn lib_json(lib_block_num: u32) -> Vec<u8> {
+    serde_json::to_vec(&WormDbLibWatermark {
+        lib_block_num,
+        lib_block_id: block_id(lib_block_num),
+        state_commitment: None,
+    })
+    .unwrap()
+}
+
+/// WormDB as a previous run left it: LIB 50, fork A blocks 51 and 52 applied with undo records.
+fn fork_a_seed() -> Vec<(String, Vec<u8>)> {
+    let r_rel = rel_row(0x94, 1);
+    let s_rel = rel_row(0x94, 2);
+    let undo_51 = WormDbUndoRecord {
+        block_num: 51,
+        block_id: fork_id(51, 0xA),
+        previous_id: block_id(50),
+        timestamp_us: 51,
+        producer: 1,
+        lib_block_num: 50,
+        action_keys: vec!["action:51:1".to_owned()],
+        row_preimages: vec![(r_rel.clone(), Some(b"r50".to_vec()))],
+    };
+    let undo_52 = WormDbUndoRecord {
+        block_num: 52,
+        block_id: fork_id(52, 0xA),
+        previous_id: fork_id(51, 0xA),
+        timestamp_us: 52,
+        producer: 1,
+        lib_block_num: 50,
+        action_keys: vec!["action:52:2".to_owned()],
+        row_preimages: vec![
+            (r_rel.clone(), Some(b"r51a".to_vec())),
+            (s_rel.clone(), None),
+        ],
+    };
+    vec![
+        (format!("{PFX}meta:head"), head_json(52, fork_id(52, 0xA))),
+        (format!("{PFX}meta:lib"), lib_json(50)),
+        undo_entry(&undo_51),
+        undo_entry(&undo_52),
+        (format!("{PFX}{r_rel}"), b"r52a".to_vec()),
+        (format!("{PFX}{s_rel}"), b"s52a".to_vec()),
+        (format!("{PFX}action:51:1"), b"x".to_vec()),
+        (format!("{PFX}action:52:2"), b"y".to_vec()),
+    ]
+}
+
+async fn fork_a_server() -> (MockWormServer, Arc<Mutex<MockWormState>>) {
+    let seed = fork_a_seed();
+    let entries: Vec<(&str, Vec<u8>)> = seed.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    seeded_server(&entries).await
+}
+
+#[tokio::test]
+async fn kv_startup_divergence_unwinds_from_persisted_undo() {
+    let (server, state) = fork_a_server().await;
+    let r_key = full_key(&rel_row(0x94, 1));
+    let s_key = full_key(&rel_row(0x94, 2));
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    // After the restart the node follows fork B from block 51.
+    let id_51b = fork_id(51, 0xB);
+    assert!(handle.try_enqueue(applied_block(
+        51,
+        id_51b,
+        block_id(50),
+        vec![kv_row(0x94, 1, b"r51b")],
+        Vec::new(),
+    )));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+
+    let snap = stats.snapshot();
+    assert!(!snap.gap_latched, "{:?}", snap.gap_reason);
+    assert_eq!(snap.startup_unwound_blocks, 2);
+    // Unwound 52 then 51 (R back to r50, S deleted, both action records gone), then 51B applied.
+    assert_eq!(
+        set_values(&state, &r_key),
+        vec![b"r51a".to_vec(), b"r50".to_vec(), b"r51b".to_vec()]
+    );
+    assert_eq!(stored(&state, &r_key).as_deref(), Some(b"r51b".as_slice()));
+    assert!(stored(&state, &s_key).is_none());
+    assert!(stored(&state, &full_key("action:51:1")).is_none());
+    assert!(stored(&state, &full_key("action:52:2")).is_none());
+    assert!(stored(&state, &full_key("undo:52")).is_none());
+    let undo_51 = decode_undo_record(&stored(&state, &full_key("undo:51")).unwrap()).unwrap();
+    assert_eq!(undo_51.block_id, id_51b);
+    assert_eq!(
+        undo_51.row_preimages,
+        vec![(rel_row(0x94, 1), Some(b"r50".to_vec()))]
+    );
+    assert_eq!(
+        head_history(&state, PFX),
+        vec![51, 50, 51],
+        "meta:head follows each unwound block, then the applied one"
+    );
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_and_exec_startup_unwind_tells_the_procedure_about_unwound_blocks() {
+    let (server, state) = fork_a_server().await;
+    let cfg = WormDbPushConfig {
+        mode: WormDbPushMode::KvAndExec {
+            procedure: "dual_proc".to_owned(),
+        },
+        ..fast_reconnect_cfg(server.endpoint())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+    assert!(handle.try_enqueue(applied_block(
+        51,
+        fork_id(51, 0xB),
+        block_id(50),
+        vec![kv_row(0x94, 1, b"r51b")],
+        Vec::new(),
+    )));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+    assert_eq!(stats.snapshot().startup_unwound_blocks, 2);
+    let execs = state.lock().unwrap().exec_history.clone();
+    let kinds: Vec<(u8, u32)> = execs
+        .iter()
+        .map(|e| {
+            (
+                e.args[0][0],
+                u32::from_be_bytes(e.args[1].as_slice().try_into().unwrap()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (EXEC_EVENT_KIND_BLOCK_REVERTED, 52),
+            (EXEC_EVENT_KIND_BLOCK_REVERTED, 51),
+            (EXEC_EVENT_KIND_BLOCK_APPLIED, 51),
+        ]
+    );
+    assert_eq!(execs[0].args[2], fork_id(52, 0xA).as_bytes().to_vec());
+    let to_51a = decode_exec_block_reverted(&execs[0].args[3]).unwrap();
+    assert_eq!(to_51a.new_head_block_num, 51);
+    assert_eq!(to_51a.new_head_block_id, fork_id(51, 0xA));
+    let to_50 = decode_exec_block_reverted(&execs[1].args[3]).unwrap();
+    assert_eq!(to_50.new_head_block_num, 50);
+    assert_eq!(to_50.new_head_block_id, block_id(50));
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_startup_replay_reuses_stored_preimages_and_unwinds_at_divergence() {
+    let (server, state) = fork_a_server().await;
+    let r_key = full_key(&rel_row(0x94, 1));
+    let s_key = full_key(&rel_row(0x94, 2));
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    // The node replays 51A (same block WormDB holds), then switches to 52B.
+    let id_51a = fork_id(51, 0xA);
+    let id_52b = fork_id(52, 0xB);
+    assert!(handle.try_enqueue(applied_block(
+        51,
+        id_51a,
+        block_id(50),
+        vec![kv_row(0x94, 1, b"r51a")],
+        Vec::new(),
+    )));
+    assert!(handle.try_enqueue(applied_block(
+        52,
+        id_52b,
+        id_51a,
+        vec![kv_row(0x94, 1, b"r52b")],
+        Vec::new(),
+    )));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 2
+    })
+    .await;
+    assert_eq!(stats.snapshot().startup_unwound_blocks, 1);
+    assert!(stored(&state, &s_key).is_none(), "52A's row was unwound");
+    assert!(stored(&state, &full_key("action:52:2")).is_none());
+    assert_eq!(stored(&state, &r_key).as_deref(), Some(b"r52b".as_slice()));
+
+    // Reverting both blocks walks R back to its value before 51A. The replayed 51A kept the
+    // stored pre-image (r50); reading it again at replay time would have returned r52a.
+    assert!(handle.try_enqueue(reverted(52, id_52b, id_51a, Vec::new())));
+    assert!(handle.try_enqueue(reverted(51, id_51a, block_id(50), Vec::new())));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().reverts_pushed == 2
+    })
+    .await;
+    assert_eq!(stored(&state, &r_key).as_deref(), Some(b"r50".as_slice()));
+    assert!(stored(&state, &full_key("action:51:1")).is_none());
+    assert!(stored(&state, &full_key("undo:51")).is_none());
+    assert!(stored(&state, &full_key("undo:52")).is_none());
+    assert!(!stats.snapshot().gap_latched);
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_startup_divergence_without_records_latches_gap() {
+    // meta:head says 52A, the records are missing (written by an older node), and the node
+    // replays a different block 52: WormDB cannot be unwound, so the gap is visible.
+    let (server, state) = seeded_server(&[
+        ("antelope:meta:head", head_json(52, fork_id(52, 0xA))),
+        ("antelope:meta:lib", lib_json(50)),
+    ])
+    .await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+    assert!(handle.try_enqueue(chained(51, Vec::new())));
+    assert!(handle.try_enqueue(chained(52, Vec::new())));
+    wait_until(Duration::from_secs(2), || {
+        stored_gap_marker(&state, PFX).is_some()
+    })
+    .await;
+    let snap = stats.snapshot();
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::StartupDivergence));
+    assert_eq!(snap.gap_first_missing_block, 52);
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+/// WormDB as a run that stopped while writing block 51A left it: `undo:51` and part of 51A's
+/// writes (R and its action record) are stored, but `meta:head` still says 50.
+fn half_written_51a_seed() -> Vec<(String, Vec<u8>)> {
+    let r_rel = rel_row(0x96, 1);
+    let undo_51 = WormDbUndoRecord {
+        block_num: 51,
+        block_id: fork_id(51, 0xA),
+        previous_id: block_id(50),
+        timestamp_us: 51,
+        producer: 1,
+        lib_block_num: 49,
+        action_keys: vec!["action:51:1".to_owned()],
+        row_preimages: vec![(r_rel.clone(), Some(b"r50".to_vec()))],
+    };
+    vec![
+        (format!("{PFX}meta:head"), head_json(50, block_id(50))),
+        (format!("{PFX}meta:lib"), lib_json(49)),
+        undo_entry(&undo_51),
+        (format!("{PFX}{r_rel}"), b"r51a".to_vec()),
+        (format!("{PFX}action:51:1"), b"x".to_vec()),
+    ]
+}
+
+async fn half_written_51a_server() -> (MockWormServer, Arc<Mutex<MockWormState>>) {
+    let seed = half_written_51a_seed();
+    let entries: Vec<(&str, Vec<u8>)> = seed.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    seeded_server(&entries).await
+}
+
+#[tokio::test]
+async fn kv_startup_unwinds_half_written_block_above_meta_head() {
+    let (server, state) = half_written_51a_server().await;
+    let r_key = full_key(&rel_row(0x96, 1));
+    let s_key = full_key(&rel_row(0x96, 2));
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    // The node now follows 51B (same parent as the half-written 51A), touching another row.
+    let id_51b = fork_id(51, 0xB);
+    assert!(handle.try_enqueue(applied_block(
+        51,
+        id_51b,
+        block_id(50),
+        vec![kv_row(0x96, 2, b"s51b")],
+        Vec::new(),
+    )));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+
+    let snap = stats.snapshot();
+    assert!(!snap.gap_latched, "{:?}", snap.gap_reason);
+    assert_eq!(snap.startup_unwound_blocks, 1);
+    assert_eq!(
+        stored(&state, &r_key).as_deref(),
+        Some(b"r50".as_slice()),
+        "51A's partial row write is rolled back"
+    );
+    assert!(stored(&state, &full_key("action:51:1")).is_none());
+    assert_eq!(stored(&state, &s_key).as_deref(), Some(b"s51b".as_slice()));
+    let undo_51 = decode_undo_record(&stored(&state, &full_key("undo:51")).unwrap()).unwrap();
+    assert_eq!(undo_51.block_id, id_51b, "51A's record is gone");
+    assert_eq!(head_history(&state, PFX), vec![50, 51]);
+    let head: WormDbHeadWatermark =
+        serde_json::from_slice(&stored(&state, b"antelope:meta:head").unwrap()).unwrap();
+    assert_eq!(head.block_id, id_51b);
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_startup_replay_of_half_written_block_reuses_its_record() {
+    let (server, state) = half_written_51a_server().await;
+    let r_key = full_key(&rel_row(0x96, 1));
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    // The node replays 51A, then reverts it without core pre-images.
+    let id_51a = fork_id(51, 0xA);
+    assert!(handle.try_enqueue(applied_block(
+        51,
+        id_51a,
+        block_id(50),
+        vec![kv_row(0x96, 1, b"r51a")],
+        Vec::new(),
+    )));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+    assert_eq!(stats.snapshot().startup_unwound_blocks, 0);
+    assert_eq!(
+        get_count(&state, &r_key),
+        0,
+        "the stored pre-image is reused, not read back from WormDB"
+    );
+    let undo_51 = decode_undo_record(&stored(&state, &full_key("undo:51")).unwrap()).unwrap();
+    assert_eq!(
+        undo_51.row_preimages,
+        vec![(rel_row(0x96, 1), Some(b"r50".to_vec()))],
+        "the persisted record keeps the value from before the first attempt"
+    );
+
+    assert!(handle.try_enqueue(reverted(51, id_51a, block_id(50), Vec::new())));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().reverts_pushed == 1
+    })
+    .await;
+    assert_eq!(stored(&state, &r_key).as_deref(), Some(b"r50".as_slice()));
+    assert!(stored(&state, &full_key("action:51:1")).is_none());
+    assert!(stored(&state, &full_key("undo:51")).is_none());
+    assert!(!stats.snapshot().gap_latched);
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_startup_resume_above_head_deletes_previous_run_undo_keys() {
+    let (server, state) = fork_a_server().await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    // A normal resume: the first block extends the stored head, then LIB passes every block
+    // (both go out in one burst, so the LIB advance also deletes the record written with it).
+    assert!(handle.try_enqueue(applied_block(
+        53,
+        block_id(53),
+        fork_id(52, 0xA),
+        Vec::new(),
+        Vec::new(),
+    )));
+    assert!(handle.try_enqueue(lib_advanced(53)));
+    wait_until(Duration::from_secs(2), || {
+        stored(&state, &full_key("undo:51")).is_none()
+            && stored(&state, &full_key("undo:52")).is_none()
+            && stored(&state, &full_key("undo:53")).is_none()
+    })
+    .await;
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().undo_records == 0
+    })
+    .await;
+    let snap = stats.snapshot();
+    assert!(!snap.gap_latched, "{:?}", snap.gap_reason);
+    assert_eq!(snap.startup_unwound_blocks, 0);
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_revert_of_block_evicted_by_journal_byte_cap_reads_undo_back() {
+    let r_key = full_key(&rel_row(0x97, 1));
+    let (server, state) =
+        seeded_server(&[(std::str::from_utf8(&r_key).unwrap(), vec![0u8; 512])]).await;
+    // A tiny byte budget caps the in-memory journal at about two records.
+    let cap = 2_048usize;
+    let cfg = WormDbPushConfig {
+        queue_max_bytes: cap,
+        ..fast_reconnect_cfg(server.endpoint())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    for (pushed, n) in (1u64..).zip(100u32..=105) {
+        let value = [u8::try_from(n - 99).unwrap(); 512];
+        assert!(handle.try_enqueue(chained(n, vec![kv_row(0x97, 1, &value)])));
+        wait_until(Duration::from_secs(2), || {
+            stats.snapshot().blocks_pushed == pushed
+        })
+        .await;
+        let bytes = stats.snapshot().undo_journal_bytes;
+        assert!(bytes > 0 && bytes <= cap as u64, "journal bytes {bytes}");
+    }
+    let snap = stats.snapshot();
+    assert!(
+        snap.undo_journal_evictions >= 3,
+        "{}",
+        snap.undo_journal_evictions
+    );
+    assert_eq!(snap.undo_records, 6, "evicted records stay persisted");
+
+    // Revert every block, newest first: evicted ones come back from `undo:{n}`.
+    for n in (100u32..=105).rev() {
+        assert!(handle.try_enqueue(reverted(n, block_id(n), block_id(n - 1), Vec::new())));
+    }
+    wait_until(Duration::from_secs(5), || {
+        stats.snapshot().reverts_pushed == 6
+    })
+    .await;
+    assert_eq!(
+        stored(&state, &r_key).as_deref(),
+        Some([0u8; 512].as_slice()),
+        "every revert restored the value before its block"
+    );
+    assert!(get_count(&state, &full_key("undo:100")) >= 1, "read back");
+    assert!(stored(&state, &full_key("undo:100")).is_none());
+    let snap = stats.snapshot();
+    assert!(!snap.gap_latched, "{:?}", snap.gap_reason);
+    assert_eq!(snap.undo_records, 0);
+    assert_eq!(snap.undo_journal_bytes, 0);
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_startup_unwind_past_journal_byte_cap_stays_within_cap() {
+    // A previous run left fork A blocks 51..=62 above LIB 50, each with an undo record of about
+    // 700 bytes; the journal cap (2 KiB) holds only a few of them. The node now follows fork B
+    // from 51, so all twelve blocks are unwound: records past the cap are read back from
+    // WormDB in batches while the in-memory journal stays within the cap.
+    let cap = 2_048usize;
+    let shared_rel = rel_row(0x9A, 1);
+    let value = |n: u32| vec![u8::try_from(n % 256).unwrap(); 300];
+    let mut seed: Vec<(String, Vec<u8>)> = vec![
+        (format!("{PFX}meta:head"), head_json(62, fork_id(62, 0xA))),
+        (format!("{PFX}meta:lib"), lib_json(50)),
+        (format!("{PFX}{shared_rel}"), value(62)),
+    ];
+    for n in 51u32..=62 {
+        let own_rel = rel_row(0x9A, u64::from(n) + 100);
+        let record = WormDbUndoRecord {
+            block_num: n,
+            block_id: fork_id(n, 0xA),
+            previous_id: if n == 51 {
+                block_id(50)
+            } else {
+                fork_id(n - 1, 0xA)
+            },
+            timestamp_us: i64::from(n),
+            producer: 1,
+            lib_block_num: 50,
+            action_keys: vec![format!("action:{n}:{n}")],
+            row_preimages: vec![
+                (shared_rel.clone(), Some(value(n - 1))),
+                (own_rel.clone(), None),
+            ],
+        };
+        seed.push(undo_entry(&record));
+        seed.push((format!("{PFX}{own_rel}"), b"own".to_vec()));
+        seed.push((format!("{PFX}action:{n}:{n}"), b"a".to_vec()));
+    }
+    let entries: Vec<(&str, Vec<u8>)> = seed.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    let (server, state) = seeded_server(&entries).await;
+    let cfg = WormDbPushConfig {
+        queue_max_bytes: cap,
+        ..fast_reconnect_cfg(server.endpoint())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    assert!(handle.try_enqueue(applied_block(
+        51,
+        fork_id(51, 0xB),
+        block_id(50),
+        vec![kv_row(0x9A, 1, b"r51b")],
+        Vec::new(),
+    )));
+    wait_until(Duration::from_secs(5), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+
+    let snap = stats.snapshot();
+    assert!(!snap.gap_latched, "{:?}", snap.gap_reason);
+    assert_eq!(snap.startup_unwound_blocks, 12);
+    assert!(
+        snap.undo_journal_peak_bytes > 0 && snap.undo_journal_peak_bytes <= cap as u64,
+        "journal peak {} over the {cap}-byte cap",
+        snap.undo_journal_peak_bytes
+    );
+    // The newest record stayed in memory from the startup load; the oldest did not fit the cap
+    // and was read back from WormDB when the unwind reached it.
+    assert_eq!(get_count(&state, &full_key("undo:62")), 1);
+    assert!(get_count(&state, &full_key("undo:51")) >= 2);
+    // Every block was rolled back newest first, then 51B was applied.
+    let shared_key = full_key(&shared_rel);
+    let mut expected: Vec<Vec<u8>> = (50u32..=61).rev().map(value).collect();
+    expected.push(b"r51b".to_vec());
+    assert_eq!(set_values(&state, &shared_key), expected);
+    for n in 51u32..=62 {
+        let own_key = full_key(&rel_row(0x9A, u64::from(n) + 100));
+        assert!(stored(&state, &own_key).is_none(), "row of block {n}");
+        assert!(stored(&state, &full_key(&format!("action:{n}:{n}"))).is_none());
+        if n > 51 {
+            assert!(stored(&state, &full_key(&format!("undo:{n}"))).is_none());
+        }
+    }
+    let mut heads: Vec<u32> = (50u32..=61).rev().collect();
+    heads.push(51);
+    assert_eq!(head_history(&state, PFX), heads);
+    let undo_51 = decode_undo_record(&stored(&state, &full_key("undo:51")).unwrap()).unwrap();
+    assert_eq!(undo_51.block_id, fork_id(51, 0xB));
+    assert_eq!(
+        undo_51.row_preimages,
+        vec![(shared_rel.clone(), Some(value(50)))]
+    );
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_refused_preimage_read_latches_rejection_instead_of_retrying() {
+    // WormDB answers ERR to the pre-image GET of one row. Retrying would repeat the refusal
+    // forever, so the first event that needs the read is rejected (a visible gap at that block)
+    // and the irreversible block before it, which needs no read, is still delivered.
+    let refused_rel = rel_row(0x9C, 7);
+    let server = MockWormServer::start_on(
+        "127.0.0.1:0".parse().unwrap(),
+        MockServerConfig {
+            reject_get_key_containing: Some(refused_rel.clone().into_bytes()),
+            ..MockServerConfig::default()
+        },
+        None,
+    )
+    .await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    assert!(handle.try_enqueue(WormDbPushEvent::BlockApplied {
+        block_num: 10,
+        block_id: block_id(10),
+        previous_id: block_id(9),
+        timestamp_us: 10,
+        producer: 1,
+        lib_block_num: 10,
+        is_irreversible: true,
+        mutations: vec![kv_row(0x9C, 6, b"v10")],
+        actions: Vec::new(),
+    }));
+    assert!(handle.try_enqueue(chained(11, vec![kv_row(0x9C, 7, b"v11")])));
+    wait_until(Duration::from_secs(2), || stats.snapshot().gap_latched).await;
+
+    let snap = stats.snapshot();
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::EventRejected));
+    assert_eq!(snap.gap_first_missing_block, 11);
+    assert_eq!(snap.blocks_pushed, 1, "block 10 needed no undo read");
+    assert_eq!(
+        server.state.lock().unwrap().connections_accepted,
+        1,
+        "a refusal is not retried over a new connection"
+    );
+    assert_eq!(
+        stored(&server.state, &full_key(&rel_row(0x9C, 6))).as_deref(),
+        Some(b"v10".as_slice())
+    );
+    assert!(stored(&server.state, &full_key(&refused_rel)).is_none());
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kv_startup_uses_head_lib_when_meta_lib_lags() {
+    // Block 51 was applied as irreversible (no undo record) and the run stopped before its LIB
+    // advance reached meta:lib; 52 is reversible with a record. Replaying 51 then 52 is not a
+    // divergence.
+    let r_rel = rel_row(0x98, 1);
+    let undo_52 = WormDbUndoRecord {
+        block_num: 52,
+        block_id: block_id(52),
+        previous_id: block_id(51),
+        timestamp_us: 52,
+        producer: 1,
+        lib_block_num: 51,
+        action_keys: Vec::new(),
+        row_preimages: vec![(r_rel.clone(), Some(b"r51".to_vec()))],
+    };
+    let head = serde_json::to_vec(&WormDbHeadWatermark {
+        block_num: 52,
+        block_id: block_id(52),
+        previous_id: block_id(51),
+        timestamp_us: 52,
+        producer: 1,
+        lib_block_num: 51,
+        reverted_block_num: None,
+    })
+    .unwrap();
+    let (undo_key, undo_val) = undo_entry(&undo_52);
+    let r_key = full_key(&r_rel);
+    let (server, state) = seeded_server(&[
+        ("antelope:meta:head", head),
+        ("antelope:meta:lib", lib_json(50)),
+        (undo_key.as_str(), undo_val),
+        (std::str::from_utf8(&r_key).unwrap(), b"r52".to_vec()),
+    ])
+    .await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+    assert!(handle.try_enqueue(chained(51, vec![kv_row(0x98, 1, b"r51")])));
+    assert!(handle.try_enqueue(chained(52, vec![kv_row(0x98, 1, b"r52")])));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 2
+    })
+    .await;
+    let snap = stats.snapshot();
+    assert!(!snap.gap_latched, "{:?}", snap.gap_reason);
+    assert_eq!(snap.startup_unwound_blocks, 0);
+    assert!(stored_gap_marker(&state, PFX).is_none());
+    assert_eq!(stored(&state, &r_key).as_deref(), Some(b"r52".as_slice()));
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn revert_head_watermark_preserves_lib_and_parent() {
+    let (server, state) = seeded_server(&[]).await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+    assert!(handle.try_enqueue(chained(59, vec![kv_row(0x95, 1, b"x")])));
+    assert!(handle.try_enqueue(chained(60, vec![kv_row(0x95, 1, b"y")])));
+    assert!(handle.try_enqueue(reverted(60, block_id(60), block_id(59), Vec::new())));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().reverts_pushed == 1
+    })
+    .await;
+
+    let head: WormDbHeadWatermark =
+        serde_json::from_slice(&stored(&state, b"antelope:meta:head").unwrap()).unwrap();
+    assert_eq!(head.block_num, 59);
+    assert_eq!(head.block_id, block_id(59));
+    assert_eq!(head.previous_id, block_id(58), "parent of the new head");
+    assert_eq!(head.timestamp_us, 59);
+    assert_eq!(head.producer, 1);
+    assert_eq!(head.lib_block_num, 58, "the last LIB, not 0");
+    assert_eq!(head.reverted_block_num, Some(60));
+    handle.shutdown().await;
+    server.stop().await;
 }

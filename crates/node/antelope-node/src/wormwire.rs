@@ -43,7 +43,7 @@
 //! one (`meta:lib` is latest-value). A sender-side drop wakes the worker, so its marker is
 //! written while the node runs rather than at the next event or at shutdown.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -181,6 +181,17 @@ pub const DEFAULT_MAX_BACKOFF_MS: u64 = 5_000;
 
 /// Hard upper bound on reversible blocks buffered while waiting for LIB in `irreversible_only` mode.
 const MAX_IRREVERSIBLE_PENDING_BLOCKS: usize = 4_096;
+
+/// Upper bound on the bytes of undo records the push worker keeps in memory (the effective cap
+/// is `min(queue_max_bytes, UNDO_JOURNAL_MAX_BYTES)`). Older committed records past it are
+/// dropped from memory; a revert of such a block reads its persisted `undo:{n}` back. The same
+/// cap bounds the records loaded at startup: past it only their headers stay in memory and the
+/// records are read back from WormDB when a replay or an unwind needs them.
+const UNDO_JOURNAL_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Most `undo:{n}` keys read in one round trip at startup (fewer when the records seen so far
+/// are large: a batch is sized to stay within the journal byte cap).
+const STARTUP_UNDO_GET_BATCH: usize = 256;
 
 /// Maximum frames written in a single TCP pipeline chunk before draining responses.
 /// Bounds in-flight request/response bytes well inside OS TCP buffers to prevent deadlock.
@@ -1077,6 +1088,12 @@ pub enum WormDbPushEvent {
         new_head_block_num: u32,
         /// New active head block ID after reverting this block.
         new_head_block_id: Checksum256,
+        /// Exact post-rollback values of every chainbase row the reverted block touched (an
+        /// upsert of the prior value, or a delete when the row did not exist before the block).
+        /// KV modes write them back, so WormDB rows match the chain again. Empty when the
+        /// producer of the event had none; the sink then falls back to its own undo journal.
+        #[serde(default)]
+        restore: Vec<WormDbMutationRecord>,
     },
     /// The Last Irreversible Block (LIB) watermark advanced.
     IrreversibleAdvanced {
@@ -1150,9 +1167,14 @@ pub struct WormDbPushConfig {
     /// When `true`, reversible blocks are held until confirmed by `IrreversibleAdvanced`
     /// (and discarded silently on `BlockReverted`), guaranteeing only irreversible data
     /// is ever written to WormDB.
+    ///
+    /// The struct default stays `false` for library users; the node's `[wormdb]` section
+    /// defaults it to `true` when unset. With `false` in a KV mode the sink keeps an undo
+    /// journal (`<prefix>undo:{block_num}`) so fork reverts and restarts restore rows exactly.
     pub irreversible_only: bool,
     /// When `true`, sets the WORM immutable flag (`0x01`) on row and action `SET` commands
-    /// (mutable watermark keys `meta:head` and `meta:lib` always use flag `0x00`).
+    /// (mutable watermark keys `meta:head` and `meta:lib` always use flag `0x00`). Refused with
+    /// reversible delivery in a KV mode: WORM rows could not be rolled back on a fork.
     pub set_worm_flag: bool,
     /// Optional allow-list of numeric [`StorageSlot`] table IDs (empty = all tables).
     pub tables: Vec<u8>,
@@ -1289,6 +1311,13 @@ impl WormDbPushConfig {
                 "initial_backoff_ms must be > 0 and <= max_backoff_ms".to_owned(),
             ));
         }
+        if self.set_worm_flag && !self.irreversible_only && self.writes_kv() {
+            return Err(WormWireError::InvalidConfig(
+                "set_worm_flag = true with irreversible_only = false: WORM rows cannot be rolled \
+                 back on a fork; set irreversible_only = true"
+                    .to_owned(),
+            ));
+        }
         match &self.mode {
             WormDbPushMode::Kv => {}
             WormDbPushMode::Exec { procedure } | WormDbPushMode::KvAndExec { procedure } => {
@@ -1360,6 +1389,13 @@ impl WormDbPushConfig {
             self.mode,
             WormDbPushMode::Kv | WormDbPushMode::KvAndExec { .. }
         )
+    }
+
+    /// `true` when the sink keeps the reversible undo journal: KV writes with reversible
+    /// delivery (`irreversible_only = false`).
+    #[must_use]
+    pub const fn keeps_undo_journal(&self) -> bool {
+        self.writes_kv() && !self.irreversible_only
     }
 
     fn exec_procedure(&self) -> Option<&str> {
@@ -1438,6 +1474,142 @@ pub struct WormDbLibWatermark {
     /// Optional rolling state commitment digest at `lib_block_num`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_commitment: Option<Checksum256>,
+}
+
+/// Version tag of the binary [`WormDbUndoRecord`] encoding stored under `<prefix>undo:{n}`.
+pub const UNDO_RECORD_VERSION_V1: u8 = 0x01;
+
+/// Undo record of one reversible block, kept by the push worker in KV modes with
+/// `irreversible_only = false` and persisted under `<prefix>undo:{block_num}` (binary,
+/// [`encode_undo_record`]) until the block is irreversible.
+///
+/// Keys are relative to `key_prefix` (`row:{table}:{hex}`, `action:{block}:{gseq}`). A
+/// fork revert deletes the block's action keys and writes the row pre-images back; after a
+/// restart, the persisted records unwind blocks WormDB holds that the node no longer follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WormDbUndoRecord {
+    /// Block number.
+    pub block_num: u32,
+    /// Block ID.
+    pub block_id: Checksum256,
+    /// Parent block ID.
+    pub previous_id: Checksum256,
+    /// Block timestamp in microseconds since the Unix epoch.
+    pub timestamp_us: i64,
+    /// Producer account name (`u64`).
+    pub producer: u64,
+    /// LIB known when the block was applied.
+    pub lib_block_num: u32,
+    /// Action record keys the block wrote.
+    pub action_keys: Vec<String>,
+    /// Row keys the block wrote, each with its value before the block (`None` = absent).
+    pub row_preimages: Vec<(String, Option<Vec<u8>>)>,
+}
+
+impl WormDbUndoRecord {
+    fn approximate_size_bytes(&self) -> usize {
+        let rows: usize = self
+            .row_preimages
+            .iter()
+            .map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len) + 48)
+            .sum();
+        let acts: usize = self.action_keys.iter().map(|k| k.len() + 24).sum();
+        128usize.saturating_add(rows).saturating_add(acts)
+    }
+}
+
+/// Encodes a [`WormDbUndoRecord`] (version [`UNDO_RECORD_VERSION_V1`], big-endian).
+pub fn encode_undo_record(record: &WormDbUndoRecord) -> Result<Vec<u8>, WormWireError> {
+    let mut out = Vec::with_capacity(record.approximate_size_bytes());
+    out.push(UNDO_RECORD_VERSION_V1);
+    out.extend_from_slice(&record.block_num.to_be_bytes());
+    out.extend_from_slice(record.block_id.as_bytes());
+    out.extend_from_slice(record.previous_id.as_bytes());
+    out.extend_from_slice(&record.timestamp_us.to_be_bytes());
+    out.extend_from_slice(&record.producer.to_be_bytes());
+    out.extend_from_slice(&record.lib_block_num.to_be_bytes());
+    let actions = u32::try_from(record.action_keys.len())
+        .map_err(|_| WormWireError::Codec("undo action count exceeds u32::MAX".to_owned()))?;
+    out.extend_from_slice(&actions.to_be_bytes());
+    for key in &record.action_keys {
+        write_len_bytes(&mut out, key.as_bytes())?;
+    }
+    let rows = u32::try_from(record.row_preimages.len())
+        .map_err(|_| WormWireError::Codec("undo row count exceeds u32::MAX".to_owned()))?;
+    out.extend_from_slice(&rows.to_be_bytes());
+    for (key, value) in &record.row_preimages {
+        write_len_bytes(&mut out, key.as_bytes())?;
+        match value {
+            Some(v) => {
+                out.push(1);
+                write_len_bytes(&mut out, v)?;
+            }
+            None => out.push(0),
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes a [`WormDbUndoRecord`] written by [`encode_undo_record`].
+pub fn decode_undo_record(bytes: &[u8]) -> Result<WormDbUndoRecord, WormWireError> {
+    let mut cursor = BinaryCursor::new(bytes);
+    let ver = cursor.read_u8()?;
+    if ver != UNDO_RECORD_VERSION_V1 {
+        return Err(WormWireError::Codec(format!(
+            "unsupported undo record version {ver}"
+        )));
+    }
+    let block_num = cursor.read_u32()?;
+    let block_id = Checksum256::from_bytes(cursor.read_fixed_32()?);
+    let previous_id = Checksum256::from_bytes(cursor.read_fixed_32()?);
+    let timestamp_us = cursor.read_i64()?;
+    let producer = cursor.read_u64()?;
+    let lib_block_num = cursor.read_u32()?;
+    let read_key = |cursor: &mut BinaryCursor<'_>| -> Result<String, WormWireError> {
+        String::from_utf8(cursor.read_len_bytes()?)
+            .map_err(|err| WormWireError::Codec(format!("invalid UTF-8 undo key: {err}")))
+    };
+    let actions = cursor.read_u32()? as usize;
+    if actions > cursor.remaining() / 4 {
+        return Err(WormWireError::Codec(format!(
+            "undo action count {actions} exceeds remaining buffer capacity"
+        )));
+    }
+    let mut action_keys = Vec::with_capacity(actions.min(1_024));
+    for _ in 0..actions {
+        action_keys.push(read_key(&mut cursor)?);
+    }
+    let rows = cursor.read_u32()? as usize;
+    if rows > cursor.remaining() / 5 {
+        return Err(WormWireError::Codec(format!(
+            "undo row count {rows} exceeds remaining buffer capacity"
+        )));
+    }
+    let mut row_preimages = Vec::with_capacity(rows.min(1_024));
+    for _ in 0..rows {
+        let key = read_key(&mut cursor)?;
+        let value = match cursor.read_u8()? {
+            0 => None,
+            1 => Some(cursor.read_len_bytes()?),
+            tag => {
+                return Err(WormWireError::Codec(format!(
+                    "invalid undo pre-image tag {tag}"
+                )));
+            }
+        };
+        row_preimages.push((key, value));
+    }
+    cursor.finish()?;
+    Ok(WormDbUndoRecord {
+        block_num,
+        block_id,
+        previous_id,
+        timestamp_us,
+        producer,
+        lib_block_num,
+        action_keys,
+        row_preimages,
+    })
 }
 
 /// Lifecycle notification published via `PUB <pub_channel>` when configured.
@@ -1898,8 +2070,12 @@ pub enum WormDbGapReason {
     Discontinuity,
     /// The first block after startup does not follow the `meta:head` stored in WormDB.
     StartupDiscontinuity,
-    /// The first block after startup builds on a different block than the stored `meta:head`.
+    /// The first block after startup builds on a different block than the stored `meta:head`,
+    /// and the persisted undo records needed to unwind WormDB to the fork point are missing.
     StartupDivergence,
+    /// A reverted block's undo record was found neither in memory nor in WormDB, so its
+    /// action records (and, without core pre-images, its rows) could not be rolled back.
+    RevertWithoutUndo,
     /// A reason written by a newer node version.
     #[serde(other)]
     Unknown,
@@ -1920,6 +2096,7 @@ impl WormDbGapReason {
             Self::Discontinuity => "discontinuity",
             Self::StartupDiscontinuity => "startup_discontinuity",
             Self::StartupDivergence => "startup_divergence",
+            Self::RevertWithoutUndo => "revert_without_undo",
             Self::Unknown => "unknown",
         }
     }
@@ -2302,9 +2479,14 @@ impl WormDbPushEvent {
                     .saturating_add(rows)
                     .saturating_add(acts)
             }
-            Self::BlockReverted { .. } | Self::IrreversibleAdvanced { .. } => {
-                QUEUED_EVENT_OVERHEAD_BYTES
+            Self::BlockReverted { restore, .. } => {
+                let rows: usize = restore
+                    .iter()
+                    .map(|m| m.key.len() + m.value.len() + 48)
+                    .sum();
+                QUEUED_EVENT_OVERHEAD_BYTES.saturating_add(rows)
             }
+            Self::IrreversibleAdvanced { .. } => QUEUED_EVENT_OVERHEAD_BYTES,
         }
     }
 }
@@ -2341,6 +2523,22 @@ pub struct WormDbSinkStats {
     pub queued_bytes: AtomicU64,
     /// Drop counters indexed by [`WormDbDropReason`].
     pub drops_by_reason: [AtomicU64; WormDbDropReason::COUNT],
+    /// Undo-journal bookkeeping commands (`undo:{n}` `SET`/`DEL`, pre-image and record `GET`s);
+    /// not included in `commands_sent`.
+    pub undo_commands_sent: AtomicU64,
+    /// `undo:{n}` records the worker persisted and has not deleted yet (gauge).
+    pub undo_records: AtomicU64,
+    /// Approximate bytes of undo records held in memory by the worker (gauge).
+    pub undo_journal_bytes: AtomicU64,
+    /// Highest value `undo_journal_bytes` reached since the worker started (gauge).
+    pub undo_journal_peak_bytes: AtomicU64,
+    /// Undo records dropped from memory to stay within the journal byte cap (a later revert of
+    /// such a block reads its persisted `undo:{n}` back).
+    pub undo_journal_evictions: AtomicU64,
+    /// Rows written back (`SET` of the prior value or `DEL`) while rolling back reverted blocks.
+    pub revert_rows_restored: AtomicU64,
+    /// Blocks WormDB held at startup that the worker unwound from persisted undo records.
+    pub startup_unwound_blocks: AtomicU64,
     /// Shared gap latch.
     pub gap: WormDbGapState,
 }
@@ -2385,6 +2583,20 @@ pub struct WormDbSinkStatsSnapshot {
     pub gap_last_good_block: u32,
     /// Gaps latched by this process.
     pub gaps_total: u64,
+    /// Undo-journal bookkeeping commands sent.
+    pub undo_commands_sent: u64,
+    /// `undo:{n}` records currently persisted by the worker.
+    pub undo_records: u64,
+    /// Approximate bytes of undo records held in memory.
+    pub undo_journal_bytes: u64,
+    /// Highest `undo_journal_bytes` since the worker started.
+    pub undo_journal_peak_bytes: u64,
+    /// Undo records evicted from memory by the journal byte cap.
+    pub undo_journal_evictions: u64,
+    /// Rows written back while rolling back reverted blocks.
+    pub revert_rows_restored: u64,
+    /// Blocks unwound at startup from persisted undo records.
+    pub startup_unwound_blocks: u64,
 }
 
 impl WormDbSinkStats {
@@ -2419,6 +2631,13 @@ impl WormDbSinkStats {
             gap_first_missing_block: self.gap.first_missing_block(),
             gap_last_good_block: self.gap.last_good_block(),
             gaps_total: self.gap.gaps_total(),
+            undo_commands_sent: self.undo_commands_sent.load(Ordering::Relaxed),
+            undo_records: self.undo_records.load(Ordering::Relaxed),
+            undo_journal_bytes: self.undo_journal_bytes.load(Ordering::Relaxed),
+            undo_journal_peak_bytes: self.undo_journal_peak_bytes.load(Ordering::Relaxed),
+            undo_journal_evictions: self.undo_journal_evictions.load(Ordering::Relaxed),
+            revert_rows_restored: self.revert_rows_restored.load(Ordering::Relaxed),
+            startup_unwound_blocks: self.startup_unwound_blocks.load(Ordering::Relaxed),
         }
     }
 
@@ -2458,6 +2677,9 @@ struct SenderLimits {
     on_gap: WormDbGapPolicy,
     overflow: WormDbOverflowPolicy,
     block_timeout: Duration,
+    /// Keep `BlockReverted::restore` (KV modes with reversible delivery); otherwise it is
+    /// dropped at enqueue so it costs no queue bytes.
+    keep_restore: bool,
 }
 
 /// Cloneable non-blocking enqueue handle for submitting events from the consensus writer
@@ -2481,6 +2703,13 @@ impl fmt::Debug for WormDbPushSender {
 }
 
 impl WormDbPushSender {
+    /// Whether `BlockReverted.restore` is kept (the undo journal is on); when `false`,
+    /// [`Self::try_enqueue`] discards it, so callers can skip building it.
+    #[must_use]
+    pub fn keeps_restore(&self) -> bool {
+        self.limits.keep_restore
+    }
+
     /// Attempts to enqueue `event` without blocking the caller (unless `overflow = Block`).
     ///
     /// Returns `true` if queued. Returns `false` when the event was dropped: the queue was full,
@@ -2490,17 +2719,25 @@ impl WormDbPushSender {
     /// [`WormDbSinkStats::gap`] (the caller needs no action: the latch carries the state).
     /// `BlockReverted` and `IrreversibleAdvanced` may exceed the byte budget by a fixed headroom
     /// (see [`control_event_byte_limit`]) and are refused only past it.
-    pub fn try_enqueue(&self, event: WormDbPushEvent) -> bool {
+    pub fn try_enqueue(&self, mut event: WormDbPushEvent) -> bool {
         let gap = &self.stats.gap;
         if gap.is_halted() {
             record_drop(&self.stats, &self.endpoint, WormDbDropReason::GapHalted);
             return false;
         }
+        if !self.limits.keep_restore
+            && let WormDbPushEvent::BlockReverted { restore, .. } = &mut event
+        {
+            *restore = Vec::new();
+        }
         let block_num = event.block_num();
-        // Fixed-size control events may exceed the block budget by a fixed headroom: an LIB
-        // advance must be able to drain a full irreversible gate, and a revert must reach the
-        // worker so the delivered chain stays consistent. The headroom still bounds them (the
-        // worker drains the channel in every state, so `queue_capacity` alone would not).
+        // Control events may exceed the block budget by a fixed headroom: an LIB advance must be
+        // able to drain a full irreversible gate, and a revert must reach the worker so the
+        // delivered chain stays consistent. The headroom still bounds them (the worker drains the
+        // channel in every state, so `queue_capacity` alone would not). An LIB advance is fixed
+        // size; a revert carries a variable `restore` list, which is dropped when the revert
+        // would not fit otherwise (the worker then rolls back from its undo journal or the
+        // persisted `undo:{n}`, and latches a gap only if neither exists).
         let control = !matches!(event, WormDbPushEvent::BlockApplied { .. });
         let byte_limit = if control {
             self.limits.control_max_bytes
@@ -2513,6 +2750,7 @@ impl WormDbPushSender {
         let deadline = self.block_deadline();
         let mut pending = QueuedEvent { seq, bytes, event };
         loop {
+            let bytes = pending.bytes;
             let reason = if self.reserve_bytes(bytes, byte_limit) {
                 match self.tx.try_send(pending) {
                     Ok(()) => {
@@ -2533,6 +2771,19 @@ impl WormDbPushSender {
                         return false;
                     }
                 }
+            } else if let WormDbPushEvent::BlockReverted { restore, .. } = &mut pending.event
+                && !restore.is_empty()
+            {
+                tracing::warn!(
+                    endpoint = %self.endpoint,
+                    block_num,
+                    restore_rows = restore.len(),
+                    "WormDB push queue has no room for a revert with its core restore list;                      enqueuing it without the list (the undo journal rolls the block back)"
+                );
+                *restore = Vec::new();
+                pending.bytes =
+                    u64::try_from(pending.event.approximate_size_bytes()).unwrap_or(u64::MAX);
+                continue;
             } else {
                 WormDbDropReason::QueueBytes
             };
@@ -2861,6 +3112,8 @@ impl ContinuityTracker {
 #[derive(Default)]
 struct EventEval {
     commands_ok: u64,
+    /// Undo-journal commands accepted (counted apart from `commands_ok`).
+    undo_ok: u64,
     applied_mutations: u64,
     applied_actions: u64,
     row_rejects: u64,
@@ -2903,6 +3156,245 @@ pub struct WormDbPushWorker {
     last_good_block: u32,
     probe_done: bool,
     first_gap_persisted: bool,
+    /// Reversible undo journal (KV modes with `irreversible_only = false`).
+    undo: UndoJournal,
+}
+
+/// Undo journal of the reversible window (`WormDbPushConfig::keeps_undo_journal`).
+#[derive(Default)]
+struct UndoJournal {
+    enabled: bool,
+    /// Approximate bytes of the records in `committed` and `pending`.
+    bytes: usize,
+    /// Byte cap of the in-memory records (older committed records are evicted past it).
+    max_bytes: usize,
+    /// Committed records evicted from memory by the byte cap.
+    evictions: u64,
+    /// Records of delivered (acknowledged) blocks, by block number.
+    committed: BTreeMap<u32, WormDbUndoRecord>,
+    /// Records captured for blocks not acknowledged yet, keyed by `(block_num, block_id)`, so a
+    /// replay after a reconnect reuses the pre-images read before the first attempt.
+    pending: HashMap<(u32, Checksum256), WormDbUndoRecord>,
+    /// Block numbers whose `undo:{n}` key may exist in WormDB (deleted once irreversible).
+    persisted: BTreeSet<u32>,
+    /// Highest LIB delivered (`meta:head` after a revert carries it).
+    lib: u32,
+    /// Startup: highest block WormDB holds above the delivered stream (`meta:head`), until the
+    /// replay reaches it or the worker unwinds it.
+    startup_top: Option<u32>,
+    /// Startup: highest LIB WormDB knows (`meta:lib`, or the LIB carried by `meta:head` when
+    /// higher); replayed blocks at or below it are not checked.
+    startup_lib: u32,
+    /// Startup: `meta:lib` stored in WormDB (undo keys above it may still exist).
+    startup_meta_lib: u32,
+    /// Startup: `meta:head` block id stored in WormDB.
+    startup_head_id: Checksum256,
+    /// Startup: `meta:head` stored in WormDB (its header is rewritten when unwinding to it).
+    startup_head: Option<WormDbHeadWatermark>,
+    /// Startup: headers of the persisted records of `(meta:lib, startup_top]`, plus the record
+    /// of the block the previous run was writing when it stopped (`meta:head + 1`); loaded on
+    /// first use (`None` until then).
+    startup_headers: Option<BTreeMap<u32, UndoHeader>>,
+    /// Startup: full records of the newest blocks in `startup_headers`, kept while they fit the
+    /// byte cap (counted in `bytes`). Older ones are read back from `undo:{n}` when needed.
+    startup_records: BTreeMap<u32, WormDbUndoRecord>,
+    /// Startup: largest record read so far (sizes the `undo:{n}` read batches).
+    startup_record_max_bytes: usize,
+}
+
+/// Header of a persisted undo record: enough to check a replayed block and to rebuild
+/// `meta:head` after unwinding, without holding the record's row pre-images.
+#[derive(Debug, Clone, Copy)]
+struct UndoHeader {
+    block_id: Checksum256,
+    previous_id: Checksum256,
+    timestamp_us: i64,
+    producer: u64,
+}
+
+impl From<&WormDbUndoRecord> for UndoHeader {
+    fn from(record: &WormDbUndoRecord) -> Self {
+        Self {
+            block_id: record.block_id,
+            previous_id: record.previous_id,
+            timestamp_us: record.timestamp_us,
+            producer: record.producer,
+        }
+    }
+}
+
+impl UndoJournal {
+    /// Caches a startup record (counted against the byte cap).
+    fn cache_startup_record(&mut self, block_num: u32, record: WormDbUndoRecord) {
+        self.bytes = self.bytes.saturating_add(record.approximate_size_bytes());
+        if let Some(old) = self.startup_records.insert(block_num, record) {
+            self.bytes = self.bytes.saturating_sub(old.approximate_size_bytes());
+        }
+    }
+
+    /// Takes a cached startup record out of the cache; its bytes are no longer counted.
+    fn take_startup_record(&mut self, block_num: u32) -> Option<WormDbUndoRecord> {
+        let record = self.startup_records.remove(&block_num)?;
+        self.bytes = self.bytes.saturating_sub(record.approximate_size_bytes());
+        Some(record)
+    }
+
+    fn clear_startup_records(&mut self) {
+        let freed: usize = self
+            .startup_records
+            .values()
+            .map(WormDbUndoRecord::approximate_size_bytes)
+            .sum();
+        self.bytes = self.bytes.saturating_sub(freed);
+        self.startup_records.clear();
+    }
+
+    /// Drops startup headers and records made irreversible by `lib` (the LIB block's header is
+    /// kept: a revert down to it reports its parent).
+    fn retain_startup_reversible(&mut self, lib: u32) {
+        if let Some(headers) = self.startup_headers.as_mut() {
+            headers.retain(|&k, _| k >= lib);
+        }
+        let mut freed = 0usize;
+        self.startup_records.retain(|&k, r| {
+            let keep = k >= lib;
+            if !keep {
+                freed = freed.saturating_add(r.approximate_size_bytes());
+            }
+            keep
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
+    }
+
+    fn startup_header(&self, block_num: u32) -> Option<UndoHeader> {
+        self.startup_headers
+            .as_ref()
+            .and_then(|h| h.get(&block_num))
+            .copied()
+    }
+
+    /// Adds a captured record unless one is already pending for `key`.
+    fn add_pending(&mut self, key: (u32, Checksum256), record: WormDbUndoRecord) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.pending.entry(key) {
+            self.bytes = self.bytes.saturating_add(record.approximate_size_bytes());
+            slot.insert(record);
+        }
+    }
+
+    fn take_pending(&mut self, key: &(u32, Checksum256)) -> Option<WormDbUndoRecord> {
+        let record = self.pending.remove(key)?;
+        self.bytes = self.bytes.saturating_sub(record.approximate_size_bytes());
+        Some(record)
+    }
+
+    /// Commits a delivered block's record, then evicts the oldest committed records while the
+    /// journal is over its block or byte cap (the newest record always stays).
+    fn commit(&mut self, block_num: u32, record: WormDbUndoRecord) {
+        self.bytes = self.bytes.saturating_add(record.approximate_size_bytes());
+        if let Some(old) = self.committed.insert(block_num, record) {
+            self.bytes = self.bytes.saturating_sub(old.approximate_size_bytes());
+        }
+        while self.committed.len() > MAX_IRREVERSIBLE_PENDING_BLOCKS
+            || (self.bytes > self.max_bytes && self.committed.len() > 1)
+        {
+            let Some((_, old)) = self.committed.pop_first() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(old.approximate_size_bytes());
+            self.evictions += 1;
+        }
+    }
+
+    fn remove_committed(&mut self, block_num: u32, block_id: &Checksum256) {
+        if self
+            .committed
+            .get(&block_num)
+            .is_some_and(|r| r.block_id == *block_id)
+            && let Some(old) = self.committed.remove(&block_num)
+        {
+            self.bytes = self.bytes.saturating_sub(old.approximate_size_bytes());
+        }
+    }
+
+    /// Drops records made irreversible by `lib` (the LIB block's header is kept: a revert down
+    /// to it reports its parent).
+    fn retain_reversible(&mut self, lib: u32) {
+        let mut freed = 0usize;
+        self.committed.retain(|&k, r| {
+            let keep = k >= lib;
+            if !keep {
+                freed = freed.saturating_add(r.approximate_size_bytes());
+            }
+            keep
+        });
+        self.pending.retain(|&(k, _), r| {
+            let keep = k > lib;
+            if !keep {
+                freed = freed.saturating_add(r.approximate_size_bytes());
+            }
+            keep
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
+    }
+
+    fn record_for(&self, block_num: u32, block_id: &Checksum256) -> Option<&WormDbUndoRecord> {
+        self.committed
+            .get(&block_num)
+            .filter(|r| r.block_id == *block_id)
+            .or_else(|| self.pending.get(&(block_num, *block_id)))
+    }
+
+    /// Header of `block_num` if journaled (`block_id` must match when it is non-zero).
+    fn header_for(&self, block_num: u32, block_id: &Checksum256) -> Option<UndoHeader> {
+        self.committed
+            .get(&block_num)
+            .filter(|r| block_id.is_zero() || r.block_id == *block_id)
+            .or_else(|| {
+                // Applied earlier in the same burst: not acknowledged yet, but its header is known.
+                if block_id.is_zero() {
+                    self.pending
+                        .iter()
+                        .find(|((n, _), _)| *n == block_num)
+                        .map(|(_, r)| r)
+                } else {
+                    self.pending.get(&(block_num, *block_id))
+                }
+            })
+            .map(UndoHeader::from)
+            .or_else(|| {
+                self.startup_header(block_num)
+                    .filter(|h| block_id.is_zero() || h.block_id == *block_id)
+            })
+    }
+}
+
+/// Result of a pipelined undo-journal read.
+enum UndoGet {
+    /// One value per key (`None` = absent).
+    Values(Vec<Option<Vec<u8>>>),
+    /// Transport failure or unexpected response: retry after the reconnect backoff.
+    Retry,
+    /// WormDB refused the read (or it cannot be sent): retrying would repeat the refusal.
+    Refused(String),
+}
+
+/// Outcome of capturing the undo records of a burst.
+enum CaptureOutcome {
+    Ready,
+    /// Transport failure: the burst is requeued.
+    Retry,
+    /// WormDB refused an undo read: the first reversible event of the burst is rejected.
+    Refused(String),
+}
+
+/// Outcome of the startup unwind step for the event at the front of the delivery queue.
+enum StartupStep {
+    /// Deliver the event normally.
+    Proceed,
+    /// Transport failure; the event stays queued.
+    Retry,
+    /// A gap was latched at the event.
+    Gap,
 }
 
 impl WormDbPushWorker {
@@ -2923,12 +3415,33 @@ impl WormDbPushWorker {
             on_gap,
             overflow: config.overflow,
             block_timeout: Duration::from_millis(config.block_timeout_ms),
+            keep_restore: config.keeps_undo_journal(),
         };
         if config.clear_gap_on_start {
             tracing::warn!(
                 endpoint = %config.endpoint,
                 "[wormdb].clear_gap_on_start is set: a persisted gap marker is deleted at startup; \
                  unset it once the key prefix is re-seeded so later gaps are not masked across restarts"
+            );
+        }
+        let mode_label = match config.mode {
+            WormDbPushMode::Kv => "kv",
+            WormDbPushMode::Exec { .. } => "exec",
+            WormDbPushMode::KvAndExec { .. } => "kv_and_exec",
+        };
+        tracing::info!(
+            endpoint = %config.endpoint,
+            mode = mode_label,
+            irreversible_only = config.irreversible_only,
+            undo_journal = config.keeps_undo_journal(),
+            on_gap = on_gap.as_str(),
+            "WormDB push sink configured"
+        );
+        if !config.irreversible_only && config.exec_procedure().is_some() {
+            tracing::warn!(
+                endpoint = %config.endpoint,
+                "[wormdb].irreversible_only = false with an EXEC procedure: the procedure receives \
+                 reversible BlockApplied and BlockReverted events and must undo reverted blocks itself"
             );
         }
         if config.set_worm_flag && config.writes_kv() {
@@ -2939,7 +3452,7 @@ impl WormDbPushWorker {
             );
         }
 
-        let worker = Self {
+        let mut worker = Self {
             config,
             on_gap,
             rx,
@@ -2959,7 +3472,10 @@ impl WormDbPushWorker {
             last_good_block: 0,
             probe_done: false,
             first_gap_persisted: false,
+            undo: UndoJournal::default(),
         };
+        worker.undo.enabled = worker.config.keeps_undo_journal();
+        worker.undo.max_bytes = worker.config.queue_max_bytes.min(UNDO_JOURNAL_MAX_BYTES);
 
         let task = tokio::spawn(worker.run());
         let sender = WormDbPushSender {
@@ -3511,10 +4027,37 @@ impl WormDbPushWorker {
             return;
         }
 
+        // Startup: blocks WormDB holds above the replayed stream are matched against their
+        // persisted undo records, or unwound before a diverging event is delivered. Until that
+        // window closes, a burst holds one checked event, or replayed blocks at or below the
+        // stored LIB (which need no check).
+        let mut startup_bound = None;
+        if self.undo.startup_top.is_some() {
+            match self.startup_step().await {
+                StartupStep::Proceed => {}
+                StartupStep::Retry | StartupStep::Gap => return,
+            }
+            if self.undo.startup_top.is_some() {
+                startup_bound = Some(self.undo.startup_lib);
+            }
+        }
+
         // Coalesce up to `MAX_PIPELINE_BURST_EVENTS` events that continue the delivered chain.
         let mut tentative = self.tracker;
-        let mut batch = Vec::new();
+        let mut batch: Vec<QueuedEvent> = Vec::new();
         while batch.len() < MAX_PIPELINE_BURST_EVENTS {
+            if let Some(bound) = startup_bound
+                && let Some(last) = batch.last()
+            {
+                let below_lib = |event: &WormDbPushEvent| matches!(event, WormDbPushEvent::BlockApplied { block_num, .. } if *block_num <= bound);
+                let next_below = matches!(
+                    self.pending_delivery.front(),
+                    Some(DeliveryItem::Event(queued)) if below_lib(&queued.event)
+                );
+                if !below_lib(&last.event) || !next_below {
+                    break;
+                }
+            }
             let verdict = match self.pending_delivery.front() {
                 Some(DeliveryItem::Event(queued)) => tentative.check(&queued.event),
                 _ => break,
@@ -3566,13 +4109,49 @@ impl WormDbPushWorker {
         // the pipelined burst were already written, so WormDB's `meta:head` can sit past the
         // marker's `last_good_block`; the persisted marker still halts every later start.
         let mut halted_in_batch = false;
+        // 0. Undo journal: capture the pre-images of reversible blocks (reused on a replay) and
+        // fetch persisted undo records of reverted blocks the journal no longer holds.
+        if self.undo.enabled {
+            match self.capture_undo(&batch).await {
+                CaptureOutcome::Ready => {}
+                CaptureOutcome::Retry => {
+                    self.requeue_front(None, batch);
+                    return;
+                }
+                CaptureOutcome::Refused(detail) => {
+                    // A deterministic refusal would repeat on every retry: reject the first
+                    // event that needs undo data. Events before it need none, so they are
+                    // delivered now (the next burst starts at the rejected one and re-reads).
+                    let idx = batch
+                        .iter()
+                        .position(|q| needs_undo_read(&q.event))
+                        .unwrap_or(0);
+                    if idx == 0 {
+                        let first = batch.remove(0);
+                        self.requeue_front(None, batch);
+                        self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                        self.reject_event(first, WormDbGapReason::EventRejected, &detail);
+                        return;
+                    }
+                    let rest = batch.split_off(idx);
+                    self.requeue_front(None, rest);
+                }
+            }
+        }
         // 1. Plan frames in order; stop at the first event that cannot be encoded.
         let mut frames = Vec::new();
         let mut plans = Vec::with_capacity(batch.len());
         let mut plan_error: Option<WormWireError> = None;
+        let mut lib_hint = self.undo.lib;
+        // Blocks whose `undo:{n}` this burst writes: an LIB advance later in the same burst
+        // deletes them too (they reach `persisted` only once their event is evaluated).
+        let mut burst_undo = BTreeSet::new();
         for queued in &batch {
             let mark = frames.len();
-            match self.plan_event_frames(&queued.event, &mut frames) {
+            let planned =
+                self.plan_event_frames(&queued.event, &mut frames, lib_hint, &mut burst_undo);
+            lib_hint = lib_hint.max(event_lib_block_num(&queued.event));
+            match planned {
                 Ok(plan) => plans.push(plan),
                 Err(err) => {
                     frames.truncate(mark);
@@ -3751,28 +4330,47 @@ impl WormDbPushWorker {
                 .commands_sent
                 .fetch_add(eval.commands_ok, Ordering::Relaxed);
         }
+        if eval.undo_ok > 0 {
+            self.stats
+                .undo_commands_sent
+                .fetch_add(eval.undo_ok, Ordering::Relaxed);
+        }
         let reason = if eval.event_failed {
             Some(WormDbGapReason::EventRejected)
         } else if eval.row_rejects > 0 {
             Some(WormDbGapReason::RowRejected)
+        } else if matches!(
+            plan.kind,
+            PlannedEventKind::BlockReverted {
+                undo_missing: true,
+                ..
+            }
+        ) {
+            Some(WormDbGapReason::RevertWithoutUndo)
         } else {
             None
         };
         if let Some(reason) = reason {
             // Errors were already counted per response.
-            let detail = eval.first_error.unwrap_or_default();
+            let detail = eval.first_error.unwrap_or_else(|| {
+                "no undo record for the reverted block in memory or in WormDB; its action \
+                 records were not rolled back"
+                    .to_owned()
+            });
             self.reject_event(queued, reason, &detail);
             return false;
         }
 
         self.stats.release_queued_bytes(queued.bytes);
         self.tracker.advance(&queued.event);
+        self.commit_undo(&plan.kind);
         match plan.kind {
             PlannedEventKind::BlockApplied {
                 block_num,
                 do_kv,
                 matched_mutations,
                 matched_actions,
+                ..
             } => {
                 let (applied_mutations, applied_actions) = if do_kv {
                     (eval.applied_mutations, eval.applied_actions)
@@ -3791,14 +4389,16 @@ impl WormDbPushWorker {
                     .store(block_num, Ordering::Relaxed);
                 self.last_good_block = block_num;
             }
-            PlannedEventKind::BlockReverted { new_head_block_num } => {
+            PlannedEventKind::BlockReverted {
+                new_head_block_num, ..
+            } => {
                 self.stats.reverts_pushed.fetch_add(1, Ordering::Relaxed);
                 self.stats
                     .last_pushed_block
                     .store(new_head_block_num, Ordering::Relaxed);
                 self.last_good_block = new_head_block_num;
             }
-            PlannedEventKind::IrreversibleAdvanced { lib_block_num } => {
+            PlannedEventKind::IrreversibleAdvanced { lib_block_num, .. } => {
                 self.stats
                     .last_pushed_block
                     .fetch_max(lib_block_num, Ordering::Relaxed);
@@ -4005,11 +4605,17 @@ impl WormDbPushWorker {
         let prefix = self.config.key_prefix.clone();
         let gap_key = format!("{prefix}meta:gap");
         let head_key = format!("{prefix}meta:head");
+        let lib_key = format!("{prefix}meta:lib");
         let probe_head = self.config.writes_kv();
-        let mut frames = Vec::with_capacity(2);
-        for key in [Some(&gap_key), probe_head.then_some(&head_key)]
-            .into_iter()
-            .flatten()
+        let probe_lib = self.undo.enabled;
+        let mut frames = Vec::with_capacity(3);
+        for key in [
+            Some(&gap_key),
+            probe_head.then_some(&head_key),
+            probe_lib.then_some(&lib_key),
+        ]
+        .into_iter()
+        .flatten()
         {
             match encode_len_prefixed_single(key.as_bytes(), max_frame) {
                 Ok(payload) => frames.push((CMD_GET, payload)),
@@ -4045,6 +4651,29 @@ impl WormDbPushWorker {
                         Ok(head) => {
                             self.tracker.startup_head = Some((head.block_num, head.block_id));
                             self.last_good_block = head.block_num;
+                            if probe_lib {
+                                let stored_lib = match &responses[2] {
+                                    WormWireResponse::Value(raw) => {
+                                        serde_json::from_slice::<WormDbLibWatermark>(raw)
+                                            .map_or(0, |lib| lib.lib_block_num)
+                                    }
+                                    _ => 0,
+                                };
+                                // `meta:head` carries the LIB known when it was written,
+                                // ahead of `meta:lib` when the previous run stopped before
+                                // delivering that LIB advance.
+                                self.undo.startup_meta_lib = stored_lib;
+                                self.undo.startup_lib =
+                                    stored_lib.max(head.lib_block_num).min(head.block_num);
+                                self.undo.lib = self.undo.lib.max(stored_lib);
+                                self.undo.startup_head_id = head.block_id;
+                                self.undo.startup_head = Some(head.clone());
+                                // Reversible blocks WormDB holds from the previous run, and the
+                                // block it may have been writing when it stopped: the replay
+                                // must either match them or unwind them (the window closes at
+                                // the first check when there is neither).
+                                self.undo.startup_top = Some(head.block_num);
+                            }
                             tracing::debug!(
                                 endpoint = %self.config.endpoint,
                                 stored_head_block = head.block_num,
@@ -4220,10 +4849,912 @@ impl WormDbPushWorker {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // Undo journal (reversible KV delivery)
+    // ------------------------------------------------------------------------
+
+    /// Prior values of the rows `block_num` changed, as `(key relative to the prefix, value)`
+    /// (`None` = the row did not exist): the core pre-images in `restore` first, then the rows
+    /// of the block's undo record that `restore` does not cover.
+    fn revert_rows(
+        &self,
+        block_num: u32,
+        block_id: &Checksum256,
+        restore: &[WormDbMutationRecord],
+    ) -> Vec<(String, Option<Vec<u8>>)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for m in restore.iter().filter(|m| self.config.matches_mutation(m)) {
+            let rel = row_rel_key(m.table_id, &m.key);
+            if seen.insert(rel.clone()) {
+                out.push((rel, (!m.is_delete).then(|| m.value.clone())));
+            }
+        }
+        if let Some(record) = self.undo.record_for(block_num, block_id) {
+            for (rel, prior) in record.row_preimages.iter().rev() {
+                if seen.insert(rel.clone()) {
+                    out.push((rel.clone(), prior.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Pipelined `GET`s for undo bookkeeping. [`UndoGet::Retry`] on a transport failure or an
+    /// unexpected response (the client is dropped and the read is retried after the reconnect
+    /// backoff); [`UndoGet::Refused`] when WormDB answers `ERR` or the request cannot be sent at
+    /// all, which a retry would only repeat.
+    async fn get_values(&mut self, keys: &[String]) -> UndoGet {
+        if keys.is_empty() {
+            return UndoGet::Values(Vec::new());
+        }
+        let max_frame = self.config.max_frame_bytes;
+        let mut frames = Vec::with_capacity(keys.len());
+        for key in keys {
+            match encode_len_prefixed_single(key.as_bytes(), max_frame) {
+                Ok(payload) => frames.push((CMD_GET, payload)),
+                Err(err) => {
+                    return UndoGet::Refused(format!("cannot read {key}: {err}"));
+                }
+            }
+        }
+        let Some(responses) = self.send_meta_frames(&frames).await else {
+            return UndoGet::Retry;
+        };
+        if responses.is_empty() {
+            // Refused before sending (not a transport failure): retrying sends the same frames.
+            return UndoGet::Refused("undo journal read refused before sending".to_owned());
+        }
+        self.stats
+            .undo_commands_sent
+            .fetch_add(responses.len() as u64, Ordering::Relaxed);
+        if responses.len() != keys.len() {
+            self.disconnect();
+            return UndoGet::Retry;
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for (key, response) in keys.iter().zip(responses) {
+            match response {
+                WormWireResponse::Value(value) => out.push(Some(value)),
+                WormWireResponse::Null => out.push(None),
+                WormWireResponse::Err(msg) => {
+                    self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                    return UndoGet::Refused(format!("WormDB refused GET {key}: {msg}"));
+                }
+                other => {
+                    self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        endpoint = %self.config.endpoint,
+                        key = %key,
+                        response_kind = other.kind_name(),
+                        "unexpected WormDB response reading undo journal data; retrying after reconnect"
+                    );
+                    self.disconnect();
+                    return UndoGet::Retry;
+                }
+            }
+        }
+        UndoGet::Values(out)
+    }
+
+    /// Captures the undo records of the reversible blocks in `batch` before anything is sent:
+    /// the value of every row each block changes, taken from earlier blocks of the burst or read
+    /// from WormDB in one pipelined round trip. A record captured for an earlier attempt of the
+    /// same `(block_num, block_id)` is reused, because WormDB may already hold that attempt's
+    /// writes. Reverted blocks without a record in memory get theirs from `undo:{n}`.
+    async fn capture_undo(&mut self, batch: &[QueuedEvent]) -> CaptureOutcome {
+        let prefix = self.config.key_prefix.clone();
+
+        // 1. Undo records of reverted blocks the journal does not hold.
+        let mut applied_here: HashSet<(u32, Checksum256)> = HashSet::new();
+        let mut fetch: Vec<(u32, Checksum256)> = Vec::new();
+        for queued in batch {
+            match &queued.event {
+                WormDbPushEvent::BlockApplied {
+                    block_num,
+                    block_id,
+                    is_irreversible: false,
+                    ..
+                } => {
+                    applied_here.insert((*block_num, *block_id));
+                }
+                WormDbPushEvent::BlockReverted {
+                    block_num,
+                    block_id,
+                    ..
+                } if !applied_here.contains(&(*block_num, *block_id))
+                    && self.undo.record_for(*block_num, block_id).is_none() =>
+                {
+                    fetch.push((*block_num, *block_id));
+                }
+                _ => {}
+            }
+        }
+        if !fetch.is_empty() {
+            let keys: Vec<String> = fetch
+                .iter()
+                .map(|(n, _)| format!("{prefix}undo:{n}"))
+                .collect();
+            let values = match self.get_values(&keys).await {
+                UndoGet::Values(values) => values,
+                UndoGet::Retry => return CaptureOutcome::Retry,
+                UndoGet::Refused(detail) => return CaptureOutcome::Refused(detail),
+            };
+            for ((block_num, block_id), value) in fetch.into_iter().zip(values) {
+                let Some(raw) = value else { continue };
+                match decode_undo_record(&raw) {
+                    Ok(record) if record.block_num == block_num && record.block_id == block_id => {
+                        self.undo.persisted.insert(block_num);
+                        self.undo.add_pending((block_num, block_id), record);
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!(
+                        endpoint = %self.config.endpoint,
+                        block_num,
+                        error = %err,
+                        "unreadable WormDB undo record"
+                    ),
+                }
+            }
+        }
+
+        // 2. Rows first changed in this burst by a block without a captured record.
+        let mut known: HashSet<String> = HashSet::new();
+        let mut need: Vec<String> = Vec::new();
+        let mut need_set: HashSet<String> = HashSet::new();
+        for queued in batch {
+            match &queued.event {
+                WormDbPushEvent::BlockApplied {
+                    block_num,
+                    block_id,
+                    is_irreversible,
+                    mutations,
+                    ..
+                } => {
+                    let capture = !*is_irreversible
+                        && !self.undo.pending.contains_key(&(*block_num, *block_id));
+                    for m in mutations.iter().filter(|m| self.config.matches_mutation(m)) {
+                        let rel = row_rel_key(m.table_id, &m.key);
+                        if capture && !known.contains(&rel) && need_set.insert(rel.clone()) {
+                            need.push(rel.clone());
+                        }
+                        known.insert(rel);
+                    }
+                }
+                WormDbPushEvent::BlockReverted {
+                    block_num,
+                    block_id,
+                    restore,
+                    ..
+                } => {
+                    for (rel, _) in self.revert_rows(*block_num, block_id, restore) {
+                        known.insert(rel);
+                    }
+                }
+                WormDbPushEvent::IrreversibleAdvanced { .. } => {}
+            }
+        }
+        let fetched: HashMap<String, Option<Vec<u8>>> = if need.is_empty() {
+            HashMap::new()
+        } else {
+            let keys: Vec<String> = need.iter().map(|rel| format!("{prefix}{rel}")).collect();
+            match self.get_values(&keys).await {
+                UndoGet::Values(values) => need.into_iter().zip(values).collect(),
+                UndoGet::Retry => return CaptureOutcome::Retry,
+                UndoGet::Refused(detail) => return CaptureOutcome::Refused(detail),
+            }
+        };
+
+        // 3. Build the records in stream order over a burst-local overlay of row values.
+        let mut overlay: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+        for queued in batch {
+            match &queued.event {
+                WormDbPushEvent::BlockApplied {
+                    block_num,
+                    block_id,
+                    previous_id,
+                    timestamp_us,
+                    producer,
+                    lib_block_num,
+                    is_irreversible,
+                    mutations,
+                    actions,
+                } => {
+                    let rows: Vec<(String, Option<Vec<u8>>)> = mutations
+                        .iter()
+                        .filter(|m| self.config.matches_mutation(m))
+                        .map(|m| {
+                            (
+                                row_rel_key(m.table_id, &m.key),
+                                (!m.is_delete).then(|| m.value.clone()),
+                            )
+                        })
+                        .collect();
+                    let key = (*block_num, *block_id);
+                    if !*is_irreversible && !self.undo.pending.contains_key(&key) {
+                        let mut seen: HashSet<&str> = HashSet::new();
+                        let mut row_preimages = Vec::new();
+                        for (rel, _) in &rows {
+                            if seen.insert(rel.as_str()) {
+                                let prior = overlay
+                                    .get(rel)
+                                    .or_else(|| fetched.get(rel))
+                                    .cloned()
+                                    .flatten();
+                                row_preimages.push((rel.clone(), prior));
+                            }
+                        }
+                        let action_keys = actions
+                            .iter()
+                            .filter(|a| self.config.matches_action(a))
+                            .map(|a| action_rel_key(*block_num, a.global_sequence))
+                            .collect();
+                        self.undo.add_pending(
+                            key,
+                            WormDbUndoRecord {
+                                block_num: *block_num,
+                                block_id: *block_id,
+                                previous_id: *previous_id,
+                                timestamp_us: *timestamp_us,
+                                producer: *producer,
+                                lib_block_num: *lib_block_num,
+                                action_keys,
+                                row_preimages,
+                            },
+                        );
+                    }
+                    for (rel, value) in rows {
+                        overlay.insert(rel, value);
+                    }
+                }
+                WormDbPushEvent::BlockReverted {
+                    block_num,
+                    block_id,
+                    restore,
+                    ..
+                } => {
+                    for (rel, prior) in self.revert_rows(*block_num, block_id, restore) {
+                        overlay.insert(rel, prior);
+                    }
+                }
+                WormDbPushEvent::IrreversibleAdvanced { .. } => {}
+            }
+        }
+        CaptureOutcome::Ready
+    }
+
+    /// Moves a delivered event's undo state forward (records become committed, reverted ones
+    /// and irreversible ones are dropped).
+    fn commit_undo(&mut self, kind: &PlannedEventKind) {
+        if !self.undo.enabled {
+            return;
+        }
+        match kind {
+            PlannedEventKind::BlockApplied {
+                block_num,
+                block_id,
+                lib_block_num,
+                undo_persisted,
+                ..
+            } => {
+                self.undo.lib = self.undo.lib.max(*lib_block_num);
+                if *undo_persisted {
+                    // Also when the record already left `pending` (the same block was reverted
+                    // and applied again within one burst): the key was written either way.
+                    self.undo.persisted.insert(*block_num);
+                }
+                if let Some(record) = self.undo.take_pending(&(*block_num, *block_id)) {
+                    // Bounded memory in a long finality stall: older records stay readable from
+                    // their persisted `undo:{n}` keys.
+                    self.undo.commit(*block_num, record);
+                }
+            }
+            PlannedEventKind::BlockReverted {
+                block_num,
+                block_id,
+                rows_restored,
+                ..
+            } => {
+                self.undo.remove_committed(*block_num, block_id);
+                self.undo.take_pending(&(*block_num, *block_id));
+                self.undo.persisted.remove(block_num);
+                self.stats
+                    .revert_rows_restored
+                    .fetch_add(*rows_restored, Ordering::Relaxed);
+            }
+            PlannedEventKind::IrreversibleAdvanced {
+                lib_block_num,
+                undo_deleted,
+            } => {
+                let lib = *lib_block_num;
+                self.undo.lib = self.undo.lib.max(lib);
+                for k in undo_deleted {
+                    self.undo.persisted.remove(k);
+                }
+                self.undo.retain_reversible(lib);
+                self.undo.retain_startup_reversible(lib);
+            }
+        }
+        self.publish_undo_stats();
+    }
+
+    /// Publishes the undo-journal gauges (`undo_records`, `undo_journal_bytes`, evictions).
+    fn publish_undo_stats(&self) {
+        self.stats
+            .undo_records
+            .store(self.undo.persisted.len() as u64, Ordering::Relaxed);
+        self.stats
+            .undo_journal_bytes
+            .store(self.undo.bytes as u64, Ordering::Relaxed);
+        self.stats
+            .undo_journal_peak_bytes
+            .fetch_max(self.undo.bytes as u64, Ordering::Relaxed);
+        self.stats
+            .undo_journal_evictions
+            .store(self.undo.evictions, Ordering::Relaxed);
+    }
+
+    /// Keys per `undo:{n}` read batch at startup: [`STARTUP_UNDO_GET_BATCH`] at most, fewer when
+    /// the records read so far are large (before any is read, a record is assumed to be as large
+    /// as a frame), so one batch of responses stays near the journal byte cap.
+    fn startup_get_batch(&self) -> u32 {
+        let per = if self.undo.startup_record_max_bytes == 0 {
+            self.config.max_frame_bytes
+        } else {
+            self.undo.startup_record_max_bytes
+        };
+        let keys = (self.undo.max_bytes / per.max(1)).clamp(1, STARTUP_UNDO_GET_BATCH);
+        u32::try_from(keys).unwrap_or(1)
+    }
+
+    /// Reads `undo:{n}` for `nums` in one round trip and decodes each (`None` = absent,
+    /// unreadable, or stored under another block number). A refused read latches a gap at
+    /// `gap_block`.
+    async fn read_undo_records(
+        &mut self,
+        nums: &[u32],
+        gap_block: u32,
+    ) -> Result<Vec<Option<WormDbUndoRecord>>, StartupStep> {
+        let prefix = self.config.key_prefix.clone();
+        let keys: Vec<String> = nums.iter().map(|n| format!("{prefix}undo:{n}")).collect();
+        let values = match self.get_values(&keys).await {
+            UndoGet::Values(values) => values,
+            UndoGet::Retry => return Err(StartupStep::Retry),
+            UndoGet::Refused(detail) => {
+                return Err(self.startup_gap(WormDbGapReason::EventRejected, gap_block, &detail));
+            }
+        };
+        let mut out = Vec::with_capacity(nums.len());
+        // Each raw value is dropped once decoded.
+        for (&n, value) in nums.iter().zip(values) {
+            let record = match value.map(|raw| decode_undo_record(&raw)) {
+                None => None,
+                Some(Ok(record)) if record.block_num == n => Some(record),
+                Some(_) => {
+                    tracing::warn!(
+                        endpoint = %self.config.endpoint,
+                        block_num = n,
+                        "unreadable WormDB undo record at startup"
+                    );
+                    None
+                }
+            };
+            if let Some(record) = &record {
+                self.undo.startup_record_max_bytes = self
+                    .undo
+                    .startup_record_max_bytes
+                    .max(record.approximate_size_bytes());
+            }
+            out.push(record);
+        }
+        Ok(out)
+    }
+
+    /// Loads, once per process, the headers of the persisted undo records of `(meta:lib, top]`
+    /// and of `top + 1`: the block the previous run was writing when it stopped (its `undo:{n}`
+    /// is sent before its rows, `meta:head` after them). That block joins the startup window
+    /// when its parent is the stored head. Every record found is tracked in `persisted`, so later
+    /// LIB advances delete it.
+    ///
+    /// Records are read newest first in batches; full records are kept in memory only while they
+    /// fit the journal byte cap, the rest are read back when a replay or an unwind needs them.
+    async fn load_startup_records(&mut self, top: u32, gap_block: u32) -> Result<(), StartupStep> {
+        if self.undo.startup_headers.is_some() {
+            return Ok(());
+        }
+        // A load interrupted by a transport failure starts over.
+        self.undo.clear_startup_records();
+        let window = u32::try_from(MAX_IRREVERSIBLE_PENDING_BLOCKS).unwrap_or(u32::MAX);
+        let partial = top.saturating_add(1);
+        let lo = self
+            .undo
+            .startup_meta_lib
+            .saturating_add(1)
+            .max(top.saturating_sub(window.saturating_sub(1)));
+        let mut headers = BTreeMap::new();
+        let mut partial_found = false;
+        let mut caching = true;
+        let mut hi = partial;
+        while hi >= lo {
+            let start = hi
+                .saturating_sub(self.startup_get_batch().saturating_sub(1))
+                .max(lo);
+            let nums: Vec<u32> = (start..=hi).rev().collect();
+            let records = self.read_undo_records(&nums, gap_block).await?;
+            for (n, record) in nums.into_iter().zip(records) {
+                let Some(record) = record else { continue };
+                // The key exists either way: track it so it is deleted once irreversible.
+                self.undo.persisted.insert(n);
+                if n == partial {
+                    if record.previous_id != self.undo.startup_head_id {
+                        tracing::warn!(
+                            endpoint = %self.config.endpoint,
+                            block_num = n,
+                            "WormDB undo record above the stored meta:head does not extend it; ignored"
+                        );
+                        continue;
+                    }
+                    partial_found = true;
+                }
+                headers.insert(n, UndoHeader::from(&record));
+                // Newest first: keep full records while they fit the cap, then headers only.
+                caching = caching
+                    && self
+                        .undo
+                        .bytes
+                        .saturating_add(record.approximate_size_bytes())
+                        <= self.undo.max_bytes;
+                if caching {
+                    self.undo.cache_startup_record(n, record);
+                }
+            }
+            self.publish_undo_stats();
+            if start <= lo {
+                break;
+            }
+            hi = start - 1;
+        }
+        if partial_found {
+            tracing::warn!(
+                endpoint = %self.config.endpoint,
+                block_num = partial,
+                "WormDB holds the undo record of the block after meta:head (the previous run \
+                 stopped while writing it); the replay must match that block or it is unwound"
+            );
+            self.undo.startup_top = Some(partial);
+        } else if top <= self.undo.startup_lib {
+            // Nothing reversible above the stored LIB.
+            self.undo.startup_top = None;
+        }
+        self.undo.startup_headers = Some(headers);
+        self.publish_undo_stats();
+        Ok(())
+    }
+
+    /// Startup window: WormDB holds blocks up to `startup_top` from the previous run. A replayed
+    /// block whose undo record has the same id is a replay (its stored pre-images are reused); a
+    /// different id, or a revert below the top, unwinds WormDB from the persisted records first.
+    async fn startup_step(&mut self) -> StartupStep {
+        let Some(stored_top) = self.undo.startup_top else {
+            return StartupStep::Proceed;
+        };
+        let Some(DeliveryItem::Event(front)) = self.pending_delivery.front() else {
+            return StartupStep::Proceed;
+        };
+        let gap_block = front.event.block_num();
+        let (is_applied, block_num, block_id) = match &front.event {
+            WormDbPushEvent::BlockApplied {
+                block_num,
+                block_id,
+                ..
+            } => (Some(true), *block_num, *block_id),
+            WormDbPushEvent::BlockReverted {
+                block_num,
+                block_id,
+                ..
+            } => (Some(false), *block_num, *block_id),
+            WormDbPushEvent::IrreversibleAdvanced { .. } => (None, 0, Checksum256::ZERO),
+        };
+        // Replayed blocks at or below the stored LIB need no check (and have no record).
+        if is_applied == Some(true) && block_num <= self.undo.startup_lib {
+            return StartupStep::Proceed;
+        }
+        // Load the records before anything else is delivered: every persisted key is tracked
+        // (deleted once irreversible) and a half-written block above meta:head joins the window.
+        if let Err(step) = self.load_startup_records(stored_top, gap_block).await {
+            return step;
+        }
+        let Some(top) = self.undo.startup_top else {
+            return StartupStep::Proceed;
+        };
+        let Some(is_applied) = is_applied else {
+            return StartupStep::Proceed;
+        };
+        if is_applied {
+            if block_num > top {
+                self.undo.startup_top = None;
+                return StartupStep::Proceed;
+            }
+        } else if block_num >= top {
+            self.undo.startup_top = None;
+            return StartupStep::Proceed;
+        }
+        if !is_applied {
+            return self.unwind_startup(top, block_num.saturating_add(1)).await;
+        }
+        let any_records = self
+            .undo
+            .startup_headers
+            .as_ref()
+            .is_some_and(|h| !h.is_empty());
+        match self.undo.startup_header(block_num) {
+            Some(header) if header.block_id == block_id => {
+                // Same block as WormDB holds: WormDB rows may already carry later values, so the
+                // stored pre-images are reused instead of being read again.
+                let record = match self.undo.take_startup_record(block_num) {
+                    Some(record) => Some(record),
+                    None => match self.read_undo_records(&[block_num], block_num).await {
+                        Ok(mut records) => records.pop().flatten(),
+                        Err(step) => return step,
+                    },
+                };
+                let Some(record) = record.filter(|r| r.block_id == block_id) else {
+                    return self.startup_gap(
+                        WormDbGapReason::StartupDivergence,
+                        block_num,
+                        "the undo record of the replayed block can no longer be read",
+                    );
+                };
+                self.undo.add_pending((block_num, block_id), record);
+                self.publish_undo_stats();
+                if block_num == top {
+                    self.undo.startup_top = None;
+                }
+                StartupStep::Proceed
+            }
+            Some(_) => self.unwind_startup(top, block_num).await,
+            None if !any_records => {
+                // No undo records at all (written by an older node, or by a sink that ran with
+                // irreversible_only): the replay cannot be verified below the stored head.
+                if block_num == top {
+                    self.undo.startup_top = None;
+                    if ids_conflict(&block_id, &self.undo.startup_head_id) {
+                        return self.startup_gap(
+                            WormDbGapReason::StartupDivergence,
+                            block_num,
+                            "the replayed block differs from the stored meta:head and WormDB holds \
+                             no undo records to unwind it",
+                        );
+                    }
+                }
+                StartupStep::Proceed
+            }
+            None => self.unwind_startup(top, block_num).await,
+        }
+    }
+
+    fn startup_gap(
+        &mut self,
+        reason: WormDbGapReason,
+        block_num: u32,
+        detail: &str,
+    ) -> StartupStep {
+        self.undo.startup_top = None;
+        tracing::error!(
+            endpoint = %self.config.endpoint,
+            block_num,
+            reason = reason.as_str(),
+            error = %detail,
+            "WormDB cannot be unwound to the block the node replays; latching a gap"
+        );
+        self.enter_gap_delivery(GapRecord {
+            reason,
+            first_missing_block: block_num,
+            from_sender: false,
+            reset_on_persist: false,
+            last_good_block: None,
+        });
+        StartupStep::Gap
+    }
+
+    /// `meta:head` after unwinding block `reverted` at startup: its parent, with the parent's
+    /// header when a startup record, the stored `meta:head`, or the journal knows it.
+    fn unwound_head_watermark(&self, reverted: u32) -> WormDbHeadWatermark {
+        let num = reverted.saturating_sub(1);
+        let id = self
+            .undo
+            .startup_header(reverted)
+            .map_or(Checksum256::ZERO, |h| h.previous_id);
+        let header = self
+            .undo
+            .startup_header(num)
+            .filter(|h| h.block_id == id)
+            .map(|h| (h.previous_id, h.timestamp_us, h.producer))
+            .or_else(|| {
+                self.undo
+                    .startup_head
+                    .as_ref()
+                    .filter(|h| h.block_num == num && h.block_id == id)
+                    .map(|h| (h.previous_id, h.timestamp_us, h.producer))
+            })
+            .or_else(|| {
+                self.undo
+                    .header_for(num, &id)
+                    .map(|h| (h.previous_id, h.timestamp_us, h.producer))
+            });
+        let (previous_id, timestamp_us, producer) = header.unwrap_or((Checksum256::ZERO, 0, 0));
+        WormDbHeadWatermark {
+            block_num: num,
+            block_id: id,
+            previous_id,
+            timestamp_us,
+            producer,
+            lib_block_num: self.undo.lib.max(self.undo.startup_lib),
+            reverted_block_num: Some(reverted),
+        }
+    }
+
+    /// Rolls WormDB back from `top` down to `lo` (inclusive) with the persisted undo records, so
+    /// it ends at block `lo - 1`. Per block: rows, action keys, `meta:head` (its parent), then
+    /// the `undo:{n}` key, so a stop part-way leaves at most one record above `meta:head`, which
+    /// the next start unwinds again (undoing a block twice writes the same values).
+    ///
+    /// Blocks are unwound newest first in chunks whose records fit the journal byte cap; each
+    /// chunk is written before the next one is read.
+    async fn unwind_startup(&mut self, top: u32, lo: u32) -> StartupStep {
+        if lo > top {
+            self.undo.startup_top = None;
+            return StartupStep::Proceed;
+        }
+        if let Some(missing) = (lo..=top).find(|&k| self.undo.startup_header(k).is_none()) {
+            return self.startup_gap(
+                WormDbGapReason::StartupDivergence,
+                lo,
+                &format!("no undo record for block {missing}"),
+            );
+        }
+        let mut hi = top;
+        loop {
+            let chunk = match self.startup_unwind_chunk(hi, lo).await {
+                Ok(chunk) => chunk,
+                Err(step) => {
+                    self.publish_undo_stats();
+                    return step;
+                }
+            };
+            let Some(chunk_lo) = chunk.last().map(|r| r.block_num) else {
+                return self.startup_gap(
+                    WormDbGapReason::StartupDivergence,
+                    lo,
+                    &format!("no undo record for block {hi}"),
+                );
+            };
+            // The chunk is held until it is written: count it in the journal gauge.
+            let chunk_bytes: usize = chunk
+                .iter()
+                .map(WormDbUndoRecord::approximate_size_bytes)
+                .sum();
+            self.undo.bytes = self.undo.bytes.saturating_add(chunk_bytes);
+            self.publish_undo_stats();
+            let written = self.write_unwind_chunk(&chunk, lo).await;
+            self.undo.bytes = self.undo.bytes.saturating_sub(chunk_bytes);
+            let new_head_id = chunk.last().map_or(Checksum256::ZERO, |r| r.previous_id);
+            drop(chunk);
+            if let Err(step) = written {
+                self.publish_undo_stats();
+                return step;
+            }
+
+            let new_head = chunk_lo.saturating_sub(1);
+            if let Some(headers) = self.undo.startup_headers.as_mut() {
+                headers.retain(|&k, _| k < chunk_lo);
+            }
+            for k in chunk_lo..=hi {
+                self.undo.persisted.remove(&k);
+            }
+            if !self.tracker.startup_checked {
+                self.tracker.startup_head = Some((new_head, new_head_id));
+            }
+            self.last_good_block = new_head;
+            self.stats
+                .startup_unwound_blocks
+                .fetch_add(u64::from(hi - chunk_lo + 1), Ordering::Relaxed);
+            self.stats
+                .last_pushed_block
+                .store(new_head, Ordering::Relaxed);
+            self.publish_undo_stats();
+            if chunk_lo <= lo {
+                break;
+            }
+            // WormDB now ends at `new_head`: a retry after a transport failure resumes there.
+            hi = new_head;
+            self.undo.startup_top = Some(hi);
+        }
+        self.undo.startup_top = None;
+        tracing::warn!(
+            endpoint = %self.config.endpoint,
+            unwound_from = top,
+            unwound_to = lo,
+            new_head_block = lo.saturating_sub(1),
+            "WormDB held blocks from a fork the node no longer follows; unwound them from the \
+             persisted undo records"
+        );
+        StartupStep::Proceed
+    }
+
+    /// Records of the next unwind chunk, newest first from `hi` down to at least `lo`: the run
+    /// of cached records from `hi` down, or else one read batch of the uncached ones. A read
+    /// batch stops at the first record that is gone or no longer matches its header.
+    async fn startup_unwind_chunk(
+        &mut self,
+        hi: u32,
+        lo: u32,
+    ) -> Result<Vec<WormDbUndoRecord>, StartupStep> {
+        let mut chunk = Vec::new();
+        let mut k = hi;
+        while let Some(record) = self.undo.take_startup_record(k) {
+            chunk.push(record);
+            if k <= lo {
+                break;
+            }
+            k -= 1;
+        }
+        if !chunk.is_empty() {
+            return Ok(chunk);
+        }
+        let batch = self.startup_get_batch();
+        let mut start = hi;
+        while start > lo
+            && hi - (start - 1) < batch
+            && !self.undo.startup_records.contains_key(&(start - 1))
+        {
+            start -= 1;
+        }
+        let nums: Vec<u32> = (start..=hi).rev().collect();
+        let records = self.read_undo_records(&nums, lo).await?;
+        for (n, record) in nums.into_iter().zip(records) {
+            match record {
+                Some(record)
+                    if self
+                        .undo
+                        .startup_header(n)
+                        .is_some_and(|h| h.block_id == record.block_id) =>
+                {
+                    chunk.push(record);
+                }
+                _ => break,
+            }
+        }
+        Ok(chunk)
+    }
+
+    /// Writes the rollback of one unwind chunk (records newest first) in one pipelined burst.
+    async fn write_unwind_chunk(
+        &mut self,
+        chunk: &[WormDbUndoRecord],
+        lo: u32,
+    ) -> Result<(), StartupStep> {
+        let max_frame = self.config.max_frame_bytes;
+        let prefix = self.config.key_prefix.clone();
+        let head_key = format!("{prefix}meta:head");
+        let exec_proc = match &self.config.mode {
+            WormDbPushMode::KvAndExec { procedure } => Some(procedure.clone()),
+            WormDbPushMode::Kv | WormDbPushMode::Exec { .. } => None,
+        };
+        let mut frames = Vec::new();
+        let mut data_ops = 0u64;
+        let mut undo_ops = 0u64;
+        let mut rows = 0u64;
+        let planned: Result<(), WormWireError> = (|| {
+            for record in chunk {
+                let k = record.block_num;
+                for (rel, prior) in record.row_preimages.iter().rev() {
+                    let key = format!("{prefix}{rel}");
+                    if let Some(value) = prior {
+                        frames.push((
+                            CMD_SET,
+                            encode_set_payload(key.as_bytes(), value, SET_FLAG_NONE, max_frame)?,
+                        ));
+                    } else {
+                        frames.push((
+                            CMD_DEL,
+                            encode_len_prefixed_single(key.as_bytes(), max_frame)?,
+                        ));
+                    }
+                    rows += 1;
+                    data_ops += 1;
+                }
+                for rel in &record.action_keys {
+                    let key = format!("{prefix}{rel}");
+                    frames.push((
+                        CMD_DEL,
+                        encode_len_prefixed_single(key.as_bytes(), max_frame)?,
+                    ));
+                    data_ops += 1;
+                }
+                let head_meta = self.unwound_head_watermark(k);
+                let head_val = serde_json::to_vec(&head_meta)
+                    .map_err(|e| WormWireError::Codec(e.to_string()))?;
+                frames.push((
+                    CMD_SET,
+                    encode_set_payload(head_key.as_bytes(), &head_val, SET_FLAG_NONE, max_frame)?,
+                ));
+                data_ops += 1;
+                // The EXEC procedure learns about the unwound block too. It goes before the
+                // undo DEL, so a stop part-way repeats it on the next start (at least once).
+                if let Some(proc_name) = exec_proc.as_deref() {
+                    let payload = encode_exec_block_reverted(&WormDbExecBlockReverted {
+                        new_head_block_num: k.saturating_sub(1),
+                        new_head_block_id: record.previous_id,
+                    });
+                    let kind = [EXEC_EVENT_KIND_BLOCK_REVERTED];
+                    let num_be = k.to_be_bytes();
+                    let args: [&[u8]; 4] = [&kind, &num_be, record.block_id.as_bytes(), &payload];
+                    frames.push((CMD_EXEC, encode_exec_payload(proc_name, &args, max_frame)?));
+                    data_ops += 1;
+                }
+                let key = format!("{prefix}undo:{k}");
+                frames.push((
+                    CMD_DEL,
+                    encode_len_prefixed_single(key.as_bytes(), max_frame)?,
+                ));
+                undo_ops += 1;
+                if let Some(channel) = self.non_empty_pub_channel() {
+                    let note = WormDbPubNotification::BlockReverted {
+                        block_num: k,
+                        block_id: record.block_id,
+                        new_head_block_num: k.saturating_sub(1),
+                        new_head_block_id: record.previous_id,
+                    };
+                    let msg = serde_json::to_vec(&note)
+                        .map_err(|e| WormWireError::Codec(e.to_string()))?;
+                    frames.push((
+                        CMD_PUB,
+                        encode_pub_payload(channel.as_bytes(), &msg, max_frame)?,
+                    ));
+                    data_ops += 1;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = planned {
+            return Err(self.startup_gap(WormDbGapReason::EventRejected, lo, &err.to_string()));
+        }
+        let Some(responses) = self.send_meta_frames(&frames).await else {
+            return Err(StartupStep::Retry);
+        };
+        let refused = responses.len() != frames.len()
+            || responses
+                .iter()
+                .any(|r| matches!(r, WormWireResponse::Err(_)));
+        if refused {
+            self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+            return Err(self.startup_gap(
+                WormDbGapReason::EventRejected,
+                lo,
+                "WormDB refused a write while unwinding blocks from the previous run",
+            ));
+        }
+        self.stats
+            .commands_sent
+            .fetch_add(data_ops, Ordering::Relaxed);
+        self.stats
+            .undo_commands_sent
+            .fetch_add(undo_ops, Ordering::Relaxed);
+        self.stats
+            .revert_rows_restored
+            .fetch_add(rows, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Plans the frames of one event. `lib_hint` is the highest LIB of the events delivered or
+    /// planned before it (carried by `meta:head` after a revert).
     fn plan_event_frames(
         &self,
         event: &WormDbPushEvent,
         frames: &mut Vec<(u8, Vec<u8>)>,
+        lib_hint: u32,
+        burst_undo: &mut BTreeSet<u32>,
     ) -> Result<PlannedEvent, WormWireError> {
         let max_frame = self.config.max_frame_bytes;
         let do_kv = matches!(
@@ -4260,6 +5791,7 @@ impl WormDbPushWorker {
                     .filter(|a| self.config.matches_action(a))
                     .collect();
 
+                let mut undo_persisted = false;
                 if do_kv {
                     let prefix = &self.config.key_prefix;
                     let flags = if self.config.set_worm_flag {
@@ -4267,6 +5799,31 @@ impl WormDbPushWorker {
                     } else {
                         SET_FLAG_NONE
                     };
+
+                    // Persist the undo record before the rows it protects, in the same pipeline.
+                    if self.undo.enabled
+                        && !*is_irreversible
+                        && let Some(record) = self.undo.pending.get(&(*block_num, *block_id))
+                    {
+                        let key = format!("{prefix}undo:{block_num}");
+                        match encode_undo_record(record).and_then(|bytes| {
+                            encode_set_payload(key.as_bytes(), &bytes, SET_FLAG_NONE, max_frame)
+                        }) {
+                            Ok(payload) => {
+                                frames.push((CMD_SET, payload));
+                                ops.push(PlannedOp::Undo { key });
+                                undo_persisted = true;
+                                burst_undo.insert(*block_num);
+                            }
+                            Err(err) => tracing::warn!(
+                                endpoint = %self.config.endpoint,
+                                block_num = *block_num,
+                                error = %err,
+                                "WormDB undo record exceeds max_frame_bytes; it is kept in memory \
+                                 only, so a restart cannot unwind this block if the node diverges"
+                            ),
+                        }
+                    }
 
                     for m in &matched_mutations {
                         let key = format!("{prefix}row:{}:{}", m.table_id, hex::encode(&m.key));
@@ -4369,9 +5926,12 @@ impl WormDbPushWorker {
                 Ok(PlannedEvent {
                     kind: PlannedEventKind::BlockApplied {
                         block_num: *block_num,
+                        block_id: *block_id,
+                        lib_block_num: *lib_block_num,
                         do_kv,
                         matched_mutations: matched_mutations.len() as u64,
                         matched_actions: matched_actions.len() as u64,
+                        undo_persisted,
                     },
                     ops,
                 })
@@ -4381,17 +5941,63 @@ impl WormDbPushWorker {
                 block_id,
                 new_head_block_num,
                 new_head_block_id,
+                restore,
             } => {
+                let mut undo_missing = false;
+                let mut rows_restored = 0u64;
                 if do_kv {
                     let prefix = &self.config.key_prefix;
+                    if self.undo.enabled {
+                        // Roll the block back: prior row values (core pre-images first, then the
+                        // journal), its action records, and its undo record.
+                        let record = self.undo.record_for(*block_num, block_id);
+                        undo_missing = record.is_none();
+                        for (rel, prior) in self.revert_rows(*block_num, block_id, restore) {
+                            let key = format!("{prefix}{rel}");
+                            let is_delete = prior.is_none();
+                            if let Some(value) = &prior {
+                                let p = encode_set_payload(
+                                    key.as_bytes(),
+                                    value,
+                                    SET_FLAG_NONE,
+                                    max_frame,
+                                )?;
+                                frames.push((CMD_SET, p));
+                            } else {
+                                let p = encode_len_prefixed_single(key.as_bytes(), max_frame)?;
+                                frames.push((CMD_DEL, p));
+                            }
+                            ops.push(PlannedOp::KvMutation {
+                                block_num: *block_num,
+                                key,
+                                is_delete,
+                                worm_value: None,
+                            });
+                            rows_restored += 1;
+                        }
+                        if let Some(record) = record {
+                            for rel in &record.action_keys {
+                                let key = format!("{prefix}{rel}");
+                                let p = encode_len_prefixed_single(key.as_bytes(), max_frame)?;
+                                frames.push((CMD_DEL, p));
+                                ops.push(PlannedOp::KvMutation {
+                                    block_num: *block_num,
+                                    key,
+                                    is_delete: true,
+                                    worm_value: None,
+                                });
+                            }
+                        }
+                    }
                     let head_key = format!("{prefix}meta:head");
+                    let parent = self.undo.header_for(*new_head_block_num, new_head_block_id);
                     let head_meta = WormDbHeadWatermark {
                         block_num: *new_head_block_num,
                         block_id: *new_head_block_id,
-                        previous_id: Checksum256::ZERO,
-                        timestamp_us: 0,
-                        producer: 0,
-                        lib_block_num: 0,
+                        previous_id: parent.map_or(Checksum256::ZERO, |h| h.previous_id),
+                        timestamp_us: parent.map_or(0, |h| h.timestamp_us),
+                        producer: parent.map_or(0, |h| h.producer),
+                        lib_block_num: lib_hint,
                         reverted_block_num: Some(*block_num),
                     };
                     let head_val = serde_json::to_vec(&head_meta)
@@ -4404,6 +6010,21 @@ impl WormDbPushWorker {
                     )?;
                     frames.push((CMD_SET, payload));
                     ops.push(PlannedOp::KvWatermark);
+
+                    // The undo record goes last: a stop before its DEL leaves it above the new
+                    // `meta:head`, where the next start finds it and unwinds the block again
+                    // (same values) instead of finding `meta:head` on a block without a record.
+                    let written_in_burst = burst_undo.remove(block_num);
+                    if self.undo.enabled
+                        && (written_in_burst
+                            || self.undo.record_for(*block_num, block_id).is_some()
+                            || self.undo.persisted.contains(block_num))
+                    {
+                        let key = format!("{prefix}undo:{block_num}");
+                        let p = encode_len_prefixed_single(key.as_bytes(), max_frame)?;
+                        frames.push((CMD_DEL, p));
+                        ops.push(PlannedOp::Undo { key });
+                    }
 
                     if let Some(channel) = self.non_empty_pub_channel() {
                         let note = WormDbPubNotification::BlockReverted {
@@ -4435,7 +6056,11 @@ impl WormDbPushWorker {
 
                 Ok(PlannedEvent {
                     kind: PlannedEventKind::BlockReverted {
+                        block_num: *block_num,
+                        block_id: *block_id,
                         new_head_block_num: *new_head_block_num,
+                        undo_missing,
+                        rows_restored,
                     },
                     ops,
                 })
@@ -4445,6 +6070,7 @@ impl WormDbPushWorker {
                 lib_block_id,
                 state_commitment,
             } => {
+                let mut undo_deleted = Vec::new();
                 if do_kv {
                     let prefix = &self.config.key_prefix;
                     let lib_key = format!("{prefix}meta:lib");
@@ -4460,6 +6086,26 @@ impl WormDbPushWorker {
                         encode_set_payload(lib_key.as_bytes(), &lib_val, SET_FLAG_NONE, max_frame)?;
                     frames.push((CMD_SET, payload));
                     ops.push(PlannedOp::KvWatermark);
+
+                    // Irreversible blocks can no longer be reverted: drop their undo records.
+                    if self.undo.enabled {
+                        let mut irreversible: BTreeSet<u32> = self
+                            .undo
+                            .persisted
+                            .range(..=*lib_block_num)
+                            .copied()
+                            .collect();
+                        let rest = burst_undo.split_off(&lib_block_num.saturating_add(1));
+                        irreversible.append(burst_undo);
+                        *burst_undo = rest;
+                        for k in irreversible {
+                            let key = format!("{prefix}undo:{k}");
+                            let p = encode_len_prefixed_single(key.as_bytes(), max_frame)?;
+                            frames.push((CMD_DEL, p));
+                            ops.push(PlannedOp::Undo { key });
+                            undo_deleted.push(k);
+                        }
+                    }
 
                     if let Some(channel) = self.non_empty_pub_channel() {
                         let note = WormDbPubNotification::LibAdvanced {
@@ -4491,6 +6137,7 @@ impl WormDbPushWorker {
                 Ok(PlannedEvent {
                     kind: PlannedEventKind::IrreversibleAdvanced {
                         lib_block_num: *lib_block_num,
+                        undo_deleted,
                     },
                     ops,
                 })
@@ -4660,6 +6307,26 @@ impl WormDbPushWorker {
                     }
                     _ => eval.commands_ok += 1,
                 },
+                PlannedOp::Undo { key } => match resp {
+                    WormWireResponse::Ok(_)
+                    | WormWireResponse::Value(_)
+                    | WormWireResponse::Null => eval.undo_ok += 1,
+                    other => {
+                        self.stats.last_error_count.fetch_add(1, Ordering::Relaxed);
+                        let detail = match other {
+                            WormWireResponse::Err(msg) => msg.clone(),
+                            other => format!("unexpected {}", other.kind_name()),
+                        };
+                        tracing::warn!(
+                            endpoint = %self.config.endpoint,
+                            key = %key,
+                            error = %detail,
+                            "WormDB rejected an undo journal write"
+                        );
+                        eval.event_failed = true;
+                        eval.first_error.get_or_insert(detail);
+                    }
+                },
             }
         }
         eval
@@ -4690,26 +6357,73 @@ enum PlannedOp {
     KvWatermark,
     Pub,
     Exec,
+    /// Undo-journal bookkeeping (`undo:{n}` `SET`/`DEL`).
+    Undo {
+        key: String,
+    },
 }
 
 enum PlannedEventKind {
     BlockApplied {
         block_num: u32,
+        block_id: Checksum256,
+        lib_block_num: u32,
         do_kv: bool,
         matched_mutations: u64,
         matched_actions: u64,
+        /// `undo:{block_num}` was written with this event.
+        undo_persisted: bool,
     },
     BlockReverted {
+        block_num: u32,
+        block_id: Checksum256,
         new_head_block_num: u32,
+        /// KV rollback without an undo record (action records could not be deleted).
+        undo_missing: bool,
+        /// Rows written back by this rollback.
+        rows_restored: u64,
     },
     IrreversibleAdvanced {
         lib_block_num: u32,
+        /// `undo:{n}` keys deleted with this event.
+        undo_deleted: Vec<u32>,
     },
 }
 
 struct PlannedEvent {
     kind: PlannedEventKind,
     ops: Vec<PlannedOp>,
+}
+
+/// Row key relative to `key_prefix` (`row:{table}:{hex}`).
+fn row_rel_key(table_id: u8, key: &[u8]) -> String {
+    format!("row:{table_id}:{}", hex::encode(key))
+}
+
+/// Action key relative to `key_prefix` (`action:{block}:{gseq}`).
+fn action_rel_key(block_num: u32, global_sequence: u64) -> String {
+    format!("action:{block_num}:{global_sequence}")
+}
+
+/// LIB an event carries (`0` for a revert).
+const fn event_lib_block_num(event: &WormDbPushEvent) -> u32 {
+    match event {
+        WormDbPushEvent::BlockApplied { lib_block_num, .. }
+        | WormDbPushEvent::IrreversibleAdvanced { lib_block_num, .. } => *lib_block_num,
+        WormDbPushEvent::BlockReverted { .. } => 0,
+    }
+}
+
+/// Whether capturing the undo data of `event` may read from WormDB (a reversible apply reads
+/// row pre-images, a revert may read its `undo:{n}`).
+const fn needs_undo_read(event: &WormDbPushEvent) -> bool {
+    matches!(
+        event,
+        WormDbPushEvent::BlockApplied {
+            is_irreversible: false,
+            ..
+        } | WormDbPushEvent::BlockReverted { .. }
+    )
 }
 
 async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
@@ -4720,5 +6434,90 @@ async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
         if *shutdown_rx.borrow() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod undo_journal_tests {
+    use super::*;
+
+    fn id(n: u32) -> Checksum256 {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        bytes[31] = 0x5A;
+        Checksum256::from_bytes(bytes)
+    }
+
+    fn record(n: u32) -> WormDbUndoRecord {
+        WormDbUndoRecord {
+            block_num: n,
+            block_id: id(n),
+            previous_id: id(n.saturating_sub(1)),
+            timestamp_us: i64::from(n),
+            producer: 1,
+            lib_block_num: 0,
+            action_keys: vec![format!("action:{n:04}:1")],
+            row_preimages: vec![("row:1:00".to_owned(), Some(vec![0u8; 1_000]))],
+        }
+    }
+
+    fn deliver(journal: &mut UndoJournal, n: u32) {
+        journal.add_pending((n, id(n)), record(n));
+        let committed = journal.take_pending(&(n, id(n))).expect("pending");
+        journal.commit(n, committed);
+    }
+
+    #[test]
+    fn byte_cap_evicts_oldest_committed_records_and_tracks_bytes() {
+        let size = record(1).approximate_size_bytes();
+        let mut journal = UndoJournal {
+            max_bytes: 3 * size + size / 2,
+            ..UndoJournal::default()
+        };
+        for n in 1..=10 {
+            deliver(&mut journal, n);
+            assert!(
+                journal.bytes <= journal.max_bytes,
+                "{} bytes",
+                journal.bytes
+            );
+        }
+        assert_eq!(
+            journal.committed.keys().copied().collect::<Vec<_>>(),
+            vec![8, 9, 10],
+            "the oldest records are evicted, the newest survive"
+        );
+        assert_eq!(journal.evictions, 7);
+        assert_eq!(journal.bytes, 3 * size);
+
+        // Pending records count toward the total; LIB drops both kinds.
+        journal.add_pending((11, id(11)), record(11));
+        journal.add_pending((11, id(11)), record(11));
+        assert_eq!(
+            journal.bytes,
+            4 * size,
+            "a duplicate pending record is not counted"
+        );
+        journal.remove_committed(9, &id(99));
+        assert_eq!(journal.bytes, 4 * size, "another fork's id removes nothing");
+        journal.remove_committed(9, &id(9));
+        assert_eq!(journal.bytes, 3 * size);
+        journal.retain_reversible(10);
+        assert_eq!(
+            journal.committed.keys().copied().collect::<Vec<_>>(),
+            vec![10]
+        );
+        assert_eq!(journal.bytes, 2 * size);
+
+        // A single record larger than the cap is still kept (the newest always stays).
+        let mut tiny = UndoJournal {
+            max_bytes: 16,
+            ..UndoJournal::default()
+        };
+        deliver(&mut tiny, 1);
+        deliver(&mut tiny, 2);
+        assert_eq!(tiny.committed.keys().copied().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(tiny.bytes, size);
+        assert_eq!(tiny.evictions, 1);
     }
 }
