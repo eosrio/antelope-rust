@@ -3,6 +3,38 @@
 All notable changes to **`antelope-rust`** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.0-beta.7] - 2026-12-09
+
+Track P6 Chain Signatures / Threshold MPC beta release of **`antelope-rust`**, shipping the hardened multi-process `antelope-mpc` companion network, zero-fork `#![no_std]` Rust `mpc.signer` contract (verified live on Alcor Testnet -> Ethereum Sepolia & finalized on Solana Devnet), the dual-client SHiP v1 shadow comparator (`antelope-node ship diff`), and the zero-dependency programmatic release video generator (`tools/release-video`).
+
+### Highlights
+
+- **Track P6 — Hardened Multi-Process Threshold MPC / Chain Signatures (`antelope-mpc`):**
+  - **Presignature-Free Threshold Cryptography Across 3 Domains:**
+    - **Domain 0 (`secp256k1` ECDSA):** Dealerless 2-round Pedersen DKG + proactive refresh (`GHSA-wgq8-vr6r-mqxm` threshold-change guard), compile-time single-use pairwise 1-of-16 OT Beaver triples (`BeaverTripleShare` non-`Clone`, verified public shares & `triple_id`), presignature-free 3-round ECDSA with **active identifiable abort** in Round 2/3 before revealing `s_i`, and strict `R.x < n` enforcement for Ethereum `ecrecover` / EIP-1559 (`recovery_id ∈ {0, 1}`).
+    - **Domain 1 (`Ed25519` FROST):** 2-round threshold Schnorr/Ed25519 supporting arbitrary-length cross-chain messages (such as native Solana wire transactions) bound on-chain via `SHA-256(ed25519_message) == payload_hash`, with strict subgroup/small-order torsion validation on all commitments.
+    - **Domain 2 (`BLS12-381` CKD):** 1-round publicly verifiable blinded Confidential Key Derivation with Spring `BLS_PRIMITIVES2` LE wire output.
+    - **Memory & Protocol Hardening:** Volatile `zeroize` scalar scrubbing across DKG, refresh, OT, ECDSA, FROST, and CKD; non-identity high-degree checks preventing degree collapse; strict `OnChainSignReceipt` `fc::raw` verification & atomic replay protection in `SavannaMpcObserver`; RFC 3986 URL percent-decoding and bounded FIFO caching (`4096`) on the HTTP API.
+  - **Multi-Process Encrypted Mesh, Vaults & Parallel Fan-Out (`antelope-mpc peer-keygen` / `antelope-mpc node --config <toml>`):**
+    - Mutually authenticated, forward-secret `AMPC01` encrypted TCP peer transport (pinned Ed25519 allowlist + ephemeral X25519 + `±30s` anti-replay + transcript-bound `HKDF-SHA256` + directional monotonic `ChaCha20-Poly1305`).
+    - Encrypted per-node share vaults (`ChaCha20-Poly1305` + `PBKDF2-HMAC-SHA256`, atomic tmp+fsync+rename, Feldman-verified on reload).
+    - Bounded TCP connect timeouts (`2s` RPC / `350ms` probe), parallel scoped-thread RPC fan-out across liveness discovery, `sync_block`, and ECDSA/FROST/CKD signing rounds, plus 5s dead-peer backoff on `sync_block`.
+    - Pure-Rust Ethereum EIP-55 / EIP-1559 Type-2 RLP and Solana Base58 / `SystemProgram::Transfer` transaction builders (`cross_chain.rs`).
+- **Zero-Fork Spring `(0, 0)` `mpc.signer` Contract (`contracts/mpc-signer`):**
+  - `#![no_std]` Rust smart contract compiling via `antelope-playground` (zero CDT) to **`21.6 KiB`** strict Spring `(0, 0)` MVP WASM + ABI 1.2 (`1,856 B` packed).
+  - Dual `env.k1_recover` verification (`derived_pubkey == root_pubkey + tweak*G` + `k1_recover(sig, payload_hash) == derived_pubkey`) with low-S enforcement, `OnChainSignReceipt` action return values committed into `action_mroot`, Mode 1 inline callback dispatch, Mode 2 off-chain fetch, zero-RAM-delta `respond`, `cancelreq` RAM reclamation, and zero-`chain_id` / self-reentrant callback guards.
+- **Live Multi-Chain Testnet Proof (Alcor Testnet -> Ethereum Sepolia & Solana Devnet):**
+  - Deployed `mpc.signer.wasm` on live Alcor Testnet (`antrusttest1`, block `#6175215`), ran 3-process networked DKG + encrypted vault reload + proactive refresh (`epoch 0 -> 1`).
+  - **Alcor Testnet ECDSA + Ethereum Sepolia:** `antrusttest1::sign` (`#6176383`) -> Savanna LIB `SavannaActionProof` -> 2-of-3 OT ECDSA -> live Alcor BPs verified both `env.k1_recover` checks and finalized `antrusttest1::respond` (`#6176395`, tx `000ce6595a19bd0ae1845e021dc5854162fb1915f0f47c1efc73cc4a027dfade`), and public Sepolia RPC `eth_sendRawTransaction` parsed the EIP-1559 tx and passed `ecrecover` to `0x3AbCb45F09aAee51B0D11B1B2A5F4ab1D4f4dCF1`.
+  - **Alcor Testnet -> Finalized Solana Devnet (Live 2-of-3 Kill Failover):** Triggered by live Alcor `antrusttest1::sign` (`#6203883`, tx `7ec9727e11de8ad4091153886cdc618d92594716c245ab4910ecfb4cf60b9248`), killed Node 3 live, signed with surviving `{1, 2}` on post-refresh `epoch 1` shares, and finalized on public **Solana Devnet** slot `531112852` (`64WrZ6TSK6nRyQJNuM8aw7snZkER2LXWiiQMBd4hXdHwWBmb9mWxxpX14qfRVmBc8By2etFczMu8aS9PAMypjhQn`, `3.83s` end-to-end, `SystemProgram::Transfer` + SPL Memo v2).
+- **Dual-Client SHiP v1 Shadow Comparator (`antelope-node ship diff`) & Fleet-Router Spec:**
+  - Compares live SHiP v1 streams from two endpoints (`antelope-rust` vs. `nodeos`) across blocks, traces, and deltas with canonical parity diagnostics and a `fleet-router` shadow integration specification.
+- **Programmatic Release Video Generator (`tools/release-video`):**
+  - Zero-dependency WebGL2 + Chrome CDP + `ffmpeg` animated release intro generator (`MP4` + budgeted `GIF`) parsed straight from `CHANGELOG.md`.
+- **Release Packaging & CI Ergonomics:**
+  - Release tarball now ships **`antelope-mpc`** alongside `antelope-node`, `antelope-cranelift-compiler`, and `antelope-playground`.
+  - Enabled `[profile.dev.package.{bls12_381,curve25519-dalek,k256}] opt-level = 2` (~4× faster debug ECC tests) and shared `OnceLock` compilation + Winch JIT warmup in `mpc_signer_e2e`.
+
 ## [0.1.0-beta.6] - 2026-12-08
 
 Major performance and multi-terabyte storage beta release of **`antelope-rust`**, cutting live RSS and writer-thread CPU sharply while introducing 4-mode stride-segmented storage (`native-v2` 64-block columnar Zstd, drop-in `AntelopeIO/spring` compatibility, zero-downtime `hybrid` migration, and legacy `native-v1`) plus offline streaming `repack` CLI tooling.

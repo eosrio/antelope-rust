@@ -80,7 +80,8 @@ jobs:
           cargo build --release --locked \
             --bin antelope-node \
             --bin antelope-cranelift-compiler \
-            --bin antelope-playground
+            --bin antelope-playground \
+            --bin antelope-mpc
 
       - name: Smoke-test built binaries
         shell: bash
@@ -88,6 +89,7 @@ jobs:
           set -euo pipefail
           ./target/release/antelope-node --version
           ./target/release/antelope-playground --version
+          ./target/release/antelope-mpc --version
           test -x ./target/release/antelope-cranelift-compiler
           ldd ./target/release/antelope-node || true
 
@@ -103,7 +105,8 @@ jobs:
           cp target/release/antelope-node "${STAGE}/"
           cp target/release/antelope-cranelift-compiler "${STAGE}/"
           cp target/release/antelope-playground "${STAGE}/"
-          chmod +x "${STAGE}/antelope-node" "${STAGE}/antelope-cranelift-compiler" "${STAGE}/antelope-playground"
+          cp target/release/antelope-mpc "${STAGE}/"
+          chmod +x "${STAGE}/antelope-node" "${STAGE}/antelope-cranelift-compiler" "${STAGE}/antelope-playground" "${STAGE}/antelope-mpc"
 
           cp specs/*.toml specs/README.md "${STAGE}/specs/"
           cp docs/examples/node-config.example.toml "${STAGE}/node-config.example.toml"

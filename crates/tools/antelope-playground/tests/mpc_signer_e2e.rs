@@ -33,6 +33,7 @@ use antelope_wasm_frontend::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use std::sync::OnceLock;
 
 const MPC_SIGNER_SOURCE: &str = include_str!("../../../../contracts/mpc-signer/src/lib.rs");
 
@@ -328,36 +329,47 @@ struct DeployedFixture {
     root_bls_pk: [u8; 96],
 }
 
+static MPC_SIGNER_COMPILED: OnceLock<CompiledContract> = OnceLock::new();
+static CALLBACK_RECEIVER_COMPILED: OnceLock<CompiledContract> = OnceLock::new();
+
 fn compile_mpc_signer() -> CompiledContract {
-    let compiled = compile_contract(&CompileRequest {
-        name: "mpc.signer".to_owned(),
-        frontend: CompilerFrontend::Rust,
-        source: MPC_SIGNER_SOURCE.to_owned(),
-        abi_json: None,
-    })
-    .expect("contracts/mpc-signer/src/lib.rs must compile cleanly");
-    assert!(
-        compiled.mvp_valid,
-        "mpc.signer must pass strict Spring (0, 0) MVP validation; diagnostics={:?}",
-        compiled.diagnostics
-    );
-    compiled
+    MPC_SIGNER_COMPILED
+        .get_or_init(|| {
+            let compiled = compile_contract(&CompileRequest {
+                name: "mpc.signer".to_owned(),
+                frontend: CompilerFrontend::Rust,
+                source: MPC_SIGNER_SOURCE.to_owned(),
+                abi_json: None,
+            })
+            .expect("contracts/mpc-signer/src/lib.rs must compile cleanly");
+            assert!(
+                compiled.mvp_valid,
+                "mpc.signer must pass strict Spring (0, 0) MVP validation; diagnostics={:?}",
+                compiled.diagnostics
+            );
+            compiled
+        })
+        .clone()
 }
 
 fn compile_callback_receiver() -> CompiledContract {
-    let compiled = compile_contract(&CompileRequest {
-        name: "receiver".to_owned(),
-        frontend: CompilerFrontend::Rust,
-        source: CALLBACK_RECEIVER_SOURCE.to_owned(),
-        abi_json: None,
-    })
-    .expect("callback receiver contract must compile cleanly");
-    assert!(
-        compiled.mvp_valid,
-        "receiver must pass strict Spring (0, 0) MVP validation; diagnostics={:?}",
-        compiled.diagnostics
-    );
-    compiled
+    CALLBACK_RECEIVER_COMPILED
+        .get_or_init(|| {
+            let compiled = compile_contract(&CompileRequest {
+                name: "receiver".to_owned(),
+                frontend: CompilerFrontend::Rust,
+                source: CALLBACK_RECEIVER_SOURCE.to_owned(),
+                abi_json: None,
+            })
+            .expect("callback receiver contract must compile cleanly");
+            assert!(
+                compiled.mvp_valid,
+                "receiver must pass strict Spring (0, 0) MVP validation; diagnostics={:?}",
+                compiled.diagnostics
+            );
+            compiled
+        })
+        .clone()
 }
 
 fn boot_and_deploy(min_timeout_blocks: u32) -> DeployedFixture {
@@ -400,6 +412,19 @@ fn boot_and_deploy(min_timeout_blocks: u32) -> DeployedFixture {
 
     let chain_id_hex = sb.status().expect("sandbox status").chain_id;
     assert_eq!(chain_id_hex.len(), 64);
+
+    // Warm the sandbox's Winch JIT module cache before billing `init` against the 150 ms
+    // objective CPU limit so debug-mode CI runners never flake on cold WASM compilation.
+    let _ = sb.simulate_action(ActionRequest::json(
+        "mpc.signer",
+        "init",
+        "mpc.signer",
+        json!({
+            "admin": "dev",
+            "chain_id": chain_id_hex,
+            "min_timeout_blocks": min_timeout_blocks,
+        }),
+    ));
 
     // Initialize `mpc.signer` (requires `mpc.signer@active` auth).
     let init_rep = sb
