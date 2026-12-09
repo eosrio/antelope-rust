@@ -462,6 +462,10 @@ pub struct MonitorSnapshot {
     /// exported on Prometheus `/metrics` once the runtime attaches its peer registry.
     #[serde(skip_serializing)]
     pub p2p_guard: Option<P2pServerStats>,
+    /// HTTP API writer queue counters (PRR-012, PRR-045), exported on Prometheus `/metrics`
+    /// once the runtime attaches its queue.
+    #[serde(skip_serializing)]
+    pub api_queue: Option<crate::api_queue::ApiQueueStatsSnapshot>,
     pub peers: Vec<PeerTelemetryView>,
     pub top_actions: Vec<ActionProfileView>,
     pub timeseries: Vec<TimeseriesPoint>,
@@ -607,6 +611,7 @@ struct TelemetryInner {
     state_commitment: Option<SharedStateCommitment>,
     ha_handle: Option<HaMeshHandle>,
     peer_registry: Option<Arc<PeerRegistry>>,
+    api_queue: Option<Arc<crate::api_queue::ApiQueueMetrics>>,
 }
 
 /// Lock-minimal shared node telemetry & profiling hub.
@@ -728,6 +733,7 @@ impl TelemetryHub {
                 state_commitment: None,
                 ha_handle: None,
                 peer_registry: None,
+                api_queue: None,
             }),
         })
     }
@@ -938,6 +944,16 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.peer_registry = Some(registry);
+    }
+
+    /// Attaches the HTTP API writer queue counters so Prometheus `/metrics` exports them
+    /// (PRR-012, PRR-045).
+    pub fn attach_api_queue_metrics(&self, metrics: Arc<crate::api_queue::ApiQueueMetrics>) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.api_queue = Some(metrics);
     }
 
     /// Attaches the live `[ha_mesh]` handle so Prometheus `/metrics` exports HA lease/quorum series.
@@ -1804,6 +1820,7 @@ impl TelemetryHub {
             state_commitment_digest,
             ha_metrics: g.ha_handle.as_ref().map(HaMeshHandle::metrics_snapshot),
             p2p_guard: g.peer_registry.as_ref().map(|r| r.stats()),
+            api_queue: g.api_queue.as_ref().map(|m| m.snapshot()),
             peers,
             top_actions,
             timeseries,
@@ -2048,6 +2065,64 @@ fn render_p2p_guard_metrics(out: &mut String, g: &P2pServerStats) {
     }
 }
 
+/// Renders the HTTP API writer queue series, labelled by lane (PRR-012, PRR-045).
+fn render_api_queue_metrics(out: &mut String, s: &crate::api_queue::ApiQueueStatsSnapshot) {
+    use crate::api_queue::{ApiLane, ApiLaneStats};
+    type Series = (
+        &'static str,
+        &'static str,
+        &'static str,
+        fn(&ApiLaneStats) -> u64,
+    );
+    let series: [Series; 3] = [
+        (
+            "antelope_api_queue_depth",
+            "gauge",
+            "HTTP API requests waiting for the chain writer, by lane.",
+            |l| l.depth,
+        ),
+        (
+            "antelope_api_executed_total",
+            "counter",
+            "HTTP API requests the chain writer started, by lane.",
+            |l| l.executed,
+        ),
+        (
+            "antelope_api_expired_total",
+            "counter",
+            "HTTP API requests dropped unexecuted because their deadline passed or their caller gave up while queued, by lane.",
+            |l| l.expired,
+        ),
+    ];
+    for (name, kind, help, value) in series {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        for lane in ApiLane::ALL {
+            let label = lane.as_str();
+            let _ = writeln!(out, "{name}{{lane=\"{label}\"}} {}", value(&s.lane(lane)));
+        }
+    }
+    let name = "antelope_api_rejected_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} HTTP API requests refused because the lane was full or the chain writer had stopped, by lane and reason."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for lane in ApiLane::ALL {
+        let label = lane.as_str();
+        let stats = s.lane(lane);
+        for (reason, value) in [
+            ("full", stats.rejected_full),
+            ("closed", stats.rejected_closed),
+        ] {
+            let _ = writeln!(
+                out,
+                "{name}{{lane=\"{label}\",reason=\"{reason}\"}} {value}"
+            );
+        }
+    }
+}
+
 /// Renders a [`MonitorSnapshot`] into standard Prometheus text exposition format (`0.0.4`).
 #[must_use]
 pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
@@ -2269,6 +2344,9 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
 
     if let Some(guard) = s.p2p_guard {
         render_p2p_guard_metrics(&mut out, &guard);
+    }
+    if let Some(api_queue) = s.api_queue {
+        render_api_queue_metrics(&mut out, &api_queue);
     }
 
     let _ = writeln!(
@@ -3836,7 +3914,7 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
 
-    fn test_init() -> TelemetryInit {
+    pub(super) fn test_init() -> TelemetryInit {
         TelemetryInit {
             network: "alcor-testnet".to_owned(),
             chain_id: Checksum256::from_bytes([0xAB; 32]),
@@ -4736,5 +4814,84 @@ mod tests {
         assert!(prom.contains("antelope_storage_bytes{component=\"ship_log\"} 9150"));
         assert!(prom.contains("antelope_storage_bytes{component=\"ship_index\"} 848"));
         assert!(prom.contains("antelope_storage_bytes{component=\"fork_db\"} 512"));
+    }
+}
+
+/// PRR-012: the writer's HTTP API queue is exported per lane on the Prometheus endpoint.
+#[cfg(test)]
+mod prr012_api_queue_metrics_tests {
+    use super::tests::test_init;
+    use super::*;
+    use crate::api_queue::{ApiEnvelope, ApiJob, ApiLane, ApiQueue, ApiQueueCapacities, ApiSkip};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    struct Job(ApiLane);
+
+    impl ApiJob for Job {
+        fn lane(&self) -> ApiLane {
+            self.0
+        }
+        fn skip(self, _reason: ApiSkip) {}
+    }
+
+    fn envelope(lane: ApiLane, deadline: Instant) -> ApiEnvelope<Job> {
+        ApiEnvelope::new(
+            Job(lane),
+            Instant::now(),
+            deadline,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    #[test]
+    fn prr012_prometheus_exports_api_queue_lanes() {
+        let hub = TelemetryHub::new(test_init());
+        let without = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(!without.contains("antelope_api_queue_depth"));
+
+        let queue = ApiQueue::new(ApiQueueCapacities {
+            txn: 1,
+            query: 4,
+            read_only: 1,
+        });
+        hub.attach_api_queue_metrics(queue.metrics());
+        let later = Instant::now() + Duration::from_secs(60);
+        let ring = || Ok(());
+        queue.enqueue(envelope(ApiLane::Txn, later), ring).unwrap();
+        assert!(queue.enqueue(envelope(ApiLane::Txn, later), ring).is_err());
+        queue
+            .enqueue(envelope(ApiLane::Query, later), ring)
+            .unwrap();
+        queue
+            .enqueue(envelope(ApiLane::Query, Instant::now()), ring)
+            .unwrap();
+        queue
+            .enqueue(envelope(ApiLane::Query, later), ring)
+            .unwrap();
+        // One query runs, the next has expired, one stays queued.
+        assert!(queue.pop_live(ApiLane::Query, Instant::now()).is_some());
+        let now = Instant::now() + Duration::from_millis(1);
+        assert!(queue.pop_live(ApiLane::Query, now).is_some());
+        queue.close();
+        assert!(
+            queue
+                .enqueue(envelope(ApiLane::ReadOnly, later), ring)
+                .is_err()
+        );
+
+        let prom = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(
+            prom.contains("# TYPE antelope_api_queue_depth gauge"),
+            "{prom}"
+        );
+        assert!(prom.contains("antelope_api_queue_depth{lane=\"query\"} 0"));
+        assert!(prom.contains("# TYPE antelope_api_executed_total counter"));
+        assert!(prom.contains("antelope_api_executed_total{lane=\"query\"} 2"));
+        assert!(prom.contains("antelope_api_expired_total{lane=\"query\"} 1"));
+        assert!(prom.contains("antelope_api_rejected_total{lane=\"txn\",reason=\"full\"} 1"));
+        assert!(
+            prom.contains("antelope_api_rejected_total{lane=\"read_only\",reason=\"closed\"} 1")
+        );
     }
 }

@@ -155,6 +155,12 @@ pub struct ProducerNodeConfig {
     /// Per-call ABI (de)serialization deadline in milliseconds for the HTTP and Deep APIs
     /// (Spring `abi-serializer-max-time-ms`, default `15`, PRR-045).
     pub abi_serializer_max_time_ms: u64,
+    /// Row-walk time limit of `get_table_rows` / `get_producers` in milliseconds (Spring
+    /// `http-max-response-time-ms`, default `15`, `-1` = unlimited, PRR-045).
+    pub http_max_response_time_ms: i64,
+    /// Rows `get_currency_balance`, `get_currency_stats` and `get_accounts_by_authorizers` may
+    /// scan in one request (`[http] max_scanned_rows`, default `100000`, PRR-045).
+    pub http_max_scanned_rows: u64,
     /// Read-only transaction options (Spring `read-only-threads` and window options, PRR-012).
     /// Unset threads resolve to `3` on a non-producer node with the HTTP API, `0` otherwise.
     pub read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions,
@@ -189,6 +195,8 @@ impl fmt::Debug for ProducerNodeConfig {
                 "abi_serializer_max_time_ms",
                 &self.abi_serializer_max_time_ms,
             )
+            .field("http_max_response_time_ms", &self.http_max_response_time_ms)
+            .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .field("read_only_trx", &self.read_only_trx)
             .field(
                 "production_pause_vote_timeout_ms",
@@ -220,6 +228,8 @@ impl Default for ProducerNodeConfig {
             production_pause_vote_timeout_ms: 0,
             enable_account_queries: false,
             abi_serializer_max_time_ms: crate::http_api::DEFAULT_ABI_SERIALIZER_MAX_TIME_MS,
+            http_max_response_time_ms: crate::http_api::DEFAULT_HTTP_MAX_RESPONSE_TIME_MS,
+            http_max_scanned_rows: crate::http_api::DEFAULT_HTTP_MAX_SCANNED_ROWS,
             read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions::default(),
         }
     }

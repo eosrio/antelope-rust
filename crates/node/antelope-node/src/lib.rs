@@ -6,6 +6,7 @@
 
 mod abi_codec;
 pub mod account_system_rows;
+pub mod api_queue;
 mod block_gate;
 pub mod block_log;
 pub mod block_log_spring;

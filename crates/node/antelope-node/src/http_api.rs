@@ -90,6 +90,14 @@ pub const DEFAULT_HTTP_ACCOUNTS_BY_AUTHORIZERS_LIMIT: u32 = DEFAULT_ACCOUNTS_BY_
 /// Default per-call ABI decode deadline (Spring `abi-serializer-max-time-ms`, `15`).
 pub const DEFAULT_ABI_SERIALIZER_MAX_TIME_MS: u64 = 15;
 
+/// Default row-walk time limit of `get_table_rows` and `get_producers` in milliseconds (Spring
+/// `http-max-response-time-ms`, `15`; PRR-045).
+pub const DEFAULT_HTTP_MAX_RESPONSE_TIME_MS: i64 = 15;
+
+/// Default cap on rows `get_currency_balance`, `get_currency_stats` and
+/// `get_accounts_by_authorizers` scan in one request (`[http] max_scanned_rows`, PRR-045).
+pub const DEFAULT_HTTP_MAX_SCANNED_ROWS: u64 = 100_000;
+
 /// Hard cap on entries per filter array (`accounts` / `keys`) in `/v1/chain/get_accounts_by_authorizers`.
 const MAX_AUTHORIZER_QUERY_FILTERS: usize = 1_024;
 
@@ -138,6 +146,11 @@ pub struct HttpApiConfig {
     /// `abi_bin_to_json` / `abi_json_to_bin`, block and trace action data, and JSON
     /// transactions (PRR-045, PRR-064).
     pub abi_serializer_max_time_ms: Option<u64>,
+    /// Row-walk time limit of `get_table_rows` and `get_producers` (Spring
+    /// `http-max-response-time-ms`, default 15 ms; `None` = unlimited). The walk stops once this
+    /// much time has passed since it started and answers the rows so far with `more` set; a
+    /// request's `time_limit_ms` can only narrow it (PRR-045).
+    pub max_response_time: Option<Duration>,
     /// Optional `Access-Control-Allow-Origin` header value (e.g. `Some("*".into())`).
     pub cors_origin: Option<String>,
     /// Short server version hash/tag emitted in `/v1/chain/get_info` (`server_version`).
@@ -166,6 +179,7 @@ impl HttpApiConfig {
             enable_account_queries: false,
             read_only_trx_enabled: true,
             abi_serializer_max_time_ms: Some(DEFAULT_ABI_SERIALIZER_MAX_TIME_MS),
+            max_response_time: http_max_response_time(DEFAULT_HTTP_MAX_RESPONSE_TIME_MS),
             cors_origin: None,
             server_version: format!("antelope-rust-{ver}"),
             server_version_string: format!("v{ver}"),
@@ -213,6 +227,66 @@ impl HttpApiConfig {
 impl Default for HttpApiConfig {
     fn default() -> Self {
         Self::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8888))
+    }
+}
+
+/// Validates a Spring `http-max-response-time-ms` value: `-1` (unlimited) or non-negative.
+pub fn validate_http_max_response_time_ms(ms: i64) -> Result<(), String> {
+    if ms < -1 {
+        return Err(format!(
+            "http-max-response-time-ms must be -1, or non-negative: {ms}"
+        ));
+    }
+    Ok(())
+}
+
+/// Converts a Spring `http-max-response-time-ms` value into [`HttpApiConfig::max_response_time`]
+/// (`-1`, or any negative value, is unlimited).
+#[must_use]
+pub fn http_max_response_time(ms: i64) -> Option<Duration> {
+    u64::try_from(ms).ok().map(Duration::from_millis)
+}
+
+/// Deadline and cancel flag of the HTTP request a blocking worker thread is serving
+/// (PRR-012, PRR-045).
+///
+/// [`HttpApiServer`] installs it for the duration of each handler, so a [`ChainApiService`] can
+/// bound and cancel the chain writer work it queues for the request without a signature change.
+#[derive(Debug, Clone)]
+pub struct RequestContext {
+    /// The instant the request answers `408`.
+    pub deadline: Instant,
+    /// Set by the connection task once the request has answered `408`.
+    pub cancel: Arc<AtomicBool>,
+}
+
+thread_local! {
+    static REQUEST_CONTEXT: std::cell::RefCell<Option<RequestContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The [`RequestContext`] of the request this thread is serving, if any.
+#[must_use]
+pub fn current_request_context() -> Option<RequestContext> {
+    REQUEST_CONTEXT.with(|c| c.borrow().clone())
+}
+
+/// Installs `ctx` as this thread's [`RequestContext`] until the guard drops.
+#[must_use]
+pub fn enter_request_context(ctx: RequestContext) -> RequestContextGuard {
+    let prev = REQUEST_CONTEXT.with(|c| c.replace(Some(ctx)));
+    RequestContextGuard { prev }
+}
+
+/// Restores the previous [`RequestContext`] when dropped.
+pub struct RequestContextGuard {
+    prev: Option<RequestContext>,
+}
+
+impl Drop for RequestContextGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        REQUEST_CONTEXT.with(|c| *c.borrow_mut() = prev);
     }
 }
 
@@ -1217,6 +1291,19 @@ pub trait ChainApiService: Send + Sync + 'static {
     /// Queries raw contract table rows across primary or secondary indexes.
     fn get_table_rows_raw(&self, req: &TableRowsRequest) -> Result<TableRowsRawResult, ApiError>;
 
+    /// [`Self::get_table_rows_raw`] with Spring's row-walk time limit
+    /// (`http-max-response-time-ms`, narrowed by the request's `time_limit_ms`): once
+    /// `time_limit` has passed since the walk started it stops and answers the rows so far with
+    /// `more = true` and the `next_key` to resume from, returning at least one row when one is
+    /// in range (PRR-045). `None` is unlimited. The default ignores the limit.
+    fn get_table_rows_raw_with_time_limit(
+        &self,
+        req: &TableRowsRequest,
+        _time_limit: Option<Duration>,
+    ) -> Result<TableRowsRawResult, ApiError> {
+        self.get_table_rows_raw(req)
+    }
+
     /// Queries token balances for `(code, account)` with optional case-insensitive symbol filter.
     fn get_currency_balance(
         &self,
@@ -1237,6 +1324,16 @@ pub trait ChainApiService: Send + Sync + 'static {
         &self,
         req: &ProducersQueryRequest,
     ) -> Result<ProducersQueryResult, ApiError>;
+
+    /// [`Self::get_producers_raw`] with Spring's row-walk time limit, as
+    /// [`Self::get_table_rows_raw_with_time_limit`]: `more` names the next producer.
+    fn get_producers_raw_with_time_limit(
+        &self,
+        req: &ProducersQueryRequest,
+        _time_limit: Option<Duration>,
+    ) -> Result<ProducersQueryResult, ApiError> {
+        self.get_producers_raw(req)
+    }
 
     /// Computes the required subset of `available_keys` needed to authorize `trx`.
     fn get_required_keys(
@@ -1265,6 +1362,19 @@ pub trait ChainApiService: Send + Sync + 'static {
         packed_trx: &PackedTransaction,
         read_only: bool,
     ) -> Result<TransactionTrace, ApiError>;
+
+    /// Executes `packed_trx` as a Spring `compute_transaction` dry run
+    /// (`/v1/chain/compute_transaction`): authorization is checked without failing on missing
+    /// signatures, every state change is rolled back, and the transaction is neither queued
+    /// nor relayed (PRR-012). The default reports the endpoint as unsupported.
+    fn compute_transaction(
+        &self,
+        _packed_trx: &PackedTransaction,
+    ) -> Result<TransactionTrace, ApiError> {
+        Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            "compute_transaction is not supported by this service".into(),
+        )))
+    }
 
     /// Exports a portable v8 snapshot for `POST /v1/producer/create_snapshot` (invoked ONLY
     /// when [`HttpApiConfig::enable_admin_snapshot_api`] is `true`).
@@ -2161,6 +2271,12 @@ async fn handle_connection(
         let blocking_fut = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _in_flight_guard = in_flight_guard;
+            // Writer work queued for this request carries its deadline and cancel flag
+            // (PRR-012, PRR-045).
+            let _request_ctx = enter_request_context(RequestContext {
+                deadline,
+                cancel: Arc::clone(&worker_cancel),
+            });
             dispatch_http_request_with_cancel(
                 &dispatch_state.config,
                 dispatch_state.service.as_ref(),
@@ -2208,6 +2324,7 @@ async fn handle_connection(
 const BASE_SUPPORTED_APIS: &[&str] = &[
     "/v1/chain/abi_bin_to_json",
     "/v1/chain/abi_json_to_bin",
+    "/v1/chain/compute_transaction",
     "/v1/chain/get_abi",
     "/v1/chain/get_account",
     "/v1/chain/get_action_proof",
@@ -2320,6 +2437,14 @@ fn dispatch_http_request_with_cancel(
         "/v1/chain/push_transaction" | "/v1/chain/send_transaction" => {
             require_post(is_post, method, method_tag)
                 .and_then(|()| handle_push_transaction(config, service, body, false, 202, cancel))
+        }
+        // Spring registers it unconditionally and runs it as a `dry_run` transaction
+        // (`chain_plugin.cpp:2602`, PRR-012).
+        "/v1/chain/compute_transaction" => {
+            require_post(is_post, method, method_tag).and_then(|()| {
+                require_params_body(body)?;
+                handle_compute_transaction(config, service, body, cancel)
+            })
         }
         "/v1/chain/send_read_only_transaction" => require_post(is_post, method, method_tag)
             .and_then(|()| {
@@ -3346,6 +3471,8 @@ fn handle_get_table_rows(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let time_limit = row_walk_time_limit(config, &params)?;
+
     let req = TableRowsRequest {
         code,
         scope,
@@ -3358,12 +3485,15 @@ fn handle_get_table_rows(
         reverse,
         show_payer,
     };
-    let raw = service.get_table_rows_raw(&req).map_err(|err| match err {
-        ApiError::BadRequest(msg) | ApiError::Spring(SpringRpcError::ChainTypeException(msg)) => {
-            ApiError::Spring(SpringRpcError::ContractTableQueryException(msg))
-        }
-        other => other,
-    })?;
+    let raw = service
+        .get_table_rows_raw_with_time_limit(&req, time_limit)
+        .map_err(|err| match err {
+            ApiError::BadRequest(msg)
+            | ApiError::Spring(SpringRpcError::ChainTypeException(msg)) => {
+                ApiError::Spring(SpringRpcError::ContractTableQueryException(msg))
+            }
+            other => other,
+        })?;
 
     // Decode table rows strictly off-thread via `rs_abieos` when `json == true`. As in Spring
     // (`binary_to_variant` with `abi-serializer-max-time-ms` per row), a row that does not
@@ -3413,6 +3543,35 @@ fn handle_get_table_rows(
             "next_key": raw.next_key,
         }),
     ))
+}
+
+/// Spring's row-walk limit: `http-max-response-time-ms`, narrowed by the request's optional
+/// `time_limit_ms` (`chain_plugin.hpp:587`, `chain_plugin.cpp:1817`). `None` is unlimited.
+fn row_walk_time_limit(
+    config: &HttpApiConfig,
+    params: &Map<String, Value>,
+) -> Result<Option<Duration>, ApiError> {
+    let requested = match params.get("time_limit_ms") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(n.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(
+            || ApiError::BadRequest("'time_limit_ms' must be an unsigned 32-bit integer".into()),
+        )?),
+        Some(Value::String(s)) => {
+            Some(s.trim().parse::<u32>().map_err(|_| {
+                ApiError::BadRequest(format!("invalid integer 'time_limit_ms' '{s}'"))
+            })?)
+        }
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "'time_limit_ms' must be an unsigned 32-bit integer".into(),
+            ));
+        }
+    }
+    .map(|ms| Duration::from_millis(u64::from(ms)));
+    Ok(match (config.max_response_time, requested) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
 }
 
 fn handle_get_currency_balance(
@@ -3492,8 +3651,10 @@ fn handle_get_producers(
     }
     .min(MAX_PRODUCERS_LIMIT);
 
+    let time_limit = row_walk_time_limit(config, &params)?;
+
     let req = ProducersQueryRequest { lower_bound, limit };
-    let res = service.get_producers_raw(&req)?;
+    let res = service.get_producers_raw_with_time_limit(&req, time_limit)?;
 
     let eosio = Name::from_str("eosio").expect("valid name eosio");
     let producers_tbl = Name::from_str("producers").expect("valid name producers");
@@ -3819,6 +3980,31 @@ fn handle_push_transaction(
     let processed = format_transaction_trace(&trace, &timing, &mut abi_cache)?;
     Ok((
         success_status,
+        json!({
+            "transaction_id": trace.id.to_string(),
+            "processed": processed,
+        }),
+    ))
+}
+
+/// `/v1/chain/compute_transaction` (Spring `read_only::compute_transaction`): the same
+/// `{transaction_id, processed}` shape as `push_transaction`, answered `200`. Signatures are
+/// optional. Unlike Spring (`return_failure_trace = true`), a transaction that fails answers
+/// the error rather than a failure trace.
+fn handle_compute_transaction(
+    config: &HttpApiConfig,
+    service: &dyn ChainApiService,
+    body: &[u8],
+    cancel: &AtomicBool,
+) -> Result<(u16, Value), ApiError> {
+    let params = parse_json_object(body)?;
+    let mut abi_cache = AbiCache::new(service, config, cancel);
+    let packed = parse_packed_transaction_params(&params, true, &mut abi_cache)?;
+    let trace = service.compute_transaction(&packed)?;
+    let timing = service.timing_spec();
+    let processed = format_transaction_trace(&trace, &timing, &mut abi_cache)?;
+    Ok((
+        200,
         json!({
             "transaction_id": trace.id.to_string(),
             "processed": processed,
@@ -6969,5 +7155,332 @@ mod prr045_abi_codec_tests {
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["rows"][0], json!({ "bytes": [1, 2, 3] }));
         assert_eq!(abi_codec::abi_parses_on_this_thread(), parses + 2);
+    }
+}
+
+/// PRR-012 / PRR-045: request context for queued writer work, Spring's row-walk time limit and
+/// `compute_transaction`.
+#[cfg(test)]
+mod prr012_prr045_request_context_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn n(s: &str) -> Name {
+        Name::from_str(s).unwrap()
+    }
+
+    /// Records what the HTTP layer hands the service.
+    #[derive(Default)]
+    struct RecordingService {
+        time_limits: Mutex<Vec<Option<Duration>>>,
+        compute_calls: AtomicUsize,
+        push_calls: AtomicUsize,
+        /// `get_table_rows` waits for its request's cancel flag and records whether it saw it.
+        wait_for_cancel: bool,
+        saw_cancel: Mutex<Option<bool>>,
+        saw_context: Mutex<Option<Duration>>,
+    }
+
+    fn unsupported<T>() -> Result<T, ApiError> {
+        Err(ApiError::Internal("not used by this test".into()))
+    }
+
+    fn trace() -> TransactionTrace {
+        TransactionTrace {
+            id: Checksum256::from_bytes([0x11; 32]),
+            block_num: 7,
+            block_time: BlockSlot::new(100),
+            receipt: None,
+            net_usage: 0,
+            scheduled: false,
+            action_traces: Vec::new(),
+        }
+    }
+
+    impl ChainApiService for RecordingService {
+        fn timing_spec(&self) -> TimingSpec {
+            TimingSpec {
+                block_interval_ms: 500,
+                epoch_ms: 946_684_800_000,
+                blocks_per_round: 12,
+            }
+        }
+        fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+            unsupported()
+        }
+        fn get_signed_block(&self, _lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+            unsupported()
+        }
+        fn get_account(&self, _account: Name) -> Result<AccountQueryInfo, ApiError> {
+            unsupported()
+        }
+        fn get_abi_bytes(&self, _account: Name) -> Result<Vec<u8>, ApiError> {
+            Ok(Vec::new())
+        }
+        fn get_code_hash(&self, _account: Name) -> Result<Checksum256, ApiError> {
+            unsupported()
+        }
+        fn get_raw_code_and_abi(&self, _account: Name) -> Result<RawCodeAndAbi, ApiError> {
+            unsupported()
+        }
+        fn get_table_rows_raw(
+            &self,
+            _req: &TableRowsRequest,
+        ) -> Result<TableRowsRawResult, ApiError> {
+            unsupported()
+        }
+        fn get_table_rows_raw_with_time_limit(
+            &self,
+            _req: &TableRowsRequest,
+            time_limit: Option<Duration>,
+        ) -> Result<TableRowsRawResult, ApiError> {
+            self.time_limits.lock().unwrap().push(time_limit);
+            if self.wait_for_cancel {
+                let ctx = current_request_context().expect("request context installed");
+                *self.saw_context.lock().unwrap() =
+                    Some(ctx.deadline.saturating_duration_since(Instant::now()));
+                let give_up = Instant::now() + Duration::from_secs(10);
+                while !ctx.cancel.load(Ordering::Relaxed) && Instant::now() < give_up {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                *self.saw_cancel.lock().unwrap() = Some(ctx.cancel.load(Ordering::Relaxed));
+            }
+            Ok(TableRowsRawResult::default())
+        }
+        fn get_currency_balance(
+            &self,
+            _code: Name,
+            _account: Name,
+            _symbol_filter: Option<&str>,
+        ) -> Result<Vec<Asset>, ApiError> {
+            unsupported()
+        }
+        fn get_currency_stats(
+            &self,
+            _code: Name,
+            _symbol: &str,
+        ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
+            unsupported()
+        }
+        fn get_producers_raw(
+            &self,
+            _req: &ProducersQueryRequest,
+        ) -> Result<ProducersQueryResult, ApiError> {
+            unsupported()
+        }
+        fn get_producers_raw_with_time_limit(
+            &self,
+            _req: &ProducersQueryRequest,
+            time_limit: Option<Duration>,
+        ) -> Result<ProducersQueryResult, ApiError> {
+            self.time_limits.lock().unwrap().push(time_limit);
+            Ok(ProducersQueryResult {
+                rows: Vec::new(),
+                more: None,
+                global_row_bytes: None,
+            })
+        }
+        fn get_required_keys(
+            &self,
+            _trx: &Transaction,
+            _available_keys: &[WirePublicKey],
+        ) -> Result<Vec<WirePublicKey>, ApiError> {
+            unsupported()
+        }
+        fn push_transaction(
+            &self,
+            _packed_trx: &PackedTransaction,
+            _read_only: bool,
+        ) -> Result<TransactionTrace, ApiError> {
+            self.push_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(trace())
+        }
+        fn compute_transaction(
+            &self,
+            _packed_trx: &PackedTransaction,
+        ) -> Result<TransactionTrace, ApiError> {
+            self.compute_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(trace())
+        }
+    }
+
+    fn post(cfg: &HttpApiConfig, svc: &RecordingService, path: &str, body: &Value) -> (u16, Value) {
+        let body = serde_json::to_vec(body).unwrap();
+        let (status, bytes) = dispatch_http_request(cfg, svc, "POST", path, &body);
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// Spring `http-max-response-time-ms` (default 15 ms) bounds the table and producer row
+    /// walks, and a request's `time_limit_ms` can only narrow it. Before, no limit reached the
+    /// service and `time_limit_ms` was ignored.
+    #[test]
+    fn prr045_row_walk_time_limit_follows_spring_http_max_response_time() {
+        let svc = RecordingService::default();
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        assert_eq!(cfg.max_response_time, Some(Duration::from_millis(15)));
+        let rows = |extra: Value| {
+            let mut body = json!({ "code": "eosio", "scope": "eosio", "table": "producers" });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body
+        };
+
+        let (status, _) = post(&cfg, &svc, "/v1/chain/get_table_rows", &rows(json!({})));
+        assert_eq!(status, 200);
+        let (status, _) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_table_rows",
+            &rows(json!({ "time_limit_ms": 5 })),
+        );
+        assert_eq!(status, 200);
+        let (status, _) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_table_rows",
+            &rows(json!({ "time_limit_ms": "500" })),
+        );
+        assert_eq!(status, 200);
+        let (status, _) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_producers",
+            &json!({ "time_limit_ms": 0 }),
+        );
+        assert_eq!(status, 200);
+        cfg.max_response_time = http_max_response_time(-1);
+        let (status, _) = post(&cfg, &svc, "/v1/chain/get_producers", &json!({}));
+        assert_eq!(status, 200);
+        let (status, _) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_table_rows",
+            &rows(json!({ "time_limit_ms": 40 })),
+        );
+        assert_eq!(status, 200);
+        let ms = |v: u64| Some(Duration::from_millis(v));
+        assert_eq!(
+            *svc.time_limits.lock().unwrap(),
+            vec![ms(15), ms(5), ms(15), ms(0), None, ms(40)]
+        );
+
+        let (status, body) = post(
+            &cfg,
+            &svc,
+            "/v1/chain/get_table_rows",
+            &rows(json!({ "time_limit_ms": -1 })),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(svc.time_limits.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn prr045_http_max_response_time_accepts_spring_values_only() {
+        assert!(validate_http_max_response_time_ms(-1).is_ok());
+        assert!(validate_http_max_response_time_ms(0).is_ok());
+        assert!(validate_http_max_response_time_ms(15).is_ok());
+        assert!(validate_http_max_response_time_ms(-2).is_err());
+        assert_eq!(http_max_response_time(-1), None);
+        assert_eq!(http_max_response_time(0), Some(Duration::ZERO));
+    }
+
+    /// The service sees the request's deadline and cancel flag while it runs on the blocking
+    /// pool, and a request that answers 408 sets the flag, so writer work queued for it is
+    /// skipped or stopped. Before, nothing reached the service and timed-out work ran on.
+    #[tokio::test]
+    async fn prr012_timed_out_request_cancels_the_service_call_through_its_context() {
+        let svc = Arc::new(RecordingService {
+            wait_for_cancel: true,
+            ..RecordingService::default()
+        });
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.request_timeout = Duration::from_millis(150);
+        let handle = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
+            .await
+            .unwrap();
+        assert!(current_request_context().is_none());
+        let resp = reqwest::Client::new()
+            .post(format!(
+                "http://{}/v1/chain/get_table_rows",
+                handle.local_addr()
+            ))
+            .json(&json!({ "code": "eosio", "scope": "eosio", "table": "producers" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 408);
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while svc.saw_cancel.lock().unwrap().is_none() {
+            assert!(Instant::now() < give_up, "service never returned");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*svc.saw_cancel.lock().unwrap(), Some(true));
+        let remaining = svc.saw_context.lock().unwrap().expect("context deadline");
+        assert!(remaining <= Duration::from_millis(150), "{remaining:?}");
+        handle.wait_stopped().await.unwrap();
+    }
+
+    /// Spring registers `compute_transaction` unconditionally (`chain_api_plugin.cpp:156`) and
+    /// answers 200 with `{transaction_id, processed}`; signatures are optional and the
+    /// transaction never reaches `push_transaction`. Before, the route was an unknown endpoint.
+    #[test]
+    fn prr012_compute_transaction_is_routed_as_a_dry_run_and_listed() {
+        let svc = RecordingService::default();
+        let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: 1_000,
+                ref_block_num: 1,
+                ref_block_prefix: 2,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![Action {
+                account: n("eosio.token"),
+                name: n("transfer"),
+                authorization: vec![PermissionLevel {
+                    actor: n("alice"),
+                    permission: n("active"),
+                }],
+                data: vec![1, 2, 3],
+            }],
+            transaction_extensions: Vec::new(),
+        };
+        let body = json!({
+            "transaction": {
+                "compression": "none",
+                "packed_context_free_data": "",
+                "packed_trx": hex::encode(trx.to_fc_bytes().unwrap()),
+            }
+        });
+        let (status, resp) = post(&cfg, &svc, "/v1/chain/compute_transaction", &body);
+        assert_eq!(status, 200, "{resp}");
+        assert_eq!(resp["transaction_id"], "11".repeat(32));
+        assert!(resp.get("processed").is_some(), "{resp}");
+        assert_eq!(svc.compute_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(svc.push_calls.load(Ordering::Relaxed), 0);
+
+        // `params_required`, as in Spring.
+        let (status, _) =
+            dispatch_http_request(&cfg, &svc, "POST", "/v1/chain/compute_transaction", b"");
+        assert_eq!(status, 400);
+        let (status, _) =
+            dispatch_http_request(&cfg, &svc, "GET", "/v1/chain/compute_transaction", b"{}");
+        assert_eq!(status, 405);
+
+        let apis = handle_get_supported_apis(&cfg);
+        assert!(
+            apis["apis"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "/v1/chain/compute_transaction")
+        );
     }
 }

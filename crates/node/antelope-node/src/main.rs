@@ -1191,6 +1191,16 @@ pub struct RunNodeArgs {
     /// Spring `read-only-read-window-time-us` (default: 60000; must be > 10000).
     #[arg(long, value_name = "US")]
     pub read_only_read_window_time_us: Option<u32>,
+
+    /// Row-walk time limit of `get_table_rows` / `get_producers` in milliseconds (Spring
+    /// `http-max-response-time-ms`; default: 15; -1 = unlimited).
+    #[arg(long, allow_hyphen_values = true, value_name = "MS")]
+    pub http_max_response_time_ms: Option<i64>,
+
+    /// Rows `get_currency_balance`, `get_currency_stats` and `get_accounts_by_authorizers` may
+    /// scan in one request (default: 100000; must be >= 1).
+    #[arg(long, value_name = "ROWS")]
+    pub http_max_scanned_rows: Option<u64>,
 }
 
 impl RunNodeArgs {
@@ -1274,6 +1284,8 @@ impl RunNodeArgs {
             read_only_threads: self.read_only_threads,
             read_only_write_window_time_us: self.read_only_write_window_time_us,
             read_only_read_window_time_us: self.read_only_read_window_time_us,
+            http_max_response_time_ms: self.http_max_response_time_ms,
+            http_max_scanned_rows: self.http_max_scanned_rows,
         };
         let resolved = resolve_run_options(file_cfg, overrides)?;
         Ok((config_path, resolved))
@@ -1364,6 +1376,8 @@ impl std::fmt::Debug for RunNodeArgs {
                 "read_only_read_window_time_us",
                 &self.read_only_read_window_time_us,
             )
+            .field("http_max_response_time_ms", &self.http_max_response_time_ms)
+            .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .finish()
     }
 }
@@ -1926,6 +1940,8 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         production_pause_vote_timeout_ms: opts.production_pause_vote_timeout_ms,
         enable_account_queries: opts.enable_account_queries,
         abi_serializer_max_time_ms: opts.abi_serializer_max_time_ms,
+        http_max_response_time_ms: opts.http_max_response_time_ms,
+        http_max_scanned_rows: opts.http_max_scanned_rows,
         read_only_trx: antelope_node::trx_time_limits::ReadOnlyTrxOptions {
             threads: Some(opts.read_only_trx.threads),
             write_window_time_us: opts.read_only_trx.write_window_time_us,
@@ -3330,6 +3346,18 @@ mod tests {
         let abi = parse(&["--abi-serializer-max-time-ms", "40"]).expect("abi time flag");
         assert_eq!(abi.abi_serializer_max_time_ms, Some(40));
         assert_eq!(none.read_only_threads, None);
+        // PRR-045: Spring `http-max-response-time-ms` (-1 = unlimited) and the scan cap.
+        assert_eq!(none.http_max_response_time_ms, None);
+        assert_eq!(none.http_max_scanned_rows, None);
+        let http = parse(&[
+            "--http-max-response-time-ms",
+            "-1",
+            "--http-max-scanned-rows",
+            "250",
+        ])
+        .expect("http limit flags");
+        assert_eq!(http.http_max_response_time_ms, Some(-1));
+        assert_eq!(http.http_max_scanned_rows, Some(250));
 
         // Bare flag means true, even when followed by another flag.
         let bare = parse(&["--enable-account-queries", "--max-transaction-time", "-1"])

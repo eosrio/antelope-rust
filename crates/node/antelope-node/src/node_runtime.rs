@@ -23,11 +23,12 @@ use std::time::{Duration, Instant};
 use antelope_chain::{
     AccountQueryInfo, AccountsByAuthorizersRequest, AccountsByAuthorizersResult, Asset,
     BlockApplyOutcome, BlockExecutionProfile, BlockFinalityData, ChainController, ChainError,
-    ChainInfoSnapshot, CurrencyStats, DeepBlockEvent, DeepEventSink, DetailedBlockOutcome,
-    ExecutionTier, HeadState, PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool,
-    ProduceBlockRequest, ProducedBlockOutcome, ProducersQueryRequest, ProducersQueryResult,
-    RawCodeAndAbi, SavannaChainController, ShipBlockDeltas, TableRowsRawResult, TableRowsRequest,
-    TransactionTrace, speculative_advance_header_state,
+    ChainInfoSnapshot, CurrencyBalanceBudgetedResult, CurrencyStats, CurrencyStatsBudgetedResult,
+    DeepBlockEvent, DeepEventSink, DetailedBlockOutcome, ExecutionTier, HeadState,
+    PreRecoveredBlock, PreRecoveredTx, PreRecoveryPool, ProduceBlockRequest, ProducedBlockOutcome,
+    ProducersQueryRequest, ProducersQueryResult, QueryBudget, RawCodeAndAbi,
+    SavannaChainController, ShipBlockDeltas, SpeculativeTrxOptions, TableRowsRawResult,
+    TableRowsRequest, TransactionTrace, speculative_advance_header_state,
 };
 use antelope_crypto::{LocalKeyStore, SavannaMerkle, parse_signature_provider_lines};
 use antelope_finality::{
@@ -51,6 +52,10 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::account_system_rows::{AccountDetails, AccountDetailsQuery, read_account_details};
+use crate::api_queue::{
+    ApiDrainHost, ApiEnvelope, ApiJob, ApiLane, ApiQueue, ApiQueueCapacities, ApiQueueCloseGuard,
+    ApiSkip, DoorbellError, EnqueueError, ReadWindowPolicy,
+};
 use crate::block_gate::{
     BlockGate, GateAdmission, HeaderPrecheck, InFlightToken, InFlightWait,
     precheck_header_against_parent,
@@ -136,6 +141,9 @@ use crate::wormwire::{
 
 /// Bounded command channel depth between async networking/API tasks and the single chain writer.
 const WRITER_CHANNEL_CAPACITY: usize = 256;
+
+/// Longest a Deep API ABI fallback read waits for the chain writer (PRR-045).
+const DEEP_ABI_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bounded ordered queue depth between `antelope-chain-writer` and the dedicated background
 /// `antelope-ship-writer` serialization/compression/persistence thread.
@@ -1258,53 +1266,10 @@ enum WriterCommand {
         output_path: Option<PathBuf>,
         reply: std_mpsc::SyncSender<Result<(SnapshotExportSummary, i64)>>,
     },
-    GetAccountSync {
-        account: Name,
-        reply: std_mpsc::SyncSender<Result<Option<AccountQueryInfo>, ChainError>>,
-    },
-    GetAccountDetailsSync {
-        query: AccountDetailsQuery,
-        reply: std_mpsc::SyncSender<Result<Option<AccountDetails>, ChainError>>,
-    },
+    /// Raw ABI read for the Deep API fallback (HTTP API reads go through the API queue).
     GetAbiSync {
         account: Name,
         reply: std_mpsc::SyncSender<Result<Option<Vec<u8>>, ChainError>>,
-    },
-    GetCodeHashSync {
-        account: Name,
-        reply: std_mpsc::SyncSender<Result<Option<Checksum256>, ChainError>>,
-    },
-    GetRawCodeAndAbiSync {
-        account: Name,
-        reply: std_mpsc::SyncSender<Result<Option<RawCodeAndAbi>, ChainError>>,
-    },
-    GetTableRowsSync {
-        req: TableRowsRequest,
-        reply: std_mpsc::SyncSender<Result<TableRowsRawResult, ChainError>>,
-    },
-    GetCurrencyBalanceSync {
-        code: Name,
-        account: Name,
-        symbol_filter: Option<String>,
-        reply: std_mpsc::SyncSender<Result<Vec<Asset>, ChainError>>,
-    },
-    GetCurrencyStatsSync {
-        code: Name,
-        symbol: String,
-        reply: std_mpsc::SyncSender<Result<BTreeMap<String, CurrencyStats>, ChainError>>,
-    },
-    GetProducersSync {
-        req: ProducersQueryRequest,
-        reply: std_mpsc::SyncSender<Result<ProducersQueryResult, ChainError>>,
-    },
-    GetRequiredKeysSync {
-        trx: Transaction,
-        available_keys: Vec<WirePublicKey>,
-        reply: std_mpsc::SyncSender<Result<Vec<WirePublicKey>, ChainError>>,
-    },
-    GetAccountsByAuthorizersSync {
-        req: AccountsByAuthorizersRequest,
-        reply: std_mpsc::SyncSender<Result<AccountsByAuthorizersResult, ChainError>>,
     },
     PushTransactionAsync {
         packed_trx: PackedTransaction,
@@ -1312,12 +1277,8 @@ enum WriterCommand {
         read_only: bool,
         reply: oneshot::Sender<Result<(TransactionTrace, bool), ChainError>>,
     },
-    PushTransactionSync {
-        packed_trx: PackedTransaction,
-        pre_recovered: Option<PreRecoveredTx>,
-        read_only: bool,
-        reply: std_mpsc::SyncSender<Result<(TransactionTrace, bool), ChainError>>,
-    },
+    /// Doorbell: HTTP API work is waiting in the [`WriterApiQueue`] (PRR-012, PRR-045).
+    DrainApiQueue,
     HaApplyRole {
         active: bool,
         reason: String,
@@ -1353,6 +1314,140 @@ enum WriterCommand {
     UnservableChainInfoHeadsForTest {
         reply: oneshot::Sender<Vec<(u32, Checksum256)>>,
     },
+    /// Test-only probe: the API queue counters as the writer sees them when it reaches this
+    /// command (PRR-012 regression tests).
+    #[cfg(test)]
+    ApiQueueStatsForTest {
+        reply: oneshot::Sender<crate::api_queue::ApiQueueStatsSnapshot>,
+    },
+}
+
+/// Reply channel of a [`WriterApiJob`]: the job's result, or why it never ran.
+type ApiReply<T> = std_mpsc::SyncSender<Result<T, ApiSkip>>;
+
+/// The chain writer's HTTP API work queue (PRR-012, PRR-045).
+type WriterApiQueue = ApiQueue<WriterApiJob>;
+
+/// How an API transaction executes (PRR-012).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiTrxMode {
+    /// `push_transaction` / `send_transaction`: queued in the mempool and relayed on success.
+    Signed,
+    /// `compute_transaction`: Spring `trx_type::dry_run`, rolled back, never queued or relayed.
+    DryRun,
+    /// `send_read_only_transaction`, run inside a read window.
+    ReadOnly,
+}
+
+/// HTTP API work the chain writer runs from the [`WriterApiQueue`] between its own commands
+/// (PRR-012, PRR-045). Queries run under a [`QueryBudget`] built from the request deadline and
+/// cancel flag; transactions run with that deadline as a hard cap.
+enum WriterApiJob {
+    GetAccount {
+        account: Name,
+        reply: ApiReply<Result<Option<AccountQueryInfo>, ChainError>>,
+    },
+    GetAccountDetails {
+        query: AccountDetailsQuery,
+        reply: ApiReply<Result<Option<AccountDetails>, ChainError>>,
+    },
+    GetAbi {
+        account: Name,
+        reply: ApiReply<Result<Option<Vec<u8>>, ChainError>>,
+    },
+    GetCodeHash {
+        account: Name,
+        reply: ApiReply<Result<Option<Checksum256>, ChainError>>,
+    },
+    GetRawCodeAndAbi {
+        account: Name,
+        reply: ApiReply<Result<Option<RawCodeAndAbi>, ChainError>>,
+    },
+    GetTableRows {
+        req: TableRowsRequest,
+        /// Spring `http-max-response-time-ms` row-walk limit, measured from the job's start.
+        time_limit: Option<Duration>,
+        reply: ApiReply<Result<TableRowsRawResult, ChainError>>,
+    },
+    GetCurrencyBalance {
+        code: Name,
+        account: Name,
+        symbol_filter: Option<String>,
+        /// Spring `http-max-response-time-ms`, measured from the job's start: bounds the
+        /// writer time of one scope walk.
+        time_limit: Option<Duration>,
+        max_scanned_rows: usize,
+        reply: ApiReply<Result<CurrencyBalanceBudgetedResult, ChainError>>,
+    },
+    GetCurrencyStats {
+        code: Name,
+        symbol: String,
+        time_limit: Option<Duration>,
+        max_scanned_rows: usize,
+        reply: ApiReply<Result<CurrencyStatsBudgetedResult, ChainError>>,
+    },
+    GetProducers {
+        req: ProducersQueryRequest,
+        time_limit: Option<Duration>,
+        reply: ApiReply<Result<ProducersQueryResult, ChainError>>,
+    },
+    GetRequiredKeys {
+        trx: Transaction,
+        available_keys: Vec<WirePublicKey>,
+        reply: ApiReply<Result<Vec<WirePublicKey>, ChainError>>,
+    },
+    GetAccountsByAuthorizers {
+        req: AccountsByAuthorizersRequest,
+        time_limit: Option<Duration>,
+        max_scanned_rows: usize,
+        reply: ApiReply<Result<AccountsByAuthorizersResult, ChainError>>,
+    },
+    PushTransaction {
+        packed_trx: PackedTransaction,
+        pre_recovered: Option<PreRecoveredTx>,
+        mode: ApiTrxMode,
+        reply: ApiReply<Result<(TransactionTrace, bool), ChainError>>,
+    },
+}
+
+impl ApiJob for WriterApiJob {
+    fn lane(&self) -> ApiLane {
+        match self {
+            Self::PushTransaction {
+                mode: ApiTrxMode::ReadOnly,
+                ..
+            } => ApiLane::ReadOnly,
+            Self::PushTransaction { .. } => ApiLane::Txn,
+            Self::GetAccount { .. }
+            | Self::GetAccountDetails { .. }
+            | Self::GetAbi { .. }
+            | Self::GetCodeHash { .. }
+            | Self::GetRawCodeAndAbi { .. }
+            | Self::GetTableRows { .. }
+            | Self::GetCurrencyBalance { .. }
+            | Self::GetCurrencyStats { .. }
+            | Self::GetProducers { .. }
+            | Self::GetRequiredKeys { .. }
+            | Self::GetAccountsByAuthorizers { .. } => ApiLane::Query,
+        }
+    }
+
+    fn skip(self, reason: ApiSkip) {
+        match self {
+            Self::GetAccount { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetAccountDetails { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetAbi { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetCodeHash { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetRawCodeAndAbi { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetTableRows { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetCurrencyBalance { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetCurrencyStats { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetProducers { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetRequiredKeys { reply, .. } => drop(reply.send(Err(reason))),
+            Self::GetAccountsByAuthorizers { reply, .. } => drop(reply.send(Err(reason))),
+            Self::PushTransaction { reply, .. } => drop(reply.send(Err(reason))),
+        }
+    }
 }
 
 /// Dispatch client wrapping a bounded `std::sync::mpsc::SyncSender` to the dedicated
@@ -1368,6 +1463,8 @@ struct WriterClient {
     latest_header_state: Arc<RwLock<Arc<SavannaBlockHeaderState>>>,
     /// `/v1/chain/get_info` snapshot published by the writer (PRR-045).
     published_chain_info: PublishedChainInfo,
+    /// HTTP API work for the writer, served between its commands (PRR-012, PRR-045).
+    api_queue: Arc<WriterApiQueue>,
 }
 
 /// `/v1/chain/get_info` snapshot the chain writer republishes with every new head, so the
@@ -2495,6 +2592,15 @@ struct RuntimeChainApiService {
     allow_producer_api: bool,
     ha_mesh: Option<HaMeshHandle>,
     rt_handle: tokio::runtime::Handle,
+    /// Deadline of API writer work queued outside an HTTP request context (the HTTP
+    /// `request_timeout`).
+    default_api_timeout: Duration,
+    /// Row-scan cap of `get_currency_balance`, `get_currency_stats` and
+    /// `get_accounts_by_authorizers` (`[http] max_scanned_rows`, PRR-045).
+    max_scanned_rows: usize,
+    /// Writer-time limit of those three scans (`[http] max_response_time_ms`; `None` =
+    /// unlimited), so one scan cannot hold a waiting block for a full `max_scanned_rows` walk.
+    scan_time_limit: Option<Duration>,
 }
 
 impl RuntimeChainApiService {
@@ -2507,10 +2613,193 @@ impl RuntimeChainApiService {
             .tx
             .send(build(reply_tx))
             .map_err(|_| ApiError::Internal("chain writer thread is not running".into()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| ApiError::Internal("chain writer dropped synchronous query reply".into()))
+        // An HTTP request stops waiting at its deadline, so a busy writer does not pin the
+        // blocking worker after the request has answered 408 (PRR-012).
+        let Some(ctx) = crate::http_api::current_request_context() else {
+            return reply_rx.recv().map_err(|_| {
+                ApiError::Internal("chain writer dropped synchronous query reply".into())
+            });
+        };
+        match reply_rx.recv_timeout(ctx.deadline.saturating_duration_since(Instant::now())) {
+            Ok(value) => Ok(value),
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                Err(ApiError::Spring(SpringRpcError::DeadlineException(
+                    "the chain writer did not answer before the request deadline".into(),
+                )))
+            }
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => Err(ApiError::Internal(
+                "chain writer dropped synchronous query reply".into(),
+            )),
+        }
     }
+
+    /// Queues `build`'s job on the writer's API queue and waits for it, at most until the
+    /// request deadline (PRR-012, PRR-045). On timeout the job is cancelled, so the writer
+    /// skips it, and the request answers 408. A full lane answers 503 at once.
+    fn call_api<T>(&self, build: impl FnOnce(ApiReply<T>) -> WriterApiJob) -> Result<T, ApiError> {
+        self.call_api_with_late_reply(build, drop)
+    }
+
+    /// [`Self::call_api`], handing the reply channel to `late` when the request times out, so
+    /// the caller can still act on a job that was already running and completes after the
+    /// deadline (the writer answers soon: it skips the cancelled job or the job stops at its
+    /// next cancel check).
+    fn call_api_with_late_reply<T>(
+        &self,
+        build: impl FnOnce(ApiReply<T>) -> WriterApiJob,
+        late: impl FnOnce(std_mpsc::Receiver<Result<T, ApiSkip>>),
+    ) -> Result<T, ApiError> {
+        let now = Instant::now();
+        let ctx = crate::http_api::current_request_context().unwrap_or_else(|| {
+            crate::http_api::RequestContext {
+                deadline: now + self.default_api_timeout,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        });
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        let envelope =
+            ApiEnvelope::new(build(reply_tx), now, ctx.deadline, Arc::clone(&ctx.cancel));
+        let lane = envelope.job.lane();
+        // The wait for an HTTP slot may have used up the budget: answer 408 without leaving a
+        // dead envelope in the lane.
+        if now >= ctx.deadline {
+            return Err(ApiError::Spring(SpringRpcError::DeadlineException(
+                format!(
+                    "{} request reached its deadline before it was queued for the chain writer",
+                    lane.as_str()
+                ),
+            )));
+        }
+        let tx = &self.writer.tx;
+        self.writer
+            .api_queue
+            .enqueue(envelope, || {
+                match tx.try_send(WriterCommand::DrainApiQueue) {
+                    Ok(()) => Ok(()),
+                    Err(std_mpsc::TrySendError::Full(_)) => Err(DoorbellError::Full),
+                    Err(std_mpsc::TrySendError::Disconnected(_)) => {
+                        Err(DoorbellError::Disconnected)
+                    }
+                }
+            })
+            .map_err(|err| match err {
+                EnqueueError::Full { lane, capacity } => {
+                    ApiError::Spring(SpringRpcError::ServiceUnavailable(format!(
+                        "chain writer {} API queue is full ({capacity} requests waiting)",
+                        lane.as_str()
+                    )))
+                }
+                EnqueueError::Closed => {
+                    ApiError::Internal("chain writer thread is not running".into())
+                }
+            })?;
+        let wait = ctx.deadline.saturating_duration_since(Instant::now());
+        match reply_rx.recv_timeout(wait) {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(ApiSkip::Expired)) => Err(ApiError::Spring(SpringRpcError::DeadlineException(
+                format!(
+                    "{} request expired while waiting for the chain writer",
+                    lane.as_str()
+                ),
+            ))),
+            Ok(Err(ApiSkip::Unavailable)) | Err(std_mpsc::RecvTimeoutError::Disconnected) => Err(
+                ApiError::Internal("chain writer thread is not running".into()),
+            ),
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                // The writer skips a cancelled job, or stops a running query or transaction
+                // at its next budget check.
+                ctx.cancel.store(true, Ordering::Relaxed);
+                // A job that finished right at the deadline still counts: a transaction it
+                // queued locally must be relayed (a client retry would be a duplicate).
+                match reply_rx.try_recv() {
+                    Ok(Ok(value)) => return Ok(value),
+                    Ok(Err(_)) | Err(std_mpsc::TryRecvError::Disconnected) => {}
+                    Err(std_mpsc::TryRecvError::Empty) => late(reply_rx),
+                }
+                Err(ApiError::Spring(SpringRpcError::DeadlineException(
+                    format!(
+                        "{} request did not complete before its deadline; the chain writer is busy",
+                        lane.as_str()
+                    ),
+                )))
+            }
+        }
+    }
+
+    /// Runs one API transaction on the writer and relays a newly queued signed one.
+    fn call_api_trx(
+        &self,
+        packed_trx: &PackedTransaction,
+        mode: ApiTrxMode,
+    ) -> Result<TransactionTrace, ApiError> {
+        let read_only = mode == ApiTrxMode::ReadOnly;
+        let pre_recovered = self.writer.pre_recover_tx_sync(packed_trx, read_only);
+        let job = |reply| WriterApiJob::PushTransaction {
+            packed_trx: packed_trx.clone(),
+            pre_recovered,
+            mode,
+            reply,
+        };
+        let result = if mode == ApiTrxMode::Signed {
+            // A signed transaction whose job passed core's last cancel check finishes in the
+            // local mempool after the request timed out: relay it then, or a client retry is
+            // a duplicate that no peer ever sees.
+            let gossip = self.gossip.clone();
+            let late_packed = packed_trx.clone();
+            let rt_handle = self.rt_handle.clone();
+            self.call_api_with_late_reply(job, move |reply_rx| {
+                rt_handle.spawn_blocking(move || {
+                    relay_late_signed_trx(&reply_rx, &gossip, &late_packed);
+                });
+            })
+        } else {
+            self.call_api(job)
+        };
+        let (trace, newly_queued) = result?.map_err(ApiError::from)?;
+
+        if mode == ApiTrxMode::Signed
+            && newly_queued
+            && let Ok(raw_trx) = packed_trx.to_fc_bytes()
+        {
+            self.gossip.broadcast_packed_transaction(raw_trx);
+        }
+        Ok(trace)
+    }
+}
+
+/// The writer's answer to an API transaction: its trace and whether it was newly queued.
+type ApiTrxAnswer = Result<Result<(TransactionTrace, bool), ChainError>, ApiSkip>;
+
+/// Longest wait for the writer's answer to a signed transaction whose request timed out.
+const LATE_SIGNED_TRX_REPLY_WAIT: Duration = Duration::from_secs(30);
+
+/// Relays a signed HTTP transaction that the writer queued locally after its request had
+/// already answered 408 (PRR-012). Returns whether it was relayed.
+fn relay_late_signed_trx(
+    reply_rx: &std_mpsc::Receiver<ApiTrxAnswer>,
+    gossip: &GossipHub,
+    packed_trx: &PackedTransaction,
+) -> bool {
+    match reply_rx.recv_timeout(LATE_SIGNED_TRX_REPLY_WAIT) {
+        Ok(Ok(Ok((_, true)))) => match packed_trx.to_fc_bytes() {
+            Ok(raw_trx) => {
+                gossip.broadcast_packed_transaction(raw_trx);
+                true
+            }
+            Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// A `get_currency_balance` / `get_currency_stats` scan that hit its budget answers 408
+/// rather than a partial result: Spring walks the whole scope on a read-only thread (PRR-045).
+fn scan_budget_exceeded(what: &str, max_scanned_rows: usize) -> ApiError {
+    ApiError::Spring(SpringRpcError::DeadlineException(format!(
+        "{what} stopped before completing: it reached the request deadline or the \
+         max_response_time_ms writer time limit, or scanned {max_scanned_rows} rows \
+         (max_scanned_rows)"
+    )))
 }
 
 impl ChainApiService for RuntimeChainApiService {
@@ -2574,7 +2863,7 @@ impl ChainApiService for RuntimeChainApiService {
 
     fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
         let maybe = self
-            .call_sync(|reply| WriterCommand::GetAccountSync { account, reply })?
+            .call_api(|reply| WriterApiJob::GetAccount { account, reply })?
             .map_err(ApiError::from)?;
         maybe.ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
     }
@@ -2584,35 +2873,44 @@ impl ChainApiService for RuntimeChainApiService {
     fn get_account_details(&self, query: &AccountDetailsQuery) -> Result<AccountDetails, ApiError> {
         let query = *query;
         let maybe = self
-            .call_sync(|reply| WriterCommand::GetAccountDetailsSync { query, reply })?
+            .call_api(|reply| WriterApiJob::GetAccountDetails { query, reply })?
             .map_err(ApiError::from)?;
         maybe.ok_or_else(|| ApiError::UnknownAccount(query.account.to_string()))
     }
 
     fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
         let maybe = self
-            .call_sync(|reply| WriterCommand::GetAbiSync { account, reply })?
+            .call_api(|reply| WriterApiJob::GetAbi { account, reply })?
             .map_err(ApiError::from)?;
         maybe.ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
     }
 
     fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError> {
         let maybe = self
-            .call_sync(|reply| WriterCommand::GetCodeHashSync { account, reply })?
+            .call_api(|reply| WriterApiJob::GetCodeHash { account, reply })?
             .map_err(ApiError::from)?;
         maybe.ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
     }
 
     fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
         let maybe = self
-            .call_sync(|reply| WriterCommand::GetRawCodeAndAbiSync { account, reply })?
+            .call_api(|reply| WriterApiJob::GetRawCodeAndAbi { account, reply })?
             .map_err(ApiError::from)?;
         maybe.ok_or_else(|| ApiError::UnknownAccount(account.to_string()))
     }
 
     fn get_table_rows_raw(&self, req: &TableRowsRequest) -> Result<TableRowsRawResult, ApiError> {
-        self.call_sync(|reply| WriterCommand::GetTableRowsSync {
+        self.get_table_rows_raw_with_time_limit(req, None)
+    }
+
+    fn get_table_rows_raw_with_time_limit(
+        &self,
+        req: &TableRowsRequest,
+        time_limit: Option<Duration>,
+    ) -> Result<TableRowsRawResult, ApiError> {
+        self.call_api(|reply| WriterApiJob::GetTableRows {
             req: req.clone(),
+            time_limit,
             reply,
         })?
         .map_err(ApiError::from)
@@ -2625,13 +2923,25 @@ impl ChainApiService for RuntimeChainApiService {
         symbol_filter: Option<&str>,
     ) -> Result<Vec<Asset>, ApiError> {
         let filter = symbol_filter.map(str::to_owned);
-        self.call_sync(|reply| WriterCommand::GetCurrencyBalanceSync {
-            code,
-            account,
-            symbol_filter: filter,
-            reply,
-        })?
-        .map_err(ApiError::from)
+        let max_scanned_rows = self.max_scanned_rows;
+        let time_limit = self.scan_time_limit;
+        let res = self
+            .call_api(|reply| WriterApiJob::GetCurrencyBalance {
+                code,
+                account,
+                symbol_filter: filter,
+                time_limit,
+                max_scanned_rows,
+                reply,
+            })?
+            .map_err(ApiError::from)?;
+        if res.more {
+            return Err(scan_budget_exceeded(
+                "get_currency_balance",
+                max_scanned_rows,
+            ));
+        }
+        Ok(res.balances)
     }
 
     fn get_currency_stats(
@@ -2640,20 +2950,38 @@ impl ChainApiService for RuntimeChainApiService {
         symbol: &str,
     ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
         let sym = symbol.to_owned();
-        self.call_sync(|reply| WriterCommand::GetCurrencyStatsSync {
-            code,
-            symbol: sym,
-            reply,
-        })?
-        .map_err(ApiError::from)
+        let max_scanned_rows = self.max_scanned_rows;
+        let time_limit = self.scan_time_limit;
+        let res = self
+            .call_api(|reply| WriterApiJob::GetCurrencyStats {
+                code,
+                symbol: sym,
+                time_limit,
+                max_scanned_rows,
+                reply,
+            })?
+            .map_err(ApiError::from)?;
+        if res.more {
+            return Err(scan_budget_exceeded("get_currency_stats", max_scanned_rows));
+        }
+        Ok(res.stats)
     }
 
     fn get_producers_raw(
         &self,
         req: &ProducersQueryRequest,
     ) -> Result<ProducersQueryResult, ApiError> {
-        self.call_sync(|reply| WriterCommand::GetProducersSync {
+        self.get_producers_raw_with_time_limit(req, None)
+    }
+
+    fn get_producers_raw_with_time_limit(
+        &self,
+        req: &ProducersQueryRequest,
+        time_limit: Option<Duration>,
+    ) -> Result<ProducersQueryResult, ApiError> {
+        self.call_api(|reply| WriterApiJob::GetProducers {
             req: req.clone(),
+            time_limit,
             reply,
         })?
         .map_err(ApiError::from)
@@ -2664,7 +2992,7 @@ impl ChainApiService for RuntimeChainApiService {
         trx: &Transaction,
         available_keys: &[WirePublicKey],
     ) -> Result<Vec<WirePublicKey>, ApiError> {
-        self.call_sync(|reply| WriterCommand::GetRequiredKeysSync {
+        self.call_api(|reply| WriterApiJob::GetRequiredKeys {
             trx: trx.clone(),
             available_keys: available_keys.to_vec(),
             reply,
@@ -2676,8 +3004,12 @@ impl ChainApiService for RuntimeChainApiService {
         &self,
         req: &AccountsByAuthorizersRequest,
     ) -> Result<AccountsByAuthorizersResult, ApiError> {
-        self.call_sync(|reply| WriterCommand::GetAccountsByAuthorizersSync {
+        let max_scanned_rows = self.max_scanned_rows;
+        let time_limit = self.scan_time_limit;
+        self.call_api(|reply| WriterApiJob::GetAccountsByAuthorizers {
             req: req.clone(),
+            time_limit,
+            max_scanned_rows,
             reply,
         })?
         .map_err(ApiError::from)
@@ -2688,24 +3020,19 @@ impl ChainApiService for RuntimeChainApiService {
         packed_trx: &PackedTransaction,
         read_only: bool,
     ) -> Result<TransactionTrace, ApiError> {
-        let pre_recovered = self.writer.pre_recover_tx_sync(packed_trx, read_only);
-        let (trace, newly_queued) = self
-            .call_sync(|reply| WriterCommand::PushTransactionSync {
-                packed_trx: packed_trx.clone(),
-                pre_recovered,
-                read_only,
-                reply,
-            })?
-            .map_err(ApiError::from)?;
+        let mode = if read_only {
+            ApiTrxMode::ReadOnly
+        } else {
+            ApiTrxMode::Signed
+        };
+        self.call_api_trx(packed_trx, mode)
+    }
 
-        if !read_only
-            && newly_queued
-            && let Ok(raw_trx) = packed_trx.to_fc_bytes()
-        {
-            self.gossip.broadcast_packed_transaction(raw_trx);
-        }
-
-        Ok(trace)
+    fn compute_transaction(
+        &self,
+        packed_trx: &PackedTransaction,
+    ) -> Result<TransactionTrace, ApiError> {
+        self.call_api_trx(packed_trx, ApiTrxMode::DryRun)
     }
 
     fn create_snapshot(&self) -> Result<SnapshotCreatedInfo, ApiError> {
@@ -2972,9 +3299,10 @@ impl DeepStateSource for RuntimeDeepStateSource {
             return Some(abi);
         }
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        // `try_send`: a full writer channel must not block a Deep API worker either (PRR-045).
         if self
             .writer_tx
-            .send(WriterCommand::GetAbiSync {
+            .try_send(WriterCommand::GetAbiSync {
                 account: Name(account),
                 reply: reply_tx,
             })
@@ -2982,7 +3310,8 @@ impl DeepStateSource for RuntimeDeepStateSource {
         {
             return None;
         }
-        match reply_rx.recv() {
+        // Bounded: a busy writer must not pin a Deep API worker (PRR-045).
+        match reply_rx.recv_timeout(DEEP_ABI_FALLBACK_TIMEOUT) {
             Ok(Ok(Some(abi))) if !abi.is_empty() => Some(abi),
             _ => None,
         }
@@ -4247,6 +4576,17 @@ impl NodeRuntime {
             producer_cfg.runtime_options.max_transaction_time,
         )
         .map_err(|e| anyhow!("invalid producer runtime options: {e}"))?;
+        // PRR-045: Spring `http-max-response-time-ms` and the whole-scope scan cap.
+        crate::http_api::validate_http_max_response_time_ms(producer_cfg.http_max_response_time_ms)
+            .map_err(|e| anyhow!("invalid HTTP API options: {e}"))?;
+        let http_max_response_time =
+            crate::http_api::http_max_response_time(producer_cfg.http_max_response_time_ms);
+        anyhow::ensure!(
+            producer_cfg.http_max_scanned_rows >= 1,
+            "http max_scanned_rows must be >= 1"
+        );
+        let http_max_scanned_rows =
+            usize::try_from(producer_cfg.http_max_scanned_rows).unwrap_or(usize::MAX);
         let read_only_trx = producer_cfg
             .read_only_trx
             .resolve(
@@ -4383,6 +4723,12 @@ impl NodeRuntime {
         let commitment_blocks_committed = Arc::new(AtomicU64::new(0));
 
         let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
+        // PRR-012 / PRR-045: HTTP API work for the writer, prioritized below its commands.
+        let api_queue = Arc::new(WriterApiQueue::new(
+            ApiQueueCapacities::for_read_only_threads(read_only_trx.threads),
+        ));
+        telemetry.attach_api_queue_metrics(api_queue.metrics());
+        let writer_api_queue = Arc::clone(&api_queue);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<WriterStartupState>>();
         let (drain_trigger_tx, mut drain_trigger_rx) = watch::channel::<Option<Duration>>(None);
         let (drain_exit_tx, drain_exit_rx) = watch::channel(false);
@@ -4495,6 +4841,7 @@ impl NodeRuntime {
                             ha_threshold_signer,
                             ha_handoff_ready_tx,
                             cmd_rx,
+                            writer_api_queue,
                             ready_tx,
                             ship_critical_failure,
                         )
@@ -4547,6 +4894,7 @@ impl NodeRuntime {
             fast_path_counters,
             latest_header_state: Arc::clone(&startup.latest_header_state),
             published_chain_info: Arc::clone(&startup.published_chain_info),
+            api_queue,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -4938,9 +5286,19 @@ impl NodeRuntime {
             http_cfg.enable_account_queries = enable_account_queries;
             http_cfg.abi_serializer_max_time_ms = Some(abi_serializer_max_time_ms);
             http_cfg.read_only_trx_enabled = read_only_trx.enabled();
+            http_cfg.max_response_time = http_max_response_time;
             if allow_snapshot_api {
                 http_cfg.request_timeout = config.io_timeout.max(Duration::from_secs(10));
             }
+            tracing::info!(
+                max_response_time_ms = ?http_max_response_time.map(|d| d.as_millis()),
+                max_scanned_rows = http_max_scanned_rows,
+                request_timeout_ms = http_cfg.request_timeout.as_millis(),
+                txn_lane_capacity = crate::api_queue::DEFAULT_TXN_LANE_CAPACITY,
+                query_lane_capacity = crate::api_queue::DEFAULT_QUERY_LANE_CAPACITY,
+                read_only_lane_capacity = ApiQueueCapacities::for_read_only_threads(read_only_trx.threads).read_only,
+                "HTTP API writer queue configured: chain queries and transactions run between writer commands"
+            );
             let api_service: Arc<dyn ChainApiService> = Arc::new(RuntimeChainApiService {
                 timing: config.spec.timing,
                 writer: writer_client.clone(),
@@ -4949,6 +5307,9 @@ impl NodeRuntime {
                 allow_producer_api,
                 ha_mesh: ha_mesh_handle.clone(),
                 rt_handle: tokio::runtime::Handle::current(),
+                default_api_timeout: http_cfg.request_timeout,
+                max_scanned_rows: http_max_scanned_rows,
+                scan_time_limit: http_max_response_time,
             });
             let handle = HttpApiServer::bind(http_cfg, api_service)
                 .await
@@ -5249,9 +5610,13 @@ fn run_writer_thread(
     ha_threshold_signer: Option<Arc<dyn antelope_finality::FinalizerVoteSigner>>,
     ha_handoff_ready_tx: watch::Sender<Option<String>>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
+    api_queue: Arc<WriterApiQueue>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
     critical_failure: Arc<CriticalFailureSlot>,
 ) {
+    // PRR-012: however the writer ends (return, startup failure or panic), API callers still
+    // waiting in its queue are answered at once and later requests fail fast.
+    let _api_queue_guard = ApiQueueCloseGuard(Arc::clone(&api_queue));
     match opened_state {
         OpenedChainState::Mem {
             state,
@@ -5281,6 +5646,7 @@ fn run_writer_thread(
                 ha_handoff_ready_tx,
                 *state,
                 cmd_rx,
+                api_queue,
                 ready_tx,
                 critical_failure,
             );
@@ -5313,6 +5679,7 @@ fn run_writer_thread(
                 ha_handoff_ready_tx,
                 *state,
                 cmd_rx,
+                api_queue,
                 ready_tx,
                 critical_failure,
             );
@@ -5345,6 +5712,7 @@ fn run_writer_thread(
                 ha_handoff_ready_tx,
                 *state,
                 cmd_rx,
+                api_queue,
                 ready_tx,
                 critical_failure,
             );
@@ -6048,6 +6416,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     ha_handoff_ready_tx: watch::Sender<Option<String>>,
     mut state: ChainState<B>,
     cmd_rx: std_mpsc::Receiver<WriterCommand>,
+    api_queue: Arc<WriterApiQueue>,
     ready_tx: oneshot::Sender<Result<WriterStartupState>>,
     critical_failure: Arc<CriticalFailureSlot>,
 ) {
@@ -6804,10 +7173,89 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         return;
     }
 
-    while let Ok(cmd) = cmd_rx.recv() {
+    // PRR-012 / PRR-045: HTTP API work waits in `api_queue` and runs only between writer
+    // commands: when the channel is empty, or when a `DrainApiQueue` doorbell reaches the head
+    // of the channel. A command that arrives during a drain is kept in `stashed` and runs next.
+    let mut read_window = ReadWindowPolicy::new(
+        Duration::from_micros(u64::from(producer_cfg.read_only_trx.write_window_time_us)),
+        Duration::from_micros(u64::from(producer_cfg.read_only_trx.read_window_time_us)),
+        Instant::now(),
+    );
+    let mut stashed: Option<WriterCommand> = None;
+    // A drain or read window can end with query or transaction work left after consuming the
+    // doorbell that asked for it (`WriterApiHost::main_pending`). Under a never-empty channel
+    // nothing would ring again, so the writer re-arms itself: after the next writer command it
+    // runs one more slice, keeping one API slice per writer command, as a doorbell would.
+    let mut api_rearm = false;
+    let mut command_since_drain = false;
+    loop {
+        // Spring's read window: once a write window has elapsed, waiting read-only
+        // transactions run even while other writer commands wait; a waiting block ends the
+        // window early, as Spring's `should_exit` does when `net_plugin` receives one.
+        if api_queue.len(ApiLane::ReadOnly) > 0 && read_window.due(Instant::now()) {
+            let mut host = WriterApiHost {
+                ctx: &mut ctx,
+                cmd_rx: &cmd_rx,
+                api_queue: &api_queue,
+                stashed: &mut stashed,
+            };
+            crate::api_queue::run_read_window(&api_queue, &mut host, &mut read_window, false);
+            api_rearm |= api_queue.has_drain_work();
+        }
+        if api_rearm && command_since_drain {
+            let mut host = WriterApiHost {
+                ctx: &mut ctx,
+                cmd_rx: &cmd_rx,
+                api_queue: &api_queue,
+                stashed: &mut stashed,
+            };
+            crate::api_queue::drain_slice(&api_queue, &mut host, &mut read_window, false);
+            api_rearm = api_queue.has_drain_work();
+            command_since_drain = false;
+        }
+        let cmd = if let Some(cmd) = stashed.take() {
+            cmd
+        } else {
+            match cmd_rx.try_recv() {
+                Ok(cmd) => cmd,
+                Err(std_mpsc::TryRecvError::Disconnected) => break,
+                Err(std_mpsc::TryRecvError::Empty) if !api_queue.is_empty() => {
+                    let mut host = WriterApiHost {
+                        ctx: &mut ctx,
+                        cmd_rx: &cmd_rx,
+                        api_queue: &api_queue,
+                        stashed: &mut stashed,
+                    };
+                    crate::api_queue::drain_slice(&api_queue, &mut host, &mut read_window, true);
+                    api_rearm = api_queue.has_drain_work();
+                    command_since_drain = false;
+                    continue;
+                }
+                Err(std_mpsc::TryRecvError::Empty) => match cmd_rx.recv() {
+                    Ok(cmd) => cmd,
+                    Err(_) => break,
+                },
+            }
+        };
+        command_since_drain |= !matches!(cmd, WriterCommand::DrainApiQueue);
         match cmd {
             WriterCommand::Shutdown => {
                 break;
+            }
+            WriterCommand::DrainApiQueue => {
+                let mut host = WriterApiHost {
+                    ctx: &mut ctx,
+                    cmd_rx: &cmd_rx,
+                    api_queue: &api_queue,
+                    stashed: &mut stashed,
+                };
+                crate::api_queue::drain_slice(&api_queue, &mut host, &mut read_window, false);
+                api_rearm = api_queue.has_drain_work();
+                command_since_drain = false;
+            }
+            #[cfg(test)]
+            WriterCommand::ApiQueueStatsForTest { reply } => {
+                let _ = reply.send(api_queue.metrics().snapshot());
             }
             #[cfg(test)]
             WriterCommand::PanicForTest(msg) => {
@@ -7033,70 +7481,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 }
                 let _ = reply.send(res);
             }
-            WriterCommand::GetAccountSync { account, reply } => {
-                let _ = reply.send(ctx.ctrl.get_account_info(account));
-            }
-            WriterCommand::GetAccountDetailsSync { query, reply } => {
-                let _ = reply.send(read_account_details(&ctx.ctrl, &query));
-            }
             WriterCommand::GetAbiSync { account, reply } => {
                 let _ = reply.send(ctx.ctrl.get_abi_bytes(account));
             }
-            WriterCommand::GetCodeHashSync { account, reply } => {
-                let _ = reply.send(ctx.ctrl.get_code_hash(account));
-            }
-            WriterCommand::GetRawCodeAndAbiSync { account, reply } => {
-                let _ = reply.send(ctx.ctrl.get_raw_code_and_abi(account));
-            }
-            WriterCommand::GetTableRowsSync { req, reply } => {
-                let _ = reply.send(ctx.ctrl.get_table_rows_raw(&req));
-            }
-            WriterCommand::GetCurrencyBalanceSync {
-                code,
-                account,
-                symbol_filter,
-                reply,
-            } => {
-                let _ = reply.send(ctx.ctrl.get_currency_balance(
-                    code,
-                    account,
-                    symbol_filter.as_deref(),
-                ));
-            }
-            WriterCommand::GetCurrencyStatsSync {
-                code,
-                symbol,
-                reply,
-            } => {
-                let _ = reply.send(ctx.ctrl.get_currency_stats(code, &symbol));
-            }
-            WriterCommand::GetProducersSync { req, reply } => {
-                let _ = reply.send(ctx.ctrl.get_producers_raw(&req));
-            }
-            WriterCommand::GetRequiredKeysSync {
-                trx,
-                available_keys,
-                reply,
-            } => {
-                let _ = reply.send(ctx.ctrl.get_required_keys(&trx, &available_keys));
-            }
-            WriterCommand::GetAccountsByAuthorizersSync { req, reply } => {
-                let _ = reply.send(ctx.ctrl.get_accounts_by_authorizers(&req));
-            }
             WriterCommand::PushTransactionAsync {
-                packed_trx,
-                pre_recovered,
-                read_only,
-                reply,
-            } => {
-                let _ = reply.send(handle_push_trx_in_writer(
-                    &mut ctx,
-                    packed_trx,
-                    pre_recovered,
-                    read_only,
-                ));
-            }
-            WriterCommand::PushTransactionSync {
                 packed_trx,
                 pre_recovered,
                 read_only,
@@ -7117,6 +7505,9 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             break;
         }
     }
+    // PRR-012: the writer runs no more API work. Answer queued callers and fail new requests
+    // at once instead of letting them wait out their deadline during the shutdown flush.
+    api_queue.close();
 
     // Graceful shutdown: durably flush BlockLog buffers FIRST, then commit every deferred
     // finalized block and sync the MDBX pages (so the durable backend LIB never passes the
@@ -7175,9 +7566,31 @@ fn handle_push_trx_in_writer<B: FinalizedBackend>(
     pre_recovered: Option<PreRecoveredTx>,
     read_only: bool,
 ) -> Result<(TransactionTrace, bool), ChainError> {
+    handle_push_trx_in_writer_with_options(
+        ctx,
+        packed_trx,
+        pre_recovered,
+        &SpeculativeTrxOptions {
+            read_only,
+            ..SpeculativeTrxOptions::default()
+        },
+    )
+}
+
+/// Executes a speculative transaction with core's [`SpeculativeTrxOptions`] (PRR-012):
+/// `hard_deadline` and `cancel` bound it, cold WASM compiles included, and a `dry_run`
+/// (`compute_transaction`) is neither deduplicated against nor added to the mempool.
+fn handle_push_trx_in_writer_with_options<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    packed_trx: PackedTransaction,
+    pre_recovered: Option<PreRecoveredTx>,
+    opts: &SpeculativeTrxOptions,
+) -> Result<(TransactionTrace, bool), ChainError> {
+    let read_only = opts.read_only;
+    let queues = !read_only && !opts.dry_run;
     // Cheap pre-execution deduplication against mempool & recently included txs so P2P/HTTP
     // duplicate floods never burn single-writer ECDSA + WASM CPU.
-    if !read_only {
+    if queues {
         let head_bn = ctx.ctrl.head().block_num;
         let trx_id = if let Some(ref pre) = pre_recovered
             && pre.matches(&ctx.ctrl.chain_id(), &ctx.spec, &packed_trx)
@@ -7203,12 +7616,12 @@ fn handle_push_trx_in_writer<B: FinalizedBackend>(
             });
         }
     }
-    let trace = ctx.ctrl.push_transaction_speculative_pre_recovered(
+    let trace = ctx.ctrl.push_transaction_speculative_with_options(
         &packed_trx,
         pre_recovered.as_ref(),
-        read_only,
+        opts,
     )?;
-    let newly_queued = if read_only {
+    let newly_queued = if !queues {
         false
     } else {
         let head_slot_sec = (ctx
@@ -7226,6 +7639,225 @@ fn handle_push_trx_in_writer<B: FinalizedBackend>(
         }
     };
     Ok((trace, newly_queued))
+}
+
+/// The chain writer as seen by an API queue drain (PRR-012, PRR-045).
+struct WriterApiHost<'a, B: FinalizedBackend> {
+    ctx: &'a mut WriterContext<B>,
+    cmd_rx: &'a std_mpsc::Receiver<WriterCommand>,
+    api_queue: &'a WriterApiQueue,
+    /// A writer command received during the drain; the writer loop runs it next.
+    stashed: &'a mut Option<WriterCommand>,
+}
+
+impl<B: FinalizedBackend> ApiDrainHost<WriterApiJob> for WriterApiHost<'_, B> {
+    fn run(&mut self, envelope: ApiEnvelope<WriterApiJob>, window_end: Option<Instant>) {
+        run_api_job(self.ctx, envelope, window_end);
+    }
+
+    fn main_pending(&mut self) -> bool {
+        if self.stashed.is_some() {
+            return true;
+        }
+        loop {
+            match self.cmd_rx.try_recv() {
+                // A doorbell asks for the drain that is already running: consume it (the next
+                // enqueue rings again) instead of ending the drain for it.
+                Ok(WriterCommand::DrainApiQueue) => self.api_queue.begin_drain(),
+                Ok(cmd) => {
+                    *self.stashed = Some(cmd);
+                    return true;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
+    fn block_pending(&mut self) -> bool {
+        self.main_pending()
+            && matches!(
+                self.stashed.as_ref(),
+                Some(WriterCommand::ApplyRawBlock { .. })
+            )
+    }
+
+    fn read_only_trx_budget(&self) -> Duration {
+        Duration::from_micros(self.ctx.ctrl.read_only_max_transaction_time_us())
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// Spring walks at least one row before checking the response deadline
+/// (`chain_plugin.hpp:658-666`); core checks before the first row. When the budget stopped a
+/// walk before it returned anything, one row is read without the time limit so paging
+/// clients always progress.
+fn table_rows_with_progress<B: FinalizedBackend>(
+    ctrl: &SavannaChainController<B>,
+    req: &TableRowsRequest,
+    budget: &QueryBudget,
+) -> Result<TableRowsRawResult, ChainError> {
+    let res = ctrl.get_table_rows_raw_budgeted(req, budget)?;
+    if !res.rows.is_empty()
+        || !res.more
+        || budget
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        return Ok(res);
+    }
+    let one = TableRowsRequest {
+        limit: 1,
+        ..req.clone()
+    };
+    ctrl.get_table_rows_raw(&one)
+}
+
+/// [`table_rows_with_progress`] for `get_producers`.
+fn producers_with_progress<B: FinalizedBackend>(
+    ctrl: &SavannaChainController<B>,
+    req: &ProducersQueryRequest,
+    budget: &QueryBudget,
+) -> Result<ProducersQueryResult, ChainError> {
+    let res = ctrl.get_producers_raw_budgeted(req, budget)?;
+    if !res.rows.is_empty()
+        || res.more.is_none()
+        || budget
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        return Ok(res);
+    }
+    ctrl.get_producers_raw(&ProducersQueryRequest {
+        limit: 1,
+        ..req.clone()
+    })
+}
+
+/// Runs one HTTP API job on the writer (PRR-012, PRR-045). Queries get a [`QueryBudget`]:
+/// the request deadline (narrowed by Spring's row-walk limit for table and producer rows, and
+/// by `max_response_time_ms` for whole-scope scans), the request's cancel flag and, for
+/// whole-scope scans, `max_scanned_rows`. Transactions run
+/// with the request deadline (and the read window end for read-only ones) as a hard cap.
+fn run_api_job<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    envelope: ApiEnvelope<WriterApiJob>,
+    window_end: Option<Instant>,
+) {
+    let ApiEnvelope {
+        job,
+        deadline,
+        cancel,
+        ..
+    } = envelope;
+    let started = Instant::now();
+    let budget = |time_limit: Option<Duration>, max_scanned_rows: Option<usize>| QueryBudget {
+        deadline: Some(time_limit.map_or(deadline, |limit| (started + limit).min(deadline))),
+        max_scanned_rows,
+        cancel: Some(Arc::clone(&cancel)),
+    };
+    match job {
+        WriterApiJob::GetAccount { account, reply } => {
+            let _ = reply.send(Ok(ctx.ctrl.get_account_info(account)));
+        }
+        WriterApiJob::GetAccountDetails { query, reply } => {
+            let _ = reply.send(Ok(read_account_details(&ctx.ctrl, &query)));
+        }
+        WriterApiJob::GetAbi { account, reply } => {
+            let _ = reply.send(Ok(ctx.ctrl.get_abi_bytes(account)));
+        }
+        WriterApiJob::GetCodeHash { account, reply } => {
+            let _ = reply.send(Ok(ctx.ctrl.get_code_hash(account)));
+        }
+        WriterApiJob::GetRawCodeAndAbi { account, reply } => {
+            let _ = reply.send(Ok(ctx.ctrl.get_raw_code_and_abi(account)));
+        }
+        WriterApiJob::GetTableRows {
+            req,
+            time_limit,
+            reply,
+        } => {
+            let budget = budget(time_limit, None);
+            let _ = reply.send(Ok(table_rows_with_progress(&ctx.ctrl, &req, &budget)));
+        }
+        WriterApiJob::GetCurrencyBalance {
+            code,
+            account,
+            symbol_filter,
+            time_limit,
+            max_scanned_rows,
+            reply,
+        } => {
+            let _ = reply.send(Ok(ctx.ctrl.get_currency_balance_budgeted(
+                code,
+                account,
+                symbol_filter.as_deref(),
+                &budget(time_limit, Some(max_scanned_rows)),
+            )));
+        }
+        WriterApiJob::GetCurrencyStats {
+            code,
+            symbol,
+            time_limit,
+            max_scanned_rows,
+            reply,
+        } => {
+            let _ = reply.send(Ok(ctx.ctrl.get_currency_stats_budgeted(
+                code,
+                &symbol,
+                &budget(time_limit, Some(max_scanned_rows)),
+            )));
+        }
+        WriterApiJob::GetProducers {
+            req,
+            time_limit,
+            reply,
+        } => {
+            let budget = budget(time_limit, None);
+            let _ = reply.send(Ok(producers_with_progress(&ctx.ctrl, &req, &budget)));
+        }
+        WriterApiJob::GetRequiredKeys {
+            trx,
+            available_keys,
+            reply,
+        } => {
+            let _ = reply.send(Ok(ctx.ctrl.get_required_keys(&trx, &available_keys)));
+        }
+        WriterApiJob::GetAccountsByAuthorizers {
+            req,
+            time_limit,
+            max_scanned_rows,
+            reply,
+        } => {
+            let _ = reply.send(Ok(ctx.ctrl.get_accounts_by_authorizers_budgeted(
+                &req,
+                &budget(time_limit, Some(max_scanned_rows)),
+            )));
+        }
+        WriterApiJob::PushTransaction {
+            packed_trx,
+            pre_recovered,
+            mode,
+            reply,
+        } => {
+            let opts = SpeculativeTrxOptions {
+                read_only: mode == ApiTrxMode::ReadOnly,
+                dry_run: mode == ApiTrxMode::DryRun,
+                hard_deadline: Some(window_end.map_or(deadline, |end| end.min(deadline))),
+                cancel: Some(cancel),
+            };
+            let _ = reply.send(Ok(handle_push_trx_in_writer_with_options(
+                ctx,
+                packed_trx,
+                pre_recovered,
+                &opts,
+            )));
+        }
+    }
 }
 
 /// Exports a snapshot of the head state. The caller flushes the block log and then the
@@ -18745,6 +19377,590 @@ mod prr045_prr064_read_path_tests {
             .await
             .expect("get_account request");
         assert_eq!(resp.status(), 400);
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+}
+
+/// PRR-012 / PRR-045: HTTP API work runs from the writer's API queue, below block and control
+/// commands, with deadlines, cancellation, Spring row-walk limits and `compute_transaction`.
+#[cfg(test)]
+mod prr012_prr045_api_queue_tests {
+    use super::prr052_prr078_runtime_tests::test_config;
+    use super::*;
+    use serde_json::{Value, json};
+    use std::net::Ipv4Addr;
+    use std::str::FromStr;
+    use tempfile::TempDir;
+
+    fn n(s: &str) -> Name {
+        Name::from_str(s).expect("name")
+    }
+
+    async fn start(http: bool) -> (TempDir, NodeRuntimeHandle) {
+        let tmp = TempDir::new().expect("temp dir");
+        let mut cfg = test_config(tmp.path().join("node-data"), ReplayBackendKind::Mem);
+        if http {
+            cfg.http_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        }
+        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        (tmp, handle)
+    }
+
+    /// The HTTP API adapter over `handle`'s writer, as the runtime builds it.
+    fn api_service(
+        handle: &NodeRuntimeHandle,
+        timeout: Duration,
+        max_scanned_rows: usize,
+    ) -> Arc<RuntimeChainApiService> {
+        api_service_with_scan_time_limit(handle, timeout, max_scanned_rows, None)
+    }
+
+    /// [`api_service`] with a whole-scope scan writer-time limit (`max_response_time_ms`).
+    fn api_service_with_scan_time_limit(
+        handle: &NodeRuntimeHandle,
+        timeout: Duration,
+        max_scanned_rows: usize,
+        scan_time_limit: Option<Duration>,
+    ) -> Arc<RuntimeChainApiService> {
+        Arc::new(RuntimeChainApiService {
+            timing: handle.writer.spec.timing,
+            writer: handle.writer.clone(),
+            gossip: handle.gossip.clone(),
+            allow_snapshot_api: false,
+            allow_producer_api: false,
+            ha_mesh: None,
+            rt_handle: tokio::runtime::Handle::current(),
+            default_api_timeout: timeout,
+            max_scanned_rows,
+            scan_time_limit,
+        })
+    }
+
+    /// Parks the writer on a barrier; it resumes when the returned sender fires or drops.
+    async fn hold_writer(handle: &NodeRuntimeHandle) -> std_mpsc::SyncSender<()> {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::BlockForTest {
+                entered: entered_tx,
+                release: release_rx,
+            })
+            .await
+            .expect("dispatch writer hold");
+        entered_rx.await.expect("writer parked");
+        release_tx
+    }
+
+    /// Queues a stats probe on the writer's command channel; it answers when the writer
+    /// reaches it.
+    async fn queue_stats_probe(
+        handle: &NodeRuntimeHandle,
+    ) -> oneshot::Receiver<crate::api_queue::ApiQueueStatsSnapshot> {
+        let (tx, rx) = oneshot::channel();
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::ApiQueueStatsForTest { reply: tx })
+            .await
+            .expect("dispatch stats probe");
+        rx
+    }
+
+    async fn wait_queued(handle: &NodeRuntimeHandle, lane: ApiLane, depth: usize) {
+        let give_up = Instant::now() + Duration::from_secs(30);
+        while handle.writer.api_queue.len(lane) < depth {
+            assert!(Instant::now() < give_up, "API jobs were never queued");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// A writer command queued behind 20 HTTP queries runs after at most one of them. Before,
+    /// queries were FIFO writer commands, so all 20 ran first.
+    #[tokio::test]
+    async fn prr012_writer_commands_preempt_queued_api_queries() {
+        const QUERIES: usize = 20;
+        let (_tmp, handle) = start(false).await;
+        let svc = api_service(&handle, Duration::from_secs(60), 100_000);
+        let release = hold_writer(&handle).await;
+        let calls: Vec<_> = (0..QUERIES)
+            .map(|_| {
+                let svc = Arc::clone(&svc);
+                tokio::task::spawn_blocking(move || svc.get_account(n("bp.alcor")))
+            })
+            .collect();
+        wait_queued(&handle, ApiLane::Query, QUERIES).await;
+        let probe = queue_stats_probe(&handle).await;
+        release.send(()).expect("release writer");
+
+        let at_probe = probe.await.expect("probe answered").lane(ApiLane::Query);
+        assert!(at_probe.executed <= 1, "{at_probe:?}");
+        for call in calls {
+            let info = call.await.expect("join").expect("get_account");
+            assert_eq!(info.account_name, n("bp.alcor"));
+        }
+        let done = handle
+            .writer
+            .api_queue
+            .metrics()
+            .snapshot()
+            .lane(ApiLane::Query);
+        assert_eq!((done.executed, done.depth), (QUERIES as u64, 0));
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// A drain that stops for a waiting writer command leaves queries behind after consuming
+    /// their doorbell; the writer re-arms itself and runs one more query slice after each
+    /// command. Before, under a never-empty channel the remaining queries waited until the
+    /// channel emptied: every probe below saw only the first query run.
+    #[tokio::test]
+    async fn prr012_writer_rearms_api_drain_after_each_command() {
+        const QUERIES: usize = 3;
+        let (_tmp, handle) = start(false).await;
+        let svc = api_service(&handle, Duration::from_secs(60), 100_000);
+        let release = hold_writer(&handle).await;
+        let calls: Vec<_> = (0..QUERIES)
+            .map(|_| {
+                let svc = Arc::clone(&svc);
+                tokio::task::spawn_blocking(move || svc.get_account(n("bp.alcor")))
+            })
+            .collect();
+        wait_queued(&handle, ApiLane::Query, QUERIES).await;
+        // Channel: [doorbell, probe 1, probe 2, probe 3]. Each probe preempts the slice that
+        // runs before it, so query `i` runs just before probe `i` and the last probe sees all.
+        let mut probes = Vec::new();
+        for _ in 0..QUERIES {
+            probes.push(queue_stats_probe(&handle).await);
+        }
+        release.send(()).expect("release writer");
+        let mut seen = Vec::new();
+        for probe in probes {
+            seen.push(
+                probe
+                    .await
+                    .expect("probe answered")
+                    .lane(ApiLane::Query)
+                    .executed,
+            );
+        }
+        // Other writer commands can only make queries run earlier.
+        assert_eq!(seen.last().copied(), Some(QUERIES as u64), "{seen:?}");
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+        for call in calls {
+            call.await.expect("join").expect("get_account");
+        }
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// A query whose caller timed out (408) is skipped when the writer reaches it. Before,
+    /// it still ran on the writer after its caller had given up.
+    #[tokio::test]
+    async fn prr012_timed_out_api_query_is_skipped_by_the_writer() {
+        let (_tmp, handle) = start(false).await;
+        let svc = api_service(&handle, Duration::from_millis(200), 100_000);
+        let release = hold_writer(&handle).await;
+        let call = {
+            let svc = Arc::clone(&svc);
+            tokio::task::spawn_blocking(move || svc.get_account(n("eosio")))
+        };
+        let err = call
+            .await
+            .expect("join")
+            .expect_err("writer held past the deadline");
+        assert!(
+            matches!(err, ApiError::Spring(SpringRpcError::DeadlineException(_))),
+            "{err:?}"
+        );
+        let probe = queue_stats_probe(&handle).await;
+        release.send(()).expect("release writer");
+        let stats = probe.await.expect("probe answered").lane(ApiLane::Query);
+        assert_eq!((stats.executed, stats.expired), (0, 1), "{stats:?}");
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// A request whose deadline passed before it was queued (the wait for an HTTP slot used up
+    /// its budget) answers 408 without queueing anything. Before, it was queued, timed out at
+    /// once and left a dead envelope holding a lane slot until the writer reached it.
+    #[tokio::test]
+    async fn prr012_request_past_its_deadline_is_not_queued() {
+        let (_tmp, handle) = start(false).await;
+        let svc = api_service(&handle, Duration::from_secs(60), 100_000);
+        let release = hold_writer(&handle).await;
+        let err = tokio::task::spawn_blocking(move || {
+            let _ctx = crate::http_api::enter_request_context(crate::http_api::RequestContext {
+                deadline: Instant::now(),
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            });
+            svc.get_account(n("eosio"))
+        })
+        .await
+        .expect("join")
+        .expect_err("deadline already passed");
+        assert!(
+            matches!(err, ApiError::Spring(SpringRpcError::DeadlineException(_))),
+            "{err:?}"
+        );
+        assert_eq!(handle.writer.api_queue.len(ApiLane::Query), 0);
+        release.send(()).expect("release writer");
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// A producer admin call made for an HTTP request stops waiting for a busy writer at the
+    /// request deadline. Before, the blocking worker waited for the writer with no bound, long
+    /// after the request had answered 408.
+    #[tokio::test]
+    async fn prr012_admin_call_stops_waiting_at_the_request_deadline() {
+        let (_tmp, handle) = start(false).await;
+        let svc = Arc::new(RuntimeChainApiService {
+            timing: handle.writer.spec.timing,
+            writer: handle.writer.clone(),
+            gossip: handle.gossip.clone(),
+            allow_snapshot_api: false,
+            allow_producer_api: true,
+            ha_mesh: None,
+            rt_handle: tokio::runtime::Handle::current(),
+            default_api_timeout: Duration::from_secs(60),
+            max_scanned_rows: 100_000,
+            scan_time_limit: None,
+        });
+        let release = hold_writer(&handle).await;
+        let call = {
+            let svc = Arc::clone(&svc);
+            tokio::task::spawn_blocking(move || {
+                let _ctx =
+                    crate::http_api::enter_request_context(crate::http_api::RequestContext {
+                        deadline: Instant::now() + Duration::from_millis(200),
+                        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    });
+                svc.producer_paused()
+            })
+        };
+        // The writer stays parked until the call has returned.
+        let err = call
+            .await
+            .expect("join")
+            .expect_err("writer held past the deadline");
+        assert!(
+            matches!(err, ApiError::Spring(SpringRpcError::DeadlineException(_))),
+            "{err:?}"
+        );
+        release.send(()).expect("release writer");
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// A request that times out hands its reply channel to the late-reply hook, so a signed
+    /// transaction the writer finishes after the deadline is still relayed. Before, the
+    /// channel was dropped and such a transaction stayed in the local mempool unrelayed.
+    #[tokio::test]
+    async fn prr012_timed_out_call_hands_late_reply_to_hook() {
+        let (_tmp, handle) = start(false).await;
+        let svc = api_service(&handle, Duration::from_secs(60), 100_000);
+        let release = hold_writer(&handle).await;
+        let (late_tx, late_rx) = std_mpsc::sync_channel(1);
+        let call = {
+            let svc = Arc::clone(&svc);
+            tokio::task::spawn_blocking(move || {
+                let _ctx =
+                    crate::http_api::enter_request_context(crate::http_api::RequestContext {
+                        deadline: Instant::now() + Duration::from_millis(100),
+                        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    });
+                svc.call_api_with_late_reply(
+                    |reply| WriterApiJob::GetAccount {
+                        account: n("bp.alcor"),
+                        reply,
+                    },
+                    move |reply_rx| late_tx.send(reply_rx).expect("hand over"),
+                )
+            })
+        };
+        let err = call.await.expect("join").expect_err("writer held");
+        assert!(
+            matches!(err, ApiError::Spring(SpringRpcError::DeadlineException(_))),
+            "{err:?}"
+        );
+        let reply_rx = late_rx.try_recv().expect("late hook got the reply channel");
+        release.send(()).expect("release writer");
+        // The writer answers the cancelled job instead of leaving the hook waiting.
+        let answer =
+            tokio::task::spawn_blocking(move || reply_rx.recv_timeout(Duration::from_secs(30)))
+                .await
+                .expect("join");
+        assert!(matches!(answer, Ok(Err(ApiSkip::Expired))), "{answer:?}");
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// The late-reply hook relays exactly the signed transactions the writer newly queued.
+    #[test]
+    fn prr012_late_signed_trx_is_relayed_only_when_newly_queued() {
+        let gossip = GossipHub::new(Arc::new(PeerRegistry::new()), 8 * 1024 * 1024);
+        let packed = PackedTransaction {
+            signatures: Vec::new(),
+            compression: antelope_primitives::CompressionType::None,
+            packed_context_free_data: Vec::new(),
+            packed_trx: vec![0u8; 16],
+        };
+        let trace = TransactionTrace {
+            id: Checksum256::default(),
+            block_num: 1,
+            block_time: BlockSlot::new(1),
+            receipt: None,
+            net_usage: 0,
+            scheduled: false,
+            action_traces: Vec::new(),
+        };
+        let relayed = |answer: Option<ApiTrxAnswer>| {
+            let (tx, rx) = std_mpsc::sync_channel(1);
+            if let Some(answer) = answer {
+                tx.send(answer).expect("send");
+            }
+            drop(tx);
+            relay_late_signed_trx(&rx, &gossip, &packed)
+        };
+        assert!(relayed(Some(Ok(Ok((trace.clone(), true))))));
+        assert!(!relayed(Some(Ok(Ok((trace, false))))));
+        assert!(!relayed(Some(Err(ApiSkip::Expired))));
+        assert!(!relayed(None));
+    }
+
+    /// When the writer dies, a caller waiting in the API queue is answered at once instead of
+    /// waiting out its deadline, and later calls fail immediately.
+    #[tokio::test]
+    async fn prr012_writer_exit_answers_queued_api_callers() {
+        let (_tmp, handle) = start(false).await;
+        let svc = api_service(&handle, Duration::from_secs(60), 100_000);
+        let release = hold_writer(&handle).await;
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::PanicForTest(
+                "injected chain writer panic".to_owned(),
+            ))
+            .await
+            .expect("dispatch panic");
+        let started = Instant::now();
+        let call = {
+            let svc = Arc::clone(&svc);
+            tokio::task::spawn_blocking(move || svc.get_account(n("eosio")))
+        };
+        wait_queued(&handle, ApiLane::Query, 1).await;
+        release.send(()).expect("release writer");
+        let err = call.await.expect("join").expect_err("writer died");
+        assert!(matches!(err, ApiError::Internal(_)), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "waited out its deadline"
+        );
+
+        let svc_after = Arc::clone(&svc);
+        let err = tokio::task::spawn_blocking(move || svc_after.get_account(n("eosio")))
+            .await
+            .expect("join")
+            .expect_err("queue closed");
+        assert!(matches!(err, ApiError::Internal(_)), "{err:?}");
+        assert!(handle.writer.api_queue.is_closed());
+        let _ = handle.wait_stopped().await;
+    }
+
+    /// `get_currency_balance` scans stop at the `max_response_time_ms` writer time limit and
+    /// answer 408 (here `0`, a value operators can set). Before, the scope was walked on the
+    /// writer bounded only by the request deadline.
+    #[tokio::test]
+    async fn prr045_currency_balance_scan_time_limit_answers_deadline() {
+        let (_tmp, handle) = start(false).await;
+        let limited = api_service_with_scan_time_limit(
+            &handle,
+            Duration::from_secs(60),
+            100_000,
+            Some(Duration::ZERO),
+        );
+        let err = tokio::task::spawn_blocking(move || {
+            limited.get_currency_balance(n("eosio.token"), n("bp.alcor"), Some("TLOS"))
+        })
+        .await
+        .expect("join")
+        .expect_err("time limit reached");
+        assert!(
+            matches!(err, ApiError::Spring(SpringRpcError::DeadlineException(ref m)) if m.contains("max_response_time_ms")),
+            "{err:?}"
+        );
+        let svc = api_service(&handle, Duration::from_secs(60), 1);
+        let balances = tokio::task::spawn_blocking(move || {
+            svc.get_currency_balance(n("eosio.token"), n("bp.alcor"), Some("TLOS"))
+        })
+        .await
+        .expect("join")
+        .expect("balance");
+        assert_eq!(balances.len(), 1);
+        assert_eq!(balances[0].symbol, "TLOS");
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// `get_accounts_by_authorizers` walks the whole permission table, so `max_scanned_rows`
+    /// (here `1`, the smallest accepted value) stops it with a partial result and a `more`
+    /// cursor. Before, the walk was bounded only by the request deadline.
+    #[tokio::test]
+    async fn prr045_accounts_by_authorizers_scan_cap_returns_more() {
+        let (_tmp, handle) = start(false).await;
+        let req = AccountsByAuthorizersRequest {
+            accounts: vec![antelope_chain::AuthorizerAccountFilter {
+                actor: n("eosio"),
+                permission: None,
+            }],
+            keys: Vec::new(),
+            limit: 0,
+            lower_bound: None,
+        };
+        let full = {
+            let svc = api_service(&handle, Duration::from_secs(60), 100_000);
+            let req = req.clone();
+            tokio::task::spawn_blocking(move || svc.get_accounts_by_authorizers(&req))
+                .await
+                .expect("join")
+                .expect("full walk")
+        };
+        assert!(full.more.is_none(), "{full:?}");
+        assert!(
+            !full.accounts.is_empty(),
+            "eosio authorizes system accounts"
+        );
+        let capped = api_service(&handle, Duration::from_secs(60), 1);
+        let partial = tokio::task::spawn_blocking(move || capped.get_accounts_by_authorizers(&req))
+            .await
+            .expect("join")
+            .expect("partial walk");
+        assert!(
+            partial.more.is_some(),
+            "cap must leave a cursor: {partial:?}"
+        );
+        assert!(partial.accounts.len() < full.accounts.len(), "{partial:?}");
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    async fn post(client: &reqwest::Client, base: &str, route: &str, body: Value) -> (u16, Value) {
+        let resp = client
+            .post(format!("{base}{route}"))
+            .json(&body)
+            .send()
+            .await
+            .expect("request");
+        let status = resp.status().as_u16();
+        (status, resp.json().await.expect("json body"))
+    }
+
+    /// Spring stops the table row walk at `http-max-response-time-ms` (or a tighter
+    /// `time_limit_ms`) after at least one row, answering `more` and the key to resume from.
+    /// Before, `time_limit_ms` was ignored and every row up to `limit` came back.
+    #[tokio::test]
+    async fn prr045_row_walk_stops_at_the_time_limit_with_more() {
+        let (_tmp, handle) = start(true).await;
+        let base = format!("http://{}", handle.http_local_addr().expect("http addr"));
+        let client = reqwest::Client::new();
+        let producers = json!({
+            "code": "eosio", "scope": "eosio", "table": "producers", "limit": 1000
+        });
+
+        let (status, full) = post(
+            &client,
+            &base,
+            "/v1/chain/get_table_rows",
+            producers.clone(),
+        )
+        .await;
+        assert_eq!(status, 200, "{full}");
+        let total = full["rows"].as_array().expect("rows").len();
+        assert!(total >= 2, "fixture has several producers: {full}");
+
+        let mut limited = producers.clone();
+        limited["time_limit_ms"] = json!(0);
+        let (status, page) = post(&client, &base, "/v1/chain/get_table_rows", limited).await;
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(page["rows"].as_array().expect("rows").len(), 1, "{page}");
+        assert_eq!(page["rows"][0], full["rows"][0]);
+        assert_eq!(page["more"], true);
+        assert!(
+            !page["next_key"].as_str().unwrap_or_default().is_empty(),
+            "{page}"
+        );
+
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    /// `compute_transaction` runs the golden block's (`eosio::claimrewards`) transaction with
+    /// its signatures stripped as a Spring dry run: it executes against the snapshot head and
+    /// answers its trace, but is never queued, while `push_transaction` refuses the same
+    /// unsigned transaction. Before, the service had no dry-run path (the HTTP route is covered
+    /// in `http_api`). The result must not depend on machine speed: the node runs with an
+    /// unlimited speculative budget (`max-transaction-time = -1`, still capped by the
+    /// validation deadline), since the 30 ms default can be exceeded by an interpreted
+    /// debug-build `claimrewards` on a loaded machine, and the service is called with a
+    /// generous request deadline (the dry run's hard deadline).
+    #[tokio::test]
+    async fn prr012_compute_transaction_dry_runs_an_unsigned_transaction() {
+        let tmp = TempDir::new().expect("temp dir");
+        let cfg = test_config(tmp.path().join("node-data"), ReplayBackendKind::Mem);
+        let handle = NodeRuntime::start_with_producer(
+            cfg,
+            ProducerNodeConfig {
+                runtime_options: ProducerRuntimeOptions {
+                    max_transaction_time: -1,
+                    ..ProducerRuntimeOptions::default()
+                },
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await
+        .expect("start NodeRuntime");
+        let svc = api_service(&handle, Duration::from_secs(60), 100_000);
+        // The first golden block's transaction is valid at the snapshot head (its TaPoS block
+        // summary and permissions are in the minimal snapshot).
+        let mut unsigned = super::prr047_p2p_tests::fixture_blocks()
+            .iter()
+            .flat_map(|raw| {
+                SignedBlock::from_fc_bytes(raw)
+                    .expect("golden block")
+                    .transactions
+            })
+            .find_map(|receipt| match receipt.trx {
+                TransactionReceiptTrx::Packed(packed) => Some(*packed),
+                TransactionReceiptTrx::Id(_) => None,
+            })
+            .expect("a golden packed transaction");
+        unsigned.signatures.clear();
+        let trx_id = unsigned
+            .unpack_transaction()
+            .expect("unpack")
+            .id()
+            .expect("id");
+
+        let trace = {
+            let svc = Arc::clone(&svc);
+            let unsigned = unsigned.clone();
+            tokio::task::spawn_blocking(move || svc.compute_transaction(&unsigned))
+                .await
+                .expect("join")
+                .expect("dry run")
+        };
+        assert_eq!(trace.id, trx_id);
+        assert!(!trace.action_traces.is_empty(), "{trace:?}");
+        assert_eq!(handle.mempool_len().await.expect("mempool"), 0);
+
+        let pushed = {
+            let svc = Arc::clone(&svc);
+            tokio::task::spawn_blocking(move || svc.push_transaction(&unsigned, false))
+                .await
+                .expect("join")
+        };
+        assert!(
+            pushed.is_err(),
+            "an unsigned transaction must not be accepted"
+        );
+        assert_eq!(handle.mempool_len().await.expect("mempool"), 0);
+        let stats = handle
+            .writer
+            .api_queue
+            .metrics()
+            .snapshot()
+            .lane(ApiLane::Txn);
+        assert_eq!(stats.executed, 2, "{stats:?}");
         handle.wait_stopped().await.expect("clean shutdown");
     }
 }

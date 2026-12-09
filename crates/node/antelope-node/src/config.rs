@@ -251,6 +251,12 @@ pub struct HttpConfigSection {
     pub read_only_write_window_time_us: Option<u32>,
     /// Spring `read-only-read-window-time-us` (default `60000`, must be `> 10000`).
     pub read_only_read_window_time_us: Option<u32>,
+    /// Spring `http-max-response-time-ms`: row-walk time limit of `get_table_rows` and
+    /// `get_producers` (default `15`, `-1` = unlimited; PRR-045).
+    pub max_response_time_ms: Option<i64>,
+    /// Rows `get_currency_balance`, `get_currency_stats` and `get_accounts_by_authorizers` may
+    /// scan in one request (default `100000`, must be `>= 1`; PRR-045).
+    pub max_scanned_rows: Option<u64>,
 }
 
 /// Retention setting accepted in `[ship].retain_blocks` (TOML) and `--ship-retain-blocks` (CLI).
@@ -1038,6 +1044,8 @@ pub struct RunCliOverrides {
     pub read_only_threads: Option<u32>,
     pub read_only_write_window_time_us: Option<u32>,
     pub read_only_read_window_time_us: Option<u32>,
+    pub http_max_response_time_ms: Option<i64>,
+    pub http_max_scanned_rows: Option<u64>,
 }
 
 impl fmt::Debug for RunCliOverrides {
@@ -1122,6 +1130,8 @@ impl fmt::Debug for RunCliOverrides {
                 "read_only_read_window_time_us",
                 &self.read_only_read_window_time_us,
             )
+            .field("http_max_response_time_ms", &self.http_max_response_time_ms)
+            .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .finish()
     }
 }
@@ -1208,6 +1218,10 @@ pub struct ResolvedRunOptions {
     /// Spring `abi-serializer-max-time-ms` (`[chain] abi_serializer_max_time_ms`, PRR-045).
     pub abi_serializer_max_time_ms: u64,
     pub read_only_trx: crate::trx_time_limits::ResolvedReadOnlyTrx,
+    /// Spring `http-max-response-time-ms` (`[http] max_response_time_ms`, `-1` = unlimited).
+    pub http_max_response_time_ms: i64,
+    /// `[http] max_scanned_rows`.
+    pub http_max_scanned_rows: u64,
 }
 
 impl ResolvedRunOptions {
@@ -1339,6 +1353,8 @@ impl fmt::Debug for ResolvedRunOptions {
                 &self.abi_serializer_max_time_ms,
             )
             .field("read_only_trx", &self.read_only_trx)
+            .field("http_max_response_time_ms", &self.http_max_response_time_ms)
+            .field("http_max_scanned_rows", &self.http_max_scanned_rows)
             .finish()
     }
 }
@@ -1618,6 +1634,21 @@ pub fn resolve_run_options(
     }
     .resolve(http_listen.is_some(), !producer_names.is_empty())
     .map_err(|e| anyhow::anyhow!("[http] {e}"))?;
+    // PRR-045: Spring `http-max-response-time-ms` and the whole-scope scan cap.
+    let http_max_response_time_ms = cli
+        .http_max_response_time_ms
+        .or(cfg.http.max_response_time_ms)
+        .unwrap_or(crate::http_api::DEFAULT_HTTP_MAX_RESPONSE_TIME_MS);
+    crate::http_api::validate_http_max_response_time_ms(http_max_response_time_ms)
+        .map_err(|e| anyhow::anyhow!("[http] max_response_time_ms: {e}"))?;
+    let http_max_scanned_rows = cli
+        .http_max_scanned_rows
+        .or(cfg.http.max_scanned_rows)
+        .unwrap_or(crate::http_api::DEFAULT_HTTP_MAX_SCANNED_ROWS);
+    anyhow::ensure!(
+        http_max_scanned_rows >= 1,
+        "[http] max_scanned_rows must be >= 1 (got {http_max_scanned_rows})"
+    );
 
     Ok(ResolvedRunOptions {
         spec,
@@ -1745,6 +1776,8 @@ pub fn resolve_run_options(
         max_transaction_time_ms,
         abi_serializer_max_time_ms,
         read_only_trx,
+        http_max_response_time_ms,
+        http_max_scanned_rows,
     })
 }
 
@@ -2692,6 +2725,41 @@ finality_data_history = false
             format!("{err:#}").contains("abi_serializer_max_time_ms"),
             "{err:#}"
         );
+    }
+
+    /// PRR-045: Spring `http-max-response-time-ms` (default 15, -1 unlimited, < -1 rejected)
+    /// and the whole-scope scan cap (default 100000, 0 rejected); CLI wins over TOML.
+    #[test]
+    fn prr045_http_max_response_time_and_scan_cap_resolution() {
+        let resolved = resolve_toml("", RunCliOverrides::default()).unwrap();
+        assert_eq!(resolved.http_max_response_time_ms, 15);
+        assert_eq!(resolved.http_max_scanned_rows, 100_000);
+
+        let toml = "[http]\nmax_response_time_ms = -1\nmax_scanned_rows = 500\n";
+        let resolved = resolve_toml(toml, RunCliOverrides::default()).unwrap();
+        assert_eq!(resolved.http_max_response_time_ms, -1);
+        assert_eq!(resolved.http_max_scanned_rows, 500);
+        let cli = RunCliOverrides {
+            http_max_response_time_ms: Some(30),
+            http_max_scanned_rows: Some(7),
+            ..RunCliOverrides::default()
+        };
+        let resolved = resolve_toml(toml, cli).unwrap();
+        assert_eq!(resolved.http_max_response_time_ms, 30);
+        assert_eq!(resolved.http_max_scanned_rows, 7);
+
+        let err = resolve_toml(
+            "[http]\nmax_response_time_ms = -2\n",
+            RunCliOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("max_response_time_ms"),
+            "{err:#}"
+        );
+        let err =
+            resolve_toml("[http]\nmax_scanned_rows = 0\n", RunCliOverrides::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("max_scanned_rows"), "{err:#}");
     }
 
     #[test]
