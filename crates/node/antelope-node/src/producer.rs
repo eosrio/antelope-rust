@@ -1893,6 +1893,36 @@ pub const fn is_last_block_of_round(slot: BlockSlot, timing: &TimingSpec) -> boo
 /// safely inside Spring's `500 ms` future-block acceptance window (`maximum_future_block_time`).
 pub const MAX_EARLY_PRODUCE_OFFSET_US: i32 = -450_000;
 
+/// Production time offset for `slot` used by [`next_production_slot`]:
+/// `last_block_time_offset_us` for the last block of a round, `produce_time_offset_us`
+/// otherwise, clamped to at least [`MAX_EARLY_PRODUCE_OFFSET_US`].
+#[must_use]
+pub fn production_time_offset_us(
+    slot: BlockSlot,
+    timing: &TimingSpec,
+    opts: &ProducerRuntimeOptions,
+) -> i64 {
+    let raw = if is_last_block_of_round(slot, timing) {
+        opts.last_block_time_offset_us
+    } else {
+        opts.produce_time_offset_us
+    };
+    i64::from(raw.max(MAX_EARLY_PRODUCE_OFFSET_US))
+}
+
+/// Unix microseconds at which [`next_production_slot`] first starts block `slot` when the
+/// previous block is already head: `ts(slot) + production_time_offset_us(slot)`.
+pub fn nominal_production_start_us(
+    timing: &TimingSpec,
+    opts: &ProducerRuntimeOptions,
+    slot: BlockSlot,
+) -> Result<i64> {
+    timing
+        .slot_to_timestamp_us(slot)?
+        .checked_add(production_time_offset_us(slot, timing, opts))
+        .context("nominal production start overflow")
+}
+
 /// Computes the next wall-clock [`BlockSlot`] ready to produce given current Unix time `now_us`,
 /// current head slot `head_slot`, chain `timing`, and Spring-compatible
 /// `produce_time_offset_us` / `last_block_time_offset_us`.
@@ -1912,14 +1942,7 @@ pub fn next_production_slot(
     opts: &ProducerRuntimeOptions,
 ) -> Option<BlockSlot> {
     let wall_slot = unix_us_to_slot(now_us, timing);
-    let offset_for = |slot: BlockSlot| -> i64 {
-        let raw = if is_last_block_of_round(slot, timing) {
-            opts.last_block_time_offset_us
-        } else {
-            opts.produce_time_offset_us
-        };
-        i64::from(raw.max(MAX_EARLY_PRODUCE_OFFSET_US))
-    };
+    let offset_for = |slot: BlockSlot| production_time_offset_us(slot, timing, opts);
 
     if wall_slot > head_slot {
         let slot_ts = timing.slot_to_timestamp_us(wall_slot).ok()?;
@@ -1944,6 +1967,130 @@ pub fn next_production_slot(
     } else {
         None
     }
+}
+
+/// Spring `produce-block-offset-ms` default (`config::default_produce_block_offset_ms`): the
+/// last block of a round is released this many milliseconds before its slot timestamp.
+pub const DEFAULT_PRODUCE_BLOCK_OFFSET_MS: u32 = 450;
+
+/// Spring `set_produce_block_offset` (`producer_plugin.cpp`), generalized over [`TimingSpec`]:
+/// the per-block wall-clock effort `block_interval_us - offset_ms * 1000 / blocks_per_round`, in
+/// microseconds. Errors unless `offset_ms < blocks_per_round * block_interval_ms` (Spring's
+/// `[0, producer_repetitions * block_interval_ms)` range).
+pub fn produce_block_cpu_effort_us(
+    timing: &TimingSpec,
+    produce_block_offset_ms: u32,
+) -> Result<i64> {
+    let interval_us = i64::try_from(timing.block_interval_ms)
+        .ok()
+        .and_then(|ms| ms.checked_mul(1_000))
+        .filter(|us| *us > 0)
+        .context("block_interval_ms must be > 0")?;
+    let reps = i64::from(timing.blocks_per_round);
+    anyhow::ensure!(reps > 0, "blocks_per_round must be > 0");
+    let round_ms = reps.saturating_mul(interval_us / 1_000);
+    anyhow::ensure!(
+        i64::from(produce_block_offset_ms) < round_ms,
+        "produce_block_offset_ms {produce_block_offset_ms} must be in [0, {round_ms})"
+    );
+    Ok(interval_us - i64::from(produce_block_offset_ms) * 1_000 / reps)
+}
+
+/// Spring's per-block effort for [`DEFAULT_PRODUCE_BLOCK_OFFSET_MS`]. A chain whose round is
+/// too short for the default offset (`blocks_per_round * block_interval_ms <= 450`) gets the
+/// whole block interval (offset `0`) instead of refusing to produce.
+#[must_use]
+pub fn default_produce_block_cpu_effort_us(timing: &TimingSpec) -> i64 {
+    produce_block_cpu_effort_us(timing, DEFAULT_PRODUCE_BLOCK_OFFSET_MS)
+        .or_else(|_| produce_block_cpu_effort_us(timing, 0))
+        .unwrap_or(0)
+}
+
+/// Spring `block_timing_util::production_round_block_start_time`, in Unix microseconds:
+/// `ts(round_start_slot - 1) + effort * (slot % blocks_per_round)`.
+pub fn production_round_block_start_time_us(
+    timing: &TimingSpec,
+    effort_us: i64,
+    slot: BlockSlot,
+) -> Result<i64> {
+    let reps = timing.blocks_per_round;
+    anyhow::ensure!(reps > 0, "blocks_per_round must be > 0");
+    let interval_us = i64::try_from(timing.block_interval_ms)
+        .ok()
+        .and_then(|ms| ms.checked_mul(1_000))
+        .context("block_interval_ms out of range")?;
+    let round_start = i64::from(slot.as_u32() - slot.as_u32() % reps);
+    let round_index = i64::from(slot.as_u32() % reps);
+    timing
+        .epoch_ms
+        .checked_mul(1_000)
+        .and_then(|epoch_us| epoch_us.checked_add((round_start - 1).checked_mul(interval_us)?))
+        .and_then(|prev_ts| prev_ts.checked_add(effort_us.checked_mul(round_index)?))
+        .context("production round start time overflow")
+}
+
+/// Spring `block_timing_util::calculate_producing_block_deadline`, in Unix microseconds:
+/// `production_round_block_start_time(slot) + effort`.
+pub fn calculate_producing_block_deadline_us(
+    timing: &TimingSpec,
+    effort_us: i64,
+    slot: BlockSlot,
+) -> Result<i64> {
+    production_round_block_start_time_us(timing, effort_us, slot)?
+        .checked_add(effort_us)
+        .context("production deadline overflow")
+}
+
+/// Wall-clock window for a block that [`next_production_slot`] starts after Spring's start time:
+/// `min(spring_effort_us, block_interval * effort_percent / 100)`, where `effort_percent` is
+/// `last_block_cpu_effort_percent` for the last block of a round and `cpu_effort_percent`
+/// otherwise (clamped to `1..=100`).
+///
+/// Interim rule until the planner itself follows Spring's round start times (PRR-043): the
+/// late-start window never exceeds the legacy `cpu_effort_percent` window, so the release of
+/// a round's last block is never later than before and `last_block_cpu_effort_percent` still
+/// shortens it.
+#[must_use]
+pub fn late_start_block_window_us(
+    timing: &TimingSpec,
+    opts: &ProducerRuntimeOptions,
+    slot: BlockSlot,
+    spring_effort_us: i64,
+) -> i64 {
+    let effort_pct = if is_last_block_of_round(slot, timing) {
+        opts.last_block_cpu_effort_percent
+    } else {
+        opts.cpu_effort_percent
+    }
+    .clamp(1, 100);
+    let interval_us = i64::try_from(timing.block_interval_ms)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000);
+    let legacy_us = interval_us.saturating_mul(i64::from(effort_pct)) / 100;
+    spring_effort_us.min(legacy_us).max(0)
+}
+
+/// Wall-clock deadline (Unix microseconds) for the block at `slot` whose production starts at
+/// `start_us`.
+///
+/// Spring's `calculate_producing_block_deadline` (default `produce-block-offset-ms`) when
+/// production starts at or before Spring's start time for `slot`. The current planner
+/// ([`next_production_slot`]) starts block `T` at [`nominal_production_start_us`], one interval
+/// later than Spring, where the anchored deadline has already passed; such a block gets
+/// [`late_start_block_window_us`] measured from its *nominal* start, not its actual start. A
+/// block that starts late (writer busy, tick jitter) therefore shrinks instead of pushing every
+/// following block of the round back, as with Spring's anchored deadlines.
+pub fn wall_clock_block_deadline_us(
+    timing: &TimingSpec,
+    opts: &ProducerRuntimeOptions,
+    slot: BlockSlot,
+    start_us: i64,
+) -> Result<i64> {
+    let effort_us = default_produce_block_cpu_effort_us(timing);
+    let anchored = calculate_producing_block_deadline_us(timing, effort_us, slot)?;
+    let nominal_start_us = nominal_production_start_us(timing, opts, slot)?;
+    let window_us = late_start_block_window_us(timing, opts, slot, effort_us);
+    Ok(anchored.max(start_us.min(nominal_start_us).saturating_add(window_us)))
 }
 
 /// Resolves the scheduled producer account name at `slot` for a block extending `head`.
@@ -2572,6 +2719,185 @@ mod tests {
             BranchInsertOutcome::SwitchRequired { .. }
         ));
         assert!(tree.contains(&hs101b.block_id()));
+    }
+
+    #[test]
+    fn prr043_spring_block_deadline_parity_table() {
+        // Mainnet shape: 500 ms / 12, produce-block-offset-ms = 450.
+        let main = TimingSpec {
+            block_interval_ms: 500,
+            epoch_ms: 946_684_800_000,
+            blocks_per_round: 12,
+        };
+        let effort = produce_block_cpu_effort_us(&main, DEFAULT_PRODUCE_BLOCK_OFFSET_MS).unwrap();
+        assert_eq!(effort, 462_500);
+        assert_eq!(default_produce_block_cpu_effort_us(&main), 462_500);
+        let r = BlockSlot::new(1_200_000_000); // round start (multiple of 12)
+        let ts = |slot: u32| main.slot_to_timestamp_us(BlockSlot::new(slot)).unwrap();
+        let start = |slot: u32| {
+            production_round_block_start_time_us(&main, effort, BlockSlot::new(slot)).unwrap()
+        };
+        let deadline = |slot: u32| {
+            calculate_producing_block_deadline_us(&main, effort, BlockSlot::new(slot)).unwrap()
+        };
+        let r0 = r.as_u32();
+        assert_eq!(start(r0), ts(r0) - 500_000);
+        assert_eq!(deadline(r0), ts(r0) - 37_500);
+        assert_eq!(deadline(r0 + 11), ts(r0 + 11) - 450_000);
+        for i in 0..11 {
+            assert_eq!(
+                start(r0 + i + 1),
+                deadline(r0 + i),
+                "no gap between blocks {i}"
+            );
+        }
+
+        // Alcor shape: 200 ms / 30.
+        let alcor = TimingSpec {
+            block_interval_ms: 200,
+            epoch_ms: 946_684_800_000,
+            blocks_per_round: 30,
+        };
+        let alcor_effort =
+            produce_block_cpu_effort_us(&alcor, DEFAULT_PRODUCE_BLOCK_OFFSET_MS).unwrap();
+        assert_eq!(alcor_effort, 185_000);
+        let a_last = BlockSlot::new(300_000_029);
+        assert_eq!(
+            calculate_producing_block_deadline_us(&alcor, alcor_effort, a_last).unwrap(),
+            alcor.slot_to_timestamp_us(a_last).unwrap() - 450_000
+        );
+
+        // Spring rejects offsets outside [0, reps * interval).
+        assert!(produce_block_cpu_effort_us(&main, 6_000).is_err());
+        assert_eq!(
+            produce_block_cpu_effort_us(&main, 5_999).unwrap(),
+            500_000 - 499_916
+        );
+        // A round too short for the default offset falls back to the full interval.
+        let tiny = TimingSpec {
+            block_interval_ms: 400,
+            epoch_ms: 946_684_800_000,
+            blocks_per_round: 1,
+        };
+        assert!(produce_block_cpu_effort_us(&tiny, DEFAULT_PRODUCE_BLOCK_OFFSET_MS).is_err());
+        assert_eq!(default_produce_block_cpu_effort_us(&tiny), 400_000);
+    }
+
+    #[test]
+    fn prr043_wall_clock_block_deadline_is_anchored_unless_production_starts_late() {
+        let main = TimingSpec {
+            block_interval_ms: 500,
+            epoch_ms: 946_684_800_000,
+            blocks_per_round: 12,
+        };
+        let opts = ProducerRuntimeOptions::default();
+        let effort = default_produce_block_cpu_effort_us(&main);
+        let slot = BlockSlot::new(1_200_000_003); // round index 3
+        let anchored = calculate_producing_block_deadline_us(&main, effort, slot).unwrap();
+        let spring_start = production_round_block_start_time_us(&main, effort, slot).unwrap();
+
+        // Started at or before Spring's start time: exactly Spring's deadline.
+        assert_eq!(
+            wall_clock_block_deadline_us(&main, &opts, slot, spring_start).unwrap(),
+            anchored
+        );
+        assert_eq!(
+            wall_clock_block_deadline_us(&main, &opts, slot, spring_start - 200_000).unwrap(),
+            anchored
+        );
+        // Started at the planner's nominal start (ts(T) with default offsets): the legacy
+        // `cpu_effort_percent` window (80% of 500 ms), never the longer Spring effort.
+        let ts = main.slot_to_timestamp_us(slot).unwrap();
+        assert_eq!(nominal_production_start_us(&main, &opts, slot).unwrap(), ts);
+        assert_eq!(
+            late_start_block_window_us(&main, &opts, slot, effort),
+            400_000
+        );
+        assert_eq!(
+            wall_clock_block_deadline_us(&main, &opts, slot, ts).unwrap(),
+            ts + 400_000
+        );
+        // Started after the nominal start: the window is still measured from the nominal start,
+        // so lateness shrinks the block instead of moving its deadline.
+        assert_eq!(
+            wall_clock_block_deadline_us(&main, &opts, slot, ts + 100_000).unwrap(),
+            ts + 400_000
+        );
+
+        // `last_block_cpu_effort_percent` still shortens the last block of a round; a negative
+        // `last_block_time_offset_us` moves its nominal start earlier.
+        let last = BlockSlot::new(1_200_000_011);
+        let ts_last = main.slot_to_timestamp_us(last).unwrap();
+        let short_last = ProducerRuntimeOptions {
+            last_block_cpu_effort_percent: 50,
+            last_block_time_offset_us: -100_000,
+            ..ProducerRuntimeOptions::default()
+        };
+        assert_eq!(
+            nominal_production_start_us(&main, &short_last, last).unwrap(),
+            ts_last - 100_000
+        );
+        assert_eq!(
+            wall_clock_block_deadline_us(&main, &short_last, last, ts_last).unwrap(),
+            ts_last - 100_000 + 250_000
+        );
+        // Non-last blocks keep `cpu_effort_percent`, and the window never exceeds Spring's effort.
+        assert_eq!(
+            late_start_block_window_us(&main, &short_last, slot, effort),
+            400_000
+        );
+        let full = ProducerRuntimeOptions {
+            cpu_effort_percent: 100,
+            ..ProducerRuntimeOptions::default()
+        };
+        assert_eq!(
+            late_start_block_window_us(&main, &full, slot, effort),
+            462_500
+        );
+    }
+
+    /// Multi-block simulation of the wall-clock loop: each block starts when the planner allows
+    /// it and the writer is free, stops taking candidates at its deadline, then spends a fixed
+    /// post-deadline overhead `f` (finalize, sign, commit, side effects). Lateness must stay
+    /// bounded and no own slot may be skipped, even when `f` exceeds the per-block slack.
+    #[test]
+    fn prr043_wall_clock_lateness_stays_bounded_and_no_slot_is_skipped() {
+        let opts = ProducerRuntimeOptions::default();
+        for (interval_ms, reps, overhead_us) in [
+            (200u64, 30u32, 20_000i64),
+            (200, 30, 50_000),
+            (500, 12, 50_000),
+            (500, 12, 120_000),
+        ] {
+            let timing = TimingSpec {
+                block_interval_ms: interval_ms,
+                epoch_ms: 946_684_800_000,
+                blocks_per_round: reps,
+            };
+            let round_start = 1_200_000_000u32 - 1_200_000_000 % reps;
+            let mut head = BlockSlot::new(round_start - 1);
+            let mut free_at =
+                nominal_production_start_us(&timing, &opts, BlockSlot::new(round_start)).unwrap();
+            for _ in 0..2 * reps {
+                let expected = BlockSlot::new(head.as_u32() + 1);
+                let nominal = nominal_production_start_us(&timing, &opts, expected).unwrap();
+                let start = free_at.max(nominal);
+                assert_eq!(
+                    next_production_slot(start, head, &timing, &opts),
+                    Some(expected),
+                    "{interval_ms} ms/{reps}, f={overhead_us}: slot skipped at {expected:?}"
+                );
+                let lateness = start - nominal;
+                assert!(
+                    lateness <= overhead_us,
+                    "{interval_ms} ms/{reps}, f={overhead_us}: lateness {lateness} us grew past f at {expected:?}"
+                );
+                let deadline =
+                    wall_clock_block_deadline_us(&timing, &opts, expected, start).unwrap();
+                free_at = deadline.max(start) + overhead_us;
+                head = expected;
+            }
+        }
     }
 
     #[test]

@@ -363,6 +363,9 @@ pub struct MonitorSnapshot {
     /// `true` while local block production is paused because `head - LIB` exceeds
     /// `[producer].max_reversible_blocks` (validation continues).
     pub production_paused_max_reversible: bool,
+    /// Locally produced blocks whose implicit `eosio::onblock` was rejected and rolled back
+    /// (PRR-087); the blocks were still produced, as in Spring.
+    pub producer_onblock_failures_total: u64,
     /// `true` while `head - LIB` is at or above the reversible-depth warning threshold
     /// (finality is stalled; the node keeps following the canonical chain).
     pub reversible_depth_alert: bool,
@@ -487,6 +490,7 @@ struct TelemetryInner {
     peak_live_overlay_bytes: usize,
     spilled_blocks: usize,
     production_paused_max_reversible: bool,
+    producer_onblock_failures_total: u64,
     reversible_depth_alert: bool,
     fork_tree: ForkTreeView,
     fork_db_entries: usize,
@@ -596,6 +600,7 @@ impl TelemetryHub {
                 peak_live_overlay_bytes: 0,
                 spilled_blocks: 0,
                 production_paused_max_reversible: false,
+                producer_onblock_failures_total: 0,
                 reversible_depth_alert: false,
                 fork_tree: ForkTreeView::default(),
                 fork_db_entries: 0,
@@ -649,6 +654,16 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.production_paused_max_reversible = paused;
+    }
+
+    /// Counts a locally produced block whose implicit `eosio::onblock` was rejected (PRR-087);
+    /// exported as `antelope_producer_onblock_failures_total`.
+    pub fn record_producer_onblock_failure(&self) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.producer_onblock_failures_total = g.producer_onblock_failures_total.saturating_add(1);
     }
 
     /// Records whether `head - LIB` is at or above the reversible-depth warning threshold;
@@ -1532,6 +1547,7 @@ impl TelemetryHub {
             producer_names: self.init.producer_names.clone(),
             finalizer_keys_count: self.init.finalizer_keys_count,
             production_paused_max_reversible: g.production_paused_max_reversible,
+            producer_onblock_failures_total: g.producer_onblock_failures_total,
             reversible_depth_alert: g.reversible_depth_alert,
             fork_tree: g.fork_tree,
             tls_hybrid_pq_enabled: g.tls_hybrid_pq_enabled,
@@ -2124,6 +2140,20 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         out,
         "antelope_production_paused_max_reversible_blocks {}",
         u8::from(s.production_paused_max_reversible)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_producer_onblock_failures_total Locally produced blocks whose implicit eosio::onblock was rejected and rolled back (the block was still produced)."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_producer_onblock_failures_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_producer_onblock_failures_total {}",
+        s.producer_onblock_failures_total
     );
 
     let _ = writeln!(
@@ -3528,6 +3558,25 @@ mod tests {
         );
         let json = serde_json::to_string(&paused).unwrap();
         assert!(json.contains("\"production_paused_max_reversible\":true"));
+    }
+
+    #[test]
+    fn prr087_producer_onblock_failures_are_counted_and_exported() {
+        let hub = TelemetryHub::new(test_init());
+        let quiet = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert_eq!(quiet.producer_onblock_failures_total, 0);
+        assert!(
+            render_prometheus_metrics(&quiet)
+                .contains("antelope_producer_onblock_failures_total 0")
+        );
+
+        hub.record_producer_onblock_failure();
+        hub.record_producer_onblock_failure();
+        let snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert_eq!(snap.producer_onblock_failures_total, 2);
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("# TYPE antelope_producer_onblock_failures_total counter"));
+        assert!(prom.contains("antelope_producer_onblock_failures_total 2"));
     }
 
     #[test]

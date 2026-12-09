@@ -101,7 +101,7 @@ use crate::producer::{
     SavannaForkTree, compute_producer_window, current_unix_sec, current_unix_us,
     extract_qc_from_signed_block, finality_vote_to_wire, is_last_block_of_round,
     is_safe_to_drain_now, next_production_slot, scheduled_producer_at, unix_us_to_slot,
-    wire_vote_to_finality,
+    wall_clock_block_deadline_us, wire_vote_to_finality,
 };
 use crate::replay::ReplayBackendKind;
 use crate::reversible_wal::{ReversibleWalGuard, ReversibleWalSettings, open_node_reversible_wal};
@@ -5402,6 +5402,8 @@ struct SideEffectDetailed {
     included_ids: Vec<Checksum256>,
     action_samples: Vec<ActionSample>,
     ship_payload: Option<ShipSideEffectPayload>,
+    /// Core's reason when the implicit `eosio::onblock` was rejected and rolled back (PRR-087).
+    onblock_error: Option<String>,
 }
 
 impl SideEffectDetailed {
@@ -5479,6 +5481,7 @@ impl SideEffectDetailed {
             included_ids,
             action_samples,
             ship_payload,
+            onblock_error: detailed.onblock_error,
         }
     }
 
@@ -5523,6 +5526,7 @@ impl SideEffectDetailed {
             included_ids,
             action_samples,
             ship_payload,
+            onblock_error: detailed.onblock_error.clone(),
         }
     }
 }
@@ -7251,6 +7255,38 @@ fn check_writer_execution_stack<B: FinalizedBackend>(ctx: &mut WriterContext<B>)
     Some(warning)
 }
 
+/// Spring `controller.cpp` `start_block`: a rejected implicit `eosio::onblock` is logged
+/// ("onblock ... is REJECTING") and the block is still produced or accepted. Core has already
+/// rolled the deterministic failure back (PRR-087); a non-deterministic one never reaches here
+/// because core refuses to produce or apply the block.
+fn report_onblock_failure<B: FinalizedBackend>(
+    ctx: &WriterContext<B>,
+    block_num: u32,
+    error: &str,
+    produced_locally: bool,
+) {
+    if produced_locally {
+        ctx.telemetry.record_producer_onblock_failure();
+        tracing::error!(
+            block_num,
+            error,
+            "PROD   onblock is REJECTING for produced block #{block_num}; onblock rolled back and the block was produced without its effects (Spring parity)"
+        );
+        ctx.telemetry.record_event(
+            "error",
+            "producer",
+            format!("onblock is REJECTING for produced block #{block_num}: {error}"),
+        );
+    } else {
+        // Spring logs this with `wlog` for every block it applies.
+        tracing::warn!(
+            block_num,
+            error,
+            "CHAIN  onblock is REJECTING in block #{block_num}; onblock rolled back and the block was accepted (Spring parity)"
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_canonical_block_side_effects<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
@@ -7269,6 +7305,9 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     let raw_bytes_len = raw_signed_block.len();
     let block_num = detailed.outcome.block_num;
     let block_id = detailed.outcome.block_id;
+    if let Some(onblock_error) = detailed.onblock_error.take() {
+        report_onblock_failure(ctx, block_num, &onblock_error, produced_locally);
+    }
     let lib_num = header_state.last_final_block_num();
     let lib_id = header_state
         .core()
@@ -8467,6 +8506,47 @@ fn update_max_reversible_production_gate<B: FinalizedBackend>(
     blocked
 }
 
+/// Subjective limits passed to core block production.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProductionBudget {
+    /// Node-side block CPU ceiling; `None` leaves core on the chain's `max_block_cpu_usage`.
+    max_block_cpu_budget_us: Option<u64>,
+    /// Wall-clock cutoff for candidate mempool transactions.
+    production_deadline: Option<Instant>,
+}
+
+impl ProductionBudget {
+    /// Explicit-slot production (tests, tooling): no wall-clock cutoff, chain CPU limit only.
+    const UNBOUNDED: Self = Self {
+        max_block_cpu_budget_us: None,
+        production_deadline: None,
+    };
+}
+
+/// Spring `producer_plugin` block budget for wall-clock production of `slot` starting at
+/// `now_us` (Unix) / `now` (monotonic).
+///
+/// The deadline is Spring's `calculate_producing_block_deadline` for the default
+/// `produce-block-offset-ms`, or the interim late-start window anchored to the planner's nominal
+/// start for `slot` (see [`wall_clock_block_deadline_us`]). Core runs the implicit
+/// `eosio::onblock` with no deadline (Spring `controller.cpp` pushes it with
+/// `time_point::maximum()`), so the deadline only stops candidate transactions. There is no
+/// node-side block CPU clamp: core enforces the chain `max_block_cpu_usage`, as Spring does.
+fn wall_clock_production_budget(
+    timing: &TimingSpec,
+    opts: &ProducerRuntimeOptions,
+    slot: BlockSlot,
+    now_us: i64,
+    now: Instant,
+) -> Result<ProductionBudget> {
+    let deadline_us = wall_clock_block_deadline_us(timing, opts, slot, now_us)?;
+    let remaining_us = u64::try_from(deadline_us.saturating_sub(now_us)).unwrap_or(0);
+    Ok(ProductionBudget {
+        max_block_cpu_budget_us: None,
+        production_deadline: Some(now + Duration::from_micros(remaining_us)),
+    })
+}
+
 fn produce_block_in_writer<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     explicit_slot: Option<BlockSlot>,
@@ -8572,26 +8652,22 @@ fn produce_block_in_writer<B: FinalizedBackend>(
             .fetch_add(pre_recovered_txs.len() as u64, Ordering::Relaxed);
     }
 
-    let effort_pct = if is_last_block_of_round(target_slot, &ctx.timing) {
-        ctx.runtime_options.last_block_cpu_effort_percent
-    } else {
-        ctx.runtime_options.cpu_effort_percent
-    }
-    .clamp(1, 100);
-    let block_cpu_limit = ctx
-        .ctrl
-        .state()
-        .get_global_property()?
-        .map_or(200_000u64, |g| {
-            u64::from(g.configuration.max_block_cpu_usage)
-        });
-    let max_block_cpu_budget_us = Some((block_cpu_limit * u64::from(effort_pct)) / 100);
     let max_transaction_time_us = (ctx.runtime_options.max_transaction_time > 0)
         .then_some((ctx.runtime_options.max_transaction_time as u64).saturating_mul(1_000));
-    let production_deadline = explicit_slot.is_none().then(|| {
-        let budget_ms = (ctx.timing.block_interval_ms * u64::from(effort_pct) / 100).max(50);
-        Instant::now() + Duration::from_millis(budget_ms)
-    });
+    let ProductionBudget {
+        max_block_cpu_budget_us,
+        production_deadline,
+    } = if explicit_slot.is_none() {
+        wall_clock_production_budget(
+            &ctx.timing,
+            &ctx.runtime_options,
+            target_slot,
+            current_unix_us(),
+            Instant::now(),
+        )?
+    } else {
+        ProductionBudget::UNBOUNDED
+    };
 
     // Prune any already-activated digests (e.g., activated by another producer) BEFORE calling
     // `produce_block` so a peer-activated scheduled feature never stalls local production.
@@ -13233,6 +13309,73 @@ mod prr052_prr078_runtime_tests {
         assert!(max_reversible_production_blocked(3_600, 3_701, 100));
         assert!(!max_reversible_production_blocked(0, 1_000_000, 1));
         assert!(!max_reversible_production_blocked(10, 5, 10));
+    }
+
+    #[test]
+    fn prr043_wall_clock_production_budget_uses_spring_deadline_and_no_cpu_clamp() {
+        let timing = TimingSpec {
+            block_interval_ms: 500,
+            epoch_ms: 946_684_800_000,
+            blocks_per_round: 12,
+        };
+        let opts = ProducerRuntimeOptions::default();
+        let last = BlockSlot::new(1_200_000_011); // last block of a round
+        let ts_last = timing.slot_to_timestamp_us(last).unwrap();
+        let now = Instant::now();
+
+        // Spring-timed start of the last block (= deadline of the previous one): the deadline is
+        // ts(last) - 450 ms, and core keeps the chain max_block_cpu_usage (no 80% clamp).
+        let spring_start = ts_last - 450_000 - 462_500;
+        let budget = wall_clock_production_budget(&timing, &opts, last, spring_start, now).unwrap();
+        assert_eq!(budget.max_block_cpu_budget_us, None);
+        assert_eq!(
+            budget.production_deadline,
+            Some(now + Duration::from_micros(462_500))
+        );
+
+        // Started early (before Spring's start time): the deadline stays anchored to the slot.
+        let early = wall_clock_production_budget(&timing, &opts, last, spring_start - 100_000, now)
+            .unwrap();
+        assert_eq!(
+            early.production_deadline,
+            Some(now + Duration::from_micros(562_500))
+        );
+
+        // Today's planner starts block T at ts(T): the legacy 80% window (400 ms), never longer.
+        let late = wall_clock_production_budget(&timing, &opts, last, ts_last, now).unwrap();
+        assert_eq!(
+            late.production_deadline,
+            Some(now + Duration::from_micros(400_000))
+        );
+        assert_eq!(late.max_block_cpu_budget_us, None);
+
+        // `last_block_cpu_effort_percent` still shortens the last block of a round.
+        let short_last = ProducerRuntimeOptions {
+            last_block_cpu_effort_percent: 50,
+            ..ProducerRuntimeOptions::default()
+        };
+        let late_last =
+            wall_clock_production_budget(&timing, &short_last, last, ts_last, now).unwrap();
+        assert_eq!(
+            late_last.production_deadline,
+            Some(now + Duration::from_micros(250_000))
+        );
+
+        // A start 300 ms past the nominal start keeps the nominal deadline (100 ms left), and a
+        // start past that deadline gets no candidate window at all.
+        let behind =
+            wall_clock_production_budget(&timing, &opts, last, ts_last + 300_000, now).unwrap();
+        assert_eq!(
+            behind.production_deadline,
+            Some(now + Duration::from_micros(100_000))
+        );
+        let overdue =
+            wall_clock_production_budget(&timing, &opts, last, ts_last + 450_000, now).unwrap();
+        assert_eq!(overdue.production_deadline, Some(now));
+
+        // Explicit-slot production keeps no cutoff at all.
+        assert_eq!(ProductionBudget::UNBOUNDED.production_deadline, None);
+        assert_eq!(ProductionBudget::UNBOUNDED.max_block_cpu_budget_us, None);
     }
 
     #[tokio::test]
