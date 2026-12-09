@@ -18,7 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use antelope_crypto::{
     MESH_SIGNATURE_LEN, MESH_X25519_LEN, MeshEphemeralKeyPair, MeshIdentityPublic,
-    MeshIdentitySecret, sha256,
+    MeshIdentitySecret, X25519_MLKEM768_CLIENT_SHARE_LEN, X25519_MLKEM768_SERVER_SHARE_LEN,
+    X25519MlKem768KeyPair, sha256, x25519_mlkem768_encapsulate,
 };
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::hkdf::{HKDF_SHA256, KeyType, Salt};
@@ -27,8 +28,10 @@ use zeroize::Zeroize;
 
 use crate::error::{MpcError, MpcResult};
 
-/// 6-byte wire magic & version (`Antelope MPC v01`).
+/// 6-byte wire magic & version (`Antelope MPC v01` — classical X25519).
 pub const MPC_P2P_MAGIC: &[u8; 6] = b"AMPC01";
+/// 6-byte wire magic & version (`Antelope MPC v02` — hybrid `X25519MLKEM768` post-quantum).
+pub const MPC_P2P_MAGIC_PQ: &[u8; 6] = b"AMPC02";
 /// Maximum encrypted frame payload (`8 MiB` — comfortably fits 64x16 OT matrices).
 pub const MAX_PEER_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// Anti-replay handshake clock skew window (`30 seconds`).
@@ -44,6 +47,19 @@ const CLIENT_HELLO_DST: &[u8] = b"antelope-mpc-p2p-v1-client-hello";
 const SERVER_HELLO_DST: &[u8] = b"antelope-mpc-p2p-v1-server-hello";
 const C2S_KEY_INFO: &[u8] = b"antelope-mpc-p2p-v1-aead-c2s";
 const S2C_KEY_INFO: &[u8] = b"antelope-mpc-p2p-v1-aead-s2c";
+
+const PQ_CLIENT_HELLO_DST: &[u8] = b"antelope-mpc-p2p-v2-pq-client-hello";
+const PQ_SERVER_HELLO_DST: &[u8] = b"antelope-mpc-p2p-v2-pq-server-hello";
+const C2S_PQ_KEY_INFO: &[u8] = b"antelope-mpc-p2p-v2-pq-aead-c2s";
+const S2C_PQ_KEY_INFO: &[u8] = b"antelope-mpc-p2p-v2-pq-aead-s2c";
+
+// AMPC02 fixed wire sizes:
+// Client hello: MAGIC(6) || cluster_hash(32) || my_id(2) || client_share(1216) || nonce(32) || ts_ms(8) || sig(64) = 1360 bytes.
+const PQ_CLIENT_BODY_LEN: usize = 6 + 32 + 2 + X25519_MLKEM768_CLIENT_SHARE_LEN + 32 + 8;
+const PQ_CLIENT_HELLO_LEN: usize = PQ_CLIENT_BODY_LEN + MESH_SIGNATURE_LEN;
+// Server hello: MAGIC(6) || server_id(2) || server_share(1120) || nonce(32) || ts_ms(8) || sig(64) = 1232 bytes.
+const PQ_SERVER_BODY_LEN: usize = 6 + 2 + X25519_MLKEM768_SERVER_SHARE_LEN + 32 + 8;
+const PQ_SERVER_HELLO_LEN: usize = PQ_SERVER_BODY_LEN + MESH_SIGNATURE_LEN;
 
 struct AeadKeyLen;
 impl KeyType for AeadKeyLen {
@@ -61,9 +77,144 @@ pub struct EncryptedPeerStream {
     rx_key: LessSafeKey,
     tx_counter: u64,
     rx_counter: u64,
+    hybrid_pq: bool,
 }
 
 impl EncryptedPeerStream {
+    /// Returns `true` iff this peer session negotiated **`AMPC02`** hybrid post-quantum
+    /// (`X25519MLKEM768`) forward-secret key exchange.
+    #[must_use]
+    pub const fn is_hybrid_pq(&self) -> bool {
+        self.hybrid_pq
+    }
+
+    /// Connects to `addr` using **`AMPC02`** hybrid post-quantum (`X25519MLKEM768` + pinned
+    /// Ed25519) key exchange with [`PEER_CONNECT_TIMEOUT`].
+    pub fn connect_pq(
+        addr: &str,
+        cluster_id: &str,
+        my_id: u16,
+        my_secret: &MeshIdentitySecret,
+        expected_peer_id: u16,
+        expected_peer_pk: &MeshIdentityPublic,
+    ) -> MpcResult<Self> {
+        Self::connect_pq_with_timeout(
+            addr,
+            cluster_id,
+            my_id,
+            my_secret,
+            expected_peer_id,
+            expected_peer_pk,
+            PEER_CONNECT_TIMEOUT,
+        )
+    }
+
+    /// Connects to `addr` using **`AMPC02`** hybrid post-quantum (`X25519MLKEM768` + pinned
+    /// Ed25519) key exchange with an explicit TCP `connect_timeout`.
+    pub fn connect_pq_with_timeout(
+        addr: &str,
+        cluster_id: &str,
+        my_id: u16,
+        my_secret: &MeshIdentitySecret,
+        expected_peer_id: u16,
+        expected_peer_pk: &MeshIdentityPublic,
+        connect_timeout: Duration,
+    ) -> MpcResult<Self> {
+        let mut stream = connect_tcp_with_timeout(addr, expected_peer_id, connect_timeout)?;
+
+        let cluster_hash = sha256(cluster_id.as_bytes());
+        let eph = X25519MlKem768KeyPair::generate();
+        let mut client_nonce = [0u8; 32];
+        getrandom::fill(&mut client_nonce).map_err(|e| MpcError::Rng(e.to_string()))?;
+        let ts_ms = now_unix_ms();
+
+        let mut body = Vec::with_capacity(PQ_CLIENT_BODY_LEN);
+        body.extend_from_slice(MPC_P2P_MAGIC_PQ);
+        body.extend_from_slice(cluster_hash.as_bytes());
+        body.extend_from_slice(&my_id.to_be_bytes());
+        body.extend_from_slice(eph.client_share());
+        body.extend_from_slice(&client_nonce);
+        body.extend_from_slice(&ts_ms.to_be_bytes());
+        debug_assert_eq!(body.len(), PQ_CLIENT_BODY_LEN);
+
+        let mut sign_input = Vec::with_capacity(PQ_CLIENT_HELLO_DST.len() + body.len());
+        sign_input.extend_from_slice(PQ_CLIENT_HELLO_DST);
+        sign_input.extend_from_slice(&body);
+        let sig = my_secret.sign(&sign_input);
+
+        let mut client_hello = Vec::with_capacity(PQ_CLIENT_HELLO_LEN);
+        client_hello.extend_from_slice(&body);
+        client_hello.extend_from_slice(&sig);
+        stream
+            .write_all(&client_hello)
+            .map_err(|e| MpcError::Protocol(format!("write AMPC02 client hello: {e}")))?;
+        stream
+            .flush()
+            .map_err(|e| MpcError::Protocol(format!("flush AMPC02 client hello: {e}")))?;
+
+        let mut server_hello = vec![0u8; PQ_SERVER_HELLO_LEN];
+        stream.read_exact(&mut server_hello).map_err(|e| {
+            MpcError::Protocol(format!(
+                "read AMPC02 server hello from {expected_peer_id}: {e}"
+            ))
+        })?;
+        if &server_hello[..6] != MPC_P2P_MAGIC_PQ {
+            return Err(MpcError::Protocol(
+                "invalid AMPC02 server hello magic".into(),
+            ));
+        }
+        let server_id = u16::from_be_bytes([server_hello[6], server_hello[7]]);
+        if server_id != expected_peer_id {
+            return Err(MpcError::Verification(format!(
+                "peer identity mismatch: expected {expected_peer_id}, got {server_id}"
+            )));
+        }
+        let share_end = 8 + X25519_MLKEM768_SERVER_SHARE_LEN;
+        let server_share = &server_hello[8..share_end];
+        let ts_start = share_end + 32;
+        let server_ts = u64::from_be_bytes(
+            server_hello[ts_start..ts_start + 8]
+                .try_into()
+                .expect("8 bytes"),
+        );
+        check_skew(server_ts)?;
+        let mut server_sig = [0u8; MESH_SIGNATURE_LEN];
+        server_sig.copy_from_slice(&server_hello[PQ_SERVER_BODY_LEN..PQ_SERVER_HELLO_LEN]);
+
+        let client_hello_hash = sha256(&client_hello);
+        let mut verify_input =
+            Vec::with_capacity(PQ_SERVER_HELLO_DST.len() + 32 + PQ_SERVER_BODY_LEN);
+        verify_input.extend_from_slice(PQ_SERVER_HELLO_DST);
+        verify_input.extend_from_slice(client_hello_hash.as_bytes());
+        verify_input.extend_from_slice(&server_hello[..PQ_SERVER_BODY_LEN]);
+        expected_peer_pk
+            .verify(&verify_input, &server_sig)
+            .map_err(|e| {
+                MpcError::Verification(format!("AMPC02 server hello Ed25519 verify: {e}"))
+            })?;
+
+        let shared = eph.decapsulate(server_share).map_err(|e| {
+            MpcError::Verification(format!("AMPC02 X25519MLKEM768 decapsulation failed: {e}"))
+        })?;
+        let (c2s, s2c) = derive_session_keys(
+            shared.as_bytes(),
+            &client_hello,
+            &server_hello,
+            C2S_PQ_KEY_INFO,
+            S2C_PQ_KEY_INFO,
+        )?;
+        drop(shared);
+
+        Ok(Self {
+            peer_id: server_id,
+            stream,
+            tx_key: c2s,
+            rx_key: s2c,
+            tx_counter: 0,
+            rx_counter: 0,
+            hybrid_pq: true,
+        })
+    }
     /// Connects to `addr`, authenticates against `expected_peer_id` + `expected_peer_pk`, and
     /// establishes forward-secret `ChaCha20-Poly1305` session keys using [`PEER_CONNECT_TIMEOUT`].
     pub fn connect(
@@ -97,37 +248,7 @@ impl EncryptedPeerStream {
         expected_peer_pk: &MeshIdentityPublic,
         connect_timeout: Duration,
     ) -> MpcResult<Self> {
-        let sock_addrs: Vec<_> = addr
-            .to_socket_addrs()
-            .map_err(|e| {
-                MpcError::Protocol(format!("peer {expected_peer_id} resolve {addr}: {e}"))
-            })?
-            .collect();
-        if sock_addrs.is_empty() {
-            return Err(MpcError::Protocol(format!(
-                "peer {expected_peer_id} resolve {addr}: no socket addresses"
-            )));
-        }
-        let mut last_err = None;
-        let mut stream_opt = None;
-        for sa in sock_addrs {
-            match TcpStream::connect_timeout(&sa, connect_timeout) {
-                Ok(s) => {
-                    stream_opt = Some(s);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        let mut stream = stream_opt.ok_or_else(|| {
-            MpcError::Protocol(format!(
-                "peer {expected_peer_id} connect {addr}: {}",
-                last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "connect failed".into())
-            ))
-        })?;
-        configure_stream(&stream)?;
+        let mut stream = connect_tcp_with_timeout(addr, expected_peer_id, connect_timeout)?;
 
         let cluster_hash = sha256(cluster_id.as_bytes());
         let eph = MeshEphemeralKeyPair::generate();
@@ -191,7 +312,13 @@ impl EncryptedPeerStream {
         let mut shared = eph
             .diffie_hellman(&server_eph)
             .map_err(|e| MpcError::Verification(format!("X25519 DH failed: {e}")))?;
-        let (c2s, s2c) = derive_session_keys(&shared, &client_hello, &server_hello)?;
+        let (c2s, s2c) = derive_session_keys(
+            &shared,
+            &client_hello,
+            &server_hello,
+            C2S_KEY_INFO,
+            S2C_KEY_INFO,
+        )?;
         shared.zeroize();
 
         Ok(Self {
@@ -201,11 +328,13 @@ impl EncryptedPeerStream {
             rx_key: s2c,
             tx_counter: 0,
             rx_counter: 0,
+            hybrid_pq: false,
         })
     }
 
     /// Accepts an inbound peer TCP connection, authenticates the remote peer against the pinned
-    /// `allowlist`, and completes the forward-secret X25519 handshake.
+    /// `allowlist`, and transparently auto-negotiates either **`AMPC02`** (hybrid post-quantum
+    /// `X25519MLKEM768`) or **`AMPC01`** (classical X25519) forward-secret handshakes.
     pub fn accept(
         mut stream: TcpStream,
         cluster_id: &str,
@@ -215,13 +344,110 @@ impl EncryptedPeerStream {
     ) -> MpcResult<Self> {
         configure_stream(&stream)?;
 
-        let mut client_hello = [0u8; 176];
+        let mut magic = [0u8; 6];
         stream
-            .read_exact(&mut client_hello)
-            .map_err(|e| MpcError::Protocol(format!("read client hello: {e}")))?;
-        if &client_hello[..6] != MPC_P2P_MAGIC {
+            .read_exact(&mut magic)
+            .map_err(|e| MpcError::Protocol(format!("read client hello magic: {e}")))?;
+
+        if &magic == MPC_P2P_MAGIC_PQ {
+            let mut client_hello = vec![0u8; PQ_CLIENT_HELLO_LEN];
+            client_hello[..6].copy_from_slice(&magic);
+            stream
+                .read_exact(&mut client_hello[6..])
+                .map_err(|e| MpcError::Protocol(format!("read AMPC02 client hello: {e}")))?;
+
+            let expected_cluster_hash = sha256(cluster_id.as_bytes());
+            if &client_hello[6..38] != expected_cluster_hash.as_bytes() {
+                return Err(MpcError::Verification(
+                    "peer cluster_id mismatch during AMPC02 handshake".into(),
+                ));
+            }
+            let client_id = u16::from_be_bytes([client_hello[38], client_hello[39]]);
+            let client_pk = allowlist.get(&client_id).ok_or_else(|| {
+                MpcError::Verification(format!("unauthorized peer participant_id {client_id}"))
+            })?;
+            let share_end = 40 + X25519_MLKEM768_CLIENT_SHARE_LEN;
+            let client_share = &client_hello[40..share_end];
+            let ts_start = share_end + 32;
+            let client_ts = u64::from_be_bytes(
+                client_hello[ts_start..ts_start + 8]
+                    .try_into()
+                    .expect("8 bytes"),
+            );
+            check_skew(client_ts)?;
+            let mut client_sig = [0u8; MESH_SIGNATURE_LEN];
+            client_sig.copy_from_slice(&client_hello[PQ_CLIENT_BODY_LEN..PQ_CLIENT_HELLO_LEN]);
+
+            let mut verify_input =
+                Vec::with_capacity(PQ_CLIENT_HELLO_DST.len() + PQ_CLIENT_BODY_LEN);
+            verify_input.extend_from_slice(PQ_CLIENT_HELLO_DST);
+            verify_input.extend_from_slice(&client_hello[..PQ_CLIENT_BODY_LEN]);
+            client_pk.verify(&verify_input, &client_sig).map_err(|e| {
+                MpcError::Verification(format!("AMPC02 client hello Ed25519 verify: {e}"))
+            })?;
+
+            let (server_share, shared) =
+                x25519_mlkem768_encapsulate(client_share).map_err(|e| {
+                    MpcError::Verification(format!("AMPC02 X25519MLKEM768 encapsulate failed: {e}"))
+                })?;
+            let mut server_nonce = [0u8; 32];
+            getrandom::fill(&mut server_nonce).map_err(|e| MpcError::Rng(e.to_string()))?;
+            let ts_ms = now_unix_ms();
+
+            let mut body = Vec::with_capacity(PQ_SERVER_BODY_LEN);
+            body.extend_from_slice(MPC_P2P_MAGIC_PQ);
+            body.extend_from_slice(&my_id.to_be_bytes());
+            body.extend_from_slice(server_share.as_slice());
+            body.extend_from_slice(&server_nonce);
+            body.extend_from_slice(&ts_ms.to_be_bytes());
+            debug_assert_eq!(body.len(), PQ_SERVER_BODY_LEN);
+
+            let client_hello_hash = sha256(&client_hello);
+            let mut sign_input =
+                Vec::with_capacity(PQ_SERVER_HELLO_DST.len() + 32 + PQ_SERVER_BODY_LEN);
+            sign_input.extend_from_slice(PQ_SERVER_HELLO_DST);
+            sign_input.extend_from_slice(client_hello_hash.as_bytes());
+            sign_input.extend_from_slice(&body);
+            let sig = my_secret.sign(&sign_input);
+
+            let mut server_hello = Vec::with_capacity(PQ_SERVER_HELLO_LEN);
+            server_hello.extend_from_slice(&body);
+            server_hello.extend_from_slice(&sig);
+            stream
+                .write_all(&server_hello)
+                .map_err(|e| MpcError::Protocol(format!("write AMPC02 server hello: {e}")))?;
+            stream
+                .flush()
+                .map_err(|e| MpcError::Protocol(format!("flush AMPC02 server hello: {e}")))?;
+
+            let (c2s, s2c) = derive_session_keys(
+                shared.as_bytes(),
+                &client_hello,
+                &server_hello,
+                C2S_PQ_KEY_INFO,
+                S2C_PQ_KEY_INFO,
+            )?;
+            drop(shared);
+
+            return Ok(Self {
+                peer_id: client_id,
+                stream,
+                tx_key: s2c,
+                rx_key: c2s,
+                tx_counter: 0,
+                rx_counter: 0,
+                hybrid_pq: true,
+            });
+        }
+
+        if &magic != MPC_P2P_MAGIC {
             return Err(MpcError::Protocol("invalid client hello magic".into()));
         }
+        let mut client_hello = [0u8; 176];
+        client_hello[..6].copy_from_slice(&magic);
+        stream
+            .read_exact(&mut client_hello[6..])
+            .map_err(|e| MpcError::Protocol(format!("read client hello: {e}")))?;
         let expected_cluster_hash = sha256(cluster_id.as_bytes());
         if &client_hello[6..38] != expected_cluster_hash.as_bytes() {
             return Err(MpcError::Verification(
@@ -278,7 +504,13 @@ impl EncryptedPeerStream {
         let mut shared = eph
             .diffie_hellman(&client_eph)
             .map_err(|e| MpcError::Verification(format!("X25519 DH failed: {e}")))?;
-        let (c2s, s2c) = derive_session_keys(&shared, &client_hello, &server_hello)?;
+        let (c2s, s2c) = derive_session_keys(
+            &shared,
+            &client_hello,
+            &server_hello,
+            C2S_KEY_INFO,
+            S2C_KEY_INFO,
+        )?;
         shared.zeroize();
 
         Ok(Self {
@@ -288,6 +520,7 @@ impl EncryptedPeerStream {
             rx_key: c2s,
             tx_counter: 0,
             rx_counter: 0,
+            hybrid_pq: false,
         })
     }
 
@@ -374,6 +607,43 @@ impl EncryptedPeerStream {
     }
 }
 
+fn connect_tcp_with_timeout(
+    addr: &str,
+    expected_peer_id: u16,
+    connect_timeout: Duration,
+) -> MpcResult<TcpStream> {
+    let sock_addrs: Vec<_> = addr
+        .to_socket_addrs()
+        .map_err(|e| MpcError::Protocol(format!("peer {expected_peer_id} resolve {addr}: {e}")))?
+        .collect();
+    if sock_addrs.is_empty() {
+        return Err(MpcError::Protocol(format!(
+            "peer {expected_peer_id} resolve {addr}: no socket addresses"
+        )));
+    }
+    let mut last_err = None;
+    let mut stream_opt = None;
+    for sa in sock_addrs {
+        match TcpStream::connect_timeout(&sa, connect_timeout) {
+            Ok(s) => {
+                stream_opt = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let stream = stream_opt.ok_or_else(|| {
+        MpcError::Protocol(format!(
+            "peer {expected_peer_id} connect {addr}: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "connect failed".into())
+        ))
+    })?;
+    configure_stream(&stream)?;
+    Ok(stream)
+}
+
 fn configure_stream(stream: &TcpStream) -> MpcResult<()> {
     stream
         .set_nonblocking(false)
@@ -413,9 +683,11 @@ fn make_nonce(counter: u64) -> Nonce {
 }
 
 fn derive_session_keys(
-    shared_secret: &[u8; 32],
+    shared_secret: &[u8],
     client_hello: &[u8],
     server_hello: &[u8],
+    c2s_info: &[u8],
+    s2c_info: &[u8],
 ) -> MpcResult<(LessSafeKey, LessSafeKey)> {
     let mut transcript = Vec::with_capacity(client_hello.len() + server_hello.len());
     transcript.extend_from_slice(client_hello);
@@ -426,7 +698,7 @@ fn derive_session_keys(
     let prk = salt.extract(shared_secret);
 
     let mut c2s_raw = [0u8; 32];
-    prk.expand(&[C2S_KEY_INFO], AeadKeyLen)
+    prk.expand(&[c2s_info], AeadKeyLen)
         .map_err(|_| MpcError::Protocol("HKDF expand c2s failed".into()))?
         .fill(&mut c2s_raw)
         .map_err(|_| MpcError::Protocol("HKDF fill c2s failed".into()))?;
@@ -435,7 +707,7 @@ fn derive_session_keys(
     c2s_raw.zeroize();
 
     let mut s2c_raw = [0u8; 32];
-    prk.expand(&[S2C_KEY_INFO], AeadKeyLen)
+    prk.expand(&[s2c_info], AeadKeyLen)
         .map_err(|_| MpcError::Protocol("HKDF expand s2c failed".into()))?
         .fill(&mut s2c_raw)
         .map_err(|_| MpcError::Protocol("HKDF fill s2c failed".into()))?;
@@ -489,6 +761,76 @@ mod tests {
 
         // Rogue client rejected.
         assert!(EncryptedPeerStream::connect(&addr, "cluster-a", 1, &sk_rogue, 2, &pk2).is_err());
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn hybrid_pq_ampc02_roundtrip_auto_negotiates_alongside_ampc01_and_rejects_tamper() {
+        let sk1 = MeshIdentitySecret::generate().unwrap();
+        let pk1 = sk1.public_key();
+        let sk2 = MeshIdentitySecret::generate().unwrap();
+        let pk2 = sk2.public_key();
+        let sk_rogue = MeshIdentitySecret::generate().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let mut allowlist = BTreeMap::new();
+        allowlist.insert(1, pk1);
+        let sk2_srv = sk2.clone();
+        let srv = thread::spawn(move || {
+            // 1. AMPC02 hybrid X25519MLKEM768 connection succeeds.
+            let (s1, _) = listener.accept().unwrap();
+            let mut ch1 =
+                EncryptedPeerStream::accept(s1, "pq-mpc-cluster", 2, &sk2_srv, &allowlist).unwrap();
+            assert_eq!(ch1.peer_id, 1);
+            assert!(ch1.is_hybrid_pq());
+            let req: String = ch1.read_json().unwrap();
+            assert_eq!(req, "ampc02-ot-share");
+            ch1.write_json(&"ampc02-ack".to_owned()).unwrap();
+
+            // 2. AMPC01 classical fallback on the exact same listener succeeds.
+            let (s2, _) = listener.accept().unwrap();
+            let mut ch2 =
+                EncryptedPeerStream::accept(s2, "pq-mpc-cluster", 2, &sk2_srv, &allowlist).unwrap();
+            assert_eq!(ch2.peer_id, 1);
+            assert!(!ch2.is_hybrid_pq());
+            let req2: String = ch2.read_json().unwrap();
+            assert_eq!(req2, "ampc01-fallback");
+            ch2.write_json(&"ampc01-ack".to_owned()).unwrap();
+
+            // 3. AMPC02 wrong cluster rejected.
+            let (s3, _) = listener.accept().unwrap();
+            assert!(
+                EncryptedPeerStream::accept(s3, "pq-mpc-cluster", 2, &sk2_srv, &allowlist).is_err()
+            );
+
+            // 4. AMPC02 rogue identity rejected.
+            let (s4, _) = listener.accept().unwrap();
+            assert!(
+                EncryptedPeerStream::accept(s4, "pq-mpc-cluster", 2, &sk2_srv, &allowlist).is_err()
+            );
+        });
+
+        let mut ch1 =
+            EncryptedPeerStream::connect_pq(&addr, "pq-mpc-cluster", 1, &sk1, 2, &pk2).unwrap();
+        assert!(ch1.is_hybrid_pq());
+        ch1.write_json(&"ampc02-ot-share".to_owned()).unwrap();
+        let reply1: String = ch1.read_json().unwrap();
+        assert_eq!(reply1, "ampc02-ack");
+
+        let mut ch2 =
+            EncryptedPeerStream::connect(&addr, "pq-mpc-cluster", 1, &sk1, 2, &pk2).unwrap();
+        assert!(!ch2.is_hybrid_pq());
+        ch2.write_json(&"ampc01-fallback".to_owned()).unwrap();
+        let reply2: String = ch2.read_json().unwrap();
+        assert_eq!(reply2, "ampc01-ack");
+
+        assert!(EncryptedPeerStream::connect_pq(&addr, "wrong-cluster", 1, &sk1, 2, &pk2).is_err());
+        assert!(
+            EncryptedPeerStream::connect_pq(&addr, "pq-mpc-cluster", 1, &sk_rogue, 2, &pk2)
+                .is_err()
+        );
         srv.join().unwrap();
     }
 }

@@ -16,7 +16,7 @@
 //! | [`service`] | In-process `MpcCoordinator` and HTTP+JSON status / signature fetch service |
 //! | [`cross_chain`] | Ethereum EIP-55/EIP-1559, Solana Base58, and Bitcoin Taproot Bech32m builders |
 //! | [`keystore`] | Authenticated `ChaCha20-Poly1305` encrypted per-node key-share vault |
-//! | [`peer_transport`] | Mutually authenticated forward-secret encrypted peer TCP (`AMPC01`) |
+//! | [`peer_transport`] | Mutually authenticated forward-secret encrypted peer TCP (`AMPC02` hybrid PQ / `AMPC01`) |
 //! | [`net_node`] | Multi-process networked MPC committee node (`dkg`/`refresh`/`reshare`/`OT`/`sign`) |
 //! | [`relayer`] | Reference relayer polling `mpc.signer::requests` and pushing `mpc.signer::respond` |
 
@@ -39,3 +39,4 @@ pub mod service;
 
 pub use curve::{Bls12381G2, CurveKind, Ed25519, MpcCurve, Secp256k1, lagrange_at_zero};
 pub use error::{MpcError, MpcResult};
+pub use observer::{PqSavannaMpcObserver, SavannaMpcObserver};

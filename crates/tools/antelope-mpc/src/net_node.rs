@@ -2004,7 +2004,7 @@ fn call_peer_at(
     if target_id == ctx.config.participant_id {
         return handle_peer_rpc(ctx, target_id, req);
     }
-    let mut ch = match EncryptedPeerStream::connect_with_timeout(
+    let mut ch = match EncryptedPeerStream::connect_pq_with_timeout(
         addr,
         &ctx.config.cluster_id,
         ctx.config.participant_id,
