@@ -32,6 +32,10 @@ use crate::p2p::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYNC_BATCH_SIZE};
 use crate::p2p_server::IpCidr;
 use crate::producer::DEFAULT_MAX_MEMPOOL_TRXS;
 use crate::replay::ReplayBackendKind;
+use crate::reversible_wal::{
+    DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS, DEFAULT_REVERSIBLE_MAX_RESIDENT_BYTES,
+    DEFAULT_REVERSIBLE_WAL_DIR_NAME, MIN_REVERSIBLE_MAX_RESIDENT_BYTES, ReversibleWalSettings,
+};
 use crate::ship_server::DEFAULT_SHIP_ARCHIVE_CAPACITY;
 use crate::ship_store::ShipStorageFormat;
 use crate::ship_store_spring::{DEFAULT_SPRING_ZLIB_LEVEL, MAX_SPRING_ZLIB_LEVEL};
@@ -166,6 +170,15 @@ pub struct NodeConfigSection {
     pub contracts_console: Option<bool>,
     /// Enable rolling SHA-256 finalized state commitment hook (`RollingSha256CommitmentHook`).
     pub state_commitment_hook: Option<bool>,
+    /// Directory for the unfinalized reversible-block WAL spillover (default:
+    /// `<data_dir>/reversible-wal`). Must be private to this node.
+    pub reversible_wal_dir: Option<PathBuf>,
+    /// Maximum unfinalized reversible blocks kept hot in RAM before older ones spill to the WAL
+    /// (default: `256`, must be `>= 1`). Validation never stops at this limit.
+    pub reversible_max_in_memory_blocks: Option<u32>,
+    /// Maximum resident RAM bytes for hot reversible blocks before spilling to the WAL
+    /// (default: `536870912` = 512 MiB, minimum 16 MiB).
+    pub reversible_max_resident_bytes: Option<u64>,
 }
 
 /// `[p2p]` section of an `antelope-node` TOML configuration file.
@@ -505,6 +518,12 @@ pub struct NodeStorageConfig {
     /// empty directories opened under `Auto` default to `NativeV1` while existing directories
     /// still auto-detect `NativeV1` / `NativeV2` / `Spring` / `Hybrid`.
     pub legacy_v1_empty_default: bool,
+    /// Reversible-block WAL spillover directory (`None` = `<data_dir>/reversible-wal`).
+    pub reversible_wal_dir: Option<PathBuf>,
+    /// Maximum unfinalized reversible blocks kept hot in RAM before spilling to the WAL.
+    pub reversible_max_in_memory_blocks: u32,
+    /// Maximum resident RAM bytes for hot reversible blocks before spilling to the WAL.
+    pub reversible_max_resident_bytes: u64,
 }
 
 impl Default for NodeStorageConfig {
@@ -528,6 +547,9 @@ impl Default for NodeStorageConfig {
             ship_spring_retained_dir: None,
             ship_hybrid_cutoff_block: None,
             legacy_v1_empty_default: false,
+            reversible_wal_dir: None,
+            reversible_max_in_memory_blocks: DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS,
+            reversible_max_resident_bytes: DEFAULT_REVERSIBLE_MAX_RESIDENT_BYTES,
         }
     }
 }
@@ -541,6 +563,20 @@ impl NodeStorageConfig {
         Self {
             legacy_v1_empty_default: true,
             ..Self::default()
+        }
+    }
+
+    /// Resolves the reversible WAL placement and in-memory limits for a node rooted at
+    /// `data_dir`. WAL spillover is always enabled so a finality stall never halts validation.
+    #[must_use]
+    pub fn reversible_wal_settings(&self, data_dir: &Path) -> ReversibleWalSettings {
+        ReversibleWalSettings {
+            dir: self
+                .reversible_wal_dir
+                .clone()
+                .unwrap_or_else(|| data_dir.join(DEFAULT_REVERSIBLE_WAL_DIR_NAME)),
+            max_in_memory_blocks: self.reversible_max_in_memory_blocks,
+            max_resident_bytes: self.reversible_max_resident_bytes,
         }
     }
 }
@@ -736,6 +772,9 @@ pub struct ProducerConfigSection {
     /// Last block of round finish offset in microseconds (negative values lead the final handoff
     /// block so the next BP receives block #30 before its first slot; clamped to `>= -450_000`).
     pub last_block_time_offset_us: Option<i32>,
+    /// Pause local block production (never validation) while `head - LIB` exceeds this many
+    /// blocks (Spring `max-reversible-blocks`; default `3600`, `0` disables the check).
+    pub max_reversible_blocks: Option<u32>,
 }
 
 impl fmt::Debug for ProducerConfigSection {
@@ -758,6 +797,7 @@ impl fmt::Debug for ProducerConfigSection {
             .field("cpu_effort_percent", &self.cpu_effort_percent)
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
+            .field("max_reversible_blocks", &self.max_reversible_blocks)
             .finish()
     }
 }
@@ -1023,6 +1063,10 @@ pub struct ResolvedRunOptions {
     pub cpu_effort_percent: u32,
     pub produce_time_offset_us: i32,
     pub last_block_time_offset_us: i32,
+    pub max_reversible_blocks: u32,
+    pub reversible_wal_dir: Option<PathBuf>,
+    pub reversible_max_in_memory_blocks: u32,
+    pub reversible_max_resident_bytes: u64,
     pub ha_mesh: Option<HaMeshConfig>,
 }
 
@@ -1050,6 +1094,9 @@ impl ResolvedRunOptions {
             ship_spring_retained_dir: self.ship_spring_retained_dir.clone(),
             ship_hybrid_cutoff_block: self.ship_hybrid_cutoff_block,
             legacy_v1_empty_default: false,
+            reversible_wal_dir: self.reversible_wal_dir.clone(),
+            reversible_max_in_memory_blocks: self.reversible_max_in_memory_blocks,
+            reversible_max_resident_bytes: self.reversible_max_resident_bytes,
         }
     }
 }
@@ -1128,6 +1175,16 @@ impl fmt::Debug for ResolvedRunOptions {
             .field("cpu_effort_percent", &self.cpu_effort_percent)
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
+            .field("max_reversible_blocks", &self.max_reversible_blocks)
+            .field("reversible_wal_dir", &self.reversible_wal_dir)
+            .field(
+                "reversible_max_in_memory_blocks",
+                &self.reversible_max_in_memory_blocks,
+            )
+            .field(
+                "reversible_max_resident_bytes",
+                &self.reversible_max_resident_bytes,
+            )
             .finish()
     }
 }
@@ -1337,6 +1394,27 @@ pub fn resolve_run_options(
         .state_commitment_hook
         .or(cfg.node.state_commitment_hook)
         .unwrap_or(false);
+    let reversible_wal_dir = non_empty_path(cfg.node.reversible_wal_dir);
+    let reversible_max_in_memory_blocks = cfg
+        .node
+        .reversible_max_in_memory_blocks
+        .unwrap_or(DEFAULT_REVERSIBLE_MAX_IN_MEMORY_BLOCKS);
+    anyhow::ensure!(
+        reversible_max_in_memory_blocks >= 1,
+        "[node].reversible_max_in_memory_blocks must be >= 1"
+    );
+    let reversible_max_resident_bytes = cfg
+        .node
+        .reversible_max_resident_bytes
+        .unwrap_or(DEFAULT_REVERSIBLE_MAX_RESIDENT_BYTES);
+    anyhow::ensure!(
+        reversible_max_resident_bytes >= MIN_REVERSIBLE_MAX_RESIDENT_BYTES,
+        "[node].reversible_max_resident_bytes ({reversible_max_resident_bytes}) must be >= {MIN_REVERSIBLE_MAX_RESIDENT_BYTES}"
+    );
+    let max_reversible_blocks = cfg
+        .producer
+        .max_reversible_blocks
+        .unwrap_or(crate::producer::DEFAULT_MAX_REVERSIBLE_BLOCKS);
 
     Ok(ResolvedRunOptions {
         spec,
@@ -1442,6 +1520,10 @@ pub fn resolve_run_options(
         cpu_effort_percent,
         produce_time_offset_us,
         last_block_time_offset_us,
+        max_reversible_blocks,
+        reversible_wal_dir,
+        reversible_max_in_memory_blocks,
+        reversible_max_resident_bytes,
         ha_mesh,
     })
 }
@@ -1765,6 +1847,82 @@ fn merge_trimmed_dedup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prr052_reversible_wal_and_max_reversible_blocks_config() {
+        // Defaults: WAL always enabled under data_dir, Spring max-reversible-blocks = 3600.
+        let base = "[chain]
+spec = \"specs/x.toml\"
+[node]
+data_dir = \"nd\"
+";
+        let resolved = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(base).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(resolved.max_reversible_blocks, 3_600);
+        let storage = resolved.storage_config();
+        let settings = storage.reversible_wal_settings(&resolved.data_dir);
+        assert_eq!(settings.dir, PathBuf::from("nd").join("reversible-wal"));
+        assert_eq!(settings.max_in_memory_blocks, 256);
+        assert_eq!(settings.max_resident_bytes, 512 * 1024 * 1024);
+        assert!(settings.limits().wal_spill_dir.is_some());
+
+        // Explicit overrides.
+        let custom = "[chain]
+spec = \"specs/x.toml\"
+[node]
+data_dir = \"nd\"
+reversible_wal_dir = \"wal\"
+reversible_max_in_memory_blocks = 8
+reversible_max_resident_bytes = 16777216
+[producer]
+max_reversible_blocks = 0
+";
+        let resolved = resolve_run_options(
+            Some(NodeConfigFile::from_toml_str(custom).unwrap()),
+            RunCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(resolved.max_reversible_blocks, 0);
+        let settings = resolved
+            .storage_config()
+            .reversible_wal_settings(&resolved.data_dir);
+        assert_eq!(settings.dir, PathBuf::from("wal"));
+        assert_eq!(settings.max_in_memory_blocks, 8);
+        assert_eq!(settings.max_resident_bytes, 16 * 1024 * 1024);
+
+        // Invalid limits fail closed.
+        for bad in [
+            "[chain]
+spec = \"s\"
+[node]
+reversible_max_in_memory_blocks = 0
+",
+            "[chain]
+spec = \"s\"
+[node]
+reversible_max_resident_bytes = 1024
+",
+        ] {
+            let err = resolve_run_options(
+                Some(NodeConfigFile::from_toml_str(bad).unwrap()),
+                RunCliOverrides::default(),
+            )
+            .expect_err("invalid reversible limits must be rejected");
+            assert!(err.to_string().contains("reversible_max"));
+        }
+        // Strict TOML: typos are rejected.
+        assert!(
+            NodeConfigFile::from_toml_str(
+                "[node]
+reversible_wal_directory = \"x\"
+"
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn parses_full_toml_node_config_and_redacts_secrets() {

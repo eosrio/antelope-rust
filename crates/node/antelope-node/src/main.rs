@@ -17,6 +17,7 @@ use antelope_crypto::{
     lms_verify_pop, mldsa_verify_pop,
 };
 use antelope_finality::QuorumThresholds;
+use antelope_node::block_log::{BlockLogFormat, BlockLogRepairOptions, repair_block_log};
 use antelope_node::config::{
     ConfigBackend, ConfigEngine, ConfigStorageFormat, DEFAULT_SHIP_ZLIB_LEVEL,
     DEFAULT_STORAGE_STRIDE, NodeConfigFile, ResolvedRunOptions, RunCliOverrides, ShipRetainBlocks,
@@ -183,6 +184,67 @@ pub struct BlocksArgs {
 pub enum BlocksCommands {
     /// Streamingly convert and optionally verify a block-log directory across storage formats.
     Repack(BlocksRepackArgs),
+    /// Back up, then repair a block log that fails to open because of corruption deeper than a
+    /// torn tail (truncates at the first unreadable record; the node must be stopped).
+    Repair(BlocksRepairArgs),
+}
+
+/// CLI arguments for `antelope-node blocks repair`.
+#[derive(Debug, Args)]
+pub struct BlocksRepairArgs {
+    /// Node data directory; the block log repaired is `<DATA_DIR>/blocks`.
+    #[arg(long, value_name = "DIR", required_unless_present = "blocks_dir")]
+    pub data_dir: Option<PathBuf>,
+
+    /// Explicit block log directory (instead of `<DATA_DIR>/blocks`).
+    #[arg(long, value_name = "DIR", conflicts_with = "data_dir")]
+    pub blocks_dir: Option<PathBuf>,
+
+    /// Expected on-disk format (`auto`, `native-v1`, `native-v2`, `spring`, or `hybrid`).
+    #[arg(long, value_enum, default_value_t = StorageFormatArg::Auto)]
+    pub format: StorageFormatArg,
+
+    /// Retained-segment directory, if the node is configured with one.
+    #[arg(long, value_name = "DIR")]
+    pub retained_dir: Option<PathBuf>,
+
+    /// Segment rotation stride the node is configured with (default: `1_000_000`).
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_STORAGE_STRIDE)]
+    pub stride: u32,
+
+    /// Directory for copies of the original files (default: sibling `<blocks>-repair-<unix_ms>`;
+    /// must not exist yet).
+    #[arg(long, value_name = "DIR")]
+    pub backup_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON summary on stdout.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+impl BlocksRepairArgs {
+    /// Builds library repair options from the CLI arguments.
+    #[must_use]
+    pub fn to_options(&self) -> BlockLogRepairOptions {
+        let dir = match (&self.blocks_dir, &self.data_dir) {
+            (Some(blocks), _) => blocks.clone(),
+            (None, Some(data)) => data.join("blocks"),
+            (None, None) => PathBuf::from("node-data").join("blocks"),
+        };
+        BlockLogRepairOptions {
+            dir,
+            format: match self.format {
+                StorageFormatArg::Auto => BlockLogFormat::Auto,
+                StorageFormatArg::NativeV1 => BlockLogFormat::NativeV1,
+                StorageFormatArg::NativeV2 => BlockLogFormat::NativeV2,
+                StorageFormatArg::Spring => BlockLogFormat::Spring,
+                StorageFormatArg::Hybrid => BlockLogFormat::Hybrid,
+            },
+            retained_dir: self.retained_dir.clone(),
+            stride: self.stride,
+            backup_dir: self.backup_dir.clone(),
+        }
+    }
 }
 
 /// CLI arguments for `antelope-node blocks repack`.
@@ -1767,6 +1829,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         max_mempool_trxs: opts.max_mempool_trxs,
         runtime_options,
         ha_mesh: opts.ha_mesh,
+        max_reversible_blocks: opts.max_reversible_blocks,
         ..ProducerNodeConfig::default()
     };
 
@@ -1784,10 +1847,10 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
     let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
 
-    let signal_name = loop {
+    let exit = loop {
         tokio::select! {
-            sig = &mut shutdown => break sig?,
-            _ = handle.wait_for_drain_exit() => break "graceful-drain",
+            sig = &mut shutdown => break sig,
+            drained = handle.wait_for_drain_exit() => break drained.map(|()| "graceful-drain"),
             _ = ticker.tick() => {
                 if let Ok(head) = handle.head_state().await {
                     let delta = head.block_num.saturating_sub(last_head);
@@ -1822,6 +1885,21 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
                     }
                 }
             }
+        }
+    };
+
+    let signal_name = match exit {
+        Ok(name) => name,
+        Err(err) => {
+            // A critical thread (e.g. the chain writer) died: never report this as a graceful
+            // drain. Tear down what is left and exit non-zero with the failure (PRR-078).
+            tracing::error!("node runtime failed: {err:#}");
+            eprintln!("FATAL  node runtime failed: {err:#}");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            if let Err(stop_err) = handle.wait_stopped().await {
+                tracing::error!("shutdown after runtime failure: {stop_err:#}");
+            }
+            return Err(err);
         }
     };
 
@@ -2208,6 +2286,28 @@ fn run_blocks_cmd(args: BlocksArgs) -> Result<()> {
                 println!(
                     "{}",
                     format_repack_summary("blocks", src_format, dst_format, &report)
+                );
+            }
+            Ok(())
+        }
+        BlocksCommands::Repair(repair_args) => {
+            let opts = repair_args.to_options();
+            let report = repair_block_log(&opts)
+                .with_context(|| format!("blocks repair failed for '{}'", opts.dir.display()))?;
+            if repair_args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let range = match (report.first_block_num, report.last_block_num) {
+                    (Some(first), Some(last)) => format!("blocks {first}..={last}"),
+                    _ => "no blocks".to_owned(),
+                };
+                println!(
+                    "blocks repair: {} log in {} now holds {range} ({} block(s)); {} byte(s)                      truncated; originals copied to {}",
+                    report.format,
+                    report.dir.display(),
+                    report.block_count,
+                    report.truncated_bytes,
+                    report.backup_dir.display()
                 );
             }
             Ok(())
@@ -2609,6 +2709,89 @@ async fn run_drain_cmd(args: DrainArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prr057_blocks_repair_cli_backs_up_then_repairs() {
+        use antelope_node::block_log::BlockLog;
+
+        // Both or neither directory flag is rejected.
+        assert!(Cli::try_parse_from(["antelope-node", "blocks", "repair"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "antelope-node",
+                "blocks",
+                "repair",
+                "--data-dir",
+                "a",
+                "--blocks-dir",
+                "b",
+            ])
+            .is_err()
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("node");
+        let blocks_dir = data_dir.join("blocks");
+        let id = |bn: u32| {
+            let mut bytes = [0x42u8; 32];
+            bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+            Checksum256::from_bytes(bytes)
+        };
+        {
+            let mut log = BlockLog::open(&blocks_dir).expect("open NativeV1");
+            for bn in 1..=5u32 {
+                log.append_raw(bn, id(bn), &[bn as u8 | 0x80; 200])
+                    .expect("append");
+            }
+        }
+        // Damage block 3's payload (NativeV1 records: 16-byte header, then 44 + 200 + 4 bytes).
+        let log_path = blocks_dir.join("blocks.log");
+        let mut bytes = std::fs::read(&log_path).expect("read log");
+        let rec3 = 16 + 2 * (44 + 200 + 4);
+        bytes[rec3 + 100] ^= 0xFF;
+        std::fs::write(&log_path, &bytes).expect("write damaged log");
+
+        let backup_dir = tmp.path().join("blocks-backup");
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "blocks",
+            "repair",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--backup-dir",
+            backup_dir.to_str().unwrap(),
+            "--format",
+            "native-v1",
+            "--json",
+        ])
+        .expect("blocks repair CLI must parse");
+        match cli.command {
+            Some(Commands::Blocks(args)) => {
+                if let BlocksCommands::Repair(repair) = &args.command {
+                    let opts = repair.to_options();
+                    assert_eq!(opts.dir, blocks_dir);
+                    assert_eq!(opts.format, BlockLogFormat::NativeV1);
+                    assert_eq!(opts.backup_dir.as_deref(), Some(backup_dir.as_path()));
+                } else {
+                    panic!("expected blocks repair");
+                }
+                run_blocks_cmd(args).expect("blocks repair");
+            }
+            _ => panic!("expected Blocks subcommand"),
+        }
+
+        assert_eq!(
+            std::fs::read(backup_dir.join("blocks.log")).expect("backup copy"),
+            bytes,
+            "original (damaged) log preserved in the backup directory"
+        );
+        let log = BlockLog::open(&blocks_dir).expect("repaired log opens");
+        assert_eq!(log.last_block_num(), Some(2));
+        assert_eq!(
+            log.get_raw_block_by_num(2).expect("read"),
+            Some(vec![0x82u8; 200])
+        );
+    }
 
     #[test]
     fn parses_cli_flags_without_hardcoded_defaults() {

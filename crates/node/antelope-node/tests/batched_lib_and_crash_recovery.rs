@@ -1649,3 +1649,487 @@ async fn crash_recovery_auto_detects_native_v2_spring_and_hybrid_block_logs_with
         resumed.wait_stopped().await.expect("stop resumed node");
     }
 }
+
+// =============================================================================
+// 5. PRR-054: Block Log Gaps Fail-Stop, Startup Repair from fork_db, Snapshot Boot Placement
+// =============================================================================
+
+fn read_checkpoint_block_num(node_dir: &Path) -> u32 {
+    let st = ChainState::open_mdbx(
+        node_dir.join("state-mdbx"),
+        DurabilityMode::NoMetaSync,
+        ReversibleLimits::default(),
+    )
+    .expect("reopen mdbx");
+    st.get_finalized_checkpoint()
+        .expect("read ckpt")
+        .expect("ckpt present")
+        .block_num
+}
+
+fn write_block_log(dir: &Path, blocks: &[GeneratedBlock]) {
+    if dir.exists() {
+        std::fs::remove_dir_all(dir).expect("remove old block log");
+    }
+    let mut log = BlockLog::open(dir).expect("open block log");
+    for blk in blocks {
+        log.append_raw(blk.block_num, blk.block_id, &blk.raw_bytes)
+            .expect("append block");
+    }
+}
+
+fn write_fork_db(path: &Path, blocks: &[GeneratedBlock]) {
+    if path.exists() {
+        std::fs::remove_file(path).expect("remove old fork_db.dat");
+    }
+    let mut fdb = ForkDbStore::open(path).expect("open fork_db");
+    for blk in blocks {
+        fdb.insert(ForkDbEntry {
+            block_num: blk.block_num,
+            block_id: blk.block_id,
+            previous_id: blk.previous_id,
+            raw_signed_block: blk.raw_bytes.clone(),
+        })
+        .expect("insert fork_db entry");
+    }
+    fdb.persist().expect("persist fork_db");
+}
+
+fn assert_block_log_matches(dir: &Path, first: u32, last: u32, blocks: &[GeneratedBlock]) {
+    let log = BlockLog::open(dir).expect("reopen block log");
+    assert_eq!(log.first_block_num(), Some(first), "block log first block");
+    assert_eq!(log.last_block_num(), Some(last), "block log last block");
+    for blk in blocks
+        .iter()
+        .filter(|b| (first..=last).contains(&b.block_num))
+    {
+        assert_eq!(
+            log.get_block_id_by_num(blk.block_num).unwrap(),
+            Some(blk.block_id),
+            "block log block #{}",
+            blk.block_num
+        );
+    }
+}
+
+#[tokio::test]
+async fn prr054_block_log_append_failure_stops_node_and_restart_repairs_gap_from_fork_db() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x75);
+    let blocks = fixture.produce_blocks(30, |bn| bn >= 102, |_| None);
+    assert_eq!(blocks[26].block_num, 127);
+    assert_eq!(blocks[26].lib_num, 125);
+    assert_eq!(blocks[29].lib_num, 128);
+
+    let node_dir = tmp.path().join("fail-stop-node");
+    let snapshot = Some(fixture.snapshot_path.to_string_lossy().into_owned());
+    let handle =
+        NodeRuntime::start(fixture.mdbx_runtime_config(node_dir.clone(), snapshot, None, None))
+            .await
+            .expect("start node");
+    for blk in &blocks[..26] {
+        handle
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block <= 126");
+    }
+    assert_eq!(handle.block_log_last_block_num(), 124);
+
+    // Block #127 finalizes #125: the controller commits the 25-block LIB batch to MDBX, then the
+    // block log append of #125 fails (disk error). The node must stop instead of continuing
+    // with a block log that silently stopped growing.
+    handle.inject_block_log_append_failures_for_test(1);
+    let err = handle
+        .apply_raw_block(blocks[26].raw_bytes.clone())
+        .await
+        .expect_err("block log append failure must fail the block");
+    assert!(
+        format!("{err:#}").contains("injected block log append failure"),
+        "{err:#}"
+    );
+    let drained = tokio::time::timeout(Duration::from_secs(30), handle.wait_for_drain_exit())
+        .await
+        .expect("fail-stop must resolve promptly");
+    let drain_err = drained.expect_err("a block log failure is never a graceful drain");
+    assert!(
+        format!("{drain_err:#}").contains("injected block log append failure"),
+        "{drain_err:#}"
+    );
+    let failure = handle
+        .critical_failure()
+        .expect("critical failure recorded");
+    assert_eq!(failure.thread, "antelope-chain-writer");
+    assert!(
+        handle
+            .apply_raw_block(blocks[27].raw_bytes.clone())
+            .await
+            .is_err(),
+        "a halted writer must not apply further blocks"
+    );
+    let stop_err = handle
+        .wait_stopped()
+        .await
+        .expect_err("wait_stopped must report the block log failure");
+    assert!(format!("{stop_err:#}").contains("injected block log append failure"));
+
+    // On disk: state LIB #125 is ahead of the block log (#124); fork_db.dat still holds #125.
+    assert_eq!(read_checkpoint_block_num(&node_dir), 125);
+    assert_block_log_matches(&node_dir.join("blocks"), 101, 124, &blocks);
+    let fdb = ForkDbStore::open(node_dir.join("fork_db.dat")).expect("read fork_db.dat");
+    let fdb_nums: BTreeSet<u32> = fdb.entries().map(|e| e.block_num).collect();
+    assert!(
+        fdb_nums.contains(&125) && fdb_nums.contains(&127),
+        "fork_db.dat must keep blocks above the durable block log tip: {fdb_nums:?}"
+    );
+
+    // Restart: the gap #125 is repaired from fork_db.dat before pruning, and the block log keeps
+    // growing contiguously.
+    let resumed =
+        NodeRuntime::start(fixture.mdbx_runtime_config(node_dir.clone(), None, None, None))
+            .await
+            .expect("restart repairs the block log gap from fork_db.dat");
+    assert_eq!(
+        resumed.boot_mode(),
+        &BootMode::Resumed {
+            backend: "mdbx",
+            checkpoint_block_num: 125,
+            replayed_fork_db_blocks: 2,
+        }
+    );
+    assert_eq!(resumed.block_log_last_block_num(), 125);
+    let head = resumed.head_state().await.expect("head");
+    assert_eq!(head.block_num, 127);
+    assert_eq!(head.block_id, blocks[26].block_id);
+    for blk in &blocks[27..] {
+        resumed
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block after repair");
+    }
+    assert_eq!(resumed.block_log_last_block_num(), 128);
+    resumed.wait_stopped().await.expect("clean stop");
+    assert_block_log_matches(&node_dir.join("blocks"), 101, 128, &blocks);
+}
+
+#[tokio::test]
+async fn prr054_startup_block_log_gap_fails_fast_unless_fork_db_covers_it() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x76);
+    let blocks = fixture.produce_blocks(27, |bn| bn >= 102, |_| None);
+    assert_eq!(blocks[26].lib_num, 125);
+
+    let node_dir = tmp.path().join("gap-node");
+    let handle = NodeRuntime::start(fixture.mdbx_runtime_config(
+        node_dir.clone(),
+        Some(fixture.snapshot_path.to_string_lossy().into_owned()),
+        None,
+        None,
+    ))
+    .await
+    .expect("start node");
+    for blk in &blocks {
+        handle
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block");
+    }
+    handle.wait_stopped().await.expect("clean stop");
+    assert_eq!(read_checkpoint_block_num(&node_dir), 125);
+
+    // Crash simulation: the block log lost its unsynced tail and ends at #120 while the state is
+    // committed at #125; fork_db.dat only holds the reversible tip #126..=#127.
+    let blocks_dir = node_dir.join("blocks");
+    write_block_log(&blocks_dir, &blocks[..20]);
+    write_fork_db(&node_dir.join("fork_db.dat"), &blocks[25..]);
+    let err =
+        match NodeRuntime::start(fixture.mdbx_runtime_config(node_dir.clone(), None, None, None))
+            .await
+        {
+            Ok(_) => panic!("a block log gap not covered by fork_db.dat must fail startup"),
+            Err(e) => e,
+        };
+    let text = format!("{err:#}");
+    assert!(text.contains("ends at block #120"), "{text}");
+    assert!(
+        text.contains("committed chain state is at block #125"),
+        "{text}"
+    );
+    assert!(text.contains("fork_db.dat cannot fill the gap"), "{text}");
+    assert_block_log_matches(&blocks_dir, 101, 120, &blocks);
+
+    // fork_db.dat holding every block above the durable block log tip (#121..=#127) repairs it.
+    write_fork_db(&node_dir.join("fork_db.dat"), &blocks[20..]);
+    let resumed =
+        NodeRuntime::start(fixture.mdbx_runtime_config(node_dir.clone(), None, None, None))
+            .await
+            .expect("gap covered by fork_db.dat is repaired at startup");
+    assert_eq!(
+        resumed.boot_mode(),
+        &BootMode::Resumed {
+            backend: "mdbx",
+            checkpoint_block_num: 125,
+            replayed_fork_db_blocks: 2,
+        }
+    );
+    assert_eq!(resumed.head_state().await.unwrap().block_num, 127);
+    assert_eq!(resumed.block_log_last_block_num(), 125);
+    resumed.wait_stopped().await.expect("clean stop");
+    assert_block_log_matches(&blocks_dir, 101, 125, &blocks);
+}
+
+#[tokio::test]
+async fn prr054_snapshot_boot_block_log_starts_after_snapshot_head() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x77);
+    let blocks = fixture.produce_blocks(30, |bn| bn >= 102, |_| None);
+    let genesis_snapshot = Some(fixture.snapshot_path.to_string_lossy().into_owned());
+
+    // (a) Snapshot boot at #100 with an empty block log: the block log starts at #101.
+    let dir_a = tmp.path().join("snap-a");
+    let node_a = NodeRuntime::start(fixture.mdbx_runtime_config(
+        dir_a.clone(),
+        genesis_snapshot.clone(),
+        None,
+        None,
+    ))
+    .await
+    .expect("start node a");
+    for blk in &blocks[..27] {
+        node_a
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block a");
+    }
+    let snap_127_path = tmp.path().join("snap-127.bin");
+    let snap_127 = node_a
+        .export_snapshot_now(Some(snap_127_path.clone()))
+        .await
+        .expect("export snapshot at #127");
+    assert_eq!(snap_127.block_num, 127);
+    node_a.wait_stopped().await.expect("stop node a");
+    assert_block_log_matches(&dir_a.join("blocks"), 101, 125, &blocks);
+    let snap_127_arg = Some(snap_127_path.to_string_lossy().into_owned());
+
+    // (b) Snapshot head #127 with a block log ending at #110 (contains neither #127 nor #128):
+    //     Spring rejects this combination, and so must we.
+    let dir_b = tmp.path().join("snap-b");
+    write_block_log(&dir_b.join("blocks"), &blocks[..10]);
+    let err = match NodeRuntime::start(fixture.mdbx_runtime_config(
+        dir_b,
+        snap_127_arg.clone(),
+        None,
+        None,
+    ))
+    .await
+    {
+        Ok(_) => panic!("inconsistent snapshot/block log must fail startup"),
+        Err(e) => e,
+    };
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("contains neither the snapshot head block #127"),
+        "{text}"
+    );
+
+    // (c) Snapshot boot at #127 with an empty block log: the first block logged is #128.
+    let dir_c = tmp.path().join("snap-c");
+    let node_c =
+        NodeRuntime::start(fixture.mdbx_runtime_config(dir_c.clone(), snap_127_arg, None, None))
+            .await
+            .expect("start node c from snapshot #127");
+    for blk in &blocks[27..] {
+        node_c
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block c");
+    }
+    assert_eq!(node_c.block_log_last_block_num(), 128);
+    node_c.wait_stopped().await.expect("stop node c");
+    assert_block_log_matches(&dir_c.join("blocks"), 128, 128, &blocks);
+
+    // (d) Snapshot boot at #100 into a block log that already holds #101..=#125: the blocks above
+    //     the snapshot head are replayed from the block log and appending continues at #126.
+    let dir_d = tmp.path().join("snap-d");
+    write_block_log(&dir_d.join("blocks"), &blocks[..25]);
+    let node_d = NodeRuntime::start(fixture.mdbx_runtime_config(
+        dir_d.clone(),
+        genesis_snapshot,
+        None,
+        None,
+    ))
+    .await
+    .expect("start node d");
+    assert_eq!(node_d.boot_mode(), &BootMode::Snapshot { block_num: 100 });
+    let head_d = node_d.head_state().await.unwrap();
+    assert_eq!(head_d.block_num, 125);
+    assert_eq!(head_d.block_id, blocks[24].block_id);
+    for blk in &blocks[25..] {
+        node_d
+            .apply_raw_block(blk.raw_bytes.clone())
+            .await
+            .expect("apply block d");
+    }
+    assert_eq!(node_d.block_log_last_block_num(), 128);
+    node_d.wait_stopped().await.expect("stop node d");
+    assert_block_log_matches(&dir_d.join("blocks"), 101, 128, &blocks);
+}
+
+// =============================================================================
+// PRR-058: an interrupted or failed snapshot import is never resumed as valid state
+// =============================================================================
+
+/// Reproduces the on-disk state of an import cut short after its first flush: the store holds
+/// the snapshot `block_state` and finalized checkpoint but none of the remaining sections.
+fn write_partial_import_mdbx(state_path: &Path, snapshot_path: &Path) {
+    let mut full = ChainState::with_backend(MemBackend::new(), ReversibleLimits::default());
+    full.load_from_v8_snapshot(SnapshotInput::Path(snapshot_path))
+        .expect("load snapshot into scratch mem state");
+    let mut ops = Vec::new();
+    for slot in [StorageSlot::BlockState, StorageSlot::SnapshotMeta] {
+        full.backend()
+            .for_each_in_slot(slot, &mut |k, v| {
+                ops.push(StorageWriteOp::Put {
+                    slot,
+                    key: k.to_vec(),
+                    value: v.to_vec(),
+                });
+                Ok(())
+            })
+            .expect("scan scratch slot");
+    }
+    assert!(!ops.is_empty());
+    let st = ChainState::open_mdbx(
+        state_path,
+        DurabilityMode::NoMetaSync,
+        ReversibleLimits::default(),
+    )
+    .expect("open partial mdbx");
+    st.backend().clear_all().expect("clear partial mdbx");
+    st.backend()
+        .apply_batch(&ops, Some(DurabilityMode::Durable))
+        .expect("write partial import batch");
+    st.sync_backend().expect("sync partial mdbx");
+    assert!(
+        st.get_finalized_checkpoint().unwrap().is_some(),
+        "partial store must look resumable"
+    );
+}
+
+#[tokio::test]
+async fn prr058_interrupted_snapshot_import_is_not_resumed() {
+    use antelope_node::snapshot_import_marker::{
+        SnapshotImportMarker, snapshot_import_marker_path,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let fixture = TestChainFixture::create(tmp.path(), 0x7a);
+    let genesis_snapshot = Some(fixture.snapshot_path.to_string_lossy().into_owned());
+    let data_dir = tmp.path().join("node");
+    let state_path = data_dir.join("state-mdbx");
+    let marker_path = snapshot_import_marker_path(&state_path);
+    let resume_cfg = fixture.mdbx_runtime_config(data_dir.clone(), None, None, None);
+    let assert_refused = |err: anyhow::Error, what: &str| {
+        let msg = format!("{err:#}");
+        assert!(msg.contains("did not complete"), "{what}: {msg}");
+        assert!(msg.contains("--reset-from-snapshot"), "{what}: {msg}");
+    };
+
+    // 1. A successful import removes the marker, and a plain restart resumes the store.
+    let node = NodeRuntime::start(fixture.mdbx_runtime_config(
+        data_dir.clone(),
+        genesis_snapshot.clone(),
+        None,
+        None,
+    ))
+    .await
+    .expect("initial snapshot import");
+    assert_eq!(node.boot_mode(), &BootMode::Snapshot { block_num: 100 });
+    assert!(
+        !marker_path.exists(),
+        "successful import must remove the marker"
+    );
+    node.wait_stopped().await.expect("stop after import");
+
+    let node = NodeRuntime::start(resume_cfg.clone())
+        .await
+        .expect("resume after successful import");
+    assert_eq!(
+        node.boot_mode(),
+        &BootMode::Resumed {
+            backend: "mdbx",
+            checkpoint_block_num: 100,
+            replayed_fork_db_blocks: 0,
+        }
+    );
+    node.wait_stopped().await.expect("stop resumed node");
+
+    // 2. Simulated interruption: the import began (marker durable), flushed its first batch with
+    //    the checkpoint, then the process died. Startup must refuse, with or without a
+    //    configured snapshot, unless the operator explicitly resets.
+    let marker = SnapshotImportMarker::begin(&state_path).expect("begin marker");
+    drop(marker);
+    write_partial_import_mdbx(&state_path, &fixture.snapshot_path);
+    let err = NodeRuntime::start(resume_cfg.clone())
+        .await
+        .err()
+        .expect("interrupted import must not be resumed");
+    assert_refused(err, "resume without snapshot");
+    let err = NodeRuntime::start(fixture.mdbx_runtime_config(
+        data_dir.clone(),
+        genesis_snapshot.clone(),
+        None,
+        None,
+    ))
+    .await
+    .err()
+    .expect("interrupted import must not be resumed even with a snapshot configured");
+    assert_refused(err, "resume with snapshot configured");
+    assert!(marker_path.exists());
+
+    // 3. A failed import (snapshot truncated part way through) leaves the marker behind.
+    let truncated = tmp.path().join("truncated-v8.bin");
+    let full_bytes = std::fs::read(&fixture.snapshot_path).unwrap();
+    std::fs::write(&truncated, &full_bytes[..full_bytes.len() * 2 / 3]).unwrap();
+    let mut bad_reset_cfg = fixture.mdbx_runtime_config(
+        data_dir.clone(),
+        Some(truncated.to_string_lossy().into_owned()),
+        None,
+        None,
+    );
+    bad_reset_cfg.reset_from_snapshot = true;
+    let err = NodeRuntime::start(bad_reset_cfg)
+        .await
+        .err()
+        .expect("truncated snapshot import must fail");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("failed loading Spring v8 snapshot"), "{msg}");
+    assert!(marker_path.exists(), "failed import must keep the marker");
+    let err = NodeRuntime::start(resume_cfg.clone())
+        .await
+        .err()
+        .expect("failed import must not be resumed");
+    assert_refused(err, "resume after failed import");
+
+    // 4. Explicit --reset-from-snapshot re-imports, clears the marker, and normal restarts work.
+    let mut reset_cfg = fixture.mdbx_runtime_config(data_dir.clone(), genesis_snapshot, None, None);
+    reset_cfg.reset_from_snapshot = true;
+    let node = NodeRuntime::start(reset_cfg)
+        .await
+        .expect("reset re-imports over partial state");
+    assert_eq!(node.boot_mode(), &BootMode::Snapshot { block_num: 100 });
+    assert!(!marker_path.exists(), "re-import must remove the marker");
+    node.wait_stopped().await.expect("stop reset node");
+
+    let node = NodeRuntime::start(resume_cfg)
+        .await
+        .expect("resume after reset re-import");
+    assert_eq!(
+        node.boot_mode(),
+        &BootMode::Resumed {
+            backend: "mdbx",
+            checkpoint_block_num: 100,
+            replayed_fork_db_blocks: 0,
+        }
+    );
+    node.wait_stopped().await.expect("stop final node");
+}

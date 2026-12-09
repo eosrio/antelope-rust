@@ -89,6 +89,9 @@ use ruzstd::encoding::{CompressionLevel, FrameCompressor};
 use thiserror::Error;
 
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
+use crate::tail_recovery::{
+    TailRecoveryError, TailRecoveryMode, TornTail, authorize_tail_truncation,
+};
 
 /// 8-byte file header magic for `native` v2 block segments (`.zblk`).
 pub const BLOCK_ZSEG_MAGIC: [u8; 8] = *b"ANTBLKZ2";
@@ -180,6 +183,11 @@ const ALL_REC_FLAGS: u16 = REC_FLAG_HAS_PREV_BLOCK_ID
     | REC_FLAG_HAS_FINALITY_DATA;
 
 const MAX_CHUNK_COMPRESSED_BYTES: u64 = (MAX_ZSTD_SHIP_PAYLOAD_BYTES as u64) + 1024 * 1024;
+/// Writer-side cap on the summed uncompressed payload of all streams in one chunk. The 1 MiB of
+/// headroom up to [`MAX_CHUNK_COMPRESSED_BYTES`] covers chunk header/trailer, the metadata frame
+/// (at most ~120 KiB at `MAX_FRAME_BLOCKS`) and Zstd framing (3 bytes per 128 KiB block plus
+/// frame header and checksum; the encoder stores incompressible blocks raw).
+const MAX_CHUNK_TOTAL_PAYLOAD_BYTES: usize = MAX_ZSTD_SHIP_PAYLOAD_BYTES;
 const MAX_ZSTD_DECODER_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_ZSTD_DECODER_WINDOW_BYTES: u64 = 128 * 1024;
 
@@ -219,6 +227,20 @@ pub enum ZstdSegmentError {
     /// Attempted to mutate a store opened in read-only mode.
     #[error("Zstd segment store is opened read-only")]
     ReadOnly,
+    /// A single record carries more bytes than one chunk can hold and still be read back.
+    #[error(
+        "block {block_num} {stream} payload of {len} bytes exceeds the {limit}-byte per-chunk limit"
+    )]
+    RecordTooLarge {
+        /// Block number of the rejected record.
+        block_num: u32,
+        /// Name of the oversized stream (`raw_block`, `traces`, `deltas`, `finality_data`, `total`).
+        stream: &'static str,
+        /// Rejected payload length in bytes.
+        len: usize,
+        /// Maximum payload length a single chunk accepts for that stream.
+        limit: usize,
+    },
 }
 
 /// Segment kind selecting between `ANTBLKZ2` block segments and `ANTSHPZ2` SHiP segments.
@@ -264,6 +286,17 @@ impl SegmentKind {
         match self {
             Self::Blocks => "zblk",
             Self::Ship => "zseg",
+        }
+    }
+
+    /// Operator guidance appended to errors when corruption is deeper than a torn tail.
+    const fn repair_hint(self) -> &'static str {
+        match self {
+            Self::Blocks => crate::block_log::BLOCK_LOG_REPAIR_HINT,
+            Self::Ship => {
+                "Restore the SHiP archive from a backup, or move the damaged file aside and \
+                 rebuild SHiP history; the node does not truncate it automatically."
+            }
         }
     }
 
@@ -391,7 +424,14 @@ pub struct ZstdSegmentConfig {
     pub archive_dir: Option<PathBuf>,
     /// Rotate sealed segment after appending `bn` when `bn % stride == 0` (`0` = unsegmented).
     pub stride: u32,
-    /// Maximum number of sealed rotated segments retained (`None` = unlimited).
+    /// Maximum number of sealed stride-sized segments retained (`None` = unlimited).
+    ///
+    /// With an effective stride, the limit counts completed stride buckets (sealed segments
+    /// grouped by `(first_block_num - 1) / effective_stride`, excluding the bucket still being
+    /// written), so the extra short segments created by early chunk splits (PRR-056) or manual
+    /// sealing never shrink the retained history. Without a stride (`effective_stride == 0`,
+    /// a single unrotated store) the whole history is one open bucket, so the count limit never
+    /// evicts: the only sealed segments there come from early splits or an explicit seal.
     pub max_retained_files: Option<usize>,
     /// Sliding block retention window (`None` or `Some(0)` = unlimited).
     pub retain_blocks: Option<u32>,
@@ -414,6 +454,9 @@ pub struct ZstdSegmentConfig {
     pub max_decompressed_stream_bytes: usize,
     /// Open strictly read-only without acquiring `.antelope.lock` or modifying files.
     pub read_only: bool,
+    /// How far crash recovery of the active segment and `tip.wal` may truncate on open
+    /// (default [`TailRecoveryMode::Bounded`]; see [`crate::tail_recovery`]).
+    pub tail_recovery: TailRecoveryMode,
 }
 
 impl ZstdSegmentConfig {
@@ -436,6 +479,7 @@ impl ZstdSegmentConfig {
             chunk_cache_bytes: DEFAULT_CHUNK_CACHE_BYTES,
             max_decompressed_stream_bytes: MAX_ZSTD_BLOCK_PAYLOAD_BYTES,
             read_only: false,
+            tail_recovery: TailRecoveryMode::Bounded,
         }
     }
 
@@ -459,6 +503,7 @@ impl ZstdSegmentConfig {
             chunk_cache_bytes: DEFAULT_CHUNK_CACHE_BYTES,
             max_decompressed_stream_bytes: MAX_ZSTD_SHIP_PAYLOAD_BYTES,
             read_only: false,
+            tail_recovery: TailRecoveryMode::Bounded,
         }
     }
 
@@ -484,10 +529,15 @@ impl ZstdSegmentConfig {
                 "max_open_segments must be >= 1".into(),
             ));
         }
-        if self.max_decompressed_stream_bytes == 0 {
-            return Err(ZstdSegmentError::InvalidConfig(
-                "max_decompressed_stream_bytes must be >= 1".into(),
-            ));
+        // Every chunk's metadata frame is decoded under the same per-stream cap, so a full
+        // `frame_blocks` chunk must always be readable (PRR-056).
+        let full_meta = expected_meta_uncompressed_len(self.kind, self.frame_blocks as u16);
+        if self.max_decompressed_stream_bytes < full_meta {
+            return Err(ZstdSegmentError::InvalidConfig(format!(
+                "max_decompressed_stream_bytes must be >= {full_meta} (metadata size of a \
+                 {}-block chunk), got {}",
+                self.frame_blocks, self.max_decompressed_stream_bytes
+            )));
         }
         Ok(())
     }
@@ -1455,6 +1505,111 @@ fn expected_meta_uncompressed_len(kind: SegmentKind, block_count: u16) -> usize 
     }
 }
 
+const STREAM_NAMES: [&str; 4] = ["raw_block", "traces", "deltas", "finality_data"];
+
+/// Per-stream uncompressed lengths `[raw, traces, deltas, finality]` of a stored record.
+fn stored_record_stream_lens(rec: &StoredRecord) -> [usize; 4] {
+    [
+        rec.raw_block.as_ref().map_or(0, Vec::len),
+        rec.traces.as_ref().map_or(0, Vec::len),
+        rec.deltas.as_ref().map_or(0, Vec::len),
+        rec.finality_data.as_ref().map_or(0, Vec::len),
+    ]
+}
+
+/// Per-stream uncompressed lengths `[raw, traces, deltas, finality]` of a `tip.wal` entry.
+fn tip_entry_stream_lens(entry: &TipEntry) -> [usize; 4] {
+    [
+        entry.raw_len as usize,
+        entry.traces_len as usize,
+        entry.deltas_len as usize,
+        entry.finality_len as usize,
+    ]
+}
+
+/// Rejects a single record that could never be packed into a chunk the reader accepts:
+/// every stream must fit `max_stream` bytes and all streams together
+/// [`MAX_CHUNK_TOTAL_PAYLOAD_BYTES`] (PRR-056).
+fn check_record_fits_chunk(
+    block_num: u32,
+    lens: [usize; 4],
+    max_stream: usize,
+) -> Result<(), ZstdSegmentError> {
+    for (len, stream) in lens.into_iter().zip(STREAM_NAMES) {
+        if len > max_stream {
+            return Err(ZstdSegmentError::RecordTooLarge {
+                block_num,
+                stream,
+                len,
+                limit: max_stream,
+            });
+        }
+    }
+    let total = lens
+        .iter()
+        .fold(0usize, |acc, &len| acc.saturating_add(len));
+    if total > MAX_CHUNK_TOTAL_PAYLOAD_BYTES {
+        return Err(ZstdSegmentError::RecordTooLarge {
+            block_num,
+            stream: "total",
+            len: total,
+            limit: MAX_CHUNK_TOTAL_PAYLOAD_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Returns how many leading records (given as per-stream lengths) fit in one chunk whose every
+/// stream stays within `max_stream` decoded bytes (the reader's cap) and whose summed payload
+/// stays within [`MAX_CHUNK_TOTAL_PAYLOAD_BYTES`] (PRR-056).
+fn chunk_fit_count(lens: impl IntoIterator<Item = [usize; 4]>, max_stream: usize) -> usize {
+    let mut sums = [0usize; 4];
+    let mut total = 0usize;
+    let mut count = 0usize;
+    for rec in lens {
+        let mut next = sums;
+        for (sum, len) in next.iter_mut().zip(rec) {
+            *sum = sum.saturating_add(len);
+        }
+        let next_total = rec.iter().fold(total, |acc, &len| acc.saturating_add(len));
+        if next.iter().any(|&sum| sum > max_stream) || next_total > MAX_CHUNK_TOTAL_PAYLOAD_BYTES {
+            break;
+        }
+        sums = next;
+        total = next_total;
+        count += 1;
+    }
+    count
+}
+
+/// Test-only record of durability-relevant operations (fsyncs and renames) in program order,
+/// so regression tests can assert crash-safe ordering (PRR-055).
+#[cfg(test)]
+mod durability_trace {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(event: &'static str) {
+        EVENTS.with(|e| e.borrow_mut().push(event));
+    }
+
+    pub(super) fn take() -> Vec<&'static str> {
+        EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut()))
+    }
+}
+
+#[cfg(test)]
+fn trace_durability(event: &'static str) {
+    durability_trace::record(event);
+}
+
+#[cfg(not(test))]
+#[inline]
+fn trace_durability(_event: &'static str) {}
+
 /// Packs `records` (`1..=frame_blocks`) into a complete serialized columnar Zstd chunk
 /// (`[32B header][meta_zstd][raw_zstd][trace_zstd][delta_zstd][finality_zstd][8B trailer]`).
 fn encode_chunk_frame(
@@ -2101,6 +2256,7 @@ pub struct ZstdSegmentStore {
     stream_ranges: StreamRanges,
     truncated_tail_bytes: u64,
     rebuilt_index_count: usize,
+    quarantined_tip_wal: Option<PathBuf>,
 
     fd_cache: Mutex<SegmentFdCache>,
     chunk_cache: Mutex<ChunkLruCache>,
@@ -2213,6 +2369,7 @@ impl ZstdSegmentStore {
             stream_ranges: StreamRanges::default(),
             truncated_tail_bytes,
             rebuilt_index_count,
+            quarantined_tip_wal: None,
             fd_cache: Mutex::new(SegmentFdCache::new(config.max_open_segments)),
             chunk_cache: Mutex::new(ChunkLruCache::new(
                 config.chunk_cache_entries,
@@ -2250,7 +2407,7 @@ impl ZstdSegmentStore {
                         .into_iter()
                         .filter(|r| r.block_num > active_end)
                         .collect();
-                    store.rewrite_tip_wal(&surviving, 0, 0, true)?;
+                    store.rewrite_tip_wal(&surviving, 0, 0)?;
                 } else {
                     store.tip_entries.retain(|e| e.block_num > active_end);
                 }
@@ -2277,10 +2434,23 @@ impl ZstdSegmentStore {
             (store.committed_last_block_num(), store.tip_entries.first())
             && first_tip.block_num != committed_end.saturating_add(1)
         {
-            return Err(ZstdSegmentError::Corrupt(format!(
-                "tip.wal first_block_num {} is not contiguous after committed last block {committed_end}",
-                first_tip.block_num
-            )));
+            let first_tip_bn = first_tip.block_num;
+            if first_tip_bn <= committed_end || store.config.read_only {
+                return Err(ZstdSegmentError::Corrupt(format!(
+                    "tip.wal first_block_num {first_tip_bn} is not contiguous after committed last \
+                     block {committed_end}{}",
+                    if store.config.read_only && first_tip_bn > committed_end {
+                        "; open the store writable to quarantine the unusable tip.wal"
+                    } else {
+                        ""
+                    }
+                )));
+            }
+            // A crash lost the newest committed chunk(s) after `tip.wal` had already been trimmed
+            // past them (stores written before PRR-055). The WAL records cannot be attached to
+            // the committed data, so keep them aside for the operator and resume from the
+            // committed end instead of refusing to open.
+            store.quarantine_tip_wal(committed_end, first_tip_bn)?;
         }
 
         // Reconstruct `head`, `last_irreversible`, and exact per-stream block ranges in O(1).
@@ -2306,6 +2476,13 @@ impl ZstdSegmentStore {
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Returns where `open` moved a `tip.wal` that did not continue the committed segments,
+    /// if it had to (see PRR-055). The quarantined file is left untouched for the operator.
+    #[must_use]
+    pub fn quarantined_tip_wal(&self) -> Option<&Path> {
+        self.quarantined_tip_wal.as_deref()
     }
 
     /// Returns the store's active configuration.
@@ -2546,7 +2723,7 @@ impl ZstdSegmentStore {
         if self.config.read_only {
             return Err(ZstdSegmentError::ReadOnly);
         }
-        self.flush_ready_chunks(up_to_block_num, true)
+        self.flush_ready_chunks(up_to_block_num)
     }
 
     /// Flushes all remaining blocks in `tip.wal` (even if `< frame_blocks`), appends the 32-byte
@@ -2561,12 +2738,12 @@ impl ZstdSegmentStore {
         if !self.tip_entries.is_empty() {
             let max_bn = self.tip_entries.last().map_or(0, |e| e.block_num);
             // First flush all full chunks / stride-bounded chunks cleanly.
-            self.flush_ready_chunks(max_bn, true)?;
+            self.flush_ready_chunks(max_bn)?;
             // If a final partial tail remains in `tip.wal`, flush it as the segment's final chunk.
             if !self.tip_entries.is_empty() {
                 let remaining = self.read_all_tip_records()?;
-                self.commit_chunk(&remaining, true)?;
-                self.rewrite_tip_wal(&[], 0, 0, true)?;
+                self.commit_chunk(&remaining)?;
+                self.rewrite_tip_wal(&[], 0, 0)?;
             }
         }
         if self.active_chunk_count == 0 {
@@ -2611,7 +2788,7 @@ impl ZstdSegmentStore {
         {
             let keep_count = (effective_cut - first_tip.block_num) as usize;
             if keep_count == 0 {
-                self.rewrite_tip_wal(&[], 0, 0, true)?;
+                self.rewrite_tip_wal(&[], 0, 0)?;
             } else {
                 let cut_offset = self.tip_entries[keep_count].file_offset;
                 self.tip_entries.truncate(keep_count);
@@ -2636,7 +2813,7 @@ impl ZstdSegmentStore {
             .is_some_and(|last_sealed| effective_cut <= last_sealed.last_block_num)
         {
             self.reset_active_segment_empty()?;
-            self.rewrite_tip_wal(&[], 0, 0, true)?;
+            self.rewrite_tip_wal(&[], 0, 0)?;
 
             while let Some(seg) = self
                 .sealed_segments
@@ -2657,7 +2834,7 @@ impl ZstdSegmentStore {
         // Now `effective_cut` is either strictly above all remaining segments or inside `active`.
         if self.active_chunk_count > 0 && effective_cut <= self.active_last_block_num {
             if effective_cut <= self.active_first_block_num {
-                self.rewrite_tip_wal(&[], 0, 0, true)?;
+                self.rewrite_tip_wal(&[], 0, 0)?;
                 self.reset_active_segment_empty()?;
             } else {
                 let frame_blocks = self.config.frame_blocks;
@@ -2679,13 +2856,13 @@ impl ZstdSegmentStore {
                         (effective_cut - chunk_first_bn) as usize,
                     )?;
                 }
-                self.rewrite_tip_wal(&surviving, TIP_WAL_FLAG_REWIND, effective_cut, true)?;
+                self.rewrite_tip_wal(&surviving, TIP_WAL_FLAG_REWIND, effective_cut)?;
                 self.truncate_active_chunks_from(chunk_idx, zidx_entry.chunk_offset)?;
                 self.clear_tip_wal_rewind_flag()?;
             }
         } else {
             // Cut landed cleanly right at the end of a sealed segment (or emptied the store).
-            self.rewrite_tip_wal(&[], 0, 0, true)?;
+            self.rewrite_tip_wal(&[], 0, 0)?;
         }
 
         self.clear_all_caches();
@@ -2906,6 +3083,12 @@ impl ZstdSegmentStore {
                 });
             }
         }
+        // A record must always fit a chunk by itself, or it could never be flushed readably.
+        check_record_fits_chunk(
+            rec.block_num,
+            stored_record_stream_lens(rec),
+            self.config.max_decompressed_stream_bytes,
+        )?;
 
         let (encoded, mut entry) = encode_tip_record(rec)?;
         let do_sync = sync && self.config.sync_on_append;
@@ -2948,7 +3131,7 @@ impl ZstdSegmentStore {
         // Seal any complete irreversible chunks (or stride-boundary final chunks) from `tip.wal`.
         let effective_flush_bn = flush_up_to_bn.min(rec.block_num);
         if effective_flush_bn > 0 {
-            self.flush_ready_chunks(effective_flush_bn, do_sync)?;
+            self.flush_ready_chunks(effective_flush_bn)?;
         }
 
         // Enforce retention if `retain_blocks` window advanced past an old sealed segment.
@@ -2960,11 +3143,7 @@ impl ZstdSegmentStore {
         Ok(())
     }
 
-    fn flush_ready_chunks(
-        &mut self,
-        up_to_block_num: u32,
-        sync: bool,
-    ) -> Result<usize, ZstdSegmentError> {
+    fn flush_ready_chunks(&mut self, up_to_block_num: u32) -> Result<usize, ZstdSegmentError> {
         let mut flushed = 0usize;
         let frame_blocks = self.config.frame_blocks;
         let stride = self.effective_stride;
@@ -2991,20 +3170,51 @@ impl ZstdSegmentStore {
                 (frame_blocks, false)
             };
 
-            if avail_irrev < chunk_target {
-                break;
-            }
+            // Never pack more bytes into a chunk than the reader will decode (PRR-056).
+            let max_stream = self.config.max_decompressed_stream_bytes;
+            let window = (chunk_target as usize).min(self.tip_entries.len());
+            let fit = chunk_fit_count(
+                self.tip_entries[..window].iter().map(tip_entry_stream_lens),
+                max_stream,
+            );
+            let (split, rotate_after) = if fit < window {
+                if fit == 0 {
+                    // Only reachable for a record written before per-record limits existed.
+                    let head = self.tip_entries[0];
+                    check_record_fits_chunk(
+                        head.block_num,
+                        tip_entry_stream_lens(&head),
+                        max_stream,
+                    )?;
+                    return Err(ZstdSegmentError::Corrupt(format!(
+                        "tip.wal block {} cannot be packed into a readable chunk",
+                        head.block_num
+                    )));
+                }
+                // The next record would overflow a stream: close this chunk early. A short chunk
+                // must be the last chunk of its segment, so rotate right after committing it.
+                if (avail_irrev as usize) < fit {
+                    break;
+                }
+                (fit, true)
+            } else {
+                if avail_irrev < chunk_target {
+                    break;
+                }
+                (chunk_target as usize, triggers_rotate)
+            };
 
             let all_tip = self.read_all_tip_records()?;
-            let split = chunk_target as usize;
             let to_seal = &all_tip[..split];
             let leftover = &all_tip[split..];
 
-            self.commit_chunk(to_seal, sync)?;
-            self.rewrite_tip_wal(leftover, 0, 0, sync)?;
+            // `commit_chunk` makes the chunk and its `.zidx` entry durable before the WAL is
+            // trimmed, so a crash can never leave `tip.wal` starting past the committed end.
+            self.commit_chunk(to_seal)?;
+            self.rewrite_tip_wal(leftover, 0, 0)?;
             flushed += 1;
 
-            if triggers_rotate {
+            if rotate_after {
                 self.rotate_active_segment()?;
                 self.enforce_retention()?;
             }
@@ -3013,11 +3223,23 @@ impl ZstdSegmentStore {
         Ok(flushed)
     }
 
-    fn commit_chunk(
-        &mut self,
-        records: &[StoredRecord],
-        sync: bool,
-    ) -> Result<(), ZstdSegmentError> {
+    /// Appends one chunk plus its `.zidx` entry and makes both durable.
+    ///
+    /// Always fsyncs, independent of the per-append `sync` flag: callers trim or replace
+    /// `tip.wal` right after this returns, and the WAL may only drop records whose chunk is
+    /// already on stable storage (PRR-055). Costs about two fsyncs per `frame_blocks` blocks.
+    fn commit_chunk(&mut self, records: &[StoredRecord]) -> Result<(), ZstdSegmentError> {
+        // Refuse to write a chunk the reader would reject as a decompression bomb (PRR-056).
+        let max_stream = self.config.max_decompressed_stream_bytes;
+        if chunk_fit_count(records.iter().map(stored_record_stream_lens), max_stream)
+            != records.len()
+        {
+            return Err(ZstdSegmentError::Corrupt(format!(
+                "refusing to write a {}-record chunk that exceeds the per-stream read limit of \
+                 {max_stream} bytes or the per-chunk total of {MAX_CHUNK_TOTAL_PAYLOAD_BYTES} bytes",
+                records.len()
+            )));
+        }
         let (chunk_hdr, chunk_bytes) =
             encode_chunk_frame(self.config.kind, records, self.config.compression_level)?;
         let chunk_total_bytes = chunk_hdr.total_bytes()?;
@@ -3047,9 +3269,8 @@ impl ZstdSegmentStore {
             }
             data_file.seek(SeekFrom::Start(chunk_offset))?;
             data_file.write_all(&chunk_bytes)?;
-            if sync {
-                data_file.sync_data()?;
-            }
+            data_file.sync_data()?;
+            trace_durability("sync active data");
         }
 
         let zidx_entry = ZidxEntry {
@@ -3063,9 +3284,8 @@ impl ZstdSegmentStore {
             let zidx_file = self.ensure_active_zidx_open()?;
             zidx_file.seek(SeekFrom::Start(zidx_offset))?;
             zidx_file.write_all(&zidx_entry.encode())?;
-            if sync {
-                zidx_file.sync_data()?;
-            }
+            zidx_file.sync_data()?;
+            trace_durability("sync active zidx");
         }
 
         self.active_first_block_num = new_first_bn;
@@ -3295,12 +3515,14 @@ impl ZstdSegmentStore {
         Ok(())
     }
 
+    /// Atomically replaces `tip.wal` with `records`: writes a temp file, fsyncs it, renames it
+    /// over `tip.wal`, then fsyncs the directory, so the replacement is never observed torn or
+    /// reordered ahead of earlier writes (PRR-055).
     fn rewrite_tip_wal(
         &mut self,
         records: &[StoredRecord],
         flags: u32,
         rewind_target_bn: u32,
-        sync: bool,
     ) -> Result<(), ZstdSegmentError> {
         let tmp_name = format!(
             "{}.{}.tmp",
@@ -3333,20 +3555,64 @@ impl ZstdSegmentStore {
                 cursor = cursor.saturating_add(encoded.len() as u64);
                 new_entries.push(entry);
             }
-            if sync {
-                tmp_file.sync_all()?;
-            }
+            tmp_file.sync_all()?;
+            trace_durability("sync wal tmp");
         }
 
         // Close active `tip.wal` handle before rename (Windows-safe!).
         self.tip_wal_file = None;
         fs::rename(&tmp_path, &self.tip_wal_path)?;
-        if sync {
-            sync_parent_dir(&self.dir)?;
-        }
+        trace_durability("rename wal");
+        sync_parent_dir(&self.dir)?;
+        trace_durability("sync dir");
         self.tip_wal_file = Some(open_rw_file(&self.tip_wal_path)?);
         self.tip_entries = new_entries;
         self.tip_wal_bytes = cursor;
+        Ok(())
+    }
+
+    /// Renames the current `tip.wal` to a free `<tip.wal>[.N].quarantine` name, logs it at error
+    /// level, and starts a fresh empty WAL so the store continues from `committed_end`.
+    fn quarantine_tip_wal(
+        &mut self,
+        committed_end: u32,
+        first_tip_bn: u32,
+    ) -> Result<(), ZstdSegmentError> {
+        let tip_blocks = self.tip_entries.len();
+        let last_tip_bn = self
+            .tip_entries
+            .last()
+            .map_or(first_tip_bn, |e| e.block_num);
+        let base = self.config.kind.tip_wal_filename();
+        let mut dst = self.dir.join(format!("{base}.quarantine"));
+        let mut seq = 1u32;
+        while dst.exists() {
+            dst = self.dir.join(format!("{base}.{seq}.quarantine"));
+            seq = seq.saturating_add(1);
+        }
+
+        // Close the handle before rename (Windows-safe), then make the rename durable.
+        self.tip_wal_file = None;
+        fs::rename(&self.tip_wal_path, &dst)?;
+        sync_parent_dir(&self.dir)?;
+        self.tip_entries.clear();
+        self.tip_wal_bytes = 0;
+        self.rewrite_tip_wal(&[], 0, 0)?;
+
+        tracing::error!(
+            store = %self.dir.display(),
+            quarantined = %dst.display(),
+            committed_end,
+            first_tip_bn,
+            last_tip_bn,
+            tip_blocks,
+            "tip.wal does not continue the committed segments (blocks {} to {} are missing, \
+             likely lost in a crash); moved it aside and resuming from committed block \
+             {committed_end}",
+            committed_end.saturating_add(1),
+            first_tip_bn.saturating_sub(1),
+        );
+        self.quarantined_tip_wal = Some(dst);
         Ok(())
     }
 
@@ -3365,6 +3631,38 @@ impl ZstdSegmentStore {
         Ok(())
     }
 
+    /// Number of retention units that `max_retained_files` limits.
+    ///
+    /// With an effective stride this is the number of distinct completed stride buckets among
+    /// sealed segments: segments are grouped by `(first_block_num - 1) / effective_stride`, and
+    /// the bucket that the next committed block falls into is not counted because it is still
+    /// open (it matches the active segment of the pre-split layout). Early chunk splits only
+    /// ever rotate inside one bucket (chunks never cross a stride boundary), so they add
+    /// segments but never buckets (PRR-056).
+    ///
+    /// Without a stride the store is a single unrotated bucket that is always open, so this
+    /// returns `0`: counting raw segments there would let early splits, which any producer can
+    /// force with ~1 MiB blocks, evict history the operator chose to keep.
+    fn retained_segment_units(&self) -> usize {
+        let stride = self.effective_stride;
+        if stride == 0 {
+            return 0;
+        }
+        let bucket_of = |first_bn: u32| first_bn.saturating_sub(1) / stride;
+        let open_bucket = self.committed_last_block_num().map(|last| last / stride);
+        let mut units = 0usize;
+        let mut prev_bucket = None;
+        for seg in &self.sealed_segments {
+            let bucket = bucket_of(seg.first_block_num);
+            if Some(bucket) == open_bucket || Some(bucket) == prev_bucket {
+                continue;
+            }
+            prev_bucket = Some(bucket);
+            units += 1;
+        }
+        units
+    }
+
     fn enforce_retention(&mut self) -> Result<(), ZstdSegmentError> {
         if self.config.read_only || self.sealed_segments.is_empty() {
             return Ok(());
@@ -3374,7 +3672,9 @@ impl ZstdSegmentStore {
 
         while let Some(oldest) = self.sealed_segments.first() {
             let expired_by_blocks = begin > 0 && oldest.last_block_num < begin;
-            let expired_by_count = max_files.is_some_and(|max| self.sealed_segments.len() > max);
+            // Evicting one segment at a time while the bucket count stays above the limit
+            // removes the whole oldest stride bucket before the count drops.
+            let expired_by_count = max_files.is_some_and(|max| self.retained_segment_units() > max);
             if !expired_by_blocks && !expired_by_count {
                 break;
             }
@@ -4549,6 +4849,18 @@ fn recover_active_segment(
                     "torn active segment header in read-only mode".into(),
                 ));
             }
+            authorize_tail_truncation(
+                &data_file,
+                TornTail {
+                    path: active_data_path,
+                    valid_end: 0,
+                    file_len: orig_data_len,
+                    declared_record_end: None,
+                },
+                config.tail_recovery,
+                config.kind.repair_hint(),
+            )
+            .map_err(map_tail_error)?;
             *truncated_tail_bytes = truncated_tail_bytes.saturating_add(orig_data_len);
         }
         if !config.read_only {
@@ -4692,6 +5004,9 @@ fn recover_active_segment(
     }
 
     let mut fast_path_ok = false;
+    // `.zidx` changes are only applied after the tail decision below (PRR-057).
+    let mut zidx_append: Vec<ZidxEntry> = Vec::new();
+    let mut zidx_rewrite: Option<Vec<ZidxEntry>> = None;
     let mut valid_chunks = 0u64;
     let mut valid_data_end = ZSEG_FILE_HEADER_BYTES as u64;
     let mut first_bn = hdr.first_block_num;
@@ -4699,7 +5014,9 @@ fn recover_active_segment(
     let mut stream_mask =
         StreamMask::from_bits((hdr.flags & 0xFFFF) as u16).unwrap_or(StreamMask::NONE);
 
-    if let Some(zf) = &mut zidx_file
+    // An explicit repair (PRR-057) skips the fast path and re-verifies every chunk.
+    if config.tail_recovery == TailRecoveryMode::Bounded
+        && let Some(zf) = &mut zidx_file
         && orig_zidx_len > 0
         && orig_zidx_len.is_multiple_of(ZIDX_ENTRY_BYTES as u64)
         && first_bn > 0
@@ -4761,12 +5078,7 @@ fn recover_active_segment(
                             "active .zidx lags behind active segment in read-only mode".into(),
                         ));
                     }
-                    zf.seek(SeekFrom::End(0))?;
-                    for e in &extra_entries {
-                        zf.write_all(&e.encode())?;
-                    }
-                    zf.sync_all()?;
-                    *rebuilt_index_count += 1;
+                    zidx_append = extra_entries;
                 }
             }
         }
@@ -4823,16 +5135,7 @@ fn recover_active_segment(
         valid_chunks = rebuilt.len() as u64;
         valid_data_end = cursor;
         stream_mask = scan_mask;
-
-        if let Some(zf) = &mut zidx_file {
-            zf.set_len(0)?;
-            zf.seek(SeekFrom::Start(0))?;
-            for e in &rebuilt {
-                zf.write_all(&e.encode())?;
-            }
-            zf.sync_all()?;
-            *rebuilt_index_count += 1;
-        }
+        zidx_rewrite = Some(rebuilt);
     }
 
     if valid_data_end < orig_data_len {
@@ -4842,6 +5145,62 @@ fn recover_active_segment(
                 orig_data_len - valid_data_end
             )));
         }
+        // Decide before touching `.zidx` or the data file: only a bounded torn tail may be
+        // cut (after backing it up); deeper corruption fails closed (PRR-057).
+        let expected_first_bn = if valid_chunks > 0 {
+            Some(last_bn.saturating_add(1))
+        } else if hdr.first_block_num != 0 {
+            Some(hdr.first_block_num)
+        } else {
+            None
+        };
+        authorize_tail_truncation(
+            &data_file,
+            TornTail {
+                path: active_data_path,
+                valid_end: valid_data_end,
+                file_len: orig_data_len,
+                declared_record_end: chunk_declared_end(
+                    &data_file,
+                    valid_data_end,
+                    orig_data_len,
+                    config.frame_blocks,
+                    expected_first_bn,
+                ),
+            },
+            config.tail_recovery,
+            config.kind.repair_hint(),
+        )
+        .map_err(map_tail_error)?;
+    }
+
+    if config.read_only && zidx_file.is_some() && zidx_rewrite.is_some() {
+        return Err(ZstdSegmentError::Corrupt(
+            "active .zidx is out of sync with the active segment in read-only mode".into(),
+        ));
+    }
+    if !config.read_only
+        && let Some(zf) = &mut zidx_file
+    {
+        if let Some(rebuilt) = &zidx_rewrite {
+            zf.set_len(0)?;
+            zf.seek(SeekFrom::Start(0))?;
+            for e in rebuilt {
+                zf.write_all(&e.encode())?;
+            }
+            zf.sync_all()?;
+            *rebuilt_index_count += 1;
+        } else if !zidx_append.is_empty() {
+            zf.seek(SeekFrom::End(0))?;
+            for e in &zidx_append {
+                zf.write_all(&e.encode())?;
+            }
+            zf.sync_all()?;
+            *rebuilt_index_count += 1;
+        }
+    }
+
+    if valid_data_end < orig_data_len {
         *truncated_tail_bytes = truncated_tail_bytes.saturating_add(orig_data_len - valid_data_end);
         data_file.set_len(valid_data_end)?;
         if valid_chunks == 0 {
@@ -4868,6 +5227,34 @@ fn recover_active_segment(
         zseg_bytes: valid_data_end,
         zidx_bytes: valid_chunks * (ZIDX_ENTRY_BYTES as u64),
     })
+}
+
+fn map_tail_error(err: TailRecoveryError) -> ZstdSegmentError {
+    match err {
+        TailRecoveryError::Io(e) => ZstdSegmentError::Io(e),
+        TailRecoveryError::Refused(msg) => ZstdSegmentError::Corrupt(msg),
+    }
+}
+
+/// End offset declared by the chunk header at `offset` when it decodes and starts at
+/// `expected_first_bn` (any block when `None`), even if that end lies past EOF (PRR-057).
+fn chunk_declared_end(
+    file: &File,
+    offset: u64,
+    file_end: u64,
+    frame_blocks: u32,
+    expected_first_bn: Option<u32>,
+) -> Option<u64> {
+    if offset.checked_add(ZSEG_CHUNK_HEADER_BYTES as u64)? > file_end {
+        return None;
+    }
+    let mut hdr_buf = [0u8; ZSEG_CHUNK_HEADER_BYTES];
+    crate::segment_catalog::read_exact_at(file, offset, &mut hdr_buf).ok()?;
+    let hdr = ChunkHeader::decode(&hdr_buf, frame_blocks).ok()?;
+    if expected_first_bn.is_some_and(|bn| bn != hdr.first_bn) {
+        return None;
+    }
+    offset.checked_add(u64::from(hdr.total_bytes().ok()?))
 }
 
 fn verify_chunk_at_offset(
@@ -4986,6 +5373,18 @@ fn recover_tip_wal(
                     "torn tip.wal header in read-only mode".into(),
                 ));
             }
+            authorize_tail_truncation(
+                &file,
+                TornTail {
+                    path: tip_wal_path,
+                    valid_end: 0,
+                    file_len: orig_len,
+                    declared_record_end: None,
+                },
+                config.tail_recovery,
+                config.kind.repair_hint(),
+            )
+            .map_err(map_tail_error)?;
             *truncated_tail_bytes = truncated_tail_bytes.saturating_add(orig_len);
         }
         if !config.read_only {
@@ -5091,6 +5490,23 @@ fn recover_tip_wal(
                 orig_len - cursor
             )));
         }
+        let expected_bn = match entries.last() {
+            Some(last) => Some(last.block_num.saturating_add(1)),
+            None if hdr.first_block_num != 0 => Some(hdr.first_block_num),
+            None => None,
+        };
+        authorize_tail_truncation(
+            &file,
+            TornTail {
+                path: tip_wal_path,
+                valid_end: cursor,
+                file_len: orig_len,
+                declared_record_end: tip_record_declared_end(&file, cursor, orig_len, expected_bn),
+            },
+            config.tail_recovery,
+            config.kind.repair_hint(),
+        )
+        .map_err(map_tail_error)?;
         *truncated_tail_bytes = truncated_tail_bytes.saturating_add(orig_len - cursor);
         file.set_len(cursor)?;
         if entries.is_empty() && hdr.flags == 0 {
@@ -5113,6 +5529,35 @@ fn recover_tip_wal(
         header_flags: hdr.flags,
         rewind_target_bn: hdr.rewind_target_bn,
     })
+}
+
+/// End offset declared by the `tip.wal` record header at `offset` when it parses and carries
+/// `expected_bn` (any block when `None`), even if that end lies past EOF (PRR-057).
+fn tip_record_declared_end(
+    file: &File,
+    offset: u64,
+    file_len: u64,
+    expected_bn: Option<u32>,
+) -> Option<u64> {
+    if offset.checked_add(TIP_RECORD_HEADER_BYTES as u64)? > file_len {
+        return None;
+    }
+    let mut rec_hdr = [0u8; TIP_RECORD_HEADER_BYTES];
+    crate::segment_catalog::read_exact_at(file, offset, &mut rec_hdr).ok()?;
+    let parsed = parse_tip_record_header(&rec_hdr)?;
+    if expected_bn.is_some_and(|bn| bn != parsed.block_num) {
+        return None;
+    }
+    let payload_len = u64::from(parsed.raw_len)
+        + u64::from(parsed.traces_len)
+        + u64::from(parsed.deltas_len)
+        + u64::from(parsed.finality_len);
+    if payload_len > MAX_ZSTD_SHIP_PAYLOAD_BYTES as u64 {
+        return None;
+    }
+    offset.checked_add(
+        (TIP_RECORD_HEADER_BYTES as u64) + payload_len + (TIP_RECORD_TRAILER_BYTES as u64),
+    )
 }
 
 fn parse_tip_record_header(hdr: &[u8; TIP_RECORD_HEADER_BYTES]) -> Option<TipEntry> {
@@ -5884,7 +6329,7 @@ mod tests {
             })
             .collect();
         store
-            .rewrite_tip_wal(&surviving, TIP_WAL_FLAG_REWIND, 41, true)
+            .rewrite_tip_wal(&surviving, TIP_WAL_FLAG_REWIND, 41)
             .unwrap();
         drop(store);
 
@@ -6317,7 +6762,7 @@ mod tests {
                         )
                     })
                     .collect();
-                store.rewrite_tip_wal(&full_tip, 0, 0, true).unwrap();
+                store.rewrite_tip_wal(&full_tip, 0, 0).unwrap();
             }
 
             let reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
@@ -6363,7 +6808,7 @@ mod tests {
                         )
                     })
                     .collect();
-                store.commit_chunk(&partial, true).unwrap();
+                store.commit_chunk(&partial).unwrap();
             }
 
             let mut reopened = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
@@ -6567,5 +7012,559 @@ mod tests {
             ZstdSegmentStore::open(tmp.path(), cfg),
             Err(ZstdSegmentError::Corrupt(_))
         ));
+    }
+
+    // -----------------------------------------------------------------------
+    // PRR-055: chunk durability before tip.wal trim; quarantine of a gapped tip.wal
+    // -----------------------------------------------------------------------
+
+    const DURABLE_FLUSH_SEQUENCE: [&str; 5] = [
+        "sync active data",
+        "sync active zidx",
+        "sync wal tmp",
+        "rename wal",
+        "sync dir",
+    ];
+
+    #[test]
+    fn prr055_chunk_and_zidx_are_durable_before_tip_wal_is_trimmed_without_sync() {
+        // Blocks store.
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 4;
+        cfg.sync_on_append = false;
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        for bn in 1u32..=3 {
+            let payload = make_block_payload(bn, 0x55);
+            store
+                .append_block(bn, fake_block_id(bn, 0x55), &payload, false)
+                .unwrap();
+        }
+        let _ = durability_trace::take();
+        // Block 4 completes a chunk while the caller asked for no per-append sync.
+        let payload = make_block_payload(4, 0x55);
+        store
+            .append_block(4, fake_block_id(4, 0x55), &payload, false)
+            .unwrap();
+        assert_eq!(durability_trace::take(), DURABLE_FLUSH_SEQUENCE);
+        let st = store.stats();
+        assert_eq!(st.active_chunk_count, 1);
+        assert_eq!(st.tip_block_count, 0);
+        drop(store);
+
+        // SHiP store shares the same flush path.
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::ship_default();
+        cfg.frame_blocks = 4;
+        cfg.sync_on_append = false;
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        for bn in 1u32..=3 {
+            let rec = make_realistic_ship_record(bn, 0x55);
+            let lib = BlockPosition {
+                block_num: bn,
+                block_id: rec.block_id,
+            };
+            store.append_ship_record(&rec, lib, false).unwrap();
+        }
+        let _ = durability_trace::take();
+        let rec = make_realistic_ship_record(4, 0x55);
+        let lib = BlockPosition {
+            block_num: 4,
+            block_id: rec.block_id,
+        };
+        store.append_ship_record(&rec, lib, false).unwrap();
+        assert_eq!(durability_trace::take(), DURABLE_FLUSH_SEQUENCE);
+        assert_eq!(store.stats().active_chunk_count, 1);
+    }
+
+    #[test]
+    fn prr055_tip_wal_starting_past_committed_end_is_quarantined_not_fatal() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 4;
+        cfg.sync_on_append = false;
+        let append = |store: &mut ZstdSegmentStore, bn: u32| {
+            let payload = make_block_payload(bn, 0x56);
+            store
+                .append_block(bn, fake_block_id(bn, 0x56), &payload, false)
+                .unwrap();
+        };
+
+        {
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            for bn in 1u32..=10 {
+                append(&mut store, bn);
+            }
+            let st = store.stats();
+            assert_eq!(st.active_chunk_count, 2);
+            assert_eq!(st.tip_block_count, 2);
+            store.sync_all().unwrap();
+        }
+
+        // Simulate the pre-fix power-loss outcome: the trimmed `tip.wal` (starting at block 9)
+        // reached the disk, but chunk [5..=8] and its `.zidx` entry did not.
+        let data_path = tmp.path().join("blocks_active.zblk");
+        let zidx_path = tmp.path().join("blocks_active.zidx");
+        let wal_path = tmp.path().join("blocks_tip.wal");
+        let zidx = fs::read(&zidx_path).unwrap();
+        assert_eq!(zidx.len(), 2 * ZIDX_ENTRY_BYTES);
+        let second_chunk_offset = u64::from_le_bytes(zidx[16..24].try_into().unwrap());
+        OpenOptions::new()
+            .write(true)
+            .open(&data_path)
+            .unwrap()
+            .set_len(second_chunk_offset)
+            .unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&zidx_path)
+            .unwrap()
+            .set_len(ZIDX_ENTRY_BYTES as u64)
+            .unwrap();
+        let wal_bytes = fs::read(&wal_path).unwrap();
+
+        // Read-only opens never modify files, so they still fail closed with a precise hint.
+        let mut ro_cfg = cfg.clone();
+        ro_cfg.read_only = true;
+        let err = ZstdSegmentStore::open(tmp.path(), ro_cfg).unwrap_err();
+        assert!(
+            matches!(err, ZstdSegmentError::Corrupt(ref msg) if msg.contains("quarantine")),
+            "unexpected read-only error: {err:?}"
+        );
+        assert_eq!(fs::read(&wal_path).unwrap(), wal_bytes);
+
+        // A writable open moves the unusable WAL aside and resumes from committed block 4.
+        let quarantine_path = tmp.path().join("blocks_tip.wal.quarantine");
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+        assert_eq!(store.last_block_num(), Some(4));
+        assert_eq!(store.quarantined_tip_wal(), Some(quarantine_path.as_path()));
+        assert_eq!(fs::read(&quarantine_path).unwrap(), wal_bytes);
+        for bn in 1u32..=4 {
+            assert_eq!(
+                store.get_raw_block_by_num(bn).unwrap(),
+                Some(make_block_payload(bn, 0x56))
+            );
+        }
+        assert_eq!(store.get_raw_block_by_num(9).unwrap(), None);
+
+        // Appending continues from block 5 and survives a clean reopen.
+        for bn in 5u32..=10 {
+            append(&mut store, bn);
+        }
+        drop(store);
+        let store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        assert_eq!(store.quarantined_tip_wal(), None);
+        assert_eq!(store.last_block_num(), Some(10));
+        for bn in 1u32..=10 {
+            assert_eq!(
+                store.get_raw_block_by_num(bn).unwrap(),
+                Some(make_block_payload(bn, 0x56))
+            );
+        }
+        assert!(quarantine_path.exists());
+    }
+
+    // -----------------------------------------------------------------------
+    // PRR-056: writer chunk size never exceeds the reader's decompression cap
+    // -----------------------------------------------------------------------
+
+    /// Highly compressible (mostly RLE) payload of exactly `len` bytes tagged with `bn`.
+    fn large_payload(bn: u32, len: usize) -> Vec<u8> {
+        let mut v = vec![(bn as u8) ^ 0x3C; len];
+        v[..4].copy_from_slice(&bn.to_le_bytes());
+        v[len - 4..].copy_from_slice(&bn.to_be_bytes());
+        v
+    }
+
+    #[test]
+    fn prr056_sixty_four_blocks_of_one_mib_plus_one_round_trip_and_reopen() {
+        const LEN: usize = 1024 * 1024 + 1;
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.sync_on_append = false;
+        assert_eq!(cfg.frame_blocks, 64);
+        assert_eq!(
+            cfg.max_decompressed_stream_bytes,
+            MAX_ZSTD_BLOCK_PAYLOAD_BYTES
+        );
+        let id = |bn: u32| fake_block_id(bn, 0x57);
+
+        {
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            for bn in 1u32..=64 {
+                store
+                    .append_block(bn, id(bn), &large_payload(bn, LEN), false)
+                    .unwrap();
+            }
+            // 64 x (1 MiB + 1) exceeds the 64 MiB stream cap: the chunk closes after 63 blocks
+            // as its segment's final chunk, and block 64 waits in `tip.wal`.
+            let st = store.stats();
+            assert_eq!(st.sealed_segment_count, 1);
+            assert_eq!(st.tip_block_count, 1);
+            assert_eq!(st.last_block_num, 64);
+            for bn in [1u32, 63, 64] {
+                assert_eq!(store.get_block_id(bn).unwrap(), Some(id(bn)));
+                assert_eq!(
+                    store.get_raw_block_by_num(bn).unwrap(),
+                    Some(large_payload(bn, LEN))
+                );
+            }
+            assert!(store.seal_active_segment().unwrap());
+            store.sync_all().unwrap();
+        }
+
+        let store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        let st = store.stats();
+        assert_eq!(st.sealed_segment_count, 2);
+        assert_eq!(st.first_block_num, 1);
+        assert_eq!(st.last_block_num, 64);
+        for bn in 1u32..=64 {
+            assert_eq!(store.get_block_id(bn).unwrap(), Some(id(bn)));
+        }
+        for bn in [2u32, 32, 64] {
+            assert!(store.verify_chunk_crc_at(bn).unwrap());
+            assert_eq!(
+                store.get_raw_block_by_num(bn).unwrap(),
+                Some(large_payload(bn, LEN))
+            );
+        }
+    }
+
+    #[test]
+    fn prr056_maximum_size_block_fits_a_chunk_by_itself_and_larger_is_rejected() {
+        const MAX: usize = MAX_ZSTD_BLOCK_PAYLOAD_BYTES;
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.sync_on_append = false;
+        let id = |bn: u32| fake_block_id(bn, 0x59);
+
+        {
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            store
+                .append_block(1, id(1), &make_block_payload(1, 0x59), false)
+                .unwrap();
+            store
+                .append_block(2, id(2), &large_payload(2, MAX), false)
+                .unwrap();
+            store
+                .append_block(3, id(3), &make_block_payload(3, 0x59), false)
+                .unwrap();
+            // Both neighbours of the maximum-size block force an early chunk close.
+            let st = store.stats();
+            assert_eq!(st.sealed_segment_count, 2);
+            assert_eq!(st.tip_block_count, 1);
+
+            // One byte more can never be packed readably: rejected before touching `tip.wal`.
+            let err = store
+                .append_block(4, id(4), &vec![0u8; MAX + 1], false)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ZstdSegmentError::RecordTooLarge {
+                        block_num: 4,
+                        stream: "raw_block",
+                        len,
+                        limit,
+                    } if len == MAX + 1 && limit == MAX
+                ),
+                "unexpected error: {err:?}"
+            );
+            assert_eq!(store.last_block_num(), Some(3));
+            store.sync_all().unwrap();
+        }
+
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        assert_eq!(store.last_block_num(), Some(3));
+        assert!(store.verify_chunk_crc_at(2).unwrap());
+        assert_eq!(
+            store.get_raw_block_by_num(2).unwrap(),
+            Some(large_payload(2, MAX))
+        );
+        for bn in [1u32, 3] {
+            assert_eq!(
+                store.get_raw_block_by_num(bn).unwrap(),
+                Some(make_block_payload(bn, 0x59))
+            );
+        }
+        store
+            .append_block(4, id(4), &make_block_payload(4, 0x59), false)
+            .unwrap();
+        assert_eq!(store.last_block_num(), Some(4));
+    }
+
+    /// Small store whose stream cap forces an early chunk split (and segment rotation) every
+    /// 27 blocks of `SPLIT_PAYLOAD_LEN` bytes, well inside one stride.
+    const SPLIT_PAYLOAD_LEN: usize = 600;
+
+    fn early_split_blocks_config(stride: u32, max_retained_files: usize) -> ZstdSegmentConfig {
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.stride = stride;
+        cfg.frame_blocks = 64;
+        cfg.max_retained_files = Some(max_retained_files);
+        cfg.max_decompressed_stream_bytes = 16 * 1024;
+        cfg.sync_on_append = false;
+        cfg.validate().unwrap();
+        cfg
+    }
+
+    #[test]
+    fn prr056_early_splits_do_not_shrink_count_based_retention() {
+        const STRIDE: u32 = 256;
+        const LAST: u32 = 3 * STRIDE + 100;
+        let tmp = TempDir::new().unwrap();
+        let cfg = early_split_blocks_config(STRIDE, 2);
+        let id = |bn: u32| fake_block_id(bn, 0x5A);
+
+        let check = |store: &ZstdSegmentStore| {
+            let st = store.stats();
+            // Early splits produce many short segments per stride...
+            assert!(st.sealed_segment_count > 6, "{st:?}");
+            // ...but retention still keeps two completed strides (257..=768) plus the open one.
+            assert_eq!(store.first_block_num(), Some(STRIDE + 1));
+            assert_eq!(store.last_block_num(), Some(LAST));
+            assert_eq!(store.get_block_id(STRIDE).unwrap(), None);
+            for bn in [
+                STRIDE + 1,
+                STRIDE + 60,
+                2 * STRIDE,
+                2 * STRIDE + 1,
+                3 * STRIDE,
+                LAST,
+            ] {
+                assert_eq!(store.get_block_id(bn).unwrap(), Some(id(bn)), "block {bn}");
+                assert_eq!(
+                    store.get_raw_block_by_num(bn).unwrap(),
+                    Some(large_payload(bn, SPLIT_PAYLOAD_LEN)),
+                    "block {bn}"
+                );
+            }
+        };
+
+        {
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            for bn in 1u32..=LAST {
+                store
+                    .append_block(bn, id(bn), &large_payload(bn, SPLIT_PAYLOAD_LEN), false)
+                    .unwrap();
+            }
+            check(&store);
+            store.sync_all().unwrap();
+        }
+        let store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        check(&store);
+    }
+
+    #[test]
+    fn prr056_early_splits_never_trigger_count_eviction_without_a_stride() {
+        const LAST: u32 = 300;
+        let tmp = TempDir::new().unwrap();
+        let cfg = early_split_blocks_config(0, 1);
+        assert_eq!(cfg.effective_stride(), 0);
+        let id = |bn: u32| fake_block_id(bn, 0x5B);
+
+        let mut store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        for bn in 1u32..=LAST {
+            store
+                .append_block(bn, id(bn), &large_payload(bn, SPLIT_PAYLOAD_LEN), false)
+                .unwrap();
+        }
+        assert!(store.stats().sealed_segment_count > 2);
+        assert_eq!(store.first_block_num(), Some(1));
+        for bn in [1u32, 27, 28, 150, LAST] {
+            assert_eq!(store.get_block_id(bn).unwrap(), Some(id(bn)), "block {bn}");
+        }
+    }
+
+    #[test]
+    fn prr056_ship_chunks_split_on_stream_cap_only_once_prefix_is_irreversible() {
+        let mut cfg = ZstdSegmentConfig::ship_default();
+        cfg.enabled_streams = StreamMask::TRACES;
+        cfg.frame_blocks = 8;
+        cfg.sync_on_append = false;
+        // The cap must at least hold the metadata frame of a full chunk.
+        cfg.max_decompressed_stream_bytes = 100;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ZstdSegmentError::InvalidConfig(_))
+        ));
+        cfg.max_decompressed_stream_bytes = 4096;
+        cfg.validate().unwrap();
+
+        let rec = |bn: u32| ShipBlockRecord {
+            block_num: bn,
+            block_id: fake_block_id(bn, 0x58),
+            prev_block_id: (bn > 1).then(|| fake_block_id(bn - 1, 0x58)),
+            raw_block: None,
+            traces: Some(vec![bn as u8; 1000]),
+            deltas: None,
+            finality_data: None,
+        };
+        let lib_at = |bn: u32| BlockPosition {
+            block_num: bn,
+            block_id: fake_block_id(bn, 0x58),
+        };
+
+        let tmp = TempDir::new().unwrap();
+        {
+            let mut store = ZstdSegmentStore::open(tmp.path(), cfg.clone()).unwrap();
+            // Only 4 x 1000 trace bytes fit the 4096-byte cap, but LIB = 2 keeps them reversible.
+            for bn in 1u32..=6 {
+                store
+                    .append_ship_record(&rec(bn), lib_at(bn.min(2)), false)
+                    .unwrap();
+            }
+            let st = store.stats();
+            assert_eq!(st.sealed_segment_count, 0);
+            assert_eq!(st.active_chunk_count, 0);
+            assert_eq!(st.tip_block_count, 6);
+
+            // LIB reaches 4: the 4-block prefix is sealed early as its segment's final chunk.
+            store.append_ship_record(&rec(7), lib_at(4), false).unwrap();
+            let st = store.stats();
+            assert_eq!(st.sealed_segment_count, 1);
+            assert_eq!(st.tip_block_count, 3);
+
+            for bn in 8u32..=12 {
+                store
+                    .append_ship_record(&rec(bn), lib_at(bn), false)
+                    .unwrap();
+            }
+            let st = store.stats();
+            assert_eq!(st.sealed_segment_count, 2);
+            assert_eq!(st.tip_block_count, 4);
+            store.sync_all().unwrap();
+        }
+
+        let store = ZstdSegmentStore::open(tmp.path(), cfg).unwrap();
+        assert_eq!(store.last_block_num(), Some(12));
+        for bn in 1u32..=12 {
+            assert_eq!(store.get_ship_block(bn).unwrap(), Some(rec(bn)));
+        }
+        assert!(store.verify_chunk_crc_at(1).unwrap());
+        assert!(store.verify_chunk_crc_at(5).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod prr057_tests {
+    use super::*;
+    use crate::tail_recovery::TORN_TAIL_BACKUP_INFIX;
+    use tempfile::TempDir;
+
+    const LEN: usize = 256 * 1024;
+
+    fn id(bn: u32) -> Checksum256 {
+        let mut bytes = [0x3C; 32];
+        bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+        Checksum256::from_bytes(bytes)
+    }
+
+    /// Incompressible payload so the active segment is as large as the raw data.
+    fn payload(bn: u32) -> Vec<u8> {
+        let mut x = 0xD1B5_4A32_D192_ED03u64 ^ u64::from(bn);
+        (0..LEN)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x as u8) | 1
+            })
+            .collect()
+    }
+
+    fn cfg() -> ZstdSegmentConfig {
+        let mut cfg = ZstdSegmentConfig::blocks_default();
+        cfg.frame_blocks = 4;
+        cfg.stride = 0;
+        cfg.sync_on_append = false;
+        cfg
+    }
+
+    fn backups(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().contains(TORN_TAIL_BACKUP_INFIX))
+            .collect()
+    }
+
+    #[test]
+    fn prr057_active_segment_torn_tail_is_backed_up_and_deep_corruption_fails_closed() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        {
+            let mut store = ZstdSegmentStore::open(dir, cfg()).unwrap();
+            for bn in 1..=32 {
+                store.append_block(bn, id(bn), &payload(bn), false).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+        let data_path = dir.join("blocks_active.zblk");
+        let zidx_path = dir.join("blocks_active.zidx");
+        let clean_len = fs::metadata(&data_path).unwrap().len();
+        assert!(clean_len > 6 * 1024 * 1024, "{clean_len}");
+
+        // (1) Torn partial chunk at EOF: truncated after a backup, blocks intact.
+        let torn = [0xABu8; 51];
+        OpenOptions::new()
+            .append(true)
+            .open(&data_path)
+            .unwrap()
+            .write_all(&torn)
+            .unwrap();
+        {
+            let store = ZstdSegmentStore::open(dir, cfg()).unwrap();
+            assert_eq!(store.stats().truncated_tail_bytes, 51);
+            assert_eq!(store.last_block_num(), Some(32));
+        }
+        assert_eq!(fs::metadata(&data_path).unwrap().len(), clean_len);
+        let found = backups(dir);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(fs::read(&found[0]).unwrap(), torn);
+        fs::remove_file(&found[0]).unwrap();
+
+        // (2) Bit rot in an early chunk with `.zidx` lost: the rebuild scan stops there with
+        // megabytes of valid chunks after it. Open must fail closed and leave the data alone.
+        // Inside the second chunk (chunks hold four ~256 KiB blocks each).
+        let rot_at = clean_len * 3 / 16;
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&data_path)
+                .unwrap();
+            let mut b = [0u8; 1];
+            f.seek(SeekFrom::Start(rot_at)).unwrap();
+            f.read_exact(&mut b).unwrap();
+            f.seek(SeekFrom::Start(rot_at)).unwrap();
+            f.write_all(&[b[0] ^ 0x55]).unwrap();
+        }
+        fs::remove_file(&zidx_path).unwrap();
+        let corrupted = fs::read(&data_path).unwrap();
+        let err = ZstdSegmentStore::open(dir, cfg()).expect_err("deep corruption fails closed");
+        let msg = err.to_string();
+        assert!(matches!(err, ZstdSegmentError::Corrupt(_)), "{msg}");
+        assert!(msg.contains("blocks repair"), "{msg}");
+        assert_eq!(
+            fs::read(&data_path).unwrap(),
+            corrupted,
+            "segment untouched"
+        );
+        assert!(backups(dir).is_empty());
+
+        // (3) Explicit repair mode truncates at the damaged chunk.
+        let mut repair = cfg();
+        repair.tail_recovery = TailRecoveryMode::Repair;
+        let store = ZstdSegmentStore::open(dir, repair).expect("repair open");
+        let last = store
+            .last_block_num()
+            .expect("blocks before the damage survive");
+        assert!((4..32).contains(&last) && last.is_multiple_of(4), "{last}");
+        assert_eq!(
+            store.get_raw_block_by_num(last).unwrap(),
+            Some(payload(last))
+        );
     }
 }

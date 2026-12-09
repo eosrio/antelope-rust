@@ -24,9 +24,7 @@ use antelope_chain::{
     TableRowsRequest, symbol_code_to_u64,
 };
 use antelope_primitives::{ChainSpec, Checksum256, FcEncode, Name};
-use antelope_state::{
-    ChainState, DurabilityMode, FinalizedBackend, ReversibleLimits, SnapshotInput,
-};
+use antelope_state::{ChainState, DurabilityMode, FinalizedBackend, SnapshotInput};
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
@@ -35,6 +33,7 @@ use sha2::{Digest, Sha256};
 
 use crate::p2p::{DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError};
 use crate::replay::ReplayBackendKind;
+use crate::reversible_wal::open_scratch_reversible_wal;
 use crate::rpc::DEFAULT_MAX_RPC_RESPONSE_BYTES;
 
 /// Hard upper bound on buffered out-of-order P2P blocks during shadowing.
@@ -962,7 +961,10 @@ pub async fn run_shadow(cfg: ShadowConfig) -> Result<ShadowReport> {
 
     match cfg.backend {
         ReplayBackendKind::Mem => {
-            let state = ChainState::new_in_memory(ReversibleLimits::default());
+            // PRR-052: shadowing follows the live tip indefinitely, so reversible blocks spill to
+            // a private WAL during finality stalls instead of hitting the in-memory cap.
+            let (limits, _wal_guard) = open_scratch_reversible_wal(None)?;
+            let state = ChainState::new_in_memory(limits);
             run_shadow_with_state(
                 &cfg,
                 &snap_path,
@@ -978,9 +980,9 @@ pub async fn run_shadow(cfg: ShadowConfig) -> Result<ShadowReport> {
                 .redb_path
                 .as_ref()
                 .ok_or_else(|| anyhow!("--redb-path <PATH> is required when --backend redb"))?;
-            let state =
-                ChainState::open_redb(path, DurabilityMode::Deferred, ReversibleLimits::default())
-                    .with_context(|| format!("failed opening redb state at {}", path.display()))?;
+            let (limits, _wal_guard) = open_scratch_reversible_wal(Some(path))?;
+            let state = ChainState::open_redb(path, DurabilityMode::Deferred, limits)
+                .with_context(|| format!("failed opening redb state at {}", path.display()))?;
             run_shadow_with_state(
                 &cfg,
                 &snap_path,
@@ -996,12 +998,9 @@ pub async fn run_shadow(cfg: ShadowConfig) -> Result<ShadowReport> {
                 .mdbx_path
                 .as_ref()
                 .ok_or_else(|| anyhow!("--mdbx-path <DIR> is required when --backend mdbx"))?;
-            let state = ChainState::open_mdbx(
-                path,
-                DurabilityMode::NoMetaSync,
-                ReversibleLimits::default(),
-            )
-            .with_context(|| format!("failed opening mdbx state at {}", path.display()))?;
+            let (limits, _wal_guard) = open_scratch_reversible_wal(Some(path))?;
+            let state = ChainState::open_mdbx(path, DurabilityMode::NoMetaSync, limits)
+                .with_context(|| format!("failed opening mdbx state at {}", path.display()))?;
             run_shadow_with_state(
                 &cfg,
                 &snap_path,

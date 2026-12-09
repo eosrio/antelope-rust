@@ -43,10 +43,26 @@ use crate::segment_catalog::{
     DirLock, SegmentCatalogError, parse_segment_filename, read_exact_at, resolve_catalog_dir,
     sync_dir,
 };
+use crate::tail_recovery::{
+    TailRecoveryError, TailRecoveryMode, TornTail, authorize_tail_truncation,
+};
 use crate::zstd_segment::{
     BLOCK_ZSEG_MAGIC, DEFAULT_FRAME_BLOCKS, DEFAULT_STRIDE, MAX_FRAME_BLOCKS,
     ZSEG_FILE_HEADER_BYTES, ZstdSegmentConfig, ZstdSegmentError, ZstdSegmentStore,
 };
+
+/// Operator guidance appended to errors when a block log has corruption deeper than a torn
+/// tail (PRR-057).
+pub(crate) const BLOCK_LOG_REPAIR_HINT: &str = "Stop the node and run `antelope-node blocks \
+     repair --data-dir <DATA_DIR>` (it copies the original files to a backup directory, then \
+     truncates the log at the first unreadable record), or restore the block log from a backup.";
+
+pub(crate) fn map_tail_error(err: TailRecoveryError) -> BlockLogError {
+    match err {
+        TailRecoveryError::Io(e) => BlockLogError::Io(e),
+        TailRecoveryError::Refused(msg) => BlockLogError::Corrupt(msg),
+    }
+}
 
 /// 8-byte file header magic for legacy `NativeV1` `blocks.log`.
 pub const BLOCK_LOG_MAGIC: [u8; 8] = *b"ANTBLKLG";
@@ -174,6 +190,10 @@ pub struct BlockLogConfig {
     pub hybrid_cutoff_block: Option<u32>,
     /// Open strictly read-only without acquiring `.antelope.lock` or mutating files on disk.
     pub read_only: bool,
+    /// How far crash recovery on open may truncate (default [`TailRecoveryMode::Bounded`]:
+    /// only a backed-up torn tail; deeper corruption fails closed). [`TailRecoveryMode::Repair`]
+    /// is reserved for [`repair_block_log`].
+    pub tail_recovery: TailRecoveryMode,
 }
 
 impl Default for BlockLogConfig {
@@ -193,6 +213,7 @@ impl Default for BlockLogConfig {
             spring_retained_dir: None,
             hybrid_cutoff_block: None,
             read_only: false,
+            tail_recovery: TailRecoveryMode::Bounded,
         }
     }
 }
@@ -443,15 +464,26 @@ impl NativeV1BlockLog {
     /// Performs `O(1)` startup verification (header + `blocks.index` alignment + entry 0 + tail
     /// record CRC-32 + `O(1)` suffix/torn-tail check), falling back to a bounded-memory streaming
     /// scan and atomic index rebuild ONLY when `blocks.index` is missing, mis-sized, or tail
-    /// verification fails.
+    /// verification fails. Only a bounded torn tail is truncated automatically (after copying
+    /// it to a backup next to `blocks.log`); deeper corruption fails closed (PRR-057).
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, BlockLogError> {
-        Self::open_internal(dir.as_ref(), false)
+        Self::open_internal(dir.as_ref(), false, TailRecoveryMode::Bounded)
     }
 
     /// Opens an existing `NativeV1` (`ANTBLKLG`) directory strictly read-only (never acquires
     /// `.antelope.lock`, never truncates or mutates disk files).
     pub fn open_read_only(dir: impl AsRef<Path>) -> Result<Self, BlockLogError> {
-        Self::open_internal(dir.as_ref(), true)
+        Self::open_internal(dir.as_ref(), true, TailRecoveryMode::Bounded)
+    }
+
+    /// Opens read-write with an explicit [`TailRecoveryMode`]. [`TailRecoveryMode::Repair`]
+    /// truncates at the first unreadable record wherever it is; use it only through
+    /// [`repair_block_log`], which backs up the original files first.
+    pub fn open_with_recovery(
+        dir: impl AsRef<Path>,
+        recovery: TailRecoveryMode,
+    ) -> Result<Self, BlockLogError> {
+        Self::open_internal(dir.as_ref(), false, recovery)
     }
 
     /// Returns `true` if startup completed via the `O(1)` fast path without a full-log scan.
@@ -466,7 +498,12 @@ impl NativeV1BlockLog {
         self.rebuilt_index
     }
 
-    fn open_internal(dir: &Path, read_only: bool) -> Result<Self, BlockLogError> {
+    #[allow(clippy::too_many_lines)]
+    fn open_internal(
+        dir: &Path,
+        read_only: bool,
+        recovery: TailRecoveryMode,
+    ) -> Result<Self, BlockLogError> {
         let dir = dir.to_path_buf();
         let dir_lock = if read_only {
             None
@@ -544,6 +581,18 @@ impl NativeV1BlockLog {
                     "torn NativeV1 blocks.log header ({orig_log_len} bytes) in read-only mode"
                 )));
             }
+            authorize_tail_truncation(
+                &log_file,
+                TornTail {
+                    path: &log_path,
+                    valid_end: 0,
+                    file_len: orig_log_len,
+                    declared_record_end: None,
+                },
+                recovery,
+                BLOCK_LOG_REPAIR_HINT,
+            )
+            .map_err(map_tail_error)?;
             log_file.set_len(0)?;
             write_log_header(&mut log_file, 0)?;
             index_file.set_len(0)?;
@@ -596,15 +645,22 @@ impl NativeV1BlockLog {
         }
 
         // O(1) non-empty verification fast path:
-        // Validate `blocks.index` exact alignment + entry 0 + tail entry record CRC-32.
-        if let Some((mut block_count, tail_end)) = verify_v1_o1_fast_path(
-            &log_file,
-            &index_file,
-            orig_log_len,
-            orig_index_len,
-            header_first_bn,
-        )? {
-            if tail_end == orig_log_len {
+        // Validate `blocks.index` alignment + entry 0 + tail entry record CRC-32. A torn index
+        // (partial trailing entry from a crash mid-write) is trimmed to its aligned length and
+        // still takes the O(1) path instead of a full rescan (PRR-057). An explicit repair
+        // always takes the full verifying scan below, like Spring's `repair_log`.
+        let aligned_index_len = orig_index_len - orig_index_len % (INDEX_ENTRY_BYTES as u64);
+        let torn_index_bytes = orig_index_len - aligned_index_len;
+        if recovery == TailRecoveryMode::Bounded
+            && let Some((mut block_count, tail_end)) = verify_v1_o1_fast_path(
+                &log_file,
+                &index_file,
+                orig_log_len,
+                aligned_index_len,
+                header_first_bn,
+            )?
+        {
+            if tail_end == orig_log_len && torn_index_bytes == 0 {
                 return Ok(Self {
                     dir,
                     read_only,
@@ -620,37 +676,70 @@ impl NativeV1BlockLog {
                 });
             }
 
-            // `tail_end < orig_log_len`: inspect ONLY the unindexed/torn suffix in O(1)
-            // without rescanning the entire archive!
+            // `tail_end < orig_log_len` and/or a torn index: inspect ONLY the unindexed/torn
+            // suffix in O(1) without rescanning the entire archive!
             if read_only {
                 return Err(BlockLogError::Corrupt(format!(
-                    "NativeV1 blocks.log has {} trailing unindexed/torn byte(s) in read-only mode",
+                    "NativeV1 blocks.log has {} trailing unindexed/torn byte(s) and blocks.index \
+                     has {torn_index_bytes} torn byte(s) in read-only mode",
                     orig_log_len - tail_end
                 )));
             }
 
             let mut cursor = tail_end;
-            let mut appended_index_entries = false;
+            let mut suffix_entries: Vec<IndexEntry> = Vec::new();
+            let mut next_bn = next_v1_block_num(header_first_bn, block_count);
             while cursor < orig_log_len {
-                let Some(expected_bn) = u32::try_from(block_count)
-                    .ok()
-                    .and_then(|d| header_first_bn.checked_add(d))
-                else {
+                let Some(expected_bn) = next_bn else {
                     break;
                 };
                 match try_read_v1_record_at(&log_file, cursor, orig_log_len) {
                     Some((rec_bn, entry, rec_total)) if rec_bn == expected_bn => {
-                        let idx_off = block_count * (INDEX_ENTRY_BYTES as u64);
-                        index_file.seek(SeekFrom::Start(idx_off))?;
-                        index_file.write_all(&entry.encode())?;
+                        suffix_entries.push(entry);
                         block_count += 1;
                         cursor += rec_total;
-                        appended_index_entries = true;
+                        next_bn = next_v1_block_num(header_first_bn, block_count);
                     }
                     _ => break,
                 }
             }
-            if appended_index_entries {
+
+            // Decide before touching anything: a deep defect fails closed.
+            if cursor < orig_log_len {
+                authorize_tail_truncation(
+                    &log_file,
+                    TornTail {
+                        path: &log_path,
+                        valid_end: cursor,
+                        file_len: orig_log_len,
+                        declared_record_end: next_bn.and_then(|bn| {
+                            v1_declared_record_end(&log_file, cursor, orig_log_len, Some(bn))
+                        }),
+                    },
+                    recovery,
+                    BLOCK_LOG_REPAIR_HINT,
+                )
+                .map_err(map_tail_error)?;
+            }
+
+            if torn_index_bytes > 0 {
+                tracing::warn!(
+                    index = %index_path.display(),
+                    torn_index_bytes,
+                    "trimming {torn_index_bytes} torn trailing byte(s) from NativeV1 blocks.index"
+                );
+                index_file.set_len(aligned_index_len)?;
+            }
+            if !suffix_entries.is_empty() {
+                let mut buf = Vec::with_capacity(suffix_entries.len() * INDEX_ENTRY_BYTES);
+                for entry in &suffix_entries {
+                    buf.extend_from_slice(&entry.encode());
+                }
+                index_file.seek(SeekFrom::Start(aligned_index_len))?;
+                index_file.write_all(&buf)?;
+            }
+            let index_mutated = torn_index_bytes > 0 || !suffix_entries.is_empty();
+            if index_mutated {
                 index_file.sync_all()?;
             }
             let truncated_tail_bytes = orig_log_len - cursor;
@@ -670,7 +759,7 @@ impl NativeV1BlockLog {
                 log_bytes: cursor,
                 truncated_tail_bytes,
                 used_o1_fast_open: true,
-                rebuilt_index: appended_index_entries,
+                rebuilt_index: index_mutated,
             });
         }
 
@@ -715,10 +804,7 @@ impl NativeV1BlockLog {
                         break;
                     }
                 } else {
-                    let Some(expected) = u32::try_from(block_count)
-                        .ok()
-                        .and_then(|d| first_block_num.checked_add(d))
-                    else {
+                    let Some(expected) = next_v1_block_num(first_block_num, block_count) else {
                         break;
                     };
                     if rec_bn != expected {
@@ -734,6 +820,30 @@ impl NativeV1BlockLog {
             let inner = writer.into_inner().map_err(|e| e.into_error())?;
             inner.sync_all()?;
             drop(inner);
+
+            // Decide before replacing the index or truncating: a deep defect fails closed.
+            if cursor < orig_log_len {
+                let declared = if block_count == 0 && first_block_num == 0 {
+                    v1_declared_record_end(&log_file, cursor, orig_log_len, None)
+                } else {
+                    next_v1_block_num(first_block_num, block_count).and_then(|bn| {
+                        v1_declared_record_end(&log_file, cursor, orig_log_len, Some(bn))
+                    })
+                };
+                authorize_tail_truncation(
+                    &log_file,
+                    TornTail {
+                        path: &log_path,
+                        valid_end: cursor,
+                        file_len: orig_log_len,
+                        declared_record_end: declared,
+                    },
+                    recovery,
+                    BLOCK_LOG_REPAIR_HINT,
+                )
+                .map_err(map_tail_error)?;
+            }
+
             fs::rename(&tmp_index_path, &index_path)?;
             sync_dir(&dir)?;
             Ok(())
@@ -1028,6 +1138,38 @@ fn verify_v1_o1_fast_path(
     Ok(Some((idx_count, tail_end)))
 }
 
+/// Block number expected at position `count` of a log starting at `first_block_num`.
+fn next_v1_block_num(first_block_num: u32, count: u64) -> Option<u32> {
+    u32::try_from(count)
+        .ok()
+        .and_then(|d| first_block_num.checked_add(d))
+}
+
+/// End offset declared by the record header at `offset` when the header is plausible
+/// (non-zero block number equal to `expected_bn` when given, payload length within limits),
+/// even if that end lies past EOF. Used to bound torn-tail truncation (PRR-057).
+fn v1_declared_record_end(
+    log_file: &File,
+    offset: u64,
+    file_len: u64,
+    expected_bn: Option<u32>,
+) -> Option<u64> {
+    if offset.checked_add(RECORD_HEADER_BYTES as u64)? > file_len {
+        return None;
+    }
+    let mut rec_hdr = [0u8; RECORD_HEADER_BYTES];
+    read_exact_at(log_file, offset, &mut rec_hdr).ok()?;
+    let block_num = u32::from_le_bytes(rec_hdr[0..4].try_into().expect("4 bytes"));
+    let payload_len = u32::from_le_bytes(rec_hdr[36..40].try_into().expect("4 bytes"));
+    if block_num == 0
+        || expected_bn.is_some_and(|bn| bn != block_num)
+        || (payload_len as usize) > MAX_RECORD_PAYLOAD_BYTES
+    {
+        return None;
+    }
+    offset.checked_add((RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES) as u64 + u64::from(payload_len))
+}
+
 fn v1_record_end_offset(entry: IndexEntry, file_len: u64) -> Option<u64> {
     if (entry.payload_len as usize) > MAX_RECORD_PAYLOAD_BYTES {
         return None;
@@ -1190,6 +1332,7 @@ impl NativeV2BlockLog {
         zcfg.frame_blocks = config.frame_blocks;
         zcfg.compression_level = config.compression_level;
         zcfg.read_only = config.read_only;
+        zcfg.tail_recovery = config.tail_recovery;
 
         let retained_dir = match &config.retained_dir {
             None => dir.clone(),
@@ -1471,6 +1614,7 @@ impl SpringBlockLogBackend {
         scfg.max_retained_files = config.max_retained_files;
         scfg.chain_id = config.chain_id;
         scfg.genesis_bytes = config.genesis_bytes.clone();
+        scfg.tail_recovery = config.tail_recovery;
 
         let inner = if config.read_only {
             SpringBlockLog::open_ro(scfg)?
@@ -2160,7 +2304,7 @@ impl BlockLog {
                 let inner = if config.read_only {
                     NativeV1BlockLog::open_read_only(dir)?
                 } else {
-                    NativeV1BlockLog::open(dir)?
+                    NativeV1BlockLog::open_with_recovery(dir, config.tail_recovery)?
                 };
                 Box::new(inner)
             }
@@ -2343,6 +2487,7 @@ fn map_zstd_error(err: ZstdSegmentError) -> BlockLogError {
         ZstdSegmentError::ReadOnly => {
             BlockLogError::Corrupt("NativeV2BlockLog is opened read-only".into())
         }
+        err @ ZstdSegmentError::RecordTooLarge { .. } => BlockLogError::Corrupt(err.to_string()),
     }
 }
 
@@ -2563,6 +2708,189 @@ fn detect_zstd_frame_blocks(
         }
     }
     Ok(None)
+}
+
+// =============================================================================
+// Explicit Offline Repair (PRR-057)
+// =============================================================================
+
+/// Options for [`repair_block_log`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockLogRepairOptions {
+    /// Block log directory to repair (the node uses `<data-dir>/blocks`).
+    pub dir: PathBuf,
+    /// Expected on-disk format (`Auto` accepts whatever is detected).
+    pub format: BlockLogFormat,
+    /// Optional retained-segment directory, as configured for the node.
+    pub retained_dir: Option<PathBuf>,
+    /// Stride the node is configured with (used when reopening `NativeV2` / `Spring` logs).
+    pub stride: u32,
+    /// Directory that receives copies of the original files. Defaults to a sibling directory
+    /// `<dir-name>-repair-<unix_ms>`; it must not exist yet.
+    pub backup_dir: Option<PathBuf>,
+}
+
+impl BlockLogRepairOptions {
+    /// Repair options for `dir` with auto-detected format and default stride.
+    #[must_use]
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            format: BlockLogFormat::Auto,
+            retained_dir: None,
+            stride: DEFAULT_STRIDE,
+            backup_dir: None,
+        }
+    }
+}
+
+/// Outcome of [`repair_block_log`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BlockLogRepairReport {
+    /// Detected storage format (`NativeV1`, `NativeV2`, `Spring`, or `Hybrid`).
+    pub format: String,
+    /// Repaired block log directory.
+    pub dir: PathBuf,
+    /// Directory holding byte-for-byte copies of the original files.
+    pub backup_dir: PathBuf,
+    /// Original files copied into `backup_dir`.
+    pub backed_up_files: Vec<PathBuf>,
+    /// First block kept after the repair (`None` when empty).
+    pub first_block_num: Option<u32>,
+    /// Last block kept after the repair (`None` when empty).
+    pub last_block_num: Option<u32>,
+    /// Number of blocks kept after the repair.
+    pub block_count: u64,
+    /// Bytes removed from the active files by the repair.
+    pub truncated_bytes: u64,
+}
+
+/// Explicit offline repair for a block log that failed to open because of corruption deeper
+/// than a torn tail (the counterpart of Spring's `block_log::repair_log`).
+///
+/// Holding the directory's `.antelope.lock` (so it refuses to run against a live node), it
+/// first copies the active files (`blocks.log`/`blocks.index`, or the `NativeV2` active segment,
+/// its `.zidx` and `blocks_tip.wal`) into a fresh backup directory and makes the copies durable.
+/// Only then does it reopen the log with [`TailRecoveryMode::Repair`], which skips the `O(1)`
+/// index fast paths, re-verifies every record of the active files (`NativeV1` CRC-32 scan,
+/// `Spring` full block decode, `NativeV2` chunk and `tip.wal` CRC-32 scans), truncates at the
+/// first unreadable record and rebuilds the index. Sealed/rotated segments are verified as on a
+/// normal open and never truncated.
+pub fn repair_block_log(
+    opts: &BlockLogRepairOptions,
+) -> Result<BlockLogRepairReport, BlockLogError> {
+    let dir = opts.dir.as_path();
+    if !dir.is_dir() {
+        return Err(BlockLogError::Corrupt(format!(
+            "block log directory '{}' does not exist",
+            dir.display()
+        )));
+    }
+    let detected = detect_on_disk_format(dir, opts.retained_dir.as_deref())?.ok_or_else(|| {
+        BlockLogError::Corrupt(format!("no block log found in '{}'", dir.display()))
+    })?;
+    if opts.format != BlockLogFormat::Auto && opts.format != detected {
+        return Err(BlockLogError::Corrupt(format!(
+            "block log format mismatch in '{}': requested {:?}, found {detected:?} on disk",
+            dir.display(),
+            opts.format
+        )));
+    }
+
+    let candidates: &[&str] = match detected {
+        BlockLogFormat::NativeV1 | BlockLogFormat::Spring => &["blocks.log", "blocks.index"],
+        BlockLogFormat::NativeV2 | BlockLogFormat::Hybrid => {
+            &["blocks_active.zblk", "blocks_active.zidx", "blocks_tip.wal"]
+        }
+        BlockLogFormat::Auto => unreachable!("detect_on_disk_format never returns Auto"),
+    };
+
+    let backup_dir = match &opts.backup_dir {
+        Some(p) => p.clone(),
+        None => default_repair_backup_dir(dir)?,
+    };
+    if backup_dir.exists() {
+        return Err(BlockLogError::Corrupt(format!(
+            "repair backup directory '{}' already exists",
+            backup_dir.display()
+        )));
+    }
+
+    // Back up under the writer lock so a running node cannot change the files mid-copy.
+    let mut backed_up_files = Vec::new();
+    let mut original_bytes = 0u64;
+    {
+        let _lock = DirLock::acquire(dir).map_err(map_catalog_error)?;
+        fs::create_dir_all(&backup_dir)?;
+        for name in candidates {
+            let src = dir.join(name);
+            if !src.is_file() {
+                continue;
+            }
+            let dst = backup_dir.join(name);
+            let copied = fs::copy(&src, &dst)?;
+            OpenOptions::new().write(true).open(&dst)?.sync_all()?;
+            original_bytes += copied;
+            backed_up_files.push(dst);
+        }
+        sync_dir(&backup_dir)?;
+        if let Some(parent) = backup_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync_dir(parent)?;
+        }
+    }
+    tracing::warn!(
+        dir = %dir.display(),
+        backup_dir = %backup_dir.display(),
+        files = backed_up_files.len(),
+        bytes = original_bytes,
+        "block log repair: copied the original active files to the backup directory"
+    );
+
+    let config = BlockLogConfig {
+        format: BlockLogFormat::Auto,
+        retained_dir: opts.retained_dir.clone(),
+        stride: opts.stride,
+        tail_recovery: TailRecoveryMode::Repair,
+        ..BlockLogConfig::default()
+    };
+    let log = BlockLog::open_with_config(dir, config)?;
+    log.sync_all()?;
+
+    let report = BlockLogRepairReport {
+        format: format!("{detected:?}"),
+        dir: dir.to_path_buf(),
+        backup_dir,
+        backed_up_files,
+        first_block_num: log.first_block_num(),
+        last_block_num: log.last_block_num(),
+        block_count: log.block_count(),
+        truncated_bytes: log.stats().truncated_tail_bytes,
+    };
+    tracing::warn!(
+        dir = %report.dir.display(),
+        first_block_num = ?report.first_block_num,
+        last_block_num = ?report.last_block_num,
+        block_count = report.block_count,
+        truncated_bytes = report.truncated_bytes,
+        "block log repair finished"
+    );
+    Ok(report)
+}
+
+fn default_repair_backup_dir(dir: &Path) -> Result<PathBuf, BlockLogError> {
+    let base = if dir.file_name().is_some() {
+        dir.to_path_buf()
+    } else {
+        fs::canonicalize(dir)?
+    };
+    let name = base
+        .file_name()
+        .map_or_else(|| "blocks".to_owned(), |n| n.to_string_lossy().into_owned());
+    let parent = base.parent().unwrap_or_else(|| Path::new(""));
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    Ok(parent.join(format!("{name}-repair-{unix_ms}")))
 }
 
 /// Single reversible branch block stored inside [`ForkDbStore`].
@@ -3984,5 +4312,269 @@ mod tests {
             ),
             Err(BlockLogError::Corrupt(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod prr057_tests {
+    use super::*;
+    use crate::tail_recovery::{TORN_TAIL_BACKUP_INFIX, TORN_TAIL_WINDOW_BYTES};
+
+    fn id(bn: u32) -> Checksum256 {
+        let mut bytes = [0x6B; 32];
+        bytes[0..4].copy_from_slice(&bn.to_be_bytes());
+        Checksum256::from_bytes(bytes)
+    }
+
+    /// Deterministic incompressible payload (xorshift), never all-zero.
+    fn payload(bn: u32, len: usize) -> Vec<u8> {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(bn);
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x as u8) | 1
+            })
+            .collect()
+    }
+
+    fn tail_backups(dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(TORN_TAIL_BACKUP_INFIX))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn flip_byte(path: &Path, offset: u64) {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut b = [0u8; 1];
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        f.read_exact(&mut b).unwrap();
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        f.write_all(&[b[0] ^ 0xFF]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    fn find(haystack: &[u8], needle: &[u8]) -> u64 {
+        haystack
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("needle present") as u64
+    }
+
+    fn v1_record_len(payload_len: usize) -> u64 {
+        (RECORD_HEADER_BYTES + payload_len + RECORD_TRAILER_BYTES) as u64
+    }
+
+    #[test]
+    fn prr057_native_v1_torn_tail_and_torn_index_use_o1_path_with_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        {
+            let mut log = BlockLog::open(dir).unwrap();
+            for bn in 1..=3 {
+                log.append_raw(bn, id(bn), &payload(bn, 64)).unwrap();
+            }
+        }
+        let clean_len = fs::metadata(dir.join("blocks.log")).unwrap().len();
+
+        // Crash mid-append of block 4: its header (declaring 1000 payload bytes) and 100 bytes
+        // of payload reached blocks.log, and a partial 20-byte entry reached blocks.index.
+        let mut torn = Vec::new();
+        torn.extend_from_slice(&4u32.to_le_bytes());
+        torn.extend_from_slice(id(4).as_bytes());
+        torn.extend_from_slice(&1000u32.to_le_bytes());
+        torn.extend_from_slice(&payload(4, 100));
+        {
+            let mut lf = OpenOptions::new()
+                .append(true)
+                .open(dir.join("blocks.log"))
+                .unwrap();
+            lf.write_all(&torn).unwrap();
+            let mut xf = OpenOptions::new()
+                .append(true)
+                .open(dir.join("blocks.index"))
+                .unwrap();
+            xf.write_all(&[0xEE; 20]).unwrap();
+        }
+
+        {
+            let v1 = NativeV1BlockLog::open(dir).unwrap();
+            // The torn index is trimmed and the O(1) suffix path is reused (no full rescan).
+            assert!(v1.used_o1_fast_open());
+            assert!(v1.rebuilt_index());
+            assert_eq!(v1.block_count(), 3);
+            assert_eq!(v1.stats().truncated_tail_bytes, torn.len() as u64);
+        }
+        assert_eq!(
+            fs::metadata(dir.join("blocks.log")).unwrap().len(),
+            clean_len
+        );
+        assert_eq!(
+            fs::metadata(dir.join("blocks.index")).unwrap().len(),
+            3 * INDEX_ENTRY_BYTES as u64
+        );
+        let backups = tail_backups(dir);
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        assert_eq!(fs::read(&backups[0]).unwrap(), torn);
+
+        // The node continues from the last good block.
+        let mut log = BlockLog::open(dir).unwrap();
+        log.append_raw(4, id(4), &payload(4, 64)).unwrap();
+        drop(log);
+        let log = BlockLog::open(dir).unwrap();
+        assert_eq!(log.last_block_num(), Some(4));
+        assert_eq!(
+            log.get_raw_block_by_num(2).unwrap(),
+            Some(payload(2, 64)),
+            "earlier blocks intact"
+        );
+    }
+
+    #[test]
+    fn prr057_native_v1_deep_corruption_fails_closed_then_repair_backs_up_and_truncates() {
+        const LEN: usize = 512 * 1024;
+        const COUNT: u32 = 11;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("blocks");
+        {
+            let mut log = BlockLog::open(&dir).unwrap();
+            for bn in 1..=COUNT {
+                log.append_raw_with_sync(bn, id(bn), &payload(bn, LEN), false)
+                    .unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+        let log_path = dir.join("blocks.log");
+        let index_path = dir.join("blocks.index");
+        // Bit rot inside block 3's payload; more than the torn-tail window of valid blocks
+        // follow it.
+        let rec3 = BLOCK_LOG_HEADER_BYTES + 2 * v1_record_len(LEN);
+        flip_byte(&log_path, rec3 + RECORD_HEADER_BYTES as u64 + 1000);
+        let corrupted = fs::read(&log_path).unwrap();
+        assert!(corrupted.len() as u64 - rec3 > TORN_TAIL_WINDOW_BYTES);
+
+        // (a) blocks.index lags (crash before index sync): the O(1) suffix scan hits block 3.
+        {
+            let f = OpenOptions::new().write(true).open(&index_path).unwrap();
+            f.set_len(2 * INDEX_ENTRY_BYTES as u64).unwrap();
+        }
+        let err = BlockLog::open(&dir).expect_err("deep corruption must fail closed");
+        let msg = err.to_string();
+        assert!(matches!(err, BlockLogError::Corrupt(_)), "{msg}");
+        assert!(msg.contains("blocks repair"), "{msg}");
+        assert!(msg.contains(&format!("offset {rec3}")), "{msg}");
+        assert_eq!(fs::read(&log_path).unwrap(), corrupted, "log untouched");
+        assert_eq!(
+            fs::metadata(&index_path).unwrap().len(),
+            2 * INDEX_ENTRY_BYTES as u64,
+            "index untouched"
+        );
+        assert!(tail_backups(&dir).is_empty());
+
+        // (b) blocks.index missing: the full streaming rebuild hits block 3 as well.
+        fs::remove_file(&index_path).unwrap();
+        let err = BlockLog::open(&dir).expect_err("deep corruption must fail closed");
+        assert!(matches!(err, BlockLogError::Corrupt(_)), "{err}");
+        assert_eq!(fs::read(&log_path).unwrap(), corrupted, "log untouched");
+        assert!(tail_backups(&dir).is_empty());
+        assert!(
+            !fs::read_dir(&dir).unwrap().flatten().any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("blocks.index.rebuild.")),
+            "no rebuild temp left behind"
+        );
+
+        // Explicit repair: originals are copied to the backup dir first, then truncated.
+        let backup_dir = tmp.path().join("blocks-backup");
+        let mut opts = BlockLogRepairOptions::new(&dir);
+        opts.backup_dir = Some(backup_dir.clone());
+        let report = repair_block_log(&opts).expect("repair");
+        assert_eq!(report.format, "NativeV1");
+        assert_eq!(report.block_count, 2);
+        assert_eq!(report.last_block_num, Some(2));
+        assert_eq!(report.truncated_bytes, corrupted.len() as u64 - rec3);
+        assert_eq!(report.backup_dir, backup_dir);
+        assert_eq!(fs::read(backup_dir.join("blocks.log")).unwrap(), corrupted);
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), rec3);
+
+        // A second repair refuses to overwrite an existing backup directory.
+        assert!(repair_block_log(&opts).is_err());
+
+        let mut log = BlockLog::open(&dir).expect("repaired log opens cleanly");
+        assert_eq!(log.last_block_num(), Some(2));
+        assert_eq!(log.get_raw_block_by_num(2).unwrap(), Some(payload(2, LEN)));
+        log.append_raw(3, id(3), &payload(3, 64)).unwrap();
+    }
+
+    #[test]
+    fn prr057_native_v2_deep_tip_wal_corruption_fails_closed_then_repairs() {
+        const LEN: usize = 256 * 1024;
+        const COUNT: u32 = 20;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("blocks");
+        let cfg = BlockLogConfig {
+            format: BlockLogFormat::NativeV2,
+            stride: 0,
+            ..BlockLogConfig::default()
+        };
+        {
+            // Fewer blocks than one 64-block chunk: everything stays in blocks_tip.wal.
+            let mut log = BlockLog::open_with_config(&dir, cfg.clone()).unwrap();
+            for bn in 1..=COUNT {
+                log.append_raw_with_sync(bn, id(bn), &payload(bn, LEN), false)
+                    .unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+        let wal_path = dir.join("blocks_tip.wal");
+        let wal = fs::read(&wal_path).unwrap();
+        let at = find(&wal, &payload(3, LEN)[..64]) + 4096;
+        flip_byte(&wal_path, at);
+        let corrupted = fs::read(&wal_path).unwrap();
+
+        let err = BlockLog::open_with_config(&dir, cfg.clone())
+            .expect_err("deep tip.wal corruption must fail closed");
+        assert!(matches!(err, BlockLogError::Corrupt(_)), "{err}");
+        assert!(err.to_string().contains("blocks repair"), "{err}");
+        assert_eq!(fs::read(&wal_path).unwrap(), corrupted, "tip.wal untouched");
+        assert!(tail_backups(&dir).is_empty());
+
+        let mut opts = BlockLogRepairOptions::new(&dir);
+        opts.stride = 0;
+        let report = repair_block_log(&opts).expect("repair");
+        assert_eq!(report.format, "NativeV2");
+        assert_eq!(report.last_block_num, Some(2));
+        assert!(report.backup_dir.starts_with(tmp.path()));
+        assert!(
+            report
+                .backup_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("blocks-repair-")
+        );
+        assert_eq!(
+            fs::read(report.backup_dir.join("blocks_tip.wal")).unwrap(),
+            corrupted
+        );
+
+        let log = BlockLog::open_with_config(&dir, cfg).expect("repaired log opens");
+        assert_eq!(log.last_block_num(), Some(2));
+        assert_eq!(log.get_raw_block_by_num(2).unwrap(), Some(payload(2, LEN)));
     }
 }

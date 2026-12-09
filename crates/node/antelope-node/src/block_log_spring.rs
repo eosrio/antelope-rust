@@ -37,11 +37,16 @@ use antelope_primitives::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::block_log::{BLOCK_LOG_MAGIC, BlockLogError, BlockLogStats};
+use crate::block_log::{
+    BLOCK_LOG_MAGIC, BLOCK_LOG_REPAIR_HINT, BlockLogError, BlockLogStats, map_tail_error,
+};
 use crate::segment_catalog::{
     DEFAULT_FD_CACHE_CAP, DirLock, FdCacheStats, SegmentCatalog, SegmentCatalogConfig,
     SegmentCatalogError, SegmentMeta, read_exact_at, resolve_catalog_dir, resolve_optional_dir,
     sync_dir,
+};
+use crate::tail_recovery::{
+    TailRecoveryError, TailRecoveryMode, TornTail, authorize_tail_truncation,
 };
 
 /// Minimum supported Spring `blocks.log` format version (`1`).
@@ -277,6 +282,9 @@ pub struct SpringBlockLogConfig {
     /// Optional raw `fc::raw(genesis_state)` bytes required if creating a brand-new v3 log
     /// starting at block `1`.
     pub genesis_bytes: Option<Vec<u8>>,
+    /// How far read-write crash recovery of the active `blocks.log` may truncate (default
+    /// [`TailRecoveryMode::Bounded`]; see [`crate::tail_recovery`]).
+    pub tail_recovery: TailRecoveryMode,
 }
 
 impl SpringBlockLogConfig {
@@ -293,6 +301,7 @@ impl SpringBlockLogConfig {
             fd_cache_cap: DEFAULT_FD_CACHE_CAP,
             chain_id: None,
             genesis_bytes: None,
+            tail_recovery: TailRecoveryMode::Bounded,
         }
     }
 
@@ -523,6 +532,7 @@ impl SpringBlockLog {
                     &active_log_path,
                     &active_idx_path,
                     read_only,
+                    config.tail_recovery,
                     &mut chain_id,
                     &mut genesis_bytes,
                 )?;
@@ -1431,14 +1441,16 @@ fn inspect_or_heal_sealed_segment(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn open_existing_active_segment(
     log_path: &Path,
     idx_path: &Path,
     read_only: bool,
+    recovery: TailRecoveryMode,
     chain_id: &mut Option<Checksum256>,
     genesis_bytes: &mut Option<Vec<u8>>,
 ) -> Result<(ActiveSpringSegment, u64, bool), BlockLogError> {
-    let mut log_file = if read_only {
+    let log_file = if read_only {
         File::open(log_path)?
     } else {
         OpenOptions::new().read(true).write(true).open(log_path)?
@@ -1533,8 +1545,12 @@ fn open_existing_active_segment(
         )
     };
 
+    // An explicit repair (PRR-057) skips Tiers 1-3 and fully decodes every block (Tier 4),
+    // like Spring's `repair_log`; the original files were backed up before.
+    let bounded = recovery == TailRecoveryMode::Bounded;
+
     // Tier 1: O(1) clean-tail verification when `blocks.index` exists and is 8-byte aligned.
-    if let Some(ref idx_f) = index_file {
+    if bounded && let Some(ref idx_f) = index_file {
         let orig_idx_len = idx_f.metadata()?.len();
         if orig_idx_len > 0 && orig_idx_len.is_multiple_of(SPRING_INDEX_ENTRY_BYTES as u64) {
             let count = orig_idx_len / (SPRING_INDEX_ENTRY_BYTES as u64);
@@ -1562,43 +1578,85 @@ fn open_existing_active_segment(
     // Tier 2 (RW O(1) torn-tail recovery via `index.last()`):
     // When `blocks.index` has a valid prefix, unwind any trailing corrupt index entries, decode
     // the last indexed block to locate its exact boundary, recover any complete unindexed blocks
-    // following it, and auto-truncate torn tail bytes on `blocks.log` + `blocks.index`.
+    // following it, and truncate a bounded torn tail on `blocks.log` + `blocks.index` (after
+    // backing it up). If the bytes after the last decodable block are not a bounded torn tail,
+    // nothing is modified here and the index is rebuilt by Tier 3 instead (PRR-057).
     if !read_only
+        && bounded
         && let Some(ref mut idx_f) = index_file
-        && let Some((valid_count, valid_log_end, idx_mutated)) =
-            try_recover_torn_tail_via_index(&mut log_file, orig_log_len, idx_f, &preamble)?
+        && let Some(recovered) =
+            try_recover_torn_tail_via_index(&log_file, orig_log_len, idx_f, &preamble)?
     {
-        let truncated_tail_bytes = orig_log_len - valid_log_end;
-        if truncated_tail_bytes > 0 {
-            log_file.set_len(valid_log_end)?;
-            log_file.sync_all()?;
+        let authorized = if recovered.valid_log_end < orig_log_len {
+            authorize_tail_truncation(
+                &log_file,
+                TornTail {
+                    path: log_path,
+                    valid_end: recovered.valid_log_end,
+                    file_len: orig_log_len,
+                    declared_record_end: None,
+                },
+                recovery,
+                BLOCK_LOG_REPAIR_HINT,
+            )
+        } else {
+            Ok(None)
+        };
+        match authorized {
+            Ok(_) => {
+                let RecoveredTail {
+                    valid_count,
+                    valid_log_end,
+                    mut idx_mutated,
+                    extra_offsets,
+                } = recovered;
+                if !extra_offsets.is_empty() {
+                    idx_mutated = true;
+                    let write_start = (valid_count - extra_offsets.len() as u64)
+                        * (SPRING_INDEX_ENTRY_BYTES as u64);
+                    idx_f.seek(SeekFrom::Start(write_start))?;
+                    let mut buf =
+                        Vec::with_capacity(extra_offsets.len() * SPRING_INDEX_ENTRY_BYTES);
+                    for off in extra_offsets {
+                        buf.extend_from_slice(&off.to_le_bytes());
+                    }
+                    idx_f.write_all(&buf)?;
+                }
+                let truncated_tail_bytes = orig_log_len - valid_log_end;
+                if truncated_tail_bytes > 0 {
+                    log_file.set_len(valid_log_end)?;
+                    log_file.sync_all()?;
+                }
+                let valid_idx_bytes = valid_count * (SPRING_INDEX_ENTRY_BYTES as u64);
+                if idx_mutated || idx_f.metadata()?.len() != valid_idx_bytes {
+                    idx_f.set_len(valid_idx_bytes)?;
+                    idx_f.sync_all()?;
+                }
+                return Ok((
+                    ActiveSpringSegment {
+                        log_file,
+                        index_file,
+                        available_first_block_num: preamble.first_block_num,
+                        block_count: valid_count,
+                        end_of_block_pos: valid_log_end,
+                        log_bytes: valid_log_end,
+                        index_base_block_num: preamble.first_block_num,
+                        index_bytes: valid_idx_bytes,
+                        in_memory_offsets: None,
+                        preamble,
+                    },
+                    truncated_tail_bytes,
+                    idx_mutated,
+                ));
+            }
+            Err(TailRecoveryError::Refused(_)) => {}
+            Err(TailRecoveryError::Io(e)) => return Err(BlockLogError::Io(e)),
         }
-        let valid_idx_bytes = valid_count * (SPRING_INDEX_ENTRY_BYTES as u64);
-        if idx_mutated || idx_f.metadata()?.len() != valid_idx_bytes {
-            idx_f.set_len(valid_idx_bytes)?;
-            idx_f.sync_all()?;
-        }
-        return Ok((
-            ActiveSpringSegment {
-                log_file,
-                index_file,
-                available_first_block_num: preamble.first_block_num,
-                block_count: valid_count,
-                end_of_block_pos: valid_log_end,
-                log_bytes: valid_log_end,
-                index_base_block_num: preamble.first_block_num,
-                index_bytes: valid_idx_bytes,
-                in_memory_offsets: None,
-                preamble,
-            },
-            truncated_tail_bytes,
-            idx_mutated,
-        ));
     }
 
     // Tier 3: Missing or totally corrupt `blocks.index` — rebuild via backward `u64` jump
     // pointers WITHOUT full-decoding old blocks!
-    if let Ok(offsets) = rebuild_offsets_backward(&log_file, orig_log_len, &preamble) {
+    if bounded && let Ok(offsets) = rebuild_offsets_backward(&log_file, orig_log_len, &preamble) {
         let count = offsets.len() as u64;
         if read_only {
             return Ok((
@@ -1650,6 +1708,19 @@ fn open_existing_active_segment(
     }
 
     let (offsets, valid_log_end) = recover_forward_scan(&log_file, orig_log_len, &preamble)?;
+    // Only a bounded torn tail may be cut; deeper corruption fails closed untouched (PRR-057).
+    authorize_tail_truncation(
+        &log_file,
+        TornTail {
+            path: log_path,
+            valid_end: valid_log_end,
+            file_len: orig_log_len,
+            declared_record_end: None,
+        },
+        recovery,
+        BLOCK_LOG_REPAIR_HINT,
+    )
+    .map_err(map_tail_error)?;
     let truncated_tail_bytes = orig_log_len - valid_log_end;
     if truncated_tail_bytes > 0 {
         log_file.set_len(valid_log_end)?;
@@ -1818,7 +1889,7 @@ fn verify_pruned_index_bounds(
     let first_idx_off = u64::from(available_first - index_base) * (SPRING_INDEX_ENTRY_BYTES as u64);
     let first_pos = read_u64_le_at(idx_file, first_idx_off)?;
     if first_pos < preamble.header_end_pos
-        || first_pos + (MIN_BLOCK_PROBE_BYTES as u64) + 8 > end_of_block_pos
+        || first_pos.saturating_add((MIN_BLOCK_PROBE_BYTES as u64) + 8) > end_of_block_pos
     {
         return Ok(false);
     }
@@ -1846,7 +1917,9 @@ fn rebuild_pruned_offsets_backward(
             ));
         }
         let pos = read_u64_le_at(log_file, cursor - 8)?;
-        if pos < preamble.header_end_pos || pos + (MIN_BLOCK_PROBE_BYTES as u64) + 8 > cursor {
+        if pos < preamble.header_end_pos
+            || pos.saturating_add((MIN_BLOCK_PROBE_BYTES as u64) + 8) > cursor
+        {
             return Err(BlockLogError::Corrupt(format!(
                 "corrupt backward offset {pos} at step {step} in pruned Spring log"
             )));
@@ -1904,7 +1977,7 @@ fn verify_index_ends_o1(
     if first_pos != preamble.header_end_pos {
         return Ok(false);
     }
-    if first_pos + (MIN_BLOCK_PROBE_BYTES as u64) + 8 > log_len {
+    if first_pos.saturating_add((MIN_BLOCK_PROBE_BYTES as u64) + 8) > log_len {
         return Ok(false);
     }
     if probe_block_num_at_file(log_file, first_pos)? != Some(preamble.first_block_num) {
@@ -1913,7 +1986,8 @@ fn verify_index_ends_o1(
 
     let last_idx_off = (count - 1) * (SPRING_INDEX_ENTRY_BYTES as u64);
     let last_pos = read_u64_le_at(idx_file, last_idx_off)?;
-    if last_pos < preamble.header_end_pos || last_pos + (MIN_BLOCK_PROBE_BYTES as u64) + 8 > log_len
+    if last_pos < preamble.header_end_pos
+        || last_pos.saturating_add((MIN_BLOCK_PROBE_BYTES as u64) + 8) > log_len
     {
         return Ok(false);
     }
@@ -1953,15 +2027,29 @@ fn verify_index_ends_o1(
 /// - Torn/partial trailing bytes appended to `blocks.index` simultaneously,
 /// - Complete blocks written to `blocks.log` right before a crash prior to updating `blocks.index`.
 ///
-/// Returns `Ok(Some((valid_block_count, valid_log_end, index_was_mutated)))` when index-anchored
-/// recovery succeeds, or `Ok(None)` if `blocks.index` is empty or completely unusable (triggering
-/// Tier 3 backward-pointer rebuild).
+/// Result of index-anchored Tier 2 recovery, computed without modifying any file.
+#[derive(Debug)]
+struct RecoveredTail {
+    /// Number of blocks verified (indexed prefix plus complete unindexed blocks after it).
+    valid_count: u64,
+    /// End offset of the last verified block.
+    valid_log_end: u64,
+    /// Whether the existing index prefix has to be trimmed (torn or corrupt trailing entries).
+    idx_mutated: bool,
+    /// Offsets of complete unindexed blocks to append to `blocks.index`.
+    extra_offsets: Vec<u64>,
+}
+
+/// Returns `Ok(Some(RecoveredTail))` when index-anchored recovery finds an anchor, or `Ok(None)`
+/// if `blocks.index` is empty or completely unusable (triggering Tier 3 backward-pointer
+/// rebuild). Never writes: the caller decides whether the tail may be truncated (PRR-057) and
+/// only then appends `extra_offsets` and trims the files.
 fn try_recover_torn_tail_via_index(
-    log_file: &mut File,
+    log_file: &File,
     orig_log_len: u64,
-    idx_file: &mut File,
+    idx_file: &File,
     preamble: &SpringPreamble,
-) -> Result<Option<(u64, u64, bool)>, BlockLogError> {
+) -> Result<Option<RecoveredTail>, BlockLogError> {
     let orig_idx_len = idx_file.metadata()?.len();
     let aligned_entries = orig_idx_len / (SPRING_INDEX_ENTRY_BYTES as u64);
     if aligned_entries == 0 {
@@ -2042,19 +2130,12 @@ fn try_recover_torn_tail_via_index(
         cursor = rec_end;
     }
 
-    if !extra_offsets.is_empty() {
-        idx_mutated = true;
-        let write_start =
-            (valid_count - extra_offsets.len() as u64) * (SPRING_INDEX_ENTRY_BYTES as u64);
-        idx_file.seek(SeekFrom::Start(write_start))?;
-        let mut buf = Vec::with_capacity(extra_offsets.len() * SPRING_INDEX_ENTRY_BYTES);
-        for off in extra_offsets {
-            buf.extend_from_slice(&off.to_le_bytes());
-        }
-        idx_file.write_all(&buf)?;
-    }
-
-    Ok(Some((valid_count, cursor, idx_mutated)))
+    Ok(Some(RecoveredTail {
+        valid_count,
+        valid_log_end: cursor,
+        idx_mutated,
+        extra_offsets,
+    }))
 }
 
 /// Rebuilds the complete offset vector for a clean non-pruned `blocks.log` by walking backward
@@ -2087,7 +2168,9 @@ fn rebuild_offsets_backward(
             ));
         }
         let pos = read_u64_le_at(log_file, cursor - 8)?;
-        if pos < preamble.header_end_pos || pos + (MIN_BLOCK_PROBE_BYTES as u64) + 8 > cursor {
+        if pos < preamble.header_end_pos
+            || pos.saturating_add((MIN_BLOCK_PROBE_BYTES as u64) + 8) > cursor
+        {
             return Err(BlockLogError::Corrupt(format!(
                 "corrupt backward offset {pos} at cursor {cursor}"
             )));
@@ -3466,5 +3549,214 @@ mod tests {
             validate_record_span(SPRING_BLOCK_LOG_NPOS, 500, 48, 500, 10),
             Err(BlockLogError::Corrupt(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod prr057_tests {
+    use std::io::Read;
+    use std::str::FromStr;
+
+    use antelope_primitives::{BlockSlot, Extension, Name, SignedBlockHeader, WireSignature};
+
+    use super::*;
+    use crate::tail_recovery::{TORN_TAIL_BACKUP_INFIX, TORN_TAIL_WINDOW_BYTES};
+
+    const LEN: usize = 512 * 1024;
+
+    /// Spring block carrying an incompressible `LEN`-byte block extension.
+    fn big_block(block_num: u32, prev: Checksum256) -> (Checksum256, Vec<u8>) {
+        let mut x = 0x2545_F491_4F6C_DD1Du64 ^ u64::from(block_num);
+        let data: Vec<u8> = (0..LEN)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x as u8) | 1
+            })
+            .collect();
+        let block = SignedBlock {
+            signed_header: SignedBlockHeader {
+                header: BlockHeader {
+                    timestamp: BlockSlot(1000 + block_num),
+                    producer: Name::from_str("eosio").unwrap(),
+                    confirmed: 0,
+                    previous: prev,
+                    transaction_mroot: Checksum256([7; 32]),
+                    action_mroot: Checksum256([8; 32]),
+                    schedule_version: 1,
+                    new_producers: None,
+                    header_extensions: Vec::new(),
+                },
+                producer_signature: WireSignature::K1([0x1f; 65]),
+            },
+            transactions: Vec::new(),
+            block_extensions: vec![Extension { kind: 7, data }],
+        };
+        assert_eq!(block.block_num(), block_num);
+        (block.block_id().unwrap(), block.to_fc_bytes().unwrap())
+    }
+
+    fn cfg(dir: &Path) -> SpringBlockLogConfig {
+        let mut cfg = SpringBlockLogConfig::new(dir).with_chain_id(Checksum256([0x57; 32]));
+        cfg.stride = 0;
+        cfg
+    }
+
+    fn read_offsets(index_path: &Path) -> Vec<u64> {
+        let mut bytes = Vec::new();
+        File::open(index_path)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect()
+    }
+
+    fn overwrite(path: &Path, offset: u64, bytes: &[u8]) {
+        let mut f = OpenOptions::new().write(true).open(path).unwrap();
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        f.write_all(bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    fn tail_backups(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(TORN_TAIL_BACKUP_INFIX)
+            })
+            .count()
+    }
+
+    #[test]
+    fn prr057_spring_recovery_never_truncates_deep_corruption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let log_path = dir.join("blocks.log");
+        let index_path = dir.join("blocks.index");
+        {
+            let mut log = SpringBlockLog::open_rw(cfg(dir)).unwrap();
+            let mut prev = Checksum256([0xAA; 32]);
+            prev.0[0..4].copy_from_slice(&9u32.to_be_bytes());
+            for bn in 10..22u32 {
+                let (id, raw) = big_block(bn, prev);
+                log.append_raw_with_sync(bn, id, &raw, false).unwrap();
+                prev = id;
+            }
+            log.sync_all().unwrap();
+        }
+        let offsets = read_offsets(&index_path);
+        assert_eq!(offsets.len(), 12);
+        let log_len = fs::metadata(&log_path).unwrap().len();
+        assert!(log_len - offsets[3] > TORN_TAIL_WINDOW_BYTES);
+
+        // (1) Index lags two blocks behind and block 13 no longer decodes in Rust (unknown
+        // signature variant), but every block's trailing offset is intact. Tier 2 must not
+        // truncate the log at block 13; Tier 3 rebuilds the index from the back pointers.
+        let sig_tag_at = offsets[3] + 116;
+        overwrite(&log_path, sig_tag_at, &[0x7F]);
+        {
+            let f = File::open(&log_path).unwrap();
+            assert_eq!(
+                decode_complete_record_at(&f, offsets[3], log_len, 13).unwrap(),
+                None,
+                "test setup: block 13 must be undecodable"
+            );
+        }
+        {
+            let f = OpenOptions::new().write(true).open(&index_path).unwrap();
+            f.set_len(2 * SPRING_INDEX_ENTRY_BYTES as u64).unwrap();
+        }
+        let corrupted = fs::read(&log_path).unwrap();
+        {
+            let log = SpringBlockLog::open_rw(cfg(dir)).expect("index rebuilt by Tier 3");
+            assert_eq!(log.block_count(), 12);
+            assert_eq!(log.last_block_num(), Some(21));
+            assert_eq!(log.stats().truncated_tail_bytes, 0);
+        }
+        assert_eq!(fs::read(&log_path).unwrap(), corrupted, "log untouched");
+        assert_eq!(read_offsets(&index_path), offsets);
+        assert_eq!(tail_backups(dir), 0);
+
+        // (2) Index missing and block 12's trailing back pointer corrupt: backward rebuild
+        // fails, the forward scan stops at block 12, and open must fail closed.
+        fs::remove_file(&index_path).unwrap();
+        overwrite(&log_path, offsets[3] - 8, &[0xFF; 8]);
+        let corrupted = fs::read(&log_path).unwrap();
+        let err = SpringBlockLog::open_rw(cfg(dir)).expect_err("deep corruption fails closed");
+        let msg = err.to_string();
+        assert!(matches!(err, BlockLogError::Corrupt(_)), "{msg}");
+        assert!(msg.contains("blocks repair"), "{msg}");
+        assert!(msg.contains(&format!("offset {}", offsets[2])), "{msg}");
+        assert_eq!(fs::read(&log_path).unwrap(), corrupted, "log untouched");
+        assert_eq!(tail_backups(dir), 0);
+
+        // (3) Explicit repair mode truncates at the first unreadable record.
+        let mut repair_cfg = cfg(dir);
+        repair_cfg.tail_recovery = TailRecoveryMode::Repair;
+        let log = SpringBlockLog::open_rw(repair_cfg).expect("repair open");
+        assert_eq!(log.last_block_num(), Some(11));
+        assert_eq!(log.stats().truncated_tail_bytes, log_len - offsets[2]);
+    }
+
+    #[test]
+    fn prr057_spring_torn_tail_without_index_is_backed_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let log_path = dir.join("blocks.log");
+        let clean_len;
+        {
+            let mut log = SpringBlockLog::open_rw(cfg(dir)).unwrap();
+            let mut prev = Checksum256([0xAA; 32]);
+            prev.0[0..4].copy_from_slice(&9u32.to_be_bytes());
+            for bn in 10..13u32 {
+                let (id, raw) = big_block(bn, prev);
+                log.append_raw(bn, id, &raw).unwrap();
+                prev = id;
+            }
+            clean_len = log.stats().log_bytes;
+        }
+        // Crash mid-append of block 13 with blocks.index lost: Tier 4 forward recovery.
+        let (_, raw13) = {
+            let offsets = read_offsets(&dir.join("blocks.index"));
+            let prev = SpringBlockLog::open_ro(cfg(dir))
+                .unwrap()
+                .get_block_id_by_num(12)
+                .unwrap()
+                .unwrap();
+            assert_eq!(offsets.len(), 3);
+            big_block(13, prev)
+        };
+        let torn = &raw13[..1000];
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            f.write_all(torn).unwrap();
+        }
+        fs::remove_file(dir.join("blocks.index")).unwrap();
+
+        let log = SpringBlockLog::open_rw(cfg(dir)).expect("torn tail recovered");
+        assert_eq!(log.last_block_num(), Some(12));
+        assert_eq!(log.stats().truncated_tail_bytes, torn.len() as u64);
+        drop(log);
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), clean_len);
+        let backup = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(TORN_TAIL_BACKUP_INFIX)
+            })
+            .expect("backup written")
+            .path();
+        assert_eq!(fs::read(backup).unwrap(), torn);
     }
 }

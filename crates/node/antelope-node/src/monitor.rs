@@ -298,6 +298,17 @@ pub struct StorageView {
     pub spilled_blocks: usize,
 }
 
+/// Reversible Savanna fork tree size: the canonical chain (never capped) and the competing
+/// non-canonical branches (capped against fork floods, PRR-053).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ForkTreeView {
+    pub canonical_blocks: usize,
+    pub noncanonical_blocks: usize,
+    pub noncanonical_bytes: usize,
+    pub evicted_total: u64,
+    pub rejected_total: u64,
+}
+
 /// Live Savanna P2P BLS12-381 vote ingestion and local QC aggregation telemetry.
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct SavannaVotesView {
@@ -346,6 +357,13 @@ pub struct MonitorSnapshot {
     pub mempool_bytes: usize,
     pub producer_names: Vec<String>,
     pub finalizer_keys_count: usize,
+    /// `true` while local block production is paused because `head - LIB` exceeds
+    /// `[producer].max_reversible_blocks` (validation continues).
+    pub production_paused_max_reversible: bool,
+    /// `true` while `head - LIB` is at or above the reversible-depth warning threshold
+    /// (finality is stalled; the node keeps following the canonical chain).
+    pub reversible_depth_alert: bool,
+    pub fork_tree: ForkTreeView,
     pub tls_hybrid_pq_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finalizer_pq_leaves_remaining: Option<u64>,
@@ -460,6 +478,9 @@ struct TelemetryInner {
     live_overlay_bytes: usize,
     peak_live_overlay_bytes: usize,
     spilled_blocks: usize,
+    production_paused_max_reversible: bool,
+    reversible_depth_alert: bool,
+    fork_tree: ForkTreeView,
     fork_db_entries: usize,
     mempool_len: usize,
     mempool_bytes: usize,
@@ -564,6 +585,9 @@ impl TelemetryHub {
                 live_overlay_bytes: 0,
                 peak_live_overlay_bytes: 0,
                 spilled_blocks: 0,
+                production_paused_max_reversible: false,
+                reversible_depth_alert: false,
+                fork_tree: ForkTreeView::default(),
                 fork_db_entries: 0,
                 mempool_len: 0,
                 mempool_bytes: 0,
@@ -603,6 +627,36 @@ impl TelemetryHub {
                 ha_handle: None,
             }),
         })
+    }
+
+    /// Records whether local block production is paused by `[producer].max_reversible_blocks`
+    /// (Spring `max-reversible-blocks`); exported as
+    /// `antelope_production_paused_max_reversible_blocks`.
+    pub fn set_production_paused_max_reversible(&self, paused: bool) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.production_paused_max_reversible = paused;
+    }
+
+    /// Records whether `head - LIB` is at or above the reversible-depth warning threshold;
+    /// exported as `antelope_reversible_depth_alert`.
+    pub fn set_reversible_depth_alert(&self, alert: bool) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.reversible_depth_alert = alert;
+    }
+
+    /// Records the current reversible fork tree size (canonical vs. non-canonical branches).
+    pub fn set_fork_tree(&self, view: ForkTreeView) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.fork_tree = view;
     }
 
     /// Updates whether the pure-Rust hybrid PQ TLS 1.3 (`X25519MLKEM768`) provider is active.
@@ -1445,6 +1499,9 @@ impl TelemetryHub {
             mempool_bytes: g.mempool_bytes,
             producer_names: self.init.producer_names.clone(),
             finalizer_keys_count: self.init.finalizer_keys_count,
+            production_paused_max_reversible: g.production_paused_max_reversible,
+            reversible_depth_alert: g.reversible_depth_alert,
+            fork_tree: g.fork_tree,
             tls_hybrid_pq_enabled: g.tls_hybrid_pq_enabled,
             finalizer_pq_leaves_remaining: g.finalizer_pq_leaves_remaining,
             finalizer_pq_leaves_max: g.finalizer_pq_leaves_max,
@@ -1745,6 +1802,107 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         out,
         "antelope_reversible_overlay_bytes {}",
         s.storage.live_overlay_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_reversible_blocks Unfinalized reversible blocks between LIB and head."
+    );
+    let _ = writeln!(out, "# TYPE antelope_reversible_blocks gauge");
+    let _ = writeln!(
+        out,
+        "antelope_reversible_blocks {}",
+        s.storage.reversible_depth
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_reversible_blocks_spilled_to_wal Unfinalized reversible blocks spilled from RAM to the on-disk reversible WAL."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_reversible_blocks_spilled_to_wal gauge"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_reversible_blocks_spilled_to_wal {}",
+        s.storage.spilled_blocks
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_production_paused_max_reversible_blocks 1 while local block production is paused because head - LIB exceeds max_reversible_blocks."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_production_paused_max_reversible_blocks gauge"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_production_paused_max_reversible_blocks {}",
+        u8::from(s.production_paused_max_reversible)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_reversible_depth_alert 1 while head - LIB is high enough that finality looks stalled."
+    );
+    let _ = writeln!(out, "# TYPE antelope_reversible_depth_alert gauge");
+    let _ = writeln!(
+        out,
+        "antelope_reversible_depth_alert {}",
+        u8::from(s.reversible_depth_alert)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_fork_tree_canonical_blocks Canonical reversible blocks (root to head) in the fork tree; never capped."
+    );
+    let _ = writeln!(out, "# TYPE antelope_fork_tree_canonical_blocks gauge");
+    let _ = writeln!(
+        out,
+        "antelope_fork_tree_canonical_blocks {}",
+        s.fork_tree.canonical_blocks
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_fork_tree_noncanonical_blocks Blocks on competing non-canonical branches in the fork tree."
+    );
+    let _ = writeln!(out, "# TYPE antelope_fork_tree_noncanonical_blocks gauge");
+    let _ = writeln!(
+        out,
+        "antelope_fork_tree_noncanonical_blocks {}",
+        s.fork_tree.noncanonical_blocks
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_fork_tree_noncanonical_bytes Raw block bytes held on competing non-canonical branches."
+    );
+    let _ = writeln!(out, "# TYPE antelope_fork_tree_noncanonical_bytes gauge");
+    let _ = writeln!(
+        out,
+        "antelope_fork_tree_noncanonical_bytes {}",
+        s.fork_tree.noncanonical_bytes
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_fork_tree_evicted_total Non-canonical fork tree blocks evicted to make room for newer candidates."
+    );
+    let _ = writeln!(out, "# TYPE antelope_fork_tree_evicted_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_fork_tree_evicted_total {}",
+        s.fork_tree.evicted_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_fork_tree_rejected_total Fork candidates rejected because the non-canonical fork tree budget was full."
+    );
+    let _ = writeln!(out, "# TYPE antelope_fork_tree_rejected_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_fork_tree_rejected_total {}",
+        s.fork_tree.rejected_total
     );
 
     let _ = writeln!(
@@ -2919,6 +3077,85 @@ mod tests {
         assert!(not_found.starts_with("HTTP/1.1 404 Not Found"));
 
         handle.wait_stopped().await;
+    }
+
+    #[test]
+    fn prr053_prometheus_exports_depth_alert_and_fork_tree_split() {
+        let hub = TelemetryHub::new(test_init());
+        let quiet = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(quiet.contains("# TYPE antelope_reversible_depth_alert gauge"));
+        assert!(quiet.contains("antelope_reversible_depth_alert 0"));
+        assert!(quiet.contains("antelope_fork_tree_noncanonical_blocks 0"));
+
+        hub.set_reversible_depth_alert(true);
+        hub.set_fork_tree(ForkTreeView {
+            canonical_blocks: 5_000,
+            noncanonical_blocks: 12,
+            noncanonical_bytes: 34_567,
+            evicted_total: 8,
+            rejected_total: 2,
+        });
+        let snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert!(snap.reversible_depth_alert);
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("antelope_reversible_depth_alert 1"));
+        assert!(prom.contains("antelope_fork_tree_canonical_blocks 5000"));
+        assert!(prom.contains("# TYPE antelope_fork_tree_noncanonical_blocks gauge"));
+        assert!(prom.contains("antelope_fork_tree_noncanonical_blocks 12"));
+        assert!(prom.contains("antelope_fork_tree_noncanonical_bytes 34567"));
+        assert!(prom.contains("# TYPE antelope_fork_tree_evicted_total counter"));
+        assert!(prom.contains("antelope_fork_tree_evicted_total 8"));
+        assert!(prom.contains("antelope_fork_tree_rejected_total 2"));
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(json.contains("\"reversible_depth_alert\":true"));
+        assert!(json.contains("\"noncanonical_blocks\":12"));
+    }
+
+    #[test]
+    fn prr052_prometheus_exports_reversible_depth_wal_spill_and_production_pause() {
+        let hub = TelemetryHub::new(test_init());
+        hub.record_block(BlockTelemetryInput {
+            block_num: 1_500,
+            block_id: Checksum256::from_bytes([7u8; 32]),
+            producer: "bp1".to_owned(),
+            slot: BlockSlot::new(1_500),
+            lib_num: 100,
+            transactions: 0,
+            actions: 1,
+            qc_verified: false,
+            strong_qc: false,
+            finalizer_policy_gen: 1,
+            reversible_depth: 1_400,
+            raw_bytes: 128,
+            profile: BlockExecutionProfile::default(),
+            wasm_cache: WasmCacheStats::default(),
+            live_overlay_bytes: 0,
+            peak_live_overlay_bytes: 0,
+            spilled_blocks: 1_144,
+            fork_db_entries: 1_400,
+            mempool_len: 0,
+            mempool_bytes: 0,
+            produced_locally: false,
+            action_samples: Vec::new(),
+        });
+        let snap = hub.snapshot_at_unix_ms(0, 0, 1, 1_500);
+        assert!(!snap.production_paused_max_reversible);
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("# TYPE antelope_reversible_blocks gauge"));
+        assert!(prom.contains("antelope_reversible_blocks 1400"));
+        assert!(prom.contains("# TYPE antelope_reversible_blocks_spilled_to_wal gauge"));
+        assert!(prom.contains("antelope_reversible_blocks_spilled_to_wal 1144"));
+        assert!(prom.contains("antelope_production_paused_max_reversible_blocks 0"));
+
+        hub.set_production_paused_max_reversible(true);
+        let paused = hub.snapshot_at_unix_ms(0, 0, 1, 1_500);
+        assert!(paused.production_paused_max_reversible);
+        assert!(
+            render_prometheus_metrics(&paused)
+                .contains("antelope_production_paused_max_reversible_blocks 1")
+        );
+        let json = serde_json::to_string(&paused).unwrap();
+        assert!(json.contains("\"production_paused_max_reversible\":true"));
     }
 
     #[test]

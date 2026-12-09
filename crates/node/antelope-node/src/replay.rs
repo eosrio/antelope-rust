@@ -21,8 +21,8 @@ use antelope_chain::{ChainController, ExecutionTier, SavannaChainController};
 use antelope_primitives::{ChainSpec, Checksum256, FcEncode};
 use antelope_snapshot::{CompareOptions, SnapshotSource, compare_snapshots};
 use antelope_state::{
-    BlockWriteSet, ChainState, DeltaSink, DurabilityMode, FinalizedBackend, ReversibleLimits,
-    SnapshotInput, StateError, TableMutation,
+    BlockWriteSet, ChainState, DeltaSink, DurabilityMode, FinalizedBackend, SnapshotInput,
+    StateError, TableMutation,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Client;
@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::p2p::{DEFAULT_SYNC_BATCH_SIZE, NetMessage, P2pClient, P2pError};
+use crate::reversible_wal::open_scratch_reversible_wal;
 use crate::rpc::{DEFAULT_MAX_RPC_RESPONSE_BYTES, RpcBlockClient};
 
 /// Magic header for compact binary offline block-log files (`[ABLG\x01]` followed by
@@ -784,31 +785,28 @@ pub async fn run_replay(cfg: ReplayConfig) -> Result<ReplayReport> {
 
     match cfg.backend {
         ReplayBackendKind::Mem => {
-            let state = ChainState::new_in_memory(ReversibleLimits::default());
+            // PRR-052: long replays must survive historical finality stalls, so reversible
+            // blocks spill to a private WAL instead of hitting the in-memory cap.
+            let (limits, _wal_guard) = open_scratch_reversible_wal(None)?;
+            let state = ChainState::new_in_memory(limits);
             run_replay_with_state(&cfg, &snapshot_path, state).await
         }
         ReplayBackendKind::Redb => {
             let redb_path = cfg.redb_path.as_ref().ok_or_else(|| {
                 anyhow!("--redb-path <PATH> is required when --backend redb is selected")
             })?;
-            let state = ChainState::open_redb(
-                redb_path,
-                DurabilityMode::Deferred,
-                ReversibleLimits::default(),
-            )
-            .with_context(|| format!("failed to open redb state at {}", redb_path.display()))?;
+            let (limits, _wal_guard) = open_scratch_reversible_wal(Some(redb_path))?;
+            let state = ChainState::open_redb(redb_path, DurabilityMode::Deferred, limits)
+                .with_context(|| format!("failed to open redb state at {}", redb_path.display()))?;
             run_replay_with_state(&cfg, &snapshot_path, state).await
         }
         ReplayBackendKind::Mdbx => {
             let mdbx_path = cfg.mdbx_path.as_ref().ok_or_else(|| {
                 anyhow!("--mdbx-path <DIR> is required when --backend mdbx is selected")
             })?;
-            let state = ChainState::open_mdbx(
-                mdbx_path,
-                DurabilityMode::NoMetaSync,
-                ReversibleLimits::default(),
-            )
-            .with_context(|| format!("failed to open mdbx state at {}", mdbx_path.display()))?;
+            let (limits, _wal_guard) = open_scratch_reversible_wal(Some(mdbx_path))?;
+            let state = ChainState::open_mdbx(mdbx_path, DurabilityMode::NoMetaSync, limits)
+                .with_context(|| format!("failed to open mdbx state at {}", mdbx_path.display()))?;
             run_replay_with_state(&cfg, &snapshot_path, state).await
         }
     }

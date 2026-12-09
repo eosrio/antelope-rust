@@ -2523,7 +2523,8 @@ async fn producer_graceful_drain_after_round_and_finalizer_pause_e2e() {
         // `wait_for_drain_exit()` MUST resolve right after the 250ms P2P broadcast grace period.
         tokio::time::timeout(Duration::from_secs(2), node.wait_for_drain_exit())
             .await
-            .expect("wait_for_drain_exit must fire after final block of round");
+            .expect("wait_for_drain_exit must fire after final block of round")
+            .expect("graceful drain must resolve Ok, not as a critical failure");
 
         node.shutdown();
         node.wait_stopped().await.unwrap();
@@ -2569,7 +2570,8 @@ async fn producer_graceful_drain_after_round_and_finalizer_pause_e2e() {
 
         tokio::time::timeout(Duration::from_secs(2), node.wait_for_drain_exit())
             .await
-            .expect("immediate quiet/paused drain must resolve wait_for_drain_exit");
+            .expect("immediate quiet/paused drain must resolve wait_for_drain_exit")
+            .expect("graceful drain must resolve Ok, not as a critical failure");
 
         node.shutdown();
         node.wait_stopped().await.unwrap();

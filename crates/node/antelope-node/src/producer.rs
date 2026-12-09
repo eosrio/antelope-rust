@@ -10,7 +10,8 @@
 //!
 //! Zero `unsafe` code throughout.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,10 @@ use crate::p2p::VoteMessage as WireVoteMessage;
 /// Default maximum pending transactions held in [`PendingTrxPool`].
 pub const DEFAULT_MAX_MEMPOOL_TRXS: usize = 4_096;
 
+/// Default Spring `max-reversible-blocks` (`config::default_max_reversible_blocks`): local block
+/// production pauses while `head - LIB` exceeds this many blocks. Validation is never capped.
+pub const DEFAULT_MAX_REVERSIBLE_BLOCKS: u32 = 3_600;
+
 /// Default maximum total packed bytes held in [`PendingTrxPool`] (32 MiB).
 pub const DEFAULT_MAX_MEMPOOL_BYTES: usize = 32 * 1024 * 1024;
 
@@ -47,11 +52,45 @@ const MAX_EARLY_VOTE_BLOCKS: usize = 256;
 /// Maximum buffered early votes retained per unknown block ID.
 const MAX_EARLY_VOTES_PER_BLOCK: usize = 64;
 
-/// Maximum reversible fork-tree nodes retained simultaneously (bounds memory against fork floods).
+/// Maximum NON-canonical fork-tree nodes retained simultaneously (bounds memory against fork
+/// floods). The canonical chain from the root (LIB) to the head is never counted (PRR-053): like
+/// Spring's `fork_database`, it grows with the reversible depth during a finality stall.
 const MAX_FORK_TREE_NODES: usize = 2_048;
 
-/// Maximum total raw serialized block bytes held across off-head fork-tree nodes (128 MiB).
+/// Maximum total raw serialized block bytes held across NON-canonical fork-tree nodes (128 MiB).
 const MAX_FORK_TREE_RAW_BYTES: usize = 128 * 1024 * 1024;
+
+/// Anti-flood budget for the non-canonical part of [`SavannaForkTree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ForkTreeLimits {
+    max_noncanonical_nodes: usize,
+    max_noncanonical_raw_bytes: usize,
+}
+
+impl Default for ForkTreeLimits {
+    fn default() -> Self {
+        Self {
+            max_noncanonical_nodes: MAX_FORK_TREE_NODES,
+            max_noncanonical_raw_bytes: MAX_FORK_TREE_RAW_BYTES,
+        }
+    }
+}
+
+/// Current size of the reversible [`SavannaForkTree`], split into the canonical chain (root to
+/// head, never capped) and the non-canonical branches (capped against fork floods).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ForkTreeUsage {
+    /// Nodes on the canonical chain from the root (LIB) to the head, root included.
+    pub canonical_nodes: usize,
+    /// Nodes on competing (non-canonical) branches.
+    pub noncanonical_nodes: usize,
+    /// Raw serialized block bytes held by non-canonical nodes.
+    pub noncanonical_raw_bytes: usize,
+    /// Non-canonical nodes evicted so far to make room for newer fork candidates.
+    pub evicted_total: u64,
+    /// Fork candidates rejected so far because the non-canonical budget was exhausted.
+    pub rejected_total: u64,
+}
 
 /// Producer and active Savanna finalizer configuration passed to
 /// [`crate::node_runtime::NodeRuntime::start_with_producer`].
@@ -96,6 +135,9 @@ pub struct ProducerNodeConfig {
     pub runtime_options: ProducerRuntimeOptions,
     /// Optional Track P5 `[ha_mesh]` active/standby quorum failover & `safety.dat` replication config.
     pub ha_mesh: Option<crate::ha_mesh::HaMeshConfig>,
+    /// Pause local block production (never validation) while `head - LIB` exceeds this many
+    /// blocks, mirroring Spring `max-reversible-blocks` (`0` disables). Default `3600`.
+    pub max_reversible_blocks: u32,
 }
 
 impl fmt::Debug for ProducerNodeConfig {
@@ -121,6 +163,7 @@ impl fmt::Debug for ProducerNodeConfig {
             .field("max_mempool_bytes", &self.max_mempool_bytes)
             .field("runtime_options", &self.runtime_options)
             .field("ha_mesh", &self.ha_mesh)
+            .field("max_reversible_blocks", &self.max_reversible_blocks)
             .finish()
     }
 }
@@ -142,6 +185,7 @@ impl Default for ProducerNodeConfig {
             max_mempool_bytes: DEFAULT_MAX_MEMPOOL_BYTES,
             runtime_options: ProducerRuntimeOptions::default(),
             ha_mesh: None,
+            max_reversible_blocks: DEFAULT_MAX_REVERSIBLE_BLOCKS,
         }
     }
 }
@@ -604,17 +648,32 @@ struct ForkNode {
     aggregating_qc: AggregatingQc,
     raw_signed_block: Option<Vec<u8>>,
     validated: bool,
+    /// `true` iff this node is on the canonical chain from the root to `canonical_head_id`.
+    canonical: bool,
+}
+
+impl ForkNode {
+    fn raw_len(&self) -> usize {
+        self.raw_signed_block.as_ref().map_or(0, Vec::len)
+    }
 }
 
 /// Multi-branch reversible Savanna fork tree managing per-block [`AggregatingQc`] instances,
 /// `get_qc_data` ancestor traversal (`controller.cpp:673-699`), exact Spring Savanna fork choice
 /// (`fork_database.cpp:68-75`), and clean-room `SB-05` branch lockout.
+///
+/// Only the non-canonical branches count against the anti-flood budget: the canonical chain from
+/// the root (LIB) to the head is the chain the node follows and must never be capped (PRR-053).
 pub struct SavannaForkTree {
     root_block_num: u32,
     root_block_id: Checksum256,
     canonical_head_id: Checksum256,
     nodes: HashMap<Checksum256, ForkNode>,
-    raw_bytes_total: usize,
+    noncanonical_nodes: usize,
+    noncanonical_raw_bytes: usize,
+    evicted_total: u64,
+    rejected_total: u64,
+    limits: ForkTreeLimits,
     early_votes: HashMap<Checksum256, Vec<FinalityVoteMessage>>,
     early_vote_order: VecDeque<Checksum256>,
 }
@@ -624,6 +683,14 @@ impl SavannaForkTree {
     pub fn new_from_root(
         header_state: SavannaBlockHeaderState,
         valid_state: SavannaValidState,
+    ) -> Result<Self> {
+        Self::new_from_root_with_limits(header_state, valid_state, ForkTreeLimits::default())
+    }
+
+    fn new_from_root_with_limits(
+        header_state: SavannaBlockHeaderState,
+        valid_state: SavannaValidState,
+        limits: ForkTreeLimits,
     ) -> Result<Self> {
         let block_id = header_state.block_id();
         let block_num = header_state.block_num();
@@ -647,6 +714,7 @@ impl SavannaForkTree {
                 aggregating_qc: agg,
                 raw_signed_block: None,
                 validated: true,
+                canonical: true,
             },
         );
         Ok(Self {
@@ -654,7 +722,11 @@ impl SavannaForkTree {
             root_block_id: block_id,
             canonical_head_id: block_id,
             nodes,
-            raw_bytes_total: 0,
+            noncanonical_nodes: 0,
+            noncanonical_raw_bytes: 0,
+            evicted_total: 0,
+            rejected_total: 0,
+            limits,
             early_votes: HashMap::new(),
             early_vote_order: VecDeque::new(),
         })
@@ -669,8 +741,149 @@ impl SavannaForkTree {
     /// Updates the canonical head pointer after a successful fork switch or pop.
     pub fn set_canonical_head_id(&mut self, id: Checksum256) {
         if self.nodes.contains_key(&id) {
-            self.canonical_head_id = id;
+            self.retarget_canonical(id);
         }
+    }
+
+    /// Returns the canonical / non-canonical split of the tree and the anti-flood counters.
+    #[must_use]
+    pub fn usage(&self) -> ForkTreeUsage {
+        ForkTreeUsage {
+            canonical_nodes: self.nodes.len().saturating_sub(self.noncanonical_nodes),
+            noncanonical_nodes: self.noncanonical_nodes,
+            noncanonical_raw_bytes: self.noncanonical_raw_bytes,
+            evicted_total: self.evicted_total,
+            rejected_total: self.rejected_total,
+        }
+    }
+
+    /// Returns the raw `SignedBlock` bytes stored for `block_id`, if any (the root has none).
+    #[must_use]
+    pub fn raw_signed_block(&self, block_id: &Checksum256) -> Option<&[u8]> {
+        self.nodes
+            .get(block_id)
+            .and_then(|n| n.raw_signed_block.as_deref())
+    }
+
+    /// Moves the canonical head to `new_head` and re-marks which nodes are canonical: the new
+    /// head's ancestry down to the first node that already was canonical (the fork point) becomes
+    /// canonical, and the old head's ancestry above that fork point stops being canonical.
+    fn retarget_canonical(&mut self, new_head: Checksum256) {
+        let old_head = self.canonical_head_id;
+        let root_id = self.root_block_id;
+        let mut fork_point = None;
+        let mut cur = new_head;
+        while let Some(node) = self.nodes.get_mut(&cur) {
+            if node.canonical {
+                fork_point = Some(cur);
+                break;
+            }
+            node.canonical = true;
+            self.noncanonical_nodes = self.noncanonical_nodes.saturating_sub(1);
+            self.noncanonical_raw_bytes =
+                self.noncanonical_raw_bytes.saturating_sub(node.raw_len());
+            if cur == root_id {
+                fork_point = Some(cur);
+                break;
+            }
+            cur = node.previous_id;
+        }
+        let mut cur = old_head;
+        while Some(cur) != fork_point && cur != root_id {
+            let Some(node) = self.nodes.get_mut(&cur) else {
+                break;
+            };
+            if !node.canonical {
+                break;
+            }
+            node.canonical = false;
+            self.noncanonical_nodes = self.noncanonical_nodes.saturating_add(1);
+            self.noncanonical_raw_bytes =
+                self.noncanonical_raw_bytes.saturating_add(node.raw_len());
+            cur = node.previous_id;
+        }
+        self.canonical_head_id = new_head;
+    }
+
+    /// Removes `id` from the tree, keeping the non-canonical accounting exact.
+    fn remove_node(&mut self, id: &Checksum256) -> Option<ForkNode> {
+        let removed = self.nodes.remove(id)?;
+        if !removed.canonical {
+            self.noncanonical_nodes = self.noncanonical_nodes.saturating_sub(1);
+            self.noncanonical_raw_bytes = self
+                .noncanonical_raw_bytes
+                .saturating_sub(removed.raw_len());
+        }
+        Some(removed)
+    }
+
+    /// `true` iff one more non-canonical node of `extra_bytes` fits the anti-flood budget.
+    const fn noncanonical_budget_fits(&self, extra_bytes: usize) -> bool {
+        self.noncanonical_nodes < self.limits.max_noncanonical_nodes
+            && self.noncanonical_raw_bytes.saturating_add(extra_bytes)
+                <= self.limits.max_noncanonical_raw_bytes
+    }
+
+    /// Makes room in the non-canonical budget for a validated candidate with timestamp
+    /// `candidate_slot` (parent `parent_id`, `extra_bytes` raw bytes) by evicting competing
+    /// non-canonical leaves with a strictly older timestamp, oldest first. The canonical chain
+    /// and the candidate's own ancestry are never evicted, and same-slot siblings (equivocation
+    /// floods) never displace each other. Returns `false` when the budget still cannot fit.
+    fn make_noncanonical_room(
+        &mut self,
+        candidate_slot: BlockSlot,
+        parent_id: &Checksum256,
+        extra_bytes: usize,
+    ) -> bool {
+        if self.noncanonical_budget_fits(extra_bytes) {
+            return true;
+        }
+        // The candidate's non-canonical ancestry (up to the canonical fork point) must stay.
+        let mut protected: HashSet<Checksum256> = HashSet::new();
+        let mut cur = *parent_id;
+        while let Some(node) = self.nodes.get(&cur) {
+            if node.canonical {
+                break;
+            }
+            protected.insert(cur);
+            cur = node.previous_id;
+        }
+        let mut child_count: HashMap<Checksum256, usize> = HashMap::new();
+        for node in self.nodes.values() {
+            *child_count.entry(node.previous_id).or_default() += 1;
+        }
+        let eligible =
+            |id: &Checksum256, node: &ForkNode, child_count: &HashMap<Checksum256, usize>| {
+                !node.canonical
+                    && node.header_state.timestamp() < candidate_slot
+                    && !protected.contains(id)
+                    && child_count.get(id).copied().unwrap_or(0) == 0
+            };
+        let mut leaves: BinaryHeap<Reverse<(BlockSlot, Checksum256)>> = self
+            .nodes
+            .iter()
+            .filter(|(id, node)| eligible(id, node, &child_count))
+            .map(|(id, node)| Reverse((node.header_state.timestamp(), *id)))
+            .collect();
+        while !self.noncanonical_budget_fits(extra_bytes) {
+            let Some(Reverse((_, leaf_id))) = leaves.pop() else {
+                return false;
+            };
+            let Some(removed) = self.remove_node(&leaf_id) else {
+                continue;
+            };
+            self.evicted_total = self.evicted_total.saturating_add(1);
+            let parent = removed.previous_id;
+            if let Some(count) = child_count.get_mut(&parent) {
+                *count = count.saturating_sub(1);
+            }
+            if let Some(parent_node) = self.nodes.get(&parent)
+                && eligible(&parent, parent_node, &child_count)
+            {
+                leaves.push(Reverse((parent_node.header_state.timestamp(), parent)));
+            }
+        }
+        true
     }
 
     /// Returns `true` iff `block_id` is currently tracked in the reversible tree.
@@ -753,11 +966,12 @@ impl SavannaForkTree {
 
         let new_raw_len = raw_signed_block.len();
         if let Some(existing) = self.nodes.get_mut(&block_id) {
-            let old_len = existing.raw_signed_block.as_ref().map_or(0, Vec::len);
-            self.raw_bytes_total = self
-                .raw_bytes_total
-                .saturating_sub(old_len)
-                .saturating_add(new_raw_len);
+            if !existing.canonical {
+                self.noncanonical_raw_bytes = self
+                    .noncanonical_raw_bytes
+                    .saturating_sub(existing.raw_len())
+                    .saturating_add(new_raw_len);
+            }
             existing.header_state = header_state;
             existing.valid_state = Some(valid_state);
             existing.raw_signed_block = Some(raw_signed_block);
@@ -771,7 +985,10 @@ impl SavannaForkTree {
                     .map(|(_, p)| Arc::new(p.clone())),
             )
             .context("failed initializing AggregatingQc for applied block")?;
-            self.raw_bytes_total = self.raw_bytes_total.saturating_add(new_raw_len);
+            // Inserted as non-canonical, then `retarget_canonical` moves it (and any branch it
+            // completes) onto the canonical chain, which is never counted against the budget.
+            self.noncanonical_nodes = self.noncanonical_nodes.saturating_add(1);
+            self.noncanonical_raw_bytes = self.noncanonical_raw_bytes.saturating_add(new_raw_len);
             self.nodes.insert(
                 block_id,
                 ForkNode {
@@ -782,11 +999,12 @@ impl SavannaForkTree {
                     aggregating_qc: agg,
                     raw_signed_block: Some(raw_signed_block),
                     validated: true,
+                    canonical: false,
                 },
             );
         }
 
-        self.canonical_head_id = block_id;
+        self.retarget_canonical(block_id);
         let newly_accepted = self.drain_early_votes(&block_id);
         Ok(newly_accepted)
     }
@@ -832,16 +1050,13 @@ impl SavannaForkTree {
             return Ok((BranchInsertOutcome::Duplicate, Vec::new()));
         }
 
-        if self.nodes.len() >= MAX_FORK_TREE_NODES {
+        if raw_signed_block.len() > self.limits.max_noncanonical_raw_bytes {
+            self.rejected_total = self.rejected_total.saturating_add(1);
             bail!(
-                "reversible fork tree node cap ({MAX_FORK_TREE_NODES}) reached; rejecting off-head candidate #{}",
-                block.block_num()
-            );
-        }
-        if self.raw_bytes_total.saturating_add(raw_signed_block.len()) > MAX_FORK_TREE_RAW_BYTES {
-            bail!(
-                "reversible fork tree byte budget ({MAX_FORK_TREE_RAW_BYTES} bytes) reached; rejecting off-head candidate #{}",
-                block.block_num()
+                "fork candidate #{} ({} bytes) exceeds the whole non-canonical fork tree byte budget ({} bytes)",
+                block.block_num(),
+                raw_signed_block.len(),
+                self.limits.max_noncanonical_raw_bytes
             );
         }
 
@@ -870,6 +1085,24 @@ impl SavannaForkTree {
             )
             .map_err(|e| anyhow::anyhow!("fork candidate header validation failed: {e}"))?;
 
+        // Anti-flood budget: only non-canonical branches count (PRR-053). Older competing
+        // branches are evicted first; the candidate is rejected only if that is not enough.
+        if !self.make_noncanonical_room(
+            block.signed_header.header.timestamp,
+            &prev_id,
+            raw_signed_block.len(),
+        ) {
+            self.rejected_total = self.rejected_total.saturating_add(1);
+            bail!(
+                "non-canonical fork tree budget reached ({} of {} blocks, {} of {} bytes); rejecting fork candidate #{} ({block_id})",
+                self.noncanonical_nodes,
+                self.limits.max_noncanonical_nodes,
+                self.noncanonical_raw_bytes,
+                self.limits.max_noncanonical_raw_bytes,
+                applied.block_num
+            );
+        }
+
         if let Some(qc) = received_qc.as_ref() {
             self.record_received_qc_on_branch(&prev_id, qc, qc_proof.as_ref());
         }
@@ -885,7 +1118,10 @@ impl SavannaForkTree {
         .context("failed initializing AggregatingQc for fork candidate")?;
 
         let block_num = applied.block_num;
-        self.raw_bytes_total = self.raw_bytes_total.saturating_add(raw_signed_block.len());
+        self.noncanonical_nodes = self.noncanonical_nodes.saturating_add(1);
+        self.noncanonical_raw_bytes = self
+            .noncanonical_raw_bytes
+            .saturating_add(raw_signed_block.len());
         self.nodes.insert(
             block_id,
             ForkNode {
@@ -896,6 +1132,7 @@ impl SavannaForkTree {
                 aggregating_qc: agg,
                 raw_signed_block: Some(raw_signed_block),
                 validated: false,
+                canonical: false,
             },
         );
         let drained = self.drain_early_votes(&block_id);
@@ -952,7 +1189,11 @@ impl SavannaForkTree {
     /// Removes an invalid candidate block (and any descendants) if full transaction execution
     /// fails during a fork switch attempt.
     pub fn remove_branch(&mut self, block_id: &Checksum256) {
-        if *block_id == self.root_block_id || *block_id == self.canonical_head_id {
+        // Never remove the root or any canonical block (that would orphan the canonical head).
+        if *block_id == self.root_block_id
+            || *block_id == self.canonical_head_id
+            || self.nodes.get(block_id).is_some_and(|n| n.canonical)
+        {
             return;
         }
         let mut to_remove = vec![*block_id];
@@ -967,10 +1208,7 @@ impl SavannaForkTree {
             }
         }
         for id in to_remove {
-            if let Some(removed) = self.nodes.remove(&id) {
-                let bytes = removed.raw_signed_block.as_ref().map_or(0, Vec::len);
-                self.raw_bytes_total = self.raw_bytes_total.saturating_sub(bytes);
-            }
+            let _ = self.remove_node(&id);
         }
     }
 
@@ -1270,14 +1508,18 @@ impl SavannaForkTree {
         }
 
         let before = self.nodes.len();
+        let mut noncanonical_nodes = self.noncanonical_nodes;
+        let mut noncanonical_raw_bytes = self.noncanonical_raw_bytes;
         self.nodes.retain(|id, node| {
             let kept = keep.contains(id);
-            if !kept {
-                let bytes = node.raw_signed_block.as_ref().map_or(0, Vec::len);
-                self.raw_bytes_total = self.raw_bytes_total.saturating_sub(bytes);
+            if !kept && !node.canonical {
+                noncanonical_nodes = noncanonical_nodes.saturating_sub(1);
+                noncanonical_raw_bytes = noncanonical_raw_bytes.saturating_sub(node.raw_len());
             }
             kept
         });
+        self.noncanonical_nodes = noncanonical_nodes;
+        self.noncanonical_raw_bytes = noncanonical_raw_bytes;
         self.root_block_num = new_lib;
         self.root_block_id = root_id;
         before.saturating_sub(self.nodes.len())
@@ -2450,6 +2692,160 @@ mod tests {
             tree.matching_verified_qc_proof(&hs102.block_id(), &tampered_sig_qc)
                 .is_none()
         );
+    }
+
+    /// Signs an empty child of `parent` at `slot` with whichever test producer owns that slot.
+    fn scheduled_child(
+        parent: &SavannaBlockHeaderState,
+        parent_valid: &SavannaValidState,
+        slot: u32,
+        sk_a: &PrivateKey,
+        sk_b: &PrivateKey,
+        timing: &TimingSpec,
+    ) -> (SavannaBlockHeaderState, SavannaValidState, Vec<u8>) {
+        let slot = BlockSlot(slot);
+        let producer = parent
+            .producer_for_block_at(slot, timing)
+            .unwrap()
+            .producer_name;
+        let sk = if producer == "proda".parse::<Name>().unwrap() {
+            sk_a
+        } else {
+            sk_b
+        };
+        sign_empty_child(parent, slot, sk, None, parent_valid, timing)
+    }
+
+    #[test]
+    fn prr053_canonical_chain_longer_than_both_caps_keeps_accepting_fork_candidates() {
+        let timing = TimingSpec::ANTELOPE_500MS;
+        let (gen_hs, gen_valid, _fin, sk_a, sk_b) = build_genesis_state();
+        let (_, _, probe) = scheduled_child(&gen_hs, &gen_valid, 101, &sk_a, &sk_b, &timing);
+        let limits = ForkTreeLimits {
+            max_noncanonical_nodes: 4,
+            max_noncanonical_raw_bytes: 4 * probe.len(),
+        };
+        let mut tree =
+            SavannaForkTree::new_from_root_with_limits(gen_hs.clone(), gen_valid.clone(), limits)
+                .unwrap();
+
+        // Finality stall: a canonical chain 5x longer than both caps (no LIB advance, no prune).
+        let mut chain = vec![(gen_hs.clone(), gen_valid.clone())];
+        let mut canonical_bytes = 0usize;
+        for slot in 101..=120u32 {
+            let (p_hs, p_valid) = chain.last().unwrap().clone();
+            let (hs, valid, raw) = scheduled_child(&p_hs, &p_valid, slot, &sk_a, &sk_b, &timing);
+            canonical_bytes += raw.len();
+            tree.record_applied_block(hs.clone(), valid.clone(), raw, None)
+                .unwrap();
+            chain.push((hs, valid));
+        }
+        assert!(tree.node_count() > limits.max_noncanonical_nodes);
+        assert!(canonical_bytes > limits.max_noncanonical_raw_bytes);
+        let usage = tree.usage();
+        assert_eq!(usage.canonical_nodes, 21);
+        assert_eq!(usage.noncanonical_nodes, 0);
+        assert_eq!(usage.noncanonical_raw_bytes, 0);
+
+        // A microfork off block #115 (slot 115) still links and wins on timestamp.
+        let (base_hs, base_valid) = chain[15].clone();
+        assert_eq!(base_hs.timestamp(), BlockSlot(115));
+        let (win_hs, win_valid, win_raw) =
+            scheduled_child(&base_hs, &base_valid, 121, &sk_a, &sk_b, &timing);
+        let (outcome, _) = tree
+            .insert_fork_candidate(win_raw.clone(), &timing)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            BranchInsertOutcome::SwitchRequired { pop_count: 5, .. }
+        ));
+        assert_eq!(tree.usage().noncanonical_nodes, 1);
+
+        // Switch: the winner becomes canonical, the abandoned #116..#120 become non-canonical.
+        tree.record_applied_block(win_hs.clone(), win_valid, win_raw, None)
+            .unwrap();
+        assert_eq!(tree.canonical_head_id(), win_hs.block_id());
+        let usage = tree.usage();
+        assert_eq!(usage.canonical_nodes, 17);
+        assert_eq!(usage.noncanonical_nodes, 5);
+
+        // The next microfork evicts the oldest abandoned blocks instead of wedging the node.
+        let (_, _, next_raw) = scheduled_child(&base_hs, &base_valid, 122, &sk_a, &sk_b, &timing);
+        let (outcome, _) = tree.insert_fork_candidate(next_raw, &timing).unwrap();
+        assert!(matches!(
+            outcome,
+            BranchInsertOutcome::SwitchRequired { pop_count: 1, .. }
+        ));
+        let usage = tree.usage();
+        assert_eq!(usage.noncanonical_nodes, 4);
+        assert_eq!(usage.evicted_total, 2);
+        assert_eq!(usage.rejected_total, 0);
+        assert_eq!(usage.canonical_nodes, 17);
+    }
+
+    #[test]
+    fn prr053_noncanonical_branch_flood_stays_bounded() {
+        let timing = TimingSpec::ANTELOPE_500MS;
+        let (gen_hs, gen_valid, _fin, sk_a, sk_b) = build_genesis_state();
+        let limits = ForkTreeLimits {
+            max_noncanonical_nodes: 3,
+            max_noncanonical_raw_bytes: usize::MAX,
+        };
+        let mut tree =
+            SavannaForkTree::new_from_root_with_limits(gen_hs.clone(), gen_valid.clone(), limits)
+                .unwrap();
+        let (hs101, valid101, raw101) =
+            scheduled_child(&gen_hs, &gen_valid, 101, &sk_a, &sk_b, &timing);
+        tree.record_applied_block(hs101.clone(), valid101.clone(), raw101, None)
+            .unwrap();
+        let (hs102, valid102, raw102) =
+            scheduled_child(&hs101, &valid101, 102, &sk_a, &sk_b, &timing);
+        tree.record_applied_block(hs102, valid102, raw102, None)
+            .unwrap();
+
+        // Flood of competing siblings of #102: never more than the non-canonical budget.
+        for slot in 110..140u32 {
+            let (_, _, raw) = scheduled_child(&hs101, &valid101, slot, &sk_a, &sk_b, &timing);
+            tree.insert_fork_candidate(raw, &timing).unwrap();
+            let usage = tree.usage();
+            assert!(usage.noncanonical_nodes <= limits.max_noncanonical_nodes);
+            assert_eq!(usage.canonical_nodes, 3);
+            assert_eq!(tree.node_count(), 3 + usage.noncanonical_nodes);
+        }
+        assert_eq!(tree.usage().noncanonical_nodes, 3);
+
+        // A candidate older than every retained branch cannot displace them: rejected.
+        let (_, _, stale_raw) = scheduled_child(&hs101, &valid101, 105, &sk_a, &sk_b, &timing);
+        let err = tree.insert_fork_candidate(stale_raw, &timing).unwrap_err();
+        assert!(
+            err.to_string().contains("non-canonical fork tree budget"),
+            "unexpected error: {err:#}"
+        );
+        let usage = tree.usage();
+        assert_eq!(usage.noncanonical_nodes, 3);
+        assert_eq!(usage.rejected_total, 1);
+        assert_eq!(usage.evicted_total, 27);
+
+        // The byte budget is enforced on the non-canonical part as well.
+        let (_, _, probe) = scheduled_child(&hs101, &valid101, 150, &sk_a, &sk_b, &timing);
+        let byte_limits = ForkTreeLimits {
+            max_noncanonical_nodes: usize::MAX,
+            max_noncanonical_raw_bytes: 2 * probe.len() + probe.len() / 2,
+        };
+        let mut tree = SavannaForkTree::new_from_root_with_limits(
+            gen_hs.clone(),
+            gen_valid.clone(),
+            byte_limits,
+        )
+        .unwrap();
+        for slot in [101u32, 102, 103] {
+            let (_, _, raw) = scheduled_child(&gen_hs, &gen_valid, slot, &sk_a, &sk_b, &timing);
+            tree.insert_fork_candidate(raw, &timing).unwrap();
+        }
+        let usage = tree.usage();
+        assert_eq!(usage.noncanonical_nodes, 2);
+        assert!(usage.noncanonical_raw_bytes <= byte_limits.max_noncanonical_raw_bytes);
+        assert_eq!(usage.evicted_total, 1);
     }
 
     #[test]
