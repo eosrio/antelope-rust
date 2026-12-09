@@ -40,8 +40,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::ship_server::{
-    BlockPosition, GetBlocksRequestV0, GetBlocksRequestV1, GetBlocksResultV1, GetStatusResultV0,
-    GetStatusResultV1, ShipError, ShipRequest, ShipResult, ShipWsClient,
+    BlockPosition, GetBlocksRequestV0, GetBlocksRequestV1, GetBlocksResultV0, GetBlocksResultV1,
+    GetStatusResultV0, GetStatusResultV1, ShipError, ShipLargeBytes, ShipReceivedResult,
+    ShipRequest, ShipResult, ShipWsClient,
 };
 
 /// Default per-endpoint `max_messages_in_flight` credit window.
@@ -51,7 +52,13 @@ pub const DEFAULT_SHIP_DIFF_MAX_IN_FLIGHT: u32 = 32;
 pub const DEFAULT_SHIP_DIFF_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default maximum accepted incoming SHiP frame size (`256 MiB`; genesis-era deltas are large).
+/// A message above it is spilled to a temp file instead of memory (PRR-061).
 pub const DEFAULT_SHIP_DIFF_MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default maximum accepted reassembled SHiP message size (`64 GiB`). Messages above
+/// [`ShipDiffConfig::max_frame_bytes`] (such as Spring's initial full-state entry, sent as one
+/// fragmented message) are spilled to the OS temp directory and compared from there.
+pub const DEFAULT_SHIP_DIFF_MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// Default cap on fully-detailed [`BlockDivergence`] entries retained in the report.
 pub const DEFAULT_SHIP_DIFF_MAX_REPORTED: usize = 1_000;
@@ -226,8 +233,11 @@ pub struct ShipDiffConfig {
     pub fail_fast: bool,
     /// Per-operation socket timeout (connect, handshake, each receive).
     pub timeout: Duration,
-    /// Maximum accepted incoming SHiP frame size.
+    /// Maximum accepted incoming SHiP frame size, and the largest message kept in memory:
+    /// larger fragmented messages are spilled to a temp file (PRR-061).
     pub max_frame_bytes: usize,
+    /// Maximum accepted reassembled message size (spilled to disk above `max_frame_bytes`).
+    pub max_message_bytes: u64,
     /// Cap on fully-detailed divergences kept in the report (counts are always exact).
     pub max_reported_divergences: usize,
 }
@@ -252,6 +262,7 @@ impl ShipDiffConfig {
             fail_fast: false,
             timeout: DEFAULT_SHIP_DIFF_TIMEOUT,
             max_frame_bytes: DEFAULT_SHIP_DIFF_MAX_FRAME_BYTES,
+            max_message_bytes: DEFAULT_SHIP_DIFF_MAX_MESSAGE_BYTES,
             max_reported_divergences: DEFAULT_SHIP_DIFF_MAX_REPORTED,
         }
     }
@@ -266,6 +277,11 @@ impl ShipDiffConfig {
         }
         if self.max_frame_bytes == 0 {
             return Err(ShipDiffError::Config("max_frame_bytes must be > 0".into()));
+        }
+        if self.max_message_bytes < self.max_frame_bytes as u64 {
+            return Err(ShipDiffError::Config(
+                "max_message_bytes must be >= max_frame_bytes".into(),
+            ));
         }
         if self.timeout.is_zero() {
             return Err(ShipDiffError::Config("timeout must be > 0".into()));
@@ -750,6 +766,7 @@ async fn open_endpoint(
     let (mut client, abi_json) = ShipWsClient::connect(addr, cfg.timeout, cfg.max_frame_bytes)
         .await
         .map_err(endpoint)?;
+    client.set_max_message_bytes(cfg.max_message_bytes);
     let connect_ms = ms(t0.elapsed());
 
     let t1 = Instant::now();
@@ -877,8 +894,207 @@ fn resolve_range(cfg: &ShipDiffConfig, overlap: BlockRange) -> Result<BlockRange
 struct Frame {
     block_num: u32,
     result: GetBlocksResultV1,
+    /// `block`, `traces`, `deltas` and `finality_data` above the in-memory limit, kept in a
+    /// spill file (PRR-061); the matching `result` field is `None`.
+    large: [Option<ShipLargeBytes>; 4],
     arrived: Instant,
     rewind: bool,
+}
+
+impl Frame {
+    fn has_large(&self) -> bool {
+        self.large.iter().any(Option::is_some)
+    }
+
+    fn payload_len(&self) -> u64 {
+        payload_len(&self.result)
+            + self
+                .large
+                .iter()
+                .flatten()
+                .map(ShipLargeBytes::len)
+                .sum::<u64>()
+    }
+
+    /// Field `idx` of [`SHIP_DIFF_FIELDS`] (`2..=5`), from memory or the spill file.
+    fn field(&self, idx: usize) -> Option<FieldSrc<'_>> {
+        let (inline, large) = match idx {
+            2 => (self.result.base.block.as_deref(), &self.large[0]),
+            3 => (self.result.base.traces.as_deref(), &self.large[1]),
+            4 => (self.result.base.deltas.as_deref(), &self.large[2]),
+            _ => (self.result.finality_data.as_deref(), &self.large[3]),
+        };
+        inline
+            .map(FieldSrc::Mem)
+            .or_else(|| large.as_ref().map(FieldSrc::Large))
+    }
+}
+
+/// One compared field's bytes: in memory or in a spill file.
+#[derive(Clone, Copy)]
+enum FieldSrc<'a> {
+    Mem(&'a [u8]),
+    Large(&'a ShipLargeBytes),
+}
+
+impl<'a> FieldSrc<'a> {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Mem(b) => b.len() as u64,
+            Self::Large(l) => l.len(),
+        }
+    }
+
+    const fn mem(self) -> Option<&'a [u8]> {
+        match self {
+            Self::Mem(b) => Some(b),
+            Self::Large(_) => None,
+        }
+    }
+
+    fn reader(self) -> std::io::Result<Box<dyn std::io::Read + 'a>> {
+        Ok(match self {
+            Self::Mem(b) => Box::new(b),
+            Self::Large(l) => Box::new(l.reader()?),
+        })
+    }
+}
+
+/// Reads up to `buf.len()` bytes, stopping early only at EOF.
+fn read_full(r: &mut dyn std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = r.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+/// Streaming SHA-256 and the first differing offset of two optional fields, without loading
+/// a spilled side into memory (PRR-061).
+fn diff_field_streamed(
+    field: &str,
+    spring: Option<FieldSrc<'_>>,
+    rust: Option<FieldSrc<'_>>,
+) -> std::io::Result<Option<FieldDiff>> {
+    let is_mem = |f: Option<FieldSrc<'_>>| !matches!(f, Some(FieldSrc::Large(_)));
+    if is_mem(spring) && is_mem(rust) {
+        return Ok(diff_field(
+            field,
+            spring.and_then(FieldSrc::mem),
+            rust.and_then(FieldSrc::mem),
+        ));
+    }
+    const CHUNK: usize = 1024 * 1024;
+    let mut s_reader = spring.map(|f| f.reader()).transpose()?;
+    let mut r_reader = rust.map(|f| f.reader()).transpose()?;
+    let mut s_hash = Sha256::new();
+    let mut r_hash = Sha256::new();
+    let mut s_buf = vec![0u8; CHUNK];
+    let mut r_buf = vec![0u8; CHUNK];
+    let mut offset = 0u64;
+    let mut first_diff: Option<u64> = None;
+    loop {
+        let s_n = match s_reader.as_mut() {
+            Some(r) => read_full(r.as_mut(), &mut s_buf)?,
+            None => 0,
+        };
+        let r_n = match r_reader.as_mut() {
+            Some(r) => read_full(r.as_mut(), &mut r_buf)?,
+            None => 0,
+        };
+        if s_n == 0 && r_n == 0 {
+            break;
+        }
+        s_hash.update(&s_buf[..s_n]);
+        r_hash.update(&r_buf[..r_n]);
+        if first_diff.is_none()
+            && spring.is_some()
+            && rust.is_some()
+            && let Some(d) = first_diff_offset(&s_buf[..s_n], &r_buf[..r_n])
+        {
+            first_diff = Some(offset + d as u64);
+        }
+        offset += s_n.max(r_n) as u64;
+    }
+    let s_len = spring.map(|f| f.len());
+    let r_len = rust.map(|f| f.len());
+    let identical = spring.is_some() && rust.is_some() && first_diff.is_none();
+    if identical || (spring.is_none() && rust.is_none()) {
+        return Ok(None);
+    }
+    Ok(Some(FieldDiff {
+        field: field.to_string(),
+        spring_len: s_len,
+        rust_len: r_len,
+        len_delta: r_len.unwrap_or(0) as i64 - s_len.unwrap_or(0) as i64,
+        first_diff_offset: first_diff,
+        spring_sha256: spring.map(|_| hex::encode(s_hash.finalize())),
+        rust_sha256: rust.map(|_| hex::encode(r_hash.finalize())),
+    }))
+}
+
+/// [`compare_block_results`] for frames with spilled fields: positions compare in memory,
+/// payload fields stream from their spill files (PRR-061).
+fn compare_frames(
+    block_num: u32,
+    spring: Option<&Frame>,
+    rust: Option<&Frame>,
+) -> Option<BlockDivergence> {
+    if !spring.is_some_and(Frame::has_large) && !rust.is_some_and(Frame::has_large) {
+        return compare_block_results(
+            block_num,
+            spring.map(|f| &f.result),
+            rust.map(|f| &f.result),
+        );
+    }
+    let positions = |f: &Frame| GetBlocksResultV1 {
+        base: GetBlocksResultV0 {
+            head: f.result.base.head,
+            last_irreversible: f.result.base.last_irreversible,
+            this_block: f.result.base.this_block,
+            prev_block: f.result.base.prev_block,
+            block: None,
+            traces: None,
+            deltas: None,
+        },
+        finality_data: None,
+    };
+    let s_pos = spring.map(positions);
+    let r_pos = rust.map(positions);
+    let mut div = compare_block_results(block_num, s_pos.as_ref(), r_pos.as_ref()).unwrap_or(
+        BlockDivergence {
+            block_num,
+            spring_block_id: spring.and_then(|f| f.result.base.this_block.map(|p| p.block_id)),
+            rust_block_id: rust.and_then(|f| f.result.base.this_block.map(|p| p.block_id)),
+            missing_on: None,
+            fields: Vec::new(),
+        },
+    );
+    for (idx, name) in SHIP_DIFF_FIELDS.iter().enumerate().skip(2) {
+        let s = spring.and_then(|f| f.field(idx));
+        let r = rust.and_then(|f| f.field(idx));
+        match diff_field_streamed(name, s, r) {
+            Ok(Some(d)) => div.fields.push(d),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(block_num, field = name, error = %err, "SHiP diff could not read a spilled field");
+                div.fields.push(FieldDiff {
+                    field: (*name).to_string(),
+                    spring_len: s.map(|f| f.len()),
+                    rust_len: r.map(|f| f.len()),
+                    len_delta: r.map_or(0, |f| f.len()) as i64 - s.map_or(0, |f| f.len()) as i64,
+                    first_diff_offset: None,
+                    spring_sha256: None,
+                    rust_sha256: None,
+                });
+            }
+        }
+    }
+    (!div.fields.is_empty()).then_some(div)
 }
 
 type FrameMsg = Result<Frame, ShipDiffError>;
@@ -892,6 +1108,7 @@ async fn stream_endpoint(
     request: ShipRequest,
     range: BlockRange,
     ack_batch: u32,
+    spill_threshold: usize,
     tx: mpsc::Sender<FrameMsg>,
 ) {
     let endpoint = |source| ShipDiffError::Endpoint { side, source };
@@ -902,8 +1119,45 @@ async fn stream_endpoint(
     let mut next_expected = range.begin;
     let mut unacked = 0u32;
     loop {
-        let res = match client.recv_result().await {
-            Ok(r) => r,
+        let res = match client.recv_result_large(spill_threshold).await {
+            Ok(ShipReceivedResult::Inline(r)) => r,
+            Ok(ShipReceivedResult::Large(large)) => {
+                let arrived = Instant::now();
+                let (block_num, rewind) = match large.result.base.this_block {
+                    Some(pos) => (pos.block_num, pos.block_num < next_expected),
+                    None => (next_expected, false),
+                };
+                next_expected = block_num.saturating_add(1);
+                let frame = Frame {
+                    block_num,
+                    result: large.result,
+                    large: [
+                        large.large_block,
+                        large.large_traces,
+                        large.large_deltas,
+                        large.large_finality_data,
+                    ],
+                    arrived,
+                    rewind,
+                };
+                if tx.send(Ok(frame)).await.is_err() || next_expected >= range.end {
+                    break;
+                }
+                unacked += 1;
+                if unacked >= ack_batch {
+                    if let Err(e) = client
+                        .send_request(&ShipRequest::GetBlocksAckV0 {
+                            num_messages: unacked,
+                        })
+                        .await
+                    {
+                        let _ = tx.send(Err(endpoint(e))).await;
+                        return;
+                    }
+                    unacked = 0;
+                }
+                continue;
+            }
             Err(e) => {
                 let _ = tx.send(Err(endpoint(e))).await;
                 return;
@@ -934,6 +1188,7 @@ async fn stream_endpoint(
         let frame = Frame {
             block_num,
             result,
+            large: [None, None, None, None],
             arrived,
             rewind,
         };
@@ -974,7 +1229,7 @@ struct SideStats {
 impl SideStats {
     fn observe(&mut self, f: &Frame) {
         self.messages += 1;
-        self.payload_bytes += payload_len(&f.result);
+        self.payload_bytes += f.payload_len();
         if f.rewind {
             self.rewinds += 1;
         }
@@ -1046,7 +1301,7 @@ impl Comparator {
     fn compare(&mut self, block_num: u32, spring: Option<&Frame>, rust: Option<&Frame>) {
         self.blocks_compared += 1;
         for f in [spring, rust].into_iter().flatten() {
-            self.bytes_compared += payload_len(&f.result) + 74; // + two encoded positions
+            self.bytes_compared += f.payload_len() + 74; // + two encoded positions
         }
         if let (Some(s), Some(r)) = (spring, rust) {
             let skew = if r.arrived >= s.arrived {
@@ -1060,11 +1315,7 @@ impl Comparator {
         } else {
             self.unmatched_blocks += 1;
         }
-        match compare_block_results(
-            block_num,
-            spring.map(|f| &f.result),
-            rust.map(|f| &f.result),
-        ) {
+        match compare_frames(block_num, spring, rust) {
             None => self.blocks_identical += 1,
             Some(div) => {
                 self.divergent_blocks += 1;
@@ -1158,6 +1409,7 @@ pub async fn run_ship_diff(cfg: &ShipDiffConfig) -> Result<ShipDiffReport, ShipD
             request.clone(),
             range,
             ack_batch,
+            cfg.max_frame_bytes,
             s_tx,
         )),
         tokio::spawn(stream_endpoint(
@@ -1166,6 +1418,7 @@ pub async fn run_ship_diff(cfg: &ShipDiffConfig) -> Result<ShipDiffReport, ShipD
             request,
             range,
             ack_batch,
+            cfg.max_frame_bytes,
             r_tx,
         )),
     ];
@@ -1836,5 +2089,119 @@ mod tests {
         assert!(report.arrival_skew_ms_max_abs.is_some());
         a.wait_stopped().await;
         b.wait_stopped().await;
+    }
+
+    // ---- PRR-061: messages above max_frame_bytes arrive fragmented and are spilled ----
+
+    fn prr061_noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// Serves blocks 1..=3 from a Spring-format store whose inline limit is 64 KiB, so block 2's
+    /// ~2.4 MiB deltas go out as one fragmented message of 1 MiB frames.
+    async fn serve_streamed(
+        chain_id: Checksum256,
+        dir: &std::path::Path,
+        big: &[u8],
+    ) -> ShipServerHandle {
+        use crate::ship_store::{ShipDiskStore, ShipDiskStoreOptions, ShipStorageFormat};
+        let mut disk = ShipDiskStore::open_with_options(
+            dir,
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Spring,
+                sync_on_append: false,
+                max_inline_payload_bytes: 64 * 1024,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("open Spring store");
+        for n in 1u32..=3 {
+            let mut rec = record(n);
+            rec.raw_block = None;
+            if n == 2 {
+                rec.deltas = Some(big.to_vec());
+            }
+            disk.append(&rec).expect("append");
+        }
+        let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, true, disk);
+        let cfg = ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        ShipServer::bind(cfg, archive)
+            .await
+            .expect("bind ship server")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prr061_client_receives_message_above_max_frame_bytes_via_streaming_sink() {
+        let big = prr061_noise(2_500_000, 21);
+        let mut tampered = big.clone();
+        tampered[2_000_000] ^= 0x01;
+        let (d1, d2, d3) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let a = serve_streamed(chain(61), d1.path(), &big).await;
+        let b = serve_streamed(chain(61), d2.path(), &big).await;
+        let c = serve_streamed(chain(61), d3.path(), &tampered).await;
+
+        let mut cfg = cfg_for(&a, &b);
+        // Each 1 MiB fragment fits; the whole message does not and is spilled to disk.
+        cfg.max_frame_bytes = 1024 * 1024;
+        // The timeout covers a whole reassembled message; leave room for a loaded machine.
+        cfg.timeout = Duration::from_secs(60);
+        cfg.start = Some(1);
+        cfg.count = Some(3);
+        let report = run_ship_diff(&cfg)
+            .await
+            .expect("diff of identical streams");
+        assert_eq!(report.exit_code(), 0, "{report:#?}");
+        assert_eq!(report.blocks_compared, 3);
+        assert_eq!(report.blocks_identical, 3);
+        assert!(report.rust.payload_bytes > 2_500_000);
+
+        let mut cfg = cfg_for(&a, &c);
+        cfg.max_frame_bytes = 1024 * 1024;
+        // The timeout covers a whole reassembled message; leave room for a loaded machine.
+        cfg.timeout = Duration::from_secs(60);
+        cfg.start = Some(1);
+        cfg.count = Some(3);
+        let report = run_ship_diff(&cfg)
+            .await
+            .expect("diff of a tampered stream");
+        assert_eq!(report.exit_code(), 1);
+        assert_eq!(report.divergent_blocks, 1, "{report:#?}");
+        let d = only_field(&report, 2);
+        assert_eq!(d.fields.len(), 1);
+        let f = &d.fields[0];
+        assert_eq!(f.field, "deltas");
+        assert_eq!(f.first_diff_offset, Some(2_000_000));
+        assert_eq!(f.spring_len, Some(2_500_000));
+        assert_eq!(f.len_delta, 0);
+        assert_eq!(f.spring_sha256.as_deref(), Some(sha256_hex(&big).as_str()));
+        assert_eq!(
+            f.rust_sha256.as_deref(),
+            Some(sha256_hex(&tampered).as_str())
+        );
+
+        // The message cap still applies to the reassembled size.
+        let mut cfg = cfg_for(&a, &b);
+        cfg.max_frame_bytes = 1024 * 1024;
+        cfg.max_message_bytes = 2 * 1024 * 1024;
+        cfg.start = Some(1);
+        cfg.count = Some(3);
+        assert!(run_ship_diff(&cfg).await.is_err());
+
+        for h in [a, b, c] {
+            h.shutdown();
+            h.wait_stopped().await;
+        }
     }
 }

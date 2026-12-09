@@ -1432,6 +1432,206 @@ impl std::fmt::Debug for DebugBlockLookup {
     }
 }
 
+/// Opens one pass over a streamed payload; see [`ShipStreamHandle`].
+pub type ShipStreamOpen =
+    Arc<dyn Fn() -> std::io::Result<Box<dyn std::io::Read + Send>> + Send + Sync>;
+
+/// A stored payload too large to materialize, served by streaming it (PRR-061).
+///
+/// `open` starts an independent pass that must yield exactly `len` bytes; a reader that ends
+/// early, runs long or fails is reported as an I/O error. Equality and `Debug` use only the
+/// identity (`block_num`, `block_id`, `len`), never the reader.
+#[derive(Clone)]
+pub struct ShipStreamHandle {
+    block_num: u32,
+    block_id: Checksum256,
+    len: u64,
+    open: ShipStreamOpen,
+}
+
+impl ShipStreamHandle {
+    /// Creates a handle for the `len`-byte payload of `block_num` / `block_id`.
+    #[must_use]
+    pub fn new(block_num: u32, block_id: Checksum256, len: u64, open: ShipStreamOpen) -> Self {
+        Self {
+            block_num,
+            block_id,
+            len,
+            open,
+        }
+    }
+
+    /// Block number the payload belongs to.
+    #[must_use]
+    pub const fn block_num(&self) -> u32 {
+        self.block_num
+    }
+
+    /// Block id the payload belongs to.
+    #[must_use]
+    pub const fn block_id(&self) -> Checksum256 {
+        self.block_id
+    }
+
+    /// Exact payload length in bytes.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// `true` for a zero-length payload.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Opens a new pass over the payload (blocking I/O; call it off the async workers).
+    pub fn open(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        (self.open)()
+    }
+}
+
+impl std::fmt::Debug for ShipStreamHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShipStreamHandle")
+            .field("block_num", &self.block_num)
+            .field("block_id", &self.block_id)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for ShipStreamHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.block_num == other.block_num
+            && self.block_id == other.block_id
+            && self.len == other.len
+    }
+}
+
+impl Eq for ShipStreamHandle {}
+
+/// One stream payload (`traces`, `deltas` or `finality_data`) of a served block (PRR-061):
+/// in memory, or streamed from disk when it exceeds the store's inline limit. A
+/// [`ShipBlockRecord`] and the archive's RAM cache only ever hold the inline form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShipDeltaPayload {
+    /// Materialized bytes.
+    Inline(Vec<u8>),
+    /// Streamed from its store without materializing it.
+    Streamed(ShipStreamHandle),
+}
+
+impl ShipDeltaPayload {
+    /// Payload length in bytes.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Inline(bytes) => bytes.len() as u64,
+            Self::Streamed(handle) => handle.len(),
+        }
+    }
+
+    /// `true` for a zero-length payload.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// A block as the session read path serves it: like [`ShipBlockRecord`], but each stream
+/// payload may be streamed (PRR-061).
+#[derive(Debug)]
+struct ShipServedBlock {
+    block_id: Checksum256,
+    prev_block_id: Option<Checksum256>,
+    raw_block: Option<Vec<u8>>,
+    traces: Option<ShipDeltaPayload>,
+    deltas: Option<ShipDeltaPayload>,
+    finality_data: Option<ShipDeltaPayload>,
+}
+
+impl ShipServedBlock {
+    fn from_record(rec: ShipBlockRecord) -> Self {
+        Self {
+            block_id: rec.block_id,
+            prev_block_id: rec.prev_block_id,
+            raw_block: rec.raw_block,
+            traces: rec.traces.map(ShipDeltaPayload::Inline),
+            deltas: rec.deltas.map(ShipDeltaPayload::Inline),
+            finality_data: rec.finality_data.map(ShipDeltaPayload::Inline),
+        }
+    }
+
+    /// Materializes the sources that fit the inline limit and wraps the others in
+    /// [`ShipStreamHandle`]s. Leap 3 / EOSIO 2.0 entries get their counting pass here. Runs
+    /// with no archive lock held.
+    fn resolve(
+        sources: crate::ship_store_spring::SpringEntrySources,
+    ) -> Result<Self, crate::ship_store_spring::SpringShipError> {
+        use crate::ship_store_spring::{SpringEntrySource, SpringShipError};
+        let resolve_one =
+            |source: Option<SpringEntrySource>| -> Result<Option<ShipDeltaPayload>, SpringShipError> {
+                let Some(source) = source else {
+                    return Ok(None);
+                };
+                // A length already known (declared by a `tag == 1` entry, or counted earlier
+                // for a Leap 3 / EOSIO 2.0 one) skips a bounded inline attempt that can only
+                // fail.
+                let known = source.known_uncompressed_len()?;
+                if !known.is_some_and(|len| len > source.max_inline() as u64) {
+                    match source.read_inline() {
+                        Ok(bytes) => return Ok(Some(ShipDeltaPayload::Inline(bytes))),
+                        Err(SpringShipError::EntryTooLargeForInline { .. }) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                let len = match known {
+                    Some(len) => len,
+                    None => source.uncompressed_len()?,
+                };
+                tracing::debug!(
+                    stream = source.stream().name(),
+                    block_num = source.block_num(),
+                    len,
+                    "SHiP entry exceeds the inline limit; streaming it"
+                );
+                let block_num = source.block_num();
+                let block_id = source.block_id();
+                let source = Arc::new(source);
+                let open: ShipStreamOpen =
+                    Arc::new(move || source.open_reader(len).map_err(std::io::Error::other));
+                Ok(Some(ShipDeltaPayload::Streamed(ShipStreamHandle::new(
+                    block_num, block_id, len, open,
+                ))))
+            };
+        Ok(Self {
+            block_id: sources.block_id,
+            prev_block_id: sources.prev_block_id,
+            raw_block: None,
+            traces: resolve_one(sources.traces)?,
+            deltas: resolve_one(sources.deltas)?,
+            finality_data: resolve_one(sources.finality_data)?,
+        })
+    }
+}
+
+/// Copy of a RAM-cached record with the streams `mask` does not request left out.
+fn filter_ram_record(rec: &ShipBlockRecord, mask: ShipStreamMask) -> ShipBlockRecord {
+    ShipBlockRecord {
+        block_num: rec.block_num,
+        block_id: rec.block_id,
+        prev_block_id: rec.prev_block_id,
+        raw_block: mask.raw_block.then(|| rec.raw_block.clone()).flatten(),
+        traces: mask.traces.then(|| rec.traces.clone()).flatten(),
+        deltas: mask.deltas.then(|| rec.deltas.clone()).flatten(),
+        finality_data: mask
+            .finality_data
+            .then(|| rec.finality_data.clone())
+            .flatten(),
+    }
+}
+
 #[derive(Debug)]
 struct ShipArchiveInner {
     chain_id: Checksum256,
@@ -2861,18 +3061,7 @@ impl ShipArchive {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(rec) = guard.blocks.get(&block_num) {
-            return Some(ShipBlockRecord {
-                block_num: rec.block_num,
-                block_id: rec.block_id,
-                prev_block_id: rec.prev_block_id,
-                raw_block: mask.raw_block.then(|| rec.raw_block.clone()).flatten(),
-                traces: mask.traces.then(|| rec.traces.clone()).flatten(),
-                deltas: mask.deltas.then(|| rec.deltas.clone()).flatten(),
-                finality_data: mask
-                    .finality_data
-                    .then(|| rec.finality_data.clone())
-                    .flatten(),
-            });
+            return Some(filter_ram_record(rec, mask));
         }
         // Only the raw disk read runs under the read lock; CRC checks and decompression run
         // after it is released, so a large record never holds up the SHiP writer (PRR-081).
@@ -2888,6 +3077,69 @@ impl ShipArchive {
                     block_num,
                     error = %err,
                     "SHiP disk store filtered read failed"
+                );
+                None
+            }
+        }
+    }
+
+    /// Session read path (PRR-061): like [`Self::get_block_filtered`], but a stored entry above
+    /// the store's inline limit is returned as a [`ShipDeltaPayload::Streamed`] payload instead
+    /// of failing the read. Nothing streamed enters the RAM cache.
+    fn get_block_for_serve(&self, block_num: u32, mask: ShipStreamMask) -> Option<ShipServedBlock> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The RAM record is copied under this same guard: dropping it first would let the
+        // block be evicted in between, and the inline-only disk fallback would then drop a
+        // large entry's payload.
+        if let Some(rec) = guard.blocks.get(&block_num) {
+            return Some(ShipServedBlock::from_record(filter_ram_record(rec, mask)));
+        }
+        let raw = guard.disk.as_ref()?.read_block_raw(block_num, mask);
+        drop(guard);
+        #[cfg(test)]
+        run_test_hook(&self.test_hooks.before_decode, block_num);
+        match raw.and_then(|raw| raw.map(crate::ship_store::RawShipRead::decode).transpose()) {
+            Ok(rec) => rec.map(ShipServedBlock::from_record),
+            Err(ShipStoreError::EntryTooLargeForInline { .. }) => {
+                self.get_block_streamed(block_num, mask)
+            }
+            Err(err) => {
+                self.progress.read_errors.fetch_add(1, Ordering::AcqRel);
+                tracing::warn!(
+                    block_num,
+                    error = %err,
+                    "SHiP disk store filtered read failed"
+                );
+                None
+            }
+        }
+    }
+
+    /// Opens dedicated-handle sources under the read lock, then materializes or wraps them
+    /// for streaming with the lock released (PRR-061).
+    fn get_block_streamed(&self, block_num: u32, mask: ShipStreamMask) -> Option<ShipServedBlock> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sources = guard.disk.as_ref()?.open_entry_sources(block_num, mask);
+        drop(guard);
+        let served = sources.and_then(|sources| {
+            sources
+                .map(|s| ShipServedBlock::resolve(s).map_err(ShipStoreError::from))
+                .transpose()
+        });
+        match served {
+            Ok(block) => block,
+            Err(err) => {
+                self.progress.read_errors.fetch_add(1, Ordering::AcqRel);
+                tracing::warn!(
+                    block_num,
+                    error = %err,
+                    "SHiP disk store streamed read failed"
                 );
                 None
             }
@@ -3456,17 +3708,53 @@ const WS_OP_CLOSE: u8 = 0x8;
 const WS_OP_PING: u8 = 0x9;
 const WS_OP_PONG: u8 = 0xA;
 
+/// WebSocket fragment size for streamed messages, as Spring's `session.hpp:199-217`.
+const SHIP_STREAM_FRAGMENT_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug, Clone)]
 enum WsOutboundFrame {
     Binary(Vec<u8>),
+    /// One binary message sent as a BINARY frame with FIN=0, 1 MiB CONTINUATION frames and
+    /// FIN=1 on the last (PRR-061).
+    Streamed(ShipStreamedMessage),
     Pong(Vec<u8>),
     Close(u16),
+}
+
+/// Part of a streamed binary message.
+#[derive(Debug, Clone)]
+enum ShipMessagePart {
+    Bytes(Vec<u8>),
+    Stream(ShipStreamHandle),
+}
+
+/// A `get_blocks_result` whose large fields are streamed from their store (PRR-061). The
+/// concatenation of its parts is exactly the inline `fc::raw` encoding of the result.
+#[derive(Debug, Clone)]
+struct ShipStreamedMessage {
+    block_num: u32,
+    parts: Vec<ShipMessagePart>,
+}
+
+impl ShipStreamedMessage {
+    fn total_len(&self) -> u64 {
+        self.parts
+            .iter()
+            .map(|part| match part {
+                ShipMessagePart::Bytes(b) => b.len() as u64,
+                ShipMessagePart::Stream(h) => h.len(),
+            })
+            .fold(0u64, u64::saturating_add)
+    }
 }
 
 #[derive(Debug)]
 enum WsInboundMessage {
     Text(Vec<u8>),
     Binary(Vec<u8>),
+    /// A binary message larger than the reader's spill threshold, kept in a temp file
+    /// (client side only, PRR-061).
+    BinarySpilled(Arc<ShipSpillFile>),
     Ping(Vec<u8>),
     Pong(Vec<u8>),
     Close,
@@ -3579,8 +3867,18 @@ async fn write_ws_frame<W: AsyncWrite + Unpin>(
     payload: &[u8],
     mask_key: Option<[u8; 4]>,
 ) -> Result<(), ShipError> {
+    write_ws_frame_fin(writer, true, opcode, payload, mask_key).await
+}
+
+async fn write_ws_frame_fin<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    fin: bool,
+    opcode: u8,
+    payload: &[u8],
+    mask_key: Option<[u8; 4]>,
+) -> Result<(), ShipError> {
     let mut header = Vec::with_capacity(14);
-    header.push(0x80 | (opcode & 0x0f));
+    header.push(if fin { 0x80 } else { 0x00 } | (opcode & 0x0f));
     let mask_bit = if mask_key.is_some() { 0x80u8 } else { 0x00u8 };
     let len = payload.len();
     if len <= 125 {
@@ -3617,6 +3915,9 @@ async fn write_ws_outbound<W: AsyncWrite + Unpin>(
 ) -> Result<(), ShipError> {
     match frame {
         WsOutboundFrame::Binary(b) => write_ws_frame(writer, WS_OP_BINARY, b, mask_key).await,
+        WsOutboundFrame::Streamed(_) => Err(ShipError::Protocol(
+            "streamed SHiP messages are written by write_ws_message_streamed".into(),
+        )),
         WsOutboundFrame::Pong(b) => {
             let capped = &b[..b.len().min(125)];
             write_ws_frame(writer, WS_OP_PONG, capped, mask_key).await
@@ -3628,12 +3929,188 @@ async fn write_ws_outbound<W: AsyncWrite + Unpin>(
     }
 }
 
+/// Failure while sending a [`ShipStreamedMessage`].
+#[derive(Debug)]
+enum StreamedWriteError {
+    /// The payload source failed (short, long or corrupt stream, I/O error): the message is
+    /// incomplete and the connection must be closed with 1011.
+    Source(std::io::Error),
+    /// The socket write failed or timed out.
+    Socket(ShipError),
+}
+
+/// Reads exactly `want` bytes from `reader` on the blocking pool and hands the reader back.
+async fn read_stream_chunk(
+    mut reader: Box<dyn std::io::Read + Send>,
+    want: usize,
+) -> Result<(Box<dyn std::io::Read + Send>, Vec<u8>), std::io::Error> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        let mut chunk = vec![0u8; want];
+        reader.read_exact(&mut chunk)?;
+        Ok((reader, chunk))
+    })
+    .await
+    .map_err(|err| std::io::Error::other(format!("SHiP stream reader task failed: {err}")))?
+}
+
+/// Checks that a streamed payload source has no bytes past its advertised length.
+async fn verify_stream_end(
+    mut reader: Box<dyn std::io::Read + Send>,
+    handle: &ShipStreamHandle,
+) -> Result<(), StreamedWriteError> {
+    let extra = tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        let mut probe = [0u8; 1];
+        reader.read(&mut probe)
+    })
+    .await
+    .map_err(|err| {
+        StreamedWriteError::Source(std::io::Error::other(format!(
+            "SHiP stream reader task failed: {err}"
+        )))
+    })?
+    .map_err(StreamedWriteError::Source)?;
+    if extra != 0 {
+        return Err(StreamedWriteError::Source(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "SHiP streamed payload of block {} is longer than its advertised {} bytes",
+                handle.block_num(),
+                handle.len()
+            ),
+        )));
+    }
+    Ok(())
+}
+
+/// Sends `buf` as the next fragment of a streamed message and clears it.
+async fn send_stream_fragment<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    buf: &mut Vec<u8>,
+    sent: &mut u64,
+    first: &mut bool,
+    total: u64,
+    io_timeout: Duration,
+) -> Result<(), StreamedWriteError> {
+    let is_last = *sent + buf.len() as u64 == total;
+    let opcode = if *first {
+        WS_OP_BINARY
+    } else {
+        WS_OP_CONTINUATION
+    };
+    tokio::time::timeout(
+        io_timeout,
+        write_ws_frame_fin(writer, is_last, opcode, buf, None),
+    )
+    .await
+    .map_err(|_| StreamedWriteError::Socket(ShipError::Timeout(io_timeout)))?
+    .map_err(StreamedWriteError::Socket)?;
+    *sent += buf.len() as u64;
+    *first = false;
+    buf.clear();
+    Ok(())
+}
+
+/// Sends `msg` as one WebSocket binary message (PRR-061): a BINARY frame with FIN=0, then
+/// CONTINUATION frames of `fragment_bytes`, FIN=1 on the last (Spring `session.hpp:199-217`).
+/// `io_timeout` applies to each frame. Blocking reads of the payload run on the blocking pool;
+/// no archive lock is held. A source that yields fewer or more bytes than advertised is an
+/// error, and the caller must then close the connection, never send another message.
+async fn write_ws_message_streamed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &ShipStreamedMessage,
+    io_timeout: Duration,
+    fragment_bytes: usize,
+) -> Result<(), StreamedWriteError> {
+    let fragment_bytes = fragment_bytes.max(1);
+    let total = msg.total_len();
+    let mut sent = 0u64;
+    let mut first = true;
+    let mut buf: Vec<u8> = Vec::with_capacity(
+        usize::try_from(total).map_or(fragment_bytes, |t| t.min(fragment_bytes)),
+    );
+    for part in &msg.parts {
+        match part {
+            ShipMessagePart::Bytes(bytes) => {
+                let mut rest = bytes.as_slice();
+                while !rest.is_empty() {
+                    let take = rest.len().min(fragment_bytes - buf.len());
+                    buf.extend_from_slice(&rest[..take]);
+                    rest = &rest[take..];
+                    if buf.len() == fragment_bytes {
+                        send_stream_fragment(
+                            writer, &mut buf, &mut sent, &mut first, total, io_timeout,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            ShipMessagePart::Stream(handle) => {
+                let opener = handle.clone();
+                let reader = tokio::task::spawn_blocking(move || opener.open())
+                    .await
+                    .map_err(|err| {
+                        StreamedWriteError::Source(std::io::Error::other(format!(
+                            "SHiP stream open task failed: {err}"
+                        )))
+                    })?
+                    .map_err(StreamedWriteError::Source)?;
+                let mut remaining = handle.len();
+                let mut reader = Some(reader);
+                loop {
+                    if remaining > 0
+                        && let Some(current) = reader.take()
+                    {
+                        let room = (fragment_bytes - buf.len()) as u64;
+                        let want = usize::try_from(room.min(remaining)).unwrap_or(fragment_bytes);
+                        let (back, chunk) = read_stream_chunk(current, want)
+                            .await
+                            .map_err(StreamedWriteError::Source)?;
+                        reader = Some(back);
+                        buf.extend_from_slice(&chunk);
+                        remaining -= want as u64;
+                    }
+                    if remaining == 0
+                        && let Some(current) = reader.take()
+                    {
+                        // Before the fragment holding the last bytes goes out, the source
+                        // must end exactly at its advertised length; this also checks the
+                        // zlib stream end and its Adler-32.
+                        verify_stream_end(current, handle).await?;
+                    }
+                    if buf.len() == fragment_bytes {
+                        send_stream_fragment(
+                            writer, &mut buf, &mut sent, &mut first, total, io_timeout,
+                        )
+                        .await?;
+                    }
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !buf.is_empty() || first {
+        send_stream_fragment(writer, &mut buf, &mut sent, &mut first, total, io_timeout).await?;
+    }
+    Ok(())
+}
+
 struct WsFrameReader<R> {
     reader: R,
     require_masked: bool,
     max_frame_bytes: usize,
+    /// Cap on a reassembled message; equals `max_frame_bytes` unless raised for a client that
+    /// spills large messages to disk (PRR-061).
+    max_message_bytes: u64,
     frag_opcode: Option<u8>,
     frag_buf: Vec<u8>,
+    /// Bytes of the fragmented message read so far (memory plus spill file).
+    frag_len: u64,
+    /// Spill file of the fragmented message once it outgrew the spill threshold.
+    frag_spill: Option<ShipSpillFile>,
 }
 
 impl<R: AsyncRead + Unpin> WsFrameReader<R> {
@@ -3642,12 +4119,26 @@ impl<R: AsyncRead + Unpin> WsFrameReader<R> {
             reader,
             require_masked,
             max_frame_bytes,
+            max_message_bytes: max_frame_bytes as u64,
             frag_opcode: None,
             frag_buf: Vec::new(),
+            frag_len: 0,
+            frag_spill: None,
         }
     }
 
     async fn read_message(&mut self) -> Result<WsInboundMessage, ShipError> {
+        self.read_message_spilling(None).await
+    }
+
+    /// Reads the next message. With `spill_threshold`, a binary message whose reassembled
+    /// size exceeds it is written to a temp file instead of memory and returned as
+    /// [`WsInboundMessage::BinarySpilled`], up to `max_message_bytes` (PRR-061). Each frame
+    /// stays capped at `max_frame_bytes`.
+    async fn read_message_spilling(
+        &mut self,
+        spill_threshold: Option<usize>,
+    ) -> Result<WsInboundMessage, ShipError> {
         loop {
             let mut hdr2 = [0u8; 2];
             match self.reader.read_exact(&mut hdr2).await {
@@ -3722,11 +4213,23 @@ impl<R: AsyncRead + Unpin> WsFrameReader<R> {
             let payload_len = payload_len_u64 as usize;
 
             if !is_control {
-                let projected = self.frag_buf.len().saturating_add(payload_len);
-                if projected > self.max_frame_bytes {
+                let projected = self.frag_len.saturating_add(payload_len_u64);
+                // Only a binary message can spill to disk, so only it may grow past
+                // `max_frame_bytes`; a fragmented text message stays capped in memory.
+                let msg_op = if opcode == WS_OP_CONTINUATION {
+                    self.frag_opcode
+                } else {
+                    Some(opcode)
+                };
+                let cap = if spill_threshold.is_some() && msg_op == Some(WS_OP_BINARY) {
+                    self.max_message_bytes
+                } else {
+                    self.max_frame_bytes as u64
+                };
+                if projected > cap {
                     return Err(ShipError::FrameTooLarge {
-                        len: projected as u64,
-                        max: self.max_frame_bytes,
+                        len: projected,
+                        max: usize::try_from(cap).unwrap_or(usize::MAX),
                     });
                 }
             }
@@ -3768,7 +4271,10 @@ impl<R: AsyncRead + Unpin> WsFrameReader<R> {
                         });
                     }
                     self.frag_opcode = Some(opcode);
+                    self.frag_len = payload.len() as u64;
                     self.frag_buf = payload;
+                    self.frag_spill = None;
+                    self.maybe_spill(opcode, spill_threshold)?;
                 }
                 WS_OP_CONTINUATION => {
                     let Some(orig_op) = self.frag_opcode else {
@@ -3777,9 +4283,20 @@ impl<R: AsyncRead + Unpin> WsFrameReader<R> {
                                 .into(),
                         ));
                     };
-                    self.frag_buf.extend_from_slice(&payload);
+                    self.frag_len = self.frag_len.saturating_add(payload.len() as u64);
+                    if let Some(spill) = self.frag_spill.as_mut() {
+                        spill.append(&payload)?;
+                    } else {
+                        self.frag_buf.extend_from_slice(&payload);
+                        self.maybe_spill(orig_op, spill_threshold)?;
+                    }
                     if fin {
                         self.frag_opcode = None;
+                        self.frag_len = 0;
+                        if let Some(mut spill) = self.frag_spill.take() {
+                            spill.finish()?;
+                            return Ok(WsInboundMessage::BinarySpilled(Arc::new(spill)));
+                        }
                         let full = std::mem::take(&mut self.frag_buf);
                         return Ok(if orig_op == WS_OP_TEXT {
                             WsInboundMessage::Text(full)
@@ -3795,6 +4312,125 @@ impl<R: AsyncRead + Unpin> WsFrameReader<R> {
                 }
             }
         }
+    }
+}
+
+impl<R> WsFrameReader<R> {
+    /// Moves the fragmented binary message in memory to a spill file once it exceeds
+    /// `spill_threshold` (PRR-061).
+    fn maybe_spill(&mut self, opcode: u8, spill_threshold: Option<usize>) -> Result<(), ShipError> {
+        let Some(threshold) = spill_threshold else {
+            return Ok(());
+        };
+        if opcode != WS_OP_BINARY || self.frag_buf.len() <= threshold {
+            return Ok(());
+        }
+        let mut spill = ShipSpillFile::create()?;
+        spill.append(&self.frag_buf)?;
+        self.frag_buf = Vec::new();
+        self.frag_spill = Some(spill);
+        Ok(())
+    }
+}
+
+/// Monotonic suffix for spill file names.
+static SHIP_SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A received message kept in a temp file in the OS temp directory because it is larger than
+/// the client's spill threshold (PRR-061). The file is removed on drop.
+#[derive(Debug)]
+pub struct ShipSpillFile {
+    path: std::path::PathBuf,
+    writer: Option<std::io::BufWriter<std::fs::File>>,
+    len: u64,
+}
+
+impl ShipSpillFile {
+    fn create() -> Result<Self, ShipError> {
+        Self::create_in(&std::env::temp_dir())
+    }
+
+    /// Creates a new spill file in `dir`. A name left behind by an earlier process that had
+    /// the same pid is skipped rather than reused or failing the receive.
+    fn create_in(dir: &std::path::Path) -> Result<Self, ShipError> {
+        const ATTEMPTS: u32 = 64;
+        let mut attempt = 0;
+        loop {
+            let n = SHIP_SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(
+                "antelope-ship-spill-{}-{n}.tmp",
+                std::process::id()
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        writer: Some(std::io::BufWriter::with_capacity(1024 * 1024, file)),
+                        len: 0,
+                    });
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                        && attempt + 1 < ATTEMPTS =>
+                {
+                    attempt += 1;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(), ShipError> {
+        use std::io::Write as _;
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| ShipError::Protocol("SHiP spill file already finished".into()))?;
+        writer.write_all(bytes)?;
+        self.len += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), ShipError> {
+        use std::io::Write as _;
+        if let Some(mut writer) = self.writer.take() {
+            writer.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Total bytes in the file.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// `true` when the file holds no bytes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Opens a reader over `len` bytes starting at `offset`.
+    pub fn reader_at(&self, offset: u64, len: u64) -> std::io::Result<impl std::io::Read + use<>> {
+        use std::io::{Read as _, Seek as _};
+        let mut file = std::fs::File::open(&self.path)?;
+        file.seek(std::io::SeekFrom::Start(offset))?;
+        Ok(std::io::BufReader::with_capacity(
+            256 * 1024,
+            file.take(len),
+        ))
+    }
+}
+
+impl Drop for ShipSpillFile {
+    fn drop(&mut self) {
+        self.writer = None;
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -3934,8 +4570,9 @@ async fn perform_server_handshake(
 
 /// Result of one session read batch run on the blocking pool (PRR-081).
 struct ReadBatchOutcome {
-    /// Encoded `get_blocks_result` frames, in stream order.
-    frames: Vec<Vec<u8>>,
+    /// Encoded `get_blocks_result` messages, in stream order: [`WsOutboundFrame::Binary`], or
+    /// [`WsOutboundFrame::Streamed`] for a block with a payload above the inline limit.
+    frames: Vec<WsOutboundFrame>,
     /// Request state once `frames` are sent: cursor, reversible blocks sent and finalized
     /// watermark. Its `send_credits` is the unused part of the batch budget.
     req: ActiveBlocksRequest,
@@ -4039,21 +4676,25 @@ fn run_read_batch(
         if req.next_block_cursor > latest_to_consider {
             break;
         }
-        let result = build_blocks_result(archive, &status, &req, server_finality_enabled);
-        let emitted_pos = match &result {
-            ShipResult::GetBlocksV0(r) => r.this_block,
-            ShipResult::GetBlocksV1(r) => r.base.this_block,
-            _ => None,
-        };
-        let payload = match result.encode_fc() {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                error = Some(err);
-                break;
+        let (emitted_pos, frame) =
+            match build_blocks_result(archive, &status, &req, server_finality_enabled) {
+                Ok(built) => built,
+                Err(err) => {
+                    error = Some(err);
+                    break;
+                }
+            };
+        // A streamed message ends the batch: it holds its own file handles until sent.
+        let streamed = matches!(frame, WsOutboundFrame::Streamed(_));
+        let frame_len = match &frame {
+            WsOutboundFrame::Streamed(msg) => {
+                usize::try_from(msg.total_len()).unwrap_or(usize::MAX)
             }
+            WsOutboundFrame::Binary(b) => b.len(),
+            WsOutboundFrame::Pong(_) | WsOutboundFrame::Close(_) => 0,
         };
-        bytes = bytes.saturating_add(payload.len());
-        frames.push(payload);
+        bytes = bytes.saturating_add(frame_len);
+        frames.push(frame);
         if let Some(pos) = emitted_pos {
             if pos.block_num <= lib_num {
                 req.finalized_sent_upto = req.finalized_sent_upto.max(pos.block_num);
@@ -4063,6 +4704,9 @@ fn run_read_batch(
         }
         req.next_block_cursor = req.next_block_cursor.saturating_add(1);
         req.send_credits -= 1;
+        if streamed {
+            break;
+        }
     }
     ReadBatchOutcome { frames, req, error }
 }
@@ -4091,6 +4735,41 @@ async fn handle_ship_connection(
     let write_timeout = config.io_timeout;
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
+            if let WsOutboundFrame::Streamed(msg) = &frame {
+                match write_ws_message_streamed(
+                    &mut write_half,
+                    msg,
+                    write_timeout,
+                    SHIP_STREAM_FRAGMENT_BYTES,
+                )
+                .await
+                {
+                    Ok(()) => continue,
+                    Err(StreamedWriteError::Source(err)) => {
+                        // Part of the message may be on the wire: never follow it with another
+                        // message. Close with 1011 (internal error), as the store failed.
+                        tracing::error!(
+                            block_num = msg.block_num,
+                            error = %err,
+                            "SHiP streamed get_blocks_result failed mid-message; closing the connection with 1011"
+                        );
+                        let _ = tokio::time::timeout(
+                            write_timeout,
+                            write_ws_outbound(&mut write_half, &WsOutboundFrame::Close(1011), None),
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(StreamedWriteError::Socket(err)) => {
+                        tracing::debug!(
+                            block_num = msg.block_num,
+                            error = %err,
+                            "SHiP streamed get_blocks_result write failed"
+                        );
+                        break;
+                    }
+                }
+            }
             let is_close = matches!(frame, WsOutboundFrame::Close(_));
             let res = tokio::time::timeout(
                 write_timeout,
@@ -4235,7 +4914,7 @@ async fn handle_ship_connection(
                 }
                 let sent = u32::try_from(outcome.frames.len()).unwrap_or(u32::MAX);
                 for (permit, frame) in read.permits.into_iter().zip(outcome.frames) {
-                    permit.send(WsOutboundFrame::Binary(frame));
+                    permit.send(frame);
                 }
                 let credits = req.send_credits.saturating_sub(sent);
                 *req = outcome.req;
@@ -4267,6 +4946,13 @@ async fn handle_ship_connection(
                         control_queue.push_back(WsOutboundFrame::Pong(data));
                     }
                     Ok(WsInboundMessage::Pong(_)) => {}
+                    Ok(WsInboundMessage::BinarySpilled(_)) => {
+                        // Never produced: the server reader does not spill.
+                        close_code = Some(1009);
+                        break Err(ShipError::Protocol(
+                            "oversized SHiP client message".into(),
+                        ));
+                    }
                     Ok(WsInboundMessage::Text(_)) => {
                         close_code = Some(1003);
                         break Err(ShipError::Protocol(
@@ -4357,7 +5043,18 @@ async fn handle_ship_connection(
         let _ = out_tx.try_send(WsOutboundFrame::Close(code));
     }
     drop(out_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+    // The writer gets a short grace period to flush the close frame. A writer still inside a
+    // streamed multi-fragment message (PRR-061) could otherwise outlive the session (and its
+    // `max_clients` slot) for as long as a slow client keeps reading, so it is aborted; dropping
+    // its write half closes the connection mid-message, which no client can mistake for a
+    // complete message.
+    let writer_abort = writer_task.abort_handle();
+    if tokio::time::timeout(Duration::from_secs(2), writer_task)
+        .await
+        .is_err()
+    {
+        writer_abort.abort();
+    }
     session_result
 }
 
@@ -4381,12 +5078,15 @@ fn reconcile_have_positions(
     }
 }
 
+/// Builds the `get_blocks_result` for `req.next_block_cursor`: an inline
+/// [`WsOutboundFrame::Binary`], or a [`WsOutboundFrame::Streamed`] message when a stored
+/// payload exceeds the store's inline limit (PRR-061). Also returns `this_block`.
 fn build_blocks_result(
     archive: &ShipArchive,
     status: &GetStatusResultV1,
     req: &ActiveBlocksRequest,
     server_finality_enabled: bool,
-) -> ShipResult {
+) -> Result<(Option<BlockPosition>, WsOutboundFrame), ShipError> {
     let block_num = req.next_block_cursor;
     let (traces_enabled, deltas_enabled, archive_finality_enabled) = archive.flags();
     let want_traces = req.fetch_traces && traces_enabled;
@@ -4409,9 +5109,11 @@ fn build_blocks_result(
         traces: None,
         deltas: None,
     };
-    let mut finality_data: Option<Vec<u8>> = None;
+    let mut traces: Option<ShipDeltaPayload> = None;
+    let mut deltas: Option<ShipDeltaPayload> = None;
+    let mut finality_data: Option<ShipDeltaPayload> = None;
 
-    if let Some(rec) = archive.get_block_filtered_now(block_num, mask) {
+    if let Some(rec) = archive.get_block_for_serve(block_num, mask) {
         base.this_block = Some(BlockPosition {
             block_num,
             block_id: rec.block_id,
@@ -4433,10 +5135,10 @@ fn build_blocks_result(
                 .or_else(|| archive.lookup_raw_block(block_num));
         }
         if want_traces {
-            base.traces = rec.traces;
+            traces = rec.traces;
         }
         if want_deltas {
-            base.deltas = rec.deltas;
+            deltas = rec.deltas;
         }
         if want_finality {
             finality_data = rec.finality_data;
@@ -4459,19 +5161,263 @@ fn build_blocks_result(
         }
     }
 
-    if req.is_v1 {
-        ShipResult::GetBlocksV1(GetBlocksResultV1 {
-            base,
-            finality_data,
-        })
-    } else {
-        ShipResult::GetBlocksV0(base)
+    let this_block = base.this_block;
+    let frame = encode_served_blocks_result(req.is_v1, base, traces, deltas, finality_data)?;
+    Ok((this_block, frame))
+}
+
+/// Encodes a `get_blocks_result_v0` / `v1` whose `traces`, `deltas` and `finality_data` come
+/// from [`ShipDeltaPayload`]s. With only inline payloads the bytes are exactly
+/// [`ShipResult::encode_fc`]; otherwise the same bytes are split into parts around the
+/// streamed payloads (PRR-061).
+fn encode_served_blocks_result(
+    is_v1: bool,
+    mut base: GetBlocksResultV0,
+    traces: Option<ShipDeltaPayload>,
+    deltas: Option<ShipDeltaPayload>,
+    finality_data: Option<ShipDeltaPayload>,
+) -> Result<WsOutboundFrame, ShipError> {
+    let is_streamed =
+        |p: &Option<ShipDeltaPayload>| matches!(p, Some(ShipDeltaPayload::Streamed(_)));
+    if !is_streamed(&traces) && !is_streamed(&deltas) && !is_streamed(&finality_data) {
+        let inline = |p: Option<ShipDeltaPayload>| match p {
+            Some(ShipDeltaPayload::Inline(bytes)) => Some(bytes),
+            _ => None,
+        };
+        base.traces = inline(traces);
+        base.deltas = inline(deltas);
+        let result = if is_v1 {
+            ShipResult::GetBlocksV1(GetBlocksResultV1 {
+                base,
+                finality_data: inline(finality_data),
+            })
+        } else {
+            ShipResult::GetBlocksV0(base)
+        };
+        return Ok(WsOutboundFrame::Binary(result.encode_fc()?));
     }
+
+    let block_num = base.this_block.map_or(0, |p| p.block_num);
+    let mut parts = Vec::new();
+    let mut out = Vec::with_capacity(256);
+    out.push(if is_v1 { 2 } else { 1 });
+    base.traces = None;
+    base.deltas = None;
+    let mut w = FcWriter::new();
+    base.head.fc_encode(&mut w)?;
+    base.last_irreversible.fc_encode(&mut w)?;
+    base.this_block.fc_encode(&mut w)?;
+    base.prev_block.fc_encode(&mut w)?;
+    out.extend_from_slice(&w.into_bytes());
+    write_opt_big_bytes(&mut out, base.block.as_deref());
+    let mut push = |payload: Option<ShipDeltaPayload>, out: &mut Vec<u8>| match payload {
+        None => out.push(0),
+        Some(ShipDeltaPayload::Inline(bytes)) => write_opt_big_bytes(out, Some(&bytes)),
+        Some(ShipDeltaPayload::Streamed(handle)) => {
+            out.push(1);
+            write_varuint64(out, handle.len());
+            parts.push(ShipMessagePart::Bytes(std::mem::take(out)));
+            parts.push(ShipMessagePart::Stream(handle));
+        }
+    };
+    push(traces, &mut out);
+    push(deltas, &mut out);
+    if is_v1 {
+        push(finality_data, &mut out);
+    }
+    if !out.is_empty() {
+        parts.push(ShipMessagePart::Bytes(out));
+    }
+    Ok(WsOutboundFrame::Streamed(ShipStreamedMessage {
+        block_num,
+        parts,
+    }))
 }
 
 // ============================================================================
 // Pure-Rust RFC 6455 SHiP v1 WebSocket Client (0 `unsafe`)
 // ============================================================================
+
+/// One `get_blocks_result` field kept in a [`ShipSpillFile`] (PRR-061).
+#[derive(Debug, Clone)]
+pub struct ShipLargeBytes {
+    spill: Arc<ShipSpillFile>,
+    offset: u64,
+    len: u64,
+}
+
+impl ShipLargeBytes {
+    /// Field length in bytes.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// `true` for an empty field.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Opens a reader over the field bytes.
+    pub fn reader(&self) -> std::io::Result<impl std::io::Read + use<>> {
+        self.spill.reader_at(self.offset, self.len)
+    }
+}
+
+/// A `get_blocks_result` received through [`ShipWsClient::recv_result_large`] whose message
+/// was spilled to disk. Fields up to the spill threshold are inline in `result`; larger ones
+/// are `None` there and present in the matching `large_*` field.
+#[derive(Debug, Clone)]
+pub struct ShipLargeBlocksResult {
+    /// `true` for `get_blocks_result_v1`.
+    pub is_v1: bool,
+    /// The result with every field above the spill threshold set to `None`.
+    pub result: GetBlocksResultV1,
+    /// `block` when above the spill threshold.
+    pub large_block: Option<ShipLargeBytes>,
+    /// `traces` when above the spill threshold.
+    pub large_traces: Option<ShipLargeBytes>,
+    /// `deltas` when above the spill threshold.
+    pub large_deltas: Option<ShipLargeBytes>,
+    /// `finality_data` when above the spill threshold.
+    pub large_finality_data: Option<ShipLargeBytes>,
+}
+
+/// Result of [`ShipWsClient::recv_result_large`].
+#[derive(Debug, Clone)]
+pub enum ShipReceivedResult {
+    /// A message that fit in memory.
+    Inline(ShipResult),
+    /// A `get_blocks_result` spilled to a temp file.
+    Large(ShipLargeBlocksResult),
+}
+
+/// Parses a spilled `get_blocks_result_v0` / `v1` (`fc::raw`, see [`ShipResult::encode_fc`])
+/// without loading fields larger than `inline_max` (PRR-061).
+fn parse_spilled_blocks_result(
+    spill: &Arc<ShipSpillFile>,
+    inline_max: usize,
+) -> Result<ShipLargeBlocksResult, ShipError> {
+    use std::io::{Read as _, Seek as _};
+    let file = std::fs::File::open(&spill.path)?;
+    let mut r = std::io::BufReader::with_capacity(256 * 1024, file);
+    let read_u8 = |r: &mut std::io::BufReader<std::fs::File>| -> Result<u8, ShipError> {
+        let mut b = [0u8; 1];
+        r.read_exact(&mut b)?;
+        Ok(b[0])
+    };
+    let read_varuint = |r: &mut std::io::BufReader<std::fs::File>| -> Result<u64, ShipError> {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = read_u8(r)?;
+            if shift >= 64 || (shift == 63 && (b & 0x7f) > 1) {
+                return Err(ShipError::Protocol("varuint64 overflow".into()));
+            }
+            val |= u64::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(val);
+            }
+            shift += 7;
+        }
+    };
+    let read_pos = |r: &mut std::io::BufReader<std::fs::File>| -> Result<BlockPosition, ShipError> {
+        let mut b = [0u8; 36];
+        r.read_exact(&mut b)?;
+        Ok(BlockPosition::fc_decode(&mut FcReader::new(&b))?)
+    };
+    let read_opt_pos =
+        |r: &mut std::io::BufReader<std::fs::File>| -> Result<Option<BlockPosition>, ShipError> {
+            match read_u8(r)? {
+                0 => Ok(None),
+                1 => Ok(Some(read_pos(r)?)),
+                other => Err(ShipError::Protocol(format!(
+                    "invalid optional flag {other}"
+                ))),
+            }
+        };
+    let tag = read_varuint(&mut r)?;
+    let is_v1 = match tag {
+        1 => false,
+        2 => true,
+        other => {
+            return Err(ShipError::Protocol(format!(
+                "spilled SHiP message is result variant {other}, expected get_blocks_result"
+            )));
+        }
+    };
+    let head = read_pos(&mut r)?;
+    let last_irreversible = read_pos(&mut r)?;
+    let this_block = read_opt_pos(&mut r)?;
+    let prev_block = read_opt_pos(&mut r)?;
+    let read_field = |r: &mut std::io::BufReader<std::fs::File>|
+     -> Result<(Option<Vec<u8>>, Option<ShipLargeBytes>), ShipError> {
+        match read_u8(r)? {
+            0 => Ok((None, None)),
+            1 => {
+                let len = read_varuint(r)?;
+                let offset = r.stream_position()?;
+                if offset.checked_add(len).is_none_or(|end| end > spill.len()) {
+                    return Err(ShipError::Protocol(format!(
+                        "spilled SHiP field of {len} bytes at offset {offset} overruns the message"
+                    )));
+                }
+                if len <= inline_max as u64 {
+                    let mut bytes = vec![0u8; usize::try_from(len).unwrap_or(0)];
+                    r.read_exact(&mut bytes)?;
+                    return Ok((Some(bytes), None));
+                }
+                let skip = i64::try_from(len)
+                    .map_err(|_| ShipError::Protocol("spilled SHiP field too long".into()))?;
+                r.seek_relative(skip)?;
+                Ok((
+                    None,
+                    Some(ShipLargeBytes {
+                        spill: Arc::clone(spill),
+                        offset,
+                        len,
+                    }),
+                ))
+            }
+            other => Err(ShipError::Protocol(format!("invalid optional flag {other}"))),
+        }
+    };
+    let (block, large_block) = read_field(&mut r)?;
+    let (traces, large_traces) = read_field(&mut r)?;
+    let (deltas, large_deltas) = read_field(&mut r)?;
+    let (finality_data, large_finality_data) = if is_v1 {
+        read_field(&mut r)?
+    } else {
+        (None, None)
+    };
+    let end = r.stream_position()?;
+    if end != spill.len() {
+        return Err(ShipError::Protocol(format!(
+            "spilled SHiP message has {} trailing bytes",
+            spill.len().saturating_sub(end)
+        )));
+    }
+    Ok(ShipLargeBlocksResult {
+        is_v1,
+        result: GetBlocksResultV1 {
+            base: GetBlocksResultV0 {
+                head,
+                last_irreversible,
+                this_block,
+                prev_block,
+                block,
+                traces,
+                deltas,
+            },
+            finality_data,
+        },
+        large_block,
+        large_traces,
+        large_deltas,
+        large_finality_data,
+    })
+}
 
 /// Async pure-Rust RFC 6455 SHiP v1 WebSocket client for integration tests and tooling.
 pub struct ShipWsClient {
@@ -4619,6 +5565,64 @@ impl ShipWsClient {
                 .map_err(|_| ShipError::Timeout(self.timeout))??;
             match msg {
                 WsInboundMessage::Binary(bytes) => return ShipResult::decode_fc(&bytes),
+                WsInboundMessage::BinarySpilled(_) => {
+                    return Err(ShipError::Protocol(
+                        "unexpected spilled message on an inline receive".into(),
+                    ));
+                }
+                WsInboundMessage::Ping(data) => {
+                    let mask = Self::next_mask();
+                    write_ws_frame(&mut self.writer, WS_OP_PONG, &data, Some(mask)).await?;
+                }
+                WsInboundMessage::Pong(_) => {}
+                WsInboundMessage::Close => return Err(ShipError::Closed),
+                WsInboundMessage::Text(_) => {
+                    return Err(ShipError::Protocol(
+                        "unexpected text frame while awaiting binary SHiP result".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Raises the cap on one reassembled message received through
+    /// [`Self::recv_result_large`] (default: the per-frame cap given to [`Self::connect`]).
+    /// Every single frame stays capped at that per-frame cap.
+    pub fn set_max_message_bytes(&mut self, max_message_bytes: u64) {
+        self.reader.max_message_bytes = max_message_bytes;
+    }
+
+    /// Like [`Self::recv_result`], but a binary message larger than `spill_threshold` bytes is
+    /// written to a temp file as it arrives instead of being reassembled in memory (PRR-061),
+    /// so a fragmented message of any size up to [`Self::set_max_message_bytes`] can be
+    /// received, such as Spring's initial full-state `chain_state_history` entry. Such a
+    /// message must be a `get_blocks_result`; its fields above `spill_threshold` stay on disk
+    /// as [`ShipLargeBytes`].
+    pub async fn recv_result_large(
+        &mut self,
+        spill_threshold: usize,
+    ) -> Result<ShipReceivedResult, ShipError> {
+        loop {
+            let msg = tokio::time::timeout(
+                self.timeout,
+                self.reader.read_message_spilling(Some(spill_threshold)),
+            )
+            .await
+            .map_err(|_| ShipError::Timeout(self.timeout))??;
+            match msg {
+                WsInboundMessage::Binary(bytes) => {
+                    return ShipResult::decode_fc(&bytes).map(ShipReceivedResult::Inline);
+                }
+                WsInboundMessage::BinarySpilled(spill) => {
+                    let parsed = tokio::task::spawn_blocking(move || {
+                        parse_spilled_blocks_result(&spill, spill_threshold)
+                    })
+                    .await
+                    .map_err(|err| {
+                        ShipError::Protocol(format!("SHiP spill parse task failed: {err}"))
+                    })??;
+                    return Ok(ShipReceivedResult::Large(parsed));
+                }
                 WsInboundMessage::Ping(data) => {
                     let mask = Self::next_mask();
                     write_ws_frame(&mut self.writer, WS_OP_PONG, &data, Some(mask)).await?;
@@ -4687,6 +5691,13 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     use std::str::FromStr;
+
+    fn inline_frame(frame: &WsOutboundFrame) -> &[u8] {
+        match frame {
+            WsOutboundFrame::Binary(bytes) => bytes,
+            other => panic!("expected an inline binary frame, got {other:?}"),
+        }
+    }
 
     fn test_id(byte: u8) -> Checksum256 {
         Checksum256::from_bytes([byte; 32])
@@ -6707,7 +7718,7 @@ mod tests {
         let out = run_read_batch(&archive, req.clone(), 10, usize::MAX, true);
         assert!(!out.req.reconcile_due);
         assert_eq!(out.frames.len(), 1, "fork B block 11 is resent");
-        match ShipResult::decode_fc(&out.frames[0]).expect("decode") {
+        match ShipResult::decode_fc(inline_frame(&out.frames[0])).expect("decode") {
             ShipResult::GetBlocksV0(r) => assert_eq!(r.this_block, Some(fork_b_11_pos)),
             other => panic!("unexpected result {other:?}"),
         }
@@ -6764,9 +7775,648 @@ mod tests {
         let out = run_read_batch(&archive, out.req, 3, 1, true);
         assert_eq!(out.frames.len(), 1);
         assert_eq!(out.req.next_block_cursor, 5);
-        match ShipResult::decode_fc(&out.frames[0]).expect("decode") {
+        match ShipResult::decode_fc(inline_frame(&out.frames[0])).expect("decode") {
             ShipResult::GetBlocksV0(r) => assert_eq!(r.this_block.map(|p| p.block_num), Some(4)),
             other => panic!("unexpected result {other:?}"),
         }
+    }
+
+    // ---- PRR-061 (reader): streamed get_blocks_result for entries above the inline limit ----
+
+    const PRR061_INLINE: usize = 64 * 1024;
+    const PRR061_BIG: usize = 2_500_000 + 17;
+
+    fn prr061_id(bn: u32, salt: u8) -> Checksum256 {
+        let mut b = [salt; 32];
+        b[0..4].copy_from_slice(&bn.to_be_bytes());
+        Checksum256::from_bytes(b)
+    }
+
+    /// Deterministic, poorly compressible bytes.
+    fn prr061_noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn prr061_record(bn: u32, deltas: Vec<u8>) -> ShipBlockRecord {
+        ShipBlockRecord {
+            block_num: bn,
+            block_id: prr061_id(bn, 0x61),
+            prev_block_id: (bn > 1).then(|| prr061_id(bn - 1, 0x61)),
+            raw_block: None,
+            traces: Some(vec![0xAA; 64]),
+            deltas: Some(deltas),
+            finality_data: Some(vec![0xCC; 32]),
+        }
+    }
+
+    /// Writes blocks 1..=3 (block 2 carrying `big` deltas) into a Spring-format directory.
+    fn prr061_seed_spring(dir: &std::path::Path, big: &[u8], max_inline: usize) {
+        use crate::ship_store::{ShipDiskStoreOptions, ShipStorageFormat};
+        let mut store = ShipDiskStore::open_with_options(
+            dir,
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Spring,
+                zlib_level: 1,
+                sync_on_append: false,
+                max_inline_payload_bytes: max_inline,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("open Spring store");
+        for bn in 1u32..=3 {
+            let deltas = if bn == 2 {
+                big.to_vec()
+            } else {
+                vec![bn as u8; 100]
+            };
+            store.append(&prr061_record(bn, deltas)).expect("append");
+        }
+        store.sync_all().expect("sync");
+    }
+
+    fn prr061_get_blocks(start: u32, end: u32) -> ShipRequest {
+        ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+            base: GetBlocksRequestV0 {
+                start_block_num: start,
+                end_block_num: end,
+                max_messages_in_flight: 8,
+                have_positions: vec![],
+                irreversible_only: false,
+                fetch_block: false,
+                fetch_traces: true,
+                fetch_deltas: true,
+            },
+            fetch_finality_data: true,
+        })
+    }
+
+    /// One raw WebSocket frame read from the server side of a [`ShipWsClient`].
+    async fn prr061_raw_frame(ws: &mut ShipWsClient) -> Option<(bool, u8, Vec<u8>)> {
+        let r = &mut ws.reader.reader;
+        let mut hdr = [0u8; 2];
+        if r.read_exact(&mut hdr).await.is_err() {
+            return None;
+        }
+        assert_eq!(hdr[1] & 0x80, 0, "server frames are unmasked");
+        let len = match hdr[1] & 0x7f {
+            126 => {
+                let mut b = [0u8; 2];
+                r.read_exact(&mut b).await.expect("len16");
+                u64::from(u16::from_be_bytes(b))
+            }
+            127 => {
+                let mut b = [0u8; 8];
+                r.read_exact(&mut b).await.expect("len64");
+                u64::from_be_bytes(b)
+            }
+            n => u64::from(n),
+        };
+        let mut payload = vec![0u8; usize::try_from(len).expect("len")];
+        r.read_exact(&mut payload).await.expect("payload");
+        Some(((hdr[0] & 0x80) != 0, hdr[0] & 0x0f, payload))
+    }
+
+    /// Reads one data message as raw frames: `(frames as (fin, opcode, len), concatenation)`.
+    async fn prr061_raw_message(ws: &mut ShipWsClient) -> (Vec<(bool, u8, usize)>, Vec<u8>) {
+        let mut frames = Vec::new();
+        let mut bytes = Vec::new();
+        loop {
+            let (fin, op, payload) =
+                tokio::time::timeout(Duration::from_secs(60), prr061_raw_frame(ws))
+                    .await
+                    .expect("frame in time")
+                    .expect("frame");
+            frames.push((fin, op, payload.len()));
+            bytes.extend_from_slice(&payload);
+            if fin {
+                return (frames, bytes);
+            }
+        }
+    }
+
+    fn prr061_assert_fragmented(frames: &[(bool, u8, usize)], total: usize) {
+        assert!(
+            frames.len() >= 3,
+            "expected a fragmented message: {frames:?}"
+        );
+        assert_eq!(frames[0].1, WS_OP_BINARY);
+        assert!(!frames[0].0, "first fragment has FIN=0");
+        for (i, (fin, op, len)) in frames.iter().enumerate() {
+            if i > 0 {
+                assert_eq!(*op, WS_OP_CONTINUATION);
+            }
+            assert_eq!(*fin, i + 1 == frames.len());
+            if i + 1 < frames.len() {
+                assert_eq!(*len, SHIP_STREAM_FRAGMENT_BYTES);
+            }
+        }
+        assert_eq!(frames.iter().map(|f| f.2).sum::<usize>(), total);
+    }
+
+    #[test]
+    fn prr061_streamed_parts_concatenate_to_the_inline_encoding() {
+        use std::io::Read as _;
+        let big = prr061_noise(300_000, 9);
+        let traces = vec![0x5Au8; 200];
+        let base = GetBlocksResultV0 {
+            head: BlockPosition {
+                block_num: 9,
+                block_id: prr061_id(9, 1),
+            },
+            last_irreversible: BlockPosition {
+                block_num: 8,
+                block_id: prr061_id(8, 1),
+            },
+            this_block: Some(BlockPosition {
+                block_num: 5,
+                block_id: prr061_id(5, 1),
+            }),
+            prev_block: Some(BlockPosition {
+                block_num: 4,
+                block_id: prr061_id(4, 1),
+            }),
+            block: Some(vec![1, 2, 3]),
+            traces: None,
+            deltas: None,
+        };
+        let handle = |bytes: Vec<u8>| {
+            let len = bytes.len() as u64;
+            let shared = Arc::new(bytes);
+            ShipDeltaPayload::Streamed(ShipStreamHandle::new(
+                5,
+                prr061_id(5, 1),
+                len,
+                Arc::new(move || {
+                    Ok(Box::new(std::io::Cursor::new(shared.as_ref().clone()))
+                        as Box<dyn std::io::Read + Send>)
+                }),
+            ))
+        };
+        for is_v1 in [false, true] {
+            let inline = {
+                let mut b = base.clone();
+                b.traces = Some(traces.clone());
+                b.deltas = Some(big.clone());
+                if is_v1 {
+                    ShipResult::GetBlocksV1(GetBlocksResultV1 {
+                        base: b,
+                        finality_data: Some(big[..1000].to_vec()),
+                    })
+                } else {
+                    ShipResult::GetBlocksV0(b)
+                }
+                .encode_fc()
+                .unwrap()
+            };
+            let frame = encode_served_blocks_result(
+                is_v1,
+                base.clone(),
+                Some(ShipDeltaPayload::Inline(traces.clone())),
+                Some(handle(big.clone())),
+                Some(handle(big[..1000].to_vec())),
+            )
+            .unwrap();
+            let WsOutboundFrame::Streamed(msg) = frame else {
+                panic!("expected a streamed message");
+            };
+            assert_eq!(msg.total_len(), inline.len() as u64);
+            let mut joined = Vec::new();
+            for part in &msg.parts {
+                match part {
+                    ShipMessagePart::Bytes(b) => joined.extend_from_slice(b),
+                    ShipMessagePart::Stream(h) => {
+                        h.open().unwrap().read_to_end(&mut joined).unwrap();
+                    }
+                }
+            }
+            assert_eq!(joined, inline, "is_v1={is_v1}");
+        }
+        // Inline-only payloads keep the single-frame path, byte for byte.
+        let frame = encode_served_blocks_result(
+            true,
+            base.clone(),
+            Some(ShipDeltaPayload::Inline(traces.clone())),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut expected = base;
+        expected.traces = Some(traces);
+        assert!(matches!(
+            frame,
+            WsOutboundFrame::Binary(ref b) if *b == ShipResult::GetBlocksV1(GetBlocksResultV1 {
+                base: expected,
+                finality_data: None,
+            })
+            .encode_fc()
+            .unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn prr061_streamed_writer_rejects_a_source_shorter_than_advertised() {
+        let (mut tx, mut rx) = tokio::io::duplex(8 * 1024 * 1024);
+        let msg = ShipStreamedMessage {
+            block_num: 7,
+            parts: vec![
+                ShipMessagePart::Bytes(vec![2, 0, 0]),
+                ShipMessagePart::Stream(ShipStreamHandle::new(
+                    7,
+                    prr061_id(7, 1),
+                    3 * 1024 * 1024,
+                    // Yields 2.5 MiB of the advertised 3 MiB.
+                    Arc::new(|| {
+                        Ok(Box::new(std::io::Cursor::new(vec![0x11u8; 5 * 512 * 1024]))
+                            as Box<dyn std::io::Read + Send>)
+                    }),
+                )),
+            ],
+        };
+        let res =
+            write_ws_message_streamed(&mut tx, &msg, Duration::from_secs(5), 1024 * 1024).await;
+        assert!(matches!(res, Err(StreamedWriteError::Source(_))), "{res:?}");
+        drop(tx);
+        let mut written = Vec::new();
+        rx.read_to_end(&mut written).await.unwrap();
+        // Two full fragments went out, neither with FIN=1.
+        let mut pos = 0usize;
+        let mut frames = 0;
+        while pos < written.len() {
+            let fin = written[pos] & 0x80 != 0;
+            assert!(!fin, "no fragment of an incomplete message may carry FIN=1");
+            let len = match written[pos + 1] & 0x7f {
+                127 => {
+                    let l = u64::from_be_bytes(written[pos + 2..pos + 10].try_into().unwrap());
+                    pos += 10;
+                    usize::try_from(l).unwrap()
+                }
+                126 => {
+                    let l = u16::from_be_bytes(written[pos + 2..pos + 4].try_into().unwrap());
+                    pos += 4;
+                    usize::from(l)
+                }
+                n => {
+                    pos += 2;
+                    usize::from(n)
+                }
+            };
+            pos += len;
+            frames += 1;
+        }
+        assert_eq!(frames, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prr061_hybrid_serves_large_spring_entry_as_fragmented_message() {
+        use crate::ship_store::{ShipDiskStoreOptions, ShipStorageFormat};
+        let spring_dir = tempfile::tempdir().expect("spring dir");
+        let hybrid_dir = tempfile::tempdir().expect("hybrid dir");
+        let big = prr061_noise(PRR061_BIG, 11);
+        prr061_seed_spring(
+            spring_dir.path(),
+            &big,
+            ShipDiskStoreOptions::default().max_inline_payload_bytes,
+        );
+
+        let chain_id = test_id(0x61);
+        let hybrid = ShipDiskStore::open_with_options(
+            hybrid_dir.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Hybrid,
+                spring_dir: Some(spring_dir.path().to_path_buf()),
+                chain_id: Some(chain_id),
+                max_inline_payload_bytes: PRR061_INLINE,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("mount Hybrid over a Spring log with a large entry");
+        let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, true, hybrid);
+        let server = ShipServer::bind(
+            ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            archive.clone(),
+        )
+        .await
+        .expect("bind");
+        let (mut ws, _) = ShipWsClient::connect(
+            server.local_addr(),
+            Duration::from_secs(10),
+            2 * 1024 * 1024,
+        )
+        .await
+        .expect("connect");
+        ws.send_request(&prr061_get_blocks(1, 4))
+            .await
+            .expect("send");
+
+        for bn in 1u32..=3 {
+            let (frames, bytes) = prr061_raw_message(&mut ws).await;
+            let ShipResult::GetBlocksV1(r) = ShipResult::decode_fc(&bytes).expect("decode") else {
+                panic!("expected get_blocks_result_v1");
+            };
+            assert_eq!(r.base.this_block.map(|p| p.block_num), Some(bn));
+            assert_eq!(r.base.traces.as_deref(), Some(&[0xAA; 64][..]));
+            assert_eq!(r.finality_data.as_deref(), Some(&[0xCC; 32][..]));
+            assert_eq!(
+                ShipResult::GetBlocksV1(r.clone()).encode_fc().unwrap(),
+                bytes,
+                "the reassembled message is the exact inline encoding"
+            );
+            if bn == 2 {
+                prr061_assert_fragmented(&frames, bytes.len());
+                assert!(r.base.deltas.as_deref() == Some(big.as_slice()));
+            } else {
+                assert_eq!(frames, vec![(true, WS_OP_BINARY, bytes.len())]);
+                assert_eq!(r.base.deltas, Some(vec![bn as u8; 100]));
+            }
+        }
+        // Streaming never fills the hot RAM cache.
+        assert_eq!(archive.retained_len(), 0);
+        assert_eq!(archive.writer_progress().read_errors_total, 0);
+        ws.close().await.expect("close");
+        server.shutdown();
+        server.wait_stopped().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prr061_streamed_source_error_mid_message_closes_1011() {
+        use crate::ship_store::{ShipDiskStoreOptions, ShipStorageFormat};
+        let dir = tempfile::tempdir().expect("dir");
+        let big = prr061_noise(PRR061_BIG, 12);
+        prr061_seed_spring(dir.path(), &big, PRR061_INLINE);
+        let chain_id = test_id(0x62);
+        let disk = ShipDiskStore::open_with_options(
+            dir.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Spring,
+                max_inline_payload_bytes: PRR061_INLINE,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("open Spring store");
+        let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, true, disk);
+
+        // Corrupt block 2's zlib data near its end, after the store opened: the stream only
+        // notices at the Adler-32 check, well after the first fragments went out.
+        let log_path = dir.path().join("chain_state_history.log");
+        let index = std::fs::read(dir.path().join("chain_state_history.index")).unwrap();
+        let entry = usize::try_from(u64::from_le_bytes(index[8..16].try_into().unwrap())).unwrap();
+        let mut log = std::fs::read(&log_path).unwrap();
+        let payload_size = usize::try_from(u64::from_le_bytes(
+            log[entry + 40..entry + 48].try_into().unwrap(),
+        ))
+        .unwrap();
+        log[entry + 48 + payload_size - 100] ^= 0xFF;
+        {
+            use std::io::{Seek as _, Write as _};
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&log_path)
+                .unwrap();
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(&log).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let server = ShipServer::bind(
+            ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            archive.clone(),
+        )
+        .await
+        .expect("bind");
+        let (mut ws, _) = ShipWsClient::connect(
+            server.local_addr(),
+            Duration::from_secs(10),
+            2 * 1024 * 1024,
+        )
+        .await
+        .expect("connect");
+        ws.send_request(&prr061_get_blocks(2, 4))
+            .await
+            .expect("send");
+
+        let mut data_frames = Vec::new();
+        let close = loop {
+            let (fin, op, payload) =
+                tokio::time::timeout(Duration::from_secs(60), prr061_raw_frame(&mut ws))
+                    .await
+                    .expect("frame in time")
+                    .expect("server closes with a Close frame");
+            if op == WS_OP_CLOSE {
+                break payload;
+            }
+            data_frames.push((fin, op, payload.len()));
+        };
+        assert_eq!(close, 1011u16.to_be_bytes().to_vec(), "close code 1011");
+        assert!(
+            !data_frames.is_empty(),
+            "fragments were sent before the failure"
+        );
+        assert_eq!(data_frames[0].1, WS_OP_BINARY);
+        assert!(
+            data_frames.iter().all(|(fin, _, _)| !fin),
+            "a partial message never completes and is never followed by another: {data_frames:?}"
+        );
+        // Nothing follows the Close frame.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(30), prr061_raw_frame(&mut ws))
+                .await
+                .expect("socket closes")
+                .is_none()
+        );
+        server.shutdown();
+        server.wait_stopped().await;
+    }
+
+    fn prr061_ws_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![if fin { 0x80 | opcode } else { opcode }];
+        if payload.len() < 126 {
+            frame.push(payload.len() as u8);
+        } else {
+            frame.push(126);
+            frame.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+        }
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[tokio::test]
+    async fn prr061_spilling_reader_keeps_fragmented_text_capped_at_max_frame_bytes() {
+        let piece = vec![0x5Au8; 1000];
+        for opcode in [WS_OP_TEXT, WS_OP_BINARY] {
+            let (mut tx, rx) = tokio::io::duplex(64 * 1024);
+            let mut reader = WsFrameReader::new(rx, false, 1024);
+            reader.max_message_bytes = 1 << 20;
+            let mut wire = prr061_ws_frame(false, opcode, &piece);
+            wire.extend(prr061_ws_frame(false, WS_OP_CONTINUATION, &piece));
+            wire.extend(prr061_ws_frame(true, WS_OP_CONTINUATION, &piece));
+            tx.write_all(&wire).await.unwrap();
+            let res = reader.read_message_spilling(Some(512)).await;
+            if opcode == WS_OP_TEXT {
+                // Text never spills, so it may not grow past one frame's cap in memory.
+                assert!(
+                    matches!(
+                        res,
+                        Err(ShipError::FrameTooLarge {
+                            len: 2000,
+                            max: 1024
+                        })
+                    ),
+                    "{res:?}"
+                );
+            } else {
+                let Ok(WsInboundMessage::BinarySpilled(spill)) = res else {
+                    panic!("binary message spills: {res:?}");
+                };
+                assert_eq!(spill.len(), 3000);
+            }
+        }
+    }
+
+    #[test]
+    fn prr061_spill_file_skips_names_left_by_an_earlier_process() {
+        let dir = tempfile::tempdir().expect("dir");
+        let next = SHIP_SPILL_COUNTER.load(Ordering::Relaxed);
+        for n in next..next + 8 {
+            std::fs::write(
+                dir.path().join(format!(
+                    "antelope-ship-spill-{}-{n}.tmp",
+                    std::process::id()
+                )),
+                b"stale",
+            )
+            .unwrap();
+        }
+        let mut spill = ShipSpillFile::create_in(dir.path()).expect("a fresh name is used");
+        spill.append(b"new").unwrap();
+        spill.finish().unwrap();
+        assert_eq!(spill.len(), 3);
+        let mut back = Vec::new();
+        std::io::Read::read_to_end(&mut spill.reader_at(0, 3).unwrap(), &mut back).unwrap();
+        assert_eq!(back, b"new");
+    }
+
+    /// A session that ends while its writer is inside a streamed message aborts that writer
+    /// after the grace period: the client slot is released and the socket closes mid-message
+    /// instead of a detached writer streaming on (PRR-061).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prr061_streaming_writer_does_not_outlive_its_session() {
+        use crate::ship_store::{ShipDiskStoreOptions, ShipStorageFormat};
+        let dir = tempfile::tempdir().expect("dir");
+        // Far more than loopback socket buffers hold, yet cheap to deflate.
+        let mut big = vec![0u8; 32 * 1024 * 1024];
+        for (i, b) in big.iter_mut().enumerate().step_by(4096) {
+            *b = (i >> 12) as u8;
+        }
+        prr061_seed_spring(dir.path(), &big, PRR061_INLINE);
+        let chain_id = test_id(0x63);
+        let disk = ShipDiskStore::open_with_options(
+            dir.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Spring,
+                max_inline_payload_bytes: PRR061_INLINE,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("open Spring store");
+        let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, true, disk);
+        let mut config = ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        // Far longer than the test: only the abort can end a writer blocked on a fragment.
+        config.io_timeout = Duration::from_secs(600);
+        let server = ShipServer::bind(config, archive).await.expect("bind");
+        let (mut ws, _) = ShipWsClient::connect(
+            server.local_addr(),
+            Duration::from_secs(10),
+            2 * 1024 * 1024,
+        )
+        .await
+        .expect("connect");
+        ws.send_request(&prr061_get_blocks(2, 3))
+            .await
+            .expect("send");
+        let (fin, op, first) =
+            tokio::time::timeout(Duration::from_secs(60), prr061_raw_frame(&mut ws))
+                .await
+                .expect("frame in time")
+                .expect("first fragment");
+        assert!(!fin);
+        assert_eq!(op, WS_OP_BINARY);
+        assert_eq!(first.len(), SHIP_STREAM_FRAGMENT_BYTES);
+
+        // Close, then stop reading.
+        write_ws_frame(
+            &mut ws.writer,
+            WS_OP_CLOSE,
+            &1000u16.to_be_bytes(),
+            Some(ShipWsClient::next_mask()),
+        )
+        .await
+        .expect("send close");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while server.active_clients() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the session releases its client slot"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Draining now must end well short of the full message: the writer was aborted.
+        let mut rest = Vec::new();
+        let drained = tokio::time::timeout(
+            Duration::from_secs(60),
+            ws.reader.reader.read_to_end(&mut rest),
+        )
+        .await
+        .expect("the server closes the socket");
+        if let Err(err) = drained {
+            assert!(
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ),
+                "{err}"
+            );
+        }
+        assert!(
+            first.len() + rest.len() < big.len(),
+            "the message was not completed after the session ended ({} bytes drained)",
+            rest.len()
+        );
+        // No complete frame after the first carries FIN=1 or a Close.
+        let mut pos = 0usize;
+        while pos + 10 <= rest.len() {
+            let (hdr, len) = match rest[pos + 1] & 0x7f {
+                127 => (
+                    10,
+                    usize::try_from(u64::from_be_bytes(
+                        rest[pos + 2..pos + 10].try_into().unwrap(),
+                    ))
+                    .unwrap(),
+                ),
+                126 => (
+                    4,
+                    usize::from(u16::from_be_bytes(
+                        rest[pos + 2..pos + 4].try_into().unwrap(),
+                    )),
+                ),
+                n => (2, usize::from(n)),
+            };
+            if pos + hdr + len > rest.len() {
+                break;
+            }
+            assert_eq!(rest[pos] & 0x0f, WS_OP_CONTINUATION);
+            assert_eq!(rest[pos] & 0x80, 0, "no fragment completes the message");
+            pos += hdr + len;
+        }
+        server.shutdown();
+        server.wait_stopped().await;
     }
 }

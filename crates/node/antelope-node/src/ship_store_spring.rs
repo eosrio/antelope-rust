@@ -38,7 +38,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -107,11 +107,29 @@ pub const MAX_SPRING_ZLIB_LEVEL: u8 = 9;
 /// Default maximum number of sealed-segment file handles cached in the LRU FD pool.
 pub const DEFAULT_MAX_OPEN_SEGMENT_HANDLES: usize = 8;
 
-/// Hard upper bound on uncompressed bytes for a single SHiP stream record (`256 MiB`).
+/// Hard upper bound on uncompressed bytes for a single SHiP stream record this crate writes
+/// in one piece (`256 MiB`), and the default inline-materialization limit for reads.
 pub const MAX_SHIP_RECORD_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 
-/// Hard upper bound on on-disk `payload_size` (allows 256 MiB uncompressed + level-0 zlib framing overhead).
+/// Default largest uncompressed entry [`SpringShipCatalog::get_entry`] materializes in memory
+/// (PRR-061). Larger entries, such as Spring's initial full-state `chain_state_history` entry,
+/// are read through [`SpringShipCatalog::open_entry_reader`] instead.
+pub const DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES: usize = MAX_SHIP_RECORD_PAYLOAD_BYTES;
+
+/// Largest on-disk `payload_size` this crate appends in one buffered write (256 MiB uncompressed
+/// plus level-0 zlib framing overhead). It is also the plausibility bound for the header of a
+/// torn final entry. Reads accept any `payload_size` that fits inside the log file, as Spring
+/// does (`payload_size` is a `u64` with no ceiling).
 const MAX_ON_DISK_PAYLOAD_BYTES: u64 = (MAX_SHIP_RECORD_PAYLOAD_BYTES as u64) + 64 * 1024;
+
+/// Uncompressed bytes `open` and crash recovery inflate to check an entry's zlib stream. A
+/// larger entry is checked up to this many output bytes (header, trailer, sub-header and the
+/// leading zlib data); the rest is verified while it streams to a client.
+const MAX_OPEN_VERIFY_UNCOMPRESSED_BYTES: u64 = MAX_SHIP_RECORD_PAYLOAD_BYTES as u64;
+
+/// Number of uncompressed lengths of Leap 3 / EOSIO 2.0 entries a catalog remembers, so the
+/// counting pass Spring runs for those generations (`log.hpp:76-82`) is not repeated per read.
+const ENTRY_LEN_CACHE_CAPACITY: usize = 32;
 
 /// Exclusive OS writer lock filename created in writable directories.
 pub const LOCK_FILENAME: &str = ".antelope.lock";
@@ -307,15 +325,12 @@ impl SpringLogHeader {
 
     /// Validates magic prefix, `version == 0`, known feature flags, and `block_num >= 1`.
     ///
+    /// `payload_size` has no fixed ceiling (Spring stores it as an unbounded `u64`); use
+    /// [`Self::validate_in_log`] to bound it by the log file that holds the entry.
+    ///
     /// `allow_pruned_feature` must be `true` only when reading Entry 0 (offset `0`).
     pub fn validate(&self, allow_pruned_feature: bool) -> Result<u32, SpringShipError> {
         self.validate_magic(allow_pruned_feature)?;
-        if self.payload_size > MAX_ON_DISK_PAYLOAD_BYTES {
-            return Err(SpringShipError::Corrupt(format!(
-                "Spring SHiP payload_size {} exceeds ceiling {MAX_ON_DISK_PAYLOAD_BYTES}",
-                self.payload_size
-            )));
-        }
         let bn = block_num_from_id(&self.block_id);
         if bn == 0 {
             return Err(SpringShipError::Corrupt(
@@ -323,6 +338,28 @@ impl SpringLogHeader {
             ));
         }
         Ok(bn)
+    }
+
+    /// [`Self::validate`] plus the real bound on `payload_size` (PRR-061): the whole entry
+    /// (`48 + payload_size + 8` bytes at `offset`) must end at or before `log_end`, computed
+    /// with overflow-checked arithmetic, so a corrupt size can never point past the file.
+    pub fn validate_in_log(
+        &self,
+        offset: u64,
+        log_end: u64,
+        allow_pruned_feature: bool,
+    ) -> Result<u32, SpringShipError> {
+        let bn = self.validate(allow_pruned_feature)?;
+        match self
+            .total_entry_bytes()
+            .and_then(|total| offset.checked_add(total))
+        {
+            Some(end) if end <= log_end => Ok(bn),
+            _ => Err(SpringShipError::Corrupt(format!(
+                "Spring SHiP entry at offset {offset} declares payload_size {} past log end {log_end}",
+                self.payload_size
+            ))),
+        }
     }
 
     /// Returns `true` if `ship_feature_pruned_log` (bit 0) is set in `magic`.
@@ -399,6 +436,20 @@ pub enum SpringShipError {
         /// Lowest block the caller must keep (committed chain state head).
         floor: u32,
     },
+    /// The entry is larger than the inline-materialization limit (PRR-061). It is valid; read
+    /// it with [`SpringShipCatalog::open_entry_reader`] / [`SpringEntrySource`] instead.
+    #[error(
+        "Spring SHiP entry at block {block_num} ({len} bytes or more) exceeds the inline limit of {limit} bytes and must be streamed"
+    )]
+    EntryTooLargeForInline {
+        /// Block number of the entry.
+        block_num: u32,
+        /// Declared uncompressed length, or a lower bound when the payload generation does not
+        /// record it (Leap 3 / EOSIO 2.0) or only the compressed size is known.
+        len: u64,
+        /// Inline limit in force.
+        limit: u64,
+    },
 }
 
 impl From<SpringShipError> for ShipStoreError {
@@ -422,6 +473,15 @@ impl From<SpringShipError> for ShipStoreError {
                 format!("directory lock already held: {}", path.display()),
             )),
             err @ SpringShipError::CatalogTipsBelowFloor { .. } => Self::Corrupt(err.to_string()),
+            SpringShipError::EntryTooLargeForInline {
+                block_num,
+                len,
+                limit,
+            } => Self::EntryTooLargeForInline {
+                block_num,
+                len,
+                limit,
+            },
         }
     }
 }
@@ -456,6 +516,11 @@ pub struct SpringShipCatalogConfig {
     /// (default [`TailRecoveryMode::Bounded`]: only a backed-up torn tail; deeper corruption
     /// fails closed). [`TailRecoveryMode::Repair`] is reserved for explicit operator repairs.
     pub tail_recovery: TailRecoveryMode,
+    /// Largest uncompressed entry a read materializes in memory (default
+    /// [`DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES`]). Larger entries are rejected inline with
+    /// [`SpringShipError::EntryTooLargeForInline`] and served through
+    /// [`SpringShipCatalog::open_entry_reader`] (PRR-061). Must be `>= 1`.
+    pub max_inline_payload_bytes: usize,
 }
 
 impl Default for SpringShipCatalogConfig {
@@ -470,6 +535,7 @@ impl Default for SpringShipCatalogConfig {
             sync_on_append: true,
             max_open_segment_handles: DEFAULT_MAX_OPEN_SEGMENT_HANDLES,
             tail_recovery: TailRecoveryMode::Bounded,
+            max_inline_payload_bytes: DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES,
         }
     }
 }
@@ -485,6 +551,11 @@ impl SpringShipCatalogConfig {
         if self.max_open_segment_handles == 0 {
             return Err(SpringShipError::InvalidConfig(
                 "max_open_segment_handles must be >= 1".into(),
+            ));
+        }
+        if self.max_inline_payload_bytes == 0 {
+            return Err(SpringShipError::InvalidConfig(
+                "max_inline_payload_bytes must be >= 1".into(),
             ));
         }
         Ok(())
@@ -1006,9 +1077,11 @@ fn decode_spring_payload_with_limit(
             let uncompressed_u64 =
                 u64::from_le_bytes(framed_payload[4..12].try_into().expect("8 bytes"));
             if uncompressed_u64 > max_uncompressed as u64 {
-                return Err(SpringShipError::Corrupt(format!(
-                    "declared uncompressed payload {uncompressed_u64} bytes exceeds ceiling {max_uncompressed} at block {block_num}"
-                )));
+                return Err(SpringShipError::EntryTooLargeForInline {
+                    block_num,
+                    len: uncompressed_u64,
+                    limit: max_uncompressed as u64,
+                });
             }
             let expected_len = usize::try_from(uncompressed_u64).map_err(|_| {
                 SpringShipError::Corrupt(format!(
@@ -1077,6 +1150,16 @@ fn zlib_inflate_bounded(
     })?;
 
     if out.len() > effective_cap {
+        if expected_len.is_none() {
+            // Leap 3 / EOSIO 2.0 record no uncompressed size: an entry above the inline limit
+            // is not materialized (a decompression bomb is rejected the same way) and has to
+            // be streamed (PRR-061).
+            return Err(SpringShipError::EntryTooLargeForInline {
+                block_num,
+                len: out.len() as u64,
+                limit: effective_cap as u64,
+            });
+        }
         return Err(SpringShipError::Corrupt(format!(
             "zlib decompression bomb rejected at block {block_num}: output exceeded {effective_cap} byte limit"
         )));
@@ -1098,6 +1181,471 @@ fn zlib_inflate_bounded(
         )));
     }
     Ok(out)
+}
+
+// ============================================================================
+// Streaming Payload Readers (PRR-061: entries above the inline limit)
+// ============================================================================
+
+/// Reads the byte range `[pos, end)` of a file through its own handle, with positional reads
+/// under a mutex so the counting pass and the streaming pass of one entry may share it.
+#[derive(Debug)]
+struct SharedRegionReader {
+    file: Arc<Mutex<File>>,
+    pos: u64,
+    end: u64,
+}
+
+impl Read for SharedRegionReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.end.saturating_sub(self.pos);
+        if remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = usize::try_from(remaining).map_or(buf.len(), |r| r.min(buf.len()));
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        file.seek(SeekFrom::Start(self.pos))?;
+        let n = file.read(&mut buf[..want])?;
+        drop(file);
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "Spring SHiP log ended at offset {} before entry end {}",
+                    self.pos, self.end
+                ),
+            ));
+        }
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+/// [`SharedRegionReader`] over a borrowed handle, for open and recovery checks.
+struct BorrowedRegionReader<'a> {
+    file: &'a mut File,
+    pos: u64,
+    end: u64,
+}
+
+impl Read for BorrowedRegionReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.end.saturating_sub(self.pos);
+        if remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = usize::try_from(remaining).map_or(buf.len(), |r| r.min(buf.len()));
+        self.file.seek(SeekFrom::Start(self.pos))?;
+        let n = self.file.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "Spring SHiP log ended at offset {} before entry end {}",
+                    self.pos, self.end
+                ),
+            ));
+        }
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+/// Streaming RFC 1950 inflater that, unlike `flate2::read::ZlibDecoder`, fails on a truncated
+/// stream and on bytes left after the stream end instead of returning a short EOF.
+struct ZlibStreamReader<R: BufRead> {
+    inner: R,
+    decomp: flate2::Decompress,
+    done: bool,
+}
+
+impl<R: BufRead> ZlibStreamReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            decomp: flate2::Decompress::new(true),
+            done: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for ZlibStreamReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.done {
+                return Ok(0);
+            }
+            let input = self.inner.fill_buf()?;
+            let eof = input.is_empty();
+            let in_before = self.decomp.total_in();
+            let out_before = self.decomp.total_out();
+            let flush = if eof {
+                flate2::FlushDecompress::Finish
+            } else {
+                flate2::FlushDecompress::None
+            };
+            let status = self.decomp.decompress(input, out, flush).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupt zlib stream: {err}"),
+                )
+            })?;
+            let consumed = usize::try_from(self.decomp.total_in() - in_before)
+                .map_err(|_| io::Error::other("zlib input counter overflow"))?;
+            let produced = usize::try_from(self.decomp.total_out() - out_before)
+                .map_err(|_| io::Error::other("zlib output counter overflow"))?;
+            self.inner.consume(consumed);
+            if status == flate2::Status::StreamEnd {
+                self.done = true;
+                if !self.inner.fill_buf()?.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "trailing bytes after the zlib stream",
+                    ));
+                }
+            }
+            if produced > 0 {
+                return Ok(produced);
+            }
+            if self.done {
+                return Ok(0);
+            }
+            if consumed == 0 {
+                return Err(io::Error::new(
+                    if eof {
+                        io::ErrorKind::UnexpectedEof
+                    } else {
+                        io::ErrorKind::InvalidData
+                    },
+                    "truncated or stalled zlib stream",
+                ));
+            }
+        }
+    }
+}
+
+/// Fails when the wrapped stream yields more or fewer bytes than `expected`.
+struct LengthCheckedReader<R> {
+    inner: R,
+    expected: u64,
+    produced: u64,
+}
+
+impl<R: Read> Read for LengthCheckedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        self.produced = self.produced.saturating_add(n as u64);
+        if self.produced > self.expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Spring SHiP entry inflates past its declared {} bytes",
+                    self.expected
+                ),
+            ));
+        }
+        if n == 0 && self.produced < self.expected {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "Spring SHiP entry inflated to {} of its declared {} bytes",
+                    self.produced, self.expected
+                ),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+/// Inflater over one framed payload (sub-header already parsed); empty for a zero-byte payload.
+struct FramedInflater<R: Read> {
+    inner: Option<ZlibStreamReader<BufReader<io::Take<R>>>>,
+}
+
+impl<R: Read> Read for FramedInflater<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.inner.as_mut() {
+            Some(inner) => inner.read(buf),
+            None => Ok(0),
+        }
+    }
+}
+
+/// Parses the payload sub-header (all three generations) from `framed`, which must yield the
+/// `payload_size` bytes that follow the entry header, and returns the generation, the declared
+/// uncompressed length (`Some` for `tag == 1` and the empty payload) and a streaming inflater
+/// for the rest. Nothing is materialized and no uncompressed ceiling applies.
+fn open_framed_inflater<R: Read>(
+    mut framed: R,
+    payload_size: u64,
+    block_num: u32,
+) -> Result<(SpringPayloadGeneration, Option<u64>, FramedInflater<R>), SpringShipError> {
+    if payload_size == 0 {
+        return Ok((
+            SpringPayloadGeneration::Empty,
+            Some(0),
+            FramedInflater { inner: None },
+        ));
+    }
+    if payload_size < 4 {
+        return Err(SpringShipError::Corrupt(format!(
+            "truncated Spring SHiP payload sub-header ({payload_size} bytes) at block {block_num}"
+        )));
+    }
+    let mut tag_buf = [0u8; 4];
+    framed.read_exact(&mut tag_buf)?;
+    let tag = u32::from_le_bytes(tag_buf);
+    let (generation, declared, zlib_len) = match tag {
+        SPRING_PAYLOAD_TAG_SPRING => {
+            if payload_size < 12 {
+                return Err(SpringShipError::Corrupt(format!(
+                    "truncated Spring/Leap 4 payload sub-header ({payload_size} bytes) at block {block_num}"
+                )));
+            }
+            let mut len_buf = [0u8; 8];
+            framed.read_exact(&mut len_buf)?;
+            (
+                SpringPayloadGeneration::SpringLeap4,
+                Some(u64::from_le_bytes(len_buf)),
+                payload_size - 12,
+            )
+        }
+        SPRING_PAYLOAD_TAG_LEAP3 => (SpringPayloadGeneration::Leap3, None, payload_size - 4),
+        compressed_len_tag => {
+            if u64::from(compressed_len_tag) != payload_size - 4 {
+                return Err(SpringShipError::Corrupt(format!(
+                    "EOSIO 2.0 payload compressed_size tag {compressed_len_tag} != remaining {} bytes at block {block_num}",
+                    payload_size - 4
+                )));
+            }
+            (
+                SpringPayloadGeneration::Eosio2Legacy,
+                None,
+                payload_size - 4,
+            )
+        }
+    };
+    if zlib_len == 0 {
+        return Err(SpringShipError::Corrupt(format!(
+            "empty zlib stream in Spring SHiP entry at block {block_num}"
+        )));
+    }
+    let inner = ZlibStreamReader::new(BufReader::with_capacity(64 * 1024, framed.take(zlib_len)));
+    Ok((generation, declared, FramedInflater { inner: Some(inner) }))
+}
+
+/// Inflates `inflater` into a sink, stopping after `budget` output bytes. Returns the bytes
+/// produced and whether the stream ended within the budget.
+fn inflate_to_sink<R: Read>(inflater: &mut R, budget: u64) -> io::Result<(u64, bool)> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        if total >= budget {
+            // One more read tells whether the stream ends exactly at the budget.
+            let n = inflater.read(&mut buf[..1])?;
+            return Ok((total + n as u64, n == 0));
+        }
+        let n = inflater.read(&mut buf)?;
+        if n == 0 {
+            return Ok((total, true));
+        }
+        total += n as u64;
+    }
+}
+
+/// Small cache of counted uncompressed lengths, keyed by the entry's identity on disk.
+#[derive(Debug, Default)]
+struct EntryLenCache {
+    entries: VecDeque<((u32, Checksum256, u64, u64), u64)>,
+}
+
+impl EntryLenCache {
+    fn get(&self, key: &(u32, Checksum256, u64, u64)) -> Option<u64> {
+        self.entries
+            .iter()
+            .find_map(|(k, len)| (k == key).then_some(*len))
+    }
+
+    fn insert(&mut self, key: (u32, Checksum256, u64, u64), len: u64) {
+        if self.get(&key).is_some() {
+            return;
+        }
+        if self.entries.len() >= ENTRY_LEN_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, len));
+    }
+}
+
+/// Streaming reader over one uncompressed Spring entry (PRR-061).
+pub type SpringEntryReader = Box<dyn Read + Send>;
+
+/// One Spring entry located on disk, holding its own file handle (PRR-061).
+///
+/// Built under the caller's lock by [`SpringShipCatalog::open_entry_source`] without reading
+/// the payload. Counting, inline decoding and streaming run later on that dedicated handle,
+/// so no lock is held while a large entry is inflated, and neither a stride rotation nor the
+/// sealed-segment handle pool can close it while it streams.
+#[derive(Debug)]
+pub struct SpringEntrySource {
+    stream: SpringShipStream,
+    block_num: u32,
+    block_id: Checksum256,
+    entry_offset: u64,
+    payload_size: u64,
+    max_inline: usize,
+    file: Arc<Mutex<File>>,
+    len_cache: Arc<Mutex<EntryLenCache>>,
+}
+
+impl SpringEntrySource {
+    /// Catalog stream this entry belongs to.
+    #[must_use]
+    pub const fn stream(&self) -> SpringShipStream {
+        self.stream
+    }
+
+    /// Block number of the entry.
+    #[must_use]
+    pub const fn block_num(&self) -> u32 {
+        self.block_num
+    }
+
+    /// Canonical block id from the entry header.
+    #[must_use]
+    pub const fn block_id(&self) -> Checksum256 {
+        self.block_id
+    }
+
+    /// On-disk framed payload size (sub-header plus compressed bytes).
+    #[must_use]
+    pub const fn payload_size(&self) -> u64 {
+        self.payload_size
+    }
+
+    fn region(&self) -> SharedRegionReader {
+        let start = self.entry_offset + SPRING_LOG_HEADER_BYTES as u64;
+        SharedRegionReader {
+            file: Arc::clone(&self.file),
+            pos: start,
+            end: start + self.payload_size,
+        }
+    }
+
+    fn cache_key(&self) -> (u32, Checksum256, u64, u64) {
+        (
+            self.block_num,
+            self.block_id,
+            self.entry_offset,
+            self.payload_size,
+        )
+    }
+
+    /// Materializes the entry when its uncompressed size is within the inline limit, else
+    /// returns [`SpringShipError::EntryTooLargeForInline`].
+    pub fn read_inline(&self) -> Result<Vec<u8>, SpringShipError> {
+        if self.payload_size > self.max_inline as u64 {
+            return Err(SpringShipError::EntryTooLargeForInline {
+                block_num: self.block_num,
+                len: self.payload_size,
+                limit: self.max_inline as u64,
+            });
+        }
+        let len = usize::try_from(self.payload_size).map_err(|_| {
+            SpringShipError::Corrupt(format!(
+                "payload_size exceeds usize at block {}",
+                self.block_num
+            ))
+        })?;
+        let mut framed = vec![0u8; len];
+        self.region().read_exact(&mut framed)?;
+        decode_spring_payload_with_limit(&framed, self.block_num, self.max_inline)
+            .map(|(_, raw)| raw)
+    }
+
+    /// Inline limit this source was opened with.
+    #[must_use]
+    pub const fn max_inline(&self) -> usize {
+        self.max_inline
+    }
+
+    /// The uncompressed length when it is known without inflating: the declared size of a
+    /// `tag == 1` entry, or an earlier counting pass cached for a Leap 3 / EOSIO 2.0 entry.
+    pub fn known_uncompressed_len(&self) -> Result<Option<u64>, SpringShipError> {
+        let (_, declared, _) =
+            open_framed_inflater(self.region(), self.payload_size, self.block_num)?;
+        if declared.is_some() {
+            return Ok(declared);
+        }
+        Ok(self
+            .len_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&self.cache_key()))
+    }
+
+    /// Uncompressed length of the entry: the declared size for Spring / Leap 4 (`tag == 1`),
+    /// otherwise counted with one full inflate pass into a null sink, as Spring does for
+    /// Leap 3 and EOSIO 2.0 entries (`log.hpp:76-82`). Counts are cached per catalog.
+    pub fn uncompressed_len(&self) -> Result<u64, SpringShipError> {
+        let (_, declared, mut inflater) =
+            open_framed_inflater(self.region(), self.payload_size, self.block_num)?;
+        if let Some(len) = declared {
+            return Ok(len);
+        }
+        let key = self.cache_key();
+        if let Some(len) = self
+            .len_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+        {
+            return Ok(len);
+        }
+        let counted = io::copy(&mut inflater, &mut io::sink()).map_err(|err| {
+            SpringShipError::Corrupt(format!(
+                "{}: counting pass failed at block {}: {err}",
+                self.stream.name(),
+                self.block_num
+            ))
+        })?;
+        self.len_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, counted);
+        Ok(counted)
+    }
+
+    /// Opens a streaming reader that yields exactly `expected_len` uncompressed bytes (from
+    /// [`Self::uncompressed_len`]) and fails with an I/O error on a short, long or corrupt
+    /// stream. Each call opens an independent pass over the entry.
+    pub fn open_reader(&self, expected_len: u64) -> Result<SpringEntryReader, SpringShipError> {
+        let (_, declared, inflater) =
+            open_framed_inflater(self.region(), self.payload_size, self.block_num)?;
+        if let Some(declared) = declared
+            && declared != expected_len
+        {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: entry at block {} declares {declared} uncompressed bytes, expected {expected_len}",
+                self.stream.name(),
+                self.block_num
+            )));
+        }
+        Ok(Box::new(LengthCheckedReader {
+            inner: inflater,
+            expected: expected_len,
+            produced: 0,
+        }))
+    }
 }
 
 // ============================================================================
@@ -1164,15 +1712,23 @@ pub struct SpringFramedBlock {
     traces: Option<Vec<u8>>,
     deltas: Option<Vec<u8>>,
     finality_data: Option<Vec<u8>>,
+    max_inline: usize,
 }
 
 impl SpringFramedBlock {
     /// Inflates the framed entries into a [`ShipBlockRecord`] (`raw_block` is always `None`).
+    ///
+    /// Fails with [`SpringShipError::EntryTooLargeForInline`] when an entry exceeds the
+    /// catalog's inline limit; the caller then streams it (PRR-061).
     pub fn decode(self) -> Result<ShipBlockRecord, SpringShipError> {
         let block_num = self.block_num;
+        let max_inline = self.max_inline;
         let inflate = |framed: Option<Vec<u8>>| -> Result<Option<Vec<u8>>, SpringShipError> {
             framed
-                .map(|bytes| decode_spring_payload(&bytes, block_num).map(|(_, raw)| raw))
+                .map(|bytes| {
+                    decode_spring_payload_with_limit(&bytes, block_num, max_inline)
+                        .map(|(_, raw)| raw)
+                })
                 .transpose()
         };
         Ok(ShipBlockRecord {
@@ -1229,6 +1785,10 @@ pub struct SpringShipCatalog {
     truncated_tail_bytes: u64,
     /// `true` if any active or sealed `.index` was rebuilt during startup recovery.
     index_rebuilt: bool,
+    /// Largest uncompressed entry reads materialize in memory (PRR-061).
+    max_inline_payload_bytes: usize,
+    /// Counted uncompressed lengths of Leap 3 / EOSIO 2.0 entries (PRR-061).
+    entry_len_cache: Arc<Mutex<EntryLenCache>>,
     /// Test-only failpoint: the next append of this block number fails before writing.
     #[cfg(test)]
     fail_append_at: Option<u32>,
@@ -1354,6 +1914,8 @@ impl SpringShipCatalog {
             active_fallback_offsets: active.fallback_offsets,
             truncated_tail_bytes: active.truncated_tail_bytes,
             index_rebuilt,
+            max_inline_payload_bytes: config.max_inline_payload_bytes,
+            entry_len_cache: Arc::new(Mutex::new(EntryLenCache::default())),
             #[cfg(test)]
             fail_append_at: None,
         };
@@ -1831,7 +2393,7 @@ impl SpringShipCatalog {
             return Ok(None);
         };
         let hdr = self.read_header_at(&loc)?;
-        let actual_bn = hdr.validate(loc.offset == 0)?;
+        let actual_bn = hdr.validate_in_log(loc.offset, loc.effective_log_end, loc.offset == 0)?;
         if actual_bn != block_num {
             return Err(SpringShipError::Corrupt(format!(
                 "{}: header block_num {actual_bn} != requested {block_num}",
@@ -1861,8 +2423,81 @@ impl SpringShipCatalog {
         let Some((block_id, framed)) = self.read_entry_framed(block_num)? else {
             return Ok(None);
         };
-        let (generation, raw) = decode_spring_payload(&framed, block_num)?;
+        let (generation, raw) =
+            decode_spring_payload_with_limit(&framed, block_num, self.max_inline_payload_bytes)?;
         Ok(Some((block_id, generation, raw)))
+    }
+
+    /// Largest uncompressed entry this catalog materializes in memory (PRR-061).
+    #[must_use]
+    pub const fn max_inline_payload_bytes(&self) -> usize {
+        self.max_inline_payload_bytes
+    }
+
+    /// Locates the entry for `block_num` and opens a dedicated handle to it without reading
+    /// its payload (PRR-061). The header, the entry bounds and the trailing offset are
+    /// checked here; inflating runs on the returned [`SpringEntrySource`], after the caller
+    /// released whatever lock guards this catalog.
+    pub fn open_entry_source(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<SpringEntrySource>, SpringShipError> {
+        let Some(loc) = self.locate_block(block_num)? else {
+            return Ok(None);
+        };
+        let hdr = self.read_header_at(&loc)?;
+        let actual_bn = hdr.validate_in_log(loc.offset, loc.effective_log_end, loc.offset == 0)?;
+        if actual_bn != block_num {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: header block_num {actual_bn} != requested {block_num}",
+                self.stream.name()
+            )));
+        }
+        // A separate handle (not the writer's, not the LRU pool's): a stride rotation renames
+        // the file under it and the pool may close its own handles, neither of which affects
+        // an entry that is being streamed.
+        let path = match loc.source {
+            BlockSource::Active => self.dir.join(self.stream.active_log_filename()),
+            BlockSource::Sealed(path) => path.to_path_buf(),
+        };
+        let mut file = File::open(&path)?;
+        let trailer_at = loc.offset + SPRING_LOG_HEADER_BYTES as u64 + hdr.payload_size;
+        let mut trailer = [0u8; SPRING_ENTRY_TRAILER_BYTES];
+        read_exact_at_mut(&mut file, trailer_at, &mut trailer)?;
+        let trailing_pos = u64::from_le_bytes(trailer);
+        if trailing_pos != loc.offset {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: trailing offset {trailing_pos} != entry start {} at block {block_num}",
+                self.stream.name(),
+                loc.offset
+            )));
+        }
+        Ok(Some(SpringEntrySource {
+            stream: self.stream,
+            block_num,
+            block_id: hdr.block_id,
+            entry_offset: loc.offset,
+            payload_size: hdr.payload_size,
+            max_inline: self.max_inline_payload_bytes,
+            file: Arc::new(Mutex::new(file)),
+            len_cache: Arc::clone(&self.entry_len_cache),
+        }))
+    }
+
+    /// Opens a streaming reader over the uncompressed entry of `block_num` and returns it with
+    /// the entry's uncompressed length (PRR-061). The length comes from the `tag == 1`
+    /// sub-header, or from a full counting pass for Leap 3 / EOSIO 2.0 entries (Spring
+    /// `log.hpp:76-82`). The reader fails on a short, long or corrupt stream.
+    pub fn open_entry_reader(
+        &self,
+        block_num: u32,
+    ) -> Result<Option<(u64, SpringEntryReader)>, SpringShipError> {
+        let Some(source) = self.open_entry_source(block_num)? else {
+            return Ok(None);
+        };
+        let len = source.uncompressed_len()?;
+        let reader = source.open_reader(len)?;
+        Ok(Some((len, reader)))
     }
 
     /// Reads the still-compressed framed payload of `block_num` and checks the entry header and
@@ -1876,12 +2511,19 @@ impl SpringShipCatalog {
             return Ok(None);
         };
         let hdr = self.read_header_at(&loc)?;
-        let actual_bn = hdr.validate(loc.offset == 0)?;
+        let actual_bn = hdr.validate_in_log(loc.offset, loc.effective_log_end, loc.offset == 0)?;
         if actual_bn != block_num {
             return Err(SpringShipError::Corrupt(format!(
                 "{}: header block_num {actual_bn} != requested {block_num}",
                 self.stream.name()
             )));
+        }
+        if hdr.payload_size > self.max_inline_payload_bytes as u64 {
+            return Err(SpringShipError::EntryTooLargeForInline {
+                block_num,
+                len: hdr.payload_size,
+                limit: self.max_inline_payload_bytes as u64,
+            });
         }
         let total = hdr.total_entry_bytes().ok_or_else(|| {
             SpringShipError::Corrupt(format!(
@@ -2351,7 +2993,8 @@ impl SpringShipCatalog {
             effective_log_end: self.active_log_bytes,
         };
         let tip_hdr = self.read_header_at(&tip_loc)?;
-        let tip_bn = tip_hdr.validate(new_last_pos == 0)?;
+        let tip_bn =
+            tip_hdr.validate_in_log(new_last_pos, self.active_log_bytes, new_last_pos == 0)?;
         if tip_bn != new_last {
             return Err(SpringShipError::Corrupt(format!(
                 "{}: surviving tip mismatch on truncate: header block {tip_bn} != expected {new_last}",
@@ -2550,7 +3193,7 @@ fn verify_sealed_segment_o1(
         }
         (info.begin, info.end - 1, info.last_pos, info.effective_end)
     } else {
-        let hdr0_bn = hdr0.validate(true)?;
+        let hdr0_bn = hdr0.validate_in_log(0, log_bytes, true)?;
         let (last_pos, last_hdr, last_bn) =
             read_and_validate_tail_header(&mut log_file, log_bytes, stream)?;
         let _ = last_hdr;
@@ -3074,7 +3717,7 @@ fn read_and_validate_tail_header(
         )));
     }
     let hdr = read_header_from_file(log_file, last_pos)?;
-    let bn = hdr.validate(last_pos == 0)?;
+    let bn = hdr.validate_in_log(last_pos, effective_end, last_pos == 0)?;
     let expected_end = hdr
         .total_entry_bytes()
         .and_then(|total| last_pos.checked_add(total));
@@ -3095,7 +3738,7 @@ fn verify_entry_payload_at(
     stream: SpringShipStream,
 ) -> Result<u64, SpringShipError> {
     let hdr = read_header_from_file(log_file, offset)?;
-    let actual_bn = hdr.validate(offset == 0)?;
+    let actual_bn = hdr.validate_in_log(offset, effective_end, offset == 0)?;
     if actual_bn != expected_bn {
         return Err(SpringShipError::Corrupt(format!(
             "{}: entry block_num {actual_bn} != expected {expected_bn}",
@@ -3120,26 +3763,50 @@ fn verify_entry_payload_at(
             stream.name()
         )));
     }
-    let payload_len = usize::try_from(hdr.payload_size).map_err(|_| {
-        SpringShipError::Corrupt(format!(
-            "{}: payload_size exceeds usize at block {expected_bn}",
-            stream.name()
-        ))
-    })?;
-    let mut body = vec![0u8; payload_len + SPRING_ENTRY_TRAILER_BYTES];
+    let mut trailer = [0u8; SPRING_ENTRY_TRAILER_BYTES];
     read_exact_at_mut(
         log_file,
-        offset + (SPRING_LOG_HEADER_BYTES as u64),
-        &mut body,
+        entry_end - SPRING_ENTRY_TRAILER_BYTES as u64,
+        &mut trailer,
     )?;
-    let trailing = u64::from_le_bytes(body[payload_len..].try_into().expect("8 bytes"));
+    let trailing = u64::from_le_bytes(trailer);
     if trailing != offset {
         return Err(SpringShipError::Corrupt(format!(
             "{}: trailing offset {trailing} != {offset} at block {expected_bn}",
             stream.name()
         )));
     }
-    let _ = decode_spring_payload(&body[..payload_len], expected_bn)?;
+    // Inflate through a streaming reader (PRR-061): nothing is materialized, so an entry of
+    // any size (Spring's initial full-state entry included) can be checked. Output past
+    // `MAX_OPEN_VERIFY_UNCOMPRESSED_BYTES` is not inflated here; it is verified while it streams.
+    let payload_start = offset + SPRING_LOG_HEADER_BYTES as u64;
+    let region = BorrowedRegionReader {
+        file: log_file,
+        pos: payload_start,
+        end: payload_start + hdr.payload_size,
+    };
+    let (_, declared, mut inflater) = open_framed_inflater(region, hdr.payload_size, expected_bn)?;
+    let (produced, ended) = inflate_to_sink(&mut inflater, MAX_OPEN_VERIFY_UNCOMPRESSED_BYTES)
+        .map_err(|err| {
+            SpringShipError::Corrupt(format!(
+                "{}: zlib verification failed at block {expected_bn}: {err}",
+                stream.name()
+            ))
+        })?;
+    if let Some(declared) = declared {
+        let mismatch = if ended {
+            produced != declared
+        } else {
+            produced > declared
+        };
+        if mismatch {
+            return Err(SpringShipError::Corrupt(format!(
+                "{}: entry at block {expected_bn} inflates to {produced}{} bytes, declared {declared}",
+                stream.name(),
+                if ended { "" } else { "+" }
+            )));
+        }
+    }
     Ok(entry_end)
 }
 
@@ -3237,7 +3904,7 @@ fn validate_index_o1(
     let Ok(head_hdr) = read_header_from_file(log_file, head_pos) else {
         return Ok(None);
     };
-    let Ok(head_bn) = head_hdr.validate(head_pos == 0) else {
+    let Ok(head_bn) = head_hdr.validate_in_log(head_pos, effective_end, head_pos == 0) else {
         return Ok(None);
     };
     if head_bn != begin_bn {
@@ -3289,7 +3956,7 @@ fn rebuild_offsets_backward(
             )));
         }
         let hdr = read_header_from_file(log_file, entry_pos)?;
-        let bn = hdr.validate(entry_pos == 0)?;
+        let bn = hdr.validate_in_log(entry_pos, cursor, entry_pos == 0)?;
         let expected_end = hdr
             .total_entry_bytes()
             .and_then(|total| entry_pos.checked_add(total));
@@ -3369,6 +4036,11 @@ fn spring_declared_entry_end(
     }
     let hdr = read_header_from_file(log_file, pos).ok()?;
     let bn = hdr.validate(pos == 0).ok()?;
+    // A torn final entry extends past the file by definition, so the file length cannot
+    // bound it: keep the write-side ceiling as the plausibility bound for its header.
+    if hdr.payload_size > MAX_ON_DISK_PAYLOAD_BYTES {
+        return None;
+    }
     let plausible = match prev_bn {
         Some(prev) => bn >= hdr0_bn && bn <= prev.saturating_add(1),
         None => bn == hdr0_bn,
@@ -3407,7 +4079,11 @@ fn try_recover_torn_tail_from_index(
     let Ok(head_hdr) = read_header_from_file(log_file, head_pos) else {
         return Ok(None);
     };
-    if head_hdr.validate(head_pos == 0).ok() != Some(hdr0_bn) {
+    if head_hdr
+        .validate_in_log(head_pos, log_len, head_pos == 0)
+        .ok()
+        != Some(hdr0_bn)
+    {
         return Ok(None);
     }
 
@@ -3599,6 +4275,26 @@ pub struct SpringShipStore {
     finality: Option<SpringShipCatalog>,
     head: BlockPosition,
     last_irreversible: BlockPosition,
+    /// Largest uncompressed entry reads materialize in memory (PRR-061).
+    max_inline_payload_bytes: usize,
+}
+
+/// Dedicated-handle sources for the requested streams of one block (PRR-061), returned by
+/// [`SpringShipStore::open_entry_sources`].
+#[derive(Debug)]
+pub struct SpringEntrySources {
+    /// Block number.
+    pub block_num: u32,
+    /// Canonical block id.
+    pub block_id: Checksum256,
+    /// Previous block's id, when the catalogs still hold it.
+    pub prev_block_id: Option<Checksum256>,
+    /// `trace_history` entry, when requested and present.
+    pub traces: Option<SpringEntrySource>,
+    /// `chain_state_history` entry, when requested and present.
+    pub deltas: Option<SpringEntrySource>,
+    /// `finality_data_history` entry, when requested and present.
+    pub finality_data: Option<SpringEntrySource>,
 }
 
 impl SpringShipStore {
@@ -3608,6 +4304,7 @@ impl SpringShipStore {
         config: SpringShipStoreConfig,
     ) -> Result<Self, SpringShipError> {
         config.catalog.validate()?;
+        let max_inline_payload_bytes = config.catalog.max_inline_payload_bytes;
         if !config.store_traces && !config.store_deltas && !config.store_finality_data {
             return Err(SpringShipError::InvalidConfig(
                 "at least one Spring SHiP stream must be enabled for writable open".into(),
@@ -3667,6 +4364,7 @@ impl SpringShipStore {
             finality,
             head: BlockPosition::default(),
             last_irreversible: BlockPosition::default(),
+            max_inline_payload_bytes,
         };
         store.refresh_head()?;
         Ok(store)
@@ -3679,6 +4377,7 @@ impl SpringShipStore {
         config: SpringShipStoreConfig,
     ) -> Result<Self, SpringShipError> {
         config.catalog.validate()?;
+        let max_inline_payload_bytes = config.catalog.max_inline_payload_bytes;
         let dir = dir.as_ref().to_path_buf();
         let retained_dir = config.catalog.resolve_retained_dir(&dir);
         let fd_pool = Arc::new(Mutex::new(SegmentFdPool::new(
@@ -3738,6 +4437,7 @@ impl SpringShipStore {
             finality,
             head: BlockPosition::default(),
             last_irreversible: BlockPosition::default(),
+            max_inline_payload_bytes,
         };
         store.refresh_head()?;
         Ok(store)
@@ -4006,6 +4706,68 @@ impl SpringShipStore {
 
         let prev_block_id = self.get_prev_block_id(block_num)?;
         Ok(Some(SpringFramedBlock {
+            block_num,
+            block_id,
+            prev_block_id,
+            traces,
+            deltas,
+            finality_data,
+            max_inline: self.max_inline_payload_bytes,
+        }))
+    }
+
+    /// Opens dedicated-handle [`SpringEntrySource`]s for the streams in `mask` of `block_num`
+    /// without reading payloads (PRR-061), checking that every catalog agrees on the block id.
+    /// Used for entries above the inline limit: the caller releases its lock, then counts,
+    /// decodes or streams each source.
+    pub fn open_entry_sources(
+        &self,
+        block_num: u32,
+        mask: SpringStreamMask,
+    ) -> Result<Option<SpringEntrySources>, SpringShipError> {
+        let mut block_id: Option<Checksum256> = None;
+        let mut open = |enabled: bool,
+                        cat: Option<&SpringShipCatalog>|
+         -> Result<Option<SpringEntrySource>, SpringShipError> {
+            let Some(cat) = cat.filter(|_| enabled) else {
+                return Ok(None);
+            };
+            let Some(source) = cat.open_entry_source(block_num)? else {
+                return Ok(None);
+            };
+            match block_id {
+                Some(prev) if prev != source.block_id() => {
+                    return Err(SpringShipError::BlockIdMismatch {
+                        block_num,
+                        expected: prev,
+                        actual: source.block_id(),
+                    });
+                }
+                Some(_) => {}
+                None => block_id = Some(source.block_id()),
+            }
+            Ok(Some(source))
+        };
+        let traces = open(
+            mask.contains(SpringStreamMask::TRACES),
+            self.traces.as_ref(),
+        )?;
+        let deltas = open(
+            mask.contains(SpringStreamMask::DELTAS),
+            self.deltas.as_ref(),
+        )?;
+        let finality_data = open(
+            mask.contains(SpringStreamMask::FINALITY_DATA),
+            self.finality.as_ref(),
+        )?;
+        let Some(block_id) = (match block_id {
+            Some(id) => Some(id),
+            None => self.get_block_id(block_num)?,
+        }) else {
+            return Ok(None);
+        };
+        let prev_block_id = self.get_prev_block_id(block_num)?;
+        Ok(Some(SpringEntrySources {
             block_num,
             block_id,
             prev_block_id,
@@ -4969,6 +5731,7 @@ mod tests {
             sync_on_append: false,
             max_open_segment_handles: 8,
             tail_recovery: TailRecoveryMode::Bounded,
+            max_inline_payload_bytes: DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES,
         };
 
         {
@@ -5511,9 +6274,10 @@ mod tests {
         fake_huge_hdr
             .extend_from_slice(&((MAX_SHIP_RECORD_PAYLOAD_BYTES as u64) + 1).to_le_bytes());
         fake_huge_hdr.extend_from_slice(&zlib_compress(b"tiny", 1));
+        // PRR-061: valid but too large to materialize; it is streamed instead.
         assert!(matches!(
             decode_spring_payload(&fake_huge_hdr, 1),
-            Err(SpringShipError::Corrupt(_))
+            Err(SpringShipError::EntryTooLargeForInline { block_num: 1, .. })
         ));
 
         // 2. Leap 4+/Spring (`tag == 1`) forging small declared uncompressed_size (16B) while
@@ -5544,7 +6308,7 @@ mod tests {
         leap3_bomb.extend_from_slice(&bomb_4k);
         assert!(matches!(
             decode_spring_payload_with_limit(&leap3_bomb, 4, 1024),
-            Err(SpringShipError::Corrupt(_))
+            Err(SpringShipError::EntryTooLargeForInline { limit: 1024, .. })
         ));
 
         let mut eosio2_bomb = Vec::new();
@@ -5552,7 +6316,7 @@ mod tests {
         eosio2_bomb.extend_from_slice(&bomb_4k);
         assert!(matches!(
             decode_spring_payload_with_limit(&eosio2_bomb, 5, 1024),
-            Err(SpringShipError::Corrupt(_))
+            Err(SpringShipError::EntryTooLargeForInline { limit: 1024, .. })
         ));
 
         // 5. Real end-to-end > 256 MiB zlib bomb (streams 256 MiB + 4 KiB zeros into ~260 KiB
@@ -5611,9 +6375,10 @@ mod tests {
             cat.get_entry(1).unwrap(),
             Some((fake_block_id(1, 0x01), b"good-block-1".to_vec()))
         );
+        // Never materialized inline (PRR-061: it would be streamed, as Spring does).
         assert!(matches!(
             cat.get_entry(2),
-            Err(SpringShipError::Corrupt(msg)) if msg.contains("bomb")
+            Err(SpringShipError::EntryTooLargeForInline { block_num: 2, .. })
         ));
         assert_eq!(
             cat.get_entry(3).unwrap(),
@@ -6731,5 +7496,316 @@ mod prr082_catalog_tip_tests {
         assert_eq!(rec.traces.as_deref(), Some(&b"traces-11-68"[..]));
         assert_eq!(rec.deltas.as_deref(), Some(&b"deltas-11-68"[..]));
         assert_eq!(store.head().block_id, id(11, 0x44));
+    }
+}
+
+/// PRR-061 (reader): entries above the inline limit, file-length-bounded headers, and
+/// streaming reads of all three payload generations.
+#[cfg(test)]
+mod prr061_reader_tests {
+    use super::*;
+
+    const STREAM: SpringShipStream = SpringShipStream::ChainStateHistory;
+    const SMALL_INLINE: usize = 64 * 1024;
+
+    fn id(block_num: u32, salt: u8) -> Checksum256 {
+        let mut bytes = [salt; 32];
+        bytes[0..4].copy_from_slice(&block_num.to_be_bytes());
+        Checksum256::from_bytes(bytes)
+    }
+
+    /// Deterministic, poorly compressible bytes.
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn zlib(raw: &[u8], level: u32) -> Vec<u8> {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(level));
+        enc.write_all(raw).expect("zlib write");
+        enc.finish().expect("zlib finish")
+    }
+
+    fn tag1(raw: &[u8], level: u32) -> Vec<u8> {
+        let mut framed = SPRING_PAYLOAD_TAG_SPRING.to_le_bytes().to_vec();
+        framed.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        framed.extend_from_slice(&zlib(raw, level));
+        framed
+    }
+
+    fn leap3(raw: &[u8]) -> Vec<u8> {
+        let mut framed = SPRING_PAYLOAD_TAG_LEAP3.to_le_bytes().to_vec();
+        framed.extend_from_slice(&zlib(raw, 6));
+        framed
+    }
+
+    fn eosio2(raw: &[u8]) -> Vec<u8> {
+        let z = zlib(raw, 6);
+        let mut framed = (z.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(&z);
+        framed
+    }
+
+    /// Writes `<stream>.log` / `.index` holding `entries` (block 1 upward) in raw Spring format.
+    fn write_log(dir: &Path, entries: &[Vec<u8>]) -> Vec<u64> {
+        let mut log = Vec::new();
+        let mut offsets = Vec::new();
+        for (i, framed) in entries.iter().enumerate() {
+            let bn = u32::try_from(i).expect("small") + 1;
+            let start = log.len() as u64;
+            let hdr = SpringLogHeader {
+                magic: ship_magic(SHIP_MAGIC_VERSION, 0),
+                block_id: id(bn, 0x61),
+                payload_size: framed.len() as u64,
+            };
+            log.extend_from_slice(&hdr.encode());
+            log.extend_from_slice(framed);
+            log.extend_from_slice(&start.to_le_bytes());
+            offsets.push(start);
+        }
+        fs::write(dir.join(STREAM.active_log_filename()), &log).expect("write log");
+        let index: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
+        fs::write(dir.join(STREAM.active_index_filename()), index).expect("write index");
+        offsets
+    }
+
+    fn small_cfg() -> SpringShipCatalogConfig {
+        SpringShipCatalogConfig {
+            max_inline_payload_bytes: SMALL_INLINE,
+            ..SpringShipCatalogConfig::default()
+        }
+    }
+
+    fn read_all(reader: &mut dyn Read) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn header_payload_size_is_bounded_by_the_log_not_a_fixed_ceiling() {
+        // Spring's initial full-state entry is written with zlib `no_compression`, so its
+        // payload_size is routinely far above 256 MiB. Only the file length bounds it.
+        let big = 300 * 1024 * 1024u64;
+        let hdr = SpringLogHeader {
+            magic: ship_magic(SHIP_MAGIC_VERSION, 0),
+            block_id: id(7, 0x01),
+            payload_size: big,
+        };
+        assert_eq!(hdr.validate(true).expect("no fixed ceiling"), 7);
+        let entry_end = 48 + big + 8;
+        assert_eq!(hdr.validate_in_log(0, entry_end, true).expect("fits"), 7);
+        assert!(matches!(
+            hdr.validate_in_log(0, entry_end - 1, true),
+            Err(SpringShipError::Corrupt(_))
+        ));
+        assert!(matches!(
+            hdr.validate_in_log(4096, entry_end, false),
+            Err(SpringShipError::Corrupt(_))
+        ));
+        // Overflow-checked: u64::MAX can never pass, at any offset.
+        let huge = SpringLogHeader {
+            payload_size: u64::MAX,
+            ..hdr
+        };
+        assert!(huge.total_entry_bytes().is_none());
+        assert!(matches!(
+            huge.validate_in_log(0, u64::MAX, true),
+            Err(SpringShipError::Corrupt(_))
+        ));
+        let near = SpringLogHeader {
+            payload_size: u64::MAX - 100,
+            ..hdr
+        };
+        assert!(matches!(
+            near.validate_in_log(50, u64::MAX, true),
+            Err(SpringShipError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn spring_catalog_opens_log_whose_entry0_exceeds_injected_inline_limit() {
+        // A ~200 KiB entry 0 stored like Spring's initial entry (zlib level 0, `tag == 1`),
+        // above a 64 KiB injected inline limit, followed by an ordinary block.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let initial = noise(200 * 1024, 1);
+        let block2 = b"ordinary-block-2".to_vec();
+        write_log(tmp.path(), &[tag1(&initial, 0), tag1(&block2, 1)]);
+
+        for read_only in [true, false] {
+            let cat = if read_only {
+                SpringShipCatalog::open_ro(tmp.path(), STREAM, small_cfg())
+            } else {
+                SpringShipCatalog::open_rw(tmp.path(), STREAM, small_cfg())
+            }
+            .expect("a log starting with a large entry opens");
+            assert_eq!(cat.block_range(), (1, 3));
+            assert_eq!(cat.get_block_id(1).unwrap(), Some(id(1, 0x61)));
+            assert!(matches!(
+                cat.get_entry(1),
+                Err(SpringShipError::EntryTooLargeForInline { block_num: 1, .. })
+            ));
+            let (len, mut reader) = cat.open_entry_reader(1).unwrap().expect("present");
+            assert_eq!(len, initial.len() as u64);
+            assert_eq!(read_all(&mut reader).expect("stream"), initial);
+            assert_eq!(
+                cat.get_entry(2).unwrap(),
+                Some((id(2, 0x61), block2.clone()))
+            );
+            // A small entry streams too.
+            let (len, mut reader) = cat.open_entry_reader(2).unwrap().expect("present");
+            assert_eq!(len, block2.len() as u64);
+            assert_eq!(read_all(&mut reader).unwrap(), block2);
+            assert!(cat.open_entry_reader(3).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn leap3_and_eosio2_entries_without_uncompressed_size_are_counted_then_streamed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let a = noise(150 * 1024, 2);
+        let b: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+        let c = noise(20 * 1024, 3);
+        write_log(tmp.path(), &[leap3(&a), eosio2(&b), leap3(&c)]);
+        let cat = SpringShipCatalog::open_ro(tmp.path(), STREAM, small_cfg()).expect("open");
+
+        // `b` compresses below the inline limit but inflates above it.
+        for (bn, raw) in [(1u32, &a), (2, &b)] {
+            assert!(matches!(
+                cat.get_entry(bn),
+                Err(SpringShipError::EntryTooLargeForInline { .. })
+            ));
+            let source = cat.open_entry_source(bn).unwrap().expect("present");
+            assert!(matches!(
+                source.read_inline(),
+                Err(SpringShipError::EntryTooLargeForInline { .. })
+            ));
+            // Counting pass (Spring log.hpp:76-82), then a separate streaming pass.
+            let len = source.uncompressed_len().expect("count");
+            assert_eq!(len, raw.len() as u64);
+            let mut reader = source.open_reader(len).expect("open reader");
+            assert_eq!(&read_all(&mut reader).unwrap(), raw);
+            // A wrong expected length is caught while streaming.
+            let mut short = source.open_reader(len - 1).expect("open reader");
+            assert!(read_all(&mut short).is_err());
+            let mut long = source.open_reader(len + 1).expect("open reader");
+            assert!(read_all(&mut long).is_err());
+        }
+        // The counts are cached per catalog.
+        assert_eq!(
+            cat.entry_len_cache
+                .lock()
+                .unwrap()
+                .get(&(1, id(1, 0x61), 0, leap3(&a).len() as u64)),
+            Some(a.len() as u64)
+        );
+        // Small old-generation entries still decode inline.
+        assert_eq!(cat.get_entry(3).unwrap(), Some((id(3, 0x61), c)));
+    }
+
+    #[test]
+    fn truncated_or_corrupt_zlib_fails_the_stream_instead_of_ending_short() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let raw = noise(100 * 1024, 4);
+        // Leap 3 framing has no length to catch a short stream: drop the zlib tail but keep the
+        // entry framing consistent, so only the inflater can notice.
+        let mut truncated = leap3(&raw);
+        truncated.truncate(truncated.len() - 2048);
+        // Spring framing whose Adler-32 is wrong.
+        let mut bad_adler = tag1(&raw, 1);
+        let last = bad_adler.len() - 1;
+        bad_adler[last] ^= 0xFF;
+        // Bytes after the zlib stream end.
+        let mut trailing = leap3(&raw);
+        trailing.extend_from_slice(b"junk");
+        write_log(
+            tmp.path(),
+            &[truncated, bad_adler, trailing, tag1(b"tail", 1)],
+        );
+        let cat = SpringShipCatalog::open_ro(tmp.path(), STREAM, small_cfg()).expect("open");
+        for bn in 1u32..=3 {
+            let source = cat.open_entry_source(bn).unwrap().expect("present");
+            let streamed = source
+                .uncompressed_len()
+                .and_then(|len| source.open_reader(len))
+                .map_err(|e| io::Error::other(e.to_string()))
+                .and_then(|mut r| read_all(&mut r));
+            assert!(streamed.is_err(), "block {bn} must not stream successfully");
+        }
+    }
+
+    #[test]
+    fn header_payload_size_past_file_end_is_rejected() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let offsets = write_log(
+            tmp.path(),
+            &[tag1(b"one", 1), tag1(b"two", 1), tag1(b"three", 1)],
+        );
+        // Corrupt block 2's payload_size to point past the end of the file.
+        let path = tmp.path().join(STREAM.active_log_filename());
+        let mut bytes = fs::read(&path).unwrap();
+        let at = usize::try_from(offsets[1]).unwrap() + 40;
+        bytes[at..at + 8].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let cat = SpringShipCatalog::open_ro(tmp.path(), STREAM, small_cfg()).expect("open");
+        assert!(matches!(cat.get_entry(2), Err(SpringShipError::Corrupt(_))));
+        assert!(matches!(
+            cat.open_entry_source(2),
+            Err(SpringShipError::Corrupt(_))
+        ));
+        assert!(matches!(
+            cat.get_block_id(2),
+            Err(SpringShipError::Corrupt(_))
+        ));
+        assert_eq!(
+            cat.get_entry(3).unwrap(),
+            Some((id(3, 0x61), b"three".to_vec()))
+        );
+
+        // u64::MAX in entry 0 of a single-entry log: open fails closed.
+        let tmp2 = tempfile::tempdir().expect("tempdir");
+        write_log(tmp2.path(), &[tag1(b"only", 1)]);
+        let path2 = tmp2.path().join(STREAM.active_log_filename());
+        let mut bytes2 = fs::read(&path2).unwrap();
+        bytes2[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&path2, &bytes2).unwrap();
+        assert!(SpringShipCatalog::open_ro(tmp2.path(), STREAM, small_cfg()).is_err());
+    }
+
+    #[test]
+    fn default_limit_log_whose_only_entry_inflates_past_256_mib_opens_read_only() {
+        // A Leap 3 entry of zeros: ~260 KiB on disk, 256 MiB + 64 KiB uncompressed, and the
+        // tail of the log. Opening used to inflate it whole and reject it as a corrupt tail.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let total = MAX_SHIP_RECORD_PAYLOAD_BYTES + 64 * 1024;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let zeros = vec![0u8; 1024 * 1024];
+        let mut left = total;
+        while left > 0 {
+            let n = left.min(zeros.len());
+            enc.write_all(&zeros[..n]).unwrap();
+            left -= n;
+        }
+        let mut framed = SPRING_PAYLOAD_TAG_LEAP3.to_le_bytes().to_vec();
+        framed.extend_from_slice(&enc.finish().unwrap());
+        write_log(tmp.path(), &[framed]);
+
+        let cat =
+            SpringShipCatalog::open_ro(tmp.path(), STREAM, SpringShipCatalogConfig::default())
+                .expect("a log whose tail entry is larger than 256 MiB opens");
+        assert_eq!(cat.block_range(), (1, 2));
+        assert!(matches!(
+            cat.get_entry(1),
+            Err(SpringShipError::EntryTooLargeForInline { block_num: 1, .. })
+        ));
+        let source = cat.open_entry_source(1).unwrap().expect("present");
+        assert_eq!(source.uncompressed_len().unwrap(), total as u64);
     }
 }

@@ -54,9 +54,10 @@ use thiserror::Error;
 
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
 use crate::ship_store_spring::{
-    DEFAULT_SPRING_RETAINED_DIR, DEFAULT_SPRING_ZLIB_LEVEL, MAX_SPRING_ZLIB_LEVEL,
-    SpringFramedBlock, SpringFramedPayloads, SpringReconcileReport, SpringShipCatalogConfig,
-    SpringShipStore, SpringShipStoreConfig, SpringShipStream, SpringStreamMask, block_num_from_id,
+    DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES, DEFAULT_SPRING_RETAINED_DIR,
+    DEFAULT_SPRING_ZLIB_LEVEL, MAX_SPRING_ZLIB_LEVEL, SpringEntrySources, SpringFramedBlock,
+    SpringFramedPayloads, SpringReconcileReport, SpringShipCatalogConfig, SpringShipStore,
+    SpringShipStoreConfig, SpringShipStream, SpringStreamMask, block_num_from_id,
     parse_segment_filename,
 };
 use crate::tail_recovery::{
@@ -369,6 +370,19 @@ pub enum ShipStoreError {
         /// The record's `prev_block_id`.
         actual: Checksum256,
     },
+    /// A stored entry is larger than the inline-materialization limit (PRR-061). It is valid
+    /// and is served through [`ShipDiskStore::open_entry_sources`] as a streamed payload.
+    #[error(
+        "SHiP entry at block {block_num} ({len} bytes or more) exceeds the inline limit of {limit} bytes and must be streamed"
+    )]
+    EntryTooLargeForInline {
+        /// Block number of the entry.
+        block_num: u32,
+        /// Uncompressed length, or a lower bound when it is not recorded.
+        len: u64,
+        /// Inline limit in force.
+        limit: u64,
+    },
 }
 
 impl From<ZstdSegmentError> for ShipStoreError {
@@ -463,6 +477,11 @@ pub struct ShipDiskStoreOptions {
     /// [`TailRecoveryMode::Bounded`]: only a backed-up torn tail; deeper corruption fails
     /// closed). [`TailRecoveryMode::Repair`] is reserved for [`repair_ship_store`].
     pub tail_recovery: TailRecoveryMode,
+    /// Largest uncompressed Spring-format entry (`Spring`, and the read-only Spring side of
+    /// `Hybrid`) a read materializes in memory (default
+    /// [`DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES`], 256 MiB). Larger entries, such as Spring's
+    /// initial full-state entry, are streamed to SHiP clients (PRR-061). Must be `>= 1`.
+    pub max_inline_payload_bytes: usize,
 }
 
 impl Default for ShipDiskStoreOptions {
@@ -484,6 +503,7 @@ impl Default for ShipDiskStoreOptions {
             chain_id: None,
             streams: ShipStreamMask::ALL,
             tail_recovery: TailRecoveryMode::Bounded,
+            max_inline_payload_bytes: DEFAULT_SPRING_MAX_INLINE_PAYLOAD_BYTES,
         }
     }
 }
@@ -3876,6 +3896,7 @@ impl HybridShipStore {
                 catalog: SpringShipCatalogConfig {
                     retained_dir: spring_retained,
                     retain_blocks: None,
+                    max_inline_payload_bytes: options.max_inline_payload_bytes,
                     ..SpringShipCatalogConfig::default()
                 },
                 store_traces: true,
@@ -3948,6 +3969,7 @@ impl HybridShipStore {
             catalog: SpringShipCatalogConfig {
                 retained_dir: spring_retained.clone(),
                 retain_blocks: None,
+                max_inline_payload_bytes: options.max_inline_payload_bytes,
                 ..SpringShipCatalogConfig::default()
             },
             store_traces: true,
@@ -4913,6 +4935,32 @@ impl ShipDiskStore {
         }
     }
 
+    /// Opens dedicated-handle sources for the requested streams of `block_num` without reading
+    /// payloads (PRR-061). Only Spring-format entries (`Spring`, and blocks at or below the
+    /// `Hybrid` cutoff) can exceed the inline limit, so other formats and blocks return
+    /// `Ok(None)`. Call it under the archive lock after a read failed with
+    /// [`ShipStoreError::EntryTooLargeForInline`]; count, decode and stream the sources after
+    /// releasing the lock.
+    pub fn open_entry_sources(
+        &self,
+        block_num: u32,
+        mask: ShipStreamMask,
+    ) -> Result<Option<SpringEntrySources>, ShipStoreError> {
+        match &self.backend {
+            ShipBackend::Spring(b) => Ok(b
+                .inner_ref()?
+                .open_entry_sources(block_num, mask.to_spring_mask())?),
+            ShipBackend::Hybrid(h) => {
+                if !h.is_visible_block(block_num) || block_num > h.cutoff_block {
+                    return Ok(None);
+                }
+                Ok(h.spring
+                    .open_entry_sources(block_num, mask.to_spring_mask())?)
+            }
+            ShipBackend::NativeV1(_) | ShipBackend::NativeV2(_) => Ok(None),
+        }
+    }
+
     /// Hands `NativeV1` retention compaction to a background compactor (PRR-081): appends
     /// and retention changes stop compacting inline. Other formats evict whole segments in
     /// `O(1)` and ignore this.
@@ -5554,6 +5602,7 @@ fn build_spring_ship_config(options: &ShipDiskStoreOptions) -> SpringShipStoreCo
             compression_level: options.zlib_level as u8,
             sync_on_append: options.sync_on_append,
             tail_recovery: options.tail_recovery,
+            max_inline_payload_bytes: options.max_inline_payload_bytes,
             ..SpringShipCatalogConfig::default()
         },
         store_traces: options.streams.traces,

@@ -43,7 +43,8 @@ use antelope_node::replay::{self, ReplayBackendKind, ReplayConfig, ReplaySource}
 use antelope_node::shadow::{self, ShadowConfig, ShadowTableCheck};
 use antelope_node::ship_diff::{
     DEFAULT_SHIP_DIFF_MAX_FRAME_BYTES, DEFAULT_SHIP_DIFF_MAX_IN_FLIGHT,
-    DEFAULT_SHIP_DIFF_MAX_REPORTED, ShipDiffConfig, run_ship_diff,
+    DEFAULT_SHIP_DIFF_MAX_MESSAGE_BYTES, DEFAULT_SHIP_DIFF_MAX_REPORTED, ShipDiffConfig,
+    run_ship_diff,
 };
 use antelope_node::ship_store::{ShipRepairOptions, ShipStorageFormat, repair_ship_store};
 use antelope_primitives::{ChainSpec, Checksum256, Name};
@@ -440,9 +441,15 @@ pub struct ShipDiffArgs {
     #[arg(long, value_name = "SECONDS", default_value_t = 30)]
     pub timeout_secs: u64,
 
-    /// Maximum accepted incoming SHiP frame size in bytes.
+    /// Maximum accepted incoming SHiP frame size in bytes; larger fragmented messages are
+    /// spilled to the OS temp directory instead of memory.
     #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_SHIP_DIFF_MAX_FRAME_BYTES)]
     pub max_frame_bytes: usize,
+
+    /// Maximum accepted reassembled SHiP message size in bytes (e.g. Spring's initial
+    /// full-state entry, sent as one fragmented message).
+    #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_SHIP_DIFF_MAX_MESSAGE_BYTES)]
+    pub max_message_bytes: u64,
 
     /// Cap on fully-detailed divergences kept in the report (counts stay exact).
     #[arg(long, value_name = "N", default_value_t = DEFAULT_SHIP_DIFF_MAX_REPORTED)]
@@ -471,6 +478,7 @@ impl ShipDiffArgs {
         cfg.fail_fast = self.fail_fast;
         cfg.timeout = Duration::from_secs(self.timeout_secs);
         cfg.max_frame_bytes = self.max_frame_bytes;
+        cfg.max_message_bytes = self.max_message_bytes;
         cfg.max_reported_divergences = self.max_reported_divergences;
         cfg
     }
