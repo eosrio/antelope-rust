@@ -2506,7 +2506,7 @@ dependencies = [
 [[package]]
 name = "rs_abieos"
 version = "0.7.0"
-source = "git+https://github.com/eosrio/rs-abieos?rev=ae1249cc77c7f2750d66b8cfb3049eb3ab0a71d9#ae1249cc77c7f2750d66b8cfb3049eb3ab0a71d9"
+source = "git+https://github.com/eosrio/rs-abieos?rev=6c055321e55095d0c7e53b395c03e66dbf8108f9#6c055321e55095d0c7e53b395c03e66dbf8108f9"
 
 [[package]]
 name = "rustc-demangle"
