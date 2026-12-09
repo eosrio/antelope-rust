@@ -1,0 +1,3832 @@
+//! Offline streaming `O(1)`-RAM block-log and State History (`SHiP`) format converter
+//! and cryptographic verifier ([`repack_blocks`] and [`repack_ship`]).
+//!
+//! Supports lossless streaming conversion across all storage format combinations:
+//! - `Spring` (`AntelopeIO/spring` v1/v2/v3 + pruned RO -> v3 RW `blocks.log` / 3-catalog
+//!   `state-history/` with configurable RFC 1950 zlib level `0..=9`)
+//! - `NativeV2` (`ANTBLKZ2` / `ANTSHPZ2` 64-block columnar Zstd stride segments)
+//! - `NativeV1` (`ANTBLKLG` / `ANTSHIPL` single-file CRC-32 logs)
+//!
+//! # Safety Invariants (100% Safe Rust, Zero `unsafe`)
+//! - **Strictly Read-Only Source Access:** Source directories are opened strictly read-only
+//!   (`File::open`), never mutated, and streamed in `O(1)` RAM even at 400M+ block scale.
+//! - **No In-Place Overwrite:** Refuses `src_dir == dst_dir` (canonicalized), overlapping
+//!   nested directories, and any non-empty `dst_dir` before creating or mutating any file.
+//! - **Per-Block Integrity:** Enforces strict contiguous height, `block_id` header/digest
+//!   agreement, and optional full post-repack read-back SHA-256 verification (`verify_after`).
+//! - **Windows-Safe Lifecycle:** Explicitly flushes and closes destination file handles before
+//!   reopening for read-back verification or measuring recursive on-disk bytes.
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+use std::time::Instant;
+
+use antelope_finality::crc32_ieee;
+use antelope_primitives::{BlockHeader, Checksum256, FcEncode, WirePublicKey};
+use flate2::bufread::ZlibDecoder;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::block_log::{BLOCK_LOG_MAGIC, BLOCK_LOG_VERSION, BlockLog, BlockLogError};
+use crate::block_log_spring::{
+    MAX_SPRING_BLOCK_PAYLOAD_BYTES, SPRING_BLOCK_LOG_MAX_VERSION, SPRING_BLOCK_LOG_MIN_VERSION,
+    SPRING_PRUNED_VERSION_FLAG, SpringBlockLog, SpringBlockLogConfig, SpringChainConfigV0,
+    SpringGenesisState, compute_block_id_from_raw, probe_block_num,
+};
+use crate::segment_catalog::read_exact_at;
+use crate::ship_server::{BlockPosition, ShipBlockRecord};
+use crate::ship_store::{
+    SHIP_INDEX_FILENAME, SHIP_LOG_FILENAME, SHIP_LOG_MAGIC, SHIP_LOG_VERSION, ShipDiskStore,
+    ShipDiskStoreConfig, ShipStoreError,
+};
+use crate::ship_store_spring::{
+    DEFAULT_MAX_OPEN_SEGMENT_HANDLES, DEFAULT_SPRING_RETAINED_DIR, MAX_SHIP_RECORD_PAYLOAD_BYTES,
+    MAX_SPRING_ZLIB_LEVEL, SpringShipCatalogConfig, SpringShipError, SpringShipStore,
+    SpringShipStoreConfig, block_num_from_id, is_ship_magic,
+};
+use crate::zstd_segment::{
+    BLOCK_ZSEG_MAGIC, DEFAULT_FRAME_BLOCKS, MAX_FRAME_BLOCKS, SHIP_ZSEG_MAGIC, SegmentKind,
+    StreamMask, TIP_WAL_MAGIC, ZSEG_FILE_HEADER_BYTES, ZstdSegmentConfig, ZstdSegmentError,
+    ZstdSegmentStore,
+};
+
+// NativeV1 (`ANTBLKLG`) on-disk framing constants (mirrors `block_log.rs`).
+const NATIVE_V1_BLOCK_HEADER_BYTES: u64 = 16;
+const NATIVE_V1_BLOCK_REC_HEADER_BYTES: usize = 4 + 32 + 4;
+const NATIVE_V1_BLOCK_REC_TRAILER_BYTES: usize = 4;
+const NATIVE_V1_BLOCK_INDEX_ENTRY_BYTES: usize = 8 + 4 + 32;
+
+// NativeV1 (`ANTSHIPL`) on-disk framing constants (mirrors `ship_store.rs`).
+const NATIVE_V1_SHIP_HEADER_BYTES: u64 = 16;
+const NATIVE_V1_SHIP_REC_HEADER_BYTES: usize = 128;
+const NATIVE_V1_SHIP_REC_TRAILER_BYTES: usize = 4;
+const NATIVE_V1_SHIP_INDEX_ENTRY_BYTES: usize = 8 + 4 + 4 + 32 + 32;
+const NATIVE_V1_SHIP_MIN_REC_BYTES: usize =
+    NATIVE_V1_SHIP_REC_HEADER_BYTES + NATIVE_V1_SHIP_REC_TRAILER_BYTES;
+const NATIVE_V1_SHIP_MAX_REC_BYTES: usize = NATIVE_V1_SHIP_REC_HEADER_BYTES
+    + MAX_SHIP_RECORD_PAYLOAD_BYTES
+    + NATIVE_V1_SHIP_REC_TRAILER_BYTES;
+
+const V1_SHIP_FLAG_HAS_PREV_BLOCK_ID: u32 = 1 << 0;
+const V1_SHIP_FLAG_HAS_RAW_BLOCK: u32 = 1 << 1;
+const V1_SHIP_FLAG_HAS_TRACES: u32 = 1 << 2;
+const V1_SHIP_FLAG_HAS_DELTAS: u32 = 1 << 3;
+const V1_SHIP_FLAG_HAS_FINALITY_DATA: u32 = 1 << 4;
+const V1_SHIP_FLAG_COMPRESSED_ZLIB: u32 = 1 << 5;
+const V1_SHIP_ALL_KNOWN_FLAGS: u32 = V1_SHIP_FLAG_HAS_PREV_BLOCK_ID
+    | V1_SHIP_FLAG_HAS_RAW_BLOCK
+    | V1_SHIP_FLAG_HAS_TRACES
+    | V1_SHIP_FLAG_HAS_DELTAS
+    | V1_SHIP_FLAG_HAS_FINALITY_DATA
+    | V1_SHIP_FLAG_COMPRESSED_ZLIB;
+
+const SPRING_SHIP_STREAM_PREFIXES: [&str; 3] = [
+    "trace_history",
+    "chain_state_history",
+    "finality_data_history",
+];
+
+const TIP_WAL_KIND_BLOCKS: u32 = 1;
+const TIP_WAL_KIND_SHIP: u32 = 2;
+
+/// Convenience result alias returned by [`repack_blocks`] and [`repack_ship`].
+pub type Result<T, E = RepackError> = std::result::Result<T, E>;
+
+/// On-disk storage format selector for offline repacking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepackFormat {
+    /// Automatically detect the source format from on-disk headers (valid for `src_format` only).
+    #[default]
+    Auto,
+    /// Legacy single-file CRC-32 `antelope-rust` format (`ANTBLKLG` / `ANTSHIPL`).
+    NativeV1,
+    /// Multi-TB 64-block columnar Zstd stride-segment format (`ANTBLKZ2` / `ANTSHPZ2`).
+    NativeV2,
+    /// Drop-in `AntelopeIO/spring` format (`blocks.log` v1/v2/v3 or 3-catalog `state-history/`).
+    Spring,
+}
+
+impl fmt::Display for RepackFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Auto => "auto",
+            Self::NativeV1 => "native-v1",
+            Self::NativeV2 => "native-v2",
+            Self::Spring => "spring",
+        };
+        f.write_str(name)
+    }
+}
+
+impl FromStr for RepackFormat {
+    type Err = RepackError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "native-v1" | "native_v1" | "v1" => Ok(Self::NativeV1),
+            "native-v2" | "native_v2" | "native" | "v2" | "zstd" => Ok(Self::NativeV2),
+            "spring" => Ok(Self::Spring),
+            other => Err(RepackError::InvalidOption(format!(
+                "unknown repack format '{other}' (expected one of: auto, native-v1, native-v2, spring)"
+            ))),
+        }
+    }
+}
+
+/// Configuration options for offline streaming block-log conversion via [`repack_blocks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepackBlocksOptions {
+    /// Source block-log directory (opened strictly read-only).
+    pub src_dir: PathBuf,
+    /// Destination block-log directory (must not exist yet or must be completely empty).
+    pub dst_dir: PathBuf,
+    /// Source format (`Auto` inspects on-disk magic headers).
+    pub src_format: RepackFormat,
+    /// Explicit destination format (`NativeV1`, `NativeV2`, or `Spring`; `Auto` is rejected).
+    pub dst_format: RepackFormat,
+    /// Optional inclusive start block number to slice from the source archive (`>= 1`).
+    pub from_block: Option<u32>,
+    /// Optional inclusive end block number to slice from the source archive (`>= 1`).
+    pub to_block: Option<u32>,
+    /// Stride boundary in blocks for segmented destinations (`0` disables automatic rotation).
+    pub stride: u32,
+    /// Optional cap on retained rotated segments (`None` retains all rotated segments).
+    pub max_retained_files: Option<u32>,
+    /// Optional cold archive directory for evicted rotated segments.
+    pub archive_dir: Option<PathBuf>,
+    /// Optional canonical chain ID (used/verified for Spring v3 `blocks.log` preambles).
+    pub chain_id: Option<Checksum256>,
+    /// When `true`, re-opens `dst_dir` read-only after repacking and compares every retained
+    /// block's `block_id` and raw payload SHA-256 digest against `src_dir`.
+    pub verify_after: bool,
+}
+
+/// Configuration options for offline streaming SHiP archive conversion via [`repack_ship`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepackShipOptions {
+    /// Source SHiP directory (opened strictly read-only).
+    pub src_dir: PathBuf,
+    /// Destination SHiP directory (must not exist yet or must be completely empty).
+    pub dst_dir: PathBuf,
+    /// Source format (`Auto` inspects on-disk magic headers).
+    pub src_format: RepackFormat,
+    /// Explicit destination format (`NativeV1`, `NativeV2`, or `Spring`; `Auto` is rejected).
+    pub dst_format: RepackFormat,
+    /// Optional inclusive start block number to slice from the source archive (`>= 1`).
+    pub from_block: Option<u32>,
+    /// Optional inclusive end block number to slice from the source archive (`>= 1`).
+    pub to_block: Option<u32>,
+    /// Stride boundary in blocks for segmented destinations (`0` disables automatic rotation).
+    pub stride: u32,
+    /// Optional cap on retained rotated segments (`None` retains all rotated segments).
+    pub max_retained_files: Option<u32>,
+    /// Optional cold archive directory for evicted rotated segments.
+    pub archive_dir: Option<PathBuf>,
+    /// RFC 1950 zlib compression level (`0..=9`) for Spring SHiP output (`0` = Spring verbatim,
+    /// `1` = fast ~5x smaller Spring-compatible default).
+    pub zlib_level: u32,
+    /// Whether to preserve `raw_block` bytes inside `NativeV1` / `NativeV2` SHiP output
+    /// (ignored for `Spring` output, which never stores `signed_block` in `state-history/`).
+    pub include_raw_block: bool,
+    /// When `true`, re-opens `dst_dir` read-only after repacking and compares every retained
+    /// block's `block_id` and canonical per-stream SHA-256 digest against `src_dir`.
+    pub verify_after: bool,
+}
+
+/// Summary report returned by [`repack_blocks`] and [`repack_ship`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RepackReport {
+    /// Total number of contiguous blocks streamed from source to destination.
+    pub blocks_processed: u64,
+    /// First block number written to destination.
+    pub first_block_num: u32,
+    /// Last block number written to destination.
+    pub last_block_num: u32,
+    /// Total recursive storage bytes measured under `src_dir` (`.log`, `.index`, `.zblk`,
+    /// `.zseg`, `.zidx`, `.wal`).
+    pub src_bytes: u64,
+    /// Total recursive storage bytes measured under `dst_dir` (plus external `archive_dir` if set).
+    pub dst_bytes: u64,
+    /// Shrinkage ratio `src_bytes / dst_bytes` (`> 1.0` means destination is smaller than source;
+    /// `0.0` if `dst_bytes == 0`).
+    pub compression_ratio: f64,
+    /// Number of blocks cryptographically verified via read-back when `verify_after` is `true`
+    /// (`0` when `verify_after` is `false`).
+    pub verified_blocks: u64,
+    /// Total wall-clock duration of the repack (and optional verification) in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// Errors returned by [`repack_blocks`], [`repack_ship`], and storage detection helpers.
+#[derive(Debug, Error)]
+pub enum RepackError {
+    /// Underlying filesystem I/O failure.
+    #[error("repack I/O error: {0}")]
+    Io(#[from] io::Error),
+    /// Invalid CLI or API option (e.g. `dst_format == Auto`, `from_block > to_block`, `zlib_level > 9`).
+    #[error("invalid repack option: {0}")]
+    InvalidOption(String),
+    /// Refused in-place repack where `src_dir` and `dst_dir` resolve to the same directory.
+    #[error("refusing in-place repack: src_dir and dst_dir resolve to the same directory ({})", path.display())]
+    SameDirectory {
+        /// Canonical path shared by `src_dir` and `dst_dir`.
+        path: PathBuf,
+    },
+    /// Refused repack where `src_dir` and `dst_dir` (or `archive_dir`) are nested inside one another.
+    #[error("refusing repack between overlapping directories: {} and {}", src.display(), dst.display())]
+    OverlappingDirectories {
+        /// Canonical source directory path.
+        src: PathBuf,
+        /// Normalized destination or archive directory path.
+        dst: PathBuf,
+    },
+    /// Refused overwrite of a destination directory that already contains files or subdirectories.
+    #[error("refusing to write into non-empty destination directory: {}", path.display())]
+    NonEmptyDestination {
+        /// Non-empty destination directory path.
+        path: PathBuf,
+    },
+    /// Could not determine a recognized storage format in `src_dir`.
+    #[error("could not detect storage format in {}: {reason}", dir.display())]
+    FormatDetection {
+        /// Source directory inspected.
+        dir: PathBuf,
+        /// Human-readable reason.
+        reason: String,
+    },
+    /// Directory contains files belonging to multiple incompatible storage formats.
+    #[error("ambiguous storage directory {} contains mixed formats ({formats})", dir.display())]
+    AmbiguousFormat {
+        /// Source directory inspected.
+        dir: PathBuf,
+        /// Comma-separated detected format names.
+        formats: String,
+    },
+    /// Explicit `src_format` disagrees with the format detected on disk.
+    #[error("source format mismatch in {}: configured {expected}, detected {actual}", dir.display())]
+    FormatMismatch {
+        /// Source directory inspected.
+        dir: PathBuf,
+        /// Format explicitly requested by caller.
+        expected: RepackFormat,
+        /// Format detected from on-disk magic headers.
+        actual: RepackFormat,
+    },
+    /// Source archive contains zero blocks.
+    #[error("source archive in {} contains zero blocks", dir.display())]
+    EmptySource {
+        /// Empty source directory.
+        dir: PathBuf,
+    },
+    /// Requested `[from_block..=to_block]` slice does not intersect source block range.
+    #[error(
+        "requested block range [{requested_from:?}..={requested_to:?}] does not overlap source range [{src_first}..={src_last}]"
+    )]
+    EmptyRange {
+        /// Caller's optional `from_block`.
+        requested_from: Option<u32>,
+        /// Caller's optional `to_block`.
+        requested_to: Option<u32>,
+        /// Source archive's first block number.
+        src_first: u32,
+        /// Source archive's last block number.
+        src_last: u32,
+    },
+    /// Source archive is missing a block inside a supposedly contiguous range.
+    #[error("missing block {block_num} while streaming contiguous repack range")]
+    MissingBlock {
+        /// Missing block height.
+        block_num: u32,
+    },
+    /// Block header, height, or `block_id` integrity violation detected during repack.
+    #[error("block integrity error at block {block_num}: {detail}")]
+    Integrity {
+        /// Block height where integrity failed.
+        block_num: u32,
+        /// Detailed diagnostic message.
+        detail: String,
+    },
+    /// Post-repack read-back verification (`verify_after`) detected a mismatch.
+    #[error("post-repack verification failed at block {block_num}: {detail}")]
+    VerificationMismatch {
+        /// Block height where verification failed (or `0` for range-level mismatch).
+        block_num: u32,
+        /// Detailed diagnostic message.
+        detail: String,
+    },
+    /// On-disk corruption in a source or destination store.
+    #[error("corrupt storage data: {0}")]
+    Corrupt(String),
+    /// Error from `BlockLog` or `SpringBlockLog`.
+    #[error("block log error: {0}")]
+    BlockLog(#[from] BlockLogError),
+    /// Error from `SpringShipStore`.
+    #[error("Spring SHiP store error: {0}")]
+    SpringShip(#[from] SpringShipError),
+    /// Error from `ShipDiskStore`.
+    #[error("SHiP disk store error: {0}")]
+    ShipStore(#[from] ShipStoreError),
+    /// Error from `ZstdSegmentStore`.
+    #[error("Zstd segment store error: {0}")]
+    ZstdSegment(#[from] ZstdSegmentError),
+}
+
+// ============================================================================
+// Public Entrypoints
+// ============================================================================
+
+/// Streams signed blocks in `O(1)` RAM from `opts.src_dir` to `opts.dst_dir`, converting
+/// across any combination of `Spring`, `NativeV2` (`ANTBLKZ2`), and `NativeV1` (`ANTBLKLG`).
+///
+/// Enforces all safety invariants (canonicalized `src_dir != dst_dir`, non-overlapping
+/// directories, empty/new `dst_dir`, strict per-block height + `block_id` validation, and
+/// optional full read-back SHA-256 verification when `opts.verify_after` is `true`).
+pub fn repack_blocks(opts: &RepackBlocksOptions) -> Result<RepackReport> {
+    let started = Instant::now();
+    validate_common_options(
+        &opts.src_dir,
+        &opts.dst_dir,
+        opts.dst_format,
+        opts.from_block,
+        opts.to_block,
+        opts.archive_dir.as_deref(),
+    )?;
+
+    let detected_src = resolve_blocks_source_format(&opts.src_dir, opts.src_format)?;
+    let src = BlocksSource::open_ro(&opts.src_dir, detected_src)?;
+
+    let (Some(src_first), Some(src_last)) = (src.first_block_num(), src.last_block_num()) else {
+        return Err(RepackError::EmptySource {
+            dir: opts.src_dir.clone(),
+        });
+    };
+    let (range_first, range_last) =
+        compute_slice_range(src_first, src_last, opts.from_block, opts.to_block)?;
+
+    // Measure source storage bytes before mutating the destination filesystem.
+    let src_bytes = measure_storage_bytes(&opts.src_dir)?;
+
+    // Validate Spring v3 chain_id / genesis_state compatibility BEFORE creating `dst_dir`.
+    let spring_dst_cfg = if opts.dst_format == RepackFormat::Spring {
+        Some(build_spring_blocks_dst_config(opts, &src, range_first)?)
+    } else {
+        None
+    };
+
+    // Open destination writer and stream every block in `[range_first..=range_last]` in O(1) RAM.
+    let mut blocks_processed = 0u64;
+    {
+        let mut dst = BlocksSink::open_rw(opts, spring_dst_cfg)?;
+        for block_num in range_first..=range_last {
+            let raw = src
+                .get_raw_block_by_num(block_num)?
+                .ok_or(RepackError::MissingBlock { block_num })?;
+            let stored_id = src
+                .get_block_id_by_num(block_num)?
+                .ok_or(RepackError::MissingBlock { block_num })?;
+
+            let probed_bn = probe_block_num(&raw).ok_or_else(|| RepackError::Integrity {
+                block_num,
+                detail: "raw signed block is too short for Spring pos+14 block_num probe".into(),
+            })?;
+            if probed_bn != block_num {
+                return Err(RepackError::Integrity {
+                    block_num,
+                    detail: format!(
+                        "raw signed block header encodes block_num {probed_bn}, expected {block_num}"
+                    ),
+                });
+            }
+            let computed_id =
+                compute_block_id_from_raw(&raw).map_err(|err| RepackError::Integrity {
+                    block_num,
+                    detail: format!("failed to decode SignedBlock header: {err}"),
+                })?;
+            let id_bn = BlockHeader::num_from_id(&computed_id);
+            if id_bn != block_num {
+                return Err(RepackError::Integrity {
+                    block_num,
+                    detail: format!(
+                        "computed block_id {computed_id} encodes height {id_bn}, expected {block_num}"
+                    ),
+                });
+            }
+            if computed_id != stored_id {
+                return Err(RepackError::Integrity {
+                    block_num,
+                    detail: format!(
+                        "stored block_id {stored_id} disagrees with header-derived block_id {computed_id}"
+                    ),
+                });
+            }
+
+            dst.append_block(block_num, computed_id, &raw)?;
+            blocks_processed += 1;
+        }
+        dst.finish(range_last, opts.max_retained_files.is_none())?;
+    } // Drop destination writer so all OS handles and locks close cleanly (Windows safety).
+
+    let verified_blocks = if opts.verify_after {
+        verify_repacked_blocks(&src, opts, range_first, range_last)?
+    } else {
+        0
+    };
+
+    let dst_bytes = measure_dst_and_archive_bytes(&opts.dst_dir, opts.archive_dir.as_deref())?;
+    let compression_ratio = compute_ratio(src_bytes, dst_bytes);
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    Ok(RepackReport {
+        blocks_processed,
+        first_block_num: range_first,
+        last_block_num: range_last,
+        src_bytes,
+        dst_bytes,
+        compression_ratio,
+        verified_blocks,
+        elapsed_ms,
+    })
+}
+
+/// Streams State History (`SHiP`) records in `O(1)` RAM from `opts.src_dir` to `opts.dst_dir`,
+/// converting across any combination of `Spring` (3-catalog `state-history/`), `NativeV2`
+/// (`ANTSHPZ2` 64-block columnar Zstd), and `NativeV1` (`ANTSHIPL`).
+///
+/// Enforces all safety invariants (canonicalized `src_dir != dst_dir`, non-overlapping
+/// directories, empty/new `dst_dir`, strict per-block height + `block_id` integrity checks,
+/// and optional full read-back SHA-256 stream verification when `opts.verify_after` is `true`).
+pub fn repack_ship(opts: &RepackShipOptions) -> Result<RepackReport> {
+    let started = Instant::now();
+    validate_common_options(
+        &opts.src_dir,
+        &opts.dst_dir,
+        opts.dst_format,
+        opts.from_block,
+        opts.to_block,
+        opts.archive_dir.as_deref(),
+    )?;
+    if opts.zlib_level > u32::from(MAX_SPRING_ZLIB_LEVEL) {
+        return Err(RepackError::InvalidOption(format!(
+            "zlib_level {} exceeds maximum {MAX_SPRING_ZLIB_LEVEL}",
+            opts.zlib_level
+        )));
+    }
+
+    let detected_src = resolve_ship_source_format(&opts.src_dir, opts.src_format)?;
+    let src = ShipSource::open_ro(&opts.src_dir, detected_src)?;
+
+    let (Some(src_first), Some(src_last)) = (src.first_block_num(), src.last_block_num()) else {
+        return Err(RepackError::EmptySource {
+            dir: opts.src_dir.clone(),
+        });
+    };
+    let (range_first, range_last) =
+        compute_slice_range(src_first, src_last, opts.from_block, opts.to_block)?;
+
+    let src_bytes = measure_storage_bytes(&opts.src_dir)?;
+    let include_raw_in_dst = opts.include_raw_block && opts.dst_format != RepackFormat::Spring;
+
+    let mut blocks_processed = 0u64;
+    {
+        let mut dst = ShipSink::open_rw(opts)?;
+        let mut prev_block_id: Option<Checksum256> = None;
+
+        for block_num in range_first..=range_last {
+            let mut record = src
+                .get_block(block_num)?
+                .ok_or(RepackError::MissingBlock { block_num })?;
+            let index_id = src
+                .get_block_id(block_num)?
+                .ok_or(RepackError::MissingBlock { block_num })?;
+
+            if record.block_num != block_num {
+                return Err(RepackError::Integrity {
+                    block_num,
+                    detail: format!(
+                        "record block_num {} disagrees with requested height {block_num}",
+                        record.block_num
+                    ),
+                });
+            }
+            let id_bn = block_num_from_id(&record.block_id);
+            if id_bn != block_num {
+                return Err(RepackError::Integrity {
+                    block_num,
+                    detail: format!(
+                        "block_id {} encodes height {id_bn}, expected {block_num}",
+                        record.block_id
+                    ),
+                });
+            }
+            if record.block_id != index_id {
+                return Err(RepackError::Integrity {
+                    block_num,
+                    detail: format!(
+                        "record block_id {} disagrees with indexed block_id {index_id}",
+                        record.block_id
+                    ),
+                });
+            }
+            if let (Some(expected_prev), Some(actual_prev)) = (prev_block_id, record.prev_block_id)
+                && actual_prev != expected_prev
+            {
+                return Err(RepackError::Integrity {
+                    block_num,
+                    detail: format!(
+                        "prev_block_id {actual_prev} breaks chain linkage with block {} ({expected_prev})",
+                        block_num - 1
+                    ),
+                });
+            }
+            prev_block_id = Some(record.block_id);
+
+            if !include_raw_in_dst {
+                record.raw_block = None;
+            }
+            if opts.dst_format == RepackFormat::Spring
+                && record.traces.is_none()
+                && record.deltas.is_none()
+                && record.finality_data.is_none()
+            {
+                return Err(RepackError::InvalidOption(format!(
+                    "block {block_num} has no SHiP streams (traces, deltas, or finality_data) to store in Spring state-history format"
+                )));
+            }
+
+            let lib = BlockPosition {
+                block_num: record.block_num,
+                block_id: record.block_id,
+            };
+            dst.append_record(&record, lib)?;
+            blocks_processed += 1;
+        }
+        dst.finish(range_last, opts.max_retained_files.is_none())?;
+    } // Drop destination writer so all OS handles and locks close cleanly (Windows safety).
+
+    let verified_blocks = if opts.verify_after {
+        verify_repacked_ship(&src, opts, range_first, range_last, include_raw_in_dst)?
+    } else {
+        0
+    };
+
+    let dst_bytes = measure_dst_and_archive_bytes(&opts.dst_dir, opts.archive_dir.as_deref())?;
+    let compression_ratio = compute_ratio(src_bytes, dst_bytes);
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    Ok(RepackReport {
+        blocks_processed,
+        first_block_num: range_first,
+        last_block_num: range_last,
+        src_bytes,
+        dst_bytes,
+        compression_ratio,
+        verified_blocks,
+        elapsed_ms,
+    })
+}
+
+/// Detects the on-disk block-log storage format inside `dir` strictly read-only.
+pub fn detect_blocks_format(dir: &Path) -> Result<RepackFormat> {
+    if !dir.is_dir() {
+        return Err(RepackError::FormatDetection {
+            dir: dir.to_path_buf(),
+            reason: "directory does not exist or is not a directory".into(),
+        });
+    }
+
+    let mut has_v1 = false;
+    let mut has_v2 = false;
+    let mut has_spring = false;
+
+    // 1. Active `blocks.log` (distinguishes NativeV1 `ANTBLKLG` vs Spring v1/v2/v3/pruned).
+    let active_blocks_log = dir.join("blocks.log");
+    if active_blocks_log.is_file() {
+        let head = read_file_prefix(&active_blocks_log, 8)?;
+        if head.len() >= 8 && head[0..8] == BLOCK_LOG_MAGIC {
+            has_v1 = true;
+        } else if head.len() >= 8 && head[0..8] == BLOCK_ZSEG_MAGIC {
+            return Err(RepackError::Corrupt(format!(
+                "{} carries ANTBLKZ2 magic under a blocks.log filename",
+                active_blocks_log.display()
+            )));
+        } else if head.len() >= 4 && is_spring_block_log_version_prefix(&head[0..4]) {
+            has_spring = true;
+        } else if !head.is_empty() {
+            return Err(RepackError::Corrupt(format!(
+                "unrecognized header magic in {}",
+                active_blocks_log.display()
+            )));
+        }
+    }
+
+    // 2. Active NativeV2 files (`blocks_active.zblk` and `blocks_tip.wal`).
+    let active_zblk = dir.join("blocks_active.zblk");
+    if active_zblk.is_file() {
+        let head = read_file_prefix(&active_zblk, 8)?;
+        if head.len() >= 8 && head[0..8] == BLOCK_ZSEG_MAGIC {
+            has_v2 = true;
+        } else if !head.is_empty() {
+            return Err(RepackError::Corrupt(format!(
+                "invalid magic in {}",
+                active_zblk.display()
+            )));
+        }
+    }
+    let tip_wal = dir.join("blocks_tip.wal");
+    if tip_wal.is_file() {
+        let head = read_file_prefix(&tip_wal, 16)?;
+        if head.len() >= 16
+            && head[0..8] == TIP_WAL_MAGIC
+            && u32::from_le_bytes(head[12..16].try_into().expect("4 bytes")) == TIP_WAL_KIND_BLOCKS
+        {
+            has_v2 = true;
+        } else if !head.is_empty() {
+            return Err(RepackError::Corrupt(format!(
+                "invalid magic/kind in {}",
+                tip_wal.display()
+            )));
+        }
+    }
+
+    // 3. Rotated segments under `dir` and optional `dir/retained`.
+    let retained_sub = dir.join("retained");
+    let scan_dirs: Vec<&Path> = if retained_sub.is_dir() {
+        vec![dir, retained_sub.as_path()]
+    } else {
+        vec![dir]
+    };
+
+    for scan_dir in scan_dirs {
+        for entry in fs::read_dir(scan_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if parse_rotated_segment_name(name, "blocks", "zblk").is_some() {
+                let head = read_file_prefix(&path, 8)?;
+                if head.len() >= 8 && head[0..8] == BLOCK_ZSEG_MAGIC {
+                    has_v2 = true;
+                } else {
+                    return Err(RepackError::Corrupt(format!(
+                        "invalid ANTBLKZ2 magic in rotated segment {}",
+                        path.display()
+                    )));
+                }
+            } else if parse_rotated_segment_name(name, "blocks", "log").is_some() {
+                let head = read_file_prefix(&path, 4)?;
+                if head.len() >= 4 && is_spring_block_log_version_prefix(&head[0..4]) {
+                    has_spring = true;
+                } else {
+                    return Err(RepackError::Corrupt(format!(
+                        "invalid Spring version header in rotated segment {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    finalize_detected_format(dir, has_v1, has_v2, has_spring)
+}
+
+/// Detects the on-disk SHiP storage format inside `dir` strictly read-only.
+pub fn detect_ship_format(dir: &Path) -> Result<RepackFormat> {
+    if !dir.is_dir() {
+        return Err(RepackError::FormatDetection {
+            dir: dir.to_path_buf(),
+            reason: "directory does not exist or is not a directory".into(),
+        });
+    }
+
+    let mut has_v1 = false;
+    let mut has_v2 = false;
+    let mut has_spring = false;
+
+    // 1. NativeV1 `ship_history.log`.
+    let v1_log = dir.join(SHIP_LOG_FILENAME);
+    if v1_log.is_file() {
+        let head = read_file_prefix(&v1_log, 8)?;
+        if head.len() >= 8 && head[0..8] == SHIP_LOG_MAGIC {
+            has_v1 = true;
+        } else if !head.is_empty() {
+            return Err(RepackError::Corrupt(format!(
+                "invalid ANTSHIPL magic in {}",
+                v1_log.display()
+            )));
+        }
+    }
+
+    // 2. NativeV2 active `ship_active.zseg` and `ship_tip.wal`.
+    let active_zseg = dir.join("ship_active.zseg");
+    if active_zseg.is_file() {
+        let head = read_file_prefix(&active_zseg, 8)?;
+        if head.len() >= 8 && head[0..8] == SHIP_ZSEG_MAGIC {
+            has_v2 = true;
+        } else if !head.is_empty() {
+            return Err(RepackError::Corrupt(format!(
+                "invalid ANTSHPZ2 magic in {}",
+                active_zseg.display()
+            )));
+        }
+    }
+    let tip_wal = dir.join("ship_tip.wal");
+    if tip_wal.is_file() {
+        let head = read_file_prefix(&tip_wal, 16)?;
+        if head.len() >= 16
+            && head[0..8] == TIP_WAL_MAGIC
+            && u32::from_le_bytes(head[12..16].try_into().expect("4 bytes")) == TIP_WAL_KIND_SHIP
+        {
+            has_v2 = true;
+        } else if !head.is_empty() {
+            return Err(RepackError::Corrupt(format!(
+                "invalid magic/kind in {}",
+                tip_wal.display()
+            )));
+        }
+    }
+
+    // 3. Spring active 3-catalog logs.
+    for prefix in SPRING_SHIP_STREAM_PREFIXES {
+        let active_log = dir.join(format!("{prefix}.log"));
+        if active_log.is_file() {
+            let head = read_file_prefix(&active_log, 8)?;
+            if head.len() >= 8 {
+                let magic = u64::from_le_bytes(head[0..8].try_into().expect("8 bytes"));
+                if is_ship_magic(magic) {
+                    has_spring = true;
+                } else {
+                    return Err(RepackError::Corrupt(format!(
+                        "invalid Spring SHiP magic 0x{magic:016x} in {}",
+                        active_log.display()
+                    )));
+                }
+            } else if head.is_empty() {
+                // Empty 0-byte Spring catalog placeholder is allowed when paired with other Spring files.
+            } else {
+                return Err(RepackError::Corrupt(format!(
+                    "truncated Spring SHiP header in {}",
+                    active_log.display()
+                )));
+            }
+        }
+    }
+
+    // 4. Rotated segments under `dir` and `dir/retained`.
+    let retained_sub = dir.join(DEFAULT_SPRING_RETAINED_DIR);
+    let scan_dirs: Vec<&Path> = if retained_sub.is_dir() {
+        vec![dir, retained_sub.as_path()]
+    } else {
+        vec![dir]
+    };
+
+    for scan_dir in scan_dirs {
+        for entry in fs::read_dir(scan_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if parse_rotated_segment_name(name, "ship", "zseg").is_some() {
+                let head = read_file_prefix(&path, 8)?;
+                if head.len() >= 8 && head[0..8] == SHIP_ZSEG_MAGIC {
+                    has_v2 = true;
+                } else {
+                    return Err(RepackError::Corrupt(format!(
+                        "invalid ANTSHPZ2 magic in rotated segment {}",
+                        path.display()
+                    )));
+                }
+            } else if SPRING_SHIP_STREAM_PREFIXES
+                .iter()
+                .any(|prefix| parse_rotated_segment_name(name, prefix, "log").is_some())
+            {
+                let head = read_file_prefix(&path, 8)?;
+                if head.len() >= 8
+                    && is_ship_magic(u64::from_le_bytes(head[0..8].try_into().expect("8 bytes")))
+                {
+                    has_spring = true;
+                } else {
+                    return Err(RepackError::Corrupt(format!(
+                        "invalid Spring SHiP magic in rotated segment {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    finalize_detected_format(dir, has_v1, has_v2, has_spring)
+}
+
+/// Recursively sums on-disk byte sizes of all active and sealed storage files
+/// (`.log`, `.index`, `.zblk`, `.zseg`, `.zidx`, `.wal`) inside `dir`.
+///
+/// Ignores lock files (`.antelope.lock`) and transient staging files (`*.tmp`), and does not
+/// follow directory symlinks to prevent traversal loops.
+pub fn measure_storage_bytes(dir: &Path) -> Result<u64> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(cur) = stack.pop() {
+        for entry in fs::read_dir(&cur)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if file_type.is_file() && is_storage_data_file(&path) {
+                total = total.saturating_add(entry.metadata()?.len());
+            }
+        }
+    }
+    Ok(total)
+}
+
+// ============================================================================
+// Option Validation, Path Normalization & Range Helpers
+// ============================================================================
+
+fn validate_common_options(
+    src_dir: &Path,
+    dst_dir: &Path,
+    dst_format: RepackFormat,
+    from_block: Option<u32>,
+    to_block: Option<u32>,
+    archive_dir: Option<&Path>,
+) -> Result<()> {
+    if dst_format == RepackFormat::Auto {
+        return Err(RepackError::InvalidOption(
+            "dst_format cannot be Auto; specify NativeV1, NativeV2, or Spring".into(),
+        ));
+    }
+    if from_block == Some(0) {
+        return Err(RepackError::InvalidOption("from_block must be >= 1".into()));
+    }
+    if to_block == Some(0) {
+        return Err(RepackError::InvalidOption("to_block must be >= 1".into()));
+    }
+    if let (Some(from), Some(to)) = (from_block, to_block)
+        && from > to
+    {
+        return Err(RepackError::InvalidOption(format!(
+            "from_block ({from}) cannot be greater than to_block ({to})"
+        )));
+    }
+
+    if !src_dir.exists() {
+        return Err(RepackError::InvalidOption(format!(
+            "src_dir does not exist: {}",
+            src_dir.display()
+        )));
+    }
+    if !src_dir.is_dir() {
+        return Err(RepackError::InvalidOption(format!(
+            "src_dir is not a directory: {}",
+            src_dir.display()
+        )));
+    }
+
+    let canon_src = fs::canonicalize(src_dir)?;
+    let norm_dst = normalize_path_for_comparison(dst_dir)?;
+
+    if norm_dst == canon_src {
+        return Err(RepackError::SameDirectory { path: canon_src });
+    }
+    if norm_dst.starts_with(&canon_src) || canon_src.starts_with(&norm_dst) {
+        return Err(RepackError::OverlappingDirectories {
+            src: canon_src,
+            dst: norm_dst,
+        });
+    }
+
+    if dst_dir.exists() {
+        if !dst_dir.is_dir() {
+            return Err(RepackError::InvalidOption(format!(
+                "dst_dir exists and is not a directory: {}",
+                dst_dir.display()
+            )));
+        }
+        if fs::read_dir(dst_dir)?.next().is_some() {
+            return Err(RepackError::NonEmptyDestination {
+                path: dst_dir.to_path_buf(),
+            });
+        }
+    }
+
+    if let Some(arch) = archive_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let resolved_arch = if arch.is_absolute() {
+            arch.to_path_buf()
+        } else {
+            dst_dir.join(arch)
+        };
+        let norm_arch = normalize_path_for_comparison(&resolved_arch)?;
+        if norm_arch == canon_src
+            || norm_arch.starts_with(&canon_src)
+            || canon_src.starts_with(&norm_arch)
+        {
+            return Err(RepackError::OverlappingDirectories {
+                src: canon_src,
+                dst: norm_arch,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Canonicalizes `path` if it exists; otherwise canonicalizes its deepest existing ancestor
+/// and cleanly joins the normalized non-existent suffix so `src_dir` vs `dst_dir` checks
+/// behave identically across Windows extended-length paths (`\\?\...`) and Unix symlinks.
+fn normalize_path_for_comparison(path: &Path) -> Result<PathBuf> {
+    if path.exists() {
+        return Ok(fs::canonicalize(path)?);
+    }
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    // Collapse lexical `.` and `..` first.
+    let mut lexical = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = lexical.pop();
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+
+    // Walk upward until we hit an existing ancestor that `fs::canonicalize` accepts.
+    let mut existing = lexical.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Ok(lexical);
+        };
+        tail.push(name.to_os_string());
+        if !existing.pop() {
+            return Ok(lexical);
+        }
+    }
+
+    let mut canonical = fs::canonicalize(&existing)?;
+    for seg in tail.into_iter().rev() {
+        canonical.push(seg);
+    }
+    Ok(canonical)
+}
+
+fn compute_slice_range(
+    src_first: u32,
+    src_last: u32,
+    from_block: Option<u32>,
+    to_block: Option<u32>,
+) -> Result<(u32, u32)> {
+    let start = from_block.map_or(src_first, |f| f.max(src_first));
+    let end = to_block.map_or(src_last, |t| t.min(src_last));
+    if start == 0 || end == 0 || start > end {
+        return Err(RepackError::EmptyRange {
+            requested_from: from_block,
+            requested_to: to_block,
+            src_first,
+            src_last,
+        });
+    }
+    Ok((start, end))
+}
+
+fn compute_ratio(src_bytes: u64, dst_bytes: u64) -> f64 {
+    if dst_bytes == 0 {
+        0.0
+    } else {
+        (src_bytes as f64) / (dst_bytes as f64)
+    }
+}
+
+fn measure_dst_and_archive_bytes(dst_dir: &Path, archive_dir: Option<&Path>) -> Result<u64> {
+    let mut total = measure_storage_bytes(dst_dir)?;
+    if let Some(arch) = archive_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let resolved = if arch.is_absolute() {
+            arch.to_path_buf()
+        } else {
+            dst_dir.join(arch)
+        };
+        if resolved.exists() {
+            let canon_dst = fs::canonicalize(dst_dir)?;
+            let canon_arch = fs::canonicalize(&resolved)?;
+            if !canon_arch.starts_with(&canon_dst) {
+                total = total.saturating_add(measure_storage_bytes(&canon_arch)?);
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn is_storage_data_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name == ".antelope.lock" || name.ends_with(".tmp") || name.contains(".antelope.tmp.") {
+        return false;
+    }
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("log" | "index" | "zblk" | "zseg" | "zidx" | "wal")
+    )
+}
+
+fn resolve_blocks_source_format(dir: &Path, configured: RepackFormat) -> Result<RepackFormat> {
+    let detected = detect_blocks_format(dir)?;
+    if configured != RepackFormat::Auto && configured != detected {
+        return Err(RepackError::FormatMismatch {
+            dir: dir.to_path_buf(),
+            expected: configured,
+            actual: detected,
+        });
+    }
+    Ok(detected)
+}
+
+fn resolve_ship_source_format(dir: &Path, configured: RepackFormat) -> Result<RepackFormat> {
+    let detected = detect_ship_format(dir)?;
+    if configured != RepackFormat::Auto && configured != detected {
+        return Err(RepackError::FormatMismatch {
+            dir: dir.to_path_buf(),
+            expected: configured,
+            actual: detected,
+        });
+    }
+    Ok(detected)
+}
+
+fn finalize_detected_format(
+    dir: &Path,
+    has_v1: bool,
+    has_v2: bool,
+    has_spring: bool,
+) -> Result<RepackFormat> {
+    let mut found = Vec::new();
+    if has_v1 {
+        found.push(RepackFormat::NativeV1);
+    }
+    if has_v2 {
+        found.push(RepackFormat::NativeV2);
+    }
+    if has_spring {
+        found.push(RepackFormat::Spring);
+    }
+    match found.as_slice() {
+        [single] => Ok(*single),
+        [] => Err(RepackError::FormatDetection {
+            dir: dir.to_path_buf(),
+            reason: "no recognized block or SHiP storage files found".into(),
+        }),
+        many => Err(RepackError::AmbiguousFormat {
+            dir: dir.to_path_buf(),
+            formats: many
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        }),
+    }
+}
+
+fn read_file_prefix(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let len = usize::try_from(file.metadata()?.len().min(max_bytes as u64)).unwrap_or(max_bytes);
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn is_spring_block_log_version_prefix(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let raw = u32::from_le_bytes(bytes[0..4].try_into().expect("4 bytes"));
+    let version = raw & !SPRING_PRUNED_VERSION_FLAG;
+    (SPRING_BLOCK_LOG_MIN_VERSION..=SPRING_BLOCK_LOG_MAX_VERSION).contains(&version)
+}
+
+fn parse_rotated_segment_name(name: &str, prefix: &str, ext: &str) -> Option<(u32, u32)> {
+    let rest = name.strip_prefix(prefix)?.strip_prefix('-')?;
+    let body = rest.strip_suffix(ext)?.strip_suffix('.')?;
+    let (start_s, end_s) = body.split_once('-')?;
+    if start_s.is_empty()
+        || end_s.is_empty()
+        || !start_s.bytes().all(|b| b.is_ascii_digit())
+        || !end_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let start: u32 = start_s.parse().ok()?;
+    let end: u32 = end_s.parse().ok()?;
+    (start >= 1 && start <= end).then_some((start, end))
+}
+
+fn dir_has_rotated_segments(dir: &Path, prefixes: &[&str], ext: &str) -> Result<bool> {
+    let entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(RepackError::Io(err)),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str()
+            && prefixes
+                .iter()
+                .any(|p| parse_rotated_segment_name(name, p, ext).is_some())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Auto-probes `frame_blocks` from any existing `.zblk` / `.zseg` header so non-default
+/// `NativeV2` archives open cleanly in read-only mode.
+fn probe_zstd_frame_blocks(dir: &Path, retained_dir: &Path, kind: SegmentKind) -> Result<u32> {
+    let active_name = format!("{}_active.{}", kind.prefix(), kind.data_ext());
+    let active_path = dir.join(active_name);
+    if active_path.is_file()
+        && let Some(fb) = read_zstd_header_frame_blocks(&active_path, kind)?
+    {
+        return Ok(fb);
+    }
+
+    if retained_dir.is_dir() {
+        for entry in fs::read_dir(retained_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && parse_rotated_segment_name(name, kind.prefix(), kind.data_ext()).is_some()
+                && let Some(fb) = read_zstd_header_frame_blocks(&path, kind)?
+            {
+                return Ok(fb);
+            }
+        }
+    }
+
+    Ok(DEFAULT_FRAME_BLOCKS)
+}
+
+fn read_zstd_header_frame_blocks(path: &Path, kind: SegmentKind) -> Result<Option<u32>> {
+    let head = read_file_prefix(path, ZSEG_FILE_HEADER_BYTES)?;
+    if head.len() < ZSEG_FILE_HEADER_BYTES || head[0..8] != kind.magic() {
+        return Ok(None);
+    }
+    let fb = u32::from_le_bytes(head[20..24].try_into().expect("4 bytes"));
+    if fb > 0 && fb <= MAX_FRAME_BLOCKS && fb.is_power_of_two() {
+        Ok(Some(fb))
+    } else {
+        Ok(None)
+    }
+}
+
+fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn sha256_checksum(bytes: &[u8]) -> Checksum256 {
+    Checksum256::from_bytes(sha256_digest(bytes))
+}
+
+/// Computes a collision-free length- and presence-framed SHA-256 digest over the canonical
+/// SHiP stream payloads of `record`.
+fn ship_record_payload_sha256(record: &ShipBlockRecord, include_raw_block: bool) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    let mut feed_opt = |opt: Option<&[u8]>| match opt {
+        Some(bytes) => {
+            hasher.update([1u8]);
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        None => {
+            hasher.update([0u8]);
+        }
+    };
+
+    if include_raw_block {
+        feed_opt(record.raw_block.as_deref());
+    }
+    feed_opt(record.traces.as_deref());
+    feed_opt(record.deltas.as_deref());
+    feed_opt(record.finality_data.as_deref());
+
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+// ============================================================================
+// Strictly Read-Only O(1)-RAM NativeV1 Readers (`ANTBLKLG` & `ANTSHIPL`)
+// ============================================================================
+
+struct NativeV1BlockReader {
+    log_file: File,
+    index_file: File,
+    first_block_num: u32,
+    block_count: u64,
+    log_bytes: u64,
+}
+
+impl NativeV1BlockReader {
+    fn open_ro(dir: &Path) -> Result<Self> {
+        let log_path = dir.join("blocks.log");
+        let idx_path = dir.join("blocks.index");
+        let log_file = File::open(&log_path)?;
+        let index_file = File::open(&idx_path)?;
+
+        let log_bytes = log_file.metadata()?.len();
+        if log_bytes < NATIVE_V1_BLOCK_HEADER_BYTES {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 blocks.log too short ({log_bytes} bytes)"
+            )));
+        }
+        let mut hdr = [0u8; 16];
+        read_exact_at(&log_file, 0, &mut hdr)?;
+        if hdr[0..8] != BLOCK_LOG_MAGIC {
+            return Err(RepackError::Corrupt(
+                "invalid NativeV1 blocks.log magic header".into(),
+            ));
+        }
+        let version = u32::from_le_bytes(hdr[8..12].try_into().expect("4 bytes"));
+        if version != BLOCK_LOG_VERSION {
+            return Err(RepackError::Corrupt(format!(
+                "unsupported NativeV1 blocks.log version {version}"
+            )));
+        }
+        let first_block_num = u32::from_le_bytes(hdr[12..16].try_into().expect("4 bytes"));
+
+        let idx_bytes = index_file.metadata()?.len();
+        if !idx_bytes.is_multiple_of(NATIVE_V1_BLOCK_INDEX_ENTRY_BYTES as u64) {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 blocks.index length {idx_bytes} is not a multiple of {NATIVE_V1_BLOCK_INDEX_ENTRY_BYTES}"
+            )));
+        }
+        let block_count = idx_bytes / (NATIVE_V1_BLOCK_INDEX_ENTRY_BYTES as u64);
+        if block_count > 0 && first_block_num == 0 {
+            return Err(RepackError::Corrupt(
+                "NativeV1 blocks.log has first_block_num == 0 with non-empty index".into(),
+            ));
+        }
+        if block_count > 0 {
+            let delta = u32::try_from(block_count - 1).map_err(|_| {
+                RepackError::Corrupt("NativeV1 blocks.index block count exceeds u32".into())
+            })?;
+            if first_block_num.checked_add(delta).is_none() {
+                return Err(RepackError::Corrupt(
+                    "NativeV1 blocks.log height range overflows u32".into(),
+                ));
+            }
+        }
+
+        Ok(Self {
+            log_file,
+            index_file,
+            first_block_num,
+            block_count,
+            log_bytes,
+        })
+    }
+
+    const fn first_block_num(&self) -> Option<u32> {
+        if self.block_count == 0 {
+            None
+        } else {
+            Some(self.first_block_num)
+        }
+    }
+
+    const fn last_block_num(&self) -> Option<u32> {
+        if self.block_count == 0 {
+            None
+        } else {
+            Some(
+                self.first_block_num
+                    .saturating_add((self.block_count - 1) as u32),
+            )
+        }
+    }
+
+    fn read_index_entry(&self, block_num: u32) -> Result<Option<(u64, u32, Checksum256)>> {
+        if self.block_count == 0 || block_num < self.first_block_num {
+            return Ok(None);
+        }
+        let rel = u64::from(block_num - self.first_block_num);
+        if rel >= self.block_count {
+            return Ok(None);
+        }
+        let mut buf = [0u8; NATIVE_V1_BLOCK_INDEX_ENTRY_BYTES];
+        read_exact_at(
+            &self.index_file,
+            rel * (NATIVE_V1_BLOCK_INDEX_ENTRY_BYTES as u64),
+            &mut buf,
+        )?;
+        let log_offset = u64::from_le_bytes(buf[0..8].try_into().expect("8 bytes"));
+        let payload_len = u32::from_le_bytes(buf[8..12].try_into().expect("4 bytes"));
+        let block_id = Checksum256::from_bytes(buf[12..44].try_into().expect("32 bytes"));
+        Ok(Some((log_offset, payload_len, block_id)))
+    }
+
+    fn get_block_id_by_num(&self, block_num: u32) -> Result<Option<Checksum256>> {
+        Ok(self.read_index_entry(block_num)?.map(|(_, _, id)| id))
+    }
+
+    fn get_raw_block_by_num(&self, block_num: u32) -> Result<Option<Vec<u8>>> {
+        let Some((log_offset, payload_len, idx_block_id)) = self.read_index_entry(block_num)?
+        else {
+            return Ok(None);
+        };
+        if (payload_len as usize) > MAX_SPRING_BLOCK_PAYLOAD_BYTES {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 block {block_num} payload {payload_len} exceeds ceiling"
+            )));
+        }
+        let total_len = NATIVE_V1_BLOCK_REC_HEADER_BYTES
+            .checked_add(payload_len as usize)
+            .and_then(|v| v.checked_add(NATIVE_V1_BLOCK_REC_TRAILER_BYTES))
+            .ok_or_else(|| {
+                RepackError::Corrupt(format!("NativeV1 record length overflow at {block_num}"))
+            })?;
+        let end = log_offset.checked_add(total_len as u64).ok_or_else(|| {
+            RepackError::Corrupt(format!("NativeV1 record offset overflow at {block_num}"))
+        })?;
+        if log_offset < NATIVE_V1_BLOCK_HEADER_BYTES || end > self.log_bytes {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 index offset {log_offset} out of bounds at block {block_num}"
+            )));
+        }
+
+        let mut buf = vec![0u8; total_len];
+        read_exact_at(&self.log_file, log_offset, &mut buf)?;
+
+        let rec_bn = u32::from_le_bytes(buf[0..4].try_into().expect("4 bytes"));
+        let rec_id = Checksum256::from_bytes(buf[4..36].try_into().expect("32 bytes"));
+        let rec_len = u32::from_le_bytes(buf[36..40].try_into().expect("4 bytes"));
+        if rec_bn != block_num || rec_len != payload_len {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 log/index mismatch at block {block_num}"
+            )));
+        }
+        if rec_id != idx_block_id {
+            return Err(RepackError::Integrity {
+                block_num,
+                detail: format!(
+                    "NativeV1 index block_id {idx_block_id} disagrees with log block_id {rec_id}"
+                ),
+            });
+        }
+        let body_end = NATIVE_V1_BLOCK_REC_HEADER_BYTES + (payload_len as usize);
+        let stored_crc = u32::from_le_bytes(buf[body_end..].try_into().expect("4 bytes"));
+        if crc32_ieee(&buf[..body_end]) != stored_crc {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 CRC-32 mismatch at block {block_num}"
+            )));
+        }
+
+        Ok(Some(
+            buf[NATIVE_V1_BLOCK_REC_HEADER_BYTES..body_end].to_vec(),
+        ))
+    }
+}
+
+struct NativeV1ShipReader {
+    log_file: File,
+    index_file: File,
+    first_block_num: u32,
+    block_count: u64,
+    log_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct V1ShipIndexEntry {
+    log_offset: u64,
+    record_len: u32,
+    flags: u32,
+    block_id: Checksum256,
+    prev_block_id: Checksum256,
+}
+
+impl NativeV1ShipReader {
+    fn open_ro(dir: &Path) -> Result<Self> {
+        let log_path = dir.join(SHIP_LOG_FILENAME);
+        let idx_path = dir.join(SHIP_INDEX_FILENAME);
+        let log_file = File::open(&log_path)?;
+        let index_file = File::open(&idx_path)?;
+
+        let log_bytes = log_file.metadata()?.len();
+        if log_bytes < NATIVE_V1_SHIP_HEADER_BYTES {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 ship_history.log too short ({log_bytes} bytes)"
+            )));
+        }
+        let mut hdr = [0u8; 16];
+        read_exact_at(&log_file, 0, &mut hdr)?;
+        if hdr[0..8] != SHIP_LOG_MAGIC {
+            return Err(RepackError::Corrupt(
+                "invalid NativeV1 ship_history.log magic header".into(),
+            ));
+        }
+        let version = u32::from_le_bytes(hdr[8..12].try_into().expect("4 bytes"));
+        if version != SHIP_LOG_VERSION {
+            return Err(RepackError::Corrupt(format!(
+                "unsupported NativeV1 ship_history.log version {version}"
+            )));
+        }
+        let first_block_num = u32::from_le_bytes(hdr[12..16].try_into().expect("4 bytes"));
+
+        let idx_bytes = index_file.metadata()?.len();
+        if !idx_bytes.is_multiple_of(NATIVE_V1_SHIP_INDEX_ENTRY_BYTES as u64) {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 ship_history.index length {idx_bytes} is not a multiple of {NATIVE_V1_SHIP_INDEX_ENTRY_BYTES}"
+            )));
+        }
+        let block_count = idx_bytes / (NATIVE_V1_SHIP_INDEX_ENTRY_BYTES as u64);
+        if block_count > 0 && first_block_num == 0 {
+            return Err(RepackError::Corrupt(
+                "NativeV1 ship_history.log has first_block_num == 0 with non-empty index".into(),
+            ));
+        }
+        if block_count > 0 {
+            let delta = u32::try_from(block_count - 1).map_err(|_| {
+                RepackError::Corrupt("NativeV1 ship_history.index block count exceeds u32".into())
+            })?;
+            if first_block_num.checked_add(delta).is_none() {
+                return Err(RepackError::Corrupt(
+                    "NativeV1 ship_history.log height range overflows u32".into(),
+                ));
+            }
+        }
+
+        Ok(Self {
+            log_file,
+            index_file,
+            first_block_num,
+            block_count,
+            log_bytes,
+        })
+    }
+
+    const fn first_block_num(&self) -> Option<u32> {
+        if self.block_count == 0 {
+            None
+        } else {
+            Some(self.first_block_num)
+        }
+    }
+
+    const fn last_block_num(&self) -> Option<u32> {
+        if self.block_count == 0 {
+            None
+        } else {
+            Some(
+                self.first_block_num
+                    .saturating_add((self.block_count - 1) as u32),
+            )
+        }
+    }
+
+    fn read_index_entry(&self, block_num: u32) -> Result<Option<V1ShipIndexEntry>> {
+        if self.block_count == 0 || block_num < self.first_block_num {
+            return Ok(None);
+        }
+        let rel = u64::from(block_num - self.first_block_num);
+        if rel >= self.block_count {
+            return Ok(None);
+        }
+        let mut buf = [0u8; NATIVE_V1_SHIP_INDEX_ENTRY_BYTES];
+        read_exact_at(
+            &self.index_file,
+            rel * (NATIVE_V1_SHIP_INDEX_ENTRY_BYTES as u64),
+            &mut buf,
+        )?;
+        Ok(Some(V1ShipIndexEntry {
+            log_offset: u64::from_le_bytes(buf[0..8].try_into().expect("8 bytes")),
+            record_len: u32::from_le_bytes(buf[8..12].try_into().expect("4 bytes")),
+            flags: u32::from_le_bytes(buf[12..16].try_into().expect("4 bytes")),
+            block_id: Checksum256::from_bytes(buf[16..48].try_into().expect("32 bytes")),
+            prev_block_id: Checksum256::from_bytes(buf[48..80].try_into().expect("32 bytes")),
+        }))
+    }
+
+    fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>> {
+        Ok(self.read_index_entry(block_num)?.map(|e| e.block_id))
+    }
+
+    fn get_block(&self, block_num: u32) -> Result<Option<ShipBlockRecord>> {
+        let Some(entry) = self.read_index_entry(block_num)? else {
+            return Ok(None);
+        };
+        let total_len = entry.record_len as usize;
+        if !(NATIVE_V1_SHIP_MIN_REC_BYTES..=NATIVE_V1_SHIP_MAX_REC_BYTES).contains(&total_len) {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 SHiP record_len {total_len} out of bounds at block {block_num}"
+            )));
+        }
+        if entry.log_offset < NATIVE_V1_SHIP_HEADER_BYTES
+            || entry
+                .log_offset
+                .checked_add(u64::from(entry.record_len))
+                .is_none_or(|end| end > self.log_bytes)
+        {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 SHiP index offset {} points past EOF at block {block_num}",
+                entry.log_offset
+            )));
+        }
+
+        let mut buf = vec![0u8; total_len];
+        read_exact_at(&self.log_file, entry.log_offset, &mut buf)?;
+
+        let body_end = total_len - NATIVE_V1_SHIP_REC_TRAILER_BYTES;
+        let stored_crc = u32::from_le_bytes(buf[body_end..].try_into().expect("4 bytes"));
+        if crc32_ieee(&buf[..body_end]) != stored_crc {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 SHiP CRC-32 mismatch at block {block_num}"
+            )));
+        }
+
+        let rec_bn = u32::from_le_bytes(buf[0..4].try_into().expect("4 bytes"));
+        let flags = u32::from_le_bytes(buf[4..8].try_into().expect("4 bytes"));
+        let rec_block_id = Checksum256::from_bytes(buf[8..40].try_into().expect("32 bytes"));
+        let rec_prev_id = Checksum256::from_bytes(buf[40..72].try_into().expect("32 bytes"));
+        let raw_len = u32::from_le_bytes(buf[108..112].try_into().expect("4 bytes"));
+        let traces_len = u32::from_le_bytes(buf[112..116].try_into().expect("4 bytes"));
+        let deltas_len = u32::from_le_bytes(buf[116..120].try_into().expect("4 bytes"));
+        let finality_len = u32::from_le_bytes(buf[120..124].try_into().expect("4 bytes"));
+        let comp_len = u32::from_le_bytes(buf[124..128].try_into().expect("4 bytes"));
+
+        if rec_bn != block_num || flags != entry.flags || (flags & !V1_SHIP_ALL_KNOWN_FLAGS) != 0 {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 SHiP header mismatch at block {block_num}"
+            )));
+        }
+        if rec_block_id != entry.block_id {
+            return Err(RepackError::Integrity {
+                block_num,
+                detail: format!(
+                    "NativeV1 SHiP index block_id {} disagrees with log block_id {rec_block_id}",
+                    entry.block_id
+                ),
+            });
+        }
+        if (flags & V1_SHIP_FLAG_HAS_PREV_BLOCK_ID) != 0 && rec_prev_id != entry.prev_block_id {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 SHiP prev_block_id mismatch between index and log at block {block_num}"
+            )));
+        }
+        if ((flags & V1_SHIP_FLAG_HAS_RAW_BLOCK) == 0 && raw_len != 0)
+            || ((flags & V1_SHIP_FLAG_HAS_TRACES) == 0 && traces_len != 0)
+            || ((flags & V1_SHIP_FLAG_HAS_DELTAS) == 0 && deltas_len != 0)
+            || ((flags & V1_SHIP_FLAG_HAS_FINALITY_DATA) == 0 && finality_len != 0)
+        {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 SHiP length/flag mismatch at block {block_num}"
+            )));
+        }
+
+        let uncompressed_u64 = u64::from(raw_len)
+            .checked_add(u64::from(traces_len))
+            .and_then(|v| v.checked_add(u64::from(deltas_len)))
+            .and_then(|v| v.checked_add(u64::from(finality_len)))
+            .ok_or_else(|| {
+                RepackError::Corrupt(format!(
+                    "NativeV1 SHiP uncompressed length overflow at block {block_num}"
+                ))
+            })?;
+        let uncompressed = usize::try_from(uncompressed_u64).map_err(|_| {
+            RepackError::Corrupt(format!(
+                "NativeV1 SHiP uncompressed length exceeds usize at block {block_num}"
+            ))
+        })?;
+        if uncompressed > MAX_SHIP_RECORD_PAYLOAD_BYTES {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 SHiP uncompressed length {uncompressed} exceeds ceiling at block {block_num}"
+            )));
+        }
+
+        let on_disk_len = if (flags & V1_SHIP_FLAG_COMPRESSED_ZLIB) != 0 {
+            if comp_len == 0 {
+                return Err(RepackError::Corrupt(format!(
+                    "NativeV1 SHiP zero compressed length with COMPRESSED_ZLIB flag at block {block_num}"
+                )));
+            }
+            comp_len as usize
+        } else {
+            if comp_len != 0 {
+                return Err(RepackError::Corrupt(format!(
+                    "NativeV1 SHiP non-zero compressed length without COMPRESSED_ZLIB flag at block {block_num}"
+                )));
+            }
+            uncompressed
+        };
+
+        if NATIVE_V1_SHIP_REC_HEADER_BYTES + on_disk_len + NATIVE_V1_SHIP_REC_TRAILER_BYTES
+            != total_len
+        {
+            return Err(RepackError::Corrupt(format!(
+                "NativeV1 SHiP record size mismatch at block {block_num}"
+            )));
+        }
+
+        let decompressed_buf: Vec<u8>;
+        let payload: &[u8] = if (flags & V1_SHIP_FLAG_COMPRESSED_ZLIB) != 0 {
+            decompressed_buf = zlib_decompress_exact_bounded(
+                &buf[NATIVE_V1_SHIP_REC_HEADER_BYTES..body_end],
+                uncompressed,
+                block_num,
+            )?;
+            &decompressed_buf
+        } else {
+            &buf[NATIVE_V1_SHIP_REC_HEADER_BYTES..body_end]
+        };
+
+        let mut pos = 0usize;
+        let raw_block = if (flags & V1_SHIP_FLAG_HAS_RAW_BLOCK) != 0 {
+            let end = pos + raw_len as usize;
+            let v = payload[pos..end].to_vec();
+            pos = end;
+            Some(v)
+        } else {
+            None
+        };
+        let traces = if (flags & V1_SHIP_FLAG_HAS_TRACES) != 0 {
+            let end = pos + traces_len as usize;
+            let v = payload[pos..end].to_vec();
+            pos = end;
+            Some(v)
+        } else {
+            None
+        };
+        let deltas = if (flags & V1_SHIP_FLAG_HAS_DELTAS) != 0 {
+            let end = pos + deltas_len as usize;
+            let v = payload[pos..end].to_vec();
+            pos = end;
+            Some(v)
+        } else {
+            None
+        };
+        let finality_data = if (flags & V1_SHIP_FLAG_HAS_FINALITY_DATA) != 0 {
+            let end = pos + finality_len as usize;
+            let v = payload[pos..end].to_vec();
+            pos = end;
+            Some(v)
+        } else {
+            None
+        };
+        debug_assert_eq!(pos, payload.len());
+
+        Ok(Some(ShipBlockRecord {
+            block_num,
+            block_id: rec_block_id,
+            prev_block_id: ((flags & V1_SHIP_FLAG_HAS_PREV_BLOCK_ID) != 0).then_some(rec_prev_id),
+            raw_block,
+            traces,
+            deltas,
+            finality_data,
+        }))
+    }
+}
+
+fn zlib_decompress_exact_bounded(
+    compressed: &[u8],
+    expected_len: usize,
+    block_num: u32,
+) -> Result<Vec<u8>> {
+    if expected_len > MAX_SHIP_RECORD_PAYLOAD_BYTES {
+        return Err(RepackError::Corrupt(format!(
+            "zlib expected length {expected_len} exceeds ceiling at block {block_num}"
+        )));
+    }
+    let decoder = ZlibDecoder::new(compressed);
+    let mut limited = decoder.take((expected_len as u64).saturating_add(1));
+    let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
+    limited.read_to_end(&mut out).map_err(|err| {
+        RepackError::Corrupt(format!(
+            "NativeV1 SHiP zlib decode failed at block {block_num}: {err}"
+        ))
+    })?;
+    if out.len() != expected_len {
+        return Err(RepackError::Corrupt(format!(
+            "NativeV1 SHiP zlib length mismatch at block {block_num}: expected {expected_len}, got {}",
+            out.len()
+        )));
+    }
+    let inner = limited.into_inner();
+    if inner.total_in() != compressed.len() as u64 {
+        return Err(RepackError::Corrupt(format!(
+            "NativeV1 SHiP trailing bytes after zlib stream at block {block_num}"
+        )));
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Block Source / Sink Abstractions & Verification
+// ============================================================================
+
+enum BlocksSource {
+    NativeV1(NativeV1BlockReader),
+    NativeV2(Box<ZstdSegmentStore>),
+    Spring(Box<SpringBlockLog>),
+}
+
+impl BlocksSource {
+    fn open_ro(dir: &Path, format: RepackFormat) -> Result<Self> {
+        match format {
+            RepackFormat::NativeV1 => Ok(Self::NativeV1(NativeV1BlockReader::open_ro(dir)?)),
+            RepackFormat::NativeV2 => {
+                let mut cfg = ZstdSegmentConfig::blocks_default();
+                let retained_sub = dir.join("retained");
+                if !dir_has_rotated_segments(dir, &["blocks"], "zblk")?
+                    && dir_has_rotated_segments(&retained_sub, &["blocks"], "zblk")?
+                {
+                    cfg.retained_dir = Some(PathBuf::from("retained"));
+                }
+                let eff_retained = match cfg.retained_dir.as_deref() {
+                    Some(rel) if !rel.as_os_str().is_empty() => dir.join(rel),
+                    _ => dir.to_path_buf(),
+                };
+                cfg.frame_blocks =
+                    probe_zstd_frame_blocks(dir, &eff_retained, SegmentKind::Blocks)?;
+                let store = ZstdSegmentStore::open_read_only(dir, cfg)?;
+                Ok(Self::NativeV2(Box::new(store)))
+            }
+            RepackFormat::Spring => {
+                let mut cfg = SpringBlockLogConfig::new(dir);
+                let retained_sub = dir.join("retained");
+                if !dir_has_rotated_segments(dir, &["blocks"], "log")?
+                    && dir_has_rotated_segments(&retained_sub, &["blocks"], "log")?
+                {
+                    cfg.retained_dir = PathBuf::from("retained");
+                }
+                let log = SpringBlockLog::open_ro(cfg)?;
+                Ok(Self::Spring(Box::new(log)))
+            }
+            RepackFormat::Auto => unreachable!("resolved format is never Auto"),
+        }
+    }
+
+    fn first_block_num(&self) -> Option<u32> {
+        match self {
+            Self::NativeV1(r) => r.first_block_num(),
+            Self::NativeV2(s) => s.first_block_num(),
+            Self::Spring(s) => s.first_block_num(),
+        }
+    }
+
+    fn last_block_num(&self) -> Option<u32> {
+        match self {
+            Self::NativeV1(r) => r.last_block_num(),
+            Self::NativeV2(s) => s.last_block_num(),
+            Self::Spring(s) => s.last_block_num(),
+        }
+    }
+
+    fn get_block_id_by_num(&self, block_num: u32) -> Result<Option<Checksum256>> {
+        match self {
+            Self::NativeV1(r) => r.get_block_id_by_num(block_num),
+            Self::NativeV2(s) => Ok(s.get_block_id(block_num)?),
+            Self::Spring(s) => Ok(s.get_block_id_by_num(block_num)?),
+        }
+    }
+
+    fn get_raw_block_by_num(&self, block_num: u32) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::NativeV1(r) => r.get_raw_block_by_num(block_num),
+            Self::NativeV2(s) => Ok(s.get_raw_block_by_num(block_num)?),
+            Self::Spring(s) => Ok(s.get_raw_block_by_num(block_num)?),
+        }
+    }
+
+    fn chain_id(&self) -> Option<Checksum256> {
+        match self {
+            Self::Spring(s) => s.chain_id(),
+            Self::NativeV1(_) | Self::NativeV2(_) => None,
+        }
+    }
+
+    fn genesis_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Spring(s) => s.genesis_bytes(),
+            Self::NativeV1(_) | Self::NativeV2(_) => None,
+        }
+    }
+}
+
+enum BlocksSink {
+    NativeV1(Box<BlockLog>),
+    NativeV2(Box<ZstdSegmentStore>),
+    Spring(Box<SpringBlockLog>),
+}
+
+impl BlocksSink {
+    fn open_rw(
+        opts: &RepackBlocksOptions,
+        spring_cfg: Option<SpringBlockLogConfig>,
+    ) -> Result<Self> {
+        match opts.dst_format {
+            RepackFormat::NativeV1 => Ok(Self::NativeV1(Box::new(BlockLog::open(&opts.dst_dir)?))),
+            RepackFormat::NativeV2 => {
+                let mut cfg = ZstdSegmentConfig::blocks_default();
+                cfg.stride = opts.stride;
+                cfg.max_retained_files = opts.max_retained_files.map(|n| n as usize);
+                cfg.archive_dir = opts.archive_dir.clone();
+                cfg.frame_blocks = DEFAULT_FRAME_BLOCKS;
+                cfg.compression_level = 3;
+                cfg.sync_on_append = false;
+                Ok(Self::NativeV2(Box::new(ZstdSegmentStore::open(
+                    &opts.dst_dir,
+                    cfg,
+                )?)))
+            }
+            RepackFormat::Spring => {
+                let cfg = spring_cfg.expect("SpringBlockLogConfig validated upfront");
+                Ok(Self::Spring(Box::new(SpringBlockLog::open_rw(cfg)?)))
+            }
+            RepackFormat::Auto => unreachable!("dst_format Auto rejected upfront"),
+        }
+    }
+
+    fn append_block(&mut self, block_num: u32, block_id: Checksum256, raw: &[u8]) -> Result<()> {
+        match self {
+            Self::NativeV1(log) => {
+                log.append_raw_with_sync(block_num, block_id, raw, false)?;
+                Ok(())
+            }
+            Self::NativeV2(store) => {
+                store.append_block(block_num, block_id, raw, false)?;
+                Ok(())
+            }
+            Self::Spring(log) => {
+                log.append_raw_with_sync(block_num, block_id, raw, false)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(&mut self, last_block_num: u32, seal_tail: bool) -> Result<()> {
+        match self {
+            Self::NativeV1(log) => {
+                log.sync_all()?;
+                Ok(())
+            }
+            Self::NativeV2(store) => {
+                if seal_tail {
+                    let _ = store.seal_active_segment()?;
+                } else {
+                    let _ = store.flush_irreversible(last_block_num)?;
+                }
+                store.sync_all()?;
+                Ok(())
+            }
+            Self::Spring(log) => {
+                log.sync_all()?;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn build_spring_blocks_dst_config(
+    opts: &RepackBlocksOptions,
+    src: &BlocksSource,
+    range_first: u32,
+) -> Result<SpringBlockLogConfig> {
+    let mut cfg = SpringBlockLogConfig::new(&opts.dst_dir);
+    cfg.stride = opts.stride;
+    cfg.max_retained_files = opts.max_retained_files.map(|n| n as usize);
+    cfg.archive_dir = opts.archive_dir.clone();
+
+    let src_cid = src.chain_id().filter(|&cid| cid != Checksum256::ZERO);
+    let opt_cid = opts.chain_id.filter(|&cid| cid != Checksum256::ZERO);
+    if let (Some(expected), Some(actual)) = (opt_cid, src_cid)
+        && expected != actual
+    {
+        return Err(RepackError::InvalidOption(format!(
+            "configured chain_id {expected} disagrees with source Spring blocks.log chain_id {actual}"
+        )));
+    }
+
+    if range_first == 1 {
+        if let Some(gbytes) = src.genesis_bytes() {
+            let derived = sha256_checksum(gbytes);
+            if let Some(expected) = opt_cid
+                && expected != derived
+            {
+                return Err(RepackError::InvalidOption(format!(
+                    "configured chain_id {expected} disagrees with source genesis_state digest {derived}"
+                )));
+            }
+            cfg.genesis_bytes = Some(gbytes.to_vec());
+            cfg.chain_id = Some(derived);
+        } else {
+            let synthetic = default_synthetic_spring_genesis();
+            let raw_genesis = synthetic.to_fc_bytes().map_err(|err| {
+                RepackError::Corrupt(format!(
+                    "failed to encode default SpringGenesisState: {err}"
+                ))
+            })?;
+            let derived = sha256_checksum(&raw_genesis);
+            if let Some(expected) = opt_cid
+                && expected != derived
+            {
+                return Err(RepackError::InvalidOption(format!(
+                    "Spring v3 blocks.log starting at block 1 requires genesis_state matching chain_id {expected}; provide a Spring source with a genesis preamble, omit chain_id, or slice from_block >= 2"
+                )));
+            }
+            cfg.genesis_bytes = Some(raw_genesis);
+            cfg.chain_id = Some(derived);
+        }
+    } else {
+        cfg.chain_id = opt_cid.or(src_cid);
+        cfg.genesis_bytes = None;
+    }
+
+    Ok(cfg)
+}
+
+fn default_synthetic_spring_genesis() -> SpringGenesisState {
+    SpringGenesisState {
+        initial_timestamp_us: 0,
+        initial_key: WirePublicKey::K1([0x02; 33]),
+        initial_configuration: SpringChainConfigV0::default(),
+    }
+}
+
+fn verify_repacked_blocks(
+    src: &BlocksSource,
+    opts: &RepackBlocksOptions,
+    range_first: u32,
+    range_last: u32,
+) -> Result<u64> {
+    let dst = BlocksSource::open_ro(&opts.dst_dir, opts.dst_format)?;
+    let (dst_first, dst_last) = (dst.first_block_num(), dst.last_block_num());
+
+    // When `max_retained_files == Some(0)` and the final block fell exactly on a stride
+    // boundary, every segment was intentionally evicted to `archive_dir` or unlinked.
+    if opts.max_retained_files == Some(0)
+        && opts.stride > 0
+        && range_last.is_multiple_of(opts.stride)
+        && dst_first.is_none()
+        && dst_last.is_none()
+    {
+        return Ok(0);
+    }
+
+    let (Some(actual_first), Some(actual_last)) = (dst_first, dst_last) else {
+        return Err(RepackError::VerificationMismatch {
+            block_num: 0,
+            detail: format!(
+                "repacked destination in {} is empty (expected blocks up to {range_last})",
+                opts.dst_dir.display()
+            ),
+        });
+    };
+
+    if actual_last != range_last {
+        return Err(RepackError::VerificationMismatch {
+            block_num: range_last,
+            detail: format!("destination last_block_num {actual_last} != expected {range_last}"),
+        });
+    }
+    if opts.max_retained_files.is_none() && actual_first != range_first {
+        return Err(RepackError::VerificationMismatch {
+            block_num: range_first,
+            detail: format!("destination first_block_num {actual_first} != expected {range_first}"),
+        });
+    }
+    if actual_first < range_first || actual_first > range_last {
+        return Err(RepackError::VerificationMismatch {
+            block_num: actual_first,
+            detail: format!(
+                "destination first_block_num {actual_first} falls outside repacked range [{range_first}..={range_last}]"
+            ),
+        });
+    }
+
+    let mut verified = 0u64;
+    for block_num in actual_first..=actual_last {
+        let src_id = src
+            .get_block_id_by_num(block_num)?
+            .ok_or(RepackError::MissingBlock { block_num })?;
+        let src_raw = src
+            .get_raw_block_by_num(block_num)?
+            .ok_or(RepackError::MissingBlock { block_num })?;
+        let dst_id = dst.get_block_id_by_num(block_num)?.ok_or_else(|| {
+            RepackError::VerificationMismatch {
+                block_num,
+                detail: "block_id missing in destination".into(),
+            }
+        })?;
+        let dst_raw = dst.get_raw_block_by_num(block_num)?.ok_or_else(|| {
+            RepackError::VerificationMismatch {
+                block_num,
+                detail: "raw block payload missing in destination".into(),
+            }
+        })?;
+
+        if dst_id != src_id {
+            return Err(RepackError::VerificationMismatch {
+                block_num,
+                detail: format!("block_id mismatch: src={src_id}, dst={dst_id}"),
+            });
+        }
+        let dst_computed_id = compute_block_id_from_raw(&dst_raw).map_err(|err| {
+            RepackError::VerificationMismatch {
+                block_num,
+                detail: format!("failed to decode repacked block header: {err}"),
+            }
+        })?;
+        if dst_computed_id != src_id {
+            return Err(RepackError::VerificationMismatch {
+                block_num,
+                detail: format!(
+                    "repacked payload header block_id {dst_computed_id} != src {src_id}"
+                ),
+            });
+        }
+
+        let src_sha = sha256_digest(&src_raw);
+        let dst_sha = sha256_digest(&dst_raw);
+        if dst_raw.len() != src_raw.len() || dst_sha != src_sha {
+            return Err(RepackError::VerificationMismatch {
+                block_num,
+                detail: format!(
+                    "payload SHA-256 mismatch (src_len={}, dst_len={}, src_sha={}, dst_sha={})",
+                    src_raw.len(),
+                    dst_raw.len(),
+                    hex::encode(src_sha),
+                    hex::encode(dst_sha),
+                ),
+            });
+        }
+        verified += 1;
+    }
+
+    Ok(verified)
+}
+
+// ============================================================================
+// SHiP Source / Sink Abstractions & Verification
+// ============================================================================
+
+enum ShipSource {
+    NativeV1(NativeV1ShipReader),
+    NativeV2(Box<ZstdSegmentStore>),
+    Spring(Box<SpringShipStore>),
+}
+
+impl ShipSource {
+    fn open_ro(dir: &Path, format: RepackFormat) -> Result<Self> {
+        match format {
+            RepackFormat::NativeV1 => Ok(Self::NativeV1(NativeV1ShipReader::open_ro(dir)?)),
+            RepackFormat::NativeV2 => {
+                let mut cfg = ZstdSegmentConfig::ship_default();
+                let retained_sub = dir.join("retained");
+                if !dir_has_rotated_segments(&retained_sub, &["ship"], "zseg")?
+                    && dir_has_rotated_segments(dir, &["ship"], "zseg")?
+                {
+                    cfg.retained_dir = None;
+                }
+                let eff_retained = match cfg.retained_dir.as_deref() {
+                    Some(rel) if !rel.as_os_str().is_empty() => dir.join(rel),
+                    _ => dir.to_path_buf(),
+                };
+                cfg.frame_blocks = probe_zstd_frame_blocks(dir, &eff_retained, SegmentKind::Ship)?;
+                let store = ZstdSegmentStore::open_read_only(dir, cfg)?;
+                Ok(Self::NativeV2(Box::new(store)))
+            }
+            RepackFormat::Spring => {
+                let mut cfg = SpringShipStoreConfig::default();
+                let retained_sub = dir.join(DEFAULT_SPRING_RETAINED_DIR);
+                if !dir_has_rotated_segments(&retained_sub, &SPRING_SHIP_STREAM_PREFIXES, "log")?
+                    && dir_has_rotated_segments(dir, &SPRING_SHIP_STREAM_PREFIXES, "log")?
+                {
+                    cfg.catalog.retained_dir = PathBuf::new();
+                }
+                let store = SpringShipStore::open_ro(dir, cfg)?;
+                Ok(Self::Spring(Box::new(store)))
+            }
+            RepackFormat::Auto => unreachable!("resolved format is never Auto"),
+        }
+    }
+
+    fn first_block_num(&self) -> Option<u32> {
+        match self {
+            Self::NativeV1(r) => r.first_block_num(),
+            Self::NativeV2(s) => s.first_block_num(),
+            Self::Spring(s) => s.first_block_num(),
+        }
+    }
+
+    fn last_block_num(&self) -> Option<u32> {
+        match self {
+            Self::NativeV1(r) => r.last_block_num(),
+            Self::NativeV2(s) => s.last_block_num(),
+            Self::Spring(s) => s.last_block_num(),
+        }
+    }
+
+    fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>> {
+        match self {
+            Self::NativeV1(r) => r.get_block_id(block_num),
+            Self::NativeV2(s) => Ok(s.get_block_id(block_num)?),
+            Self::Spring(s) => Ok(s.get_block_id(block_num)?),
+        }
+    }
+
+    fn get_block(&self, block_num: u32) -> Result<Option<ShipBlockRecord>> {
+        match self {
+            Self::NativeV1(r) => r.get_block(block_num),
+            Self::NativeV2(s) => Ok(s.get_ship_block(block_num)?),
+            Self::Spring(s) => Ok(s.get_block(block_num)?),
+        }
+    }
+}
+
+enum ShipSink {
+    NativeV1(Box<ShipDiskStore>),
+    NativeV2(Box<ZstdSegmentStore>),
+    Spring(Box<SpringShipStore>),
+}
+
+impl ShipSink {
+    fn open_rw(opts: &RepackShipOptions) -> Result<Self> {
+        match opts.dst_format {
+            RepackFormat::NativeV1 => {
+                Ok(Self::NativeV1(Box::new(ShipDiskStore::open_with_config(
+                    &opts.dst_dir,
+                    ShipDiskStoreConfig {
+                        retain_blocks: None,
+                        sync_on_append: false,
+                    },
+                )?)))
+            }
+            RepackFormat::NativeV2 => {
+                let mut cfg = ZstdSegmentConfig::ship_default();
+                cfg.stride = opts.stride;
+                cfg.max_retained_files = opts.max_retained_files.map(|n| n as usize);
+                cfg.archive_dir = opts.archive_dir.clone();
+                cfg.frame_blocks = DEFAULT_FRAME_BLOCKS;
+                cfg.compression_level = 3;
+                cfg.enabled_streams = if opts.include_raw_block {
+                    StreamMask::ALL
+                } else {
+                    StreamMask::SHIP_DEFAULT
+                };
+                cfg.sync_on_append = false;
+                Ok(Self::NativeV2(Box::new(ZstdSegmentStore::open(
+                    &opts.dst_dir,
+                    cfg,
+                )?)))
+            }
+            RepackFormat::Spring => {
+                let cfg = SpringShipStoreConfig {
+                    catalog: SpringShipCatalogConfig {
+                        retained_dir: PathBuf::from(DEFAULT_SPRING_RETAINED_DIR),
+                        archive_dir: opts.archive_dir.clone(),
+                        stride: opts.stride,
+                        max_retained_files: opts.max_retained_files.map(|n| n as usize),
+                        retain_blocks: None,
+                        compression_level: opts.zlib_level as u8,
+                        sync_on_append: false,
+                        max_open_segment_handles: DEFAULT_MAX_OPEN_SEGMENT_HANDLES,
+                    },
+                    store_traces: true,
+                    store_deltas: true,
+                    store_finality_data: true,
+                };
+                Ok(Self::Spring(Box::new(SpringShipStore::open_rw(
+                    &opts.dst_dir,
+                    cfg,
+                )?)))
+            }
+            RepackFormat::Auto => unreachable!("dst_format Auto rejected upfront"),
+        }
+    }
+
+    fn append_record(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<()> {
+        match self {
+            Self::NativeV1(store) => {
+                store.append_with_sync(record, last_irreversible, false)?;
+                Ok(())
+            }
+            Self::NativeV2(store) => {
+                store.append_ship_record(record, last_irreversible, false)?;
+                Ok(())
+            }
+            Self::Spring(store) => {
+                store.append_with_sync(record, last_irreversible, false)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(&mut self, last_block_num: u32, seal_tail: bool) -> Result<()> {
+        match self {
+            Self::NativeV1(store) => {
+                store.sync_all()?;
+                Ok(())
+            }
+            Self::NativeV2(store) => {
+                if seal_tail {
+                    let _ = store.seal_active_segment()?;
+                } else {
+                    let _ = store.flush_irreversible(last_block_num)?;
+                }
+                store.sync_all()?;
+                Ok(())
+            }
+            Self::Spring(store) => {
+                store.sync_all()?;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn verify_repacked_ship(
+    src: &ShipSource,
+    opts: &RepackShipOptions,
+    range_first: u32,
+    range_last: u32,
+    include_raw_in_dst: bool,
+) -> Result<u64> {
+    let dst = ShipSource::open_ro(&opts.dst_dir, opts.dst_format)?;
+    let (dst_first, dst_last) = (dst.first_block_num(), dst.last_block_num());
+
+    if opts.max_retained_files == Some(0)
+        && opts.stride > 0
+        && range_last.is_multiple_of(opts.stride)
+        && dst_first.is_none()
+        && dst_last.is_none()
+    {
+        return Ok(0);
+    }
+
+    let (Some(actual_first), Some(actual_last)) = (dst_first, dst_last) else {
+        return Err(RepackError::VerificationMismatch {
+            block_num: 0,
+            detail: format!(
+                "repacked SHiP destination in {} is empty (expected blocks up to {range_last})",
+                opts.dst_dir.display()
+            ),
+        });
+    };
+
+    if actual_last != range_last {
+        return Err(RepackError::VerificationMismatch {
+            block_num: range_last,
+            detail: format!("destination last_block_num {actual_last} != expected {range_last}"),
+        });
+    }
+    if opts.max_retained_files.is_none() && actual_first != range_first {
+        return Err(RepackError::VerificationMismatch {
+            block_num: range_first,
+            detail: format!("destination first_block_num {actual_first} != expected {range_first}"),
+        });
+    }
+    if actual_first < range_first || actual_first > range_last {
+        return Err(RepackError::VerificationMismatch {
+            block_num: actual_first,
+            detail: format!(
+                "destination first_block_num {actual_first} falls outside repacked range [{range_first}..={range_last}]"
+            ),
+        });
+    }
+
+    let mut verified = 0u64;
+    for block_num in actual_first..=actual_last {
+        let src_rec = src
+            .get_block(block_num)?
+            .ok_or(RepackError::MissingBlock { block_num })?;
+        let dst_rec =
+            dst.get_block(block_num)?
+                .ok_or_else(|| RepackError::VerificationMismatch {
+                    block_num,
+                    detail: "SHiP record missing in destination".into(),
+                })?;
+
+        if dst_rec.block_num != block_num || dst_rec.block_id != src_rec.block_id {
+            return Err(RepackError::VerificationMismatch {
+                block_num,
+                detail: format!(
+                    "block_id mismatch: src={} (bn={}), dst={} (bn={})",
+                    src_rec.block_id, src_rec.block_num, dst_rec.block_id, dst_rec.block_num
+                ),
+            });
+        }
+        if !include_raw_in_dst && dst_rec.raw_block.is_some() {
+            return Err(RepackError::VerificationMismatch {
+                block_num,
+                detail: "unexpected raw_block payload present in destination".into(),
+            });
+        }
+
+        let src_sha = ship_record_payload_sha256(&src_rec, include_raw_in_dst);
+        let dst_sha = ship_record_payload_sha256(&dst_rec, include_raw_in_dst);
+        if dst_sha != src_sha {
+            return Err(RepackError::VerificationMismatch {
+                block_num,
+                detail: format!(
+                    "SHiP payload SHA-256 mismatch (src_sha={}, dst_sha={})",
+                    hex::encode(src_sha),
+                    hex::encode(dst_sha),
+                ),
+            });
+        }
+        verified += 1;
+    }
+
+    Ok(verified)
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use antelope_primitives::{
+        BlockSlot, CompressionType, Name, PackedTransaction, SignedBlock, SignedBlockHeader,
+        TransactionReceipt, TransactionReceiptHeader, TransactionReceiptTrx, TransactionStatus,
+        VarUint32, WireSignature,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn sample_genesis() -> SpringGenesisState {
+        SpringGenesisState {
+            initial_timestamp_us: 1_528_500_000_000_000,
+            initial_key: WirePublicKey::K1([0x02; 33]),
+            initial_configuration: SpringChainConfigV0::default(),
+        }
+    }
+
+    fn make_linked_signed_blocks(
+        first_bn: u32,
+        count: u32,
+        seed: u8,
+    ) -> Vec<(u32, Checksum256, Vec<u8>)> {
+        let mut out = Vec::with_capacity(count as usize);
+        let mut prev_id = Checksum256::ZERO;
+        if first_bn > 1 {
+            prev_id.0[0..4].copy_from_slice(&(first_bn - 1).to_be_bytes());
+            prev_id.0[4..].fill(seed ^ 0x5A);
+        }
+
+        for i in 0..count {
+            let bn = first_bn + i;
+            let mut tx_mroot = [0u8; 32];
+            tx_mroot[0..4].copy_from_slice(&bn.to_le_bytes());
+            tx_mroot[4..].fill(seed.wrapping_add((bn & 0x07) as u8));
+
+            // Include a few repetitive transaction receipts so Zstd achieves realistic compression.
+            let mut receipts = Vec::with_capacity(6);
+            for t in 0..6u32 {
+                let mut packed_trx = vec![0xA5u8; 96];
+                packed_trx[0..4].copy_from_slice(&bn.to_le_bytes());
+                packed_trx[4..8].copy_from_slice(&t.to_le_bytes());
+                receipts.push(TransactionReceipt {
+                    header: TransactionReceiptHeader {
+                        status: TransactionStatus::Executed,
+                        cpu_usage_us: 250 + t * 10,
+                        net_usage_words: VarUint32(16),
+                    },
+                    trx: TransactionReceiptTrx::Packed(Box::new(PackedTransaction {
+                        signatures: vec![WireSignature::K1([0x2B; 65])],
+                        compression: CompressionType::None,
+                        packed_context_free_data: Vec::new(),
+                        packed_trx,
+                    })),
+                });
+            }
+
+            let header = BlockHeader {
+                timestamp: BlockSlot(10_000 + bn),
+                producer: Name::from_str("eosio").expect("valid name"),
+                confirmed: 0,
+                previous: prev_id,
+                transaction_mroot: Checksum256::from_bytes(tx_mroot),
+                action_mroot: Checksum256::from_bytes([seed; 32]),
+                schedule_version: 1,
+                new_producers: None,
+                header_extensions: Vec::new(),
+            };
+            let sb = SignedBlock {
+                signed_header: SignedBlockHeader {
+                    header,
+                    producer_signature: WireSignature::K1([0x1F; 65]),
+                },
+                transactions: receipts,
+                block_extensions: Vec::new(),
+            };
+            let id = sb.block_id().expect("block_id");
+            let raw = sb.to_fc_bytes().expect("fc encode");
+            assert_eq!(sb.block_num(), bn);
+            assert_eq!(BlockHeader::num_from_id(&id), bn);
+            out.push((bn, id, raw));
+            prev_id = id;
+        }
+        out
+    }
+
+    fn fake_block_id(block_num: u32, salt: u8) -> Checksum256 {
+        let mut bytes = [salt; 32];
+        bytes[0..4].copy_from_slice(&block_num.to_be_bytes());
+        bytes[28..32].copy_from_slice(&block_num.to_le_bytes());
+        Checksum256::from_bytes(bytes)
+    }
+
+    fn make_realistic_ship_records(
+        first_bn: u32,
+        count: u32,
+        include_raw_block: bool,
+        finality_from_bn: Option<u32>,
+    ) -> Vec<ShipBlockRecord> {
+        let mut out = Vec::with_capacity(count as usize);
+        let mut prev_id = if first_bn > 1 {
+            Some(fake_block_id(first_bn - 1, 0x33))
+        } else {
+            None
+        };
+
+        for i in 0..count {
+            let bn = first_bn + i;
+            let block_id = fake_block_id(bn, 0x33);
+
+            // Realistic repetitive EOSIO/Savanna trace, delta, and finality payloads.
+            let mut traces = Vec::with_capacity(1536);
+            for k in 0..12u32 {
+                traces.extend_from_slice(b"eosio.token::transfer::onblock::action_trace_v1:");
+                traces.extend_from_slice(&bn.to_le_bytes());
+                traces.extend_from_slice(&k.to_le_bytes());
+                traces.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+                traces.extend_from_slice(&[0u8; 60]);
+            }
+
+            let mut deltas = Vec::with_capacity(2048);
+            for k in 0..16u32 {
+                deltas.extend_from_slice(b"table_delta_v0::account_metadata::resource_usage:");
+                deltas.extend_from_slice(&bn.to_le_bytes());
+                deltas.extend_from_slice(&k.to_le_bytes());
+                deltas.extend_from_slice(&[0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04]);
+                deltas.extend_from_slice(&[0xCCu8; 64]);
+            }
+
+            let finality_data = match finality_from_bn {
+                Some(start) if bn < start => None,
+                _ => {
+                    let mut fin = Vec::with_capacity(512);
+                    fin.extend_from_slice(b"savanna_finality_data_t::qc_agg_bls12_381:");
+                    fin.extend_from_slice(&bn.to_le_bytes());
+                    fin.extend_from_slice(&[0x7Eu8; 466]);
+                    Some(fin)
+                }
+            };
+
+            let raw_block = include_raw_block.then(|| {
+                let mut raw = Vec::with_capacity(384);
+                raw.extend_from_slice(b"signed_block_raw_payload:");
+                raw.extend_from_slice(&bn.to_le_bytes());
+                raw.extend_from_slice(&[0x42u8; 355]);
+                raw
+            });
+
+            out.push(ShipBlockRecord {
+                block_num: bn,
+                block_id,
+                prev_block_id: prev_id,
+                raw_block,
+                traces: Some(traces),
+                deltas: Some(deltas),
+                finality_data,
+            });
+            prev_id = Some(block_id);
+        }
+        out
+    }
+
+    // ------------------------------------------------------------------------
+    // Block Log Repack Tests
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn repack_blocks_spring_to_native_v2_to_spring_lossless_roundtrip() {
+        let src_dir = TempDir::new().unwrap();
+        let mid_v2_dir = TempDir::new().unwrap();
+        let dst_spring_dir = TempDir::new().unwrap();
+
+        let chain_id = Checksum256::from_bytes([0x5E; 32]);
+        let blocks = make_linked_signed_blocks(101, 160, 0x41);
+
+        {
+            let mut cfg = SpringBlockLogConfig::new(src_dir.path()).with_chain_id(chain_id);
+            cfg.stride = 64;
+            let mut log = SpringBlockLog::open_rw(cfg).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+            assert!(log.spring_stats().retained_segment_count >= 2);
+        }
+
+        // 1. Spring -> NativeV2 (Auto detection + full verify_after)
+        let r1 = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: mid_v2_dir.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 128,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: Some(chain_id),
+            verify_after: true,
+        })
+        .unwrap();
+
+        assert_eq!(r1.blocks_processed, 160);
+        assert_eq!(r1.first_block_num, 101);
+        assert_eq!(r1.last_block_num, 260);
+        assert_eq!(r1.verified_blocks, 160);
+        assert!(r1.src_bytes > 0);
+        assert!(r1.dst_bytes > 0);
+        assert!(
+            r1.dst_bytes < r1.src_bytes,
+            "expected Zstd NativeV2 ({}) < Spring ({})",
+            r1.dst_bytes,
+            r1.src_bytes
+        );
+        assert!(r1.compression_ratio > 1.0);
+        assert_eq!(
+            detect_blocks_format(mid_v2_dir.path()).unwrap(),
+            RepackFormat::NativeV2
+        );
+
+        // 2. NativeV2 -> Spring (Auto detection + chain_id preservation + verify_after)
+        let r2 = repack_blocks(&RepackBlocksOptions {
+            src_dir: mid_v2_dir.path().to_path_buf(),
+            dst_dir: dst_spring_dir.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::Spring,
+            from_block: None,
+            to_block: None,
+            stride: 64,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: Some(chain_id),
+            verify_after: true,
+        })
+        .unwrap();
+
+        assert_eq!(r2.blocks_processed, 160);
+        assert_eq!(r2.first_block_num, 101);
+        assert_eq!(r2.last_block_num, 260);
+        assert_eq!(r2.verified_blocks, 160);
+        assert_eq!(
+            detect_blocks_format(dst_spring_dir.path()).unwrap(),
+            RepackFormat::Spring
+        );
+        eprintln!(
+            "[repack_blocks Spring<->NativeV2] 160 blks: Spring={} B -> NativeV2={} B ({:.2}x) -> Spring={} B ({:.2}x)",
+            r1.src_bytes, r1.dst_bytes, r1.compression_ratio, r2.dst_bytes, r2.compression_ratio
+        );
+
+        // Bit-exact check via SpringBlockLog::open_ro directly
+        let orig = SpringBlockLog::open_ro(SpringBlockLogConfig::new(src_dir.path())).unwrap();
+        let round =
+            SpringBlockLog::open_ro(SpringBlockLogConfig::new(dst_spring_dir.path())).unwrap();
+        assert_eq!(round.chain_id(), Some(chain_id));
+        assert_eq!(round.first_block_num(), Some(101));
+        assert_eq!(round.last_block_num(), Some(260));
+        for (bn, expected_id, expected_raw) in &blocks {
+            assert_eq!(round.get_block_id_by_num(*bn).unwrap(), Some(*expected_id));
+            let got_raw = round.get_raw_block_by_num(*bn).unwrap().unwrap();
+            assert_eq!(&got_raw, expected_raw);
+            assert_eq!(orig.get_raw_block_by_num(*bn).unwrap().unwrap(), got_raw);
+        }
+    }
+
+    #[test]
+    fn repack_blocks_native_v1_to_native_v2_to_native_v1_lossless_roundtrip() {
+        let v1_src = TempDir::new().unwrap();
+        let v2_mid = TempDir::new().unwrap();
+        let v1_dst = TempDir::new().unwrap();
+
+        let blocks = make_linked_signed_blocks(1, 140, 0x22);
+        {
+            let mut log = BlockLog::open(v1_src.path()).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+        assert_eq!(
+            detect_blocks_format(v1_src.path()).unwrap(),
+            RepackFormat::NativeV1
+        );
+
+        let r1 = repack_blocks(&RepackBlocksOptions {
+            src_dir: v1_src.path().to_path_buf(),
+            dst_dir: v2_mid.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(r1.blocks_processed, 140);
+        assert_eq!(r1.verified_blocks, 140);
+        assert!(r1.compression_ratio > 1.0);
+
+        let r2 = repack_blocks(&RepackBlocksOptions {
+            src_dir: v2_mid.path().to_path_buf(),
+            dst_dir: v1_dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV1,
+            from_block: None,
+            to_block: None,
+            stride: 1_000_000,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(r2.blocks_processed, 140);
+        assert_eq!(r2.verified_blocks, 140);
+        assert_eq!(
+            detect_blocks_format(v1_dst.path()).unwrap(),
+            RepackFormat::NativeV1
+        );
+        eprintln!(
+            "[repack_blocks NativeV1<->NativeV2] 140 blks: NativeV1={} B -> NativeV2={} B ({:.2}x) -> NativeV1={} B ({:.2}x)",
+            r1.src_bytes, r1.dst_bytes, r1.compression_ratio, r2.dst_bytes, r2.compression_ratio
+        );
+
+        // Open roundtripped NativeV1 directly via real `BlockLog::open`.
+        let reopened = BlockLog::open(v1_dst.path()).unwrap();
+        assert_eq!(reopened.first_block_num(), Some(1));
+        assert_eq!(reopened.last_block_num(), Some(140));
+        for (bn, id, raw) in &blocks {
+            assert_eq!(reopened.get_block_id_by_num(*bn).unwrap(), Some(*id));
+            assert_eq!(
+                reopened.get_raw_block_by_num(*bn).unwrap().as_deref(),
+                Some(raw.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn repack_blocks_native_v1_spring_bidirectional_and_genesis_propagation() {
+        let v1_src = TempDir::new().unwrap();
+        let spring_mid = TempDir::new().unwrap();
+        let v1_dst = TempDir::new().unwrap();
+
+        let blocks = make_linked_signed_blocks(1, 80, 0x77);
+        {
+            let mut log = BlockLog::open(v1_src.path()).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+
+        // NativeV1 (block 1..) -> Spring (uses deterministic synthetic genesis when chain_id=None)
+        let r1 = repack_blocks(&RepackBlocksOptions {
+            src_dir: v1_src.path().to_path_buf(),
+            dst_dir: spring_mid.path().to_path_buf(),
+            src_format: RepackFormat::NativeV1,
+            dst_format: RepackFormat::Spring,
+            from_block: None,
+            to_block: None,
+            stride: 40,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(r1.blocks_processed, 80);
+        assert_eq!(r1.verified_blocks, 80);
+
+        // Spring -> NativeV1
+        let r2 = repack_blocks(&RepackBlocksOptions {
+            src_dir: spring_mid.path().to_path_buf(),
+            dst_dir: v1_dst.path().to_path_buf(),
+            src_format: RepackFormat::Spring,
+            dst_format: RepackFormat::NativeV1,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(r2.blocks_processed, 80);
+        assert_eq!(r2.verified_blocks, 80);
+
+        // Also test Spring (explicit genesis_state at block 1) -> Spring propagates exact genesis & chain_id.
+        let spring_gen_src = TempDir::new().unwrap();
+        let spring_gen_dst = TempDir::new().unwrap();
+        let genesis = sample_genesis();
+        let expected_cid = genesis.compute_chain_id().unwrap();
+        {
+            let mut cfg = SpringBlockLogConfig::new(spring_gen_src.path())
+                .with_genesis(&genesis)
+                .unwrap();
+            cfg.stride = 50;
+            let mut log = SpringBlockLog::open_rw(cfg).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+
+        let r3 = repack_blocks(&RepackBlocksOptions {
+            src_dir: spring_gen_src.path().to_path_buf(),
+            dst_dir: spring_gen_dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::Spring,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: Some(expected_cid),
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(r3.blocks_processed, 80);
+        assert_eq!(r3.verified_blocks, 80);
+
+        let reopened =
+            SpringBlockLog::open_ro(SpringBlockLogConfig::new(spring_gen_dst.path())).unwrap();
+        assert_eq!(reopened.chain_id(), Some(expected_cid));
+        assert_eq!(
+            reopened.genesis_bytes(),
+            Some(genesis.to_fc_bytes().unwrap().as_slice())
+        );
+    }
+
+    #[test]
+    fn repack_blocks_range_slicing_and_archive_dir() {
+        let src_dir = TempDir::new().unwrap();
+        let slice_dst = TempDir::new().unwrap();
+        let arch_dst = TempDir::new().unwrap();
+        let arch_cold = TempDir::new().unwrap();
+
+        let chain_id = Checksum256::from_bytes([0x99; 32]);
+        let blocks = make_linked_signed_blocks(10, 150, 0x19); // 10..=159
+        {
+            let mut cfg = SpringBlockLogConfig::new(src_dir.path()).with_chain_id(chain_id);
+            cfg.stride = 50;
+            let mut log = SpringBlockLog::open_rw(cfg).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+
+        // Slice [45..=112] -> 68 blocks
+        let report = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: slice_dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: Some(45),
+            to_block: Some(112),
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(report.blocks_processed, 68);
+        assert_eq!(report.first_block_num, 45);
+        assert_eq!(report.last_block_num, 112);
+        assert_eq!(report.verified_blocks, 68);
+
+        let zdst =
+            ZstdSegmentStore::open_read_only(slice_dst.path(), ZstdSegmentConfig::blocks_default())
+                .unwrap();
+        assert_eq!(zdst.first_block_num(), Some(45));
+        assert_eq!(zdst.last_block_num(), Some(112));
+        assert!(zdst.get_raw_block_by_num(44).unwrap().is_none());
+        assert!(zdst.get_raw_block_by_num(113).unwrap().is_none());
+        for (bn, id, raw) in &blocks {
+            if (45..=112).contains(bn) {
+                assert_eq!(zdst.get_block_id(*bn).unwrap(), Some(*id));
+                assert_eq!(
+                    zdst.get_raw_block_by_num(*bn).unwrap().as_deref(),
+                    Some(raw.as_slice())
+                );
+            }
+        }
+
+        // Empty slice outside source range fails cleanly without creating files.
+        let empty_dst = TempDir::new().unwrap();
+        let err = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: empty_dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: Some(500),
+            to_block: Some(600),
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: false,
+        })
+        .unwrap_err();
+        assert!(matches!(err, RepackError::EmptyRange { .. }));
+
+        // Stride rotation + max_retained_files + external archive_dir
+        let arch_report = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: arch_dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::Spring,
+            from_block: None,
+            to_block: None,
+            stride: 50,
+            max_retained_files: Some(1),
+            archive_dir: Some(arch_cold.path().to_path_buf()),
+            chain_id: Some(chain_id),
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(arch_report.blocks_processed, 150);
+        // Segments 10-50 and 51-100 rotated and moved to cold archive; 101-150 retained + 151-159 active = 59 retained blocks.
+        assert_eq!(arch_report.verified_blocks, 59);
+        assert!(measure_storage_bytes(arch_cold.path()).unwrap() > 0);
+        assert!(arch_report.dst_bytes > measure_storage_bytes(arch_dst.path()).unwrap());
+    }
+
+    #[test]
+    fn repack_blocks_safety_rejections_and_format_mismatch() {
+        let src_dir = TempDir::new().unwrap();
+        let blocks = make_linked_signed_blocks(1, 16, 0x33);
+        {
+            let mut log = BlockLog::open(src_dir.path()).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+
+        // 1. src_dir == dst_dir (exact AND non-canonical `./`)
+        let same_err = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: src_dir.path().join("."),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: false,
+        })
+        .unwrap_err();
+        assert!(matches!(same_err, RepackError::SameDirectory { .. }));
+
+        // 2. Nested dst_dir inside src_dir rejected
+        let nested_err = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: src_dir.path().join("nested_out"),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: false,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            nested_err,
+            RepackError::OverlappingDirectories { .. }
+        ));
+
+        // 3. Non-empty dst_dir rejected without touching existing sentinel file
+        let nonempty_dst = TempDir::new().unwrap();
+        let sentinel = nonempty_dst.path().join("operator_data.txt");
+        fs::write(&sentinel, b"do-not-overwrite").unwrap();
+        let ne_err = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: nonempty_dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: false,
+        })
+        .unwrap_err();
+        assert!(matches!(ne_err, RepackError::NonEmptyDestination { .. }));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"do-not-overwrite");
+
+        // 4. dst_format == Auto rejected
+        let fresh_dst = TempDir::new().unwrap();
+        let auto_err = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: fresh_dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::Auto,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: false,
+        })
+        .unwrap_err();
+        assert!(matches!(auto_err, RepackError::InvalidOption(_)));
+
+        // 5. Explicit src_format mismatch rejected
+        let mismatch_err = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: fresh_dst.path().to_path_buf(),
+            src_format: RepackFormat::Spring,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: false,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            mismatch_err,
+            RepackError::FormatMismatch {
+                expected: RepackFormat::Spring,
+                actual: RepackFormat::NativeV1,
+                ..
+            }
+        ));
+
+        // 6. from_block > to_block rejected
+        let range_err = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: fresh_dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: Some(12),
+            to_block: Some(5),
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: false,
+        })
+        .unwrap_err();
+        assert!(matches!(range_err, RepackError::InvalidOption(_)));
+    }
+
+    #[test]
+    fn repack_blocks_detects_corrupt_block_id_in_source() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        let blocks = make_linked_signed_blocks(1, 5, 0x61);
+
+        {
+            let mut log = BlockLog::open(src_dir.path()).unwrap();
+            for (idx, (bn, id, raw)) in blocks.iter().enumerate() {
+                let written_id = if idx == 2 {
+                    // Wrong block_id (valid height prefix, corrupted hash tail).
+                    fake_block_id(*bn, 0xEE)
+                } else {
+                    *id
+                };
+                log.append_raw_with_sync(*bn, written_id, raw, false)
+                    .unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+
+        let err = repack_blocks(&RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: dst_dir.path().to_path_buf(),
+            src_format: RepackFormat::NativeV1,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: false,
+        })
+        .unwrap_err();
+        assert!(matches!(err, RepackError::Integrity { block_num: 3, .. }));
+    }
+
+    // ------------------------------------------------------------------------
+    // SHiP Repack Tests
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn repack_ship_spring_to_native_v2_to_spring_lossless_roundtrip_and_ratio() {
+        let src_spring = TempDir::new().unwrap();
+        let mid_v2 = TempDir::new().unwrap();
+        let dst_spring = TempDir::new().unwrap();
+
+        let records = make_realistic_ship_records(1, 192, false, None);
+        {
+            // Write Spring L0 baseline (matching stock Spring nodeos `zlib::no_compression`).
+            let cfg = SpringShipStoreConfig {
+                catalog: SpringShipCatalogConfig {
+                    stride: 64,
+                    compression_level: 0,
+                    sync_on_append: false,
+                    ..SpringShipCatalogConfig::default()
+                },
+                store_traces: true,
+                store_deltas: true,
+                store_finality_data: true,
+            };
+            let mut store = SpringShipStore::open_rw(src_spring.path(), cfg).unwrap();
+            for rec in &records {
+                let lib = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.append_with_sync(rec, lib, false).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+        assert_eq!(
+            detect_ship_format(src_spring.path()).unwrap(),
+            RepackFormat::Spring
+        );
+
+        // 1. Spring L0 -> NativeV2 64-block columnar Zstd
+        let r1 = repack_ship(&RepackShipOptions {
+            src_dir: src_spring.path().to_path_buf(),
+            dst_dir: mid_v2.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 128,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: true,
+        })
+        .unwrap();
+
+        assert_eq!(r1.blocks_processed, 192);
+        assert_eq!(r1.first_block_num, 1);
+        assert_eq!(r1.last_block_num, 192);
+        assert_eq!(r1.verified_blocks, 192);
+        assert!(r1.src_bytes > 0 && r1.dst_bytes > 0);
+        assert!(
+            r1.compression_ratio >= 8.0,
+            "expected >= 8x shrinkage vs Spring L0, got {:.2}x (src={} B, dst={} B)",
+            r1.compression_ratio,
+            r1.src_bytes,
+            r1.dst_bytes
+        );
+        assert_eq!(
+            detect_ship_format(mid_v2.path()).unwrap(),
+            RepackFormat::NativeV2
+        );
+
+        // 2. NativeV2 -> Spring (zlib level 1, still 100% Spring-readable!)
+        let r2 = repack_ship(&RepackShipOptions {
+            src_dir: mid_v2.path().to_path_buf(),
+            dst_dir: dst_spring.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::Spring,
+            from_block: None,
+            to_block: None,
+            stride: 64,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: true,
+        })
+        .unwrap();
+
+        assert_eq!(r2.blocks_processed, 192);
+        assert_eq!(r2.first_block_num, 1);
+        assert_eq!(r2.last_block_num, 192);
+        assert_eq!(r2.verified_blocks, 192);
+        assert_eq!(
+            detect_ship_format(dst_spring.path()).unwrap(),
+            RepackFormat::Spring
+        );
+        eprintln!(
+            "[repack_ship Spring(L0)<->NativeV2->Spring(L1)] 192 blks: SpringL0={} B -> NativeV2={} B ({:.2}x) -> SpringL1={} B ({:.2}x)",
+            r1.src_bytes, r1.dst_bytes, r1.compression_ratio, r2.dst_bytes, r2.compression_ratio
+        );
+
+        // Bit-exact verification via real `SpringShipStore::open_ro`.
+        let reopened =
+            SpringShipStore::open_ro(dst_spring.path(), SpringShipStoreConfig::default()).unwrap();
+        assert_eq!(reopened.first_block_num(), Some(1));
+        assert_eq!(reopened.last_block_num(), Some(192));
+        for expected in &records {
+            let got = reopened.get_block(expected.block_num).unwrap().unwrap();
+            assert_eq!(got.block_num, expected.block_num);
+            assert_eq!(got.block_id, expected.block_id);
+            assert_eq!(got.raw_block, None);
+            assert_eq!(got.traces, expected.traces);
+            assert_eq!(got.deltas, expected.deltas);
+            assert_eq!(got.finality_data, expected.finality_data);
+        }
+    }
+
+    #[test]
+    fn repack_ship_native_v1_to_native_v2_to_native_v1_with_and_without_raw_block() {
+        let v1_src = TempDir::new().unwrap();
+        let v2_with_raw = TempDir::new().unwrap();
+        let v1_roundtrip = TempDir::new().unwrap();
+        let v2_no_raw = TempDir::new().unwrap();
+
+        let records = make_realistic_ship_records(10, 130, true, None);
+        {
+            let mut store = ShipDiskStore::open_with_config(
+                v1_src.path(),
+                ShipDiskStoreConfig {
+                    retain_blocks: None,
+                    sync_on_append: false,
+                },
+            )
+            .unwrap();
+            for rec in &records {
+                let lib = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.append_with_sync(rec, lib, false).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+        assert_eq!(
+            detect_ship_format(v1_src.path()).unwrap(),
+            RepackFormat::NativeV1
+        );
+
+        // A. Preserve raw_block through NativeV1 -> NativeV2 -> NativeV1
+        let r1 = repack_ship(&RepackShipOptions {
+            src_dir: v1_src.path().to_path_buf(),
+            dst_dir: v2_with_raw.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: true,
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(r1.blocks_processed, 130);
+        assert_eq!(r1.verified_blocks, 130);
+        assert!(r1.compression_ratio > 1.0);
+
+        let r2 = repack_ship(&RepackShipOptions {
+            src_dir: v2_with_raw.path().to_path_buf(),
+            dst_dir: v1_roundtrip.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV1,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: true,
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(r2.blocks_processed, 130);
+        assert_eq!(r2.verified_blocks, 130);
+
+        // Verify roundtripped NativeV1 opens cleanly via real `ShipDiskStore::open`.
+        let reopened = ShipDiskStore::open(v1_roundtrip.path()).unwrap();
+        assert_eq!(reopened.first_block_num(), Some(10));
+        assert_eq!(reopened.last_block_num(), Some(139));
+        for expected in &records {
+            let got = reopened.get_block(expected.block_num).unwrap().unwrap();
+            assert_eq!(got, *expected);
+        }
+
+        // B. Strip duplicate raw_block (`include_raw_block: false`) into NativeV2
+        let r3 = repack_ship(&RepackShipOptions {
+            src_dir: v1_src.path().to_path_buf(),
+            dst_dir: v2_no_raw.path().to_path_buf(),
+            src_format: RepackFormat::NativeV1,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(r3.blocks_processed, 130);
+        assert_eq!(r3.verified_blocks, 130);
+        assert!(r3.dst_bytes < r1.dst_bytes);
+        eprintln!(
+            "[repack_ship NativeV1<->NativeV2] 130 blks: NativeV1={} B -> NativeV2(raw)={} B ({:.2}x) -> NativeV1={} B; NativeV2(no-raw)={} B ({:.2}x)",
+            r1.src_bytes,
+            r1.dst_bytes,
+            r1.compression_ratio,
+            r2.dst_bytes,
+            r3.dst_bytes,
+            r3.compression_ratio
+        );
+
+        let z_no_raw =
+            ZstdSegmentStore::open_read_only(v2_no_raw.path(), ZstdSegmentConfig::ship_default())
+                .unwrap();
+        for expected in &records {
+            let got = z_no_raw
+                .get_ship_block(expected.block_num)
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.raw_block, None);
+            assert_eq!(got.traces, expected.traces);
+            assert_eq!(got.deltas, expected.deltas);
+            assert_eq!(got.finality_data, expected.finality_data);
+        }
+    }
+
+    #[test]
+    fn repack_ship_native_v1_spring_bidirectional_with_midstream_savanna_activation() {
+        let v1_src = TempDir::new().unwrap();
+        let spring_mid = TempDir::new().unwrap();
+        let v2_mid = TempDir::new().unwrap();
+        let v1_dst = TempDir::new().unwrap();
+
+        // Blocks 1..=30 have traces+deltas only; blocks 31..=75 add Savanna finality_data!
+        let records = make_realistic_ship_records(1, 75, true, Some(31));
+        {
+            let mut store = ShipDiskStore::open_with_config(
+                v1_src.path(),
+                ShipDiskStoreConfig {
+                    retain_blocks: None,
+                    sync_on_append: false,
+                },
+            )
+            .unwrap();
+            for rec in &records {
+                let lib = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.append_with_sync(rec, lib, false).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+
+        // NativeV1 -> Spring
+        let r1 = repack_ship(&RepackShipOptions {
+            src_dir: v1_src.path().to_path_buf(),
+            dst_dir: spring_mid.path().to_path_buf(),
+            src_format: RepackFormat::NativeV1,
+            dst_format: RepackFormat::Spring,
+            from_block: None,
+            to_block: None,
+            stride: 40,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(r1.blocks_processed, 75);
+        assert_eq!(r1.verified_blocks, 75);
+
+        // Spring -> NativeV2 -> NativeV1
+        let r2 = repack_ship(&RepackShipOptions {
+            src_dir: spring_mid.path().to_path_buf(),
+            dst_dir: v2_mid.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(r2.blocks_processed, 75);
+        assert_eq!(r2.verified_blocks, 75);
+
+        let r3 = repack_ship(&RepackShipOptions {
+            src_dir: v2_mid.path().to_path_buf(),
+            dst_dir: v1_dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV1,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(r3.blocks_processed, 75);
+        assert_eq!(r3.verified_blocks, 75);
+
+        let reopened = ShipDiskStore::open(v1_dst.path()).unwrap();
+        assert_eq!(reopened.trace_block_range(), (1, 76));
+        assert_eq!(reopened.delta_block_range(), (1, 76));
+        assert_eq!(reopened.finality_data_block_range(), (31, 76));
+        for expected in &records {
+            let got = reopened.get_block(expected.block_num).unwrap().unwrap();
+            assert_eq!(got.traces, expected.traces);
+            assert_eq!(got.deltas, expected.deltas);
+            assert_eq!(got.finality_data, expected.finality_data);
+        }
+    }
+
+    #[test]
+    fn repack_ship_range_slicing_and_nondefault_frame_blocks_autoprobe() {
+        let src_spring = TempDir::new().unwrap();
+        let slice_v2 = TempDir::new().unwrap();
+        let custom_fb_src = TempDir::new().unwrap();
+        let custom_fb_dst = TempDir::new().unwrap();
+
+        let records = make_realistic_ship_records(1, 140, false, None);
+        {
+            let cfg = SpringShipStoreConfig {
+                catalog: SpringShipCatalogConfig {
+                    stride: 50,
+                    compression_level: 1,
+                    sync_on_append: false,
+                    ..SpringShipCatalogConfig::default()
+                },
+                store_traces: true,
+                store_deltas: true,
+                store_finality_data: true,
+            };
+            let mut store = SpringShipStore::open_rw(src_spring.path(), cfg).unwrap();
+            for rec in &records {
+                let lib = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.append_with_sync(rec, lib, false).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+
+        // Slice [35..=115] across rotated Spring segments -> 81 blocks
+        let r1 = repack_ship(&RepackShipOptions {
+            src_dir: src_spring.path().to_path_buf(),
+            dst_dir: slice_v2.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: Some(35),
+            to_block: Some(115),
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(r1.blocks_processed, 81);
+        assert_eq!(r1.first_block_num, 35);
+        assert_eq!(r1.last_block_num, 115);
+        assert_eq!(r1.verified_blocks, 81);
+
+        let zdst =
+            ZstdSegmentStore::open_read_only(slice_v2.path(), ZstdSegmentConfig::ship_default())
+                .unwrap();
+        assert_eq!(zdst.first_block_num(), Some(35));
+        assert_eq!(zdst.last_block_num(), Some(115));
+        assert!(zdst.get_ship_block(34).unwrap().is_none());
+        assert!(zdst.get_ship_block(116).unwrap().is_none());
+
+        // Non-default `frame_blocks = 16` NativeV2 source auto-probed cleanly during repack!
+        {
+            let mut cfg = ZstdSegmentConfig::ship_default();
+            cfg.frame_blocks = 16;
+            cfg.stride = 32;
+            cfg.sync_on_append = false;
+            let mut store = ZstdSegmentStore::open(custom_fb_src.path(), cfg).unwrap();
+            for rec in &records[..40] {
+                let lib = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.append_ship_record(rec, lib, false).unwrap();
+            }
+            let _ = store.seal_active_segment().unwrap();
+            store.sync_all().unwrap();
+        }
+        let r2 = repack_ship(&RepackShipOptions {
+            src_dir: custom_fb_src.path().to_path_buf(),
+            dst_dir: custom_fb_dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::Spring,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: true,
+        })
+        .unwrap();
+        assert_eq!(r2.blocks_processed, 40);
+        assert_eq!(r2.verified_blocks, 40);
+    }
+
+    #[test]
+    fn repack_ship_safety_rejections_and_format_mismatch() {
+        let src_dir = TempDir::new().unwrap();
+        let records = make_realistic_ship_records(1, 10, false, None);
+        {
+            let mut store =
+                SpringShipStore::open_rw(src_dir.path(), SpringShipStoreConfig::default()).unwrap();
+            for rec in &records {
+                let lib = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.append_with_sync(rec, lib, false).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+
+        // 1. src_dir == dst_dir
+        let same_err = repack_ship(&RepackShipOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: src_dir.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: false,
+        })
+        .unwrap_err();
+        assert!(matches!(same_err, RepackError::SameDirectory { .. }));
+
+        // 2. Non-empty dst_dir
+        let nonempty_dst = TempDir::new().unwrap();
+        {
+            let mut f = File::create(nonempty_dst.path().join("existing.dat")).unwrap();
+            f.write_all(b"keep").unwrap();
+        }
+        let ne_err = repack_ship(&RepackShipOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: nonempty_dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: false,
+        })
+        .unwrap_err();
+        assert!(matches!(ne_err, RepackError::NonEmptyDestination { .. }));
+
+        // 3. zlib_level > 9 rejected
+        let fresh_dst = TempDir::new().unwrap();
+        let zlib_err = repack_ship(&RepackShipOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: fresh_dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::Spring,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 10,
+            include_raw_block: false,
+            verify_after: false,
+        })
+        .unwrap_err();
+        assert!(matches!(zlib_err, RepackError::InvalidOption(_)));
+
+        // 4. dst_format == Auto rejected
+        let auto_err = repack_ship(&RepackShipOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: fresh_dst.path().to_path_buf(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::Auto,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: false,
+        })
+        .unwrap_err();
+        assert!(matches!(auto_err, RepackError::InvalidOption(_)));
+
+        // 5. Explicit src_format mismatch rejected
+        let mismatch_err = repack_ship(&RepackShipOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: fresh_dst.path().to_path_buf(),
+            src_format: RepackFormat::NativeV1,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: false,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            mismatch_err,
+            RepackError::FormatMismatch {
+                expected: RepackFormat::NativeV1,
+                actual: RepackFormat::Spring,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn repack_format_display_and_from_str_roundtrip() {
+        for (input, expected) in [
+            ("auto", RepackFormat::Auto),
+            ("native-v1", RepackFormat::NativeV1),
+            ("native_v1", RepackFormat::NativeV1),
+            ("v1", RepackFormat::NativeV1),
+            ("native-v2", RepackFormat::NativeV2),
+            ("native_v2", RepackFormat::NativeV2),
+            ("native", RepackFormat::NativeV2),
+            ("v2", RepackFormat::NativeV2),
+            ("SPRING", RepackFormat::Spring),
+        ] {
+            assert_eq!(RepackFormat::from_str(input).unwrap(), expected);
+        }
+        assert_eq!(RepackFormat::Auto.to_string(), "auto");
+        assert_eq!(RepackFormat::NativeV1.to_string(), "native-v1");
+        assert_eq!(RepackFormat::NativeV2.to_string(), "native-v2");
+        assert_eq!(RepackFormat::Spring.to_string(), "spring");
+        assert!(RepackFormat::from_str("unknown").is_err());
+    }
+
+    #[test]
+    fn repack_blocks_creates_nonexistent_nested_dst_and_verify_catches_mismatch() {
+        let src_dir = TempDir::new().unwrap();
+        let parent_out = TempDir::new().unwrap();
+        let nested_dst = parent_out.path().join("deep").join("nested").join("blocks");
+        let alt_dst = TempDir::new().unwrap();
+
+        let blocks = make_linked_signed_blocks(1, 12, 0x51);
+        {
+            let mut log = BlockLog::open(src_dir.path()).unwrap();
+            for (bn, id, raw) in &blocks {
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+
+        // Non-existent nested dst_dir is created cleanly.
+        let opts = RepackBlocksOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: nested_dst.clone(),
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            chain_id: None,
+            verify_after: true,
+        };
+        let report = repack_blocks(&opts).unwrap();
+        assert_eq!(report.blocks_processed, 12);
+        assert_eq!(report.verified_blocks, 12);
+
+        // Build an alternate destination whose block 5 differs from source to prove
+        // `verify_repacked_blocks` catches block_id/SHA-256 divergence.
+        let alt_blocks = make_linked_signed_blocks(1, 12, 0x99);
+        {
+            let mut log = BlockLog::open(alt_dst.path()).unwrap();
+            for i in 0..12usize {
+                let (bn, id, raw) = if i == 4 { &alt_blocks[i] } else { &blocks[i] };
+                log.append_raw_with_sync(*bn, *id, raw, false).unwrap();
+            }
+            log.sync_all().unwrap();
+        }
+        let src = BlocksSource::open_ro(src_dir.path(), RepackFormat::NativeV1).unwrap();
+        let verify_opts = RepackBlocksOptions {
+            dst_dir: alt_dst.path().to_path_buf(),
+            dst_format: RepackFormat::NativeV1,
+            ..opts
+        };
+        let err = verify_repacked_blocks(&src, &verify_opts, 1, 12).unwrap_err();
+        assert!(matches!(
+            err,
+            RepackError::VerificationMismatch { block_num: 5, .. }
+        ));
+    }
+
+    #[test]
+    fn repack_ship_creates_nonexistent_nested_dst_rejects_broken_linkage_and_catches_tamper() {
+        let src_dir = TempDir::new().unwrap();
+        let parent_out = TempDir::new().unwrap();
+        let nested_dst = parent_out.path().join("deep").join("nested").join("ship");
+        let tampered_dst = TempDir::new().unwrap();
+
+        let records = make_realistic_ship_records(1, 16, false, None);
+        {
+            let mut store =
+                SpringShipStore::open_rw(src_dir.path(), SpringShipStoreConfig::default()).unwrap();
+            for rec in &records {
+                let lib = BlockPosition {
+                    block_num: rec.block_num,
+                    block_id: rec.block_id,
+                };
+                store.append_with_sync(rec, lib, false).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+
+        // 1. Non-existent nested dst_dir created cleanly.
+        let opts = RepackShipOptions {
+            src_dir: src_dir.path().to_path_buf(),
+            dst_dir: nested_dst,
+            src_format: RepackFormat::Auto,
+            dst_format: RepackFormat::NativeV2,
+            from_block: None,
+            to_block: None,
+            stride: 0,
+            max_retained_files: None,
+            archive_dir: None,
+            zlib_level: 1,
+            include_raw_block: false,
+            verify_after: true,
+        };
+        let report = repack_ship(&opts).unwrap();
+        assert_eq!(report.blocks_processed, 16);
+        assert_eq!(report.verified_blocks, 16);
+
+        // 2. Prove `verify_repacked_ship` catches a 1-byte stream payload tamper even when block_id matches!
+        {
+            let mut store =
+                SpringShipStore::open_rw(tampered_dst.path(), SpringShipStoreConfig::default())
+                    .unwrap();
+            for rec in &records {
+                let mut r = rec.clone();
+                if r.block_num == 7
+                    && let Some(ref mut traces) = r.traces
+                {
+                    traces[0] ^= 0x01;
+                }
+                let lib = BlockPosition {
+                    block_num: r.block_num,
+                    block_id: r.block_id,
+                };
+                store.append_with_sync(&r, lib, false).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+        let src = ShipSource::open_ro(src_dir.path(), RepackFormat::Spring).unwrap();
+        let verify_opts = RepackShipOptions {
+            dst_dir: tampered_dst.path().to_path_buf(),
+            dst_format: RepackFormat::Spring,
+            ..opts.clone()
+        };
+        let verify_err = verify_repacked_ship(&src, &verify_opts, 1, 16, false).unwrap_err();
+        assert!(matches!(
+            verify_err,
+            RepackError::VerificationMismatch { block_num: 7, .. }
+        ));
+
+        // 3. Prove `repack_ship` rejects broken `prev_block_id` chain linkage in NativeV1 source.
+        let broken_src = TempDir::new().unwrap();
+        let broken_dst = TempDir::new().unwrap();
+        {
+            let mut store = ShipDiskStore::open_with_config(
+                broken_src.path(),
+                ShipDiskStoreConfig {
+                    retain_blocks: None,
+                    sync_on_append: false,
+                },
+            )
+            .unwrap();
+            for rec in &records[..6] {
+                let mut r = rec.clone();
+                if r.block_num == 4 {
+                    r.prev_block_id = Some(fake_block_id(3, 0xFF));
+                }
+                let lib = BlockPosition {
+                    block_num: r.block_num,
+                    block_id: r.block_id,
+                };
+                store.append_with_sync(&r, lib, false).unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+        let link_err = repack_ship(&RepackShipOptions {
+            src_dir: broken_src.path().to_path_buf(),
+            dst_dir: broken_dst.path().to_path_buf(),
+            src_format: RepackFormat::NativeV1,
+            dst_format: RepackFormat::NativeV2,
+            ..opts
+        })
+        .unwrap_err();
+        assert!(matches!(
+            link_err,
+            RepackError::Integrity { block_num: 4, .. }
+        ));
+    }
+}

@@ -19,6 +19,7 @@ pub mod p2p;
 pub mod p2p_server;
 pub mod pq_tls;
 pub mod producer;
+pub mod repack;
 pub mod replay;
 pub mod rpc;
 pub mod segment_catalog;
