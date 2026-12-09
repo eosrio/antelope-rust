@@ -4458,8 +4458,7 @@ mod prr043_step6_tests {
         let before = opts.clone();
         assert!(
             opts.apply_update(
-                &update(r#"{"produce_block_offset_ms":6000,"max_transaction_time":-1}"#)
-                    .unwrap(),
+                &update(r#"{"produce_block_offset_ms":6000,"max_transaction_time":-1}"#).unwrap(),
                 &t,
             )
             .is_err()
