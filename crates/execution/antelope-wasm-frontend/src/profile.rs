@@ -74,11 +74,11 @@ impl ProfileId {
 }
 
 /// Exact WebAssembly MVP type signatures for post-quantum `env.*` host intrinsics
-/// (`mldsa_verify`, `lms_verify`).
+/// (`mldsa_verify`, `lms_verify`, `fndsa_verify`).
 ///
 /// Never included in `ENV_HOST_SIGNATURES` (exact 197 Spring intrinsics) or [`LegacyProfile`]
 /// unless explicitly enabled via Modern Profile `(0, 1)` or `ChainSpec::extensions.custom_intrinsics`.
-pub const PQ_ENV_HOST_SIGNATURES: [HostFnSignature; 2] = [
+pub const PQ_ENV_HOST_SIGNATURES: [HostFnSignature; 3] = [
     HostFnSignature {
         module: "env",
         name: "mldsa_verify",
@@ -96,6 +96,20 @@ pub const PQ_ENV_HOST_SIGNATURES: [HostFnSignature; 2] = [
     HostFnSignature {
         module: "env",
         name: "lms_verify",
+        params: &[
+            WasmValType::I32,
+            WasmValType::I32,
+            WasmValType::I32,
+            WasmValType::I32,
+            WasmValType::I32,
+            WasmValType::I32,
+        ],
+        results: &[WasmValType::I32],
+        feature_bit: FEAT_GENESIS,
+    },
+    HostFnSignature {
+        module: "env",
+        name: "fndsa_verify",
         params: &[
             WasmValType::I32,
             WasmValType::I32,
@@ -245,9 +259,10 @@ impl ExecutionProfile for LegacyProfile {
 pub struct ModernProfile;
 
 /// All extension `env.*` intrinsics eligible under [`ModernProfile`] `(0, 1)`.
-const MODERN_PROFILE_EXTENSION_INTRINSICS: [&str; 5] = [
+const MODERN_PROFILE_EXTENSION_INTRINSICS: [&str; 6] = [
     "mldsa_verify",
     "lms_verify",
+    "fndsa_verify",
     "ed25519_verify",
     "schnorr_bip340_verify",
     "p256_verify",
@@ -729,37 +744,30 @@ mod tests {
         let mut with_pq = spring_197.clone();
         with_pq.push("mldsa_verify");
         with_pq.push("lms_verify");
+        with_pq.push("fndsa_verify");
 
         let mldsa_wasm = make_pq_contract("mldsa_verify", false);
         let lms_wasm = make_pq_contract("lms_verify", false);
+        let fndsa_wasm = make_pq_contract("fndsa_verify", false);
         let bad_sig_wasm = make_pq_contract("mldsa_verify", true);
 
         // 1. Legacy Profile (0, 0) strictly rejects PQ intrinsics even if listed in whitelist!
         let legacy = LegacyProfile;
-        assert!(
-            legacy
-                .validate(
-                    Checksum256::ZERO,
-                    &mldsa_wasm,
-                    ValidationMode::Setcode,
-                    &cfg,
-                    &with_pq,
-                )
-                .is_err()
-        );
-        assert!(
-            legacy
-                .validate(
-                    Checksum256::ZERO,
-                    &lms_wasm,
-                    ValidationMode::Setcode,
-                    &cfg,
-                    &with_pq,
-                )
-                .is_err()
-        );
+        for wasm in [&mldsa_wasm, &lms_wasm, &fndsa_wasm] {
+            assert!(
+                legacy
+                    .validate(
+                        Checksum256::ZERO,
+                        wasm,
+                        ValidationMode::Setcode,
+                        &cfg,
+                        &with_pq,
+                    )
+                    .is_err()
+            );
+        }
 
-        // 2. Modern Profile (0, 1) accepts mldsa_verify & lms_verify when whitelisted,
+        // 2. Modern Profile (0, 1) accepts mldsa_verify, lms_verify, fndsa_verify when whitelisted,
         //    and rejects when NOT whitelisted or when signature mismatches!
         let modern = ModernProfile;
         assert_eq!(modern.profile_id(), ProfileId::MODERN);
@@ -784,6 +792,16 @@ mod tests {
             )
             .expect("modern profile accepts lms_verify");
         assert_eq!(ok_lms.profile, ProfileId::MODERN);
+        let ok_fndsa = modern
+            .validate(
+                Checksum256::ZERO,
+                &fndsa_wasm,
+                ValidationMode::Setcode,
+                &cfg,
+                &with_pq,
+            )
+            .expect("modern profile accepts fndsa_verify");
+        assert_eq!(ok_fndsa.profile, ProfileId::MODERN);
 
         // Missing from whitelist -> rejected even on Modern Profile.
         assert!(

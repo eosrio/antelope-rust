@@ -10,11 +10,14 @@ use core::ops::Range;
 
 use antelope_crypto::{
     BIP340_PUBLIC_KEY_LEN, BIP340_SIGNATURE_LEN, CanonicalCheckMode, CryptoBackend,
-    DefaultCryptoBackend, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, MLDSA87_PUBLIC_KEY_LEN,
+    DefaultCryptoBackend, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, FNDSA512_PUBLIC_KEY_LEN,
+    FNDSA512_SIGNATURE_LEN, FNDSA512_WIRE_SIGNATURE_PAYLOAD_LEN, FNDSA1024_PUBLIC_KEY_LEN,
+    FNDSA1024_SIGNATURE_LEN, FNDSA1024_WIRE_SIGNATURE_PAYLOAD_LEN, MLDSA65_PUBLIC_KEY_LEN,
+    MLDSA65_SIGNATURE_LEN, MLDSA65_WIRE_SIGNATURE_PAYLOAD_LEN, MLDSA87_PUBLIC_KEY_LEN,
     MLDSA87_SIGNATURE_LEN, MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN, P256_COMPRESSED_PUBLIC_KEY_LEN,
     P256_DIGEST_LEN, P256_SIGNATURE_LEN, P256_UNCOMPRESSED_PUBLIC_KEY_LEN, PublicKey, Signature,
-    lms_verify_bytes, mldsa_verify_bytes, recover_k1, recover_k1_uncompressed, recover_r1,
-    verify_ed25519, verify_p256_ecdsa, verify_schnorr_bip340,
+    fndsa_verify_bytes, lms_verify_bytes, mldsa_any_verify_bytes, recover_k1,
+    recover_k1_uncompressed, recover_r1, verify_ed25519, verify_p256_ecdsa, verify_schnorr_bip340,
 };
 use antelope_primitives::{
     Checksum256, FcDecode, FcEncode, FcReader, FcWriter, MAX_WIRE_LMS_HSS_PUBLIC_KEY_LEN,
@@ -486,6 +489,9 @@ fn wire_key_type_index(sig: &WireSignature) -> u32 {
         WireSignature::Ed(_) => 4,
         WireSignature::MlDsa { .. } => 5,
         WireSignature::Lms { .. } => 6,
+        WireSignature::MlDsa65 { .. } => 7,
+        WireSignature::FnDsa512 { .. } => 8,
+        WireSignature::FnDsa1024 { .. } => 9,
     }
 }
 
@@ -498,6 +504,9 @@ fn wire_pubkey_type_index(pk: &WirePublicKey) -> u32 {
         WirePublicKey::Ed(_) => 4,
         WirePublicKey::MlDsa(_) => 5,
         WirePublicKey::Lms(_) => 6,
+        WirePublicKey::MlDsa65(_) => 7,
+        WirePublicKey::FnDsa512(_) => 8,
+        WirePublicKey::FnDsa1024(_) => 9,
     }
 }
 
@@ -1111,7 +1120,7 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             Some(u64::from(rc as u32))
         }
         IntrinsicId::MldsaVerify => {
-            // CNSA 2.0 FIPS 204 ML-DSA-87 verification:
+            // FIPS 204 ML-DSA-65 (1952 B pk / 3309 or 3341 B sig) & ML-DSA-87 (2592 B pk / 4627 or 4659 B sig):
             // env.mldsa_verify(msg_ptr, msg_len, sig_ptr, sig_len, pk_ptr, pk_len) -> i32
             // Returns 1 if valid, 0 if invalid; traps on out-of-bounds memory or DoS cap breach.
             let msg_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
@@ -1128,13 +1137,58 @@ pub fn try_dispatch_crypto_id<B: HostBackend>(
             backend
                 .check_deadline()
                 .map_err(|_| HostError::DeadlineExceeded)?;
-            if pk_r.len() != MLDSA87_PUBLIC_KEY_LEN
-                || (sig_r.len() != MLDSA87_SIGNATURE_LEN
-                    && sig_r.len() != MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN)
-            {
+            let valid_dims = match pk_r.len() {
+                MLDSA65_PUBLIC_KEY_LEN => {
+                    sig_r.len() == MLDSA65_SIGNATURE_LEN
+                        || sig_r.len() == MLDSA65_WIRE_SIGNATURE_PAYLOAD_LEN
+                }
+                MLDSA87_PUBLIC_KEY_LEN => {
+                    sig_r.len() == MLDSA87_SIGNATURE_LEN
+                        || sig_r.len() == MLDSA87_WIRE_SIGNATURE_PAYLOAD_LEN
+                }
+                _ => false,
+            };
+            if !valid_dims {
                 Some(0)
             } else {
-                let ok = mldsa_verify_bytes(&mem[pk_r], &mem[msg_r], &mem[sig_r]).unwrap_or(false);
+                let ok =
+                    mldsa_any_verify_bytes(&mem[pk_r], &mem[msg_r], &mem[sig_r]).unwrap_or(false);
+                Some(u64::from(ok))
+            }
+        }
+        IntrinsicId::FndsaVerify => {
+            // Draft FIPS 206 FN-DSA-512 (897 B pk / 666 or 698 B sig) & FN-DSA-1024 (1793 B pk / 1280 or 1312 B sig):
+            // env.fndsa_verify(msg_ptr, msg_len, sig_ptr, sig_len, pk_ptr, pk_len) -> i32
+            // Returns 1 if valid, 0 if invalid; traps on out-of-bounds memory or DoS cap breach.
+            let msg_r = GuardPageSemantics::validate_span(view, args[0] as u32, args[1] as u32, 1)?;
+            let sig_r = GuardPageSemantics::validate_span(view, args[2] as u32, args[3] as u32, 1)?;
+            let pk_r = GuardPageSemantics::validate_span(view, args[4] as u32, args[5] as u32, 1)?;
+            if msg_r.len() > MAX_PQ_VERIFY_MESSAGE_LEN {
+                return Err(HostError::Crypto {
+                    reason: format!(
+                        "fndsa_verify message length {} exceeds cap {MAX_PQ_VERIFY_MESSAGE_LEN}",
+                        msg_r.len()
+                    ),
+                });
+            }
+            backend
+                .check_deadline()
+                .map_err(|_| HostError::DeadlineExceeded)?;
+            let valid_dims = match pk_r.len() {
+                FNDSA512_PUBLIC_KEY_LEN => {
+                    sig_r.len() == FNDSA512_SIGNATURE_LEN
+                        || sig_r.len() == FNDSA512_WIRE_SIGNATURE_PAYLOAD_LEN
+                }
+                FNDSA1024_PUBLIC_KEY_LEN => {
+                    sig_r.len() == FNDSA1024_SIGNATURE_LEN
+                        || sig_r.len() == FNDSA1024_WIRE_SIGNATURE_PAYLOAD_LEN
+                }
+                _ => false,
+            };
+            if !valid_dims {
+                Some(0)
+            } else {
+                let ok = fndsa_verify_bytes(&mem[pk_r], &mem[msg_r], &mem[sig_r]).unwrap_or(false);
                 Some(u64::from(ok))
             }
         }
@@ -1924,6 +1978,161 @@ mod tests {
                     MLDSA87_SIGNATURE_LEN as u64,
                     0,
                     MLDSA87_PUBLIC_KEY_LEN as u64,
+                ],
+                &mut big_mem,
+                big_view,
+                &backend,
+            ),
+            Err(HostError::Crypto { .. })
+        ));
+
+        // 3. ML-DSA-65 via env.mldsa_verify (valid + tampered).
+        let m65_sk = antelope_crypto::MlDsa65SecretKey::generate_from_seed(&[0x65u8; 32]);
+        let m65_pk = m65_sk.public_key();
+        let m65_sig = m65_sk.sign(msg).expect("mldsa65 sign");
+        mem[sig_ptr as usize..sig_ptr as usize + m65_sig.as_bytes().len()]
+            .copy_from_slice(m65_sig.as_bytes());
+        mem[pk_ptr as usize..pk_ptr as usize + m65_pk.as_bytes().len()]
+            .copy_from_slice(m65_pk.as_bytes());
+        assert_eq!(
+            try_dispatch_crypto(
+                "mldsa_verify",
+                &[
+                    u64::from(msg_ptr),
+                    msg.len() as u64,
+                    u64::from(sig_ptr),
+                    m65_sig.as_bytes().len() as u64,
+                    u64::from(pk_ptr),
+                    m65_pk.as_bytes().len() as u64,
+                ],
+                &mut mem,
+                view,
+                &backend,
+            )
+            .expect("mldsa65 verify"),
+            Some(Some(1))
+        );
+        mem[sig_ptr as usize + 50] ^= 0x01;
+        assert_eq!(
+            try_dispatch_crypto(
+                "mldsa_verify",
+                &[
+                    u64::from(msg_ptr),
+                    msg.len() as u64,
+                    u64::from(sig_ptr),
+                    m65_sig.as_bytes().len() as u64,
+                    u64::from(pk_ptr),
+                    m65_pk.as_bytes().len() as u64,
+                ],
+                &mut mem,
+                view,
+                &backend,
+            )
+            .expect("tampered mldsa65"),
+            Some(Some(0))
+        );
+
+        // 4. FN-DSA-512 & FN-DSA-1024 via env.fndsa_verify (valid + tampered + wrong dims + cap).
+        let f512_sk = antelope_crypto::FnDsa512SecretKey::generate_from_seed(&[0x51u8; 32]);
+        let f512_pk = f512_sk.public_key();
+        let f512_sig = f512_sk.sign(msg).expect("fndsa512 sign");
+        mem[sig_ptr as usize..sig_ptr as usize + f512_sig.as_bytes().len()]
+            .copy_from_slice(f512_sig.as_bytes());
+        mem[pk_ptr as usize..pk_ptr as usize + f512_pk.as_bytes().len()]
+            .copy_from_slice(f512_pk.as_bytes());
+        assert_eq!(
+            try_dispatch_crypto(
+                "fndsa_verify",
+                &[
+                    u64::from(msg_ptr),
+                    msg.len() as u64,
+                    u64::from(sig_ptr),
+                    f512_sig.as_bytes().len() as u64,
+                    u64::from(pk_ptr),
+                    f512_pk.as_bytes().len() as u64,
+                ],
+                &mut mem,
+                view,
+                &backend,
+            )
+            .expect("fndsa512 verify"),
+            Some(Some(1))
+        );
+        mem[sig_ptr as usize + 80] ^= 0x01;
+        assert_eq!(
+            try_dispatch_crypto(
+                "fndsa_verify",
+                &[
+                    u64::from(msg_ptr),
+                    msg.len() as u64,
+                    u64::from(sig_ptr),
+                    f512_sig.as_bytes().len() as u64,
+                    u64::from(pk_ptr),
+                    f512_pk.as_bytes().len() as u64,
+                ],
+                &mut mem,
+                view,
+                &backend,
+            )
+            .expect("tampered fndsa512"),
+            Some(Some(0))
+        );
+
+        let f1024_sk = antelope_crypto::FnDsa1024SecretKey::generate_from_seed(&[0x10u8; 32]);
+        let f1024_pk = f1024_sk.public_key();
+        let f1024_sig = f1024_sk.sign(msg).expect("fndsa1024 sign");
+        mem[sig_ptr as usize..sig_ptr as usize + f1024_sig.as_bytes().len()]
+            .copy_from_slice(f1024_sig.as_bytes());
+        mem[pk_ptr as usize..pk_ptr as usize + f1024_pk.as_bytes().len()]
+            .copy_from_slice(f1024_pk.as_bytes());
+        assert_eq!(
+            try_dispatch_crypto(
+                "fndsa_verify",
+                &[
+                    u64::from(msg_ptr),
+                    msg.len() as u64,
+                    u64::from(sig_ptr),
+                    f1024_sig.as_bytes().len() as u64,
+                    u64::from(pk_ptr),
+                    f1024_pk.as_bytes().len() as u64,
+                ],
+                &mut mem,
+                view,
+                &backend,
+            )
+            .expect("fndsa1024 verify"),
+            Some(Some(1))
+        );
+        // Cross-length mismatch returns 0 cleanly (not a trap).
+        assert_eq!(
+            try_dispatch_crypto(
+                "fndsa_verify",
+                &[
+                    u64::from(msg_ptr),
+                    msg.len() as u64,
+                    u64::from(sig_ptr),
+                    f512_sig.as_bytes().len() as u64,
+                    u64::from(pk_ptr),
+                    f1024_pk.as_bytes().len() as u64,
+                ],
+                &mut mem,
+                view,
+                &backend,
+            )
+            .expect("cross-length fndsa"),
+            Some(Some(0))
+        );
+        // Oversized message cap traps cleanly.
+        assert!(matches!(
+            try_dispatch_crypto(
+                "fndsa_verify",
+                &[
+                    0,
+                    (MAX_PQ_VERIFY_MESSAGE_LEN + 1) as u64,
+                    0,
+                    FNDSA512_SIGNATURE_LEN as u64,
+                    0,
+                    FNDSA512_PUBLIC_KEY_LEN as u64,
                 ],
                 &mut big_mem,
                 big_view,

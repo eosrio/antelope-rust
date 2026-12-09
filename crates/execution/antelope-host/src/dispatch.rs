@@ -591,8 +591,11 @@ impl<B: HostBackend> HostRuntime<B> {
             | IntrinsicId::BlsFpMul
             | IntrinsicId::BlsFpExp
             | IntrinsicId::MldsaVerify
-            | IntrinsicId::LmsVerify => try_dispatch_crypto_id(id, args, mem, view, &self.backend)?
-                .ok_or_else(|| HostError::UnimplementedIntrinsic { name: id.name() }),
+            | IntrinsicId::LmsVerify
+            | IntrinsicId::FndsaVerify => {
+                try_dispatch_crypto_id(id, args, mem, view, &self.backend)?
+                    .ok_or_else(|| HostError::UnimplementedIntrinsic { name: id.name() })
+            }
 
             // =================================================================
             // 10. Console API (11/11 — outlined)
