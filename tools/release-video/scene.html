@@ -1,0 +1,2234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1280, height=720">
+<title>antelope-rust · release intro studio</title>
+<!--
+  antelope-rust programmatic release intro (1280x720, deterministic WebGL2 + Canvas2D).
+
+  Architecture:
+  - Embeds the EXACT vector geometry & gradients from docs/assets/logo.svg
+    separated into animatable SVG layer groups (#gear-ring, #cyan-ring, #horns,
+    #antelope-head), rasterized at 1024x1024 during __ready for razor-sharp
+    macro zoom up to 3x.
+  - Custom WebGL2 multi-pass pipeline:
+      1. Procedural deep studio substrate + radial anisotropic brushed-metal &
+         cyan Savanna Fresnel rim shader on the machined Rust gear teeth.
+      2. Real 5-sample temporal shutter accumulation motion blur on high-velocity
+         camera moves, gear torque spins, and architectural wipes (1 sample on
+         settled reading holds so typography stays laser-crisp).
+      3. Two-tier selective Gaussian bloom isolated strictly to the Rust-orange
+         signal accent and Savanna rim highlights (text never blooms or blurs).
+      4. Subtle film finishing pass (deterministic low-amplitude film grain,
+         optical vignette, highlight roll-off).
+  - Pure function of time: window.__seek(frame, totalFrames, fps) and
+    window.__render(t). Zero external libraries, zero network fonts.
+
+  Interactive preview:
+    scene.html?play      real-time 10 s loop
+    scene.html?t=3.8     freeze at an exact timestamp (seconds)
+-->
+<script id="release-data" type="application/json">
+{"tag":"v0.1.0-beta.6","version":"0.1.0-beta.6","date":"2026-12-08","tagline":"Performance & Multi-Terabyte Storage Beta","url":"github.com/eosrio/antelope-rust","metricsContext":"Live-verified · Alcor Testnet · 200 ms Savanna","wow":{"mode":"compress","kicker":"64-BLOCK COLUMNAR NATIVE-V2 // ZSTD ENGINE","beforeLabel":"UNCOMPRESSED 64-BLOCK SLAB","afterLabel":"NATIVE-V2 ZSTD CORE","heroValue":"30","heroDecimals":0,"heroUnit":"×","heroTitle":"SHiP COMPRESSION","heroSub":"vs uncompressed · 11.5–12.4× smaller blocks","ratio":30,"bar":{"label":"LIVE RSS","value":"56","unit":"MiB","delta":"↓ 3.7×","from":208.9,"to":56.2,"detail":"208.9 → 56.2 MiB"},"latency":{"label":"BLOCK APPLY","value":"287","unit":"µs","medianVal":287,"p99Val":747,"detail":"p99 747 µs · 5.0% writer CPU","scopeBanner":"Live-verified · Alcor Testnet · 200 ms Savanna · 60/60 PROD"}},"metrics":[{"value":"56","decimals":0,"unit":"MiB","label":"Live RSS","delta":"↓ 3.7×","note":"from 208.9 MiB","fromVal":208.9,"toVal":56.2},{"value":"5.0","decimals":1,"unit":"%","label":"Writer CPU","delta":"","note":"antelope-chain-writer @ 5 blk/s"},{"value":"30","decimals":0,"unit":"×","label":"Zstd SHiP","delta":"","note":"smaller vs uncompressed"},{"value":"287","decimals":0,"unit":"µs","label":"Block Apply","delta":"","note":"median · p99 747 µs","medianVal":287,"p99Val":747}],"pillars":[{"title":"Native v2 Columnar Zstd","sub":"64-block segments · 11.5–12.4× smaller blocks","tag":"Storage"},{"title":"Drop-In Spring Logs","sub":"Byte-exact blocks.log + state-history catalogs","tag":"Compat"},{"title":"Zero-Downtime Hybrid","sub":"Reads Spring history, writes native-v2 — no resync","tag":"Migration"},{"title":"Off-Thread SHiP + LRU Cache","sub":"antelope-ship-writer thread · 128-module O(1) LRU","tag":"Pipeline"}]}
+</script>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 1280px; height: 720px;
+    overflow: hidden; background: #050912;
+  }
+  #stage { display: block; width: 1280px; height: 720px; }
+  #logo-source { display: none; }
+</style>
+</head>
+<body>
+<canvas id="stage" width="1280" height="720"></canvas>
+
+<!-- Exact Antelope Gear vector geometry and gradients from docs/assets/logo.svg,
+     separated into animatable layer groups (#gear-ring, #cyan-ring, #horns, #antelope-head). -->
+<svg id="logo-source" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="1024" height="1024">
+  <defs id="logo-defs">
+    <radialGradient id="bgA" cx="50%" cy="42%" r="68%">
+      <stop offset="0%" stop-color="#14223B"/>
+      <stop offset="58%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#050912"/>
+    </radialGradient>
+    <linearGradient id="rustGear" x1="12%" y1="8%" x2="88%" y2="92%">
+      <stop offset="0%" stop-color="#FDBA74"/>
+      <stop offset="35%" stop-color="#F97316"/>
+      <stop offset="78%" stop-color="#EA580C"/>
+      <stop offset="100%" stop-color="#9A3412"/>
+    </linearGradient>
+    <linearGradient id="rustHornA" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FED7AA"/>
+      <stop offset="40%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="bodyLit" x1="28%" y1="8%" x2="72%" y2="96%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="38%" stop-color="#F1F5F9"/>
+      <stop offset="74%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="bodyShadow" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#CBD5E1"/>
+      <stop offset="48%" stop-color="#94A3B8"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="napeShadow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#94A3B8"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="cyanEdge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <mask id="gearRingMask">
+      <rect width="512" height="512" fill="black"/>
+      <path d="M 256.00,75.00 L 275.46,76.05 L 284.91,56.08 L 316.69,63.33 L 316.55,85.43 L 334.53,92.92 L 351.61,102.31 L 368.79,88.42 L 394.28,108.75 L 384.56,128.59 L 397.51,143.15 L 408.82,159.02 L 430.33,153.95 L 444.47,183.33 L 427.11,196.99 L 432.46,215.72 L 435.77,234.93 L 457.34,239.70 L 457.34,272.30 L 435.77,277.07 L 432.46,296.28 L 427.11,315.01 L 444.47,328.67 L 430.33,358.05 L 408.82,352.98 L 397.51,368.85 L 384.56,383.41 L 394.28,403.25 L 368.79,423.58 L 351.61,409.69 L 334.53,419.08 L 316.55,426.57 L 316.69,448.67 L 284.91,455.92 L 275.46,435.95 L 256.00,437.00 L 236.54,435.95 L 227.09,455.92 L 195.31,448.67 L 195.45,426.57 L 177.47,419.08 L 160.39,409.69 L 143.21,423.58 L 117.72,403.25 L 127.44,383.41 L 114.49,368.85 L 103.18,352.98 L 81.67,358.05 L 67.53,328.67 L 84.89,315.01 L 79.54,296.28 L 76.23,277.07 L 54.66,272.30 L 54.66,239.70 L 76.23,234.93 L 79.54,215.72 L 84.89,196.99 L 67.53,183.33 L 81.67,153.95 L 103.18,159.02 L 114.49,143.15 L 127.44,128.59 L 117.72,108.75 L 143.21,88.42 L 160.39,102.31 L 177.47,92.92 L 195.45,85.43 L 195.31,63.33 L 227.09,56.08 L 236.54,76.05 Z" fill="white"/>
+      <circle cx="256" cy="256" r="154" fill="black"/>
+      <path d="M 296 213 C 268 139, 206 86, 128 74 C 192 100, 244 146, 268 213 Z" fill="black" stroke="black" stroke-width="14" stroke-linejoin="round"/>
+      <path d="M 274 205 C 246 150, 196 112, 134 106 C 188 126, 232 162, 256 211 Z" fill="black" stroke="black" stroke-width="12" stroke-linejoin="round"/>
+    </mask>
+    <mask id="gearRingSolidMask">
+      <rect width="512" height="512" fill="black"/>
+      <path d="M 256.00,75.00 L 275.46,76.05 L 284.91,56.08 L 316.69,63.33 L 316.55,85.43 L 334.53,92.92 L 351.61,102.31 L 368.79,88.42 L 394.28,108.75 L 384.56,128.59 L 397.51,143.15 L 408.82,159.02 L 430.33,153.95 L 444.47,183.33 L 427.11,196.99 L 432.46,215.72 L 435.77,234.93 L 457.34,239.70 L 457.34,272.30 L 435.77,277.07 L 432.46,296.28 L 427.11,315.01 L 444.47,328.67 L 430.33,358.05 L 408.82,352.98 L 397.51,368.85 L 384.56,383.41 L 394.28,403.25 L 368.79,423.58 L 351.61,409.69 L 334.53,419.08 L 316.55,426.57 L 316.69,448.67 L 284.91,455.92 L 275.46,435.95 L 256.00,437.00 L 236.54,435.95 L 227.09,455.92 L 195.31,448.67 L 195.45,426.57 L 177.47,419.08 L 160.39,409.69 L 143.21,423.58 L 117.72,403.25 L 127.44,383.41 L 114.49,368.85 L 103.18,352.98 L 81.67,358.05 L 67.53,328.67 L 84.89,315.01 L 79.54,296.28 L 76.23,277.07 L 54.66,272.30 L 54.66,239.70 L 76.23,234.93 L 79.54,215.72 L 84.89,196.99 L 67.53,183.33 L 81.67,153.95 L 103.18,159.02 L 114.49,143.15 L 127.44,128.59 L 117.72,108.75 L 143.21,88.42 L 160.39,102.31 L 177.47,92.92 L 195.45,85.43 L 195.31,63.33 L 227.09,56.08 L 236.54,76.05 Z" fill="white"/>
+      <circle cx="256" cy="256" r="154" fill="black"/>
+    </mask>
+    <clipPath id="innerClipA">
+      <circle cx="256" cy="256" r="154"/>
+    </clipPath>
+    <clipPath id="antelopeSilhouette">
+      <path d="M 136 424 C 148 334, 180 264, 234 218 C 256 202, 286 200, 308 212 L 383 264 C 388 268, 386 277, 377 282 L 344 291 C 317 293, 294 287, 275 278 C 256 312, 248 362, 250 424 Z"/>
+    </clipPath>
+  </defs>
+  <g id="gear-ring">
+    <rect width="512" height="512" fill="url(#rustGear)" mask="url(#gearRingSolidMask)"/>
+  </g>
+  <g id="cyan-ring">
+    <circle cx="256" cy="256" r="154" fill="none" stroke="url(#cyanEdge)" stroke-width="2.5" opacity="0.9"/>
+  </g>
+  <g id="horns">
+    <path d="M 274 205 C 246 150, 196 112, 134 106 C 188 126, 232 162, 256 211 Z" fill="#C2410C"/>
+    <path d="M 296 213 C 268 139, 206 86, 128 74 C 192 100, 244 146, 268 213 Z" fill="url(#rustHornA)"/>
+    <path d="M 290 205 C 263 139, 206 92, 138 78 C 200 96, 250 140, 277 205 Z" fill="#FFF7ED" opacity="0.45"/>
+  </g>
+  <g id="antelope-head">
+    <path d="M 244 214 C 218 197, 194 190, 178 193 C 190 211, 212 225, 240 229 Z" fill="#CBD5E1"/>
+    <path d="M 240 216 C 220 203, 202 197, 188 198 C 200 209, 216 219, 236 224 Z" fill="#FFFFFF" opacity="0.72"/>
+    <g clip-path="url(#innerClipA)">
+      <g clip-path="url(#antelopeSilhouette)">
+        <rect x="120" y="190" width="290" height="245" fill="url(#bodyLit)"/>
+        <path d="M 132 426 C 146 334, 178 264, 234 218 C 206 276, 190 342, 188 426 Z" fill="url(#napeShadow)" opacity="0.55"/>
+        <path d="M 156 426 C 166 346, 192 280, 232 232 C 206 282, 186 346, 178 426 Z" fill="url(#cyanEdge)" opacity="0.92"/>
+        <path d="M 384 282 L 344 296 C 316 299, 290 293, 272 282 C 262 316, 256 364, 258 428 L 208 428 C 210 356, 224 298, 250 264 C 262 250, 276 248, 294 256 C 320 268, 350 276, 384 282 Z" fill="url(#bodyShadow)" opacity="0.76"/>
+        <path d="M 332 288 C 306 290, 286 282, 272 272 C 262 286, 255 304, 250 326 C 264 304, 276 292, 292 292 C 308 294, 322 293, 332 288 Z" fill="#475569" opacity="0.32"/>
+        <path d="M 284 232 L 320 247 L 304 250 L 278 238 Z" fill="#0B1120" opacity="0.80"/>
+      </g>
+    </g>
+  </g>
+</svg>
+
+<script>
+(() => {
+  'use strict';
+
+  const W = 1280;
+  const H = 720;
+  const DESIGN = 10.0;
+  const DATA = JSON.parse(document.getElementById('release-data').textContent);
+
+  const FONT_DISPLAY = '"Segoe UI Variable Display", "Segoe UI", "Inter", "Helvetica Neue", "Liberation Sans", Arial, sans-serif';
+  const FONT_NUM = '"Bahnschrift", "Segoe UI Variable Display", "Segoe UI", "Inter", "Liberation Sans", Arial, sans-serif';
+  const FONT_MONO = '"Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, "Liberation Mono", monospace';
+
+  // ------------------------------------------------------------------ math & easing
+  const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+  const lerp = (a, b, p) => a + (b - a) * p;
+  const prog = (t, a, b) => clamp((t - a) / (b - a));
+  const smooth = (x) => { const c = clamp(x); return c * c * (3 - 2 * c); };
+
+  const E = {
+    outExpo: (p) => (p >= 1 ? 1 : 1 - Math.pow(2, -10 * p)),
+    inExpo: (p) => (p <= 0 ? 0 : Math.pow(2, 10 * (p - 1))),
+    inOutExpo: (p) => (p <= 0 ? 0 : p >= 1 ? 1 : p < 0.5 ? Math.pow(2, 20 * p - 10) / 2 : (2 - Math.pow(2, -20 * p + 10)) / 2),
+    outQuart: (p) => 1 - Math.pow(1 - p, 4),
+    inQuart: (p) => p * p * p * p,
+    outCubic: (p) => 1 - Math.pow(1 - p, 3),
+    inCubic: (p) => p * p * p,
+    inOutCubic: (p) => (p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2),
+    outBack: (p, s = 1.45) => 1 + (s + 1) * Math.pow(p - 1, 3) + s * Math.pow(p - 1, 2),
+  };
+
+  function spring(dt, omega = 16, zeta = 0.62) {
+    if (dt <= 0) return 0;
+    const wd = omega * Math.sqrt(Math.max(1e-4, 1 - zeta * zeta));
+    return 1 - Math.exp(-zeta * omega * dt) * (Math.cos(wd * dt) + ((zeta * omega) / wd) * Math.sin(wd * dt));
+  }
+
+  function hash1(n) {
+    const s = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
+    return s - Math.floor(s);
+  }
+
+  // Precomputed deterministic block-apply telemetry samples (60 consecutive blocks)
+  const WOW = DATA.wow || {};
+  const METRICS = (DATA.metrics || []).slice(0, 4);
+  const PILLARS = (DATA.pillars || []).slice(0, 4);
+  const LAT_MEDIAN = WOW.latency?.medianVal || 287;
+  const LAT_P99 = WOW.latency?.p99Val || Math.round(LAT_MEDIAN * 2.6);
+  const LAT_UNIT = WOW.latency?.unit || 'µs';
+  const LAT_MAX = LAT_UNIT === 'ms' ? Math.max(2, Math.ceil(LAT_P99 * 1.4)) : Math.max(1000, Math.ceil((LAT_P99 * 1.32) / 250) * 250);
+
+  const SCOPE_SAMPLES = Array.from({ length: 60 }, (_, i) => {
+    const r1 = hash1(i * 3.17 + 1.2);
+    const r2 = hash1(i * 7.91 + 4.8);
+    if (i === 41) return LAT_P99; // exact real p99 peak
+    if (i === 18 || i === 53) return LAT_MEDIAN * (1.55 + 0.35 * r1);
+    return LAT_MEDIAN * (0.76 + 0.48 * r1 + 0.14 * (r2 - 0.5));
+  });
+
+  // Deterministic depth dust/spark field (confined to macro & compression chamber)
+  const SPARKS = Array.from({ length: 34 }, (_, i) => ({
+    x: hash1(i * 11.3 + 2),
+    y: hash1(i * 17.7 + 5),
+    z: 0.35 + 0.65 * hash1(i * 23.1 + 9),
+    r: 1.2 + 2.6 * hash1(i * 31.4 + 1),
+    spd: 0.5 + 1.1 * hash1(i * 41.9 + 3),
+    warm: hash1(i * 53.7 + 7) > 0.35,
+  }));
+
+  // ------------------------------------------------------------------ exact SVG layer bitmaps
+  // Extracted verbatim from #logo-source (copied from docs/assets/logo.svg).
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const GEAR_PATH_D = document.querySelector('#gearRingSolidMask path').getAttribute('d');
+  const HORN_KNOCK_1 = 'M 296 213 C 268 139, 206 86, 128 74 C 192 100, 244 146, 268 213 Z';
+  const HORN_KNOCK_2 = 'M 274 205 C 246 150, 196 112, 134 106 C 188 126, 232 162, 256 211 Z';
+  const HORN_KNOCK_P1 = new Path2D(HORN_KNOCK_1);
+  const HORN_KNOCK_P2 = new Path2D(HORN_KNOCK_2);
+  const GEAR_OUTLINE_P = new Path2D(GEAR_PATH_D);
+
+  function loadSvgImg(bodyXml, size = 1024) {
+    const defsXml = new XMLSerializer().serializeToString(document.getElementById('logo-defs'));
+    const xml = `<svg xmlns="${SVG_NS}" viewBox="0 0 512 512" width="${size}" height="${size}">${defsXml}${bodyXml}</svg>`;
+    const url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('Failed to load embedded logo.svg layer'));
+      img.src = url;
+    });
+  }
+
+  let LAYERS = null;
+  async function initLogoLayers() {
+    const ser = (id) => new XMLSerializer().serializeToString(document.getElementById(id));
+    const [gearSolid, gearMaskWhite, horns, head, cyanRing] = await Promise.all([
+      loadSvgImg(ser('gear-ring'), 1024),
+      loadSvgImg('<rect width="512" height="512" fill="#FF0000" mask="url(#gearRingSolidMask)"/>', 1024),
+      loadSvgImg(ser('horns'), 1024),
+      loadSvgImg(ser('antelope-head'), 1024),
+      loadSvgImg(ser('cyan-ring'), 1024),
+    ]);
+    LAYERS = { gearSolid, gearMaskWhite, horns, head, cyanRing };
+  }
+
+  // ------------------------------------------------------------------ offscreen 2D buffers
+  // scene2d: crisp RGB foreground + typography + vectors
+  // mat2d:   R = machined rust gear mask (for anisotropic WebGL2 shader)
+  //          G = selective Rust-orange bloom accent (ONLY accent blooms!)
+  //          B = cool Savanna sky-cyan rim energy
+  const scene2d = document.createElement('canvas');
+  scene2d.width = W; scene2d.height = H;
+  const ctx = scene2d.getContext('2d', { alpha: true });
+
+  const mat2d = document.createElement('canvas');
+  mat2d.width = W; mat2d.height = H;
+  const mctx = mat2d.getContext('2d', { alpha: false });
+
+  // Dedicated 512x512 gear scratch canvas so horn knockout cleanly punches gear alpha + material mask
+  const gearTmp = document.createElement('canvas');
+  gearTmp.width = 1024; gearTmp.height = 1024;
+  const gctx = gearTmp.getContext('2d');
+
+  // ------------------------------------------------------------------ WebGL2 studio pipeline
+  const outCanvas = document.getElementById('stage');
+  const gl = outCanvas.getContext('webgl2', {
+    alpha: false, antialias: false, depth: false, stencil: false,
+    preserveDrawingBuffer: true, powerPreference: 'high-performance',
+  });
+
+  const VS_QUAD = `#version 300 es
+  in vec2 aPos;
+  out vec2 vUv;
+  void main() {
+    vUv = aPos * 0.5 + 0.5;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+  }`;
+
+  // Pass 1: Procedural deep studio world + Custom Radial Anisotropic Brushed Rust Metal
+  // + Cyan Savanna Fresnel Rim + Selective Accent Emission Extraction
+  const FS_WORLD = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform sampler2D uScene;
+  uniform sampler2D uMat;
+  uniform vec2 uRes;
+  uniform float uTime;
+  uniform vec2 uGearCenter;   // in pixel space
+  uniform float uGearRadius;  // pixel radius of outer teeth
+  uniform float uGearAngle;   // radians
+  uniform float uLightAngle;  // specular sweep angle
+  uniform float uShimmer;     // -1.5 .. 1.5 diagonal sweep across gear
+  uniform float uShimmerAmt;
+  uniform vec2 uParallax;
+  uniform float uGridAlpha;
+  uniform float uRustGlowAmt;
+  uniform vec2 uRustGlowPos;  // pixel space
+  uniform float uCyanGlowAmt;
+  uniform vec2 uCyanGlowPos;
+  uniform float uMode;        // 0 = hero/macro, 1 = compression chamber, 2 = scope, 3 = kinetic type
+
+  layout(location = 0) out vec4 outColor;
+  layout(location = 1) out vec4 outBloom;
+
+  float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+  }
+
+  void main() {
+    vec2 uv = vec2(vUv.x, 1.0 - vUv.y); // top-down pixel space UV
+    vec2 px = uv * uRes;
+    vec2 aspect = vec2(uRes.x / uRes.y, 1.0);
+
+    // 1. Deep machined architectural studio backdrop (exact docs/assets/logo.svg #bgA palette)
+    vec2 bgC = vec2(0.50, 0.42) + uParallax * 0.04;
+    float dBg = length((uv - bgC) * vec2(1.0, 0.78));
+    vec3 col = mix(vec3(0.078, 0.133, 0.231), vec3(0.043, 0.067, 0.125), smoothstep(0.0, 0.58, dBg));
+    col = mix(col, vec3(0.020, 0.035, 0.071), smoothstep(0.50, 1.05, dBg));
+
+    // Subtle directional architectural studio ramp (breaks flat darkness)
+    float diagLight = smoothstep(-0.3, 1.1, uv.x * 0.55 + (1.0 - uv.y) * 0.45);
+    col += vec3(0.012, 0.022, 0.040) * diagLight;
+
+    // 2. Calibrated telemetry coordinate grid with depth falloff
+    if (uGridAlpha > 0.001) {
+      vec2 gpx = px + uParallax * 42.0;
+      vec2 major = abs(fract(gpx / 160.0 - 0.5) - 0.5) / fwidth(gpx / 160.0);
+      vec2 minor = abs(fract(gpx / 32.0 - 0.5) - 0.5) / fwidth(gpx / 32.0);
+      float gMaj = 1.0 - min(min(major.x, major.y), 1.0);
+      float gMin = 1.0 - min(min(minor.x, minor.y), 1.0);
+      float gFade = smoothstep(0.95, 0.18, length((uv - vec2(0.5, 0.48)) * vec2(1.1, 1.0)));
+      // Crosshair intersections on major grid
+      vec2 cell = abs(mod(gpx + 80.0, 160.0) - 80.0);
+      float crossMark = (step(cell.x, 4.5) * step(cell.y, 0.75) + step(cell.y, 4.5) * step(cell.x, 0.75));
+      col += vec3(0.49, 0.83, 0.99) * ((gMaj * 0.055 + gMin * 0.018 + min(crossMark, 1.0) * 0.11) * gFade * uGridAlpha);
+    }
+
+    // 3. Volumetric Studio Key Lights (separated warm key & cool rim so navy never turns grey!)
+    float dRust = length((px - uRustGlowPos) / uRes.y);
+    float rustVol = exp(-dRust * dRust * 5.2) * 0.17 + exp(-dRust * 3.8) * 0.05;
+    col += vec3(0.96, 0.41, 0.07) * rustVol * uRustGlowAmt;
+
+    float dCyan = length((px - uCyanGlowPos) / uRes.y);
+    float cyanVol = exp(-dCyan * dCyan * 4.4) * 0.12 + exp(-dCyan * 3.2) * 0.035;
+    col += vec3(0.18, 0.68, 0.96) * cyanVol * uCyanGlowAmt;
+
+    // 4. Sample foreground 2D layer & material/emissive masks
+    vec4 fg = texture(uScene, uv);
+    vec3 mat = texture(uMat, uv).rgb;
+
+    // 5. CUSTOM SHADER: Radial Anisotropic Brushed Machined Rust-Copper Alloy
+    // Applied live to the exact gear silhouette (mat.r > 0.01)
+    vec3 fgRgb = fg.rgb;
+    float extraBloom = 0.0;
+    if (mat.r > 0.02 && uGearRadius > 1.0) {
+      vec2 rel = px - uGearCenter;
+      float rPix = length(rel);
+      float rNorm = rPix / uGearRadius;
+      float ang = atan(rel.y, rel.x) - uGearAngle;
+
+      // Concentric CNC lathe grooves + subtle radial brush grain
+      float lathe = sin(rPix * 1.15 + sin(ang * 12.0) * 0.4) * 0.5 + 0.5;
+      float microBrush = sin(ang * 96.0 + rPix * 0.08) * 0.5 + 0.5;
+      float grain = (lathe * 0.65 + microBrush * 0.35) - 0.5;
+
+      // Anisotropic dual-lobe specular response rotating with the teeth & studio light
+      float specTheta = atan(rel.y, rel.x) - uLightAngle;
+      float aniso1 = pow(max(0.0, cos(specTheta * 2.0)), 14.0);
+      float aniso2 = pow(max(0.0, cos((specTheta + 0.55) * 2.0)), 32.0);
+
+      // Machined bevel edge detection from gear mask gradient (crisp chamfer catch-light!)
+      vec2 texel = 1.0 / uRes;
+      float mR = texture(uMat, uv + vec2(texel.x * 1.8, 0.0)).r;
+      float mL = texture(uMat, uv - vec2(texel.x * 1.8, 0.0)).r;
+      float mU = texture(uMat, uv - vec2(0.0, texel.y * 1.8)).r;
+      float mD = texture(uMat, uv + vec2(0.0, texel.y * 1.8)).r;
+      vec2 grad = vec2(mR - mL, mD - mU);
+      float edgeMag = clamp(length(grad) * 2.4, 0.0, 1.0);
+      vec2 bevelN = length(grad) > 0.001 ? -normalize(grad) : vec2(0.0);
+
+      // Warm top-left studio key catches upper-left machined chamfers
+      float warmKey = max(0.0, dot(bevelN, normalize(vec2(-0.72, -0.68))));
+      // Cool cyan Savanna rim catches inner/right chamfers
+      float cyanRim = max(0.0, dot(bevelN, normalize(vec2(0.76, 0.42))));
+      float innerRimMask = smoothstep(0.86, 0.72, rNorm);
+
+      // Diagonal brushed-metal studio shimmer sweep
+      float diagCoord = ((rel.x + rel.y) / (uGearRadius * 2.0)) - uShimmer;
+      float shimmerBand = exp(-diagCoord * diagCoord * 28.0) * uShimmerAmt;
+
+      // Blend subtle metallic depth into the exact logo.svg Rust gradient
+      fgRgb *= (1.0 + grain * 0.095);
+      // Deepen recessed troughs slightly so highlights pop with luxury contrast
+      fgRgb *= mix(0.86, 1.08, smoothstep(0.74, 0.96, rNorm));
+      // Warm brushed specular sheen (champagne-peach titanium sheen, never clipping to lemon!)
+      vec3 warmSpec = vec3(1.0, 0.90, 0.80) * (aniso1 * 0.28 + aniso2 * 0.22 + warmKey * edgeMag * 0.44 + shimmerBand * 0.46);
+      // Cool Savanna sky-cyan rim catch-light along machined chamfer
+      vec3 coolRim = vec3(0.49, 0.85, 1.0) * (cyanRim * edgeMag * 0.50 + innerRimMask * edgeMag * 0.38);
+      fgRgb += (warmSpec + coolRim) * mat.r;
+
+      extraBloom = (aniso2 * 0.18 + warmKey * edgeMag * 0.26 + shimmerBand * 0.34) * mat.r;
+    }
+
+    // Standard alpha-over composite (Canvas2D uses straight alpha via premultiplied WebGL upload? We upload UNPACK_PREMULTIPLY_ALPHA_WEBGL = false)
+    vec3 finalRgb = mix(col, fgRgb, fg.a);
+    outColor = vec4(finalRgb, 1.0);
+
+    // 6. Selective Accent Bloom Source — ONLY Rust orange accent (mat.g), gear specular (extraBloom),
+    //    and restrained Savanna cyan rim (mat.b). White typography has mat = 0 => ZERO blur!
+    vec3 rustBloom = vec3(0.99, 0.46, 0.11) * (mat.g * 1.15 + extraBloom * 0.95);
+    vec3 cyanBloom = vec3(0.25, 0.76, 0.98) * (mat.b * 0.52);
+    outBloom = vec4(rustBloom + cyanBloom, 1.0);
+  }`;
+
+  const FS_ACCUM = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform sampler2D uTex;
+  uniform float uWeight;
+  out vec4 outColor;
+  void main() {
+    outColor = vec4(texture(uTex, vUv).rgb * uWeight, uWeight);
+  }`;
+
+  const FS_BLUR = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform sampler2D uTex;
+  uniform vec2 uDir;
+  out vec4 outColor;
+  void main() {
+    // 9-tap studio Gaussian kernel
+    vec3 c = texture(uTex, vUv).rgb * 0.227027;
+    c += texture(uTex, vUv + uDir * 1.384615).rgb * 0.316216;
+    c += texture(uTex, vUv - uDir * 1.384615).rgb * 0.316216;
+    c += texture(uTex, vUv + uDir * 3.230769).rgb * 0.070270;
+    c += texture(uTex, vUv - uDir * 3.230769).rgb * 0.070270;
+    outColor = vec4(c, 1.0);
+  }`;
+
+  // Final Cinema Finishing Pass: Scene + 2-tier selective bloom + subtle film grain + vignette
+  const FS_FINISH = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform sampler2D uScene;
+  uniform sampler2D uBloomTight;
+  uniform sampler2D uBloomWide;
+  uniform float uTime;
+  uniform float uFlash;
+  out vec4 outColor;
+
+  float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  void main() {
+    vec3 base = texture(uScene, vUv).rgb;
+    vec3 bt = texture(uBloomTight, vUv).rgb;
+    vec3 bw = texture(uBloomWide, vUv).rgb;
+
+    // Restrained studio bloom strictly on signal accent
+    vec3 col = base + bt * 0.34 + bw * 0.44;
+
+    // Subtle beat-hit energy flash (kept tasteful <= 0.05)
+    col += vec3(0.98, 0.50, 0.20) * uFlash;
+
+    // Gentle highlight roll-off preserving true copper-rust hue (zero amber-to-lemon shift)
+    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    if (luma > 0.88) {
+      float tRoll = (luma - 0.88) / (1.0 + (luma - 0.88) * 1.6);
+      col = mix(col * ((0.88 + tRoll) / max(luma, 0.001)), vec3(0.88 + tRoll), 0.25 * clamp((luma - 0.88) * 1.4, 0.0, 1.0));
+    }
+
+    // Subtle optical vignette
+    vec2 centered = (vUv - 0.5) * vec2(1.15, 1.0);
+    float vig = 1.0 - smoothstep(0.44, 1.04, length(centered)) * 0.24;
+    col *= vig;
+
+    // Spatially-fixed anodized studio micro-grain (tactile film plate + zero LZW GIF bloat!)
+    float g = (hash12(gl_FragCoord.xy) - 0.5) * 0.013;
+    col = clamp(col + g, 0.0, 1.0);
+
+    outColor = vec4(col, 1.0);
+  }`;
+
+  let GL = null;
+  function initWebGL() {
+    if (!gl) return;
+    function compile(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      return s;
+    }
+    function progOf(fs) {
+      const p = gl.createProgram();
+      gl.attachShader(p, compile(gl.VERTEX_SHADER, VS_QUAD));
+      gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+      const u = {};
+      const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+      for (let i = 0; i < n; i++) {
+        const info = gl.getActiveUniform(p, i);
+        u[info.name] = gl.getUniformLocation(p, info.name);
+      }
+      return { p, u };
+    }
+    function makeTex(w, h, filter = gl.LINEAR) {
+      const t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      return t;
+    }
+    function makeFbo(texs) {
+      const fb = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      const bufs = [];
+      texs.forEach((t, i) => {
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0);
+        bufs.push(gl.COLOR_ATTACHMENT0 + i);
+      });
+      gl.drawBuffers(bufs);
+      return fb;
+    }
+
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+    const texScene = makeTex(W, H, gl.LINEAR);
+    const texMat = makeTex(W, H, gl.LINEAR);
+    const texWorld = makeTex(W, H, gl.LINEAR);
+    const texBloomRaw = makeTex(W, H, gl.LINEAR);
+    const texAccumC = makeTex(W, H, gl.LINEAR);
+    const texAccumB = makeTex(W, H, gl.LINEAR);
+    const texB1A = makeTex(W >> 1, H >> 1, gl.LINEAR);
+    const texB1B = makeTex(W >> 1, H >> 1, gl.LINEAR);
+    const texB2A = makeTex(W >> 2, H >> 2, gl.LINEAR);
+    const texB2B = makeTex(W >> 2, H >> 2, gl.LINEAR);
+
+    GL = {
+      vao,
+      world: progOf(FS_WORLD),
+      accum: progOf(FS_ACCUM),
+      blur: progOf(FS_BLUR),
+      finish: progOf(FS_FINISH),
+      texScene, texMat, texWorld, texBloomRaw, texAccumC, texAccumB, texB1A, texB1B, texB2A, texB2B,
+      fboWorld: makeFbo([texWorld, texBloomRaw]),
+      fboAccumC: makeFbo([texAccumC]),
+      fboAccumB: makeFbo([texAccumB]),
+      fboB1A: makeFbo([texB1A]),
+      fboB1B: makeFbo([texB1B]),
+      fboB2A: makeFbo([texB2A]),
+      fboB2B: makeFbo([texB2B]),
+    };
+  }
+
+  // ------------------------------------------------------------------ drawing helpers
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  function trackedText(c, str, x, y, tracking = 0, align = 'left') {
+    if (!tracking) {
+      c.textAlign = align;
+      c.fillText(str, x, y);
+      return c.measureText(str).width;
+    }
+    const chars = [...str];
+    const widths = chars.map((ch) => c.measureText(ch).width);
+    const total = widths.reduce((a, b) => a + b, 0) + tracking * Math.max(0, chars.length - 1);
+    let cur = align === 'center' ? x - total / 2 : align === 'right' ? x - total : x;
+    c.textAlign = 'left';
+    for (let i = 0; i < chars.length; i++) {
+      c.fillText(chars[i], cur, y);
+      cur += widths[i] + tracking;
+    }
+    return total;
+  }
+
+  function drawWordmark(c, x, y, size, align = 'center', alpha = 1, lift = 0) {
+    if (alpha <= 0.004) return;
+    c.save();
+    c.globalAlpha = alpha;
+    c.font = `700 ${size}px ${FONT_DISPLAY}`;
+    c.textBaseline = 'alphabetic';
+    const partA = 'antelope';
+    const partB = '-rust';
+    const tr = -size * 0.028;
+    // Measure exact tracked widths
+    const wA = [...partA].reduce((s, ch) => s + c.measureText(ch).width, 0) + tr * (partA.length - 1);
+    const wB = [...partB].reduce((s, ch) => s + c.measureText(ch).width, 0) + tr * (partB.length - 1);
+    const total = wA + wB + tr;
+    const startX = align === 'center' ? x - total / 2 : align === 'right' ? x - total : x;
+
+    // Mask clip for crisp architectural upward reveal
+    c.beginPath();
+    c.rect(startX - 12, y - size * 1.08, total + 24, size * 1.42);
+    c.clip();
+
+    c.fillStyle = '#F8FAFC';
+    trackedText(c, partA, startX, y + lift, tr, 'left');
+    c.fillStyle = '#F97316';
+    trackedText(c, partB, startX + wA + tr, y + lift, tr, 'left');
+    c.restore();
+  }
+
+  function drawVersionPill(c, mc, cx, cy, scale = 1, alpha = 1, revealP = 1) {
+    if (alpha <= 0.004 || revealP <= 0.004) return;
+    const label = DATA.tag;
+    c.save();
+    c.font = `600 ${22 * scale}px ${FONT_MONO}`;
+    const tw = c.measureText(label).width;
+    const h = 44 * scale;
+    const w = tw + 56 * scale;
+    const x = cx - w / 2;
+    const y = cy - h / 2;
+    const cw = w * revealP;
+
+    c.globalAlpha = alpha;
+    c.beginPath();
+    c.rect(cx - cw / 2 - 4, y - 4, cw + 8, h + 8);
+    c.clip();
+
+    const grad = c.createLinearGradient(x, y, x, y + h);
+    grad.addColorStop(0, 'rgba(249, 115, 22, 0.28)');
+    grad.addColorStop(1, 'rgba(124, 45, 18, 0.34)');
+    roundRectPath(c, x, y, w, h, h / 2);
+    c.fillStyle = grad;
+    c.fill();
+    c.lineWidth = 1.6 * scale;
+    c.strokeStyle = 'rgba(253, 186, 116, 0.90)';
+    c.stroke();
+
+    // Glowing indicator dot
+    c.beginPath();
+    c.arc(x + 21 * scale, cy, 4.2 * scale, 0, Math.PI * 2);
+    c.fillStyle = '#FDBA74';
+    c.fill();
+
+    // Crisp tag text
+    c.fillStyle = '#FFF7ED';
+    c.textAlign = 'left';
+    c.textBaseline = 'middle';
+    c.fillText(label, x + 35 * scale, cy + 0.5 * scale);
+    c.restore();
+
+    // Selective accent bloom strictly on the pill border & dot (NOT the text!)
+    mc.save();
+    mc.globalAlpha = alpha * 0.45 * revealP;
+    mc.strokeStyle = '#00FF00';
+    mc.lineWidth = 2.6 * scale;
+    roundRectPath(mc, x, y, w, h, h / 2);
+    mc.stroke();
+    mc.fillStyle = '#00FF00';
+    mc.beginPath();
+    mc.arc(x + 21 * scale, cy, 5.5 * scale, 0, Math.PI * 2);
+    mc.fill();
+    mc.restore();
+  }
+
+  // Draws the EXACT Antelope Gear emblem (from docs/assets/logo.svg layers) into
+  // BOTH the crisp scene buffer (ctx) and the WebGL2 material/bloom buffer (mctx)!
+  function drawAntelopeEmblem(opts) {
+    const {
+      cx, cy, size, gearAngle = 0,
+      medallionAlpha = 1, gearAlpha = 1,
+      cyanProgress = 1, cyanGlow = 0.55,
+      headProgress = 1, headAlpha = 1,
+      hornProgress = 1, knockoutAlpha = 1,
+      telemetryAlpha = 0, telemetryAngle = 0,
+      lockWaveP = 0,
+      gearBloomEdge = 0.35,
+    } = opts;
+
+    const s = size / 512;
+
+    // 1. Optional machined outer telemetry calibration ring
+    if (telemetryAlpha > 0.005) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(s, s);
+      ctx.rotate(telemetryAngle);
+      ctx.globalAlpha = telemetryAlpha;
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.52)';
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([2, 11]);
+      ctx.beginPath();
+      ctx.arc(0, 0, 232, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      // 4 cardinal machined brackets
+      ctx.strokeStyle = 'rgba(253, 186, 116, 0.65)';
+      ctx.lineWidth = 2.2;
+      for (let k = 0; k < 4; k++) {
+        const a0 = k * (Math.PI / 2) - 0.08;
+        ctx.beginPath();
+        ctx.arc(0, 0, 238, a0, a0 + 0.16);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 2. Lock shockwave ring
+    if (lockWaveP > 0 && lockWaveP < 1) {
+      const rWave = lerp(196, 286, E.outCubic(lockWaveP)) * s;
+      const aWave = (1 - lockWaveP) * 0.85;
+      ctx.save();
+      ctx.strokeStyle = `rgba(125, 211, 252, ${aWave.toFixed(3)})`;
+      ctx.lineWidth = lerp(3.5, 0.7, lockWaveP);
+      ctx.beginPath();
+      ctx.arc(cx, cy, rWave, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+
+      mctx.save();
+      mctx.strokeStyle = `rgba(0, 90, 255, ${(aWave * 0.7).toFixed(3)})`;
+      mctx.lineWidth = lerp(6, 1.5, lockWaveP);
+      mctx.beginPath();
+      mctx.arc(cx, cy, rWave, 0, Math.PI * 2);
+      mctx.stroke();
+      mctx.restore();
+    }
+
+    // 3. Dark inner medallion backing (#0A1121 exact from logo.svg)
+    if (medallionAlpha > 0.005) {
+      ctx.save();
+      ctx.globalAlpha = medallionAlpha;
+      ctx.fillStyle = '#0A1121';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 156 * s, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 4. Precision machined Rust gear ring (#gear-ring) with animated rotation & horn knockout
+    if (gearAlpha > 0.005) {
+      // Compose rotated gear + static horn knockout into gearTmp (1024x1024)
+      const drawGearLayer = (img, targetCtx, alpha) => {
+        gctx.clearRect(0, 0, 1024, 1024);
+        gctx.save();
+        gctx.translate(512, 512);
+        gctx.rotate(gearAngle);
+        gctx.drawImage(img, -512, -512, 1024, 1024);
+        gctx.restore();
+
+        if (knockoutAlpha > 0.005) {
+          gctx.save();
+          gctx.globalCompositeOperation = 'destination-out';
+          gctx.globalAlpha = knockoutAlpha;
+          gctx.scale(2, 2);
+          gctx.lineJoin = 'round';
+          gctx.fillStyle = '#000';
+          gctx.strokeStyle = '#000';
+          gctx.fill(HORN_KNOCK_P1);
+          gctx.lineWidth = 14;
+          gctx.stroke(HORN_KNOCK_P1);
+          gctx.fill(HORN_KNOCK_P2);
+          gctx.lineWidth = 12;
+          gctx.stroke(HORN_KNOCK_P2);
+          gctx.restore();
+        }
+        targetCtx.save();
+        targetCtx.globalAlpha = alpha;
+        targetCtx.drawImage(gearTmp, cx - size / 2, cy - size / 2, size, size);
+        targetCtx.restore();
+      };
+
+      drawGearLayer(LAYERS.gearSolid, ctx, gearAlpha);
+      // Paint red channel into material buffer so WebGL2 applies brushed metal + specular + cyan Fresnel!
+      mctx.save();
+      mctx.globalCompositeOperation = 'lighter';
+      drawGearLayer(LAYERS.gearMaskWhite, mctx, gearAlpha);
+      mctx.restore();
+
+      // Subtle orange accent rim emission on gear pitch line
+      if (gearBloomEdge > 0.01) {
+        mctx.save();
+        mctx.globalCompositeOperation = 'lighter';
+        mctx.strokeStyle = `rgba(0, ${Math.round(255 * gearBloomEdge * gearAlpha)}, 0, 1)`;
+        mctx.lineWidth = Math.max(2, 3.2 * s);
+        mctx.beginPath();
+        mctx.arc(cx, cy, 178 * s, 0, Math.PI * 2);
+        mctx.stroke();
+        mctx.restore();
+      }
+    }
+
+    // 5. Inner sky-cyan Savanna chamfer ring (#cyan-ring)
+    if (cyanProgress > 0.005) {
+      const aEnd = -Math.PI / 2 + Math.PI * 2 * cyanProgress;
+      ctx.save();
+      const grad = ctx.createLinearGradient(cx - 154 * s, cy - 154 * s, cx + 154 * s, cy + 154 * s);
+      grad.addColorStop(0, '#7DD3FC');
+      grad.addColorStop(0.55, '#38BDF8');
+      grad.addColorStop(1, '#0284C7');
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = Math.max(2, 3.0 * s);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 154 * s, -Math.PI / 2, aEnd);
+      ctx.stroke();
+      ctx.restore();
+
+      // Leading laser spark tip while drawing + Savanna cyan rim emission
+      mctx.save();
+      mctx.globalCompositeOperation = 'lighter';
+      mctx.strokeStyle = `rgba(0, 0, ${Math.round(255 * cyanGlow)}, 1)`;
+      mctx.lineWidth = Math.max(3, 5.5 * s);
+      mctx.beginPath();
+      mctx.arc(cx, cy, 154 * s, -Math.PI / 2, aEnd);
+      mctx.stroke();
+      if (cyanProgress < 0.99) {
+        const tx = cx + Math.cos(aEnd) * 154 * s;
+        const ty = cy + Math.sin(aEnd) * 154 * s;
+        mctx.fillStyle = 'rgb(0, 160, 255)';
+        mctx.beginPath();
+        mctx.arc(tx, ty, 8 * s, 0, Math.PI * 2);
+        mctx.fill();
+      }
+      mctx.restore();
+    }
+
+    // 6. Sculpted Titanium Antelope Head & Neck (#antelope-head) clipped cleanly to inner medallion
+    if (headAlpha > 0.005) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, 154 * s, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.globalAlpha = headAlpha;
+      const liftY = (1 - headProgress) * 76 * s;
+      ctx.drawImage(LAYERS.head, cx - size / 2, cy - size / 2 + liftY, size, size);
+      ctx.restore();
+    }
+
+    // 7. Sweeping Rust Scimitar Horns (#horns) — radial growth out of the crown
+    if (hornProgress > 0.005) {
+      ctx.save();
+      const ox = cx + (286 - 256) * s;
+      const oy = cy + (212 - 256) * s;
+      ctx.beginPath();
+      ctx.arc(ox, oy, 232 * s * hornProgress, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.drawImage(LAYERS.horns, cx - size / 2, cy - size / 2, size, size);
+      ctx.restore();
+    }
+  }
+
+  function drawCornerChrome(alpha, leftLabel, rightLabel, showLeft = true) {
+    if (alpha <= 0.005) return;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.font = `600 12px ${FONT_MONO}`;
+    ctx.textBaseline = 'middle';
+
+    // Left chrome (hidden when macro gear bleeds across top-left)
+    if (showLeft) {
+      ctx.save();
+      ctx.translate(64, 42);
+      ctx.rotate(Math.PI / 4);
+      ctx.strokeStyle = '#F97316';
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(-4, -4, 8, 8);
+      ctx.restore();
+
+      ctx.fillStyle = '#E2E8F0';
+      const w1 = trackedText(ctx, 'ANTELOPE-RUST', 80, 42, 2.2, 'left');
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+      ctx.fillRect(80 + w1 + 12, 41.2, 24, 1.5);
+      ctx.fillStyle = '#94A3B8';
+      trackedText(ctx, leftLabel, 80 + w1 + 48, 42, 2.2, 'left');
+    }
+
+    // Right chrome
+    ctx.fillStyle = '#E2E8F0';
+    const wr = trackedText(ctx, rightLabel, W - 64, 42, 2.0, 'right');
+    if (DATA.date) {
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+      ctx.fillRect(W - 64 - wr - 36, 41.2, 24, 1.5);
+      ctx.fillStyle = '#94A3B8';
+      trackedText(ctx, DATA.date, W - 64 - wr - 48, 42, 2.0, 'right');
+    }
+    ctx.restore();
+  }
+
+  function drawDepthSparks(t, regionXMax, alpha) {
+    if (alpha <= 0.005) return;
+    ctx.save();
+    for (const sp of SPARKS) {
+      const sx = ((sp.x * regionXMax + t * 28 * sp.spd) % regionXMax);
+      const sy = ((sp.y * H - t * 18 * sp.spd) % H + H) % H;
+      const a = alpha * (0.25 + 0.55 * sp.z);
+      ctx.fillStyle = sp.warm ? `rgba(253, 186, 116, ${a.toFixed(3)})` : `rgba(125, 211, 252, ${a.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, sp.r * sp.z, 0, Math.PI * 2);
+      ctx.fill();
+      if (sp.warm) {
+        mctx.fillStyle = `rgba(0, ${Math.round(140 * a)}, 0, 1)`;
+        mctx.beginPath();
+        mctx.arc(sx, sy, sp.r * sp.z * 1.4, 0, Math.PI * 2);
+        mctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  // ------------------------------------------------------------------ SHOT RENDERERS
+  // Each shot fills ctx + mctx and returns WebGL2 lighting uniforms for that sub-sample.
+
+  // ACT 1 (0.00 – 2.50s): Extreme Macro Hook -> Match-Zoom Pull-Back -> Mechanical Lock
+  function drawAct1(t, tFrame) {
+    const pullP = E.inOutExpo(prog(t, 1.18, 1.62)); // explosive pull-back into hero center
+    const macroDrift = E.outCubic(prog(t, 0.0, 1.18));
+
+    // Gear center & diameter: Frame 0 starts ALREADY huge & bleeding off left/top/bottom!
+    const macroCx = lerp(112, 162, macroDrift);
+    const macroCy = lerp(374, 366, macroDrift);
+    const macroSize = lerp(1240, 1020, macroDrift);
+
+    const lockPunchP = prog(t, 1.56, 1.88);
+    const lockPunch = 1 + 0.026 * Math.sin(Math.PI * lockPunchP) * (1 - lockPunchP);
+    const heroHoldPush = 1 + 0.018 * prog(t, 1.62, 2.50);
+
+    const cx = lerp(macroCx, 640, pullP);
+    const cy = lerp(macroCy, 244, pullP);
+    const size = lerp(macroSize, 384 * lockPunch * heroHoldPush, pullP);
+
+    // Gear spins forcefully from frame 0 (-142 deg) and snaps to exact 0.0 deg at t=1.56s!
+    const spinP = prog(t, 0.0, 1.56);
+    const gearAngle = ((-142 * Math.PI) / 180) * (1 - E.outBack(spinP, 0.42));
+
+    // Right-half macro architectural title (0.00 – 1.24s, crisp from Frame 0!)
+    const macroTextIn = E.outExpo(prog(t, 0.0, 0.34));
+    const macroTextOut = E.inExpo(prog(t, 1.12, 1.32));
+    const macroTextA = (0.82 + 0.18 * macroTextIn) * (1 - macroTextOut);
+
+    // Draw shallow-DOF sparks strictly on the gear side (NEVER crossing text!)
+    drawDepthSparks(t, lerp(650, 380, pullP), (1 - pullP * 0.7) * 0.65);
+
+    // Sculpted titanium Antelope rises FIRST (0.28 -> 0.96s) so horns emerge organically from its crown!
+    const headP = E.outQuart(prog(t, 0.28, 0.96));
+    const headA = smooth(prog(t, 0.22, 0.56));
+    const hornP = E.outCubic(prog(t, 0.44, 1.22));
+    const knockP = E.inOutCubic(prog(t, 0.48, 1.26));
+    const cyanP = lerp(0.45, 1.0, E.outCubic(prog(t, 0.0, 1.40)));
+    const waveP = prog(t, 1.56, 2.18);
+
+    drawAntelopeEmblem({
+      cx, cy, size, gearAngle,
+      medallionAlpha: 1,
+      gearAlpha: 1,
+      cyanProgress: cyanP,
+      cyanGlow: 0.72 + 0.42 * Math.sin(Math.PI * lockPunchP),
+      headProgress: headP,
+      headAlpha: headA,
+      hornProgress: hornP,
+      knockoutAlpha: knockP,
+      telemetryAlpha: 0.55 * pullP,
+      telemetryAngle: t * 0.14,
+      lockWaveP: waveP,
+      gearBloomEdge: lerp(0.42, 0.20, pullP) + 0.38 * Math.sin(Math.PI * lockPunchP),
+    });
+
+    // Macro right-side editorial typography (calm dark composed right third: x = 724..1216)
+    if (macroTextA > 0.005) {
+      const tx = 728 + 38 * macroTextOut - 10 * (1 - macroTextIn);
+      ctx.save();
+      ctx.globalAlpha = macroTextA;
+
+      // Micro Savanna kicker
+      ctx.fillStyle = '#F97316';
+      ctx.fillRect(tx, 232, 24, 3);
+      ctx.font = `600 13px ${FONT_MONO}`;
+      ctx.fillStyle = '#7DD3FC';
+      ctx.textBaseline = 'middle';
+      trackedText(ctx, '01 // MACHINED SAVANNA ENGINE', tx + 36, 234, 2.4, 'left');
+
+      // Bold wordmark
+      drawWordmark(ctx, tx, 314, 62, 'left', macroTextA, 14 * (1 - macroTextIn));
+
+      // Precision vertical orange bar + version tag
+      ctx.fillStyle = '#F97316';
+      ctx.fillRect(tx, 344, 4, 36);
+      mctx.fillStyle = 'rgba(0, 185, 0, 1)';
+      mctx.fillRect(tx, 344, 4, 36);
+
+      ctx.font = `700 28px ${FONT_MONO}`;
+      ctx.fillStyle = '#FFF7ED';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      ctx.fillText(DATA.tag, tx + 18, 362);
+
+      // Concise tagline below
+      ctx.font = `500 20px ${FONT_DISPLAY}`;
+      ctx.fillStyle = '#CBD5E1';
+      ctx.fillText(DATA.tagline || '', tx, 418);
+
+      // Quantized mechanical torque readout (uses tFrame so digits never ghost during motion blur!)
+      const rpm = Math.round(lerp(4200, 0, E.outCubic(prog(tFrame, 0.0, 1.25))));
+      ctx.font = `600 12px ${FONT_MONO}`;
+      ctx.fillStyle = '#64748B';
+      trackedText(ctx, `TORQUE LOCK // ${String(rpm).padStart(4, '0')} RPM · 200 MS SAVANNA`, W - 64, H - 52, 1.8, 'right');
+      ctx.restore();
+    }
+
+    // Centered Hero Wordmark + Luminous Pill + Tagline (1.56s – 2.48s)
+    const heroIn = E.outExpo(prog(t, 1.54, 1.86));
+    const heroOut = E.inExpo(prog(t, 2.38, 2.52));
+    const heroA = heroIn * (1 - heroOut);
+    if (heroA > 0.005) {
+      drawWordmark(ctx, 640, 496 + 26 * heroOut, 74, 'center', heroA, 48 * (1 - heroIn));
+      const pillP = E.outExpo(prog(t, 1.66, 1.94));
+      drawVersionPill(ctx, mctx, 640, 572 + 22 * heroOut, 1.0, heroA, pillP);
+
+      const tagIn = E.outCubic(prog(t, 1.74, 1.98));
+      ctx.save();
+      ctx.globalAlpha = tagIn * (1 - heroOut);
+      ctx.font = `500 20px ${FONT_DISPLAY}`;
+      ctx.fillStyle = '#CBD5E1';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(DATA.tagline || '', 640, 636 + 14 * (1 - tagIn) + 18 * heroOut);
+      ctx.restore();
+    }
+
+    drawCornerChrome(smooth(prog(t, 0.10, 0.45)), 'RELEASE', 'CHANGELOG', t >= 1.40);
+
+    // Return custom WebGL2 shader uniforms (offset warm key & cool rim so dark navy stays deep!)
+    const shimmer1 = prog(t, 1.52, 2.22);
+    return {
+      gearCenter: [cx, cy],
+      gearRadius: size * 0.395,
+      gearAngle,
+      lightAngle: lerp(-0.85, 0.65, prog(t, 0, 2.5)),
+      shimmer: lerp(-1.25, 1.25, E.inOutCubic(shimmer1)),
+      shimmerAmt: shimmer1 > 0 && shimmer1 < 1 ? 0.78 * Math.sin(Math.PI * shimmer1) : lerp(0.45, 0.0, pullP),
+      parallax: [lerp(-0.5, 0.0, pullP), lerp(-0.1, 0.0, pullP)],
+      gridAlpha: lerp(0.55, 0.85, pullP),
+      rustGlowAmt: lerp(1.15, 0.90, pullP) + 0.35 * Math.sin(Math.PI * lockPunchP),
+      rustGlowPos: [cx + lerp(140, -110, pullP), cy - lerp(0, 70, pullP)],
+      cyanGlowAmt: lerp(1.15, 0.75, pullP),
+      cyanGlowPos: [cx + lerp(320, 175, pullP), cy + lerp(-40, 110, pullP)],
+      flash: Math.sin(Math.PI * prog(t, 1.54, 1.66)) * 0.045,
+    };
+  }
+
+  // ACT 2A (2.50 – 4.35s): SIGNATURE WOW MOMENT — Physical 30× Torque Compression Engine!
+  function drawAct2A(t, tFrame) {
+    const enterP = E.outExpo(prog(t, 2.50, 2.86));
+    const exitP = E.inExpo(prog(t, 4.24, 4.36));
+
+    // Giant half-cropped machined Rust torque gear drives on the left edge!
+    const cx = lerp(-90, 38, enterP) - 80 * exitP;
+    const cy = 362;
+    const size = 656;
+    const compressP = E.inOutExpo(prog(t, 2.86, 3.52)); // THE physical compression stroke!
+    const impactP = prog(t, 3.50, 3.82);
+    const impactBounce = 1 + 0.018 * Math.sin(Math.PI * impactP) * (1 - impactP);
+
+    // Gear drives clockwise with real mechanical torque during compression!
+    const gearAngle = lerp(0.0, 1.68, compressP) + 0.05 * Math.sin(Math.PI * impactP);
+
+    // Left drive gear
+    drawAntelopeEmblem({
+      cx, cy, size: size * impactBounce, gearAngle,
+      medallionAlpha: 1,
+      gearAlpha: 1,
+      cyanProgress: 1,
+      cyanGlow: 0.72 + 0.42 * Math.sin(Math.PI * impactP),
+      headProgress: 1, headAlpha: 0.96,
+      hornProgress: 1, knockoutAlpha: 1,
+      telemetryAlpha: 0.45 * enterP,
+      telemetryAngle: -gearAngle * 0.35,
+      lockWaveP: prog(t, 3.50, 4.10),
+      gearBloomEdge: 0.35 + 0.48 * compressP,
+    });
+
+    // Horizontal torque coupling rails connecting the gear flange to the compression chamber
+    const CH_X = 364;
+    const CH_W = 852; // x = 364 .. 1216
+    const CH_Y = 126;
+    const CH_H = 312;
+    const RAIL_Y1 = 198;
+    const RAIL_Y2 = 368;
+
+    ctx.save();
+    ctx.globalAlpha = enterP * (1 - exitP);
+
+    // Coupling pistons from gear right flank (x=294) to chamber left wall (x=364)
+    for (const ry of [RAIL_Y1, RAIL_Y2]) {
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.35)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(286, ry);
+      ctx.lineTo(CH_X + 14, ry);
+      ctx.stroke();
+
+      // Reciprocating torque pin dot
+      const pinX = lerp(296, 356, 0.5 + 0.5 * Math.sin(compressP * Math.PI * 3));
+      ctx.fillStyle = '#FDBA74';
+      ctx.beginPath();
+      ctx.arc(pinX, ry, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Chamber top technical kicker
+    ctx.fillStyle = '#F97316';
+    ctx.fillRect(CH_X, 86, 20, 3);
+    ctx.font = `600 13px ${FONT_MONO}`;
+    ctx.fillStyle = '#7DD3FC';
+    ctx.textBaseline = 'middle';
+    trackedText(ctx, WOW.kicker || '64-BLOCK COLUMNAR NATIVE-V2 // ZSTD ENGINE', CH_X + 30, 88, 2.0, 'left');
+
+    // ---------------- 3D-PERSPECTIVE 64-BLOCK DATA MONOLITH COMPRESSION ----------------
+    const SLAB_X0 = CH_X + 18;           // 382
+    const SLAB_FULL_W = 796;             // 382 .. 1178
+    const SLAB_Y = CH_Y + 26;            // 152
+    const SLAB_H = 236;                  // 152 .. 388
+    const CORE_W = Math.max(28, Math.round(SLAB_FULL_W / Math.min(30, Math.max(12, WOW.ratio || 30)))); // ~28px
+    const curRight = lerp(SLAB_X0 + SLAB_FULL_W, SLAB_X0 + CORE_W, compressP);
+    const curW = curRight - SLAB_X0;
+
+    // 1. Crisp blueprint ghost wireframe showing ORIGINAL 100% uncompressed footprint!
+    const ghostAlpha = smooth(prog(t, 2.86, 3.25));
+    if (ghostAlpha > 0.01) {
+      ctx.save();
+      ctx.strokeStyle = `rgba(125, 211, 252, ${(0.22 * ghostAlpha).toFixed(3)})`;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([5, 5]);
+      ctx.strokeRect(SLAB_X0, SLAB_Y, SLAB_FULL_W, SLAB_H);
+      ctx.setLineDash([]);
+
+      // Top-right blueprint corner brackets
+      ctx.strokeStyle = `rgba(125, 211, 252, ${(0.45 * ghostAlpha).toFixed(3)})`;
+      ctx.lineWidth = 1.6;
+      const rx = SLAB_X0 + SLAB_FULL_W;
+      ctx.beginPath();
+      ctx.moveTo(rx - 14, SLAB_Y); ctx.lineTo(rx, SLAB_Y); ctx.lineTo(rx, SLAB_Y + 14);
+      ctx.moveTo(rx - 14, SLAB_Y + SLAB_H); ctx.lineTo(rx, SLAB_Y + SLAB_H); ctx.lineTo(rx, SLAB_Y + SLAB_H - 14);
+      ctx.stroke();
+
+      // Dimension calliper along bottom of blueprint showing 30x compaction ratio!
+      const dimY = SLAB_Y + SLAB_H + 18;
+      ctx.strokeStyle = `rgba(148, 163, 184, ${(0.38 * ghostAlpha).toFixed(3)})`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(SLAB_X0 + CORE_W + 8, dimY);
+      ctx.lineTo(rx, dimY);
+      ctx.moveTo(SLAB_X0 + CORE_W + 8, dimY - 5); ctx.lineTo(SLAB_X0 + CORE_W + 8, dimY + 5);
+      ctx.moveTo(rx, dimY - 5); ctx.lineTo(rx, dimY + 5);
+      ctx.stroke();
+
+      // Clean non-overlapping labels strictly BELOW the dimension calliper line!
+      ctx.font = `600 11.5px ${FONT_MONO}`;
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = `rgba(253, 186, 116, ${(0.95 * ghostAlpha).toFixed(3)})`;
+      trackedText(ctx, WOW.afterLabel || 'NATIVE-V2 ZSTD CORE', SLAB_X0, dimY + 18, 1.4, 'left');
+
+      ctx.fillStyle = `rgba(148, 163, 184, ${(0.85 * ghostAlpha).toFixed(3)})`;
+      trackedText(ctx, WOW.beforeLabel || 'UNCOMPRESSED 64-BLOCK SLAB', rx, dimY + 18, 1.5, 'right');
+      ctx.restore();
+    }
+
+    // 2. The 64 Columnar Data Strata physically compressing into a razor-dense striated Rust+Cyan core!
+    const NUM_COLS = 64;
+    const colW = curW / NUM_COLS;
+    const hotFactor = smooth(compressP);
+    for (let i = 0; i < NUM_COLS; i++) {
+      const u = i / (NUM_COLS - 1);
+      const sx = SLAB_X0 + i * colW;
+      const jitter = (hash1(i * 4.7 + 2.1) - 0.5) * 14 * (1 - hotFactor * 0.85);
+      const sy = SLAB_Y + 8 + jitter * 0.5;
+      const sh = SLAB_H - 16 - Math.abs(jitter);
+
+      // Rich deep copper-orange & titanium-cyan columnar striations (NEVER clips to lemon-yellow!)
+      const isCyanStratum = i % 7 === 0;
+      const rCol = Math.round(lerp(34 + 22 * hash1(i * 9.3), isCyanStratum ? 125 : 226 - 52 * u, hotFactor));
+      const gCol = Math.round(lerp(92 + 54 * hash1(i * 5.1), isCyanStratum ? 211 : 96 + 38 * (1 - u), hotFactor));
+      const bCol = Math.round(lerp(160 + 68 * hash1(i * 2.9), isCyanStratum ? 252 : 18 + 26 * (1 - u), hotFactor));
+      const colAlpha = lerp(0.55 + 0.35 * hash1(i * 7.1), 0.94, hotFactor);
+
+      ctx.fillStyle = `rgba(${rCol}, ${gCol}, ${bCol}, ${colAlpha.toFixed(3)})`;
+      ctx.fillRect(sx, sy, Math.max(0.85, colW - (1 - hotFactor) * 2.2), sh);
+
+      // Internal data-band tick inside uncompressed slabs
+      if (colW > 4.2) {
+        const tickY = sy + hash1(i * 13.7) * (sh - 24);
+        ctx.fillStyle = `rgba(125, 211, 252, ${(0.55 * (1 - hotFactor)).toFixed(3)})`;
+        ctx.fillRect(sx + 1, tickY, Math.max(1, colW - 3.5), 10);
+      }
+    }
+
+    // Crisp machined metallic casing + horizontal columnar strata ticks on the compacted Zstd core
+    if (hotFactor > 0.45) {
+      const coreA = smooth((hotFactor - 0.45) / 0.55);
+      ctx.save();
+      // Subtle horizontal columnar frame dividers inside the dense Zstd core
+      ctx.fillStyle = `rgba(10, 17, 33, ${(0.42 * coreA).toFixed(3)})`;
+      for (let r = 1; r < 6; r++) {
+        ctx.fillRect(SLAB_X0 + 1, SLAB_Y + 6 + ((SLAB_H - 12) * r) / 6, Math.max(1, curW - 2), 1.5);
+      }
+      ctx.strokeStyle = `rgba(253, 186, 116, ${(0.95 * coreA).toFixed(3)})`;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(SLAB_X0, SLAB_Y + 6, curW, SLAB_H - 12);
+      ctx.restore();
+
+      // Controlled selective Rust bloom on the dense compressed core (deep copper glow, zero yellow clip!)
+      mctx.save();
+      mctx.fillStyle = `rgba(0, ${Math.round(135 * coreA * (1 - exitP))}, 0, 1)`;
+      mctx.fillRect(SLAB_X0 - 1, SLAB_Y + 5, curW + 2, SLAB_H - 10);
+      mctx.restore();
+    }
+
+    // 3. Blazing Vertical Hydraulic Torque Press Beam sweeping right-to-left during compression!
+    const beamActive = prog(t, 2.82, 3.68);
+    if (beamActive > 0 && beamActive < 1) {
+      const beamAlpha = Math.sin(Math.PI * beamActive);
+      const bx = curRight + 2;
+      ctx.save();
+      ctx.fillStyle = `rgba(255, 247, 237, ${(0.95 * beamAlpha).toFixed(3)})`;
+      ctx.fillRect(bx - 2, SLAB_Y - 12, 4, SLAB_H + 24);
+      // Top & bottom hydraulic jaw clamps
+      ctx.fillStyle = `rgba(249, 115, 22, ${(0.95 * beamAlpha).toFixed(3)})`;
+      ctx.fillRect(bx - 10, SLAB_Y - 16, 20, 7);
+      ctx.fillRect(bx - 10, SLAB_Y + SLAB_H + 9, 20, 7);
+      ctx.restore();
+
+      mctx.save();
+      mctx.fillStyle = `rgba(0, ${Math.round(255 * beamAlpha)}, 0, 1)`;
+      mctx.fillRect(bx - 5, SLAB_Y - 14, 10, SLAB_H + 28);
+      mctx.restore();
+    }
+
+    // ---------------- MONUMENTAL HERO CALLOUT INSIDE CLEARED BLUEPRINT SPACE ----------------
+    // Appears cleanly in the newly opened dark expanse (x = 496..1178) behind the sweeping press!
+    const heroReveal = E.outExpo(prog(t, 3.28, 3.64));
+    if (heroReveal > 0.005) {
+      const hx = 498;
+      const hy = 308;
+      const heroTarget = parseFloat(WOW.heroValue) || 30;
+      const heroCount = heroTarget * E.outExpo(prog(tFrame, 3.16, 3.56));
+      const heroNumStr = (prog(tFrame, 3.16, 3.56) > 0.96 ? heroTarget : heroCount).toFixed(WOW.heroDecimals || 0) + (WOW.heroUnit || '×');
+
+      ctx.save();
+      ctx.globalAlpha = heroReveal * (1 - exitP);
+
+      // Colossal blooming Rust numeral (136px Bahnschrift Bold!)
+      ctx.font = `700 136px ${FONT_NUM}`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      const numGrad = ctx.createLinearGradient(hx, hy - 115, hx, hy + 10);
+      numGrad.addColorStop(0, '#FFF7ED');
+      numGrad.addColorStop(0.28, '#FDBA74');
+      numGrad.addColorStop(0.75, '#F97316');
+      numGrad.addColorStop(1, '#EA580C');
+      ctx.fillStyle = numGrad;
+      const lift = 34 * (1 - heroReveal);
+      ctx.fillText(heroNumStr, hx, hy + lift);
+      const numW = ctx.measureText(heroNumStr).width;
+
+      // Subtle selective orange accent glow strictly on the giant numeral!
+      mctx.save();
+      mctx.font = `700 136px ${FONT_NUM}`;
+      mctx.textAlign = 'left';
+      mctx.textBaseline = 'alphabetic';
+      mctx.fillStyle = `rgba(0, ${Math.round(135 * heroReveal * (1 - exitP))}, 0, 1)`;
+      mctx.fillText(heroNumStr, hx, hy + lift);
+      mctx.restore();
+
+      // Stacked editorial headline cleanly beside the giant numeral
+      const sx = hx + numW + 30;
+      ctx.fillStyle = '#F8FAFC';
+      ctx.font = `700 34px ${FONT_DISPLAY}`;
+      ctx.fillText(WOW.heroTitle || 'SHiP COMPRESSION', sx, hy - 54 + lift * 0.7);
+
+      ctx.fillStyle = '#CBD5E1';
+      ctx.font = `400 19px ${FONT_DISPLAY}`;
+      ctx.fillText(WOW.heroSub || 'vs uncompressed · 11.5–12.4× smaller blocks', sx, hy - 18 + lift * 0.7);
+
+      // Subtle cyan verified pill badge
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.12)';
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.55)';
+      ctx.lineWidth = 1.2;
+      const badgeText = 'ZERO-UNSAFE RUST · ZSTD';
+      ctx.font = `600 12px ${FONT_MONO}`;
+      const bw = ctx.measureText(badgeText).width + 24;
+      roundRectPath(ctx, sx, hy + 2 + lift * 0.5, bw, 26, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#7DD3FC';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badgeText, sx + 12, hy + 15 + lift * 0.5);
+      ctx.restore();
+    }
+
+    // ---------------- LOWER ENGINEERING TELEMETRY STRIP (LIVE RSS DRAIN + LATENCY) ----------------
+    const stripIn = E.outExpo(prog(t, 2.86, 3.28));
+    if (stripIn > 0.005) {
+      ctx.save();
+      ctx.globalAlpha = stripIn * (1 - exitP);
+      const SY = 472;
+
+      // Full machined horizontal hairline divider
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(CH_X, SY);
+      ctx.lineTo(CH_X + CH_W, SY);
+      ctx.stroke();
+
+      // LEFT BAY: Live RSS Memory Drain Bar (208.9 -> 56.2 MiB!)
+      const bar = WOW.bar;
+      if (bar) {
+        const bx = CH_X;
+        const bw = 468;
+        const drainP = E.outExpo(prog(t, 2.94, 3.58));
+        const liveVal = lerp(bar.from, bar.to, drainP);
+        const targetRatio = clamp(bar.to / Math.max(1, bar.from), 0.08, 1.0);
+        const curRatio = lerp(1.0, targetRatio, drainP);
+
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#94A3B8';
+        trackedText(ctx, bar.label, bx, SY + 26, 1.8, 'left');
+
+        if (bar.delta) {
+          ctx.fillStyle = '#7DD3FC';
+          ctx.font = `700 14px ${FONT_MONO}`;
+          ctx.textAlign = 'left';
+          ctx.fillText(bar.delta, bx + 112, SY + 26);
+        }
+
+        ctx.fillStyle = '#94A3B8';
+        ctx.font = `500 13px ${FONT_MONO}`;
+        ctx.textAlign = 'right';
+        ctx.fillText(bar.detail || '', bx + bw, SY + 26);
+
+        // Ghost uncompressed track (100% = 208.9 MiB)
+        const barY = SY + 46;
+        const barH = 14;
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.10)';
+        ctx.fillRect(bx, barY, bw, barH);
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx + 0.5, barY + 0.5, bw - 1, barH - 1);
+
+        // Live drained glowing fill
+        const fillW = Math.max(10, bw * curRatio);
+        const bGrad = ctx.createLinearGradient(bx, 0, bx + fillW, 0);
+        bGrad.addColorStop(0, '#EA580C');
+        bGrad.addColorStop(0.7, '#F97316');
+        bGrad.addColorStop(1, '#FDBA74');
+        ctx.fillStyle = bGrad;
+        ctx.fillRect(bx, barY, fillW, barH);
+
+        // Bright tick at right end of bar
+        ctx.fillStyle = '#FFF7ED';
+        ctx.fillRect(bx + fillW - 2, barY - 3, 2.5, barH + 6);
+        mctx.fillStyle = `rgba(0, ${Math.round(165 * stripIn * (1 - exitP))}, 0, 1)`;
+        mctx.fillRect(bx, barY, fillW, barH);
+
+        // Bold crisp live value readout (quantized to tFrame — zero digit ghosting!)
+        const drainFrame = E.outExpo(prog(tFrame, 2.94, 3.58));
+        const liveValFrame = lerp(bar.from, bar.to, drainFrame);
+        ctx.font = `700 62px ${FONT_NUM}`;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        const vStr = drainFrame > 0.96 ? bar.value : Math.round(liveValFrame).toString();
+        ctx.fillText(vStr, bx, SY + 132);
+        const vw = ctx.measureText(vStr).width;
+
+        ctx.font = `600 26px ${FONT_DISPLAY}`;
+        ctx.fillStyle = '#FDBA74';
+        ctx.fillText(bar.unit, bx + vw + 10, SY + 132);
+
+        ctx.font = `500 15px ${FONT_DISPLAY}`;
+        ctx.fillStyle = '#94A3B8';
+        ctx.fillText('live steady-state footprint', bx + vw + 72, SY + 128);
+      }
+
+      // Vertical hairline divider
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.20)';
+      ctx.beginPath();
+      ctx.moveTo(CH_X + 498, SY + 18);
+      ctx.lineTo(CH_X + 498, SY + 152);
+      ctx.stroke();
+
+      // RIGHT BAY: Block Apply Latency Snap
+      const lat = WOW.latency;
+      if (lat) {
+        const lx = CH_X + 528;
+        const latP = E.outExpo(prog(tFrame, 3.12, 3.58));
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.fillStyle = '#94A3B8';
+        ctx.textBaseline = 'middle';
+        trackedText(ctx, 'MEDIAN ' + lat.label, lx, SY + 26, 1.8, 'left');
+
+        const lVal = (parseFloat(lat.value) || 287) * latP;
+        const lStr = latP > 0.96 ? lat.value : (String(lat.value).includes('.') ? lVal.toFixed(1) : Math.round(lVal).toString());
+        ctx.font = `700 62px ${FONT_NUM}`;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillText(lStr, lx, SY + 106);
+        const lw = ctx.measureText(lStr).width;
+
+        ctx.font = `600 26px ${FONT_DISPLAY}`;
+        ctx.fillStyle = '#FDBA74';
+        ctx.fillText(lat.unit, lx + lw + 10, SY + 106);
+
+        ctx.font = `500 15px ${FONT_DISPLAY}`;
+        ctx.fillStyle = '#CBD5E1';
+        ctx.fillText(lat.detail || '', lx, SY + 138);
+      }
+      ctx.restore();
+    }
+
+    ctx.restore();
+    drawCornerChrome(1, 'TORQUE COMPRESSION', DATA.tag);
+
+    return {
+      gearCenter: [cx, cy],
+      gearRadius: size * impactBounce * 0.395,
+      gearAngle,
+      lightAngle: lerp(-0.4, 0.9, compressP),
+      shimmer: lerp(-1.2, 1.2, impactP),
+      shimmerAmt: impactP > 0 && impactP < 1 ? 0.85 * Math.sin(Math.PI * impactP) : 0.25,
+      parallax: [0.32, 0.04],
+      gridAlpha: 0.72,
+      rustGlowAmt: 1.05 + 0.55 * Math.sin(Math.PI * impactP),
+      rustGlowPos: [lerp(820, 440, compressP), 285],
+      cyanGlowAmt: 0.95,
+      cyanGlowPos: [cx + 220, cy - 30],
+      flash: Math.sin(Math.PI * prog(t, 3.49, 3.62)) * 0.06,
+    };
+  }
+
+  // ACT 2B (4.35 – 5.65s): Wide Calibrated Savanna Latency Oscilloscope + Unboxed 4-Bay Ledger
+  function drawAct2B(t, tFrame) {
+    const enterP = E.outExpo(prog(t, 4.35, 4.66));
+    const exitP = E.inExpo(prog(t, 5.56, 5.68));
+    const visA = enterP * (1 - exitP);
+
+    ctx.save();
+    ctx.globalAlpha = visA;
+
+    const L = 64;
+    const R = W - 64; // 1216
+    const BW = R - L; // 1152
+
+    // Top scope header
+    ctx.fillStyle = '#F97316';
+    ctx.fillRect(L, 84, 18, 3);
+    ctx.font = `600 13px ${FONT_MONO}`;
+    ctx.fillStyle = '#E2E8F0';
+    ctx.textBaseline = 'middle';
+    const banner = (WOW.latency?.scopeBanner || DATA.metricsContext || 'LIVE BENCHMARK TELEMETRY').toUpperCase();
+    trackedText(ctx, banner, L + 28, 86, 1.8, 'left');
+    ctx.fillStyle = '#7DD3FC';
+    trackedText(ctx, 'SUB-MILLISECOND TELEMETRY', R, 86, 1.8, 'right');
+
+    // ---------------- CALIBRATED SUB-MILLISECOND OSCILLOSCOPE ----------------
+    const SX = L;
+    const SY = 108;
+    const SW = BW;
+    const SH = 252;
+
+    // Recessed dark navy scope surface (opaque & clean!)
+    ctx.fillStyle = 'rgba(6, 12, 24, 0.92)';
+    ctx.fillRect(SX, SY, SW, SH);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(SX + 0.5, SY + 0.5, SW - 1, SH - 1);
+
+    // Calibrated horizontal latency gridlines (0, 25%, 50%, 75%, 100% of LAT_MAX)
+    const yOf = (val) => SY + SH - 22 - (clamp(val / LAT_MAX, 0, 1) * (SH - 44));
+    ctx.font = `500 11px ${FONT_MONO}`;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let k = 0; k <= 4; k++) {
+      const val = (LAT_MAX * k) / 4;
+      const gy = yOf(val);
+      ctx.strokeStyle = k === 0 ? 'rgba(148, 163, 184, 0.28)' : 'rgba(125, 211, 252, 0.09)';
+      ctx.beginPath();
+      ctx.moveTo(SX + 16, gy);
+      ctx.lineTo(SX + SW - 72, gy);
+      ctx.stroke();
+      ctx.fillStyle = '#64748B';
+      const lbl = LAT_UNIT === 'ms' ? `${val.toFixed(1)} ms` : `${Math.round(val)} ${LAT_UNIT}`;
+      ctx.fillText(lbl, SX + SW - 12, gy);
+    }
+
+    // Animated waveform sweep left-to-right across 60 consecutive block slots
+    const sweepP = E.outQuart(prog(t, 4.38, 4.86));
+    const plotX0 = SX + 20;
+    const plotW = SW - 100;
+    const visiblePts = Math.max(2, Math.floor(SCOPE_SAMPLES.length * sweepP));
+
+    // Area fill under trace
+    ctx.save();
+    ctx.beginPath();
+    for (let i = 0; i < visiblePts; i++) {
+      const px = plotX0 + (i / (SCOPE_SAMPLES.length - 1)) * plotW;
+      const py = yOf(SCOPE_SAMPLES[i]);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    const lastX = plotX0 + ((visiblePts - 1) / (SCOPE_SAMPLES.length - 1)) * plotW;
+    ctx.lineTo(lastX, yOf(0));
+    ctx.lineTo(plotX0, yOf(0));
+    ctx.closePath();
+    const fillG = ctx.createLinearGradient(0, SY, 0, SY + SH);
+    fillG.addColorStop(0, 'rgba(56, 189, 248, 0.24)');
+    fillG.addColorStop(1, 'rgba(56, 189, 248, 0.01)');
+    ctx.fillStyle = fillG;
+    ctx.fill();
+
+    // Crisp glowing cyan latency waveform stroke
+    ctx.beginPath();
+    for (let i = 0; i < visiblePts; i++) {
+      const px = plotX0 + (i / (SCOPE_SAMPLES.length - 1)) * plotW;
+      const py = yOf(SCOPE_SAMPLES[i]);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = '#38BDF8';
+    ctx.lineWidth = 2.4;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+    ctx.restore();
+
+    // Subtle cyan glow on waveform in material buffer
+    mctx.save();
+    mctx.strokeStyle = `rgba(0, 0, ${Math.round(160 * visA)}, 1)`;
+    mctx.lineWidth = 3.8;
+    mctx.beginPath();
+    for (let i = 0; i < visiblePts; i++) {
+      const px = plotX0 + (i / (SCOPE_SAMPLES.length - 1)) * plotW;
+      const py = yOf(SCOPE_SAMPLES[i]);
+      if (i === 0) mctx.moveTo(px, py);
+      else mctx.lineTo(px, py);
+    }
+    mctx.stroke();
+    mctx.restore();
+
+    // P99 Cyan Reference Marker
+    const yP99 = yOf(LAT_P99);
+    const refA = smooth(prog(t, 4.55, 4.80));
+    ctx.save();
+    ctx.globalAlpha = visA * refA;
+    ctx.strokeStyle = 'rgba(125, 211, 252, 0.45)';
+    ctx.setLineDash([4, 4]);
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(plotX0, yP99);
+    ctx.lineTo(plotX0 + plotW, yP99);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = `600 12px ${FONT_MONO}`;
+    ctx.fillStyle = '#7DD3FC';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(`P99  ${LAT_P99} ${LAT_UNIT}`, plotX0 + 8, yP99 - 6);
+
+    // Blazing Rust-Orange Median Reference Laser Line!
+    const yMed = yOf(LAT_MEDIAN);
+    ctx.strokeStyle = '#F97316';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(plotX0, yMed);
+    ctx.lineTo(plotX0 + plotW * sweepP, yMed);
+    ctx.stroke();
+
+    mctx.strokeStyle = `rgba(0, ${Math.round(215 * visA * refA)}, 0, 1)`;
+    mctx.lineWidth = 3;
+    mctx.beginPath();
+    mctx.moveTo(plotX0, yMed);
+    mctx.lineTo(plotX0 + plotW * sweepP, yMed);
+    mctx.stroke();
+
+    // Crisp opaque median callout plate on the right side of the median line
+    const medLbl = `MEDIAN  ${WOW.latency?.value || LAT_MEDIAN} ${LAT_UNIT}`;
+    ctx.font = `700 13px ${FONT_MONO}`;
+    const mlw = ctx.measureText(medLbl).width + 22;
+    const mlx = plotX0 + 8;
+    const mly = yMed - 30;
+    ctx.fillStyle = '#0A1224';
+    roundRectPath(ctx, mlx, mly, mlw, 24, 4);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(253, 186, 116, 0.85)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    ctx.fillStyle = '#FFF7ED';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(medLbl, mlx + 11, mly + 12.5);
+    ctx.restore();
+
+    // ---------------- UNBOXED 4-BAY ARCHITECTURAL METRIC LEDGER ----------------
+    const LY = 402;
+    const LH = 252;
+    const count = Math.max(1, METRICS.length);
+    const bayW = BW / count;
+
+    // Top & bottom full-bleed machined hairlines
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(L, LY); ctx.lineTo(R, LY);
+    ctx.moveTo(L, LY + LH); ctx.lineTo(R, LY + LH);
+    ctx.stroke();
+
+    METRICS.forEach((m, i) => {
+      const bx = L + i * bayW;
+      const st = 4.40 + i * 0.065;
+      const bp = E.outExpo(prog(t, st, st + 0.34));
+      const sp = spring(t - st, 16, 0.68);
+
+      // Vertical bay divider
+      if (i > 0) {
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+        ctx.beginPath();
+        ctx.moveTo(bx, LY + 16);
+        ctx.lineTo(bx, LY + LH - 16);
+        ctx.stroke();
+      }
+
+      const padX = bx + (i === 0 ? 4 : 24);
+      const liftY = 22 * (1 - sp);
+
+      ctx.save();
+      ctx.globalAlpha = visA * bp;
+
+      // Top registration pip + uppercase monospace label
+      ctx.fillStyle = '#F97316';
+      ctx.fillRect(padX, LY + 30 + liftY * 0.4, 7, 7);
+      ctx.font = `600 13px ${FONT_MONO}`;
+      ctx.fillStyle = '#CBD5E1';
+      ctx.textBaseline = 'middle';
+      trackedText(ctx, m.label.toUpperCase(), padX + 16, LY + 34 + liftY * 0.4, 1.6, 'left');
+
+      // Huge crisp tabular numeral (quantized to tFrame — zero digit ghosting!)
+      const target = parseFloat(m.value) || 0;
+      const cpF = prog(tFrame, st + 0.04, st + 0.42);
+      const cur = target * E.outExpo(cpF);
+      const numStr = cpF > 0.96 ? m.value : cur.toFixed(m.decimals || 0);
+
+      ctx.font = `700 76px ${FONT_NUM}`;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(numStr, padX, LY + 134 + liftY);
+      const nw = ctx.measureText(numStr).width;
+
+      ctx.font = `600 30px ${FONT_DISPLAY}`;
+      ctx.fillStyle = '#FDBA74';
+      const uGap = m.unit === '%' || m.unit === '×' ? 4 : 8;
+      ctx.fillText(m.unit, padX + nw + uGap, LY + 134 + liftY);
+
+      // Supporting delta + note
+      let footX = padX;
+      ctx.textBaseline = 'middle';
+      if (m.delta) {
+        ctx.font = `700 15px ${FONT_MONO}`;
+        ctx.fillStyle = '#7DD3FC';
+        ctx.fillText(m.delta, footX, LY + 178 + liftY * 0.5);
+        footX += ctx.measureText(m.delta).width + 10;
+      }
+      ctx.font = `400 15px ${FONT_DISPLAY}`;
+      ctx.fillStyle = '#94A3B8';
+      ctx.fillText(m.note || '', footX, LY + 178 + liftY * 0.5);
+
+      // Sleek bottom accent hairline bar
+      const barW = bayW - (i === 0 ? 32 : 48);
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
+      ctx.fillRect(padX, LY + 216, barW, 2.5);
+      const fillW = barW * bp * (i === 0 ? 0.78 : i === 1 ? 0.45 : i === 2 ? 0.92 : 0.68);
+      ctx.fillStyle = '#F97316';
+      ctx.fillRect(padX, LY + 216, fillW, 2.5);
+      mctx.fillStyle = `rgba(0, ${Math.round(135 * visA * bp)}, 0, 1)`;
+      mctx.fillRect(padX, LY + 215, fillW, 4);
+
+      ctx.restore();
+    });
+
+    ctx.restore();
+    drawCornerChrome(1, 'VERIFIED BENCHMARKS', DATA.tag);
+
+    return {
+      gearCenter: [-400, 360],
+      gearRadius: 0,
+      gearAngle: 0,
+      lightAngle: 0.4,
+      shimmer: 0,
+      shimmerAmt: 0,
+      parallax: [lerp(0.15, -0.15, prog(t, 4.35, 5.65)), 0],
+      gridAlpha: 0.42,
+      rustGlowAmt: 0.65,
+      rustGlowPos: [640, 560],
+      cyanGlowAmt: 0.92,
+      cyanGlowPos: [640, 220],
+      flash: Math.sin(Math.PI * prog(t, 4.35, 4.44)) * 0.045,
+    };
+  }
+
+  // ACT 3 (5.65 – 8.20s): Full-Bleed Architectural Kinetic Typography (Shipped Pillars)
+  function drawAct3(t) {
+    const enterWipe = E.inOutExpo(prog(t, 5.62, 5.88));
+    const exitP = E.inExpo(prog(t, 8.00, 8.22));
+    const pushScale = 1 + 0.028 * prog(t, 5.65, 8.20); // subtle architectural camera push-in
+
+    ctx.save();
+    // Apply gentle camera push from center
+    ctx.translate(W / 2, H / 2);
+    ctx.scale(pushScale, pushScale);
+    ctx.translate(-W / 2, -H / 2);
+
+    // 1. Back depth plane: Giant subtle Antelope Gear + Horn blueprint silhouette drifting in parallax
+    const parX = lerp(24, -28, prog(t, 5.65, 8.20));
+    const bgA = 0.095 * smooth(prog(t, 5.65, 6.05)) * (1 - exitP);
+    if (bgA > 0.004) {
+      ctx.save();
+      ctx.translate(1030 + parX, 376);
+      ctx.scale(1.48, 1.48);
+      ctx.rotate(lerp(-0.18, 0.08, prog(t, 5.65, 8.20)));
+      ctx.globalAlpha = bgA;
+      ctx.strokeStyle = '#7DD3FC';
+      ctx.lineWidth = 1.6;
+      ctx.translate(-256, -256);
+      ctx.stroke(GEAR_OUTLINE_P);
+      ctx.beginPath();
+      ctx.arc(256, 256, 154, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = '#F97316';
+      ctx.stroke(HORN_KNOCK_P1);
+      ctx.stroke(HORN_KNOCK_P2);
+      ctx.restore();
+    }
+
+    const L = 112;
+    const R = W - 72; // 1208
+    const TOP_Y = 128;
+    const ROW_H = 128;
+
+    // 2. Top architectural header
+    const headIn = E.outExpo(prog(t, 5.68, 5.96));
+    ctx.save();
+    ctx.globalAlpha = headIn * (1 - exitP);
+    ctx.fillStyle = '#F97316';
+    ctx.fillRect(L, 84, 22, 3);
+    ctx.font = `600 14px ${FONT_MONO}`;
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#CBD5E1';
+    const wPre = trackedText(ctx, 'SHIPPED IN', L + 34, 86, 2.2, 'left');
+    ctx.fillStyle = '#FDBA74';
+    trackedText(ctx, DATA.tag.toUpperCase(), L + 34 + wPre + 14, 86, 1.6, 'left');
+
+    ctx.fillStyle = '#7DD3FC';
+    trackedText(ctx, `${String(PILLARS.length).padStart(2, '0')} ARCHITECTURE PILLARS`, R, 86, 2.0, 'right');
+    ctx.restore();
+
+    // 3. Left vertical machined Rust spine (x = 76) with gliding active beacon!
+    const railH = ROW_H * PILLARS.length;
+    const railIn = E.outQuart(prog(t, 5.68, 6.08));
+    ctx.save();
+    ctx.globalAlpha = 1 - exitP;
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.18)';
+    ctx.fillRect(76, TOP_Y, 2, railH * railIn);
+
+    // Active orange laser beacon smoothly scanning across the 4 capability pillars
+    const scanSlot = clamp((t - 6.10) / 1.75, 0, 1);
+    const beaconY = TOP_Y + scanSlot * (railH - 64);
+    const bGrad = ctx.createLinearGradient(0, beaconY, 0, beaconY + 64);
+    bGrad.addColorStop(0, 'rgba(249, 115, 22, 0)');
+    bGrad.addColorStop(0.5, '#FDBA74');
+    bGrad.addColorStop(1, 'rgba(249, 115, 22, 0)');
+    ctx.fillStyle = bGrad;
+    ctx.fillRect(74.5, beaconY, 5, 64);
+
+    mctx.fillStyle = `rgba(0, ${Math.round(235 * (1 - exitP))}, 0, 1)`;
+    mctx.fillRect(74, beaconY + 10, 6, 44);
+    ctx.restore();
+
+    // 4. Full-Bleed Architectural Typography Rows (NO cards, NO rounded boxes!)
+    PILLARS.forEach((p, i) => {
+      const ry = TOP_Y + i * ROW_H;
+      const st = 5.72 + i * 0.095;
+      const inP = E.outExpo(prog(t, st, st + 0.34));
+      const beamP = prog(t, st, st + 0.36);
+      const outDir = i % 2 === 0 ? -1 : 1;
+      const rowOut = E.inExpo(prog(t, 7.96 + i * 0.035, 8.20 + i * 0.035));
+      const rowA = inP * (1 - rowOut);
+      if (rowA <= 0.004) return;
+
+      // Subtle active focus glow when the left rail beacon passes this row
+      const rowCenterNorm = (i + 0.5) / PILLARS.length;
+      const focusAmt = Math.exp(-Math.pow((scanSlot - rowCenterNorm) * 4.2, 2)) * smooth(prog(t, 6.15, 6.45));
+
+      ctx.save();
+      ctx.globalAlpha = rowA;
+      const txOff = outDir * 95 * rowOut;
+
+      // Top machined hairline
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.20)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(L, ry);
+      ctx.lineTo(R, ry);
+      ctx.stroke();
+
+      // Subtle active focus wash (pure horizontal light gradient, never a box!)
+      if (focusAmt > 0.02) {
+        const fg = ctx.createLinearGradient(L, 0, R, 0);
+        fg.addColorStop(0, `rgba(249, 115, 22, ${(0.11 * focusAmt).toFixed(3)})`);
+        fg.addColorStop(0.55, `rgba(249, 115, 22, ${(0.03 * focusAmt).toFixed(3)})`);
+        fg.addColorStop(1, 'rgba(249, 115, 22, 0)');
+        ctx.fillStyle = fg;
+        ctx.fillRect(L, ry + 1, R - L, ROW_H - 2);
+      }
+
+      // Entrance horizontal Rust laser sweep along bottom hairline
+      if (beamP > 0 && beamP < 1) {
+        const bx0 = lerp(L, R, E.inCubic(beamP));
+        const bx1 = lerp(L, R, E.outCubic(beamP));
+        ctx.fillStyle = '#FDBA74';
+        ctx.fillRect(bx0, ry + ROW_H - 2, Math.max(4, bx1 - bx0), 2.5);
+        mctx.fillStyle = 'rgba(0, 230, 0, 1)';
+        mctx.fillRect(bx0, ry + ROW_H - 3, Math.max(8, bx1 - bx0), 4);
+      }
+
+      // Row registration pip on left rail
+      ctx.fillStyle = focusAmt > 0.35 ? '#FDBA74' : '#F97316';
+      ctx.fillRect(72, ry + ROW_H / 2 - 4, 10, 8);
+
+      // Clipped upward architectural mask for crisp typography entrance
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(L - 10, ry + 8, R - L + 20, ROW_H - 14);
+      ctx.clip();
+
+      const liftY = 38 * (1 - inP);
+
+      // Oversized technical index (01..04)
+      ctx.font = `700 26px ${FONT_MONO}`;
+      ctx.fillStyle = focusAmt > 0.35 ? '#FFF7ED' : '#FDBA74';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(i + 1).padStart(2, '0'), L + txOff, ry + 54 + liftY * 0.7);
+
+      // HUGE TIGHT DISPLAY TITLE (42px Bold!)
+      ctx.font = `700 42px ${FONT_DISPLAY}`;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(p.title, L + 74 + txOff, ry + 66 + liftY);
+
+      // Crisp supporting engineering spec underneath
+      if (p.sub) {
+        ctx.font = `400 18px ${FONT_DISPLAY}`;
+        ctx.fillStyle = '#CBD5E1';
+        ctx.fillText(p.sub, L + 74 + txOff, ry + 100 + liftY * 0.85);
+      }
+
+      // Far-right sleek technical category plate (sharp precision geometry)
+      if (p.tag) {
+        const tagStr = p.tag.toUpperCase();
+        ctx.font = `600 12.5px ${FONT_MONO}`;
+        const tw = ctx.measureText(tagStr).width + 26;
+        const tx = R - tw + txOff;
+        const ty = ry + 48 + liftY * 0.5;
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.08)';
+        ctx.strokeStyle = 'rgba(125, 211, 252, 0.45)';
+        ctx.lineWidth = 1.2;
+        ctx.fillRect(tx, ty, tw, 30);
+        ctx.strokeRect(tx + 0.5, ty + 0.5, tw - 1, 29);
+        // Tiny left orange accent tick on plate
+        ctx.fillStyle = '#F97316';
+        ctx.fillRect(tx, ty, 3, 30);
+        ctx.fillStyle = '#7DD3FC';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(tagStr, tx + tw / 2 + 1, ty + 15.5);
+      }
+      ctx.restore();
+      ctx.restore();
+    });
+
+    // Bottom closing hairline
+    ctx.save();
+    ctx.globalAlpha = headIn * (1 - exitP);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.20)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(L, TOP_Y + railH);
+    ctx.lineTo(R, TOP_Y + railH);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.restore();
+
+    // Motivated Transition Wipe Blade entering Act 3 (5.62 – 5.88s)
+    if (enterWipe > 0.01 && enterWipe < 0.99) {
+      const wx = lerp(-40, W + 40, enterWipe);
+      ctx.fillStyle = '#FFF7ED';
+      ctx.fillRect(wx - 2, 0, 4, H);
+      mctx.fillStyle = 'rgba(0, 255, 0, 1)';
+      mctx.fillRect(wx - 8, 0, 16, H);
+    }
+
+    drawCornerChrome(1, 'ARCHITECTURE', DATA.tag);
+
+    return {
+      gearCenter: [-400, 360],
+      gearRadius: 0,
+      gearAngle: 0,
+      lightAngle: 0.6,
+      shimmer: 0,
+      shimmerAmt: 0,
+      parallax: [lerp(-0.2, 0.25, prog(t, 5.65, 8.20)), -0.05],
+      gridAlpha: 0.52,
+      rustGlowAmt: 0.85,
+      rustGlowPos: [140, TOP_Y + scanSlot * railH],
+      cyanGlowAmt: 0.72,
+      cyanGlowPos: [1060, 360],
+      flash: Math.sin(Math.PI * prog(t, 5.64, 5.74)) * 0.04,
+    };
+  }
+
+  // ACT 4 (8.20 – 10.00s): Heroic Centered Antelope Gear Lockup + Brushed Metal Shimmer
+  function drawAct4(t) {
+    const sp = spring(t - 8.22, 15, 0.66);
+    const inP = E.outExpo(prog(t, 8.20, 8.54));
+    const push = 1 + 0.022 * E.inOutCubic(prog(t, 8.55, 10.0)); // luxury slow push-in hold
+
+    const cx = 640;
+    const cy = 228;
+    const size = lerp(296, 352, sp) * push;
+    const gearAngle = ((-38 * Math.PI) / 180) * (1 - E.outBack(prog(t, 8.20, 8.58), 0.35));
+
+    // Contracting Savanna focus ring on entrance (8.20 – 8.50s)
+    const irisP = prog(t, 8.20, 8.52);
+    if (irisP > 0 && irisP < 1) {
+      const rIris = lerp(460, 154 * (size / 512), E.outExpo(irisP));
+      const aIris = Math.sin(Math.PI * irisP) * 0.7;
+      ctx.save();
+      ctx.strokeStyle = `rgba(125, 211, 252, ${aIris.toFixed(3)})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, rIris, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    drawAntelopeEmblem({
+      cx, cy, size, gearAngle,
+      medallionAlpha: inP,
+      gearAlpha: inP,
+      cyanProgress: E.outCubic(prog(t, 8.24, 8.56)),
+      cyanGlow: 0.68,
+      headProgress: E.outQuart(prog(t, 8.24, 8.54)),
+      headAlpha: inP,
+      hornProgress: E.outCubic(prog(t, 8.26, 8.56)),
+      knockoutAlpha: inP,
+      telemetryAlpha: 0.50 * smooth(prog(t, 8.32, 8.68)),
+      telemetryAngle: (t - 8.2) * 0.14,
+      lockWaveP: prog(t, 8.48, 9.10),
+      gearBloomEdge: 0.30,
+    });
+
+    // Centered Hero Wordmark
+    const wmP = E.outExpo(prog(t, 8.34, 8.68));
+    drawWordmark(ctx, 640, 444, 70, 'center', wmP, 38 * (1 - wmP));
+
+    // Luminous Version Pill
+    const pillP = E.outExpo(prog(t, 8.42, 8.74));
+    drawVersionPill(ctx, mctx, 640, 514, 1.0, pillP, pillP);
+
+    // Concise Release Tagline
+    const tgP = E.outCubic(prog(t, 8.48, 8.78));
+    if (tgP > 0.005) {
+      ctx.save();
+      ctx.globalAlpha = tgP;
+      ctx.font = `500 21px ${FONT_DISPLAY}`;
+      ctx.fillStyle = '#E2E8F0';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(DATA.tagline || '', 640, 574 + 12 * (1 - tgP));
+      ctx.restore();
+    }
+
+    // Repository URL flanked by precision hairlines
+    const urlP = E.outCubic(prog(t, 8.54, 8.84));
+    if (urlP > 0.005) {
+      const urlStr = DATA.url || 'github.com/eosrio/antelope-rust';
+      ctx.save();
+      ctx.globalAlpha = urlP;
+      ctx.font = `500 18px ${FONT_MONO}`;
+      ctx.fillStyle = '#7DD3FC';
+      ctx.textBaseline = 'middle';
+      const uw = trackedText(ctx, urlStr, 640, 628 + 10 * (1 - urlP), 1.1, 'center');
+      const lineW = 42 * urlP;
+      ctx.fillStyle = 'rgba(125, 211, 252, 0.48)';
+      ctx.fillRect(640 - uw / 2 - 18 - lineW, 627.5 + 10 * (1 - urlP), lineW, 1.5);
+      ctx.fillRect(640 + uw / 2 + 18, 627.5 + 10 * (1 - urlP), lineW, 1.5);
+      ctx.restore();
+    }
+
+    drawCornerChrome(1, 'OPEN SOURCE', DATA.tag);
+
+    // Precision brushed-metal shimmer sweeps cleanly across the gear teeth during the outro hold!
+    const sh = prog(t, 8.80, 9.68);
+    return {
+      gearCenter: [cx, cy],
+      gearRadius: size * 0.395,
+      gearAngle,
+      lightAngle: lerp(-0.55, 0.85, prog(t, 8.20, 10.0)),
+      shimmer: lerp(-1.25, 1.25, E.inOutCubic(sh)),
+      shimmerAmt: sh > 0 && sh < 1 ? 0.65 * Math.sin(Math.PI * sh) : 0.0,
+      parallax: [0, lerp(0.06, -0.02, prog(t, 8.20, 10.0))],
+      gridAlpha: 0.72,
+      rustGlowAmt: 0.92 + 0.18 * Math.sin(Math.PI * sh),
+      rustGlowPos: [cx - 115, cy - 65],
+      cyanGlowAmt: 0.72,
+      cyanGlowPos: [cx + 175, cy + 105],
+      flash: Math.sin(Math.PI * prog(t, 8.46, 8.58)) * 0.035,
+    };
+  }
+
+  function renderSample2D(t, tFrame) {
+    ctx.clearRect(0, 0, W, H);
+    mctx.fillStyle = '#000000';
+    mctx.fillRect(0, 0, W, H);
+    if (t < 2.50) return drawAct1(t, tFrame);
+    if (t < 4.35) return drawAct2A(t, tFrame);
+    if (t < 5.65) return drawAct2B(t, tFrame);
+    if (t < 8.20) return drawAct3(t);
+    return drawAct4(t);
+  }
+
+  // Adaptive motion-blur sample count: 5 sub-frames during fast motion / transitions,
+  // 1 crisp sample during settled reading holds!
+  function shutterSamplesFor(t) {
+    if (t < 1.68) return 5;                      // macro spin + pull-back
+    if (t >= 2.38 && t <= 3.64) return 5;        // hero->rotor transition + 30x compression stroke
+    if (t >= 4.24 && t <= 4.76) return 5;        // scope wipe + sweep
+    if (t >= 5.56 && t <= 6.20) return 5;        // vertical blade wipe + kinetic type entrances
+    if (t >= 7.96 && t <= 8.58) return 5;        // exit whip + outro hero snap
+    return 1;
+  }
+
+  // ------------------------------------------------------------------ GPU render frame
+  function drawPass(progObj, fbo, w, h, setup) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, w, h);
+    gl.useProgram(progObj.p);
+    gl.bindVertexArray(GL.vao);
+    setup(progObj.u);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  function bindTex(unit, tex) {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+  }
+
+  function renderWebGL(t, dtFrame) {
+    const samples = shutterSamplesFor(t);
+    const shutter = dtFrame * 0.65;
+
+    // Clear accumulation targets
+    gl.disable(gl.BLEND);
+    for (const fb of [GL.fboAccumC, GL.fboAccumB]) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+
+    let lastFlash = 0;
+    const wgt = 1.0 / samples;
+    for (let i = 0; i < samples; i++) {
+      const offset = samples > 1 ? ((i + 0.5) / samples - 0.5) * shutter : 0;
+      // Never cross a hard shot cut boundary inside one shutter window!
+      const cuts = [2.50, 4.35, 5.65, 8.20];
+      let st = clamp(t + offset, 0, DESIGN);
+      for (const c of cuts) {
+        if ((t < c && st >= c) || (t >= c && st < c)) st = t;
+      }
+
+      const u = renderSample2D(st, t);
+      lastFlash = Math.max(lastFlash, u.flash || 0);
+
+      // Upload Canvas2D scene & material buffers to GPU
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.bindTexture(gl.TEXTURE_2D, GL.texScene);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, scene2d);
+      gl.bindTexture(gl.TEXTURE_2D, GL.texMat);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, mat2d);
+
+      // Pass 1: Studio World + Custom Anisotropic Brushed Metal + Selective Accent Extract
+      gl.disable(gl.BLEND);
+      drawPass(GL.world, GL.fboWorld, W, H, (loc) => {
+        bindTex(0, GL.texScene); gl.uniform1i(loc.uScene, 0);
+        bindTex(1, GL.texMat);   gl.uniform1i(loc.uMat, 1);
+        gl.uniform2f(loc.uRes, W, H);
+        gl.uniform1f(loc.uTime, st);
+        gl.uniform2f(loc.uGearCenter, u.gearCenter[0], u.gearCenter[1]);
+        gl.uniform1f(loc.uGearRadius, u.gearRadius);
+        gl.uniform1f(loc.uGearAngle, u.gearAngle);
+        gl.uniform1f(loc.uLightAngle, u.lightAngle);
+        gl.uniform1f(loc.uShimmer, u.shimmer);
+        gl.uniform1f(loc.uShimmerAmt, u.shimmerAmt);
+        gl.uniform2f(loc.uParallax, u.parallax[0], u.parallax[1]);
+        gl.uniform1f(loc.uGridAlpha, u.gridAlpha);
+        gl.uniform1f(loc.uRustGlowAmt, u.rustGlowAmt);
+        gl.uniform2f(loc.uRustGlowPos, u.rustGlowPos[0], u.rustGlowPos[1]);
+        gl.uniform1f(loc.uCyanGlowAmt, u.cyanGlowAmt);
+        gl.uniform2f(loc.uCyanGlowPos, u.cyanGlowPos[0], u.cyanGlowPos[1]);
+      });
+
+      // Accumulate sub-sample into motion-blur buffer
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      drawPass(GL.accum, GL.fboAccumC, W, H, (loc) => {
+        bindTex(0, GL.texWorld); gl.uniform1i(loc.uTex, 0);
+        gl.uniform1f(loc.uWeight, wgt);
+      });
+      drawPass(GL.accum, GL.fboAccumB, W, H, (loc) => {
+        bindTex(0, GL.texBloomRaw); gl.uniform1i(loc.uTex, 0);
+        gl.uniform1f(loc.uWeight, wgt);
+      });
+    }
+
+    gl.disable(gl.BLEND);
+
+    // 2-tier separable Gaussian bloom strictly on selective accent buffer
+    const hw = W >> 1, hh = H >> 1;
+    const qw = W >> 2, qh = H >> 2;
+    drawPass(GL.blur, GL.fboB1A, hw, hh, (loc) => {
+      bindTex(0, GL.texAccumB); gl.uniform1i(loc.uTex, 0);
+      gl.uniform2f(loc.uDir, 1.8 / hw, 0);
+    });
+    drawPass(GL.blur, GL.fboB1B, hw, hh, (loc) => {
+      bindTex(0, GL.texB1A); gl.uniform1i(loc.uTex, 0);
+      gl.uniform2f(loc.uDir, 0, 1.8 / hh);
+    });
+    drawPass(GL.blur, GL.fboB2A, qw, qh, (loc) => {
+      bindTex(0, GL.texB1B); gl.uniform1i(loc.uTex, 0);
+      gl.uniform2f(loc.uDir, 3.2 / qw, 0);
+    });
+    drawPass(GL.blur, GL.fboB2B, qw, qh, (loc) => {
+      bindTex(0, GL.texB2A); gl.uniform1i(loc.uTex, 0);
+      gl.uniform2f(loc.uDir, 0, 3.2 / qh);
+    });
+
+    // Final Cinema Finishing Pass -> Default Framebuffer (1280x720)
+    drawPass(GL.finish, null, W, H, (loc) => {
+      bindTex(0, GL.texAccumC); gl.uniform1i(loc.uScene, 0);
+      bindTex(1, GL.texB1B);    gl.uniform1i(loc.uBloomTight, 1);
+      bindTex(2, GL.texB2B);    gl.uniform1i(loc.uBloomWide, 2);
+      gl.uniform1f(loc.uTime, t);
+      gl.uniform1f(loc.uFlash, lastFlash);
+    });
+    gl.flush();
+  }
+
+  // Fallback Canvas2D compositor if WebGL2 is unavailable on an exotic host
+  function renderFallback2D(t) {
+    const out = outCanvas.getContext('2d');
+    const bg = out.createRadialGradient(W * 0.5, H * 0.42, 40, W * 0.5, H * 0.42, W * 0.72);
+    bg.addColorStop(0, '#14223B');
+    bg.addColorStop(0.58, '#0B1120');
+    bg.addColorStop(1, '#050912');
+    out.fillStyle = bg;
+    out.fillRect(0, 0, W, H);
+    renderSample2D(t, t);
+    out.drawImage(scene2d, 0, 0);
+  }
+
+  // ------------------------------------------------------------------ Public API
+  window.__render = (t, dtFrame = 1 / 60) => {
+    if (!LAYERS) return;
+    const tc = clamp(t, 0, DESIGN);
+    if (GL) renderWebGL(tc, dtFrame);
+    else renderFallback2D(tc);
+  };
+
+  window.__seek = (frame, totalFrames, fps) => {
+    const duration = totalFrames / fps;
+    const scale = DESIGN / duration;
+    const t = (frame / fps) * scale;
+    window.__render(t, scale / fps);
+    return t;
+  };
+
+  window.__rendererInfo = () => (GL ? 'webgl2-studio' : 'canvas2d-fallback');
+
+  window.__ready = Promise.all([
+    document.fonts ? document.fonts.ready : Promise.resolve(),
+    initLogoLayers(),
+  ]).then(() => {
+    if (gl) initWebGL();
+    window.__render(0, 1 / 60);
+    return true;
+  });
+
+  // Live preview URL modes: ?play or ?t=3.8
+  const q = new URLSearchParams(location.search);
+  if (q.has('play')) {
+    const t0 = performance.now();
+    const loop = (now) => {
+      window.__render(((now - t0) / 1000) % (DESIGN + 0.5), 1 / 60);
+      requestAnimationFrame(loop);
+    };
+    window.__ready.then(() => requestAnimationFrame(loop));
+  } else if (q.has('t')) {
+    window.__ready.then(() => window.__render(parseFloat(q.get('t')) || 0, 1 / 60));
+  }
+})();
+</script>
+</body>
+</html>
