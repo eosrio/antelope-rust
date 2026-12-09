@@ -5595,6 +5595,18 @@ struct WriterContext<B: FinalizedBackend> {
     fatal_error: Option<String>,
     /// Reports an active `wasm_config` that outgrows this thread's stack (PRR-075).
     exec_stack_monitor: crate::exec_stack::ExecutionStackMonitor,
+    /// Spring `_producer_watermarks` double-sign protection (PRR-041): the highest block signed
+    /// for each local producer, by this node or by another instance holding the same key.
+    producer_watermarks: crate::producer::ProducerWatermarks,
+    /// Wall-clock production refuses slots at or below this ceiling: slots this node may have
+    /// signed before it restarted (PRR-041). Set only when the production loop runs.
+    startup_signed_slot_ceiling: Option<BlockSlot>,
+    /// Whether a restart ceiling refusal was already logged (once per start).
+    startup_ceiling_logged: bool,
+    /// Last refused `(producer, target slot, reason)`, so each refused slot is counted once.
+    last_watermark_skip: Option<(Name, BlockSlot, &'static str)>,
+    /// Last watermark refusal logged, so the error is logged once per producer and watermark.
+    last_watermark_refusal_logged: Option<(Name, crate::producer::WatermarkRefusal)>,
 }
 
 /// Coalesced durable filesystem checkpoint cadence (`fsync` barrier on MDBX, `BlockLog`, and
@@ -6219,6 +6231,22 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         let active_chain_id = ctrl.chain_id();
         let latest_header_state = Arc::new(RwLock::new(Arc::new(ctrl.header_state().clone())));
         let timing = config.spec.timing;
+        // PRR-041: any slot this node signed before it (re)started is at most this ceiling, so
+        // the production loop never signs it again. In memory only, like Spring watermarks.
+        let startup_signed_slot_ceiling =
+            (producer_cfg.enable_production_loop && !producer_names.is_empty()).then(|| {
+                crate::producer::signed_slot_ceiling(
+                    current_unix_us(),
+                    &timing,
+                    crate::producer::legacy_produce_block_offset_us(),
+                )
+            });
+        if let Some(ceiling) = startup_signed_slot_ceiling {
+            tracing::info!(
+                "PROD   restart signing ceiling: wall-clock production skips slots up to {}",
+                ceiling.as_u32()
+            );
+        }
         let mut ctx = WriterContext {
             ctrl,
             spec: config.spec,
@@ -6274,6 +6302,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             exec_stack_monitor: crate::exec_stack::ExecutionStackMonitor::for_current_thread(
                 "antelope-chain-writer",
             ),
+            producer_watermarks: crate::producer::ProducerWatermarks::default(),
+            startup_signed_slot_ceiling,
+            startup_ceiling_logged: false,
+            last_watermark_skip: None,
+            last_watermark_refusal_logged: None,
         };
         ctx.telemetry.set_production_enabled(ctx.synced_to_live);
 
@@ -7718,6 +7751,7 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
         .map_err(|e| anyhow!("failed computing block_id: {e}"))?;
     let prev_id = parsed.signed_header.header.previous;
     let received_qc = extract_qc_from_signed_block(&parsed);
+    reject_block_from_the_future(ctx, &parsed, block_id)?;
 
     if ctx.fork_tree.contains(&block_id) {
         let head = ctx.ctrl.head();
@@ -7767,6 +7801,13 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
             })?;
         let hs_snap = ctx.ctrl.header_state().clone();
         let valid_snap = ctx.ctrl.valid_state().clone();
+        record_validated_block_watermark(
+            ctx,
+            hs_snap.header().producer,
+            parsed.block_num(),
+            hs_snap.timestamp(),
+            hs_snap.fork_choice_key().0,
+        );
         let effective_qc_proof = qc_proof.as_ref().or_else(|| {
             pre_recovered
                 .as_ref()
@@ -7829,6 +7870,19 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
     );
     publish_fork_tree_telemetry(ctx);
     let (branch_outcome, drained) = insert_result?;
+    // The candidate passed header, producer signature and QC validation: a block signed with a
+    // local producer's key counts toward its watermark even if it never becomes head (PRR-041).
+    let candidate_qc_claim_slot = ctx
+        .fork_tree
+        .header_state(&block_id)
+        .map_or(BlockSlot::ZERO, |hs| hs.fork_choice_key().0);
+    record_validated_block_watermark(
+        ctx,
+        parsed.signed_header.header.producer,
+        parsed.block_num(),
+        parsed.signed_header.header.timestamp,
+        candidate_qc_claim_slot,
+    );
     let mut emitted_votes: Vec<WireVoteMessage> =
         drained.iter().map(finality_vote_to_wire).collect();
 
@@ -8676,6 +8730,198 @@ fn log_production_gate<B: FinalizedBackend>(
     }
 }
 
+/// Spring `net_plugin` `block_from_the_future` (PRR-041): a block a producer node received
+/// whose timestamp is at least [`crate::producer::ALLOWED_CLOCK_SKEW_US`] ahead of its clock.
+/// Not a local failure, so the peer that sent it is disconnected, as in Spring.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "received a block from the future, rejecting it: #{block_num} {block_id} (timestamp {block_timestamp_us} us, now {now_us} us)"
+)]
+pub(crate) struct BlockFromTheFutureError {
+    pub block_num: u32,
+    pub block_id: Checksum256,
+    pub block_timestamp_us: i64,
+    pub now_us: i64,
+}
+
+/// Rejects `block` on a producer node when its timestamp is too far ahead of the local clock
+/// (Spring `net_plugin.cpp` `block_from_the_future`). Blocks replayed from the local fork database
+/// at startup are not checked. This is the writer-side choke point for every block source.
+fn reject_block_from_the_future<B: FinalizedBackend>(
+    ctx: &WriterContext<B>,
+    block: &SignedBlock,
+    block_id: Checksum256,
+) -> Result<()> {
+    if ctx.producer_names.is_empty() || ctx.replaying_startup_fork_db {
+        return Ok(());
+    }
+    let block_timestamp_us = ctx
+        .timing
+        .slot_to_timestamp_us(block.signed_header.header.timestamp)
+        .unwrap_or(i64::MAX);
+    let now_us = current_unix_us();
+    if !crate::producer::is_block_from_the_future(block_timestamp_us, now_us) {
+        return Ok(());
+    }
+    ctx.telemetry.record_block_from_future_rejected();
+    let err = BlockFromTheFutureError {
+        block_num: block.block_num(),
+        block_id,
+        block_timestamp_us,
+        now_us,
+    };
+    tracing::warn!("PROD   {err}");
+    Err(err.into())
+}
+
+/// Records a watermark for `producer` when it is a local producer (PRR-041). Returns `false`
+/// when the block is beyond `max_slot` and was not recorded.
+fn note_producer_watermark<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    producer: Name,
+    block_num: u32,
+    slot: BlockSlot,
+    qc_claim_slot: BlockSlot,
+    max_slot: BlockSlot,
+) -> bool {
+    if !ctx.producer_names.contains(&producer) {
+        return true;
+    }
+    let before = ctx.producer_watermarks.get(producer);
+    if !ctx
+        .producer_watermarks
+        .consider(producer, block_num, slot, qc_claim_slot, max_slot)
+    {
+        return false;
+    }
+    if ctx.producer_watermarks.get(producer) != before {
+        publish_producer_watermarks(ctx);
+    }
+    true
+}
+
+/// Records the watermark of a validated block (canonical apply or fork-tree insert) carrying a
+/// local producer's name, bounded by Spring's 15 s clock skew so a far-future block can never
+/// stop production (PRR-041). Never called with unvalidated data (pre-recovery, P2P receive,
+/// vote or QC ingest).
+fn record_validated_block_watermark<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    producer: Name,
+    block_num: u32,
+    slot: BlockSlot,
+    qc_claim_slot: BlockSlot,
+) {
+    if !ctx.producer_names.contains(&producer) {
+        return;
+    }
+    let max_slot = unix_us_to_slot(
+        current_unix_us().saturating_add(crate::producer::ALLOWED_CLOCK_SKEW_US),
+        &ctx.timing,
+    );
+    if !note_producer_watermark(ctx, producer, block_num, slot, qc_claim_slot, max_slot) {
+        ctx.telemetry.record_producer_watermark_unrecorded_future();
+        tracing::warn!(
+            "PROD   validated block #{block_num} of local producer \"{producer}\" at slot {} is more than 15 s in the future; not recorded as a watermark",
+            slot.as_u32()
+        );
+    }
+}
+
+fn publish_producer_watermarks<B: FinalizedBackend>(ctx: &WriterContext<B>) {
+    ctx.telemetry.set_producer_watermarks(
+        ctx.producer_watermarks
+            .entries()
+            .into_iter()
+            .map(|(producer, wm)| crate::monitor::ProducerWatermarkView {
+                producer: producer.to_string(),
+                block_num: wm.block_num,
+                slot: wm.slot.as_u32(),
+                qc_claim_slot: wm.qc_claim_slot.as_u32(),
+            })
+            .collect(),
+    );
+}
+
+/// Fork-choice QC claim (`latest_qc_block_timestamp`) of a block built on `head_id`, attaching
+/// `qc` when one is due: the newer of the head's claim and the QC target's timestamp.
+fn prospective_qc_claim_slot<B: FinalizedBackend>(
+    ctx: &WriterContext<B>,
+    head_id: Checksum256,
+    qc: Option<&antelope_primitives::Qc>,
+) -> BlockSlot {
+    let head_claim = ctx.ctrl.header_state().fork_choice_key().0;
+    qc.and_then(|qc| ctx.fork_tree.find_ancestor_by_num(&head_id, qc.block_num))
+        .map_or(head_claim, |target| head_claim.max(target.timestamp()))
+}
+
+/// Counts a refused production slot once per `(producer, slot, reason)`; returns `true` the
+/// first time.
+fn count_watermark_skip<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    producer: Name,
+    target_slot: BlockSlot,
+    reason: &'static str,
+) -> bool {
+    let key = (producer, target_slot, reason);
+    if ctx.last_watermark_skip == Some(key) {
+        return false;
+    }
+    ctx.last_watermark_skip = Some(key);
+    ctx.telemetry
+        .record_producer_watermark_skip(&producer.to_string(), reason);
+    true
+}
+
+fn refuse_by_watermark<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    producer: Name,
+    target_slot: BlockSlot,
+    target_qc_claim_slot: BlockSlot,
+    refusal: crate::producer::WatermarkRefusal,
+) {
+    count_watermark_skip(ctx, producer, target_slot, refusal.metric_label());
+    if ctx.last_watermark_refusal_logged == Some((producer, refusal)) {
+        return;
+    }
+    ctx.last_watermark_refusal_logged = Some((producer, refusal));
+    let wm = refusal.watermark();
+    let msg = match refusal {
+        crate::producer::WatermarkRefusal::Slot(_) => format!(
+            "Not producing block because \"{producer}\" signed a block at the next block time or later ({}) than the pending block time ({})",
+            wm.slot.as_u32(),
+            target_slot.as_u32()
+        ),
+        crate::producer::WatermarkRefusal::QcClaim(_) => format!(
+            "Not producing block because \"{producer}\" signed a block claiming a newer QC (QC block slot {}) than the pending block at slot {} would claim ({})",
+            wm.qc_claim_slot.as_u32(),
+            target_slot.as_u32(),
+            target_qc_claim_slot.as_u32()
+        ),
+    };
+    tracing::error!("PROD   {msg}");
+    ctx.telemetry.record_event("error", "producer", msg);
+}
+
+fn refuse_within_restart_ceiling<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    producer: Name,
+    target_slot: BlockSlot,
+    ceiling: BlockSlot,
+) {
+    count_watermark_skip(ctx, producer, target_slot, "restart_ceiling");
+    if ctx.startup_ceiling_logged {
+        return;
+    }
+    ctx.startup_ceiling_logged = true;
+    let msg = format!(
+        "Not producing block for {} (\"{producer}\"): within restart signing ceiling {}; slots this node may have signed before it restarted are never signed again",
+        target_slot.as_u32(),
+        ceiling.as_u32()
+    );
+    tracing::warn!("PROD   {msg}");
+    ctx.telemetry.record_event("warn", "producer", msg);
+}
+
 fn produce_block_in_writer<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     explicit_slot: Option<BlockSlot>,
@@ -8745,10 +8991,34 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         return Ok(None);
     }
 
+    // PRR-041 restart ceiling: the production loop never signs a slot this node may have signed
+    // before it restarted. Explicit-slot production (tooling, tests) is not affected.
+    if explicit_slot.is_none()
+        && let Some(ceiling) = ctx.startup_signed_slot_ceiling
+    {
+        if target_slot <= ceiling {
+            refuse_within_restart_ceiling(ctx, scheduled, target_slot, ceiling);
+            maybe_finish_armed_drain_on_idle(ctx, None);
+            return Ok(None);
+        }
+        ctx.startup_signed_slot_ceiling = None;
+    }
+
     let (qc, qc_proof) = match ctx.fork_tree.best_qc_for_parent_with_proof(&head.block_id) {
         Some((qc, proof)) => (Some(qc), proof),
         None => (None, None),
     };
+    // PRR-041 (Spring `producer_watermarks`): never sign a second block for a slot this producer
+    // already signed, or an earlier one, nor a block claiming an older QC than one it signed.
+    let target_qc_claim_slot = prospective_qc_claim_slot(ctx, head.block_id, qc.as_ref());
+    if let Err(refusal) =
+        ctx.producer_watermarks
+            .check(scheduled, target_slot, target_qc_claim_slot)
+    {
+        refuse_by_watermark(ctx, scheduled, target_slot, target_qc_claim_slot, refusal);
+        maybe_finish_armed_drain_on_idle(ctx, explicit_slot);
+        return Ok(None);
+    }
     let slot_sec = (ctx
         .timing
         .slot_to_timestamp_us(target_slot)
@@ -8805,6 +9075,17 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         &ctx.key_store,
         None,
     )?;
+    // Record the signature before anything that can still fail (PRR-041). Own blocks are never
+    // bounded by the clock.
+    let signed_qc_claim_slot = ctx.ctrl.header_state().fork_choice_key().0;
+    note_producer_watermark(
+        ctx,
+        scheduled,
+        produced.detailed.outcome.block_num,
+        target_slot,
+        signed_qc_claim_slot,
+        BlockSlot::new(u32::MAX),
+    );
 
     if !additional_features.is_empty() {
         let activated = ctx.ctrl.header_state().activated_protocol_features();
@@ -9432,6 +9713,11 @@ fn block_rejection_class(
     err: &anyhow::Error,
     header_checks: Option<Result<HeaderPrecheck, String>>,
 ) -> BlockRejectionClass {
+    // PRR-041: Spring's `block_from_the_future` check runs before `accept_block` and closes the
+    // connection at once, whatever the header checks say.
+    if err.chain().any(|cause| cause.is::<BlockFromTheFutureError>()) {
+        return BlockRejectionClass::Header;
+    }
     if err.chain().any(|cause| cause.is::<BranchExecutionError>()) {
         return BlockRejectionClass::Execution;
     }
@@ -17274,6 +17560,24 @@ mod prr050_prr051_framing_budget_tests {
             block_rejection_class(&qc, verified()),
             BlockRejectionClass::Header
         );
+
+        // PRR-041: a block from the future on a producer node closes at once, even when its
+        // header checks pass (Spring `block_from_the_future`).
+        let future = anyhow::Error::new(BlockFromTheFutureError {
+            block_num: 5,
+            block_id: Checksum256::ZERO,
+            block_timestamp_us: 20_000_000,
+            now_us: 0,
+        });
+        assert_eq!(
+            block_rejection_class(&future, verified()),
+            BlockRejectionClass::Header
+        );
+        let mut status = OutboundBlockStatus::default();
+        assert!(matches!(
+            classify_outbound_block_rejection(&future, 5, 0, &mut status, &reg, verified),
+            Some((GoAwayReason::Validation, _))
+        ));
 
         // A side branch that failed while executing for a fork switch: execution-class.
         let switch = anyhow::Error::new(BranchExecutionError(

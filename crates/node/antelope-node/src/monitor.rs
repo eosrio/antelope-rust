@@ -325,6 +325,25 @@ pub struct ForkTreeView {
     pub rejected_total: u64,
 }
 
+/// Highest block signed for one local producer (PRR-041 double-sign watermark).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProducerWatermarkView {
+    pub producer: String,
+    pub block_num: u32,
+    pub slot: u32,
+    pub qc_claim_slot: u32,
+}
+
+/// Production attempts refused for one local producer and reason (PRR-041): `watermark` (the
+/// producer already signed this slot or a later one), `qc_claim` (it already signed a block
+/// claiming a newer QC) or `restart_ceiling` (a slot it may have signed before a restart).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProducerWatermarkSkipView {
+    pub producer: String,
+    pub reason: &'static str,
+    pub count: u64,
+}
+
 /// Live Savanna P2P BLS12-381 vote ingestion and local QC aggregation telemetry.
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct SavannaVotesView {
@@ -388,6 +407,15 @@ pub struct MonitorSnapshot {
     /// Locally produced blocks whose implicit `eosio::onblock` was rejected and rolled back
     /// (PRR-087); the blocks were still produced, as in Spring.
     pub producer_onblock_failures_total: u64,
+    /// Last watermark per local producer (PRR-041).
+    pub producer_watermarks: Vec<ProducerWatermarkView>,
+    /// Production attempts refused by a watermark or the restart signing ceiling (PRR-041).
+    pub producer_watermark_skips: Vec<ProducerWatermarkSkipView>,
+    /// Blocks a producer node rejected because their timestamp is at least 15 s ahead of its
+    /// clock (Spring `block_from_the_future`, PRR-041).
+    pub blocks_from_future_rejected_total: u64,
+    /// Validated local-producer blocks too far in the future to be recorded as a watermark.
+    pub producer_watermark_unrecorded_future_total: u64,
     /// `true` while `head - LIB` is at or above the reversible-depth warning threshold
     /// (finality is stalled; the node keeps following the canonical chain).
     pub reversible_depth_alert: bool,
@@ -515,6 +543,10 @@ struct TelemetryInner {
     production_gate: Option<&'static str>,
     production_enabled: bool,
     producer_onblock_failures_total: u64,
+    producer_watermarks: Vec<ProducerWatermarkView>,
+    producer_watermark_skips: BTreeMap<(String, &'static str), u64>,
+    blocks_from_future_rejected_total: u64,
+    producer_watermark_unrecorded_future_total: u64,
     reversible_depth_alert: bool,
     fork_tree: ForkTreeView,
     fork_db_entries: usize,
@@ -627,6 +659,10 @@ impl TelemetryHub {
                 production_gate: None,
                 production_enabled: false,
                 producer_onblock_failures_total: 0,
+                producer_watermarks: Vec::new(),
+                producer_watermark_skips: BTreeMap::new(),
+                blocks_from_future_rejected_total: 0,
+                producer_watermark_unrecorded_future_total: 0,
                 reversible_depth_alert: false,
                 fork_tree: ForkTreeView::default(),
                 fork_db_entries: 0,
@@ -710,6 +746,52 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.producer_onblock_failures_total = g.producer_onblock_failures_total.saturating_add(1);
+    }
+
+    /// Replaces the per-producer watermarks; exported as
+    /// `antelope_producer_watermark_slot{producer=...}` (PRR-041).
+    pub fn set_producer_watermarks(&self, watermarks: Vec<ProducerWatermarkView>) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.producer_watermarks = watermarks;
+    }
+
+    /// Counts a production attempt refused for `producer` (`reason`: `watermark`, `qc_claim` or
+    /// `restart_ceiling`); exported as `antelope_producer_watermark_skips_total` (PRR-041).
+    pub fn record_producer_watermark_skip(&self, producer: &str, reason: &'static str) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = g
+            .producer_watermark_skips
+            .entry((producer.to_owned(), reason))
+            .or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// Counts a block rejected for a timestamp too far ahead of this producer node's clock;
+    /// exported as `antelope_blocks_from_future_rejected_total` (PRR-041).
+    pub fn record_block_from_future_rejected(&self) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.blocks_from_future_rejected_total = g.blocks_from_future_rejected_total.saturating_add(1);
+    }
+
+    /// Counts a validated local-producer block not recorded as a watermark because it is too far
+    /// in the future; exported as `antelope_producer_watermark_unrecorded_future_total`.
+    pub fn record_producer_watermark_unrecorded_future(&self) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.producer_watermark_unrecorded_future_total = g
+            .producer_watermark_unrecorded_future_total
+            .saturating_add(1);
     }
 
     /// Records whether `head - LIB` is at or above the reversible-depth warning threshold;
@@ -1600,6 +1682,19 @@ impl TelemetryHub {
             production_gate: g.production_gate,
             production_enabled: g.production_enabled,
             producer_onblock_failures_total: g.producer_onblock_failures_total,
+            producer_watermarks: g.producer_watermarks.clone(),
+            producer_watermark_skips: g
+                .producer_watermark_skips
+                .iter()
+                .map(|((producer, reason), count)| ProducerWatermarkSkipView {
+                    producer: producer.clone(),
+                    reason,
+                    count: *count,
+                })
+                .collect(),
+            blocks_from_future_rejected_total: g.blocks_from_future_rejected_total,
+            producer_watermark_unrecorded_future_total: g
+                .producer_watermark_unrecorded_future_total,
             reversible_depth_alert: g.reversible_depth_alert,
             fork_tree: g.fork_tree,
             tls_hybrid_pq_enabled: g.tls_hybrid_pq_enabled,
@@ -2230,6 +2325,60 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         out,
         "antelope_producer_onblock_failures_total {}",
         s.producer_onblock_failures_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_producer_watermark_slot Highest block slot signed for each local producer; no block at this slot or earlier is signed again."
+    );
+    let _ = writeln!(out, "# TYPE antelope_producer_watermark_slot gauge");
+    for wm in &s.producer_watermarks {
+        let _ = writeln!(
+            out,
+            "antelope_producer_watermark_slot{{producer=\"{}\"}} {}",
+            wm.producer, wm.slot
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP antelope_producer_watermark_skips_total Production attempts refused because the producer already signed that slot or a later one (watermark), a block claiming a newer QC (qc_claim), or a slot it may have signed before the restart (restart_ceiling)."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_producer_watermark_skips_total counter"
+    );
+    for skip in &s.producer_watermark_skips {
+        let _ = writeln!(
+            out,
+            "antelope_producer_watermark_skips_total{{producer=\"{}\",reason=\"{}\"}} {}",
+            skip.producer, skip.reason, skip.count
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP antelope_blocks_from_future_rejected_total Blocks this producer node rejected because their timestamp is at least 15 s ahead of its clock."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_blocks_from_future_rejected_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_blocks_from_future_rejected_total {}",
+        s.blocks_from_future_rejected_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_producer_watermark_unrecorded_future_total Validated local-producer blocks too far in the future to be recorded as a watermark."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_producer_watermark_unrecorded_future_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_producer_watermark_unrecorded_future_total {}",
+        s.producer_watermark_unrecorded_future_total
     );
 
     let _ = writeln!(
@@ -3691,6 +3840,46 @@ mod tests {
                 .unwrap()
                 .contains("\"production_enabled\":true")
         );
+    }
+
+    #[test]
+    fn prr041_watermark_metrics_are_exported() {
+        let hub = TelemetryHub::new(test_init());
+        let quiet = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert!(quiet.producer_watermarks.is_empty());
+        assert!(quiet.producer_watermark_skips.is_empty());
+        let prom = render_prometheus_metrics(&quiet);
+        assert!(prom.contains("# TYPE antelope_producer_watermark_slot gauge"));
+        assert!(prom.contains("# TYPE antelope_producer_watermark_skips_total counter"));
+        assert!(prom.contains("antelope_blocks_from_future_rejected_total 0"));
+        assert!(prom.contains("antelope_producer_watermark_unrecorded_future_total 0"));
+
+        hub.set_producer_watermarks(vec![ProducerWatermarkView {
+            producer: "proda".to_owned(),
+            block_num: 101,
+            slot: 2_000,
+            qc_claim_slot: 1_999,
+        }]);
+        hub.record_producer_watermark_skip("proda", "watermark");
+        hub.record_producer_watermark_skip("proda", "watermark");
+        hub.record_producer_watermark_skip("proda", "restart_ceiling");
+        hub.record_block_from_future_rejected();
+        hub.record_producer_watermark_unrecorded_future();
+        let snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert_eq!(snap.producer_watermarks.len(), 1);
+        assert_eq!(snap.producer_watermark_skips.len(), 2);
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("antelope_producer_watermark_slot{producer=\"proda\"} 2000"));
+        assert!(prom.contains(
+            "antelope_producer_watermark_skips_total{producer=\"proda\",reason=\"watermark\"} 2"
+        ));
+        assert!(prom.contains(
+            "antelope_producer_watermark_skips_total{producer=\"proda\",reason=\"restart_ceiling\"} 1"
+        ));
+        assert!(prom.contains("antelope_blocks_from_future_rejected_total 1"));
+        assert!(prom.contains("antelope_producer_watermark_unrecorded_future_total 1"));
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(json.contains("\"producer_watermarks\":[{\"producer\":\"proda\""));
     }
 
     #[test]

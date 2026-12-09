@@ -2102,6 +2102,165 @@ pub fn scheduled_producer_at(
     Ok(head.producer_for_block_at(slot, timing)?.producer_name)
 }
 
+/// Spring `def_allowed_clock_skew` (`net_plugin.cpp`, 15 s): a producer node rejects blocks whose
+/// timestamp is this far ahead of its clock, and validated blocks of local producers beyond it
+/// are never recorded as watermarks (PRR-041).
+pub const ALLOWED_CLOCK_SKEW_US: i64 = 15_000_000;
+
+/// Highest block signed so far (by this node or by another instance holding the same key) for
+/// one local producer, the Rust form of Spring's `producer_watermarks` entry (PRR-041).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ProducerWatermark {
+    /// Highest signed block number (display only; never gates production, as in Spring
+    /// Savanna, so production after a switch to a shorter branch with a better QC continues).
+    pub block_num: u32,
+    /// Highest signed block slot. No block at this slot or earlier is ever signed again.
+    pub slot: BlockSlot,
+    /// Highest Savanna fork-choice QC claim (`latest_qc_block_timestamp`) carried by a signed
+    /// block. No block claiming an older QC is ever signed afterwards.
+    pub qc_claim_slot: BlockSlot,
+}
+
+/// Why [`ProducerWatermarks::check`] refuses to sign a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatermarkRefusal {
+    /// The producer already signed a block at the target slot or later.
+    Slot(ProducerWatermark),
+    /// The producer already signed a block claiming a newer QC than the target block would.
+    QcClaim(ProducerWatermark),
+}
+
+impl WatermarkRefusal {
+    /// Watermark that refused the block.
+    #[must_use]
+    pub const fn watermark(&self) -> ProducerWatermark {
+        match self {
+            Self::Slot(wm) | Self::QcClaim(wm) => *wm,
+        }
+    }
+
+    /// Metric label of the refusal reason.
+    #[must_use]
+    pub const fn metric_label(&self) -> &'static str {
+        match self {
+            Self::Slot(_) => "watermark",
+            Self::QcClaim(_) => "qc_claim",
+        }
+    }
+}
+
+/// In-memory double-sign protection (Spring `block_timing_util::producer_watermarks`, PRR-041):
+/// one [`ProducerWatermark`] per local producer, updated from every block it signs and every
+/// validated block carrying its name. Bounded by the number of configured producer names,
+/// because callers record only local producers.
+#[derive(Debug, Default, Clone)]
+pub struct ProducerWatermarks {
+    by_producer: HashMap<Name, ProducerWatermark>,
+}
+
+impl ProducerWatermarks {
+    /// Spring `consider_new_watermark`: merges every field with `max`. Returns `false` and
+    /// leaves the map unchanged when `slot > max_slot` (a block too far in the future to be
+    /// trusted as a watermark); own blocks pass `BlockSlot::new(u32::MAX)`.
+    pub fn consider(
+        &mut self,
+        producer: Name,
+        block_num: u32,
+        slot: BlockSlot,
+        qc_claim_slot: BlockSlot,
+        max_slot: BlockSlot,
+    ) -> bool {
+        if slot > max_slot {
+            return false;
+        }
+        self.by_producer
+            .entry(producer)
+            .and_modify(|wm| {
+                wm.block_num = wm.block_num.max(block_num);
+                wm.slot = wm.slot.max(slot);
+                wm.qc_claim_slot = wm.qc_claim_slot.max(qc_claim_slot);
+            })
+            .or_insert(ProducerWatermark {
+                block_num,
+                slot,
+                qc_claim_slot,
+            });
+        true
+    }
+
+    /// Current watermark of `producer`, if it signed anything this node has seen.
+    #[must_use]
+    pub fn get(&self, producer: Name) -> Option<ProducerWatermark> {
+        self.by_producer.get(&producer).copied()
+    }
+
+    /// Check before signing a block for `producer` at `target_slot` whose fork-choice QC claim is
+    /// `target_qc_claim_slot`. Refuses when the watermark slot is at or after the target (Spring
+    /// `producer_plugin.cpp` "signed a block at the next block time or later") or the target
+    /// would claim an older QC than a block already signed.
+    pub fn check(
+        &self,
+        producer: Name,
+        target_slot: BlockSlot,
+        target_qc_claim_slot: BlockSlot,
+    ) -> Result<(), WatermarkRefusal> {
+        let Some(wm) = self.get(producer) else {
+            return Ok(());
+        };
+        if wm.slot >= target_slot {
+            return Err(WatermarkRefusal::Slot(wm));
+        }
+        if target_qc_claim_slot < wm.qc_claim_slot {
+            return Err(WatermarkRefusal::QcClaim(wm));
+        }
+        Ok(())
+    }
+
+    /// Every watermark, sorted by producer name.
+    #[must_use]
+    pub fn entries(&self) -> Vec<(Name, ProducerWatermark)> {
+        let mut out: Vec<(Name, ProducerWatermark)> =
+            self.by_producer.iter().map(|(p, wm)| (*p, *wm)).collect();
+        out.sort_by_key(|(p, _)| p.as_u64());
+        out
+    }
+}
+
+/// Highest slot this node could have signed before Unix time `now_us` (PRR-041 restart
+/// ceiling). A block for slot `s` is signed no earlier than `ts(s) - lead`, with
+/// `lead < block_interval + produce_block_offset`, so every slot signed before `now_us` is at
+/// most `slot(now_us + block_interval + produce_block_offset)`.
+#[must_use]
+pub fn signed_slot_ceiling(
+    now_us: i64,
+    timing: &TimingSpec,
+    produce_block_offset_us: i64,
+) -> BlockSlot {
+    let interval_us = i64::try_from(timing.block_interval_ms)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000);
+    unix_us_to_slot(
+        now_us
+            .saturating_add(interval_us)
+            .saturating_add(produce_block_offset_us.max(0)),
+        timing,
+    )
+}
+
+/// Production lead used by [`signed_slot_ceiling`] until the Spring production timing lands
+/// (PRR-043): the magnitude of [`MAX_EARLY_PRODUCE_OFFSET_US`] (450 ms).
+#[must_use]
+pub fn legacy_produce_block_offset_us() -> i64 {
+    i64::from(MAX_EARLY_PRODUCE_OFFSET_US).abs()
+}
+
+/// Spring `net_plugin` `block_from_the_future` check for producer nodes: `true` when a block at
+/// Unix time `block_timestamp_us` is not before `now_us + ALLOWED_CLOCK_SKEW_US`.
+#[must_use]
+pub const fn is_block_from_the_future(block_timestamp_us: i64, now_us: i64) -> bool {
+    block_timestamp_us >= now_us.saturating_add(ALLOWED_CLOCK_SKEW_US)
+}
+
 /// Default minimum quiet window (seconds before this node's next scheduled round)
 /// required for `/v1/producer/drain` to trigger an immediate graceful exit.
 pub const DEFAULT_DRAIN_MIN_QUIET_SECONDS: u32 = 10;
@@ -3390,5 +3549,160 @@ mod tests {
         assert!(d_close.borrow().is_none());
         assert_eq!(stats.stats().votes_verified, 2);
         assert_eq!(stats.stats().votes_rejected_invalid, 1);
+    }
+}
+
+#[cfg(test)]
+mod prr041_watermark_tests {
+    use std::str::FromStr;
+
+    use super::*;
+
+    fn timing(block_interval_ms: u64, blocks_per_round: u32) -> TimingSpec {
+        TimingSpec {
+            block_interval_ms,
+            epoch_ms: 946_684_800_000,
+            blocks_per_round,
+        }
+    }
+
+    fn slot_ts_us(timing: &TimingSpec, slot: u32) -> i64 {
+        timing.slot_to_timestamp_us(BlockSlot::new(slot)).unwrap()
+    }
+
+    #[test]
+    fn consider_max_merges_each_field_independently() {
+        let p = Name::from_str("proda").unwrap();
+        let other = Name::from_str("prodb").unwrap();
+        let max = BlockSlot::new(u32::MAX);
+        let mut wms = ProducerWatermarks::default();
+        assert_eq!(wms.get(p), None);
+        assert!(wms.consider(p, 10, BlockSlot::new(100), BlockSlot::new(90), max));
+        // Lower block number, higher slot, lower QC claim: each field keeps its own maximum.
+        assert!(wms.consider(p, 9, BlockSlot::new(105), BlockSlot::new(80), max));
+        assert_eq!(
+            wms.get(p),
+            Some(ProducerWatermark {
+                block_num: 10,
+                slot: BlockSlot::new(105),
+                qc_claim_slot: BlockSlot::new(90),
+            })
+        );
+        assert!(wms.consider(p, 12, BlockSlot::new(101), BlockSlot::new(95), max));
+        assert_eq!(
+            wms.get(p),
+            Some(ProducerWatermark {
+                block_num: 12,
+                slot: BlockSlot::new(105),
+                qc_claim_slot: BlockSlot::new(95),
+            })
+        );
+        assert_eq!(wms.get(other), None);
+        assert_eq!(wms.entries().len(), 1);
+    }
+
+    #[test]
+    fn check_refuses_the_same_or_an_earlier_slot_and_an_older_qc_claim() {
+        let p = Name::from_str("proda").unwrap();
+        let mut wms = ProducerWatermarks::default();
+        // Nothing signed yet: anything goes.
+        assert_eq!(wms.check(p, BlockSlot::new(1), BlockSlot::ZERO), Ok(()));
+        wms.consider(
+            p,
+            50,
+            BlockSlot::new(200),
+            BlockSlot::new(190),
+            BlockSlot::new(u32::MAX),
+        );
+        let wm = wms.get(p).unwrap();
+        for target in [0, 199, 200] {
+            assert_eq!(
+                wms.check(p, BlockSlot::new(target), BlockSlot::new(195)),
+                Err(WatermarkRefusal::Slot(wm)),
+                "slot {target} is at or before the watermark"
+            );
+        }
+        assert_eq!(
+            wms.check(p, BlockSlot::new(201), BlockSlot::new(190)),
+            Ok(())
+        );
+        assert_eq!(
+            wms.check(p, BlockSlot::new(201), BlockSlot::new(189)),
+            Err(WatermarkRefusal::QcClaim(wm))
+        );
+        assert_eq!(WatermarkRefusal::QcClaim(wm).metric_label(), "qc_claim");
+        assert_eq!(WatermarkRefusal::Slot(wm).metric_label(), "watermark");
+        // Another local producer is unaffected.
+        let q = Name::from_str("prodb").unwrap();
+        assert_eq!(wms.check(q, BlockSlot::new(1), BlockSlot::ZERO), Ok(()));
+    }
+
+    #[test]
+    fn consider_beyond_the_bound_records_nothing() {
+        let p = Name::from_str("proda").unwrap();
+        let mut wms = ProducerWatermarks::default();
+        assert!(!wms.consider(
+            p,
+            7,
+            BlockSlot::new(31),
+            BlockSlot::new(1),
+            BlockSlot::new(30)
+        ));
+        assert_eq!(wms.get(p), None);
+        assert!(wms.consider(
+            p,
+            7,
+            BlockSlot::new(30),
+            BlockSlot::new(1),
+            BlockSlot::new(30)
+        ));
+        assert!(!wms.consider(
+            p,
+            8,
+            BlockSlot::new(40),
+            BlockSlot::new(2),
+            BlockSlot::new(30)
+        ));
+        assert_eq!(wms.get(p).unwrap().slot, BlockSlot::new(30));
+        assert_eq!(wms.get(p).unwrap().block_num, 7);
+    }
+
+    #[test]
+    fn signed_slot_ceiling_covers_interval_plus_offset() {
+        let t = timing(500, 12);
+        let w = 3_000_000u32;
+        let off = legacy_produce_block_offset_us();
+        assert_eq!(off, 450_000);
+        assert_eq!(
+            signed_slot_ceiling(slot_ts_us(&t, w) + 10_000, &t, off),
+            BlockSlot::new(w + 1)
+        );
+        assert_eq!(
+            signed_slot_ceiling(slot_ts_us(&t, w) + 100_000, &t, off),
+            BlockSlot::new(w + 2)
+        );
+        let t = timing(200, 30);
+        // 200 ms + 450 ms = 3.25 slots.
+        assert_eq!(
+            signed_slot_ceiling(slot_ts_us(&t, w), &t, off),
+            BlockSlot::new(w + 3)
+        );
+        // A negative offset never shrinks the ceiling below one interval ahead.
+        assert_eq!(
+            signed_slot_ceiling(slot_ts_us(&t, w), &t, -1_000_000),
+            BlockSlot::new(w + 1)
+        );
+    }
+
+    #[test]
+    fn block_from_the_future_uses_spring_clock_skew() {
+        let now = 1_000_000_000_000i64;
+        assert!(!is_block_from_the_future(now, now));
+        assert!(!is_block_from_the_future(
+            now + ALLOWED_CLOCK_SKEW_US - 1,
+            now
+        ));
+        assert!(is_block_from_the_future(now + ALLOWED_CLOCK_SKEW_US, now));
+        assert!(is_block_from_the_future(now + 16_000_000, now));
     }
 }
