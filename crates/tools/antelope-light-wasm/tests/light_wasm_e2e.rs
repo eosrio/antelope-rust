@@ -291,8 +291,9 @@ fn post_quantum_mldsa87_and_lms_light_client_verifies_and_rejects_tamper() {
             &serde_json::to_string(&PqBlockInput {
                 block_id: b11_id,
                 timestamp_slot: 101,
-                finality_digest: b11_fd,
+                finality_digest: Some(b11_fd),
                 finality_mroot_claim: None,
+                l2_commitments_digest: None,
                 qc: Some(qc10),
                 new_policy_proposal: None,
             })
@@ -323,8 +324,9 @@ fn post_quantum_mldsa87_and_lms_light_client_verifies_and_rejects_tamper() {
             &serde_json::to_string(&PqBlockInput {
                 block_id: b12_id,
                 timestamp_slot: 102,
-                finality_digest: b12_fd,
+                finality_digest: Some(b12_fd),
                 finality_mroot_claim: None,
+                l2_commitments_digest: None,
                 qc: Some(qc11),
                 new_policy_proposal: None,
             })
@@ -355,8 +357,9 @@ fn post_quantum_mldsa87_and_lms_light_client_verifies_and_rejects_tamper() {
             &serde_json::to_string(&PqBlockInput {
                 block_id: b13_id,
                 timestamp_slot: 103,
-                finality_digest: b13_fd,
+                finality_digest: Some(b13_fd),
                 finality_mroot_claim: None,
+                l2_commitments_digest: None,
                 qc: Some(qc12),
                 new_policy_proposal: None,
             })
@@ -413,7 +416,8 @@ fn post_quantum_mldsa87_and_lms_light_client_verifies_and_rejects_tamper() {
     use antelope_crypto::{FnDsa512SecretKey, MlDsa65SecretKey};
     use antelope_finality::{
         LIGHT_HEADER_PROTOCOL_VERSION_MAJOR, LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
-        SavannaActionProof, pq_sign_vote_fndsa512, pq_sign_vote_mldsa65,
+        SavannaActionProof, compute_finality_digest_v1, pq_sign_vote_fndsa512,
+        pq_sign_vote_mldsa65,
     };
     use antelope_primitives::{BlockSlot, FinalityLeafNode, IncrementalMerkleTree};
 
@@ -486,23 +490,27 @@ fn post_quantum_mldsa87_and_lms_light_client_verifies_and_rejects_tamper() {
         .apply_pq_block(PqBlockInput {
             block_id: b101_id,
             timestamp_slot: 201,
-            finality_digest: b101_fd,
+            finality_digest: Some(b101_fd),
             finality_mroot_claim: None,
+            l2_commitments_digest: None,
             qc: Some(qc100),
             new_policy_proposal: None,
         })
         .unwrap();
 
-    // Block 102 certifies block 101's finality_mroot_claim via FN-DSA-512 PqQc!
+    // Block 102 carries strong FN-DSA-512 PqQc on 101 + binds block 101's finality_mroot_claim
+    // into block 102's canonical `finality_digest_data_v1` preimage!
     let qc101 = sign_f512_qc(101, b101_id, b101_fd);
     let b102_id = block_id_for_num(102, 0x03);
-    let b102_fd = sha256(b"f512-b102");
+    let b102_l2 = sha256(b"f512-b102-l2-commitments");
+    let b102_fd = compute_finality_digest_v1(1, 1, finality_mroot_101, b102_l2).unwrap();
     f512_client
         .apply_pq_block(PqBlockInput {
             block_id: b102_id,
             timestamp_slot: 202,
-            finality_digest: b102_fd,
+            finality_digest: Some(b102_fd),
             finality_mroot_claim: Some(finality_mroot_101),
+            l2_commitments_digest: Some(b102_l2),
             qc: Some(qc101),
             new_policy_proposal: None,
         })
@@ -514,7 +522,8 @@ fn post_quantum_mldsa87_and_lms_light_client_verifies_and_rejects_tamper() {
         receipt_digest: action_digests[1],
         action_proof: SavannaMerkle::generate_inclusion_proof(&action_digests, 1).unwrap(),
     };
-    // Before block 103 arrives, block 101 is NOT yet finalized (LIB == 100): require_finalized=true rejects!
+    // Before block 103 delivers a verified PqQc signing block 102's derived digest, BOTH
+    // `require_finalized=true` AND `require_finalized=false` MUST reject the uncertified claim!
     assert!(
         f512_client
             .verify_finalized_action_proof(&proof101, true)
@@ -523,10 +532,12 @@ fn post_quantum_mldsa87_and_lms_light_client_verifies_and_rejects_tamper() {
     assert!(
         f512_client
             .verify_finalized_action_proof(&proof101, false)
-            .is_ok()
+            .is_err(),
+        "uncertified finality_mroot_claim must not be accepted before a verified PqQc signs block 102"
     );
 
-    // Block 103 carries strong FN-DSA-512 PqQc for block 102 -> LIB advances to 101!
+    // Block 103 carries strong FN-DSA-512 PqQc signing block 102's derived `b102_fd`
+    // (which cryptographically commits `finality_mroot_101`) -> promotes mroot anchor & LIB = 101!
     let qc102 = sign_f512_qc(102, b102_id, b102_fd);
     let b103_id = block_id_for_num(103, 0x04);
     let b103_fd = sha256(b"f512-b103");
@@ -534,8 +545,9 @@ fn post_quantum_mldsa87_and_lms_light_client_verifies_and_rejects_tamper() {
         .apply_pq_block(PqBlockInput {
             block_id: b103_id,
             timestamp_slot: 203,
-            finality_digest: b103_fd,
+            finality_digest: Some(b103_fd),
             finality_mroot_claim: None,
+            l2_commitments_digest: None,
             qc: Some(qc102),
             new_policy_proposal: None,
         })
@@ -646,4 +658,206 @@ fn direct_and_two_step_savanna_action_proof_roundtrip() {
     )
     .unwrap();
     assert_eq!(verified_mroot, mroot_hex);
+}
+
+#[test]
+fn adversarial_pq_light_client_rejects_unbound_or_tampered_finality_mroot_claim() {
+    use antelope_crypto::FnDsa512SecretKey;
+    use antelope_finality::{
+        LIGHT_HEADER_PROTOCOL_VERSION_MAJOR, LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+        compute_finality_digest_v1, pq_sign_vote_fndsa512,
+    };
+    use antelope_primitives::IncrementalMerkleTree;
+
+    let sks: Vec<FnDsa512SecretKey> = (0u8..4)
+        .map(|i| {
+            FnDsa512SecretKey::generate_from_seed(
+                &sha256(&[b"ADV_PQ_MROOT".as_slice(), &[i]].concat()).0,
+            )
+        })
+        .collect();
+    let policy = Arc::new(PqFinalizerPolicy {
+        generation: 1,
+        threshold: 3,
+        finalizers: sks
+            .iter()
+            .enumerate()
+            .map(|(i, sk)| PqFinalizerAuthority {
+                description: format!("adv-fin-{i}"),
+                weight: 1,
+                public_key: WireFinalizerPublicKey::FnDsa512(sk.public_key().into_boxed()),
+            })
+            .collect(),
+    });
+    let sign_qc = |bn: u32, bid: Checksum256, fd: Checksum256| {
+        let mut agg = AggregatingPqQc::new(fd, Arc::clone(&policy), None).unwrap();
+        for (i, sk) in sks.iter().enumerate().take(3) {
+            let sig = pq_sign_vote_fndsa512(sk, &fd, true).unwrap();
+            agg.ingest_vote(&PqVoteMessage {
+                block_id: bid,
+                strong: true,
+                key_hint: policy.finalizers[i].key_hint(),
+                signature: sig,
+            })
+            .unwrap();
+        }
+        agg.extract_best_pq_qc(bn).unwrap().unwrap()
+    };
+
+    let g_id = block_id_for_num(100, 0xA0);
+    let g_fd = sha256(b"adv-g100");
+    let b101_id = block_id_for_num(101, 0xA1);
+    let b101_fd = sha256(b"adv-b101");
+    let b102_id = block_id_for_num(102, 0xA2);
+    let b103_id = block_id_for_num(103, 0xA3);
+
+    // Honest action receipt + mroot on block 101.
+    let real_digests = vec![sha256(b"honest-act")];
+    let real_leaf = FinalityLeafNode {
+        major_version: LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+        minor_version: LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+        block_num: 101,
+        timestamp: BlockSlot::new(201),
+        parent_timestamp: BlockSlot::new(200),
+        finality_digest: b101_fd,
+        action_mroot: SavannaMerkle.root(&real_digests),
+    };
+    let mut real_tree = IncrementalMerkleTree::default();
+    real_tree.append(real_leaf.digest().unwrap());
+    let real_mroot = real_tree.root();
+
+    // Attacker's forged action receipt + forged mroot for block 101.
+    let forged_digests = vec![sha256(b"forged-steal-funds-act")];
+    let forged_leaf = FinalityLeafNode {
+        major_version: LIGHT_HEADER_PROTOCOL_VERSION_MAJOR,
+        minor_version: LIGHT_HEADER_PROTOCOL_VERSION_MINOR,
+        block_num: 101,
+        timestamp: BlockSlot::new(201),
+        parent_timestamp: BlockSlot::new(200),
+        finality_digest: b101_fd,
+        action_mroot: SavannaMerkle.root(&forged_digests),
+    };
+    let mut forged_tree = IncrementalMerkleTree::default();
+    forged_tree.append(forged_leaf.digest().unwrap());
+    let forged_mroot = forged_tree.root();
+    assert_ne!(forged_mroot, real_mroot);
+
+    let forged_proof = SavannaActionProof {
+        finality_leaf: forged_leaf,
+        pre_validation_tree: IncrementalMerkleTree::default(),
+        receipt_digest: forged_digests[0],
+        action_proof: SavannaMerkle::generate_inclusion_proof(&forged_digests, 0).unwrap(),
+    };
+
+    // Genuine quorum QCs signed over honest `b101_fd` and honest `real_b102_fd`!
+    let b102_l2 = sha256(b"adv-b102-l2");
+    let real_b102_fd = compute_finality_digest_v1(1, 1, real_mroot, b102_l2).unwrap();
+    let qc100 = sign_qc(100, g_id, g_fd);
+    let qc101 = sign_qc(101, b101_id, b101_fd);
+    let qc102 = sign_qc(102, b102_id, real_b102_fd);
+
+    let bootstrap_to_101 = || {
+        let mut c = CorePqSavannaLightClient::from_genesis(PqGenesisInput {
+            block_id: g_id,
+            timestamp_slot: 200,
+            finality_digest: g_fd,
+            active_policy: (*policy).clone(),
+        })
+        .unwrap();
+        c.apply_pq_block(PqBlockInput {
+            block_id: b101_id,
+            timestamp_slot: 201,
+            finality_digest: Some(b101_fd),
+            finality_mroot_claim: None,
+            l2_commitments_digest: None,
+            qc: Some(qc100.clone()),
+            new_policy_proposal: None,
+        })
+        .unwrap();
+        c
+    };
+
+    // Exploit 1: Replay genuine `qc101` + forged `finality_mroot_claim` WITHOUT `l2_commitments_digest`!
+    let mut c1 = bootstrap_to_101();
+    let err1 = c1
+        .apply_pq_block(PqBlockInput {
+            block_id: b102_id,
+            timestamp_slot: 202,
+            finality_digest: Some(real_b102_fd),
+            finality_mroot_claim: Some(forged_mroot),
+            l2_commitments_digest: None,
+            qc: Some(qc101.clone()),
+            new_policy_proposal: None,
+        })
+        .expect_err("must reject finality_mroot_claim without l2_commitments_digest");
+    assert!(err1.contains("l2_commitments_digest"));
+    assert_eq!(c1.status().head_block_num, 101);
+    assert!(
+        c1.verify_finalized_action_proof(&forged_proof, false)
+            .is_err()
+    );
+
+    // Exploit 2: Replay genuine `qc101` + forged `finality_mroot_claim` + `l2_commitments_digest` +
+    // caller-asserted `real_b102_fd` -> recomputed digest mismatches and fails atomically on block 102!
+    let mut c2 = bootstrap_to_101();
+    let err2 = c2
+        .apply_pq_block(PqBlockInput {
+            block_id: b102_id,
+            timestamp_slot: 202,
+            finality_digest: Some(real_b102_fd),
+            finality_mroot_claim: Some(forged_mroot),
+            l2_commitments_digest: Some(b102_l2),
+            qc: Some(qc101.clone()),
+            new_policy_proposal: None,
+        })
+        .expect_err("must reject forged finality_mroot_claim disagreeing with real_b102_fd");
+    assert!(err2.contains("finality_digest mismatch"));
+    assert_eq!(c2.status().head_block_num, 101);
+    assert!(
+        c2.verify_finalized_action_proof(&forged_proof, false)
+            .is_err()
+    );
+
+    // Exploit 3: Attacker omits `finality_digest` on block 102 (so block 102 derives forged_b102_fd
+    // from `forged_mroot`), then replays genuine `qc102` (signed over `real_b102_fd`) on block 103!
+    // Block 103 MUST fail PQ QC signature verification, LIB MUST stay 100, and forged_proof MUST fail!
+    let mut c3 = bootstrap_to_101();
+    c3.apply_pq_block(PqBlockInput {
+        block_id: b102_id,
+        timestamp_slot: 202,
+        finality_digest: None,
+        finality_mroot_claim: Some(forged_mroot),
+        l2_commitments_digest: Some(b102_l2),
+        qc: Some(qc101),
+        new_policy_proposal: None,
+    })
+    .expect("block 102 stages uncertified pending claim");
+    assert!(
+        c3.verify_finalized_action_proof(&forged_proof, false)
+            .is_err(),
+        "forged pending claim MUST NOT be accepted even with require_finalized=false"
+    );
+    assert!(
+        c3.apply_pq_block(PqBlockInput {
+            block_id: b103_id,
+            timestamp_slot: 203,
+            finality_digest: Some(sha256(b"adv-b103")),
+            finality_mroot_claim: None,
+            l2_commitments_digest: None,
+            qc: Some(qc102),
+            new_policy_proposal: None,
+        })
+        .is_err(),
+        "genuine qc102 signed over real_b102_fd MUST fail verification against forged_b102_fd!"
+    );
+    assert_eq!(c3.status().last_irreversible_block_num, 100);
+    assert_eq!(c3.status().cached_certified_mroots, 0);
+    assert!(
+        c3.verify_finalized_action_proof(&forged_proof, true)
+            .is_err()
+    );
+    assert!(
+        c3.verify_finalized_action_proof(&forged_proof, false)
+            .is_err()
+    );
 }

@@ -28,7 +28,7 @@ use antelope_crypto::{
 };
 use antelope_finality::{
     AggregatingPqQc, PqFinalizerAuthority, PqFinalizerPolicy, PqVoteMessage, SavannaActionProof,
-    pq_sign_vote_fndsa512, pq_sign_vote_mldsa65,
+    compute_finality_digest_v1, pq_sign_vote_fndsa512, pq_sign_vote_mldsa65,
 };
 use antelope_light_wasm::verifier::PqBlockInput;
 use antelope_mpc::curve::{Ed25519, MpcCurve, Secp256k1};
@@ -212,8 +212,9 @@ where
         .apply_pq_block(&PqBlockInput {
             block_id: b101_id,
             timestamp_slot: 10_101,
-            finality_digest: b101_digest,
+            finality_digest: Some(b101_digest),
             finality_mroot_claim: None,
+            l2_commitments_digest: None,
             qc: None,
             new_policy_proposal: None,
         })
@@ -246,15 +247,24 @@ where
 
     let qc101 = build_strong_qc(101, b101_id, b101_digest);
 
-    // Block 102 carries strong PqQc on 101 + certifies b101_mroot -> still 1-chain, LIB stays 100.
+    // Block 102 carries strong PqQc on 101 + binds b101_mroot into canonical finality_digest_data_v1
+    // -> still 1-chain, LIB stays 100 (and b101_mroot stays pending until qc102 signs b102_digest!).
     let b102_id = synthetic_block_id(102, salt);
-    let b102_digest = synthetic_finality_digest(102, b"block-102", salt);
+    let b102_l2 = synthetic_finality_digest(102, b"block-102-l2", salt);
+    let b102_digest = compute_finality_digest_v1(
+        pq_policy.generation,
+        pq_policy.generation,
+        b101_mroot,
+        b102_l2,
+    )
+    .expect("compute b102 finality_digest_v1");
     let s102 = observer
         .apply_pq_block(&PqBlockInput {
             block_id: b102_id,
             timestamp_slot: 10_102,
-            finality_digest: b102_digest,
+            finality_digest: Some(b102_digest),
             finality_mroot_claim: Some(b101_mroot),
+            l2_commitments_digest: Some(b102_l2),
             qc: Some(qc101),
             new_policy_proposal: None,
         })
@@ -265,7 +275,7 @@ where
         "{label}: 1-chain PqQc is NOT yet final!"
     );
 
-    // Block 103 carries strong PqQc on 102 -> 2-chain PQ finality advances LIB to 101!
+    // Block 103 carries strong PqQc signing b102_digest (certifying b101_mroot) -> 2-chain PQ LIB = 101!
     let qc102 = build_strong_qc(102, b102_id, b102_digest);
     let b103_id = synthetic_block_id(103, salt);
     let b103_digest = synthetic_finality_digest(103, b"block-103", salt);
@@ -273,8 +283,9 @@ where
         .apply_pq_block(&PqBlockInput {
             block_id: b103_id,
             timestamp_slot: 10_103,
-            finality_digest: b103_digest,
+            finality_digest: Some(b103_digest),
             finality_mroot_claim: None,
+            l2_commitments_digest: None,
             qc: Some(qc102),
             new_policy_proposal: None,
         })
@@ -469,4 +480,179 @@ fn pq_savanna_fndsa512_and_mldsa65_observer_with_ampc02_hybrid_pq_threshold_sign
     assert_eq!(ed_pub.len(), 32);
 
     server_thread.join().unwrap();
+}
+
+#[test]
+fn pq_savanna_mpc_observer_rejects_forged_mroot_with_replayed_genuine_qc() {
+    let salt = 0x5Au8;
+    let chain_id = Checksum256([salt; 32]);
+    let fndsa_sks: Vec<FnDsa512SecretKey> = (0u8..5)
+        .map(|i| {
+            FnDsa512SecretKey::generate_from_seed(
+                &sha256(&[b"PQ_MPC_ADV_FNDSA".as_slice(), &[i]].concat()).0,
+            )
+        })
+        .collect();
+    let pq_policy = PqFinalizerPolicy {
+        generation: 1,
+        threshold: 4,
+        finalizers: fndsa_sks
+            .iter()
+            .enumerate()
+            .map(|(i, sk)| PqFinalizerAuthority {
+                description: format!("adv-fndsa-fin-{i}"),
+                weight: 1,
+                public_key: WireFinalizerPublicKey::FnDsa512(sk.public_key().into_boxed()),
+            })
+            .collect(),
+    };
+    let build_qc = |blk_num: u32, blk_id: Checksum256, digest: Checksum256| -> PqQc {
+        let mut agg = AggregatingPqQc::new(digest, Arc::new(pq_policy.clone()), None).unwrap();
+        for (i, fin) in pq_policy.finalizers.iter().enumerate().take(4) {
+            let sig = pq_sign_vote_fndsa512(&fndsa_sks[i], &digest, true).unwrap();
+            agg.ingest_vote(&PqVoteMessage {
+                block_id: blk_id,
+                strong: true,
+                key_hint: fin.key_hint(),
+                signature: sig,
+            })
+            .unwrap();
+        }
+        agg.extract_best_pq_qc(blk_num).unwrap().unwrap()
+    };
+
+    let genesis_id = synthetic_block_id(100, salt);
+    let genesis_digest = sha256(b"PQ_MPC_ADV_GENESIS");
+    let b101_id = synthetic_block_id(101, salt);
+    let b101_digest = synthetic_finality_digest(101, b"honest-101", salt);
+    let b102_id = synthetic_block_id(102, salt);
+    let b103_id = synthetic_block_id(103, salt);
+
+    // Real block 101 mroot vs attacker-forged sign request mroot.
+    let (_honest_env, real_mroot) = build_sign_envelope_for_block(
+        chain_id,
+        101,
+        BlockSlot::new(10_101),
+        BlockSlot::new(10_100),
+        b101_digest,
+        Name::from_str("alice").unwrap(),
+        0,
+        0,
+        "eth-legit",
+        Checksum256([0x11; 32]),
+        1,
+    );
+    let (forged_env, forged_mroot) = build_sign_envelope_for_block(
+        chain_id,
+        101,
+        BlockSlot::new(10_101),
+        BlockSlot::new(10_100),
+        b101_digest,
+        Name::from_str("evil").unwrap(),
+        0,
+        0,
+        "eth-drain",
+        Checksum256([0xEE; 32]),
+        999,
+    );
+    assert_ne!(real_mroot, forged_mroot);
+
+    let b102_l2 = synthetic_finality_digest(102, b"honest-102-l2", salt);
+    let real_b102_digest =
+        compute_finality_digest_v1(1, 1, real_mroot, b102_l2).expect("real b102 digest");
+    let genuine_qc101 = build_qc(101, b101_id, b101_digest);
+    let genuine_qc102 = build_qc(102, b102_id, real_b102_digest);
+
+    let new_observer_at_101 = || {
+        let mut cfg = ObserverConfig::default_for_chain(chain_id);
+        cfg.require_sign_receipt = true;
+        let mut obs = PqSavannaMpcObserver::from_genesis(
+            cfg,
+            genesis_id,
+            BlockSlot::new(10_100),
+            genesis_digest,
+            pq_policy.clone(),
+        )
+        .unwrap();
+        obs.apply_pq_block(&PqBlockInput {
+            block_id: b101_id,
+            timestamp_slot: 10_101,
+            finality_digest: Some(b101_digest),
+            finality_mroot_claim: None,
+            l2_commitments_digest: None,
+            qc: None,
+            new_policy_proposal: None,
+        })
+        .unwrap();
+        obs
+    };
+
+    // Attack A: Replay genuine qc101 with forged_mroot and no l2_commitments_digest.
+    let mut obs_a = new_observer_at_101();
+    assert!(
+        obs_a
+            .apply_pq_block(&PqBlockInput {
+                block_id: b102_id,
+                timestamp_slot: 10_102,
+                finality_digest: Some(real_b102_digest),
+                finality_mroot_claim: Some(forged_mroot),
+                l2_commitments_digest: None,
+                qc: Some(genuine_qc101.clone()),
+                new_policy_proposal: None,
+            })
+            .is_err()
+    );
+    assert!(obs_a.verify_sign_request(&forged_env).is_err());
+
+    // Attack B: Replay genuine qc101 with forged_mroot + l2_commitments_digest + real_b102_digest.
+    let mut obs_b = new_observer_at_101();
+    assert!(
+        obs_b
+            .apply_pq_block(&PqBlockInput {
+                block_id: b102_id,
+                timestamp_slot: 10_102,
+                finality_digest: Some(real_b102_digest),
+                finality_mroot_claim: Some(forged_mroot),
+                l2_commitments_digest: Some(b102_l2),
+                qc: Some(genuine_qc101.clone()),
+                new_policy_proposal: None,
+            })
+            .is_err()
+    );
+    assert!(obs_b.verify_sign_request(&forged_env).is_err());
+
+    // Attack C: Omit `finality_digest` on block 102 so observer derives forged digest from
+    // `forged_mroot`, then feed genuine `qc102` (signed over `real_b102_digest`) on block 103!
+    // Block 103 MUST fail PQ QC verification and forged sign request MUST be refused!
+    let mut obs_c = new_observer_at_101();
+    obs_c
+        .apply_pq_block(&PqBlockInput {
+            block_id: b102_id,
+            timestamp_slot: 10_102,
+            finality_digest: None,
+            finality_mroot_claim: Some(forged_mroot),
+            l2_commitments_digest: Some(b102_l2),
+            qc: Some(genuine_qc101),
+            new_policy_proposal: None,
+        })
+        .expect("block 102 stages uncertified claim");
+    assert!(
+        obs_c
+            .apply_pq_block(&PqBlockInput {
+                block_id: b103_id,
+                timestamp_slot: 10_103,
+                finality_digest: Some(synthetic_finality_digest(103, b"103", salt)),
+                finality_mroot_claim: None,
+                l2_commitments_digest: None,
+                qc: Some(genuine_qc102),
+                new_policy_proposal: None,
+            })
+            .is_err(),
+        "replayed genuine qc102 must fail against block 102 derived from forged_mroot"
+    );
+    assert_eq!(obs_c.status().last_irreversible_block_num, 100);
+    assert!(
+        obs_c.verify_sign_request(&forged_env).is_err(),
+        "forged sign request MUST never reach the MPC signer"
+    );
 }

@@ -683,16 +683,25 @@ impl PqSavannaMpcObserver {
         self.light_client.status()
     }
 
-    /// Read-only verification of a [`SignRequestProofEnvelope`] anchored to a PQ-certified
-    /// `finality_mroot_claim` with `require_finalized = true` (`block_num <= PQ LIB`).
+    /// Read-only verification of a [`SignRequestProofEnvelope`] anchored to a preimage-bound,
+    /// PQ-QC-certified `finality_mroot_claim` with `require_finalized = true`
+    /// (`block_num <= PQ LIB`).
     pub fn verify_sign_request(
         &self,
         envelope: &SignRequestProofEnvelope,
     ) -> MpcResult<VerifiedSignRequest> {
         verify_sign_request_envelope(&self.config, &self.seen_requests, envelope, true, |proof| {
-            self.light_client
+            let summary = self
+                .light_client
                 .verify_finalized_action_proof(proof, true)
-                .map_err(MpcError::Observer)
+                .map_err(MpcError::Observer)?;
+            if !summary.finalized || summary.certified_by_block_num <= summary.block_num {
+                return Err(MpcError::Observer(format!(
+                    "PQ sign request proof for block #{} lacks a finalized PQ-QC-bound mroot anchor",
+                    summary.block_num
+                )));
+            }
+            Ok(summary)
         })
     }
 

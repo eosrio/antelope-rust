@@ -722,9 +722,10 @@ impl SavannaBlockHeaderState {
         Ok(sha256(&writer.into_bytes()))
     }
 
-    /// Computes exact Spring `block_header_state::compute_finality_digest()`
-    /// (`block_header_state.cpp:39-71`).
-    pub fn compute_finality_digest(&self) -> Result<Checksum256, FinalityError> {
+    /// Computes exact Spring `level_2_commitments_t` digest (`block_header_state.cpp:41-61`),
+    /// which is committed alongside `(major=1, minor=0, active_gen, last_pending_gen, finality_mroot)`
+    /// inside [`compute_finality_digest_v1`].
+    pub fn compute_l2_commitments_digest(&self) -> Result<Checksum256, FinalityError> {
         let latest_qc_claim_block_num = self.core.latest_qc_claim().block_num;
         let latest_qc_claim_finality_digest = self.core.latest_qc_claim_finality_digest();
         let latest_qc_claim_timestamp = self.core.latest_qc_claim_timestamp();
@@ -748,19 +749,19 @@ impl SavannaBlockHeaderState {
         self.last_pending_finalizer_policy_start_timestamp
             .fc_encode(&mut l2)?;
         l3_commitments_digest.fc_encode(&mut l2)?;
-        let l2_commitments_digest = sha256(&l2.into_bytes());
+        Ok(sha256(&l2.into_bytes()))
+    }
 
-        // finality_digest_data_v1
-        let mut fd = FcWriter::new();
-        LIGHT_HEADER_PROTOCOL_VERSION_MAJOR.fc_encode(&mut fd)?;
-        LIGHT_HEADER_PROTOCOL_VERSION_MINOR.fc_encode(&mut fd)?;
-        self.active_finalizer_policy.generation.fc_encode(&mut fd)?;
-        self.last_pending_finalizer_policy()
-            .generation
-            .fc_encode(&mut fd)?;
-        self.finality_mroot().fc_encode(&mut fd)?;
-        l2_commitments_digest.fc_encode(&mut fd)?;
-        Ok(sha256(&fd.into_bytes()))
+    /// Computes exact Spring `block_header_state::compute_finality_digest()`
+    /// (`block_header_state.cpp:39-71`).
+    pub fn compute_finality_digest(&self) -> Result<Checksum256, FinalityError> {
+        let l2_commitments_digest = self.compute_l2_commitments_digest()?;
+        compute_finality_digest_v1(
+            self.active_finalizer_policy.generation,
+            self.last_pending_finalizer_policy().generation,
+            self.finality_mroot(),
+            l2_commitments_digest,
+        )
     }
 
     /// Resolves the active (and optional pending) finalizer policies applicable to `block_num`
@@ -2227,6 +2228,48 @@ fn verify_producer_signatures(
     Ok(())
 }
 
+/// Computes the canonical Spring Savanna `finality_digest_data_v1` strong finality digest
+/// (`block_header_state.cpp:63-70`):
+/// `SHA-256(major=1 || minor=0 || active_policy_gen || last_pending_policy_gen || finality_mroot || l2_commitments_digest)`.
+///
+/// Single cryptographic source of truth shared by [`SavannaBlockHeaderState::compute_finality_digest`]
+/// and [`PqFinalityState::apply_block_with_preimage`] so PQ light clients cryptographically bind
+/// `finality_mroot_claim` into the QC-signed digest.
+pub fn compute_finality_digest_v1(
+    active_policy_generation: u32,
+    last_pending_policy_generation: u32,
+    finality_mroot: Checksum256,
+    l2_commitments_digest: Checksum256,
+) -> Result<Checksum256, FinalityError> {
+    let mut fd = FcWriter::new();
+    LIGHT_HEADER_PROTOCOL_VERSION_MAJOR.fc_encode(&mut fd)?;
+    LIGHT_HEADER_PROTOCOL_VERSION_MINOR.fc_encode(&mut fd)?;
+    active_policy_generation.fc_encode(&mut fd)?;
+    last_pending_policy_generation.fc_encode(&mut fd)?;
+    finality_mroot.fc_encode(&mut fd)?;
+    l2_commitments_digest.fc_encode(&mut fd)?;
+    Ok(sha256(&fd.into_bytes()))
+}
+
+/// Cryptographic preimage binding a Post-Quantum Savanna block's `finality_mroot_claim` to its
+/// canonical `finality_digest_data_v1` digest ([`compute_finality_digest_v1`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqFinalityDigestPreimage {
+    /// `header.action_mroot` (`finality_mroot_claim` certifying `qc.block_num`, or `ZERO` if none).
+    pub finality_mroot_claim: Checksum256,
+    /// Level-2 Savanna commitments digest ([`SavannaBlockHeaderState::compute_l2_commitments_digest`]).
+    pub l2_commitments_digest: Checksum256,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PqDigestSource {
+    Opaque(Checksum256),
+    Preimage {
+        preimage: PqFinalityDigestPreimage,
+        expected: Option<Checksum256>,
+    },
+}
+
 /// Outcome of applying one block through [`PqFinalityState::apply_block`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PqFinalityBlockOutcome {
@@ -2557,6 +2600,58 @@ impl PqFinalityState {
         qc_proof: Option<&VerifiedPqQcProof>,
         new_policy_proposal: Option<PqFinalizerPolicy>,
     ) -> Result<PqFinalityBlockOutcome, FinalityError> {
+        let (outcome, _digest) = self.apply_block_inner(
+            block_id,
+            timestamp,
+            PqDigestSource::Opaque(finality_digest),
+            qc,
+            qc_proof,
+            new_policy_proposal,
+        )?;
+        Ok(outcome)
+    }
+
+    /// Applies one consecutive block deriving its canonical `finality_digest_data_v1` digest
+    /// directly from `preimage` and this state's authoritative post-block
+    /// `(active_policy_generation, last_pending_policy_generation)`.
+    ///
+    /// If `expected_finality_digest` is `Some(exp)` and differs from the recomputed digest, fails
+    /// closed with [`FinalityError::InvalidQcClaim`] **before mutating any state**.
+    ///
+    /// Returns `(outcome, derived_finality_digest)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_block_with_preimage(
+        &mut self,
+        block_id: Checksum256,
+        timestamp: BlockSlot,
+        preimage: PqFinalityDigestPreimage,
+        expected_finality_digest: Option<Checksum256>,
+        qc: Option<&PqQc>,
+        qc_proof: Option<&VerifiedPqQcProof>,
+        new_policy_proposal: Option<PqFinalizerPolicy>,
+    ) -> Result<(PqFinalityBlockOutcome, Checksum256), FinalityError> {
+        self.apply_block_inner(
+            block_id,
+            timestamp,
+            PqDigestSource::Preimage {
+                preimage,
+                expected: expected_finality_digest,
+            },
+            qc,
+            qc_proof,
+            new_policy_proposal,
+        )
+    }
+
+    fn apply_block_inner(
+        &mut self,
+        block_id: Checksum256,
+        timestamp: BlockSlot,
+        digest_source: PqDigestSource,
+        qc: Option<&PqQc>,
+        qc_proof: Option<&VerifiedPqQcProof>,
+        new_policy_proposal: Option<PqFinalizerPolicy>,
+    ) -> Result<(PqFinalityBlockOutcome, Checksum256), FinalityError> {
         let block_num = BlockHeader::num_from_id(&block_id);
         if self.head_ref.block_num.checked_add(1) != Some(block_num) {
             return Err(FinalityError::InvalidLinkage {
@@ -2670,9 +2765,85 @@ impl PqFinalityState {
             prev_claim
         };
 
-        // Last fallible step: advance FinalityCore before mutating any field on `self`.
+        // Advance FinalityCore and compute post-block policy generations BEFORE mutating `self`
+        // so preimage-derived `finality_digest_data_v1` verification is strictly atomic on `Err`.
         let next_core = self.core.next(self.head_ref.clone(), next_claim)?;
         let new_lib = next_core.last_final_block_num();
+
+        let will_promote = if let Some((pending_start_bn, pending_arc)) = &self.pending_policy {
+            let pending_gen = pending_arc.generation;
+            let target_matches_pending =
+                dual_policy_qc_verified && qc_target_pending_gen == Some(pending_gen);
+            let streak_finalized =
+                next_dual_strong_streak_start.is_some_and(|start| new_lib >= start);
+            new_lib >= *pending_start_bn
+                && next_consecutive_strong_dual >= 2
+                && streak_finalized
+                && target_matches_pending
+        } else {
+            false
+        };
+
+        let pending_slot_will_be_empty = self.pending_policy.is_none() || will_promote;
+        let promote_proposal_count =
+            if pending_slot_will_be_empty && !self.proposed_policies.is_empty() {
+                self.proposed_policies
+                    .iter()
+                    .position(|(bn, _)| *bn > new_lib)
+                    .unwrap_or(self.proposed_policies.len())
+            } else {
+                0
+            };
+
+        let next_active_gen = if will_promote {
+            self.pending_policy
+                .as_ref()
+                .expect("will_promote requires pending_policy")
+                .1
+                .generation
+        } else {
+            self.active_policy.generation
+        };
+        let next_pending_gen = if !pending_slot_will_be_empty {
+            self.pending_policy
+                .as_ref()
+                .map_or(0, |(_, p)| p.generation)
+        } else if promote_proposal_count > 0 {
+            self.proposed_policies[promote_proposal_count - 1]
+                .1
+                .generation
+        } else {
+            0
+        };
+
+        let finality_digest = match digest_source {
+            PqDigestSource::Opaque(d) => d,
+            PqDigestSource::Preimage { preimage, expected } => {
+                let last_pending_gen = if next_pending_gen != 0 {
+                    next_pending_gen
+                } else {
+                    next_active_gen
+                };
+                let derived = compute_finality_digest_v1(
+                    next_active_gen,
+                    last_pending_gen,
+                    preimage.finality_mroot_claim,
+                    preimage.l2_commitments_digest,
+                )?;
+                if let Some(exp) = expected
+                    && exp != derived
+                {
+                    return Err(FinalityError::InvalidQcClaim {
+                        block_num,
+                        reason: format!(
+                            "PQ finality_digest mismatch at block {block_num}: supplied {exp} != recomputed {derived} from finality_digest_data_v1 preimage (active_gen={next_active_gen}, last_pending_gen={last_pending_gen}, mroot={})",
+                            preimage.finality_mroot_claim
+                        ),
+                    });
+                }
+                derived
+            }
+        };
 
         // All validation succeeded — commit state transitions atomically (infallible below).
         self.core = next_core;
@@ -2681,49 +2852,23 @@ impl PqFinalityState {
         self.dual_strong_streak_start = next_dual_strong_streak_start;
 
         let mut policy_promoted = false;
-        if let Some((pending_start_bn, pending_arc)) = &self.pending_policy {
-            let pending_gen = pending_arc.generation;
-            // Require ALL of:
-            // 1. two-chain finalization past `pending_start_bn` (`new_lib >= pending_start_bn`),
-            // 2. at least 2 consecutive strong dual-policy QCs certifying `pending_gen`, AND
-            // 3. two-chain finalization of the dual-strong streak start (`new_lib >= start`), so
-            //    unlinked dual QCs after an active-only fallback LIB advance can NEVER promote
-            //    before a dual-certified block actually reaches 2-chain finality.
-            let target_matches_pending =
-                dual_policy_qc_verified && qc_target_pending_gen == Some(pending_gen);
-            let streak_finalized = self
-                .dual_strong_streak_start
-                .is_some_and(|start| new_lib >= start);
-            if new_lib >= *pending_start_bn
-                && self.consecutive_strong_dual_qcs >= 2
-                && streak_finalized
-                && target_matches_pending
-            {
-                self.active_policy = Arc::clone(pending_arc);
-                self.pending_policy = None;
-                self.consecutive_strong_dual_qcs = 0;
-                self.last_dual_strong_target_block = None;
-                self.dual_strong_streak_start = None;
-                self.promotions_completed += 1;
-                policy_promoted = true;
-            }
+        if will_promote && let Some((_, pending_arc)) = self.pending_policy.take() {
+            self.active_policy = pending_arc;
+            self.consecutive_strong_dual_qcs = 0;
+            self.last_dual_strong_target_block = None;
+            self.dual_strong_streak_start = None;
+            self.promotions_completed += 1;
+            policy_promoted = true;
         }
 
         // Promote finalized proposals into the pending slot when vacant.
-        if self.pending_policy.is_none() && !self.proposed_policies.is_empty() {
-            let first_rev = self
-                .proposed_policies
-                .iter()
-                .position(|(bn, _)| *bn > new_lib)
-                .unwrap_or(self.proposed_policies.len());
-            if first_rev > 0 {
-                let (_, chosen) = self.proposed_policies[first_rev - 1].clone();
-                self.proposed_policies.drain(0..first_rev);
-                self.pending_policy = Some((block_num, chosen));
-                self.consecutive_strong_dual_qcs = 0;
-                self.last_dual_strong_target_block = None;
-                self.dual_strong_streak_start = None;
-            }
+        if promote_proposal_count > 0 {
+            let (_, chosen) = self.proposed_policies[promote_proposal_count - 1].clone();
+            self.proposed_policies.drain(0..promote_proposal_count);
+            self.pending_policy = Some((block_num, chosen));
+            self.consecutive_strong_dual_qcs = 0;
+            self.last_dual_strong_target_block = None;
+            self.dual_strong_streak_start = None;
         }
 
         if let Some(new_pol) = new_policy_proposal {
@@ -2739,6 +2884,9 @@ impl PqFinalityState {
             .pending_policy
             .as_ref()
             .map_or(0, |(_, p)| p.generation);
+        debug_assert_eq!(active_gen, next_active_gen);
+        debug_assert_eq!(pending_gen, next_pending_gen);
+
         self.head_ref = BlockRef::new(
             block_id,
             timestamp,
@@ -2747,18 +2895,21 @@ impl PqFinalityState {
             pending_gen,
         );
 
-        Ok(PqFinalityBlockOutcome {
-            block_num,
-            previous_lib,
-            new_lib,
-            lib_advanced: new_lib > previous_lib,
-            qc_verified,
-            dual_policy_qc_verified,
-            active_only_fallback_used,
-            policy_promoted,
-            active_policy_generation: active_gen,
-            pending_policy_generation: pending_gen,
-        })
+        Ok((
+            PqFinalityBlockOutcome {
+                block_num,
+                previous_lib,
+                new_lib,
+                lib_advanced: new_lib > previous_lib,
+                qc_verified,
+                dual_policy_qc_verified,
+                active_only_fallback_used,
+                policy_promoted,
+                active_policy_generation: active_gen,
+                pending_policy_generation: pending_gen,
+            },
+            finality_digest,
+        ))
     }
 }
 
@@ -3678,5 +3829,79 @@ mod tests {
         let mut bad_ctx = ctx;
         bad_ctx.expected_parent_timestamp = Some(BlockSlot(999));
         assert!(verify_savanna_action_proof(&bad_ctx, &proof).is_err());
+    }
+
+    #[test]
+    fn pq_apply_block_with_preimage_matches_savanna_digest_v1_and_is_atomic_on_mismatch() {
+        use crate::quorum::{PqFinalizerAuthority, PqFinalizerPolicy};
+        use antelope_primitives::WireFinalizerPublicKey;
+
+        let bls_sk = bls_secret_key_from_seed(b"preimage-parity-bls-000000000001").unwrap();
+        let bls_pk = bls_public_key_from_secret(&bls_sk).unwrap();
+        let pol = PqFinalizerPolicy {
+            generation: 1,
+            threshold: 1,
+            finalizers: vec![PqFinalizerAuthority {
+                description: "fin0".into(),
+                weight: 1,
+                public_key: WireFinalizerPublicKey::Bls(bls_pk.0),
+            }],
+        };
+        let mut g_id = [0x11u8; 32];
+        g_id[0..4].copy_from_slice(&100u32.to_be_bytes());
+        let mut b101_id = [0x22u8; 32];
+        b101_id[0..4].copy_from_slice(&101u32.to_be_bytes());
+
+        let mut pq = PqFinalityState::from_genesis(
+            Checksum256(g_id),
+            BlockSlot::new(500),
+            sha256(b"g100"),
+            pol,
+        )
+        .unwrap();
+        let before = pq.clone();
+
+        let claim = sha256(b"claim-mroot");
+        let l2 = sha256(b"l2-commitments");
+        let expected = compute_finality_digest_v1(1, 1, claim, l2).unwrap();
+        let mut wrong = expected;
+        wrong.0[0] ^= 0xFF;
+
+        // Mismatched expected digest MUST fail atomically with zero state mutation!
+        assert!(matches!(
+            pq.apply_block_with_preimage(
+                Checksum256(b101_id),
+                BlockSlot::new(501),
+                PqFinalityDigestPreimage {
+                    finality_mroot_claim: claim,
+                    l2_commitments_digest: l2,
+                },
+                Some(wrong),
+                None,
+                None,
+                None,
+            ),
+            Err(FinalityError::InvalidQcClaim { block_num: 101, .. })
+        ));
+        assert_eq!(pq.head_ref(), before.head_ref());
+
+        // Authentic preimage succeeds and stores exact derived `finality_digest_data_v1`!
+        let (out, derived) = pq
+            .apply_block_with_preimage(
+                Checksum256(b101_id),
+                BlockSlot::new(501),
+                PqFinalityDigestPreimage {
+                    finality_mroot_claim: claim,
+                    l2_commitments_digest: l2,
+                },
+                Some(expected),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(out.block_num, 101);
+        assert_eq!(derived, expected);
+        assert_eq!(pq.head_ref().finality_digest, expected);
     }
 }
