@@ -1,0 +1,829 @@
+//! Multi-node [`MpcCoordinator`] and pure-std HTTP+JSON status / off-chain signature fetch
+//! service (Mode 2 wallet/solver fast path + Mode 1 light-client verified signing).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use antelope_light_wasm::verifier::LightClientStatus;
+use antelope_primitives::{Checksum256, Name};
+use serde::{Deserialize, Serialize};
+
+use crate::ckd_bls::{
+    CkdEncryptedOutput, CkdPublicBlindingKey, CkdWireOutput, g1_to_spring_le, run_threshold_ckd,
+};
+use crate::curve::{Bls12381G2, CurveKind, Ed25519, MpcCurve, Secp256k1};
+use crate::dkg::{KeyShare, proactive_refresh, run_pedersen_dkg, validate_committee};
+use crate::ecdsa_threshold::{
+    BeaverTripleShare, EcdsaSignature, generate_beaver_triple_pair, sign_threshold_ecdsa,
+};
+use crate::error::{MpcError, MpcResult};
+use crate::frost_ed25519::{FrostEd25519Signature, sign_frost_ed25519};
+use crate::kdf::{
+    ckd_hash_to_g1, derive_app_id, derive_ed25519_child_pk, derive_secp256k1_child_pk, derive_tweak,
+};
+use crate::observer::{SavannaMpcObserver, SignRequestProofEnvelope};
+
+/// Domain 0: Presignature-free 3-round threshold `secp256k1` ECDSA.
+pub const DOMAIN_ECDSA_SECP256K1: u64 = 0;
+/// Domain 1: RFC 9591 2-round threshold `Ed25519` FROST.
+pub const DOMAIN_FROST_ED25519: u64 = 1;
+/// Domain 2: 1-round threshold `BLS12-381` publicly verifiable Confidential Key Derivation.
+pub const DOMAIN_CKD_BLS12381: u64 = 2;
+
+/// Summary of one configured signing/CKD domain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainStatus {
+    /// Numeric domain ID (`0`, `1`, `2`).
+    pub domain_id: u64,
+    /// Elliptic curve.
+    pub curve: CurveKind,
+    /// Protocol purpose (`sign` or `ckd`).
+    pub purpose: String,
+    /// Reconstruction threshold `t`.
+    pub threshold: u16,
+    /// Current key epoch.
+    pub epoch: u64,
+    /// Compressed root group public key (hex).
+    pub root_public_key_hex: String,
+}
+
+/// JSON status returned by `GET /v1/mpc/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorStatus {
+    /// Pinned Antelope chain ID (hex).
+    pub chain_id: String,
+    /// Current key epoch across all domains.
+    pub epoch: u64,
+    /// Threshold `t`.
+    pub threshold: u16,
+    /// Committee participant IDs (`1..=n`).
+    pub participants: Vec<u16>,
+    /// Active signing/CKD domains.
+    pub domains: Vec<DomainStatus>,
+    /// Offline verified Beaver triple pairs ready for Domain 0 ECDSA signing (zero presignatures).
+    pub beaver_triple_pairs_available: usize,
+    /// Number of completed signing/CKD responses cached for Mode 2 off-chain fetch.
+    pub cached_responses: usize,
+    /// Embedded Savanna light-client observer status, if attached.
+    pub observer: Option<LightClientStatus>,
+}
+
+/// Domain-tagged threshold cryptographic output cached for Mode 2 fetch or on-chain `respond`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ThresholdOutput {
+    /// Domain 0 low-S recoverable secp256k1 ECDSA signature + Antelope compact & ETH encodings.
+    EcdsaSecp256k1 {
+        /// Structured low-S `(r, s, recovery_id)` signature.
+        signature: EcdsaSignature,
+        /// 65-byte Antelope compact K1 signature hex (`[31+v, r, s]`).
+        antelope_compact_hex: String,
+        /// 65-byte Ethereum recoverable signature hex (`[r, s, 27+v]`).
+        eth_65_hex: String,
+    },
+    /// Domain 1 standard 64-byte RFC 8032 Ed25519 signature.
+    FrostEd25519 {
+        /// Structured 64-byte signature.
+        signature: FrostEd25519Signature,
+        /// 64-byte signature hex.
+        signature_hex: String,
+    },
+    /// Domain 2 publicly verifiable blinded BLS12-381 CKD output `(Y, C)`.
+    CkdBls12381 {
+        /// IETF compressed + Spring `BLS_PRIMITIVES2` LE wire output.
+        output: CkdWireOutput,
+    },
+}
+
+/// Complete response record emitted after threshold signing / CKD.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedResponse {
+    /// Stable lookup key (`<block_num>:<global_sequence>` for observed requests, or `direct:<n>`).
+    pub request_key: String,
+    /// Pinned chain ID.
+    pub chain_id: String,
+    /// Domain ID (`0`, `1`, `2`).
+    pub domain_id: u64,
+    /// Committee epoch at signing time.
+    pub epoch: u64,
+    /// Active signer subset `S` (`|S| >= t`).
+    pub signers: Vec<u16>,
+    /// Requesting Antelope account.
+    pub caller: String,
+    /// Derivation path.
+    pub path: String,
+    /// Derived child public key hex (compressed SEC1 / Ed25519 / Spring LE G1 hash point for CKD).
+    pub derived_public_key_hex: String,
+    /// Deterministic tweak (Domains 0 & 1) or `app_id` (Domain 2), 32-byte hex.
+    pub derivation_digest_hex: String,
+    /// Cryptographic output.
+    pub output: ThresholdOutput,
+}
+
+/// Derived public key query response (`GET /v1/mpc/public_key`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DerivedPublicKeyResponse {
+    /// Pinned chain ID.
+    pub chain_id: String,
+    /// Domain ID.
+    pub domain_id: u64,
+    /// Curve kind.
+    pub curve: CurveKind,
+    /// Caller account.
+    pub caller: String,
+    /// Derivation path.
+    pub path: String,
+    /// 32-byte SHA3-256 tweak or `app_id` hex.
+    pub derivation_digest_hex: String,
+    /// Derived child public key hex.
+    pub derived_public_key_hex: String,
+}
+
+/// Multi-node in-process MPC committee coordinator managing all 3 domains, offline Beaver triple
+/// pools, proactive refresh, an optional embedded [`SavannaMpcObserver`], and Mode 2 response cache.
+pub struct MpcCoordinator {
+    chain_id: Checksum256,
+    threshold: u16,
+    participants: Vec<u16>,
+    epoch: u64,
+    ecdsa_shares: BTreeMap<u16, KeyShare<Secp256k1>>,
+    ed25519_shares: BTreeMap<u16, KeyShare<Ed25519>>,
+    bls_shares: BTreeMap<u16, KeyShare<Bls12381G2>>,
+    beaver_pool: VecDeque<(
+        BTreeMap<u16, BeaverTripleShare>,
+        BTreeMap<u16, BeaverTripleShare>,
+    )>,
+    observer: Option<SavannaMpcObserver>,
+    responses: BTreeMap<String, SignedResponse>,
+    direct_counter: u64,
+}
+
+impl MpcCoordinator {
+    /// Bootstraps a fresh `t-of-n` committee across all 3 domains via dealerless 2-round Pedersen
+    /// DKG and precomputes `initial_triple_pairs` offline Beaver triple pairs.
+    pub fn bootstrap_dkg(
+        chain_id: Checksum256,
+        threshold: u16,
+        total_nodes: u16,
+        initial_triple_pairs: usize,
+    ) -> MpcResult<Self> {
+        let participants: Vec<u16> = (1..=total_nodes).collect();
+        validate_committee(threshold, &participants)?;
+
+        let ecdsa_shares: BTreeMap<u16, _> =
+            run_pedersen_dkg::<Secp256k1>(threshold, &participants, 0)?
+                .into_iter()
+                .map(|s| (s.participant_id, s))
+                .collect();
+        let ed25519_shares: BTreeMap<u16, _> =
+            run_pedersen_dkg::<Ed25519>(threshold, &participants, 0)?
+                .into_iter()
+                .map(|s| (s.participant_id, s))
+                .collect();
+        let bls_shares: BTreeMap<u16, _> =
+            run_pedersen_dkg::<Bls12381G2>(threshold, &participants, 0)?
+                .into_iter()
+                .map(|s| (s.participant_id, s))
+                .collect();
+
+        let mut coord = Self {
+            chain_id,
+            threshold,
+            participants,
+            epoch: 0,
+            ecdsa_shares,
+            ed25519_shares,
+            bls_shares,
+            beaver_pool: VecDeque::new(),
+            observer: None,
+            responses: BTreeMap::new(),
+            direct_counter: 0,
+        };
+        if initial_triple_pairs > 0 {
+            coord.replenish_beaver_triples(initial_triple_pairs)?;
+        }
+        Ok(coord)
+    }
+
+    /// Attaches a [`SavannaMpcObserver`] for trustless finalized action-proof verification.
+    pub fn attach_observer(&mut self, observer: SavannaMpcObserver) -> MpcResult<()> {
+        if observer.config().chain_id != self.chain_id {
+            return Err(MpcError::Observer(format!(
+                "observer chain_id {} != coordinator chain_id {}",
+                observer.config().chain_id,
+                self.chain_id
+            )));
+        }
+        self.observer = Some(observer);
+        Ok(())
+    }
+
+    /// Mutable access to the attached [`SavannaMpcObserver`] (e.g., to apply verified headers).
+    pub fn observer_mut(&mut self) -> Option<&mut SavannaMpcObserver> {
+        self.observer.as_mut()
+    }
+
+    /// Generates and queues `pairs` verified offline Beaver triple pairs for Domain 0 ECDSA.
+    pub fn replenish_beaver_triples(&mut self, pairs: usize) -> MpcResult<usize> {
+        for _ in 0..pairs {
+            let pair = generate_beaver_triple_pair(self.threshold, &self.participants)?;
+            self.beaver_pool.push_back(pair);
+        }
+        Ok(self.beaver_pool.len())
+    }
+
+    /// Runs proactive key share refresh across all 3 domains, strictly enforcing
+    /// `new_threshold == old_threshold` (`GHSA-wgq8-vr6r-mqxm`).
+    pub fn proactive_refresh_all(&mut self, new_threshold: u16) -> MpcResult<u64> {
+        if new_threshold != self.threshold {
+            return Err(MpcError::ThresholdChangeRejected {
+                old: self.threshold,
+                new: new_threshold,
+            });
+        }
+        let ecdsa_old: Vec<_> = self.ecdsa_shares.values().cloned().collect();
+        let ed_old: Vec<_> = self.ed25519_shares.values().cloned().collect();
+        let bls_old: Vec<_> = self.bls_shares.values().cloned().collect();
+
+        let ecdsa_new = proactive_refresh(&ecdsa_old, new_threshold)?;
+        let ed_new = proactive_refresh(&ed_old, new_threshold)?;
+        let bls_new = proactive_refresh(&bls_old, new_threshold)?;
+
+        self.ecdsa_shares = ecdsa_new
+            .into_iter()
+            .map(|s| (s.participant_id, s))
+            .collect();
+        self.ed25519_shares = ed_new.into_iter().map(|s| (s.participant_id, s)).collect();
+        self.bls_shares = bls_new.into_iter().map(|s| (s.participant_id, s)).collect();
+        self.epoch += 1;
+        Ok(self.epoch)
+    }
+
+    /// Root group public key for Domain 0 (`Secp256k1`).
+    #[must_use]
+    pub fn ecdsa_root_pk(&self) -> k256::ProjectivePoint {
+        self.ecdsa_shares[&self.participants[0]].group_public_key
+    }
+
+    /// Root group public key for Domain 1 (`Ed25519`).
+    #[must_use]
+    pub fn ed25519_root_pk(&self) -> curve25519_dalek::edwards::EdwardsPoint {
+        self.ed25519_shares[&self.participants[0]].group_public_key
+    }
+
+    /// Root group public key for Domain 2 (`Bls12381G2`).
+    #[must_use]
+    pub fn bls_root_pk(&self) -> bls12_381::G2Projective {
+        self.bls_shares[&self.participants[0]].group_public_key
+    }
+
+    /// Default active signer subset (`1..=threshold`).
+    #[must_use]
+    pub fn default_signers(&self) -> Vec<u16> {
+        self.participants[..usize::from(self.threshold)].to_vec()
+    }
+
+    /// Derives the caller-isolated child public key (or CKD target G1 hash point) for a domain.
+    pub fn derive_public_key(
+        &self,
+        domain_id: u64,
+        caller: Name,
+        path: &str,
+    ) -> MpcResult<DerivedPublicKeyResponse> {
+        match domain_id {
+            DOMAIN_ECDSA_SECP256K1 => {
+                let tweak = derive_tweak(&self.chain_id, caller, path);
+                let pk = derive_secp256k1_child_pk(&self.ecdsa_root_pk(), &tweak);
+                Ok(DerivedPublicKeyResponse {
+                    chain_id: self.chain_id.to_string(),
+                    domain_id,
+                    curve: CurveKind::Secp256k1,
+                    caller: caller.to_string(),
+                    path: path.to_owned(),
+                    derivation_digest_hex: hex::encode(tweak),
+                    derived_public_key_hex: Secp256k1::point_to_hex(&pk),
+                })
+            }
+            DOMAIN_FROST_ED25519 => {
+                let tweak = derive_tweak(&self.chain_id, caller, path);
+                let pk = derive_ed25519_child_pk(&self.ed25519_root_pk(), &tweak);
+                Ok(DerivedPublicKeyResponse {
+                    chain_id: self.chain_id.to_string(),
+                    domain_id,
+                    curve: CurveKind::Ed25519,
+                    caller: caller.to_string(),
+                    path: path.to_owned(),
+                    derivation_digest_hex: hex::encode(tweak),
+                    derived_public_key_hex: Ed25519::point_to_hex(&pk),
+                })
+            }
+            DOMAIN_CKD_BLS12381 => {
+                let app_id = derive_app_id(&self.chain_id, caller, path);
+                let h_app = ckd_hash_to_g1(&self.bls_root_pk(), &app_id);
+                Ok(DerivedPublicKeyResponse {
+                    chain_id: self.chain_id.to_string(),
+                    domain_id,
+                    curve: CurveKind::Bls12381,
+                    caller: caller.to_string(),
+                    path: path.to_owned(),
+                    derivation_digest_hex: hex::encode(app_id),
+                    derived_public_key_hex: hex::encode(g1_to_spring_le(&h_app)),
+                })
+            }
+            _ => Err(MpcError::InvalidParameters(format!(
+                "unknown domain_id {domain_id}"
+            ))),
+        }
+    }
+
+    /// Runs Domain 0 presignature-free 3-round ECDSA signing for `signers`.
+    pub fn sign_ecdsa(
+        &mut self,
+        signers: &[u16],
+        caller: Name,
+        path: &str,
+        msg_hash: &[u8; 32],
+        request_key: Option<String>,
+    ) -> MpcResult<(EcdsaSignature, SignedResponse)> {
+        let (t1, t2) = match self.beaver_pool.pop_front() {
+            Some(pair) => pair,
+            None => generate_beaver_triple_pair(self.threshold, &self.participants)?,
+        };
+        let tweak = derive_tweak(&self.chain_id, caller, path);
+        let sig = sign_threshold_ecdsa(&self.ecdsa_shares, t1, t2, signers, msg_hash, &tweak)?;
+        let derived_pk = derive_secp256k1_child_pk(&self.ecdsa_root_pk(), &tweak);
+        let key = self.resolve_request_key(request_key);
+        let resp = SignedResponse {
+            request_key: key.clone(),
+            chain_id: self.chain_id.to_string(),
+            domain_id: DOMAIN_ECDSA_SECP256K1,
+            epoch: self.epoch,
+            signers: signers.to_vec(),
+            caller: caller.to_string(),
+            path: path.to_owned(),
+            derived_public_key_hex: Secp256k1::point_to_hex(&derived_pk),
+            derivation_digest_hex: hex::encode(tweak),
+            output: ThresholdOutput::EcdsaSecp256k1 {
+                antelope_compact_hex: hex::encode(sig.to_antelope_compact()),
+                eth_65_hex: hex::encode(sig.to_eth_65()),
+                signature: sig.clone(),
+            },
+        };
+        self.responses.insert(key, resp.clone());
+        Ok((sig, resp))
+    }
+
+    /// Runs Domain 1 RFC 9591 FROST 2-round Ed25519 signing for `signers`.
+    pub fn sign_frost_ed25519(
+        &mut self,
+        signers: &[u16],
+        caller: Name,
+        path: &str,
+        message: &[u8],
+        request_key: Option<String>,
+    ) -> MpcResult<(FrostEd25519Signature, SignedResponse)> {
+        let tweak = derive_tweak(&self.chain_id, caller, path);
+        let sig = sign_frost_ed25519(&self.ed25519_shares, signers, message, &tweak)?;
+        let derived_pk = derive_ed25519_child_pk(&self.ed25519_root_pk(), &tweak);
+        let key = self.resolve_request_key(request_key);
+        let resp = SignedResponse {
+            request_key: key.clone(),
+            chain_id: self.chain_id.to_string(),
+            domain_id: DOMAIN_FROST_ED25519,
+            epoch: self.epoch,
+            signers: signers.to_vec(),
+            caller: caller.to_string(),
+            path: path.to_owned(),
+            derived_public_key_hex: Ed25519::point_to_hex(&derived_pk),
+            derivation_digest_hex: hex::encode(tweak),
+            output: ThresholdOutput::FrostEd25519 {
+                signature_hex: hex::encode(&sig.bytes),
+                signature: sig.clone(),
+            },
+        };
+        self.responses.insert(key, resp.clone());
+        Ok((sig, resp))
+    }
+
+    /// Runs Domain 2 1-round BLS12-381 publicly verifiable CKD for `signers`.
+    pub fn derive_ckd(
+        &mut self,
+        signers: &[u16],
+        caller: Name,
+        path: &str,
+        caller_key: &CkdPublicBlindingKey,
+        request_key: Option<String>,
+    ) -> MpcResult<(CkdEncryptedOutput, SignedResponse)> {
+        let app_id = derive_app_id(&self.chain_id, caller, path);
+        let enc = run_threshold_ckd(&self.bls_shares, signers, &app_id, caller_key)?;
+        let h_app = ckd_hash_to_g1(&self.bls_root_pk(), &app_id);
+        let key = self.resolve_request_key(request_key);
+        let resp = SignedResponse {
+            request_key: key.clone(),
+            chain_id: self.chain_id.to_string(),
+            domain_id: DOMAIN_CKD_BLS12381,
+            epoch: self.epoch,
+            signers: signers.to_vec(),
+            caller: caller.to_string(),
+            path: path.to_owned(),
+            derived_public_key_hex: hex::encode(g1_to_spring_le(&h_app)),
+            derivation_digest_hex: hex::encode(app_id),
+            output: ThresholdOutput::CkdBls12381 {
+                output: enc.to_wire(),
+            },
+        };
+        self.responses.insert(key, resp.clone());
+        Ok((enc, resp))
+    }
+
+    /// Verifies a finalized `mpc.signer::sign` proof via the embedded [`SavannaMpcObserver`] and
+    /// immediately executes threshold signing for the requested domain.
+    pub fn observe_and_sign(
+        &mut self,
+        signers: &[u16],
+        envelope: &SignRequestProofEnvelope,
+        ckd_caller_key: Option<&CkdPublicBlindingKey>,
+    ) -> MpcResult<SignedResponse> {
+        let verified = {
+            let obs = self.observer.as_mut().ok_or_else(|| {
+                MpcError::Observer("no SavannaMpcObserver attached to coordinator".into())
+            })?;
+            obs.observe_sign_request(envelope)?
+        };
+        let req_key = format!("{}:{}", verified.block_num, verified.global_sequence);
+        match verified.payload.domain_id {
+            DOMAIN_ECDSA_SECP256K1 => {
+                let (_, resp) = self.sign_ecdsa(
+                    signers,
+                    verified.payload.caller,
+                    &verified.payload.path,
+                    verified.payload.payload_hash.as_bytes(),
+                    Some(req_key),
+                )?;
+                Ok(resp)
+            }
+            DOMAIN_FROST_ED25519 => {
+                let (_, resp) = self.sign_frost_ed25519(
+                    signers,
+                    verified.payload.caller,
+                    &verified.payload.path,
+                    verified.payload.payload_hash.as_bytes(),
+                    Some(req_key),
+                )?;
+                Ok(resp)
+            }
+            DOMAIN_CKD_BLS12381 => {
+                let ckd_key = ckd_caller_key.ok_or_else(|| {
+                    MpcError::InvalidParameters(
+                        "Domain 2 CKD requires caller ephemeral CkdPublicBlindingKey".into(),
+                    )
+                })?;
+                let (_, resp) = self.derive_ckd(
+                    signers,
+                    verified.payload.caller,
+                    &verified.payload.path,
+                    ckd_key,
+                    Some(req_key),
+                )?;
+                Ok(resp)
+            }
+            other => Err(MpcError::InvalidParameters(format!(
+                "unsupported domain_id {other} in verified sign request"
+            ))),
+        }
+    }
+
+    /// Looks up a cached signature/CKD response by `request_key` (Mode 2 off-chain fetch).
+    #[must_use]
+    pub fn get_response(&self, request_key: &str) -> Option<&SignedResponse> {
+        self.responses.get(request_key)
+    }
+
+    /// Returns a JSON-serializable snapshot of coordinator & observer state.
+    #[must_use]
+    pub fn status(&self) -> CoordinatorStatus {
+        CoordinatorStatus {
+            chain_id: self.chain_id.to_string(),
+            epoch: self.epoch,
+            threshold: self.threshold,
+            participants: self.participants.clone(),
+            domains: vec![
+                DomainStatus {
+                    domain_id: DOMAIN_ECDSA_SECP256K1,
+                    curve: CurveKind::Secp256k1,
+                    purpose: "sign".into(),
+                    threshold: self.threshold,
+                    epoch: self.epoch,
+                    root_public_key_hex: Secp256k1::point_to_hex(&self.ecdsa_root_pk()),
+                },
+                DomainStatus {
+                    domain_id: DOMAIN_FROST_ED25519,
+                    curve: CurveKind::Ed25519,
+                    purpose: "sign".into(),
+                    threshold: self.threshold,
+                    epoch: self.epoch,
+                    root_public_key_hex: Ed25519::point_to_hex(&self.ed25519_root_pk()),
+                },
+                DomainStatus {
+                    domain_id: DOMAIN_CKD_BLS12381,
+                    curve: CurveKind::Bls12381,
+                    purpose: "ckd".into(),
+                    threshold: self.threshold,
+                    epoch: self.epoch,
+                    root_public_key_hex: Bls12381G2::point_to_hex(&self.bls_root_pk()),
+                },
+            ],
+            beaver_triple_pairs_available: self.beaver_pool.len(),
+            cached_responses: self.responses.len(),
+            observer: self.observer.as_ref().map(SavannaMpcObserver::status),
+        }
+    }
+
+    fn resolve_request_key(&mut self, provided: Option<String>) -> String {
+        match provided {
+            Some(k) => k,
+            None => {
+                self.direct_counter += 1;
+                format!("direct:{}", self.direct_counter)
+            }
+        }
+    }
+}
+
+/// Running handle for the companion HTTP+JSON status / signature fetch server.
+pub struct MpcHttpServer {
+    local_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl MpcHttpServer {
+    /// Starts the HTTP+JSON server on `bind_addr` (pass `"127.0.0.1:0"` for ephemeral port).
+    pub fn start(bind_addr: &str, coordinator: Arc<Mutex<MpcCoordinator>>) -> MpcResult<Self> {
+        let listener = TcpListener::bind(bind_addr)
+            .map_err(|e| MpcError::Protocol(format!("bind {bind_addr} failed: {e}")))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| MpcError::Protocol(e.to_string()))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| MpcError::Protocol(e.to_string()))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let join = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        let _ = handle_http_connection(stream, &coordinator);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            local_addr,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    /// Actual bound socket address.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Gracefully stops the listener thread.
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for MpcHttpServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn handle_http_connection(
+    mut stream: TcpStream,
+    coordinator: &Arc<Mutex<MpcCoordinator>>,
+) -> MpcResult<()> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let (method, target, body) = match read_http_request(&mut stream) {
+        Ok(req) => req,
+        Err(msg) => {
+            write_json_response(&mut stream, 400, &serde_json::json!({ "error": msg }))?;
+            return Ok(());
+        }
+    };
+
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let (status, payload) = match (method.as_str(), path) {
+        ("GET", "/v1/mpc/status") => {
+            let guard = coordinator.lock().expect("coordinator lock");
+            (
+                200,
+                serde_json::to_value(guard.status()).expect("status json"),
+            )
+        }
+        ("GET", "/v1/mpc/public_key") => handle_public_key_query(coordinator, query),
+        ("GET", p) if p.starts_with("/v1/mpc/signature/") => {
+            let key = &p["/v1/mpc/signature/".len()..];
+            let guard = coordinator.lock().expect("coordinator lock");
+            match guard.get_response(key) {
+                Some(resp) => (200, serde_json::to_value(resp).expect("resp json")),
+                None => (
+                    404,
+                    serde_json::json!({ "error": format!("signature not found for key '{key}'") }),
+                ),
+            }
+        }
+        ("POST", "/v1/mpc/observe_and_sign") => handle_observe_and_sign(coordinator, &body),
+        ("POST", "/v1/mpc/refresh") => handle_refresh(coordinator, &body),
+        _ => (
+            404,
+            serde_json::json!({ "error": format!("unknown route {method} {path}") }),
+        ),
+    };
+    write_json_response(&mut stream, status, &payload)
+}
+
+fn handle_public_key_query(
+    coordinator: &Arc<Mutex<MpcCoordinator>>,
+    query: &str,
+) -> (u16, serde_json::Value) {
+    let params = parse_query(query);
+    let domain_id: u64 = match params.get("domain_id").and_then(|s| s.parse().ok()) {
+        Some(v) => v,
+        None => {
+            return (
+                400,
+                serde_json::json!({ "error": "missing or invalid query param 'domain_id'" }),
+            );
+        }
+    };
+    let caller = match params.get("caller").and_then(|s| Name::from_str(s).ok()) {
+        Some(n) => n,
+        None => {
+            return (
+                400,
+                serde_json::json!({ "error": "missing or invalid Antelope Name 'caller'" }),
+            );
+        }
+    };
+    let path = params.get("path").map(String::as_str).unwrap_or("");
+    let guard = coordinator.lock().expect("coordinator lock");
+    match guard.derive_public_key(domain_id, caller, path) {
+        Ok(res) => (200, serde_json::to_value(res).expect("pk json")),
+        Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+fn handle_observe_and_sign(
+    coordinator: &Arc<Mutex<MpcCoordinator>>,
+    body: &[u8],
+) -> (u16, serde_json::Value) {
+    let envelope: SignRequestProofEnvelope = match serde_json::from_slice(body) {
+        Ok(env) => env,
+        Err(e) => {
+            return (
+                400,
+                serde_json::json!({ "error": format!("invalid SignRequestProofEnvelope JSON: {e}") }),
+            );
+        }
+    };
+    let mut guard = coordinator.lock().expect("coordinator lock");
+    let signers = guard.default_signers();
+    match guard.observe_and_sign(&signers, &envelope, None) {
+        Ok(resp) => (200, serde_json::to_value(resp).expect("resp json")),
+        Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+#[derive(Deserialize)]
+struct RefreshRequest {
+    new_threshold: u16,
+}
+
+fn handle_refresh(
+    coordinator: &Arc<Mutex<MpcCoordinator>>,
+    body: &[u8],
+) -> (u16, serde_json::Value) {
+    let req: RefreshRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                400,
+                serde_json::json!({ "error": format!("invalid refresh JSON: {e}") }),
+            );
+        }
+    };
+    let mut guard = coordinator.lock().expect("coordinator lock");
+    match guard.proactive_refresh_all(req.new_threshold) {
+        Ok(epoch) => (
+            200,
+            serde_json::json!({ "refreshed": true, "epoch": epoch }),
+        ),
+        Err(e) => (400, serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+fn parse_query(query: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    map
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>), String> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).map_err(|e| format!("read: {e}"))?;
+        if n == 0 {
+            return Err("unexpected EOF reading HTTP headers".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err("HTTP headers exceed 64 KiB limit".into());
+        }
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| "non-UTF-8 HTTP headers")?;
+    let mut lines = head.lines();
+    let request_line = lines.next().ok_or("empty HTTP request line")?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or("missing HTTP method")?.to_owned();
+    let target = parts.next().ok_or("missing HTTP target")?.to_owned();
+
+    let mut content_length: usize = 0;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value
+                .trim()
+                .parse()
+                .map_err(|_| "invalid Content-Length header")?;
+        }
+    }
+    if content_length > 4 * 1024 * 1024 {
+        return Err("HTTP body exceeds 4 MiB limit".into());
+    }
+    let body_start = header_end + 4;
+    let mut body = buf[body_start..].to_vec();
+    while body.len() < content_length {
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("read body: {e}"))?;
+        if n == 0 {
+            return Err("unexpected EOF reading HTTP body".into());
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+    Ok((method, target, body))
+}
+
+fn write_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    value: &serde_json::Value,
+) -> MpcResult<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let body = serde_json::to_string(value).map_err(|e| MpcError::Encoding(e.to_string()))?;
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(resp.as_bytes())
+        .map_err(|e| MpcError::Protocol(format!("HTTP write failed: {e}")))
+}

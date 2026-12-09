@@ -16,6 +16,7 @@ members = [
     "crates/node/antelope-node",
     "crates/tools/antelope-light-wasm",
     "crates/tools/antelope-playground",
+    "crates/tools/antelope-mpc",
     "crates/harness/antelope-conformance",
     "crates/harness/antelope-vm-suite",
     "spikes/bytecode-census",

@@ -192,6 +192,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "antelope-mpc"
+version = "0.1.0-beta.6"
+dependencies = [
+ "antelope-crypto",
+ "antelope-finality",
+ "antelope-light-wasm",
+ "antelope-primitives",
+ "anyhow",
+ "bls12_381",
+ "clap",
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "hex",
+ "k256",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+ "thiserror",
+]
+
+[[package]]
 name = "antelope-node"
 version = "0.1.0-beta.6"
 dependencies = [
