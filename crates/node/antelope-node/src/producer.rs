@@ -149,6 +149,12 @@ pub struct ProducerNodeConfig {
     /// Defaults to `0` for embedders; `antelope-node run` resolves Spring's default
     /// ([`DEFAULT_PRODUCTION_PAUSE_VOTE_TIMEOUT_MS`]).
     pub production_pause_vote_timeout_ms: u32,
+    /// Serve `POST /v1/chain/get_accounts_by_authorizers` (Spring `enable-account-queries`).
+    /// Default `false`: the route is then an unknown endpoint and is not advertised (PRR-044).
+    pub enable_account_queries: bool,
+    /// Read-only transaction options (Spring `read-only-threads` and window options, PRR-012).
+    /// Unset threads resolve to `3` on a non-producer node with the HTTP API, `0` otherwise.
+    pub read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions,
 }
 
 impl fmt::Debug for ProducerNodeConfig {
@@ -175,6 +181,8 @@ impl fmt::Debug for ProducerNodeConfig {
             .field("runtime_options", &self.runtime_options)
             .field("ha_mesh", &self.ha_mesh)
             .field("max_reversible_blocks", &self.max_reversible_blocks)
+            .field("enable_account_queries", &self.enable_account_queries)
+            .field("read_only_trx", &self.read_only_trx)
             .field(
                 "production_pause_vote_timeout_ms",
                 &self.production_pause_vote_timeout_ms,
@@ -203,6 +211,8 @@ impl Default for ProducerNodeConfig {
             max_reversible_blocks: DEFAULT_MAX_REVERSIBLE_BLOCKS,
             wall_clock: system_wall_clock(),
             production_pause_vote_timeout_ms: 0,
+            enable_account_queries: false,
+            read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions::default(),
         }
     }
 }
@@ -257,7 +267,7 @@ const fn default_greylist_limit() -> u32 {
 impl Default for ProducerRuntimeOptions {
     fn default() -> Self {
         Self {
-            max_transaction_time: 30,
+            max_transaction_time: crate::trx_time_limits::DEFAULT_MAX_TRANSACTION_TIME_MS,
             max_irreversible_block_age: -1,
             produce_block_offset_ms: DEFAULT_PRODUCE_BLOCK_OFFSET_MS,
             produce_time_offset_us: 0,
@@ -353,7 +363,10 @@ impl ProducerRuntimeOptions {
     ) -> Result<()> {
         let mut next = self.clone();
         if let Some(v) = update.max_transaction_time {
-            anyhow::ensure!(v > 0, "max_transaction_time must be > 0");
+            // Spring: a negative value means unlimited; 0 would fail every transaction
+            // (PRR-012).
+            crate::trx_time_limits::validate_max_transaction_time_ms(v)
+                .map_err(|e| anyhow::anyhow!(e))?;
             next.max_transaction_time = v;
         }
         if let Some(v) = update.max_irreversible_block_age {
@@ -2931,6 +2944,73 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn prr012_runtime_options_accept_negative_unlimited_and_reject_zero_max_trx_time() {
+        let t = prr012_timing();
+        let mut opts = ProducerRuntimeOptions::default();
+        let set = |v| ProducerRuntimeOptionsUpdate {
+            max_transaction_time: Some(v),
+            ..ProducerRuntimeOptionsUpdate::default()
+        };
+        // Spring: a negative max-transaction-time means unlimited.
+        opts.apply_update(&set(-1), &t).expect("-1 is unlimited");
+        assert_eq!(opts.max_transaction_time, -1);
+        opts.apply_update(&set(100), &t).expect("positive value");
+        assert_eq!(opts.max_transaction_time, 100);
+        assert!(opts.apply_update(&set(0), &t).is_err());
+        assert_eq!(
+            opts.max_transaction_time, 100,
+            "rejected update leaves value"
+        );
+    }
+
+    fn prr012_timing() -> TimingSpec {
+        TimingSpec {
+            block_interval_ms: 500,
+            epoch_ms: 946_684_800_000,
+            blocks_per_round: 12,
+        }
+    }
+
+    #[test]
+    fn prr012_rejected_runtime_options_update_is_atomic() {
+        let t = prr012_timing();
+        let mut opts = ProducerRuntimeOptions {
+            max_transaction_time: 250,
+            ..ProducerRuntimeOptions::default()
+        };
+        let before = opts.clone();
+        // A valid `max_transaction_time` paired with an invalid later field must not be
+        // half-applied: the whole update is rejected and nothing changes.
+        for bad in [
+            ProducerRuntimeOptionsUpdate {
+                max_transaction_time: Some(500),
+                cpu_effort_percent: Some(0),
+                ..ProducerRuntimeOptionsUpdate::default()
+            },
+            ProducerRuntimeOptionsUpdate {
+                max_transaction_time: Some(-1),
+                produce_time_offset_us: Some(-10),
+                last_block_cpu_effort_percent: Some(101),
+                ..ProducerRuntimeOptionsUpdate::default()
+            },
+            ProducerRuntimeOptionsUpdate {
+                max_transaction_time: Some(500),
+                max_scheduled_transaction_time_per_block_ms: Some(-1),
+                ..ProducerRuntimeOptionsUpdate::default()
+            },
+        ] {
+            assert!(
+                opts.apply_update(&bad, &t).is_err(),
+                "{bad:?} must be rejected"
+            );
+            assert_eq!(
+                opts, before,
+                "rejected update {bad:?} must not change options"
+            );
+        }
+    }
+
     fn mk_dummy_packed_tx(exp_sec: u32, salt: u8) -> PackedTransaction {
         let trx = Transaction {
             header: TransactionHeader {
@@ -4316,6 +4396,43 @@ mod prr043_step6_tests {
             &t,
         );
         assert!(err.is_err());
+        assert_eq!(opts, before);
+    }
+
+    /// One runtime update carrying both a produce-block offset and a `max_transaction_time`
+    /// applies both: the offset follows Spring `set_produce_block_offset` and the transaction
+    /// time follows Spring `max-transaction-time`, where a negative value means unlimited
+    /// (PRR-043, PRR-012).
+    #[test]
+    fn runtime_options_update_applies_offset_and_max_transaction_time_together() {
+        let t = mainnet_timing();
+        let mut opts = ProducerRuntimeOptions::default();
+        opts.apply_update(
+            &update(r#"{"produce_block_offset_ms":300,"max_transaction_time":-1}"#).unwrap(),
+            &t,
+        )
+        .expect("offset and unlimited max_transaction_time");
+        assert_eq!(opts.produce_block_offset_ms, 300);
+        assert_eq!(opts.max_transaction_time, -1);
+
+        opts.apply_update(
+            &update(r#"{"produce_block_offset_ms":0,"max_transaction_time":45}"#).unwrap(),
+            &t,
+        )
+        .expect("zero offset and a positive max_transaction_time");
+        assert_eq!(opts.produce_block_offset_ms, 0);
+        assert_eq!(opts.max_transaction_time, 45);
+
+        // A valid unlimited max_transaction_time with an out-of-range offset changes nothing.
+        let before = opts.clone();
+        assert!(
+            opts.apply_update(
+                &update(r#"{"produce_block_offset_ms":6000,"max_transaction_time":-1}"#)
+                    .unwrap(),
+                &t,
+            )
+            .is_err()
+        );
         assert_eq!(opts, before);
     }
 

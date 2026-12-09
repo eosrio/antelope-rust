@@ -33,6 +33,7 @@ pub mod ship_store;
 pub mod ship_store_spring;
 pub mod snapshot_import_marker;
 pub mod tail_recovery;
+pub mod trx_time_limits;
 mod vote_processor;
 pub mod wormwire;
 pub mod zstd_segment;

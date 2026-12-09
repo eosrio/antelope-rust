@@ -1159,6 +1159,33 @@ pub struct RunNodeArgs {
     /// Deprecated: no effect on block production timing (use --produce-block-offset-ms).
     #[arg(long, allow_hyphen_values = true, value_name = "US")]
     pub last_block_time_offset_us: Option<i32>,
+
+    /// Serve `POST /v1/chain/get_accounts_by_authorizers` (Spring `enable-account-queries`;
+    /// default: false).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub enable_account_queries: Option<bool>,
+
+    /// Speculative transaction time limit in milliseconds (Spring `max-transaction-time`;
+    /// default: 30; negative = unlimited; 0 is rejected).
+    #[arg(
+        long = "max-transaction-time",
+        allow_hyphen_values = true,
+        value_name = "MS"
+    )]
+    pub max_transaction_time_ms: Option<i32>,
+
+    /// Spring `read-only-threads` (0 disables `send_read_only_transaction`; default: 3 on a
+    /// non-producer node with `--http-listen`, 0 otherwise; not allowed on a producer).
+    #[arg(long, value_name = "N")]
+    pub read_only_threads: Option<u32>,
+
+    /// Spring `read-only-write-window-time-us` (default: 200000).
+    #[arg(long, value_name = "US")]
+    pub read_only_write_window_time_us: Option<u32>,
+
+    /// Spring `read-only-read-window-time-us` (default: 60000; must be > 10000).
+    #[arg(long, value_name = "US")]
+    pub read_only_read_window_time_us: Option<u32>,
 }
 
 impl RunNodeArgs {
@@ -1236,6 +1263,11 @@ impl RunNodeArgs {
             cpu_effort_percent: self.cpu_effort_percent,
             produce_time_offset_us: self.produce_time_offset_us,
             last_block_time_offset_us: self.last_block_time_offset_us,
+            enable_account_queries: self.enable_account_queries,
+            max_transaction_time_ms: self.max_transaction_time_ms,
+            read_only_threads: self.read_only_threads,
+            read_only_write_window_time_us: self.read_only_write_window_time_us,
+            read_only_read_window_time_us: self.read_only_read_window_time_us,
         };
         let resolved = resolve_run_options(file_cfg, overrides)?;
         Ok((config_path, resolved))
@@ -1311,6 +1343,17 @@ impl std::fmt::Debug for RunNodeArgs {
             .field("cpu_effort_percent", &self.cpu_effort_percent)
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
+            .field("enable_account_queries", &self.enable_account_queries)
+            .field("max_transaction_time_ms", &self.max_transaction_time_ms)
+            .field("read_only_threads", &self.read_only_threads)
+            .field(
+                "read_only_write_window_time_us",
+                &self.read_only_write_window_time_us,
+            )
+            .field(
+                "read_only_read_window_time_us",
+                &self.read_only_read_window_time_us,
+            )
             .finish()
     }
 }
@@ -1847,6 +1890,7 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
     );
     let runtime_options = ProducerRuntimeOptions {
         produce_block_offset_ms: opts.produce_block_offset_ms,
+        max_transaction_time: opts.max_transaction_time_ms,
         cpu_effort_percent: opts.cpu_effort_percent,
         last_block_cpu_effort_percent: opts.cpu_effort_percent,
         produce_time_offset_us: opts.produce_time_offset_us,
@@ -1870,6 +1914,12 @@ async fn run_full_node_cmd(args: RunNodeArgs) -> Result<()> {
         ha_mesh: opts.ha_mesh,
         max_reversible_blocks: opts.max_reversible_blocks,
         production_pause_vote_timeout_ms: opts.production_pause_vote_timeout_ms,
+        enable_account_queries: opts.enable_account_queries,
+        read_only_trx: antelope_node::trx_time_limits::ReadOnlyTrxOptions {
+            threads: Some(opts.read_only_trx.threads),
+            write_window_time_us: opts.read_only_trx.write_window_time_us,
+            read_window_time_us: opts.read_only_trx.read_window_time_us,
+        },
         ..ProducerNodeConfig::default()
     };
 
@@ -3247,6 +3297,54 @@ mod tests {
             };
             run_scaffold(cli).expect("spec should validate cleanly");
         }
+    }
+
+    #[test]
+    fn prr012_prr044_parses_account_query_and_trx_time_flags() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["antelope-node", "run", "--spec", "specs/telos-testnet.toml"];
+            argv.extend_from_slice(extra);
+            match Cli::try_parse_from(argv).map(|cli| cli.command) {
+                Ok(Some(Commands::Run(args))) => Ok(args),
+                Ok(_) => panic!("expected Run subcommand"),
+                Err(e) => Err(e),
+            }
+        };
+
+        let none = parse(&[]).expect("no flags");
+        assert_eq!(none.enable_account_queries, None);
+        assert_eq!(none.max_transaction_time_ms, None);
+        assert_eq!(none.read_only_threads, None);
+
+        // Bare flag means true, even when followed by another flag.
+        let bare = parse(&["--enable-account-queries", "--max-transaction-time", "-1"])
+            .expect("bare flag and negative ms");
+        assert_eq!(bare.enable_account_queries, Some(true));
+        assert_eq!(bare.max_transaction_time_ms, Some(-1));
+
+        let off = parse(&[
+            "--enable-account-queries=false",
+            "--max-transaction-time=-5",
+        ])
+        .expect("explicit false and negative ms with equals");
+        assert_eq!(off.enable_account_queries, Some(false));
+        assert_eq!(off.max_transaction_time_ms, Some(-5));
+        // `require_equals`: a detached value is not consumed by the flag.
+        assert!(parse(&["--enable-account-queries", "false"]).is_err());
+
+        let ro = parse(&[
+            "--read-only-threads",
+            "0",
+            "--read-only-write-window-time-us",
+            "150000",
+            "--read-only-read-window-time-us",
+            "45000",
+        ])
+        .expect("read-only flags");
+        assert_eq!(ro.read_only_threads, Some(0));
+        assert_eq!(ro.read_only_write_window_time_us, Some(150_000));
+        assert_eq!(ro.read_only_read_window_time_us, Some(45_000));
+        assert!(parse(&["--read-only-threads", "-1"]).is_err());
     }
 
     #[test]

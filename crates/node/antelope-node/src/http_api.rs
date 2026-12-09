@@ -116,6 +116,14 @@ pub struct HttpApiConfig {
     /// Enables `/v1/producer/{pause,resume,paused,get_runtime_options,update_runtime_options,
     /// schedule_protocol_feature_activations}`. Disabled (`false` -> `403`) by default.
     pub enable_producer_api: bool,
+    /// Serves `POST /v1/chain/get_accounts_by_authorizers` (Spring `enable-account-queries`).
+    /// Disabled by default: the route is then an unknown endpoint (`404`) and is not listed in
+    /// `/v1/node/get_supported_apis` (PRR-044).
+    pub enable_account_queries: bool,
+    /// Executes `POST /v1/chain/send_read_only_transaction` (Spring `read-only-threads > 0`).
+    /// When `false` the route stays listed and fails with `unsupported_feature` (`3100008`,
+    /// PRR-012). Enabled by default, as on a Spring API node.
+    pub read_only_trx_enabled: bool,
     /// Optional `Access-Control-Allow-Origin` header value (e.g. `Some("*".into())`).
     pub cors_origin: Option<String>,
     /// Short server version hash/tag emitted in `/v1/chain/get_info` (`server_version`).
@@ -141,6 +149,8 @@ impl HttpApiConfig {
             max_table_rows_limit: DEFAULT_HTTP_MAX_TABLE_ROWS_LIMIT,
             enable_admin_snapshot_api: false,
             enable_producer_api: false,
+            enable_account_queries: false,
+            read_only_trx_enabled: true,
             cors_origin: None,
             server_version: format!("antelope-rust-{ver}"),
             server_version_string: format!("v{ver}"),
@@ -347,6 +357,9 @@ pub enum SpringRpcError {
     IrrelevantAuthException(String),
     /// `3100002` (`unknown_block_exception`, HTTP `400`) — requested block height or ID does not exist.
     UnknownBlockException(String),
+    /// `3100008` (`unsupported_feature`, HTTP `500`) — feature not enabled on this node (e.g.
+    /// `send_read_only_transaction` with `read-only-threads = 0`).
+    UnsupportedFeature(String),
     /// `3110000` (`plugin_exception`, HTTP `403`) — disabled or forbidden admin/producer API route.
     PluginException(String),
     /// `3200006` (`invalid_http_request`, HTTP `400`/`404`/`405`/`413`/`431`) — HTTP framing, unknown route, wrong method, or size limit error.
@@ -400,6 +413,7 @@ impl SpringRpcError {
             Self::UnsatisfiedAuthorization(_) => 3_090_003,
             Self::IrrelevantAuthException(_) => 3_090_005,
             Self::UnknownBlockException(_) => 3_100_002,
+            Self::UnsupportedFeature(_) => 3_100_008,
             Self::PluginException(_) => 3_110_000,
             Self::InvalidHttpRequest { .. } => 3_200_006,
         }
@@ -444,6 +458,7 @@ impl SpringRpcError {
             Self::UnsatisfiedAuthorization(_) => "unsatisfied_authorization",
             Self::IrrelevantAuthException(_) => "irrelevant_auth_exception",
             Self::UnknownBlockException(_) => "unknown_block_exception",
+            Self::UnsupportedFeature(_) => "unsupported_feature",
             Self::PluginException(_) => "plugin_exception",
             Self::InvalidHttpRequest { .. } => "invalid_http_request",
         }
@@ -496,6 +511,7 @@ impl SpringRpcError {
             }
             Self::IrrelevantAuthException(_) => "Irrelevant authority included",
             Self::UnknownBlockException(_) => "Unknown block",
+            Self::UnsupportedFeature(_) => "Feature is currently unsupported",
             Self::PluginException(_) => "Plugin exception",
             Self::InvalidHttpRequest { .. } => "invalid http request",
         }
@@ -542,7 +558,8 @@ impl SpringRpcError {
             | Self::TxCpuUsageExceeded(_)
             | Self::TxDuplicateSig(_)
             | Self::TxIrrelevantSig(_)
-            | Self::IrrelevantAuthException(_) => 500,
+            | Self::IrrelevantAuthException(_)
+            | Self::UnsupportedFeature(_) => 500,
         }
     }
 
@@ -594,6 +611,7 @@ impl SpringRpcError {
             | Self::UnsatisfiedAuthorization(m)
             | Self::IrrelevantAuthException(m)
             | Self::UnknownBlockException(m)
+            | Self::UnsupportedFeature(m)
             | Self::PluginException(m)
             | Self::InvalidHttpRequest { detail: m, .. }
             | Self::ServiceUnavailable(m) => m.as_str(),
@@ -2156,7 +2174,6 @@ const BASE_SUPPORTED_APIS: &[&str] = &[
     "/v1/chain/abi_json_to_bin",
     "/v1/chain/get_abi",
     "/v1/chain/get_account",
-    "/v1/chain/get_accounts_by_authorizers",
     "/v1/chain/get_action_proof",
     "/v1/chain/get_block",
     "/v1/chain/get_block_header",
@@ -2222,8 +2239,12 @@ fn dispatch_http_request(
             .and_then(|()| handle_get_action_proof(service, body)),
         "/v1/chain/get_account" => require_post(is_post, method, method_tag)
             .and_then(|()| handle_get_account(service, body)),
-        "/v1/chain/get_accounts_by_authorizers" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_get_accounts_by_authorizers(service, body)),
+        // Spring registers this route only with `enable-account-queries` (PRR-044); otherwise it
+        // falls through to the unknown-endpoint arm.
+        "/v1/chain/get_accounts_by_authorizers" if config.enable_account_queries => {
+            require_post(is_post, method, method_tag)
+                .and_then(|()| handle_get_accounts_by_authorizers(service, body))
+        }
         "/v1/chain/get_abi" => {
             require_post(is_post, method, method_tag).and_then(|()| handle_get_abi(service, body))
         }
@@ -2252,7 +2273,21 @@ fn dispatch_http_request(
                 .and_then(|()| handle_push_transaction(service, body, false, 202))
         }
         "/v1/chain/send_read_only_transaction" => require_post(is_post, method, method_tag)
-            .and_then(|()| handle_push_transaction(service, body, true, 200)),
+            .and_then(|()| {
+                // Spring `CALL_ASYNC` parses the (required) params before the handler checks
+                // the read-only gate, so body errors win over `unsupported_feature`.
+                require_params_body(body)?;
+                parse_json_object(body)?;
+                // Spring `chain_plugin.cpp:2614`: the route stays registered, and fails with
+                // `unsupported_feature` when read-only execution is disabled (PRR-012).
+                if config.read_only_trx_enabled {
+                    handle_push_transaction(service, body, true, 200)
+                } else {
+                    Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+                        crate::trx_time_limits::READ_ONLY_DISABLED_MESSAGE.to_owned(),
+                    )))
+                }
+            }),
         "/v1/producer/create_snapshot" => {
             if !config.enable_admin_snapshot_api {
                 Err(ApiError::Forbidden(
@@ -2458,6 +2493,31 @@ fn encode_json_bytes<T: Serialize>(val: &T) -> Vec<u8> {
     serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec())
 }
 
+/// Spring `parse_params` with `http_params_types::params_required` (`is_empty_content`): a
+/// body that is empty, only spaces, or `{}` with only spaces/tabs inside is rejected with
+/// `invalid_http_request` (400).
+fn require_params_body(body: &[u8]) -> Result<(), ApiError> {
+    let start = body.iter().position(|&b| b != b' ').unwrap_or(body.len());
+    let end = body
+        .iter()
+        .rposition(|&b| b != b' ')
+        .map_or(start, |i| i + 1);
+    let trimmed = &body[start..end];
+    let empty_object = trimmed.len() > 1
+        && trimmed.first() == Some(&b'{')
+        && trimmed.last() == Some(&b'}')
+        && trimmed[1..trimmed.len() - 1]
+            .iter()
+            .all(|&b| b == b' ' || b == b'\t');
+    if trimmed.is_empty() || empty_object {
+        return Err(ApiError::Spring(SpringRpcError::InvalidHttpRequest {
+            http_code: 400,
+            detail: "A Request body is required".into(),
+        }));
+    }
+    Ok(())
+}
+
 fn parse_json_object(body: &[u8]) -> Result<Map<String, Value>, ApiError> {
     if body.is_empty() {
         return Ok(Map::new());
@@ -2604,7 +2664,15 @@ fn handle_get_info(
 }
 
 fn handle_get_supported_apis(config: &HttpApiConfig) -> Value {
+    // `BASE_SUPPORTED_APIS` is kept strictly sorted (unit-tested) for the `binary_search`.
     let mut apis: Vec<&str> = BASE_SUPPORTED_APIS.to_vec();
+    if config.enable_account_queries {
+        const ACCOUNT_QUERIES_API: &str = "/v1/chain/get_accounts_by_authorizers";
+        let pos = apis
+            .binary_search(&ACCOUNT_QUERIES_API)
+            .unwrap_or_else(|pos| pos);
+        apis.insert(pos, ACCOUNT_QUERIES_API);
+    }
     if config.enable_admin_snapshot_api {
         apis.push("/v1/producer/create_snapshot");
     }
@@ -5302,6 +5370,7 @@ mod tests {
         let svc = Arc::new(MockChainService::new());
         let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
         cfg.cors_origin = Some("*".into());
+        cfg.enable_account_queries = true;
         let handle = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
             .await
             .expect("bind http server");
@@ -5599,6 +5668,100 @@ mod tests {
         assert!(!svc.snapshot_called.load(Ordering::SeqCst));
 
         handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    fn supported_apis(cfg: &HttpApiConfig) -> Vec<String> {
+        handle_get_supported_apis(cfg)["apis"]
+            .as_array()
+            .expect("apis array")
+            .iter()
+            .map(|v| v.as_str().expect("api string").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn prr044_account_queries_are_an_unknown_endpoint_unless_enabled() {
+        const ROUTE: &str = "/v1/chain/get_accounts_by_authorizers";
+        let svc = MockChainService::new();
+        let body = br#"{"accounts":["alice"]}"#;
+
+        // Default (Spring `enable-account-queries = false`): unknown endpoint, not advertised.
+        let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        assert!(!cfg.enable_account_queries);
+        let (status, bytes) = dispatch_http_request(&cfg, &svc, "POST", ROUTE, body);
+        assert_eq!(status, 404, "{}", String::from_utf8_lossy(&bytes));
+        let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err.error.name, "invalid_http_request");
+        assert!(!supported_apis(&cfg).iter().any(|api| api == ROUTE));
+
+        // Opt-in: routed and advertised in sorted position.
+        let mut enabled = cfg.clone();
+        enabled.enable_account_queries = true;
+        let (status, bytes) = dispatch_http_request(&enabled, &svc, "POST", ROUTE, body);
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        let apis = supported_apis(&enabled);
+        assert!(apis.iter().any(|api| api == ROUTE));
+        let chain_apis: Vec<&String> = apis
+            .iter()
+            .filter(|api| api.starts_with("/v1/chain/"))
+            .collect();
+        let mut sorted = chain_apis.clone();
+        sorted.sort();
+        assert_eq!(chain_apis, sorted);
+        // `handle_get_supported_apis` inserts the optional route with `binary_search`, which
+        // needs the whole base list sorted and free of duplicates.
+        assert!(
+            BASE_SUPPORTED_APIS.windows(2).all(|w| w[0] < w[1]),
+            "BASE_SUPPORTED_APIS must stay strictly sorted"
+        );
+    }
+
+    #[test]
+    fn prr012_read_only_trx_disabled_returns_unsupported_feature_and_stays_listed() {
+        const ROUTE: &str = "/v1/chain/send_read_only_transaction";
+        let svc = MockChainService::new();
+        let body = br#"{"transaction":{"expiration":"2026-01-01T00:00:00","actions":[]}}"#;
+
+        let mut cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.read_only_trx_enabled = false;
+        let (status, bytes) = dispatch_http_request(&cfg, &svc, "POST", ROUTE, body);
+        assert_eq!(status, 500, "{}", String::from_utf8_lossy(&bytes));
+        let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err.code, 500);
+        assert_eq!(err.error.code, 3_100_008);
+        assert_eq!(err.error.name, "unsupported_feature");
+        assert_eq!(err.error.what, "Feature is currently unsupported");
+        assert_eq!(
+            err.error.details[0].message,
+            crate::trx_time_limits::READ_ONLY_DISABLED_MESSAGE
+        );
+        assert!(
+            !svc.last_push_read_only.load(Ordering::SeqCst),
+            "the service must not execute the transaction"
+        );
+        // Spring keeps the route registered (`chain_api_plugin.cpp:174-176`).
+        assert!(supported_apis(&cfg).iter().any(|api| api == ROUTE));
+
+        // Spring parses the required params before the read-only gate: body errors are 400s
+        // whether read-only execution is enabled or not.
+        for enabled in [false, true] {
+            cfg.read_only_trx_enabled = enabled;
+            for empty in [&b""[..], b"   ", b"{}", b" { \t } "] {
+                let (status, bytes) = dispatch_http_request(&cfg, &svc, "POST", ROUTE, empty);
+                assert_eq!(status, 400, "{}", String::from_utf8_lossy(&bytes));
+                let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(err.error.code, 3_200_006, "enabled={enabled}");
+                assert_eq!(err.error.name, "invalid_http_request");
+                assert_eq!(err.error.details[0].message, "A Request body is required");
+            }
+            for malformed in [&b"{not json"[..], b"[1,2]"] {
+                let (status, bytes) = dispatch_http_request(&cfg, &svc, "POST", ROUTE, malformed);
+                assert_eq!(status, 400, "{}", String::from_utf8_lossy(&bytes));
+                let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+                assert_ne!(err.error.code, 3_100_008, "enabled={enabled}");
+            }
+        }
+        assert!(!svc.last_push_read_only.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

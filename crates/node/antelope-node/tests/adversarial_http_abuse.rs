@@ -558,6 +558,8 @@ async fn get_accounts_by_authorizers_lookup_modes_pagination_and_spring_errors()
 
     let mut cfg = HttpApiConfig::new(loopback_ephemeral());
     cfg.request_timeout = Duration::from_secs(5);
+    // Spring `enable-account-queries` (off by default, PRR-044).
+    cfg.enable_account_queries = true;
     let handle = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
         .await
         .expect("bind HttpApiServer");
@@ -1037,6 +1039,7 @@ async fn http_abuse_oversized_body_413_and_malformed_http_json_spring_envelopes(
     cfg.max_body_bytes = 512;
     cfg.max_header_bytes = 1_024;
     cfg.request_timeout = Duration::from_secs(3);
+    cfg.enable_account_queries = true;
     let handle = HttpApiServer::bind(cfg, svc).await.unwrap();
     let addr = handle.local_addr();
     let base = format!("http://{addr}");
@@ -1316,6 +1319,7 @@ async fn http_abuse_admin_and_producer_endpoints_403_isolated_when_disabled() {
     let cfg = HttpApiConfig::new(loopback_ephemeral());
     assert!(!cfg.enable_admin_snapshot_api);
     assert!(!cfg.enable_producer_api);
+    assert!(!cfg.enable_account_queries);
 
     let handle = HttpApiServer::bind(cfg, Arc::clone(&svc) as Arc<dyn ChainApiService>)
         .await
@@ -1342,7 +1346,8 @@ async fn http_abuse_admin_and_producer_endpoints_403_isolated_when_disabled() {
         "/v1/ha/handoff",
     ];
 
-    // 1. `/v1/node/get_supported_apis` advertises `get_accounts_by_authorizers` and omits ALL restricted routes.
+    // 1. `/v1/node/get_supported_apis` omits ALL restricted routes, and (Spring
+    // `enable-account-queries = false` by default, PRR-044) `get_accounts_by_authorizers`.
     let supported: Value = client
         .get(format!("{base}/v1/node/get_supported_apis"))
         .send()
@@ -1353,8 +1358,20 @@ async fn http_abuse_admin_and_producer_endpoints_403_isolated_when_disabled() {
         .unwrap();
     let apis = supported["apis"].as_array().unwrap();
     assert!(
-        apis.iter()
+        !apis
+            .iter()
             .any(|v| v == "/v1/chain/get_accounts_by_authorizers")
+    );
+    let account_query = client
+        .post(format!("{base}/v1/chain/get_accounts_by_authorizers"))
+        .body(r#"{"accounts":["alice"]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        account_query.status(),
+        404,
+        "disabled account queries must be an unknown endpoint"
     );
     for route in restricted_routes {
         assert!(

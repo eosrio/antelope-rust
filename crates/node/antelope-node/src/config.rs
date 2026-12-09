@@ -237,6 +237,17 @@ pub struct HttpConfigSection {
     pub enable_admin_snapshot_api: Option<bool>,
     /// Explicitly enable `/v1/producer/*` control endpoints over HTTP (disabled by default).
     pub enable_producer_api: Option<bool>,
+    /// Serve `POST /v1/chain/get_accounts_by_authorizers` (Spring `enable-account-queries`;
+    /// disabled by default).
+    pub enable_account_queries: Option<bool>,
+    /// Spring `read-only-threads`: `0` disables `send_read_only_transaction` (`3100008`). Unset
+    /// resolves to `3` on a non-producer node with `listen` set and to `0` otherwise; a non-zero
+    /// value is rejected on a producer. Read-only transactions run serially on the chain writer.
+    pub read_only_threads: Option<u32>,
+    /// Spring `read-only-write-window-time-us` (default `200000`).
+    pub read_only_write_window_time_us: Option<u32>,
+    /// Spring `read-only-read-window-time-us` (default `60000`, must be `> 10000`).
+    pub read_only_read_window_time_us: Option<u32>,
 }
 
 /// Retention setting accepted in `[ship].retain_blocks` (TOML) and `--ship-retain-blocks` (CLI).
@@ -849,6 +860,9 @@ pub struct ProducerConfigSection {
     /// Pause local block production (never validation) while `head - LIB` exceeds this many
     /// blocks (Spring `max-reversible-blocks`; default `3600`, `0` disables the check).
     pub max_reversible_blocks: Option<u32>,
+    /// Spring `max-transaction-time` in milliseconds for speculative transactions (default `30`;
+    /// a negative value means unlimited; `0` is rejected).
+    pub max_transaction_time_ms: Option<i32>,
 }
 
 impl fmt::Debug for ProducerConfigSection {
@@ -877,6 +891,7 @@ impl fmt::Debug for ProducerConfigSection {
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
             .field("max_reversible_blocks", &self.max_reversible_blocks)
+            .field("max_transaction_time_ms", &self.max_transaction_time_ms)
             .finish()
     }
 }
@@ -1014,6 +1029,11 @@ pub struct RunCliOverrides {
     pub cpu_effort_percent: Option<u32>,
     pub produce_time_offset_us: Option<i32>,
     pub last_block_time_offset_us: Option<i32>,
+    pub enable_account_queries: Option<bool>,
+    pub max_transaction_time_ms: Option<i32>,
+    pub read_only_threads: Option<u32>,
+    pub read_only_write_window_time_us: Option<u32>,
+    pub read_only_read_window_time_us: Option<u32>,
 }
 
 impl fmt::Debug for RunCliOverrides {
@@ -1083,6 +1103,17 @@ impl fmt::Debug for RunCliOverrides {
             .field("cpu_effort_percent", &self.cpu_effort_percent)
             .field("produce_time_offset_us", &self.produce_time_offset_us)
             .field("last_block_time_offset_us", &self.last_block_time_offset_us)
+            .field("enable_account_queries", &self.enable_account_queries)
+            .field("max_transaction_time_ms", &self.max_transaction_time_ms)
+            .field("read_only_threads", &self.read_only_threads)
+            .field(
+                "read_only_write_window_time_us",
+                &self.read_only_write_window_time_us,
+            )
+            .field(
+                "read_only_read_window_time_us",
+                &self.read_only_read_window_time_us,
+            )
             .finish()
     }
 }
@@ -1164,6 +1195,9 @@ pub struct ResolvedRunOptions {
     pub reversible_max_in_memory_blocks: u32,
     pub reversible_max_resident_bytes: u64,
     pub ha_mesh: Option<HaMeshConfig>,
+    pub enable_account_queries: bool,
+    pub max_transaction_time_ms: i32,
+    pub read_only_trx: crate::trx_time_limits::ResolvedReadOnlyTrx,
 }
 
 impl ResolvedRunOptions {
@@ -1288,6 +1322,9 @@ impl fmt::Debug for ResolvedRunOptions {
                 "reversible_max_resident_bytes",
                 &self.reversible_max_resident_bytes,
             )
+            .field("enable_account_queries", &self.enable_account_queries)
+            .field("max_transaction_time_ms", &self.max_transaction_time_ms)
+            .field("read_only_trx", &self.read_only_trx)
             .finish()
     }
 }
@@ -1536,6 +1573,29 @@ pub fn resolve_run_options(
         .max_reversible_blocks
         .unwrap_or(crate::producer::DEFAULT_MAX_REVERSIBLE_BLOCKS);
 
+    // PRR-012: Spring `max-transaction-time` and `read-only-threads` resolution.
+    let max_transaction_time_ms = cli
+        .max_transaction_time_ms
+        .or(cfg.producer.max_transaction_time_ms)
+        .unwrap_or(crate::trx_time_limits::DEFAULT_MAX_TRANSACTION_TIME_MS);
+    crate::trx_time_limits::validate_max_transaction_time_ms(max_transaction_time_ms)
+        .map_err(|e| anyhow::anyhow!("[producer] max_transaction_time_ms: {e}"))?;
+    let http_listen = cli.http_listen.or(cfg.http.listen);
+    let read_only_defaults = crate::trx_time_limits::ReadOnlyTrxOptions::default();
+    let read_only_trx = crate::trx_time_limits::ReadOnlyTrxOptions {
+        threads: cli.read_only_threads.or(cfg.http.read_only_threads),
+        write_window_time_us: cli
+            .read_only_write_window_time_us
+            .or(cfg.http.read_only_write_window_time_us)
+            .unwrap_or(read_only_defaults.write_window_time_us),
+        read_window_time_us: cli
+            .read_only_read_window_time_us
+            .or(cfg.http.read_only_read_window_time_us)
+            .unwrap_or(read_only_defaults.read_window_time_us),
+    }
+    .resolve(http_listen.is_some(), !producer_names.is_empty())
+    .map_err(|e| anyhow::anyhow!("[http] {e}"))?;
+
     Ok(ResolvedRunOptions {
         spec,
         chain_id: cli.chain_id.or(cfg.chain.chain_id),
@@ -1576,7 +1636,7 @@ pub fn resolve_run_options(
         p2p_tx_isolated_peers,
         p2p_keepalive_interval_ms,
         vote_threads,
-        http_listen: cli.http_listen.or(cfg.http.listen),
+        http_listen,
         ship_listen: cli.ship_listen.or(cfg.ship.listen),
         ship_dir,
         ship_format,
@@ -1655,6 +1715,12 @@ pub fn resolve_run_options(
         reversible_max_in_memory_blocks,
         reversible_max_resident_bytes,
         ha_mesh,
+        enable_account_queries: cli
+            .enable_account_queries
+            .or(cfg.http.enable_account_queries)
+            .unwrap_or(false),
+        max_transaction_time_ms,
+        read_only_trx,
     })
 }
 
@@ -2481,6 +2547,99 @@ finality_data_history = false
         )
         .expect("0 disables vote processing");
         assert_eq!(from_cli.vote_threads, 0);
+    }
+
+    fn resolve_toml(toml_text: &str, cli: RunCliOverrides) -> Result<ResolvedRunOptions> {
+        let file = NodeConfigFile::from_toml_str(toml_text)?;
+        resolve_run_options(
+            Some(file),
+            RunCliOverrides {
+                spec: Some(PathBuf::from("specs/vaulta.toml")),
+                ..cli
+            },
+        )
+    }
+
+    #[test]
+    fn prr044_account_queries_default_off_and_opt_in_via_toml_or_cli() {
+        let api_node = "[http]\nlisten = \"127.0.0.1:8888\"\n";
+        let resolved = resolve_toml(api_node, RunCliOverrides::default()).unwrap();
+        assert!(!resolved.enable_account_queries);
+
+        let toml_on = "[http]\nlisten = \"127.0.0.1:8888\"\nenable_account_queries = true\n";
+        assert!(
+            resolve_toml(toml_on, RunCliOverrides::default())
+                .unwrap()
+                .enable_account_queries
+        );
+        let cli_off = RunCliOverrides {
+            enable_account_queries: Some(false),
+            ..RunCliOverrides::default()
+        };
+        assert!(
+            !resolve_toml(toml_on, cli_off)
+                .unwrap()
+                .enable_account_queries
+        );
+    }
+
+    #[test]
+    fn prr012_read_only_threads_and_max_transaction_time_resolution() {
+        // API node (HTTP listen, no producer names): Spring defaults to 3 read-only threads.
+        let api_node = "[http]\nlisten = \"127.0.0.1:8888\"\n";
+        let resolved = resolve_toml(api_node, RunCliOverrides::default()).unwrap();
+        assert_eq!(resolved.read_only_trx.threads, 3);
+        assert_eq!(resolved.read_only_trx.write_window_time_us, 200_000);
+        assert_eq!(resolved.read_only_trx.read_window_time_us, 60_000);
+        assert_eq!(resolved.max_transaction_time_ms, 30);
+
+        // No HTTP API: read-only execution disabled.
+        let resolved = resolve_toml("", RunCliOverrides::default()).unwrap();
+        assert_eq!(resolved.read_only_trx.threads, 0);
+
+        // Producer: defaults to 0, and an explicit non-zero value is a config error.
+        let producer = "[http]\nlisten = \"127.0.0.1:8888\"\n[producer]\nnames = [\"proda\"]\n";
+        assert_eq!(
+            resolve_toml(producer, RunCliOverrides::default())
+                .unwrap()
+                .read_only_trx
+                .threads,
+            0
+        );
+        let producer_ro = "[http]\nlisten = \"127.0.0.1:8888\"\nread_only_threads = 2\n[producer]\nnames = [\"proda\"]\n";
+        let err = resolve_toml(producer_ro, RunCliOverrides::default()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("read-only-threads not allowed on producer node"),
+            "{err:#}"
+        );
+
+        // CLI overrides the TOML values; the read window must exceed 10 ms when enabled.
+        let cli = RunCliOverrides {
+            read_only_threads: Some(0),
+            max_transaction_time_ms: Some(-1),
+            ..RunCliOverrides::default()
+        };
+        let resolved = resolve_toml(producer_ro, cli).unwrap();
+        assert_eq!(resolved.read_only_trx.threads, 0);
+        assert_eq!(resolved.max_transaction_time_ms, -1);
+        let tiny_window =
+            "[http]\nlisten = \"127.0.0.1:8888\"\nread_only_read_window_time_us = 10000\n";
+        assert!(resolve_toml(tiny_window, RunCliOverrides::default()).is_err());
+
+        // max_transaction_time_ms: negative is unlimited, 0 is rejected.
+        let unlimited = "[producer]\nmax_transaction_time_ms = -1\n";
+        assert_eq!(
+            resolve_toml(unlimited, RunCliOverrides::default())
+                .unwrap()
+                .max_transaction_time_ms,
+            -1
+        );
+        let zero = "[producer]\nmax_transaction_time_ms = 0\n";
+        let err = resolve_toml(zero, RunCliOverrides::default()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("max_transaction_time_ms"),
+            "{err:#}"
+        );
     }
 
     #[test]

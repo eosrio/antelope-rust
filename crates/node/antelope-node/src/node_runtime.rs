@@ -1332,6 +1332,11 @@ enum WriterCommand {
     /// or sends, to hold every later command (a busy writer).
     #[cfg(test)]
     HoldForTest(std_mpsc::Receiver<()>),
+    /// Test-only probe: the controller's (speculative, read-only) transaction limits in us (PRR-012).
+    #[cfg(test)]
+    TrxTimeLimitsForTest {
+        reply: oneshot::Sender<(u64, u64)>,
+    },
 }
 
 /// Dispatch client wrapping a bounded `std::sync::mpsc::SyncSender` to the dedicated
@@ -4112,7 +4117,7 @@ impl NodeRuntime {
     /// and multi-format [`NodeStorageConfig`] options (`[blocks]` + extended `[ship]`).
     pub async fn start_with_producer_and_storage(
         config: NodeRuntimeConfig,
-        producer_cfg: ProducerNodeConfig,
+        mut producer_cfg: ProducerNodeConfig,
         storage_cfg: NodeStorageConfig,
     ) -> Result<NodeRuntimeHandle> {
         config
@@ -4183,6 +4188,21 @@ impl NodeRuntime {
         let fork_db_path = config.data_dir.join("fork_db.dat");
         let allow_snapshot_api = config.enable_admin_snapshot_api;
         let allow_producer_api = producer_cfg.enable_producer_api;
+        // PRR-044 / PRR-012: Spring `enable-account-queries`, `max-transaction-time` and
+        // `read-only-threads`, resolved once here; the writer applies the same resolved values.
+        let enable_account_queries = producer_cfg.enable_account_queries;
+        crate::trx_time_limits::validate_max_transaction_time_ms(
+            producer_cfg.runtime_options.max_transaction_time,
+        )
+        .map_err(|e| anyhow!("invalid producer runtime options: {e}"))?;
+        let read_only_trx = producer_cfg
+            .read_only_trx
+            .resolve(
+                config.http_listen.is_some(),
+                !producer_cfg.producer_names.is_empty(),
+            )
+            .map_err(|e| anyhow!("invalid read-only transaction options: {e}"))?;
+        producer_cfg.read_only_trx.threads = Some(read_only_trx.threads);
         let default_snapshot_dir = config
             .snapshot_dir
             .clone()
@@ -4862,6 +4882,8 @@ impl NodeRuntime {
             let mut http_cfg = HttpApiConfig::new(listen_addr);
             http_cfg.enable_admin_snapshot_api = allow_snapshot_api;
             http_cfg.enable_producer_api = allow_producer_api;
+            http_cfg.enable_account_queries = enable_account_queries;
+            http_cfg.read_only_trx_enabled = read_only_trx.enabled();
             if allow_snapshot_api {
                 http_cfg.request_timeout = config.io_timeout.max(Duration::from_secs(10));
             }
@@ -5689,11 +5711,22 @@ fn update_producer_runtime_options<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     update: &ProducerRuntimeOptionsUpdate,
 ) -> Result<()> {
+    // `apply_update` validates every field on a copy and commits only a fully valid update
+    // (PRR-012, PRR-043), so the options, the production effort and the controller's
+    // speculative limit never diverge after a rejected request.
     ctx.runtime_options.apply_update(update, &ctx.timing)?;
     ctx.produce_block_effort_us = crate::producer::produce_block_cpu_effort_us(
         &ctx.timing,
         ctx.runtime_options.produce_block_offset_ms,
     )?;
+    // Spring `update_runtime_options`: only the speculative limit follows
+    // `max_transaction_time`; the read-only limit stays as computed at startup (PRR-012).
+    if update.max_transaction_time.is_some() {
+        crate::trx_time_limits::apply_updated_max_transaction_time(
+            &mut ctx.ctrl,
+            ctx.runtime_options.max_transaction_time,
+        );
+    }
     if update.produce_block_offset_ms.is_some() {
         tracing::info!(
             produce_block_offset_ms = ctx.runtime_options.produce_block_offset_ms,
@@ -6504,6 +6537,31 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         publish_committed_lib(&ctx, committed_lib);
         ctx.ctrl
             .set_emit_ship_deltas(ctx.ship_archive.is_some() && ctx.ship_chain_state_history);
+        // PRR-012: configure the subjective transaction limits (resolved and validated in
+        // `start_with_producer_and_storage`). The read-only limit is computed once, as in Spring.
+        let read_only_trx = crate::trx_time_limits::ResolvedReadOnlyTrx {
+            threads: producer_cfg.read_only_trx.threads.unwrap_or(0),
+            write_window_time_us: producer_cfg.read_only_trx.write_window_time_us,
+            read_window_time_us: producer_cfg.read_only_trx.read_window_time_us,
+        };
+        let max_trx_ms = ctx.runtime_options.max_transaction_time;
+        crate::trx_time_limits::apply_startup_trx_time_limits(
+            &mut ctx.ctrl,
+            max_trx_ms,
+            &read_only_trx,
+        );
+        tracing::info!(
+            max_transaction_time_ms = max_trx_ms,
+            read_only_enabled = read_only_trx.enabled(),
+            read_only_threads = read_only_trx.threads,
+            // Only meaningful (and only configured) when read-only execution is enabled.
+            read_only_max_trx_time_us = ?read_only_trx
+                .enabled()
+                .then(|| ctx.ctrl.read_only_max_transaction_time_us()),
+            read_only_write_window_us = read_only_trx.write_window_time_us,
+            read_only_read_window_us = read_only_trx.read_window_time_us,
+            "transaction time limits configured (read-only transactions run serially on the chain writer)"
+        );
 
         let init_policy = ctx.ctrl.header_state().active_proposer_policy().clone();
         sync_telemetry_active_schedule(&mut ctx, &init_policy);
@@ -6691,6 +6749,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             #[cfg(test)]
             WriterCommand::HoldForTest(release) => {
                 let _ = release.recv();
+            }
+            #[cfg(test)]
+            WriterCommand::TrxTimeLimitsForTest { reply } => {
+                let _ = reply.send((
+                    ctx.ctrl.max_transaction_time_us(),
+                    ctx.ctrl.read_only_max_transaction_time_us(),
+                ));
             }
             WriterCommand::HeadState { reply } => {
                 let _ = reply.send(ctx.ctrl.head());
@@ -11864,7 +11929,16 @@ mod tests {
             vote_threads: usize::from(crate::config::DEFAULT_VOTE_THREADS),
         };
 
-        let handle = NodeRuntime::start(cfg).await.expect("start NodeRuntime");
+        // `get_accounts_by_authorizers` is opt-in (Spring `enable-account-queries`, PRR-044).
+        let handle = NodeRuntime::start_with_producer(
+            cfg,
+            ProducerNodeConfig {
+                enable_account_queries: true,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await
+        .expect("start NodeRuntime");
         let p2p_addr = handle.p2p_local_addr().expect("p2p addr");
         let http_addr = handle.http_local_addr().expect("http addr");
         let ship_addr = handle.ship_local_addr().expect("ship addr");
@@ -18078,5 +18152,233 @@ mod prr050_prr051_framing_budget_tests {
         // Two resets in a row keep the highest cancelled range.
         assert_eq!(reset_requested_range(200, 500), (0, 500));
         assert_eq!(reset_requested_range(0, 0), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod prr012_prr044_read_path_tests {
+    use super::prr052_prr078_runtime_tests::test_config;
+    use super::*;
+    use crate::trx_time_limits::ReadOnlyTrxOptions;
+    use serde_json::{Value, json};
+    use std::net::Ipv4Addr;
+    use tempfile::TempDir;
+
+    async fn probe_trx_limits(handle: &NodeRuntimeHandle) -> (u64, u64) {
+        let (tx, rx) = oneshot::channel();
+        handle
+            .writer
+            .send_cmd_async(WriterCommand::TrxTimeLimitsForTest { reply: tx })
+            .await
+            .expect("dispatch limits probe");
+        rx.await.expect("limits probe reply")
+    }
+
+    fn api_node_config(tmp: &TempDir) -> NodeRuntimeConfig {
+        let mut cfg = test_config(tmp.path().join("node-data"), ReplayBackendKind::Mem);
+        cfg.http_listen = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        cfg
+    }
+
+    #[tokio::test]
+    async fn prr012_writer_applies_configured_trx_limits_and_runtime_updates() {
+        let tmp = TempDir::new().expect("temp dir");
+        let producer_cfg = ProducerNodeConfig {
+            enable_producer_api: true,
+            runtime_options: ProducerRuntimeOptions {
+                max_transaction_time: 100,
+                ..ProducerRuntimeOptions::default()
+            },
+            read_only_trx: ReadOnlyTrxOptions {
+                read_window_time_us: 45_000,
+                ..ReadOnlyTrxOptions::default()
+            },
+            ..ProducerNodeConfig::default()
+        };
+        let handle = NodeRuntime::start_with_producer(api_node_config(&tmp), producer_cfg)
+            .await
+            .expect("start NodeRuntime");
+
+        // Before PRR-012 the node never configured the controller, which kept its built-in
+        // (30_000, 30_000). Read-only: min(100 ms, 45 ms - 10 ms) = 35 ms (Spring formula).
+        assert_eq!(probe_trx_limits(&handle).await, (100_000, 35_000));
+
+        let base = format!("http://{}", handle.http_local_addr().expect("http addr"));
+        let client = reqwest::Client::new();
+        let update = |body: Value| {
+            client
+                .post(format!("{base}/v1/producer/update_runtime_options"))
+                .json(&body)
+                .send()
+        };
+
+        // Spring `update_runtime_options`: -1 is unlimited and only the speculative limit moves.
+        let resp = update(json!({ "max_transaction_time": -1 }))
+            .await
+            .expect("update request");
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_eq!(probe_trx_limits(&handle).await, (u64::MAX, 35_000));
+
+        let resp = update(json!({ "max_transaction_time": 250 }))
+            .await
+            .expect("update request");
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_eq!(probe_trx_limits(&handle).await, (250_000, 35_000));
+
+        // 0 is rejected and leaves the limits unchanged.
+        let resp = update(json!({ "max_transaction_time": 0 }))
+            .await
+            .expect("update request");
+        assert_eq!(resp.status(), 400);
+        assert_eq!(probe_trx_limits(&handle).await, (250_000, 35_000));
+
+        // A valid `max_transaction_time` next to an invalid later field is rejected as a
+        // whole: neither the reported/production options nor the controller limit move.
+        let resp = update(json!({ "max_transaction_time": 500, "cpu_effort_percent": 0 }))
+            .await
+            .expect("update request");
+        assert_eq!(resp.status(), 400);
+        let opts: Value = client
+            .post(format!("{base}/v1/producer/get_runtime_options"))
+            .send()
+            .await
+            .expect("get_runtime_options request")
+            .json()
+            .await
+            .expect("runtime options json");
+        assert_eq!(opts["max_transaction_time"], 250, "{opts}");
+        assert_eq!(probe_trx_limits(&handle).await, (250_000, 35_000));
+
+        // One update carrying a produce-block offset (PRR-043) and an unlimited
+        // `max_transaction_time` (PRR-012) applies both.
+        let get_options = || async {
+            client
+                .post(format!("{base}/v1/producer/get_runtime_options"))
+                .send()
+                .await
+                .expect("get_runtime_options request")
+                .json::<Value>()
+                .await
+                .expect("runtime options json")
+        };
+        let resp = update(json!({ "produce_block_offset_ms": 300, "max_transaction_time": -1 }))
+            .await
+            .expect("update request");
+        assert!(resp.status().is_success(), "{}", resp.status());
+        let opts = get_options().await;
+        assert_eq!(opts["produce_block_offset_ms"], 300, "{opts}");
+        assert_eq!(opts["max_transaction_time"], -1, "{opts}");
+        assert_eq!(probe_trx_limits(&handle).await, (u64::MAX, 35_000));
+
+        // An out-of-range offset next to a valid `max_transaction_time` moves neither.
+        let resp = update(json!({ "produce_block_offset_ms": 6_000, "max_transaction_time": 40 }))
+            .await
+            .expect("update request");
+        assert_eq!(resp.status(), 400);
+        let opts = get_options().await;
+        assert_eq!(opts["produce_block_offset_ms"], 300, "{opts}");
+        assert_eq!(opts["max_transaction_time"], -1, "{opts}");
+        assert_eq!(probe_trx_limits(&handle).await, (u64::MAX, 35_000));
+
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn prr012_prr044_runtime_http_gates_follow_spring_options() {
+        let tmp = TempDir::new().expect("temp dir");
+        let producer_cfg = ProducerNodeConfig {
+            read_only_trx: ReadOnlyTrxOptions {
+                threads: Some(0),
+                ..ReadOnlyTrxOptions::default()
+            },
+            ..ProducerNodeConfig::default()
+        };
+        let handle = NodeRuntime::start_with_producer(api_node_config(&tmp), producer_cfg)
+            .await
+            .expect("start NodeRuntime");
+        let base = format!("http://{}", handle.http_local_addr().expect("http addr"));
+        let client = reqwest::Client::new();
+
+        // PRR-044: account queries are off by default, so the route is an unknown endpoint.
+        let resp = client
+            .post(format!("{base}/v1/chain/get_accounts_by_authorizers"))
+            .json(&json!({ "accounts": ["eosio"] }))
+            .send()
+            .await
+            .expect("account query request");
+        assert_eq!(resp.status(), 404);
+
+        // PRR-012: read-only-threads = 0 keeps the route listed and fails with 3100008.
+        let resp = client
+            .post(format!("{base}/v1/chain/send_read_only_transaction"))
+            .json(&json!({ "transaction": { "actions": [] } }))
+            .send()
+            .await
+            .expect("read-only request");
+        assert_eq!(resp.status(), 500);
+        let err: Value = resp.json().await.expect("error json");
+        assert_eq!(err["error"]["code"], 3_100_008);
+        assert_eq!(err["error"]["name"], "unsupported_feature");
+
+        let apis: Value = client
+            .get(format!("{base}/v1/node/get_supported_apis"))
+            .send()
+            .await
+            .expect("supported apis request")
+            .json()
+            .await
+            .expect("supported apis json");
+        let apis = apis["apis"].as_array().expect("apis array");
+        assert!(
+            apis.iter()
+                .any(|v| v == "/v1/chain/send_read_only_transaction")
+        );
+        assert!(
+            !apis
+                .iter()
+                .any(|v| v == "/v1/chain/get_accounts_by_authorizers")
+        );
+
+        // Read-only disabled: the controller's read-only limit is left untouched.
+        assert_eq!(probe_trx_limits(&handle).await, (30_000, 30_000));
+        handle.wait_stopped().await.expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn prr012_producer_with_read_only_threads_fails_to_start() {
+        let tmp = TempDir::new().expect("temp dir");
+        let producer_cfg = ProducerNodeConfig {
+            producer_names: vec!["proda".parse::<Name>().expect("name")],
+            read_only_trx: ReadOnlyTrxOptions {
+                threads: Some(2),
+                ..ReadOnlyTrxOptions::default()
+            },
+            ..ProducerNodeConfig::default()
+        };
+        let err = NodeRuntime::start_with_producer(api_node_config(&tmp), producer_cfg)
+            .await
+            .err()
+            .expect("producer with read-only threads must not start");
+        assert!(
+            format!("{err:#}").contains("read-only-threads not allowed on producer node"),
+            "{err:#}"
+        );
+
+        let zero_max = ProducerNodeConfig {
+            runtime_options: ProducerRuntimeOptions {
+                max_transaction_time: 0,
+                ..ProducerRuntimeOptions::default()
+            },
+            ..ProducerNodeConfig::default()
+        };
+        let tmp = TempDir::new().expect("temp dir");
+        let err = NodeRuntime::start_with_producer(api_node_config(&tmp), zero_max)
+            .await
+            .err()
+            .expect("max_transaction_time = 0 must not start");
+        assert!(
+            format!("{err:#}").contains("max_transaction_time"),
+            "{err:#}"
+        );
     }
 }
