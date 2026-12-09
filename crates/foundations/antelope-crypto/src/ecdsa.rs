@@ -294,17 +294,27 @@ pub fn sign_k1_compact(
     }
 }
 
-/// Exact pure-Rust port of Spring's OpenSSL `ECDSA_SIG_recover_key_GFp`
-/// (`libraries/libfc/src/crypto/elliptic_r1.cpp:61-133, 491-522` and
+/// Exact pure-Rust port of Spring's OpenSSL/BoringSSL `ECDSA_SIG_recover_key_GFp`
+/// (`libraries/libfc/src/crypto/elliptic_r1.cpp:61-133, 413-428, 491-522` and
 /// `elliptic_webauthn.cpp:254-273`):
 /// - Does NOT reject `r >= n` (only requires `x = (recid / 2) * n + r < p` and `r mod n != 0`).
 /// - Does NOT reject `s == 0` (nor `s >= n` when `enforce_low_s == false` for WebAuthn).
-/// - Computes `Q = (-e * r^-1 mod n) * G + (s * r^-1 mod n) * R` and rejects identity `Q`.
+/// - Computes `Q = (-e * r^-1 mod n) * G + (s * r^-1 mod n) * R`.
+/// - When `Q` is the point at infinity:
+///   - Plain R1 (`allow_infinity_zero_key == true`): Spring's `ECDSA_SIG_recover_key_GFp` calls
+///     `EC_KEY_set_public_key` with no infinity check and returns `1`; `public_key::serialize()`
+///     zero-initializes `public_key_data` (`[0u8; 33]`) and ignores `i2o_ECPublicKey`'s return
+///     value (BoringSSL returns `-1` leaving the buffer untouched; OpenSSL writes `0x00`),
+///     returning `[0u8; 33]`.
+///   - WebAuthn (`allow_infinity_zero_key == false`): `elliptic_webauthn.cpp:269-273` calls
+///     `EC_POINT_point2oct` and requires `sz == 33`, which fails on infinity (`0` in BoringSSL,
+///     `1` in OpenSSL), rejecting the signature.
 fn recover_r1_inner(
     digest: &Checksum256,
     compact: &[u8; COMPACT_SIGNATURE_LEN],
     enforce_low_s: bool,
     min_nv: u8,
+    allow_infinity_zero_key: bool,
 ) -> Result<[u8; COMPACT_PUBLIC_KEY_LEN], CryptoError> {
     let nv = compact[0];
     if nv < min_nv || nv >= 35 {
@@ -375,6 +385,9 @@ fn recover_r1_inner(
     // Q = eor * G + sor * R (`elliptic_r1.cpp:119`).
     let q_proj = ProjectivePoint::GENERATOR * eor + ProjectivePoint::from(r_point) * sor;
     if bool::from(q_proj.is_identity()) {
+        if allow_infinity_zero_key {
+            return Ok([0u8; COMPACT_PUBLIC_KEY_LEN]);
+        }
         return Err(CryptoError::InvalidSignature {
             reason: "unable to reconstruct R1 public key from signature (point at infinity)",
         });
@@ -407,10 +420,13 @@ pub fn recover_r1(
     }
     let mut compact = [0u8; COMPACT_SIGNATURE_LEN];
     compact.copy_from_slice(sig);
-    recover_r1_inner(digest, &compact, true, 27)
+    recover_r1_inner(digest, &compact, true, 27, true)
 }
 
 /// Verifies a 65-byte Antelope R1 compact signature against a 33-byte compressed P-256 public key.
+///
+/// Accepts `[0u8; 33]` as the infinity-recovered R1 key matching Spring `elliptic_r1.cpp:413-462`
+/// so `verify_r1(&recover_r1(digest, sig)?, digest, sig)` is consistent with `recover_r1`.
 pub fn verify_r1(pubkey: &[u8], digest: &Checksum256, sig: &[u8]) -> Result<bool, CryptoError> {
     if pubkey.len() != COMPACT_PUBLIC_KEY_LEN {
         return Err(CryptoError::InvalidLength {
@@ -419,9 +435,11 @@ pub fn verify_r1(pubkey: &[u8], digest: &Checksum256, sig: &[u8]) -> Result<bool
             actual: pubkey.len(),
         });
     }
-    R1VerifyingKey::from_sec1_bytes(pubkey).map_err(|_| CryptoError::InvalidPublicKey {
-        reason: "invalid compressed R1 SEC1 public key",
-    })?;
+    if pubkey != [0u8; COMPACT_PUBLIC_KEY_LEN] {
+        R1VerifyingKey::from_sec1_bytes(pubkey).map_err(|_| CryptoError::InvalidPublicKey {
+            reason: "invalid compressed R1 SEC1 public key",
+        })?;
+    }
     let recovered = recover_r1(digest, sig)?;
     Ok(recovered.as_slice() == pubkey)
 }
@@ -714,63 +732,272 @@ mod webauthn_json {
         None
     }
 
+    /// Exact power-of-10 lookup table from Spring's pinned RapidJSON submodule
+    /// (`webauthn_json` commit `01950eb7`, `include/rapidjson/internal/pow10.h:28-50`).
+    #[rustfmt::skip]
+    const RAPIDJSON_POW10: [f64; 309] = [
+        1e+0,
+        1e+1,  1e+2,  1e+3,  1e+4,  1e+5,  1e+6,  1e+7,  1e+8,  1e+9,  1e+10,
+        1e+11, 1e+12, 1e+13, 1e+14, 1e+15, 1e+16, 1e+17, 1e+18, 1e+19, 1e+20,
+        1e+21, 1e+22, 1e+23, 1e+24, 1e+25, 1e+26, 1e+27, 1e+28, 1e+29, 1e+30,
+        1e+31, 1e+32, 1e+33, 1e+34, 1e+35, 1e+36, 1e+37, 1e+38, 1e+39, 1e+40,
+        1e+41, 1e+42, 1e+43, 1e+44, 1e+45, 1e+46, 1e+47, 1e+48, 1e+49, 1e+50,
+        1e+51, 1e+52, 1e+53, 1e+54, 1e+55, 1e+56, 1e+57, 1e+58, 1e+59, 1e+60,
+        1e+61, 1e+62, 1e+63, 1e+64, 1e+65, 1e+66, 1e+67, 1e+68, 1e+69, 1e+70,
+        1e+71, 1e+72, 1e+73, 1e+74, 1e+75, 1e+76, 1e+77, 1e+78, 1e+79, 1e+80,
+        1e+81, 1e+82, 1e+83, 1e+84, 1e+85, 1e+86, 1e+87, 1e+88, 1e+89, 1e+90,
+        1e+91, 1e+92, 1e+93, 1e+94, 1e+95, 1e+96, 1e+97, 1e+98, 1e+99, 1e+100,
+        1e+101,1e+102,1e+103,1e+104,1e+105,1e+106,1e+107,1e+108,1e+109,1e+110,
+        1e+111,1e+112,1e+113,1e+114,1e+115,1e+116,1e+117,1e+118,1e+119,1e+120,
+        1e+121,1e+122,1e+123,1e+124,1e+125,1e+126,1e+127,1e+128,1e+129,1e+130,
+        1e+131,1e+132,1e+133,1e+134,1e+135,1e+136,1e+137,1e+138,1e+139,1e+140,
+        1e+141,1e+142,1e+143,1e+144,1e+145,1e+146,1e+147,1e+148,1e+149,1e+150,
+        1e+151,1e+152,1e+153,1e+154,1e+155,1e+156,1e+157,1e+158,1e+159,1e+160,
+        1e+161,1e+162,1e+163,1e+164,1e+165,1e+166,1e+167,1e+168,1e+169,1e+170,
+        1e+171,1e+172,1e+173,1e+174,1e+175,1e+176,1e+177,1e+178,1e+179,1e+180,
+        1e+181,1e+182,1e+183,1e+184,1e+185,1e+186,1e+187,1e+188,1e+189,1e+190,
+        1e+191,1e+192,1e+193,1e+194,1e+195,1e+196,1e+197,1e+198,1e+199,1e+200,
+        1e+201,1e+202,1e+203,1e+204,1e+205,1e+206,1e+207,1e+208,1e+209,1e+210,
+        1e+211,1e+212,1e+213,1e+214,1e+215,1e+216,1e+217,1e+218,1e+219,1e+220,
+        1e+221,1e+222,1e+223,1e+224,1e+225,1e+226,1e+227,1e+228,1e+229,1e+230,
+        1e+231,1e+232,1e+233,1e+234,1e+235,1e+236,1e+237,1e+238,1e+239,1e+240,
+        1e+241,1e+242,1e+243,1e+244,1e+245,1e+246,1e+247,1e+248,1e+249,1e+250,
+        1e+251,1e+252,1e+253,1e+254,1e+255,1e+256,1e+257,1e+258,1e+259,1e+260,
+        1e+261,1e+262,1e+263,1e+264,1e+265,1e+266,1e+267,1e+268,1e+269,1e+270,
+        1e+271,1e+272,1e+273,1e+274,1e+275,1e+276,1e+277,1e+278,1e+279,1e+280,
+        1e+281,1e+282,1e+283,1e+284,1e+285,1e+286,1e+287,1e+288,1e+289,1e+290,
+        1e+291,1e+292,1e+293,1e+294,1e+295,1e+296,1e+297,1e+298,1e+299,1e+300,
+        1e+301,1e+302,1e+303,1e+304,1e+305,1e+306,1e+307,1e+308,
+    ];
+
+    #[inline]
+    fn rapidjson_fast_path(significand: f64, exp: i32) -> f64 {
+        if exp < -308 {
+            0.0
+        } else if exp >= 0 {
+            significand * RAPIDJSON_POW10[exp as usize]
+        } else {
+            significand / RAPIDJSON_POW10[(-exp) as usize]
+        }
+    }
+
+    /// Exact port of RapidJSON `internal::StrtodNormalPrecision` (`strtod.h:37-46`),
+    /// which is used by Spring's `reader.Parse<kParseIterativeFlag>` (no `kParseFullPrecisionFlag`).
+    #[inline]
+    fn rapidjson_strtod_normal_precision(mut d: f64, p: i32) -> f64 {
+        if p < -308 {
+            d = rapidjson_fast_path(d, -308);
+            d = rapidjson_fast_path(d, p + 308);
+        } else {
+            d = rapidjson_fast_path(d, p);
+        }
+        d
+    }
+
+    /// Exact port of RapidJSON `GenericReader::ParseNumber<kParseIterativeFlag>`
+    /// from Spring's pinned `libraries/libfc/include/fc/crypto/webauthn_json` submodule
+    /// (Tencent/rapidjson commit `01950eb7acec78818d68b762efc869bba2420d82`, `reader.h:1454-1732`,
+    /// 64-bit path `RAPIDJSON_64BIT = 1`).
     fn parse_number(src: &[u8], pos: &mut usize) -> bool {
-        let start = *pos;
-        if *pos < src.len() && src[*pos] == b'-' {
+        let mut d: f64 = 0.0;
+
+        // Parse minus
+        let minus = if *pos < src.len() && src[*pos] == b'-' {
             *pos += 1;
-        }
-        if *pos >= src.len() {
-            return false;
-        }
-        if src[*pos] == b'0' {
+            true
+        } else {
+            false
+        };
+
+        // Parse int: zero / ( digit1-9 *DIGIT )
+        let mut i: u32;
+        let mut i64_val: u64 = 0;
+        let mut use_64bit = false;
+        let mut significand_digit: i32 = 0;
+
+        if *pos < src.len() && src[*pos] == b'0' {
+            i = 0;
             *pos += 1;
-        } else if src[*pos].is_ascii_digit() {
-            while *pos < src.len() && src[*pos].is_ascii_digit() {
-                *pos += 1;
+        } else if *pos < src.len() && (b'1'..=b'9').contains(&src[*pos]) {
+            i = u32::from(src[*pos] - b'0');
+            *pos += 1;
+
+            if minus {
+                while *pos < src.len() && src[*pos].is_ascii_digit() {
+                    if i >= 214_748_364 && (i != 214_748_364 || src[*pos] > b'8') {
+                        i64_val = u64::from(i);
+                        use_64bit = true;
+                        break;
+                    }
+                    i = i * 10 + u32::from(src[*pos] - b'0');
+                    *pos += 1;
+                    significand_digit += 1;
+                }
+            } else {
+                while *pos < src.len() && src[*pos].is_ascii_digit() {
+                    if i >= 429_496_729 && (i != 429_496_729 || src[*pos] > b'5') {
+                        i64_val = u64::from(i);
+                        use_64bit = true;
+                        break;
+                    }
+                    i = i * 10 + u32::from(src[*pos] - b'0');
+                    *pos += 1;
+                    significand_digit += 1;
+                }
             }
         } else {
             return false;
         }
-        let mut is_float = false;
+
+        // Parse 64bit int
+        let mut use_double = false;
+        if use_64bit {
+            if minus {
+                while *pos < src.len() && src[*pos].is_ascii_digit() {
+                    if i64_val >= 0x0CCC_CCCC_CCCC_CCCC
+                        && (i64_val != 0x0CCC_CCCC_CCCC_CCCC || src[*pos] > b'8')
+                    {
+                        d = i64_val as f64;
+                        use_double = true;
+                        break;
+                    }
+                    i64_val = i64_val * 10 + u64::from(src[*pos] - b'0');
+                    *pos += 1;
+                    significand_digit += 1;
+                }
+            } else {
+                while *pos < src.len() && src[*pos].is_ascii_digit() {
+                    if i64_val >= 0x1999_9999_9999_9999
+                        && (i64_val != 0x1999_9999_9999_9999 || src[*pos] > b'5')
+                    {
+                        d = i64_val as f64;
+                        use_double = true;
+                        break;
+                    }
+                    i64_val = i64_val * 10 + u64::from(src[*pos] - b'0');
+                    *pos += 1;
+                    significand_digit += 1;
+                }
+            }
+        }
+
+        // Force double for big integer (`reader.h:1561-1566`: note Spring's pinned commit
+        // `01950eb7` accumulates into `d` without an early `1.7976931348623157e307` cutoff;
+        // overflow to `+inf` is caught at the final `d > f64::MAX` check unless masked by
+        // `StrtodNormalPrecision` when `p < -616`).
+        if use_double {
+            while *pos < src.len() && src[*pos].is_ascii_digit() {
+                d = d * 10.0 + f64::from(src[*pos] - b'0');
+                *pos += 1;
+            }
+        }
+
+        // Parse frac = decimal-point 1*DIGIT (`reader.h:1569-1612`)
+        let mut exp_frac: i32 = 0;
         if *pos < src.len() && src[*pos] == b'.' {
-            is_float = true;
             *pos += 1;
-            let frac_start = *pos;
-            while *pos < src.len() && src[*pos].is_ascii_digit() {
-                *pos += 1;
-            }
-            if *pos == frac_start {
+            if *pos >= src.len() || !src[*pos].is_ascii_digit() {
                 return false;
             }
+            if !use_double {
+                if !use_64bit {
+                    i64_val = u64::from(i);
+                }
+                while *pos < src.len() && src[*pos].is_ascii_digit() {
+                    if i64_val > 0x001F_FFFF_FFFF_FFFF {
+                        break;
+                    }
+                    i64_val = i64_val * 10 + u64::from(src[*pos] - b'0');
+                    *pos += 1;
+                    exp_frac -= 1;
+                    if i64_val != 0 {
+                        significand_digit += 1;
+                    }
+                }
+                d = i64_val as f64;
+                use_double = true;
+            }
+            while *pos < src.len() && src[*pos].is_ascii_digit() {
+                if significand_digit < 17 {
+                    d = d * 10.0 + f64::from(src[*pos] - b'0');
+                    *pos += 1;
+                    exp_frac -= 1;
+                    if d > 0.0 {
+                        significand_digit += 1;
+                    }
+                } else {
+                    *pos += 1;
+                }
+            }
         }
+
+        // Parse exp = e [ minus / plus ] 1*DIGIT (`reader.h:1617-1664`)
+        let mut exp: i32 = 0;
         if *pos < src.len() && matches!(src[*pos], b'e' | b'E') {
-            is_float = true;
             *pos += 1;
-            if *pos < src.len() && matches!(src[*pos], b'+' | b'-') {
-                *pos += 1;
+            if !use_double {
+                d = if use_64bit {
+                    i64_val as f64
+                } else {
+                    f64::from(i)
+                };
+                use_double = true;
             }
-            let exp_start = *pos;
-            while *pos < src.len() && src[*pos].is_ascii_digit() {
+            let mut exp_minus = false;
+            if *pos < src.len() && src[*pos] == b'+' {
                 *pos += 1;
+            } else if *pos < src.len() && src[*pos] == b'-' {
+                *pos += 1;
+                exp_minus = true;
             }
-            if *pos == exp_start {
+            if *pos < src.len() && src[*pos].is_ascii_digit() {
+                exp = i32::from(src[*pos] - b'0');
+                *pos += 1;
+                if exp_minus {
+                    let max_exp = (exp_frac + 2_147_483_639) / 10;
+                    while *pos < src.len() && src[*pos].is_ascii_digit() {
+                        exp = exp * 10 + i32::from(src[*pos] - b'0');
+                        *pos += 1;
+                        if exp > max_exp {
+                            while *pos < src.len() && src[*pos].is_ascii_digit() {
+                                *pos += 1;
+                            }
+                        }
+                    }
+                } else {
+                    // Positive exponent: RapidJSON aborts immediately with `kParseErrorNumberTooBig`
+                    // whenever `exp > 308 - expFrac`, even if the significand is 0 (e.g. `0e309`, `0e400`).
+                    let max_exp = 308 - exp_frac;
+                    while *pos < src.len() && src[*pos].is_ascii_digit() {
+                        let digit = i32::from(src[*pos] - b'0');
+                        *pos += 1;
+                        let Some(next) = exp.checked_mul(10).and_then(|v| v.checked_add(digit))
+                        else {
+                            return false;
+                        };
+                        exp = next;
+                        if exp > max_exp {
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                return false;
+            }
+            if exp_minus {
+                exp = -exp;
+            }
+        }
+
+        // Final double conversion and overflow check (`reader.h:1696-1708`)
+        if use_double {
+            let p = exp + exp_frac;
+            d = rapidjson_strtod_normal_precision(d, p);
+            if !d.is_finite() || d > f64::MAX {
                 return false;
             }
         }
-        if is_float {
-            let Ok(s) = core::str::from_utf8(&src[start..*pos]) else {
-                return false;
-            };
-            s.parse::<f64>().is_ok_and(f64::is_finite)
-        } else {
-            // Integers within double range are valid in RapidJSON (falls back to double if > u64).
-            let Ok(s) = core::str::from_utf8(&src[start..*pos]) else {
-                return false;
-            };
-            s.parse::<i64>().is_ok()
-                || s.parse::<u64>().is_ok()
-                || s.parse::<f64>().is_ok_and(f64::is_finite)
-        }
+        true
     }
 
     pub(super) fn parse(raw_client_json: &[u8]) -> Option<ParsedClientJson> {
@@ -972,12 +1199,10 @@ pub fn recover_webauthn(digest: &Checksum256, sig_bytes: &[u8]) -> Result<Vec<u8
         });
     }
 
-    let challenge_str = core::str::from_utf8(&parsed.found_challenge).map_err(|_| {
-        CryptoError::InvalidSignature {
-            reason: "webauthn challenge contains non-UTF-8 bytes",
-        }
-    })?;
-    let challenge_bytes = base64url::decode(challenge_str)?;
+    // Match Spring `fc::base64url_decode(handler.found_challenge)` (`elliptic_webauthn.cpp:227`):
+    // decode directly from raw bytes without UTF-8 pre-validation so non-UTF-8 bytes after `=`
+    // padding that `base64url::decode` never inspects do not falsely fail verification.
+    let challenge_bytes = base64url::decode(&parsed.found_challenge)?;
     if challenge_bytes.len() != 32 {
         return Err(CryptoError::InvalidSignature {
             reason: "webauthn challenge sha256: size mismatch",
@@ -1029,8 +1254,9 @@ pub fn recover_webauthn(digest: &Checksum256, sig_bytes: &[u8]) -> Result<Vec<u8
     preimage.extend_from_slice(client_data_hash.as_bytes());
     let signed_digest = sha256(&preimage);
 
-    // WebAuthn requires 31 <= nV < 35 and does NOT enforce low-S.
-    let key_data = recover_r1_inner(&signed_digest, &wa_sig.compact_signature, false, 31)?;
+    // WebAuthn requires 31 <= nV < 35, does NOT enforce low-S, and REJECTS point at infinity
+    // (`elliptic_webauthn.cpp:269-273` checks `EC_POINT_point2oct(...) == 33`).
+    let key_data = recover_r1_inner(&signed_digest, &wa_sig.compact_signature, false, 31, false)?;
 
     // Pack WireWebAuthnPublicKey (`key_data || user_verification_type || rpid_bytes`) using raw string
     // encoding so even non-UTF-8 rpid bytes pack identically to Spring `fc::raw::pack(public_key)`.
@@ -1435,5 +1661,269 @@ mod wasm_parity_tests {
             recover_k1_k256_pubkey(&digest, &non_canon, CanonicalCheckMode::EnforceCanonical)
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod prr_regression_tests {
+    use super::*;
+    use crate::keys::{CryptoBackend, DefaultCryptoBackend, PublicKey, Signature};
+
+    /// Crafts a valid low-S R1 compact signature `(nV, r, s)` for `digest` whose recovered
+    /// public key `Q = (-e * r^-1) * G + (s * r^-1) * R` is strictly the point at infinity `O`
+    /// by choosing `R = (e * s^-1 mod n) * G`.
+    fn craft_r1_infinity_sig(digest: &Checksum256, s_val: u64, compressed_nv: bool) -> [u8; 65] {
+        let e = <Scalar as Reduce<U256>>::reduce(&U256::from_be_slice(digest.as_bytes()));
+        let s = Scalar::from(s_val);
+        let s_inv = Option::<Scalar>::from(s.invert()).expect("non-zero s");
+        let k = e * s_inv;
+        let r_affine = (ProjectivePoint::GENERATOR * k).to_affine();
+        let r_sec1 = r_affine.to_sec1_point(true);
+        let r_bytes = r_sec1.as_bytes();
+        assert_eq!(r_bytes.len(), 33);
+        let y_odd = match r_bytes[0] {
+            0x02 => 0u8,
+            0x03 => 1u8,
+            other => panic!("unexpected SEC1 prefix {other:#x}"),
+        };
+
+        let mut sig = [0u8; 65];
+        sig[0] = if compressed_nv {
+            31 + y_odd
+        } else {
+            27 + y_odd
+        };
+        sig[1..33].copy_from_slice(&r_bytes[1..33]);
+        let s_be: [u8; 32] = s.to_bytes().into();
+        assert!(is_low_s_r1(&s_be), "crafted s must satisfy R1 low-S");
+        sig[33..65].copy_from_slice(&s_be);
+        sig
+    }
+
+    #[test]
+    fn prr006_r1_infinity_recovers_zero_key_and_webauthn_rejects() {
+        // Case 1: non-zero digest, low s = 1, both compressed (nV = 31/32) and uncompressed (nV = 27/28)
+        let digest = sha256(b"prr006-r1-infinity-digest");
+        for compressed_nv in [false, true] {
+            let inf_sig = craft_r1_infinity_sig(&digest, 1, compressed_nv);
+            let recovered = recover_r1(&digest, &inf_sig)
+                .expect("Spring R1 recovery returns [0u8; 33] when Q = O");
+            assert_eq!(recovered, [0u8; COMPACT_PUBLIC_KEY_LEN]);
+
+            let backend = DefaultCryptoBackend;
+            for mode in [
+                CanonicalCheckMode::EnforceCanonical,
+                CanonicalCheckMode::AllowNonCanonicalK1,
+            ] {
+                let pk = backend
+                    .recover_key(&digest, &Signature::R1(inf_sig.to_vec()), mode)
+                    .expect("DefaultCryptoBackend R1 infinity recovery");
+                assert_eq!(pk, PublicKey::R1(vec![0u8; COMPACT_PUBLIC_KEY_LEN]));
+            }
+
+            // verify_r1 accepts [0u8; 33] as target for an infinity-recovering signature.
+            assert!(verify_r1(&[0u8; 33], &digest, &inf_sig).expect("verify_r1 zero key"));
+            assert!(
+                backend
+                    .verify_signature(
+                        &PublicKey::R1(vec![0u8; 33]),
+                        digest.as_bytes(),
+                        &Signature::R1(inf_sig.to_vec())
+                    )
+                    .expect("backend verify zero R1 key")
+            );
+        }
+
+        // Case 2: non-zero digest, low s = 7
+        let digest2 = sha256(b"prr006-r1-infinity-s7");
+        let inf_sig2 = craft_r1_infinity_sig(&digest2, 7, true);
+        assert_eq!(
+            recover_r1(&digest2, &inf_sig2).expect("s=7 infinity recovery"),
+            [0u8; 33]
+        );
+
+        // Real valid R1 key does NOT match the infinity signature, and [0u8; 33] does NOT
+        // match a normal signature; malformed non-zero SEC1 key still returns InvalidPublicKey.
+        let secret = [0x29u8; 32];
+        let normal_sig = sign_r1_compact(&secret, &digest).expect("sign r1");
+        let normal_pk = recover_r1(&digest, &normal_sig).expect("recover normal r1");
+        assert!(
+            !verify_r1(
+                &normal_pk,
+                &digest,
+                &craft_r1_infinity_sig(&digest, 1, true)
+            )
+            .unwrap()
+        );
+        assert!(!verify_r1(&[0u8; 33], &digest, &normal_sig).unwrap());
+        let mut bogus_pk = [0u8; 33];
+        bogus_pk[32] = 1;
+        assert!(matches!(
+            verify_r1(&bogus_pk, &digest, &normal_sig),
+            Err(CryptoError::InvalidPublicKey { .. })
+        ));
+
+        // Case 3: degenerate e = 0, s = 0 -> eor = 0, sor = 0 -> Q = O -> [0u8; 33]
+        let mut deg_sig = [0u8; 65];
+        deg_sig[0] = 31;
+        deg_sig[1..33].copy_from_slice(
+            &ProjectivePoint::GENERATOR
+                .to_affine()
+                .to_sec1_point(true)
+                .as_bytes()[1..33],
+        );
+        assert_eq!(
+            recover_r1(&Checksum256::ZERO, &deg_sig).expect("e=0,s=0 infinity recovery"),
+            [0u8; 33]
+        );
+
+        // Case 4: WebAuthn MUST REJECT Q = O (`elliptic_webauthn.cpp:269-273` checks
+        // `EC_POINT_point2oct(...) == 33`, which returns 0 in BoringSSL / 1 in OpenSSL).
+        let rpid = b"fctesting.invalid";
+        let rpid_hash = sha256(rpid);
+        let mut auth_data = vec![0u8; 37];
+        auth_data[..32].copy_from_slice(rpid_hash.as_bytes());
+        let challenge = base64url::encode(digest.as_bytes());
+        let client_json = format!(
+            r#"{{"origin":"https://fctesting.invalid","type":"webauthn.get","challenge":"{challenge}"}}"#
+        );
+        let client_hash = sha256(client_json.as_bytes());
+        let mut preimage = Vec::with_capacity(auth_data.len() + 32);
+        preimage.extend_from_slice(&auth_data);
+        preimage.extend_from_slice(client_hash.as_bytes());
+        let signed_digest = sha256(&preimage);
+        let wa_inf_compact = craft_r1_infinity_sig(&signed_digest, 1, true);
+        let mut w = FcWriter::new();
+        w.write_raw(&wa_inf_compact);
+        w.write_bytes(&auth_data).unwrap();
+        w.write_raw_string(client_json.as_bytes()).unwrap();
+        let wa_wire = w.into_bytes();
+        assert!(
+            recover_webauthn(&digest, &wa_wire).is_err(),
+            "WebAuthn MUST reject point at infinity (EC_POINT_point2oct != 33)"
+        );
+    }
+
+    #[test]
+    fn prr035_webauthn_json_number_parser_matches_spring_rapidjson_01950eb7_oracle() {
+        // Every expected verdict below was differentially generated directly against Spring's
+        // pinned RapidJSON submodule (`webauthn_json` commit `01950eb7acec78818d68b762efc869bba2420d82`)
+        // using `Reader::Parse<kParseIterativeFlag>`.
+        let cases: Vec<(String, bool)> = vec![
+            // Basic integers and leading-zero rejections
+            ("0".into(), true),
+            ("-0".into(), true),
+            ("1".into(), true),
+            ("-1".into(), true),
+            ("00".into(), false),
+            ("-00".into(), false),
+            ("01".into(), false),
+            ("-01".into(), false),
+            // PRR-035 headline cases: zero significand with positive exponent > 308 - expFrac
+            ("0e0".into(), true),
+            ("-0e0".into(), true),
+            ("0e308".into(), true),
+            ("-0e308".into(), true),
+            ("0e309".into(), false),
+            ("-0e309".into(), false),
+            ("0e400".into(), false),
+            ("-0e400".into(), false),
+            ("0e+308".into(), true),
+            ("0e+309".into(), false),
+            ("0e0000000000000000000308".into(), true),
+            ("0e0000000000000000000309".into(), false),
+            // expFrac shifts maxExp = 308 - expFrac for zero and non-zero fractional literals
+            ("0.0".into(), true),
+            ("0.0e308".into(), true),
+            ("0.0e309".into(), true),
+            ("0.0e310".into(), false),
+            ("0.00e310".into(), true),
+            ("0.00e311".into(), false),
+            ("0.00000000000000000000e328".into(), true),
+            ("0.00000000000000000000e329".into(), false),
+            (format!("0.{}e358", "0".repeat(50)), true),
+            (format!("0.{}e359", "0".repeat(50)), false),
+            (format!("0.{}1e358", "0".repeat(50)), true),
+            (format!("0.{}1e359", "0".repeat(50)), true),
+            (format!("0.{}1e360", "0".repeat(50)), false),
+            // Positive exponent boundaries near DBL_MAX
+            ("1e308".into(), true),
+            ("-1e308".into(), true),
+            ("1e+308".into(), true),
+            ("1e+309".into(), false),
+            ("1e309".into(), false),
+            ("0.1e309".into(), true),
+            ("0.1e310".into(), false),
+            ("0.01e310".into(), true),
+            ("0.01e311".into(), false),
+            ("1.7976931348623157e308".into(), true),
+            ("-1.7976931348623157e308".into(), true),
+            ("1.7976931348623158e308".into(), false),
+            ("1.7976931348623159e308".into(), false),
+            ("1.79769313486231570e308".into(), true),
+            ("1.79769313486231579e308".into(), true),
+            ("1.79769313486231585e308".into(), true),
+            ("1.8e308".into(), false),
+            ("17.976931348623157e307".into(), true),
+            ("17976931348623157e292".into(), true),
+            ("17976931348623158e292".into(), false),
+            ("17976931348623159e292".into(), false),
+            (format!("1.7976931348623157{}e308", "0".repeat(100)), true),
+            ("17976931348623157000.0e289".into(), false),
+            ("17976931348623157000.0e290".into(), false),
+            (format!("1.{}e324", "0".repeat(30)), false),
+            (format!("1.{}e325", "0".repeat(30)), false),
+            (format!("1.{}e326", "0".repeat(30)), false),
+            (format!("1.{}e324", "0".repeat(17)), false),
+            (format!("1.{}e325", "0".repeat(17)), false),
+            (format!("1.{}e326", "0".repeat(17)), false),
+            // Negative exponents (including huge exponents hitting negative-exp overflow guard)
+            ("1e-308".into(), true),
+            ("1e-309".into(), true),
+            ("1e-324".into(), true),
+            ("1e-400".into(), true),
+            ("1e-1000".into(), true),
+            ("1e-9999999999999999999999999999".into(), true),
+            ("-1e-9999999999999999999999999999".into(), true),
+            ("0e-9999999999999999999999999999".into(), true),
+            // 64-bit integer and >308-digit big-integer boundaries
+            ("9223372036854775807".into(), true),
+            ("-9223372036854775808".into(), true),
+            ("18446744073709551615".into(), true),
+            ("18446744073709551616".into(), true),
+            (format!("1{}", "0".repeat(307)), true),
+            (format!("1{}", "0".repeat(308)), true),
+            (format!("1{}", "0".repeat(309)), false),
+            (format!("17976931348623157{}", "0".repeat(292)), true),
+            (format!("17976931348623158{}", "0".repeat(292)), true),
+            (format!("17976931348623159{}", "0".repeat(292)), true),
+            (format!("2{}", "0".repeat(308)), false),
+            // Big integer overflow to +inf interacting with StrtodNormalPrecision
+            (format!("1{}e-1", "0".repeat(309)), false),
+            (format!("1{}e-308", "0".repeat(309)), false),
+            (format!("1{}e-616", "0".repeat(309)), false),
+            (format!("1{}e-617", "0".repeat(309)), true),
+            (format!("1{}e-1000", "0".repeat(309)), true),
+            // Invalid JSON number syntax
+            ("1.".into(), false),
+            (".1".into(), false),
+            ("1e".into(), false),
+            ("1e+".into(), false),
+            ("1e-".into(), false),
+            ("+1".into(), false),
+            ("-".into(), false),
+            ("NaN".into(), false),
+            ("Infinity".into(), false),
+            ("-Infinity".into(), false),
+        ];
+
+        for (num, expected) in &cases {
+            let json = format!(r#"{{"x":{num}}}"#);
+            let got = webauthn_json::parse(json.as_bytes()).is_some();
+            assert_eq!(
+                got, *expected,
+                "RapidJSON 01950eb7 parity mismatch for number `{num}`: expected {expected}, got {got}"
+            );
+        }
     }
 }

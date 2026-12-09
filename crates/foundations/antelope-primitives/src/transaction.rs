@@ -3,11 +3,10 @@
 //! `transaction.{hpp,cpp}`, `block.hpp`, `trace.hpp`, `incremental_merkle.hpp`).
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 
-use flate2::Compression;
-use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
+use flate2::{Compression, Decompress, FlushDecompress, Status};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -631,13 +630,15 @@ impl PackedTransaction {
         }
     }
 
-    /// Unpacks the inner [`Transaction`] (`transaction.cpp:201-234`).
+    /// Unpacks the inner [`Transaction`] (`transaction.cpp:201-234`), ignoring any
+    /// trailing bytes after the decoded transaction to match Spring `fc::raw::unpack`.
     pub fn unpack_transaction(&self) -> Result<Transaction, CodecError> {
         let raw = self.raw_transaction_bytes()?;
-        Transaction::from_fc_bytes_exact(&raw, "Transaction")
+        Transaction::from_fc_bytes(&raw)
     }
 
-    /// Unpacks `packed_context_free_data` (`transaction.cpp:194-229`).
+    /// Unpacks `packed_context_free_data` (`transaction.cpp:194-229`), ignoring any
+    /// trailing bytes after the decoded byte-vector list to match Spring `fc::raw::unpack`.
     pub fn unpack_context_free_data(&self) -> Result<Vec<Vec<u8>>, CodecError> {
         if self.packed_context_free_data.is_empty() {
             return Ok(Vec::new());
@@ -646,16 +647,16 @@ impl PackedTransaction {
             CompressionType::None => self.packed_context_free_data.clone(),
             CompressionType::Zlib => zlib_decompress_bounded(&self.packed_context_free_data)?,
         };
-        let wrapped = Vec::<FcBytes>::from_fc_bytes_exact(&raw, "context_free_data")?;
+        let wrapped = Vec::<FcBytes>::from_fc_bytes(&raw)?;
         Ok(wrapped.into_iter().map(|b| b.0).collect())
     }
 
-    /// Computes canonical transaction ID `SHA-256(raw_transaction_bytes)`.
+    /// Computes canonical transaction ID `SHA-256(fc::raw::pack(unpacked_trx))`,
+    /// matching Spring `packed_transaction::local_unpack_transaction` (`transaction.cpp:345`)
+    /// and `transaction::id()` (`transaction.cpp:41-45`).
     pub fn id(&self) -> Result<Checksum256, CodecError> {
-        let raw = self.raw_transaction_bytes()?;
-        // Validate well-formed transaction decoding, matching Spring `reflector_init()`.
-        let _trx = Transaction::from_fc_bytes_exact(&raw, "Transaction")?;
-        Ok(sha256_bytes(&raw))
+        let trx = self.unpack_transaction()?;
+        trx.id()
     }
 
     /// Computes exact Spring `packed_transaction::packed_digest()` (`transaction.cpp:163-174`):
@@ -1204,20 +1205,53 @@ fn zlib_compress_bytes(input: &[u8]) -> Result<Vec<u8>, CodecError> {
 }
 
 fn zlib_decompress_bounded(input: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let decoder = ZlibDecoder::new(input);
-    let mut limited = decoder.take((MAX_DECOMPRESSED_TRX_BYTES + 1) as u64);
-    let mut out = Vec::new();
-    limited
-        .read_to_end(&mut out)
-        .map_err(|_| CodecError::InvalidValue {
-            reason: "zlib decompression failed",
-        })?;
-    if out.len() > MAX_DECOMPRESSED_TRX_BYTES {
-        return Err(CodecError::ByteArrayTooLarge { len: out.len() });
+    // Run single-shot `FlushDecompress::Finish` on a fresh `flate2::Decompress::new(true)` so
+    // `miniz_oxide` sets `TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF` (enforcing `dist <= position`
+    // and rejecting back-references before output byte 0, matching C zlib's `Z_DATA_ERROR` /
+    // "invalid distance too far back"), while still returning `Status::StreamEnd` and ignoring
+    // trailing bytes or concatenated streams after `Z_STREAM_END` (matching Boost
+    // `zlib_decompressor` + Spring `transaction.cpp:205-221`).
+    let max_cap = MAX_DECOMPRESSED_TRX_BYTES + 1;
+    let mut cap = input.len().saturating_mul(4).clamp(4096, max_cap);
+
+    loop {
+        let mut out = vec![0u8; cap];
+        let mut decompressor = Decompress::new(true);
+        match decompressor.decompress(input, &mut out, FlushDecompress::Finish) {
+            Ok(Status::StreamEnd) => {
+                let written = decompressor.total_out() as usize;
+                if written > MAX_DECOMPRESSED_TRX_BYTES {
+                    return Err(CodecError::ByteArrayTooLarge { len: written });
+                }
+                out.truncate(written);
+                return Ok(out);
+            }
+            Ok(Status::BufError | Status::Ok) => {
+                let written = decompressor.total_out() as usize;
+                if written > MAX_DECOMPRESSED_TRX_BYTES {
+                    return Err(CodecError::ByteArrayTooLarge { len: written });
+                }
+                // `miniz_oxide` only returns `HasMoreOutput` when the entire output buffer is
+                // filled (`written == cap`); smaller `written` means truncated input. Grow and
+                // retry on a fresh `Decompress` so non-wrapping mode remains active.
+                if written == cap && cap < max_cap {
+                    cap = cap.saturating_mul(4).min(max_cap);
+                    continue;
+                }
+                return Err(CodecError::InvalidValue {
+                    reason: "zlib decompression failed",
+                });
+            }
+            Err(_) => {
+                return Err(CodecError::InvalidValue {
+                    reason: "zlib decompression failed",
+                });
+            }
+        }
     }
-    Ok(out)
 }
 
+#[cfg(test)]
 fn sha256_bytes(bytes: &[u8]) -> Checksum256 {
     let d = Sha256::digest(bytes);
     let mut out = [0u8; 32];
@@ -1568,5 +1602,339 @@ mod tests {
             leaf.digest().unwrap(),
             sha256_bytes(&leaf.to_fc_bytes().unwrap())
         );
+    }
+
+    #[test]
+    fn prr001_packed_transaction_and_cfd_trailing_bytes_parity() {
+        let act = Action {
+            account: Name::from_str("eosio.token").expect("name"),
+            name: Name::from_str("transfer").expect("name"),
+            authorization: vec![PermissionLevel {
+                actor: Name::from_str("alice").expect("name"),
+                permission: Name::from_str("active").expect("name"),
+            }],
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let trx = Transaction {
+            header: TransactionHeader {
+                expiration: 1_764_617_413,
+                ref_block_num: 0x0e6b,
+                ref_block_prefix: 0xa0be_a8ab,
+                max_net_usage_words: VarUint32(0),
+                max_cpu_usage_ms: 0,
+                delay_sec: VarUint32(0),
+            },
+            context_free_actions: Vec::new(),
+            actions: vec![act],
+            transaction_extensions: Vec::new(),
+        };
+        let cfd = vec![b"cfd-one".to_vec(), b"cfd-two".to_vec()];
+        let stx = SignedTransaction {
+            transaction: trx.clone(),
+            signatures: vec![WireSignature::K1([0x11u8; 65])],
+            context_free_data: cfd.clone(),
+        };
+
+        let clean_id = sha256_bytes(&trx.to_fc_bytes().expect("canonical trx bytes"));
+        assert_eq!(clean_id, trx.id().expect("trx id"));
+
+        let trailing = [0xdeu8, 0xad, 0xbe, 0xef, 0x00, 0xff];
+
+        for compression in [CompressionType::None, CompressionType::Zlib] {
+            let clean =
+                PackedTransaction::from_signed_transaction(&stx, compression).expect("pack clean");
+
+            let mut raw_trx_with_trailing = clean.raw_transaction_bytes().expect("raw trx");
+            raw_trx_with_trailing.extend_from_slice(&trailing);
+
+            let mut raw_cfd_with_trailing = match compression {
+                CompressionType::None => clean.packed_context_free_data.clone(),
+                CompressionType::Zlib => {
+                    zlib_decompress_bounded(&clean.packed_context_free_data).expect("raw cfd")
+                }
+            };
+            raw_cfd_with_trailing.extend_from_slice(&trailing);
+
+            let (dirty_packed_trx, dirty_packed_cfd) = match compression {
+                CompressionType::None => (raw_trx_with_trailing, raw_cfd_with_trailing),
+                CompressionType::Zlib => (
+                    zlib_compress_bytes(&raw_trx_with_trailing).expect("recompress trx"),
+                    zlib_compress_bytes(&raw_cfd_with_trailing).expect("recompress cfd"),
+                ),
+            };
+
+            let dirty = PackedTransaction {
+                signatures: clean.signatures.clone(),
+                compression,
+                packed_context_free_data: dirty_packed_cfd,
+                packed_trx: dirty_packed_trx,
+            };
+
+            // (a) packed_trx with trailing bytes unpacks identically to clean tx.
+            assert_eq!(
+                dirty.unpack_transaction().expect("unpack dirty trx"),
+                trx,
+                "trailing bytes in packed_trx must be ignored ({compression:?})"
+            );
+
+            // (b) id() equals SHA-256(canonical repacked trx), NOT SHA-256(raw_with_trailing).
+            assert_eq!(
+                dirty.id().expect("dirty id"),
+                clean_id,
+                "PackedTransaction::id() must hash canonical repacked tx ({compression:?})"
+            );
+            assert_ne!(
+                dirty.id().expect("dirty id"),
+                sha256_bytes(&dirty.raw_transaction_bytes().expect("raw dirty")),
+                "id() must not hash trailing bytes ({compression:?})"
+            );
+
+            // (c) packed_digest() still commits to raw packed_trx and raw packed_context_free_data.
+            assert_ne!(
+                dirty.packed_digest().expect("dirty packed_digest"),
+                clean.packed_digest().expect("clean packed_digest"),
+                "packed_digest() must commit to raw packed bytes ({compression:?})"
+            );
+            let mut prun_w = FcWriter::new();
+            dirty.signatures.fc_encode(&mut prun_w).unwrap();
+            prun_w.write_bytes(&dirty.packed_context_free_data).unwrap();
+            let mut enc_w = FcWriter::new();
+            dirty.compression.fc_encode(&mut enc_w).unwrap();
+            enc_w.write_bytes(&dirty.packed_trx).unwrap();
+            sha256_bytes(&prun_w.into_bytes())
+                .fc_encode(&mut enc_w)
+                .unwrap();
+            assert_eq!(
+                dirty.packed_digest().expect("dirty packed_digest"),
+                sha256_bytes(&enc_w.into_bytes()),
+                "packed_digest() must match Spring raw byte commitment ({compression:?})"
+            );
+
+            // NET billing sizes still use raw packed lengths.
+            assert_eq!(
+                dirty.unprunable_size().expect("unprunable"),
+                FIXED_NET_OVERHEAD_OF_PACKED_TRX + dirty.packed_trx.len() as u32
+            );
+
+            // (d) packed_context_free_data with trailing bytes unpacks identically.
+            assert_eq!(
+                dirty.unpack_context_free_data().expect("unpack dirty cfd"),
+                cfd,
+                "trailing bytes in packed_context_free_data must be ignored ({compression:?})"
+            );
+        }
+
+        // Also verify non-canonical varuint32 encoding inside packed_trx produces canonical id().
+        let mut non_canonical_raw = Vec::new();
+        // expiration (4B), ref_block_num (2B), ref_block_prefix (4B)
+        non_canonical_raw.extend_from_slice(&trx.header.expiration.to_le_bytes());
+        non_canonical_raw.extend_from_slice(&trx.header.ref_block_num.to_le_bytes());
+        non_canonical_raw.extend_from_slice(&trx.header.ref_block_prefix.to_le_bytes());
+        // max_net_usage_words = 0 encoded non-canonically as 2 bytes [0x80, 0x00]
+        non_canonical_raw.extend_from_slice(&[0x80, 0x00]);
+        // max_cpu_usage_ms = 0, delay_sec = 0 (canonical), then remainder of trx
+        let canonical_raw = trx.to_fc_bytes().expect("canonical");
+        non_canonical_raw.extend_from_slice(&canonical_raw[11..]);
+        let non_canon_packed = PackedTransaction {
+            signatures: Vec::new(),
+            compression: CompressionType::None,
+            packed_context_free_data: Vec::new(),
+            packed_trx: non_canonical_raw,
+        };
+        assert_eq!(non_canon_packed.unpack_transaction().unwrap(), trx);
+        assert_eq!(non_canon_packed.id().unwrap(), clean_id);
+    }
+
+    /// Minimal RFC 1951 LSB-first bit writer for crafting exact adversarial DEFLATE/zlib vectors.
+    struct BitWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        bits: u8,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur: 0,
+                bits: 0,
+            }
+        }
+
+        fn push_lsb(&mut self, mut val: u32, count: u8) {
+            for _ in 0..count {
+                self.cur |= ((val & 1) as u8) << self.bits;
+                self.bits += 1;
+                if self.bits == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.bits = 0;
+                }
+                val >>= 1;
+            }
+        }
+
+        fn push_msb(&mut self, val: u32, count: u8) {
+            for shift in (0..count).rev() {
+                self.push_lsb((val >> shift) & 1, 1);
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                self.bytes.push(self.cur);
+            }
+            self.bytes
+        }
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        const MOD: u32 = 65521;
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in data {
+            s1 = (s1 + u32::from(b)) % MOD;
+            s2 = (s2 + s1) % MOD;
+        }
+        (s2 << 16) | s1
+    }
+
+    fn wrap_zlib(deflate_bytes: &[u8], expected_plain: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + deflate_bytes.len() + 4);
+        out.extend_from_slice(&[0x78, 0x9c]);
+        out.extend_from_slice(deflate_bytes);
+        out.extend_from_slice(&adler32(expected_plain).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn prr034_zlib_decompress_bounded_c_zlib_and_boost_parity() {
+        use std::io::Read;
+
+        // 1a. Back-reference distance 32768 at output offset 0 (fixed Huffman BFINAL=1, BTYPE=01):
+        //     litlen 257 (len=3, 7-bit code 0b0000001), dist code 29 (5-bit code 0b11101) +
+        //     13 extra bits 0x1fff (dist = 24577 + 8191 = 32768), EOB 256 (7-bit code 0b0000000).
+        let mut bw0 = BitWriter::new();
+        bw0.push_lsb(1, 1); // BFINAL = 1
+        bw0.push_lsb(1, 2); // BTYPE = 01 (fixed Huffman)
+        bw0.push_msb(0b000_0001, 7); // symbol 257 -> length 3
+        bw0.push_msb(0b11101, 5); // dist symbol 29 -> base 24577, 13 extra bits
+        bw0.push_lsb(0x1fff, 13); // dist = 32768
+        bw0.push_msb(0b000_0000, 7); // symbol 256 -> end of block
+        let bad_dist_offset0 = wrap_zlib(&bw0.finish(), &[0u8; 3]);
+
+        // Prove that streaming `flate2::read::ZlibDecoder` (wrapping dict mode) silently accepted
+        // this invalid stream as 3 zero bytes — demonstrating the exact PRR-034 divergence!
+        let mut streaming_out = Vec::new();
+        flate2::read::ZlibDecoder::new(bad_dist_offset0.as_slice())
+            .read_to_end(&mut streaming_out)
+            .expect("streaming miniz_oxide wrapping mode accepts distance 32768 at offset 0");
+        assert_eq!(streaming_out, vec![0u8; 3]);
+
+        // Our non-wrapping `zlib_decompress_bounded` MUST reject it (matching C zlib Z_DATA_ERROR).
+        assert!(
+            zlib_decompress_bounded(&bad_dist_offset0).is_err(),
+            "distance 32768 at offset 0 MUST be rejected in non-wrapping mode"
+        );
+
+        // 1b. Back-reference distance 10 at output offset 4 (after 4 literal bytes "ABCD"):
+        //     fixed Huffman literals 0..=143 use 8-bit codes (0x30 + lit).
+        //     dist symbol 6 -> base 9, 2 extra bits; extra=1 -> dist = 10 > pos = 4.
+        let mut bw4 = BitWriter::new();
+        bw4.push_lsb(1, 1); // BFINAL = 1
+        bw4.push_lsb(1, 2); // BTYPE = 01
+        for &lit in b"ABCD" {
+            bw4.push_msb(0x30 + u32::from(lit), 8);
+        }
+        bw4.push_msb(0b000_0001, 7); // symbol 257 -> length 3
+        bw4.push_msb(0b00110, 5); // dist symbol 6 -> base 9, 2 extra bits
+        bw4.push_lsb(1, 2); // dist = 10 > 4
+        bw4.push_msb(0b000_0000, 7); // EOB 256
+        let bad_dist_offset4 = wrap_zlib(&bw4.finish(), &[b'A', b'B', b'C', b'D', 0, 0, 0]);
+        assert!(
+            zlib_decompress_bounded(&bad_dist_offset4).is_err(),
+            "distance 10 at offset 4 MUST be rejected in non-wrapping mode"
+        );
+
+        // 2. Valid zlib stream with trailing garbage bytes after Z_STREAM_END MUST ACCEPT.
+        let payload = b"antelope-spring-zlib-trailing-bytes-test";
+        let compressed = zlib_compress_bytes(payload).expect("compress");
+        let mut with_trailing_garbage = compressed.clone();
+        with_trailing_garbage.extend_from_slice(&[0xff, 0xfe, 0x00, 0x01, 0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            zlib_decompress_bounded(&with_trailing_garbage)
+                .expect("trailing garbage after Z_STREAM_END must be ignored"),
+            payload
+        );
+
+        // 3. Two concatenated valid zlib streams MUST ACCEPT and return first stream only.
+        let second = zlib_compress_bytes(b"second-stream-must-be-ignored").expect("compress 2");
+        let mut concatenated = compressed.clone();
+        concatenated.extend_from_slice(&second);
+        assert_eq!(
+            zlib_decompress_bounded(&concatenated)
+                .expect("concatenated zlib streams must return first stream only"),
+            payload
+        );
+
+        // 4a. Empty and truncated streams MUST REJECT (including Adler-32 truncation).
+        assert!(zlib_decompress_bounded(&[]).is_err());
+        for drop_len in 1..=compressed.len() {
+            let truncated = &compressed[..compressed.len() - drop_len];
+            assert!(
+                zlib_decompress_bounded(truncated).is_err(),
+                "truncated zlib stream (dropped {drop_len} bytes) must be rejected"
+            );
+        }
+
+        // Also test truncation right at the initial 4096-byte buffer boundary.
+        let exact_4k = vec![0x5au8; 4096];
+        let comp_4k = zlib_compress_bytes(&exact_4k).expect("compress 4k");
+        assert_eq!(zlib_decompress_bounded(&comp_4k).expect("4k ok"), exact_4k);
+        assert!(
+            zlib_decompress_bounded(&comp_4k[..comp_4k.len() - 1]).is_err(),
+            "4k stream with truncated Adler-32 must be rejected"
+        );
+
+        // 4b. Corrupt Adler-32 MUST REJECT.
+        let mut bad_adler = compressed.clone();
+        let last = bad_adler.len() - 1;
+        bad_adler[last] ^= 0x01;
+        assert!(
+            zlib_decompress_bounded(&bad_adler).is_err(),
+            "corrupt Adler-32 must be rejected"
+        );
+
+        // 4c. FDICT flag set (preset dictionary) MUST REJECT even with valid FCHECK.
+        // CMF = 0x78, FLG with FDICT (0x20) set and (0x78*256 + flg) % 31 == 0 -> flg = 0xbb.
+        assert_eq!((0x78u16 * 256 + 0xbb) % 31, 0);
+        let mut fdict_stream = vec![0x78, 0xbb, 0x00, 0x00, 0x00, 0x01]; // CMF, FLG(FDICT), DICTID
+        fdict_stream.extend_from_slice(&compressed[2..]);
+        assert!(
+            zlib_decompress_bounded(&fdict_stream).is_err(),
+            "FDICT preset-dictionary zlib stream must be rejected"
+        );
+
+        // 5. 1 MiB decompressed limit: exact 1 MiB accepted, 1 MiB + 1 and 2 MiB rejected with ByteArrayTooLarge.
+        let exact_1mib = vec![0x42u8; MAX_DECOMPRESSED_TRX_BYTES];
+        let comp_1mib = zlib_compress_bytes(&exact_1mib).expect("compress 1mib");
+        assert_eq!(
+            zlib_decompress_bounded(&comp_1mib).expect("exact 1 MiB must succeed"),
+            exact_1mib
+        );
+
+        let over_by_one = vec![0x42u8; MAX_DECOMPRESSED_TRX_BYTES + 1];
+        let comp_over_one = zlib_compress_bytes(&over_by_one).expect("compress 1mib+1");
+        assert!(matches!(
+            zlib_decompress_bounded(&comp_over_one),
+            Err(CodecError::ByteArrayTooLarge { len }) if len == MAX_DECOMPRESSED_TRX_BYTES + 1
+        ));
+
+        let zip_bomb_2mib = vec![0u8; 2 * 1024 * 1024];
+        let comp_2mib = zlib_compress_bytes(&zip_bomb_2mib).expect("compress 2mib");
+        assert!(matches!(
+            zlib_decompress_bounded(&comp_2mib),
+            Err(CodecError::ByteArrayTooLarge { len }) if len == MAX_DECOMPRESSED_TRX_BYTES + 1
+        ));
     }
 }

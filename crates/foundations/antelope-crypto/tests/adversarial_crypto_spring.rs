@@ -709,3 +709,178 @@ fn fork11_bls_accepts_infinity_and_on_curve_non_subgroup_matching_spring() {
         "bls_verify_aggregate with an infinity key in the set must match Spring aggregation"
     );
 }
+
+// =============================================================================
+// PRR-005: WebAuthn challenge raw-byte base64url decode (non-UTF-8 after `=`)
+// =============================================================================
+
+#[test]
+fn prr005_base64url_and_webauthn_challenge_non_utf8_after_padding() {
+    let digest = sha256(b"prr005-webauthn-non-utf8-challenge");
+    let b64 = base64url::encode(digest.as_bytes());
+    assert_eq!(b64.len(), 43);
+
+    // 1. Direct base64url::decode / decode_bytes parity with Spring `base64.hpp:252-328`:
+    //    - `<43 chars>==\xff\x80`: chunk 10 ends at pos=43 (`=`), pos=44 sees `=` -> stops!
+    let mut pad2_non_utf8 = b64.as_bytes().to_vec();
+    pad2_non_utf8.extend_from_slice(&[b'=', b'=', 0xff, 0x80]);
+    assert_eq!(
+        base64url::decode(&pad2_non_utf8).expect("== followed by non-UTF-8 must decode"),
+        digest.as_bytes()
+    );
+    assert_eq!(
+        base64url::decode_bytes(&pad2_non_utf8).expect("decode_bytes"),
+        digest.as_bytes()
+    );
+
+    //    - `<43 chars>==garbage\xfe`: stops at pos=44 (`=`), ignores trailing ASCII + non-UTF-8.
+    let mut pad2_garbage = b64.as_bytes().to_vec();
+    pad2_garbage.extend_from_slice(b"==garbage\xfe");
+    assert_eq!(
+        base64url::decode(&pad2_garbage).expect("== followed by garbage must decode"),
+        digest.as_bytes()
+    );
+
+    //    - Chunk with c2 == '=' followed by arbitrary non-UTF-8 c3 byte (e.g. b"AA=\xff"):
+    //      Spring skips c3 whenever c2 == '=' without inspecting c3.
+    assert_eq!(
+        base64url::decode(b"AA=\xff").expect("c2='=' skips non-UTF-8 c3"),
+        vec![0u8]
+    );
+    assert_eq!(
+        base64url::decode(b"AA=\xff=\x80\xff").expect("c2='=' skips c3 then stops at next '='"),
+        vec![0u8]
+    );
+
+    //    - Single `=` after 43 chars followed by non-UTF-8 (`<43 chars>=\xff\x80`):
+    //      pos=44 sees 0xff != '=', so Spring calls pos_of_char(0xff) and REJECTS!
+    let mut pad1_non_utf8 = b64.as_bytes().to_vec();
+    pad1_non_utf8.extend_from_slice(&[b'=', 0xff, 0x80]);
+    assert!(
+        base64url::decode(&pad1_non_utf8).is_err(),
+        "single '=' at pos 43 followed by 0xff at pos 44 must be rejected"
+    );
+
+    //    - Invalid non-UTF-8 or non-base64url byte BEFORE `=` MUST be rejected.
+    let mut bad_before_eq = b64.as_bytes().to_vec();
+    bad_before_eq[10] = 0xff;
+    bad_before_eq.extend_from_slice(b"==");
+    assert!(base64url::decode(&bad_before_eq).is_err());
+
+    let mut bad_ascii_before_eq = b64.as_bytes().to_vec();
+    bad_ascii_before_eq[5] = b'+';
+    bad_ascii_before_eq.extend_from_slice(b"==");
+    assert!(base64url::decode(&bad_ascii_before_eq).is_err());
+
+    // 2. End-to-end `recover_webauthn` with non-UTF-8 bytes after `==` in client_json challenge:
+    let secret = [0x88u8; 32];
+    let rpid = b"fctesting.invalid";
+    let auth_data = make_auth_data(rpid, 0x01);
+
+    let build_client_json = |challenge_bytes: &[u8]| -> Vec<u8> {
+        let mut js = Vec::new();
+        js.extend_from_slice(
+            br#"{"origin":"https://fctesting.invalid","type":"webauthn.get","challenge":""#,
+        );
+        js.extend_from_slice(challenge_bytes);
+        js.extend_from_slice(br#""}"#);
+        js
+    };
+
+    // Valid challenge + "==\xff\x80" -> MUST ACCEPT and recover exact key!
+    let ok_json = build_client_json(&pad2_non_utf8);
+    let (ok_wire, ok_compact, ok_sd) = sign_webauthn_raw(&secret, &auth_data, &ok_json);
+    let expected_wa_pk =
+        expected_webauthn_pubkey_bytes(recover_r1(&ok_sd, &ok_compact).unwrap(), 1, rpid);
+    assert_eq!(
+        recover_webauthn(&digest, &ok_wire)
+            .expect("Spring accepts WebAuthn challenge with == followed by non-UTF-8 0xff 0x80"),
+        expected_wa_pk
+    );
+
+    // Valid challenge + "==garbage\xfe" -> MUST ACCEPT!
+    let ok_json2 = build_client_json(&pad2_garbage);
+    let (ok_wire2, ok_compact2, ok_sd2) = sign_webauthn_raw(&secret, &auth_data, &ok_json2);
+    let expected_wa_pk2 =
+        expected_webauthn_pubkey_bytes(recover_r1(&ok_sd2, &ok_compact2).unwrap(), 1, rpid);
+    assert_eq!(
+        recover_webauthn(&digest, &ok_wire2)
+            .expect("Spring accepts WebAuthn challenge with == followed by arbitrary garbage"),
+        expected_wa_pk2
+    );
+
+    // Single '=' + "\xff\x80" -> MUST REJECT!
+    let bad_json_pad1 = build_client_json(&pad1_non_utf8);
+    let (bad_wire_pad1, _, _) = sign_webauthn_raw(&secret, &auth_data, &bad_json_pad1);
+    assert!(recover_webauthn(&digest, &bad_wire_pad1).is_err());
+
+    // Invalid non-UTF-8 byte BEFORE `==` -> MUST REJECT!
+    let bad_json_before = build_client_json(&bad_before_eq);
+    let (bad_wire_before, _, _) = sign_webauthn_raw(&secret, &auth_data, &bad_json_before);
+    assert!(recover_webauthn(&digest, &bad_wire_before).is_err());
+
+    // Invalid '+' before `==` -> MUST REJECT!
+    let bad_json_plus = build_client_json(&bad_ascii_before_eq);
+    let (bad_wire_plus, _, _) = sign_webauthn_raw(&secret, &auth_data, &bad_json_plus);
+    assert!(recover_webauthn(&digest, &bad_wire_plus).is_err());
+}
+
+// =============================================================================
+// PRR-035: End-to-end WebAuthn client_json RapidJSON number parity
+// =============================================================================
+
+#[test]
+fn prr035_webauthn_recover_client_json_number_exponent_parity() {
+    let secret = [0x99u8; 32];
+    let digest = sha256(b"prr035-webauthn-number-exponent");
+    let rpid = b"fctesting.invalid";
+    let auth_data = make_auth_data(rpid, 0x01);
+    let challenge = base64url::encode(digest.as_bytes());
+
+    let accepted_numbers = [
+        "0e308",
+        "-0e308",
+        "0.0e309",
+        "0.00e310",
+        "1e308",
+        "1.7976931348623157e308",
+        "1e-400",
+        "1e-9999999999999999999999999999",
+        "0e00000000000000000308",
+    ];
+    for num in accepted_numbers {
+        let json = format!(
+            r#"{{"x":{num},"origin":"https://fctesting.invalid","type":"webauthn.get","challenge":"{challenge}"}}"#
+        );
+        let (wire, compact, sd) = sign_webauthn_raw(&secret, &auth_data, json.as_bytes());
+        let expected = expected_webauthn_pubkey_bytes(recover_r1(&sd, &compact).unwrap(), 1, rpid);
+        assert_eq!(
+            recover_webauthn(&digest, &wire)
+                .unwrap_or_else(|e| panic!("Spring RapidJSON accepts `{num}`, got err: {e}")),
+            expected
+        );
+    }
+
+    let rejected_numbers = [
+        "0e400",
+        "-0e400",
+        "0e309",
+        "-0e309",
+        "0.0e310",
+        "1e309",
+        "1.7976931348623158e308",
+        "0e00000000000000000309",
+        "00",
+        "01",
+    ];
+    for num in rejected_numbers {
+        let json = format!(
+            r#"{{"x":{num},"origin":"https://fctesting.invalid","type":"webauthn.get","challenge":"{challenge}"}}"#
+        );
+        let (wire, _, _) = sign_webauthn_raw(&secret, &auth_data, json.as_bytes());
+        assert!(
+            recover_webauthn(&digest, &wire).is_err(),
+            "Spring RapidJSON 01950eb7 MUST reject `{num}` in client_json"
+        );
+    }
+}

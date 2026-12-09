@@ -44,10 +44,11 @@ fn decode_char(byte: u8) -> Result<u8, CryptoError> {
     }
 }
 
-/// Decodes URL-safe Base64 matching Spring `fc::base64url_decode` (`base64.hpp:252-328`):
-/// rejects `+`, `/`, `.`, and any non-base64url character; accepts optional trailing `=`.
-pub fn decode(input: &str) -> Result<Vec<u8>, CryptoError> {
-    let bytes = input.as_bytes();
+/// Decodes URL-safe Base64 from raw bytes matching Spring `fc::base64url_decode`
+/// (`base64.hpp:252-328`): rejects `+`, `/`, `.`, and any non-base64url byte at
+/// decoded positions without performing UTF-8 validation; stops at `=` chunk
+/// boundaries and skips bytes skipped by `=` padding identically to Spring.
+pub fn decode_bytes(bytes: &[u8]) -> Result<Vec<u8>, CryptoError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
@@ -79,4 +80,11 @@ pub fn decode(input: &str) -> Result<Vec<u8>, CryptoError> {
     }
 
     Ok(out)
+}
+
+/// Decodes URL-safe Base64 matching Spring `fc::base64url_decode` (`base64.hpp:252-328`):
+/// accepts `&str`, `&[u8]`, or any `AsRef<[u8]>` without UTF-8 validation; rejects `+`,
+/// `/`, `.`, and any non-base64url byte at decoded positions; accepts optional trailing `=`.
+pub fn decode(input: impl AsRef<[u8]>) -> Result<Vec<u8>, CryptoError> {
+    decode_bytes(input.as_ref())
 }
