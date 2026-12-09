@@ -38,6 +38,10 @@ use antelope_node::repack::{
 };
 use antelope_node::replay::{self, ReplayBackendKind, ReplayConfig, ReplaySource};
 use antelope_node::shadow::{self, ShadowConfig, ShadowTableCheck};
+use antelope_node::ship_diff::{
+    DEFAULT_SHIP_DIFF_MAX_FRAME_BYTES, DEFAULT_SHIP_DIFF_MAX_IN_FLIGHT,
+    DEFAULT_SHIP_DIFF_MAX_REPORTED, ShipDiffConfig, run_ship_diff,
+};
 use antelope_primitives::{ChainSpec, Checksum256, Name};
 use antelope_snapshot::SnapshotVersion;
 use anyhow::{Context, Result, bail};
@@ -78,7 +82,7 @@ pub enum Commands {
     Ha(HaArgs),
     /// Offline block-log maintenance commands (streaming format conversion and verification).
     Blocks(BlocksArgs),
-    /// Offline State History (SHiP) archive maintenance commands (streaming format conversion and verification).
+    /// State History (SHiP) archive maintenance and live dual-client diff commands.
     Ship(ShipArgs),
 }
 
@@ -236,7 +240,7 @@ pub struct BlocksRepackArgs {
 /// CLI arguments for `antelope-node ship`.
 #[derive(Debug, Args)]
 pub struct ShipArgs {
-    /// Offline State History (SHiP) maintenance subcommand.
+    /// State History (SHiP) maintenance or live diff subcommand.
     #[command(subcommand)]
     pub command: ShipCommands,
 }
@@ -246,6 +250,108 @@ pub struct ShipArgs {
 pub enum ShipCommands {
     /// Streamingly convert and optionally verify a SHiP archive directory across storage formats.
     Repack(ShipRepackArgs),
+    /// Live dual-client Spring vs. Rust SHiP v1 shadow comparator (exit 0 = identical, 1 = divergence, 2 = error).
+    Diff(ShipDiffArgs),
+}
+
+/// CLI arguments for `antelope-node ship diff`.
+///
+/// Streams the same `get_blocks_request_v1` window from a reference Spring `nodeos` SHiP
+/// endpoint and an `antelope-node` SHiP endpoint, and compares every aligned block
+/// byte-for-byte across `this_block`, `prev_block`, `block`, `traces`, `deltas`, and
+/// `finality_data`. Stream flags default to `true` and accept `--fetch-traces=false`.
+#[derive(Debug, Args)]
+pub struct ShipDiffArgs {
+    /// Reference Spring `nodeos` SHiP WebSocket endpoint (e.g. `ws://127.0.0.1:8080`).
+    #[arg(long, value_name = "WS_URL")]
+    pub spring: String,
+
+    /// `antelope-node` SHiP WebSocket endpoint (e.g. `ws://127.0.0.1:18080`).
+    #[arg(long, value_name = "WS_URL")]
+    pub rust: String,
+
+    /// Inclusive first block (default: first block of the overlapping available range).
+    #[arg(long, value_name = "N")]
+    pub start: Option<u32>,
+
+    /// Exclusive end block (SHiP `end_block_num`; default: end of the overlap at status time).
+    #[arg(long, value_name = "N", conflicts_with = "count")]
+    pub end: Option<u32>,
+
+    /// Number of blocks to compare starting at `--start`.
+    #[arg(long, value_name = "N")]
+    pub count: Option<u32>,
+
+    /// Only stream blocks at or below each endpoint's LIB (recommended for CI gates).
+    #[arg(long, default_value_t = false)]
+    pub irreversible_only: bool,
+
+    /// Request and compare `signed_block` bytes.
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", require_equals = true, action = clap::ArgAction::Set)]
+    pub fetch_block: bool,
+
+    /// Request and compare `transaction_trace[]` bytes.
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", require_equals = true, action = clap::ArgAction::Set)]
+    pub fetch_traces: bool,
+
+    /// Request and compare `table_delta[]` bytes.
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", require_equals = true, action = clap::ArgAction::Set)]
+    pub fetch_deltas: bool,
+
+    /// Request and compare Savanna `finality_data` bytes.
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", require_equals = true, action = clap::ArgAction::Set)]
+    pub fetch_finality_data: bool,
+
+    /// Use `get_status_request_v0` / `get_blocks_request_v0` (no `finality_data`).
+    #[arg(long, default_value_t = false)]
+    pub no_finality: bool,
+
+    /// Per-endpoint `max_messages_in_flight` credit window.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_SHIP_DIFF_MAX_IN_FLIGHT)]
+    pub max_in_flight: u32,
+
+    /// Stop at the first divergent block.
+    #[arg(long, default_value_t = false)]
+    pub fail_fast: bool,
+
+    /// Per-operation socket timeout in seconds (connect, handshake, each receive).
+    #[arg(long, value_name = "SECONDS", default_value_t = 30)]
+    pub timeout_secs: u64,
+
+    /// Maximum accepted incoming SHiP frame size in bytes.
+    #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_SHIP_DIFF_MAX_FRAME_BYTES)]
+    pub max_frame_bytes: usize,
+
+    /// Cap on fully-detailed divergences kept in the report (counts stay exact).
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_SHIP_DIFF_MAX_REPORTED)]
+    pub max_reported_divergences: usize,
+
+    /// Write the machine-readable JSON report to this path (`-` = stdout).
+    #[arg(long, value_name = "PATH")]
+    pub json_out: Option<PathBuf>,
+}
+
+impl ShipDiffArgs {
+    /// Converts CLI arguments into a [`ShipDiffConfig`].
+    #[must_use]
+    pub fn to_config(&self) -> ShipDiffConfig {
+        let mut cfg = ShipDiffConfig::new(self.spring.clone(), self.rust.clone());
+        cfg.start = self.start;
+        cfg.end = self.end;
+        cfg.count = self.count;
+        cfg.irreversible_only = self.irreversible_only;
+        cfg.fetch_block = self.fetch_block;
+        cfg.fetch_traces = self.fetch_traces;
+        cfg.fetch_deltas = self.fetch_deltas;
+        cfg.fetch_finality_data = self.fetch_finality_data;
+        cfg.no_finality = self.no_finality;
+        cfg.max_in_flight = self.max_in_flight;
+        cfg.fail_fast = self.fail_fast;
+        cfg.timeout = Duration::from_secs(self.timeout_secs);
+        cfg.max_frame_bytes = self.max_frame_bytes;
+        cfg.max_reported_divergences = self.max_reported_divergences;
+        cfg
+    }
 }
 
 /// CLI arguments for `antelope-node ship repack`.
@@ -2041,7 +2147,7 @@ async fn main() -> Result<()> {
         Some(Commands::Witness(args)) => run_witness_cmd(args).await,
         Some(Commands::Ha(args)) => run_ha_cmd(args).await,
         Some(Commands::Blocks(args)) => run_blocks_cmd(args),
-        Some(Commands::Ship(args)) => run_ship_cmd(args),
+        Some(Commands::Ship(args)) => run_ship_cmd(args).await,
         None => run_scaffold(cli),
     }
 }
@@ -2109,8 +2215,43 @@ fn run_blocks_cmd(args: BlocksArgs) -> Result<()> {
     }
 }
 
-fn run_ship_cmd(args: ShipArgs) -> Result<()> {
+async fn execute_ship_diff(args: ShipDiffArgs) -> Result<i32> {
+    let cfg = args.to_config();
+    let report = match run_ship_diff(&cfg).await {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("ship diff error: {err}");
+            return Ok(2);
+        }
+    };
+    let to_stdout = args.json_out.as_deref() == Some(std::path::Path::new("-"));
+    if to_stdout {
+        eprintln!("{}", report.summary());
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", report.summary());
+        if let Some(path) = args.json_out.as_ref() {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, serde_json::to_vec_pretty(&report)?)
+                .with_context(|| format!("failed writing JSON report to '{}'", path.display()))?;
+        }
+    }
+    Ok(report.exit_code())
+}
+
+async fn run_ship_diff_cmd(args: ShipDiffArgs) -> Result<()> {
+    let code = execute_ship_diff(args).await?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+async fn run_ship_cmd(args: ShipArgs) -> Result<()> {
     match args.command {
+        ShipCommands::Diff(diff_args) => run_ship_diff_cmd(diff_args).await,
         ShipCommands::Repack(repack_args) => {
             let src_format: RepackFormat = repack_args.from.into();
             let dst_format: RepackFormat = repack_args.to.into();
@@ -2491,6 +2632,98 @@ mod tests {
         assert_eq!(cli.data_dir, Some(PathBuf::from("node-data")));
         assert_eq!(cli.mode, NodeMode::Replay);
         assert!(cli.validate_only);
+    }
+
+    #[test]
+    fn parses_ship_diff_subcommand_flags() {
+        let cli = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "diff",
+            "--spring",
+            "ws://192.0.2.10:8080",
+            "--rust",
+            "ws://198.51.100.20:18080",
+            "--start",
+            "1000",
+            "--count",
+            "500",
+            "--irreversible-only",
+            "--fetch-traces=false",
+            "--fetch-block",
+            "--max-in-flight",
+            "8",
+            "--fail-fast",
+            "--timeout-secs",
+            "7",
+            "--json-out",
+            "-",
+        ])
+        .expect("valid ship diff flags");
+        let Some(Commands::Ship(ShipArgs {
+            command: ShipCommands::Diff(args),
+        })) = cli.command
+        else {
+            panic!("expected ship diff subcommand");
+        };
+        assert_eq!(args.spring, "ws://192.0.2.10:8080");
+        assert_eq!(args.rust, "ws://198.51.100.20:18080");
+        assert_eq!(args.json_out, Some(PathBuf::from("-")));
+        let cfg = args.to_config();
+        assert_eq!(cfg.start, Some(1000));
+        assert_eq!(cfg.count, Some(500));
+        assert_eq!(cfg.end, None);
+        assert!(cfg.irreversible_only);
+        assert!(cfg.fetch_block);
+        assert!(!cfg.fetch_traces);
+        assert!(cfg.fetch_deltas);
+        assert!(cfg.fetch_finality_data);
+        assert!(!cfg.no_finality);
+        assert_eq!(cfg.max_in_flight, 8);
+        assert!(cfg.fail_fast);
+        assert_eq!(cfg.timeout, Duration::from_secs(7));
+
+        // Defaults + `--end`/`--count` conflict.
+        let defaults = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "diff",
+            "--spring",
+            "ws://127.0.0.1:8080",
+            "--rust",
+            "ws://127.0.0.1:18080",
+            "--no-finality",
+        ])
+        .expect("defaults");
+        let Some(Commands::Ship(ShipArgs {
+            command: ShipCommands::Diff(args),
+        })) = defaults.command
+        else {
+            panic!("expected ship diff subcommand");
+        };
+        let cfg = args.to_config();
+        assert!(cfg.fetch_block && cfg.fetch_traces && cfg.fetch_deltas);
+        assert!(cfg.no_finality);
+        assert!(!cfg.fail_fast && !cfg.irreversible_only);
+        assert_eq!(cfg.max_in_flight, DEFAULT_SHIP_DIFF_MAX_IN_FLIGHT);
+        assert!(args.json_out.is_none());
+
+        assert!(
+            Cli::try_parse_from([
+                "antelope-node",
+                "ship",
+                "diff",
+                "--spring",
+                "ws://127.0.0.1:8080",
+                "--rust",
+                "ws://127.0.0.1:18080",
+                "--end",
+                "10",
+                "--count",
+                "5",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -3046,8 +3279,8 @@ finality_data_history = false
         }
     }
 
-    #[test]
-    fn parses_run_storage_flags_and_executes_blocks_and_ship_repack_cli() {
+    #[tokio::test]
+    async fn parses_run_storage_flags_and_executes_blocks_and_ship_repack_cli() {
         use antelope_node::block_log::{BlockLog, BlockLogFormat};
         use antelope_node::ship_server::{BlockPosition, ShipBlockRecord};
         use antelope_node::ship_store::{ShipDiskStore, ShipStorageFormat};
@@ -3279,7 +3512,7 @@ finality_data_history = false
         ])
         .expect("ship repack v1->v2 CLI must parse");
         match ship_cli_v2.command {
-            Some(Commands::Ship(args)) => run_ship_cmd(args).expect("ship repack v1->v2"),
+            Some(Commands::Ship(args)) => run_ship_cmd(args).await.expect("ship repack v1->v2"),
             _ => panic!("expected Ship subcommand"),
         }
         {
@@ -3310,7 +3543,7 @@ finality_data_history = false
         ])
         .expect("ship repack v2->spring CLI must parse");
         match ship_cli_spring.command {
-            Some(Commands::Ship(args)) => run_ship_cmd(args).expect("ship repack v2->spring"),
+            Some(Commands::Ship(args)) => run_ship_cmd(args).await.expect("ship repack v2->spring"),
             _ => panic!("expected Ship subcommand"),
         }
         assert_eq!(
@@ -3342,5 +3575,136 @@ finality_data_history = false
         assert!(summary.contains("compression_ratio: 8.00x"));
         assert!(summary.contains("verified_blocks:   10"));
         assert!(summary.contains("elapsed_ms:        42"));
+    }
+
+    #[tokio::test]
+    async fn ship_diff_cli_writes_json_report_and_returns_exit_codes() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use antelope_node::ship_diff::{SHIP_DIFF_REPORT_SCHEMA, ShipDiffReport};
+        use antelope_node::ship_server::{
+            BlockPosition, ShipArchive, ShipBlockRecord, ShipServer, ShipServerConfig,
+        };
+
+        let make_server = |chain_tag: u8, tamper_block: Option<u32>| async move {
+            let chain_id = Checksum256::from_bytes([chain_tag; 32]);
+            let archive = ShipArchive::new(chain_id, 64, true, true, true);
+            for bn in 1u32..=5 {
+                let mut block_id = [0u8; 32];
+                block_id[0..4].copy_from_slice(&bn.to_be_bytes());
+                let mut prev_id = [0u8; 32];
+                prev_id[0..4].copy_from_slice(&(bn - 1).to_be_bytes());
+                let mut deltas = vec![0xD0, bn as u8, 0x01, 0x02];
+                if tamper_block == Some(bn) {
+                    deltas[2] ^= 0xFF;
+                }
+                let pos = BlockPosition {
+                    block_num: bn,
+                    block_id: Checksum256::from_bytes(block_id),
+                };
+                archive.record_block(
+                    ShipBlockRecord {
+                        block_num: bn,
+                        block_id: pos.block_id,
+                        prev_block_id: Some(Checksum256::from_bytes(prev_id)),
+                        raw_block: Some(vec![0xB0, bn as u8]),
+                        traces: Some(vec![0x00]),
+                        deltas: Some(deltas),
+                        finality_data: Some(vec![0xF0, bn as u8]),
+                    },
+                    pos,
+                    pos,
+                );
+            }
+            let cfg = ShipServerConfig::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+            ShipServer::bind(cfg, archive).await.expect("bind ship")
+        };
+
+        let spring = make_server(0xAA, None).await;
+        let rust_clean = make_server(0xAA, None).await;
+        let rust_tampered = make_server(0xAA, Some(3)).await;
+        let rust_wrong_chain = make_server(0xBB, None).await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Clean streams -> exit 0 + valid JSON file.
+        let clean_json = tmp.path().join("reports").join("clean.json");
+        let clean_cli = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "diff",
+            "--spring",
+            &format!("ws://{}", spring.local_addr()),
+            "--rust",
+            &format!("ws://{}", rust_clean.local_addr()),
+            "--json-out",
+            clean_json.to_str().unwrap(),
+        ])
+        .expect("parse clean cli");
+        let Some(Commands::Ship(ShipArgs {
+            command: ShipCommands::Diff(clean_args),
+        })) = clean_cli.command
+        else {
+            panic!("expected ship diff");
+        };
+        assert_eq!(execute_ship_diff(clean_args).await.expect("clean run"), 0);
+        let parsed: ShipDiffReport =
+            serde_json::from_slice(&std::fs::read(&clean_json).expect("read clean json"))
+                .expect("parse clean json");
+        assert_eq!(parsed.schema, SHIP_DIFF_REPORT_SCHEMA);
+        assert_eq!(parsed.blocks_compared, 5);
+        assert_eq!(parsed.divergent_blocks, 0);
+
+        // 2. Single-byte tamper -> exit 1 + exact divergence in JSON file.
+        let div_json = tmp.path().join("diverged.json");
+        let div_cli = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "diff",
+            "--spring",
+            &format!("ws://{}", spring.local_addr()),
+            "--rust",
+            &format!("ws://{}", rust_tampered.local_addr()),
+            "--json-out",
+            div_json.to_str().unwrap(),
+        ])
+        .expect("parse div cli");
+        let Some(Commands::Ship(ShipArgs {
+            command: ShipCommands::Diff(div_args),
+        })) = div_cli.command
+        else {
+            panic!("expected ship diff");
+        };
+        assert_eq!(execute_ship_diff(div_args).await.expect("div run"), 1);
+        let parsed: ShipDiffReport =
+            serde_json::from_slice(&std::fs::read(&div_json).expect("read div json"))
+                .expect("parse div json");
+        assert_eq!(parsed.divergent_blocks, 1);
+        assert_eq!(parsed.divergences[0].block_num, 3);
+        assert_eq!(parsed.divergences[0].fields[0].field, "deltas");
+        assert_eq!(parsed.divergences[0].fields[0].first_diff_offset, Some(2));
+
+        // 3. chain_id mismatch -> exit 2.
+        let err_cli = Cli::try_parse_from([
+            "antelope-node",
+            "ship",
+            "diff",
+            "--spring",
+            &format!("ws://{}", spring.local_addr()),
+            "--rust",
+            &format!("ws://{}", rust_wrong_chain.local_addr()),
+        ])
+        .expect("parse err cli");
+        let Some(Commands::Ship(ShipArgs {
+            command: ShipCommands::Diff(err_args),
+        })) = err_cli.command
+        else {
+            panic!("expected ship diff");
+        };
+        assert_eq!(execute_ship_diff(err_args).await.expect("err run"), 2);
+
+        spring.wait_stopped().await;
+        rust_clean.wait_stopped().await;
+        rust_tampered.wait_stopped().await;
+        rust_wrong_chain.wait_stopped().await;
     }
 }

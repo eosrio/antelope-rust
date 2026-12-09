@@ -24,6 +24,7 @@ pub mod replay;
 pub mod rpc;
 pub mod segment_catalog;
 pub mod shadow;
+pub mod ship_diff;
 pub mod ship_server;
 pub mod ship_store;
 pub mod ship_store_spring;
