@@ -1496,14 +1496,44 @@ impl SpringShipCatalog {
         Ok(rewound)
     }
 
+    /// Validates upfront (without mutating any files or in-memory metadata) that
+    /// `truncate_from(from_block_num)` can execute cleanly — in particular, that it will not
+    /// require partially truncating or un-rotating a read-only pruned sealed segment.
+    fn validate_truncate_from(&self, from_block_num: u32) -> Result<(), SpringShipError> {
+        self.ensure_writable()?;
+        let Some(last) = self.last_block_num() else {
+            return Ok(());
+        };
+        if from_block_num > last {
+            return Ok(());
+        }
+        let first = self.first_block_num().expect("non-empty catalog");
+        if from_block_num <= first {
+            return Ok(());
+        }
+        if self.active_begin > 0 && from_block_num >= self.active_begin {
+            return Ok(());
+        }
+        if self.sealed.iter().any(|seg| {
+            seg.is_pruned && seg.start_block < from_block_num && from_block_num <= seg.end_block
+        }) {
+            return Err(SpringShipError::ReadOnly(
+                "cannot partially truncate or un-rotate a pruned sealed segment",
+            ));
+        }
+        Ok(())
+    }
+
     /// Fork-safely removes all stored blocks `>= from_block_num`, un-rotating and/or deleting
     /// rolled segments above the fork point when the rewind crosses a stride boundary.
     ///
+    /// Validates upfront (before modifying any file or `self.sealed`) that `from_block_num`
+    /// does not require partially truncating or un-rotating a pruned sealed segment.
     /// Physically truncates active `.log` when entries are strictly monotonic, falling back to
     /// Spring's `.index`-only resize when encountering non-monotonic third-party fork layouts.
     /// Returns the number of physical blocks removed.
     pub fn truncate_from(&mut self, from_block_num: u32) -> Result<u64, SpringShipError> {
-        self.ensure_writable()?;
+        self.validate_truncate_from(from_block_num)?;
         let Some(last) = self.last_block_num() else {
             return Ok(0);
         };
@@ -3658,13 +3688,11 @@ impl SpringShipStore {
     /// Fork-safely truncates all open catalogs from `from_block_num` onward (including
     /// un-rotating / removing rolled segments above the fork point) and refreshes `head`.
     ///
+    /// Pre-validates all open catalogs before mutating any file or metadata so a rejected
+    /// rewind into a pruned sealed segment in any catalog leaves every catalog untouched.
     /// Returns the maximum number of blocks removed from any catalog.
     pub fn truncate_from(&mut self, from_block_num: u32) -> Result<u64, SpringShipError> {
-        if self.read_only {
-            return Err(SpringShipError::ReadOnly(
-                "cannot truncate a read-only Spring SHiP store",
-            ));
-        }
+        self.validate_truncate_from(from_block_num)?;
         let mut max_removed = 0u64;
         if let Some(cat) = self.traces.as_mut() {
             max_removed = max_removed.max(cat.truncate_from(from_block_num)?);
@@ -3680,6 +3708,18 @@ impl SpringShipStore {
             self.last_irreversible = BlockPosition::default();
         }
         Ok(max_removed)
+    }
+
+    fn validate_truncate_from(&self, from_block_num: u32) -> Result<(), SpringShipError> {
+        if self.read_only {
+            return Err(SpringShipError::ReadOnly(
+                "cannot truncate a read-only Spring SHiP store",
+            ));
+        }
+        for cat in self.all_catalogs() {
+            cat.validate_truncate_from(from_block_num)?;
+        }
+        Ok(())
     }
 
     /// Durably flushes all open catalogs to disk.
@@ -3752,6 +3792,13 @@ impl SpringShipStore {
         check_stream(self.traces.as_ref(), record.traces.as_deref())?;
         check_stream(self.deltas.as_ref(), record.deltas.as_deref())?;
         check_stream(self.finality.as_ref(), record.finality_data.as_deref())?;
+        if allow_rewind
+            && self
+                .last_block_num()
+                .is_some_and(|last| record.block_num <= last)
+        {
+            self.validate_truncate_from(record.block_num)?;
+        }
         Ok(())
     }
 
@@ -5371,5 +5418,282 @@ mod tests {
         // ShipStoreError conversion works cleanly.
         let converted: ShipStoreError = SpringShipError::ReadOnly("ro").into();
         assert!(matches!(converted, ShipStoreError::Io(_)));
+    }
+
+    /// Writes a valid pruned sealed segment `<retained_dir>/<stream>-<keep_start>-<end>.log/.index`
+    /// synthesized from `[1..=end]` pruned down to `[keep_start..=end]`.
+    fn write_pruned_sealed_segment(
+        retained_dir: &Path,
+        stream: SpringShipStream,
+        keep_start: u32,
+        end: u32,
+        salt: u8,
+        prefix_label: &str,
+    ) {
+        fs::create_dir_all(retained_dir).expect("create retained_dir");
+        let normal_magic = ship_magic(SHIP_MAGIC_VERSION, 0);
+        let pruned_magic = ship_magic(SHIP_MAGIC_VERSION, SHIP_FEATURE_PRUNED_LOG);
+
+        let mut log_buf = Vec::new();
+        let mut offsets = Vec::new();
+        for bn in 1u32..=end {
+            let id = fake_block_id(bn, salt);
+            let payload = format!("{prefix_label}-{bn}-{salt}").into_bytes();
+            let framed = encode_spring_payload(&payload, 1).expect("encode");
+            offsets.push(push_raw_spring_entry(
+                &mut log_buf,
+                normal_magic,
+                id,
+                &framed,
+            ));
+        }
+
+        let keep_idx = (keep_start - 1) as usize;
+        let first_retained_off = offsets[keep_idx] as usize;
+        log_buf[0..8].copy_from_slice(&pruned_magic.to_le_bytes());
+        if first_retained_off > SPRING_LOG_HEADER_BYTES {
+            log_buf[SPRING_LOG_HEADER_BYTES..first_retained_off].fill(0);
+        }
+        let num_blocks = end - keep_start + 1;
+        log_buf.extend_from_slice(&num_blocks.to_le_bytes());
+
+        let log_path = retained_dir.join(format_segment_filename(
+            stream.name(),
+            keep_start,
+            end,
+            "log",
+        ));
+        let idx_path = retained_dir.join(format_segment_filename(
+            stream.name(),
+            keep_start,
+            end,
+            "index",
+        ));
+        fs::write(&log_path, &log_buf).expect("write pruned sealed log");
+        fs::write(&idx_path, encode_index(&offsets[keep_idx..])).expect("write pruned sealed idx");
+    }
+
+    #[test]
+    fn failed_rewind_into_pruned_sealed_segment_leaves_catalog_and_store_untouched() {
+        // 1. Single-catalog atomicity: pruned sealed `6-10`, normal sealed `11-15`, active `16-17`.
+        let tmp_cat = tempfile::tempdir().expect("tempdir");
+        let retained_cat = tmp_cat.path().join("retained");
+        write_pruned_sealed_segment(
+            &retained_cat,
+            SpringShipStream::TraceHistory,
+            6,
+            10,
+            0x21,
+            "traces-payload",
+        );
+
+        let cat_cfg = SpringShipCatalogConfig {
+            stride: 5,
+            sync_on_append: false,
+            ..Default::default()
+        };
+        {
+            let mut cat = SpringShipCatalog::open_rw(
+                tmp_cat.path(),
+                SpringShipStream::TraceHistory,
+                cat_cfg.clone(),
+            )
+            .expect("open_rw over pruned sealed segment");
+            assert_eq!(cat.sealed_segments().len(), 1);
+            assert!(cat.sealed_segments()[0].is_pruned);
+
+            for bn in 11u32..=17 {
+                cat.append(
+                    bn,
+                    fake_block_id(bn, 0x21),
+                    format!("traces-payload-{bn}-33").as_bytes(),
+                )
+                .expect("append");
+            }
+            assert_eq!(cat.sealed_segments().len(), 2); // pruned `6-10`, normal `11-15`
+            assert_eq!(cat.block_range(), (6, 18));
+
+            // Rewinds targeting blocks inside pruned `6-10` (7..=10) MUST fail upfront with
+            // ReadOnly and leave active (`16-17`), normal sealed (`11-15`), and pruned sealed
+            // (`6-10`) 100% untouched on disk and in memory!
+            for bad_from in [7u32, 8, 10] {
+                assert!(matches!(
+                    cat.truncate_from(bad_from),
+                    Err(SpringShipError::ReadOnly(_))
+                ));
+            }
+            assert!(matches!(
+                cat.replace_or_append(9, fake_block_id(9, 0x99), b"fork", false),
+                Err(SpringShipError::ReadOnly(_))
+            ));
+
+            assert_eq!(cat.block_range(), (6, 18));
+            assert_eq!(cat.sealed_segments().len(), 2);
+            assert!(cat.sealed_segments()[0].is_pruned);
+            assert_eq!(
+                (
+                    cat.sealed_segments()[0].start_block,
+                    cat.sealed_segments()[0].end_block
+                ),
+                (6, 10)
+            );
+            assert_eq!(
+                (
+                    cat.sealed_segments()[1].start_block,
+                    cat.sealed_segments()[1].end_block
+                ),
+                (11, 15)
+            );
+            assert!(retained_cat.join("trace_history-6-10.log").exists());
+            assert!(retained_cat.join("trace_history-11-15.log").exists());
+            assert!(
+                fs::metadata(tmp_cat.path().join("trace_history.log"))
+                    .unwrap()
+                    .len()
+                    > 0
+            );
+            for bn in 6u32..=17 {
+                assert_eq!(
+                    cat.get_entry(bn).unwrap(),
+                    Some((
+                        fake_block_id(bn, 0x21),
+                        format!("traces-payload-{bn}-33").into_bytes()
+                    ))
+                );
+            }
+        }
+        // Fresh reopen confirms disk state is completely intact as well.
+        {
+            let mut reopened =
+                SpringShipCatalog::open_rw(tmp_cat.path(), SpringShipStream::TraceHistory, cat_cfg)
+                    .expect("reopen untouched catalog");
+            assert_eq!(reopened.block_range(), (6, 18));
+            assert_eq!(reopened.sealed_segments().len(), 2);
+
+            // Rewind to exact boundary right AFTER pruned `6-10` (`from = 11`) succeeds cleanly
+            // without touching pruned `6-10`.
+            assert_eq!(reopened.truncate_from(11).expect("truncate at 11"), 7);
+            assert_eq!(reopened.block_range(), (6, 11));
+            assert_eq!(reopened.sealed_segments().len(), 1);
+            assert!(reopened.sealed_segments()[0].is_pruned);
+        }
+
+        // 2. Multi-catalog `SpringShipStore` atomicity: `traces` and `deltas` have normal
+        // segments, while the LAST catalog (`finality`) has pruned sealed `6-10`.
+        // Rewinding to block 8 MUST fail upfront BEFORE mutating `traces` or `deltas`!
+        let tmp_store = tempfile::tempdir().expect("tempdir");
+        let retained_store = tmp_store.path().join("retained");
+        let store_cfg = SpringShipStoreConfig {
+            catalog: SpringShipCatalogConfig {
+                stride: 5,
+                sync_on_append: false,
+                ..Default::default()
+            },
+            store_traces: true,
+            store_deltas: true,
+            store_finality_data: true,
+        };
+
+        // Seed normal `traces` & `deltas` blocks `6..=10` (rotated to `6-10`), then plant
+        // pruned `finality_data_history-6-10` in `retained/`.
+        {
+            let mut store = SpringShipStore::open_rw(tmp_store.path(), store_cfg.clone())
+                .expect("open_rw seed");
+            for bn in 6u32..=10 {
+                let rec = make_ship_record(bn, 0x33, false);
+                store
+                    .append_with_lib(&rec, BlockPosition::default())
+                    .expect("append seed");
+            }
+        }
+        write_pruned_sealed_segment(
+            &retained_store,
+            SpringShipStream::FinalityDataHistory,
+            6,
+            10,
+            0x33,
+            "finality-payload",
+        );
+
+        {
+            let mut store = SpringShipStore::open_rw(tmp_store.path(), store_cfg.clone())
+                .expect("open_rw with pruned finality");
+            for bn in 11u32..=17 {
+                let rec = make_ship_record(bn, 0x33, true);
+                store
+                    .append_with_lib(&rec, BlockPosition::default())
+                    .expect("append 11..=17");
+            }
+            assert_eq!(store.trace_block_range(), (6, 18));
+            assert_eq!(store.delta_block_range(), (6, 18));
+            assert_eq!(store.finality_data_block_range(), (6, 18));
+
+            // Both `truncate_from(8)` and `replace_or_append_with_lib` at block 8 MUST fail
+            // atomically before mutating `traces`, `deltas`, OR `finality`!
+            assert!(matches!(
+                store.truncate_from(8),
+                Err(SpringShipError::ReadOnly(_))
+            ));
+            let fork_b8 = make_ship_record(8, 0x44, true);
+            assert!(matches!(
+                store.replace_or_append_with_lib(&fork_b8, BlockPosition::default()),
+                Err(SpringShipError::ReadOnly(_))
+            ));
+
+            // Verify ALL 3 catalogs remain completely intact in memory and on disk!
+            assert_eq!(store.trace_block_range(), (6, 18));
+            assert_eq!(store.delta_block_range(), (6, 18));
+            assert_eq!(store.finality_data_block_range(), (6, 18));
+            assert_eq!(store.head().block_num, 17);
+            assert_eq!(store.head().block_id, fake_block_id(17, 0x33));
+            for stream in [
+                SpringShipStream::TraceHistory,
+                SpringShipStream::ChainStateHistory,
+                SpringShipStream::FinalityDataHistory,
+            ] {
+                let cat = store.catalog(stream).expect("catalog open");
+                assert_eq!(cat.sealed_segments().len(), 2);
+                assert!(
+                    retained_store
+                        .join(format!("{}-6-10.log", stream.name()))
+                        .exists()
+                );
+                assert!(
+                    retained_store
+                        .join(format!("{}-11-15.log", stream.name()))
+                        .exists()
+                );
+                assert!(
+                    fs::metadata(tmp_store.path().join(stream.active_log_filename()))
+                        .unwrap()
+                        .len()
+                        > 0
+                );
+            }
+            for bn in 6u32..=17 {
+                let rec = store.get_block(bn).unwrap().expect("block intact");
+                assert_eq!(rec.block_id, fake_block_id(bn, 0x33));
+                assert_eq!(
+                    rec.traces,
+                    Some(format!("traces-payload-{bn}-51").into_bytes())
+                );
+                assert_eq!(
+                    rec.deltas,
+                    Some(format!("deltas-payload-{bn}-51").into_bytes())
+                );
+                assert_eq!(
+                    rec.finality_data,
+                    Some(format!("finality-payload-{bn}-51").into_bytes())
+                );
+            }
+        }
+
+        // Reopen fresh from disk to confirm zero on-disk desync across all 3 catalogs.
+        let reopened = SpringShipStore::open_ro(tmp_store.path(), store_cfg)
+            .expect("reopen untouched 3-catalog store");
+        assert_eq!(reopened.trace_block_range(), (6, 18));
+        assert_eq!(reopened.delta_block_range(), (6, 18));
+        assert_eq!(reopened.finality_data_block_range(), (6, 18));
+        assert_eq!(reopened.head().block_num, 17);
     }
 }
