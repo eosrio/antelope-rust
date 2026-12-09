@@ -23,8 +23,8 @@ use super::protocol::{HaFenceStore, HaQuorumEngine, HaWireMessage, QuorumAction,
 use super::threshold::{ThresholdBlsVoteSigner, ThresholdCosigner, ThresholdSignCommand};
 use super::transport::{MeshReader, MeshWriter, accept_authenticated, connect_authenticated};
 use super::{
-    HaHandoffRequest, HaHandoffResponse, HaMeshConfig, HaMeshStatus, HaMetricsSnapshot,
-    HaRoleState, HaSigningGate, current_unix_ms_u64,
+    HaClock, HaHandoffRequest, HaHandoffResponse, HaMeshConfig, HaMeshStatus, HaMetricsSnapshot,
+    HaRoleState, HaSigningGate, MonotonicClock,
 };
 
 /// Tick interval driving lease heartbeats, self-fencing, and standby election checks.
@@ -89,6 +89,8 @@ enum ServiceControl {
         reply: oneshot::Sender<Result<()>>,
     },
     UpdateChainHealth(HaChainHealth),
+    /// Runs one quorum tick at the current clock time immediately (test driver).
+    ForceTick(oneshot::Sender<()>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,7 +251,7 @@ impl HaMeshHandle {
     #[must_use]
     pub fn metrics_snapshot(&self) -> HaMetricsSnapshot {
         let mut snap = *self.metrics_rx.borrow();
-        let now = current_unix_ms_u64();
+        let now = self.gate.now_ms();
         snap.signing_allowed = self.gate.is_signing_allowed_at(now);
         snap.lease_remaining_ms = self.gate.lease_remaining_ms(now);
         snap
@@ -296,6 +298,35 @@ impl HaMeshHandle {
         self.gate.revoke();
         let _ = self.shutdown_tx.send(true);
     }
+
+    /// Runs one quorum-loop tick (heartbeats, lease self-fencing, elections, waiter expiry) at
+    /// the service clock's current time and returns once it has been processed.
+    ///
+    /// Test driver for services started with a manual clock via
+    /// [`HaMeshService::start_with_clock`]; production never calls it.
+    #[doc(hidden)]
+    pub async fn force_tick(&self) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(ServiceControl::ForceTick(tx))
+            .map_err(|_| anyhow::anyhow!("ha_mesh service stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("ha_mesh force_tick dropped"))
+    }
+
+    /// Receiver notified after every quorum-loop step (tick, peer message, control request),
+    /// so tests can re-check [`Self::status`] on progress instead of sleeping.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn state_changes(&self) -> watch::Receiver<HaMetricsSnapshot> {
+        self.metrics_rx.clone()
+    }
+
+    /// Resolves once the quorum loop has exited (after [`Self::shutdown`]).
+    #[doc(hidden)]
+    pub async fn wait_stopped(&self) {
+        self.ctrl_tx.closed().await;
+    }
 }
 
 /// Running `[ha_mesh]` networking and quorum service.
@@ -307,9 +338,25 @@ impl HaMeshService {
     /// Returns `(handle, role_event_rx)`. For witness daemons, `safety_store_file` points to the
     /// witness's replicated `safety.dat` mirror; for producer nodes, it is the node's real
     /// `safety.dat` file (wrapped in [`HaSafetyStore`] and returned via `handle.safety_store()`).
+    ///
+    /// Lease, heartbeat and election timing use the process [`MonotonicClock`].
     pub async fn start(
         config: HaMeshConfig,
         safety_file: FileSafetyStore,
+    ) -> Result<(HaMeshHandle, mpsc::UnboundedReceiver<HaRoleEvent>)> {
+        Self::start_with_clock(config, safety_file, Arc::new(MonotonicClock)).await
+    }
+
+    /// Same as [`Self::start`], but all lease, heartbeat, election and FSI/threshold waiter
+    /// timing (and the returned signing gate) read `clock`.
+    ///
+    /// Tests pass a shared `ManualClock` so time only advances when they drive it (together with
+    /// [`HaMeshHandle::force_tick`]). No configuration path selects a non-monotonic clock.
+    #[doc(hidden)]
+    pub async fn start_with_clock(
+        config: HaMeshConfig,
+        safety_file: FileSafetyStore,
+        clock: Arc<dyn HaClock>,
     ) -> Result<(HaMeshHandle, mpsc::UnboundedReceiver<HaRoleEvent>)> {
         config.validate()?;
 
@@ -337,7 +384,7 @@ impl HaMeshService {
             .with_context(|| format!("failed binding ha_mesh listener on '{}'", config.listen))?;
         let local_addr = listener.local_addr()?;
 
-        let gate = HaSigningGate::new_managed_standby();
+        let gate = HaSigningGate::new_managed_standby_with_clock(clock);
         let (fsi_tx, fsi_rx) = mpsc::unbounded_channel();
         let (thresh_tx, thresh_rx) = mpsc::unbounded_channel();
 
@@ -513,7 +560,7 @@ impl HaMeshService {
         }
 
         // 3. Spawn central quorum & FSI coordinator event loop.
-        let engine = HaQuorumEngine::new(config, fence, current_unix_ms_u64());
+        let engine = HaQuorumEngine::new(config, fence, gate.now_ms());
         let gate_loop = gate.clone();
         let safety_loop = safety_store.clone();
         let links_loop = Arc::clone(&active_peer_links);
@@ -818,46 +865,21 @@ async fn run_quorum_loop(
                 break;
             }
             _ = tick.tick() => {
-                let now = current_unix_ms_u64();
-                // Expire any timed-out FSI quorum or Threshold BLS signing waiters.
-                pending_fsi.retain(|w| {
-                    if now >= w.deadline_ms {
-                        let _ = w.ack_tx.send(Err("quorum FSI ACK deadline exceeded".to_owned()));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                pending_thresh.retain(|w| {
-                    if now >= w.deadline_ms {
-                        let _ = w.reply_tx.send(Err("threshold BLS cosign deadline exceeded".to_owned()));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                match engine.on_tick(now) {
-                    Ok((actions, events)) => {
-                        dispatch_actions(&peer_senders, actions);
-                        process_events(
-                            &mut engine,
-                            &gate,
-                            &safety_store,
-                            &peer_senders,
-                            &mut pending_fsi,
-                            &role_tx,
-                            events,
-                        );
-                    }
-                    Err(err) => {
-                        tracing::error!("ha_mesh tick persistence error (fencing): {err}");
-                        gate.revoke();
-                    }
-                }
+                let now = gate.now_ms();
+                run_tick(
+                    now,
+                    &mut engine,
+                    &gate,
+                    &safety_store,
+                    &peer_senders,
+                    &mut pending_fsi,
+                    &mut pending_thresh,
+                    &role_tx,
+                );
                 publish_metrics(&engine, &gate, &metrics_tx, now);
             }
             Some(inb) = inbound_rx.recv() => {
-                let now = current_unix_ms_u64();
+                let now = gate.now_ms();
                 match inb.event {
                     PeerInboundEvent::Connected {
                         tx,
@@ -1074,7 +1096,7 @@ async fn run_quorum_loop(
                 publish_metrics(&engine, &gate, &metrics_tx, now);
             }
             Some(fsi_cmd) = fsi_rx.recv() => {
-                let now = current_unix_ms_u64();
+                let now = gate.now_ms();
                 if fsi_cmd.epoch != engine.current_epoch()
                     || !matches!(engine.state(), HaRoleState::Active | HaRoleState::Draining)
                 {
@@ -1129,7 +1151,7 @@ async fn run_quorum_loop(
                 publish_metrics(&engine, &gate, &metrics_tx, now);
             }
             Some(tcmd) = thresh_rx.recv() => {
-                let now = current_unix_ms_u64();
+                let now = gate.now_ms();
                 let Some(cosigner) = threshold_cosigner.as_ref() else {
                     let _ = tcmd.reply_tx.send(Err("threshold BLS share not loaded".to_owned()));
                     continue;
@@ -1185,7 +1207,7 @@ async fn run_quorum_loop(
                 );
             }
             Some(ctrl) = ctrl_rx.recv() => {
-                let now = current_unix_ms_u64();
+                let now = gate.now_ms();
                 match ctrl {
                     ServiceControl::GetStatus(reply) => {
                         let mut st = engine.status(now, gate.is_signing_allowed_at(now));
@@ -1199,6 +1221,19 @@ async fn run_quorum_loop(
                     }
                     ServiceControl::UpdateChainHealth(h) => {
                         engine.set_local_chain_health(h.head_block_num, h.head_age_ms);
+                    }
+                    ServiceControl::ForceTick(reply) => {
+                        run_tick(
+                            now,
+                            &mut engine,
+                            &gate,
+                            &safety_store,
+                            &peer_senders,
+                            &mut pending_fsi,
+                            &mut pending_thresh,
+                            &role_tx,
+                        );
+                        let _ = reply.send(());
                     }
                     ServiceControl::RequestHandoff { req, reply } => {
                         match engine.arm_handoff(&req.target) {
@@ -1247,6 +1282,60 @@ async fn run_quorum_loop(
                 }
                 publish_metrics(&engine, &gate, &metrics_tx, now);
             }
+        }
+    }
+}
+
+/// One quorum tick: expires timed-out FSI/threshold waiters, then lets the engine emit
+/// heartbeats, self-fence on lease expiry, or start elections at `now`.
+#[allow(clippy::too_many_arguments)]
+fn run_tick(
+    now: u64,
+    engine: &mut HaQuorumEngine,
+    gate: &HaSigningGate,
+    safety_store: &HaSafetyStore,
+    peer_senders: &HashMap<String, ActivePeerLink>,
+    pending_fsi: &mut Vec<PendingFsiWaiter>,
+    pending_thresh: &mut Vec<PendingThresholdWaiter>,
+    role_tx: &mpsc::UnboundedSender<HaRoleEvent>,
+) {
+    // Expire any timed-out FSI quorum or Threshold BLS signing waiters.
+    pending_fsi.retain(|w| {
+        if now >= w.deadline_ms {
+            let _ = w
+                .ack_tx
+                .send(Err("quorum FSI ACK deadline exceeded".to_owned()));
+            false
+        } else {
+            true
+        }
+    });
+    pending_thresh.retain(|w| {
+        if now >= w.deadline_ms {
+            let _ = w
+                .reply_tx
+                .send(Err("threshold BLS cosign deadline exceeded".to_owned()));
+            false
+        } else {
+            true
+        }
+    });
+    match engine.on_tick(now) {
+        Ok((actions, events)) => {
+            dispatch_actions(peer_senders, actions);
+            process_events(
+                engine,
+                gate,
+                safety_store,
+                peer_senders,
+                pending_fsi,
+                role_tx,
+                events,
+            );
+        }
+        Err(err) => {
+            tracing::error!("ha_mesh tick persistence error (fencing): {err}");
+            gate.revoke();
         }
     }
 }
@@ -1395,9 +1484,9 @@ fn publish_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ha_mesh::{FsiSyncMode, HaMeshPeerConfig, HaNodeRole};
+    use crate::ha_mesh::{FsiSyncMode, HaMeshPeerConfig, HaNodeRole, ManualClock};
     use antelope_crypto::bls_public_key_from_secret;
-    use antelope_finality::{BlockRef, SafetyStore};
+    use antelope_finality::{BlockRef, FinalizerSafetyInfo, SafetyStore};
     use antelope_primitives::{BlockSlot, Checksum256};
 
     fn reserve_tcp_port() -> (tokio::net::TcpSocket, u16) {
@@ -1407,58 +1496,99 @@ mod tests {
         (sock, port)
     }
 
-    #[tokio::test]
-    async fn live_three_node_tcp_mesh_failover_sync_fsi_and_coordinated_handoff() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (r0, p0) = reserve_tcp_port();
-        let (r1, p1) = reserve_tcp_port();
-        let (r2, p2) = reserve_tcp_port();
-        let ports = [p0, p1, p2];
-        let mut reservations = [Some(r0), Some(r1), Some(r2)];
-        let ids = ["prod-1", "prod-2", "witness-1"];
-        let roles = [
-            HaNodeRole::Producer,
-            HaNodeRole::Producer,
-            HaNodeRole::Witness,
-        ];
-        let prios = [10u32, 20, 100];
+    /// Failure bound for every await in the manual-clock mesh tests, counted in quorum-loop
+    /// steps of a live "pacer" node (its 50 ms interval tick publishes at least one step) instead
+    /// of wall time, so a host-wide stall that freezes the awaited work also freezes the bound.
+    /// Nominally about 60 s. It only turns a hang into a failure; no step relies on it for
+    /// synchronization (each waits on a role event or a published state change).
+    const TEST_PROGRESS_BOUND_STEPS: u32 = 1_200;
+    /// Wall-clock fallback bound, used only if the pacer node itself has stopped.
+    const TEST_WALL_FALLBACK_BOUND: Duration = Duration::from_secs(60);
+    /// Real-time limit of the writer-side blocking FSI wait in these tests. Effectively
+    /// unbounded so the progress bound above is the only failure detector; the quorum-loop
+    /// waiter deadline is on the frozen manual clock anyway.
+    const TEST_FSI_SYNC_TIMEOUT_MS: u64 = 3_600_000;
+    /// Arbitrary non-zero start time for the shared manual clock.
+    const MANUAL_CLOCK_START_MS: u64 = 1_000_000;
+    const TEST_HEARTBEAT_MS: u64 = 60;
+    const TEST_LEASE_TTL_MS: u64 = 300;
+    const TEST_ELECTION_TIMEOUT_MS: u64 = 420;
+    const TEST_IDS: [&str; 3] = ["prod-1", "prod-2", "witness-1"];
+    const TEST_ROLES: [HaNodeRole; 3] = [
+        HaNodeRole::Producer,
+        HaNodeRole::Producer,
+        HaNodeRole::Witness,
+    ];
+    const TEST_PRIORITIES: [u32; 3] = [10, 20, 100];
 
+    /// Election timeout of `TEST_IDS[idx]` including its priority backoff (`2 * priority`).
+    fn effective_election_timeout_ms(idx: usize) -> u64 {
+        TEST_ELECTION_TIMEOUT_MS + 2 * u64::from(TEST_PRIORITIES[idx])
+    }
+
+    struct ManualMesh {
+        handles: Vec<HaMeshHandle>,
+        events: Vec<mpsc::UnboundedReceiver<HaRoleEvent>>,
+    }
+
+    /// Starts `prod-1`, `prod-2` and `witness-1` over real encrypted loopback TCP, all driven by
+    /// the shared `clock`, and waits until every node sees the full mesh.
+    async fn start_manual_clock_mesh(
+        dir: &std::path::Path,
+        cluster: &str,
+        clock: &ManualClock,
+    ) -> ManualMesh {
+        let mut reservations = Vec::new();
+        let mut ports = Vec::new();
+        for _ in 0..3 {
+            let (sock, port) = reserve_tcp_port();
+            reservations.push(Some(sock));
+            ports.push(port);
+        }
         let mut pubs = Vec::new();
         let mut key_files = Vec::new();
-        for (i, id) in ids.iter().enumerate() {
+        for id in TEST_IDS {
             let sk = MeshIdentitySecret::generate().unwrap();
-            let kf = tmp.path().join(format!("{id}.key"));
+            let kf = dir.join(format!("{cluster}_{id}.key"));
             fs::write(&kf, sk.to_prefixed_hex()).unwrap();
             pubs.push(sk.public_key().to_prefixed_hex());
             key_files.push(kf);
-            let _ = i;
         }
-
         let make_cfg = |idx: usize| -> HaMeshConfig {
             let peers = (0..3)
                 .filter(|&j| j != idx)
                 .map(|j| HaMeshPeerConfig {
-                    id: ids[j].to_owned(),
-                    address: format!("127.0.0.1:{}", ports[j]),
+                    id: TEST_IDS[j].to_owned(),
+                    // Only the primary (smaller-id) side gets a dialable address. A `:0` address
+                    // suppresses the larger-id fallback dialer, so each pair has exactly one link
+                    // and no late fallback dial can replace it (dropping in-flight frames) while
+                    // the clock is frozen. Fallback dialing is covered by the NAT/firewall test.
+                    address: if TEST_IDS[idx] < TEST_IDS[j] {
+                        format!("127.0.0.1:{}", ports[j])
+                    } else {
+                        "127.0.0.1:0".to_owned()
+                    },
                     public_key: pubs[j].clone(),
-                    role: roles[j],
+                    role: TEST_ROLES[j],
                 })
                 .collect();
             HaMeshConfig {
                 enabled: true,
-                cluster_id: "e2e-alcor-ha".to_owned(),
-                node_id: ids[idx].to_owned(),
-                role: roles[idx],
+                cluster_id: cluster.to_owned(),
+                node_id: TEST_IDS[idx].to_owned(),
+                role: TEST_ROLES[idx],
                 listen: format!("127.0.0.1:{}", ports[idx]),
                 identity_key_file: key_files[idx].clone(),
-                state_file: tmp.path().join(format!("{}_state.dat", ids[idx])),
-                safety_mirror_file: Some(tmp.path().join(format!("{}_safety.dat", ids[idx]))),
-                priority: prios[idx],
-                heartbeat_interval_ms: 60,
-                lease_ttl_ms: 300,
-                election_timeout_ms: 420,
+                state_file: dir.join(format!("{cluster}_{}_state.dat", TEST_IDS[idx])),
+                safety_mirror_file: Some(
+                    dir.join(format!("{cluster}_{}_mirror.dat", TEST_IDS[idx])),
+                ),
+                priority: TEST_PRIORITIES[idx],
+                heartbeat_interval_ms: TEST_HEARTBEAT_MS,
+                lease_ttl_ms: TEST_LEASE_TTL_MS,
+                election_timeout_ms: TEST_ELECTION_TIMEOUT_MS,
                 fsi_sync_mode: FsiSyncMode::Quorum,
-                fsi_sync_timeout_ms: 500,
+                fsi_sync_timeout_ms: TEST_FSI_SYNC_TIMEOUT_MS,
                 max_head_lag_ms: 5_000,
                 allow_non_durable_state: true,
                 threshold_bls_share_file: None,
@@ -1467,73 +1597,229 @@ mod tests {
             }
         };
 
-        let mut handles = Vec::new();
-        for (i, id) in ids.iter().enumerate() {
-            let cfg = make_cfg(i);
+        // Start each node after the nodes it primary-dials (`witness-1` is dialed by both
+        // producers, `prod-2` by `prod-1`), so every primary dial finds a live listener.
+        let mut started: Vec<Option<(HaMeshHandle, mpsc::UnboundedReceiver<HaRoleEvent>)>> =
+            (0..3).map(|_| None).collect();
+        for idx in (0..3).rev() {
             let sf = FileSafetyStore::open_without_dir_sync_for_dev(
-                tmp.path().join(format!("{id}_safety.dat")),
+                dir.join(format!("{cluster}_{}_safety.dat", TEST_IDS[idx])),
             )
             .unwrap();
-            drop(reservations[i].take());
-            let (h, _rx) = HaMeshService::start(cfg, sf).await.unwrap();
-            handles.push(h);
-        }
-
-        // Wait until prod-1 wins Active lease (priority 10).
-        let mut active_idx = None;
-        for _ in 0..60 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let s0 = handles[0].status().await.unwrap();
-            let s1 = handles[1].status().await.unwrap();
-            let s2 = handles[2].status().await.unwrap();
-            assert_ne!(
-                s2.state,
-                HaRoleState::Active,
-                "witness must never be active"
+            drop(reservations[idx].take());
+            let clock_dyn: Arc<dyn HaClock> = Arc::new(clock.clone());
+            started[idx] = Some(
+                HaMeshService::start_with_clock(make_cfg(idx), sf, clock_dyn)
+                    .await
+                    .unwrap(),
             );
-            if s0.state == HaRoleState::Active && s0.signing_allowed {
-                assert!(!s1.signing_allowed);
-                active_idx = Some(0);
-                break;
+        }
+        let mut handles = Vec::new();
+        let mut events = Vec::new();
+        for slot in started {
+            let (h, rx) = slot.unwrap();
+            handles.push(h);
+            events.push(rx);
+        }
+        for h in &handles {
+            wait_for_snapshot(h, "full three-node mesh connectivity", |s| {
+                s.connected_voting_nodes == 3
+            })
+            .await;
+        }
+        ManualMesh { handles, events }
+    }
+
+    /// Resolves after `TEST_PROGRESS_BOUND_STEPS` published quorum-loop steps of `pacer`.
+    async fn progress_bound(pacer: &HaMeshHandle) {
+        let mut changes = pacer.state_changes();
+        for _ in 0..TEST_PROGRESS_BOUND_STEPS {
+            if changes.changed().await.is_err() {
+                tokio::time::sleep(TEST_WALL_FALLBACK_BOUND).await;
+                return;
             }
         }
-        assert_eq!(active_idx, Some(0), "prod-1 should become Active");
+    }
 
-        // Synchronous quorum-ACK safety.dat persistence on prod-1 replicates to prod-2 + witness!
+    /// Runs `fut` to completion, or returns `None` once `pacer` has made
+    /// `TEST_PROGRESS_BOUND_STEPS` quorum-loop steps without `fut` completing.
+    async fn bounded<F: std::future::Future>(pacer: &HaMeshHandle, fut: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            out = fut => Some(out),
+            () = progress_bound(pacer) => None,
+        }
+    }
+
+    /// Waits until the state `handle` publishes after a quorum-loop step satisfies `pred`.
+    async fn wait_for_snapshot(
+        handle: &HaMeshHandle,
+        what: &str,
+        pred: impl Fn(&HaMetricsSnapshot) -> bool,
+    ) -> HaMetricsSnapshot {
+        let mut changes = handle.state_changes();
+        bounded(handle, async {
+            *changes
+                .wait_for(|s| pred(s))
+                .await
+                .expect("ha_mesh running")
+        })
+        .await
+        .unwrap_or_else(|| panic!("no progress while waiting for {what}"))
+    }
+
+    /// Consumes role events until one matches `pred`, bounded by the progress of `diag[0]`
+    /// (which must be running). On failure the panic lists the skipped events and the status of
+    /// every node in `diag` to make a hang diagnosable.
+    async fn wait_for_event(
+        events: &mut mpsc::UnboundedReceiver<HaRoleEvent>,
+        what: &str,
+        diag: &[&HaMeshHandle],
+        pred: impl Fn(&HaRoleEvent) -> bool,
+    ) -> HaRoleEvent {
+        let mut skipped = Vec::new();
+        let res = bounded(diag[0], async {
+            loop {
+                let ev = events.recv().await.expect("role event channel open");
+                if pred(&ev) {
+                    return ev;
+                }
+                skipped.push(ev);
+            }
+        })
+        .await;
+        match res {
+            Some(ev) => ev,
+            None => {
+                let mut statuses = Vec::new();
+                for h in diag {
+                    statuses.push(h.status().await.map_err(|e| e.to_string()));
+                }
+                panic!(
+                    "no progress while waiting for {what}; skipped events: {skipped:?}; statuses: {statuses:#?}"
+                )
+            }
+        }
+    }
+
+    /// Advances the shared manual clock by `ms` and runs one tick on each node at the new time.
+    async fn step(clock: &ManualClock, handles: &[&HaMeshHandle], ms: u64) {
+        clock.advance(ms);
+        for h in handles {
+            h.force_tick().await.expect("ha_mesh service running");
+        }
+    }
+
+    fn sample_vote(slot: u32) -> (antelope_crypto::BlsPublicKey, FinalizerSafetyInfo) {
         let mut sk = [0u8; 32];
         sk[0] = 9;
         let pk = bls_public_key_from_secret(&sk).unwrap();
         let mut bid = [0u8; 32];
-        bid[0..4].copy_from_slice(&555u32.to_be_bytes());
+        bid[0..4].copy_from_slice(&slot.to_be_bytes());
         let br = BlockRef::new(
             Checksum256::from_bytes(bid),
-            BlockSlot::new(555),
+            BlockSlot::new(slot),
             Checksum256::ZERO,
             1,
             0,
         );
-        let fsi = antelope_finality::FinalizerSafetyInfo {
+        let fsi = FinalizerSafetyInfo {
             last_vote: Some(br.clone()),
             lock: Some(br),
             other_branch_latest_time: BlockSlot::ZERO,
         };
-        let mut p1_store = handles[0].safety_store();
-        tokio::task::spawn_blocking(move || p1_store.persist_before_vote(&pk, &fsi))
-            .await
-            .unwrap()
-            .expect("quorum-ACK persist_before_vote must succeed over real encrypted TCP mesh");
+        (pk, fsi)
+    }
 
-        // Verify prod-2 (or witness) immediately holds slot 555!
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let p2_fsi = handles[1]
-            .safety_store()
-            .load(&pk)
-            .unwrap()
-            .expect("prod-2 has replicated safety.dat");
-        assert_eq!(p2_fsi.last_vote.unwrap().timestamp, BlockSlot::new(555));
+    /// Elects `prod-1` deterministically: its timeout (`420 + 2*10 = 440`) expires while
+    /// `prod-2`'s (`420 + 2*20 = 460`) has not, and the clock then stays frozen.
+    async fn elect_prod_1(
+        clock: &ManualClock,
+        handles: &[HaMeshHandle],
+        events: &mut [mpsc::UnboundedReceiver<HaRoleEvent>],
+    ) {
+        let all: Vec<&HaMeshHandle> = handles.iter().collect();
+        let diag = all.clone();
+        let step_ms = effective_election_timeout_ms(0);
+        assert!(step_ms < effective_election_timeout_ms(1));
+        step(clock, &all, step_ms).await;
+        wait_for_event(&mut events[0], "prod-1 Promoted at epoch 1", &diag, |e| {
+            *e == HaRoleEvent::Promoted { epoch: 1 }
+        })
+        .await;
+        let s0 = handles[0].status().await.unwrap();
+        assert_eq!(s0.state, HaRoleState::Active);
+        assert!(s0.signing_allowed);
+        let s1 = handles[1].status().await.unwrap();
+        assert!(
+            !s1.signing_allowed,
+            "prod-2 must not sign while prod-1 leads"
+        );
+        let s2 = handles[2].status().await.unwrap();
+        assert_ne!(
+            s2.state,
+            HaRoleState::Active,
+            "witness must never be active"
+        );
+    }
 
-        // Coordinated zero-missed-block handoff from prod-1 -> prod-2!
-        let resp = handles[0]
+    /// Live encrypted-TCP wiring test for election, quorum `safety.dat` replication, coordinated
+    /// handoff and crash failover.
+    ///
+    /// All lease/election timing runs on one shared `ManualClock` and every step waits on a role
+    /// event or a status predicate, so CPU starvation can delay the test but cannot change its
+    /// outcome (the earlier wall-clock version raced a 240 ms lease window on a single-threaded
+    /// runtime). Timing-sensitive lease arithmetic is covered by the in-memory engine tests in
+    /// `protocol.rs`.
+    ///
+    /// Manual stress check: run this test repeatedly (e.g. 200 runs with `--test-threads=32`)
+    /// while a parallel `cargo build` or test suite saturates the CPU.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_three_node_tcp_mesh_failover_sync_fsi_and_coordinated_handoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = ManualClock::new(MANUAL_CLOCK_START_MS);
+        let mut mesh = start_manual_clock_mesh(tmp.path(), "e2e-ha-live", &clock).await;
+        let diag: Vec<&HaMeshHandle> = mesh.handles.iter().collect();
+
+        // 1. Election: prod-1 (priority 10) wins epoch 1.
+        elect_prod_1(&clock, &mesh.handles, &mut mesh.events).await;
+
+        // 2. Synchronous quorum-ACK safety.dat persistence on prod-1 replicates to prod-2 and the
+        //    witness. One remote ACK satisfies the 3-node quorum, so wait for each peer's own
+        //    SafetyUpdated before reading its store.
+        let (pk, fsi) = sample_vote(555);
+        let mut p1_store = mesh.handles[0].safety_store();
+        bounded(
+            &mesh.handles[0],
+            tokio::task::spawn_blocking(move || p1_store.persist_before_vote(&pk, &fsi)),
+        )
+        .await
+        .expect("no progress while waiting for quorum-ACK persist_before_vote")
+        .unwrap()
+        .expect("quorum-ACK persist_before_vote must succeed over real encrypted TCP mesh");
+        for idx in [1, 2] {
+            wait_for_event(
+                &mut mesh.events[idx],
+                "SafetyUpdated after FsiReplicate",
+                &diag,
+                |e| matches!(e, HaRoleEvent::SafetyUpdated { .. }),
+            )
+            .await;
+            let replicated = mesh.handles[idx]
+                .safety_store()
+                .load(&pk)
+                .unwrap()
+                .expect("peer has replicated safety.dat");
+            assert_eq!(
+                replicated.last_vote.unwrap().timestamp,
+                BlockSlot::new(555),
+                "{} must hold the replicated slot",
+                TEST_IDS[idx]
+            );
+        }
+
+        // 3. Coordinated zero-missed-block handoff prod-1 -> prod-2 (no clock movement needed).
+        let resp = mesh.handles[0]
             .request_handoff(HaHandoffRequest {
                 target: "prod-2".to_owned(),
                 min_quiet_seconds: 0,
@@ -1541,45 +1827,150 @@ mod tests {
             .await
             .unwrap();
         assert!(resp.accepted);
-        handles[0].complete_handoff_drain().await.unwrap();
-
-        let mut handed_off = false;
-        for _ in 0..40 {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            let s0 = handles[0].status().await.unwrap();
-            let s1 = handles[1].status().await.unwrap();
-            if s1.state == HaRoleState::Active
-                && s1.signing_allowed
-                && s0.state == HaRoleState::Standby
-            {
-                assert!(!s0.signing_allowed);
-                handed_off = true;
-                break;
-            }
-        }
+        wait_for_event(&mut mesh.events[0], "HandoffDrainRequested", &diag, |e| {
+            matches!(e, HaRoleEvent::HandoffDrainRequested { target_id, .. } if target_id == "prod-2")
+        })
+        .await;
+        mesh.handles[0].complete_handoff_drain().await.unwrap();
+        wait_for_event(
+            &mut mesh.events[0],
+            "prod-1 SteppedDown on handoff",
+            &diag,
+            |e| {
+                matches!(
+                    e,
+                    HaRoleEvent::SteppedDown {
+                        epoch: 1,
+                        new_state: HaRoleState::Standby,
+                        ..
+                    }
+                )
+            },
+        )
+        .await;
         assert!(
-            handed_off,
-            "prod-2 must take over cleanly on coordinated handoff"
+            !mesh.handles[0].signing_gate().is_signing_allowed_now(),
+            "prod-1 gate must close before prod-2 can be promoted"
         );
+        wait_for_event(
+            &mut mesh.events[1],
+            "prod-2 Promoted at epoch 2",
+            &diag,
+            |e| *e == HaRoleEvent::Promoted { epoch: 2 },
+        )
+        .await;
+        let s1 = mesh.handles[1].status().await.unwrap();
+        assert_eq!(s1.state, HaRoleState::Active);
+        assert!(s1.signing_allowed);
+        let s0 = mesh.handles[0].status().await.unwrap();
+        assert_eq!(s0.state, HaRoleState::Standby);
+        assert!(!s0.signing_allowed);
+        assert_eq!(s0.leader_id.as_deref(), Some("prod-2"));
 
-        // Now simulate sudden crash (`shutdown`) of Active prod-2 -> prod-1 auto-fails-over via witness!
-        handles[1].shutdown();
-        let mut failed_over = false;
-        for _ in 0..60 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let s0 = handles[0].status().await.unwrap();
-            if s0.state == HaRoleState::Active && s0.signing_allowed {
-                failed_over = true;
-                break;
-            }
+        // 4. Crash of the Active prod-2. Each survivor processes a peer's frames and then its
+        //    disconnect in order, so once both have dropped prod-2 no stale heartbeat can refresh
+        //    their leader contact after the clock moves. Then move the clock past prod-1's
+        //    election timeout; prod-1 fails over with the witness vote.
+        mesh.handles[1].shutdown();
+        bounded(&mesh.handles[0], mesh.handles[1].wait_stopped())
+            .await
+            .expect("prod-2 quorum loop must stop after shutdown");
+        let survivors = [&mesh.handles[0], &mesh.handles[2]];
+        for h in survivors {
+            wait_for_snapshot(h, "survivor drops crashed prod-2", |s| {
+                s.connected_voting_nodes == 2
+            })
+            .await;
         }
-        assert!(
-            failed_over,
-            "prod-1 must auto-fail-over after prod-2 crash with witness quorum"
-        );
+        step(&clock, &survivors, effective_election_timeout_ms(1)).await;
+        wait_for_event(
+            &mut mesh.events[0],
+            "prod-1 Promoted at epoch 3",
+            &diag,
+            |e| *e == HaRoleEvent::Promoted { epoch: 3 },
+        )
+        .await;
+        let s0 = mesh.handles[0].status().await.unwrap();
+        assert_eq!(s0.state, HaRoleState::Active);
+        assert!(s0.signing_allowed);
+        assert_eq!(s0.epoch, 3);
 
-        handles[0].shutdown();
-        handles[2].shutdown();
+        // 5. The lease only expires when the clock says so. Stop the witness and wait until
+        //    prod-1 has processed its disconnect (so no late HeartbeatAck can renew the lease),
+        //    then advance past the signing window: the gate closes at once and the next tick
+        //    self-fences.
+        mesh.handles[2].shutdown();
+        bounded(&mesh.handles[0], mesh.handles[2].wait_stopped())
+            .await
+            .expect("witness quorum loop must stop after shutdown");
+        wait_for_snapshot(&mesh.handles[0], "prod-1 drops the witness", |s| {
+            s.connected_voting_nodes == 1
+        })
+        .await;
+        assert!(mesh.handles[0].signing_gate().is_signing_allowed_now());
+        clock.advance(TEST_LEASE_TTL_MS);
+        assert!(!mesh.handles[0].signing_gate().is_signing_allowed_now());
+        mesh.handles[0].force_tick().await.unwrap();
+        wait_for_event(
+            &mut mesh.events[0],
+            "prod-1 self-fences on lease expiry",
+            &diag,
+            |e| {
+                matches!(
+                    e,
+                    HaRoleEvent::SteppedDown {
+                        epoch: 3,
+                        new_state: HaRoleState::Fenced,
+                        ..
+                    }
+                )
+            },
+        )
+        .await;
+        assert!(!mesh.handles[0].status().await.unwrap().signing_allowed);
+
+        mesh.handles[0].shutdown();
+    }
+
+    /// Regression for the wall-clock flake: starving every quorum loop (single-threaded runtime
+    /// blocked for 3x the lease TTL) must not expire a lease whose clock did not move. On the
+    /// wall clock the same starvation expires the 240 ms signing window and `persist_before_vote`
+    /// fails with "signing gate is fenced/standby".
+    #[tokio::test]
+    async fn manual_clock_freezes_lease_under_starvation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = ManualClock::new(MANUAL_CLOCK_START_MS);
+        let mut mesh = start_manual_clock_mesh(tmp.path(), "e2e-ha-starve", &clock).await;
+        elect_prod_1(&clock, &mesh.handles, &mut mesh.events).await;
+
+        let starve = Duration::from_millis(3 * TEST_LEASE_TTL_MS);
+        let started = std::time::Instant::now();
+        // Deliberately block the only runtime thread: no quorum loop, socket or timer can run.
+        std::thread::sleep(starve);
+        assert!(started.elapsed() >= starve);
+
+        assert!(
+            mesh.handles[0].signing_gate().is_signing_allowed_now(),
+            "a frozen clock must keep the lease open across runtime starvation"
+        );
+        let (pk, fsi) = sample_vote(777);
+        let mut p1_store = mesh.handles[0].safety_store();
+        bounded(
+            &mesh.handles[0],
+            tokio::task::spawn_blocking(move || p1_store.persist_before_vote(&pk, &fsi)),
+        )
+        .await
+        .expect("no progress while waiting for persist_before_vote")
+        .unwrap()
+        .expect("persist_before_vote must succeed after starvation with a frozen clock");
+        let s0 = mesh.handles[0].status().await.unwrap();
+        assert_eq!(s0.state, HaRoleState::Active);
+        assert!(s0.signing_allowed);
+        assert_eq!(s0.epoch, 1);
+
+        for h in &mesh.handles {
+            h.shutdown();
+        }
     }
 
     #[test]

@@ -294,7 +294,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file =
             FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("safety.dat")).unwrap();
-        let gate = HaSigningGate::new_managed_standby();
+        // Lease time is on a manual clock so host load cannot expire the lease mid-test.
+        let clock = super::super::ManualClock::new(1_000_000);
+        let gate = HaSigningGate::new_managed_standby_with_clock(Arc::new(clock.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let disp =
             FsiReplicationDispatcher::new(tx, FsiSyncMode::Quorum, Duration::from_millis(40));
@@ -305,19 +307,28 @@ mod tests {
         assert!(store.persist_before_vote(&pk, &sample_fsi(10)).is_err());
 
         // 2. Active gate without quorum ACK MUST time out fail-closed.
-        gate.grant_lease(1, super::super::current_unix_ms_u64() + 5_000);
+        gate.grant_lease(1, clock.now() + 5_000);
         assert!(store.persist_before_vote(&pk, &sample_fsi(10)).is_err());
         let cmd = rx.try_recv().expect("replication command queued");
         assert_eq!(cmd.epoch, 1);
         assert!(!cmd.safety_bytes.is_empty());
 
-        // 3. Active gate WITH quorum ACK succeeds cleanly!
+        // 3. Active gate WITH quorum ACK succeeds cleanly! A second dispatcher over the same
+        //    channel waits long enough that a loaded host cannot turn the ACK into a timeout.
+        let (tx_ok, mut rx_ok) = tokio::sync::mpsc::unbounded_channel();
+        let disp_ok =
+            FsiReplicationDispatcher::new(tx_ok, FsiSyncMode::Quorum, Duration::from_secs(60));
+        let mut store = HaSafetyStore {
+            dispatcher: Some(disp_ok),
+            ..store
+        };
         let handle = std::thread::spawn(move || {
-            let c = rx.blocking_recv().expect("cmd");
+            let c = rx_ok.blocking_recv().expect("cmd");
             c.ack_tx.unwrap().send(Ok(1)).unwrap();
         });
         store.persist_before_vote(&pk, &sample_fsi(20)).unwrap();
         handle.join().unwrap();
+        drop(rx);
 
         // 4. Monotonic inbound merge advances forward to slot 30 and ignores stale slot 15!
         let file_peer =

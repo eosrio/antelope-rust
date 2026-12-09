@@ -11,13 +11,14 @@
 //! - **`HA-02` (Hardware-Clock Self-Fencing):** `lease_ttl_ms` and `election_timeout_ms`
 //!   enforce a strict non-overlapping gap (`signing_lease_ms < election_timeout_ms`). Every
 //!   block production slot and Savanna BLS vote checks [`HaSigningGate`] atomically against
-//!   wall-clock time before signing.
+//!   the service's monotonic [`HaClock`] before signing.
 //! - **`HA-03` (Synchronous Quorum `SB-04` Durability):** In default `FsiSyncMode::Quorum`,
 //!   [`HaSafetyStore`] persists `safety.dat` locally and awaits quorum peer `fsync` ACKs
 //!   strictly *before* returning from `persist_before_vote`, blocking BLS signing if quorum
 //!   is lost.
 //! - **Zero `unsafe` code throughout.**
 
+pub mod clock;
 pub mod fsi_store;
 pub mod protocol;
 pub mod service;
@@ -34,6 +35,9 @@ use antelope_crypto::MeshIdentityPublic;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+#[doc(hidden)]
+pub use clock::ManualClock;
+pub use clock::{HaClock, MonotonicClock};
 pub use fsi_store::{FsiReplicationDispatcher, HaSafetyStore};
 pub use protocol::{HaFenceStore, HaQuorumEngine, HaWireMessage, QuorumAction, QuorumEvent};
 pub use service::{HaChainHealth, HaMeshHandle, HaMeshService, HaRoleEvent};
@@ -339,13 +343,15 @@ impl HaMeshConfig {
 /// before signing any block or Savanna BLS12-381 vote (`HA-02`).
 ///
 /// Even if the async Tokio runtime stalls, `is_signing_allowed_now()` automatically self-fences
-/// once wall-clock time passes `lease_deadline_ms`.
+/// once the gate's [`HaClock`] passes `lease_deadline_ms`. The `[ha_mesh]` service computes the
+/// deadline from the same clock, so both sides always agree on the time domain.
 #[derive(Debug, Clone)]
 pub struct HaSigningGate {
     enabled: bool,
     active: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     lease_deadline_ms: Arc<AtomicU64>,
+    clock: Arc<dyn HaClock>,
 }
 
 impl HaSigningGate {
@@ -357,17 +363,26 @@ impl HaSigningGate {
             active: Arc::new(AtomicBool::new(true)),
             epoch: Arc::new(AtomicU64::new(0)),
             lease_deadline_ms: Arc::new(AtomicU64::new(u64::MAX)),
+            clock: Arc::new(MonotonicClock),
         }
     }
 
-    /// Creates a closed `[ha_mesh]`-controlled gate (starts fenced/standby until lease granted).
+    /// Creates a closed `[ha_mesh]`-controlled gate (starts fenced/standby until lease granted)
+    /// that reads the process [`MonotonicClock`].
     #[must_use]
     pub fn new_managed_standby() -> Self {
+        Self::new_managed_standby_with_clock(Arc::new(MonotonicClock))
+    }
+
+    /// Creates a closed `[ha_mesh]`-controlled gate whose lease checks read `clock`.
+    #[must_use]
+    pub fn new_managed_standby_with_clock(clock: Arc<dyn HaClock>) -> Self {
         Self {
             enabled: true,
             active: Arc::new(AtomicBool::new(false)),
             epoch: Arc::new(AtomicU64::new(0)),
             lease_deadline_ms: Arc::new(AtomicU64::new(0)),
+            clock,
         }
     }
 
@@ -377,7 +392,13 @@ impl HaSigningGate {
         self.enabled
     }
 
-    /// Grants or renews the signing lease for `epoch` until `deadline_ms` (Unix epoch ms).
+    /// Current time on the clock this gate checks leases against.
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    /// Grants or renews the signing lease for `epoch` until `deadline_ms` (gate clock ms).
     pub fn grant_lease(&self, epoch: u64, deadline_ms: u64) {
         self.epoch.store(epoch, Ordering::Release);
         self.lease_deadline_ms.store(deadline_ms, Ordering::Release);
@@ -396,7 +417,7 @@ impl HaSigningGate {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// Checks whether signing is permitted at explicit timestamp `now_ms`.
+    /// Checks whether signing is permitted at explicit timestamp `now_ms` (gate clock ms).
     #[must_use]
     pub fn is_signing_allowed_at(&self, now_ms: u64) -> bool {
         if !self.enabled {
@@ -408,10 +429,10 @@ impl HaSigningGate {
         now_ms < self.lease_deadline_ms.load(Ordering::Acquire)
     }
 
-    /// Checks whether signing is permitted right now against wall-clock Unix time.
+    /// Checks whether signing is permitted right now against the gate's [`HaClock`].
     #[must_use]
     pub fn is_signing_allowed_now(&self) -> bool {
-        self.is_signing_allowed_at(current_unix_ms_u64())
+        self.is_signing_allowed_at(self.now_ms())
     }
 
     /// Remaining signing lease milliseconds at `now_ms` (`0` when fenced/expired).
@@ -506,4 +527,42 @@ pub fn current_unix_ms_u64() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signing_gate_uses_injected_monotonic_clock() {
+        // A gate on a manual clock ignores real elapsed time entirely: a starved runtime
+        // cannot expire the lease, only an explicit clock advance can.
+        let clock = ManualClock::new(10_000);
+        let gate = HaSigningGate::new_managed_standby_with_clock(Arc::new(clock.clone()));
+        assert!(!gate.is_signing_allowed_now(), "managed gate starts closed");
+        gate.grant_lease(3, 10_240);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            gate.is_signing_allowed_now(),
+            "real time passing must not expire a manual-clock lease"
+        );
+        assert_eq!(gate.lease_remaining_ms(gate.now_ms()), 240);
+        clock.advance(239);
+        assert!(gate.is_signing_allowed_now());
+        clock.advance(1);
+        assert!(
+            !gate.is_signing_allowed_now(),
+            "lease closes exactly at the deadline on the injected clock"
+        );
+        assert_eq!(gate.current_epoch(), 3);
+
+        // The production clock is real: the same starvation closes a short lease.
+        let real = HaSigningGate::new_managed_standby();
+        real.grant_lease(3, real.now_ms() + 50);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(!real.is_signing_allowed_now());
+
+        // Standalone gates stay open regardless of the clock.
+        assert!(HaSigningGate::standalone_always_open().is_signing_allowed_now());
+    }
 }
