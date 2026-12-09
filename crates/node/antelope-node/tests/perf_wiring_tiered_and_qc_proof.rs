@@ -1177,3 +1177,386 @@ async fn node_runtime_verified_qc_proof_fast_path_and_fail_closed_tamper_rejecti
     producer.wait_stopped().await.expect("stop producer");
     peer.wait_stopped().await.expect("stop peer");
 }
+
+/// Fetches the Prometheus exposition of a runtime's monitor endpoint.
+async fn scrape_metrics(addr: std::net::SocketAddr) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect monitor");
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("send metrics request");
+    let mut body = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut body))
+        .await
+        .expect("metrics response in time")
+        .expect("read metrics response");
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+/// Value of one metric line (`name` including labels) in a Prometheus exposition.
+fn metric_value(metrics: &str, name: &str) -> u64 {
+    metrics
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(name)?
+                .strip_prefix(' ')?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("metric {name} missing"))
+}
+
+/// Strong votes of finalizers 0 and 1 (threshold 2/3) on a produced block.
+fn strong_votes_on(
+    fx: &TestnetFixture,
+    blk: &antelope_chain::ProducedBlockOutcome,
+) -> [VoteMessage; 2] {
+    let id = blk.detailed.outcome.block_id;
+    let digest = blk.detailed.strong_digest;
+    [0usize, 1].map(|i| VoteMessage {
+        block_id: id,
+        strong: true,
+        finalizer_key: fx.fin_sks[i].public_key(),
+        sig: bls_sign_vote(&fx.fin_sks[i], &digest, true).unwrap(),
+    })
+}
+
+/// PRR-069: an `[ha_mesh]` standby whose local finalizer key is in a strong QC that is newer
+/// than its in-memory safety info must fast-forward it without the closed signing gate. Before
+/// the fix the fast-forward persist hit the gate and every such block apply failed after the
+/// block was committed (no relay, peers blamed).
+#[tokio::test]
+async fn prr069_ha_standby_applies_blocks_whose_qc_needs_fsi_fast_forward() {
+    use antelope_crypto::MeshIdentitySecret;
+    use antelope_node::ha_mesh::{FsiSyncMode, HaMeshConfig, HaMeshPeerConfig, HaNodeRole};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let fx = build_testnet_fixture(tmp.path(), 0x53);
+
+    // The producer holds no finalizer key; the votes below are fed to it explicitly.
+    let producer = NodeRuntime::start_with_producer(
+        node_runtime_cfg(
+            &fx.spec,
+            &fx.snapshot_path,
+            tmp.path().join("ha-producer"),
+            ExecutionTier::Wasmi,
+        ),
+        ProducerNodeConfig {
+            producer_names: vec![n("proda")],
+            signature_providers: vec![format_ecdsa_provider(&fx.prod_sk)],
+            allow_non_durable_safety_store: true,
+            enable_production_loop: false,
+            ..ProducerNodeConfig::default()
+        },
+    )
+    .await
+    .expect("start producer");
+
+    // A standby that can never win an election: both mesh peers are unreachable, so its
+    // signing gate stays closed for the whole test.
+    let mesh_dir = tmp.path().join("mesh");
+    std::fs::create_dir_all(&mesh_dir).unwrap();
+    let own_key = MeshIdentitySecret::generate().unwrap();
+    let own_key_file = mesh_dir.join("standby.key");
+    std::fs::write(&own_key_file, own_key.to_prefixed_hex()).unwrap();
+    let peer = |id: &str, role| HaMeshPeerConfig {
+        id: id.to_owned(),
+        address: "127.0.0.1:0".to_owned(),
+        public_key: MeshIdentitySecret::generate()
+            .unwrap()
+            .public_key()
+            .to_prefixed_hex(),
+        role,
+    };
+    let safety_path = tmp.path().join("standby-safety.dat");
+    let standby = NodeRuntime::start_with_producer(
+        node_runtime_cfg(
+            &fx.spec,
+            &fx.snapshot_path,
+            tmp.path().join("ha-standby"),
+            ExecutionTier::Wasmi,
+        ),
+        ProducerNodeConfig {
+            signature_providers: vec![format_bls_provider(&fx.fin_sks[0])],
+            allow_non_durable_safety_store: true,
+            safety_file: Some(safety_path.clone()),
+            enable_production_loop: false,
+            ha_mesh: Some(HaMeshConfig {
+                enabled: true,
+                cluster_id: "prr069".to_owned(),
+                node_id: "standby".to_owned(),
+                role: HaNodeRole::Producer,
+                listen: "127.0.0.1:0".to_owned(),
+                identity_key_file: own_key_file,
+                state_file: mesh_dir.join("standby_state.dat"),
+                safety_mirror_file: None,
+                priority: 1,
+                heartbeat_interval_ms: 50,
+                lease_ttl_ms: 200,
+                election_timeout_ms: 300,
+                fsi_sync_mode: FsiSyncMode::Quorum,
+                fsi_sync_timeout_ms: 50,
+                max_head_lag_ms: 5_000,
+                allow_non_durable_state: true,
+                threshold_bls_share_file: None,
+                threshold_sign_timeout_ms: 50,
+                peers: vec![
+                    peer("other-producer", HaNodeRole::Producer),
+                    peer("witness", HaNodeRole::Witness),
+                ],
+            }),
+            ..ProducerNodeConfig::default()
+        },
+    )
+    .await
+    .expect("start ha standby");
+
+    let slot = |offset: u32| Some(BlockSlot::new(fx.genesis_slot.as_u32() + offset));
+    let mut produced = Vec::new();
+    for offset in 1..=3u32 {
+        let blk = producer
+            .produce_block_for_slot(slot(offset))
+            .await
+            .expect("produce")
+            .expect("block produced");
+        // #103 carries a strong QC on #102 that contains the standby's key and is newer than
+        // its safety info: the fast-forward the closed gate used to refuse.
+        let applied = standby
+            .apply_raw_block(blk.raw_signed_block.clone())
+            .await
+            .unwrap_or_else(|e| panic!("standby apply #{}: {e:#}", 100 + offset));
+        assert_eq!(applied.block_id, blk.detailed.outcome.block_id);
+        for vote in strong_votes_on(&fx, &blk) {
+            producer
+                .ingest_vote(finality_vote_to_wire(&vote))
+                .await
+                .expect("producer ingest vote");
+        }
+        produced.push(blk);
+    }
+    assert!(
+        extract_qc_from_signed_block(&produced[2].signed_block)
+            .is_some_and(|qc| qc.block_num == 102)
+    );
+    assert_eq!(standby.head_state().await.unwrap().block_num, 103);
+
+    // The standby's safety file advanced to the QC (lock #101, last vote #102) without a vote.
+    let decoded = antelope_finality::decode_safety_file_v2(&std::fs::read(&safety_path).unwrap())
+        .expect("decode standby safety file");
+    let record = decoded
+        .bls_records
+        .get(&fx.fin_sks[0].public_key())
+        .expect("fast-forwarded record");
+    assert_eq!(
+        record.last_vote.as_ref().unwrap().block_id,
+        produced[1].detailed.outcome.block_id
+    );
+    assert_eq!(
+        record.lock.as_ref().unwrap().block_id,
+        produced[0].detailed.outcome.block_id
+    );
+
+    producer.wait_stopped().await.expect("stop producer");
+    standby.wait_stopped().await.expect("stop standby");
+}
+
+/// PRR-069 reply-then-vote: a produced block is returned (and broadcast) even when the local
+/// finalizer vote on it fails, and voting resumes once the safety store recovers. Before the
+/// fix the vote error failed the production call after the block was committed, so the block
+/// was never broadcast.
+#[tokio::test]
+async fn prr069_produced_block_is_broadcast_even_when_its_local_vote_fails() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fx = build_testnet_fixture(tmp.path(), 0x54);
+    let safety_dir = tmp.path().join("fin-safety");
+    std::fs::create_dir_all(&safety_dir).unwrap();
+
+    let mut cfg = node_runtime_cfg(
+        &fx.spec,
+        &fx.snapshot_path,
+        tmp.path().join("vote-fail-producer"),
+        ExecutionTier::Wasmi,
+    );
+    cfg.monitor_listen = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+    let producer = NodeRuntime::start_with_producer(
+        cfg,
+        ProducerNodeConfig {
+            producer_names: vec![n("proda")],
+            signature_providers: vec![
+                format_ecdsa_provider(&fx.prod_sk),
+                format_bls_provider(&fx.fin_sks[0]),
+            ],
+            allow_non_durable_safety_store: true,
+            safety_file: Some(safety_dir.join("safety.dat")),
+            enable_production_loop: false,
+            ..ProducerNodeConfig::default()
+        },
+    )
+    .await
+    .expect("start producer");
+    let monitor = producer.monitor_local_addr().expect("monitor endpoint");
+
+    // Make the safety file unwritable: its directory is replaced by a regular file.
+    std::fs::remove_dir_all(&safety_dir).unwrap();
+    std::fs::write(&safety_dir, b"not a directory").unwrap();
+
+    let blk101 = producer
+        .produce_block_for_slot(Some(BlockSlot::new(fx.genesis_slot.as_u32() + 1)))
+        .await
+        .expect("a failed local vote must not fail block production")
+        .expect("block #101 produced");
+    // Any later writer command runs after the deferred vote step of #101.
+    assert_eq!(producer.head_state().await.unwrap().block_num, 101);
+    let metrics = scrape_metrics(monitor).await;
+    assert_eq!(
+        metric_value(
+            &metrics,
+            "antelope_finalizer_vote_failures_total{kind=\"io\"}"
+        ),
+        1
+    );
+    assert_eq!(
+        metric_value(&metrics, "antelope_savanna_votes_emitted_total"),
+        0
+    );
+
+    // The store recovers: the next produced block is voted on again.
+    std::fs::remove_file(&safety_dir).unwrap();
+    let blk102 = producer
+        .produce_block_for_slot(Some(BlockSlot::new(fx.genesis_slot.as_u32() + 2)))
+        .await
+        .expect("produce #102")
+        .expect("block #102 produced");
+    assert_eq!(
+        blk102.signed_block.signed_header.header.previous,
+        blk101.detailed.outcome.block_id
+    );
+    assert_eq!(producer.head_state().await.unwrap().block_num, 102);
+    let metrics = scrape_metrics(monitor).await;
+    assert_eq!(
+        metric_value(&metrics, "antelope_savanna_votes_emitted_total"),
+        1
+    );
+    assert_eq!(
+        metric_value(
+            &metrics,
+            "antelope_finalizer_vote_failures_total{kind=\"io\"}"
+        ),
+        1
+    );
+
+    producer.wait_stopped().await.expect("stop producer");
+}
+
+/// PRR-069 reply-then-vote: when a graceful drain ends with the produced block (the last block
+/// of the round), the producer must still vote on that block before the drain pauses its
+/// finalizer, and the vote must be in `safety.dat`. Before the fix the vote was deferred past
+/// the reply, by which time the drain had paused the finalizer, so the key cast no vote on the
+/// round's last block.
+#[tokio::test]
+async fn prr069_draining_producer_still_votes_on_the_last_block_of_its_round() {
+    use antelope_node::producer::{ProducerDrainRequest, ProducerDrainState};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let fx = build_testnet_fixture(tmp.path(), 0x55);
+    let safety_path = tmp.path().join("drain-safety.dat");
+
+    let mut cfg = node_runtime_cfg(
+        &fx.spec,
+        &fx.snapshot_path,
+        tmp.path().join("drain-producer"),
+        ExecutionTier::Wasmi,
+    );
+    cfg.monitor_listen = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+    let producer = NodeRuntime::start_with_producer(
+        cfg,
+        ProducerNodeConfig {
+            producer_names: vec![n("proda")],
+            signature_providers: vec![
+                format_ecdsa_provider(&fx.prod_sk),
+                format_bls_provider(&fx.fin_sks[0]),
+            ],
+            allow_non_durable_safety_store: true,
+            safety_file: Some(safety_path.clone()),
+            enable_production_loop: false,
+            ..ProducerNodeConfig::default()
+        },
+    )
+    .await
+    .expect("start producer");
+    let monitor = producer.monitor_local_addr().expect("monitor endpoint");
+
+    // 12-block rounds from slot 1000: slot 1007 (`(1007 + 1) % 12 == 0`) ends the round.
+    let base = fx.genesis_slot.as_u32();
+    let armed = producer
+        .producer_drain_at(
+            ProducerDrainRequest {
+                min_quiet_seconds: Some(10),
+                cancel: false,
+            },
+            Some(BlockSlot::new(base + 6)),
+        )
+        .await
+        .expect("arm drain");
+    assert_eq!(armed.state, ProducerDrainState::Armed);
+
+    let blk101 = producer
+        .produce_block_for_slot(Some(BlockSlot::new(base + 6)))
+        .await
+        .expect("produce #101")
+        .expect("block #101 produced");
+    let blk102 = producer
+        .produce_block_for_slot(Some(BlockSlot::new(base + 7)))
+        .await
+        .expect("produce the last block of the round")
+        .expect("block #102 produced");
+    assert_eq!(
+        blk102.signed_block.signed_header.header.previous,
+        blk101.detailed.outcome.block_id
+    );
+
+    let status = producer
+        .producer_drain_status_at(Some(BlockSlot::new(base + 8)))
+        .await
+        .expect("drain status");
+    assert_eq!(status.state, ProducerDrainState::Exiting);
+    assert!(status.finalizer_paused);
+
+    // Both blocks were voted on, the round's last one included, and nothing hit the gate.
+    let metrics = scrape_metrics(monitor).await;
+    assert_eq!(
+        metric_value(&metrics, "antelope_savanna_votes_emitted_total"),
+        2,
+        "the draining producer must vote on the last block of its round"
+    );
+    assert_eq!(
+        metric_value(
+            &metrics,
+            "antelope_finalizer_vote_failures_total{kind=\"gate\"}"
+        ),
+        0
+    );
+
+    // The vote on the final block is in the safety file before the drain completes.
+    let decoded = antelope_finality::decode_safety_file_v2(&std::fs::read(&safety_path).unwrap())
+        .expect("decode producer safety file");
+    let record = decoded
+        .bls_records
+        .get(&fx.fin_sks[0].public_key())
+        .expect("producer finalizer record");
+    assert_eq!(
+        record.last_vote.as_ref().unwrap().block_id,
+        blk102.detailed.outcome.block_id
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), producer.wait_for_drain_exit())
+        .await
+        .expect("drain exit signalled")
+        .expect("graceful drain resolves Ok");
+    producer.shutdown();
+    producer.wait_stopped().await.expect("stop producer");
+}

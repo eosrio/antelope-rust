@@ -358,6 +358,26 @@ pub struct SavannaVotesView {
     pub qcs_formed: u64,
     pub strong_qcs_formed: u64,
     pub last_qc_block: u32,
+    /// Local finalizer keys that cast no vote on a block, by cause (PRR-069).
+    pub vote_failures: FinalizerVoteFailuresView,
+    /// Standby / fenced finalizer safety fast-forwards merged without the `[ha_mesh]` signing
+    /// gate (PRR-069).
+    pub ha_fsi_ungated_fast_forwards: u64,
+}
+
+/// Local finalizer vote failures by cause (`antelope_finalizer_vote_failures_total{kind}`).
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct FinalizerVoteFailuresView {
+    /// The `[ha_mesh]` signing gate was closed (standby, fenced).
+    pub gate: u64,
+    /// `[ha_mesh]` quorum `safety.dat` replication failed or timed out.
+    pub quorum_timeout: u64,
+    /// Threshold BLS cosigning failed or timed out.
+    pub cosign_timeout: u64,
+    /// The safety store rejected a regressing record.
+    pub monotonicity: u64,
+    /// Any other persist or signing failure.
+    pub io: u64,
 }
 
 /// Complete read-only monitoring & profiling snapshot served at `/api/snapshot` & `/api/stream`.
@@ -1347,6 +1367,37 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.savanna_votes.emitted = g.savanna_votes.emitted.saturating_add(count);
+    }
+
+    /// Records a local finalizer key that cast no vote on a block; `kind` is one of `gate`,
+    /// `quorum_timeout`, `cosign_timeout`, `monotonicity` or `io` (PRR-069).
+    pub fn record_vote_failure(&self, kind: &str) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let f = &mut g.savanna_votes.vote_failures;
+        let slot = match kind {
+            "gate" => &mut f.gate,
+            "quorum_timeout" => &mut f.quorum_timeout,
+            "cosign_timeout" => &mut f.cosign_timeout,
+            "monotonicity" => &mut f.monotonicity,
+            _ => &mut f.io,
+        };
+        *slot = slot.saturating_add(1);
+    }
+
+    /// Records a standby / fenced finalizer safety fast-forward merged without the
+    /// `[ha_mesh]` signing gate (PRR-069).
+    pub fn record_ha_fsi_fast_forward(&self) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.savanna_votes.ha_fsi_ungated_fast_forwards = g
+            .savanna_votes
+            .ha_fsi_ungated_fast_forwards
+            .saturating_add(1);
     }
 
     /// Records a custom operational event (e.g., block production round start or error).
@@ -2892,6 +2943,36 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         out,
         "antelope_savanna_votes_emitted_total {}",
         s.savanna_votes.emitted
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_finalizer_vote_failures_total Local finalizer keys that cast no vote on a block, by cause."
+    );
+    let _ = writeln!(out, "# TYPE antelope_finalizer_vote_failures_total counter");
+    let failures = &s.savanna_votes.vote_failures;
+    for (kind, count) in [
+        ("gate", failures.gate),
+        ("quorum_timeout", failures.quorum_timeout),
+        ("cosign_timeout", failures.cosign_timeout),
+        ("monotonicity", failures.monotonicity),
+        ("io", failures.io),
+    ] {
+        let _ = writeln!(
+            out,
+            "antelope_finalizer_vote_failures_total{{kind=\"{kind}\"}} {count}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_ha_fsi_fast_forward_total Finalizer safety fast-forwards from verified strong QCs, by persistence mode."
+    );
+    let _ = writeln!(out, "# TYPE antelope_ha_fsi_fast_forward_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_ha_fsi_fast_forward_total{{mode=\"ungated\"}} {}",
+        s.savanna_votes.ha_fsi_ungated_fast_forwards
     );
 
     let _ = writeln!(
@@ -4489,6 +4570,34 @@ mod tests {
         assert!(prom.contains("antelope_wormdb_undo_journal_evictions_total 7"));
         assert!(prom.contains("# TYPE antelope_deep_api_revert_restore_rows_total counter"));
         assert!(prom.contains("antelope_deep_api_revert_restore_rows_total 9"));
+    }
+
+    #[test]
+    fn prr069_prometheus_exports_vote_failures_by_kind_and_ungated_fast_forwards() {
+        let hub = TelemetryHub::new(test_init());
+        let quiet = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(quiet.contains("# TYPE antelope_finalizer_vote_failures_total counter"));
+        assert!(quiet.contains("antelope_finalizer_vote_failures_total{kind=\"gate\"} 0"));
+        assert!(quiet.contains("antelope_ha_fsi_fast_forward_total{mode=\"ungated\"} 0"));
+
+        hub.record_vote_failure("gate");
+        hub.record_vote_failure("gate");
+        hub.record_vote_failure("quorum_timeout");
+        hub.record_vote_failure("cosign_timeout");
+        hub.record_vote_failure("monotonicity");
+        hub.record_vote_failure("something else");
+        hub.record_ha_fsi_fast_forward();
+        let snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("antelope_finalizer_vote_failures_total{kind=\"gate\"} 2"));
+        assert!(prom.contains("antelope_finalizer_vote_failures_total{kind=\"quorum_timeout\"} 1"));
+        assert!(prom.contains("antelope_finalizer_vote_failures_total{kind=\"cosign_timeout\"} 1"));
+        assert!(prom.contains("antelope_finalizer_vote_failures_total{kind=\"monotonicity\"} 1"));
+        assert!(prom.contains("antelope_finalizer_vote_failures_total{kind=\"io\"} 1"));
+        assert!(prom.contains("antelope_ha_fsi_fast_forward_total{mode=\"ungated\"} 1"));
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["savanna_votes"]["vote_failures"]["gate"], 2);
+        assert_eq!(json["savanna_votes"]["ha_fsi_ungated_fast_forwards"], 1);
     }
 
     #[test]

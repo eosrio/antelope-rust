@@ -30,6 +30,15 @@ use super::fsi_store::HaSafetyStore;
 /// Default timeout in milliseconds for collecting `t - 1` remote cosigner partial shares.
 pub const DEFAULT_THRESHOLD_SIGN_TIMEOUT_MS: u64 = 120;
 
+/// Vote refusal of a closed `[ha_mesh]` signing gate on the threshold BLS path.
+pub(crate) const THRESHOLD_GATE_REFUSED_MSG: &str =
+    "threshold BLS signing gate is fenced/standby; refusing vote";
+/// Cosign refusal because the `[ha_mesh]` threshold signing coordinator has stopped.
+pub(crate) const THRESHOLD_COORDINATOR_STOPPED_MSG: &str =
+    "ha_mesh threshold signing coordinator stopped";
+/// Prefix of every other threshold cosigning failure (rejected, timed out, disconnected).
+pub(crate) const THRESHOLD_COSIGN_PREFIX: &str = "threshold BLS cosigning";
+
 /// Synchronous RPC dispatched from [`ThresholdBlsVoteSigner`] (on the chain writer OS thread)
 /// into [`super::HaMeshService`] to collect verified remote partial BLS12-381 signatures.
 #[derive(Debug)]
@@ -104,7 +113,7 @@ impl FinalizerVoteSigner for ThresholdBlsVoteSigner {
         // 1. Hardware-clock active lease gate (fail-closed if standby or fenced).
         if !self.gate.is_signing_allowed_now() {
             return Err(FinalityError::Safety(SafetyStoreError::Io(
-                "threshold BLS signing gate is fenced/standby; refusing vote".to_owned(),
+                THRESHOLD_GATE_REFUSED_MSG.to_owned(),
             )));
         }
 
@@ -131,7 +140,7 @@ impl FinalizerVoteSigner for ThresholdBlsVoteSigner {
             })
             .map_err(|_| {
                 FinalityError::Safety(SafetyStoreError::Io(
-                    "ha_mesh threshold signing coordinator stopped".to_owned(),
+                    THRESHOLD_COORDINATOR_STOPPED_MSG.to_owned(),
                 ))
             })?;
 
@@ -139,19 +148,19 @@ impl FinalizerVoteSigner for ThresholdBlsVoteSigner {
             Ok(Ok(p)) => p,
             Ok(Err(reason)) => {
                 return Err(FinalityError::Safety(SafetyStoreError::Io(format!(
-                    "threshold BLS cosigning rejected: {reason}"
+                    "{THRESHOLD_COSIGN_PREFIX} rejected: {reason}"
                 ))));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 return Err(FinalityError::Safety(SafetyStoreError::Io(format!(
-                    "threshold BLS cosigning timed out after {}ms (insufficient cosigners)",
+                    "{THRESHOLD_COSIGN_PREFIX} timed out after {}ms (insufficient cosigners)",
                     self.timeout.as_millis()
                 ))));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(FinalityError::Safety(SafetyStoreError::Io(
-                    "threshold BLS cosigning channel disconnected".to_owned(),
-                )));
+                return Err(FinalityError::Safety(SafetyStoreError::Io(format!(
+                    "{THRESHOLD_COSIGN_PREFIX} channel disconnected"
+                ))));
             }
         };
 

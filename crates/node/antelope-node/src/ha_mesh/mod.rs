@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 #[doc(hidden)]
 pub use clock::ManualClock;
 pub use clock::{HaClock, MonotonicClock};
-pub use fsi_store::{FsiReplicationDispatcher, HaSafetyStore};
+pub use fsi_store::{FastForwardGuard, FsiReplicationDispatcher, HaSafetyStore};
 pub use protocol::{HaFenceStore, HaQuorumEngine, HaWireMessage, QuorumAction, QuorumEvent};
 pub use service::{HaChainHealth, HaMeshHandle, HaMeshService, HaRoleEvent};
 pub use threshold::{

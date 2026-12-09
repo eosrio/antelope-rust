@@ -13,16 +13,35 @@
 //!   5. In [`FsiSyncMode::Async`], fires non-blocking replication and returns immediately.
 //! - Inbound `safety.dat` bytes from an active leader (or witness on election) monotonically
 //!   merge into the exact same [`FileSafetyStore`] via [`FileSafetyStore::merge_monotonic_from_bytes`].
+//! - While the writer holds a [`HaSafetyStore::fast_forward_scope`] (standby / fenced FSI
+//!   fast-forward from a verified strong QC, which never signs), `persist_before_vote` on that
+//!   thread bypasses the gate and replication and monotonically merges the record instead
+//!   (PRR-069).
 //!
 //! Zero `unsafe` code throughout.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use antelope_crypto::BlsPublicKey;
-use antelope_finality::{FileSafetyStore, FinalizerSafetyInfo, SafetyStore, SafetyStoreError};
+use antelope_finality::{
+    FileSafetyStore, FinalizerSafetyInfo, SafetyStore, SafetyStoreError, encode_safety_file_v1,
+};
 
 use super::{FsiSyncMode, HaSigningGate};
+
+/// Vote refusal of a closed `[ha_mesh]` signing gate (fenced or standby).
+pub(crate) const FSI_GATE_REFUSED_MSG: &str =
+    "ha_mesh signing gate is fenced/standby; refusing finalizer vote";
+/// Quorum replication refusal because the `[ha_mesh]` replication service has stopped.
+pub(crate) const FSI_REPLICATION_STOPPED_MSG: &str =
+    "ha_mesh FSI replication service stopped; refusing vote (SB-04 fail-closed)";
+/// Prefix of every other quorum `safety.dat` replication failure (rejected, timed out,
+/// disconnected).
+pub(crate) const FSI_QUORUM_REPLICATION_PREFIX: &str = "ha_mesh quorum safety.dat";
 
 /// Replication request sent synchronously from the consensus writer thread to [`super::HaMeshService`].
 #[derive(Debug)]
@@ -83,30 +102,83 @@ impl FsiReplicationDispatcher {
                         safety_bytes,
                         ack_tx: Some(ack_tx),
                     })
-                    .map_err(|_| {
-                        SafetyStoreError::Io(
-                            "ha_mesh FSI replication service stopped; refusing vote (SB-04 fail-closed)"
-                                .to_owned(),
-                        )
-                    })?;
+                    .map_err(|_| SafetyStoreError::Io(FSI_REPLICATION_STOPPED_MSG.to_owned()))?;
                 match ack_rx.recv_timeout(self.timeout) {
                     Ok(Ok(_seq)) => Ok(()),
                     Ok(Err(reason)) => Err(SafetyStoreError::Io(format!(
-                        "ha_mesh quorum safety.dat replication failed: {reason}"
+                        "{FSI_QUORUM_REPLICATION_PREFIX} replication failed: {reason}"
                     ))),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         Err(SafetyStoreError::Io(format!(
-                            "ha_mesh quorum safety.dat replication timed out after {}ms; refusing vote (SB-04 fail-closed)",
+                            "{FSI_QUORUM_REPLICATION_PREFIX} replication timed out after {}ms; refusing vote (SB-04 fail-closed)",
                             self.timeout.as_millis()
                         )))
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        Err(SafetyStoreError::Io(
-                            "ha_mesh quorum safety.dat channel disconnected; refusing vote"
-                                .to_owned(),
-                        ))
+                        Err(SafetyStoreError::Io(format!(
+                            "{FSI_QUORUM_REPLICATION_PREFIX} channel disconnected; refusing vote"
+                        )))
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Owner of an open [`HaSafetyStore::fast_forward_scope`]: the single thread holding it and
+/// how many of its (nested) guards are alive.
+#[derive(Debug, Clone, Copy)]
+struct FastForwardScopeOwner {
+    thread: ThreadId,
+    depth: usize,
+}
+
+/// Shared state of [`HaSafetyStore::fast_forward_scope`]: the thread that currently owns the
+/// ungated fast-forward scope (if any) and the number of records it merged.
+#[derive(Debug, Default)]
+struct FastForwardScopeState {
+    owner: Mutex<Option<FastForwardScopeOwner>>,
+    merges: AtomicU64,
+}
+
+/// RAII guard returned by [`HaSafetyStore::fast_forward_scope`]; closes the scope on drop.
+///
+/// The guard is `!Send`, so it is always dropped on the thread that opened it, and it only
+/// releases the scope if that thread still owns it. A refused guard (another thread owned the
+/// scope) grants and releases nothing.
+#[must_use = "the ungated fast-forward scope closes as soon as the guard is dropped"]
+#[derive(Debug)]
+pub struct FastForwardGuard {
+    state: Arc<FastForwardScopeState>,
+    granted: bool,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl FastForwardGuard {
+    /// Whether this guard holds the ungated scope (`false` if another thread owned it).
+    #[must_use]
+    pub const fn is_granted(&self) -> bool {
+        self.granted
+    }
+}
+
+impl Drop for FastForwardGuard {
+    fn drop(&mut self) {
+        if !self.granted {
+            return;
+        }
+        let mut owner = self
+            .state
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let me = std::thread::current().id();
+        if let Some(current) = owner.as_mut()
+            && current.thread == me
+        {
+            current.depth = current.depth.saturating_sub(1);
+            if current.depth == 0 {
+                *owner = None;
             }
         }
     }
@@ -118,6 +190,7 @@ pub struct HaSafetyStore {
     inner: Arc<Mutex<FileSafetyStore>>,
     gate: HaSigningGate,
     dispatcher: Option<FsiReplicationDispatcher>,
+    fast_forward: Arc<FastForwardScopeState>,
 }
 
 impl std::fmt::Debug for HaSafetyStore {
@@ -137,6 +210,7 @@ impl HaSafetyStore {
             inner: Arc::new(Mutex::new(store)),
             gate: HaSigningGate::standalone_always_open(),
             dispatcher: None,
+            fast_forward: Arc::default(),
         }
     }
 
@@ -151,6 +225,7 @@ impl HaSafetyStore {
             inner: Arc::new(Mutex::new(store)),
             gate,
             dispatcher: Some(dispatcher),
+            fast_forward: Arc::default(),
         }
     }
 
@@ -163,6 +238,7 @@ impl HaSafetyStore {
             inner: Arc::new(Mutex::new(store)),
             gate,
             dispatcher: None,
+            fast_forward: Arc::default(),
         }
     }
 
@@ -213,6 +289,88 @@ impl HaSafetyStore {
     pub const fn gate(&self) -> &HaSigningGate {
         &self.gate
     }
+
+    /// Opens the ungated fast-forward scope for the calling thread (PRR-069).
+    ///
+    /// While the returned guard lives, [`SafetyStore::persist_before_vote`] called **on this
+    /// thread** skips the signing gate and `[ha_mesh]` replication and monotonically merges the
+    /// record into `safety.dat` instead of the strict persist. The writer holds it only around a
+    /// standby / fenced FSI fast-forward from a verified strong QC
+    /// (`FinalizerVoterPool::maybe_update_fsi_from_block_qc`), which never signs a vote, so:
+    /// - the merge never regresses the on-disk record (an already newer disk returns `Ok`);
+    /// - an in-memory FSI left behind the disk is corrected by the reload on promotion, and any
+    ///   later strict persist rejects a vote that would regress against the disk.
+    ///
+    /// Other threads (and the cosigner path, `persist_cosigner_vote_strict`) stay strictly gated.
+    /// Only one thread can own the scope at a time (nested guards on that thread are counted):
+    /// while it is owned, a request from any other thread is refused (logged, and the returned
+    /// guard is not [granted](FastForwardGuard::is_granted)), so that thread keeps the strict,
+    /// gated persist.
+    pub fn fast_forward_scope(&self) -> FastForwardGuard {
+        let mut owner = self
+            .fast_forward
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let me = std::thread::current().id();
+        let granted = match owner.as_mut() {
+            None => {
+                *owner = Some(FastForwardScopeOwner {
+                    thread: me,
+                    depth: 1,
+                });
+                true
+            }
+            Some(current) if current.thread == me => {
+                current.depth = current.depth.saturating_add(1);
+                true
+            }
+            Some(_) => {
+                tracing::warn!(
+                    target: "ha_mesh",
+                    "refused an ungated finalizer safety fast-forward scope: another thread owns it"
+                );
+                false
+            }
+        };
+        drop(owner);
+        FastForwardGuard {
+            state: Arc::clone(&self.fast_forward),
+            granted,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    /// Number of finalizer safety records merged through the ungated fast-forward scope.
+    #[must_use]
+    pub fn ungated_fast_forward_merges(&self) -> u64 {
+        self.fast_forward.merges.load(Ordering::Relaxed)
+    }
+
+    fn in_fast_forward_scope(&self) -> bool {
+        let owner = self
+            .fast_forward
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        owner.is_some_and(|o| o.thread == std::thread::current().id())
+    }
+
+    /// Ungated, unreplicated monotonic merge of one record (see [`Self::fast_forward_scope`]).
+    fn merge_fast_forward_record(
+        &self,
+        public_key: &BlsPublicKey,
+        info: &FinalizerSafetyInfo,
+    ) -> Result<(), SafetyStoreError> {
+        let bytes = encode_safety_file_v1(&BTreeMap::from([(*public_key, info.clone())]))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SafetyStoreError::Io("HaSafetyStore lock poisoned".to_owned()))?;
+        guard.merge_monotonic_from_bytes(&bytes)?;
+        self.fast_forward.merges.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 impl SafetyStore for HaSafetyStore {
@@ -232,11 +390,15 @@ impl SafetyStore for HaSafetyStore {
         public_key: &BlsPublicKey,
         info: &FinalizerSafetyInfo,
     ) -> Result<(), SafetyStoreError> {
+        // 0. Standby / fenced FSI fast-forward (never followed by a signature): monotonic merge
+        //    only, no gate and no replication (PRR-069).
+        if self.in_fast_forward_scope() {
+            return self.merge_fast_forward_record(public_key, info);
+        }
+
         // 1. Fail-closed lease gate BEFORE mutating disk or signing a BLS vote.
         if !self.gate.is_signing_allowed_now() {
-            return Err(SafetyStoreError::Io(
-                "ha_mesh signing gate is fenced/standby; refusing finalizer vote".to_owned(),
-            ));
+            return Err(SafetyStoreError::Io(FSI_GATE_REFUSED_MSG.to_owned()));
         }
 
         // 2. Durable local atomic-fsync first (SB-04 local barrier).
@@ -361,5 +523,143 @@ mod tests {
                 .timestamp,
             BlockSlot::new(30)
         );
+    }
+    fn persisted_slots(store: &HaSafetyStore, pk: &BlsPublicKey) -> (u32, u32) {
+        let info = store.load(pk).unwrap().expect("record persisted");
+        (
+            info.last_vote.unwrap().timestamp.as_u32(),
+            info.lock.unwrap().timestamp.as_u32(),
+        )
+    }
+
+    #[test]
+    fn standby_fast_forward_scope_merges_monotonically_without_vote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file =
+            FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("safety.dat")).unwrap();
+        let clock = super::super::ManualClock::new(1_000_000);
+        let gate = HaSigningGate::new_managed_standby_with_clock(Arc::new(clock.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let disp =
+            FsiReplicationDispatcher::new(tx, FsiSyncMode::Quorum, Duration::from_millis(20));
+        let mut store = HaSafetyStore::managed(file, gate, disp);
+        let pk = sample_pk();
+
+        // Without the scope a standby refuses the fast-forward persist (the PRR-069 trigger),
+        // with the exact message the vote-failure metric classifies as `gate`.
+        match store.persist_before_vote(&pk, &sample_fsi(10)) {
+            Err(SafetyStoreError::Io(msg)) => assert_eq!(msg, FSI_GATE_REFUSED_MSG),
+            other => panic!("expected the gate refusal, got {other:?}"),
+        }
+        assert!(store.load(&pk).unwrap().is_none());
+
+        {
+            let _scope = store.fast_forward_scope();
+            // 1. Closed gate: the record still advances on disk, nothing is replicated.
+            store.persist_before_vote(&pk, &sample_fsi(10)).unwrap();
+            assert_eq!(persisted_slots(&store, &pk), (10, 10));
+            store.persist_before_vote(&pk, &sample_fsi(20)).unwrap();
+            assert_eq!(persisted_slots(&store, &pk), (20, 20));
+            // 2. A stale fast-forward against a newer disk is Ok and never regresses it.
+            store.persist_before_vote(&pk, &sample_fsi(15)).unwrap();
+            assert_eq!(persisted_slots(&store, &pk), (20, 20));
+            // 3. The scope belongs to this thread only: another thread stays strictly gated.
+            let mut other = store.clone();
+            let other_res = std::thread::spawn(move || {
+                other.persist_before_vote(&sample_pk(), &sample_fsi(30))
+            })
+            .join()
+            .unwrap();
+            assert!(other_res.is_err(), "scope must not leak to other threads");
+            assert_eq!(persisted_slots(&store, &pk), (20, 20));
+        }
+        assert!(rx.try_recv().is_err(), "fast-forward must never replicate");
+        assert_eq!(store.ungated_fast_forward_merges(), 3);
+
+        // 4. Dropping the guard restores the fail-closed gate.
+        assert!(store.persist_before_vote(&pk, &sample_fsi(40)).is_err());
+        assert_eq!(persisted_slots(&store, &pk), (20, 20));
+    }
+
+    /// The scope has one owning thread: a second thread is refused while it is held, and
+    /// out-of-order drops (A opens, B is refused, A drops, B drops) never leave a stale owner.
+    #[test]
+    fn fast_forward_scope_has_a_single_owner_thread_and_never_leaks() {
+        use std::sync::mpsc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file =
+            FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("safety.dat")).unwrap();
+        let clock = super::super::ManualClock::new(1_000_000);
+        let gate = HaSigningGate::new_managed_standby_with_clock(Arc::new(clock.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let disp =
+            FsiReplicationDispatcher::new(tx, FsiSyncMode::Quorum, Duration::from_millis(20));
+        let store = HaSafetyStore::managed(file, gate, disp);
+
+        // Nested guards on one thread are counted; the scope closes with the outermost one.
+        {
+            let outer = store.fast_forward_scope();
+            let inner = store.fast_forward_scope();
+            assert!(outer.is_granted() && inner.is_granted());
+            drop(inner);
+            assert!(store.in_fast_forward_scope());
+        }
+        assert!(!store.in_fast_forward_scope());
+
+        // Thread A opens the scope, thread B is refused; A drops first, then B.
+        let owner_is_none = |store: &HaSafetyStore| {
+            store
+                .fast_forward
+                .owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        };
+        let (a_opened_tx, a_opened_rx) = mpsc::channel();
+        let (a_drop_tx, a_drop_rx) = mpsc::channel::<()>();
+        let (a_dropped_tx, a_dropped_rx) = mpsc::channel::<()>();
+        let a_store = store.clone();
+        let a = std::thread::spawn(move || {
+            let guard = a_store.fast_forward_scope();
+            a_opened_tx.send(guard.is_granted()).unwrap();
+            a_drop_rx.recv().unwrap();
+            drop(guard);
+            a_dropped_tx.send(()).unwrap();
+        });
+        assert!(a_opened_rx.recv().unwrap(), "first opener owns the scope");
+
+        let (b_opened_tx, b_opened_rx) = mpsc::channel();
+        let (b_drop_tx, b_drop_rx) = mpsc::channel::<()>();
+        let b_store = store.clone();
+        let b = std::thread::spawn(move || {
+            let guard = b_store.fast_forward_scope();
+            b_opened_tx
+                .send((guard.is_granted(), b_store.in_fast_forward_scope()))
+                .unwrap();
+            b_drop_rx.recv().unwrap();
+            drop(guard);
+        });
+        let (b_granted, b_in_scope) = b_opened_rx.recv().unwrap();
+        assert!(!b_granted, "a second thread must be refused");
+        assert!(!b_in_scope, "a refused thread stays strictly gated");
+
+        a_drop_tx.send(()).unwrap();
+        a_dropped_rx.recv().unwrap();
+        a.join().unwrap();
+        assert!(owner_is_none(&store), "A's drop closes the scope");
+        b_drop_tx.send(()).unwrap();
+        b.join().unwrap();
+        // Before the fix B's drop restored A as the owner forever.
+        assert!(
+            owner_is_none(&store),
+            "B's drop must not resurrect A's ownership"
+        );
+
+        // The main thread can open (and close) the scope again.
+        let again = store.fast_forward_scope();
+        assert!(again.is_granted());
+        drop(again);
+        assert!(!store.in_fast_forward_scope());
     }
 }

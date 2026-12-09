@@ -2029,28 +2029,34 @@ impl<S: SafetyStore> FinalizerVoterPool<S> {
     /// Fast-forwards finalizer safety info (`fsi.{lock, last_vote}`) from an incoming verified
     /// strong QC before this node casts its first vote after startup (`controller.cpp:4318-4324`,
     /// `finalizer.cpp:162-191`), including on accepted non-head blocks.
+    ///
+    /// Each engine is isolated: one key's persist failure is reported in
+    /// [`VoteRound::failures`] and never stops the other keys (PRR-069).
     pub fn maybe_update_fsi_from_block_qc(
         &mut self,
         received_qc: &Qc,
         qc_target_state: &SavannaBlockHeaderState,
-    ) -> Result<bool, FinalityError> {
+    ) -> VoteRound {
+        let mut round = VoteRound::default();
         if self.engines.is_empty() || !received_qc.is_strong() {
-            return Ok(false);
+            return round;
         }
         let target_ref = qc_target_state.make_block_ref();
         let target_active = qc_target_state.active_finalizer_policy();
         let target_pending = qc_target_state.pending_finalizer_policy().map(|(_, p)| p);
-        let mut any_updated = false;
         for eng in &mut self.engines {
-            any_updated |= eng.maybe_update_fsi_from_qc(
+            match eng.maybe_update_fsi_from_qc(
                 &target_ref,
                 qc_target_state.core(),
                 received_qc,
                 target_active,
                 target_pending,
-            )?;
+            ) {
+                Ok(updated) => round.fast_forwarded |= updated,
+                Err(err) => round.failures.push((eng.local_public_key(), err)),
+            }
         }
-        Ok(any_updated)
+        round
     }
 
     /// Evaluates Savanna finalizer voting rules on a newly validated/accepted block:
@@ -2059,48 +2065,80 @@ impl<S: SafetyStore> FinalizerVoterPool<S> {
     /// 2. Updates every engine's tracked head core & policies.
     /// 3. Evaluates `maybe_vote` (persisting `safety.dat` strictly *before* signing — `SB-04`),
     ///    returning all signed BLS12-381 [`FinalityVoteMessage`]s to aggregate & gossip.
+    ///
+    /// Never fails as a whole (PRR-069): a key whose fast-forward, persist or signature fails
+    /// casts no vote and is reported in [`VoteRound::failures`], while every other key still
+    /// votes. Spring's `my_finalizers_t::maybe_vote` saves one safety file for all keys and drops
+    /// every vote when that save fails; this pool deliberately isolates keys instead, because
+    /// each engine persists its own record before its own signature, so `SB-04` still holds per
+    /// key. A key whose fast-forward failed skips this round's vote, since its in-memory safety
+    /// info may lag a vote it already cast.
     pub fn on_block_accepted(
         &mut self,
         accepted: &SavannaBlockHeaderState,
         received_qc: Option<&Qc>,
         qc_target_state: Option<&SavannaBlockHeaderState>,
-    ) -> Result<Vec<FinalityVoteMessage>, FinalityError> {
+    ) -> VoteRound {
+        let mut round = VoteRound::default();
         if self.engines.is_empty() {
-            return Ok(Vec::new());
+            return round;
         }
 
+        let mut fast_forward_failed = vec![false; self.engines.len()];
         if let (Some(qc), Some(target)) = (received_qc, qc_target_state)
             && qc.is_strong()
         {
             let target_ref = target.make_block_ref();
             let target_active = target.active_finalizer_policy();
             let target_pending = target.pending_finalizer_policy().map(|(_, p)| p);
-            for eng in &mut self.engines {
-                let _ = eng.maybe_update_fsi_from_qc(
+            for (idx, eng) in self.engines.iter_mut().enumerate() {
+                match eng.maybe_update_fsi_from_qc(
                     &target_ref,
                     target.core(),
                     qc,
                     target_active,
                     target_pending,
-                )?;
+                ) {
+                    Ok(updated) => round.fast_forwarded |= updated,
+                    Err(err) => {
+                        fast_forward_failed[idx] = true;
+                        round.failures.push((eng.local_public_key(), err));
+                    }
+                }
             }
         }
 
         let candidate_ref = accepted.make_block_ref();
         let active_pol = accepted.active_finalizer_policy();
         let pending_pol = accepted.pending_finalizer_policy().map(|(_, p)| p);
-        let mut votes = Vec::new();
-        for eng in &mut self.engines {
+        for (idx, eng) in self.engines.iter_mut().enumerate() {
             eng.set_core(accepted.core().clone());
-            eng.set_policies(active_pol.clone(), pending_pol.cloned())?;
-            if let Some(vote) =
-                eng.maybe_vote(&candidate_ref, accepted.core(), active_pol, pending_pol)?
-            {
-                votes.push(vote);
+            if let Err(err) = eng.set_policies(active_pol.clone(), pending_pol.cloned()) {
+                round.failures.push((eng.local_public_key(), err));
+                continue;
+            }
+            if fast_forward_failed[idx] {
+                continue;
+            }
+            match eng.maybe_vote(&candidate_ref, accepted.core(), active_pol, pending_pol) {
+                Ok(Some(vote)) => round.votes.push(vote),
+                Ok(None) => {}
+                Err(err) => round.failures.push((eng.local_public_key(), err)),
             }
         }
-        Ok(votes)
+        round
     }
+}
+
+/// Outcome of one [`FinalizerVoterPool`] round with per-engine isolation (PRR-069).
+#[derive(Debug, Default)]
+pub struct VoteRound {
+    /// Signed votes of every key whose safety record was persisted first (`SB-04`).
+    pub votes: Vec<FinalityVoteMessage>,
+    /// Whether any key's safety info was fast-forwarded from a verified strong QC.
+    pub fast_forwarded: bool,
+    /// Keys that cast no vote (or were not fast-forwarded) this round, with the reason.
+    pub failures: Vec<(Option<BlsPublicKey>, FinalityError)>,
 }
 
 /// Computes the wire [`BlockSlot`] for wall-clock Unix time `now_us` under `timing`
@@ -3489,7 +3527,7 @@ mod tests {
                 vec![fin_sks[0].clone(), fin_sks[1].clone()],
             )
             .unwrap();
-            let votes = pool.on_block_accepted(&hs101a, None, None).unwrap();
+            let votes = pool.on_block_accepted(&hs101a, None, None).votes;
             assert_eq!(votes.len(), 2);
             assert!(votes.iter().all(|v| v.strong));
         }
@@ -3504,14 +3542,150 @@ mod tests {
                 vec![fin_sks[0].clone(), fin_sks[1].clone()],
             )
             .unwrap();
-            let votes = pool
-                .on_block_accepted(&hs101b_same_slot, None, None)
-                .unwrap();
+            let votes = pool.on_block_accepted(&hs101b_same_slot, None, None).votes;
             assert!(
                 votes.is_empty(),
                 "restarted finalizer must NEVER equivocate at the same slot"
             );
         }
+    }
+
+    /// Safety store that refuses to persist one key's record (a failing disk, gate or quorum).
+    struct RefuseOneKeyStore {
+        inner: antelope_finality::InMemorySafetyStore,
+        refused: BlsPublicKey,
+    }
+
+    impl SafetyStore for RefuseOneKeyStore {
+        fn load(
+            &self,
+            public_key: &BlsPublicKey,
+        ) -> Result<Option<antelope_finality::FinalizerSafetyInfo>, SafetyStoreError> {
+            self.inner.load(public_key)
+        }
+
+        fn persist_before_vote(
+            &mut self,
+            public_key: &BlsPublicKey,
+            info: &antelope_finality::FinalizerSafetyInfo,
+        ) -> Result<(), SafetyStoreError> {
+            if *public_key == self.refused {
+                return Err(SafetyStoreError::Io("refused for test".to_owned()));
+            }
+            self.inner.persist_before_vote(public_key, info)
+        }
+    }
+
+    #[test]
+    fn prr069_one_engine_failure_does_not_suppress_other_keys_votes() {
+        let timing = TimingSpec::ANTELOPE_500MS;
+        let (gen_hs, gen_valid, fin_sks, sk_a, _) = build_genesis_state();
+        let (hs101, _v101, _r101) =
+            sign_empty_child(&gen_hs, BlockSlot(101), &sk_a, None, &gen_valid, &timing);
+        let store = RefuseOneKeyStore {
+            inner: antelope_finality::InMemorySafetyStore::default(),
+            refused: fin_sks[0].public_key(),
+        };
+        let mut pool = FinalizerVoterPool::new_with_store(
+            store,
+            &gen_hs,
+            vec![fin_sks[0].clone(), fin_sks[1].clone()],
+        )
+        .unwrap();
+
+        // Before PRR-069 the first key's persist failure aborted the round for every key.
+        let round = pool.on_block_accepted(&hs101, None, None);
+        assert_eq!(round.votes.len(), 1, "the healthy key must still vote");
+        assert_eq!(round.votes[0].finalizer_key, fin_sks[1].public_key());
+        assert_eq!(round.failures.len(), 1);
+        assert_eq!(round.failures[0].0, Some(fin_sks[0].public_key()));
+        // SB-04: the refused key's record was never persisted, so it never voted.
+        assert!(
+            pool.shared_store()
+                .with_store(|s| s.load(&fin_sks[0].public_key()).unwrap())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn prr069_standby_pool_fast_forwards_only_inside_the_ungated_scope() {
+        use crate::ha_mesh::{FsiReplicationDispatcher, FsiSyncMode, HaSafetyStore, HaSigningGate};
+
+        let timing = TimingSpec::ANTELOPE_500MS;
+        let (gen_hs, gen_valid, fin_sks, sk_a, _) = build_genesis_state();
+        let mut tree = SavannaForkTree::new_from_root(gen_hs.clone(), gen_valid.clone()).unwrap();
+        let strong_qc_on = |tree: &mut SavannaForkTree, hs: &SavannaBlockHeaderState| {
+            for sk in &fin_sks[..2] {
+                tree.ingest_vote(&FinalityVoteMessage {
+                    block_id: hs.block_id(),
+                    strong: true,
+                    finalizer_key: sk.public_key(),
+                    sig: bls_sign_vote(sk, &hs.strong_digest(), true).unwrap(),
+                })
+                .unwrap();
+            }
+            let qc = tree
+                .get_qc_data(&hs.block_id())
+                .unwrap()
+                .expect("strong QC");
+            assert!(qc.is_strong());
+            qc
+        };
+        let (hs101, v101, r101) =
+            sign_empty_child(&gen_hs, BlockSlot(101), &sk_a, None, &gen_valid, &timing);
+        tree.record_applied_block(hs101.clone(), v101.clone(), r101, None)
+            .unwrap();
+        let qc101 = strong_qc_on(&mut tree, &hs101);
+        let (hs102, v102, r102) = sign_empty_child(
+            &hs101,
+            BlockSlot(102),
+            &sk_a,
+            Some(qc101.clone()),
+            &v101,
+            &timing,
+        );
+        tree.record_applied_block(hs102.clone(), v102, r102, Some(&qc101))
+            .unwrap();
+        // A strong QC on #102 that contains our key: the standby lags it (PRR-069 trigger).
+        let qc102 = strong_qc_on(&mut tree, &hs102);
+
+        let tmp = TempDir::new().unwrap();
+        let file =
+            FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("safety.dat")).unwrap();
+        let clock = crate::ha_mesh::ManualClock::new(1_000_000);
+        let gate = HaSigningGate::new_managed_standby_with_clock(Arc::new(clock));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let disp = FsiReplicationDispatcher::new(
+            tx,
+            FsiSyncMode::Quorum,
+            std::time::Duration::from_millis(20),
+        );
+        let ha_store = HaSafetyStore::managed(file, gate, disp);
+        let mut pool =
+            FinalizerVoterPool::new_with_store(ha_store.clone(), &gen_hs, vec![fin_sks[0].clone()])
+                .unwrap();
+
+        // Gated (the old writer path): the closed gate refuses the persist.
+        let round = pool.maybe_update_fsi_from_block_qc(&qc102, &hs102);
+        assert!(!round.fast_forwarded);
+        assert_eq!(round.failures.len(), 1);
+
+        // Inside the scope the record advances on disk, nothing is replicated or signed.
+        let round = {
+            let _scope = ha_store.fast_forward_scope();
+            pool.maybe_update_fsi_from_block_qc(&qc102, &hs102)
+        };
+        assert!(round.failures.is_empty(), "{:?}", round.failures);
+        assert!(round.fast_forwarded);
+        assert!(round.votes.is_empty());
+        let persisted = ha_store
+            .load(&fin_sks[0].public_key())
+            .unwrap()
+            .expect("fast-forwarded record on disk");
+        assert_eq!(persisted.last_vote.unwrap().block_id, hs102.block_id());
+        assert_eq!(persisted.lock.unwrap().block_id, hs101.block_id());
+        assert!(rx.try_recv().is_err(), "fast-forward must never replicate");
+        assert_eq!(ha_store.ungated_fast_forward_merges(), 1);
     }
 
     #[test]

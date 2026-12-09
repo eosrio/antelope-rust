@@ -112,7 +112,7 @@ use crate::producer::{
     PendingTrxPool, ProducerDrainRequest, ProducerDrainState, ProducerDrainStatus,
     ProducerNodeConfig, ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate,
     ProductionPauseVoteTracker, ProductionPlan, QcProofMatchKind, SavannaForkTree, VotePauseReason,
-    VotePauseStatus, WallClock, calculate_pending_block_slot, compute_producer_window,
+    VotePauseStatus, VoteRound, WallClock, calculate_pending_block_slot, compute_producer_window,
     current_unix_us, extract_qc_from_signed_block, finality_vote_to_wire, is_last_block_of_round,
     is_safe_to_drain_now, plan_wall_clock_production, scheduled_producer_at, unix_us_to_slot,
     wire_vote_to_finality,
@@ -1201,9 +1201,9 @@ struct WriterBlockApplyResult {
     emitted_votes: Vec<WireVoteMessage>,
 }
 
-/// Reply channel carrying an optional produced block alongside any locally emitted Savanna votes.
-type ProduceBlockReply =
-    oneshot::Sender<Result<Option<(ProducedBlockOutcome, Vec<WireVoteMessage>)>>>;
+/// Reply channel carrying an optional produced block. The writer sends it before it votes on
+/// the block, and gossips its own votes separately (PRR-069 reply-then-vote).
+type ProduceBlockReply = oneshot::Sender<Result<Option<ProducedBlockOutcome>>>;
 
 /// Typed command messages processed sequentially on the dedicated single-writer OS thread.
 #[allow(clippy::large_enum_variant)]
@@ -2485,10 +2485,7 @@ impl WriterClient {
         }
     }
 
-    async fn produce_block(
-        &self,
-        slot: Option<BlockSlot>,
-    ) -> Result<Option<(ProducedBlockOutcome, Vec<WireVoteMessage>)>> {
+    async fn produce_block(&self, slot: Option<BlockSlot>) -> Result<Option<ProducedBlockOutcome>> {
         let (reply, rx) = oneshot::channel();
         self.send_cmd_async(WriterCommand::ProduceBlock {
             slot,
@@ -4126,20 +4123,18 @@ impl NodeRuntimeHandle {
     }
 
     /// Triggers one block production attempt for `slot` (or the current wall-clock slot when
-    /// `None`), broadcasting the signed block and any local BLS12-381 finalizer votes to all
-    /// connected inbound and outbound peers.
+    /// `None`), broadcasting the signed block to all connected inbound and outbound peers. The
+    /// local BLS12-381 finalizer votes on it are cast by the writer after this returns and
+    /// gossiped separately (PRR-069 reply-then-vote).
     pub async fn produce_block_for_slot(
         &self,
         slot: Option<BlockSlot>,
     ) -> Result<Option<ProducedBlockOutcome>> {
-        let Some((produced, votes)) = self.writer.produce_block(slot).await? else {
+        let Some(produced) = self.writer.produce_block(slot).await? else {
             return Ok(None);
         };
         self.gossip
             .broadcast_raw_signed_block(produced.raw_signed_block.clone());
-        for vote in &votes {
-            self.gossip.broadcast_vote(vote);
-        }
         Ok(Some(produced))
     }
 
@@ -5018,6 +5013,17 @@ impl NodeRuntime {
         let snap_for_thread = snapshot_path.clone();
         let snap_dir_for_thread = default_snapshot_dir.clone();
         let writer_gossip = gossip.clone();
+        // PRR-069: the writer replies with a produced block before it votes on it; its local
+        // finalizer votes are gossiped from here, off the writer thread.
+        let (local_vote_tx, mut local_vote_rx) = tokio_mpsc::unbounded_channel::<WireVoteMessage>();
+        {
+            let vote_gossip = gossip.clone();
+            tokio::spawn(async move {
+                while let Some(vote) = local_vote_rx.recv().await {
+                    vote_gossip.broadcast_vote(&vote);
+                }
+            });
+        }
         let writer_telemetry = Arc::clone(&telemetry);
         let writer_fast_path_counters = Arc::clone(&fast_path_counters);
         let writer_deep_archive = deep_archive.clone();
@@ -5059,6 +5065,7 @@ impl NodeRuntime {
                             fork_db_path,
                             snap_dir_for_thread,
                             writer_gossip,
+                            local_vote_tx,
                             writer_telemetry,
                             writer_fast_path_counters,
                             writer_deep_archive,
@@ -5721,7 +5728,7 @@ impl NodeRuntime {
                         }
                         _ = ticker.tick() => {
                             match prod_writer.produce_block(None).await {
-                                Ok(Some((produced, votes))) => {
+                                Ok(Some(produced)) => {
                                     let bn = produced.detailed.outcome.block_num;
                                     let prod_name = produced.signed_block.signed_header.header.producer;
                                     let slot = produced.detailed.outcome.slot.as_u32();
@@ -5730,9 +5737,6 @@ impl NodeRuntime {
                                     let bytes = produced.raw_signed_block.len();
                                     let us = produced.detailed.profile.total_us;
                                     prod_gossip.broadcast_raw_signed_block(produced.raw_signed_block);
-                                    for vote in &votes {
-                                        prod_gossip.broadcast_vote(vote);
-                                    }
                                     // PRR-043: released before its timestamp, as in Spring.
                                     let lead_ms = prod_timing
                                         .slot_to_timestamp_us(produced.detailed.outcome.slot)
@@ -5878,6 +5882,7 @@ fn run_writer_thread(
     fork_db_path: PathBuf,
     snapshot_dir: PathBuf,
     gossip: GossipHub,
+    local_vote_tx: tokio_mpsc::UnboundedSender<WireVoteMessage>,
     telemetry: Arc<TelemetryHub>,
     fast_path_counters: Arc<FastPathCounters>,
     deep_archive: Option<Arc<DeepDeltaArchive>>,
@@ -5914,6 +5919,7 @@ fn run_writer_thread(
                 fork_db_path,
                 snapshot_dir,
                 gossip,
+                local_vote_tx,
                 telemetry,
                 fast_path_counters,
                 deep_archive,
@@ -5948,6 +5954,7 @@ fn run_writer_thread(
                 fork_db_path,
                 snapshot_dir,
                 gossip,
+                local_vote_tx,
                 telemetry,
                 fast_path_counters,
                 deep_archive,
@@ -5982,6 +5989,7 @@ fn run_writer_thread(
                 fork_db_path,
                 snapshot_dir,
                 gossip,
+                local_vote_tx,
                 telemetry,
                 fast_path_counters,
                 deep_archive,
@@ -6394,6 +6402,17 @@ struct WriterContext<B: FinalizedBackend> {
     /// Best fork-switch target deferred while this node produces its round (PRR-043, Spring
     /// does not apply incoming blocks while producing). Re-evaluated once the round is over.
     deferred_fork_switch: Option<Checksum256>,
+    /// Local finalizer votes cast after a produced block's reply, drained by the local vote
+    /// gossip task (PRR-069 reply-then-vote).
+    local_vote_tx: tokio_mpsc::UnboundedSender<WireVoteMessage>,
+    /// Vote step of the block just produced, run once its reply went out (PRR-069).
+    deferred_local_vote: Option<LocalVoteJob>,
+    /// Early votes drained for the block just produced, gossiped after its reply (PRR-069).
+    deferred_vote_gossip: Vec<WireVoteMessage>,
+    /// Last `finalizer` vote-failure warning (rate limit, PRR-069).
+    last_vote_failure_warn: Option<Instant>,
+    /// Vote failures not warned about since `last_vote_failure_warn` (PRR-069).
+    suppressed_vote_failures: u64,
 }
 
 impl<B: FinalizedBackend> WriterContext<B> {
@@ -6694,6 +6713,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     fork_db_path: PathBuf,
     snapshot_dir: PathBuf,
     gossip: GossipHub,
+    local_vote_tx: tokio_mpsc::UnboundedSender<WireVoteMessage>,
     telemetry: Arc<TelemetryHub>,
     fast_path_counters: Arc<FastPathCounters>,
     deep_archive: Option<Arc<DeepDeltaArchive>>,
@@ -7265,6 +7285,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             produce_block_effort_us,
             vote_pause,
             deferred_fork_switch: None,
+            local_vote_tx,
+            deferred_local_vote: None,
+            deferred_vote_gossip: Vec::new(),
+            last_vote_failure_warn: None,
+            suppressed_vote_failures: 0,
         };
         ctx.telemetry.set_production_enabled(ctx.synced_to_live);
 
@@ -7752,7 +7777,11 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     u64::try_from(enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX),
                 );
                 let res = produce_block_in_writer(&mut ctx, slot);
+                // PRR-069 reply-then-vote: the produced block is broadcast as soon as this reply
+                // arrives; the local vote (safety persist, replication or cosign round trip)
+                // runs only afterwards and can never hold the block back.
                 let _ = reply.send(res);
+                run_deferred_local_votes(&mut ctx);
             }
             WriterCommand::ExportSnapshotAsync { output_path, reply } => {
                 if let Some(archive) = ctx.ship_archive.as_ref() {
@@ -8643,8 +8672,49 @@ fn report_onblock_failure<B: FinalizedBackend>(
     }
 }
 
+/// Records every side effect of a block already committed to `ctx.ctrl` (fork tree, block log,
+/// finalized state, fork database, providers, SHiP, telemetry) and runs the local finalizer
+/// vote. Any failure is ours, never the sender's: it surfaces as
+/// [`PostCommitSideEffectError`] (or [`WriterUnavailableError`] once the writer halted), and a
+/// vote failure never surfaces at all (PRR-069).
 #[allow(clippy::too_many_arguments)]
 fn record_canonical_block_side_effects<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    detailed: SideEffectDetailed,
+    header_state: SavannaBlockHeaderState,
+    valid_state: SavannaValidState,
+    prev_id: Checksum256,
+    raw_signed_block: Vec<u8>,
+    received_qc: Option<&antelope_primitives::Qc>,
+    received_qc_proof: Option<&VerifiedQcProof>,
+    produced_locally: bool,
+) -> Result<(BlockApplyOutcome, Vec<WireVoteMessage>)> {
+    let block_num = detailed.outcome.block_num;
+    let block_id = detailed.outcome.block_id;
+    record_canonical_block_side_effects_inner(
+        ctx,
+        detailed,
+        header_state,
+        valid_state,
+        prev_id,
+        raw_signed_block,
+        received_qc,
+        received_qc_proof,
+        produced_locally,
+    )
+    .map_err(|err| {
+        if is_local_writer_failure(&err) {
+            err
+        } else {
+            anyhow::Error::new(PostCommitSideEffectError(format!(
+                "block #{block_num} {block_id} is committed but recording its side effects failed: {err:#}"
+            )))
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     mut detailed: SideEffectDetailed,
     header_state: SavannaBlockHeaderState,
@@ -8878,77 +8948,22 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
         }
     }
 
-    // 6. Active Savanna finalizer voting (`SB-04` persist-before-vote + local QC aggregation).
-    //    During startup `fork_db.dat` replay or historical catch-up sync (> 15 s behind wall clock
-    //    in live mode), fast-forward FSI via `maybe_update_fsi_from_block_qc` without casting
-    //    stale votes so restarts never burn safety.dat fsyncs or prematurely flip `has_voted`.
+    // 6. Capture the local finalizer vote inputs before step 7 prunes the fork tree. The vote
+    //    itself runs after the prune (step 7b) and can never fail the block (PRR-069).
     let mut emitted_votes: Vec<WireVoteMessage> =
         drained_votes.iter().map(finality_vote_to_wire).collect();
-    let vote_now_us = ctx.clock_now();
-    if let Some(pool) = ctx.finalizer_pool.as_mut() {
-        let qc_target_hs = received_qc.and_then(|qc| {
+    let vote_job = ctx.finalizer_pool.is_some().then(|| LocalVoteJob {
+        block_num,
+        header_timestamp,
+        latest_hs,
+        received_qc: received_qc.cloned(),
+        qc_target_hs: received_qc.and_then(|qc| {
             ctx.fork_tree
                 .find_ancestor_by_num(&block_id, qc.block_num)
                 .cloned()
-        });
-        let block_too_old_to_vote = ctx.vote_only_when_live
-            && !produced_locally
-            && ctx
-                .timing
-                .slot_to_timestamp_us(header_timestamp)
-                .is_ok_and(|slot_us| vote_now_us.saturating_sub(slot_us) > 15_000_000);
-        if ctx.replaying_startup_fork_db
-            || block_too_old_to_vote
-            || ctx.finalizer_paused
-            || !ctx.ha_gate.is_signing_allowed_now()
-        {
-            if let (Some(qc), Some(target_hs)) = (received_qc, qc_target_hs.as_ref())
-                && qc.is_strong()
-            {
-                let _ = pool
-                    .maybe_update_fsi_from_block_qc(qc, target_hs)
-                    .context("Savanna finalizer FSI fast-forward failed")?;
-            }
-        } else if let Some(hs_ref) = latest_hs.as_deref() {
-            let local_votes = pool
-                .on_block_accepted(hs_ref, received_qc, qc_target_hs.as_ref())
-                .context("Savanna finalizer vote evaluation/persistence failed")?;
-            if !local_votes.is_empty() {
-                let prev_total = ctx.local_votes_emitted_total;
-                ctx.local_votes_emitted_total = prev_total.saturating_add(local_votes.len() as u64);
-                ctx.telemetry.record_votes_emitted(local_votes.len() as u64);
-                if prev_total == 0 {
-                    let first = &local_votes[0];
-                    let msg = format!(
-                        "Finalizer active: emitted first Savanna vote on #{block_num} (strong={})",
-                        first.strong
-                    );
-                    eprintln!("VOTE   {msg}");
-                    ctx.telemetry.record_event("info", "finalizer", msg);
-                }
-            }
-            for v in local_votes {
-                // Spring `voted_block`: this node's own vote counts for the vote-timeout
-                // production pause like a peer vote (PRR-043 F1).
-                record_validated_vote_for_pause(ctx, &v);
-                if let Ok(outcome) = ctx.fork_tree.ingest_vote(&v)
-                    && matches!(
-                        outcome,
-                        ForkVoteOutcome::Accepted {
-                            quorum_newly_met: true,
-                            ..
-                        } | ForkVoteOutcome::Accepted {
-                            strong_newly_met: true,
-                            ..
-                        }
-                    )
-                {
-                    record_vote_telemetry(&ctx.telemetry, &outcome);
-                }
-                emitted_votes.push(finality_vote_to_wire(&v));
-            }
-        }
-    }
+        }),
+        produced_locally,
+    });
 
     // 7. Prune reversible fork tree below new LIB, then report its size and the reversible
     //    depth (alerting when finality looks stalled).
@@ -8956,6 +8971,18 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     publish_fork_tree_telemetry(ctx);
     update_reversible_depth_alert(ctx, block_num, lib_num);
     bound_account_query_hook_buffer(ctx, block_num, lib_num);
+
+    // 7b. Local Savanna finalizer voting (`SB-04` persist-before-vote + local QC aggregation),
+    //     ahead of the periodic snapshot export so a snapshot block's vote is not delayed by it.
+    //     A produced block is replied to (and broadcast) first; its vote runs right after the
+    //     reply (`run_deferred_local_votes`), like Spring's `async_voting`.
+    if let Some(job) = vote_job {
+        if produced_locally {
+            ctx.deferred_local_vote = Some(job);
+        } else {
+            emitted_votes.extend(run_local_finalizer_votes(ctx, job));
+        }
+    }
 
     // 8. Optional periodic atomic Spring v8 snapshot export (only when `ctx.ctrl` is at `block_id`).
     ctx.applied_since_boot = ctx.applied_since_boot.saturating_add(1);
@@ -9024,6 +9051,232 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     });
 
     Ok((detailed.outcome, emitted_votes))
+}
+
+/// Inputs of the local finalizer vote on one committed block, captured before the fork tree is
+/// pruned so the vote can run after the other side effects (PRR-069).
+struct LocalVoteJob {
+    block_num: u32,
+    header_timestamp: BlockSlot,
+    latest_hs: Option<Arc<SavannaBlockHeaderState>>,
+    received_qc: Option<antelope_primitives::Qc>,
+    qc_target_hs: Option<SavannaBlockHeaderState>,
+    produced_locally: bool,
+}
+
+/// Minimum interval between two `finalizer` vote-failure warnings; failures in between are
+/// counted and reported with the next warning.
+const VOTE_FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Runs the local finalizer vote step for `job`. Infallible (PRR-069): like Spring, where
+/// `my_finalizers_t::maybe_vote` drops a vote whose safety file cannot be saved, a vote failure
+/// (closed `[ha_mesh]` gate, quorum replication or cosign timeout, monotonicity, I/O) only means
+/// "no vote" from that key; it never fails, un-relays or un-broadcasts the block, and no vote
+/// escapes whose safety record was not persisted first (`SB-04`).
+///
+/// During startup `fork_db.dat` replay, historical catch-up (> 15 s behind wall clock in live
+/// mode), a paused finalizer or a closed `[ha_mesh]` gate, it only fast-forwards the safety info
+/// from a verified strong QC (`maybe_update_fsi_from_block_qc`) without casting stale votes.
+fn run_local_finalizer_votes<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    job: LocalVoteJob,
+) -> Vec<WireVoteMessage> {
+    let vote_now_us = ctx.clock_now();
+    let block_too_old_to_vote = ctx.vote_only_when_live
+        && !job.produced_locally
+        && ctx
+            .timing
+            .slot_to_timestamp_us(job.header_timestamp)
+            .is_ok_and(|slot_us| vote_now_us.saturating_sub(slot_us) > 15_000_000);
+    let gate_open = ctx.ha_gate.is_signing_allowed_now();
+    let vote_now =
+        !(ctx.replaying_startup_fork_db || block_too_old_to_vote || ctx.finalizer_paused)
+            && gate_open;
+    let Some(pool) = ctx.finalizer_pool.as_mut() else {
+        return Vec::new();
+    };
+    let round = if vote_now {
+        match job.latest_hs.as_deref() {
+            Some(hs) => {
+                pool.on_block_accepted(hs, job.received_qc.as_ref(), job.qc_target_hs.as_ref())
+            }
+            None => VoteRound::default(),
+        }
+    } else {
+        match (job.received_qc.as_ref(), job.qc_target_hs.as_ref()) {
+            (Some(qc), Some(target_hs)) => fast_forward_fsi_from_qc(pool, gate_open, qc, target_hs),
+            _ => VoteRound::default(),
+        }
+    };
+    let VoteRound {
+        votes: local_votes,
+        fast_forwarded,
+        failures,
+    } = round;
+    record_local_vote_round_issues(ctx, job.block_num, fast_forwarded && !gate_open, &failures);
+
+    let block_num = job.block_num;
+    if !local_votes.is_empty() {
+        let prev_total = ctx.local_votes_emitted_total;
+        ctx.local_votes_emitted_total = prev_total.saturating_add(local_votes.len() as u64);
+        ctx.telemetry.record_votes_emitted(local_votes.len() as u64);
+        if prev_total == 0 {
+            let first = &local_votes[0];
+            let msg = format!(
+                "Finalizer active: emitted first Savanna vote on #{block_num} (strong={})",
+                first.strong
+            );
+            eprintln!("VOTE   {msg}");
+            ctx.telemetry.record_event("info", "finalizer", msg);
+        }
+    }
+    let mut wire_votes = Vec::with_capacity(local_votes.len());
+    for v in local_votes {
+        // Spring `voted_block`: this node's own vote counts for the vote-timeout production
+        // pause like a peer vote (PRR-043 F1).
+        record_validated_vote_for_pause(ctx, &v);
+        if let Ok(outcome) = ctx.fork_tree.ingest_vote(&v)
+            && matches!(
+                outcome,
+                ForkVoteOutcome::Accepted {
+                    quorum_newly_met: true,
+                    ..
+                } | ForkVoteOutcome::Accepted {
+                    strong_newly_met: true,
+                    ..
+                }
+            )
+        {
+            record_vote_telemetry(&ctx.telemetry, &outcome);
+        }
+        wire_votes.push(finality_vote_to_wire(&v));
+    }
+    wire_votes
+}
+
+/// Fast-forwards the local finalizers' safety info from a verified strong QC. With the
+/// `[ha_mesh]` gate closed (standby, fenced) the persist runs inside
+/// [`HaSafetyStore::fast_forward_scope`]: a monotonic, unreplicated merge, safe because a
+/// fast-forward never signs (PRR-069). Otherwise it persists exactly like a vote.
+fn fast_forward_fsi_from_qc(
+    pool: &mut FinalizerVoterPool<HaSafetyStore>,
+    gate_open: bool,
+    qc: &antelope_primitives::Qc,
+    target_hs: &SavannaBlockHeaderState,
+) -> VoteRound {
+    if !qc.is_strong() {
+        return VoteRound::default();
+    }
+    let _scope = (!gate_open).then(|| {
+        pool.shared_store()
+            .with_store(HaSafetyStore::fast_forward_scope)
+    });
+    pool.maybe_update_fsi_from_block_qc(qc, target_hs)
+}
+
+/// Counts and reports the outcome of a local finalizer round: ungated fast-forwards and per-key
+/// failures (rate-limited `finalizer` warning plus `antelope_finalizer_vote_failures_total`).
+/// In `[ha_mesh]` mode a failure also reloads the replicated safety file (monotonic), so the
+/// next round starts from the newest durable watermark.
+fn record_local_vote_round_issues<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    block_num: u32,
+    ungated_fast_forward: bool,
+    failures: &[(
+        Option<antelope_crypto::BlsPublicKey>,
+        antelope_finality::FinalityError,
+    )],
+) {
+    if ungated_fast_forward {
+        ctx.telemetry.record_ha_fsi_fast_forward();
+    }
+    if failures.is_empty() {
+        return;
+    }
+    for (_, err) in failures {
+        ctx.telemetry
+            .record_vote_failure(classify_vote_failure(err));
+    }
+    let now = Instant::now();
+    if ctx
+        .last_vote_failure_warn
+        .is_none_or(|t| now.duration_since(t) >= VOTE_FAILURE_WARN_INTERVAL)
+    {
+        ctx.last_vote_failure_warn = Some(now);
+        let suppressed = std::mem::take(&mut ctx.suppressed_vote_failures);
+        for (key, err) in failures {
+            tracing::warn!(
+                target: "finalizer",
+                block_num,
+                key = %key.map(|k| antelope_crypto::bls_public_key_to_str(&k)).unwrap_or_default(),
+                kind = classify_vote_failure(err),
+                error = %err,
+                suppressed_since_last_warning = suppressed,
+                "local finalizer cast no vote on this block; the block itself is unaffected"
+            );
+        }
+    } else {
+        ctx.suppressed_vote_failures = ctx
+            .suppressed_vote_failures
+            .saturating_add(failures.len() as u64);
+    }
+    if ctx.ha_gate.is_managed()
+        && let Some(pool) = ctx.finalizer_pool.as_mut()
+        && let Err(err) = pool.reload_safety_from_store()
+    {
+        tracing::warn!(
+            target: "finalizer",
+            block_num,
+            error = %err,
+            "failed reloading the replicated finalizer safety file after a vote failure"
+        );
+    }
+}
+
+/// Metric label of a local finalizer vote failure
+/// (`antelope_finalizer_vote_failures_total{kind}`): `gate` (closed `[ha_mesh]` signing gate),
+/// `quorum_timeout` (any quorum `safety.dat` replication failure), `cosign_timeout` (any
+/// threshold BLS cosigning failure), `monotonicity` or `io`. Matches the exact messages the
+/// `[ha_mesh]` safety store and threshold signer emit.
+fn classify_vote_failure(err: &antelope_finality::FinalityError) -> &'static str {
+    use crate::ha_mesh::fsi_store::{
+        FSI_GATE_REFUSED_MSG, FSI_QUORUM_REPLICATION_PREFIX, FSI_REPLICATION_STOPPED_MSG,
+    };
+    use crate::ha_mesh::threshold::{
+        THRESHOLD_COORDINATOR_STOPPED_MSG, THRESHOLD_COSIGN_PREFIX, THRESHOLD_GATE_REFUSED_MSG,
+    };
+    use antelope_finality::{FinalityError, SafetyStoreError};
+    match err {
+        FinalityError::Safety(SafetyStoreError::MonotonicityViolation { .. }) => "monotonicity",
+        FinalityError::Safety(SafetyStoreError::Io(msg)) => {
+            if msg == FSI_GATE_REFUSED_MSG || msg == THRESHOLD_GATE_REFUSED_MSG {
+                "gate"
+            } else if msg == FSI_REPLICATION_STOPPED_MSG
+                || msg.starts_with(FSI_QUORUM_REPLICATION_PREFIX)
+            {
+                "quorum_timeout"
+            } else if msg == THRESHOLD_COORDINATOR_STOPPED_MSG
+                || msg.starts_with(THRESHOLD_COSIGN_PREFIX)
+            {
+                "cosign_timeout"
+            } else {
+                "io"
+            }
+        }
+        _ => "io",
+    }
+}
+
+/// Runs the local finalizer vote of the block just produced, after its reply went out, and
+/// hands the votes to the local vote gossip task (PRR-069 reply-then-vote).
+fn run_deferred_local_votes<B: FinalizedBackend>(ctx: &mut WriterContext<B>) {
+    let mut votes = std::mem::take(&mut ctx.deferred_vote_gossip);
+    if let Some(job) = ctx.deferred_local_vote.take() {
+        votes.extend(run_local_finalizer_votes(ctx, job));
+    }
+    for vote in votes {
+        let _ = ctx.local_vote_tx.send(vote);
+    }
 }
 
 fn replay_saved_old_branch_with_qc_proofs<B: FinalizedBackend>(
@@ -9518,7 +9771,8 @@ fn execute_branch_switch<B: FinalizedBackend>(
                     ctx.ship_finality_data_history,
                     ctx.monitor_enabled,
                 );
-                if let Ok((_, votes)) = record_canonical_block_side_effects(
+                let entry_num = side_effects.outcome.block_num;
+                match record_canonical_block_side_effects(
                     ctx,
                     side_effects,
                     entry.header_state,
@@ -9529,7 +9783,19 @@ fn execute_branch_switch<B: FinalizedBackend>(
                     entry.received_qc_proof.as_ref(),
                     false,
                 ) {
-                    emitted_votes.extend(votes);
+                    Ok((_, votes)) => emitted_votes.extend(votes),
+                    Err(record_err) => {
+                        // Votes can no longer fail here (PRR-069); what remains is a storage
+                        // failure, which halts the writer.
+                        tracing::error!(
+                            block_num = entry_num,
+                            error = %format!("{record_err:#}"),
+                            "failed recording a finalized block of a partial fork switch"
+                        );
+                        if ctx.fatal_error.is_some() {
+                            break;
+                        }
+                    }
                 }
             }
             for vote in &emitted_votes {
@@ -9632,19 +9898,20 @@ fn non_head_block_result<B: FinalizedBackend>(
 ) -> Result<WriterBlockApplyResult> {
     // Spring `controller.cpp:4318-4324`: fast-forward FSI from verified strong QCs even on
     // accepted non-head blocks before our first local vote after startup.
+    // A failure here (e.g. persisting the finalizer safety file) is ours, not the peer's:
+    // it is reported and counted, never returned (PRR-051, PRR-069).
     if let (Some(qc), Some(pool)) = (received_qc, ctx.finalizer_pool.as_mut())
         && qc.is_strong()
         && let Some(target_hs) = ctx.fork_tree.find_ancestor_by_num(&block_id, qc.block_num)
     {
-        // A failure here (e.g. persisting the finalizer safety file) is ours, not the
-        // peer's (PRR-051).
-        let _ = pool
-            .maybe_update_fsi_from_block_qc(qc, target_hs)
-            .map_err(|e| {
-                LocalApplyError(format!(
-                    "Savanna finalizer FSI fast-forward failed for non-head block {block_id}: {e:#}"
-                ))
-            })?;
+        let gate_open = ctx.ha_gate.is_signing_allowed_now();
+        let round = fast_forward_fsi_from_qc(pool, gate_open, qc, target_hs);
+        record_local_vote_round_issues(
+            ctx,
+            antelope_primitives::BlockHeader::num_from_id(&block_id),
+            round.fast_forwarded && !gate_open,
+            &round.failures,
+        );
     }
     let head = ctx.ctrl.head();
     Ok(WriterBlockApplyResult {
@@ -10576,7 +10843,7 @@ fn record_produced_block_timing<B: FinalizedBackend>(
 fn produce_block_in_writer<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     explicit_slot: Option<BlockSlot>,
-) -> Result<Option<(ProducedBlockOutcome, Vec<WireVoteMessage>)>> {
+) -> Result<Option<ProducedBlockOutcome>> {
     ensure_writer_not_halted(ctx)?;
     // PRR-043: a fork switch deferred during our round runs as soon as production no longer
     // defers it (this runs every production tick).
@@ -10773,7 +11040,8 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         ctx.ship_finality_data_history,
         ctx.monitor_enabled,
     );
-    let (_, emitted_votes) = record_canonical_block_side_effects(
+    // The local vote on the block is deferred until after the reply (PRR-069).
+    let (_, drained_votes) = record_canonical_block_side_effects(
         ctx,
         side_effects,
         hs_snap,
@@ -10784,6 +11052,18 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         attached_qc_proof,
         true,
     )?;
+    ctx.deferred_vote_gossip.extend(drained_votes);
+
+    // A graceful drain or a coordinated HA handoff that ends with this block pauses the
+    // finalizer (and revokes the HA gate) below. Cast the vote on this final block first, while
+    // voting is still allowed, so the key still votes on it and, in `[ha_mesh]` mode, the
+    // safety file handed to the successor already holds that vote. Only this one block's
+    // reply waits for its vote.
+    if (ctx.drain_state == ProducerDrainState::Armed || ctx.ha_handoff_armed.is_some())
+        && is_last_block_of_round(target_slot, &ctx.timing)
+    {
+        run_deferred_local_votes(ctx);
+    }
 
     if ctx.drain_state == ProducerDrainState::Armed
         && is_last_block_of_round(target_slot, &ctx.timing)
@@ -10808,7 +11088,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         let _ = ctx.ha_handoff_ready_tx.send(Some(target_id));
     }
 
-    Ok(Some((produced, emitted_votes)))
+    Ok(Some(produced))
 }
 
 fn build_producer_drain_status<B: FinalizedBackend>(
@@ -11326,14 +11606,18 @@ async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
 }
 
 /// `true` when a block apply failed for a local reason, not because of anything the peer sent:
-/// our own chain writer is unavailable (stopped or halted), or a local or capacity failure
-/// ([`LocalApplyError`]).
+/// our own chain writer is unavailable (stopped or halted), a local or capacity failure
+/// ([`LocalApplyError`]), or a failure recording an already committed block
+/// ([`PostCommitSideEffectError`], PRR-069).
 fn is_local_writer_failure(err: &anyhow::Error) -> bool {
     err.downcast_ref::<WriterUnavailableError>().is_some()
         || err.downcast_ref::<LocalApplyError>().is_some()
-        || err
-            .chain()
-            .any(|cause| cause.is::<WriterUnavailableError>() || cause.is::<LocalApplyError>())
+        || err.downcast_ref::<PostCommitSideEffectError>().is_some()
+        || err.chain().any(|cause| {
+            cause.is::<WriterUnavailableError>()
+                || cause.is::<LocalApplyError>()
+                || cause.is::<PostCommitSideEffectError>()
+        })
 }
 
 /// A block of a side branch failed while the chain writer executed the branch for a fork switch.
@@ -11474,6 +11758,13 @@ pub(crate) struct WriterUnavailableError(String);
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct LocalApplyError(pub(crate) String);
+
+/// The block is already committed to the chain controller, but recording one of its side
+/// effects (fork tree, block log, state commit, fork database, snapshot) failed. Our failure,
+/// never the peer's (PRR-069): P2P sessions must not penalise the sender for it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct PostCommitSideEffectError(pub(crate) String);
 
 /// Moves an outbound sync session's cursor after block `bnum` (`applied_block_id`) was accepted.
 /// While recovering, a block added to the peer's side branch (`outcome_block_id != applied_block_id`,
@@ -16122,6 +16413,96 @@ mod prr050_prr051_p2p_tests {
             classify_outbound_block_rejection(&halted, 5, 0, &mut status, &reg, || None).is_none()
         );
         assert_eq!(status.consecutive(), 1);
+    }
+
+    #[test]
+    fn prr069_outbound_session_does_not_goaway_on_local_post_commit_failure() {
+        let reg = registry();
+        let mut status = OutboundBlockStatus::default();
+        let post_commit: anyhow::Error = PostCommitSideEffectError(
+            "block #5 is committed but recording its side effects failed".to_owned(),
+        )
+        .into();
+        assert!(is_local_writer_failure(&post_commit));
+        assert!(
+            classify_outbound_block_rejection(&post_commit, 5, 0, &mut status, &reg, || None).is_none()
+        );
+        let wrapped = post_commit.context("fork switch to block #5");
+        assert!(is_local_writer_failure(&wrapped));
+        assert!(
+            classify_outbound_block_rejection(&wrapped, 5, 0, &mut status, &reg, || None).is_none()
+        );
+        assert_eq!(status.consecutive(), 0);
+    }
+
+    #[test]
+    fn prr069_vote_failures_are_classified_for_metrics() {
+        use antelope_finality::{FinalityError, SafetyStoreError};
+        let io = |msg: &str| FinalityError::Safety(SafetyStoreError::Io(msg.to_owned()));
+        assert_eq!(
+            classify_vote_failure(&io(
+                "ha_mesh signing gate is fenced/standby; refusing finalizer vote"
+            )),
+            "gate"
+        );
+        assert_eq!(
+            classify_vote_failure(&io(
+                "threshold BLS signing gate is fenced/standby; refusing vote"
+            )),
+            "gate"
+        );
+        assert_eq!(
+            classify_vote_failure(&io(
+                "ha_mesh quorum safety.dat replication timed out after 50ms; refusing vote (SB-04 fail-closed)"
+            )),
+            "quorum_timeout"
+        );
+        assert_eq!(
+            classify_vote_failure(&io(
+                "threshold BLS cosigning timed out after 120ms (insufficient cosigners)"
+            )),
+            "cosign_timeout"
+        );
+        for (msg, kind) in [
+            (
+                "ha_mesh FSI replication service stopped; refusing vote (SB-04 fail-closed)",
+                "quorum_timeout",
+            ),
+            (
+                "ha_mesh quorum safety.dat channel disconnected; refusing vote",
+                "quorum_timeout",
+            ),
+            (
+                "ha_mesh quorum safety.dat replication failed: no quorum",
+                "quorum_timeout",
+            ),
+            (
+                "ha_mesh threshold signing coordinator stopped",
+                "cosign_timeout",
+            ),
+            (
+                "threshold BLS cosigning rejected: stale epoch",
+                "cosign_timeout",
+            ),
+            (
+                "threshold BLS cosigning channel disconnected",
+                "cosign_timeout",
+            ),
+        ] {
+            assert_eq!(classify_vote_failure(&io(msg)), kind, "{msg}");
+        }
+        assert_eq!(
+            classify_vote_failure(&FinalityError::Safety(
+                SafetyStoreError::MonotonicityViolation {
+                    detail: "last_vote regressed".to_owned()
+                }
+            )),
+            "monotonicity"
+        );
+        assert_eq!(
+            classify_vote_failure(&io("failed to create safety directory: denied")),
+            "io"
+        );
     }
 
     // ---- In-process fake Spring peer driving a real outbound session -----------------------
