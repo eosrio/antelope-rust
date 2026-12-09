@@ -12,7 +12,8 @@ use antelope_node::deep_api::{
     DeepApiConfig, DeepApiError, DeepApiServer, DeepApiStatus, DeepDeltaArchive,
     DeepMutationRecord, DeepScanResult, DeepScanRow, DeepStateSource, DeepStreamEvent,
     DeepSubscriptionFilter, ERR_BAD_REQUEST, ERR_FRAME_TOO_LARGE, ERR_LAGGED, ERR_UNAUTHORIZED,
-    MSG_ERROR, MSG_PING, MSG_PONG, constant_time_eq,
+    MSG_BLOCK_APPLIED, MSG_BLOCK_REVERTED, MSG_ERROR, MSG_GET_STATUS, MSG_OK, MSG_PING, MSG_PONG,
+    MSG_STATUS, MSG_SUBSCRIBE_DELTAS, MSG_UNSUBSCRIBE, constant_time_eq,
 };
 use antelope_primitives::{Checksum256, Name};
 use antelope_state::keys::{encode_primary_row_key, encode_table_key};
@@ -20,7 +21,7 @@ use antelope_state::{ChainbaseTable, StorageSlot, TableMutation};
 use rs_abieos::{AbiHandle, Abieos};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 const TEST_TOKEN_ABI_JSON: &str = r#"{
     "version": "eosio::abi/1.1",
@@ -1785,4 +1786,767 @@ async fn fork_churn_max_events_eviction_returns_err_lagged_not_silent_gap() {
 
     drop(live_client);
     server.shutdown().await.expect("shutdown");
+}
+
+// ============================================================================
+// PRR-065: archive floors, strict continuity, client verification and anchored resume
+// ============================================================================
+
+/// Distinct 32-byte id for `(block_num, fork)`.
+fn block_id(n: u32, fork: u8) -> Checksum256 {
+    let mut bytes = [0u8; 32];
+    bytes[..4].copy_from_slice(&n.to_be_bytes());
+    bytes[31] = fork;
+    Checksum256::from_bytes(bytes)
+}
+
+fn applied_event(n: u32, id: Checksum256, previous_id: Checksum256, lib: u32) -> DeepStreamEvent {
+    DeepStreamEvent::BlockApplied {
+        block_num: n,
+        block_id: id,
+        previous_id,
+        timestamp_us: i64::from(n) * 500_000,
+        producer: name_u64("bp.one"),
+        lib_block_num: lib,
+        mutations: Vec::new(),
+        actions: Vec::new(),
+    }
+}
+
+fn reverted_event(n: u32, id: Checksum256, new_head_id: Checksum256) -> DeepStreamEvent {
+    DeepStreamEvent::BlockReverted {
+        block_num: n,
+        block_id: id,
+        new_head_block_num: n - 1,
+        new_head_block_id: new_head_id,
+    }
+}
+
+/// Pushes the main-fork chain `range` (`id = block_id(n, 0)`).
+fn push_main_chain(archive: &DeepDeltaArchive, range: std::ops::RangeInclusive<u32>, lib: u32) {
+    for n in range {
+        archive.push(applied_event(n, block_id(n, 0), block_id(n - 1, 0), lib));
+    }
+}
+
+async fn bind_test_server(
+    archive: &Arc<DeepDeltaArchive>,
+    head: u32,
+    lib: u32,
+) -> (DeepApiServer, std::net::SocketAddr) {
+    let state = Arc::new(MockDeepStateSource::new(default_status(head, lib)));
+    let server = DeepApiServer::bind(
+        DeepApiConfig::new("127.0.0.1:0".parse().expect("addr")),
+        state,
+        Arc::clone(archive),
+    )
+    .await
+    .expect("bind");
+    let addr = server.local_addr();
+    (server, addr)
+}
+
+async fn next_event_timely(client: &mut DeepApiClient) -> Result<DeepStreamEvent, DeepApiError> {
+    tokio::time::timeout(Duration::from_secs(5), client.next_event())
+        .await
+        .expect("stream event within 5 s")
+}
+
+fn is_lagged(err: &DeepApiError) -> bool {
+    matches!(err, DeepApiError::ServerError { code, .. } if *code == ERR_LAGGED)
+}
+
+#[tokio::test]
+async fn subscribe_on_empty_archive_then_floor_above_start_is_lagged() {
+    let archive = Arc::new(DeepDeltaArchive::new(64));
+    let (server, addr) = bind_test_server(&archive, 0, 0).await;
+
+    let mut live = DeepApiClient::connect(addr, None).await.expect("live");
+    live.subscribe(&DeepSubscriptionFilter {
+        start_block_num: 5,
+        initial_credits: 16,
+        ..Default::default()
+    })
+    .await
+    .expect("live sub on empty archive");
+    let mut irrev = DeepApiClient::connect(addr, None).await.expect("irrev");
+    irrev
+        .subscribe(&DeepSubscriptionFilter {
+            start_block_num: 5,
+            initial_credits: 16,
+            irreversible_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("irreversible sub on empty archive");
+
+    // The node (re)started at block 100: blocks 5..=99 never reach this archive.
+    push_main_chain(&archive, 100..=102, 102);
+
+    // Before the fix both clients silently received block 100.
+    let live_err = next_event_timely(&mut live)
+        .await
+        .expect_err("live stream must abort instead of skipping 5..=99");
+    assert!(
+        is_lagged(&live_err),
+        "expected ERR_LAGGED, got {live_err:?}"
+    );
+    let irrev_err = next_event_timely(&mut irrev)
+        .await
+        .expect_err("irreversible stream must abort instead of skipping 5..=99");
+    assert!(
+        is_lagged(&irrev_err),
+        "expected ERR_LAGGED, got {irrev_err:?}"
+    );
+
+    // The abort is sticky until the client subscribes again.
+    assert!(is_lagged(&live.next_event().await.expect_err("sticky")));
+
+    let snap = server.stats_snapshot();
+    assert_eq!(snap.continuity_aborts, 1, "live abort comes from the guard");
+    assert_eq!(snap.lagged_disconnects, 2);
+    assert_eq!(snap.archive_floor_block, 100);
+    assert_eq!(snap.total_events_sent, 0);
+
+    drop(live);
+    drop(irrev);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn start_below_restart_floor_is_rejected_and_status_reports_floor() {
+    let archive = Arc::new(DeepDeltaArchive::new(128));
+    push_main_chain(&archive, 1_000..=1_010, 1_005);
+    let (server, addr) = bind_test_server(&archive, 1_010, 1_005).await;
+    let mut client = DeepApiClient::connect(addr, None).await.expect("connect");
+
+    let status = client.get_status().await.expect("status");
+    assert_eq!(status.delta_begin_block, 1_000);
+    assert_eq!(status.delta_end_block, 1_010);
+
+    for irreversible_only in [false, true] {
+        let err = client
+            .subscribe(&DeepSubscriptionFilter {
+                start_block_num: 500,
+                initial_credits: 16,
+                irreversible_only,
+                ..Default::default()
+            })
+            .await
+            .expect_err("start below the archive floor must be rejected");
+        match err {
+            DeepApiError::ServerError { code, message } => {
+                assert_eq!(code, ERR_LAGGED);
+                assert!(message.contains("below archive floor 1000"), "{message}");
+            }
+            other => panic!("expected ERR_LAGGED, got {other:?}"),
+        }
+    }
+
+    // `start_block_num = 0` keeps tailing from the oldest retained block.
+    client
+        .subscribe(&DeepSubscriptionFilter {
+            start_block_num: 0,
+            initial_credits: 16,
+            irreversible_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("irreversible tail from floor");
+    for expected in 1_000u32..=1_005 {
+        assert_eq!(
+            next_event_timely(&mut client)
+                .await
+                .expect("tail")
+                .block_num(),
+            expected
+        );
+    }
+
+    drop(client);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn live_subscriber_inside_reversible_window_receives_fork_events_below_start() {
+    let archive = Arc::new(DeepDeltaArchive::new(64));
+    push_main_chain(&archive, 101..=106, 100);
+    let (server, addr) = bind_test_server(&archive, 106, 100).await;
+
+    let mut client = DeepApiClient::connect(addr, None).await.expect("connect");
+    client
+        .subscribe(&DeepSubscriptionFilter {
+            start_block_num: 105,
+            initial_credits: 64,
+            ..Default::default()
+        })
+        .await
+        .expect("subscribe inside the reversible window");
+
+    // Fork switch popping 106, 105, 104 and applying 104', 105', 106'.
+    archive.push(reverted_event(106, block_id(106, 0), block_id(105, 0)));
+    archive.push(reverted_event(105, block_id(105, 0), block_id(104, 0)));
+    archive.push(reverted_event(104, block_id(104, 0), block_id(103, 0)));
+    archive.push(applied_event(104, block_id(104, 1), block_id(103, 0), 100));
+    archive.push(applied_event(105, block_id(105, 1), block_id(104, 1), 100));
+    archive.push(applied_event(106, block_id(106, 1), block_id(105, 1), 100));
+
+    let mut trace = Vec::new();
+    for _ in 0..8 {
+        // Client continuity verification is on by default; every event must chain.
+        let ev = next_event_timely(&mut client).await.expect("fork event");
+        let tag = match &ev {
+            DeepStreamEvent::BlockApplied {
+                block_num,
+                block_id: id,
+                ..
+            } => format!(
+                "A{block_num}{}",
+                if id.as_bytes()[31] == 1 { "'" } else { "" }
+            ),
+            DeepStreamEvent::BlockReverted { block_num, .. } => format!("R{block_num}"),
+            DeepStreamEvent::LibAdvanced { lib_block_num, .. } => format!("L{lib_block_num}"),
+        };
+        trace.push(tag);
+    }
+    // Before the fix R104 and A104' were filtered out (below start 105), so the client saw
+    // Applied(105') whose parent it never received.
+    assert_eq!(
+        trace,
+        vec![
+            "A105", "A106", "R106", "R105", "R104", "A104'", "A105'", "A106'"
+        ]
+    );
+    assert_eq!(
+        client.stream_position().last_block,
+        Some((106, block_id(106, 1)))
+    );
+    assert_eq!(server.stats_snapshot().continuity_aborts, 0);
+
+    drop(client);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn anchored_resume_detects_replaced_reversible_block() {
+    let archive = Arc::new(DeepDeltaArchive::new(64));
+    push_main_chain(&archive, 101..=103, 100);
+    archive.push(DeepStreamEvent::LibAdvanced {
+        lib_block_num: 101,
+        lib_block_id: block_id(101, 0),
+        state_commitment: None,
+    });
+    push_main_chain(&archive, 104..=105, 101);
+    let (server, addr) = bind_test_server(&archive, 105, 101).await;
+    let filter = DeepSubscriptionFilter {
+        initial_credits: 64,
+        ..Default::default()
+    };
+
+    // A wrong scan watermark id is refused by the server.
+    let mut probe = DeepApiClient::connect(addr, None).await.expect("probe");
+    let bad = probe
+        .subscribe_anchored(&filter, (100, block_id(100, 9)))
+        .await
+        .expect_err("non-canonical anchor must be refused");
+    assert!(is_lagged(&bad), "expected ERR_LAGGED, got {bad:?}");
+    drop(probe);
+
+    // Scan-to-stream hand-off anchored at LIB 100 (= floor - 1), consume through H = 105.
+    let mut first = DeepApiClient::connect(addr, None).await.expect("first");
+    first
+        .subscribe_anchored(&filter, (100, block_id(100, 0)))
+        .await
+        .expect("anchored at floor - 1");
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        seen.push(
+            next_event_timely(&mut first)
+                .await
+                .expect("event")
+                .block_num(),
+        );
+    }
+    assert_eq!(seen, vec![101, 102, 103, 101, 104, 105]);
+    let saved = first.stream_position();
+    assert_eq!(saved.last_block, Some((105, block_id(105, 0))));
+    assert_eq!(saved.last_lib, Some((101, block_id(101, 0))));
+    drop(first);
+
+    // While disconnected, a fork replaces H.
+    archive.push(reverted_event(105, block_id(105, 0), block_id(104, 0)));
+    archive.push(applied_event(105, block_id(105, 1), block_id(104, 0), 101));
+    archive.push(applied_event(106, block_id(106, 1), block_id(105, 1), 101));
+
+    // A plain subscribe at H + 1 would silently continue from 106' (parent 105' unseen).
+    let mut second = DeepApiClient::connect(addr, None).await.expect("second");
+    second.set_stream_position(saved);
+    let err = second
+        .resume(&filter)
+        .await
+        .expect_err("resume past a replaced block must fail");
+    match err {
+        DeepApiError::AnchorMismatch { lib, detail } => {
+            assert_eq!(lib, Some((101, block_id(101, 0))));
+            assert!(detail.contains("anchor 105 not canonical"), "{detail}");
+        }
+        other => panic!("expected AnchorMismatch, got {other:?}"),
+    }
+
+    // Roll back to the last LIB and continue anchored there: every later event chains.
+    second
+        .subscribe_anchored(&filter, (101, block_id(101, 0)))
+        .await
+        .expect("anchored at LIB");
+    let mut replay = Vec::new();
+    loop {
+        let ev = next_event_timely(&mut second).await.expect("replay");
+        let done = matches!(ev, DeepStreamEvent::BlockApplied { block_num: 106, .. });
+        replay.push(ev.block_num());
+        if done {
+            break;
+        }
+    }
+    assert_eq!(replay, vec![102, 103, 101, 104, 105, 105, 105, 106]);
+
+    // An unchanged chain resumes seamlessly on a new connection.
+    let position = second.stream_position();
+    drop(second);
+    archive.push(applied_event(107, block_id(107, 1), block_id(106, 1), 101));
+    let mut third = DeepApiClient::connect(addr, None).await.expect("third");
+    third.set_stream_position(position);
+    third.resume(&filter).await.expect("resume at the tip");
+    assert!(matches!(
+        next_event_timely(&mut third).await.expect("107"),
+        DeepStreamEvent::BlockApplied { block_num: 107, block_id: id, .. } if id == block_id(107, 1)
+    ));
+
+    drop(third);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn anchored_stream_never_lowers_last_lib_below_the_anchor() {
+    // The core emits IrreversibleAdvanced after the BlockApplied that raised LIB, so the ring
+    // right after Applied(103) holds LibAdvanced(101), which trails a scan watermark at 103.
+    let archive = Arc::new(DeepDeltaArchive::new(64));
+    push_main_chain(&archive, 101..=103, 100);
+    archive.push(DeepStreamEvent::LibAdvanced {
+        lib_block_num: 101,
+        lib_block_id: block_id(101, 0),
+        state_commitment: None,
+    });
+    push_main_chain(&archive, 104..=105, 101);
+    let (server, addr) = bind_test_server(&archive, 105, 101).await;
+    let filter = DeepSubscriptionFilter {
+        initial_credits: 64,
+        ..Default::default()
+    };
+    let anchor = (103, block_id(103, 0));
+
+    let mut first = DeepApiClient::connect(addr, None).await.expect("first");
+    first
+        .subscribe_anchored(&filter, anchor)
+        .await
+        .expect("anchored at the scan watermark");
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let ev = next_event_timely(&mut first).await.expect("event");
+        seen.push(match ev {
+            DeepStreamEvent::LibAdvanced { lib_block_num, .. } => format!("L{lib_block_num}"),
+            other => format!("A{}", other.block_num()),
+        });
+        // Before the fix the trailing LibAdvanced(101) lowered last_lib to 101.
+        assert_eq!(first.stream_position().last_lib, Some(anchor));
+    }
+    assert_eq!(seen, vec!["L101", "A104", "A105"]);
+    let saved = first.stream_position();
+    assert_eq!(saved.last_block, Some((105, block_id(105, 0))));
+    drop(first);
+
+    // While disconnected, a fork replaces 105: recovery must roll back to 103, not 101.
+    archive.push(reverted_event(105, block_id(105, 0), block_id(104, 0)));
+    archive.push(applied_event(105, block_id(105, 1), block_id(104, 0), 101));
+    archive.push(applied_event(106, block_id(106, 1), block_id(105, 1), 101));
+
+    let mut second = DeepApiClient::connect(addr, None).await.expect("second");
+    second.set_stream_position(saved);
+    let lib = match second.resume(&filter).await {
+        Err(DeepApiError::AnchorMismatch { lib, .. }) => lib,
+        other => panic!("expected AnchorMismatch, got {other:?}"),
+    };
+    assert_eq!(
+        lib,
+        Some(anchor),
+        "recovery point must not trail the anchor"
+    );
+
+    // Re-anchoring at the reported LIB replays nothing the application already holds.
+    second
+        .subscribe_anchored(&filter, lib.expect("lib"))
+        .await
+        .expect("anchored at LIB");
+    let mut replay = Vec::new();
+    loop {
+        let ev = next_event_timely(&mut second).await.expect("replay");
+        let done = matches!(ev, DeepStreamEvent::BlockApplied { block_num: 106, .. });
+        if let DeepStreamEvent::BlockApplied { block_num, .. } = ev {
+            replay.push(block_num);
+        }
+        if done {
+            break;
+        }
+    }
+    assert_eq!(replay, vec![104, 105, 105, 106]);
+    assert_eq!(second.stream_position().last_lib, Some(anchor));
+
+    drop(second);
+    server.shutdown().await.expect("shutdown");
+}
+
+// --- Raw `ADEP` v1 mock server helpers (scripted server behavior) ---
+
+async fn mock_accept(listener: &TcpListener) -> TcpStream {
+    let (mut stream, _) = listener.accept().await.expect("mock accept");
+    let mut hello = [0u8; 6];
+    stream.read_exact(&mut hello).await.expect("mock hello");
+    assert_eq!(hello, ADEP_HANDSHAKE_V1);
+    stream
+        .write_all(&ADEP_HANDSHAKE_V1)
+        .await
+        .expect("mock hello reply");
+    stream
+}
+
+async fn mock_read_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 5];
+    stream.read_exact(&mut hdr).await.ok()?;
+    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await.ok()?;
+    Some((hdr[0], payload))
+}
+
+async fn mock_write_frame(stream: &mut TcpStream, msg_type: u8, payload: &[u8]) {
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(msg_type);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame).await.expect("mock write");
+}
+
+fn mock_applied(n: u32, id: Checksum256, previous_id: Checksum256) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&n.to_be_bytes());
+    p.extend_from_slice(id.as_bytes());
+    p.extend_from_slice(previous_id.as_bytes());
+    p.extend_from_slice(&i64::from(n).to_be_bytes());
+    p.extend_from_slice(&1u64.to_be_bytes());
+    p.extend_from_slice(&n.saturating_sub(2).to_be_bytes());
+    p.extend_from_slice(&0u32.to_be_bytes()); // mutations
+    p.extend_from_slice(&0u32.to_be_bytes()); // actions
+    p
+}
+
+fn mock_reverted(n: u32, id: Checksum256, new_head_id: Checksum256) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&n.to_be_bytes());
+    p.extend_from_slice(id.as_bytes());
+    p.extend_from_slice(&(n - 1).to_be_bytes());
+    p.extend_from_slice(new_head_id.as_bytes());
+    p
+}
+
+fn mock_error(code: u16, message: &str) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&code.to_be_bytes());
+    p.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    p.extend_from_slice(message.as_bytes());
+    p
+}
+
+fn mock_status(head: u32) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(checksum_byte(0xAA).as_bytes());
+    p.extend_from_slice(&head.to_be_bytes());
+    p.extend_from_slice(block_id(head, 0).as_bytes());
+    p.extend_from_slice(&head.to_be_bytes());
+    p.extend_from_slice(block_id(head, 0).as_bytes());
+    p.push(0); // no commitment
+    p.extend_from_slice(&0u32.to_be_bytes());
+    p.extend_from_slice(&0u32.to_be_bytes());
+    p
+}
+
+/// Reads until the client disconnects so the socket stays open while the client asserts.
+async fn mock_wait_eof(stream: &mut TcpStream) {
+    while mock_read_frame(stream).await.is_some() {}
+}
+
+#[tokio::test]
+async fn client_rejects_broken_previous_id_chain() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let mock = tokio::spawn(async move {
+        // Connection 1: Applied(10) then Applied(11) whose previous_id is not block 10.
+        let mut s = mock_accept(&listener).await;
+        let (t, _) = mock_read_frame(&mut s).await.expect("subscribe");
+        assert_eq!(t, MSG_SUBSCRIBE_DELTAS);
+        mock_write_frame(&mut s, MSG_OK, &[]).await;
+        let applied_10 = mock_applied(10, block_id(10, 0), block_id(9, 0));
+        let bad_11 = mock_applied(11, block_id(11, 0), block_id(10, 7));
+        mock_write_frame(&mut s, MSG_BLOCK_APPLIED, &applied_10).await;
+        mock_write_frame(&mut s, MSG_BLOCK_APPLIED, &bad_11).await;
+        mock_wait_eof(&mut s).await;
+
+        // Connection 2: Applied(10) then a revert of a block the client never saw as head.
+        let mut s = mock_accept(&listener).await;
+        let _ = mock_read_frame(&mut s).await.expect("subscribe");
+        mock_write_frame(&mut s, MSG_OK, &[]).await;
+        let reverted = mock_reverted(10, block_id(10, 3), block_id(9, 0));
+        mock_write_frame(&mut s, MSG_BLOCK_APPLIED, &applied_10).await;
+        mock_write_frame(&mut s, MSG_BLOCK_REVERTED, &reverted).await;
+        mock_wait_eof(&mut s).await;
+
+        // Connection 3: a server that predates the anchor flag (400), then a first block that
+        // does not extend the client's scan watermark.
+        let mut s = mock_accept(&listener).await;
+        let (_, anchored) = mock_read_frame(&mut s).await.expect("anchored subscribe");
+        assert_eq!(anchored[8] & 0x10, 0x10, "SDK sends the anchor flag first");
+        mock_write_frame(
+            &mut s,
+            MSG_ERROR,
+            &mock_error(ERR_BAD_REQUEST, "unknown SUBSCRIBE_DELTAS flag bits: 0x13"),
+        )
+        .await;
+        let (_, plain) = mock_read_frame(&mut s).await.expect("fallback subscribe");
+        assert_eq!(plain[8] & 0x10, 0, "fallback drops the anchor flag");
+        assert_eq!(
+            u32::from_be_bytes([plain[0], plain[1], plain[2], plain[3]]),
+            21
+        );
+        mock_write_frame(&mut s, MSG_OK, &[]).await;
+        let foreign_21 = mock_applied(21, block_id(21, 0), block_id(20, 5));
+        mock_write_frame(&mut s, MSG_BLOCK_APPLIED, &foreign_21).await;
+        mock_wait_eof(&mut s).await;
+
+        // Connection 4: the same broken chain as connection 1, for a client that opted out.
+        let mut s = mock_accept(&listener).await;
+        let _ = mock_read_frame(&mut s).await.expect("subscribe");
+        mock_write_frame(&mut s, MSG_OK, &[]).await;
+        mock_write_frame(&mut s, MSG_BLOCK_APPLIED, &applied_10).await;
+        mock_write_frame(&mut s, MSG_BLOCK_APPLIED, &bad_11).await;
+        mock_wait_eof(&mut s).await;
+    });
+
+    let filter = DeepSubscriptionFilter {
+        start_block_num: 10,
+        ..Default::default()
+    };
+
+    let mut c1 = DeepApiClient::connect(addr, None).await.expect("c1");
+    c1.subscribe(&filter).await.expect("subscribe");
+    assert_eq!(
+        next_event_timely(&mut c1).await.expect("10").block_num(),
+        10
+    );
+    let err = next_event_timely(&mut c1)
+        .await
+        .expect_err("broken previous_id chain must be rejected");
+    assert!(
+        matches!(
+            err,
+            DeepApiError::Continuity {
+                expected_block: 11,
+                got_block: 11,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(matches!(
+        c1.next_event().await,
+        Err(DeepApiError::Continuity { .. })
+    ));
+    drop(c1);
+
+    let mut c2 = DeepApiClient::connect(addr, None).await.expect("c2");
+    c2.subscribe(&filter).await.expect("subscribe");
+    assert_eq!(
+        next_event_timely(&mut c2).await.expect("10").block_num(),
+        10
+    );
+    let err = next_event_timely(&mut c2)
+        .await
+        .expect_err("revert of a foreign block must be rejected");
+    assert!(matches!(err, DeepApiError::Continuity { .. }), "{err:?}");
+    drop(c2);
+
+    let mut c3 = DeepApiClient::connect(addr, None).await.expect("c3");
+    c3.subscribe_anchored(&filter, (20, block_id(20, 0)))
+        .await
+        .expect("falls back to client-only anchoring");
+    let err = next_event_timely(&mut c3)
+        .await
+        .expect_err("first block must extend the anchor");
+    assert!(
+        matches!(
+            err,
+            DeepApiError::Continuity {
+                expected_block: 21,
+                got_block: 21,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    drop(c3);
+
+    // Opting out of verification accepts the same broken stream (position still tracked).
+    let mut c4 = DeepApiClient::connect(addr, None).await.expect("c4");
+    c4.set_verify_continuity(false);
+    c4.subscribe(&filter).await.expect("subscribe");
+    assert_eq!(
+        next_event_timely(&mut c4).await.expect("10").block_num(),
+        10
+    );
+    assert_eq!(
+        next_event_timely(&mut c4).await.expect("11").block_num(),
+        11
+    );
+    assert_eq!(c4.stream_position().last_block, Some((11, block_id(11, 0))));
+    drop(c4);
+    mock.await.expect("mock task");
+}
+
+#[tokio::test]
+async fn resubscribe_discards_stale_buffered_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let mock = tokio::spawn(async move {
+        let mut s = mock_accept(&listener).await;
+        let (t, _) = mock_read_frame(&mut s).await.expect("subscribe 1");
+        assert_eq!(t, MSG_SUBSCRIBE_DELTAS);
+        mock_write_frame(&mut s, MSG_OK, &[]).await;
+        for n in 10u32..=11 {
+            let ev = mock_applied(n, block_id(n, 0), block_id(n - 1, 0));
+            mock_write_frame(&mut s, MSG_BLOCK_APPLIED, &ev).await;
+        }
+        let mut stale = 12u32;
+        loop {
+            let Some((t, _)) = mock_read_frame(&mut s).await else {
+                return;
+            };
+            // Old-subscription events still in flight before each reply.
+            let ev = mock_applied(stale, block_id(stale, 0), block_id(stale - 1, 0));
+            mock_write_frame(&mut s, MSG_BLOCK_APPLIED, &ev).await;
+            stale += 1;
+            mock_write_frame(&mut s, MSG_OK, &[]).await;
+            if t == MSG_SUBSCRIBE_DELTAS {
+                for n in 50u32..=51 {
+                    let ev = mock_applied(n, block_id(n, 0), block_id(n - 1, 0));
+                    mock_write_frame(&mut s, MSG_BLOCK_APPLIED, &ev).await;
+                }
+                mock_wait_eof(&mut s).await;
+                return;
+            }
+            assert_eq!(t, MSG_UNSUBSCRIBE);
+        }
+    });
+
+    let mut client = DeepApiClient::connect(addr, None).await.expect("client");
+    client
+        .subscribe(&DeepSubscriptionFilter {
+            start_block_num: 10,
+            ..Default::default()
+        })
+        .await
+        .expect("subscribe 1");
+    assert_eq!(
+        next_event_timely(&mut client)
+            .await
+            .expect("10")
+            .block_num(),
+        10
+    );
+    client
+        .subscribe(&DeepSubscriptionFilter {
+            start_block_num: 50,
+            ..Default::default()
+        })
+        .await
+        .expect("subscribe 2");
+    // Before the fix the stale Applied(11)/Applied(12) buffered during the RPC came first.
+    assert_eq!(
+        next_event_timely(&mut client)
+            .await
+            .expect("50")
+            .block_num(),
+        50
+    );
+    assert_eq!(
+        next_event_timely(&mut client)
+            .await
+            .expect("51")
+            .block_num(),
+        51
+    );
+    drop(client);
+    mock.await.expect("mock task");
+}
+
+#[tokio::test]
+async fn lagged_during_get_status_is_reported_by_next_event() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let mock = tokio::spawn(async move {
+        let mut s = mock_accept(&listener).await;
+        let _ = mock_read_frame(&mut s).await.expect("subscribe");
+        mock_write_frame(&mut s, MSG_OK, &[]).await;
+        let (t, _) = mock_read_frame(&mut s).await.expect("get_status");
+        assert_eq!(t, MSG_GET_STATUS);
+        let ev = mock_applied(10, block_id(10, 0), block_id(9, 0));
+        mock_write_frame(&mut s, MSG_BLOCK_APPLIED, &ev).await;
+        mock_write_frame(
+            &mut s,
+            MSG_ERROR,
+            &mock_error(
+                ERR_LAGGED,
+                "subscriber fell behind delta archive retention window",
+            ),
+        )
+        .await;
+        mock_write_frame(&mut s, MSG_STATUS, &mock_status(42)).await;
+        mock_wait_eof(&mut s).await;
+    });
+
+    let mut client = DeepApiClient::connect(addr, None).await.expect("client");
+    client
+        .subscribe(&DeepSubscriptionFilter {
+            start_block_num: 10,
+            ..Default::default()
+        })
+        .await
+        .expect("subscribe");
+    // Before the fix get_status returned the stream's 410 and the STATUS reply was orphaned.
+    let status = client
+        .get_status()
+        .await
+        .expect("GET_STATUS is answered despite the interleaved stream abort");
+    assert_eq!(status.head_block_num, 42);
+    assert_eq!(
+        next_event_timely(&mut client)
+            .await
+            .expect("event buffered before the abort")
+            .block_num(),
+        10
+    );
+    let err = next_event_timely(&mut client)
+        .await
+        .expect_err("the stored 410 is reported");
+    assert!(is_lagged(&err), "{err:?}");
+    assert!(is_lagged(&client.next_event().await.expect_err("sticky")));
+    drop(client);
+    mock.await.expect("mock task");
 }

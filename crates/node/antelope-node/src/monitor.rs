@@ -2751,6 +2751,31 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         deep.lagged_disconnects
     );
 
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_continuity_aborts_total Total Deep API streams aborted because the next archived event did not extend the chain already delivered."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_deep_api_continuity_aborts_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_continuity_aborts_total {}",
+        deep.continuity_aborts
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deep_api_archive_floor_block Lowest block the in-memory Deep API delta archive serves gaplessly (0 while empty)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_deep_api_archive_floor_block gauge");
+    let _ = writeln!(
+        out,
+        "antelope_deep_api_archive_floor_block {}",
+        deep.archive_floor_block
+    );
+
     let worm = s.wormdb.unwrap_or_default();
     let _ = writeln!(
         out,
@@ -3836,6 +3861,24 @@ mod tests {
         assert!(prom.contains("antelope_p2p_outbound_block_decodes_total 2"));
         assert!(prom.contains("antelope_p2p_noncanonical_block_frames_total 1"));
         assert!(prom.contains("antelope_p2p_inbound_tx_dropped_total 0"));
+    }
+
+    #[test]
+    fn prr065_prometheus_exports_deep_api_floor_and_continuity_aborts() {
+        let hub = TelemetryHub::new(test_init());
+        let mut snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        snap.deep_api = Some(DeepApiStatsSnapshot {
+            lagged_disconnects: 5,
+            continuity_aborts: 2,
+            archive_floor_block: 1_234,
+            ..DeepApiStatsSnapshot::default()
+        });
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("antelope_deep_api_lagged_disconnects_total 5"));
+        assert!(prom.contains("# TYPE antelope_deep_api_continuity_aborts_total counter"));
+        assert!(prom.contains("antelope_deep_api_continuity_aborts_total 2"));
+        assert!(prom.contains("# TYPE antelope_deep_api_archive_floor_block gauge"));
+        assert!(prom.contains("antelope_deep_api_archive_floor_block 1234"));
     }
 
     #[test]

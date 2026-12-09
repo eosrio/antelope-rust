@@ -1564,21 +1564,26 @@ async fn p4_full_node_mdbx_deep_api_wormdb_commitment_and_metrics_e2e() {
     // -------------------------------------------------------------------------
     // 2. Gapless Watermark -> Live Subscribe + Fork Rollback + Winning Finality
     // -------------------------------------------------------------------------
+    // Hash-chained hand-off: anchored at the scan watermark, the server verifies the watermark
+    // block is canonical and the client verifies every delivered block extends it.
     let handoff_start = decoded_scan.lib_block_num + 1;
     deep_client
-        .subscribe(&DeepSubscriptionFilter {
-            start_block_num: handoff_start,
-            initial_credits: 64,
-            tables: vec![StorageSlot::KeyValue as u8],
-            contract_codes: vec![contract.as_u64()],
-            action_filters: Vec::new(),
-            include_mutations: true,
-            include_actions: true,
-            irreversible_only: false,
-            decode_abi: true,
-        })
+        .subscribe_anchored(
+            &DeepSubscriptionFilter {
+                start_block_num: handoff_start,
+                initial_credits: 64,
+                tables: vec![StorageSlot::KeyValue as u8],
+                contract_codes: vec![contract.as_u64()],
+                action_filters: Vec::new(),
+                include_mutations: true,
+                include_actions: true,
+                irreversible_only: false,
+                decode_abi: true,
+            },
+            (decoded_scan.lib_block_num, decoded_scan.lib_block_id),
+        )
         .await
-        .expect("gapless subscribe at watermark + 1");
+        .expect("gapless anchored subscribe at watermark + 1");
 
     // Catch up strictly from `handoff_start..=129` without any missing block.
     let mut expected_catchup = handoff_start;

@@ -12,7 +12,19 @@
 //! - **Gapless Watermark -> Live Delta Handoff**: Clients paginate `SCAN_PREFIX (0x03)` or
 //!   `SCAN_CONTRACT_ROWS (0x04)` at a consistent LIB watermark (`lib_block_num`, `lib_block_id`)
 //!   and then invoke `SUBSCRIBE_DELTAS (0x05)` starting at `lib_block_num + 1` with credit-based
-//!   backpressure (`ACK_CREDITS (0x06)`).
+//!   backpressure (`ACK_CREDITS (0x06)`), preferably anchored at the watermark block
+//!   ([`DeepApiClient::subscribe_anchored`]) so the hand-off is hash-chained.
+//! - **Fail-Closed Continuity**: the in-memory archive serves nothing below its floor (the first
+//!   block it received, raised by retention eviction; `GET_STATUS.delta_begin_block`). A positive
+//!   `start_block_num` below the floor, a missing irreversible block, or an archived event that
+//!   does not extend the chain already delivered ends the stream with `ERR_LAGGED (410)` instead
+//!   of skipping blocks. `start_block_num = 0` tails from the oldest retained block without a
+//!   gapless guarantee. Once a live stream reached its start block, fork events below the start
+//!   (`BlockReverted`, replacement `BlockApplied`, `LibAdvanced`) are delivered as well.
+//! - **Anchored Resume**: `SUBSCRIBE_DELTAS` flag `0x10` appends `[4B BE anchor_num][32B
+//!   anchor_id]` (with `start_block_num = anchor_num + 1`); the server refuses with `410` unless
+//!   the anchor is canonical in the archive. Older servers reject the flag with `400` and the SDK
+//!   falls back to client-side anchoring.
 //! - **Zero-Overhead Raw Mode & Optional ABI Decoding**: By default (`decode_abi = false`),
 //!   rows, mutations, and actions stream as compact binary bytes with zero `rs_abieos` or JSON
 //!   allocation. When `decode_abi = true`, contract rows and action payloads are decoded off the
@@ -154,10 +166,15 @@ const SUB_FLAG_INCLUDE_MUTATIONS: u8 = 0x01;
 const SUB_FLAG_INCLUDE_ACTIONS: u8 = 0x02;
 const SUB_FLAG_IRREVERSIBLE_ONLY: u8 = 0x04;
 const SUB_FLAG_DECODE_ABI: u8 = 0x08;
+/// Optional resume anchor: the payload carries a trailing `[4B BE anchor_num][32B anchor_id]`
+/// naming the block the client already holds. `start_block_num` must equal `anchor_num + 1`.
+/// Servers that predate this flag reject it with [`ERR_BAD_REQUEST`].
+const SUB_FLAG_ANCHOR: u8 = 0x10;
 const SUB_FLAGS_KNOWN_MASK: u8 = SUB_FLAG_INCLUDE_MUTATIONS
     | SUB_FLAG_INCLUDE_ACTIONS
     | SUB_FLAG_IRREVERSIBLE_ONLY
-    | SUB_FLAG_DECODE_ABI;
+    | SUB_FLAG_DECODE_ABI
+    | SUB_FLAG_ANCHOR;
 
 // ============================================================================
 // Errors
@@ -206,6 +223,29 @@ pub enum DeepApiError {
     /// Background server task join failure.
     #[error("Deep API task join error: {0}")]
     Join(String),
+    /// The delta stream broke block-number or block-id chaining (a gap, a missed fork event,
+    /// or an event that does not extend the block the client last saw).
+    #[error(
+        "Deep API stream continuity violated: expected block {expected_block}, got {got_block}: {detail}"
+    )]
+    Continuity {
+        /// Block number the next event had to carry.
+        expected_block: u32,
+        /// Block number the event actually carried.
+        got_block: u32,
+        /// Human-readable description of the broken link.
+        detail: String,
+    },
+    /// The resume anchor (the last block the client consumed) is no longer canonical or is no
+    /// longer held by the server. Roll application state back to `lib` and subscribe anchored
+    /// there, or rescan when `lib` is `None`.
+    #[error("Deep API resume anchor rejected ({detail}); last known LIB: {lib:?}")]
+    AnchorMismatch {
+        /// Last irreversible `(block_num, block_id)` the client observed, if any.
+        lib: Option<(u32, Checksum256)>,
+        /// Server diagnostic message.
+        detail: String,
+    },
 }
 
 impl From<StateError> for DeepApiError {
@@ -500,10 +540,189 @@ struct DeepDeltaArchiveInner {
     /// Highest block number evicted from the live sequenced `events` ring (`0` if none), including
     /// under fork-rollback churn when `canonical_blocks.len() <= max_retained_blocks`.
     live_evicted_through_block: u32,
+    /// First block number this archive ever received a `BlockApplied` for (`None` until the
+    /// first one). The archive is in-memory, so after a restart nothing below it can be served.
+    floor_block: Option<u32>,
+}
+
+impl DeepDeltaArchiveInner {
+    /// Lowest block an `irreversible_only` subscription may start at. Deliberately ignores
+    /// `live_evicted_through_block`: fork churn that evicts a `BlockReverted` event from the live
+    /// ring does not remove canonical blocks the irreversible stream serves.
+    fn irreversible_floor(&self) -> Option<u32> {
+        let evicted_floor = self.evicted_through_block.saturating_add(1);
+        match self.floor_block {
+            Some(floor) => Some(floor.max(evicted_floor)),
+            None if self.evicted_through_block > 0 => Some(evicted_floor),
+            None => None,
+        }
+    }
+
+    /// Lowest block a live subscription may start at: the irreversible floor, further raised by
+    /// events evicted from the live ring.
+    fn live_floor(&self) -> Option<u32> {
+        let live_evicted_floor = self.live_evicted_through_block.saturating_add(1);
+        match self.irreversible_floor() {
+            Some(floor) => Some(floor.max(live_evicted_floor)),
+            None if self.live_evicted_through_block > 0 => Some(live_evicted_floor),
+            None => None,
+        }
+    }
+
+    /// Returns `true` when `anchor` is verifiably on the archive's current canonical chain:
+    /// either the archive holds `anchor_num` with the same id, or it holds `anchor_num + 1` whose
+    /// `previous_id` is the anchor id (this covers an anchor at `floor - 1`).
+    fn anchor_is_canonical(&self, anchor: (u32, Checksum256)) -> bool {
+        let (anchor_num, anchor_id) = anchor;
+        if let Some(DeepStreamEvent::BlockApplied { block_id, .. }) =
+            self.canonical_blocks.get(&anchor_num)
+        {
+            return *block_id == anchor_id;
+        }
+        if let Some(next_num) = anchor_num.checked_add(1)
+            && let Some(DeepStreamEvent::BlockApplied { previous_id, .. }) =
+                self.canonical_blocks.get(&next_num)
+        {
+            return *previous_id == anchor_id;
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SubscriberLagged;
+
+/// Reason a `SUBSCRIBE_DELTAS` request cannot be served by the archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscribeRejection {
+    /// `start_block_num` lies below the lowest block the archive can serve gaplessly.
+    BelowFloor { start: u32, floor: u32 },
+    /// The resume anchor is not on the archive's canonical chain, or not held at all.
+    AnchorNotCanonical { anchor_num: u32 },
+}
+
+impl SubscribeRejection {
+    fn message(self) -> String {
+        match self {
+            Self::BelowFloor { start, floor } => format!(
+                "start_block_num {start} below archive floor {floor} (node restarted or retention \
+                 exceeded); rescan at a newer watermark"
+            ),
+            Self::AnchorNotCanonical { anchor_num } => {
+                format!("anchor {anchor_num} not canonical; resume from LIB")
+            }
+        }
+    }
+}
+
+/// Initial server-side cursor for an admitted subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SubscriptionStart {
+    /// Live mode: sequence number of the first event to consider.
+    next_seq: u64,
+    /// Live mode: `true` when no event needs to be skipped to reach `start_block_num`.
+    positioned: bool,
+}
+
+/// Cursor of an `irreversible_only` subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IrreversibleCursor {
+    /// Next canonical block to emit (meaningless while `positioned == false`).
+    next_block: u32,
+    /// Highest `LibAdvanced` already emitted (or `next_block - 1` initially).
+    last_emitted_lib: u32,
+    /// `false` for `start_block_num == 0` until the archive has a floor to tail from.
+    positioned: bool,
+}
+
+impl IrreversibleCursor {
+    const fn new(start_block_num: u32) -> Self {
+        Self {
+            next_block: start_block_num,
+            last_emitted_lib: start_block_num.saturating_sub(1),
+            positioned: start_block_num > 0,
+        }
+    }
+}
+
+/// Per-subscription server continuity guard. Every event leaving the server must extend the
+/// chain the subscriber has seen so far; anything else would be a silent gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContinuityGuard {
+    /// Block number the next `BlockApplied` must carry (`None` = not yet known).
+    expect_next_applied: Option<u32>,
+    /// Id the next `BlockApplied.previous_id` (or `BlockReverted.block_id`) must equal.
+    expect_tip_id: Option<Checksum256>,
+}
+
+impl ContinuityGuard {
+    fn new(start_block_num: u32, anchor: Option<(u32, Checksum256)>) -> Self {
+        Self {
+            expect_next_applied: (start_block_num > 0).then_some(start_block_num),
+            expect_tip_id: anchor.map(|(_, id)| id),
+        }
+    }
+
+    /// Checks `event` against the chain delivered so far and advances the guard. Returns a
+    /// diagnostic on a break.
+    fn check(&mut self, event: &DeepStreamEvent) -> Result<(), String> {
+        match event {
+            DeepStreamEvent::BlockApplied {
+                block_num,
+                block_id,
+                previous_id,
+                ..
+            } => {
+                if let Some(expected) = self.expect_next_applied
+                    && *block_num != expected
+                {
+                    return Err(format!(
+                        "stream continuity violated: expected block {expected}, archive has \
+                         {block_num}; resubscribe from LIB"
+                    ));
+                }
+                if let Some(tip) = self.expect_tip_id
+                    && *previous_id != tip
+                {
+                    return Err(format!(
+                        "stream continuity violated: block {block_num} does not extend the \
+                         delivered chain; resubscribe from LIB"
+                    ));
+                }
+                self.expect_next_applied = Some(block_num.saturating_add(1));
+                self.expect_tip_id = Some(*block_id);
+            }
+            DeepStreamEvent::BlockReverted {
+                block_num,
+                block_id,
+                new_head_block_num,
+                new_head_block_id,
+            } => {
+                if let Some(expected) = self.expect_next_applied
+                    && block_num.checked_add(1) != Some(expected)
+                {
+                    return Err(format!(
+                        "stream continuity violated: revert of block {block_num} does not pop \
+                         the delivered head {}; resubscribe from LIB",
+                        expected.saturating_sub(1)
+                    ));
+                }
+                if let Some(tip) = self.expect_tip_id
+                    && *block_id != tip
+                {
+                    return Err(format!(
+                        "stream continuity violated: reverted block {block_num} is not the \
+                         delivered head; resubscribe from LIB"
+                    ));
+                }
+                self.expect_next_applied = Some(new_head_block_num.saturating_add(1));
+                self.expect_tip_id = Some(*new_head_block_id);
+            }
+            DeepStreamEvent::LibAdvanced { .. } => {}
+        }
+        Ok(())
+    }
+}
 
 /// Thread-safe bounded ring archive retaining recent [`DeepStreamEvent`]s and broadcasting
 /// non-blocking wakeups to live `ADEP` v1 subscribers.
@@ -537,6 +756,7 @@ impl DeepDeltaArchive {
                 current_lib: 0,
                 evicted_through_block: 0,
                 live_evicted_through_block: 0,
+                floor_block: None,
             }),
             notify_tx,
         }
@@ -560,6 +780,7 @@ impl DeepDeltaArchive {
                     lib_block_num,
                     ..
                 } => {
+                    guard.floor_block.get_or_insert(*block_num);
                     guard.canonical_blocks.insert(*block_num, event.clone());
                     guard.current_lib = guard.current_lib.max(*lib_block_num);
                 }
@@ -638,6 +859,10 @@ impl DeepDeltaArchive {
 
     /// Returns `(delta_begin_block, delta_end_block)` currently retained in the archive,
     /// or `(0, 0)` when empty.
+    ///
+    /// `delta_begin_block` is the archive floor: the lowest `start_block_num` an
+    /// `irreversible_only` subscription can use gaplessly. A live subscription between it and the
+    /// live floor can still get `ERR_LAGGED` under heavy fork churn.
     #[must_use]
     pub fn delta_bounds(&self) -> (u32, u32) {
         let guard = self
@@ -648,7 +873,7 @@ impl DeepDeltaArchive {
             guard.canonical_blocks.iter().next(),
             guard.canonical_blocks.iter().next_back(),
         ) {
-            return (first, last);
+            return (guard.irreversible_floor().unwrap_or(first), last);
         }
         let mut min_b = u32::MAX;
         let mut max_b = 0u32;
@@ -699,46 +924,125 @@ impl DeepDeltaArchive {
         self.notify_tx.subscribe()
     }
 
-    /// Computes the starting sequence cursor for a live (`irreversible_only == false`) subscriber.
-    /// Fails closed with `SubscriberLagged` if a positive `start_block_num` was already evicted
-    /// (from either canonical block retention or fork-churn event eviction).
-    fn initial_live_cursor(&self, start_block_num: u32) -> Result<u64, SubscriberLagged> {
+    /// Returns the archive floor: the first block number this archive can serve gaplessly to an
+    /// `irreversible_only` subscriber (`None` until the first `BlockApplied` is pushed).
+    #[must_use]
+    pub fn archive_floor_block(&self) -> Option<u32> {
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if start_block_num > 0
-            && (start_block_num <= guard.evicted_through_block
-                || start_block_num <= guard.live_evicted_through_block)
+        guard.irreversible_floor()
+    }
+
+    /// Returns the live floor: the first block number a live subscriber can start at gaplessly
+    /// (`>= archive_floor_block`, raised further by fork-churn eviction of the live event ring).
+    #[must_use]
+    pub fn live_floor_block(&self) -> Option<u32> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.live_floor()
+    }
+
+    /// Admits a new subscription and computes its initial cursor, under one read lock so the
+    /// floor, anchor and cursor all describe the same archive state.
+    ///
+    /// - A positive `start_block_num` below the applicable floor (live or irreversible) is
+    ///   rejected: the archive cannot prove it holds every block from there.
+    /// - `start_block_num == 0` tails from the oldest retained event with no gapless guarantee.
+    /// - With an `anchor`, the anchor must be canonical in the archive, and a live cursor starts
+    ///   right after the event that last made the anchor canonical, so the subscriber sees every
+    ///   later fork event, including reverts below `start_block_num`.
+    fn admit_subscription(
+        &self,
+        start_block_num: u32,
+        irreversible_only: bool,
+        anchor: Option<(u32, Checksum256)>,
+    ) -> Result<SubscriptionStart, SubscribeRejection> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An archive that never received a block (fresh start without reversible replay) cannot
+        // judge the anchor; admit it and let the continuity guard, seeded with the anchor id,
+        // require the first delivered block to extend it.
+        if let Some(anchor) = anchor
+            && guard.floor_block.is_some()
+            && !guard.anchor_is_canonical(anchor)
         {
-            return Err(SubscriberLagged);
+            return Err(SubscribeRejection::AnchorNotCanonical {
+                anchor_num: anchor.0,
+            });
         }
-        for entry in &guard.events {
-            if entry.block_num >= start_block_num {
-                return Ok(entry.seq);
-            }
+        let floor = if irreversible_only {
+            guard.irreversible_floor()
+        } else {
+            guard.live_floor()
+        };
+        if start_block_num > 0
+            && let Some(floor) = floor
+            && start_block_num < floor
+        {
+            return Err(SubscribeRejection::BelowFloor {
+                start: start_block_num,
+                floor,
+            });
         }
-        Ok(guard.next_seq)
+        if irreversible_only {
+            return Ok(SubscriptionStart {
+                next_seq: 0,
+                positioned: true,
+            });
+        }
+
+        if let Some((anchor_num, anchor_id)) = anchor {
+            // Every event after the last application of the (still canonical) anchor extends it.
+            // When that application predates the ring, every retained event does.
+            let after_anchor = guard
+                .events
+                .iter()
+                .rev()
+                .find(|e| {
+                    matches!(
+                        &e.event,
+                        DeepStreamEvent::BlockApplied { block_num, block_id, .. }
+                            if *block_num == anchor_num && *block_id == anchor_id
+                    )
+                })
+                .map(|e| e.seq.saturating_add(1));
+            let next_seq = after_anchor
+                .or_else(|| guard.events.front().map(|e| e.seq))
+                .unwrap_or(guard.next_seq);
+            return Ok(SubscriptionStart {
+                next_seq,
+                positioned: true,
+            });
+        }
+
+        let next_seq = guard
+            .events
+            .iter()
+            .find(|e| e.block_num >= start_block_num)
+            .map_or(guard.next_seq, |e| e.seq);
+        Ok(SubscriptionStart {
+            next_seq,
+            positioned: start_block_num == 0,
+        })
     }
 
-    /// Returns `true` if `start_block_num` (> 0) has already been evicted from the bounded ring.
-    fn is_block_evicted(&self, start_block_num: u32) -> bool {
-        if start_block_num == 0 {
-            return false;
-        }
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        start_block_num <= guard.evicted_through_block
-    }
-
-    /// Reads the next matching event for a live (`irreversible_only == false`) subscriber and
-    /// advances `next_seq` past it. Returns `Err(SubscriberLagged)` if unread events were evicted.
+    /// Reads the next event for a live (`irreversible_only == false`) subscriber and advances
+    /// `next_seq` past it. Returns `Err(SubscriberLagged)` if unread events were evicted.
+    ///
+    /// `skip_below` is `Some(start_block_num)` only while the subscription is still positioning
+    /// (no event at or above its start delivered yet). Once positioned, events below the start
+    /// are delivered too: a fork that pops blocks below the start must reach the subscriber as
+    /// `BlockReverted`/`BlockApplied`, mirroring how SHiP rewinds its cursor on a fork.
     fn next_live_event(
         &self,
         next_seq: &mut u64,
-        start_block_num: u32,
+        skip_below: Option<u32>,
     ) -> Result<Option<DeepStreamEvent>, SubscriberLagged> {
         let guard = self
             .inner
@@ -760,7 +1064,7 @@ impl DeepDeltaArchive {
         let start_idx = (*next_seq - first.seq) as usize;
         for entry in guard.events.iter().skip(start_idx) {
             *next_seq = entry.seq.saturating_add(1);
-            if entry.block_num >= start_block_num {
+            if skip_below.is_none_or(|start| entry.block_num >= start) {
                 return Ok(Some(entry.event.clone()));
             }
         }
@@ -769,57 +1073,55 @@ impl DeepDeltaArchive {
     }
 
     /// Reads the next finalized event (`BlockApplied` or `LibAdvanced`) in strict ascending block
-    /// order for an `irreversible_only == true` subscriber. Never leaks reversible or reverted blocks,
-    /// and returns `Err(SubscriberLagged)` if `next_block` was evicted while paused.
+    /// order for an `irreversible_only == true` subscriber. Never leaks reversible or reverted
+    /// blocks.
+    ///
+    /// Strictly contiguous: once a block `<= LIB` is due, exactly that block must be in the
+    /// archive, otherwise the stream fails closed with `Err(SubscriberLagged)` instead of jumping
+    /// to the next retained block. `LibAdvanced(l)` is only emitted once every block `<= l` was.
     fn next_irreversible_event(
         &self,
-        next_block: &mut u32,
-        last_emitted_lib: &mut u32,
+        cursor: &mut IrreversibleCursor,
     ) -> Result<Option<DeepStreamEvent>, SubscriberLagged> {
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *next_block > 0 && *next_block <= guard.evicted_through_block {
+        if !cursor.positioned {
+            // `start_block_num == 0`: tail from the oldest block the archive can serve.
+            let Some(floor) = guard.irreversible_floor() else {
+                return Ok(None);
+            };
+            *cursor = IrreversibleCursor::new(floor);
+        }
+        if cursor.next_block <= guard.evicted_through_block {
             return Err(SubscriberLagged);
         }
         let lib = guard.current_lib;
 
-        let next_blk = if *next_block <= lib {
-            guard
-                .canonical_blocks
-                .range(*next_block..=lib)
-                .next()
-                .map(|(&b, ev)| (b, ev))
-        } else {
-            None
-        };
-
-        let next_lib = if *last_emitted_lib < lib {
-            guard
+        if cursor.last_emitted_lib < lib
+            && let Some((&l, lib_ev)) = guard
                 .lib_events
-                .range((Bound::Excluded(*last_emitted_lib), Bound::Included(lib)))
+                .range((
+                    Bound::Excluded(cursor.last_emitted_lib),
+                    Bound::Included(lib),
+                ))
                 .next()
-                .map(|(&l, ev)| (l, ev))
-        } else {
-            None
-        };
-
-        match (next_blk, next_lib) {
-            (Some((b, blk_ev)), Some((l, _))) if b <= l => {
-                *next_block = b.saturating_add(1);
-                Ok(Some(blk_ev.clone()))
-            }
-            (Some((b, blk_ev)), None) => {
-                *next_block = b.saturating_add(1);
-                Ok(Some(blk_ev.clone()))
-            }
-            (_, Some((l, lib_ev))) => {
-                *last_emitted_lib = l;
-                Ok(Some(lib_ev.clone()))
-            }
-            (None, None) => Ok(None),
+            && l < cursor.next_block
+        {
+            cursor.last_emitted_lib = l;
+            return Ok(Some(lib_ev.clone()));
         }
+
+        if cursor.next_block <= lib {
+            let Some(blk_ev) = guard.canonical_blocks.get(&cursor.next_block) else {
+                // Below the floor, evicted, or never archived: never skip it silently.
+                return Err(SubscriberLagged);
+            };
+            cursor.next_block = cursor.next_block.saturating_add(1);
+            return Ok(Some(blk_ev.clone()));
+        }
+        Ok(None)
     }
 }
 
@@ -1141,8 +1443,16 @@ pub struct DeepApiStatsSnapshot {
     pub total_events_sent: u64,
     /// Total failed or missing `AUTH` attempts rejected.
     pub auth_failures: u64,
-    /// Total subscriptions rejected or aborted due to falling behind the bounded delta archive.
+    /// Total subscriptions rejected or aborted with `ERR_LAGGED` (archive eviction, start below
+    /// the archive floor, rejected resume anchor, or a continuity abort).
     pub lagged_disconnects: u64,
+    /// Subset of `lagged_disconnects`: live streams aborted by the server continuity guard
+    /// because the next archived event did not extend the chain already delivered.
+    #[serde(default)]
+    pub continuity_aborts: u64,
+    /// Current archive floor (`GET_STATUS.delta_begin_block`), `0` while the archive is empty.
+    #[serde(default)]
+    pub archive_floor_block: u32,
 }
 
 /// Lock-free atomic telemetry counters for [`DeepApiServer`].
@@ -1154,9 +1464,30 @@ pub struct DeepApiStats {
     total_events_sent: AtomicU64,
     auth_failures: AtomicU64,
     lagged_disconnects: AtomicU64,
+    continuity_aborts: AtomicU64,
+    archive: Option<ArchiveFloorSource>,
+}
+
+/// Archive handle used only to read the floor at snapshot time (`Debug` prints the floor, not
+/// the archive contents).
+struct ArchiveFloorSource(Arc<DeepDeltaArchive>);
+
+impl fmt::Debug for ArchiveFloorSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ArchiveFloorSource")
+            .field("floor", &self.0.archive_floor_block())
+            .finish()
+    }
 }
 
 impl DeepApiStats {
+    fn for_archive(archive: &Arc<DeepDeltaArchive>) -> Self {
+        Self {
+            archive: Some(ArchiveFloorSource(Arc::clone(archive))),
+            ..Self::default()
+        }
+    }
+
     /// Returns a point-in-time [`DeepApiStatsSnapshot`].
     #[must_use]
     pub fn snapshot(&self) -> DeepApiStatsSnapshot {
@@ -1167,7 +1498,19 @@ impl DeepApiStats {
             total_events_sent: self.total_events_sent.load(Ordering::Relaxed),
             auth_failures: self.auth_failures.load(Ordering::Relaxed),
             lagged_disconnects: self.lagged_disconnects.load(Ordering::Relaxed),
+            continuity_aborts: self.continuity_aborts.load(Ordering::Relaxed),
+            archive_floor_block: self
+                .archive
+                .as_ref()
+                .and_then(|a| a.0.archive_floor_block())
+                .unwrap_or(0),
         }
+    }
+
+    /// Returns total live streams aborted by the server continuity guard.
+    #[must_use]
+    pub fn continuity_aborts(&self) -> u64 {
+        self.continuity_aborts.load(Ordering::Relaxed)
     }
 
     /// Returns the number of currently active clients.
@@ -1762,7 +2105,10 @@ fn decode_scan_page_payload(payload: &[u8]) -> Result<DeepScanResult, DeepApiErr
     })
 }
 
-fn encode_subscribe_filter(filter: &DeepSubscriptionFilter) -> Result<Vec<u8>, DeepApiError> {
+fn encode_subscribe_filter(
+    filter: &DeepSubscriptionFilter,
+    anchor: Option<(u32, Checksum256)>,
+) -> Result<Vec<u8>, DeepApiError> {
     if filter.tables.len() > MAX_SUBSCRIPTION_FILTER_ITEMS
         || filter.contract_codes.len() > MAX_SUBSCRIPTION_FILTER_ITEMS
         || filter.action_filters.len() > MAX_SUBSCRIPTION_FILTER_ITEMS
@@ -1791,6 +2137,9 @@ fn encode_subscribe_filter(filter: &DeepSubscriptionFilter) -> Result<Vec<u8>, D
     if filter.decode_abi {
         flags |= SUB_FLAG_DECODE_ABI;
     }
+    if anchor.is_some() {
+        flags |= SUB_FLAG_ANCHOR;
+    }
     w.write_u8(flags);
     w.write_u32(filter.tables.len() as u32);
     for &t in &filter.tables {
@@ -1805,10 +2154,17 @@ fn encode_subscribe_filter(filter: &DeepSubscriptionFilter) -> Result<Vec<u8>, D
         w.write_u64(acct);
         w.write_u64(act_name);
     }
+    if let Some((anchor_num, anchor_id)) = anchor {
+        w.write_u32(anchor_num);
+        w.write_checksum(&anchor_id);
+    }
     Ok(w.into_bytes())
 }
 
-fn decode_subscribe_filter(payload: &[u8]) -> Result<DeepSubscriptionFilter, DeepApiError> {
+/// Decoded `SUBSCRIBE_DELTAS` request: the filter plus the optional resume anchor.
+type SubscribeRequest = (DeepSubscriptionFilter, Option<(u32, Checksum256)>);
+
+fn decode_subscribe_filter(payload: &[u8]) -> Result<SubscribeRequest, DeepApiError> {
     let mut r = WireReader::new(payload);
     let start_block_num = r.read_u32()?;
     let initial_credits = r.read_u32()?;
@@ -1850,18 +2206,35 @@ fn decode_subscribe_filter(payload: &[u8]) -> Result<DeepSubscriptionFilter, Dee
         action_filters.push((acct, act_name));
     }
 
+    let anchor = if (flags & SUB_FLAG_ANCHOR) != 0 {
+        let anchor_num = r.read_u32()?;
+        let anchor_id = r.read_checksum()?;
+        if anchor_num.checked_add(1) != Some(start_block_num) {
+            return Err(DeepApiError::Protocol(format!(
+                "SUBSCRIBE_DELTAS anchor {anchor_num} must immediately precede start_block_num \
+                 {start_block_num}"
+            )));
+        }
+        Some((anchor_num, anchor_id))
+    } else {
+        None
+    };
+
     r.finish("SUBSCRIBE_DELTAS")?;
-    Ok(DeepSubscriptionFilter {
-        start_block_num,
-        initial_credits,
-        tables,
-        contract_codes,
-        action_filters,
-        include_mutations: (flags & SUB_FLAG_INCLUDE_MUTATIONS) != 0,
-        include_actions: (flags & SUB_FLAG_INCLUDE_ACTIONS) != 0,
-        irreversible_only: (flags & SUB_FLAG_IRREVERSIBLE_ONLY) != 0,
-        decode_abi: (flags & SUB_FLAG_DECODE_ABI) != 0,
-    })
+    Ok((
+        DeepSubscriptionFilter {
+            start_block_num,
+            initial_credits,
+            tables,
+            contract_codes,
+            action_filters,
+            include_mutations: (flags & SUB_FLAG_INCLUDE_MUTATIONS) != 0,
+            include_actions: (flags & SUB_FLAG_INCLUDE_ACTIONS) != 0,
+            irreversible_only: (flags & SUB_FLAG_IRREVERSIBLE_ONLY) != 0,
+            decode_abi: (flags & SUB_FLAG_DECODE_ABI) != 0,
+        },
+        anchor,
+    ))
 }
 
 fn encode_stream_event(event: &DeepStreamEvent) -> Result<RawFrame, DeepApiError> {
@@ -2083,7 +2456,7 @@ impl DeepApiServer {
 
         let listener = TcpListener::bind(config.listen_addr).await?;
         let local_addr = listener.local_addr()?;
-        let stats = Arc::new(DeepApiStats::default());
+        let stats = Arc::new(DeepApiStats::for_archive(&archive));
         let client_semaphore = Arc::new(Semaphore::new(config.max_clients));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -2196,9 +2569,15 @@ impl DeepApiServer {
 struct ActiveSubscription {
     filter: DeepSubscriptionFilter,
     credits: u32,
+    /// Live mode: next archive sequence number to read.
     next_seq: u64,
-    next_irrev_block: u32,
-    last_emitted_lib: u32,
+    /// Live mode: `false` until the first event at or above `start_block_num` was delivered;
+    /// only then are events below the start (fork reverts) passed through.
+    positioned: bool,
+    /// Irreversible mode cursor.
+    irreversible: IrreversibleCursor,
+    /// Server-side continuity guard applied to every event before it is sent.
+    continuity: ContinuityGuard,
 }
 
 async fn perform_server_adep_handshake(
@@ -2298,12 +2677,10 @@ async fn handle_deep_connection(
                 }
 
                 let next_res = if sub.filter.irreversible_only {
-                    archive.next_irreversible_event(
-                        &mut sub.next_irrev_block,
-                        &mut sub.last_emitted_lib,
-                    )
+                    archive.next_irreversible_event(&mut sub.irreversible)
                 } else {
-                    archive.next_live_event(&mut sub.next_seq, sub.filter.start_block_num)
+                    let skip_below = (!sub.positioned).then_some(sub.filter.start_block_num);
+                    archive.next_live_event(&mut sub.next_seq, skip_below)
                 };
 
                 let next_raw = match next_res {
@@ -2326,6 +2703,26 @@ async fn handle_deep_connection(
                 let Some(raw_event) = next_raw else {
                     break;
                 };
+                sub.positioned = true;
+
+                if let Err(detail) = sub.continuity.check(&raw_event) {
+                    stats.lagged_disconnects.fetch_add(1, Ordering::Relaxed);
+                    stats.continuity_aborts.fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        start_block_num = sub.filter.start_block_num,
+                        irreversible_only = sub.filter.irreversible_only,
+                        event_block_num = raw_event.block_num(),
+                        %detail,
+                        "deep_api subscription aborted by continuity guard"
+                    );
+                    active_sub = None;
+                    control_queue.push_back(RawFrame {
+                        msg_type: MSG_ERROR,
+                        payload: encode_error_payload(ERR_LAGGED, &detail),
+                    });
+                    has_ready_outbound = true;
+                    break;
+                }
 
                 let mut filtered = filter_stream_event(&sub.filter, raw_event);
                 if sub.filter.decode_abi
@@ -2740,8 +3137,8 @@ async fn handle_deep_connection(
                     }
 
                     MSG_SUBSCRIBE_DELTAS => {
-                        let filter = match decode_subscribe_filter(&frame.payload) {
-                            Ok(f) => f,
+                        let (filter, anchor) = match decode_subscribe_filter(&frame.payload) {
+                            Ok(req) => req,
                             Err(e) => {
                                 control_queue.push_back(RawFrame {
                                     msg_type: MSG_ERROR,
@@ -2751,50 +3148,34 @@ async fn handle_deep_connection(
                             }
                         };
 
-                        let next_seq = if filter.irreversible_only {
-                            if archive.is_block_evicted(filter.start_block_num) {
+                        let start = match archive.admit_subscription(
+                            filter.start_block_num,
+                            filter.irreversible_only,
+                            anchor,
+                        ) {
+                            Ok(start) => start,
+                            Err(rejection) => {
                                 stats.lagged_disconnects.fetch_add(1, Ordering::Relaxed);
                                 control_queue.push_back(RawFrame {
                                     msg_type: MSG_ERROR,
                                     payload: encode_error_payload(
                                         ERR_LAGGED,
-                                        &format!(
-                                            "requested start_block_num {} has already been evicted from delta archive",
-                                            filter.start_block_num
-                                        ),
+                                        &rejection.message(),
                                     ),
                                 });
                                 continue;
                             }
-                            0
-                        } else {
-                            match archive.initial_live_cursor(filter.start_block_num) {
-                                Ok(seq) => seq,
-                                Err(SubscriberLagged) => {
-                                    stats.lagged_disconnects.fetch_add(1, Ordering::Relaxed);
-                                    control_queue.push_back(RawFrame {
-                                        msg_type: MSG_ERROR,
-                                        payload: encode_error_payload(
-                                            ERR_LAGGED,
-                                            &format!(
-                                                "requested start_block_num {} has already been evicted from delta archive",
-                                                filter.start_block_num
-                                            ),
-                                        ),
-                                    });
-                                    continue;
-                                }
-                            }
                         };
-                        let next_irrev_block = filter.start_block_num;
-                        let last_emitted_lib = filter.start_block_num.saturating_sub(1);
                         let credits = filter.initial_credits;
+                        let irreversible = IrreversibleCursor::new(filter.start_block_num);
+                        let continuity = ContinuityGuard::new(filter.start_block_num, anchor);
                         active_sub = Some(ActiveSubscription {
                             filter,
                             credits,
-                            next_seq,
-                            next_irrev_block,
-                            last_emitted_lib,
+                            next_seq: start.next_seq,
+                            positioned: start.positioned,
+                            irreversible,
+                            continuity,
                         });
                         control_queue.push_back(RawFrame {
                             msg_type: MSG_OK,
@@ -2898,13 +3279,75 @@ async fn handle_deep_connection(
 // Async Rust Client SDK (`DeepApiClient`)
 // ============================================================================
 
+/// Client-side position in a delta stream, used to verify chaining and to resume a
+/// subscription (also on a new connection, via [`DeepApiClient::set_stream_position`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeepStreamPosition {
+    /// Current chain tip `(block_num, block_id)` as delivered by the stream: the last
+    /// `BlockApplied`, or the new head named by the last `BlockReverted`.
+    pub last_block: Option<(u32, Checksum256)>,
+    /// Last `LibAdvanced` `(lib_block_num, lib_block_id)` delivered by the stream (or the anchor
+    /// passed to [`DeepApiClient::subscribe_anchored`]).
+    pub last_lib: Option<(u32, Checksum256)>,
+}
+
+/// Sticky terminal state of the client's current subscription, returned by every
+/// [`DeepApiClient::next_event`] call until the next subscribe.
+#[derive(Debug, Clone)]
+enum ClientTerminal {
+    Server {
+        code: u16,
+        message: String,
+    },
+    Continuity {
+        expected_block: u32,
+        got_block: u32,
+        detail: String,
+    },
+}
+
+impl ClientTerminal {
+    fn to_error(&self) -> DeepApiError {
+        match self {
+            Self::Server { code, message } => DeepApiError::ServerError {
+                code: *code,
+                message: message.clone(),
+            },
+            Self::Continuity {
+                expected_block,
+                got_block,
+                detail,
+            } => DeepApiError::Continuity {
+                expected_block: *expected_block,
+                got_block: *got_block,
+                detail: detail.clone(),
+            },
+        }
+    }
+}
+
+/// Error codes the server sends when it aborts the active subscription from the delivery path
+/// (`ERR_LAGGED`, an oversized outbound event, an encode failure).
+const fn is_stream_abort_code(code: u16) -> bool {
+    matches!(code, ERR_LAGGED | ERR_FRAME_TOO_LARGE | ERR_INTERNAL)
+}
+
 /// Async Rust client SDK for the `ADEP` v1 Deep API binary TCP protocol.
+///
+/// By default the client verifies stream continuity: every `BlockApplied` must extend the last
+/// delivered block (`block_num + 1` and matching `previous_id`), and every `BlockReverted` must
+/// pop exactly the last delivered head. A break is returned as [`DeepApiError::Continuity`].
 pub struct DeepApiClient {
     reader: FrameReader<tokio::net::tcp::OwnedReadHalf>,
     writer: tokio::net::tcp::OwnedWriteHalf,
     max_frame_bytes: usize,
     io_timeout: Duration,
     pending_events: VecDeque<DeepStreamEvent>,
+    position: DeepStreamPosition,
+    verify_continuity: bool,
+    terminal: Option<ClientTerminal>,
+    /// `true` while the server holds a subscription for this connection.
+    server_sub_active: bool,
 }
 
 impl DeepApiClient {
@@ -2965,6 +3408,10 @@ impl DeepApiClient {
             max_frame_bytes,
             io_timeout,
             pending_events: VecDeque::new(),
+            position: DeepStreamPosition::default(),
+            verify_continuity: true,
+            terminal: None,
+            server_sub_active: false,
         };
 
         if let Some(token) = auth_token {
@@ -2983,7 +3430,17 @@ impl DeepApiClient {
         .map_err(|_| DeepApiError::Timeout(self.io_timeout))?
     }
 
-    async fn read_control_frame(&mut self, expected_type: u8) -> Result<RawFrame, DeepApiError> {
+    /// Reads frames until the reply of type `expected_type` arrives, buffering interleaved stream
+    /// events for [`Self::next_event`].
+    ///
+    /// When `lagged_is_reply` is `false`, an `ERR_LAGGED` arriving meanwhile is the abort of the
+    /// active subscription, not this RPC's reply: it is stored and returned by the next
+    /// [`Self::next_event`] (after the events buffered before it) instead of being lost.
+    async fn read_control_frame(
+        &mut self,
+        expected_type: u8,
+        lagged_is_reply: bool,
+    ) -> Result<RawFrame, DeepApiError> {
         let timeout = self.io_timeout;
         tokio::time::timeout(timeout, async {
             loop {
@@ -2995,10 +3452,22 @@ impl DeepApiClient {
                         if code == ERR_UNAUTHORIZED {
                             return Err(DeepApiError::Unauthorized(message));
                         }
+                        if code == ERR_LAGGED && !lagged_is_reply {
+                            self.server_sub_active = false;
+                            if self.terminal.is_none() {
+                                self.terminal = Some(ClientTerminal::Server { code, message });
+                            }
+                            continue;
+                        }
                         return Err(DeepApiError::ServerError { code, message });
                     }
                     MSG_BLOCK_APPLIED | MSG_BLOCK_REVERTED | MSG_LIB_ADVANCED => {
                         let ev = decode_stream_event(frame.msg_type, &frame.payload)?;
+                        if self.terminal.is_some() {
+                            // The subscription already ended (or broke); nothing after that
+                            // point may be handed to the application.
+                            continue;
+                        }
                         if self.pending_events.len() >= MAX_CLIENT_PENDING_EVENTS {
                             return Err(DeepApiError::Protocol(
                                 "client buffered event backlog exceeded during RPC".into(),
@@ -3023,14 +3492,14 @@ impl DeepApiClient {
         let mut w = WireWriter::with_capacity(4 + token.len());
         w.write_bytes(token.as_bytes())?;
         self.send_frame(MSG_AUTH, &w.into_bytes()).await?;
-        let _ = self.read_control_frame(MSG_OK).await?;
+        let _ = self.read_control_frame(MSG_OK, false).await?;
         Ok(())
     }
 
     /// Queries node head/LIB status, commitment digest, and archive bounds (`GET_STATUS 0x02`).
     pub async fn get_status(&mut self) -> Result<DeepApiStatus, DeepApiError> {
         self.send_frame(MSG_GET_STATUS, &[]).await?;
-        let frame = self.read_control_frame(MSG_STATUS).await?;
+        let frame = self.read_control_frame(MSG_STATUS, false).await?;
         decode_status_payload(&frame.payload)
     }
 
@@ -3045,7 +3514,7 @@ impl DeepApiClient {
     ) -> Result<DeepScanResult, DeepApiError> {
         let payload = encode_scan_prefix_req(slot_id, prefix, after_key, limit, decode_abi)?;
         self.send_frame(MSG_SCAN_PREFIX, &payload).await?;
-        let frame = self.read_control_frame(MSG_SCAN_PAGE).await?;
+        let frame = self.read_control_frame(MSG_SCAN_PAGE, false).await?;
         decode_scan_page_payload(&frame.payload)
     }
 
@@ -3063,16 +3532,129 @@ impl DeepApiClient {
         let payload =
             encode_scan_contract_rows_req(code, scope, table, after_key, limit, decode_abi)?;
         self.send_frame(MSG_SCAN_CONTRACT_ROWS, &payload).await?;
-        let frame = self.read_control_frame(MSG_SCAN_PAGE).await?;
+        let frame = self.read_control_frame(MSG_SCAN_PAGE, false).await?;
         decode_scan_page_payload(&frame.payload)
     }
 
-    /// Starts (or replaces) a filtered, credit-paced live delta stream (`SUBSCRIBE_DELTAS 0x05`).
-    pub async fn subscribe(&mut self, filter: &DeepSubscriptionFilter) -> Result<(), DeepApiError> {
-        let payload = encode_subscribe_filter(filter)?;
+    /// Sends one `SUBSCRIBE_DELTAS`, first cancelling a subscription the server still holds so
+    /// that an `ERR_LAGGED` can only be this request's reply. Events read before the `OK`
+    /// belong to the previous subscription (the server sends control replies before events)
+    /// and are discarded.
+    async fn subscribe_request(
+        &mut self,
+        filter: &DeepSubscriptionFilter,
+        anchor: Option<(u32, Checksum256)>,
+    ) -> Result<(), DeepApiError> {
+        if self.server_sub_active {
+            self.unsubscribe().await?;
+        }
+        let payload = encode_subscribe_filter(filter, anchor)?;
         self.send_frame(MSG_SUBSCRIBE_DELTAS, &payload).await?;
-        let _ = self.read_control_frame(MSG_OK).await?;
+        let reply = self.read_control_frame(MSG_OK, true).await;
+        self.pending_events.clear();
+        self.terminal = None;
+        reply?;
+        self.server_sub_active = true;
         Ok(())
+    }
+
+    /// Sends an anchored `SUBSCRIBE_DELTAS`, falling back to client-only anchoring when the
+    /// server predates the anchor flag (it rejects unknown flags with `ERR_BAD_REQUEST`).
+    async fn subscribe_request_anchored(
+        &mut self,
+        filter: &DeepSubscriptionFilter,
+        anchor: (u32, Checksum256),
+    ) -> Result<(), DeepApiError> {
+        match self.subscribe_request(filter, Some(anchor)).await {
+            Err(DeepApiError::ServerError {
+                code: ERR_BAD_REQUEST,
+                ..
+            }) => self.subscribe_request(filter, None).await,
+            other => other,
+        }
+    }
+
+    /// Starts (or replaces) a filtered, credit-paced live delta stream (`SUBSCRIBE_DELTAS 0x05`).
+    ///
+    /// Resets the client stream position: the first delivered block is accepted as is and every
+    /// later event is verified against it. For a hash-chained hand-off from a scan watermark use
+    /// [`Self::subscribe_anchored`].
+    pub async fn subscribe(&mut self, filter: &DeepSubscriptionFilter) -> Result<(), DeepApiError> {
+        self.subscribe_request(filter, None).await?;
+        self.position = DeepStreamPosition::default();
+        Ok(())
+    }
+
+    /// Subscribes right after a final `anchor` block the application already holds, typically
+    /// a scan page's `(lib_block_num, lib_block_id)`. `filter.start_block_num` is replaced by
+    /// `anchor.0 + 1`.
+    ///
+    /// The server verifies the anchor is canonical (`ERR_LAGGED` otherwise) and the client
+    /// verifies the first delivered block's `previous_id` equals the anchor id.
+    pub async fn subscribe_anchored(
+        &mut self,
+        filter: &DeepSubscriptionFilter,
+        anchor: (u32, Checksum256),
+    ) -> Result<(), DeepApiError> {
+        let filter = anchored_filter(filter, anchor)?;
+        self.subscribe_request_anchored(&filter, anchor).await?;
+        self.position = DeepStreamPosition {
+            last_block: Some(anchor),
+            last_lib: Some(anchor),
+        };
+        Ok(())
+    }
+
+    /// Resumes the stream right after the last block this client consumed (see
+    /// [`Self::stream_position`]; on a new connection, restore it first with
+    /// [`Self::set_stream_position`]). `filter.start_block_num` is replaced by
+    /// `last_block.0 + 1`.
+    ///
+    /// If that block is no longer canonical (a fork replaced it while disconnected) or the server
+    /// no longer holds it, returns [`DeepApiError::AnchorMismatch`] carrying the last LIB seen:
+    /// roll application state back to it and call [`Self::subscribe_anchored`] there.
+    pub async fn resume(&mut self, filter: &DeepSubscriptionFilter) -> Result<(), DeepApiError> {
+        let position = self.position;
+        let Some(anchor) = position.last_block else {
+            return Err(DeepApiError::InvalidConfig(
+                "resume requires a stream position; subscribe first or restore one with \
+                 set_stream_position"
+                    .into(),
+            ));
+        };
+        let filter = anchored_filter(filter, anchor)?;
+        match self.subscribe_request_anchored(&filter, anchor).await {
+            Ok(()) => {
+                self.position = position;
+                Ok(())
+            }
+            Err(DeepApiError::ServerError {
+                code: ERR_LAGGED,
+                message,
+            }) => Err(DeepApiError::AnchorMismatch {
+                lib: position.last_lib,
+                detail: message,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Returns the client's current stream position (last delivered tip and LIB).
+    #[must_use]
+    pub const fn stream_position(&self) -> DeepStreamPosition {
+        self.position
+    }
+
+    /// Restores a stream position, e.g. one saved from a previous connection, before
+    /// [`Self::resume`]. Do not call while a subscription is streaming.
+    pub const fn set_stream_position(&mut self, position: DeepStreamPosition) {
+        self.position = position;
+    }
+
+    /// Enables or disables client-side continuity verification (enabled by default). The stream
+    /// position is tracked either way.
+    pub const fn set_verify_continuity(&mut self, verify: bool) {
+        self.verify_continuity = verify;
     }
 
     /// Replenishes flow-control delivery credits by `credits` (`ACK_CREDITS 0x06`).
@@ -3083,6 +3665,8 @@ impl DeepApiClient {
     }
 
     /// Cancels the active delta subscription and drains any in-flight events until `OK` (`UNSUBSCRIBE 0x07`).
+    ///
+    /// Keeps the stream position, so [`Self::resume`] can continue from it later.
     pub async fn unsubscribe(&mut self) -> Result<(), DeepApiError> {
         self.send_frame(MSG_UNSUBSCRIBE, &[]).await?;
         let timeout = self.io_timeout;
@@ -3092,10 +3676,16 @@ impl DeepApiClient {
                 match frame.msg_type {
                     MSG_OK => {
                         self.pending_events.clear();
+                        self.terminal = None;
+                        self.server_sub_active = false;
                         return Ok(());
                     }
                     MSG_ERROR => {
                         let (code, message) = decode_error_payload(&frame.payload)?;
+                        if is_stream_abort_code(code) {
+                            // The subscription ended before UNSUBSCRIBE reached the server.
+                            continue;
+                        }
                         return Err(DeepApiError::ServerError { code, message });
                     }
                     MSG_BLOCK_APPLIED | MSG_BLOCK_REVERTED | MSG_LIB_ADVANCED => {
@@ -3117,22 +3707,35 @@ impl DeepApiClient {
     ///
     /// Cancel-safe: may be freely wrapped in `tokio::time::timeout` or `tokio::select!` without
     /// corrupting TCP frame alignment.
+    ///
+    /// Once the subscription ended (server abort such as `ERR_LAGGED`, or a continuity break),
+    /// every call returns that error until the next subscribe.
     pub async fn next_event(&mut self) -> Result<DeepStreamEvent, DeepApiError> {
         if let Some(ev) = self.pending_events.pop_front() {
-            return Ok(ev);
+            return self.track_event(ev);
+        }
+        if let Some(terminal) = &self.terminal {
+            return Err(terminal.to_error());
         }
         let frame = self.reader.read_frame().await?;
         match frame.msg_type {
             MSG_BLOCK_APPLIED | MSG_BLOCK_REVERTED | MSG_LIB_ADVANCED => {
-                decode_stream_event(frame.msg_type, &frame.payload)
+                let ev = decode_stream_event(frame.msg_type, &frame.payload)?;
+                self.track_event(ev)
             }
             MSG_ERROR => {
                 let (code, message) = decode_error_payload(&frame.payload)?;
                 if code == ERR_UNAUTHORIZED {
-                    Err(DeepApiError::Unauthorized(message))
-                } else {
-                    Err(DeepApiError::ServerError { code, message })
+                    return Err(DeepApiError::Unauthorized(message));
                 }
+                if is_stream_abort_code(code) {
+                    self.server_sub_active = false;
+                    self.terminal = Some(ClientTerminal::Server {
+                        code,
+                        message: message.clone(),
+                    });
+                }
+                Err(DeepApiError::ServerError { code, message })
             }
             other => Err(DeepApiError::Protocol(format!(
                 "unexpected opcode 0x{other:02x} while awaiting stream event"
@@ -3140,10 +3743,528 @@ impl DeepApiClient {
         }
     }
 
+    /// Verifies `event` against the stream position and advances it.
+    fn track_event(&mut self, event: DeepStreamEvent) -> Result<DeepStreamEvent, DeepApiError> {
+        match &event {
+            DeepStreamEvent::BlockApplied {
+                block_num,
+                block_id,
+                previous_id,
+                ..
+            } => {
+                if self.verify_continuity
+                    && let Some((last_num, last_id)) = self.position.last_block
+                {
+                    let expected = last_num.saturating_add(1);
+                    if *block_num != expected {
+                        return Err(self.break_continuity(
+                            expected,
+                            *block_num,
+                            "block number does not follow the last delivered block",
+                        ));
+                    }
+                    if *previous_id != last_id {
+                        return Err(self.break_continuity(
+                            expected,
+                            *block_num,
+                            "previous_id does not match the last delivered block id",
+                        ));
+                    }
+                }
+                self.position.last_block = Some((*block_num, *block_id));
+            }
+            DeepStreamEvent::BlockReverted {
+                block_num,
+                block_id,
+                new_head_block_num,
+                new_head_block_id,
+            } => {
+                if self.verify_continuity
+                    && let Some((last_num, last_id)) = self.position.last_block
+                    && (*block_num != last_num || *block_id != last_id)
+                {
+                    return Err(self.break_continuity(
+                        last_num,
+                        *block_num,
+                        "reverted block is not the last delivered head",
+                    ));
+                }
+                self.position.last_block = Some((*new_head_block_num, *new_head_block_id));
+            }
+            DeepStreamEvent::LibAdvanced {
+                lib_block_num,
+                lib_block_id,
+                ..
+            } => {
+                // LIB only moves forward. An anchored or resumed cursor re-delivers LibAdvanced
+                // events that trail the anchor block (the core emits IrreversibleAdvanced after
+                // the BlockApplied that raised it); letting them lower `last_lib` would make the
+                // AnchorMismatch recovery roll back below data the application already holds.
+                if self
+                    .position
+                    .last_lib
+                    .is_none_or(|(n, _)| *lib_block_num > n)
+                {
+                    self.position.last_lib = Some((*lib_block_num, *lib_block_id));
+                }
+            }
+        }
+        Ok(event)
+    }
+
+    fn break_continuity(
+        &mut self,
+        expected_block: u32,
+        got_block: u32,
+        detail: &str,
+    ) -> DeepApiError {
+        let terminal = ClientTerminal::Continuity {
+            expected_block,
+            got_block,
+            detail: detail.to_owned(),
+        };
+        let err = terminal.to_error();
+        self.terminal = Some(terminal);
+        // Anything buffered after the break cannot be applied either.
+        self.pending_events.clear();
+        err
+    }
+
     /// Sends a liveness `PING (0x08)` with opaque `payload` and verifies the echoed `PONG (0x87)`.
     pub async fn ping(&mut self, payload: &[u8]) -> Result<Vec<u8>, DeepApiError> {
         self.send_frame(MSG_PING, payload).await?;
-        let frame = self.read_control_frame(MSG_PONG).await?;
+        let frame = self.read_control_frame(MSG_PONG, false).await?;
         Ok(frame.payload)
+    }
+}
+
+/// Returns `filter` with `start_block_num = anchor.0 + 1`.
+fn anchored_filter(
+    filter: &DeepSubscriptionFilter,
+    anchor: (u32, Checksum256),
+) -> Result<DeepSubscriptionFilter, DeepApiError> {
+    let start_block_num = anchor.0.checked_add(1).ok_or_else(|| {
+        DeepApiError::InvalidConfig(format!("anchor block {} has no successor", anchor.0))
+    })?;
+    Ok(DeepSubscriptionFilter {
+        start_block_num,
+        ..filter.clone()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u32) -> Checksum256 {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        Checksum256::from_bytes(bytes)
+    }
+
+    fn fork_id(n: u32, fork: u8) -> Checksum256 {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        bytes[31] = fork;
+        Checksum256::from_bytes(bytes)
+    }
+
+    fn applied(
+        n: u32,
+        block_id: Checksum256,
+        previous_id: Checksum256,
+        lib: u32,
+    ) -> DeepStreamEvent {
+        DeepStreamEvent::BlockApplied {
+            block_num: n,
+            block_id,
+            previous_id,
+            timestamp_us: i64::from(n),
+            producer: 1,
+            lib_block_num: lib,
+            mutations: Vec::new(),
+            actions: Vec::new(),
+        }
+    }
+
+    fn push_chain(archive: &DeepDeltaArchive, range: std::ops::RangeInclusive<u32>, lib: u32) {
+        for n in range {
+            archive.push(applied(n, id(n), id(n - 1), lib));
+        }
+    }
+
+    fn reverted(n: u32, block_id: Checksum256, head_id: Checksum256) -> DeepStreamEvent {
+        DeepStreamEvent::BlockReverted {
+            block_num: n,
+            block_id,
+            new_head_block_num: n - 1,
+            new_head_block_id: head_id,
+        }
+    }
+
+    fn lib_advanced(n: u32) -> DeepStreamEvent {
+        DeepStreamEvent::LibAdvanced {
+            lib_block_num: n,
+            lib_block_id: id(n),
+            state_commitment: None,
+        }
+    }
+
+    fn drain_irreversible(
+        archive: &DeepDeltaArchive,
+        cursor: &mut IrreversibleCursor,
+    ) -> Result<Vec<DeepStreamEvent>, SubscriberLagged> {
+        let mut out = Vec::new();
+        while let Some(ev) = archive.next_irreversible_event(cursor)? {
+            out.push(ev);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn archive_rejects_live_start_below_floor_after_fresh_start() {
+        let archive = DeepDeltaArchive::new(128);
+        push_chain(&archive, 1_000..=1_010, 999);
+        assert_eq!(archive.archive_floor_block(), Some(1_000));
+        assert_eq!(archive.live_floor_block(), Some(1_000));
+
+        // Before the fix the cursor silently jumped forward to block 1000.
+        assert_eq!(
+            archive.admit_subscription(500, false, None),
+            Err(SubscribeRejection::BelowFloor {
+                start: 500,
+                floor: 1_000
+            })
+        );
+        let ok = archive
+            .admit_subscription(1_000, false, None)
+            .expect("start at floor is admitted");
+        assert!(!ok.positioned);
+        let mut seq = ok.next_seq;
+        assert_eq!(
+            archive
+                .next_live_event(&mut seq, Some(1_000))
+                .expect("event")
+                .map(|e| e.block_num()),
+            Some(1_000)
+        );
+        // `start == 0` keeps its tail-from-oldest meaning.
+        assert!(
+            archive
+                .admit_subscription(0, false, None)
+                .expect("start 0")
+                .positioned
+        );
+    }
+
+    #[test]
+    fn irreversible_start_below_floor_is_lagged() {
+        let archive = DeepDeltaArchive::new(128);
+        push_chain(&archive, 1_000..=1_010, 1_010);
+        let rejection = archive
+            .admit_subscription(500, true, None)
+            .expect_err("start below the floor must be rejected");
+        assert_eq!(
+            rejection,
+            SubscribeRejection::BelowFloor {
+                start: 500,
+                floor: 1_000
+            }
+        );
+        assert!(rejection.message().contains("below archive floor 1000"));
+        // Even if admission were bypassed, the stream itself fails closed.
+        let mut cursor = IrreversibleCursor::new(500);
+        assert_eq!(
+            archive.next_irreversible_event(&mut cursor),
+            Err(SubscriberLagged)
+        );
+        assert_eq!(archive.delta_bounds(), (1_000, 1_010));
+    }
+
+    #[test]
+    fn irreversible_admission_ignores_fork_churn_eviction() {
+        // retain 8 blocks => at most 32 sequenced events.
+        let archive = DeepDeltaArchive::new(8);
+        push_chain(&archive, 101..=106, 106);
+        for cycle in 0u8..17 {
+            let fork = fork_id(107, cycle);
+            archive.push(applied(107, fork, id(106), 106));
+            archive.push(reverted(107, fork, id(106)));
+        }
+        assert_eq!(archive.retained_block_count(), 6);
+        assert!(archive.live_floor_block().expect("live floor") > 106);
+        assert_eq!(archive.archive_floor_block(), Some(101));
+
+        assert!(matches!(
+            archive.admit_subscription(101, false, None),
+            Err(SubscribeRejection::BelowFloor { start: 101, .. })
+        ));
+        archive
+            .admit_subscription(101, true, None)
+            .expect("irreversible start inside canonical retention is admitted");
+        let mut cursor = IrreversibleCursor::new(101);
+        let blocks: Vec<u32> = drain_irreversible(&archive, &mut cursor)
+            .expect("no lag")
+            .iter()
+            .map(DeepStreamEvent::block_num)
+            .collect();
+        assert_eq!(blocks, vec![101, 102, 103, 104, 105, 106]);
+    }
+
+    #[test]
+    fn irreversible_start_zero_tails_from_floor() {
+        let archive = DeepDeltaArchive::new(64);
+        let mut empty_cursor = IrreversibleCursor::new(0);
+        assert_eq!(archive.next_irreversible_event(&mut empty_cursor), Ok(None));
+
+        push_chain(&archive, 50..=55, 55);
+        archive.push(lib_advanced(55));
+        let got = drain_irreversible(&archive, &mut empty_cursor).expect("no lag");
+        let nums: Vec<u32> = got.iter().map(DeepStreamEvent::block_num).collect();
+        assert_eq!(nums, vec![50, 51, 52, 53, 54, 55, 55]);
+        assert!(matches!(got[6], DeepStreamEvent::LibAdvanced { .. }));
+
+        let mut fresh = IrreversibleCursor::new(0);
+        let first = archive
+            .next_irreversible_event(&mut fresh)
+            .expect("no lag")
+            .expect("event");
+        assert_eq!(first.block_num(), 50);
+    }
+
+    #[test]
+    fn irreversible_stream_fails_closed_on_internal_gap() {
+        let archive = DeepDeltaArchive::new(64);
+        archive.push(applied(10, id(10), id(9), 10));
+        archive.push(applied(12, id(12), id(11), 12));
+        archive.push(lib_advanced(12));
+        let mut cursor = IrreversibleCursor::new(10);
+        let first = archive
+            .next_irreversible_event(&mut cursor)
+            .expect("no lag")
+            .expect("block 10");
+        assert_eq!(first.block_num(), 10);
+        // Before the fix the stream jumped from 10 to 12 and then emitted LibAdvanced(12).
+        assert_eq!(
+            archive.next_irreversible_event(&mut cursor),
+            Err(SubscriberLagged)
+        );
+    }
+
+    #[test]
+    fn irreversible_lib_advanced_only_after_its_blocks() {
+        let archive = DeepDeltaArchive::new(64);
+        push_chain(&archive, 20..=22, 19);
+        archive.push(lib_advanced(21));
+        archive.push(lib_advanced(22));
+        let mut cursor = IrreversibleCursor::new(20);
+        let got = drain_irreversible(&archive, &mut cursor).expect("no lag");
+        let kinds: Vec<(bool, u32)> = got
+            .iter()
+            .map(|e| {
+                (
+                    matches!(e, DeepStreamEvent::LibAdvanced { .. }),
+                    e.block_num(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (false, 20),
+                (false, 21),
+                (true, 21),
+                (false, 22),
+                (true, 22)
+            ]
+        );
+    }
+
+    #[test]
+    fn live_positioning_skips_only_until_start_then_delivers_fork_events_below_it() {
+        let archive = DeepDeltaArchive::new(64);
+        push_chain(&archive, 101..=104, 100);
+        let start = archive
+            .admit_subscription(106, false, None)
+            .expect("start above head is admitted");
+        assert!(!start.positioned);
+        let mut seq = start.next_seq;
+        // Unpositioned: Applied(105) is below the start and skipped.
+        archive.push(applied(105, id(105), id(104), 100));
+        assert_eq!(archive.next_live_event(&mut seq, Some(106)), Ok(None));
+        archive.push(applied(106, id(106), id(105), 100));
+        assert_eq!(
+            archive
+                .next_live_event(&mut seq, Some(106))
+                .expect("event")
+                .map(|e| e.block_num()),
+            Some(106)
+        );
+        // Positioned: the fork popping 106 and 105 is delivered in full.
+        archive.push(reverted(106, id(106), id(105)));
+        archive.push(reverted(105, id(105), id(104)));
+        archive.push(applied(105, fork_id(105, 1), id(104), 100));
+        let mut guard = ContinuityGuard::new(106, None);
+        guard
+            .check(&applied(106, id(106), id(105), 100))
+            .expect("first block");
+        let mut tail = Vec::new();
+        while let Some(ev) = archive.next_live_event(&mut seq, None).expect("no lag") {
+            guard.check(&ev).expect("chain stays continuous");
+            tail.push(ev.block_num());
+        }
+        assert_eq!(tail, vec![106, 105, 105]);
+    }
+
+    #[test]
+    fn continuity_guard_rejects_gaps_wrong_reverts_and_foreign_parents() {
+        let mut guard = ContinuityGuard::new(10, None);
+        assert!(guard.check(&applied(11, id(11), id(10), 0)).is_err());
+        guard.check(&applied(10, id(10), id(9), 0)).expect("10");
+        assert!(
+            guard
+                .check(&applied(11, id(11), fork_id(10, 7), 0))
+                .is_err(),
+            "previous_id must equal the delivered tip"
+        );
+        assert!(guard.check(&reverted(9, id(9), id(8))).is_err());
+        assert!(guard.check(&reverted(10, fork_id(10, 7), id(9))).is_err());
+        guard.check(&lib_advanced(3)).expect("LIB is not chained");
+        guard.check(&reverted(10, id(10), id(9))).expect("pop 10");
+        guard
+            .check(&applied(10, fork_id(10, 2), id(9), 0))
+            .expect("replacement 10");
+
+        let mut anchored = ContinuityGuard::new(21, Some((20, id(20))));
+        assert!(
+            anchored
+                .check(&applied(21, id(21), fork_id(20, 1), 0))
+                .is_err()
+        );
+        let mut unpositioned = ContinuityGuard::new(0, None);
+        unpositioned
+            .check(&applied(77, id(77), id(76), 0))
+            .expect("start 0 accepts any first block");
+    }
+
+    #[test]
+    fn anchored_admission_verifies_canonical_anchor_and_positions_after_it() {
+        let archive = DeepDeltaArchive::new(64);
+        push_chain(&archive, 101..=104, 100);
+        // Fork at 105: 105a applied, popped, 105b applied.
+        archive.push(applied(105, fork_id(105, 0xA), id(104), 100));
+        archive.push(reverted(105, fork_id(105, 0xA), id(104)));
+        archive.push(applied(105, fork_id(105, 0xB), id(104), 100));
+
+        // Anchor at floor - 1 is verified through block 101's previous_id.
+        archive
+            .admit_subscription(101, false, Some((100, id(100))))
+            .expect("floor - 1 anchor");
+        assert!(matches!(
+            archive.admit_subscription(101, false, Some((100, fork_id(100, 1)))),
+            Err(SubscribeRejection::AnchorNotCanonical { anchor_num: 100 })
+        ));
+        assert!(matches!(
+            archive.admit_subscription(106, false, Some((105, fork_id(105, 0xA)))),
+            Err(SubscribeRejection::AnchorNotCanonical { anchor_num: 105 })
+        ));
+        assert!(matches!(
+            archive.admit_subscription(99, false, Some((98, id(98)))),
+            Err(SubscribeRejection::AnchorNotCanonical { anchor_num: 98 })
+        ));
+
+        // Anchored at 104: the cursor starts right after Applied(104), so the subscriber sees the
+        // whole fork at 105, which extends 104 consistently.
+        let start = archive
+            .admit_subscription(105, false, Some((104, id(104))))
+            .expect("canonical anchor");
+        assert!(start.positioned);
+        let mut seq = start.next_seq;
+        let mut guard = ContinuityGuard::new(105, Some((104, id(104))));
+        let mut got = Vec::new();
+        while let Some(ev) = archive.next_live_event(&mut seq, None).expect("no lag") {
+            guard.check(&ev).expect("anchored stream is continuous");
+            got.push(ev);
+        }
+        assert_eq!(got.len(), 3);
+
+        // Anchored at the current head: nothing to replay.
+        let head = archive
+            .admit_subscription(106, false, Some((105, fork_id(105, 0xB))))
+            .expect("head anchor");
+        let mut seq = head.next_seq;
+        assert_eq!(archive.next_live_event(&mut seq, None), Ok(None));
+    }
+
+    #[test]
+    fn anchored_admission_on_empty_archive_defers_to_the_continuity_guard() {
+        // A restarted node without reversible replay holds nothing yet; refusing the anchor here
+        // would loop the documented LIB recovery until the next block arrives.
+        let archive = DeepDeltaArchive::new(64);
+        for irreversible_only in [false, true] {
+            let start = archive
+                .admit_subscription(51, irreversible_only, Some((50, id(50))))
+                .expect("anchor admitted on an empty archive");
+            assert!(start.positioned);
+        }
+        let start = archive
+            .admit_subscription(51, false, Some((50, id(50))))
+            .expect("admitted");
+        archive.push(applied(51, id(51), fork_id(50, 1), 50));
+        let mut seq = start.next_seq;
+        let ev = archive
+            .next_live_event(&mut seq, None)
+            .expect("no lag")
+            .expect("block 51");
+        // The first block must still extend the anchor.
+        let mut guard = ContinuityGuard::new(51, Some((50, id(50))));
+        assert!(guard.check(&ev).is_err());
+
+        // Once the archive holds blocks, the anchor is verified against them again.
+        assert!(matches!(
+            archive.admit_subscription(51, false, Some((50, id(50)))),
+            Err(SubscribeRejection::AnchorNotCanonical { anchor_num: 50 })
+        ));
+    }
+
+    #[test]
+    fn subscribe_codec_round_trips_anchor_and_rejects_misplaced_anchor() {
+        let filter = DeepSubscriptionFilter {
+            start_block_num: 43,
+            ..DeepSubscriptionFilter::default()
+        };
+        let plain = encode_subscribe_filter(&filter, None).expect("encode");
+        assert_eq!(
+            decode_subscribe_filter(&plain).expect("decode"),
+            (filter.clone(), None)
+        );
+
+        let anchored = encode_subscribe_filter(&filter, Some((42, id(42)))).expect("encode");
+        assert_eq!(anchored.len(), plain.len() + 36);
+        assert_eq!(anchored[8] & SUB_FLAG_ANCHOR, SUB_FLAG_ANCHOR);
+        assert_eq!(
+            decode_subscribe_filter(&anchored).expect("decode"),
+            (filter.clone(), Some((42, id(42))))
+        );
+
+        let misplaced = encode_subscribe_filter(&filter, Some((40, id(40)))).expect("encode");
+        assert!(decode_subscribe_filter(&misplaced).is_err());
+
+        // A flag without its trailing anchor bytes is truncated.
+        let mut truncated = plain;
+        truncated[8] |= SUB_FLAG_ANCHOR;
+        assert!(decode_subscribe_filter(&truncated).is_err());
+    }
+
+    #[test]
+    fn stats_snapshot_reports_archive_floor() {
+        let archive = Arc::new(DeepDeltaArchive::new(16));
+        let stats = DeepApiStats::for_archive(&archive);
+        assert_eq!(stats.snapshot().archive_floor_block, 0);
+        push_chain(&archive, 7..=9, 6);
+        let snap = stats.snapshot();
+        assert_eq!(snap.archive_floor_block, 7);
+        assert_eq!(snap.continuity_aborts, 0);
+        assert!(format!("{stats:?}").contains("floor"));
     }
 }
