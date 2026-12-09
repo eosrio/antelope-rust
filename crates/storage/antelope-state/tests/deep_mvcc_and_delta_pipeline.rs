@@ -194,6 +194,7 @@ fn mvcc_scan_prefix_pagination_and_edge_cases_match_across_all_backends() {
     let expected_wm = MvccWatermark {
         lib_block_num: 42,
         lib_block_id: block_id_for(42),
+        lib_block_time_us: None,
     };
     let ops = vec![
         checkpoint_op(42),
@@ -652,6 +653,7 @@ fn scan_contract_kv_at_watermark_filters_code_scope_table_against_chain_state_al
     let expected_wm = MvccWatermark {
         lib_block_num: 50,
         lib_block_id: block_id_for(50),
+        lib_block_time_us: None,
     };
 
     let backends: [(&str, &dyn FinalizedBackend); 3] = [
@@ -1249,4 +1251,312 @@ fn rolling_sha256_commitment_hook_is_bit_exact_across_mem_redb_and_mdbx_and_matc
         RollingSha256CommitmentHook::compute_next(Checksum256::ZERO, &ws_upsert_empty),
         RollingSha256CommitmentHook::compute_next(Checksum256::ZERO, &ws_delete)
     );
+}
+
+#[test]
+fn prr045_pinned_read_scope_keeps_mdbx_and_redb_scans_consistent_with_concurrent_writer() {
+    use antelope_state::{
+        FinalizedCheckpointV2, META_CHECKPOINT_V2_KEY, scan_contract_kv_at_watermark_bounded,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(MemBackend::new());
+    let redb = Arc::new(
+        RedbBackend::open_or_create(tmp.path().join("pinned.redb"), DurabilityMode::Deferred)
+            .unwrap(),
+    );
+    let mdbx = Arc::new(
+        MdbxBackend::open_or_create(tmp.path().join("pinned_mdbx"), DurabilityMode::NoMetaSync)
+            .unwrap(),
+    );
+
+    assert!(!mem.supports_snapshot_reads());
+    assert!(redb.supports_snapshot_reads());
+    assert!(mdbx.supports_snapshot_reads());
+    let shared_mdbx: Arc<dyn FinalizedBackend> = Arc::clone(&mdbx) as Arc<dyn FinalizedBackend>;
+    assert!(shared_mdbx.supports_snapshot_reads());
+
+    let ckpt_v2_10 = FinalizedCheckpointV2 {
+        block_num: 10,
+        block_id: *block_id_for(10).as_bytes(),
+        block_time_us: 1_700_000_010_000_000,
+    };
+    let seed_ops = vec![
+        StorageWriteOp::Put {
+            slot: StorageSlot::SnapshotMeta,
+            key: META_CHECKPOINT_KEY.to_vec(),
+            value: FinalizedCheckpoint {
+                block_num: 10,
+                block_id: *block_id_for(10).as_bytes(),
+            }
+            .encode()
+            .to_vec(),
+        },
+        StorageWriteOp::Put {
+            slot: StorageSlot::SnapshotMeta,
+            key: META_CHECKPOINT_V2_KEY.to_vec(),
+            value: ckpt_v2_10.encode().to_vec(),
+        },
+        StorageWriteOp::Put {
+            slot: StorageSlot::KeyValue,
+            key: encode_primary_row_key(100, 1, 10, 1).to_vec(),
+            value: b"row_v1_a".to_vec(),
+        },
+        StorageWriteOp::Put {
+            slot: StorageSlot::KeyValue,
+            key: encode_primary_row_key(100, 1, 10, 2).to_vec(),
+            value: b"row_v1_b".to_vec(),
+        },
+    ];
+    redb.apply_batch(&seed_ops, None).unwrap();
+    mdbx.apply_batch(&seed_ops, None).unwrap();
+
+    // Test both true MVCC snapshot backends (Redb + MDBX): while reader thread holds
+    // `begin_read_scope()`, a writer thread commits block 11 + a new key + overwritten key;
+    // `read_watermark`, `for_each_in_slot`, `scan_prefix_at_watermark`, and
+    // `scan_contract_kv_at_watermark_bounded` MUST all still observe block 10's exact snapshot!
+    for (name, backend) in [
+        ("redb", Arc::clone(&redb) as Arc<dyn FinalizedBackend>),
+        ("mdbx", Arc::clone(&mdbx) as Arc<dyn FinalizedBackend>),
+    ] {
+        let scope = backend
+            .begin_read_scope()
+            .unwrap()
+            .expect("MVCC backend returns pinned scope guard");
+
+        let wm_before = backend.read_watermark().unwrap();
+        assert_eq!(wm_before.lib_block_num, 10, "{name}");
+        assert_eq!(
+            wm_before.lib_block_time_us,
+            Some(1_700_000_010_000_000),
+            "{name}"
+        );
+
+        let writer_backend = Arc::clone(&backend);
+        let writer = std::thread::spawn(move || {
+            let ckpt_v2_11 = FinalizedCheckpointV2 {
+                block_num: 11,
+                block_id: *block_id_for(11).as_bytes(),
+                block_time_us: 1_700_000_011_000_000,
+            };
+            writer_backend
+                .apply_batch(
+                    &[
+                        StorageWriteOp::Put {
+                            slot: StorageSlot::SnapshotMeta,
+                            key: META_CHECKPOINT_KEY.to_vec(),
+                            value: FinalizedCheckpoint {
+                                block_num: 11,
+                                block_id: *block_id_for(11).as_bytes(),
+                            }
+                            .encode()
+                            .to_vec(),
+                        },
+                        StorageWriteOp::Put {
+                            slot: StorageSlot::SnapshotMeta,
+                            key: META_CHECKPOINT_V2_KEY.to_vec(),
+                            value: ckpt_v2_11.encode().to_vec(),
+                        },
+                        StorageWriteOp::Put {
+                            slot: StorageSlot::KeyValue,
+                            key: encode_primary_row_key(100, 1, 10, 1).to_vec(),
+                            value: b"row_v2_updated".to_vec(),
+                        },
+                        StorageWriteOp::Put {
+                            slot: StorageSlot::KeyValue,
+                            key: encode_primary_row_key(100, 1, 10, 3).to_vec(),
+                            value: b"row_v2_added".to_vec(),
+                        },
+                    ],
+                    None,
+                )
+                .unwrap();
+        });
+        writer.join().unwrap();
+
+        // Still inside pinned read scope -> MUST observe block 10 snapshot across every API!
+        let wm_pinned = backend.read_watermark().unwrap();
+        assert_eq!(
+            wm_pinned.lib_block_num, 10,
+            "{name}: read_watermark drifted inside scope"
+        );
+        assert_eq!(wm_pinned.lib_block_time_us, Some(1_700_000_010_000_000));
+
+        let mut visited = Vec::new();
+        backend
+            .for_each_in_slot(StorageSlot::KeyValue, &mut |k, v| {
+                visited.push((k.to_vec(), v.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            visited.len(),
+            2,
+            "{name}: for_each_in_slot must reuse pinned snapshot"
+        );
+        assert_eq!(visited[0].1, b"row_v1_a");
+        assert_eq!(visited[1].1, b"row_v1_b");
+
+        let page = backend
+            .scan_prefix_at_watermark(StorageSlot::KeyValue, &[], None, 10)
+            .unwrap();
+        assert_eq!(
+            page.watermark.lib_block_num, 10,
+            "{name}: scan_prefix_at_watermark must reuse pinned snapshot"
+        );
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(page.rows[0].1, b"row_v1_a");
+
+        let bounded =
+            scan_contract_kv_at_watermark_bounded(&*backend, 100, Some(1), Some(10), None, 10, 45)
+                .unwrap();
+        assert_eq!(bounded.watermark.lib_block_num, 10);
+        assert_eq!(bounded.rows.len(), 1);
+        assert!(bounded.has_more);
+
+        // Dropping the scope releases the pinned snapshot; next read observes block 11!
+        drop(scope);
+        let wm_after = backend.read_watermark().unwrap();
+        assert_eq!(wm_after.lib_block_num, 11, "{name}");
+        assert_eq!(wm_after.lib_block_time_us, Some(1_700_000_011_000_000));
+        let page_after = backend
+            .scan_prefix_at_watermark(StorageSlot::KeyValue, &[], None, 10)
+            .unwrap();
+        assert_eq!(page_after.rows.len(), 3);
+        assert_eq!(page_after.rows[0].1, b"row_v2_updated");
+
+        // Writing only a newer ckpt:v1 without touching ckpt:v2 must NOT return stale timestamp!
+        backend
+            .apply_batch(
+                &[StorageWriteOp::Put {
+                    slot: StorageSlot::SnapshotMeta,
+                    key: META_CHECKPOINT_KEY.to_vec(),
+                    value: FinalizedCheckpoint {
+                        block_num: 12,
+                        block_id: *block_id_for(12).as_bytes(),
+                    }
+                    .encode()
+                    .to_vec(),
+                }],
+                None,
+            )
+            .unwrap();
+        let wm_v1_newer = backend.read_watermark().unwrap();
+        assert_eq!(wm_v1_newer.lib_block_num, 12);
+        assert_eq!(wm_v1_newer.lib_block_time_us, None);
+    }
+}
+
+#[test]
+fn prr066_bounded_mvcc_scan_enforces_byte_budget_and_progress_across_all_backends() {
+    use antelope_state::scan_contract_kv_at_watermark_bounded;
+
+    let tmp = TempDir::new().unwrap();
+    let mem = MemBackend::new();
+    let redb =
+        RedbBackend::open_or_create(tmp.path().join("bounded.redb"), DurabilityMode::Deferred)
+            .unwrap();
+    let mdbx =
+        MdbxBackend::open_or_create(tmp.path().join("bounded_mdbx"), DurabilityMode::NoMetaSync)
+            .unwrap();
+
+    // 4 rows under (code=7, scope=1, table=2): each key is 32 bytes; values are 200, 30, 30, 500 bytes.
+    let rows_spec: [(u64, usize); 4] = [(1, 200), (2, 30), (3, 30), (4, 500)];
+    let mut ops = vec![checkpoint_op(77)];
+    for (pk, vlen) in rows_spec {
+        ops.push(StorageWriteOp::Put {
+            slot: StorageSlot::KeyValue,
+            key: encode_primary_row_key(7, 1, 2, pk).to_vec(),
+            value: vec![pk as u8; vlen],
+        });
+    }
+    mem.apply_batch(&ops, None).unwrap();
+    redb.apply_batch(&ops, None).unwrap();
+    mdbx.apply_batch(&ops, None).unwrap();
+
+    let backends: [(&str, &dyn FinalizedBackend); 3] =
+        [("mem", &mem), ("redb", &redb), ("mdbx", &mdbx)];
+
+    for (name, b) in backends {
+        // Budget = 100 bytes: row 1 is 32+200 = 232B (> 100B), so page 1 MUST still admit row 1
+        // to guarantee forward pagination progress, with has_more=true!
+        let p1 =
+            scan_contract_kv_at_watermark_bounded(b, 7, Some(1), Some(2), None, 100, 100).unwrap();
+        assert_eq!(
+            p1.rows.len(),
+            1,
+            "{name}: oversized first row must still progress"
+        );
+        assert!(p1.has_more, "{name}");
+        assert_eq!(decode_primary_row_key(&p1.rows[0].0).unwrap().3, 1);
+
+        // Page 2 with budget = 130 bytes: row 2 (62B) + row 3 (62B) = 124B <= 130B; row 4 (532B) overflows.
+        let p2 = scan_contract_kv_at_watermark_bounded(
+            b,
+            7,
+            Some(1),
+            Some(2),
+            p1.next_cursor.as_deref(),
+            100,
+            130,
+        )
+        .unwrap();
+        assert_eq!(p2.rows.len(), 2, "{name}: rows 2 and 3 should fit in 130B");
+        assert!(p2.has_more, "{name}");
+        assert_eq!(decode_primary_row_key(&p2.rows[0].0).unwrap().3, 2);
+        assert_eq!(decode_primary_row_key(&p2.rows[1].0).unwrap().3, 3);
+
+        // Page 3: oversized row 4 (532B) admitted alone, has_more = false.
+        let p3 = scan_contract_kv_at_watermark_bounded(
+            b,
+            7,
+            Some(1),
+            Some(2),
+            p2.next_cursor.as_deref(),
+            100,
+            100,
+        )
+        .unwrap();
+        assert_eq!(p3.rows.len(), 1, "{name}");
+        assert!(!p3.has_more, "{name}");
+        assert!(p3.next_cursor.is_none(), "{name}");
+        assert_eq!(decode_primary_row_key(&p3.rows[0].0).unwrap().3, 4);
+    }
+}
+
+#[test]
+fn prr061_chain_state_slot_entry_count_and_overlay_empty_check() {
+    let mut state = ChainState::new_in_memory(ReversibleLimits::default());
+    assert!(state.is_overlay_empty());
+    assert_eq!(state.slot_entry_count(StorageSlot::KeyValue).unwrap(), 0);
+
+    {
+        let mut blk = state.open_block_session().unwrap();
+        blk.kv_store(10, 1, 1, 10, 1, b"a").unwrap();
+        blk.kv_store(10, 1, 1, 10, 2, b"b").unwrap();
+        assert!(!blk.is_overlay_empty());
+        assert_eq!(blk.slot_entry_count(StorageSlot::KeyValue).unwrap(), 2);
+        blk.commit_block(1, block_id_for(1)).unwrap();
+    }
+    assert!(!state.is_overlay_empty());
+    assert_eq!(state.slot_entry_count(StorageSlot::KeyValue).unwrap(), 2);
+
+    state.commit_irreversible(1).unwrap();
+    assert!(state.is_overlay_empty());
+    assert_eq!(state.slot_entry_count(StorageSlot::KeyValue).unwrap(), 2);
+
+    // Overlay delete + overwrite + new insert reflected accurately before finalization.
+    {
+        let mut blk = state.open_block_session().unwrap();
+        blk.kv_remove(10, 1, 1, 1).unwrap();
+        blk.kv_update(10, 1, 1, 2, 10, b"b2").unwrap();
+        blk.kv_store(10, 1, 1, 10, 3, b"c").unwrap();
+        blk.kv_store(10, 1, 1, 10, 4, b"d").unwrap();
+        assert_eq!(blk.slot_entry_count(StorageSlot::KeyValue).unwrap(), 3);
+        blk.commit_block(2, block_id_for(2)).unwrap();
+    }
+    assert_eq!(state.slot_entry_count(StorageSlot::KeyValue).unwrap(), 3);
+    state.commit_irreversible(2).unwrap();
+    assert!(state.is_overlay_empty());
+    assert_eq!(state.slot_entry_count(StorageSlot::KeyValue).unwrap(), 3);
 }

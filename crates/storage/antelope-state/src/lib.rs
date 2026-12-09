@@ -37,6 +37,7 @@ pub mod types {
 pub use backend::{
     DurabilityMode, FinalizedBackend, MemBackend, MvccScanPage, MvccWatermark, RedbBackend,
     SlotVisitor, StorageWriteOp, get_finalized_account_abi, scan_contract_kv_at_watermark,
+    scan_contract_kv_at_watermark_bounded,
 };
 pub use deep_pipeline::{
     DeltaFilter, FanoutDeltaSink, RollingSha256CommitmentHook, STATE_COMMITMENT_DOMAIN_V1,
@@ -79,9 +80,10 @@ pub use reversible::{
 };
 pub use snapshot_io::{SnapshotExportSummary, SnapshotInput, SnapshotLoadSummary};
 pub use state::{
-    BlockSession, ChainState, ContractKvRecord, FinalizedCheckpoint, KvProbeResult, KvScanMatch,
-    META_CHECKPOINT_KEY, META_SNAPSHOT_LOADING_KEY, OrderedTableDiff, SecondaryIndexRecord,
-    StackRamDeltas, StateUndoSession,
+    BlockSession, ChainState, ContractKvRecord, FinalizedCheckpoint, FinalizedCheckpointV2,
+    KvProbeResult, KvScanMatch, META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY,
+    META_SNAPSHOT_LOADING_KEY, OrderedTableDiff, SecondaryIndexRecord, StackRamDeltas,
+    StateUndoSession,
 };
 pub use store::{
     BlockWriteSet, DEFAULT_MAX_REVERSIBLE_BLOCKS, DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES, DeltaSink,

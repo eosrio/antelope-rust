@@ -50,6 +50,11 @@ use crate::tables::{ChainbaseTable, NUM_STORAGE_SLOTS, StorageSlot};
 /// between `StorageSlot::BlockState` and all 25 chainbase tables.
 pub const META_CHECKPOINT_KEY: &[u8] = b"ckpt:v1";
 
+/// Versioned key inside [`StorageSlot::SnapshotMeta`] storing the atomic finalized state
+/// checkpoint plus LIB block timestamp (`u32 LE block_num || [u8; 32] block_id || i64 LE block_time_us`,
+/// PRR-045). Outside `trail:` / `unk:` so Spring v8 snapshot exports ignore it completely.
+pub const META_CHECKPOINT_V2_KEY: &[u8] = b"ckpt:v2";
+
 /// In-DB crash-atomicity sentinel persisted in `StorageSlot::SnapshotMeta` before streaming
 /// a Spring v8 portable snapshot and deleted atomically alongside writing [`META_CHECKPOINT_KEY`]
 /// in the final `DurabilityMode::Sync` batch (`PRR-058`).
@@ -88,6 +93,46 @@ impl FinalizedCheckpoint {
         Some(Self {
             block_num,
             block_id,
+        })
+    }
+}
+
+/// Versioned atomic finalized checkpoint carrying the finalized LIB block timestamp
+/// (`ckpt:v2`, 44 bytes LE, PRR-045).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalizedCheckpointV2 {
+    /// Canonical block height of the finalized state stored in the backend.
+    pub block_num: u32,
+    /// Canonical 32-byte block ID corresponding to `block_num`.
+    pub block_id: [u8; 32],
+    /// Finalized (LIB) block timestamp in microseconds since Unix epoch.
+    pub block_time_us: i64,
+}
+
+impl FinalizedCheckpointV2 {
+    /// Encodes the v2 checkpoint into a fixed 44-byte little-endian representation.
+    #[must_use]
+    pub fn encode(self) -> [u8; 44] {
+        let mut out = [0u8; 44];
+        out[0..4].copy_from_slice(&self.block_num.to_le_bytes());
+        out[4..36].copy_from_slice(&self.block_id);
+        out[36..44].copy_from_slice(&self.block_time_us.to_le_bytes());
+        out
+    }
+
+    /// Decodes a fixed 44-byte little-endian v2 checkpoint record.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 44 {
+            return None;
+        }
+        let block_num = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+        let block_id: [u8; 32] = bytes[4..36].try_into().ok()?;
+        let block_time_us = i64::from_le_bytes(bytes[36..44].try_into().ok()?);
+        Some(Self {
+            block_num,
+            block_id,
+            block_time_us,
         })
     }
 }
@@ -2512,6 +2557,53 @@ impl<B: FinalizedBackend> ChainState<B> {
         Ok(())
     }
 
+    /// Returns `true` iff no uncommitted undo sessions or reversible overlay mutations exist,
+    /// meaning the finalized backend holds 100% of the logical chain state (`PRR-061`).
+    #[must_use]
+    pub fn is_overlay_empty(&self) -> bool {
+        self.undo_frames.is_empty() && self.live_overlay.iter().all(BTreeMap::is_empty)
+    }
+
+    /// Returns the exact number of live entries in `slot`.
+    ///
+    /// When `live_overlay[slot]` is empty, delegates directly to `backend.slot_len(slot)` in
+    /// `O(1)` time (MDBX `table_stat().entries()`, Redb `table.len()`, Mem `map.len()`) without
+    /// reading any row values (`PRR-061`).
+    pub fn slot_entry_count(&self, slot: StorageSlot) -> Result<u64, StateError> {
+        let mut count = self.backend.slot_len(slot)?;
+        let ov = &self.live_overlay[slot as usize];
+        if ov.is_empty() {
+            return Ok(count);
+        }
+        for (k, entry) in ov {
+            let in_backend = self
+                .backend
+                .get_with_bytes(slot, k.as_slice(), &mut |_| {})?;
+            match (in_backend, entry.value.is_some()) {
+                (false, true) => count = count.saturating_add(1),
+                (true, false) => count = count.saturating_sub(1),
+                _ => {}
+            }
+        }
+        Ok(count)
+    }
+
+    /// Begins an optional backend MVCC read scope pinning one consistent read snapshot on the
+    /// current thread until the returned guard is dropped.
+    pub fn begin_read_scope(&self) -> Result<Option<Box<dyn std::any::Any>>, StateError> {
+        self.backend.begin_read_scope()
+    }
+
+    /// Streams every finalized `(key, value)` entry persisted directly in `slot` of the
+    /// underlying backend in ascending key order with `O(1)` extra RAM (`PRR-061`).
+    pub fn for_each_finalized_in_slot(
+        &self,
+        slot: StorageSlot,
+        f: crate::backend::SlotVisitor<'_>,
+    ) -> Result<(), StateError> {
+        self.backend.for_each_in_slot(slot, f)
+    }
+
     /// Resets both finalized backend and in-memory reversible state completely.
     pub fn clear_all_state(&mut self) -> Result<(), StateError> {
         self.backend.clear_all()?;
@@ -3437,6 +3529,46 @@ impl<B: FinalizedBackend> ChainState<B> {
             META_CHECKPOINT_KEY,
             checkpoint.encode().to_vec(),
         )
+    }
+
+    /// Stages both the legacy v1 [`FinalizedCheckpoint`] (`ckpt:v1`) and the versioned v2
+    /// [`FinalizedCheckpointV2`] (`ckpt:v2`, carrying `block_time_us`, PRR-045) inside the active
+    /// block/undo session so `commit_irreversible` persists both atomically.
+    pub fn put_checkpoint_v2_staged(
+        &mut self,
+        checkpoint: FinalizedCheckpointV2,
+    ) -> Result<(), StateError> {
+        self.put_checkpoint_staged(FinalizedCheckpoint {
+            block_num: checkpoint.block_num,
+            block_id: checkpoint.block_id,
+        })?;
+        self.put_slot_slice(
+            StorageSlot::SnapshotMeta,
+            META_CHECKPOINT_V2_KEY,
+            checkpoint.encode().to_vec(),
+        )
+    }
+
+    /// Reads the durable [`FinalizedCheckpointV2`] persisted directly in the finalized backend
+    /// (`ckpt:v2`, carrying `block_time_us`). Fails closed if [`META_SNAPSHOT_LOADING_KEY`] is present.
+    pub fn get_finalized_checkpoint_v2(&self) -> Result<Option<FinalizedCheckpointV2>, StateError> {
+        if self.has_incomplete_snapshot_load()? {
+            return Err(StateError::Snapshot(
+                "incomplete v8 snapshot load detected in state backend; reload snapshot or wipe state DB"
+                    .to_owned(),
+            ));
+        }
+        let Some(raw) = self
+            .backend
+            .get(StorageSlot::SnapshotMeta, META_CHECKPOINT_V2_KEY)?
+        else {
+            return Ok(None);
+        };
+        FinalizedCheckpointV2::decode(&raw)
+            .map(Some)
+            .ok_or_else(|| {
+                StateError::Snapshot("corrupt finalized checkpoint v2 metadata".to_owned())
+            })
     }
 
     /// Returns `true` if the finalized backend carries an uncleared in-DB snapshot loading

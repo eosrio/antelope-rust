@@ -3,10 +3,12 @@
 //! - [`RedbBackend`]: pure-Rust `redb 5.0` copy-on-write B+tree with MVCC across all 34
 //!   physical Antelope [`StorageSlot`]s.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use antelope_primitives::Checksum256;
@@ -14,12 +16,15 @@ use hyperion_snapshot::BinReader;
 use hyperion_snapshot::types::AccountRow;
 use redb::{
     Builder as RedbBuilder, Database as RedbDatabase, Durability as RedbDurability,
-    ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    ReadTransaction as RedbReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    TableDefinition,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{encode_table_key, encode_u64_key};
-use crate::state::{FinalizedCheckpoint, META_CHECKPOINT_KEY};
+use crate::state::{
+    FinalizedCheckpoint, FinalizedCheckpointV2, META_CHECKPOINT_KEY, META_CHECKPOINT_V2_KEY,
+};
 use crate::store::{KeyValuePair, StateError};
 use crate::tables::{NUM_STORAGE_SLOTS, StorageSlot};
 
@@ -86,6 +91,10 @@ pub struct MvccWatermark {
     pub lib_block_num: u32,
     /// Finalized (LIB) block ID corresponding to `lib_block_num` (`Checksum256::ZERO` if absent).
     pub lib_block_id: Checksum256,
+    /// Finalized (LIB) block timestamp in microseconds since Unix epoch when persisted via
+    /// [`META_CHECKPOINT_V2_KEY`] (`None` when only legacy v1 `ckpt:v1` metadata is present).
+    #[serde(default)]
+    pub lib_block_time_us: Option<i64>,
 }
 
 impl MvccWatermark {
@@ -101,6 +110,17 @@ impl From<FinalizedCheckpoint> for MvccWatermark {
         Self {
             lib_block_num: ckpt.block_num,
             lib_block_id: Checksum256::from_bytes(ckpt.block_id),
+            lib_block_time_us: None,
+        }
+    }
+}
+
+impl From<FinalizedCheckpointV2> for MvccWatermark {
+    fn from(ckpt: FinalizedCheckpointV2) -> Self {
+        Self {
+            lib_block_num: ckpt.block_num,
+            lib_block_id: Checksum256::from_bytes(ckpt.block_id),
+            lib_block_time_us: Some(ckpt.block_time_us),
         }
     }
 }
@@ -120,14 +140,36 @@ pub struct MvccScanPage {
     pub has_more: bool,
 }
 
-/// Decodes raw `META_CHECKPOINT_KEY` bytes from `StorageSlot::SnapshotMeta` into an [`MvccWatermark`].
-pub(crate) fn decode_watermark(raw: Option<&[u8]>) -> Result<MvccWatermark, StateError> {
-    let Some(bytes) = raw else {
-        return Ok(MvccWatermark::default());
+/// Decodes raw `META_CHECKPOINT_V2_KEY` / `META_CHECKPOINT_KEY` bytes from
+/// `StorageSlot::SnapshotMeta` into an [`MvccWatermark`].
+///
+/// Prefers `ckpt:v2` (carrying `lib_block_time_us`) whenever it matches the active `ckpt:v1`
+/// height and block ID, falling back to `ckpt:v1` (`lib_block_time_us: None`) if only v1 was
+/// updated (e.g., fresh v8 snapshot load or legacy test writer).
+pub(crate) fn decode_watermark_pair(
+    v2_raw: Option<&[u8]>,
+    v1_raw: Option<&[u8]>,
+) -> Result<MvccWatermark, StateError> {
+    let v1 = match v1_raw {
+        Some(bytes) => Some(FinalizedCheckpoint::decode(bytes).ok_or_else(|| {
+            StateError::Snapshot("corrupt finalized checkpoint metadata".to_owned())
+        })?),
+        None => None,
     };
-    FinalizedCheckpoint::decode(bytes)
-        .map(MvccWatermark::from)
-        .ok_or_else(|| StateError::Snapshot("corrupt finalized checkpoint metadata".to_owned()))
+    let v2 = match v2_raw {
+        Some(bytes) => Some(FinalizedCheckpointV2::decode(bytes).ok_or_else(|| {
+            StateError::Snapshot("corrupt finalized checkpoint v2 metadata".to_owned())
+        })?),
+        None => None,
+    };
+    match (v2, v1) {
+        (Some(c2), Some(c1)) if c2.block_num == c1.block_num && c2.block_id == c1.block_id => {
+            Ok(MvccWatermark::from(c2))
+        }
+        (_, Some(c1)) => Ok(MvccWatermark::from(c1)),
+        (Some(c2), None) => Ok(MvccWatermark::from(c2)),
+        (None, None) => Ok(MvccWatermark::default()),
+    }
 }
 
 /// Maximum initial `Vec` preallocation for a single [`MvccScanPage`] so callers passing a very
@@ -172,6 +214,22 @@ pub trait FinalizedBackend: Send + Sync {
     /// buffering the entire table in memory.
     fn for_each_in_slot(&self, slot: StorageSlot, f: SlotVisitor<'_>) -> Result<(), StateError>;
 
+    /// Reads the finalized [`MvccWatermark`] (reusing any active [`Self::begin_read_scope`]
+    /// snapshot on MVCC backends, `PRR-045`).
+    fn read_watermark(&self) -> Result<MvccWatermark, StateError> {
+        let v2_raw = self.get(StorageSlot::SnapshotMeta, META_CHECKPOINT_V2_KEY)?;
+        let v1_raw = self.get(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)?;
+        decode_watermark_pair(v2_raw.as_deref(), v1_raw.as_deref())
+    }
+
+    /// Returns `true` iff [`Self::begin_read_scope`] pins a true lock-free MVCC point-in-time
+    /// snapshot across multiple read calls without blocking concurrent writers (`MdbxBackend`,
+    /// `RedbBackend`), or `false` when multi-call reads do not share a pinned snapshot
+    /// (`MemBackend`, `PRR-045`).
+    fn supports_snapshot_reads(&self) -> bool {
+        false
+    }
+
     /// Atomically reads the finalized [`MvccWatermark`] and scans up to `limit` ascending
     /// `(key, value)` pairs strictly matching `prefix` inside a single MVCC read snapshot
     /// (starting strictly `> after_key` when provided, or `>= prefix` otherwise).
@@ -181,7 +239,8 @@ pub trait FinalizedBackend: Send + Sync {
     ///
     /// Production backends ([`MemBackend`], [`RedbBackend`], [`crate::MdbxBackend`]) override
     /// this with a single atomic read lock / MVCC read transaction and release the snapshot
-    /// immediately before returning.
+    /// immediately before returning (or reuse the thread-pinned scope inside
+    /// [`Self::begin_read_scope`]).
     fn scan_prefix_at_watermark(
         &self,
         slot: StorageSlot,
@@ -189,8 +248,7 @@ pub trait FinalizedBackend: Send + Sync {
         after_key: Option<&[u8]>,
         limit: usize,
     ) -> Result<MvccScanPage, StateError> {
-        let ckpt_raw = self.get(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)?;
-        let watermark = decode_watermark(ckpt_raw.as_deref())?;
+        let watermark = self.read_watermark()?;
         if limit == 0 {
             return Ok(MvccScanPage {
                 watermark,
@@ -229,6 +287,43 @@ pub trait FinalizedBackend: Send + Sync {
             next_cursor,
             has_more,
         })
+    }
+
+    /// Byte-bounded variant of [`Self::scan_prefix_at_watermark`] (`PRR-066`).
+    ///
+    /// When `max_bytes > 0`, stops admitting additional rows once the cumulative
+    /// `key.len() + value.len()` byte size would exceed `max_bytes`, while always admitting at
+    /// least one matching row so a single oversized row cannot stall pagination (`has_more = true`
+    /// with `next_cursor` pointing at the last admitted row). When `max_bytes == 0`, behaves
+    /// identically to [`Self::scan_prefix_at_watermark`].
+    fn scan_prefix_at_watermark_bounded(
+        &self,
+        slot: StorageSlot,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<MvccScanPage, StateError> {
+        let mut page = self.scan_prefix_at_watermark(slot, prefix, after_key, limit)?;
+        if max_bytes == 0 || page.rows.len() <= 1 {
+            return Ok(page);
+        }
+        let mut used_bytes = 0usize;
+        let mut keep = 0usize;
+        for (k, v) in &page.rows {
+            let row_bytes = k.len().saturating_add(v.len());
+            if keep > 0 && used_bytes.saturating_add(row_bytes) > max_bytes {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(row_bytes);
+            keep += 1;
+        }
+        if keep < page.rows.len() {
+            page.rows.truncate(keep);
+            page.has_more = true;
+            page.next_cursor = page.rows.last().map(|(k, _)| k.clone());
+        }
+        Ok(page)
     }
 
     /// Atomically applies `ops` in a single write transaction.
@@ -542,6 +637,14 @@ impl<B: FinalizedBackend + ?Sized> FinalizedBackend for Arc<B> {
         (**self).for_each_in_slot(slot, f)
     }
 
+    fn read_watermark(&self) -> Result<MvccWatermark, StateError> {
+        (**self).read_watermark()
+    }
+
+    fn supports_snapshot_reads(&self) -> bool {
+        (**self).supports_snapshot_reads()
+    }
+
     fn scan_prefix_at_watermark(
         &self,
         slot: StorageSlot,
@@ -550,6 +653,17 @@ impl<B: FinalizedBackend + ?Sized> FinalizedBackend for Arc<B> {
         limit: usize,
     ) -> Result<MvccScanPage, StateError> {
         (**self).scan_prefix_at_watermark(slot, prefix, after_key, limit)
+    }
+
+    fn scan_prefix_at_watermark_bounded(
+        &self,
+        slot: StorageSlot,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<MvccScanPage, StateError> {
+        (**self).scan_prefix_at_watermark_bounded(slot, prefix, after_key, limit, max_bytes)
     }
 
     fn apply_batch(
@@ -771,6 +885,18 @@ impl FinalizedBackend for MemBackend {
         Ok(())
     }
 
+    fn read_watermark(&self) -> Result<MvccWatermark, StateError> {
+        let guard = self
+            .slots
+            .read()
+            .map_err(|e| StateError::Backend(format!("MemBackend read lock poisoned: {e}")))?;
+        let meta = &guard[StorageSlot::SnapshotMeta as usize];
+        decode_watermark_pair(
+            meta.get(META_CHECKPOINT_V2_KEY).map(Vec::as_slice),
+            meta.get(META_CHECKPOINT_KEY).map(Vec::as_slice),
+        )
+    }
+
     fn scan_prefix_at_watermark(
         &self,
         slot: StorageSlot,
@@ -778,14 +904,25 @@ impl FinalizedBackend for MemBackend {
         after_key: Option<&[u8]>,
         limit: usize,
     ) -> Result<MvccScanPage, StateError> {
+        self.scan_prefix_at_watermark_bounded(slot, prefix, after_key, limit, 0)
+    }
+
+    fn scan_prefix_at_watermark_bounded(
+        &self,
+        slot: StorageSlot,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<MvccScanPage, StateError> {
         let guard = self
             .slots
             .read()
             .map_err(|e| StateError::Backend(format!("MemBackend read lock poisoned: {e}")))?;
-        let watermark = decode_watermark(
-            guard[StorageSlot::SnapshotMeta as usize]
-                .get(META_CHECKPOINT_KEY)
-                .map(Vec::as_slice),
+        let meta = &guard[StorageSlot::SnapshotMeta as usize];
+        let watermark = decode_watermark_pair(
+            meta.get(META_CHECKPOINT_V2_KEY).map(Vec::as_slice),
+            meta.get(META_CHECKPOINT_KEY).map(Vec::as_slice),
         )?;
         if limit == 0 {
             return Ok(MvccScanPage {
@@ -801,15 +938,22 @@ impl FinalizedBackend for MemBackend {
             _ => Bound::Included(prefix),
         };
         let mut rows = Vec::with_capacity(limit.min(SCAN_PAGE_INITIAL_CAP_MAX));
+        let mut used_bytes = 0usize;
         let mut has_more = false;
         for (k, v) in guard[slot as usize].range::<[u8], _>((start_bound, Bound::Unbounded)) {
             if !k.starts_with(prefix) {
                 break;
             }
-            if rows.len() == limit {
+            let row_bytes = k.len().saturating_add(v.len());
+            if rows.len() == limit
+                || (max_bytes > 0
+                    && !rows.is_empty()
+                    && used_bytes.saturating_add(row_bytes) > max_bytes)
+            {
                 has_more = true;
                 break;
             }
+            used_bytes = used_bytes.saturating_add(row_bytes);
             rows.push((k.clone(), v.clone()));
         }
         let next_cursor = if has_more {
@@ -958,6 +1102,41 @@ impl FinalizedBackend for MemBackend {
 
 const DEFAULT_REDB_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
+static NEXT_REDB_DB_ID: AtomicU64 = AtomicU64::new(1);
+
+struct PinnedRedbRoEntry {
+    db_id: u64,
+    txn: RedbReadTransaction,
+}
+
+thread_local! {
+    static PINNED_REDB_RO: RefCell<Option<PinnedRedbRoEntry>> = const { RefCell::new(None) };
+}
+
+struct PinnedRedbRoScopeGuard {
+    db_id: u64,
+    prev: Option<PinnedRedbRoEntry>,
+}
+
+impl Drop for PinnedRedbRoScopeGuard {
+    fn drop(&mut self) {
+        let popped = PINNED_REDB_RO.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            if borrow.as_ref().is_some_and(|e| e.db_id == self.db_id) {
+                let old = borrow.take();
+                if let Some(prev) = self.prev.take() {
+                    *borrow = Some(prev);
+                }
+                old
+            } else {
+                None
+            }
+        });
+        drop(popped);
+        drop(self.prev.take());
+    }
+}
+
 const fn redb_table_def(
     slot: StorageSlot,
 ) -> TableDefinition<'static, &'static [u8], &'static [u8]> {
@@ -972,6 +1151,7 @@ fn map_redb_err(ctx: &'static str, err: impl std::fmt::Display) -> StateError {
 /// physical Antelope [`StorageSlot`]s.
 pub struct RedbBackend {
     db: RedbDatabase,
+    db_id: u64,
     db_path: PathBuf,
     durability: DurabilityMode,
 }
@@ -1030,6 +1210,7 @@ impl RedbBackend {
 
         Ok(Self {
             db,
+            db_id: NEXT_REDB_DB_ID.fetch_add(1, Ordering::Relaxed),
             db_path,
             durability,
         })
@@ -1040,22 +1221,77 @@ impl RedbBackend {
     pub fn path(&self) -> &Path {
         &self.db_path
     }
-}
 
-impl FinalizedBackend for RedbBackend {
-    fn get(&self, slot: StorageSlot, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+    #[inline]
+    fn with_ro_txn<R>(
+        &self,
+        f: impl FnOnce(&RedbReadTransaction) -> Result<R, StateError>,
+    ) -> Result<R, StateError> {
+        let mut f_opt = Some(f);
+        let pinned_res = PINNED_REDB_RO.with(|cell| {
+            let borrow = cell.borrow();
+            if let Some(entry) = borrow.as_ref()
+                && entry.db_id == self.db_id
+            {
+                return Some((f_opt.take().expect("f available"))(&entry.txn));
+            }
+            None
+        });
+        if let Some(res) = pinned_res {
+            return res;
+        }
         let txn = self
             .db
             .begin_read()
             .map_err(|e| map_redb_err("begin_read", e))?;
-        let tbl = txn
-            .open_table(redb_table_def(slot))
-            .map_err(|e| map_redb_err("open_table", e))?;
-        let val = tbl
-            .get(key)
-            .map_err(|e| map_redb_err("get", e))?
-            .map(|guard| guard.value().to_vec());
-        Ok(val)
+        (f_opt.expect("f available"))(&txn)
+    }
+
+    fn unpin_current_thread(&self) {
+        let popped = PINNED_REDB_RO.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            if borrow.as_ref().is_some_and(|e| e.db_id == self.db_id) {
+                borrow.take()
+            } else {
+                None
+            }
+        });
+        drop(popped);
+    }
+}
+
+impl FinalizedBackend for RedbBackend {
+    fn supports_snapshot_reads(&self) -> bool {
+        true
+    }
+
+    fn begin_read_scope(&self) -> Result<Option<Box<dyn std::any::Any>>, StateError> {
+        let txn = self
+            .db
+            .begin_read()
+            .map_err(|e| map_redb_err("begin_read_scope", e))?;
+        let entry = PinnedRedbRoEntry {
+            db_id: self.db_id,
+            txn,
+        };
+        let prev = PINNED_REDB_RO.with(|cell| cell.borrow_mut().replace(entry));
+        Ok(Some(Box::new(PinnedRedbRoScopeGuard {
+            db_id: self.db_id,
+            prev,
+        })))
+    }
+
+    fn get(&self, slot: StorageSlot, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+        self.with_ro_txn(|txn| {
+            let tbl = txn
+                .open_table(redb_table_def(slot))
+                .map_err(|e| map_redb_err("open_table", e))?;
+            let val = tbl
+                .get(key)
+                .map_err(|e| map_redb_err("get", e))?
+                .map(|guard| guard.value().to_vec());
+            Ok(val)
+        })
     }
 
     fn lower_bound(
@@ -1063,21 +1299,19 @@ impl FinalizedBackend for RedbBackend {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|e| map_redb_err("begin_read", e))?;
-        let tbl = txn
-            .open_table(redb_table_def(slot))
-            .map_err(|e| map_redb_err("open_table", e))?;
-        let mut iter = tbl
-            .range(target..)
-            .map_err(|e| map_redb_err("lower_bound range", e))?;
-        match iter.next() {
-            Some(Ok((k, v))) => Ok(Some((k.value().to_vec(), v.value().to_vec()))),
-            Some(Err(e)) => Err(map_redb_err("lower_bound next", e)),
-            None => Ok(None),
-        }
+        self.with_ro_txn(|txn| {
+            let tbl = txn
+                .open_table(redb_table_def(slot))
+                .map_err(|e| map_redb_err("open_table", e))?;
+            let mut iter = tbl
+                .range(target..)
+                .map_err(|e| map_redb_err("lower_bound range", e))?;
+            match iter.next() {
+                Some(Ok((k, v))) => Ok(Some((k.value().to_vec(), v.value().to_vec()))),
+                Some(Err(e)) => Err(map_redb_err("lower_bound next", e)),
+                None => Ok(None),
+            }
+        })
     }
 
     fn upper_bound(
@@ -1085,21 +1319,19 @@ impl FinalizedBackend for RedbBackend {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|e| map_redb_err("begin_read", e))?;
-        let tbl = txn
-            .open_table(redb_table_def(slot))
-            .map_err(|e| map_redb_err("open_table", e))?;
-        let mut iter = tbl
-            .range((Bound::Excluded(target), Bound::Unbounded))
-            .map_err(|e| map_redb_err("upper_bound range", e))?;
-        match iter.next() {
-            Some(Ok((k, v))) => Ok(Some((k.value().to_vec(), v.value().to_vec()))),
-            Some(Err(e)) => Err(map_redb_err("upper_bound next", e)),
-            None => Ok(None),
-        }
+        self.with_ro_txn(|txn| {
+            let tbl = txn
+                .open_table(redb_table_def(slot))
+                .map_err(|e| map_redb_err("open_table", e))?;
+            let mut iter = tbl
+                .range((Bound::Excluded(target), Bound::Unbounded))
+                .map_err(|e| map_redb_err("upper_bound range", e))?;
+            match iter.next() {
+                Some(Ok((k, v))) => Ok(Some((k.value().to_vec(), v.value().to_vec()))),
+                Some(Err(e)) => Err(map_redb_err("upper_bound next", e)),
+                None => Ok(None),
+            }
+        })
     }
 
     fn prev_before(
@@ -1107,21 +1339,19 @@ impl FinalizedBackend for RedbBackend {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|e| map_redb_err("begin_read", e))?;
-        let tbl = txn
-            .open_table(redb_table_def(slot))
-            .map_err(|e| map_redb_err("open_table", e))?;
-        let mut iter = tbl
-            .range(..target)
-            .map_err(|e| map_redb_err("prev_before range", e))?;
-        match iter.next_back() {
-            Some(Ok((k, v))) => Ok(Some((k.value().to_vec(), v.value().to_vec()))),
-            Some(Err(e)) => Err(map_redb_err("prev_before next_back", e)),
-            None => Ok(None),
-        }
+        self.with_ro_txn(|txn| {
+            let tbl = txn
+                .open_table(redb_table_def(slot))
+                .map_err(|e| map_redb_err("open_table", e))?;
+            let mut iter = tbl
+                .range(..target)
+                .map_err(|e| map_redb_err("prev_before range", e))?;
+            match iter.next_back() {
+                Some(Ok((k, v))) => Ok(Some((k.value().to_vec(), v.value().to_vec()))),
+                Some(Err(e)) => Err(map_redb_err("prev_before next_back", e)),
+                None => Ok(None),
+            }
+        })
     }
 
     fn prev_le(
@@ -1129,47 +1359,59 @@ impl FinalizedBackend for RedbBackend {
         slot: StorageSlot,
         target: &[u8],
     ) -> Result<Option<KeyValuePair>, StateError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|e| map_redb_err("begin_read", e))?;
-        let tbl = txn
-            .open_table(redb_table_def(slot))
-            .map_err(|e| map_redb_err("open_table", e))?;
-        let mut iter = tbl
-            .range(..=target)
-            .map_err(|e| map_redb_err("prev_le range", e))?;
-        match iter.next_back() {
-            Some(Ok((k, v))) => Ok(Some((k.value().to_vec(), v.value().to_vec()))),
-            Some(Err(e)) => Err(map_redb_err("prev_le next_back", e)),
-            None => Ok(None),
-        }
+        self.with_ro_txn(|txn| {
+            let tbl = txn
+                .open_table(redb_table_def(slot))
+                .map_err(|e| map_redb_err("open_table", e))?;
+            let mut iter = tbl
+                .range(..=target)
+                .map_err(|e| map_redb_err("prev_le range", e))?;
+            match iter.next_back() {
+                Some(Ok((k, v))) => Ok(Some((k.value().to_vec(), v.value().to_vec()))),
+                Some(Err(e)) => Err(map_redb_err("prev_le next_back", e)),
+                None => Ok(None),
+            }
+        })
     }
 
     fn slot_len(&self, slot: StorageSlot) -> Result<u64, StateError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|e| map_redb_err("begin_read", e))?;
-        let tbl = txn
-            .open_table(redb_table_def(slot))
-            .map_err(|e| map_redb_err("open_table", e))?;
-        tbl.len().map_err(|e| map_redb_err("len", e))
+        self.with_ro_txn(|txn| {
+            let tbl = txn
+                .open_table(redb_table_def(slot))
+                .map_err(|e| map_redb_err("open_table", e))?;
+            tbl.len().map_err(|e| map_redb_err("len", e))
+        })
     }
 
     fn for_each_in_slot(&self, slot: StorageSlot, f: SlotVisitor<'_>) -> Result<(), StateError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|e| map_redb_err("begin_read", e))?;
-        let tbl = txn
-            .open_table(redb_table_def(slot))
-            .map_err(|e| map_redb_err("open_table", e))?;
-        for entry in tbl.iter().map_err(|e| map_redb_err("iter", e))? {
-            let (k, v) = entry.map_err(|e| map_redb_err("iter item", e))?;
-            f(k.value(), v.value())?;
-        }
-        Ok(())
+        self.with_ro_txn(|txn| {
+            let tbl = txn
+                .open_table(redb_table_def(slot))
+                .map_err(|e| map_redb_err("open_table", e))?;
+            for entry in tbl.iter().map_err(|e| map_redb_err("iter", e))? {
+                let (k, v) = entry.map_err(|e| map_redb_err("iter item", e))?;
+                f(k.value(), v.value())?;
+            }
+            Ok(())
+        })
+    }
+
+    fn read_watermark(&self) -> Result<MvccWatermark, StateError> {
+        self.with_ro_txn(|txn| {
+            let meta_tbl = txn
+                .open_table(redb_table_def(StorageSlot::SnapshotMeta))
+                .map_err(|e| map_redb_err("read_watermark open meta_table", e))?;
+            let v2_guard = meta_tbl
+                .get(META_CHECKPOINT_V2_KEY)
+                .map_err(|e| map_redb_err("read_watermark v2 get", e))?;
+            let v1_guard = meta_tbl
+                .get(META_CHECKPOINT_KEY)
+                .map_err(|e| map_redb_err("read_watermark v1 get", e))?;
+            decode_watermark_pair(
+                v2_guard.as_ref().map(|g| g.value()),
+                v1_guard.as_ref().map(|g| g.value()),
+            )
+        })
     }
 
     fn scan_prefix_at_watermark(
@@ -1179,62 +1421,85 @@ impl FinalizedBackend for RedbBackend {
         after_key: Option<&[u8]>,
         limit: usize,
     ) -> Result<MvccScanPage, StateError> {
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|e| map_redb_err("scan_prefix begin_read", e))?;
-        let meta_tbl = txn
-            .open_table(redb_table_def(StorageSlot::SnapshotMeta))
-            .map_err(|e| map_redb_err("scan_prefix open meta_table", e))?;
-        let ckpt_guard = meta_tbl
-            .get(META_CHECKPOINT_KEY)
-            .map_err(|e| map_redb_err("scan_prefix watermark get", e))?;
-        let watermark = decode_watermark(ckpt_guard.as_ref().map(|g| g.value()))?;
-        drop(ckpt_guard);
-        drop(meta_tbl);
+        self.scan_prefix_at_watermark_bounded(slot, prefix, after_key, limit, 0)
+    }
 
-        if limit == 0 {
-            return Ok(MvccScanPage {
+    fn scan_prefix_at_watermark_bounded(
+        &self,
+        slot: StorageSlot,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<MvccScanPage, StateError> {
+        self.with_ro_txn(|txn| {
+            let meta_tbl = txn
+                .open_table(redb_table_def(StorageSlot::SnapshotMeta))
+                .map_err(|e| map_redb_err("scan_prefix open meta_table", e))?;
+            let v2_guard = meta_tbl
+                .get(META_CHECKPOINT_V2_KEY)
+                .map_err(|e| map_redb_err("scan_prefix watermark v2 get", e))?;
+            let v1_guard = meta_tbl
+                .get(META_CHECKPOINT_KEY)
+                .map_err(|e| map_redb_err("scan_prefix watermark v1 get", e))?;
+            let watermark = decode_watermark_pair(
+                v2_guard.as_ref().map(|g| g.value()),
+                v1_guard.as_ref().map(|g| g.value()),
+            )?;
+            drop(v2_guard);
+            drop(v1_guard);
+            drop(meta_tbl);
+
+            if limit == 0 {
+                return Ok(MvccScanPage {
+                    watermark,
+                    rows: Vec::new(),
+                    next_cursor: None,
+                    has_more: false,
+                });
+            }
+
+            let tbl = txn
+                .open_table(redb_table_def(slot))
+                .map_err(|e| map_redb_err("scan_prefix open_table", e))?;
+            let start_bound = match after_key {
+                Some(ak) if ak >= prefix => Bound::Excluded(ak),
+                _ => Bound::Included(prefix),
+            };
+            let mut rows = Vec::with_capacity(limit.min(SCAN_PAGE_INITIAL_CAP_MAX));
+            let mut used_bytes = 0usize;
+            let mut has_more = false;
+            for entry in tbl
+                .range((start_bound, Bound::Unbounded))
+                .map_err(|e| map_redb_err("scan_prefix range", e))?
+            {
+                let (k, v) = entry.map_err(|e| map_redb_err("scan_prefix next", e))?;
+                if !k.value().starts_with(prefix) {
+                    break;
+                }
+                let row_bytes = k.value().len().saturating_add(v.value().len());
+                if rows.len() == limit
+                    || (max_bytes > 0
+                        && !rows.is_empty()
+                        && used_bytes.saturating_add(row_bytes) > max_bytes)
+                {
+                    has_more = true;
+                    break;
+                }
+                used_bytes = used_bytes.saturating_add(row_bytes);
+                rows.push((k.value().to_vec(), v.value().to_vec()));
+            }
+            let next_cursor = if has_more {
+                rows.last().map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            Ok(MvccScanPage {
                 watermark,
-                rows: Vec::new(),
-                next_cursor: None,
-                has_more: false,
-            });
-        }
-
-        let tbl = txn
-            .open_table(redb_table_def(slot))
-            .map_err(|e| map_redb_err("scan_prefix open_table", e))?;
-        let start_bound = match after_key {
-            Some(ak) if ak >= prefix => Bound::Excluded(ak),
-            _ => Bound::Included(prefix),
-        };
-        let mut rows = Vec::with_capacity(limit.min(SCAN_PAGE_INITIAL_CAP_MAX));
-        let mut has_more = false;
-        for entry in tbl
-            .range((start_bound, Bound::Unbounded))
-            .map_err(|e| map_redb_err("scan_prefix range", e))?
-        {
-            let (k, v) = entry.map_err(|e| map_redb_err("scan_prefix next", e))?;
-            if !k.value().starts_with(prefix) {
-                break;
-            }
-            if rows.len() == limit {
-                has_more = true;
-                break;
-            }
-            rows.push((k.value().to_vec(), v.value().to_vec()));
-        }
-        let next_cursor = if has_more {
-            rows.last().map(|(k, _)| k.clone())
-        } else {
-            None
-        };
-        Ok(MvccScanPage {
-            watermark,
-            rows,
-            next_cursor,
-            has_more,
+                rows,
+                next_cursor,
+                has_more,
+            })
         })
     }
 
@@ -1246,6 +1511,7 @@ impl FinalizedBackend for RedbBackend {
         if ops.is_empty() {
             return Ok(());
         }
+        self.unpin_current_thread();
         let mut write_txn = self
             .db
             .begin_write()
@@ -1294,6 +1560,7 @@ impl FinalizedBackend for RedbBackend {
     }
 
     fn clear_all(&self) -> Result<(), StateError> {
+        self.unpin_current_thread();
         let write_txn = self
             .db
             .begin_write()
@@ -1332,24 +1599,11 @@ impl FinalizedBackend for RedbBackend {
     }
 }
 
-/// Scans finalized contract primary key-value rows (`StorageSlot::KeyValue`) atomically at the
-/// backend's current MVCC [`MvccWatermark`], building the exact canonical big-endian prefix
-/// matching [`crate::keys::encode_table_key`] / [`crate::keys::encode_primary_row_key`]:
-/// - `(code, None, None)` -> 8-byte prefix `[code]` (all scopes & tables of `code`),
-/// - `(code, Some(scope), None)` -> 16-byte prefix `[code, scope]` (all tables of `(code, scope)`),
-/// - `(code, Some(scope), Some(table))` -> 24-byte prefix `[code, scope, table]`.
-///
-/// Returns [`StateError::InvalidOperation`] if `table` is `Some` while `scope` is `None`,
-/// because `KeyValue` keys are ordered lexicographically by `(code, scope, table, primary_key)`
-/// and `(code, *, table)` is not a contiguous byte prefix.
-pub fn scan_contract_kv_at_watermark<B: FinalizedBackend + ?Sized>(
-    backend: &B,
+fn build_contract_kv_prefix(
     code: u64,
     scope: Option<u64>,
     table: Option<u64>,
-    after_key: Option<&[u8]>,
-    limit: usize,
-) -> Result<MvccScanPage, StateError> {
+) -> Result<([u8; 24], usize), StateError> {
     let mut prefix = [0u8; 24];
     let prefix_len = match (scope, table) {
         (None, None) => {
@@ -1373,11 +1627,57 @@ pub fn scan_contract_kv_at_watermark<B: FinalizedBackend + ?Sized>(
             ));
         }
     };
+    Ok((prefix, prefix_len))
+}
+
+/// Scans finalized contract primary key-value rows (`StorageSlot::KeyValue`) atomically at the
+/// backend's current MVCC [`MvccWatermark`], building the exact canonical big-endian prefix
+/// matching [`crate::keys::encode_table_key`] / [`crate::keys::encode_primary_row_key`]:
+/// - `(code, None, None)` -> 8-byte prefix `[code]` (all scopes & tables of `code`),
+/// - `(code, Some(scope), None)` -> 16-byte prefix `[code, scope]` (all tables of `(code, scope)`),
+/// - `(code, Some(scope), Some(table))` -> 24-byte prefix `[code, scope, table]`.
+///
+/// Returns [`StateError::InvalidOperation`] if `table` is `Some` while `scope` is `None`,
+/// because `KeyValue` keys are ordered lexicographically by `(code, scope, table, primary_key)`
+/// and `(code, *, table)` is not a contiguous byte prefix.
+pub fn scan_contract_kv_at_watermark<B: FinalizedBackend + ?Sized>(
+    backend: &B,
+    code: u64,
+    scope: Option<u64>,
+    table: Option<u64>,
+    after_key: Option<&[u8]>,
+    limit: usize,
+) -> Result<MvccScanPage, StateError> {
+    let (prefix, prefix_len) = build_contract_kv_prefix(code, scope, table)?;
     backend.scan_prefix_at_watermark(
         StorageSlot::KeyValue,
         &prefix[..prefix_len],
         after_key,
         limit,
+    )
+}
+
+/// Byte-bounded variant of [`scan_contract_kv_at_watermark`] (`PRR-066`).
+///
+/// Stops admitting additional rows once cumulative `key.len() + value.len()` would exceed
+/// `max_bytes` (always returning at least one row when a match exists; `max_bytes == 0` disables
+/// the byte cap).
+pub fn scan_contract_kv_at_watermark_bounded<B: FinalizedBackend + ?Sized>(
+    backend: &B,
+    code: u64,
+    scope: Option<u64>,
+    table: Option<u64>,
+    after_key: Option<&[u8]>,
+    limit: usize,
+    max_bytes: usize,
+) -> Result<MvccScanPage, StateError> {
+    let (prefix, prefix_len) = build_contract_kv_prefix(code, scope, table)?;
+    backend.scan_prefix_at_watermark_bounded(
+        StorageSlot::KeyValue,
+        &prefix[..prefix_len],
+        after_key,
+        limit,
+        max_bytes,
     )
 }
 
