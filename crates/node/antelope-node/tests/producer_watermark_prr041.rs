@@ -29,8 +29,8 @@ use antelope_finality::{
 use antelope_node::node_runtime::{NodeRuntime, NodeRuntimeConfig, NodeRuntimeHandle};
 use antelope_node::p2p::DEFAULT_MAX_FRAME_BYTES;
 use antelope_node::producer::{
-    ProducerNodeConfig, current_unix_us, extract_qc_from_signed_block,
-    legacy_produce_block_offset_us, signed_slot_ceiling, unix_us_to_slot,
+    ProducerNodeConfig, current_unix_us, default_produce_block_offset_us,
+    extract_qc_from_signed_block, signed_slot_ceiling, unix_us_to_slot,
 };
 use antelope_node::replay::ReplayBackendKind;
 use antelope_primitives::codec::{FcDecode, FcEncode, FcWriter};
@@ -870,7 +870,7 @@ async fn prr041_restart_never_re_signs_a_slot_signed_before_the_start() {
     let timing = fx.spec.timing;
     // Any slot the previous run could have signed before this instant.
     let started_at = current_unix_us();
-    let ceiling = signed_slot_ceiling(started_at, &timing, legacy_produce_block_offset_us());
+    let ceiling = signed_slot_ceiling(started_at, &timing, default_produce_block_offset_us());
     assert!(ceiling.as_u32() >= unix_us_to_slot(started_at, &timing).as_u32() + 5);
 
     let producer = start_producer(

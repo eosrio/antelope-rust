@@ -97,11 +97,12 @@ use crate::p2p_server::{
 use crate::producer::{
     BranchInsertOutcome, DEFAULT_DRAIN_MIN_QUIET_SECONDS, FinalizerVoterPool, ForkVoteOutcome,
     PendingTrxPool, ProducerDrainRequest, ProducerDrainState, ProducerDrainStatus,
-    ProducerNodeConfig, ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate, QcProofMatchKind,
-    SavannaForkTree, compute_producer_window, current_unix_sec, current_unix_us,
+    ProducerNodeConfig, ProducerRuntimeOptions, ProducerRuntimeOptionsUpdate, ProductionPlan,
+    QcProofMatchKind, SavannaForkTree, WallClock, calculate_pending_block_slot,
+    compute_producer_window, current_unix_us, default_produce_block_cpu_effort_us,
     extract_qc_from_signed_block, finality_vote_to_wire, is_last_block_of_round,
-    is_safe_to_drain_now, next_production_slot, scheduled_producer_at, unix_us_to_slot,
-    wall_clock_block_deadline_us, wire_vote_to_finality,
+    is_safe_to_drain_now, plan_wall_clock_production, scheduled_producer_at, unix_us_to_slot,
+    wire_vote_to_finality,
 };
 use crate::replay::ReplayBackendKind;
 use crate::reversible_wal::{ReversibleWalGuard, ReversibleWalSettings, open_node_reversible_wal};
@@ -1198,6 +1199,8 @@ enum WriterCommand {
     },
     ProduceBlock {
         slot: Option<BlockSlot>,
+        /// When the command was queued, for the writer queue-wait metric (PRR-043).
+        enqueued_at: Instant,
         reply: ProduceBlockReply,
     },
     IngestVote {
@@ -2363,8 +2366,12 @@ impl WriterClient {
         slot: Option<BlockSlot>,
     ) -> Result<Option<(ProducedBlockOutcome, Vec<WireVoteMessage>)>> {
         let (reply, rx) = oneshot::channel();
-        self.send_cmd_async(WriterCommand::ProduceBlock { slot, reply })
-            .await?;
+        self.send_cmd_async(WriterCommand::ProduceBlock {
+            slot,
+            enqueued_at: Instant::now(),
+            reply,
+        })
+        .await?;
         rx.await
             .map_err(|_| anyhow!("chain writer dropped ProduceBlock reply"))?
     }
@@ -4960,9 +4967,11 @@ impl NodeRuntime {
             let prod_gossip = gossip.clone();
             let prod_telemetry = Arc::clone(&telemetry);
             let prod_timing = config.spec.timing;
+            let prod_clock = Arc::clone(&producer_cfg.wall_clock);
             let mut prod_shutdown = shutdown_rx.clone();
             // Poll at `block_interval / 40` (5 ms on 200 ms Alcor, 12 ms on 500 ms chains)
-            // so produced blocks and negative handoff offsets fire with <= 5 ms precision.
+            // so blocks start close to their Spring start times (PRR-043); a late start only
+            // shrinks the block, because its deadline stays anchored to the round.
             let tick_ms = (prod_timing.block_interval_ms / 40).clamp(5, 25);
             let prod_task = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
@@ -4989,8 +4998,13 @@ impl NodeRuntime {
                                     for vote in &votes {
                                         prod_gossip.broadcast_vote(vote);
                                     }
+                                    // PRR-043: released before its timestamp, as in Spring.
+                                    let lead_ms = prod_timing
+                                        .slot_to_timestamp_us(produced.detailed.outcome.slot)
+                                        .map_or(0, |ts| ts.saturating_sub(prod_clock()) / 1_000);
+                                    let queue_wait = prod_telemetry.producer_writer_queue_wait_us();
                                     eprintln!(
-                                        "PROD   #{bn} ({prod_name}) slot={slot} txs={txs} qc={has_qc} {bytes}B in {us}us"
+                                        "PROD   #{bn} ({prod_name}) slot={slot} txs={txs} qc={has_qc} {bytes}B in {us}us lead={lead_ms}ms queue_wait={queue_wait}us"
                                     );
                                 }
                                 Ok(None) => {}
@@ -5607,6 +5621,42 @@ struct WriterContext<B: FinalizedBackend> {
     last_watermark_skip: Option<(Name, BlockSlot, &'static str)>,
     /// Last watermark refusal logged, so the error is logged once per producer and watermark.
     last_watermark_refusal_logged: Option<(Name, crate::producer::WatermarkRefusal)>,
+    /// Wall clock behind every writer-side time decision (PRR-043); see [`WriterContext::clock_now`].
+    clock: WallClock,
+    /// Whether the wall-clock production loop runs (local producers configured and enabled).
+    production_loop_enabled: bool,
+    /// Spring per-block production effort for the default `produce-block-offset-ms` (PRR-043).
+    produce_block_effort_us: i64,
+    /// Best fork-switch target deferred while this node produces its round (PRR-043, Spring
+    /// does not apply incoming blocks while producing). Re-evaluated once the round is over.
+    deferred_fork_switch: Option<Checksum256>,
+}
+
+impl<B: FinalizedBackend> WriterContext<B> {
+    /// Unix microseconds from the injected [`WallClock`] (the system clock in production).
+    fn clock_now(&self) -> i64 {
+        (self.clock)()
+    }
+}
+
+/// Wall-clock production follows Spring's `produce-block-offset-ms` schedule (PRR-043): the
+/// legacy offset and effort options are parsed but no longer shape production timing.
+fn warn_legacy_production_timing_options(opts: &ProducerRuntimeOptions) {
+    let defaults = ProducerRuntimeOptions::default();
+    if opts.produce_time_offset_us != defaults.produce_time_offset_us
+        || opts.last_block_time_offset_us != defaults.last_block_time_offset_us
+        || opts.cpu_effort_percent != defaults.cpu_effort_percent
+        || opts.last_block_cpu_effort_percent != defaults.last_block_cpu_effort_percent
+    {
+        tracing::warn!(
+            produce_time_offset_us = opts.produce_time_offset_us,
+            last_block_time_offset_us = opts.last_block_time_offset_us,
+            cpu_effort_percent = opts.cpu_effort_percent,
+            last_block_cpu_effort_percent = opts.last_block_cpu_effort_percent,
+            "PROD   produce_time_offset_us, last_block_time_offset_us, cpu_effort_percent and last_block_cpu_effort_percent no longer affect block production timing; blocks follow Spring's produce-block-offset-ms schedule ({} ms)",
+            crate::producer::DEFAULT_PRODUCE_BLOCK_OFFSET_MS
+        );
+    }
 }
 
 /// Coalesced durable filesystem checkpoint cadence (`fsync` barrier on MDBX, `BlockLog`, and
@@ -6231,16 +6281,23 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         let active_chain_id = ctrl.chain_id();
         let latest_header_state = Arc::new(RwLock::new(Arc::new(ctrl.header_state().clone())));
         let timing = config.spec.timing;
+        let clock: WallClock = Arc::clone(&producer_cfg.wall_clock);
+        let production_loop_enabled =
+            producer_cfg.enable_production_loop && !producer_names.is_empty();
         // PRR-041: any slot this node signed before it (re)started is at most this ceiling, so
         // the production loop never signs it again. In memory only, like Spring watermarks.
-        let startup_signed_slot_ceiling =
-            (producer_cfg.enable_production_loop && !producer_names.is_empty()).then(|| {
-                crate::producer::signed_slot_ceiling(
-                    current_unix_us(),
-                    &timing,
-                    crate::producer::legacy_produce_block_offset_us(),
-                )
-            });
+        let startup_signed_slot_ceiling = production_loop_enabled.then(|| {
+            crate::producer::signed_slot_ceiling(
+                clock(),
+                &timing,
+                crate::producer::default_produce_block_offset_us(),
+            )
+        });
+        // PRR-043: wall-clock production follows Spring's `produce-block-offset-ms` schedule.
+        let produce_block_effort_us = default_produce_block_cpu_effort_us(&timing);
+        if production_loop_enabled {
+            warn_legacy_production_timing_options(&producer_cfg.runtime_options);
+        }
         if let Some(ceiling) = startup_signed_slot_ceiling {
             tracing::info!(
                 "PROD   restart signing ceiling: wall-clock production skips slots up to {}",
@@ -6307,6 +6364,10 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             startup_ceiling_logged: false,
             last_watermark_skip: None,
             last_watermark_refusal_logged: None,
+            clock,
+            production_loop_enabled,
+            produce_block_effort_us,
+            deferred_fork_switch: None,
         };
         ctx.telemetry.set_production_enabled(ctx.synced_to_live);
 
@@ -6611,7 +6672,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 target_id,
                 min_quiet_seconds,
             } => {
-                let now_slot = unix_us_to_slot(current_unix_us(), &ctx.timing);
+                let now_slot = pending_block_slot_now(&ctx);
                 let window = compute_producer_window(
                     ctx.ctrl.header_state(),
                     &ctx.producer_names,
@@ -6645,7 +6706,16 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     apply_block_in_writer(&mut ctx, raw_signed_block, parsed_block, pre_recovered);
                 let _ = reply.send(res);
             }
-            WriterCommand::ProduceBlock { slot, reply } => {
+            WriterCommand::ProduceBlock {
+                slot,
+                enqueued_at,
+                reply,
+            } => {
+                // Writer FIFO wait of a production request (PRR-043): a long queue in front of
+                // it shrinks the block, because its deadline stays anchored to the round.
+                ctx.telemetry.record_producer_writer_queue_wait(
+                    u64::try_from(enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+                );
                 let res = produce_block_in_writer(&mut ctx, slot);
                 let _ = reply.send(res);
             }
@@ -7529,13 +7599,13 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
             produced_locally,
             block_timestamp_us,
             block_interval_us(&ctx.timing),
-            current_unix_us(),
+            ctx.clock_now(),
         )
     {
         ctx.synced_to_live = true;
         ctx.telemetry.set_production_enabled(true);
         if !ctx.producer_names.is_empty() {
-            let age_ms = current_unix_us().saturating_sub(block_timestamp_us) / 1_000;
+            let age_ms = ctx.clock_now().saturating_sub(block_timestamp_us) / 1_000;
             let msg = format!(
                 "production enabled: applied live block #{block_num} from the network ({age_ms} ms after its timestamp)"
             );
@@ -7550,6 +7620,7 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     //    stale votes so restarts never burn safety.dat fsyncs or prematurely flip `has_voted`.
     let mut emitted_votes: Vec<WireVoteMessage> =
         drained_votes.iter().map(finality_vote_to_wire).collect();
+    let vote_now_us = ctx.clock_now();
     if let Some(pool) = ctx.finalizer_pool.as_mut() {
         let qc_target_hs = received_qc.and_then(|qc| {
             ctx.fork_tree
@@ -7561,7 +7632,7 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
             && ctx
                 .timing
                 .slot_to_timestamp_us(header_timestamp)
-                .is_ok_and(|slot_us| current_unix_us().saturating_sub(slot_us) > 15_000_000);
+                .is_ok_and(|slot_us| vote_now_us.saturating_sub(slot_us) > 15_000_000);
         if ctx.replaying_startup_fork_db
             || block_too_old_to_vote
             || ctx.finalizer_paused
@@ -7729,6 +7800,9 @@ fn apply_block_in_writer<B: FinalizedBackend>(
     ctx.provider
         .block_gate
         .record_accepted(res.applied_block_id);
+    // A fork switch deferred while producing (PRR-043) is re-evaluated after every apply, so it
+    // happens as soon as our round is over.
+    maybe_resolve_deferred_fork_switch(ctx);
     Ok(res)
 }
 
@@ -7883,8 +7957,7 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
         parsed.signed_header.header.timestamp,
         candidate_qc_claim_slot,
     );
-    let mut emitted_votes: Vec<WireVoteMessage> =
-        drained.iter().map(finality_vote_to_wire).collect();
+    let emitted_votes: Vec<WireVoteMessage> = drained.iter().map(finality_vote_to_wire).collect();
 
     match branch_outcome {
         BranchInsertOutcome::Duplicate => {
@@ -7909,41 +7982,15 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
         BranchInsertOutcome::AddedNonHead {
             locked_out_by_sb05, ..
         } => {
-            // Spring `controller.cpp:4318-4324`: fast-forward FSI from verified strong QCs even on
-            // accepted non-head blocks before our first local vote after startup.
-            if let (Some(qc), Some(pool)) = (received_qc.as_ref(), ctx.finalizer_pool.as_mut())
-                && qc.is_strong()
-                && let Some(target_hs) = ctx.fork_tree.find_ancestor_by_num(&block_id, qc.block_num)
-            {
-                // A failure here (e.g. persisting the finalizer safety file) is ours, not the
-                // peer's (PRR-051).
-                let _ = pool
-                    .maybe_update_fsi_from_block_qc(qc, target_hs)
-                    .map_err(|e| {
-                        LocalApplyError(format!(
-                            "Savanna finalizer FSI fast-forward failed for non-head block {block_id}: {e:#}"
-                        ))
-                    })?;
-            }
-            let head = ctx.ctrl.head();
-            Ok(WriterBlockApplyResult {
-                outcome: BlockApplyOutcome {
-                    block_num: head.block_num,
-                    block_id: head.block_id,
-                    slot: head.slot,
-                    action_mroot: Checksum256::ZERO,
-                    finality_mroot_claim: None,
-                    last_irreversible_block_num: head.last_irreversible_block_num,
-                    transactions_applied: 0,
-                    actions_executed: 0,
-                    reversible_depth: ctx.ctrl.reversible_history_len() as u32,
-                },
-                applied_block_id: block_id,
-                // Never relay blocks locked out by SB-05; non-locked-out candidates already passed
-                // body integrity (`transaction_mroot`), header/producer/QC & feature validation.
-                newly_applied: !locked_out_by_sb05,
+            // Never relay blocks locked out by SB-05; non-locked-out candidates already passed
+            // body integrity (`transaction_mroot`), header/producer/QC & feature validation.
+            non_head_block_result(
+                ctx,
+                block_id,
+                received_qc.as_ref(),
+                !locked_out_by_sb05,
                 emitted_votes,
-            })
+            )
         }
         BranchInsertOutcome::SwitchRequired {
             pop_count,
@@ -7951,242 +7998,217 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
             common_ancestor_id,
             ..
         } => {
-            // Pre-flight check BEFORE mutating `ctx.ctrl` so a missing raw block or irreversible
-            // boundary can NEVER leave `ctrl` partially popped.
-            if pop_count > ctx.ctrl.reversible_history_len() {
-                ctx.fork_tree.remove_branch(&block_id);
-                return Err(LocalApplyError(format!(
-                    "cannot pop {pop_count} blocks (only {} reversible blocks available)",
-                    ctx.ctrl.reversible_history_len()
+            // Spring `producer_plugin` does not apply incoming blocks while it produces (PRR-043):
+            // a better branch arriving mid-round is kept as a relayable fork candidate and
+            // switched to once our round is over, unless our head does not descend from the
+            // candidate's last final block (Spring `is_head_descendant_of_pending_lib`).
+            if defer_fork_switches_now(ctx)
+                && ctx.fork_tree.head_descends_from_final_block_of(
+                    &ctx.fork_tree.canonical_head_id(),
+                    &block_id,
+                )
+            {
+                defer_fork_switch(ctx, block_id);
+                return non_head_block_result(
+                    ctx,
+                    block_id,
+                    received_qc.as_ref(),
+                    true,
+                    emitted_votes,
+                );
+            }
+            execute_branch_switch(
+                ctx,
+                block_id,
+                pop_count,
+                apply_branch,
+                common_ancestor_id,
+                pre_recovered.as_ref(),
+                emitted_votes,
+            )
+        }
+    }
+}
+
+/// Executes a planned fork switch to `block_id` (an inserted fork candidate, or a deferred
+/// switch target, PRR-043): pops `pop_count` canonical blocks, applies `apply_branch`, and
+/// publishes the new branch, rolling the old branch back atomically when a branch block fails.
+fn execute_branch_switch<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    block_id: Checksum256,
+    pop_count: usize,
+    apply_branch: Vec<Vec<u8>>,
+    common_ancestor_id: Checksum256,
+    pre_recovered: Option<&PreRecoveredBlock>,
+    mut emitted_votes: Vec<WireVoteMessage>,
+) -> Result<WriterBlockApplyResult> {
+    // Pre-flight check BEFORE mutating `ctx.ctrl` so a missing raw block or irreversible
+    // boundary can NEVER leave `ctrl` partially popped.
+    if pop_count > ctx.ctrl.reversible_history_len() {
+        ctx.fork_tree.remove_branch(&block_id);
+        return Err(LocalApplyError(format!(
+            "cannot pop {pop_count} blocks (only {} reversible blocks available)",
+            ctx.ctrl.reversible_history_len()
+        ))
+        .into());
+    }
+    let old_head_id = ctx.ctrl.head().block_id;
+    let pre_switch_lib = ctx.ctrl.head().last_irreversible_block_num;
+    let common_ancestor_slot = ctx
+        .fork_tree
+        .header_state(&common_ancestor_id)
+        .map(SavannaBlockHeaderState::timestamp);
+    let mut saved_old_branch: Vec<Vec<u8>> = Vec::with_capacity(pop_count);
+    let mut saved_old_ids: Vec<Checksum256> = Vec::with_capacity(pop_count);
+    let mut saved_old_meta: Vec<(Checksum256, String, BlockSlot)> = Vec::with_capacity(pop_count);
+    {
+        let mut cur_id = old_head_id;
+        for _ in 0..pop_count {
+            let raw = reversible_raw_block_for_pop(&ctx.fork_db, &cur_id, || {
+                ctx.fork_tree
+                    .raw_signed_block(&cur_id)
+                    .map(<[u8]>::to_vec)
+                    .or_else(|| ctx.provider.get_raw_block_by_id(&cur_id))
+            })
+            .ok_or_else(|| {
+                LocalApplyError(format!(
+                    "missing raw bytes for canonical block {cur_id} required for atomic fork switch"
                 ))
+            })?;
+            let parsed_old = SignedBlock::from_fc_bytes(&raw).map_err(|e| {
+                LocalApplyError(format!("decode canonical block {cur_id} for rollback: {e}"))
+            })?;
+            saved_old_ids.push(cur_id);
+            saved_old_meta.push((
+                cur_id,
+                parsed_old.signed_header.header.producer.to_string(),
+                parsed_old.signed_header.header.timestamp,
+            ));
+            cur_id = parsed_old.signed_header.header.previous;
+            saved_old_branch.push(raw);
+        }
+    }
+    saved_old_branch.reverse();
+
+    // Pop the old canonical branch from `ctx.ctrl` (now guaranteed reversible & backed up).
+    let mut popped_actual = 0usize;
+    for _ in 0..pop_count {
+        match ctx.ctrl.pop_head_block() {
+            Ok(Some(_)) => popped_actual += 1,
+            Ok(None) | Err(_) => {
+                // Restore any already-popped blocks so `ctx.ctrl` never stays truncated.
+                let start_idx = pop_count.saturating_sub(popped_actual);
+                replay_saved_old_branch_with_qc_proofs(ctx, &saved_old_branch[start_idx..]);
+                ctx.fork_tree.remove_branch(&block_id);
+                return Err(LocalApplyError(
+                    "failed popping reversible canonical branch during fork switch".to_owned(),
+                )
                 .into());
             }
-            let old_head_id = ctx.ctrl.head().block_id;
-            let pre_switch_lib = ctx.ctrl.head().last_irreversible_block_num;
-            let common_ancestor_slot = ctx
-                .fork_tree
-                .header_state(&common_ancestor_id)
-                .map(SavannaBlockHeaderState::timestamp);
-            let mut saved_old_branch: Vec<Vec<u8>> = Vec::with_capacity(pop_count);
-            let mut saved_old_ids: Vec<Checksum256> = Vec::with_capacity(pop_count);
-            let mut saved_old_meta: Vec<(Checksum256, String, BlockSlot)> =
-                Vec::with_capacity(pop_count);
-            {
-                let mut cur_id = old_head_id;
-                for _ in 0..pop_count {
-                    let raw = reversible_raw_block_for_pop(&ctx.fork_db, &cur_id, || {
-                        ctx.fork_tree
-                            .raw_signed_block(&cur_id)
-                            .map(<[u8]>::to_vec)
-                            .or_else(|| ctx.provider.get_raw_block_by_id(&cur_id))
-                    })
-                    .ok_or_else(|| {
-                        LocalApplyError(format!(
-                            "missing raw bytes for canonical block {cur_id} required for atomic fork switch"
-                        ))
-                    })?;
-                    let parsed_old = SignedBlock::from_fc_bytes(&raw).map_err(|e| {
-                        LocalApplyError(format!(
-                            "decode canonical block {cur_id} for rollback: {e}"
-                        ))
-                    })?;
-                    saved_old_ids.push(cur_id);
-                    saved_old_meta.push((
-                        cur_id,
-                        parsed_old.signed_header.header.producer.to_string(),
-                        parsed_old.signed_header.header.timestamp,
-                    ));
-                    cur_id = parsed_old.signed_header.header.previous;
-                    saved_old_branch.push(raw);
-                }
-            }
-            saved_old_branch.reverse();
+        }
+    }
 
-            // Pop the old canonical branch from `ctx.ctrl` (now guaranteed reversible & backed up).
-            let mut popped_actual = 0usize;
-            for _ in 0..pop_count {
-                match ctx.ctrl.pop_head_block() {
-                    Ok(Some(_)) => popped_actual += 1,
-                    Ok(None) | Err(_) => {
-                        // Restore any already-popped blocks so `ctx.ctrl` never stays truncated.
-                        let start_idx = pop_count.saturating_sub(popped_actual);
-                        replay_saved_old_branch_with_qc_proofs(ctx, &saved_old_branch[start_idx..]);
-                        ctx.fork_tree.remove_branch(&block_id);
-                        return Err(LocalApplyError(
-                            "failed popping reversible canonical branch during fork switch"
-                                .to_owned(),
-                        )
-                        .into());
-                    }
-                }
-            }
+    // Execute the entire candidate branch strictly in `ctx.ctrl` FIRST, snapshotting each
+    // block's exact `(header_state, valid_state)` so `provider`/`fork_db`/`ship_archive`/
+    // `finalizers` are NEVER mutated on failure and multi-block switches publish exact
+    // per-block state rather than the final tip's state.
+    struct AppliedBranchBlock {
+        detailed: DetailedBlockOutcome,
+        header_state: SavannaBlockHeaderState,
+        valid_state: SavannaValidState,
+        prev_id: Checksum256,
+        raw_signed_block: Vec<u8>,
+        received_qc: Option<antelope_primitives::Qc>,
+        received_qc_proof: Option<VerifiedQcProof>,
+    }
+    let mut applied_entries: Vec<AppliedBranchBlock> = Vec::with_capacity(apply_branch.len());
+    let mut failed_branch_block_id: Option<Checksum256> = None;
+    let mut switch_err: Option<anyhow::Error> = None;
 
-            // Execute the entire candidate branch strictly in `ctx.ctrl` FIRST, snapshotting each
-            // block's exact `(header_state, valid_state)` so `provider`/`fork_db`/`ship_archive`/
-            // `finalizers` are NEVER mutated on failure and multi-block switches publish exact
-            // per-block state rather than the final tip's state.
-            struct AppliedBranchBlock {
-                detailed: DetailedBlockOutcome,
-                header_state: SavannaBlockHeaderState,
-                valid_state: SavannaValidState,
-                prev_id: Checksum256,
-                raw_signed_block: Vec<u8>,
-                received_qc: Option<antelope_primitives::Qc>,
-                received_qc_proof: Option<VerifiedQcProof>,
+    for raw_branch_blk in apply_branch {
+        let b_parsed = match SignedBlock::from_fc_bytes(&raw_branch_blk) {
+            Ok(b) => b,
+            Err(e) => {
+                failed_branch_block_id = Some(block_id);
+                switch_err = Some(anyhow!(
+                    "decode fork switch branch block (branch tip {block_id}): {e}"
+                ));
+                break;
             }
-            let mut applied_entries: Vec<AppliedBranchBlock> =
-                Vec::with_capacity(apply_branch.len());
-            let mut failed_branch_block_id: Option<Checksum256> = None;
-            let mut switch_err: Option<anyhow::Error> = None;
-
-            for raw_branch_blk in apply_branch {
-                let b_parsed = match SignedBlock::from_fc_bytes(&raw_branch_blk) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        failed_branch_block_id = Some(block_id);
-                        switch_err = Some(anyhow!(
-                            "decode fork switch branch block (branch tip {block_id}): {e}"
-                        ));
-                        break;
-                    }
-                };
-                let b_id = b_parsed.signed_header.header.block_id().unwrap_or(block_id);
-                let b_prev = b_parsed.signed_header.header.previous;
-                let b_qc = extract_qc_from_signed_block(&b_parsed);
-                let b_qc_proof_match = b_qc.as_ref().and_then(|qc| {
-                    ctx.fork_tree
-                        .matching_verified_qc_proof_with_kind(&b_prev, qc)
+        };
+        let b_id = b_parsed.signed_header.header.block_id().unwrap_or(block_id);
+        let b_prev = b_parsed.signed_header.header.previous;
+        let b_qc = extract_qc_from_signed_block(&b_parsed);
+        let b_qc_proof_match = b_qc.as_ref().and_then(|qc| {
+            ctx.fork_tree
+                .matching_verified_qc_proof_with_kind(&b_prev, qc)
+        });
+        if b_qc.is_some() && !ctx.replaying_startup_fork_db {
+            ctx.fast_path_counters.record_qc_lookup(
+                b_parsed.block_num(),
+                b_qc_proof_match.as_ref().map(|(_, k)| *k),
+            );
+        }
+        let b_qc_proof = b_qc_proof_match.map(|(proof, _)| proof);
+        let b_pre_recovered = pre_recovered.filter(|pre| pre.block_id() == Some(b_id));
+        match ctx.ctrl.apply_signed_block_with_sink_and_hints(
+            &b_parsed,
+            &raw_branch_blk,
+            None,
+            b_qc_proof.as_ref(),
+            b_pre_recovered,
+        ) {
+            Ok(detailed) => {
+                applied_entries.push(AppliedBranchBlock {
+                    detailed,
+                    header_state: ctx.ctrl.header_state().clone(),
+                    valid_state: ctx.ctrl.valid_state().clone(),
+                    prev_id: b_prev,
+                    raw_signed_block: raw_branch_blk,
+                    received_qc: b_qc,
+                    received_qc_proof: b_qc_proof,
                 });
-                if b_qc.is_some() && !ctx.replaying_startup_fork_db {
-                    ctx.fast_path_counters.record_qc_lookup(
-                        b_parsed.block_num(),
-                        b_qc_proof_match.as_ref().map(|(_, k)| *k),
-                    );
-                }
-                let b_qc_proof = b_qc_proof_match.map(|(proof, _)| proof);
-                let b_pre_recovered = pre_recovered
-                    .as_ref()
-                    .filter(|pre| pre.block_id() == Some(b_id));
-                match ctx.ctrl.apply_signed_block_with_sink_and_hints(
-                    &b_parsed,
-                    &raw_branch_blk,
-                    None,
-                    b_qc_proof.as_ref(),
-                    b_pre_recovered,
-                ) {
-                    Ok(detailed) => {
-                        applied_entries.push(AppliedBranchBlock {
-                            detailed,
-                            header_state: ctx.ctrl.header_state().clone(),
-                            valid_state: ctx.ctrl.valid_state().clone(),
-                            prev_id: b_prev,
-                            raw_signed_block: raw_branch_blk,
-                            received_qc: b_qc,
-                            received_qc_proof: b_qc_proof,
-                        });
-                    }
-                    Err(e) => {
-                        // Prune the exact failing ancestor (and all descendants), matching
-                        // Spring `controller.cpp:4596` (`fork_db.remove((*ritr)->id())`).
-                        failed_branch_block_id = Some(b_id);
-                        // Name the block that failed: it may be an earlier branch block relayed
-                        // by another peer than the one whose block completed the branch.
-                        // Typed: the branch's headers were validated when it was added to the fork
-                        // tree, so this is an execution-class failure (PRR-051).
-                        switch_err = Some(
-                            BranchExecutionError(format!(
-                                "fork switch block #{} {b_id} execution failed (branch tip {block_id}): {e}",
-                                b_parsed.block_num()
-                            ))
-                            .into(),
-                        );
-                        break;
-                    }
-                }
             }
-
-            if let Some(err) = switch_err {
-                let prune_id = failed_branch_block_id.unwrap_or(block_id);
-                if ctx.ctrl.head().last_irreversible_block_num == pre_switch_lib {
-                    // Clean atomic rollback: no block advanced LIB and no external side effects
-                    // have been published yet.
-                    for _ in 0..applied_entries.len() {
-                        let _ = ctx.ctrl.pop_head_block();
-                    }
-                    replay_saved_old_branch_with_qc_proofs(ctx, &saved_old_branch);
-                    if let Ok(mut guard) = ctx.latest_header_state.write() {
-                        *guard = Arc::new(ctx.ctrl.header_state().clone());
-                    }
-                    ctx.fork_tree.set_canonical_head_id(old_head_id);
-                    ctx.fork_tree.remove_branch(&prune_id);
-                } else {
-                    // An earlier valid prefix legitimately finalized (advanced LIB), so it cannot
-                    // be popped; remove abandoned old-branch entries from `fork_db`, publish exact
-                    // per-block side effects for that valid prefix, gossip any signed/persisted
-                    // BLS votes immediately so they are never dropped, re-queue abandoned user
-                    // txs, and prune only the failing suffix.
-                    let mut removed_any = false;
-                    for abandoned_id in &saved_old_ids {
-                        removed_any |= ctx.fork_db.remove(abandoned_id);
-                    }
-                    if removed_any {
-                        let _ = ctx.fork_db.persist();
-                    }
-                    ctx.telemetry
-                        .record_fork_switch_rollback(&saved_old_meta, common_ancestor_slot);
-                    if let (Some(archive), Some(first_entry)) =
-                        (ctx.ship_archive.as_ref(), applied_entries.first())
-                    {
-                        let from_bn = first_entry.detailed.outcome.block_num;
-                        if let Err(ship_err) = archive.truncate_from(from_bn) {
-                            tracing::warn!(
-                                from_block_num = from_bn,
-                                error = %ship_err,
-                                "failed truncating SHiP archive during partial fork switch"
-                            );
-                        }
-                    }
-                    for entry in applied_entries {
-                        let side_effects = SideEffectDetailed::from_owned(
-                            entry.detailed,
-                            ctx.ship_writer.is_some(),
-                            ctx.ship_trace_history,
-                            ctx.ship_chain_state_history,
-                            ctx.ship_finality_data_history,
-                            ctx.monitor_enabled,
-                        );
-                        if let Ok((_, votes)) = record_canonical_block_side_effects(
-                            ctx,
-                            side_effects,
-                            entry.header_state,
-                            entry.valid_state,
-                            entry.prev_id,
-                            entry.raw_signed_block,
-                            entry.received_qc.as_ref(),
-                            entry.received_qc_proof.as_ref(),
-                            false,
-                        ) {
-                            emitted_votes.extend(votes);
-                        }
-                    }
-                    for vote in &emitted_votes {
-                        ctx.gossip.broadcast_vote(vote);
-                    }
-                    let head_sec = (ctx
-                        .timing
-                        .slot_to_timestamp_us(ctx.ctrl.head().slot)
-                        .unwrap_or(0)
-                        / 1_000_000) as u32;
-                    for old_raw in &saved_old_branch {
-                        ctx.mempool.reinsert_from_popped_block(old_raw, head_sec);
-                    }
-                    ctx.fork_tree.remove_branch(&prune_id);
-                }
-                return Err(err);
+            Err(e) => {
+                // Prune the exact failing ancestor (and all descendants), matching
+                // Spring `controller.cpp:4596` (`fork_db.remove((*ritr)->id())`).
+                failed_branch_block_id = Some(b_id);
+                // Name the block that failed: it may be an earlier branch block relayed
+                // by another peer than the one whose block completed the branch.
+                // Typed: the branch's headers were validated when it was added to the fork
+                // tree, so this is an execution-class failure (PRR-051).
+                switch_err = Some(
+                    BranchExecutionError(format!(
+                        "fork switch block #{} {b_id} execution failed (branch tip {block_id}): {e}",
+                        b_parsed.block_num()
+                    ))
+                    .into(),
+                );
+                break;
             }
+        }
+    }
 
-            // Remove abandoned popped canonical blocks from `fork_db` BEFORE publishing new branch
-            // entries so abandoned fork blocks can never pollute `fork_db` or `BlockLog`.
+    if let Some(err) = switch_err {
+        let prune_id = failed_branch_block_id.unwrap_or(block_id);
+        if ctx.ctrl.head().last_irreversible_block_num == pre_switch_lib {
+            // Clean atomic rollback: no block advanced LIB and no external side effects
+            // have been published yet.
+            for _ in 0..applied_entries.len() {
+                let _ = ctx.ctrl.pop_head_block();
+            }
+            replay_saved_old_branch_with_qc_proofs(ctx, &saved_old_branch);
+            if let Ok(mut guard) = ctx.latest_header_state.write() {
+                *guard = Arc::new(ctx.ctrl.header_state().clone());
+            }
+            ctx.fork_tree.set_canonical_head_id(old_head_id);
+            ctx.fork_tree.remove_branch(&prune_id);
+        } else {
+            // An earlier valid prefix legitimately finalized (advanced LIB), so it cannot
+            // be popped; remove abandoned old-branch entries from `fork_db`, publish exact
+            // per-block side effects for that valid prefix, gossip any signed/persisted
+            // BLS votes immediately so they are never dropped, re-queue abandoned user
+            // txs, and prune only the failing suffix.
             let mut removed_any = false;
             for abandoned_id in &saved_old_ids {
                 removed_any |= ctx.fork_db.remove(abandoned_id);
@@ -8194,7 +8216,6 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
             if removed_any {
                 let _ = ctx.fork_db.persist();
             }
-
             ctx.telemetry
                 .record_fork_switch_rollback(&saved_old_meta, common_ancestor_slot);
             if let (Some(archive), Some(first_entry)) =
@@ -8205,11 +8226,10 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
                     tracing::warn!(
                         from_block_num = from_bn,
                         error = %ship_err,
-                        "failed truncating SHiP archive during fork switch"
+                        "failed truncating SHiP archive during partial fork switch"
                     );
                 }
             }
-            let mut last_outcome: Option<BlockApplyOutcome> = None;
             for entry in applied_entries {
                 let side_effects = SideEffectDetailed::from_owned(
                     entry.detailed,
@@ -8219,7 +8239,7 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
                     ctx.ship_finality_data_history,
                     ctx.monitor_enabled,
                 );
-                let (outcome, votes) = record_canonical_block_side_effects(
+                if let Ok((_, votes)) = record_canonical_block_side_effects(
                     ctx,
                     side_effects,
                     entry.header_state,
@@ -8229,18 +8249,13 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
                     entry.received_qc.as_ref(),
                     entry.received_qc_proof.as_ref(),
                     false,
-                )?;
-                emitted_votes.extend(votes);
-                last_outcome = Some(outcome);
+                ) {
+                    emitted_votes.extend(votes);
+                }
             }
-            if let Some(ref out) = last_outcome {
-                ctx.telemetry
-                    .record_fork_switch(pop_count, out.block_num, out.block_id);
+            for vote in &emitted_votes {
+                ctx.gossip.broadcast_vote(vote);
             }
-            // Immediately persist fork_db.dat across canonical fork switches.
-            let _ = ctx.fork_db.persist();
-
-            // Re-queue user transactions from popped abandoned blocks into the mempool.
             let head_sec = (ctx
                 .timing
                 .slot_to_timestamp_us(ctx.ctrl.head().slot)
@@ -8249,15 +8264,264 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
             for old_raw in &saved_old_branch {
                 ctx.mempool.reinsert_from_popped_block(old_raw, head_sec);
             }
+            ctx.fork_tree.remove_branch(&prune_id);
+        }
+        return Err(err);
+    }
 
-            Ok(WriterBlockApplyResult {
-                outcome: last_outcome.expect("non-empty apply_branch produced outcome"),
-                applied_block_id: block_id,
-                newly_applied: true,
-                emitted_votes,
-            })
+    // Remove abandoned popped canonical blocks from `fork_db` BEFORE publishing new branch
+    // entries so abandoned fork blocks can never pollute `fork_db` or `BlockLog`.
+    let mut removed_any = false;
+    for abandoned_id in &saved_old_ids {
+        removed_any |= ctx.fork_db.remove(abandoned_id);
+    }
+    if removed_any {
+        let _ = ctx.fork_db.persist();
+    }
+
+    ctx.telemetry
+        .record_fork_switch_rollback(&saved_old_meta, common_ancestor_slot);
+    if let (Some(archive), Some(first_entry)) = (ctx.ship_archive.as_ref(), applied_entries.first())
+    {
+        let from_bn = first_entry.detailed.outcome.block_num;
+        if let Err(ship_err) = archive.truncate_from(from_bn) {
+            tracing::warn!(
+                from_block_num = from_bn,
+                error = %ship_err,
+                "failed truncating SHiP archive during fork switch"
+            );
         }
     }
+    let mut last_outcome: Option<BlockApplyOutcome> = None;
+    for entry in applied_entries {
+        let side_effects = SideEffectDetailed::from_owned(
+            entry.detailed,
+            ctx.ship_writer.is_some(),
+            ctx.ship_trace_history,
+            ctx.ship_chain_state_history,
+            ctx.ship_finality_data_history,
+            ctx.monitor_enabled,
+        );
+        let (outcome, votes) = record_canonical_block_side_effects(
+            ctx,
+            side_effects,
+            entry.header_state,
+            entry.valid_state,
+            entry.prev_id,
+            entry.raw_signed_block,
+            entry.received_qc.as_ref(),
+            entry.received_qc_proof.as_ref(),
+            false,
+        )?;
+        emitted_votes.extend(votes);
+        last_outcome = Some(outcome);
+    }
+    if let Some(ref out) = last_outcome {
+        ctx.telemetry
+            .record_fork_switch(pop_count, out.block_num, out.block_id);
+    }
+    // Immediately persist fork_db.dat across canonical fork switches.
+    let _ = ctx.fork_db.persist();
+
+    // Re-queue user transactions from popped abandoned blocks into the mempool.
+    let head_sec = (ctx
+        .timing
+        .slot_to_timestamp_us(ctx.ctrl.head().slot)
+        .unwrap_or(0)
+        / 1_000_000) as u32;
+    for old_raw in &saved_old_branch {
+        ctx.mempool.reinsert_from_popped_block(old_raw, head_sec);
+    }
+
+    Ok(WriterBlockApplyResult {
+        outcome: last_outcome.expect("non-empty apply_branch produced outcome"),
+        applied_block_id: block_id,
+        newly_applied: true,
+        emitted_votes,
+    })
+}
+
+/// Result for a validated fork candidate `block_id` that did not become head (a non-winning
+/// branch, an `SB-05` locked-out branch, or a fork switch deferred while producing, PRR-043).
+/// `relay` marks it relayable to peers.
+fn non_head_block_result<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    block_id: Checksum256,
+    received_qc: Option<&antelope_primitives::Qc>,
+    relay: bool,
+    emitted_votes: Vec<WireVoteMessage>,
+) -> Result<WriterBlockApplyResult> {
+    // Spring `controller.cpp:4318-4324`: fast-forward FSI from verified strong QCs even on
+    // accepted non-head blocks before our first local vote after startup.
+    if let (Some(qc), Some(pool)) = (received_qc, ctx.finalizer_pool.as_mut())
+        && qc.is_strong()
+        && let Some(target_hs) = ctx.fork_tree.find_ancestor_by_num(&block_id, qc.block_num)
+    {
+        // A failure here (e.g. persisting the finalizer safety file) is ours, not the
+        // peer's (PRR-051).
+        let _ = pool
+            .maybe_update_fsi_from_block_qc(qc, target_hs)
+            .map_err(|e| {
+                LocalApplyError(format!(
+                    "Savanna finalizer FSI fast-forward failed for non-head block {block_id}: {e:#}"
+                ))
+            })?;
+    }
+    let head = ctx.ctrl.head();
+    Ok(WriterBlockApplyResult {
+        outcome: BlockApplyOutcome {
+            block_num: head.block_num,
+            block_id: head.block_id,
+            slot: head.slot,
+            action_mroot: Checksum256::ZERO,
+            finality_mroot_claim: None,
+            last_irreversible_block_num: head.last_irreversible_block_num,
+            transactions_applied: 0,
+            actions_executed: 0,
+            reversible_depth: ctx.ctrl.reversible_history_len() as u32,
+        },
+        applied_block_id: block_id,
+        newly_applied: relay,
+        emitted_votes,
+    })
+}
+
+/// Spring `producer_plugin` keeps incoming blocks in the fork database without applying them
+/// while it produces (`on_incoming_block` in producing mode). This node defers a fork switch
+/// (PRR-043) while the wall-clock loop is producing its own round: production is not paused,
+/// HA signing is allowed, no production gate holds, the head is a block of a local producer and
+/// the pending block slot is scheduled to a local producer. Non-producer nodes never defer.
+fn defer_fork_switches_now<B: FinalizedBackend>(ctx: &WriterContext<B>) -> bool {
+    if !ctx.production_loop_enabled
+        || ctx.paused
+        || ctx.producer_names.is_empty()
+        || ctx.production_paused_max_reversible
+        || !ctx.ha_gate.is_signing_allowed_now()
+    {
+        return false;
+    }
+    let head_hs = ctx.ctrl.header_state();
+    if !ctx.producer_names.contains(&head_hs.header().producer) {
+        return false;
+    }
+    let now_us = ctx.clock_now();
+    let head_slot = head_hs.timestamp();
+    if wall_clock_production_gate(ctx, head_slot, now_us).is_some() {
+        return false;
+    }
+    let pending = calculate_pending_block_slot(now_us, head_slot, &ctx.timing);
+    scheduled_producer_at(head_hs, pending, &ctx.timing)
+        .is_ok_and(|producer| ctx.producer_names.contains(&producer))
+}
+
+/// Records `block_id` as the deferred fork-switch target, keeping the better of it and an
+/// already deferred target under Savanna fork choice.
+fn defer_fork_switch<B: FinalizedBackend>(ctx: &mut WriterContext<B>, block_id: Checksum256) {
+    let replace = match ctx.deferred_fork_switch {
+        Some(existing) if existing != block_id => match (
+            ctx.fork_tree.header_state(&existing),
+            ctx.fork_tree.header_state(&block_id),
+        ) {
+            (Some(existing_hs), Some(new_hs)) => new_hs.is_better_fork_than(existing_hs),
+            (None, _) => true,
+            (Some(_), None) => false,
+        },
+        _ => true,
+    };
+    if replace {
+        ctx.deferred_fork_switch = Some(block_id);
+    }
+    ctx.telemetry.record_deferred_fork_switch();
+    let head_block_num = ctx.ctrl.head().block_num;
+    let block_num = ctx
+        .fork_tree
+        .header_state(&block_id)
+        .map_or(0, SavannaBlockHeaderState::block_num);
+    tracing::info!(
+        block_num,
+        %block_id,
+        head_block_num,
+        "PROD   deferring fork switch to better branch #{block_num} {block_id} while producing (head #{head_block_num}); switching once the round is over (Spring parity)"
+    );
+}
+
+/// Re-evaluates a fork switch deferred while producing (PRR-043) once production no longer
+/// defers it. The target is re-checked against the current head (`SB-05`, fork choice), so a
+/// branch our later blocks beat is dropped. Errors are logged; the switch code already rolls
+/// the old branch back.
+fn maybe_resolve_deferred_fork_switch<B: FinalizedBackend>(ctx: &mut WriterContext<B>) {
+    let Some(target) = ctx.deferred_fork_switch else {
+        return;
+    };
+    if defer_fork_switches_now(ctx) {
+        return;
+    }
+    ctx.deferred_fork_switch = None;
+    let plan = match ctx.fork_tree.plan_switch_to(&target) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => {
+            let head_block_num = ctx.ctrl.head().block_num;
+            tracing::info!(
+                %target,
+                head_block_num,
+                "PROD   deferred fork switch to {target} dropped: the branch is gone, locked out, or no longer better than head #{head_block_num}"
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(
+                %target,
+                error = %format!("{err:#}"),
+                "PROD   deferred fork switch to {target} could not be planned"
+            );
+            return;
+        }
+    };
+    let BranchInsertOutcome::SwitchRequired {
+        pop_count,
+        apply_branch,
+        common_ancestor_id,
+        ..
+    } = plan
+    else {
+        return;
+    };
+    match execute_branch_switch(
+        ctx,
+        target,
+        pop_count,
+        apply_branch,
+        common_ancestor_id,
+        None,
+        Vec::new(),
+    ) {
+        Ok(res) => {
+            for vote in &res.emitted_votes {
+                ctx.gossip.broadcast_vote(vote);
+            }
+            tracing::info!(
+                %target,
+                pop_count,
+                "PROD   applied deferred fork switch: new head #{} {}",
+                res.outcome.block_num,
+                res.outcome.block_id
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                %target,
+                error = %format!("{err:#}"),
+                "PROD   deferred fork switch to {target} failed"
+            );
+        }
+    }
+}
+
+/// Spring `calculate_pending_block_time` at the injected clock: the slot the wall-clock loop
+/// produces next (PRR-043). Drain and HA handoff windows use it, so our round starts at its
+/// production start (one interval before its first timestamp), not at the wall-clock slot.
+fn pending_block_slot_now<B: FinalizedBackend>(ctx: &WriterContext<B>) -> BlockSlot {
+    calculate_pending_block_slot(ctx.clock_now(), ctx.ctrl.head().slot, &ctx.timing)
 }
 
 /// Clock skew (µs) tolerated by the production latch on top of Spring's one-interval freshness
@@ -8608,28 +8872,23 @@ impl ProductionBudget {
     };
 }
 
-/// Spring `producer_plugin` block budget for wall-clock production of `slot` starting at
-/// `now_us` (Unix) / `now` (monotonic).
+/// Spring `producer_plugin` block budget for wall-clock production of a block whose Spring
+/// deadline is `deadline_us` (Unix, [`plan_wall_clock_production`]), starting at `now_us` (Unix)
+/// / `now` (monotonic).
 ///
 /// The deadline is Spring's `calculate_producing_block_deadline` for the default
-/// `produce-block-offset-ms`, or the interim late-start window anchored to the planner's nominal
-/// start for `slot` (see [`wall_clock_block_deadline_us`]). Core runs the implicit
-/// `eosio::onblock` with no deadline (Spring `controller.cpp` pushes it with
-/// `time_point::maximum()`), so the deadline only stops candidate transactions. There is no
-/// node-side block CPU clamp: core enforces the chain `max_block_cpu_usage`, as Spring does.
-fn wall_clock_production_budget(
-    timing: &TimingSpec,
-    opts: &ProducerRuntimeOptions,
-    slot: BlockSlot,
-    now_us: i64,
-    now: Instant,
-) -> Result<ProductionBudget> {
-    let deadline_us = wall_clock_block_deadline_us(timing, opts, slot, now_us)?;
+/// `produce-block-offset-ms`, anchored to the round, so a block that starts late shrinks instead
+/// of pushing the rest of the round back; one that starts past its deadline packs no candidates
+/// and is still produced, as in Spring. Core runs the implicit `eosio::onblock` with no deadline
+/// (Spring `controller.cpp` pushes it with `time_point::maximum()`), so the deadline only stops
+/// candidate transactions. There is no node-side block CPU clamp: core enforces the chain
+/// `max_block_cpu_usage`, as Spring does.
+fn wall_clock_production_budget(deadline_us: i64, now_us: i64, now: Instant) -> ProductionBudget {
     let remaining_us = u64::try_from(deadline_us.saturating_sub(now_us)).unwrap_or(0);
-    Ok(ProductionBudget {
+    ProductionBudget {
         max_block_cpu_budget_us: None,
         production_deadline: Some(now + Duration::from_micros(remaining_us)),
-    })
+    }
 }
 
 /// Wall-clock production gates in Spring order (PRR-042): stale production (the
@@ -8759,7 +9018,7 @@ fn reject_block_from_the_future<B: FinalizedBackend>(
         .timing
         .slot_to_timestamp_us(block.signed_header.header.timestamp)
         .unwrap_or(i64::MAX);
-    let now_us = current_unix_us();
+    let now_us = ctx.clock_now();
     if !crate::producer::is_block_from_the_future(block_timestamp_us, now_us) {
         return Ok(());
     }
@@ -8815,7 +9074,8 @@ fn record_validated_block_watermark<B: FinalizedBackend>(
         return;
     }
     let max_slot = unix_us_to_slot(
-        current_unix_us().saturating_add(crate::producer::ALLOWED_CLOCK_SKEW_US),
+        ctx.clock_now()
+            .saturating_add(crate::producer::ALLOWED_CLOCK_SKEW_US),
         &ctx.timing,
     );
     if !note_producer_watermark(ctx, producer, block_num, slot, qc_claim_slot, max_slot) {
@@ -8922,11 +9182,46 @@ fn refuse_within_restart_ceiling<B: FinalizedBackend>(
     ctx.telemetry.record_event("warn", "producer", msg);
 }
 
+/// Production timing telemetry for a wall-clock block (PRR-043): its lead (slot timestamp minus
+/// release time, positive when released early as in Spring) and whether it started after its
+/// deadline, so no candidate transaction could be packed.
+fn record_produced_block_timing<B: FinalizedBackend>(
+    ctx: &WriterContext<B>,
+    slot: BlockSlot,
+    start_us: i64,
+    deadline_us: i64,
+) {
+    let released_us = ctx.clock_now();
+    let lead_ms = ctx
+        .timing
+        .slot_to_timestamp_us(slot)
+        .map_or(0, |ts| ts.saturating_sub(released_us) / 1_000);
+    let started_past_deadline = start_us > deadline_us;
+    ctx.telemetry
+        .record_produced_block_timing(lead_ms, started_past_deadline);
+    if started_past_deadline {
+        // Counted in `antelope_produced_blocks_past_deadline_total`; per block only at debug.
+        tracing::debug!(
+            slot = slot.as_u32(),
+            late_us = start_us - deadline_us,
+            "PROD   block for slot {} started {} us after its production deadline; produced without candidate transactions",
+            slot.as_u32(),
+            start_us - deadline_us
+        );
+    }
+}
+
 fn produce_block_in_writer<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     explicit_slot: Option<BlockSlot>,
 ) -> Result<Option<(ProducedBlockOutcome, Vec<WireVoteMessage>)>> {
     ensure_writer_not_halted(ctx)?;
+    // PRR-043: a fork switch deferred during our round runs as soon as production no longer
+    // defers it (this runs every production tick).
+    if ctx.deferred_fork_switch.is_some() {
+        maybe_resolve_deferred_fork_switch(ctx);
+        ensure_writer_not_halted(ctx)?;
+    }
     if ctx.paused || ctx.producer_names.is_empty() || !ctx.ha_gate.is_signing_allowed_now() {
         if ctx.paused && explicit_slot.is_none() && !ctx.producer_names.is_empty() {
             publish_production_gate(ctx, Some("paused"));
@@ -8951,27 +9246,33 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     // Wall-clock gates (PRR-042): Spring stale production and `max-irreversible-block-age`.
     // Evaluated before slot selection so the gauge also holds between our slots; logged only
     // when one of our slots is due, as in Spring. Explicit-slot production bypasses them.
+    let plan_now_us = ctx.clock_now();
     let wall_clock_gate = if explicit_slot.is_none() {
-        let gate = wall_clock_production_gate(ctx, head.slot, current_unix_us());
+        let gate = wall_clock_production_gate(ctx, head.slot, plan_now_us);
         publish_production_gate(ctx, gate.map(ProductionGateReason::metric_label));
         gate
     } else {
         None
     };
-    let target_slot = match explicit_slot {
-        Some(slot) => slot,
-        None => {
-            let Some(slot) = next_production_slot(
-                current_unix_us(),
-                head.slot,
-                &ctx.timing,
-                &ctx.runtime_options,
-            ) else {
+    // PRR-043: Spring's production schedule. The pending block is `max(floor(now), head) + 1`,
+    // started at its round start time and cut off at its anchored deadline.
+    let (target_slot, wall_clock_deadline_us) = match explicit_slot {
+        Some(slot) => (slot, None),
+        None => match plan_wall_clock_production(
+            plan_now_us,
+            head.slot,
+            &ctx.timing,
+            ctx.produce_block_effort_us,
+        )? {
+            ProductionPlan::WaitUntil { .. } => {
                 maybe_finish_armed_drain_on_idle(ctx, None);
                 return Ok(None);
-            };
-            slot
-        }
+            }
+            ProductionPlan::Produce {
+                slot,
+                deadline_unix_us,
+            } => (slot, Some(deadline_unix_us)),
+        },
     };
     if target_slot <= head.slot {
         maybe_finish_armed_drain_on_idle(ctx, explicit_slot);
@@ -9022,7 +9323,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     let slot_sec = (ctx
         .timing
         .slot_to_timestamp_us(target_slot)
-        .unwrap_or_else(|_| i64::from(current_unix_sec()) * 1_000_000)
+        .unwrap_or_else(|_| ctx.clock_now())
         / 1_000_000) as u32;
     let (candidates, pre_recovered_txs) = ctx
         .mempool
@@ -9035,20 +9336,13 @@ fn produce_block_in_writer<B: FinalizedBackend>(
 
     let max_transaction_time_us = (ctx.runtime_options.max_transaction_time > 0)
         .then_some((ctx.runtime_options.max_transaction_time as u64).saturating_mul(1_000));
+    let start_us = ctx.clock_now();
     let ProductionBudget {
         max_block_cpu_budget_us,
         production_deadline,
-    } = if explicit_slot.is_none() {
-        wall_clock_production_budget(
-            &ctx.timing,
-            &ctx.runtime_options,
-            target_slot,
-            current_unix_us(),
-            Instant::now(),
-        )?
-    } else {
-        ProductionBudget::UNBOUNDED
-    };
+    } = wall_clock_deadline_us.map_or(ProductionBudget::UNBOUNDED, |deadline_us| {
+        wall_clock_production_budget(deadline_us, start_us, Instant::now())
+    });
 
     // Prune any already-activated digests (e.g., activated by another producer) BEFORE calling
     // `produce_block` so a peer-activated scheduled feature never stalls local production.
@@ -9075,6 +9369,9 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         &ctx.key_store,
         None,
     )?;
+    if let Some(deadline_us) = wall_clock_deadline_us {
+        record_produced_block_timing(ctx, target_slot, start_us, deadline_us);
+    }
     // Record the signature before anything that can still fail (PRR-041). Own blocks are never
     // bounded by the clock.
     let signed_qc_claim_slot = ctx.ctrl.header_state().fork_choice_key().0;
@@ -9156,8 +9453,7 @@ fn build_producer_drain_status<B: FinalizedBackend>(
     ctx: &WriterContext<B>,
     explicit_now_slot: Option<BlockSlot>,
 ) -> ProducerDrainStatus {
-    let now_slot =
-        explicit_now_slot.unwrap_or_else(|| unix_us_to_slot(current_unix_us(), &ctx.timing));
+    let now_slot = explicit_now_slot.unwrap_or_else(|| pending_block_slot_now(ctx));
     let window = compute_producer_window(
         ctx.ctrl.header_state(),
         &ctx.producer_names,
@@ -9221,8 +9517,7 @@ fn handle_producer_drain_in_writer<B: FinalizedBackend>(
         .unwrap_or(DEFAULT_DRAIN_MIN_QUIET_SECONDS);
     ctx.drain_min_quiet_seconds = min_quiet_seconds;
 
-    let now_slot =
-        explicit_now_slot.unwrap_or_else(|| unix_us_to_slot(current_unix_us(), &ctx.timing));
+    let now_slot = explicit_now_slot.unwrap_or_else(|| pending_block_slot_now(ctx));
     let window = compute_producer_window(
         ctx.ctrl.header_state(),
         &ctx.producer_names,
@@ -9269,8 +9564,7 @@ fn maybe_finish_armed_drain_on_idle<B: FinalizedBackend>(
     explicit_now_slot: Option<BlockSlot>,
 ) {
     if let Some((ref target_id, min_quiet_seconds)) = ctx.ha_handoff_armed {
-        let now_slot =
-            explicit_now_slot.unwrap_or_else(|| unix_us_to_slot(current_unix_us(), &ctx.timing));
+        let now_slot = explicit_now_slot.unwrap_or_else(|| pending_block_slot_now(ctx));
         let window = compute_producer_window(
             ctx.ctrl.header_state(),
             &ctx.producer_names,
@@ -9289,8 +9583,7 @@ fn maybe_finish_armed_drain_on_idle<B: FinalizedBackend>(
     if ctx.drain_state != ProducerDrainState::Armed {
         return;
     }
-    let now_slot =
-        explicit_now_slot.unwrap_or_else(|| unix_us_to_slot(current_unix_us(), &ctx.timing));
+    let now_slot = explicit_now_slot.unwrap_or_else(|| pending_block_slot_now(ctx));
     let window = compute_producer_window(
         ctx.ctrl.header_state(),
         &ctx.producer_names,
@@ -13715,59 +14008,31 @@ mod prr052_prr078_runtime_tests {
             epoch_ms: 946_684_800_000,
             blocks_per_round: 12,
         };
-        let opts = ProducerRuntimeOptions::default();
+        let effort = default_produce_block_cpu_effort_us(&timing);
         let last = BlockSlot::new(1_200_000_011); // last block of a round
         let ts_last = timing.slot_to_timestamp_us(last).unwrap();
+        let deadline =
+            crate::producer::calculate_producing_block_deadline_us(&timing, effort, last).unwrap();
+        assert_eq!(deadline, ts_last - 450_000);
         let now = Instant::now();
 
-        // Spring-timed start of the last block (= deadline of the previous one): the deadline is
-        // ts(last) - 450 ms, and core keeps the chain max_block_cpu_usage (no 80% clamp).
-        let spring_start = ts_last - 450_000 - 462_500;
-        let budget = wall_clock_production_budget(&timing, &opts, last, spring_start, now).unwrap();
+        // Spring start of the last block (= deadline of the previous one): a full effort window,
+        // and core keeps the chain max_block_cpu_usage (no node-side CPU clamp).
+        let spring_start = deadline - effort;
+        let budget = wall_clock_production_budget(deadline, spring_start, now);
         assert_eq!(budget.max_block_cpu_budget_us, None);
         assert_eq!(
             budget.production_deadline,
             Some(now + Duration::from_micros(462_500))
         );
-
-        // Started early (before Spring's start time): the deadline stays anchored to the slot.
-        let early = wall_clock_production_budget(&timing, &opts, last, spring_start - 100_000, now)
-            .unwrap();
-        assert_eq!(
-            early.production_deadline,
-            Some(now + Duration::from_micros(562_500))
-        );
-
-        // Today's planner starts block T at ts(T): the legacy 80% window (400 ms), never longer.
-        let late = wall_clock_production_budget(&timing, &opts, last, ts_last, now).unwrap();
+        // A late start shrinks the block: the deadline stays anchored to the round.
+        let late = wall_clock_production_budget(deadline, spring_start + 300_000, now);
         assert_eq!(
             late.production_deadline,
-            Some(now + Duration::from_micros(400_000))
+            Some(now + Duration::from_micros(162_500))
         );
-        assert_eq!(late.max_block_cpu_budget_us, None);
-
-        // `last_block_cpu_effort_percent` still shortens the last block of a round.
-        let short_last = ProducerRuntimeOptions {
-            last_block_cpu_effort_percent: 50,
-            ..ProducerRuntimeOptions::default()
-        };
-        let late_last =
-            wall_clock_production_budget(&timing, &short_last, last, ts_last, now).unwrap();
-        assert_eq!(
-            late_last.production_deadline,
-            Some(now + Duration::from_micros(250_000))
-        );
-
-        // A start 300 ms past the nominal start keeps the nominal deadline (100 ms left), and a
-        // start past that deadline gets no candidate window at all.
-        let behind =
-            wall_clock_production_budget(&timing, &opts, last, ts_last + 300_000, now).unwrap();
-        assert_eq!(
-            behind.production_deadline,
-            Some(now + Duration::from_micros(100_000))
-        );
-        let overdue =
-            wall_clock_production_budget(&timing, &opts, last, ts_last + 450_000, now).unwrap();
+        // A start past the deadline gets no candidate window; the block is still produced.
+        let overdue = wall_clock_production_budget(deadline, deadline + 1_000, now);
         assert_eq!(overdue.production_deadline, Some(now));
 
         // Explicit-slot production keeps no cutoff at all.

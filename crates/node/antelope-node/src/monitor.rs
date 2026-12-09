@@ -407,6 +407,18 @@ pub struct MonitorSnapshot {
     /// Locally produced blocks whose implicit `eosio::onblock` was rejected and rolled back
     /// (PRR-087); the blocks were still produced, as in Spring.
     pub producer_onblock_failures_total: u64,
+    /// Chain writer queue wait of the last block production request, in microseconds (PRR-043).
+    pub producer_writer_queue_wait_us: u64,
+    /// Largest chain writer queue wait of a block production request since start (PRR-043).
+    pub producer_writer_queue_wait_max_us: u64,
+    /// Wall-clock blocks that started after their production deadline and so packed no
+    /// candidate transactions (PRR-043).
+    pub produced_blocks_past_deadline_total: u64,
+    /// Lead of the last wall-clock block: its slot timestamp minus its signing time, in
+    /// milliseconds (positive when released early, as in Spring; PRR-043).
+    pub produced_block_lead_ms: i64,
+    /// Fork switches deferred because this node was producing its round (PRR-043).
+    pub deferred_fork_switches_total: u64,
     /// Last watermark per local producer (PRR-041).
     pub producer_watermarks: Vec<ProducerWatermarkView>,
     /// Production attempts refused by a watermark or the restart signing ceiling (PRR-041).
@@ -543,6 +555,11 @@ struct TelemetryInner {
     production_gate: Option<&'static str>,
     production_enabled: bool,
     producer_onblock_failures_total: u64,
+    producer_writer_queue_wait_us: u64,
+    producer_writer_queue_wait_max_us: u64,
+    produced_blocks_past_deadline_total: u64,
+    produced_block_lead_ms: i64,
+    deferred_fork_switches_total: u64,
     producer_watermarks: Vec<ProducerWatermarkView>,
     producer_watermark_skips: BTreeMap<(String, &'static str), u64>,
     blocks_from_future_rejected_total: u64,
@@ -659,6 +676,11 @@ impl TelemetryHub {
                 production_gate: None,
                 production_enabled: false,
                 producer_onblock_failures_total: 0,
+                producer_writer_queue_wait_us: 0,
+                producer_writer_queue_wait_max_us: 0,
+                produced_blocks_past_deadline_total: 0,
+                produced_block_lead_ms: 0,
+                deferred_fork_switches_total: 0,
                 producer_watermarks: Vec::new(),
                 producer_watermark_skips: BTreeMap::new(),
                 blocks_from_future_rejected_total: 0,
@@ -746,6 +768,51 @@ impl TelemetryHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.producer_onblock_failures_total = g.producer_onblock_failures_total.saturating_add(1);
+    }
+
+    /// Records how long a block production request waited in the chain writer queue (PRR-043);
+    /// exported as `antelope_producer_writer_queue_wait_us` (last) and
+    /// `antelope_producer_writer_queue_wait_max_us`.
+    pub fn record_producer_writer_queue_wait(&self, wait_us: u64) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.producer_writer_queue_wait_us = wait_us;
+        g.producer_writer_queue_wait_max_us = g.producer_writer_queue_wait_max_us.max(wait_us);
+    }
+
+    /// Chain writer queue wait of the last block production request, in microseconds.
+    pub fn producer_writer_queue_wait_us(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .producer_writer_queue_wait_us
+    }
+
+    /// Records the timing of a wall-clock block (PRR-043): its lead in milliseconds (exported as
+    /// `antelope_produced_block_lead_ms`) and whether it started after its production deadline
+    /// (counted in `antelope_produced_blocks_past_deadline_total`).
+    pub fn record_produced_block_timing(&self, lead_ms: i64, started_past_deadline: bool) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.produced_block_lead_ms = lead_ms;
+        if started_past_deadline {
+            g.produced_blocks_past_deadline_total =
+                g.produced_blocks_past_deadline_total.saturating_add(1);
+        }
+    }
+
+    /// Counts a fork switch deferred while this node produced its round (PRR-043); exported as
+    /// `antelope_deferred_fork_switches_total`.
+    pub fn record_deferred_fork_switch(&self) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.deferred_fork_switches_total = g.deferred_fork_switches_total.saturating_add(1);
     }
 
     /// Replaces the per-producer watermarks; exported as
@@ -1682,6 +1749,11 @@ impl TelemetryHub {
             production_gate: g.production_gate,
             production_enabled: g.production_enabled,
             producer_onblock_failures_total: g.producer_onblock_failures_total,
+            producer_writer_queue_wait_us: g.producer_writer_queue_wait_us,
+            producer_writer_queue_wait_max_us: g.producer_writer_queue_wait_max_us,
+            produced_blocks_past_deadline_total: g.produced_blocks_past_deadline_total,
+            produced_block_lead_ms: g.produced_block_lead_ms,
+            deferred_fork_switches_total: g.deferred_fork_switches_total,
             producer_watermarks: g.producer_watermarks.clone(),
             producer_watermark_skips: g
                 .producer_watermark_skips
@@ -2325,6 +2397,63 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         out,
         "antelope_producer_onblock_failures_total {}",
         s.producer_onblock_failures_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_producer_writer_queue_wait_us Microseconds the last block production request waited in the chain writer queue."
+    );
+    let _ = writeln!(out, "# TYPE antelope_producer_writer_queue_wait_us gauge");
+    let _ = writeln!(
+        out,
+        "antelope_producer_writer_queue_wait_us {}",
+        s.producer_writer_queue_wait_us
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_producer_writer_queue_wait_max_us Largest chain writer queue wait of a block production request since start, in microseconds."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_producer_writer_queue_wait_max_us gauge"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_producer_writer_queue_wait_max_us {}",
+        s.producer_writer_queue_wait_max_us
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_produced_blocks_past_deadline_total Wall-clock blocks that started after their production deadline and packed no candidate transactions."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_produced_blocks_past_deadline_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_produced_blocks_past_deadline_total {}",
+        s.produced_blocks_past_deadline_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_produced_block_lead_ms Slot timestamp minus signing time of the last wall-clock block, in milliseconds (positive: released early, as in Spring)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_produced_block_lead_ms gauge");
+    let _ = writeln!(
+        out,
+        "antelope_produced_block_lead_ms {}",
+        s.produced_block_lead_ms
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_deferred_fork_switches_total Fork switches to a better branch deferred because this node was producing its round (applied once the round is over)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_deferred_fork_switches_total counter");
+    let _ = writeln!(
+        out,
+        "antelope_deferred_fork_switches_total {}",
+        s.deferred_fork_switches_total
     );
 
     let _ = writeln!(
@@ -3802,6 +3931,43 @@ mod tests {
         let prom = render_prometheus_metrics(&snap);
         assert!(prom.contains("# TYPE antelope_producer_onblock_failures_total counter"));
         assert!(prom.contains("antelope_producer_onblock_failures_total 2"));
+    }
+
+    #[test]
+    fn prr043_production_timing_metrics_are_recorded_and_exported() {
+        let hub = TelemetryHub::new(test_init());
+        let quiet = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        for line in [
+            "antelope_producer_writer_queue_wait_us 0",
+            "antelope_producer_writer_queue_wait_max_us 0",
+            "antelope_produced_blocks_past_deadline_total 0",
+            "antelope_produced_block_lead_ms 0",
+            "antelope_deferred_fork_switches_total 0",
+        ] {
+            assert!(quiet.contains(line), "missing {line}");
+        }
+
+        hub.record_producer_writer_queue_wait(7_000);
+        hub.record_producer_writer_queue_wait(250);
+        assert_eq!(hub.producer_writer_queue_wait_us(), 250);
+        hub.record_produced_block_timing(437, false);
+        hub.record_produced_block_timing(-12, true);
+        hub.record_deferred_fork_switch();
+        let snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        assert_eq!(snap.producer_writer_queue_wait_us, 250);
+        assert_eq!(snap.producer_writer_queue_wait_max_us, 7_000);
+        assert_eq!(snap.produced_blocks_past_deadline_total, 1);
+        assert_eq!(snap.produced_block_lead_ms, -12);
+        assert_eq!(snap.deferred_fork_switches_total, 1);
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("# TYPE antelope_producer_writer_queue_wait_us gauge"));
+        assert!(prom.contains("antelope_producer_writer_queue_wait_us 250"));
+        assert!(prom.contains("antelope_producer_writer_queue_wait_max_us 7000"));
+        assert!(prom.contains("# TYPE antelope_produced_blocks_past_deadline_total counter"));
+        assert!(prom.contains("antelope_produced_blocks_past_deadline_total 1"));
+        assert!(prom.contains("antelope_produced_block_lead_ms -12"));
+        assert!(prom.contains("# TYPE antelope_deferred_fork_switches_total counter"));
+        assert!(prom.contains("antelope_deferred_fork_switches_total 1"));
     }
 
     #[test]
