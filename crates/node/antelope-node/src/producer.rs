@@ -2995,7 +2995,7 @@ pub fn compute_producer_window(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
     use std::str::FromStr;
 
@@ -3144,7 +3144,7 @@ mod tests {
         assert_eq!(pool.total_bytes(), 0);
     }
 
-    fn build_genesis_state() -> (
+    pub(crate) fn build_genesis_state() -> (
         SavannaBlockHeaderState,
         SavannaValidState,
         Vec<BlsSecretKey>,
@@ -3233,7 +3233,7 @@ mod tests {
         (hs, valid, fin_sks, sk_a, sk_b)
     }
 
-    fn sign_empty_child(
+    pub(crate) fn sign_empty_child(
         parent: &SavannaBlockHeaderState,
         slot: BlockSlot,
         sk: &PrivateKey,

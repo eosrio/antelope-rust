@@ -965,7 +965,13 @@ async fn node_runtime_verified_qc_proof_fast_path_and_fail_closed_tamper_rejecti
         sig: bls_sign_vote(&fx.fin_sks[1], &strong_digest_101, true).unwrap(),
     };
 
-    // Producer already cast vote0 locally when producing #101; vote1 completes Strong QC quorum!
+    // Producer already cast vote0 locally when producing #101 (on its finalizer worker, like
+    // Spring `async_voting`); vote1 completes Strong QC quorum!
+    assert!(
+        producer
+            .wait_local_finalizer_idle(Duration::from_secs(10))
+            .await
+    );
     assert_eq!(
         producer
             .ingest_vote(finality_vote_to_wire(&vote1))
@@ -1345,6 +1351,12 @@ async fn prr069_ha_standby_applies_blocks_whose_qc_needs_fsi_fast_forward() {
             .is_some_and(|qc| qc.block_num == 102)
     );
     assert_eq!(standby.head_state().await.unwrap().block_num, 103);
+    // Local finalizer work runs on the finalizer worker (PRR-069 phase 2).
+    assert!(
+        standby
+            .wait_local_finalizer_idle(Duration::from_secs(10))
+            .await
+    );
 
     // The standby's safety file advanced to the QC (lock #101, last vote #102) without a vote.
     let decoded = antelope_finality::decode_safety_file_v2(&std::fs::read(&safety_path).unwrap())
@@ -1411,8 +1423,13 @@ async fn prr069_produced_block_is_broadcast_even_when_its_local_vote_fails() {
         .await
         .expect("a failed local vote must not fail block production")
         .expect("block #101 produced");
-    // Any later writer command runs after the deferred vote step of #101.
     assert_eq!(producer.head_state().await.unwrap().block_num, 101);
+    // The vote on #101 runs on the finalizer worker after the reply (PRR-069 phase 2).
+    assert!(
+        producer
+            .wait_local_finalizer_idle(Duration::from_secs(10))
+            .await
+    );
     let metrics = scrape_metrics(monitor).await;
     assert_eq!(
         metric_value(
@@ -1438,6 +1455,11 @@ async fn prr069_produced_block_is_broadcast_even_when_its_local_vote_fails() {
         blk101.detailed.outcome.block_id
     );
     assert_eq!(producer.head_state().await.unwrap().block_num, 102);
+    assert!(
+        producer
+            .wait_local_finalizer_idle(Duration::from_secs(10))
+            .await
+    );
     let metrics = scrape_metrics(monitor).await;
     assert_eq!(
         metric_value(&metrics, "antelope_savanna_votes_emitted_total"),

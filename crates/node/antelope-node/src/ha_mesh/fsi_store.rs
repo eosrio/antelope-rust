@@ -16,11 +16,11 @@
 //! - Every successful write refreshes an in-memory snapshot of the exported `safety.dat` bytes
 //!   inside the same critical section, so the `[ha_mesh]` quorum loop reads the latest bytes
 //!   ([`HaSafetyStore::snapshot_bytes`]) without ever waiting on the store lock that the
-//!   writer holds across its local `fsync` (PRR-067).
-//! - While the writer holds a [`HaSafetyStore::fast_forward_scope`] (standby / fenced FSI
-//!   fast-forward from a verified strong QC, which never signs), `persist_before_vote` on that
-//!   thread bypasses the gate and replication and monotonically merges the record instead
-//!   (PRR-069).
+//!   local finalizer worker holds across its local `fsync` (PRR-067).
+//! - While the local finalizer worker holds a [`HaSafetyStore::fast_forward_scope`] (standby /
+//!   fenced FSI fast-forward from a verified strong QC, which never signs),
+//!   `persist_before_vote` on that thread bypasses the gate and replication and monotonically
+//!   merges the record instead (PRR-069).
 //!
 //! Zero `unsafe` code throughout.
 
@@ -384,7 +384,8 @@ impl HaSafetyStore {
     ///
     /// While the returned guard lives, [`SafetyStore::persist_before_vote`] called **on this
     /// thread** skips the signing gate and `[ha_mesh]` replication and monotonically merges the
-    /// record into `safety.dat` instead of the strict persist. The writer holds it only around a
+    /// record into `safety.dat` instead of the strict persist. The local finalizer worker thread
+    /// (the only caller of `persist_before_vote` for local keys) holds it only around a
     /// standby / fenced FSI fast-forward from a verified strong QC
     /// (`FinalizerVoterPool::maybe_update_fsi_from_block_qc`), which never signs a vote, so:
     /// - the merge never regresses the on-disk record (an already newer disk returns `Ok`);

@@ -363,6 +363,13 @@ pub struct SavannaVotesView {
     /// Standby / fenced finalizer safety fast-forwards merged without the `[ha_mesh]` signing
     /// gate (PRR-069).
     pub ha_fsi_ungated_fast_forwards: u64,
+    /// Local vote jobs dropped because the off-writer finalizer worker queue was full
+    /// (PRR-069 phase 2).
+    pub vote_jobs_dropped: u64,
+    /// Jobs waiting in the off-writer finalizer worker queue.
+    pub vote_queue: u64,
+    /// Latency of the last local vote round, from finalizer job enqueue to signed votes (ms).
+    pub last_vote_latency_ms: u64,
 }
 
 /// Local finalizer vote failures by cause (`antelope_finalizer_vote_failures_total{kind}`).
@@ -1398,6 +1405,36 @@ impl TelemetryHub {
             .savanna_votes
             .ha_fsi_ungated_fast_forwards
             .saturating_add(1);
+    }
+
+    /// Records local vote jobs dropped because the finalizer worker queue was full
+    /// (PRR-069 phase 2).
+    pub fn record_finalizer_vote_jobs_dropped(&self, count: u64) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.savanna_votes.vote_jobs_dropped = g.savanna_votes.vote_jobs_dropped.saturating_add(count);
+    }
+
+    /// Publishes the number of jobs waiting in the finalizer worker queue.
+    pub fn set_finalizer_vote_queue(&self, depth: u64) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.savanna_votes.vote_queue = depth;
+    }
+
+    /// Records the latency of a local vote round, from job enqueue on the finalizer worker to
+    /// signed votes.
+    pub fn record_finalizer_vote_latency(&self, latency: Duration) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.savanna_votes.last_vote_latency_ms =
+            u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
     }
 
     /// Records a custom operational event (e.g., block production round start or error).
@@ -2973,6 +3010,40 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         out,
         "antelope_ha_fsi_fast_forward_total{{mode=\"ungated\"}} {}",
         s.savanna_votes.ha_fsi_ungated_fast_forwards
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_finalizer_vote_jobs_dropped_total Local vote jobs dropped because the finalizer worker queue was full."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE antelope_finalizer_vote_jobs_dropped_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "antelope_finalizer_vote_jobs_dropped_total {}",
+        s.savanna_votes.vote_jobs_dropped
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_finalizer_vote_queue Jobs waiting in the local finalizer worker queue."
+    );
+    let _ = writeln!(out, "# TYPE antelope_finalizer_vote_queue gauge");
+    let _ = writeln!(
+        out,
+        "antelope_finalizer_vote_queue {}",
+        s.savanna_votes.vote_queue
+    );
+    let _ = writeln!(
+        out,
+        "# HELP antelope_finalizer_vote_latency_ms Latency of the last local vote round, from finalizer job enqueue to signed votes."
+    );
+    let _ = writeln!(out, "# TYPE antelope_finalizer_vote_latency_ms gauge");
+    let _ = writeln!(
+        out,
+        "antelope_finalizer_vote_latency_ms {}",
+        s.savanna_votes.last_vote_latency_ms
     );
 
     let _ = writeln!(
@@ -4668,6 +4739,30 @@ mod tests {
         let json = serde_json::to_value(&snap).unwrap();
         assert_eq!(json["savanna_votes"]["vote_failures"]["gate"], 2);
         assert_eq!(json["savanna_votes"]["ha_fsi_ungated_fast_forwards"], 1);
+    }
+
+    #[test]
+    fn prr069_prometheus_exports_finalizer_worker_queue_drops_and_latency() {
+        let hub = TelemetryHub::new(test_init());
+        let quiet = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(quiet.contains("# TYPE antelope_finalizer_vote_jobs_dropped_total counter"));
+        assert!(quiet.contains("antelope_finalizer_vote_jobs_dropped_total 0"));
+        assert!(quiet.contains("# TYPE antelope_finalizer_vote_queue gauge"));
+        assert!(quiet.contains("# TYPE antelope_finalizer_vote_latency_ms gauge"));
+
+        hub.record_finalizer_vote_jobs_dropped(2);
+        hub.record_finalizer_vote_jobs_dropped(1);
+        hub.set_finalizer_vote_queue(7);
+        hub.record_finalizer_vote_latency(Duration::from_millis(42));
+        let snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        let prom = render_prometheus_metrics(&snap);
+        assert!(prom.contains("antelope_finalizer_vote_jobs_dropped_total 3"));
+        assert!(prom.contains("antelope_finalizer_vote_queue 7"));
+        assert!(prom.contains("antelope_finalizer_vote_latency_ms 42"));
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["savanna_votes"]["vote_jobs_dropped"], 3);
+        assert_eq!(json["savanna_votes"]["vote_queue"], 7);
+        assert_eq!(json["savanna_votes"]["last_vote_latency_ms"], 42);
     }
 
     #[test]
