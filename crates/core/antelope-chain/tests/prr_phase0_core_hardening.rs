@@ -2022,3 +2022,124 @@ fn validate_receipt_block_apply_ignores_local_wall_clock_deadline() {
         produced.detailed.outcome.block_num
     );
 }
+
+#[test]
+fn prr054_defer_lib_commit_orders_block_log_before_state_finalization() {
+    use antelope_crypto::bls_sign;
+    use antelope_primitives::{DynamicBitset, Qc, QcSig, WireBlsSignature};
+
+    let mut prod = build_e2e_env(ExecutionTier::Wasmi);
+    let mut val = build_e2e_env(ExecutionTier::Wasmi);
+    val.ctrl.set_defer_lib_commit(true);
+    assert_eq!(val.ctrl.committed_lib_block_num(), 100);
+
+    let fin_sk = bls_secret_key_from_seed(b"prr-e2e-finalizer-seed-000000001").unwrap();
+    let mut signer = LocalKeyStore::new();
+    signer.insert_block_key(PrivateKey::K1(prod.eosio_sk));
+
+    // Produce 3 consecutive blocks carrying strong 1-of-1 QCs so Savanna 2-chain finality
+    // advances LIB from 100 -> 101 (at block 103).
+    let mut prev_qc: Option<Qc> = None;
+    let mut raw_blocks = Vec::new();
+    for step in 1..=3u32 {
+        let produced = prod
+            .ctrl
+            .produce_block(
+                ProduceBlockRequest {
+                    slot: BlockSlot::new(prod.genesis_slot.as_u32() + step),
+                    expected_producer: Some(n("eosio")),
+                    qc: prev_qc.take(),
+                    qc_proof: None,
+                    candidate_transactions: vec![],
+                    additional_protocol_feature_activations: vec![],
+                    max_block_cpu_budget_us: None,
+                    max_transaction_time_us: None,
+                    production_deadline: None,
+                },
+                &signer,
+                None,
+            )
+            .expect("produce block");
+        let bls_sig = bls_sign(&fin_sk, produced.detailed.strong_digest.as_bytes()).unwrap();
+        let mut bits = DynamicBitset::new(1);
+        bits.set(0, true);
+        prev_qc = Some(Qc {
+            block_num: produced.detailed.outcome.block_num,
+            active_policy_sig: QcSig {
+                strong_votes: Some(bits),
+                weak_votes: None,
+                sig: WireBlsSignature(*bls_sig.as_bytes()),
+            },
+            pending_policy_sig: None,
+        });
+        raw_blocks.push(produced.raw_signed_block);
+    }
+
+    let mut latest_lib = 100u32;
+    for raw in &raw_blocks {
+        let applied = val.ctrl.apply_block_detailed(raw).expect("apply block");
+        latest_lib = applied.outcome.last_irreversible_block_num;
+        // With `set_defer_lib_commit(true)`, finalized state MUST NOT advance inside `apply_block`!
+        assert_eq!(val.ctrl.committed_lib_block_num(), 100);
+    }
+    assert!(
+        latest_lib >= 101,
+        "2-chain Savanna QCs must advance LIB >= 101, got {latest_lib}"
+    );
+    assert_eq!(val.ctrl.committed_lib_block_num(), 100);
+
+    // After the node durably appends & fsyncs blocks <= `latest_lib` to its block log,
+    // `commit_irreversible_up_to` clamps cleanly to verified LIB and advances state.
+    let committed = val
+        .ctrl
+        .commit_irreversible_up_to(999_999, true)
+        .expect("commit deferred LIB");
+    assert_eq!(committed, latest_lib);
+    assert_eq!(val.ctrl.committed_lib_block_num(), latest_lib);
+}
+
+#[test]
+fn prr058_controller_rejects_incomplete_snapshot_load_and_prr075_stack_helper() {
+    use antelope_chain::{
+        DEFAULT_EXECUTION_THREAD_STACK_BYTES, required_execution_thread_stack_bytes,
+    };
+    use antelope_state::{
+        DurabilityMode, FinalizedBackend, META_SNAPSHOT_LOADING_KEY, StorageSlot, StorageWriteOp,
+    };
+    use antelope_wasm_frontend::WasmConfig;
+
+    // PRR-075 re-export check: covers Spring (251) and Vaulta (1024) without a direct wasmtime dep.
+    assert_eq!(DEFAULT_EXECUTION_THREAD_STACK_BYTES, 32 * 1024 * 1024);
+    let spring_stack = required_execution_thread_stack_bytes(&WasmConfig::SPRING_DEFAULT);
+    let vaulta_cfg = WasmConfig {
+        max_call_depth: 1024,
+        ..WasmConfig::SPRING_DEFAULT
+    };
+    let vaulta_stack = required_execution_thread_stack_bytes(&vaulta_cfg);
+    assert!(spring_stack >= 8 * 1024 * 1024, "spring={spring_stack}");
+    assert!(vaulta_stack >= 24 * 1024 * 1024, "vaulta={vaulta_stack}");
+    assert!(vaulta_stack <= DEFAULT_EXECUTION_THREAD_STACK_BYTES);
+
+    // PRR-058 controller bootstrap guard: refuses to open a backend with META_SNAPSHOT_LOADING_KEY.
+    let backend = MemBackend::new();
+    backend
+        .apply_batch(
+            &[StorageWriteOp::Put {
+                slot: StorageSlot::SnapshotMeta,
+                key: META_SNAPSHOT_LOADING_KEY.to_vec(),
+                value: b"in_progress".to_vec(),
+            }],
+            Some(DurabilityMode::Durable),
+        )
+        .unwrap();
+    let state = ChainState::with_backend(backend, ReversibleLimits::default());
+    let spec = build_e2e_env(ExecutionTier::Wasmi).spec;
+    let err = match SavannaChainController::from_chain_state(spec, state) {
+        Ok(_) => panic!("controller must reject incomplete snapshot load"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("incomplete v8 snapshot load"),
+        "unexpected error: {err}"
+    );
+}

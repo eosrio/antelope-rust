@@ -113,11 +113,21 @@ impl ReversibleLimits {
 
     /// Returns a validation-only configuration that never rejects consensus-valid blocks
     /// due to local reversible block/RAM caps (`PRR-052`).
+    ///
+    /// When `wal_spill_dir` is `Some`, hot rollback blocks still spill to disk WAL once
+    /// `DEFAULT_MAX_REVERSIBLE_BLOCKS` (3,600) is reached, while `max_resident_bytes = 0`
+    /// disables the `4x` live-overlay hard error so prolonged finality stalls never halt
+    /// block validation.
     #[must_use]
     pub fn unlimited_validation(wal_spill_dir: Option<PathBuf>) -> Self {
+        let max_in_memory_blocks = if wal_spill_dir.is_some() {
+            DEFAULT_MAX_REVERSIBLE_BLOCKS
+        } else {
+            0
+        };
         Self {
             max_resident_bytes: 0,
-            max_in_memory_blocks: 0,
+            max_in_memory_blocks,
             wal_spill_dir,
             shared_finality_refs: true,
         }

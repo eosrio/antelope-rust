@@ -80,7 +80,8 @@ pub use reversible::{
 pub use snapshot_io::{SnapshotExportSummary, SnapshotInput, SnapshotLoadSummary};
 pub use state::{
     BlockSession, ChainState, ContractKvRecord, FinalizedCheckpoint, KvProbeResult, KvScanMatch,
-    META_CHECKPOINT_KEY, OrderedTableDiff, SecondaryIndexRecord, StackRamDeltas, StateUndoSession,
+    META_CHECKPOINT_KEY, META_SNAPSHOT_LOADING_KEY, OrderedTableDiff, SecondaryIndexRecord,
+    StackRamDeltas, StateUndoSession,
 };
 pub use store::{
     BlockWriteSet, DEFAULT_MAX_REVERSIBLE_BLOCKS, DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES, DeltaSink,

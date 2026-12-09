@@ -50,6 +50,13 @@ use crate::tables::{ChainbaseTable, NUM_STORAGE_SLOTS, StorageSlot};
 /// between `StorageSlot::BlockState` and all 25 chainbase tables.
 pub const META_CHECKPOINT_KEY: &[u8] = b"ckpt:v1";
 
+/// In-DB crash-atomicity sentinel persisted in `StorageSlot::SnapshotMeta` before streaming
+/// a Spring v8 portable snapshot and deleted atomically alongside writing [`META_CHECKPOINT_KEY`]
+/// in the final `DurabilityMode::Sync` batch (`PRR-058`).
+///
+/// Outside `trail:` / `unk:` so Spring v8 snapshot exports ignore it completely.
+pub const META_SNAPSHOT_LOADING_KEY: &[u8] = b"snap_loading:v1";
+
 /// Atomic finalized state checkpoint committed in the same backend transaction as
 /// `StorageSlot::BlockState` and all 25 chainbase tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,20 +295,20 @@ struct DirtyEntry {
 /// - A bounded-RAM [`ReversibleOverlay`] with checksummed disk WAL spillover.
 pub struct ChainState<B: FinalizedBackend> {
     pub(crate) backend: B,
-    pub(crate) live_overlay: [BTreeMap<StackKey, OverlayEntry>; NUM_STORAGE_SLOTS],
+    pub(crate) live_overlay: Box<[BTreeMap<StackKey, OverlayEntry>; NUM_STORAGE_SLOTS]>,
     /// Live-only (`entry.value.is_some()`) mirror of `live_overlay` for O(log N) range queries
     /// with zero tombstone scanning.
-    live_overlay_live: [BTreeSet<StackKey>; NUM_STORAGE_SLOTS],
+    live_overlay_live: Box<[BTreeSet<StackKey>; NUM_STORAGE_SLOTS]>,
     /// Sound lazy cache of disjoint coalesced `[start, end]` key intervals where every finalized
     /// backend key in `[start, end]` is known tombstoned in `live_overlay[slot]`.
-    tombstone_skips: RefCell<[BTreeMap<StackKey, StackKey>; NUM_STORAGE_SLOTS]>,
+    tombstone_skips: RefCell<Box<[BTreeMap<StackKey, StackKey>; NUM_STORAGE_SLOTS]>>,
     live_overlay_tombstones: [usize; NUM_STORAGE_SLOTS],
     live_overlay_bytes: usize,
     peak_live_overlay_bytes: usize,
     undo_frames: Vec<UndoFrameMark>,
     undo_journal: Vec<UndoEntry>,
     dirty_entries: Vec<DirtyEntry>,
-    dirty_index: [HashMap<StackKey, usize, RandomState>; NUM_STORAGE_SLOTS],
+    dirty_index: Box<[HashMap<StackKey, usize, RandomState>; NUM_STORAGE_SLOTS]>,
     dirty_slot_mask: u64,
     dirty_op_seq: u64,
     next_undo_id: u64,
@@ -502,16 +509,18 @@ impl<B: FinalizedBackend> ChainState<B> {
     pub fn with_backend(backend: B, limits: ReversibleLimits) -> Self {
         Self {
             backend,
-            live_overlay: std::array::from_fn(|_| BTreeMap::new()),
-            live_overlay_live: std::array::from_fn(|_| BTreeSet::new()),
-            tombstone_skips: RefCell::new(std::array::from_fn(|_| BTreeMap::new())),
+            live_overlay: Box::new(std::array::from_fn(|_| BTreeMap::new())),
+            live_overlay_live: Box::new(std::array::from_fn(|_| BTreeSet::new())),
+            tombstone_skips: RefCell::new(Box::new(std::array::from_fn(|_| BTreeMap::new()))),
             live_overlay_tombstones: [0usize; NUM_STORAGE_SLOTS],
             live_overlay_bytes: 0,
             peak_live_overlay_bytes: 0,
             undo_frames: Vec::with_capacity(8),
             undo_journal: Vec::with_capacity(INITIAL_UNDO_JOURNAL_CAP),
             dirty_entries: Vec::with_capacity(INITIAL_DIRTY_ENTRIES_CAP),
-            dirty_index: std::array::from_fn(|_| HashMap::with_hasher(RandomState::new())),
+            dirty_index: Box::new(std::array::from_fn(|_| {
+                HashMap::with_hasher(RandomState::new())
+            })),
             dirty_slot_mask: 0,
             dirty_op_seq: 0,
             next_undo_id: 1,
@@ -527,7 +536,7 @@ impl<B: FinalizedBackend> ChainState<B> {
 
     #[inline]
     fn clear_tombstone_skips(&mut self) {
-        for map in self.tombstone_skips.get_mut() {
+        for map in self.tombstone_skips.get_mut().iter_mut() {
             map.clear();
         }
     }
@@ -2506,10 +2515,10 @@ impl<B: FinalizedBackend> ChainState<B> {
     /// Resets both finalized backend and in-memory reversible state completely.
     pub fn clear_all_state(&mut self) -> Result<(), StateError> {
         self.backend.clear_all()?;
-        for map in &mut self.live_overlay {
+        for map in self.live_overlay.iter_mut() {
             map.clear();
         }
-        for set in &mut self.live_overlay_live {
+        for set in self.live_overlay_live.iter_mut() {
             set.clear();
         }
         self.clear_tombstone_skips();
@@ -3430,9 +3439,27 @@ impl<B: FinalizedBackend> ChainState<B> {
         )
     }
 
+    /// Returns `true` if the finalized backend carries an uncleared in-DB snapshot loading
+    /// sentinel (`META_SNAPSHOT_LOADING_KEY`), indicating a prior `load_from_v8_snapshot`
+    /// terminated mid-import and the store MUST NOT be resumed (`PRR-058`).
+    pub fn has_incomplete_snapshot_load(&self) -> Result<bool, StateError> {
+        Ok(self
+            .backend
+            .get(StorageSlot::SnapshotMeta, META_SNAPSHOT_LOADING_KEY)?
+            .is_some())
+    }
+
     /// Reads the durable [`FinalizedCheckpoint`] persisted directly in the finalized backend
     /// (ignoring unfinalized reversible overlay entries).
+    ///
+    /// Fails closed if [`META_SNAPSHOT_LOADING_KEY`] is present (`PRR-058`).
     pub fn get_finalized_checkpoint(&self) -> Result<Option<FinalizedCheckpoint>, StateError> {
+        if self.has_incomplete_snapshot_load()? {
+            return Err(StateError::Snapshot(
+                "incomplete v8 snapshot load detected in state backend; reload snapshot or wipe state DB"
+                    .to_owned(),
+            ));
+        }
         let Some(raw) = self
             .backend
             .get(StorageSlot::SnapshotMeta, META_CHECKPOINT_KEY)?
@@ -7880,5 +7907,60 @@ mod tests {
         assert!(kv_diffs[1].remove_seq.is_some());
         assert!(kv_diffs[1].recreate_seq.is_some());
         assert!(kv_diffs[1].recreate_seq.unwrap() > kv_diffs[1].remove_seq.unwrap());
+    }
+
+    #[test]
+    fn prr058_incomplete_snapshot_load_sentinel_fails_closed_and_clears_on_clean_reload() {
+        let mut st = ChainState::new_in_memory(ReversibleLimits::default());
+        assert!(!st.has_incomplete_snapshot_load().unwrap());
+        assert!(st.get_finalized_checkpoint().unwrap().is_none());
+
+        // Simulate a crash mid-snapshot load where `META_SNAPSHOT_LOADING_KEY` was persisted
+        // to the finalized backend before the final atomic commit cleared it.
+        st.backend
+            .apply_batch(
+                &[
+                    StorageWriteOp::Put {
+                        slot: StorageSlot::SnapshotMeta,
+                        key: META_SNAPSHOT_LOADING_KEY.to_vec(),
+                        value: b"in_progress".to_vec(),
+                    },
+                    StorageWriteOp::Put {
+                        slot: StorageSlot::SnapshotMeta,
+                        key: META_CHECKPOINT_KEY.to_vec(),
+                        value: FinalizedCheckpoint {
+                            block_num: 42,
+                            block_id: [0x42; 32],
+                        }
+                        .encode()
+                        .to_vec(),
+                    },
+                ],
+                Some(DurabilityMode::Durable),
+            )
+            .unwrap();
+        assert!(st.has_incomplete_snapshot_load().unwrap());
+        let err = st
+            .get_finalized_checkpoint()
+            .expect_err("incomplete snapshot load sentinel must fail closed");
+        assert!(
+            matches!(err, StateError::Snapshot(ref msg) if msg.contains("incomplete v8 snapshot load")),
+            "unexpected error: {err:?}"
+        );
+
+        // `clear_all_state()` (used at the start of a fresh snapshot load) wipes the sentinel.
+        st.clear_all_state().unwrap();
+        assert!(!st.has_incomplete_snapshot_load().unwrap());
+        assert!(st.get_finalized_checkpoint().unwrap().is_none());
+
+        // Also verify `ReversibleLimits::unlimited_validation(Some(dir))` spills at 3600 blocks
+        // with `max_resident_bytes == 0` so WAL mode never hard-errors on live_overlay growth.
+        let lim = ReversibleLimits::unlimited_validation(Some(std::path::PathBuf::from("wal")));
+        assert_eq!(
+            lim.max_in_memory_blocks,
+            crate::DEFAULT_MAX_REVERSIBLE_BLOCKS
+        );
+        assert_eq!(lim.max_resident_bytes, 0);
+        assert!(lim.wal_spill_dir.is_some());
     }
 }

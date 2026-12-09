@@ -32,10 +32,10 @@ pub use deep_hooks::{
     extract_block_deep_actions, extract_deep_actions,
 };
 pub use exec::{
-    BlockExecutionProfile, DEFAULT_READ_ONLY_TRX_TIME_US, DEFAULT_SPECULATIVE_TRX_TIME_US,
-    DetailedBlockOutcome, ExecutionTier, ProduceBlockRequest, ProducedBlockOutcome,
-    RejectedMempoolTransaction, SavannaChainController, WasmCacheStats,
-    verify_block_body_integrity,
+    BlockExecutionProfile, DEFAULT_EXECUTION_THREAD_STACK_BYTES, DEFAULT_READ_ONLY_TRX_TIME_US,
+    DEFAULT_SPECULATIVE_TRX_TIME_US, DetailedBlockOutcome, ExecutionTier, ProduceBlockRequest,
+    ProducedBlockOutcome, RejectedMempoolTransaction, SavannaChainController, WasmCacheStats,
+    required_execution_thread_stack_bytes, verify_block_body_integrity,
 };
 pub use features::{
     FeatureError, FeatureRecognitionStatus, FeatureSet, ProtocolFeature,

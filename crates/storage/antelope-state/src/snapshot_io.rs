@@ -43,7 +43,8 @@ use crate::keys::{
     encode_tx_expiration_key, encode_u64_key,
 };
 use crate::state::{
-    ChainState, FinalizedCheckpoint, META_CHECKPOINT_KEY, decode_kv_value, encode_kv_value,
+    ChainState, FinalizedCheckpoint, META_CHECKPOINT_KEY, META_SNAPSHOT_LOADING_KEY,
+    decode_kv_value, encode_kv_value,
 };
 use crate::store::StateError;
 use crate::tables::StorageSlot;
@@ -214,14 +215,25 @@ impl<B: FinalizedBackend> ChainState<B> {
             ));
         }
 
-        // Validated v8 header -> clear old state and stream all remaining sections.
+        // Validated v8 header -> clear old state, durably persist the in-DB
+        // `META_SNAPSHOT_LOADING_KEY` sentinel before writing any section rows, and defer
+        // writing `META_CHECKPOINT_KEY` until the final atomic Sync batch (`PRR-058`).
         self.clear_all_state()?;
+        self.backend.apply_batch(
+            &[StorageWriteOp::Put {
+                slot: StorageSlot::SnapshotMeta,
+                key: META_SNAPSHOT_LOADING_KEY.to_vec(),
+                value: b"in_progress".to_vec(),
+            }],
+            Some(DurabilityMode::Durable),
+        )?;
 
         let mut batch: Vec<StorageWriteOp> = Vec::with_capacity(BULK_BATCH_OPS);
         let mut table_id_map: Vec<(u64, u64, u64)> = Vec::new();
         let mut seen_sections: BTreeSet<String> = BTreeSet::new();
         seen_sections.insert(SEC_HEADER.to_owned());
         let mut head_block_num: Option<u32> = None;
+        let mut finalized_ckpt: Option<FinalizedCheckpoint> = None;
         let mut standard_sections_loaded = 1usize; // chain_snapshot_header
         let mut unknown_sections_preserved = 0usize;
         let mut trailing_extensions_preserved = 0usize;
@@ -263,14 +275,9 @@ impl<B: FinalizedBackend> ChainState<B> {
                         value: raw[..encoded_len].to_vec(),
                     });
                     if let (Some(bn), Some(sav)) = (head_block_num, bs.savanna.as_ref()) {
-                        let ckpt = FinalizedCheckpoint {
+                        finalized_ckpt = Some(FinalizedCheckpoint {
                             block_num: bn,
                             block_id: sav.block_id,
-                        };
-                        batch.push(StorageWriteOp::Put {
-                            slot: StorageSlot::SnapshotMeta,
-                            key: META_CHECKPOINT_KEY.to_vec(),
-                            value: ckpt.encode().to_vec(),
                         });
                     }
                     if !trailing.is_empty() {
@@ -1043,7 +1050,22 @@ impl<B: FinalizedBackend> ChainState<B> {
             }
         }
 
-        flush_batch(&self.backend, &mut batch)?;
+        // Commit all remaining rows, clear the in-DB loading sentinel, and publish
+        // `META_CHECKPOINT_KEY` atomically in one final durable Sync transaction (`PRR-058`).
+        batch.push(StorageWriteOp::Delete {
+            slot: StorageSlot::SnapshotMeta,
+            key: META_SNAPSHOT_LOADING_KEY.to_vec(),
+        });
+        if let Some(ckpt) = finalized_ckpt {
+            batch.push(StorageWriteOp::Put {
+                slot: StorageSlot::SnapshotMeta,
+                key: META_CHECKPOINT_KEY.to_vec(),
+                value: ckpt.encode().to_vec(),
+            });
+        }
+        self.backend
+            .apply_batch(&batch, Some(DurabilityMode::Durable))?;
+        batch.clear();
         self.backend.sync()?;
         if let Some(bn) = head_block_num {
             self.committed_lib = bn;

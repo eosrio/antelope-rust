@@ -85,6 +85,22 @@ use crate::trx::{
     verify_savanna_finality_mroot_claim,
 };
 
+/// Recommended OS thread stack floor (32 MiB) for node execution threads (`chain-writer`,
+/// `replay`, `shadow`, and CLI subcommands running WASM contracts) so native Winch execution
+/// runs without stack-probe fallbacks across both Spring (`max_call_depth = 251`) and Vaulta
+/// (`max_call_depth = 1024`) chains (`PRR-075`).
+pub const DEFAULT_EXECUTION_THREAD_STACK_BYTES: usize = 32 * 1024 * 1024;
+
+/// Returns the minimum OS thread stack size (in bytes) required for native Winch execution
+/// under `wasm_cfg` (`PRR-075`).
+///
+/// Re-exported here so downstream crates (`antelope-node`) can size execution threads via
+/// `antelope-chain` without adding a direct dependency on `antelope-wasm-wasmtime`.
+#[must_use]
+pub fn required_execution_thread_stack_bytes(wasm_cfg: &WasmConfig) -> usize {
+    antelope_wasm_wasmtime::WinchConfig::required_os_thread_stack_bytes(wasm_cfg)
+}
+
 /// Default per-transaction wall-clock execution budget for deterministic block validation (30 seconds).
 const DEFAULT_VALIDATION_DEADLINE_US: u64 = 30_000_000;
 
@@ -1106,6 +1122,7 @@ pub struct SavannaChainController<B: FinalizedBackend> {
     wasm_cache: PreparedCache,
     contracts_console: bool,
     emit_ship_deltas: bool,
+    defer_lib_commit: bool,
     validation_deadline_us: u64,
     max_speculative_transaction_time_us: u64,
     read_only_max_transaction_time_us: u64,
@@ -1139,6 +1156,14 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         cranelift_cache_dir: Option<PathBuf>,
     ) -> Result<Self, ChainError> {
         spec.validate()?;
+
+        if state.has_incomplete_snapshot_load()? {
+            return Err(ChainError::ValidationFailed {
+                block_num: 0,
+                reason: "incomplete v8 snapshot load detected in state backend; reload snapshot or wipe state DB"
+                    .into(),
+            });
+        }
 
         let raw_bs = state.get_block_state_raw()?.ok_or_else(|| {
             ChainError::Spec("chain state is missing v8 block_state section".into())
@@ -1218,6 +1243,7 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             wasm_cache,
             contracts_console: false,
             emit_ship_deltas: true,
+            defer_lib_commit: false,
             validation_deadline_us: DEFAULT_VALIDATION_DEADLINE_US,
             max_speculative_transaction_time_us: DEFAULT_SPECULATIVE_TRX_TIME_US,
             read_only_max_transaction_time_us: DEFAULT_READ_ONLY_TRX_TIME_US,
@@ -1518,6 +1544,41 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
     /// (`flush_irreversible` always remains synchronous for shutdown and snapshot exports).
     pub fn set_async_periodic_sync(&mut self, enabled: bool) {
         self.state.set_async_periodic_sync(enabled);
+    }
+
+    /// Enables or disables deferred finalized-state commits (`PRR-054`).
+    ///
+    /// When `true`, `apply_block*` and `produce_block` advance `header_state` / `valid_state`
+    /// and push reversible blocks into `ChainState` WITHOUT calling `state.commit_irreversible`
+    /// internally. The host node (e.g., `antelope-node`) MUST append and durably `fsync` all
+    /// finalized blocks `<= outcome.last_irreversible_block_num` to its block log FIRST, and then call
+    /// [`Self::commit_irreversible_up_to`] so a crash can never leave finalized state ahead of
+    /// the block log. Default is `false`.
+    pub fn set_defer_lib_commit(&mut self, defer: bool) {
+        self.defer_lib_commit = defer;
+    }
+
+    /// Returns the highest block height durably committed to the finalized state backend.
+    #[must_use]
+    pub fn committed_lib_block_num(&self) -> u32 {
+        self.state.committed_lib_block_num()
+    }
+
+    /// Commits finalized blocks up to `min(target_lib, header_state.last_final_block_num())`
+    /// into the finalized backend (intended for callers using [`Self::set_defer_lib_commit`]
+    /// strictly AFTER the block log has durably appended and fsynced all blocks `<= target_lib`,
+    /// `PRR-054`). Returns the new [`Self::committed_lib_block_num`].
+    pub fn commit_irreversible_up_to(
+        &mut self,
+        target_lib: u32,
+        force_sync: bool,
+    ) -> Result<u32, ChainError> {
+        let clamped_lib = target_lib.min(self.header_state.last_final_block_num());
+        if clamped_lib > self.state.committed_lib_block_num() {
+            self.state
+                .commit_irreversible_with_sync(clamped_lib, force_sync)?;
+        }
+        Ok(self.state.committed_lib_block_num())
     }
 
     /// Commits any deferred finalized blocks up to the current LIB and syncs the finalized
@@ -2605,7 +2666,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
             .saturating_sub(self.state.committed_lib_block_num());
         let cap_blocks = self.state.reversible_limits().max_in_memory_blocks as usize;
         let at_or_above_cap = cap_blocks > 0 && self.state.reversible_block_count() >= cap_blocks;
-        let should_commit_lib = pending_finalized > 0
+        let should_commit_lib = !self.defer_lib_commit
+            && pending_finalized > 0
             && (lib_sync_interval <= 1
                 || pending_finalized >= lib_sync_interval
                 || self.state.reversible_block_count() >= 64
@@ -3439,7 +3501,8 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         let defer_prod_lib_flush =
             self.state.lib_sync_interval() > 1 && self.state.reversible_block_count() < 64;
         let lib_t0 = Instant::now();
-        if !defer_prod_lib_flush
+        if !self.defer_lib_commit
+            && !defer_prod_lib_flush
             && applied.new_lib > self.state.committed_lib_block_num()
             && let Err(e) = self
                 .state
@@ -5162,6 +5225,93 @@ fn is_read_only_disallowed_native_action(name: Name) -> bool {
     list.contains(&name)
 }
 
+/// Executes one prepared WASM contract slot inside a dedicated non-inlined frame so
+/// `execute_action_tree` does not materialize duplicate `ApplyHostBackend`/`HostRuntime`
+/// locals on recursive debug stacks.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_wasm_apply_slot<B: FinalizedBackend>(
+    state: &mut ChainState<B>,
+    iterator_caches: &mut ActionIteratorCaches,
+    wasm_cache: &mut PreparedCache,
+    env: &BlockExecEnv<'_>,
+    cfg: &antelope_state::types::ChainConfig,
+    trx: &Transaction,
+    context_free_data: &[Vec<u8>],
+    act: &Action,
+    cur_receiver: Name,
+    cur_sender: Name,
+    context_free: bool,
+    privileged: bool,
+    read_only: bool,
+    num_key_types: u32,
+    notified_names: &[Name],
+    tx_pending_limits: &mut BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
+    block_pending_ref: &BTreeMap<u64, antelope_state::types::ResourceLimitsRow>,
+    host_deadline: Option<Instant>,
+    slot_idx: usize,
+    code_hash: Checksum256,
+    vm_type: u8,
+    vm_version: u8,
+    allow_modern_profile: bool,
+    invocation: &ApplyInvocation,
+    was_hit: bool,
+) -> Result<(ExecutionOutcome, crate::host_adapter::ApplyHostOutputs), ChainError> {
+    let backend = ApplyHostBackend::with_caches(
+        state,
+        iterator_caches,
+        ApplyActionParams {
+            features: env.features,
+            timing: env.timing,
+            active_producers: env.active_producers,
+            last_proposed_producers: env.last_proposed_producers,
+            next_proposer_version: env.next_proposer_version,
+            receiver: cur_receiver,
+            act,
+            sender: cur_sender,
+            context_free,
+            privileged,
+            read_only,
+            block_num: env.block_num,
+            pending_block_time_us: env.pending_block_time_us,
+            publication_time_us: env.pending_block_time_us,
+            trx,
+            context_free_data,
+            max_action_return_value_size: cfg.max_action_return_value_size,
+            max_inline_action_size: cfg.max_inline_action_size,
+            max_authority_depth: cfg.max_authority_depth,
+            max_transaction_delay_sec: cfg.max_transaction_delay,
+            contracts_console: env.contracts_console,
+            is_speculative_block: env.is_speculative_block,
+            already_notified: BTreeSet::new(),
+        },
+    )
+    .with_num_supported_key_types(num_key_types)
+    .with_already_notified_slice(notified_names)
+    .with_auth_cache(&env.auth_cache)
+    .with_pending_limits(tx_pending_limits, block_pending_ref);
+    let backend = match host_deadline {
+        Some(d) => backend.with_execution_deadline(d),
+        None => backend,
+    };
+    let mut runtime = HostRuntime::new(backend);
+    let res = wasm_cache.execute_cached_slot(
+        slot_idx,
+        code_hash,
+        vm_type,
+        vm_version,
+        allow_modern_profile,
+        invocation,
+        &mut runtime,
+        env.block_num,
+        cur_receiver,
+        act,
+        was_hit,
+    )?;
+    let out = runtime.into_backend().into_outputs();
+    Ok((res, out))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_action_tree<B: FinalizedBackend>(
     state: &mut ChainState<B>,
@@ -5526,7 +5676,7 @@ fn execute_action_tree<B: FinalizedBackend>(
             let (saved_iter_caches, saved_tx_pending) = if needs_savepoint {
                 state.start_session(antelope_state::UndoLevel::Transaction);
                 (
-                    Some(iterator_caches.clone()),
+                    Some(Box::new(iterator_caches.clone())),
                     Some(tx_pending_limits.clone()),
                 )
             } else {
@@ -5536,65 +5686,40 @@ fn execute_action_tree<B: FinalizedBackend>(
             let num_key_types = env.num_supported_key_types(state);
             let block_pending_ref = env.block_pending_limits.borrow();
             let (exec_res, outputs) = {
-                let backend = ApplyHostBackend::with_caches(
+                let res = run_wasm_apply_slot(
                     state,
                     iterator_caches,
-                    ApplyActionParams {
-                        features: env.features,
-                        timing: env.timing,
-                        active_producers: env.active_producers,
-                        last_proposed_producers: env.last_proposed_producers,
-                        next_proposer_version: env.next_proposer_version,
-                        receiver: cur_receiver,
-                        act,
-                        sender: cur_sender,
-                        context_free,
-                        privileged,
-                        read_only,
-                        block_num: env.block_num,
-                        pending_block_time_us: env.pending_block_time_us,
-                        publication_time_us: env.pending_block_time_us,
-                        trx,
-                        context_free_data,
-                        max_action_return_value_size: cfg.max_action_return_value_size,
-                        max_inline_action_size: cfg.max_inline_action_size,
-                        max_authority_depth: cfg.max_authority_depth,
-                        max_transaction_delay_sec: cfg.max_transaction_delay,
-                        contracts_console: env.contracts_console,
-                        is_speculative_block: env.is_speculative_block,
-                        already_notified: BTreeSet::new(),
-                    },
-                )
-                .with_num_supported_key_types(num_key_types)
-                .with_already_notified_slice(notified_names.as_slice())
-                .with_auth_cache(&env.auth_cache)
-                .with_pending_limits(tx_pending_limits, &block_pending_ref);
-                let backend = match tx_deadline.host_deadline() {
-                    Some(d) => backend.with_execution_deadline(d),
-                    None => backend,
-                };
-                let mut runtime = HostRuntime::new(backend);
-                let res = wasm_cache.execute_cached_slot(
+                    wasm_cache,
+                    env,
+                    &cfg,
+                    trx,
+                    context_free_data,
+                    act,
+                    cur_receiver,
+                    cur_sender,
+                    context_free,
+                    privileged,
+                    read_only,
+                    num_key_types,
+                    notified_names.as_slice(),
+                    tx_pending_limits,
+                    &block_pending_ref,
+                    tx_deadline.host_deadline(),
                     slot_idx,
                     code_hash,
                     receiver_meta_post_native.vm_type,
                     receiver_meta_post_native.vm_version,
                     allow_modern_profile,
                     &invocation,
-                    &mut runtime,
-                    env.block_num,
-                    cur_receiver,
-                    act,
                     was_hit,
                 );
-                let out = runtime.into_backend().into_outputs();
                 match res {
-                    Ok(r) => (r, out),
+                    Ok(pair) => pair,
                     Err(e) => {
                         if needs_savepoint {
                             let _ = state.undo_session();
                             if let Some(prev) = saved_iter_caches {
-                                *iterator_caches = prev;
+                                *iterator_caches = *prev;
                             }
                             if let Some(prev) = saved_tx_pending {
                                 *tx_pending_limits = prev;
@@ -5616,7 +5741,7 @@ fn execute_action_tree<B: FinalizedBackend>(
                     state.undo_session()?;
                 }
                 if let Some(prev) = saved_iter_caches {
-                    *iterator_caches = prev;
+                    *iterator_caches = *prev;
                 }
                 if let Some(prev) = saved_tx_pending {
                     *tx_pending_limits = prev;
@@ -5669,59 +5794,33 @@ fn execute_action_tree<B: FinalizedBackend>(
                     deadline_us: retry_deadline_us,
                     ..invocation
                 };
-                let backend = ApplyHostBackend::with_caches(
+                run_wasm_apply_slot(
                     state,
                     iterator_caches,
-                    ApplyActionParams {
-                        features: env.features,
-                        timing: env.timing,
-                        active_producers: env.active_producers,
-                        last_proposed_producers: env.last_proposed_producers,
-                        next_proposer_version: env.next_proposer_version,
-                        receiver: cur_receiver,
-                        act,
-                        sender: cur_sender,
-                        context_free,
-                        privileged,
-                        read_only,
-                        block_num: env.block_num,
-                        pending_block_time_us: env.pending_block_time_us,
-                        publication_time_us: env.pending_block_time_us,
-                        trx,
-                        context_free_data,
-                        max_action_return_value_size: cfg.max_action_return_value_size,
-                        max_inline_action_size: cfg.max_inline_action_size,
-                        max_authority_depth: cfg.max_authority_depth,
-                        max_transaction_delay_sec: cfg.max_transaction_delay,
-                        contracts_console: env.contracts_console,
-                        is_speculative_block: env.is_speculative_block,
-                        already_notified: BTreeSet::new(),
-                    },
-                )
-                .with_num_supported_key_types(num_key_types)
-                .with_already_notified_slice(notified_names.as_slice())
-                .with_auth_cache(&env.auth_cache)
-                .with_pending_limits(tx_pending_limits, &block_pending_ref);
-                let backend = match tx_deadline.host_deadline() {
-                    Some(d) => backend.with_execution_deadline(d),
-                    None => backend,
-                };
-                let mut runtime = HostRuntime::new(backend);
-                let res = wasm_cache.execute_cached_slot(
+                    wasm_cache,
+                    env,
+                    &cfg,
+                    trx,
+                    context_free_data,
+                    act,
+                    cur_receiver,
+                    cur_sender,
+                    context_free,
+                    privileged,
+                    read_only,
+                    num_key_types,
+                    notified_names.as_slice(),
+                    tx_pending_limits,
+                    &block_pending_ref,
+                    tx_deadline.host_deadline(),
                     fb_slot,
                     code_hash,
                     receiver_meta_post_native.vm_type,
                     receiver_meta_post_native.vm_version,
                     allow_modern_profile,
                     &retry_invocation,
-                    &mut runtime,
-                    env.block_num,
-                    cur_receiver,
-                    act,
                     true,
-                )?;
-                let out = runtime.into_backend().into_outputs();
-                (res, out)
+                )?
             } else {
                 if needs_savepoint {
                     state.squash_session()?;
