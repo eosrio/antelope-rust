@@ -33,10 +33,14 @@
 //! replaced job may have claimed a higher QC target, which is only lost information, never a
 //! safety risk (a fast-forward never signs and the strict persist rejects any regression).
 //!
-//! [`FinalizerWorker::set_voting_paused`] is the hard stop of `pause_finalizer`, drains and HA
-//! handoffs: once it returns, no job that starts afterwards signs a vote (queued vote jobs only
-//! fast-forward), so a `safety.dat` copied after the pause holds every vote the key cast,
-//! except a round that was already running when the pause was set.
+//! [`FinalizerWorker::pause_voting_and_wait`] is the hard stop of `pause_finalizer`, drains and
+//! HA handoffs (PRR-069, PRR-067): once the pause is set no job that starts afterwards signs a
+//! vote (queued vote jobs only fast-forward), and a round that is already running re-checks the
+//! pause right before each signature, after its safety record was persisted, so it persists
+//! but never signs. The call then waits for that round to end and reports whether it did: only
+//! then does a `safety.dat` copied after the pause hold every vote the keys cast. A round still
+//! running at the deadline (a stuck safety file disk, a quorum replication or cosign round
+//! trip) makes the pause fail closed, and callers must not copy or hand off `safety.dat`.
 //!
 //! Peer votes are verified by the separate `vote_processor` pool, so a local vote never waits
 //! behind peer vote verification.
@@ -132,6 +136,10 @@ struct QueueState {
     completed: u64,
     /// No more messages are accepted (shutdown or a dead worker thread).
     closed: bool,
+    /// A vote round that started while voting was not paused is running. Set and cleared by
+    /// the worker under this lock, and the pause is set under it too, so a pause either keeps a
+    /// job from voting or sees its round here (see [`FinalizerWorker::pause_voting_and_wait`]).
+    vote_round_running: bool,
 }
 
 struct Shared {
@@ -144,8 +152,10 @@ struct Shared {
     own_votes: Mutex<Vec<FinalityVoteMessage>>,
     own_votes_pending: AtomicBool,
     dropped_jobs: AtomicU64,
-    /// Hard pause: jobs that start while set never sign (they only fast-forward).
-    voting_paused: AtomicBool,
+    /// Hard pause: jobs that start while set never sign (they only fast-forward), and every
+    /// pool signer re-checks it right before each signature
+    /// ([`FinalizerVoterPool::voting_pause_flag`]). Written under the `state` lock.
+    voting_paused: Arc<AtomicBool>,
     /// A "local votes ready" nudge is queued on the writer channel and not handled yet.
     writer_nudge_pending: AtomicBool,
 }
@@ -226,6 +236,34 @@ impl Shared {
         true
     }
 
+    /// Waits until no vote round that started before the current pause is running; `false`
+    /// on timeout. A `timeout` too large for the clock means no deadline.
+    fn wait_vote_round_ended(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut st = lock(&self.state);
+        // Only the worker clears the flag (also when its thread exits), so a closed queue does
+        // not end the wait: a round running during shutdown still runs.
+        while st.vote_round_running {
+            st = match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    self.done
+                        .wait_timeout(st, deadline - now)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .done
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            };
+        }
+        true
+    }
+
     fn close(&self) {
         let mut st = lock(&self.state);
         st.closed = true;
@@ -234,6 +272,12 @@ impl Shared {
         drop(st);
         self.work.notify_all();
         self.done.notify_all();
+    }
+
+    /// Called once the worker thread ended: no round runs any more.
+    fn worker_exited(&self) {
+        lock(&self.state).vote_round_running = false;
+        self.close();
     }
 }
 
@@ -313,6 +357,8 @@ impl FinalizerWorker {
         on_panic: Box<dyn FnOnce(String) + Send>,
         capacity: usize,
     ) -> std::io::Result<Self> {
+        // The pool's signers re-check this flag right before each signature.
+        let voting_paused = pool.voting_pause_flag();
         let shared = Arc::new(Shared {
             state: Mutex::new(QueueState::default()),
             work: Condvar::new(),
@@ -320,7 +366,7 @@ impl FinalizerWorker {
             own_votes: Mutex::new(Vec::new()),
             own_votes_pending: AtomicBool::new(false),
             dropped_jobs: AtomicU64::new(0),
-            voting_paused: AtomicBool::new(false),
+            voting_paused,
             writer_nudge_pending: AtomicBool::new(false),
         });
         let mut runner = WorkerRunner {
@@ -340,7 +386,7 @@ impl FinalizerWorker {
             .spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner.run()));
                 // Whatever happened, nobody may wait on this queue any more.
-                thread_shared.close();
+                thread_shared.worker_exited();
                 thread_telemetry.set_finalizer_vote_queue(0);
                 if let Err(payload) = res {
                     let msg = payload
@@ -424,12 +470,36 @@ impl FinalizerWorker {
         Some(seq)
     }
 
-    /// Hard pause of local voting (`pause_finalizer`, drain, HA handoff). While set, every job
-    /// that starts only fast-forwards; a round already running when it is set still finishes.
-    /// Wait for the queue first ([`Self::wait_idle`]) to cast the votes on the blocks
-    /// committed before the pause.
+    /// Sets or clears the hard pause of local voting. While set, every job that starts only
+    /// fast-forwards, and a round already running refuses each signature it has not created
+    /// yet (its safety record is still persisted). Use [`Self::pause_voting_and_wait`] to
+    /// pause: it also waits for the running round to end.
     pub(crate) fn set_voting_paused(&self, paused: bool) {
+        // Under the queue lock: the worker reads the pause and marks its vote round running
+        // under the same lock (see [`QueueState::vote_round_running`]).
+        let _st = lock(&self.shared.state);
         self.shared.voting_paused.store(paused, Ordering::Release);
+    }
+
+    /// Hard pause of local voting (`pause_finalizer`, drain, HA handoff; PRR-069, PRR-067):
+    /// sets the pause, then waits up to `timeout` until the vote round running when it was set
+    /// ended (it persists its safety record but no longer signs). `true` once no round that may
+    /// sign runs: a `safety.dat` copied afterwards holds every vote the keys cast. `false` if
+    /// the round is still running (stuck in its safety persist, replication or cosign round
+    /// trip): the pause stays set, but the caller must not report ready nor copy or hand off
+    /// `safety.dat`; call [`Self::wait_vote_round_ended`] again later. Wait for the queue first
+    /// ([`Self::wait_idle`]) to cast the votes on the blocks committed before the pause.
+    #[must_use]
+    pub(crate) fn pause_voting_and_wait(&self, timeout: Duration) -> bool {
+        self.set_voting_paused(true);
+        self.wait_vote_round_ended(timeout)
+    }
+
+    /// Waits up to `timeout` until no vote round that started while voting was not paused is
+    /// running; `false` on timeout.
+    #[must_use]
+    pub(crate) fn wait_vote_round_ended(&self, timeout: Duration) -> bool {
+        self.shared.wait_vote_round_ended(timeout)
     }
 
     /// Whether [`Self::set_voting_paused`] set the hard pause.
@@ -567,7 +637,12 @@ impl WorkerRunner {
                         // Published under the queue lock so the gauge never goes backwards.
                         self.telemetry
                             .set_finalizer_vote_queue(st.queue.len() as u64);
-                        break item;
+                        // Read under the lock the pause is set under: either this job sees
+                        // the pause and never votes, or the pausing caller sees its round.
+                        let may_vote = item.msg.is_vote_job()
+                            && !self.shared.voting_paused.load(Ordering::Acquire);
+                        st.vote_round_running = may_vote;
+                        break (item, may_vote);
                     }
                     st = self
                         .shared
@@ -576,8 +651,9 @@ impl WorkerRunner {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             };
+            let (item, may_vote) = item;
             match item.msg {
-                Message::Job { job, enqueued } => self.run_job(*job, enqueued),
+                Message::Job { job, enqueued } => self.run_job(*job, enqueued, may_vote),
                 Message::ReloadSafety { reply } => {
                     let res = self
                         .pool
@@ -598,6 +674,7 @@ impl WorkerRunner {
                 }
             }
             let mut st = lock(&self.shared.state);
+            st.vote_round_running = false;
             if item.seq > st.completed {
                 st.completed = item.seq;
             }
@@ -606,14 +683,13 @@ impl WorkerRunner {
         }
     }
 
-    /// Runs one job: a vote (safety persist before signature, `SB-04`) when wanted, voting is
-    /// not paused and the signing gate is open now, otherwise a fast-forward from the block's
-    /// strong QC (ungated only while the gate is closed).
-    fn run_job(&mut self, job: FinalizerJob, enqueued: Instant) {
+    /// Runs one job: a vote (safety persist before signature, `SB-04`) when wanted, voting was
+    /// not paused when the job started (`may_vote`) and the signing gate is open now, otherwise
+    /// a fast-forward from the block's strong QC (ungated only while the gate is closed). The
+    /// pool's signers re-check the pause and the gate right before each signature.
+    fn run_job(&mut self, job: FinalizerJob, enqueued: Instant, may_vote: bool) {
         let gate_open = self.gate.is_signing_allowed_now();
-        let voting = job.mode == FinalizerJobMode::Vote
-            && gate_open
-            && !self.shared.voting_paused.load(Ordering::Acquire);
+        let voting = job.mode == FinalizerJobMode::Vote && gate_open && may_vote;
         let round = if voting {
             match job.latest_hs.as_deref() {
                 Some(hs) => self.pool.on_block_accepted(
@@ -745,7 +821,8 @@ fn fast_forward_fsi_from_qc(
 }
 
 /// Metric label of a local finalizer vote failure
-/// (`antelope_finalizer_vote_failures_total{kind}`): `gate` (closed `[ha_mesh]` signing gate),
+/// (`antelope_finalizer_vote_failures_total{kind}`): `gate` (closed `[ha_mesh]` signing gate,
+/// or local voting paused while the round ran),
 /// `quorum_timeout` (any quorum `safety.dat` replication failure), `cosign_timeout` (any
 /// threshold BLS cosigning failure), `monotonicity` or `io`. Matches the exact messages the
 /// `[ha_mesh]` safety store and threshold signer emit.
@@ -758,6 +835,7 @@ pub(crate) fn classify_vote_failure(err: &FinalityError) -> &'static str {
         THRESHOLD_COORDINATOR_STOPPED_MSG, THRESHOLD_COSIGN_PREFIX, THRESHOLD_GATE_REFUSED_MSG,
         THRESHOLD_LEASE_LOST_AFTER_COSIGN_MSG,
     };
+    use crate::producer::FINALIZER_VOTING_PAUSED_MSG;
     match err {
         FinalityError::Safety(SafetyStoreError::MonotonicityViolation { .. }) => "monotonicity",
         FinalityError::Safety(SafetyStoreError::Io(msg)) => {
@@ -765,6 +843,7 @@ pub(crate) fn classify_vote_failure(err: &FinalityError) -> &'static str {
                 || msg == THRESHOLD_GATE_REFUSED_MSG
                 || msg == LOCAL_BLS_LEASE_EXPIRED_MSG
                 || msg == THRESHOLD_LEASE_LOST_AFTER_COSIGN_MSG
+                || msg == FINALIZER_VOTING_PAUSED_MSG
             {
                 "gate"
             } else if msg == FSI_REPLICATION_STOPPED_MSG
@@ -784,11 +863,11 @@ pub(crate) fn classify_vote_failure(err: &FinalityError) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
 
     use antelope_finality::{
-        BlsSecretKey, FileSafetyStore, FinalizerSafetyInfo, FinalizerVoteSigner,
+        BlsSecretKey, FileSafetyStore, FinalizerSafetyInfo, FinalizerVoteSigner, SafetyStore,
     };
     use antelope_primitives::{BlockSlot, Checksum256, TimingSpec};
     use tempfile::TempDir;
@@ -799,7 +878,7 @@ mod tests {
     use crate::monitor::TelemetryInit;
     use crate::producer::tests::{build_genesis_state, sign_empty_child};
 
-    fn telemetry() -> Arc<TelemetryHub> {
+    pub(crate) fn telemetry() -> Arc<TelemetryHub> {
         TelemetryHub::new(TelemetryInit {
             network: "test".to_owned(),
             chain_id: Checksum256::ZERO,
@@ -824,7 +903,7 @@ mod tests {
     }
 
     /// Genesis plus `len` empty children (#101 ..).
-    fn chain(
+    pub(crate) fn chain(
         len: u32,
     ) -> (
         SavannaBlockHeaderState,
@@ -845,7 +924,7 @@ mod tests {
         (gen_hs, blocks, fin_sks)
     }
 
-    fn vote_job(hs: &Arc<SavannaBlockHeaderState>) -> FinalizerJob {
+    pub(crate) fn vote_job(hs: &Arc<SavannaBlockHeaderState>) -> FinalizerJob {
         FinalizerJob {
             block_num: hs.block_num(),
             latest_hs: Some(Arc::clone(hs)),
@@ -866,14 +945,14 @@ mod tests {
     }
 
     /// `[ha_mesh]` leader safety store in quorum mode whose replication ACKs the test controls.
-    struct LeaderStore {
+    pub(crate) struct LeaderStore {
         _tmp: TempDir,
-        store: HaSafetyStore,
-        gate: HaSigningGate,
-        replication: tokio_mpsc::UnboundedReceiver<FsiReplicateCommand>,
+        pub(crate) store: HaSafetyStore,
+        pub(crate) gate: HaSigningGate,
+        pub(crate) replication: tokio_mpsc::UnboundedReceiver<FsiReplicateCommand>,
     }
 
-    fn leader_store() -> LeaderStore {
+    pub(crate) fn leader_store() -> LeaderStore {
         let tmp = TempDir::new().unwrap();
         let file =
             FileSafetyStore::open_without_dir_sync_for_dev(tmp.path().join("safety.dat")).unwrap();
@@ -891,7 +970,7 @@ mod tests {
         }
     }
 
-    fn spawn_worker(
+    pub(crate) fn spawn_worker(
         pool: FinalizerVoterPool<HaSafetyStore>,
         gate: HaSigningGate,
         capacity: usize,
@@ -914,7 +993,7 @@ mod tests {
         (worker, gossip_rx, hub)
     }
 
-    fn ack(cmd: FsiReplicateCommand) {
+    pub(crate) fn ack(cmd: FsiReplicateCommand) {
         cmd.ack_tx
             .expect("quorum replication waits for an ACK")
             .send(Ok(1))
@@ -1032,7 +1111,7 @@ mod tests {
     /// when a job was queued, so #102 below was still voted, persisted and gossiped.
     #[test]
     fn prr069_pause_stops_votes_queued_before_it() {
-        let (gen_hs, blocks, fin_sks) = chain(2);
+        let (gen_hs, blocks, fin_sks) = chain(3);
         let mut leader = leader_store();
         let pool = FinalizerVoterPool::new_with_store(
             leader.store.clone(),
@@ -1048,38 +1127,128 @@ mod tests {
             .replication
             .blocking_recv()
             .expect("replication of #101");
-        // #102 waits behind the unACKed #101 when the pause is set.
-        worker.submit(vote_job(&blocks[1]));
-        worker.set_voting_paused(true);
         ack(first);
+        assert!(worker.wait_idle(Duration::from_secs(10)));
+        // #103 waits behind the unACKed #102 when the pause is set.
+        worker.submit(vote_job(&blocks[1]));
+        let second = leader
+            .replication
+            .blocking_recv()
+            .expect("replication of #102");
+        worker.submit(vote_job(&blocks[2]));
+        worker.set_voting_paused(true);
+        ack(second);
         assert!(worker.wait_idle(Duration::from_secs(10)));
 
         let voted: Vec<Checksum256> = worker.take_own_votes().iter().map(|v| v.block_id).collect();
         assert_eq!(
             voted,
             vec![blocks[0].block_id()],
-            "only the round already running votes"
+            "neither the running round nor the queued one votes after the pause"
         );
         assert_eq!(gossip.try_recv().unwrap().block_id, blocks[0].block_id());
         assert!(
             gossip.try_recv().is_err(),
-            "no vote on #102 may be gossiped"
+            "no vote on #102 or #103 may be gossiped"
         );
         assert!(
             leader.replication.try_recv().is_err(),
-            "no safety record for a #102 vote may be written"
+            "no safety record for a #103 vote may be written"
         );
 
         // Resume: the next vote job signs again.
         worker.set_voting_paused(false);
-        worker.submit(vote_job(&blocks[1]));
+        worker.submit(vote_job(&blocks[2]));
         ack(leader
             .replication
             .blocking_recv()
-            .expect("replication of #102 after resume"));
+            .expect("replication of #103 after resume"));
         assert!(worker.wait_idle(Duration::from_secs(10)));
         let voted: Vec<Checksum256> = worker.take_own_votes().iter().map(|v| v.block_id).collect();
-        assert_eq!(voted, vec![blocks[1].block_id()]);
+        assert_eq!(voted, vec![blocks[2].block_id()]);
+    }
+
+    /// PRR-069 / PRR-067 fail-closed pause: a vote round blocked inside its safety persist (here
+    /// the quorum `safety.dat` replication ACK) past the pause deadline. Before the fix the
+    /// worker checked the pause only when a job started, so once the persist finished the
+    /// round signed and gossiped a vote after `pause_finalizer`, a drain or an HA handoff had
+    /// already reported ready, i.e. after `safety.dat` may have been copied to the successor
+    /// (a double vote). Now the pause reports the round as still running, and the round
+    /// persists its record but refuses the signature. Covers the plain local key and the
+    /// `[ha_mesh]` lease-gated signer.
+    #[test]
+    fn prr069_pause_refuses_the_signature_of_a_round_blocked_in_its_safety_persist() {
+        for ha_gated_signer in [false, true] {
+            let (gen_hs, blocks, fin_sks) = chain(2);
+            let mut leader = leader_store();
+            let pool = if ha_gated_signer {
+                FinalizerVoterPool::new_with_signers(
+                    leader.store.clone(),
+                    &gen_hs,
+                    Vec::new(),
+                    vec![Arc::new(crate::ha_mesh::HaGatedLocalBlsSigner::new(
+                        fin_sks[0].clone(),
+                        leader.gate.clone(),
+                    ))],
+                )
+            } else {
+                FinalizerVoterPool::new_with_store(
+                    leader.store.clone(),
+                    &gen_hs,
+                    vec![fin_sks[0].clone()],
+                )
+            }
+            .unwrap();
+            let (worker, mut gossip, hub) =
+                spawn_worker(pool, leader.gate.clone(), FINALIZER_VOTE_QUEUE_CAPACITY);
+
+            worker.submit(vote_job(&blocks[0]));
+            // The #101 round is inside its safety persist, waiting for the quorum ACK.
+            let first = leader
+                .replication
+                .blocking_recv()
+                .expect("replication of #101");
+            assert!(
+                !worker.pause_voting_and_wait(Duration::from_millis(50)),
+                "a round still running must not count as paused (signer {ha_gated_signer})"
+            );
+            assert!(worker.is_voting_paused());
+            assert!(!worker.wait_vote_round_ended(Duration::ZERO));
+
+            // The persist completes after the pause: the record is durable, no vote is signed.
+            ack(first);
+            assert!(worker.wait_vote_round_ended(Duration::from_secs(10)));
+            assert!(worker.wait_idle(Duration::from_secs(10)));
+            assert!(
+                worker.take_own_votes().is_empty(),
+                "the round must not sign after the pause (signer {ha_gated_signer})"
+            );
+            assert!(gossip.try_recv().is_err(), "no vote may be gossiped");
+            let fsi = leader
+                .store
+                .load(&fin_sks[0].public_key())
+                .unwrap()
+                .expect("the #101 record was persisted before the refused signature");
+            assert_eq!(
+                fsi.last_vote.map(|v| v.block_id),
+                Some(blocks[0].block_id())
+            );
+            assert_eq!(hub.snapshot(0, 0, 0).savanna_votes.vote_failures.gate, 1);
+            assert_eq!(hub.snapshot(0, 0, 0).savanna_votes.emitted, 0);
+
+            // A pause that finds no round running succeeds at once; resuming votes again.
+            assert!(worker.pause_voting_and_wait(Duration::ZERO));
+            worker.set_voting_paused(false);
+            worker.submit(vote_job(&blocks[1]));
+            ack(leader
+                .replication
+                .blocking_recv()
+                .expect("replication of #102 after resume"));
+            assert!(worker.wait_idle(Duration::from_secs(10)));
+            let voted: Vec<Checksum256> =
+                worker.take_own_votes().iter().map(|v| v.block_id).collect();
+            assert_eq!(voted, vec![blocks[1].block_id()]);
+        }
     }
 
     /// A stalled worker on an `[ha_mesh]` standby gets one fast-forward and one replicated
@@ -1359,6 +1528,10 @@ mod tests {
             classify_vote_failure(&io(
                 "threshold BLS signing gate is fenced/standby; refusing vote"
             )),
+            "gate"
+        );
+        assert_eq!(
+            classify_vote_failure(&io(crate::producer::FINALIZER_VOTING_PAUSED_MSG)),
             "gate"
         );
         assert_eq!(

@@ -14,6 +14,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use antelope_chain::{PreRecoveredTx, packed_transaction_sha256, verify_block_body_integrity};
@@ -1904,11 +1905,81 @@ impl<S: SafetyStore> SafetyStore for SharedSafetyStore<S> {
     }
 }
 
+/// Vote refusal of a [`FinalizerVoterPool`] signer when local voting was paused
+/// (`pause_finalizer`, drain, HA handoff) while the round was running (PRR-069, PRR-067).
+pub const FINALIZER_VOTING_PAUSED_MSG: &str =
+    "local finalizer voting was paused before the vote signature; refusing vote";
+
+/// What a [`PauseCheckedVoteSigner`] signs with.
+enum PoolVoteSigner {
+    /// Local BLS secret key (Spring `bls_private_key::sign`).
+    Local(BlsSecretKey),
+    /// Pluggable signer (`[ha_mesh]` lease-gated local key, threshold BLS).
+    Custom(Arc<dyn FinalizerVoteSigner>),
+}
+
+/// Signer of every [`FinalizerVoterPool`] engine: re-checks the pool's voting pause right
+/// before the signature, after the safety record was persisted (`SB-04`), and again before a
+/// signature leaves the signer. A vote round that was already running when local voting was
+/// paused therefore persists its record but never signs (PRR-069, PRR-067): persisting without
+/// signing is the safe direction, a signature after the pause could double vote once the
+/// copied `safety.dat` is used by a successor. A wrapped `[ha_mesh]` signer still re-checks
+/// its signing lease itself.
+struct PauseCheckedVoteSigner {
+    public_key: BlsPublicKey,
+    inner: PoolVoteSigner,
+    voting_paused: Arc<AtomicBool>,
+}
+
+impl PauseCheckedVoteSigner {
+    fn refuse_if_paused(&self) -> Result<(), FinalityError> {
+        if self.voting_paused.load(Ordering::Acquire) {
+            return Err(FinalityError::Safety(SafetyStoreError::Io(
+                FINALIZER_VOTING_PAUSED_MSG.to_owned(),
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl FinalizerVoteSigner for PauseCheckedVoteSigner {
+    fn public_key(&self) -> BlsPublicKey {
+        self.public_key
+    }
+
+    fn sign_vote(
+        &self,
+        block_id: Checksum256,
+        finality_digest: &Checksum256,
+        strong: bool,
+        proposed_fsi: &antelope_finality::FinalizerSafetyInfo,
+    ) -> Result<BlsSignature, FinalityError> {
+        self.refuse_if_paused()?;
+        let sig = match &self.inner {
+            PoolVoteSigner::Local(sk) => {
+                antelope_finality::bls_sign_vote(sk, finality_digest, strong).map_err(|_| {
+                    FinalityError::InvalidQcSignature {
+                        block_num: antelope_primitives::BlockHeader::num_from_id(&block_id),
+                    }
+                })?
+            }
+            PoolVoteSigner::Custom(signer) => {
+                signer.sign_vote(block_id, finality_digest, strong, proposed_fsi)?
+            }
+        };
+        // A pause set while the signature was created (a threshold cosign round trip) drops it.
+        self.refuse_if_paused()?;
+        Ok(sig)
+    }
+}
+
 /// Manages `0..N` local BLS12-381 Savanna finalizer voting engines sharing a single durable
 /// [`SafetyStore`] (`SB-04` persist-before-vote + `maybe_update_fsi_from_qc` restart guard).
 pub struct FinalizerVoterPool<S: SafetyStore> {
     shared_store: SharedSafetyStore<S>,
     engines: Vec<SavannaFinalityEngine<SharedSafetyStore<S>>>,
+    /// Voting pause every engine's signer re-checks right before each signature.
+    voting_paused: Arc<AtomicBool>,
 }
 
 impl FinalizerVoterPool<FileSafetyStore> {
@@ -1967,19 +2038,22 @@ impl<S: SafetyStore> FinalizerVoterPool<S> {
             .pending_finalizer_policy()
             .map(|(_, p)| p.clone());
 
-        let mut engines = Vec::with_capacity(secret_keys.len() + custom_signers.len());
-        for sk in secret_keys {
-            let eng = SavannaFinalityEngine::new(
-                head_state.core().clone(),
-                active_pol.clone(),
-                pending_pol.clone(),
-                shared_store.clone(),
-                Some(sk),
-                initial_lock.clone(),
-            )?;
-            engines.push(eng);
-        }
-        for signer in custom_signers {
+        let voting_paused = Arc::new(AtomicBool::new(false));
+        let signers = secret_keys
+            .into_iter()
+            .map(|sk| (sk.public_key(), PoolVoteSigner::Local(sk)))
+            .chain(
+                custom_signers
+                    .into_iter()
+                    .map(|signer| (signer.public_key(), PoolVoteSigner::Custom(signer))),
+            );
+        let mut engines = Vec::new();
+        for (public_key, inner) in signers {
+            let signer: Arc<dyn FinalizerVoteSigner> = Arc::new(PauseCheckedVoteSigner {
+                public_key,
+                inner,
+                voting_paused: Arc::clone(&voting_paused),
+            });
             let eng = SavannaFinalityEngine::new_with_signer(
                 head_state.core().clone(),
                 active_pol.clone(),
@@ -1994,7 +2068,15 @@ impl<S: SafetyStore> FinalizerVoterPool<S> {
         Ok(Self {
             shared_store,
             engines,
+            voting_paused,
         })
+    }
+
+    /// The voting pause every engine re-checks right before each signature; set it to stop
+    /// signing, including in a round that is already running (its record is still persisted).
+    #[must_use]
+    pub fn voting_pause_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.voting_paused)
     }
 
     /// Returns the number of configured local BLS12-381 finalizer keys.

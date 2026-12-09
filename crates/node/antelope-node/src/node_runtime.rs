@@ -1252,7 +1252,8 @@ enum WriterCommand {
         reply: std_mpsc::SyncSender<Result<(), ChainError>>,
     },
     ProducerPauseFinalizerSync {
-        reply: std_mpsc::SyncSender<()>,
+        /// `Err` when a vote round that started before the pause is still running.
+        reply: std_mpsc::SyncSender<Result<(), String>>,
     },
     ProducerResumeFinalizerSync {
         reply: std_mpsc::SyncSender<()>,
@@ -3359,7 +3360,10 @@ impl ChainApiService for RuntimeChainApiService {
                 "producer API is disabled (pass --enable-producer-api explicitly)".into(),
             ));
         }
-        self.call_sync(|reply| WriterCommand::ProducerPauseFinalizerSync { reply })
+        // A vote round still running after the pause fails it closed: the operator must not
+        // copy `safety.dat` yet (PRR-069, PRR-067).
+        self.call_sync(|reply| WriterCommand::ProducerPauseFinalizerSync { reply })?
+            .map_err(|msg| ApiError::Spring(SpringRpcError::ServiceUnavailable(msg)))
     }
 
     fn producer_resume_finalizer(&self) -> Result<(), ApiError> {
@@ -4041,13 +4045,16 @@ impl NodeRuntimeHandle {
     }
 
     /// Pauses local Savanna BLS finalizer vote emission without pausing block production.
+    /// Fails while a vote round that started before the pause is still running (voting stays
+    /// paused; retry once it ended before copying `safety.dat`).
     pub async fn producer_pause_finalizer(&self) -> Result<()> {
         let (reply, rx) = std_mpsc::sync_channel(1);
         self.writer
             .send_cmd_async(WriterCommand::ProducerPauseFinalizerSync { reply })
             .await?;
         rx.recv()
-            .map_err(|_| anyhow!("chain writer dropped ProducerPauseFinalizerSync reply"))
+            .map_err(|_| anyhow!("chain writer dropped ProducerPauseFinalizerSync reply"))?
+            .map_err(|msg| anyhow!(msg))
     }
 
     /// Resumes local Savanna BLS finalizer vote emission.
@@ -7837,15 +7844,23 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 let _ = reply.send(res);
             }
             WriterCommand::ProducerPauseFinalizerSync { reply } => {
-                // Votes on the blocks committed so far are cast first; once the reply goes
-                // out no new vote round starts (a copied `safety.dat` holds every vote).
-                pause_local_finalizer_voting(&mut ctx);
-                ctx.telemetry.record_event(
-                    "info",
-                    "finalizer",
-                    "Local Savanna BLS finalizer voting paused via producer API".to_owned(),
-                );
-                let _ = reply.send(());
+                // Votes on the blocks committed so far are cast first; once an `Ok` reply goes
+                // out no vote round can sign any more (a copied `safety.dat` holds every vote).
+                // A round still running fails the pause closed (PRR-069, PRR-067).
+                let res = pause_local_finalizer_voting(&mut ctx).map_err(|err| err.to_string());
+                match &res {
+                    Ok(()) => ctx.telemetry.record_event(
+                        "info",
+                        "finalizer",
+                        "Local Savanna BLS finalizer voting paused via producer API".to_owned(),
+                    ),
+                    Err(msg) => ctx.telemetry.record_event(
+                        "warn",
+                        "finalizer",
+                        format!("pause_finalizer not complete: {msg}"),
+                    ),
+                }
+                let _ = reply.send(res);
             }
             WriterCommand::ProducerResumeFinalizerSync { reply } => {
                 resume_local_finalizer_voting(&mut ctx);
@@ -7911,11 +7926,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                     &ctx.timing,
                 );
                 if is_safe_to_drain_now(ctx.paused, &window, min_quiet_seconds, &ctx.timing) {
-                    ctx.paused = true;
-                    pause_local_finalizer_voting(&mut ctx);
-                    ctx.ha_gate.revoke();
-                    ctx.ha_handoff_armed = None;
-                    let _ = ctx.ha_handoff_ready_tx.send(Some(target_id));
+                    complete_ha_handoff(&mut ctx, target_id, min_quiet_seconds);
                 } else {
                     eprintln!(
                         "HA     coordinated handoff armed for '{target_id}'; finishing current round safely"
@@ -9333,46 +9344,81 @@ fn ingest_own_finalizer_votes<B: FinalizedBackend>(ctx: &mut WriterContext<B>) {
     }
 }
 
-/// Waits (up to [`LOCAL_VOTE_FLUSH_TIMEOUT`]) until the finalizer worker processed every
-/// queued job, then aggregates its votes; `false` on timeout. Used before a drain or HA
-/// handoff pauses the finalizer and revokes the gate, so the votes already queued are cast
-/// (and, in `[ha_mesh]` mode, in the safety file handed to the successor) first.
-fn flush_local_finalizer_votes<B: FinalizedBackend>(ctx: &mut WriterContext<B>) -> bool {
-    let flushed = ctx
-        .finalizer_worker
-        .as_ref()
-        .is_none_or(|worker| worker.wait_idle(LOCAL_VOTE_FLUSH_TIMEOUT));
-    if !flushed {
-        tracing::warn!(
-            target: "finalizer",
-            timeout_ms = LOCAL_VOTE_FLUSH_TIMEOUT.as_millis() as u64,
-            "local finalizer votes still pending while pausing the finalizer; queued votes are not cast, a vote round already running may still complete"
-        );
-    }
-    ingest_own_finalizer_votes(ctx);
-    flushed
+/// A finalizer pause whose vote round did not end in time (PRR-069, PRR-067): local voting is
+/// paused and that round can no longer sign, but its safety persist (or replication, or cosign
+/// round trip) is still running, so `safety.dat` must not be copied or handed off yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FinalizerPauseNotQuiescent {
+    timeout: Duration,
 }
 
-/// Pauses local finalizer voting (`pause_finalizer`, drain, HA handoff): the worker first
-/// casts the votes on the blocks committed so far (at most [`LOCAL_VOTE_FLUSH_TIMEOUT`]), then
-/// its hard pause is set, so once this returns no new vote round starts and a `safety.dat`
-/// copied afterwards holds every vote the keys cast (PRR-069). Before the finalizer worker
+impl std::fmt::Display for FinalizerPauseNotQuiescent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "local finalizer voting is paused, but a vote round that started before the pause \
+             was still running after {} ms (safety file persist, replication or cosign round \
+             trip); it can no longer sign, but do not copy or hand off safety.dat until it \
+             ended: retry the pause",
+            self.timeout.as_millis()
+        )
+    }
+}
+
+/// Pauses `worker`'s local voting (`pause_finalizer`, drain, HA handoff; PRR-069, PRR-067):
+/// waits (up to `timeout`) until the worker processed every queued job, so the votes on the
+/// blocks committed so far are cast, then sets the hard pause and waits (up to `timeout`) for
+/// the vote round running at that moment to end; that round re-checks the pause right before
+/// each signature, so it persists its safety record but never signs. `Ok` once no round can
+/// still sign: a `safety.dat` copied afterwards holds every vote the keys cast. `Err` if the
+/// round is still running: voting stays paused, but the caller must not report ready nor copy
+/// or hand off `safety.dat`.
+///
+/// Already hard-paused (a repeated pause, a drain or handoff retry, or the last block of a
+/// drain or handoff round paused first): no queued job can vote any more, so this neither
+/// flushes nor waits again and only reports whether the round running at the first pause
+/// ended, which keeps the writer's idle-tick retries non-blocking.
+fn pause_finalizer_worker(
+    worker: Option<&FinalizerWorker>,
+    timeout: Duration,
+) -> Result<(), FinalizerPauseNotQuiescent> {
+    let Some(worker) = worker else {
+        return Ok(());
+    };
+    if worker.is_voting_paused() {
+        return if worker.wait_vote_round_ended(Duration::ZERO) {
+            Ok(())
+        } else {
+            Err(FinalizerPauseNotQuiescent { timeout })
+        };
+    }
+    if !worker.wait_idle(timeout) {
+        tracing::warn!(
+            target: "finalizer",
+            timeout_ms = timeout.as_millis() as u64,
+            "local finalizer votes still pending while pausing the finalizer; queued votes are not cast"
+        );
+    }
+    if worker.pause_voting_and_wait(timeout) {
+        Ok(())
+    } else {
+        let err = FinalizerPauseNotQuiescent { timeout };
+        tracing::warn!(target: "finalizer", "{err}");
+        Err(err)
+    }
+}
+
+/// Pauses local finalizer voting (`pause_finalizer`, drain, HA handoff) with
+/// [`pause_finalizer_worker`] (at most [`LOCAL_VOTE_FLUSH_TIMEOUT`] for the queued votes and
+/// as much for the running round) and aggregates the votes cast. Before the finalizer worker
 /// existed votes were cast inline on the writer, which gave the same guarantee.
-fn pause_local_finalizer_voting<B: FinalizedBackend>(ctx: &mut WriterContext<B>) {
+fn pause_local_finalizer_voting<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+) -> Result<(), FinalizerPauseNotQuiescent> {
     ctx.finalizer_paused = true;
-    // Already hard-paused (a repeated pause, or the last block of a drain or handoff round
-    // flushed and paused first): no queued job can vote any more, do not wait again.
-    if ctx
-        .finalizer_worker
-        .as_ref()
-        .is_some_and(FinalizerWorker::is_voting_paused)
-    {
-        return;
-    }
-    let _ = flush_local_finalizer_votes(ctx);
-    if let Some(worker) = ctx.finalizer_worker.as_ref() {
-        worker.set_voting_paused(true);
-    }
+    let res = pause_finalizer_worker(ctx.finalizer_worker.as_ref(), LOCAL_VOTE_FLUSH_TIMEOUT);
+    ingest_own_finalizer_votes(ctx);
+    res
 }
 
 /// Clears the pause set by [`pause_local_finalizer_voting`].
@@ -11333,8 +11379,9 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     {
         run_deferred_local_votes(ctx);
         // Both branches below pause the finalizer: flush and pause once here, so a stuck
-        // worker delays this reply by one flush timeout, not two.
-        pause_local_finalizer_voting(ctx);
+        // worker delays this reply by one flush timeout (plus one for a running round), not
+        // two. They re-check the outcome and only report ready once no round can still sign.
+        let _ = pause_local_finalizer_voting(ctx);
     }
 
     if ctx.drain_state == ProducerDrainState::Armed
@@ -11350,14 +11397,10 @@ fn produce_block_in_writer<B: FinalizedBackend>(
             ),
         );
     }
-    if ctx.ha_handoff_armed.is_some()
-        && is_last_block_of_round(target_slot, &ctx.timing)
-        && let Some((target_id, _)) = ctx.ha_handoff_armed.take()
+    if is_last_block_of_round(target_slot, &ctx.timing)
+        && let Some((target_id, min_quiet_seconds)) = ctx.ha_handoff_armed.clone()
     {
-        ctx.paused = true;
-        pause_local_finalizer_voting(ctx);
-        ctx.ha_gate.revoke();
-        let _ = ctx.ha_handoff_ready_tx.send(Some(target_id));
+        complete_ha_handoff(ctx, target_id, min_quiet_seconds);
     }
 
     Ok(Some(produced))
@@ -11389,6 +11432,9 @@ fn build_producer_drain_status<B: FinalizedBackend>(
     }
 }
 
+/// Starts the drain exit: pauses production and local voting, then exits only once no vote
+/// round can still sign (PRR-069, PRR-067). Otherwise the drain stays armed, so the status
+/// keeps reporting `armed` instead of `exiting`, and the next idle production tick retries.
 fn trigger_drain_exit<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
     grace: Duration,
@@ -11398,11 +11444,96 @@ fn trigger_drain_exit<B: FinalizedBackend>(
         return;
     }
     ctx.paused = true;
-    pause_local_finalizer_voting(ctx);
-    ctx.drain_state = ProducerDrainState::Exiting;
-    eprintln!("DRAIN  {reason}");
-    ctx.telemetry.record_event("info", "producer", reason);
-    let _ = ctx.drain_trigger_tx.send(Some(grace));
+    let pause = pause_local_finalizer_voting(ctx);
+    let was_armed = ctx.drain_state == ProducerDrainState::Armed;
+    match drain_exit_after_pause(pause, &mut ctx.drain_state, &ctx.drain_trigger_tx, grace) {
+        Ok(()) => {
+            eprintln!("DRAIN  {reason}");
+            ctx.telemetry.record_event("info", "producer", reason);
+        }
+        Err(err) if !was_armed => {
+            let msg = format!("Graceful drain waiting before exit: {err}");
+            eprintln!("DRAIN  {msg}");
+            ctx.telemetry.record_event("warn", "producer", msg);
+        }
+        Err(_) => {}
+    }
+}
+
+/// Moves a drain to `exiting` and signals the exit only if `pause` found no vote round still
+/// running; otherwise keeps it `armed` so it is retried (PRR-069, PRR-067).
+fn drain_exit_after_pause(
+    pause: Result<(), FinalizerPauseNotQuiescent>,
+    drain_state: &mut ProducerDrainState,
+    drain_trigger_tx: &watch::Sender<Option<Duration>>,
+    grace: Duration,
+) -> Result<(), FinalizerPauseNotQuiescent> {
+    match pause {
+        Ok(()) => {
+            *drain_state = ProducerDrainState::Exiting;
+            let _ = drain_trigger_tx.send(Some(grace));
+            Ok(())
+        }
+        Err(err) => {
+            *drain_state = ProducerDrainState::Armed;
+            Err(err)
+        }
+    }
+}
+
+/// Completes a coordinated `[ha_mesh]` handoff to `target_id`: pauses production and local
+/// voting, and only once no vote round can still sign revokes the signing gate and signals the
+/// HA service to hand the lease and `safety.dat` over (PRR-069, PRR-067). Otherwise the handoff
+/// stays armed, and the next idle production tick retries.
+fn complete_ha_handoff<B: FinalizedBackend>(
+    ctx: &mut WriterContext<B>,
+    target_id: String,
+    min_quiet_seconds: u32,
+) {
+    ctx.paused = true;
+    let pause = pause_local_finalizer_voting(ctx);
+    let retry = ctx
+        .ha_handoff_armed
+        .as_ref()
+        .is_some_and(|(armed, _)| *armed == target_id);
+    if let Err(err) = signal_ha_handoff_ready(
+        pause,
+        &ctx.ha_gate,
+        &mut ctx.ha_handoff_armed,
+        &ctx.ha_handoff_ready_tx,
+        target_id,
+        min_quiet_seconds,
+    ) && !retry
+    {
+        let msg = format!("coordinated handoff waiting: {err}");
+        eprintln!("HA     {msg}");
+        ctx.telemetry.record_event("warn", "ha_mesh", msg);
+    }
+}
+
+/// Revokes the signing gate and signals the handoff to `target_id` as ready only if `pause`
+/// found no vote round still running; otherwise leaves the gate alone, sends nothing and keeps
+/// the handoff armed (PRR-069, PRR-067).
+fn signal_ha_handoff_ready(
+    pause: Result<(), FinalizerPauseNotQuiescent>,
+    gate: &HaSigningGate,
+    armed: &mut Option<(String, u32)>,
+    ready_tx: &watch::Sender<Option<String>>,
+    target_id: String,
+    min_quiet_seconds: u32,
+) -> Result<(), FinalizerPauseNotQuiescent> {
+    match pause {
+        Ok(()) => {
+            gate.revoke();
+            *armed = None;
+            let _ = ready_tx.send(Some(target_id));
+            Ok(())
+        }
+        Err(err) => {
+            *armed = Some((target_id, min_quiet_seconds));
+            Err(err)
+        }
+    }
 }
 
 fn handle_producer_drain_in_writer<B: FinalizedBackend>(
@@ -11487,11 +11618,7 @@ fn maybe_finish_armed_drain_on_idle<B: FinalizedBackend>(
         );
         if is_safe_to_drain_now(ctx.paused, &window, min_quiet_seconds, &ctx.timing) {
             let tid = target_id.clone();
-            ctx.ha_handoff_armed = None;
-            ctx.paused = true;
-            pause_local_finalizer_voting(ctx);
-            ctx.ha_gate.revoke();
-            let _ = ctx.ha_handoff_ready_tx.send(Some(tid));
+            complete_ha_handoff(ctx, tid, min_quiet_seconds);
         }
     }
     if ctx.drain_state != ProducerDrainState::Armed {
@@ -21273,5 +21400,118 @@ mod prr044_account_query_index_tests {
             err,
             ApiError::Spring(SpringRpcError::ServiceUnavailable(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod finalizer_pause_tests {
+    use super::*;
+    use crate::finalizer_worker::FINALIZER_VOTE_QUEUE_CAPACITY;
+    use crate::finalizer_worker::tests::{ack, chain, leader_store, spawn_worker, vote_job};
+
+    /// PRR-069 / PRR-067: `pause_finalizer`, a drain and an HA handoff only report ready once
+    /// no local vote round can still sign. A round blocked inside its safety persist (the
+    /// quorum `safety.dat` replication ACK) past the pause deadline keeps the pause failed:
+    /// the handoff stays armed with the gate open and nothing signalled, the drain stays
+    /// `armed` without an exit. Before the fix the pause only logged the flush timeout and the
+    /// handoff copied `safety.dat` while that round could still sign afterwards. Once the round
+    /// ended (persisted, but refused its signature) the retries succeed.
+    #[test]
+    fn prr069_drain_and_handoff_wait_for_a_vote_round_blocked_in_its_safety_persist() {
+        let timeout = Duration::from_millis(50);
+        let grace = Duration::from_millis(150);
+        let (gen_hs, blocks, fin_sks) = chain(1);
+        let mut leader = leader_store();
+        let pool = FinalizerVoterPool::new_with_store(
+            leader.store.clone(),
+            &gen_hs,
+            vec![fin_sks[0].clone()],
+        )
+        .unwrap();
+        let (worker, mut gossip, _hub) =
+            spawn_worker(pool, leader.gate.clone(), FINALIZER_VOTE_QUEUE_CAPACITY);
+
+        worker.submit(vote_job(&blocks[0]));
+        let first = leader
+            .replication
+            .blocking_recv()
+            .expect("replication of #101");
+
+        // `pause_finalizer`: the queue does not drain and the round is still running.
+        let err = pause_finalizer_worker(Some(&worker), timeout)
+            .expect_err("a running vote round must fail the pause closed");
+        assert!(
+            err.to_string()
+                .contains("do not copy or hand off safety.dat")
+        );
+        assert!(worker.is_voting_paused());
+
+        // HA handoff: no gate revocation, no ready signal, the handoff stays armed.
+        let (ready_tx, ready_rx) = watch::channel::<Option<String>>(None);
+        let mut armed = None;
+        assert!(
+            signal_ha_handoff_ready(
+                pause_finalizer_worker(Some(&worker), timeout),
+                &leader.gate,
+                &mut armed,
+                &ready_tx,
+                "prod-2".to_owned(),
+                0,
+            )
+            .is_err()
+        );
+        assert!(ready_rx.borrow().is_none(), "handoff reported ready");
+        assert!(leader.gate.is_signing_allowed_now());
+        assert_eq!(armed, Some(("prod-2".to_owned(), 0)));
+
+        // Drain: stays armed, no exit is triggered.
+        let (drain_tx, drain_rx) = watch::channel::<Option<Duration>>(None);
+        let mut drain_state = ProducerDrainState::Idle;
+        assert!(
+            drain_exit_after_pause(
+                pause_finalizer_worker(Some(&worker), timeout),
+                &mut drain_state,
+                &drain_tx,
+                grace,
+            )
+            .is_err()
+        );
+        assert_eq!(drain_state, ProducerDrainState::Armed);
+        assert!(drain_rx.borrow().is_none(), "drain exit triggered");
+
+        // The round ends: its record is persisted, its signature refused.
+        ack(first);
+        assert!(worker.wait_idle(Duration::from_secs(10)));
+        assert!(worker.take_own_votes().is_empty() && gossip.try_recv().is_err());
+
+        // The retries now report ready.
+        pause_finalizer_worker(Some(&worker), timeout).expect("pause complete");
+        signal_ha_handoff_ready(
+            pause_finalizer_worker(Some(&worker), timeout),
+            &leader.gate,
+            &mut armed,
+            &ready_tx,
+            "prod-2".to_owned(),
+            0,
+        )
+        .expect("handoff ready");
+        assert_eq!(ready_rx.borrow().as_deref(), Some("prod-2"));
+        assert!(!leader.gate.is_signing_allowed_now());
+        assert_eq!(armed, None);
+        drain_exit_after_pause(
+            pause_finalizer_worker(Some(&worker), timeout),
+            &mut drain_state,
+            &drain_tx,
+            grace,
+        )
+        .expect("drain exits");
+        assert_eq!(drain_state, ProducerDrainState::Exiting);
+        assert_eq!(*drain_rx.borrow(), Some(grace));
+    }
+
+    /// Without finalizer keys there is nothing to wait for.
+    #[test]
+    fn prr069_pause_without_finalizer_worker_is_ready_at_once() {
+        assert!(pause_finalizer_worker(None, Duration::ZERO).is_ok());
     }
 }

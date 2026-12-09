@@ -375,7 +375,8 @@ pub struct SavannaVotesView {
 /// Local finalizer vote failures by cause (`antelope_finalizer_vote_failures_total{kind}`).
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct FinalizerVoteFailuresView {
-    /// The `[ha_mesh]` signing gate was closed (standby, fenced).
+    /// The `[ha_mesh]` signing gate was closed (standby, fenced), or local voting was paused
+    /// while the round ran.
     pub gate: u64,
     /// `[ha_mesh]` quorum `safety.dat` replication failed or timed out.
     pub quorum_timeout: u64,
