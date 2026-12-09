@@ -8,14 +8,15 @@ use std::time::{Duration, Instant};
 
 use antelope_node::wormwire::{
     CMD_AUTH, CMD_DEL, CMD_EXEC, CMD_GET, CMD_PUB, CMD_SAVE, CMD_SET, CMD_STATUS,
-    EXEC_EVENT_KIND_BLOCK_APPLIED, EXEC_EVENT_KIND_BLOCK_REVERTED, EXEC_EVENT_KIND_LIB_ADVANCED,
-    EXEC_FLAG_IRREVERSIBLE, EXEC_FLAG_WORM, MAX_WORMWIRE_FRAME_BYTES, RESP_ERR, RESP_EVENT,
-    RESP_NULL, RESP_OK, RESP_VALUE, SET_FLAG_NONE, SET_FLAG_WORM, WORMWIRE_MAGIC,
-    WormDbActionRecord, WormDbHeadWatermark, WormDbLibWatermark, WormDbMutationRecord,
-    WormDbPubNotification, WormDbPushConfig, WormDbPushEvent, WormDbPushMode, WormDbPushWorker,
-    WormWireClient, WormWireClientOptions, WormWireError, WormWireResponse,
-    decode_action_record_binary, decode_exec_block_applied, decode_exec_block_reverted,
-    decode_exec_lib_advanced, is_contract_table_slot,
+    EXEC_EVENT_KIND_BLOCK_APPLIED, EXEC_EVENT_KIND_BLOCK_REVERTED, EXEC_EVENT_KIND_GAP,
+    EXEC_EVENT_KIND_LIB_ADVANCED, EXEC_FLAG_IRREVERSIBLE, EXEC_FLAG_WORM, MAX_PERSISTED_GAPS,
+    MAX_WORMWIRE_FRAME_BYTES, RESP_ERR, RESP_EVENT, RESP_NULL, RESP_OK, RESP_VALUE, SET_FLAG_NONE,
+    SET_FLAG_WORM, WORMWIRE_MAGIC, WormDbActionRecord, WormDbGapMarker, WormDbGapPolicy,
+    WormDbGapReason, WormDbHeadWatermark, WormDbLibWatermark, WormDbMutationRecord,
+    WormDbOverflowPolicy, WormDbPubNotification, WormDbPushConfig, WormDbPushEvent, WormDbPushMode,
+    WormDbPushWorker, WormWireClient, WormWireClientOptions, WormWireError, WormWireResponse,
+    control_event_byte_limit, decode_action_record_binary, decode_exec_block_applied,
+    decode_exec_block_reverted, decode_exec_lib_advanced, is_contract_table_slot,
 };
 use antelope_primitives::Checksum256;
 use antelope_state::{
@@ -69,6 +70,8 @@ struct MockServerConfig {
     auth_opcode: u8,
     enforce_worm_immutability: bool,
     status_payload: Vec<u8>,
+    /// `SET` of a key containing this byte string answers `ERR` (a server-side row rejection).
+    reject_set_key_containing: Option<Vec<u8>>,
 }
 
 impl Default for MockServerConfig {
@@ -78,6 +81,7 @@ impl Default for MockServerConfig {
             auth_opcode: CMD_AUTH,
             enforce_worm_immutability: true,
             status_payload: b"wormdb-mock-v1:ok".to_vec(),
+            reject_set_key_containing: None,
         }
     }
 }
@@ -300,6 +304,19 @@ async fn handle_mock_connection(
                 };
                 if pos != payload.len() {
                     let _ = write_mock_response(&mut stream, RESP_ERR, b"trailing SET bytes").await;
+                    continue;
+                }
+                if cfg
+                    .reject_set_key_containing
+                    .as_ref()
+                    .is_some_and(|needle| key.windows(needle.len()).any(|w| w == needle.as_slice()))
+                {
+                    if write_mock_response(&mut stream, RESP_ERR, b"rejected by policy")
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                     continue;
                 }
                 let immutable_conflict = {
@@ -1748,6 +1765,17 @@ async fn push_worker_non_blocking_bounded_queue_drops_when_server_down() {
     );
     assert_eq!(sender.stats_snapshot().events_dropped, dropped as u64);
 
+    // PRR-080: the first drop latches a gap (never silent) and, in KV mode, halts the sink so
+    // every later event is refused instead of being queued after a hole.
+    let snap = sender.stats_snapshot();
+    assert!(snap.gap_latched, "a dropped live event must latch a gap");
+    assert!(snap.gap_halted, "KV mode halts on a gap by default");
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::QueueFull));
+    assert_eq!(snap.gap_first_missing_block, accepted as u32 + 1);
+    assert_eq!(snap.gaps_total, 1);
+    assert_eq!(snap.drops.queue_full, 1);
+    assert_eq!(snap.drops.gap_halted, dropped as u64 - 1);
+
     // Shutdown must exit promptly even though server is hung!
     let shut_t0 = Instant::now();
     handle.shutdown().await;
@@ -1886,11 +1914,21 @@ async fn push_worker_handles_oversized_outgoing_exec_and_worm_conflicts_without_
     let snap = stats.snapshot();
     assert_eq!(snap.reconnects, 0, "outgoing frame cap must not drop TCP");
     assert_eq!(snap.last_error_count, 1);
+    // PRR-080: the unencodable event latches a gap instead of being skipped silently; Exec mode
+    // continues with the next event by default.
+    assert!(snap.gap_latched);
+    assert!(
+        !snap.gap_halted,
+        "Exec mode continues after a gap by default"
+    );
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::EventRejected));
+    assert_eq!(snap.gap_first_missing_block, 1);
     handle.shutdown().await;
     server.stop().await;
 
-    // 2. WORM immutability conflict (`0x03 ERR`) on one row in KV mode logs/counts the error
-    //    while still applying remaining non-conflicting rows and advancing `meta:head`.
+    // 2. A WORM immutability conflict on a DIFFERENT value (`0x03 ERR`) means WormDB no longer
+    //    mirrors the chain row. PRR-080: it latches a `RowRejected` gap and halts (KV default)
+    //    instead of logging "continuing block" and advancing; it still never drops the TCP session.
     let server2 = MockWormServer::start(MockServerConfig {
         enforce_worm_immutability: true,
         ..MockServerConfig::default()
@@ -1951,25 +1989,47 @@ async fn push_worker_handles_oversized_outgoing_exec_and_worm_conflicts_without_
     }));
 
     wait_until(Duration::from_secs(2), || {
-        stats2.snapshot().blocks_pushed == 2 && stats2.snapshot().last_pushed_block == 2
+        server2
+            .state
+            .lock()
+            .unwrap()
+            .kv
+            .contains_key(b"antelope:meta:gap".as_slice())
     })
     .await;
     let snap2 = stats2.snapshot();
     assert_eq!(snap2.reconnects, 0);
-    assert_eq!(snap2.last_error_count, 1);
-    assert_eq!(snap2.mutations_pushed, 2); // k1 in block 1 + k2 in block 2 (conflict not counted)
+    assert!(snap2.last_error_count >= 1);
+    assert_eq!(
+        snap2.blocks_pushed, 1,
+        "the conflicting block is not counted"
+    );
+    assert_eq!(snap2.mutations_pushed, 1);
+    assert_eq!(snap2.last_pushed_block, 1);
+    assert!(snap2.gap_latched && snap2.gap_halted);
+    assert_eq!(snap2.gap_reason, Some(WormDbGapReason::RowRejected));
+    assert_eq!(snap2.gap_first_missing_block, 2);
+    // Halted: later blocks are refused at the sender.
+    assert!(!handle2.try_enqueue(WormDbPushEvent::IrreversibleAdvanced {
+        lib_block_num: 2,
+        lib_block_id: id_with_byte(2),
+        state_commitment: None,
+    }));
     handle2.shutdown().await;
 
     {
         let st = server2.state.lock().unwrap();
         let tid = StorageSlot::KeyValue as u8;
         let k1_full = format!("antelope:row:{tid}:{}", hex::encode(&k1));
-        let k2_full = format!("antelope:row:{tid}:{}", hex::encode(&k2));
         assert_eq!(st.kv[k1_full.as_bytes()].value, b"first");
-        assert_eq!(st.kv[k2_full.as_bytes()].value, b"fresh");
-        let head: WormDbHeadWatermark =
-            serde_json::from_slice(&st.kv[b"antelope:meta:head".as_slice()].value).unwrap();
-        assert_eq!(head.block_num, 2);
+        let marker: WormDbGapMarker =
+            serde_json::from_slice(&st.kv[b"antelope:meta:gap".as_slice()].value).unwrap();
+        assert_eq!(marker.reason, WormDbGapReason::RowRejected);
+        assert_eq!(marker.first_missing_block, 2);
+        assert_eq!(marker.last_good_block, 1);
+        assert_eq!(marker.on_gap, WormDbGapPolicy::Halt);
+        assert_eq!(st.kv[b"antelope:meta:gap".as_slice()].flags, SET_FLAG_NONE);
+        assert!(!st.kv.contains_key(b"antelope:meta:lib".as_slice()));
     }
     server2.stop().await;
 }
@@ -2127,4 +2187,1261 @@ async fn wormdb_push_worker_pipelined_burst_500_blocks_preserves_fifo_order() {
     );
 
     server.stop().await;
+}
+
+// ============================================================================
+// 5. PRR-080: Gap Latch, Byte-Bounded Queue, Draining While Disconnected
+// ============================================================================
+
+fn applied_block(
+    block_num: u32,
+    block_id: Checksum256,
+    previous_id: Checksum256,
+    mutations: Vec<WormDbMutationRecord>,
+    actions: Vec<WormDbActionRecord>,
+) -> WormDbPushEvent {
+    WormDbPushEvent::BlockApplied {
+        block_num,
+        block_id,
+        previous_id,
+        timestamp_us: i64::from(block_num),
+        producer: 1,
+        lib_block_num: block_num.saturating_sub(2),
+        is_irreversible: false,
+        mutations,
+        actions,
+    }
+}
+
+/// Block `n` with id `block_id(n)` building on `block_id(n - 1)`.
+fn chained(block_num: u32, mutations: Vec<WormDbMutationRecord>) -> WormDbPushEvent {
+    applied_block(
+        block_num,
+        block_id(block_num),
+        block_id(block_num.wrapping_sub(1)),
+        mutations,
+        Vec::new(),
+    )
+}
+
+fn block_id(block_num: u32) -> Checksum256 {
+    let mut bytes = [0u8; 32];
+    bytes[..4].copy_from_slice(&block_num.to_be_bytes());
+    bytes[31] = 0xA5;
+    Checksum256::from_bytes(bytes)
+}
+
+fn kv_row(code: u64, primary_key: u64, value: &[u8]) -> WormDbMutationRecord {
+    WormDbMutationRecord::upsert(
+        StorageSlot::KeyValue as u8,
+        encode_primary_row_key(code, 1, 1, primary_key).to_vec(),
+        value.to_vec(),
+    )
+}
+
+fn row_key(prefix: &str, code: u64, primary_key: u64) -> Vec<u8> {
+    let tid = StorageSlot::KeyValue as u8;
+    format!(
+        "{prefix}row:{tid}:{}",
+        hex::encode(encode_primary_row_key(code, 1, 1, primary_key))
+    )
+    .into_bytes()
+}
+
+/// A loopback port with nothing listening (yet).
+async fn unused_loopback_addr() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    addr
+}
+
+fn stored_gap_marker(state: &Arc<Mutex<MockWormState>>, prefix: &str) -> Option<WormDbGapMarker> {
+    let key = format!("{prefix}meta:gap");
+    state
+        .lock()
+        .unwrap()
+        .kv
+        .get(key.as_bytes())
+        .map(|e| serde_json::from_slice(&e.value).expect("gap marker JSON"))
+}
+
+fn head_history(state: &Arc<Mutex<MockWormState>>, prefix: &str) -> Vec<u32> {
+    let key = format!("{prefix}meta:head");
+    state
+        .lock()
+        .unwrap()
+        .set_history
+        .iter()
+        .filter(|(k, _, _)| k.as_slice() == key.as_bytes())
+        .map(|(_, v, _)| {
+            serde_json::from_slice::<WormDbHeadWatermark>(v)
+                .unwrap()
+                .block_num
+        })
+        .collect()
+}
+
+fn fast_reconnect_cfg(endpoint: String) -> WormDbPushConfig {
+    WormDbPushConfig {
+        endpoint,
+        connect_timeout_ms: 500,
+        io_timeout_ms: 1_000,
+        initial_backoff_ms: 20,
+        max_backoff_ms: 50,
+        ..WormDbPushConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn queue_overflow_latches_gap_and_halts_kv() {
+    let addr = unused_loopback_addr().await;
+    let cfg = WormDbPushConfig {
+        queue_capacity: 4,
+        ..fast_reconnect_cfg(addr.to_string())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn worker");
+    let stats = handle.stats();
+
+    // The writer bursts 20 blocks while the worker cannot run (no await in between).
+    let mut accepted = Vec::new();
+    for b in 1u32..=20 {
+        if handle.try_enqueue(chained(b, vec![kv_row(0x77, u64::from(b), b"v")])) {
+            accepted.push(b);
+        }
+    }
+    assert_eq!(accepted, vec![1, 2, 3, 4]);
+    let snap = stats.snapshot();
+    assert!(snap.gap_latched && snap.gap_halted);
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::QueueFull));
+    assert_eq!(snap.gap_first_missing_block, 5);
+    assert_eq!(snap.gaps_total, 1);
+    assert_eq!(snap.drops.queue_full, 1);
+    assert_eq!(snap.drops.gap_halted, 15);
+    assert_eq!(snap.events_dropped, 16);
+
+    // WormDB comes back: the four pre-gap blocks are delivered, then the marker, then nothing.
+    let server = MockWormServer::start_on(addr, MockServerConfig::default(), None).await;
+    wait_until(Duration::from_secs(5), || {
+        stored_gap_marker(&server.state, "antelope:").is_some()
+    })
+    .await;
+    assert!(!handle.try_enqueue(chained(21, Vec::new())));
+    handle.shutdown().await;
+
+    let marker = stored_gap_marker(&server.state, "antelope:").unwrap();
+    assert_eq!(marker.reason, WormDbGapReason::QueueFull);
+    assert_eq!(marker.first_missing_block, 5);
+    assert_eq!(marker.last_good_block, 4);
+    assert_eq!(marker.on_gap, WormDbGapPolicy::Halt);
+    assert_eq!(head_history(&server.state, "antelope:"), vec![1, 2, 3, 4]);
+    {
+        let st = server.state.lock().unwrap();
+        assert!(st.kv.contains_key(&row_key("antelope:", 0x77, 4)));
+        assert!(!st.kv.contains_key(&row_key("antelope:", 0x77, 5)));
+    }
+    let snap = stats.snapshot();
+    assert_eq!(snap.blocks_pushed, 4);
+    assert_eq!(snap.gap_last_good_block, 4);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn disconnected_worker_drains_rx_within_byte_budget() {
+    let addr = unused_loopback_addr().await;
+    let cfg = WormDbPushConfig {
+        // Far below the outage backlog: only draining while disconnected avoids a gap.
+        queue_capacity: 8,
+        ..fast_reconnect_cfg(addr.to_string())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn worker");
+    let stats = handle.stats();
+
+    const BLOCKS: u32 = 600;
+    for b in 1..=BLOCKS {
+        assert!(
+            handle.try_enqueue(chained(b, vec![kv_row(0x88, u64::from(b), b"x")])),
+            "block {b} dropped during the outage"
+        );
+        if b % 4 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let during = stats.snapshot();
+    assert!(!during.connected);
+    assert!(!during.gap_latched);
+    assert_eq!(during.events_dropped, 0);
+    assert!(
+        during.queued_bytes > 0,
+        "the backlog is charged to the byte budget"
+    );
+
+    let server = MockWormServer::start_on(addr, MockServerConfig::default(), None).await;
+    wait_until(Duration::from_secs(10), || {
+        stats.snapshot().blocks_pushed == u64::from(BLOCKS)
+    })
+    .await;
+    let snap = stats.snapshot();
+    assert!(!snap.gap_latched);
+    assert_eq!(snap.events_dropped, 0);
+    assert_eq!(snap.queued_bytes, 0, "delivered events release their bytes");
+    handle.shutdown().await;
+    assert_eq!(
+        head_history(&server.state, "antelope:"),
+        (1..=BLOCKS).collect::<Vec<_>>()
+    );
+    assert!(stored_gap_marker(&server.state, "antelope:").is_none());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn queue_byte_budget_latches_queue_bytes_gap() {
+    let addr = unused_loopback_addr().await;
+    let cfg = WormDbPushConfig {
+        queue_max_bytes: 4_096,
+        ..fast_reconnect_cfg(addr.to_string())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn worker");
+    let stats = handle.stats();
+    let big = vec![0xCD; 1_500];
+    let results: Vec<bool> = (1u32..=3)
+        .map(|b| handle.try_enqueue(chained(b, vec![kv_row(0x99, u64::from(b), &big)])))
+        .collect();
+    assert_eq!(results, vec![true, true, false]);
+    let snap = stats.snapshot();
+    assert_eq!(snap.drops.queue_bytes, 1);
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::QueueBytes));
+    assert_eq!(snap.gap_first_missing_block, 3);
+    assert!(snap.queued_bytes > 3_000 && snap.queued_bytes <= 4_096);
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overflow_block_waits_for_space_before_latching() {
+    let addr = unused_loopback_addr().await;
+    let cfg = WormDbPushConfig {
+        queue_max_bytes: 2_048,
+        overflow: WormDbOverflowPolicy::Block,
+        block_timeout_ms: 150,
+        ..fast_reconnect_cfg(addr.to_string())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn worker");
+    let sender = handle.sender().expect("sender");
+    let big = vec![0xEF; 1_500];
+    let (first, second, waited) = tokio::task::spawn_blocking(move || {
+        let first = sender.try_enqueue(chained(1, vec![kv_row(0x42, 1, &big)]));
+        let t0 = Instant::now();
+        let second = sender.try_enqueue(chained(2, vec![kv_row(0x42, 2, &big)]));
+        (first, second, t0.elapsed())
+    })
+    .await
+    .unwrap();
+    assert!(first);
+    assert!(!second, "WormDB is down, so no space frees up");
+    assert!(
+        waited >= Duration::from_millis(140),
+        "block mode must wait for space before latching (waited {waited:?})"
+    );
+    let snap = handle.stats_snapshot();
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::QueueBytes));
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejected_event_latches_instead_of_advancing() {
+    let server = MockWormServer::start(MockServerConfig {
+        reject_set_key_containing: Some(b"action:11:".to_vec()),
+        ..MockServerConfig::default()
+    })
+    .await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    assert!(handle.try_enqueue(chained(10, vec![kv_row(0x10, 10, b"ten")])));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+    assert!(handle.try_enqueue(applied_block(
+        11,
+        block_id(11),
+        block_id(10),
+        vec![kv_row(0x10, 11, b"eleven")],
+        vec![sample_action(1_100, 0x10, 0x10, 0x20)],
+    )));
+    wait_until(Duration::from_secs(2), || {
+        stored_gap_marker(&server.state, "antelope:").is_some()
+    })
+    .await;
+
+    let snap = stats.snapshot();
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::RowRejected));
+    assert_eq!(snap.gap_first_missing_block, 11);
+    assert!(snap.gap_halted);
+    assert_eq!(
+        snap.blocks_pushed, 1,
+        "the rejected block must not count as pushed"
+    );
+    assert_eq!(snap.last_pushed_block, 10);
+    // Nothing after the gap reaches WormDB.
+    assert!(!handle.try_enqueue(chained(12, vec![kv_row(0x10, 12, b"twelve")])));
+    handle.shutdown().await;
+
+    let marker = stored_gap_marker(&server.state, "antelope:").unwrap();
+    assert_eq!(marker.reason, WormDbGapReason::RowRejected);
+    assert_eq!(marker.first_missing_block, 11);
+    assert_eq!(marker.last_good_block, 10);
+    assert!(
+        !server
+            .state
+            .lock()
+            .unwrap()
+            .kv
+            .contains_key(&row_key("antelope:", 0x10, 12))
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn discontinuity_latches() {
+    let server = MockWormServer::start(MockServerConfig::default()).await;
+    let cfg = WormDbPushConfig {
+        pub_channel: Some("chain:events".to_owned()),
+        ..fast_reconnect_cfg(server.endpoint())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    assert!(handle.try_enqueue(chained(10, vec![kv_row(0x20, 10, b"a")])));
+    // Block 11 never reached the sink.
+    assert!(handle.try_enqueue(chained(12, vec![kv_row(0x20, 12, b"c")])));
+    wait_until(Duration::from_secs(2), || {
+        stored_gap_marker(&server.state, "antelope:").is_some()
+    })
+    .await;
+
+    let snap = stats.snapshot();
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::Discontinuity));
+    assert_eq!(snap.gap_first_missing_block, 11);
+    assert_eq!(snap.blocks_pushed, 1);
+    handle.shutdown().await;
+
+    let marker = stored_gap_marker(&server.state, "antelope:").unwrap();
+    assert_eq!(marker.first_missing_block, 11);
+    assert_eq!(marker.last_good_block, 10);
+    assert_eq!(head_history(&server.state, "antelope:"), vec![10]);
+    {
+        let st = server.state.lock().unwrap();
+        assert!(!st.kv.contains_key(&row_key("antelope:", 0x20, 12)));
+        // A `gap` notification is published on the lifecycle channel.
+        let last: WormDbPubNotification =
+            serde_json::from_slice(&st.pub_history.last().unwrap().message).unwrap();
+        assert!(matches!(
+            last,
+            WormDbPubNotification::Gap {
+                reason: WormDbGapReason::Discontinuity,
+                first_missing_block: 11,
+                last_good_block: 10,
+                ..
+            }
+        ));
+    }
+    server.stop().await;
+}
+
+fn seeded_state(entries: &[(&str, Vec<u8>)]) -> Arc<Mutex<MockWormState>> {
+    let mut state = MockWormState::default();
+    for (key, value) in entries {
+        state.kv.insert(
+            key.as_bytes().to_vec(),
+            StoredEntry {
+                value: value.clone(),
+                flags: SET_FLAG_NONE,
+            },
+        );
+    }
+    Arc::new(Mutex::new(state))
+}
+
+fn head_json(block_num: u32, block_id: Checksum256) -> Vec<u8> {
+    serde_json::to_vec(&WormDbHeadWatermark {
+        block_num,
+        block_id,
+        previous_id: Checksum256::ZERO,
+        timestamp_us: 0,
+        producer: 0,
+        lib_block_num: 0,
+        reverted_block_num: None,
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn startup_discontinuity_latches() {
+    let state = seeded_state(&[("antelope:meta:head", head_json(100, block_id(100)))]);
+    let server = MockWormServer::start_on(
+        "127.0.0.1:0".parse().unwrap(),
+        MockServerConfig::default(),
+        Some(Arc::clone(&state)),
+    )
+    .await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    // For example, the node restarted from a newer snapshot: blocks 101..=499 are missing.
+    assert!(handle.try_enqueue(chained(500, vec![kv_row(0x30, 500, b"late")])));
+    wait_until(Duration::from_secs(2), || {
+        stored_gap_marker(&state, "antelope:").is_some()
+    })
+    .await;
+    let snap = stats.snapshot();
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::StartupDiscontinuity));
+    assert_eq!(snap.gap_first_missing_block, 101);
+    assert_eq!(snap.blocks_pushed, 0);
+    handle.shutdown().await;
+
+    let marker = stored_gap_marker(&state, "antelope:").unwrap();
+    assert_eq!(marker.first_missing_block, 101);
+    assert_eq!(marker.last_good_block, 100);
+    assert!(head_history(&state, "antelope:").is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn startup_probe_accepts_replay_and_latches_divergence() {
+    // Replay of blocks WormDB already holds (restart re-executing reversible blocks) is fine.
+    let state = seeded_state(&[("antelope:meta:head", head_json(100, block_id(100)))]);
+    let server = MockWormServer::start_on(
+        "127.0.0.1:0".parse().unwrap(),
+        MockServerConfig::default(),
+        Some(Arc::clone(&state)),
+    )
+    .await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+    for b in 98u32..=101 {
+        assert!(handle.try_enqueue(chained(b, Vec::new())));
+    }
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 4
+    })
+    .await;
+    assert!(!stats.snapshot().gap_latched);
+    handle.shutdown().await;
+    server.stop().await;
+
+    // A first block that builds on a different block than the stored head is a fork WormDB
+    // never saw reverted.
+    let state = seeded_state(&[("antelope:meta:head", head_json(100, block_id(100)))]);
+    let server = MockWormServer::start_on(
+        "127.0.0.1:0".parse().unwrap(),
+        MockServerConfig::default(),
+        Some(Arc::clone(&state)),
+    )
+    .await;
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+    assert!(handle.try_enqueue(applied_block(
+        101,
+        block_id(101),
+        id_with_byte(0xEE),
+        Vec::new(),
+        Vec::new(),
+    )));
+    wait_until(Duration::from_secs(2), || stats.snapshot().gap_latched).await;
+    assert_eq!(
+        stats.snapshot().gap_reason,
+        Some(WormDbGapReason::StartupDivergence)
+    );
+    assert_eq!(stats.snapshot().blocks_pushed, 0);
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn persisted_gap_survives_restart() {
+    let persisted = WormDbGapMarker {
+        reason: WormDbGapReason::Discontinuity,
+        first_missing_block: 42,
+        last_good_block: 41,
+        latched_at_unix_ms: 1,
+        gaps_total: 1,
+        on_gap: WormDbGapPolicy::Halt,
+    };
+    let state = seeded_state(&[("antelope:meta:gap", serde_json::to_vec(&persisted).unwrap())]);
+    let server = MockWormServer::start_on(
+        "127.0.0.1:0".parse().unwrap(),
+        MockServerConfig::default(),
+        Some(Arc::clone(&state)),
+    )
+    .await;
+
+    // Restart without clearing: the sink stays halted.
+    let handle = WormDbPushWorker::spawn(fast_reconnect_cfg(server.endpoint())).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+    let snap = stats.snapshot();
+    assert!(snap.gap_latched && snap.gap_halted);
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::Discontinuity));
+    assert_eq!(snap.gap_first_missing_block, 42);
+    assert_eq!(snap.gaps_total, 0, "a restored latch is not a new gap");
+    assert!(!handle.try_enqueue(chained(42, vec![kv_row(0x40, 42, b"x")])));
+    handle.shutdown().await;
+    assert!(state.lock().unwrap().set_history.is_empty());
+    assert_eq!(stored_gap_marker(&state, "antelope:"), Some(persisted));
+
+    // After re-seeding, the operator sets clear_gap_on_start: the marker is deleted and pushes resume.
+    let cfg = WormDbPushConfig {
+        clear_gap_on_start: true,
+        ..fast_reconnect_cfg(server.endpoint())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+    assert!(handle.try_enqueue(chained(42, vec![kv_row(0x40, 42, b"x")])));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+    assert!(!stats.snapshot().gap_latched);
+    handle.shutdown().await;
+    assert!(stored_gap_marker(&state, "antelope:").is_none());
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .del_history
+            .contains(&b"antelope:meta:gap".to_vec())
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn continue_mode_appends_gaps_list() {
+    // Pre-existing history at the cap: the list stays bounded and keeps the newest entries.
+    let old = WormDbGapMarker {
+        reason: WormDbGapReason::QueueFull,
+        first_missing_block: 1,
+        last_good_block: 0,
+        latched_at_unix_ms: 1,
+        gaps_total: 1,
+        on_gap: WormDbGapPolicy::Continue,
+    };
+    let seeded = vec![old; MAX_PERSISTED_GAPS];
+    let state = seeded_state(&[("antelope:meta:gaps", serde_json::to_vec(&seeded).unwrap())]);
+    let server = MockWormServer::start_on(
+        "127.0.0.1:0".parse().unwrap(),
+        MockServerConfig::default(),
+        Some(Arc::clone(&state)),
+    )
+    .await;
+    let cfg = WormDbPushConfig {
+        mode: WormDbPushMode::Exec {
+            procedure: "ingest".to_owned(),
+        },
+        exec_notify_gap: true,
+        ..fast_reconnect_cfg(server.endpoint())
+    };
+    assert_eq!(cfg.effective_on_gap(), WormDbGapPolicy::Continue);
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    for event in [
+        chained(1, Vec::new()),
+        chained(2, Vec::new()),
+        chained(4, Vec::new()), // block 3 missing
+        chained(5, Vec::new()),
+        // Block 6 builds on an unknown parent: a fork the sink never saw reverted.
+        applied_block(6, block_id(6), id_with_byte(0xEE), Vec::new(), Vec::new()),
+    ] {
+        assert!(handle.try_enqueue(event));
+    }
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 5
+    })
+    .await;
+    let snap = stats.snapshot();
+    assert!(snap.gap_latched);
+    assert!(!snap.gap_halted);
+    assert_eq!(snap.gaps_total, 2);
+    assert_eq!(
+        snap.gap_first_missing_block, 3,
+        "the first gap stays reported"
+    );
+    handle.shutdown().await;
+
+    {
+        let st = state.lock().unwrap();
+        let kinds: Vec<(u8, u32)> = st
+            .exec_history
+            .iter()
+            .map(|e| {
+                (
+                    e.args[0][0],
+                    u32::from_be_bytes(e.args[1].as_slice().try_into().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (EXEC_EVENT_KIND_BLOCK_APPLIED, 1),
+                (EXEC_EVENT_KIND_BLOCK_APPLIED, 2),
+                (EXEC_EVENT_KIND_GAP, 3),
+                (EXEC_EVENT_KIND_BLOCK_APPLIED, 4),
+                (EXEC_EVENT_KIND_BLOCK_APPLIED, 5),
+                (EXEC_EVENT_KIND_GAP, 6),
+                (EXEC_EVENT_KIND_BLOCK_APPLIED, 6),
+            ]
+        );
+        let notify: WormDbGapMarker = serde_json::from_slice(&st.exec_history[2].args[3]).unwrap();
+        assert_eq!(notify.reason, WormDbGapReason::Discontinuity);
+        assert_eq!(notify.last_good_block, 2);
+
+        let gaps: Vec<WormDbGapMarker> =
+            serde_json::from_slice(&st.kv[b"antelope:meta:gaps".as_slice()].value).unwrap();
+        assert_eq!(gaps.len(), MAX_PERSISTED_GAPS);
+        let newest: Vec<u32> = gaps[MAX_PERSISTED_GAPS - 2..]
+            .iter()
+            .map(|g| g.first_missing_block)
+            .collect();
+        assert_eq!(newest, vec![3, 6]);
+        let latest: WormDbGapMarker =
+            serde_json::from_slice(&st.kv[b"antelope:meta:gap".as_slice()].value).unwrap();
+        assert_eq!(latest.first_missing_block, 6);
+        assert_eq!(latest.on_gap, WormDbGapPolicy::Continue);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn irreversible_gate_lib_id_mismatch_latches_gap() {
+    let server = MockWormServer::start(MockServerConfig::default()).await;
+    let cfg = WormDbPushConfig {
+        irreversible_only: true,
+        ..fast_reconnect_cfg(server.endpoint())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    assert!(handle.try_enqueue(chained(10, vec![kv_row(0x50, 10, b"fork-a")])));
+    // LIB finalizes a different block 10: the revert of the buffered one never arrived.
+    assert!(handle.try_enqueue(WormDbPushEvent::IrreversibleAdvanced {
+        lib_block_num: 10,
+        lib_block_id: id_with_byte(0xB0),
+        state_commitment: None,
+    }));
+    wait_until(Duration::from_secs(2), || {
+        stored_gap_marker(&server.state, "antelope:").is_some()
+    })
+    .await;
+    let snap = stats.snapshot();
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::LibIdMismatch));
+    assert_eq!(snap.gap_first_missing_block, 10);
+    assert_eq!(snap.drops.lib_id_mismatch, 1);
+    assert_eq!(snap.blocks_pushed, 0);
+    handle.shutdown().await;
+    {
+        let st = server.state.lock().unwrap();
+        assert!(!st.kv.contains_key(&row_key("antelope:", 0x50, 10)));
+        assert!(
+            !st.kv.contains_key(b"antelope:meta:lib".as_slice()),
+            "the LIB watermark must not advance past a gap"
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn irreversible_gate_overflow_latches_gap() {
+    let server = MockWormServer::start(MockServerConfig::default()).await;
+    let cfg = WormDbPushConfig {
+        irreversible_only: true,
+        ..fast_reconnect_cfg(server.endpoint())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    // A finality stall longer than the gate bound (4096 reversible blocks).
+    for b in 1u32..=4_097 {
+        let mut event = chained(b, Vec::new());
+        if let WormDbPushEvent::BlockApplied { lib_block_num, .. } = &mut event {
+            *lib_block_num = 0;
+        }
+        assert!(handle.try_enqueue(event));
+        if b % 512 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    wait_until(Duration::from_secs(5), || {
+        stored_gap_marker(&server.state, "antelope:").is_some()
+    })
+    .await;
+    let snap = stats.snapshot();
+    assert_eq!(snap.gap_reason, Some(WormDbGapReason::GateOverflow));
+    assert_eq!(snap.gap_first_missing_block, 1);
+    assert_eq!(snap.drops.gate_overflow, 1);
+    assert!(snap.gap_halted);
+    assert_eq!(snap.queued_bytes, 0, "halting releases the gated backlog");
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn worm_replay_of_identical_values_is_not_a_gap() {
+    let server = MockWormServer::start(MockServerConfig {
+        enforce_worm_immutability: true,
+        ..MockServerConfig::default()
+    })
+    .await;
+    let cfg = WormDbPushConfig {
+        set_worm_flag: true,
+        ..fast_reconnect_cfg(server.endpoint())
+    };
+    let block = || {
+        applied_block(
+            7,
+            block_id(7),
+            block_id(6),
+            vec![kv_row(0x60, 7, b"seven")],
+            vec![sample_action(700, 0x60, 0x60, 0x61)],
+        )
+    };
+
+    let first = WormDbPushWorker::spawn(cfg.clone()).expect("spawn");
+    let stats = first.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+    assert!(first.try_enqueue(block()));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+    first.shutdown().await;
+
+    // A restart replays the same block: the WORM keys refuse the SET, but they already hold the
+    // identical value, so nothing was lost.
+    let replay = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = replay.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+    assert!(replay.try_enqueue(block()));
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().blocks_pushed == 1
+    })
+    .await;
+    let snap = stats.snapshot();
+    assert!(!snap.gap_latched);
+    assert_eq!(snap.mutations_pushed, 1);
+    assert_eq!(snap.actions_pushed, 1);
+    assert_eq!(snap.last_error_count, 0);
+    replay.shutdown().await;
+    assert!(stored_gap_marker(&server.state, "antelope:").is_none());
+    server.stop().await;
+}
+
+/// Reversible block `n` (LIB 0) carrying a row of `row_bytes` bytes, held by the irreversible gate.
+fn gated_block(block_num: u32, row_bytes: usize) -> WormDbPushEvent {
+    let mut event = chained(
+        block_num,
+        vec![kv_row(0x71, u64::from(block_num), &vec![0xAB; row_bytes])],
+    );
+    if let WormDbPushEvent::BlockApplied { lib_block_num, .. } = &mut event {
+        *lib_block_num = 0;
+    }
+    event
+}
+
+fn lib_advanced(lib_block_num: u32) -> WormDbPushEvent {
+    WormDbPushEvent::IrreversibleAdvanced {
+        lib_block_num,
+        lib_block_id: block_id(lib_block_num),
+        state_commitment: None,
+    }
+}
+
+/// Lets the worker take everything queued and go idle (current-thread runtime).
+async fn let_worker_go_idle() {
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+fn stored_gaps_list(state: &Arc<Mutex<MockWormState>>, prefix: &str) -> Vec<WormDbGapMarker> {
+    let key = format!("{prefix}meta:gaps");
+    state
+        .lock()
+        .unwrap()
+        .kv
+        .get(key.as_bytes())
+        .map(|e| serde_json::from_slice(&e.value).expect("gaps list JSON"))
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn sender_drop_wakes_idle_worker_to_persist_gap() {
+    let server = MockWormServer::start(MockServerConfig::default()).await;
+    let cfg = WormDbPushConfig {
+        irreversible_only: true,
+        queue_max_bytes: 4_096,
+        ..fast_reconnect_cfg(server.endpoint())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    // Two reversible blocks sit in the gate, charged to the byte budget; the worker is idle.
+    assert!(handle.try_enqueue(gated_block(1, 1_500)));
+    assert!(handle.try_enqueue(gated_block(2, 1_500)));
+    let_worker_go_idle().await;
+    assert!(stats.snapshot().queued_bytes > 3_000);
+
+    assert!(!handle.try_enqueue(gated_block(3, 1_500)));
+    // No further event reaches the worker: the drop itself must get the marker written.
+    wait_until(Duration::from_secs(5), || {
+        stored_gap_marker(&server.state, "antelope:").is_some()
+    })
+    .await;
+    let marker = stored_gap_marker(&server.state, "antelope:").unwrap();
+    assert_eq!(marker.reason, WormDbGapReason::QueueBytes);
+    // Halting discards the gate, so gated blocks 1 and 2 never reach WormDB either.
+    assert_eq!(marker.first_missing_block, 1);
+    assert_eq!(marker.last_good_block, 0);
+    assert_eq!(marker.on_gap, WormDbGapPolicy::Halt);
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().queued_bytes == 0
+    })
+    .await;
+    let snap = stats.snapshot();
+    assert!(snap.gap_halted);
+    assert_eq!(snap.gaps_total, 1);
+    assert_eq!(snap.gap_first_missing_block, 1);
+    assert_eq!(snap.drops.queue_bytes, 1);
+    assert_eq!(snap.blocks_pushed, 0);
+    assert!(!handle.try_enqueue(lib_advanced(2)));
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+/// Fills the irreversible gate up to the byte budget; returns the last block it accepted.
+async fn fill_gate_to_byte_budget(handle: &antelope_node::wormwire::WormDbPushHandle) -> u32 {
+    let mut block = 1u32;
+    while handle.try_enqueue(gated_block(block, 8_000)) {
+        block += 1;
+        assert!(block < 64, "the byte budget never refused a block");
+        tokio::task::yield_now().await;
+    }
+    block - 1
+}
+
+#[tokio::test]
+async fn gate_at_byte_budget_halts_and_releases_backlog_without_another_event() {
+    let server = MockWormServer::start(MockServerConfig::default()).await;
+    let cfg = WormDbPushConfig {
+        irreversible_only: true,
+        queue_max_bytes: 64 * 1024,
+        ..fast_reconnect_cfg(server.endpoint())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    let last = fill_gate_to_byte_budget(&handle).await;
+    assert!(last >= 2);
+    // Halted by the drop: the LIB advance is refused as halted, not on the byte budget.
+    assert!(!handle.try_enqueue(lib_advanced(last)));
+    wait_until(Duration::from_secs(5), || {
+        stored_gap_marker(&server.state, "antelope:").is_some()
+    })
+    .await;
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().queued_bytes == 0
+    })
+    .await;
+    let marker = stored_gap_marker(&server.state, "antelope:").unwrap();
+    assert_eq!(marker.reason, WormDbGapReason::QueueBytes);
+    // The gated blocks `1..=last` were discarded with the gate: WormDB misses them as well.
+    assert_eq!(marker.first_missing_block, 1);
+    assert_eq!(marker.last_good_block, 0);
+    let snap = stats.snapshot();
+    assert_eq!(snap.gap_first_missing_block, 1);
+    assert_eq!(snap.drops.queue_bytes, 1);
+    assert_eq!(snap.drops.gap_halted, 1 + u64::from(last));
+    assert_eq!(snap.blocks_pushed, 0);
+    handle.shutdown().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn gate_at_byte_budget_still_admits_lib_advance_in_continue_mode() {
+    let server = MockWormServer::start(MockServerConfig::default()).await;
+    // Exactly eight gated blocks fill the budget, leaving no slack for the LIB advance.
+    let cfg = WormDbPushConfig {
+        irreversible_only: true,
+        queue_max_bytes: 8 * gated_block(1, 8_000).approximate_size_bytes(),
+        on_gap: Some(WormDbGapPolicy::Continue),
+        ..fast_reconnect_cfg(server.endpoint())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    wait_until(Duration::from_secs(2), || stats.snapshot().connected).await;
+
+    let last = fill_gate_to_byte_budget(&handle).await;
+    assert_eq!(last, 8);
+    assert_eq!(
+        stats.snapshot().queued_bytes,
+        8 * u64::try_from(gated_block(1, 8_000).approximate_size_bytes()).unwrap()
+    );
+    // The fixed-size LIB advance is never refused on the byte budget: it drains the gate.
+    assert!(handle.try_enqueue(lib_advanced(last)));
+    wait_until(Duration::from_secs(5), || {
+        stats.snapshot().blocks_pushed == u64::from(last)
+    })
+    .await;
+    // Delivery resumes after the gap (block `last + 1` is missing).
+    let mut after = chained(last + 2, vec![kv_row(0x71, u64::from(last + 2), b"after")]);
+    if let WormDbPushEvent::BlockApplied {
+        is_irreversible,
+        lib_block_num,
+        ..
+    } = &mut after
+    {
+        *is_irreversible = true;
+        *lib_block_num = last + 2;
+    }
+    assert!(handle.try_enqueue(after));
+    wait_until(Duration::from_secs(5), || {
+        stats.snapshot().blocks_pushed == u64::from(last) + 1
+    })
+    .await;
+    wait_until(Duration::from_secs(2), || {
+        stats.snapshot().queued_bytes == 0
+    })
+    .await;
+    let snap = stats.snapshot();
+    assert!(snap.gap_latched && !snap.gap_halted);
+    assert_eq!(
+        snap.gaps_total, 1,
+        "the gated blocks before the gap must not turn it into a second discontinuity"
+    );
+    assert_eq!(snap.gap_first_missing_block, last + 1);
+    handle.shutdown().await;
+
+    let gaps = stored_gaps_list(&server.state, "antelope:");
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].reason, WormDbGapReason::QueueBytes);
+    assert_eq!(gaps[0].first_missing_block, last + 1);
+    assert_eq!(gaps[0].last_good_block, last);
+    let mut expected_heads: Vec<u32> = (1..=last).collect();
+    expected_heads.push(last + 2);
+    assert_eq!(head_history(&server.state, "antelope:"), expected_heads);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn continue_mode_outage_drops_count_as_one_gap() {
+    let addr = unused_loopback_addr().await;
+    let cfg = WormDbPushConfig {
+        queue_max_bytes: 8 * 1024,
+        on_gap: Some(WormDbGapPolicy::Continue),
+        ..fast_reconnect_cfg(addr.to_string())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    let big = vec![0x5A; 1_500];
+
+    let mut block = 1u32;
+    while handle.try_enqueue(chained(block, vec![kv_row(0x72, u64::from(block), &big)])) {
+        block += 1;
+        assert!(block < 64, "the byte budget never refused a block");
+    }
+    let first_missing = block;
+    // The outage goes on: every block is refused, while the fixed-size LIB advances in between
+    // are still admitted. The worker wakes on every drop.
+    const DROPPED_AFTER: u32 = 20;
+    for _ in 0..DROPPED_AFTER {
+        assert!(handle.try_enqueue(lib_advanced(first_missing - 1)));
+        block += 1;
+        assert!(!handle.try_enqueue(chained(block, vec![kv_row(0x72, u64::from(block), &big)])));
+        let_worker_go_idle().await;
+    }
+    let during = stats.snapshot();
+    assert!(!during.connected);
+    assert_eq!(during.drops.queue_bytes, u64::from(DROPPED_AFTER) + 1);
+    assert_eq!(
+        during.gaps_total, 1,
+        "one outage is one gap, not one per drop"
+    );
+    assert_eq!(during.gap_first_missing_block, first_missing);
+
+    let server = MockWormServer::start_on(addr, MockServerConfig::default(), None).await;
+    wait_until(Duration::from_secs(10), || {
+        let snap = stats.snapshot();
+        snap.blocks_pushed == u64::from(first_missing - 1) && snap.queued_bytes == 0
+    })
+    .await;
+    block += 1;
+    assert!(handle.try_enqueue(chained(block, vec![kv_row(0x72, u64::from(block), b"x")])));
+    wait_until(Duration::from_secs(5), || {
+        stats.snapshot().blocks_pushed == u64::from(first_missing)
+    })
+    .await;
+    assert_eq!(stats.snapshot().gaps_total, 1);
+    handle.shutdown().await;
+
+    let gaps = stored_gaps_list(&server.state, "antelope:");
+    assert_eq!(gaps.len(), 1, "exactly one meta:gaps entry for the outage");
+    assert_eq!(gaps[0].first_missing_block, first_missing);
+    assert_eq!(gaps[0].last_good_block, first_missing - 1);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn continue_mode_outage_bounds_and_coalesces_lib_advances() {
+    let addr = unused_loopback_addr().await;
+    let queue_max_bytes = 8 * 1024;
+    let cfg = WormDbPushConfig {
+        queue_max_bytes,
+        on_gap: Some(WormDbGapPolicy::Continue),
+        ..fast_reconnect_cfg(addr.to_string())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    let big = vec![0x5A; 1_500];
+
+    // Saturate the byte budget with blocks while WormDB is unreachable.
+    let mut block = 1u32;
+    while handle.try_enqueue(chained(block, vec![kv_row(0x73, u64::from(block), &big)])) {
+        block += 1;
+        assert!(block < 64, "the byte budget never refused a block");
+    }
+    let last_block = block - 1;
+    let bound = control_event_byte_limit(u64::try_from(queue_max_bytes).unwrap());
+
+    // A long outage: one LIB advance per block, far more than the budget could ever hold.
+    const LIB_EVENTS: u32 = 10_000;
+    const BATCH: u32 = 200;
+    let mut lib = 0u32;
+    for _ in 0..LIB_EVENTS / BATCH {
+        for _ in 0..BATCH {
+            lib += 1;
+            assert!(
+                handle.try_enqueue(lib_advanced(lib)),
+                "LIB advance {lib} refused although the worker coalesces them"
+            );
+        }
+        let_worker_go_idle().await;
+        let queued = stats.snapshot().queued_bytes;
+        assert!(
+            queued <= bound,
+            "queued bytes {queued} exceed the control-event bound {bound}"
+        );
+    }
+    let during = stats.snapshot();
+    assert!(!during.connected);
+    assert_eq!(during.gaps_total, 1);
+    assert_eq!(during.drops.queue_bytes, 1);
+
+    let server = MockWormServer::start_on(addr, MockServerConfig::default(), None).await;
+    wait_until(Duration::from_secs(10), || {
+        let snap = stats.snapshot();
+        snap.blocks_pushed == u64::from(last_block)
+            && snap.last_pushed_block == lib
+            && snap.queued_bytes == 0
+    })
+    .await;
+    handle.shutdown().await;
+
+    let lib_sets: Vec<u32> = server
+        .state
+        .lock()
+        .unwrap()
+        .set_history
+        .iter()
+        .filter(|(k, _, _)| k.as_slice() == b"antelope:meta:lib")
+        .map(|(_, v, _)| {
+            serde_json::from_slice::<WormDbLibWatermark>(v)
+                .unwrap()
+                .lib_block_num
+        })
+        .collect();
+    assert_eq!(
+        lib_sets,
+        vec![lib],
+        "the outage's LIB advances collapse into the newest one"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn control_events_past_the_headroom_are_dropped_as_queue_bytes() {
+    // The worker never runs while the reverts are enqueued, so nothing is released: control
+    // events may exceed the block budget only by the fixed headroom.
+    let addr = unused_loopback_addr().await;
+    let queue_max_bytes = 4 * 1024;
+    let cfg = WormDbPushConfig {
+        queue_max_bytes,
+        on_gap: Some(WormDbGapPolicy::Continue),
+        ..fast_reconnect_cfg(addr.to_string())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+    let bound = control_event_byte_limit(u64::try_from(queue_max_bytes).unwrap());
+    let revert_bytes = u64::try_from(
+        WormDbPushEvent::BlockReverted {
+            block_num: 2,
+            block_id: block_id(2),
+            new_head_block_num: 1,
+            new_head_block_id: block_id(1),
+        }
+        .approximate_size_bytes(),
+    )
+    .unwrap();
+    // Reverts are never coalesced; enqueue them without letting the worker run.
+    let mut accepted = 0u64;
+    for n in 0..2 * bound / revert_bytes {
+        let block_num = u32::try_from(n).unwrap() + 2;
+        if !handle.try_enqueue(WormDbPushEvent::BlockReverted {
+            block_num,
+            block_id: block_id(block_num),
+            new_head_block_num: block_num - 1,
+            new_head_block_id: block_id(block_num - 1),
+        }) {
+            break;
+        }
+        accepted += 1;
+    }
+    assert_eq!(accepted, bound / revert_bytes);
+    let snap = stats.snapshot();
+    assert!(snap.queued_bytes <= bound);
+    assert_eq!(snap.drops.queue_bytes, 1);
+    assert!(snap.gap_latched);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn continue_mode_marker_keeps_last_good_block_of_rejection() {
+    let addr = unused_loopback_addr().await;
+    let cfg = WormDbPushConfig {
+        on_gap: Some(WormDbGapPolicy::Continue),
+        ..fast_reconnect_cfg(addr.to_string())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+
+    // Queued during an outage, so they go out as one pipelined burst on reconnect.
+    assert!(handle.try_enqueue(chained(10, vec![kv_row(0x10, 10, b"ten")])));
+    assert!(handle.try_enqueue(applied_block(
+        11,
+        block_id(11),
+        block_id(10),
+        vec![kv_row(0x10, 11, b"eleven")],
+        vec![sample_action(1_100, 0x10, 0x10, 0x20)],
+    )));
+    assert!(handle.try_enqueue(chained(12, vec![kv_row(0x10, 12, b"twelve")])));
+    let_worker_go_idle().await;
+
+    let server = MockWormServer::start_on(
+        addr,
+        MockServerConfig {
+            reject_set_key_containing: Some(b"action:11:".to_vec()),
+            ..MockServerConfig::default()
+        },
+        None,
+    )
+    .await;
+    wait_until(Duration::from_secs(5), || {
+        !stored_gaps_list(&server.state, "antelope:").is_empty()
+            && stats.snapshot().queued_bytes == 0
+    })
+    .await;
+    handle.shutdown().await;
+
+    let gaps = stored_gaps_list(&server.state, "antelope:");
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].reason, WormDbGapReason::RowRejected);
+    assert_eq!(gaps[0].first_missing_block, 11);
+    assert_eq!(
+        gaps[0].last_good_block, 10,
+        "block 12 finished after the rejection but before the marker was written"
+    );
+    assert_eq!(stats.snapshot().gap_last_good_block, 10);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn rejected_event_in_burst_halts_before_later_events_of_that_burst() {
+    let addr = unused_loopback_addr().await;
+    let cfg = WormDbPushConfig {
+        queue_max_bytes: 4_096,
+        ..fast_reconnect_cfg(addr.to_string())
+    };
+    let handle = WormDbPushWorker::spawn(cfg).expect("spawn");
+    let stats = handle.stats();
+
+    // Queued during an outage, so they go out as one pipelined burst on reconnect.
+    assert!(handle.try_enqueue(chained(10, vec![kv_row(0x10, 10, b"ten")])));
+    assert!(handle.try_enqueue(applied_block(
+        11,
+        block_id(11),
+        block_id(10),
+        vec![kv_row(0x10, 11, b"eleven")],
+        vec![sample_action(1_100, 0x10, 0x10, 0x20)],
+    )));
+    assert!(handle.try_enqueue(chained(12, vec![kv_row(0x10, 12, b"twelve")])));
+    let_worker_go_idle().await;
+    // A later sender-side drop queues a receive-side gap behind the three blocks.
+    assert!(!handle.try_enqueue(chained(13, vec![kv_row(0x10, 13, &[0x13; 4_000])])));
+    assert_eq!(stats.snapshot().gap_first_missing_block, 13);
+
+    let server = MockWormServer::start_on(
+        addr,
+        MockServerConfig {
+            reject_set_key_containing: Some(b"action:11:".to_vec()),
+            ..MockServerConfig::default()
+        },
+        None,
+    )
+    .await;
+    wait_until(Duration::from_secs(5), || {
+        stored_gap_marker(&server.state, "antelope:").is_some()
+    })
+    .await;
+    handle.shutdown().await;
+
+    let marker = stored_gap_marker(&server.state, "antelope:").unwrap();
+    assert_eq!(marker.reason, WormDbGapReason::RowRejected);
+    assert_eq!(marker.first_missing_block, 11);
+    assert_eq!(
+        marker.last_good_block, 10,
+        "block 12 follows the rejected block and must not count as delivered"
+    );
+    let snap = stats.snapshot();
+    assert_eq!(snap.blocks_pushed, 1);
+    assert_eq!(snap.last_pushed_block, 10);
+    assert_eq!(
+        snap.gap_first_missing_block, 11,
+        "the earliest missing block"
+    );
+    assert_eq!(snap.gap_last_good_block, 10);
+    server.stop().await;
+}
+
+#[test]
+fn queue_capacity_above_channel_limit_is_refused() {
+    let cfg = WormDbPushConfig {
+        queue_capacity: usize::MAX,
+        ..WormDbPushConfig::default()
+    };
+    assert!(matches!(
+        cfg.validate(),
+        Err(WormWireError::InvalidConfig(msg)) if msg.contains("queue_capacity")
+    ));
 }

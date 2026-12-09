@@ -40,9 +40,10 @@ use crate::ship_server::DEFAULT_SHIP_ARCHIVE_CAPACITY;
 use crate::ship_store::ShipStorageFormat;
 use crate::ship_store_spring::{DEFAULT_SPRING_ZLIB_LEVEL, MAX_SPRING_ZLIB_LEVEL};
 use crate::wormwire::{
-    CMD_AUTH, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_INITIAL_BACKOFF_MS, DEFAULT_IO_TIMEOUT_MS,
-    DEFAULT_MAX_BACKOFF_MS, DEFAULT_QUEUE_CAPACITY, DEFAULT_WORMDB_KEY_PREFIX,
-    MAX_WORMWIRE_FRAME_BYTES, WormDbPushConfig, WormDbPushMode,
+    CMD_AUTH, DEFAULT_BLOCK_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_INITIAL_BACKOFF_MS,
+    DEFAULT_IO_TIMEOUT_MS, DEFAULT_MAX_BACKOFF_MS, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_MAX_BYTES,
+    DEFAULT_WORMDB_KEY_PREFIX, MAX_WORMWIRE_FRAME_BYTES, WormDbGapPolicy, WormDbOverflowPolicy,
+    WormDbPushConfig, WormDbPushMode,
 };
 use crate::zstd_segment::DEFAULT_STRIDE;
 
@@ -733,8 +734,22 @@ pub struct WormDbConfigSection {
     pub irreversible_only: Option<bool>,
     /// Set the WORM immutable flag (`0x01`) on row and action `SET` commands (default: `false`).
     pub set_worm_flag: Option<bool>,
-    /// Bounded async push queue capacity in blocks (default: 512).
+    /// Bounded async push queue capacity in events (default: 65536).
     pub queue_capacity: Option<usize>,
+    /// Approximate byte budget for queued, gated, and undelivered events (default: 256 MiB).
+    pub queue_max_bytes: Option<usize>,
+    /// Gap policy: `"halt"` (default in `kv` / `kv_and_exec`) stops pushing after any loss;
+    /// `"continue"` (default in `exec`) records the gap in `meta:gaps` and resumes.
+    pub on_gap: Option<WormDbGapPolicy>,
+    /// Queue overflow behavior: `"latch"` (default, never blocks) or `"block"` (waits up to
+    /// `block_timeout_ms`; refused on producing nodes).
+    pub overflow: Option<WormDbOverflowPolicy>,
+    /// Maximum wait for queue space when `overflow = "block"` (default: 2000 ms).
+    pub block_timeout_ms: Option<u64>,
+    /// Delete a persisted `<prefix>meta:gap` at startup instead of staying halted (default: `false`).
+    pub clear_gap_on_start: Option<bool>,
+    /// Also notify the `EXEC` procedure of gaps (event kind `0x04`, default: `false`).
+    pub exec_notify_gap: Option<bool>,
     /// TCP connect + `"WW"` handshake timeout in milliseconds (default: 5000).
     pub connect_timeout_ms: Option<u64>,
     /// Per-frame socket read/write timeout in milliseconds (default: 5000).
@@ -766,6 +781,12 @@ impl fmt::Debug for WormDbConfigSection {
             .field("irreversible_only", &self.irreversible_only)
             .field("set_worm_flag", &self.set_worm_flag)
             .field("queue_capacity", &self.queue_capacity)
+            .field("queue_max_bytes", &self.queue_max_bytes)
+            .field("on_gap", &self.on_gap)
+            .field("overflow", &self.overflow)
+            .field("block_timeout_ms", &self.block_timeout_ms)
+            .field("clear_gap_on_start", &self.clear_gap_on_start)
+            .field("exec_notify_gap", &self.exec_notify_gap)
             .field("connect_timeout_ms", &self.connect_timeout_ms)
             .field("io_timeout_ms", &self.io_timeout_ms)
             .field("initial_backoff_ms", &self.initial_backoff_ms)
@@ -1474,7 +1495,8 @@ pub fn resolve_run_options(
     );
 
     let deep_api = resolve_deep_api_config(cfg.deep_api, cli.deep_api_listen)?;
-    let wormdb = resolve_wormdb_config(cfg.wormdb, cli.wormdb_endpoint)?;
+    let wormdb =
+        resolve_wormdb_config(cfg.wormdb, cli.wormdb_endpoint, !producer_names.is_empty())?;
     let ha_mesh = match cfg.ha_mesh {
         Some(hm) if hm.enabled => {
             hm.validate()?;
@@ -1859,6 +1881,7 @@ pub fn parse_action_filter_spec(raw: &str) -> Result<(u64, u64)> {
 fn resolve_wormdb_config(
     sec: WormDbConfigSection,
     cli_endpoint: Option<String>,
+    producing: bool,
 ) -> Result<Option<WormDbPushConfig>> {
     if let Some(ref tok) = sec.auth_token
         && tok.is_empty()
@@ -1960,6 +1983,12 @@ fn resolve_wormdb_config(
         connect_timeout_ms: sec.connect_timeout_ms.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS),
         io_timeout_ms: sec.io_timeout_ms.unwrap_or(DEFAULT_IO_TIMEOUT_MS),
         queue_capacity: sec.queue_capacity.unwrap_or(DEFAULT_QUEUE_CAPACITY),
+        queue_max_bytes: sec.queue_max_bytes.unwrap_or(DEFAULT_QUEUE_MAX_BYTES),
+        on_gap: sec.on_gap,
+        overflow: sec.overflow.unwrap_or_default(),
+        block_timeout_ms: sec.block_timeout_ms.unwrap_or(DEFAULT_BLOCK_TIMEOUT_MS),
+        clear_gap_on_start: sec.clear_gap_on_start.unwrap_or(false),
+        exec_notify_gap: sec.exec_notify_gap.unwrap_or(false),
         irreversible_only: sec.irreversible_only.unwrap_or(false),
         set_worm_flag: sec.set_worm_flag.unwrap_or(false),
         tables,
@@ -1973,6 +2002,11 @@ fn resolve_wormdb_config(
     };
     cfg.validate()
         .map_err(|e| anyhow::anyhow!("invalid [wormdb] config: {e}"))?;
+    if cfg.overflow == WormDbOverflowPolicy::Block && producing {
+        bail!(
+            "[wormdb].overflow = \"block\" can stall block application while WormDB is slow and is refused on a producing node (producer names are configured); use \"latch\""
+        );
+    }
     Ok(Some(cfg))
 }
 
@@ -2717,6 +2751,86 @@ bad_typo = true
         )
         .expect_err("deny_unknown_fields must reject unknown [deep_api] field");
         assert!(!format!("{unknown_deep_field:#}").contains("DO_NOT_LEAK_ON_PARSE_ERR"));
+    }
+
+    fn wormdb_toml(producer: &str, wormdb_extra: &str) -> NodeConfigFile {
+        NodeConfigFile::from_toml_str(&format!(
+            "[chain]\nspec = \"specs/alcor-testnet.toml\"\n{producer}\n[wormdb]\nendpoint = \"127.0.0.1:6389\"\n{wormdb_extra}\n"
+        ))
+        .expect("parses TOML")
+    }
+
+    const PRODUCER_SECTION: &str = "[producer]\nnames = [\"proda\"]";
+
+    #[test]
+    fn wormdb_overflow_block_refused_when_producing() {
+        let producing = wormdb_toml(PRODUCER_SECTION, r#"overflow = "block""#);
+        let err = resolve_run_options(Some(producing), RunCliOverrides::default())
+            .expect_err("blocking WormDB backpressure must be refused on a producer");
+        assert!(format!("{err:#}").contains("overflow"), "{err:#}");
+
+        // A non-producing node may opt in.
+        let observer = wormdb_toml(
+            "",
+            "overflow = \"block\"\nblock_timeout_ms = 500\nqueue_max_bytes = 1048576",
+        );
+        let resolved = resolve_run_options(Some(observer), RunCliOverrides::default())
+            .expect("observer may block");
+        let worm = resolved.wormdb.expect("wormdb enabled");
+        assert_eq!(worm.overflow, WormDbOverflowPolicy::Block);
+        assert_eq!(worm.block_timeout_ms, 500);
+        assert_eq!(worm.queue_max_bytes, 1_048_576);
+
+        // The default never blocks the writer, even on a producer.
+        let default_producer = wormdb_toml(PRODUCER_SECTION, "");
+        let resolved = resolve_run_options(Some(default_producer), RunCliOverrides::default())
+            .expect("latch default is fine on a producer");
+        assert_eq!(
+            resolved.wormdb.expect("wormdb").overflow,
+            WormDbOverflowPolicy::Latch
+        );
+    }
+
+    #[test]
+    fn wormdb_on_gap_defaults_and_new_key_defaults() {
+        let resolve = |extra: &str| {
+            resolve_run_options(Some(wormdb_toml("", extra)), RunCliOverrides::default())
+        };
+        let kv = resolve("").expect("kv resolves").wormdb.expect("wormdb");
+        assert_eq!(kv.on_gap, None);
+        assert_eq!(kv.effective_on_gap(), WormDbGapPolicy::Halt);
+        assert_eq!(kv.queue_capacity, DEFAULT_QUEUE_CAPACITY);
+        assert_eq!(kv.queue_max_bytes, DEFAULT_QUEUE_MAX_BYTES);
+        assert_eq!(kv.overflow, WormDbOverflowPolicy::Latch);
+        assert_eq!(kv.block_timeout_ms, DEFAULT_BLOCK_TIMEOUT_MS);
+        assert!(!kv.clear_gap_on_start);
+        assert!(!kv.exec_notify_gap);
+
+        let kv_and_exec = resolve("mode = \"kv_and_exec\"\nexec_proc = \"apply\"")
+            .expect("kv_and_exec resolves")
+            .wormdb
+            .expect("wormdb");
+        assert_eq!(kv_and_exec.effective_on_gap(), WormDbGapPolicy::Halt);
+
+        let exec = resolve("mode = \"exec\"\nexec_proc = \"apply\"\nexec_notify_gap = true")
+            .expect("exec resolves")
+            .wormdb
+            .expect("wormdb");
+        assert_eq!(exec.effective_on_gap(), WormDbGapPolicy::Continue);
+        assert!(exec.exec_notify_gap);
+
+        let explicit = resolve("on_gap = \"continue\"\nclear_gap_on_start = true")
+            .expect("explicit on_gap resolves")
+            .wormdb
+            .expect("wormdb");
+        assert_eq!(explicit.effective_on_gap(), WormDbGapPolicy::Continue);
+        assert!(explicit.clear_gap_on_start);
+
+        // `exec_notify_gap` needs an EXEC procedure; a zero byte budget is invalid.
+        let err = resolve("exec_notify_gap = true").expect_err("exec_notify_gap in kv mode");
+        assert!(format!("{err:#}").contains("exec_notify_gap"));
+        let err = resolve("queue_max_bytes = 0").expect_err("zero byte budget");
+        assert!(format!("{err:#}").contains("queue_max_bytes"));
     }
 
     fn deep_section(listen: &str) -> DeepApiConfigSection {

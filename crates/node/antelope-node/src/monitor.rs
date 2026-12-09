@@ -33,7 +33,7 @@ use tokio::task::JoinHandle;
 use crate::deep_api::{DeepApiStats, DeepApiStatsSnapshot};
 use crate::ha_mesh::{HaMeshHandle, HaMetricsSnapshot};
 use crate::p2p_server::{P2pServerHandle, P2pServerStats, PeerRegistry};
-use crate::wormwire::{WormDbSinkStats, WormDbSinkStatsSnapshot};
+use crate::wormwire::{WormDbDropReason, WormDbSinkStats, WormDbSinkStatsSnapshot};
 
 /// Lock-minimal shared `(lib_block_num, commitment_digest)` slot updated on finalized commitments.
 pub type SharedStateCommitment = Arc<RwLock<Option<(u32, Checksum256)>>>;
@@ -2909,6 +2909,14 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         "antelope_wormdb_events_dropped_total {}",
         worm.events_dropped
     );
+    for reason in WormDbDropReason::ALL {
+        let _ = writeln!(
+            out,
+            "antelope_wormdb_events_dropped_total{{reason=\"{}\"}} {}",
+            reason.as_str(),
+            worm.drops.get(reason)
+        );
+    }
 
     let _ = writeln!(
         out,
@@ -2938,6 +2946,42 @@ pub fn render_prometheus_metrics(s: &MonitorSnapshot) -> String {
         "antelope_wormdb_last_pushed_block {}",
         worm.last_pushed_block
     );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_gap_latched Whether the WormDB push stream latched a gap (1 = WormDB is missing pushed data; alert on this)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_gap_latched gauge");
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_gap_latched {}",
+        u8::from(worm.gap_latched)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_gap_first_missing_block Earliest block missing from WormDB across latched gaps (0 = none)."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_gap_first_missing_block gauge");
+    let _ = writeln!(
+        out,
+        "antelope_wormdb_gap_first_missing_block {}",
+        worm.gap_first_missing_block
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_gaps_total Total WormDB push stream gaps latched by this process."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_gaps_total counter");
+    let _ = writeln!(out, "antelope_wormdb_gaps_total {}", worm.gaps_total);
+
+    let _ = writeln!(
+        out,
+        "# HELP antelope_wormdb_queued_bytes Approximate bytes of WormDB push events queued, gated, or awaiting delivery."
+    );
+    let _ = writeln!(out, "# TYPE antelope_wormdb_queued_bytes gauge");
+    let _ = writeln!(out, "antelope_wormdb_queued_bytes {}", worm.queued_bytes);
 
     let _ = writeln!(
         out,
@@ -3994,6 +4038,41 @@ mod tests {
         assert!(prom.contains("antelope_deep_api_scan_pages_truncated_total 3"));
         assert!(prom.contains("antelope_deep_api_scan_denied_total 2"));
         assert!(prom.contains("antelope_deep_api_busy_rejections_total 1"));
+    }
+
+    #[test]
+    fn prr080_prometheus_exports_wormdb_gap_latch_and_drop_reasons() {
+        let hub = TelemetryHub::new(test_init());
+        let mut snap = hub.snapshot_at_unix_ms(0, 0, 1, 1);
+        snap.wormdb = Some(WormDbSinkStatsSnapshot {
+            events_dropped: 9,
+            queued_bytes: 4_096,
+            drops: crate::wormwire::WormDbDropCounts {
+                queue_full: 1,
+                gap_halted: 8,
+                ..crate::wormwire::WormDbDropCounts::default()
+            },
+            gap_latched: true,
+            gap_halted: true,
+            gap_first_missing_block: 777,
+            gaps_total: 2,
+            ..WormDbSinkStatsSnapshot::default()
+        });
+        let prom = render_prometheus_metrics(&snap);
+        // The unlabeled total stays for existing dashboards.
+        assert!(prom.contains("antelope_wormdb_events_dropped_total 9\n"));
+        assert!(prom.contains("antelope_wormdb_events_dropped_total{reason=\"queue_full\"} 1"));
+        assert!(prom.contains("antelope_wormdb_events_dropped_total{reason=\"gap_halted\"} 8"));
+        assert!(prom.contains("antelope_wormdb_events_dropped_total{reason=\"queue_bytes\"} 0"));
+        assert!(prom.contains("# TYPE antelope_wormdb_gap_latched gauge"));
+        assert!(prom.contains("antelope_wormdb_gap_latched 1"));
+        assert!(prom.contains("antelope_wormdb_gap_first_missing_block 777"));
+        assert!(prom.contains("# TYPE antelope_wormdb_gaps_total counter"));
+        assert!(prom.contains("antelope_wormdb_gaps_total 2"));
+        assert!(prom.contains("antelope_wormdb_queued_bytes 4096"));
+
+        let quiet = render_prometheus_metrics(&hub.snapshot_at_unix_ms(0, 0, 1, 1));
+        assert!(quiet.contains("antelope_wormdb_gap_latched 0"));
     }
 
     #[test]

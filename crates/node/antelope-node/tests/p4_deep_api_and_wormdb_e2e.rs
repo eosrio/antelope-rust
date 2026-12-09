@@ -1970,6 +1970,14 @@ async fn p4_full_node_mdbx_deep_api_wormdb_commitment_and_metrics_e2e() {
         "WormDB must resume pushing through #136 (got {})",
         w_stats.last_pushed_block
     );
+    // PRR-080: the real node event stream (fork revert of #130_A, outage, reconnect) is
+    // contiguous, so the continuity checks never latch a gap and nothing is dropped.
+    assert!(
+        !w_stats.gap_latched,
+        "unexpected WormDB gap: {:?} at #{}",
+        w_stats.gap_reason, w_stats.gap_first_missing_block
+    );
+    assert_eq!(w_stats.events_dropped, 0);
     assert!(
         worm_state.lock().unwrap().auth_success_count >= 2,
         "WormDB worker must re-authenticate after reconnect"
