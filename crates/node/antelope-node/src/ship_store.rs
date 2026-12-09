@@ -1,64 +1,68 @@
-//! Crash-safe, zero-`unsafe`, indexed on-disk archive ([`ShipDiskStore`]) for Spring
-//! `state_history_plugin` (SHiP) v1 block history records.
+//! Unified, crash-safe, zero-`unsafe`, multi-format on-disk archive ([`ShipDiskStore`]) for
+//! Spring `state_history_plugin` (SHiP) v1 block history records.
 //!
-//! # On-Disk Formats (100% Safe Rust, Zero `unsafe`)
-//! - **`ship_history.log`** (append-only data log):
-//!   - 16-byte header: `[8B magic "ANTSHIPL"][u32 LE version = 1][u32 LE first_block_num]`
-//!   - Contiguous records:
-//!     - 128-byte fixed header:
-//!       - `[0..4]`: `u32 LE block_num` (`>= 1`)
-//!       - `[4..8]`: `u32 LE flags` (`HAS_PREV_BLOCK_ID | HAS_RAW_BLOCK | HAS_TRACES | HAS_DELTAS | HAS_FINALITY_DATA | COMPRESSED_ZLIB`)
-//!       - `[8..40]`: `32B block_id`
-//!       - `[40..72]`: `32B prev_block_id` (zeroed when `HAS_PREV_BLOCK_ID` is unset)
-//!       - `[72..76]`: `u32 LE lib_block_num` (`0` if unset)
-//!       - `[76..108]`: `32B lib_block_id` (zeroed if unset)
-//!       - `[108..112]`: `u32 LE raw_block_len` (uncompressed length)
-//!       - `[112..116]`: `u32 LE traces_len` (uncompressed length)
-//!       - `[116..120]`: `u32 LE deltas_len` (uncompressed length)
-//!       - `[120..124]`: `u32 LE finality_data_len` (uncompressed length)
-//!       - `[124..128]`: `u32 LE compressed_payload_len` (`0` when `COMPRESSED_ZLIB` is unset;
-//!         exact on-disk zlib payload byte length when `COMPRESSED_ZLIB` is set)
-//!     - Concatenated payload bytes: either raw `[raw_block][traces][deltas][finality_data]`
-//!       (legacy v1 / incompressible records) or RFC 1950 zlib-compressed bytes of that
-//!       concatenation when `COMPRESSED_ZLIB` is set (`compressed.len() < raw.len()`).
-//!     - 4-byte trailer: `[u32 LE ieee_crc32]` covering the 128-byte record header + all on-disk
-//!       payload bytes.
-//! - **`ship_history.index`** (fixed-size binary index):
-//!   - Fixed 80-byte entries indexed at `(block_num - first_block_num) * 80`:
-//!     `[u64 LE log_offset][u32 LE record_len][u32 LE flags][32B block_id][32B prev_block_id]`
-//!   - Enables `O(1)` lookup by `block_num` and `O(1)` block-ID/range queries without retaining
-//!     historical payloads in RAM.
-//!
-//! # Crash Recovery, Fork Rewinds & Physical Compaction
-//! - On [`ShipDiskStore::open`] / [`ShipDiskStore::open_with_config`], any stale
-//!   `*.compact.tmp` files left by an interrupted compaction are cleaned up safely, every record
-//!   in `ship_history.log` is validated end-to-end against its IEEE 802.3 CRC-32 in `O(1)` per
-//!   record without decompressing payloads, any incomplete or corrupted tail left by an abrupt
-//!   power cut is truncated cleanly, and `ship_history.index` is rebuilt automatically if missing
-//!   or out of sync.
-//! - [`ShipDiskStore::truncate_from`] cleanly truncates reversible tail blocks on fork rewinds
-//!   (truncating `ship_history.log` first, then `ship_history.index`, both durably synced) and
-//!   restores `head`, `last_irreversible`, and per-stream block ranges from the surviving tip.
-//! - When `retain_blocks` is set and expired physical records accumulate past the compaction
-//!   slack threshold (`max(retain_blocks / 4, 2048)` by default), [`ShipDiskStore`] atomically
-//!   compacts `ship_history.log` and `ship_history.index` via `*.compact.tmp` staging, durable
-//!   `sync_all()`, and crash-safe replacement (log first, then index) without re-compressing
-//!   existing record payloads.
+//! # Supported On-Disk Storage Formats ([`ShipStorageFormat`])
+//! 1. **[`ShipStorageFormat::NativeV1`] (`ship_history.log` `ANTSHIPL` + `ship_history.index`):**
+//!    - Monolithic append-only log with 16-byte header, 128-byte fixed record headers, per-record
+//!      RFC 1950 zlib compression (`FLAG_COMPRESSED_ZLIB`), trailing IEEE 802.3 CRC-32 per record,
+//!      fixed 80-byte binary index, crash-safe torn-tail truncation + index rebuild, fork rewinds,
+//!      and atomic `*.compact.tmp` physical compaction when `retain_blocks` is exceeded.
+//!    - Default for empty directories opened via legacy [`ShipDiskStore::open`] /
+//!      [`ShipDiskStore::open_with_config`] to guarantee 100% backward compatibility.
+//! 2. **[`ShipStorageFormat::NativeV2`] (`ANTSHPZ2` columnar Zstd stride segments + `ship_tip.wal`):**
+//!    - Powered by [`crate::zstd_segment::ZstdSegmentStore`]: 64-block columnar RFC 8878 Zstd
+//!      chunks with independent per-stream frames (`[meta][raw][traces][deltas][finality]`),
+//!      16-byte `.zidx` chunk index, hot reversible `ship_tip.wal`, `O(1)` stride segment eviction
+//!      / archival for `retain_blocks`, and selective-stream decompression via
+//!      [`ShipDiskStore::get_block_filtered`].
+//!    - Default for empty directories opened via [`ShipDiskStore::open_with_options`] with
+//!      [`ShipStorageFormat::Auto`].
+//! 3. **[`ShipStorageFormat::Spring`] (Drop-in `AntelopeIO/spring` 3-catalog `state-history/`):**
+//!    - Powered by [`crate::ship_store_spring::SpringShipStore`]: independent `trace_history`,
+//!      `chain_state_history`, and `finality_data_history` catalogs (`raw_block` is always `None`),
+//!      all 3 Spring/Leap/EOSIO payload sub-header generations, configurable RFC 1950 zlib `0..=9`,
+//!      stride rotation + cross-segment fork rewind, and `O(1)` recovery.
+//! 4. **[`ShipStorageFormat::Hybrid`] (Read-Only Spring `<= cutoff` + Read-Write `NativeV2` `> cutoff`):**
+//!    - Mounts an existing Spring `state-history/` directory strictly read-only for historical
+//!      blocks `<= cutoff_block` (persisted atomically in `hybrid_cutoff.toml`) and writes all new
+//!      blocks `> cutoff_block` to `NativeV2` columnar Zstd stride segments with zero-copy migration.
+//!    - Rejects any fork rewind targeting `<= cutoff_block` cleanly with
+//!      [`ShipStoreError::RewindBelowCutoff`] before mutating either side.
+//! 5. **[`ShipStorageFormat::Auto`] (Startup Format Detection & Fail-Fast Mismatch Guard):**
+//!    - Automatically inspects `<dir>` for `hybrid_cutoff.toml` (`Hybrid`), `ANTSHPZ2` /
+//!      `ship_tip.wal` (`NativeV2`), Spring `trace_history.log` / `chain_state_history.log` /
+//!      `finality_data_history.log` / `<stream>-<start>-<end>.log` (`Spring`), or
+//!      `ship_history.log` (`NativeV1`), and fails fast with [`ShipStoreError::FormatMismatch`]
+//!      whenever an explicit non-`Auto` format contradicts on-disk artifacts.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr as _;
 #[cfg(not(unix))]
 use std::sync::Mutex;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use antelope_finality::crc32_ieee;
 use antelope_primitives::Checksum256;
 use flate2::Compression;
 use flate2::bufread::ZlibDecoder;
 use flate2::write::ZlibEncoder;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ship_server::{BlockPosition, ShipBlockRecord};
+use crate::ship_store_spring::{
+    DEFAULT_SPRING_RETAINED_DIR, DEFAULT_SPRING_ZLIB_LEVEL, MAX_SPRING_ZLIB_LEVEL,
+    SpringShipCatalogConfig, SpringShipStore, SpringShipStoreConfig, SpringShipStream,
+    SpringStreamMask, block_num_from_id, parse_segment_filename,
+};
+use crate::zstd_segment::{
+    DEFAULT_FRAME_BLOCKS, DEFAULT_STRIDE, MAX_FRAME_BLOCKS, SHIP_ZSEG_MAGIC, SegmentKind,
+    StreamMask, ZSEG_FILE_HEADER_BYTES, ZstdReadMetrics, ZstdSegmentConfig, ZstdSegmentError,
+    ZstdSegmentStore, verify_sealed_segment,
+};
 
 /// 8-byte file header magic for `ship_history.log`.
 pub const SHIP_LOG_MAGIC: [u8; 8] = *b"ANTSHIPL";
@@ -71,6 +75,14 @@ pub const SHIP_LOG_FILENAME: &str = "ship_history.log";
 
 /// Filename of the fixed-size binary SHiP history index.
 pub const SHIP_INDEX_FILENAME: &str = "ship_history.index";
+
+/// Filename of the persisted cutoff manifest inside a [`ShipStorageFormat::Hybrid`] directory.
+pub const HYBRID_CUTOFF_FILENAME: &str = "hybrid_cutoff.toml";
+
+/// Current schema version for `hybrid_cutoff.toml`.
+pub const HYBRID_CUTOFF_MANIFEST_VERSION: u32 = 1;
+
+static HYBRID_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Staging filename used during crash-safe log compaction.
 const SHIP_LOG_COMPACT_TMP_FILENAME: &str = "ship_history.log.compact.tmp";
@@ -116,6 +128,154 @@ const ALL_KNOWN_FLAGS: u32 = FLAG_HAS_PREV_BLOCK_ID
     | FLAG_HAS_FINALITY_DATA
     | FLAG_COMPRESSED_ZLIB;
 
+/// On-disk SHiP storage format selector for [`ShipDiskStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShipStorageFormat {
+    /// Detect existing on-disk format from directory contents; on an empty directory defaults to
+    /// [`Self::NativeV2`] in [`ShipDiskStore::open_with_options`] and [`Self::NativeV1`] in legacy
+    /// [`ShipDiskStore::open`] / [`ShipDiskStore::open_with_config`].
+    #[default]
+    Auto,
+    /// Legacy monolithic `ship_history.log` (`ANTSHIPL`) + `ship_history.index` with per-record
+    /// Zlib compression, IEEE CRC-32, and atomic physical compaction.
+    NativeV1,
+    /// Multi-segment 64-block columnar Zstd stride format (`ANTSHPZ2` `.zseg`/`.zidx` + `ship_tip.wal`).
+    NativeV2,
+    /// Drop-in `AntelopeIO/spring` 3-catalog `state-history/` format (`trace_history`,
+    /// `chain_state_history`, `finality_data_history`; `raw_block` is always `None`).
+    Spring,
+    /// Hybrid read-only Spring historical archive (`<= cutoff_block`, persisted in
+    /// `hybrid_cutoff.toml`) + read-write `NativeV2` Zstd stride segments (`> cutoff_block`).
+    Hybrid,
+}
+
+/// Per-stream selection mask for storage configuration and selective reads via
+/// [`ShipDiskStore::get_block_filtered`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShipStreamMask {
+    /// Include or store `raw_block` (`signed_block`).
+    pub raw_block: bool,
+    /// Include or store transaction & action `traces` (`trace_history`).
+    pub traces: bool,
+    /// Include or store table `deltas` (`chain_state_history`).
+    pub deltas: bool,
+    /// Include or store Savanna `finality_data` (`finality_data_history`).
+    pub finality_data: bool,
+}
+
+impl ShipStreamMask {
+    /// Empty mask (metadata / block IDs only; decompresses zero payload streams).
+    pub const NONE: Self = Self {
+        raw_block: false,
+        traces: false,
+        deltas: false,
+        finality_data: false,
+    };
+
+    /// All four SHiP block streams (`raw_block`, `traces`, `deltas`, `finality_data`).
+    pub const ALL: Self = Self {
+        raw_block: true,
+        traces: true,
+        deltas: true,
+        finality_data: true,
+    };
+
+    /// Standard SHiP streams excluding duplicate `raw_block` (`traces`, `deltas`, `finality_data`).
+    pub const SHIP_DEFAULT: Self = Self {
+        raw_block: false,
+        traces: true,
+        deltas: true,
+        finality_data: true,
+    };
+
+    /// Traces-only mask (skips reading/decompressing deltas, finality data, and raw blocks).
+    pub const TRACES_ONLY: Self = Self {
+        raw_block: false,
+        traces: true,
+        deltas: false,
+        finality_data: false,
+    };
+
+    /// Constructs a [`ShipStreamMask`] from individual boolean flags.
+    #[must_use]
+    pub const fn from_flags(
+        raw_block: bool,
+        traces: bool,
+        deltas: bool,
+        finality_data: bool,
+    ) -> Self {
+        Self {
+            raw_block,
+            traces,
+            deltas,
+            finality_data,
+        }
+    }
+
+    /// Returns `true` if no streams are selected.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !self.raw_block && !self.traces && !self.deltas && !self.finality_data
+    }
+
+    /// Returns `true` if at least one of the three Spring SHiP streams is selected.
+    #[must_use]
+    pub const fn any_ship_stream(self) -> bool {
+        self.traces || self.deltas || self.finality_data
+    }
+
+    /// Converts this mask to a [`crate::zstd_segment::StreamMask`].
+    #[must_use]
+    pub const fn to_zstd_mask(self) -> StreamMask {
+        StreamMask::from_flags(self.raw_block, self.traces, self.deltas, self.finality_data)
+    }
+
+    /// Converts this mask to a [`crate::ship_store_spring::SpringStreamMask`] (ignoring `raw_block`).
+    #[must_use]
+    pub const fn to_spring_mask(self) -> SpringStreamMask {
+        let mut mask = SpringStreamMask::NONE;
+        if self.traces {
+            mask = mask.union(SpringStreamMask::TRACES);
+        }
+        if self.deltas {
+            mask = mask.union(SpringStreamMask::DELTAS);
+        }
+        if self.finality_data {
+            mask = mask.union(SpringStreamMask::FINALITY_DATA);
+        }
+        mask
+    }
+}
+
+impl Default for ShipStreamMask {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl From<ShipStreamMask> for StreamMask {
+    fn from(value: ShipStreamMask) -> Self {
+        value.to_zstd_mask()
+    }
+}
+
+impl From<StreamMask> for ShipStreamMask {
+    fn from(value: StreamMask) -> Self {
+        Self {
+            raw_block: value.contains(StreamMask::RAW_BLOCK),
+            traces: value.contains(StreamMask::TRACES),
+            deltas: value.contains(StreamMask::DELTAS),
+            finality_data: value.contains(StreamMask::FINALITY_DATA),
+        }
+    }
+}
+
+impl From<ShipStreamMask> for SpringStreamMask {
+    fn from(value: ShipStreamMask) -> Self {
+        value.to_spring_mask()
+    }
+}
+
 /// Errors raised by [`ShipDiskStore`].
 #[derive(Debug, Error)]
 pub enum ShipStoreError {
@@ -141,15 +301,63 @@ pub enum ShipStoreError {
         /// Observed block ID in log record.
         actual: Checksum256,
     },
+    /// Configured non-`Auto` storage format contradicts existing on-disk magic/files.
+    #[error("SHiP storage format mismatch: configured {configured:?}, found {detected:?} on disk")]
+    FormatMismatch {
+        /// Explicitly requested storage format.
+        configured: ShipStorageFormat,
+        /// Format detected on disk.
+        detected: ShipStorageFormat,
+    },
+    /// Attempted to rewind or replace at or below a [`ShipStorageFormat::Hybrid`] read-only cutoff.
+    #[error(
+        "cannot rewind SHiP hybrid store to block {requested} at or below read-only cutoff {cutoff}"
+    )]
+    RewindBelowCutoff {
+        /// Requested truncation/replacement block number.
+        requested: u32,
+        /// Immutable Spring/NativeV2 hybrid cutoff block number.
+        cutoff: u32,
+    },
+    /// Invalid storage configuration option.
+    #[error("invalid SHiP disk store configuration: {0}")]
+    InvalidConfig(String),
 }
 
-/// Configuration options for [`ShipDiskStore`].
+impl From<ZstdSegmentError> for ShipStoreError {
+    fn from(err: ZstdSegmentError) -> Self {
+        match err {
+            ZstdSegmentError::Io(e) => Self::Io(e),
+            ZstdSegmentError::Corrupt(msg) => Self::Corrupt(msg),
+            ZstdSegmentError::InvalidConfig(msg) => Self::InvalidConfig(msg),
+            ZstdSegmentError::NonContiguous { expected, actual } => {
+                Self::NonContiguous { expected, actual }
+            }
+            ZstdSegmentError::BlockIdMismatch { expected, actual } => {
+                Self::BlockIdMismatch { expected, actual }
+            }
+            ZstdSegmentError::Locked(path) => Self::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("SHiP directory lock already held: {}", path.display()),
+            )),
+            ZstdSegmentError::ReadOnly => Self::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "SHiP Zstd segment store is read-only",
+            )),
+        }
+    }
+}
+
+/// Legacy configuration options for [`ShipDiskStore::open_with_config`].
+///
+/// Kept 100% struct-literal compatible (`retain_blocks`, `sync_on_append`). For multi-format
+/// configuration (`NativeV2`, `Spring`, `Hybrid`, stride, archival, stream masks), use
+/// [`ShipDiskStoreOptions`] with [`ShipDiskStore::open_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShipDiskStoreConfig {
     /// Optional sliding retention window in blocks (`None` or `Some(0)` retains all blocks).
     pub retain_blocks: Option<u32>,
-    /// Whether every append durably calls `sync_data()` on both `ship_history.log` and
-    /// `ship_history.index` (default: `true`).
+    /// Whether every append durably calls `sync_data()` on active log/index files (default: `true`).
     pub sync_on_append: bool,
 }
 
@@ -162,10 +370,106 @@ impl Default for ShipDiskStoreConfig {
     }
 }
 
+/// Extended multi-format configuration options for [`ShipDiskStore::open_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShipDiskStoreOptions {
+    /// Storage format (`Auto`, `NativeV1`, `NativeV2`, `Spring`, or `Hybrid`).
+    ///
+    /// On an empty directory, `Auto` defaults to [`ShipStorageFormat::NativeV2`].
+    pub format: ShipStorageFormat,
+    /// Optional sliding retention window in blocks (`None` or `Some(0)` retains all blocks).
+    pub retain_blocks: Option<u32>,
+    /// Whether every append durably calls `sync_data()` on active files (default: `true`).
+    pub sync_on_append: bool,
+    /// Stride boundary in blocks for segmented formats (`NativeV2`, `Spring`, `Hybrid`).
+    /// `0` disables rotation. Default: `1_000_000`.
+    pub stride: u32,
+    /// Maximum number of sealed rotated segments kept in `retained_dir` (`None` = unlimited).
+    pub max_retained_files: Option<u32>,
+    /// Optional directory for rotated sealed segments (relative to `dir` or absolute).
+    /// When `None`, defaults to `"retained"`.
+    pub retained_dir: Option<PathBuf>,
+    /// Optional cold archival directory for evicted segments (`None` => `O(1)` `unlink()`).
+    pub archive_dir: Option<PathBuf>,
+    /// RFC 1950 zlib compression level (`0..=9`) for `Spring` format (default: `1`).
+    pub zlib_level: u32,
+    /// RFC 8878 Zstd compression level (`0..=19`) for `NativeV2` and `Hybrid` tail (default: `3`).
+    pub zstd_level: u8,
+    /// Columnar Zstd chunk block count (power of 2 in `1..=1024`, default: `64`).
+    pub frame_blocks: u32,
+    /// Path to an existing read-only Spring `state-history/` directory (required on first mount
+    /// when `format == ShipStorageFormat::Hybrid`).
+    pub spring_dir: Option<PathBuf>,
+    /// Optional Spring `retained_dir` override when mounting the read-only Spring layer of
+    /// [`ShipStorageFormat::Hybrid`] (default: `"retained"`).
+    pub spring_retained_dir: Option<PathBuf>,
+    /// Optional explicit inclusive cutoff block (`<= Spring last_block_num`) on first `Hybrid`
+    /// mount. When `None`, defaults to the Spring archive's highest stored block number.
+    pub hybrid_cutoff_block: Option<u32>,
+    /// Optional chain ID recorded in `hybrid_cutoff.toml` on first `Hybrid` mount.
+    pub chain_id: Option<Checksum256>,
+    /// Per-stream persistence mask (`raw_block`, `traces`, `deltas`, `finality_data`).
+    /// Defaults to [`ShipStreamMask::ALL`].
+    pub streams: ShipStreamMask,
+}
+
+impl Default for ShipDiskStoreOptions {
+    fn default() -> Self {
+        Self {
+            format: ShipStorageFormat::Auto,
+            retain_blocks: None,
+            sync_on_append: true,
+            stride: DEFAULT_STRIDE,
+            max_retained_files: None,
+            retained_dir: None,
+            archive_dir: None,
+            zlib_level: u32::from(DEFAULT_SPRING_ZLIB_LEVEL),
+            zstd_level: 3,
+            frame_blocks: DEFAULT_FRAME_BLOCKS,
+            spring_dir: None,
+            spring_retained_dir: None,
+            hybrid_cutoff_block: None,
+            chain_id: None,
+            streams: ShipStreamMask::ALL,
+        }
+    }
+}
+
+impl From<ShipDiskStoreConfig> for ShipDiskStoreOptions {
+    fn from(cfg: ShipDiskStoreConfig) -> Self {
+        Self {
+            retain_blocks: cfg.retain_blocks,
+            sync_on_append: cfg.sync_on_append,
+            ..Self::default()
+        }
+    }
+}
+
+/// Persisted TOML cutoff manifest (`hybrid_cutoff.toml`) for [`ShipStorageFormat::Hybrid`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HybridCutoffManifest {
+    /// Manifest schema version (`1`).
+    pub version: u32,
+    /// Optional lowercase 64-hex chain ID (empty string when unspecified).
+    #[serde(default)]
+    pub chain_id: String,
+    /// Inclusive highest block served from the read-only Spring directory.
+    /// All blocks `> cutoff_block` are written to and read from `NativeV2`.
+    pub cutoff_block: u32,
+    /// Lowercase 64-hex canonical block ID of `cutoff_block`.
+    pub cutoff_block_id: String,
+    /// Path to the read-only Spring `state-history/` directory.
+    pub spring_dir: PathBuf,
+    /// Optional Spring `retained_dir` (defaults to `"retained"` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spring_retained_dir: Option<PathBuf>,
+}
+
 /// Summary metrics reported by [`ShipDiskStore::stats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShipStoreStats {
-    /// First physical block number stored in `ship_history.log` (`0` when empty).
+    /// First physical block number stored (`0` when empty).
     pub first_block_num: u32,
     /// Inclusive first block number visible within the active retention window (`0` when empty).
     pub begin_block_num: u32,
@@ -173,21 +477,24 @@ pub struct ShipStoreStats {
     pub end_block_num: u32,
     /// Highest block number stored (`0` when empty).
     pub last_block_num: u32,
-    /// Total number of physical blocks stored in `ship_history.log`.
+    /// Total number of physical blocks stored across all segments.
     pub total_block_count: u64,
     /// Number of blocks currently visible inside `[begin_block_num, end_block_num)`.
     pub retained_block_count: u64,
     /// Configured sliding retention window (`None` = unlimited).
     pub retain_blocks: Option<u32>,
-    /// Current `ship_history.log` size in bytes.
+    /// Total data-log size in bytes across all active, sealed, and WAL files.
     pub log_bytes: u64,
-    /// Current `ship_history.index` size in bytes.
+    /// Total index size in bytes across all active and sealed `.index` / `.zidx` files.
     pub index_bytes: u64,
     /// Bytes truncated during crash recovery on open (`0` if clean).
     pub truncated_tail_bytes: u64,
-    /// `true` if `ship_history.index` was missing or out of sync on open and was rebuilt.
+    /// `true` if any index file was missing or out of sync on open and was rebuilt.
     pub index_rebuilt: bool,
 }
+
+/// Alias for [`ShipStoreStats`].
+pub type ShipDiskStats = ShipStoreStats;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShipIndexEntry {
@@ -329,14 +636,9 @@ impl DecodedRecordHeader {
     }
 }
 
-/// Crash-safe, zero-`unsafe`, indexed on-disk archive for SHiP v1 block records
-/// (`ship_history.log` + `ship_history.index`).
-///
-/// Retains zero historical payloads in RAM: all lookups by `block_num` perform direct `O(1)`
-/// positioned reads into `ship_history.index` and `ship_history.log` with per-record IEEE
-/// CRC-32 verification.
+/// Legacy monolithic `ANTSHIPL` SHiP v1 on-disk store (`ship_history.log` + `ship_history.index`).
 #[derive(Debug)]
-pub struct ShipDiskStore {
+struct NativeV1ShipStore {
     dir: PathBuf,
     log_file: Option<File>,
     index_file: Option<File>,
@@ -348,6 +650,7 @@ pub struct ShipDiskStore {
     retain_blocks: Option<u32>,
     compaction_slack_override: Option<u64>,
     sync_on_append: bool,
+    enabled_streams: ShipStreamMask,
     head: BlockPosition,
     last_irreversible: BlockPosition,
     /// Inclusive `(first, last)` block numbers with traces inside `[begin_block, end_block)`.
@@ -360,43 +663,18 @@ pub struct ShipDiskStore {
     index_rebuilt: bool,
 }
 
-impl ShipDiskStore {
-    /// Opens an existing SHiP history directory (`ship_history.log` + `ship_history.index`)
-    /// or creates a new one with default configuration (unlimited retention, sync on append).
-    pub fn open(dir: impl AsRef<Path>) -> Result<Self, ShipStoreError> {
-        Self::open_with_config(dir, ShipDiskStoreConfig::default())
-    }
-
-    /// Opens or creates a [`ShipDiskStore`] with an optional sliding `retain_blocks` window
-    /// (`None` or `Some(0)` retains all blocks) and durable per-append syncing.
-    pub fn open_with_retention(
+impl NativeV1ShipStore {
+    fn open(
         dir: impl AsRef<Path>,
         retain_blocks: Option<u32>,
-    ) -> Result<Self, ShipStoreError> {
-        Self::open_with_config(
-            dir,
-            ShipDiskStoreConfig {
-                retain_blocks,
-                sync_on_append: true,
-            },
-        )
-    }
-
-    /// Opens or creates a [`ShipDiskStore`] with explicit [`ShipDiskStoreConfig`].
-    ///
-    /// Automatically cleans up any stale `*.compact.tmp` files left by an interrupted compaction,
-    /// verifies trailing IEEE CRC-32 checksums on startup without decompressing payloads,
-    /// truncates any torn tail left by an abrupt crash, and rebuilds `ship_history.index` if
-    /// missing or out of sync.
-    pub fn open_with_config(
-        dir: impl AsRef<Path>,
-        config: ShipDiskStoreConfig,
+        sync_on_append: bool,
+        enabled_streams: ShipStreamMask,
     ) -> Result<Self, ShipStoreError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
         cleanup_compact_tmp_files(&dir)?;
 
-        let retain_blocks = config.retain_blocks.filter(|&n| n > 0);
+        let retain_blocks = retain_blocks.filter(|&n| n > 0);
         let log_path = dir.join(SHIP_LOG_FILENAME);
         let index_path = dir.join(SHIP_INDEX_FILENAME);
 
@@ -418,7 +696,8 @@ impl ShipDiskStore {
                 log_file,
                 index_file,
                 retain_blocks,
-                config.sync_on_append,
+                sync_on_append,
+                enabled_streams,
                 0,
                 index_rebuilt,
             ));
@@ -436,7 +715,8 @@ impl ShipDiskStore {
                 log_file,
                 index_file,
                 retain_blocks,
-                config.sync_on_append,
+                sync_on_append,
+                enabled_streams,
                 orig_log_len,
                 index_rebuilt,
             ));
@@ -618,7 +898,8 @@ impl ShipDiskStore {
             log_bytes: cursor,
             retain_blocks,
             compaction_slack_override: None,
-            sync_on_append: config.sync_on_append,
+            sync_on_append,
+            enabled_streams,
             head,
             last_irreversible,
             trace_range: ranges.trace,
@@ -631,12 +912,14 @@ impl ShipDiskStore {
         Ok(store)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn empty(
         dir: PathBuf,
         log_file: File,
         index_file: File,
         retain_blocks: Option<u32>,
         sync_on_append: bool,
+        enabled_streams: ShipStreamMask,
         truncated_tail_bytes: u64,
         index_rebuilt: bool,
     ) -> Self {
@@ -652,6 +935,7 @@ impl ShipDiskStore {
             retain_blocks,
             compaction_slack_override: None,
             sync_on_append,
+            enabled_streams,
             head: BlockPosition::default(),
             last_irreversible: BlockPosition::default(),
             trace_range: None,
@@ -747,18 +1031,9 @@ impl ShipDiskStore {
         Ok(())
     }
 
-    /// Configures an explicit compaction slack threshold (extra expired blocks above
-    /// `retain_blocks` before physical compaction runs automatically), returning `self`
-    /// for ergonomic builder-style configuration and testing.
-    #[must_use]
-    pub fn with_compaction_slack(mut self, slack_blocks: u64) -> Self {
-        self.compaction_slack_override = Some(slack_blocks.max(1));
-        self
-    }
-
     /// Updates or resets the compaction slack override (`None` restores the default adaptive
     /// slack `max(retain_blocks / 4, 2048)`).
-    pub fn set_compaction_slack(&mut self, slack_blocks: Option<u64>) {
+    fn set_compaction_slack(&mut self, slack_blocks: Option<u64>) {
         self.compaction_slack_override = slack_blocks.map(|s| s.max(1));
     }
 
@@ -934,24 +1209,8 @@ impl ShipDiskStore {
         } else {
             false
         };
-        self.append_with_lib(record, last_irreversible)?;
+        self.append_with_sync(record, last_irreversible, self.sync_on_append)?;
         Ok(rewound)
-    }
-
-    /// Appends a contiguous [`ShipBlockRecord`] preserving the current `last_irreversible`
-    /// position and using the configured `sync_on_append` durability policy.
-    pub fn append(&mut self, record: &ShipBlockRecord) -> Result<(), ShipStoreError> {
-        self.append_with_sync(record, self.last_irreversible, self.sync_on_append)
-    }
-
-    /// Appends a contiguous [`ShipBlockRecord`] with an explicit `last_irreversible` position
-    /// using the configured `sync_on_append` durability policy.
-    pub fn append_with_lib(
-        &mut self,
-        record: &ShipBlockRecord,
-        last_irreversible: BlockPosition,
-    ) -> Result<(), ShipStoreError> {
-        self.append_with_sync(record, last_irreversible, self.sync_on_append)
     }
 
     /// Appends a contiguous [`ShipBlockRecord`] with explicit `last_irreversible` and `sync` control.
@@ -961,7 +1220,7 @@ impl ShipDiskStore {
     /// `sync = false`, crash consistency is guaranteed by torn-tail truncation + index rebuild on
     /// [`ShipDiskStore::open`]. When `retain_blocks` is set and expired blocks cross the
     /// compaction slack threshold, physical compaction runs automatically.
-    pub fn append_with_sync(
+    fn append_with_sync(
         &mut self,
         record: &ShipBlockRecord,
         last_irreversible: BlockPosition,
@@ -972,10 +1231,26 @@ impl ShipDiskStore {
         let _ = self.index_file_ref()?;
         let block_num = record.block_num;
 
-        let raw_block = record.raw_block.as_deref();
-        let traces = record.traces.as_deref();
-        let deltas = record.deltas.as_deref();
-        let finality_data = record.finality_data.as_deref();
+        let raw_block = self
+            .enabled_streams
+            .raw_block
+            .then_some(record.raw_block.as_deref())
+            .flatten();
+        let traces = self
+            .enabled_streams
+            .traces
+            .then_some(record.traces.as_deref())
+            .flatten();
+        let deltas = self
+            .enabled_streams
+            .deltas
+            .then_some(record.deltas.as_deref())
+            .flatten();
+        let finality_data = self
+            .enabled_streams
+            .finality_data
+            .then_some(record.finality_data.as_deref())
+            .flatten();
 
         let raw_len = raw_block.map_or(0u32, |b| b.len() as u32);
         let traces_len = traces.map_or(0u32, |b| b.len() as u32);
@@ -1271,13 +1546,39 @@ impl ShipDiskStore {
         }
     }
 
-    /// Reads and IEEE CRC-32-verifies the full [`ShipBlockRecord`] for `block_num` in `O(1)` time.
+    /// Reads and IEEE CRC-32-verifies only the streams selected by `mask` for `block_num` in `O(1)`.
     ///
-    /// Returns `Ok(None)` if `block_num` is absent or outside the active `retain_blocks` window.
-    pub fn get_block(&self, block_num: u32) -> Result<Option<ShipBlockRecord>, ShipStoreError> {
+    /// When `mask != ShipStreamMask::ALL` and none of the requested streams are present in the
+    /// record's index flags, returns metadata directly from `ship_history.index` without reading
+    /// or decompressing `ship_history.log`.
+    fn get_block_filtered(
+        &self,
+        block_num: u32,
+        mask: ShipStreamMask,
+    ) -> Result<Option<ShipBlockRecord>, ShipStoreError> {
         let Some(entry) = self.read_retained_index_entry(block_num)? else {
             return Ok(None);
         };
+        if mask != ShipStreamMask::ALL {
+            let needs_payload = (mask.raw_block && entry.has_flag(FLAG_HAS_RAW_BLOCK))
+                || (mask.traces && entry.has_flag(FLAG_HAS_TRACES))
+                || (mask.deltas && entry.has_flag(FLAG_HAS_DELTAS))
+                || (mask.finality_data && entry.has_flag(FLAG_HAS_FINALITY_DATA));
+            if !needs_payload {
+                return Ok(Some(ShipBlockRecord {
+                    block_num,
+                    block_id: entry.block_id,
+                    prev_block_id: entry
+                        .has_flag(FLAG_HAS_PREV_BLOCK_ID)
+                        .then_some(entry.prev_block_id),
+                    raw_block: None,
+                    traces: None,
+                    deltas: None,
+                    finality_data: None,
+                }));
+            }
+        }
+
         let total_len = entry.record_len as usize;
         if !(MIN_RECORD_BYTES..=MAX_RECORD_BYTES).contains(&total_len) {
             return Err(ShipStoreError::Corrupt(format!(
@@ -1348,33 +1649,33 @@ impl ShipDiskStore {
         let mut pos = 0usize;
         let raw_block = if (hdr.flags & FLAG_HAS_RAW_BLOCK) != 0 {
             let end = pos + hdr.raw_block_len as usize;
-            let v = payload[pos..end].to_vec();
+            let v = mask.raw_block.then(|| payload[pos..end].to_vec());
             pos = end;
-            Some(v)
+            v
         } else {
             None
         };
         let traces = if (hdr.flags & FLAG_HAS_TRACES) != 0 {
             let end = pos + hdr.traces_len as usize;
-            let v = payload[pos..end].to_vec();
+            let v = mask.traces.then(|| payload[pos..end].to_vec());
             pos = end;
-            Some(v)
+            v
         } else {
             None
         };
         let deltas = if (hdr.flags & FLAG_HAS_DELTAS) != 0 {
             let end = pos + hdr.deltas_len as usize;
-            let v = payload[pos..end].to_vec();
+            let v = mask.deltas.then(|| payload[pos..end].to_vec());
             pos = end;
-            Some(v)
+            v
         } else {
             None
         };
         let finality_data = if (hdr.flags & FLAG_HAS_FINALITY_DATA) != 0 {
             let end = pos + hdr.finality_data_len as usize;
-            let v = payload[pos..end].to_vec();
+            let v = mask.finality_data.then(|| payload[pos..end].to_vec());
             pos = end;
-            Some(v)
+            v
         } else {
             None
         };
@@ -1781,6 +2082,2186 @@ impl ShipDiskStore {
             }
         }
         Ok(Some((first_bn, last_bn)))
+    }
+}
+
+// ============================================================================
+// Unified Multi-Format Backend Trait & Implementations
+// ============================================================================
+
+trait ShipHistoryBackend: Send + Sync + std::fmt::Debug {
+    fn format(&self) -> ShipStorageFormat;
+    fn dir(&self) -> &Path;
+    fn first_block_num(&self) -> Option<u32>;
+    fn last_block_num(&self) -> Option<u32>;
+    fn begin_block(&self) -> u32;
+    fn end_block(&self) -> u32;
+    fn block_count(&self) -> u64;
+    fn retained_block_count(&self) -> u64;
+    fn retain_blocks(&self) -> Option<u32>;
+    fn set_retain_blocks(&mut self, retain_blocks: Option<u32>) -> Result<(), ShipStoreError>;
+    fn set_compaction_slack(&mut self, slack_blocks: Option<u64>);
+    fn compact_retained(&mut self) -> Result<u64, ShipStoreError>;
+    fn head(&self) -> BlockPosition;
+    fn last_irreversible(&self) -> BlockPosition;
+    fn trace_block_range(&self) -> (u32, u32);
+    fn delta_block_range(&self) -> (u32, u32);
+    fn finality_data_block_range(&self) -> (u32, u32);
+    fn stats(&self) -> ShipStoreStats;
+    fn sync_on_append(&self) -> bool;
+    fn append_with_sync(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+        sync: bool,
+    ) -> Result<(), ShipStoreError>;
+    fn replace_or_append_with_lib(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<bool, ShipStoreError>;
+    fn truncate_from(&mut self, from_block_num: u32) -> Result<u64, ShipStoreError>;
+    fn sync_all(&self) -> Result<(), ShipStoreError>;
+    fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError>;
+    fn get_prev_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError>;
+    fn get_block_filtered(
+        &self,
+        block_num: u32,
+        mask: ShipStreamMask,
+    ) -> Result<Option<ShipBlockRecord>, ShipStoreError>;
+}
+
+impl ShipHistoryBackend for NativeV1ShipStore {
+    fn format(&self) -> ShipStorageFormat {
+        ShipStorageFormat::NativeV1
+    }
+
+    fn dir(&self) -> &Path {
+        Self::dir(self)
+    }
+
+    fn first_block_num(&self) -> Option<u32> {
+        Self::first_block_num(self)
+    }
+
+    fn last_block_num(&self) -> Option<u32> {
+        Self::last_block_num(self)
+    }
+
+    fn begin_block(&self) -> u32 {
+        Self::begin_block(self)
+    }
+
+    fn end_block(&self) -> u32 {
+        Self::end_block(self)
+    }
+
+    fn block_count(&self) -> u64 {
+        Self::block_count(self)
+    }
+
+    fn retained_block_count(&self) -> u64 {
+        Self::retained_block_count(self)
+    }
+
+    fn retain_blocks(&self) -> Option<u32> {
+        Self::retain_blocks(self)
+    }
+
+    fn set_retain_blocks(&mut self, retain_blocks: Option<u32>) -> Result<(), ShipStoreError> {
+        Self::set_retain_blocks(self, retain_blocks)
+    }
+
+    fn set_compaction_slack(&mut self, slack_blocks: Option<u64>) {
+        Self::set_compaction_slack(self, slack_blocks);
+    }
+
+    fn compact_retained(&mut self) -> Result<u64, ShipStoreError> {
+        Self::compact_retained(self)
+    }
+
+    fn head(&self) -> BlockPosition {
+        Self::head(self)
+    }
+
+    fn last_irreversible(&self) -> BlockPosition {
+        Self::last_irreversible(self)
+    }
+
+    fn trace_block_range(&self) -> (u32, u32) {
+        Self::trace_block_range(self)
+    }
+
+    fn delta_block_range(&self) -> (u32, u32) {
+        Self::delta_block_range(self)
+    }
+
+    fn finality_data_block_range(&self) -> (u32, u32) {
+        Self::finality_data_block_range(self)
+    }
+
+    fn stats(&self) -> ShipStoreStats {
+        Self::stats(self)
+    }
+
+    fn sync_on_append(&self) -> bool {
+        self.sync_on_append
+    }
+
+    fn append_with_sync(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+        sync: bool,
+    ) -> Result<(), ShipStoreError> {
+        Self::append_with_sync(self, record, last_irreversible, sync)
+    }
+
+    fn replace_or_append_with_lib(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<bool, ShipStoreError> {
+        Self::replace_or_append_with_lib(self, record, last_irreversible)
+    }
+
+    fn truncate_from(&mut self, from_block_num: u32) -> Result<u64, ShipStoreError> {
+        Self::truncate_from(self, from_block_num)
+    }
+
+    fn sync_all(&self) -> Result<(), ShipStoreError> {
+        Self::sync_all(self)
+    }
+
+    fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
+        Self::get_block_id(self, block_num)
+    }
+
+    fn get_prev_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
+        Self::get_prev_block_id(self, block_num)
+    }
+
+    fn get_block_filtered(
+        &self,
+        block_num: u32,
+        mask: ShipStreamMask,
+    ) -> Result<Option<ShipBlockRecord>, ShipStoreError> {
+        Self::get_block_filtered(self, block_num, mask)
+    }
+}
+
+/// Columnar Zstd stride-segmented SHiP v2 backend (`ANTSHPZ2` `.zseg`/`.zidx` + `ship_tip.wal`).
+#[derive(Debug)]
+struct NativeV2ShipStore {
+    dir: PathBuf,
+    resolved_retained_dir: PathBuf,
+    options: ShipDiskStoreOptions,
+    inner: Option<RwLock<ZstdSegmentStore>>,
+    cached_sealed_key: (usize, u64, u32),
+    cached_sealed_zidx_bytes: u64,
+}
+
+impl NativeV2ShipStore {
+    fn open(
+        dir: impl AsRef<Path>,
+        mut options: ShipDiskStoreOptions,
+        auto_adopt_frame_blocks: bool,
+    ) -> Result<Self, ShipStoreError> {
+        let dir = dir.as_ref().to_path_buf();
+        let retained_dir_cfg = resolve_v2_retained_dir_opt(&dir, options.retained_dir.as_deref());
+        let resolved_retained_dir = resolve_subdir(&dir, &retained_dir_cfg);
+
+        if auto_adopt_frame_blocks
+            && let Some(on_disk_fb) = probe_zstd_frame_blocks(&dir, &resolved_retained_dir)
+        {
+            options.frame_blocks = on_disk_fb;
+        }
+        options.retain_blocks = options.retain_blocks.filter(|&n| n > 0);
+        options.retained_dir = Some(retained_dir_cfg);
+
+        let cfg = build_zstd_ship_config(&options);
+        let zstd = ZstdSegmentStore::open(&dir, cfg)?;
+        let zs = zstd.stats();
+        let sealed_key = (zs.sealed_segment_count, zs.sealed_bytes, zs.first_block_num);
+        let sealed_zidx_bytes = scan_sealed_zidx_bytes(&resolved_retained_dir);
+
+        Ok(Self {
+            dir,
+            resolved_retained_dir,
+            options,
+            inner: Some(RwLock::new(zstd)),
+            cached_sealed_key: sealed_key,
+            cached_sealed_zidx_bytes: sealed_zidx_bytes,
+        })
+    }
+
+    fn inner_lock(&self) -> Result<&RwLock<ZstdSegmentStore>, ShipStoreError> {
+        self.inner.as_ref().ok_or_else(|| {
+            ShipStoreError::Io(std::io::Error::other("NativeV2 SHiP store is closed"))
+        })
+    }
+
+    fn inner_mut(&mut self) -> Result<&mut ZstdSegmentStore, ShipStoreError> {
+        let lock = self.inner.as_mut().ok_or_else(|| {
+            ShipStoreError::Io(std::io::Error::other("NativeV2 SHiP store is closed"))
+        })?;
+        Ok(lock
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    fn with_read<R>(&self, f: impl FnOnce(&ZstdSegmentStore) -> R) -> R {
+        let lock = self.inner.as_ref().expect("NativeV2 SHiP store open");
+        let guard = lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&guard)
+    }
+
+    fn refresh_sealed_zidx_cache(&mut self, force: bool) {
+        let cur_key = self.with_read(|z| {
+            let zs = z.stats();
+            (zs.sealed_segment_count, zs.sealed_bytes, zs.first_block_num)
+        });
+        if force || cur_key != self.cached_sealed_key {
+            self.cached_sealed_zidx_bytes = scan_sealed_zidx_bytes(&self.resolved_retained_dir);
+            self.cached_sealed_key = cur_key;
+        }
+    }
+
+    fn read_metrics(&self) -> ZstdReadMetrics {
+        self.with_read(ZstdSegmentStore::read_metrics)
+    }
+
+    fn reset_read_metrics(&self) {
+        self.with_read(ZstdSegmentStore::reset_read_metrics);
+    }
+
+    fn flush_irreversible(&mut self, up_to_block_num: u32) -> Result<usize, ShipStoreError> {
+        let flushed = self.inner_mut()?.flush_irreversible(up_to_block_num)?;
+        self.refresh_sealed_zidx_cache(false);
+        Ok(flushed)
+    }
+}
+
+impl ShipHistoryBackend for NativeV2ShipStore {
+    fn format(&self) -> ShipStorageFormat {
+        ShipStorageFormat::NativeV2
+    }
+
+    fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn first_block_num(&self) -> Option<u32> {
+        self.with_read(ZstdSegmentStore::first_block_num)
+    }
+
+    fn last_block_num(&self) -> Option<u32> {
+        self.with_read(ZstdSegmentStore::last_block_num)
+    }
+
+    fn begin_block(&self) -> u32 {
+        self.with_read(ZstdSegmentStore::begin_block)
+    }
+
+    fn end_block(&self) -> u32 {
+        self.with_read(ZstdSegmentStore::end_block)
+    }
+
+    fn block_count(&self) -> u64 {
+        self.with_read(|z| z.stats().total_block_count)
+    }
+
+    fn retained_block_count(&self) -> u64 {
+        self.with_read(|z| z.stats().retained_block_count)
+    }
+
+    fn retain_blocks(&self) -> Option<u32> {
+        self.options.retain_blocks
+    }
+
+    fn set_retain_blocks(&mut self, retain_blocks: Option<u32>) -> Result<(), ShipStoreError> {
+        let normalized = retain_blocks.filter(|&n| n > 0);
+        if self.options.retain_blocks == normalized {
+            return Ok(());
+        }
+        self.sync_all()?;
+        let prev_options = self.options.clone();
+        self.options.retain_blocks = normalized;
+        // Close handles and `.antelope.lock` before reopening so Windows locks release cleanly.
+        self.inner = None;
+        match ZstdSegmentStore::open(&self.dir, build_zstd_ship_config(&self.options)) {
+            Ok(reopened) => {
+                self.inner = Some(RwLock::new(reopened));
+                self.refresh_sealed_zidx_cache(true);
+                Ok(())
+            }
+            Err(err) => {
+                self.options = prev_options;
+                if let Ok(restored) =
+                    ZstdSegmentStore::open(&self.dir, build_zstd_ship_config(&self.options))
+                {
+                    self.inner = Some(RwLock::new(restored));
+                    self.refresh_sealed_zidx_cache(true);
+                }
+                Err(err.into())
+            }
+        }
+    }
+
+    fn set_compaction_slack(&mut self, _slack_blocks: Option<u64>) {
+        // NativeV2 reclaims expired blocks in O(1) via stride-segment eviction.
+    }
+
+    fn compact_retained(&mut self) -> Result<u64, ShipStoreError> {
+        // NativeV2 reclaims expired sealed segments automatically in O(1) on append/open.
+        Ok(0)
+    }
+
+    fn head(&self) -> BlockPosition {
+        self.with_read(ZstdSegmentStore::head)
+    }
+
+    fn last_irreversible(&self) -> BlockPosition {
+        self.with_read(ZstdSegmentStore::last_irreversible)
+    }
+
+    fn trace_block_range(&self) -> (u32, u32) {
+        self.with_read(ZstdSegmentStore::trace_block_range)
+    }
+
+    fn delta_block_range(&self) -> (u32, u32) {
+        self.with_read(ZstdSegmentStore::delta_block_range)
+    }
+
+    fn finality_data_block_range(&self) -> (u32, u32) {
+        self.with_read(ZstdSegmentStore::finality_data_block_range)
+    }
+
+    fn stats(&self) -> ShipStoreStats {
+        let zs = self.with_read(ZstdSegmentStore::stats);
+        let sealed_zidx = self.cached_sealed_zidx_bytes.min(zs.sealed_bytes);
+        let sealed_zseg = zs.sealed_bytes.saturating_sub(sealed_zidx);
+        let log_bytes = sealed_zseg
+            .saturating_add(zs.active_zseg_bytes)
+            .saturating_add(zs.tip_wal_bytes);
+        let index_bytes = sealed_zidx.saturating_add(zs.active_zidx_bytes);
+        ShipStoreStats {
+            first_block_num: zs.first_block_num,
+            begin_block_num: zs.begin_block_num,
+            end_block_num: zs.end_block_num,
+            last_block_num: zs.last_block_num,
+            total_block_count: zs.total_block_count,
+            retained_block_count: zs.retained_block_count,
+            retain_blocks: self.options.retain_blocks,
+            log_bytes,
+            index_bytes,
+            truncated_tail_bytes: zs.truncated_tail_bytes,
+            index_rebuilt: zs.rebuilt_index_count > 0,
+        }
+    }
+
+    fn sync_on_append(&self) -> bool {
+        self.options.sync_on_append
+    }
+
+    fn append_with_sync(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+        sync: bool,
+    ) -> Result<(), ShipStoreError> {
+        self.inner_mut()?
+            .append_ship_record(record, last_irreversible, sync)?;
+        self.refresh_sealed_zidx_cache(false);
+        Ok(())
+    }
+
+    fn replace_or_append_with_lib(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<bool, ShipStoreError> {
+        let sync = self.options.sync_on_append;
+        let rewound = {
+            let zstd = self.inner_mut()?;
+            let rewound = zstd
+                .last_block_num()
+                .is_some_and(|last| record.block_num <= last);
+            if rewound {
+                zstd.truncate_from(record.block_num.max(1))?;
+            }
+            zstd.append_ship_record(record, last_irreversible, sync)?;
+            rewound
+        };
+        self.refresh_sealed_zidx_cache(rewound);
+        Ok(rewound)
+    }
+
+    fn truncate_from(&mut self, from_block_num: u32) -> Result<u64, ShipStoreError> {
+        let removed = self.inner_mut()?.truncate_from(from_block_num.max(1))?;
+        self.refresh_sealed_zidx_cache(true);
+        Ok(removed)
+    }
+
+    fn sync_all(&self) -> Result<(), ShipStoreError> {
+        let lock = self.inner_lock()?;
+        let mut guard = lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.sync_all()?;
+        Ok(())
+    }
+
+    fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
+        let lock = self.inner_lock()?;
+        let guard = lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(id) = guard.get_block_id(block_num)? {
+            return Ok(Some(id));
+        }
+        let begin = guard.begin_block();
+        if begin > 1 && block_num == begin - 1 {
+            return Ok(guard.get_prev_block_id(begin)?);
+        }
+        Ok(None)
+    }
+
+    fn get_prev_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
+        let lock = self.inner_lock()?;
+        let guard = lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.get_prev_block_id(block_num)?)
+    }
+
+    fn get_block_filtered(
+        &self,
+        block_num: u32,
+        mask: ShipStreamMask,
+    ) -> Result<Option<ShipBlockRecord>, ShipStoreError> {
+        let lock = self.inner_lock()?;
+        let guard = lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.get_ship_block_streams(block_num, mask.to_zstd_mask())?)
+    }
+}
+
+/// Drop-in `AntelopeIO/spring` 3-catalog `state-history/` backend (`trace_history`,
+/// `chain_state_history`, `finality_data_history`; `raw_block: None`).
+#[derive(Debug)]
+struct SpringShipBackend {
+    dir: PathBuf,
+    options: ShipDiskStoreOptions,
+    inner: Option<SpringShipStore>,
+    /// Preserves in-memory `last_irreversible` across `set_retain_blocks` reopens.
+    preserved_lib: Option<BlockPosition>,
+}
+
+impl SpringShipBackend {
+    fn open(
+        dir: impl AsRef<Path>,
+        mut options: ShipDiskStoreOptions,
+    ) -> Result<Self, ShipStoreError> {
+        if options.zlib_level > u32::from(MAX_SPRING_ZLIB_LEVEL) {
+            return Err(ShipStoreError::InvalidConfig(format!(
+                "Spring zlib_level {} exceeds maximum {MAX_SPRING_ZLIB_LEVEL}",
+                options.zlib_level
+            )));
+        }
+        let dir = dir.as_ref().to_path_buf();
+        options.retain_blocks = options.retain_blocks.filter(|&n| n > 0);
+        let retained_dir = resolve_spring_retained_dir_opt(&dir, options.retained_dir.as_deref());
+        options.retained_dir = Some(retained_dir);
+
+        let cfg = build_spring_ship_config(&options);
+        let inner = SpringShipStore::open_rw(&dir, cfg)?;
+        Ok(Self {
+            dir,
+            options,
+            inner: Some(inner),
+            preserved_lib: None,
+        })
+    }
+
+    fn inner_ref(&self) -> Result<&SpringShipStore, ShipStoreError> {
+        self.inner
+            .as_ref()
+            .ok_or_else(|| ShipStoreError::Io(std::io::Error::other("Spring SHiP store is closed")))
+    }
+
+    fn inner_mut(&mut self) -> Result<&mut SpringShipStore, ShipStoreError> {
+        self.inner
+            .as_mut()
+            .ok_or_else(|| ShipStoreError::Io(std::io::Error::other("Spring SHiP store is closed")))
+    }
+}
+
+impl ShipHistoryBackend for SpringShipBackend {
+    fn format(&self) -> ShipStorageFormat {
+        ShipStorageFormat::Spring
+    }
+
+    fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn first_block_num(&self) -> Option<u32> {
+        self.inner
+            .as_ref()
+            .and_then(SpringShipStore::first_block_num)
+    }
+
+    fn last_block_num(&self) -> Option<u32> {
+        self.inner
+            .as_ref()
+            .and_then(SpringShipStore::last_block_num)
+    }
+
+    fn begin_block(&self) -> u32 {
+        self.inner.as_ref().map_or(0, SpringShipStore::begin_block)
+    }
+
+    fn end_block(&self) -> u32 {
+        self.inner.as_ref().map_or(0, SpringShipStore::end_block)
+    }
+
+    fn block_count(&self) -> u64 {
+        match (self.first_block_num(), self.last_block_num()) {
+            (Some(first), Some(last)) if last >= first => u64::from(last - first) + 1,
+            _ => 0,
+        }
+    }
+
+    fn retained_block_count(&self) -> u64 {
+        let begin = self.begin_block();
+        let end = self.end_block();
+        if begin == 0 || end <= begin {
+            0
+        } else {
+            u64::from(end - begin)
+        }
+    }
+
+    fn retain_blocks(&self) -> Option<u32> {
+        self.options.retain_blocks
+    }
+
+    fn set_retain_blocks(&mut self, retain_blocks: Option<u32>) -> Result<(), ShipStoreError> {
+        let normalized = retain_blocks.filter(|&n| n > 0);
+        if self.options.retain_blocks == normalized {
+            return Ok(());
+        }
+        self.sync_all()?;
+        let saved_lib = self.last_irreversible();
+        let prev_options = self.options.clone();
+        self.options.retain_blocks = normalized;
+        self.inner = None;
+        match SpringShipStore::open_rw(&self.dir, build_spring_ship_config(&self.options)) {
+            Ok(reopened) => {
+                self.inner = Some(reopened);
+                self.preserved_lib = (saved_lib.block_num > 0).then_some(saved_lib);
+                Ok(())
+            }
+            Err(err) => {
+                self.options = prev_options;
+                if let Ok(restored) =
+                    SpringShipStore::open_rw(&self.dir, build_spring_ship_config(&self.options))
+                {
+                    self.inner = Some(restored);
+                    self.preserved_lib = (saved_lib.block_num > 0).then_some(saved_lib);
+                }
+                Err(err.into())
+            }
+        }
+    }
+
+    fn set_compaction_slack(&mut self, _slack_blocks: Option<u64>) {
+        // Spring reclaims expired sealed segments in O(1) via stride rotation.
+    }
+
+    fn compact_retained(&mut self) -> Result<u64, ShipStoreError> {
+        Ok(0)
+    }
+
+    fn head(&self) -> BlockPosition {
+        self.inner
+            .as_ref()
+            .map_or_else(BlockPosition::default, SpringShipStore::head)
+    }
+
+    fn last_irreversible(&self) -> BlockPosition {
+        let inner_lib = self
+            .inner
+            .as_ref()
+            .map_or_else(BlockPosition::default, SpringShipStore::last_irreversible);
+        if inner_lib.block_num > 0 {
+            inner_lib
+        } else {
+            self.preserved_lib.unwrap_or_default()
+        }
+    }
+
+    fn trace_block_range(&self) -> (u32, u32) {
+        self.inner
+            .as_ref()
+            .map_or((0, 0), SpringShipStore::trace_block_range)
+    }
+
+    fn delta_block_range(&self) -> (u32, u32) {
+        self.inner
+            .as_ref()
+            .map_or((0, 0), SpringShipStore::delta_block_range)
+    }
+
+    fn finality_data_block_range(&self) -> (u32, u32) {
+        self.inner
+            .as_ref()
+            .map_or((0, 0), SpringShipStore::finality_data_block_range)
+    }
+
+    fn stats(&self) -> ShipStoreStats {
+        let Some(inner) = self.inner.as_ref() else {
+            return ShipStoreStats {
+                first_block_num: 0,
+                begin_block_num: 0,
+                end_block_num: 0,
+                last_block_num: 0,
+                total_block_count: 0,
+                retained_block_count: 0,
+                retain_blocks: self.options.retain_blocks,
+                log_bytes: 0,
+                index_bytes: 0,
+                truncated_tail_bytes: 0,
+                index_rebuilt: false,
+            };
+        };
+        let st = inner.stats();
+        let first_block_num = inner.first_block_num().unwrap_or(0);
+        let last_block_num = inner.last_block_num().unwrap_or(0);
+        let begin_block_num = inner.begin_block();
+        let end_block_num = inner.end_block();
+        let total_block_count = if first_block_num == 0 || last_block_num < first_block_num {
+            0
+        } else {
+            u64::from(last_block_num - first_block_num) + 1
+        };
+        let retained_block_count = if begin_block_num == 0 || end_block_num <= begin_block_num {
+            0
+        } else {
+            u64::from(end_block_num - begin_block_num)
+        };
+        let truncated_tail_bytes: u64 = [st.trace, st.delta, st.finality]
+            .into_iter()
+            .flatten()
+            .map(|c| c.truncated_tail_bytes)
+            .sum();
+        let index_rebuilt = [st.trace, st.delta, st.finality]
+            .into_iter()
+            .flatten()
+            .any(|c| c.index_rebuilt);
+
+        ShipStoreStats {
+            first_block_num,
+            begin_block_num,
+            end_block_num,
+            last_block_num,
+            total_block_count,
+            retained_block_count,
+            retain_blocks: self.options.retain_blocks,
+            log_bytes: st.total_log_bytes,
+            index_bytes: st.total_index_bytes,
+            truncated_tail_bytes,
+            index_rebuilt,
+        }
+    }
+
+    fn sync_on_append(&self) -> bool {
+        self.options.sync_on_append
+    }
+
+    fn append_with_sync(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+        sync: bool,
+    ) -> Result<(), ShipStoreError> {
+        self.inner_mut()?
+            .append_with_sync(record, last_irreversible, sync)?;
+        self.preserved_lib = None;
+        Ok(())
+    }
+
+    fn replace_or_append_with_lib(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<bool, ShipStoreError> {
+        let rewound = self
+            .inner_mut()?
+            .replace_or_append_with_lib(record, last_irreversible)?;
+        self.preserved_lib = None;
+        Ok(rewound)
+    }
+
+    fn truncate_from(&mut self, from_block_num: u32) -> Result<u64, ShipStoreError> {
+        let removed = self.inner_mut()?.truncate_from(from_block_num)?;
+        if self
+            .preserved_lib
+            .is_some_and(|lib| lib.block_num >= from_block_num)
+        {
+            self.preserved_lib = None;
+        }
+        Ok(removed)
+    }
+
+    fn sync_all(&self) -> Result<(), ShipStoreError> {
+        self.inner_ref()?.sync_all()?;
+        Ok(())
+    }
+
+    fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
+        let inner = self.inner_ref()?;
+        if let Some(id) = inner.get_block_id(block_num)? {
+            return Ok(Some(id));
+        }
+        let begin = inner.begin_block();
+        if begin > 1 && block_num == begin - 1 {
+            return Ok(inner.get_prev_block_id(begin)?);
+        }
+        Ok(None)
+    }
+
+    fn get_prev_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
+        Ok(self.inner_ref()?.get_prev_block_id(block_num)?)
+    }
+
+    fn get_block_filtered(
+        &self,
+        block_num: u32,
+        mask: ShipStreamMask,
+    ) -> Result<Option<ShipBlockRecord>, ShipStoreError> {
+        Ok(self
+            .inner_ref()?
+            .get_block_streams(block_num, mask.to_spring_mask())?)
+    }
+}
+
+/// Hybrid SHiP store: reads historical blocks `<= cutoff_block` from a strictly read-only
+/// Spring `state-history/` directory (persisted in `hybrid_cutoff.toml`) and writes all new
+/// blocks `> cutoff_block` into `NativeV2` columnar Zstd stride segments.
+#[derive(Debug)]
+struct HybridShipStore {
+    dir: PathBuf,
+    manifest: HybridCutoffManifest,
+    cutoff_block: u32,
+    cutoff_block_id: Checksum256,
+    retain_blocks: Option<u32>,
+    spring: SpringShipStore,
+    native: NativeV2ShipStore,
+}
+
+impl HybridShipStore {
+    fn open(
+        dir: impl AsRef<Path>,
+        options: ShipDiskStoreOptions,
+        auto_adopt_frame_blocks: bool,
+    ) -> Result<Self, ShipStoreError> {
+        let dir = dir.as_ref().to_path_buf();
+        let manifest_path = dir.join(HYBRID_CUTOFF_FILENAME);
+        let retain_blocks = options.retain_blocks.filter(|&n| n > 0);
+
+        if manifest_path.is_file() {
+            // Reopen existing Hybrid directory from persisted `hybrid_cutoff.toml`.
+            cleanup_stale_hybrid_tmp_files(&dir);
+            let raw = fs::read_to_string(&manifest_path)?;
+            let manifest: HybridCutoffManifest = toml::from_str(&raw).map_err(|err| {
+                ShipStoreError::Corrupt(format!(
+                    "failed to parse {}: {err}",
+                    manifest_path.display()
+                ))
+            })?;
+            if manifest.version != HYBRID_CUTOFF_MANIFEST_VERSION {
+                return Err(ShipStoreError::Corrupt(format!(
+                    "unsupported {} version {} (expected {HYBRID_CUTOFF_MANIFEST_VERSION})",
+                    manifest_path.display(),
+                    manifest.version
+                )));
+            }
+            if manifest.cutoff_block == 0 {
+                return Err(ShipStoreError::Corrupt(format!(
+                    "{} has invalid cutoff_block == 0",
+                    manifest_path.display()
+                )));
+            }
+            let cutoff_block_id =
+                Checksum256::from_str(manifest.cutoff_block_id.trim()).map_err(|err| {
+                    ShipStoreError::Corrupt(format!(
+                        "invalid cutoff_block_id in {}: {err}",
+                        manifest_path.display()
+                    ))
+                })?;
+            if block_num_from_id(&cutoff_block_id) != manifest.cutoff_block {
+                return Err(ShipStoreError::Corrupt(format!(
+                    "cutoff_block_id block_num {} disagrees with cutoff_block {} in {}",
+                    block_num_from_id(&cutoff_block_id),
+                    manifest.cutoff_block,
+                    manifest_path.display()
+                )));
+            }
+            if let Some(req_spring_dir) = options.spring_dir.as_deref()
+                && !paths_refer_to_same_dir(req_spring_dir, &manifest.spring_dir)
+            {
+                return Err(ShipStoreError::Corrupt(format!(
+                    "configured spring_dir {} contradicts {} ({})",
+                    req_spring_dir.display(),
+                    manifest_path.display(),
+                    manifest.spring_dir.display()
+                )));
+            }
+            if let Some(req_cutoff) = options.hybrid_cutoff_block
+                && req_cutoff != manifest.cutoff_block
+            {
+                return Err(ShipStoreError::Corrupt(format!(
+                    "configured hybrid_cutoff_block {req_cutoff} contradicts {} ({})",
+                    manifest_path.display(),
+                    manifest.cutoff_block
+                )));
+            }
+            if let Some(req_chain_id) = options.chain_id
+                && !manifest.chain_id.is_empty()
+            {
+                let stored_cid =
+                    Checksum256::from_str(manifest.chain_id.trim()).map_err(|err| {
+                        ShipStoreError::Corrupt(format!(
+                            "invalid chain_id in {}: {err}",
+                            manifest_path.display()
+                        ))
+                    })?;
+                if stored_cid != req_chain_id {
+                    return Err(ShipStoreError::Corrupt(format!(
+                        "configured chain_id {req_chain_id} contradicts {} ({stored_cid})",
+                        manifest_path.display()
+                    )));
+                }
+            }
+            if paths_refer_to_same_dir(&dir, &manifest.spring_dir) {
+                return Err(ShipStoreError::InvalidConfig(
+                    "hybrid dir must be distinct from read-only spring_dir".into(),
+                ));
+            }
+
+            let spring_retained = resolve_spring_retained_dir_opt(
+                &manifest.spring_dir,
+                manifest
+                    .spring_retained_dir
+                    .as_deref()
+                    .or(options.spring_retained_dir.as_deref()),
+            );
+            let spring_cfg = SpringShipStoreConfig {
+                catalog: SpringShipCatalogConfig {
+                    retained_dir: spring_retained,
+                    retain_blocks: None,
+                    ..SpringShipCatalogConfig::default()
+                },
+                store_traces: true,
+                store_deltas: true,
+                store_finality_data: true,
+            };
+            let spring = SpringShipStore::open_ro(&manifest.spring_dir, spring_cfg)?;
+            let observed_cutoff_id =
+                spring.get_block_id(manifest.cutoff_block)?.ok_or_else(|| {
+                    ShipStoreError::Corrupt(format!(
+                        "read-only Spring archive {} is missing hybrid cutoff block {}",
+                        manifest.spring_dir.display(),
+                        manifest.cutoff_block
+                    ))
+                })?;
+            if observed_cutoff_id != cutoff_block_id {
+                return Err(ShipStoreError::BlockIdMismatch {
+                    expected: cutoff_block_id,
+                    actual: observed_cutoff_id,
+                });
+            }
+
+            let native = NativeV2ShipStore::open(&dir, options, auto_adopt_frame_blocks)?;
+            if let Some(nf) = native.first_block_num()
+                && nf <= manifest.cutoff_block
+            {
+                return Err(ShipStoreError::Corrupt(format!(
+                    "Hybrid NativeV2 tail starts at block {nf} <= cutoff_block {}",
+                    manifest.cutoff_block
+                )));
+            }
+
+            return Ok(Self {
+                dir,
+                cutoff_block: manifest.cutoff_block,
+                cutoff_block_id,
+                manifest,
+                retain_blocks,
+                spring,
+                native,
+            });
+        }
+
+        // First mount of a brand-new Hybrid directory.
+        let spring_dir = options.spring_dir.clone().ok_or_else(|| {
+            ShipStoreError::InvalidConfig(
+                "Hybrid SHiP format requires `spring_dir` pointing to an existing Spring state-history directory"
+                    .into(),
+            )
+        })?;
+        if !spring_dir.is_dir() {
+            return Err(ShipStoreError::InvalidConfig(format!(
+                "Hybrid `spring_dir` does not exist or is not a directory: {}",
+                spring_dir.display()
+            )));
+        }
+        if paths_refer_to_same_dir(&dir, &spring_dir) {
+            return Err(ShipStoreError::InvalidConfig(
+                "hybrid dir must be distinct from read-only spring_dir".into(),
+            ));
+        }
+
+        let spring_retained =
+            resolve_spring_retained_dir_opt(&spring_dir, options.spring_retained_dir.as_deref());
+        let spring_cfg = SpringShipStoreConfig {
+            catalog: SpringShipCatalogConfig {
+                retained_dir: spring_retained.clone(),
+                retain_blocks: None,
+                ..SpringShipCatalogConfig::default()
+            },
+            store_traces: true,
+            store_deltas: true,
+            store_finality_data: true,
+        };
+        let spring = SpringShipStore::open_ro(&spring_dir, spring_cfg)?;
+        let spring_first = spring.first_block_num().ok_or_else(|| {
+            ShipStoreError::InvalidConfig(format!(
+                "Hybrid `spring_dir` {} contains no SHiP blocks",
+                spring_dir.display()
+            ))
+        })?;
+        let spring_last = spring.last_block_num().ok_or_else(|| {
+            ShipStoreError::InvalidConfig(format!(
+                "Hybrid `spring_dir` {} contains no SHiP blocks",
+                spring_dir.display()
+            ))
+        })?;
+
+        let cutoff_block = match options.hybrid_cutoff_block {
+            Some(req) => {
+                if req == 0 || req < spring_first || req > spring_last {
+                    return Err(ShipStoreError::InvalidConfig(format!(
+                        "Hybrid cutoff block {req} is outside Spring archive range {spring_first}..={spring_last}"
+                    )));
+                }
+                req
+            }
+            None => spring_last,
+        };
+        let cutoff_block_id = spring.get_block_id(cutoff_block)?.ok_or_else(|| {
+            ShipStoreError::Corrupt(format!(
+                "Spring archive {} has no block ID for hybrid cutoff block {cutoff_block}",
+                spring_dir.display()
+            ))
+        })?;
+        if block_num_from_id(&cutoff_block_id) != cutoff_block {
+            return Err(ShipStoreError::Corrupt(format!(
+                "Spring cutoff block_id encodes block {} != {cutoff_block}",
+                block_num_from_id(&cutoff_block_id)
+            )));
+        }
+
+        let chain_id_hex = options
+            .chain_id
+            .map(|cid| hex::encode(cid.as_bytes()))
+            .unwrap_or_default();
+        let persisted_spring_dir = fs::canonicalize(&spring_dir).unwrap_or(spring_dir);
+        let manifest = HybridCutoffManifest {
+            version: HYBRID_CUTOFF_MANIFEST_VERSION,
+            chain_id: chain_id_hex,
+            cutoff_block,
+            cutoff_block_id: hex::encode(cutoff_block_id.as_bytes()),
+            spring_dir: persisted_spring_dir,
+            spring_retained_dir: Some(spring_retained),
+        };
+
+        // Open writable NativeV2 first (creates `dir` and acquires `.antelope.lock`).
+        let native = NativeV2ShipStore::open(&dir, options, auto_adopt_frame_blocks)?;
+        if let Some(nf) = native.first_block_num()
+            && nf <= cutoff_block
+        {
+            return Err(ShipStoreError::Corrupt(format!(
+                "Hybrid NativeV2 directory already contains block {nf} <= cutoff_block {cutoff_block}"
+            )));
+        }
+
+        write_hybrid_manifest_atomic(&dir, &manifest)?;
+
+        Ok(Self {
+            dir,
+            manifest,
+            cutoff_block,
+            cutoff_block_id,
+            retain_blocks,
+            spring,
+            native,
+        })
+    }
+
+    fn native_evicted_past_cutoff(&self) -> bool {
+        self.native
+            .first_block_num()
+            .is_some_and(|nf| nf > self.cutoff_block.saturating_add(1))
+    }
+
+    fn is_visible_block(&self, block_num: u32) -> bool {
+        let begin = self.begin_block();
+        let end = self.end_block();
+        begin > 0 && block_num >= begin && block_num < end
+    }
+
+    fn zstd_read_metrics(&self) -> ZstdReadMetrics {
+        self.native.read_metrics()
+    }
+
+    fn reset_zstd_read_metrics(&self) {
+        self.native.reset_read_metrics();
+    }
+
+    fn flush_irreversible(&mut self, up_to_block_num: u32) -> Result<usize, ShipStoreError> {
+        self.native.flush_irreversible(up_to_block_num)
+    }
+
+    fn merged_stream_range(
+        &self,
+        spring_range: (u32, u32),
+        native_range: (u32, u32),
+    ) -> (u32, u32) {
+        let h_begin = self.begin_block();
+        let h_end = self.end_block();
+        if h_begin == 0 || h_end <= h_begin {
+            return (0, 0);
+        }
+        let spring_upper = h_end.min(self.cutoff_block.saturating_add(1));
+        let clamped_spring = if self.native_evicted_past_cutoff() {
+            (0, 0)
+        } else {
+            clamp_half_open_range(spring_range, h_begin, spring_upper)
+        };
+        let clamped_native = clamp_half_open_range(native_range, h_begin, h_end);
+        merge_half_open_ranges(clamped_spring, clamped_native)
+    }
+}
+
+impl ShipHistoryBackend for HybridShipStore {
+    fn format(&self) -> ShipStorageFormat {
+        ShipStorageFormat::Hybrid
+    }
+
+    fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn first_block_num(&self) -> Option<u32> {
+        if self.native_evicted_past_cutoff() {
+            return self.native.first_block_num();
+        }
+        self.spring
+            .first_block_num()
+            .filter(|&f| f <= self.cutoff_block)
+            .or_else(|| self.native.first_block_num())
+    }
+
+    fn last_block_num(&self) -> Option<u32> {
+        self.native.last_block_num().or(Some(self.cutoff_block))
+    }
+
+    fn begin_block(&self) -> u32 {
+        if self.native_evicted_past_cutoff() {
+            return self.native.begin_block();
+        }
+        let (Some(first), Some(last)) = (self.first_block_num(), self.last_block_num()) else {
+            return 0;
+        };
+        if last < first {
+            return 0;
+        }
+        let total = u64::from(last - first) + 1;
+        let win_begin = compute_begin_block(first, total, self.retain_blocks);
+        if win_begin > self.cutoff_block {
+            win_begin.max(self.native.begin_block())
+        } else {
+            win_begin
+        }
+    }
+
+    fn end_block(&self) -> u32 {
+        self.last_block_num()
+            .map_or(0, |last| last.saturating_add(1))
+    }
+
+    fn block_count(&self) -> u64 {
+        match (self.first_block_num(), self.last_block_num()) {
+            (Some(first), Some(last)) if last >= first => u64::from(last - first) + 1,
+            _ => 0,
+        }
+    }
+
+    fn retained_block_count(&self) -> u64 {
+        let begin = self.begin_block();
+        let end = self.end_block();
+        if begin == 0 || end <= begin {
+            0
+        } else {
+            u64::from(end - begin)
+        }
+    }
+
+    fn retain_blocks(&self) -> Option<u32> {
+        self.retain_blocks
+    }
+
+    fn set_retain_blocks(&mut self, retain_blocks: Option<u32>) -> Result<(), ShipStoreError> {
+        let normalized = retain_blocks.filter(|&n| n > 0);
+        self.native.set_retain_blocks(normalized)?;
+        self.retain_blocks = normalized;
+        Ok(())
+    }
+
+    fn set_compaction_slack(&mut self, _slack_blocks: Option<u64>) {
+        // Hybrid uses O(1) segment eviction on the NativeV2 tail and never mutates RO Spring.
+    }
+
+    fn compact_retained(&mut self) -> Result<u64, ShipStoreError> {
+        Ok(0)
+    }
+
+    fn head(&self) -> BlockPosition {
+        if self.native.last_block_num().is_some() {
+            self.native.head()
+        } else {
+            BlockPosition {
+                block_num: self.cutoff_block,
+                block_id: self.cutoff_block_id,
+            }
+        }
+    }
+
+    fn last_irreversible(&self) -> BlockPosition {
+        if self.native.last_block_num().is_some() {
+            let native_lib = self.native.last_irreversible();
+            if native_lib.block_num > 0 {
+                return native_lib;
+            }
+        }
+        BlockPosition {
+            block_num: self.cutoff_block,
+            block_id: self.cutoff_block_id,
+        }
+    }
+
+    fn trace_block_range(&self) -> (u32, u32) {
+        self.merged_stream_range(
+            self.spring.trace_block_range(),
+            self.native.trace_block_range(),
+        )
+    }
+
+    fn delta_block_range(&self) -> (u32, u32) {
+        self.merged_stream_range(
+            self.spring.delta_block_range(),
+            self.native.delta_block_range(),
+        )
+    }
+
+    fn finality_data_block_range(&self) -> (u32, u32) {
+        self.merged_stream_range(
+            self.spring.finality_data_block_range(),
+            self.native.finality_data_block_range(),
+        )
+    }
+
+    fn stats(&self) -> ShipStoreStats {
+        let spring_st = self.spring.stats();
+        let native_st = self.native.stats();
+        let first_block_num = self.first_block_num().unwrap_or(0);
+        let last_block_num = self.last_block_num().unwrap_or(0);
+        let begin_block_num = self.begin_block();
+        let end_block_num = self.end_block();
+        let spring_truncated: u64 = [spring_st.trace, spring_st.delta, spring_st.finality]
+            .into_iter()
+            .flatten()
+            .map(|c| c.truncated_tail_bytes)
+            .sum();
+        let spring_rebuilt = [spring_st.trace, spring_st.delta, spring_st.finality]
+            .into_iter()
+            .flatten()
+            .any(|c| c.index_rebuilt);
+
+        ShipStoreStats {
+            first_block_num,
+            begin_block_num,
+            end_block_num,
+            last_block_num,
+            total_block_count: self.block_count(),
+            retained_block_count: self.retained_block_count(),
+            retain_blocks: self.retain_blocks,
+            log_bytes: spring_st
+                .total_log_bytes
+                .saturating_add(native_st.log_bytes),
+            index_bytes: spring_st
+                .total_index_bytes
+                .saturating_add(native_st.index_bytes),
+            truncated_tail_bytes: spring_truncated.saturating_add(native_st.truncated_tail_bytes),
+            index_rebuilt: spring_rebuilt || native_st.index_rebuilt,
+        }
+    }
+
+    fn sync_on_append(&self) -> bool {
+        self.native.sync_on_append()
+    }
+
+    fn append_with_sync(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+        sync: bool,
+    ) -> Result<(), ShipStoreError> {
+        if self.native.last_block_num().is_none() {
+            let expected = self
+                .cutoff_block
+                .checked_add(1)
+                .ok_or_else(|| ShipStoreError::Corrupt("hybrid cutoff_block overflow".into()))?;
+            if record.block_num != expected {
+                return Err(ShipStoreError::NonContiguous {
+                    expected,
+                    actual: record.block_num,
+                });
+            }
+        }
+        self.native
+            .append_with_sync(record, last_irreversible, sync)
+    }
+
+    fn replace_or_append_with_lib(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<bool, ShipStoreError> {
+        if record.block_num <= self.cutoff_block {
+            return Err(ShipStoreError::RewindBelowCutoff {
+                requested: record.block_num,
+                cutoff: self.cutoff_block,
+            });
+        }
+        if self.native.last_block_num().is_none() {
+            let expected = self
+                .cutoff_block
+                .checked_add(1)
+                .ok_or_else(|| ShipStoreError::Corrupt("hybrid cutoff_block overflow".into()))?;
+            if record.block_num != expected {
+                return Err(ShipStoreError::NonContiguous {
+                    expected,
+                    actual: record.block_num,
+                });
+            }
+        }
+        self.native
+            .replace_or_append_with_lib(record, last_irreversible)
+    }
+
+    fn truncate_from(&mut self, from_block_num: u32) -> Result<u64, ShipStoreError> {
+        if from_block_num <= self.cutoff_block {
+            return Err(ShipStoreError::RewindBelowCutoff {
+                requested: from_block_num,
+                cutoff: self.cutoff_block,
+            });
+        }
+        self.native.truncate_from(from_block_num)
+    }
+
+    fn sync_all(&self) -> Result<(), ShipStoreError> {
+        self.native.sync_all()
+    }
+
+    fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
+        let begin = self.begin_block();
+        let end = self.end_block();
+        if begin == 0 || block_num >= end {
+            return Ok(None);
+        }
+        if block_num < begin {
+            // Spring SHiP `have_positions` boundary reconciliation for `begin_block - 1`.
+            if begin > 1 && block_num == begin - 1 {
+                if block_num == self.cutoff_block {
+                    return Ok(Some(self.cutoff_block_id));
+                }
+                if block_num < self.cutoff_block {
+                    return Ok(self.spring.get_block_id(block_num)?);
+                }
+                return self.native.get_prev_block_id(begin);
+            }
+            return Ok(None);
+        }
+        if block_num == self.cutoff_block {
+            return Ok(Some(self.cutoff_block_id));
+        }
+        if block_num < self.cutoff_block {
+            return Ok(self.spring.get_block_id(block_num)?);
+        }
+        self.native.get_block_id(block_num)
+    }
+
+    fn get_prev_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
+        if !self.is_visible_block(block_num) {
+            return Ok(None);
+        }
+        if block_num <= self.cutoff_block {
+            return Ok(self.spring.get_prev_block_id(block_num)?);
+        }
+        if let Some(prev) = self.native.get_prev_block_id(block_num)? {
+            return Ok(Some(prev));
+        }
+        if block_num == self.cutoff_block.saturating_add(1) {
+            return Ok(Some(self.cutoff_block_id));
+        }
+        Ok(None)
+    }
+
+    fn get_block_filtered(
+        &self,
+        block_num: u32,
+        mask: ShipStreamMask,
+    ) -> Result<Option<ShipBlockRecord>, ShipStoreError> {
+        if !self.is_visible_block(block_num) {
+            return Ok(None);
+        }
+        if block_num <= self.cutoff_block {
+            return Ok(self
+                .spring
+                .get_block_streams(block_num, mask.to_spring_mask())?);
+        }
+        let mut rec = self.native.get_block_filtered(block_num, mask)?;
+        if block_num == self.cutoff_block.saturating_add(1)
+            && let Some(r) = rec.as_mut()
+            && r.prev_block_id.is_none()
+        {
+            r.prev_block_id = Some(self.cutoff_block_id);
+        }
+        Ok(rec)
+    }
+}
+
+// ============================================================================
+// Unified Public `ShipDiskStore` Facade & Format Auto-Detection
+// ============================================================================
+
+#[derive(Debug)]
+enum ShipBackend {
+    NativeV1(Box<NativeV1ShipStore>),
+    NativeV2(Box<NativeV2ShipStore>),
+    Spring(Box<SpringShipBackend>),
+    Hybrid(Box<HybridShipStore>),
+}
+
+/// Inspects `dir` for existing on-disk SHiP storage format markers.
+///
+/// Detection priority & conflict rules:
+/// 1. `hybrid_cutoff.toml` -> [`ShipStorageFormat::Hybrid`] (rejects mixing with `NativeV1` or `Spring`).
+/// 2. `ANTSHPZ2` (`ship_active.zseg`, `ship_active.zidx`, `ship_tip.wal`, or rotated `ship-*.zseg`) -> [`ShipStorageFormat::NativeV2`].
+/// 3. Spring `trace_history.log` / `chain_state_history.log` / `finality_data_history.log` or
+///    rotated `<stream>-<start>-<end>.log` -> [`ShipStorageFormat::Spring`].
+/// 4. `ship_history.log` (`ANTSHIPL`) / `ship_history.index` -> [`ShipStorageFormat::NativeV1`].
+///
+/// Returns `Ok(None)` when `dir` does not exist or contains no SHiP storage files.
+/// Returns `Err(ShipStoreError::Corrupt(_))` if files from multiple incompatible formats coexist.
+pub fn detect_ship_storage_format(
+    dir: impl AsRef<Path>,
+) -> Result<Option<ShipStorageFormat>, ShipStoreError> {
+    detect_ship_storage_format_with_retained(dir.as_ref(), None)
+}
+
+/// Unified, crash-safe, zero-`unsafe`, multi-format on-disk archive for SHiP v1 block records.
+///
+/// Supports [`ShipStorageFormat::NativeV1`], [`ShipStorageFormat::NativeV2`] (64-block columnar
+/// Zstd stride segments), [`ShipStorageFormat::Spring`] (3-catalog drop-in Spring `state-history/`),
+/// and [`ShipStorageFormat::Hybrid`] (RO Spring `<= cutoff` + RW `NativeV2` `> cutoff`), plus
+/// [`ShipStorageFormat::Auto`] startup detection with fail-fast format-mismatch protection.
+#[derive(Debug)]
+pub struct ShipDiskStore {
+    backend: ShipBackend,
+}
+
+impl ShipDiskStore {
+    /// Opens an existing SHiP history directory (auto-detecting `Hybrid`, `NativeV2`, `Spring`, or
+    /// `NativeV1`) or creates a new [`ShipStorageFormat::NativeV1`] store on an empty directory
+    /// with default configuration (unlimited retention, durable sync on append).
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, ShipStoreError> {
+        Self::open_with_config(dir, ShipDiskStoreConfig::default())
+    }
+
+    /// Opens or creates a [`ShipDiskStore`] with an optional sliding `retain_blocks` window
+    /// (`None` or `Some(0)` retains all blocks) and durable per-append syncing.
+    pub fn open_with_retention(
+        dir: impl AsRef<Path>,
+        retain_blocks: Option<u32>,
+    ) -> Result<Self, ShipStoreError> {
+        Self::open_with_config(
+            dir,
+            ShipDiskStoreConfig {
+                retain_blocks,
+                sync_on_append: true,
+            },
+        )
+    }
+
+    /// Opens or creates a [`ShipDiskStore`] with legacy [`ShipDiskStoreConfig`].
+    ///
+    /// Auto-detects existing on-disk formats (`Hybrid`, `NativeV2`, `Spring`, `NativeV1`) and
+    /// defaults to [`ShipStorageFormat::NativeV1`] on an empty directory for full backward
+    /// compatibility with existing `ship_history.log` / `ship_history.index` callers.
+    pub fn open_with_config(
+        dir: impl AsRef<Path>,
+        config: ShipDiskStoreConfig,
+    ) -> Result<Self, ShipStoreError> {
+        let options = ShipDiskStoreOptions {
+            format: ShipStorageFormat::Auto,
+            retain_blocks: config.retain_blocks,
+            sync_on_append: config.sync_on_append,
+            ..ShipDiskStoreOptions::default()
+        };
+        Self::open_internal(dir.as_ref(), options, ShipStorageFormat::NativeV1, true)
+    }
+
+    /// Opens or creates a [`ShipDiskStore`] with full multi-format [`ShipDiskStoreOptions`].
+    ///
+    /// - When `options.format == ShipStorageFormat::Auto`, auto-detects any existing on-disk
+    ///   format and defaults to [`ShipStorageFormat::NativeV2`] on an empty directory.
+    /// - When `options.format` is an explicit concrete format (`NativeV1`, `NativeV2`, `Spring`,
+    ///   or `Hybrid`), fails fast with [`ShipStoreError::FormatMismatch`] if existing on-disk
+    ///   artifacts belong to a different format.
+    pub fn open_with_options(
+        dir: impl AsRef<Path>,
+        options: ShipDiskStoreOptions,
+    ) -> Result<Self, ShipStoreError> {
+        let auto_adopt_frame_blocks = options.format == ShipStorageFormat::Auto
+            && options.frame_blocks == DEFAULT_FRAME_BLOCKS;
+        Self::open_internal(
+            dir.as_ref(),
+            options,
+            ShipStorageFormat::NativeV2,
+            auto_adopt_frame_blocks,
+        )
+    }
+
+    fn open_internal(
+        dir: &Path,
+        options: ShipDiskStoreOptions,
+        empty_default: ShipStorageFormat,
+        auto_adopt_frame_blocks: bool,
+    ) -> Result<Self, ShipStoreError> {
+        let detected =
+            detect_ship_storage_format_with_retained(dir, options.retained_dir.as_deref())?;
+        let chosen = match (options.format, detected) {
+            (ShipStorageFormat::Auto, Some(fmt)) => fmt,
+            (ShipStorageFormat::Auto, None) => empty_default,
+            (explicit, Some(fmt)) if explicit != fmt => {
+                return Err(ShipStoreError::FormatMismatch {
+                    configured: explicit,
+                    detected: fmt,
+                });
+            }
+            (explicit, _) => explicit,
+        };
+
+        let backend = match chosen {
+            ShipStorageFormat::NativeV1 => {
+                ShipBackend::NativeV1(Box::new(NativeV1ShipStore::open(
+                    dir,
+                    options.retain_blocks,
+                    options.sync_on_append,
+                    options.streams,
+                )?))
+            }
+            ShipStorageFormat::NativeV2 => ShipBackend::NativeV2(Box::new(
+                NativeV2ShipStore::open(dir, options, auto_adopt_frame_blocks)?,
+            )),
+            ShipStorageFormat::Spring => {
+                ShipBackend::Spring(Box::new(SpringShipBackend::open(dir, options)?))
+            }
+            ShipStorageFormat::Hybrid => ShipBackend::Hybrid(Box::new(HybridShipStore::open(
+                dir,
+                options,
+                auto_adopt_frame_blocks,
+            )?)),
+            ShipStorageFormat::Auto => unreachable!("Auto always resolves to a concrete format"),
+        };
+
+        Ok(Self { backend })
+    }
+
+    fn backend(&self) -> &dyn ShipHistoryBackend {
+        match &self.backend {
+            ShipBackend::NativeV1(b) => b.as_ref(),
+            ShipBackend::NativeV2(b) => b.as_ref(),
+            ShipBackend::Spring(b) => b.as_ref(),
+            ShipBackend::Hybrid(b) => b.as_ref(),
+        }
+    }
+
+    fn backend_mut(&mut self) -> &mut dyn ShipHistoryBackend {
+        match &mut self.backend {
+            ShipBackend::NativeV1(b) => b.as_mut(),
+            ShipBackend::NativeV2(b) => b.as_mut(),
+            ShipBackend::Spring(b) => b.as_mut(),
+            ShipBackend::Hybrid(b) => b.as_mut(),
+        }
+    }
+
+    /// Returns the concrete active storage format (`NativeV1`, `NativeV2`, `Spring`, or `Hybrid`).
+    #[must_use]
+    pub fn format(&self) -> ShipStorageFormat {
+        self.backend().format()
+    }
+
+    /// Returns the persisted [`HybridCutoffManifest`] when opened in [`ShipStorageFormat::Hybrid`].
+    #[must_use]
+    pub fn hybrid_cutoff(&self) -> Option<&HybridCutoffManifest> {
+        match &self.backend {
+            ShipBackend::Hybrid(h) => Some(&h.manifest),
+            _ => None,
+        }
+    }
+
+    /// Returns read-path Zstd LRU cache & selective per-stream decompression counters for
+    /// `NativeV2` and `Hybrid` stores (`None` for `NativeV1` and `Spring`).
+    #[must_use]
+    pub fn zstd_read_metrics(&self) -> Option<ZstdReadMetrics> {
+        match &self.backend {
+            ShipBackend::NativeV2(v2) => Some(v2.read_metrics()),
+            ShipBackend::Hybrid(h) => Some(h.zstd_read_metrics()),
+            _ => None,
+        }
+    }
+
+    /// Resets read-path Zstd cache & decompression counters (no-op for `NativeV1` and `Spring`).
+    pub fn reset_zstd_read_metrics(&self) {
+        match &self.backend {
+            ShipBackend::NativeV2(v2) => v2.reset_read_metrics(),
+            ShipBackend::Hybrid(h) => h.reset_zstd_read_metrics(),
+            _ => {}
+        }
+    }
+
+    /// Flushes ready irreversible columnar Zstd chunks up to `up_to_block_num` for `NativeV2` and
+    /// `Hybrid` stores (returns `Ok(0)` for `NativeV1` and `Spring`).
+    pub fn flush_irreversible(&mut self, up_to_block_num: u32) -> Result<usize, ShipStoreError> {
+        match &mut self.backend {
+            ShipBackend::NativeV2(v2) => v2.flush_irreversible(up_to_block_num),
+            ShipBackend::Hybrid(h) => h.flush_irreversible(up_to_block_num),
+            _ => Ok(0),
+        }
+    }
+
+    /// Returns the root directory of this SHiP disk store.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        self.backend().dir()
+    }
+
+    /// Returns the first physical block number stored, or `None` if empty.
+    #[must_use]
+    pub fn first_block_num(&self) -> Option<u32> {
+        self.backend().first_block_num()
+    }
+
+    /// Returns the highest block number stored, or `None` if empty.
+    #[must_use]
+    pub fn last_block_num(&self) -> Option<u32> {
+        self.backend().last_block_num()
+    }
+
+    /// Returns the inclusive first block number visible inside the active retention window,
+    /// or `0` if the store is empty.
+    #[must_use]
+    pub fn begin_block(&self) -> u32 {
+        self.backend().begin_block()
+    }
+
+    /// Returns the exclusive one-past-last block number visible inside the active retention
+    /// window, or `0` if the store is empty.
+    #[must_use]
+    pub fn end_block(&self) -> u32 {
+        self.backend().end_block()
+    }
+
+    /// Returns the total physical number of blocks stored.
+    #[must_use]
+    pub fn block_count(&self) -> u64 {
+        self.backend().block_count()
+    }
+
+    /// Returns the number of blocks currently visible inside `[begin_block, end_block)`.
+    #[must_use]
+    pub fn retained_block_count(&self) -> u64 {
+        self.backend().retained_block_count()
+    }
+
+    /// Returns the configured sliding retention window (`None` = unlimited).
+    #[must_use]
+    pub fn retain_blocks(&self) -> Option<u32> {
+        self.backend().retain_blocks()
+    }
+
+    /// Updates the sliding `retain_blocks` window (`None` or `Some(0)` = unlimited) and reclaims
+    /// expired segments / triggers compaction as appropriate for the active backend.
+    pub fn set_retain_blocks(&mut self, retain_blocks: Option<u32>) -> Result<(), ShipStoreError> {
+        self.backend_mut().set_retain_blocks(retain_blocks)
+    }
+
+    /// Configures an explicit compaction slack threshold (extra expired blocks above
+    /// `retain_blocks` before `NativeV1` physical compaction runs automatically), returning `self`
+    /// for ergonomic builder-style configuration and testing.
+    #[must_use]
+    pub fn with_compaction_slack(mut self, slack_blocks: u64) -> Self {
+        self.backend_mut()
+            .set_compaction_slack(Some(slack_blocks.max(1)));
+        self
+    }
+
+    /// Updates or resets the `NativeV1` compaction slack override (`None` restores default adaptive
+    /// slack `max(retain_blocks / 4, 2048)`).
+    pub fn set_compaction_slack(&mut self, slack_blocks: Option<u64>) {
+        self.backend_mut().set_compaction_slack(slack_blocks);
+    }
+
+    /// Physically compacts expired blocks older than [`Self::begin_block`] (`NativeV1`), returning
+    /// the number of expired physical blocks reclaimed (`0` for stride-segmented backends that
+    /// evict segments in `O(1)` automatically).
+    pub fn compact_retained(&mut self) -> Result<u64, ShipStoreError> {
+        self.backend_mut().compact_retained()
+    }
+
+    /// Returns the current head [`BlockPosition`] (default zero position when empty).
+    #[must_use]
+    pub fn head(&self) -> BlockPosition {
+        self.backend().head()
+    }
+
+    /// Returns the persisted last-irreversible [`BlockPosition`] from the tip record
+    /// (default zero position when empty or unset).
+    #[must_use]
+    pub fn last_irreversible(&self) -> BlockPosition {
+        self.backend().last_irreversible()
+    }
+
+    /// Returns `(trace_begin_block, trace_end_block)` (`[begin, end)` half-open, or `(0, 0)`).
+    #[must_use]
+    pub fn trace_block_range(&self) -> (u32, u32) {
+        self.backend().trace_block_range()
+    }
+
+    /// Returns `(chain_state_begin_block, chain_state_end_block)` (`[begin, end)` half-open, or `(0, 0)`).
+    #[must_use]
+    pub fn delta_block_range(&self) -> (u32, u32) {
+        self.backend().delta_block_range()
+    }
+
+    /// Returns `(finality_data_begin_block, finality_data_end_block)` (`[begin, end)` half-open, or `(0, 0)`).
+    #[must_use]
+    pub fn finality_data_block_range(&self) -> (u32, u32) {
+        self.backend().finality_data_block_range()
+    }
+
+    /// Returns summary metrics including block window, accurate multi-segment file sizes, and
+    /// crash-recovery counters.
+    #[must_use]
+    pub fn stats(&self) -> ShipStoreStats {
+        self.backend().stats()
+    }
+
+    /// Validates that `record` satisfies `ShipDiskStore` invariants (`block_num >= 1` and
+    /// payload sizes within [`MAX_SHIP_RECORD_PAYLOAD_BYTES`] / `u32` bounds) without mutating
+    /// any on-disk files.
+    pub fn validate_record(record: &ShipBlockRecord) -> Result<(), ShipStoreError> {
+        NativeV1ShipStore::validate_record(record)
+    }
+
+    /// Validates `record` first, then atomically truncates any reversible suffix `>= record.block_num`
+    /// if `record.block_num <= last_block_num` before appending `record` with `last_irreversible`.
+    ///
+    /// Returns `Ok(true)` if an existing suffix was truncated (fork rewind), or `Ok(false)` on a
+    /// normal forward append. In [`ShipStorageFormat::Hybrid`], returns
+    /// [`ShipStoreError::RewindBelowCutoff`] without mutating either side if `record.block_num <= cutoff`.
+    pub fn replace_or_append_with_lib(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<bool, ShipStoreError> {
+        Self::validate_record(record)?;
+        self.backend_mut()
+            .replace_or_append_with_lib(record, last_irreversible)
+    }
+
+    /// Appends a contiguous [`ShipBlockRecord`] preserving the current `last_irreversible`
+    /// position and using the configured `sync_on_append` durability policy.
+    pub fn append(&mut self, record: &ShipBlockRecord) -> Result<(), ShipStoreError> {
+        let lib = self.last_irreversible();
+        let sync = self.backend().sync_on_append();
+        self.append_with_sync(record, lib, sync)
+    }
+
+    /// Appends a contiguous [`ShipBlockRecord`] with an explicit `last_irreversible` position
+    /// using the configured `sync_on_append` durability policy.
+    pub fn append_with_lib(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+    ) -> Result<(), ShipStoreError> {
+        let sync = self.backend().sync_on_append();
+        self.append_with_sync(record, last_irreversible, sync)
+    }
+
+    /// Appends a contiguous [`ShipBlockRecord`] with explicit `last_irreversible` and `sync` control.
+    pub fn append_with_sync(
+        &mut self,
+        record: &ShipBlockRecord,
+        last_irreversible: BlockPosition,
+        sync: bool,
+    ) -> Result<(), ShipStoreError> {
+        Self::validate_record(record)?;
+        self.backend_mut()
+            .append_with_sync(record, last_irreversible, sync)
+    }
+
+    /// Cleanly truncates all stored blocks `>= from_block_num` (reversible fork rewind).
+    ///
+    /// In [`ShipStorageFormat::Hybrid`], rejects any rewind with `from_block_num <= cutoff_block`
+    /// via [`ShipStoreError::RewindBelowCutoff`] without mutating either the read-only Spring
+    /// layer or the writable `NativeV2` tail.
+    pub fn truncate_from(&mut self, from_block_num: u32) -> Result<u64, ShipStoreError> {
+        self.backend_mut().truncate_from(from_block_num)
+    }
+
+    /// Durably flushes all active log/index/WAL files to disk.
+    pub fn sync_all(&self) -> Result<(), ShipStoreError> {
+        self.backend().sync_all()
+    }
+
+    /// Looks up the canonical `block_id` for `block_num` in `O(1)` time without reading payload
+    /// streams. Also resolves `begin_block - 1` when present for SHiP `have_positions`
+    /// reconciliation.
+    pub fn get_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
+        self.backend().get_block_id(block_num)
+    }
+
+    /// Looks up the stored `prev_block_id` for `block_num` in `O(1)` time without reading payload
+    /// streams.
+    pub fn get_prev_block_id(&self, block_num: u32) -> Result<Option<Checksum256>, ShipStoreError> {
+        self.backend().get_prev_block_id(block_num)
+    }
+
+    /// Reads all stored streams for `block_num` in `O(1)` time.
+    ///
+    /// Returns `Ok(None)` if `block_num` is absent or outside the active `retain_blocks` window.
+    pub fn get_block(&self, block_num: u32) -> Result<Option<ShipBlockRecord>, ShipStoreError> {
+        self.get_block_filtered(block_num, ShipStreamMask::ALL)
+    }
+
+    /// Reads ONLY the streams enabled in `mask` for `block_num`.
+    ///
+    /// - In `NativeV2` (and `Hybrid > cutoff`), unrequested columnar Zstd stream frames are never
+    ///   read or decompressed.
+    /// - In `Spring` (and `Hybrid <= cutoff`), unrequested Spring catalog files are never touched
+    ///   or inflated.
+    /// - In `NativeV1`, skips log decompression completely when none of the requested streams are
+    ///   present in the index flags, and filters returned payload fields strictly to `mask`.
+    pub fn get_block_filtered(
+        &self,
+        block_num: u32,
+        mask: ShipStreamMask,
+    ) -> Result<Option<ShipBlockRecord>, ShipStoreError> {
+        self.backend().get_block_filtered(block_num, mask)
+    }
+
+    #[cfg(test)]
+    fn read_raw_index_entry(&self, rel: u64) -> Result<ShipIndexEntry, ShipStoreError> {
+        match &self.backend {
+            ShipBackend::NativeV1(v1) => v1.read_raw_index_entry(rel),
+            other => Err(ShipStoreError::Corrupt(format!(
+                "read_raw_index_entry is only valid on NativeV1, got {:?}",
+                match other {
+                    ShipBackend::NativeV1(_) => ShipStorageFormat::NativeV1,
+                    ShipBackend::NativeV2(_) => ShipStorageFormat::NativeV2,
+                    ShipBackend::Spring(_) => ShipStorageFormat::Spring,
+                    ShipBackend::Hybrid(_) => ShipStorageFormat::Hybrid,
+                }
+            ))),
+        }
+    }
+}
+
+// ============================================================================
+// Multi-Format Detection, Path, Manifest & Range Helpers
+// ============================================================================
+
+fn detect_ship_storage_format_with_retained(
+    dir: &Path,
+    retained_dir_hint: Option<&Path>,
+) -> Result<Option<ShipStorageFormat>, ShipStoreError> {
+    if !dir.exists() {
+        return Ok(None);
+    }
+
+    let has_hybrid = dir.join(HYBRID_CUTOFF_FILENAME).is_file();
+    let has_v1 = dir.join(SHIP_LOG_FILENAME).is_file() || dir.join(SHIP_INDEX_FILENAME).is_file();
+
+    let mut search_dirs = vec![dir.to_path_buf()];
+    if let Some(hint) = retained_dir_hint {
+        let resolved = resolve_subdir(dir, hint);
+        if !search_dirs.contains(&resolved) {
+            search_dirs.push(resolved);
+        }
+    }
+    let default_retained = dir.join(DEFAULT_SPRING_RETAINED_DIR);
+    if !search_dirs.contains(&default_retained) {
+        search_dirs.push(default_retained);
+    }
+
+    let mut has_v2 = dir.join("ship_active.zseg").is_file()
+        || dir.join("ship_active.zidx").is_file()
+        || dir.join("ship_tip.wal").is_file();
+
+    let mut has_spring = [
+        SpringShipStream::TraceHistory,
+        SpringShipStream::ChainStateHistory,
+        SpringShipStream::FinalityDataHistory,
+    ]
+    .into_iter()
+    .any(|stream| dir.join(stream.active_log_filename()).is_file());
+
+    for scan_dir in &search_dirs {
+        let Ok(entries) = fs::read_dir(scan_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !has_v2
+                && (parse_segment_filename(SegmentKind::Ship.prefix(), name, "zseg").is_some()
+                    || (name.ends_with(".zseg") && file_starts_with_magic(&path, &SHIP_ZSEG_MAGIC)))
+            {
+                has_v2 = true;
+            }
+            if !has_spring {
+                for stream in [
+                    SpringShipStream::TraceHistory,
+                    SpringShipStream::ChainStateHistory,
+                    SpringShipStream::FinalityDataHistory,
+                ] {
+                    if parse_segment_filename(stream.name(), name, "log").is_some() {
+                        has_spring = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if has_hybrid {
+        if has_v1 || has_spring {
+            return Err(ShipStoreError::Corrupt(format!(
+                "SHiP directory {} mixes {HYBRID_CUTOFF_FILENAME} with incompatible NativeV1/Spring files",
+                dir.display()
+            )));
+        }
+        return Ok(Some(ShipStorageFormat::Hybrid));
+    }
+
+    let mut found = Vec::with_capacity(3);
+    if has_v2 {
+        found.push(ShipStorageFormat::NativeV2);
+    }
+    if has_spring {
+        found.push(ShipStorageFormat::Spring);
+    }
+    if has_v1 {
+        found.push(ShipStorageFormat::NativeV1);
+    }
+    match found.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(*only)),
+        many => Err(ShipStoreError::Corrupt(format!(
+            "SHiP directory {} contains conflicting storage format files: {many:?}",
+            dir.display()
+        ))),
+    }
+}
+
+fn file_starts_with_magic(path: &Path, expected: &[u8; 8]) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && &magic == expected
+}
+
+fn resolve_subdir(base_dir: &Path, sub: &Path) -> PathBuf {
+    if sub.as_os_str().is_empty() {
+        base_dir.to_path_buf()
+    } else if sub.is_absolute() {
+        sub.to_path_buf()
+    } else {
+        base_dir.join(sub)
+    }
+}
+
+fn has_rotated_v2_segments_in_dir(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path().is_file()
+            && e.file_name()
+                .to_str()
+                .is_some_and(|n| parse_segment_filename("ship", n, "zseg").is_some())
+    })
+}
+
+fn has_rotated_spring_segments_in_dir(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path().is_file()
+            && e.file_name().to_str().is_some_and(|n| {
+                [
+                    SpringShipStream::TraceHistory,
+                    SpringShipStream::ChainStateHistory,
+                    SpringShipStream::FinalityDataHistory,
+                ]
+                .into_iter()
+                .any(|s| parse_segment_filename(s.name(), n, "log").is_some())
+            })
+    })
+}
+
+fn resolve_v2_retained_dir_opt(dir: &Path, configured: Option<&Path>) -> PathBuf {
+    if let Some(p) = configured {
+        return p.to_path_buf();
+    }
+    if has_rotated_v2_segments_in_dir(dir)
+        && !has_rotated_v2_segments_in_dir(&dir.join(DEFAULT_SPRING_RETAINED_DIR))
+    {
+        PathBuf::new()
+    } else {
+        PathBuf::from(DEFAULT_SPRING_RETAINED_DIR)
+    }
+}
+
+fn resolve_spring_retained_dir_opt(dir: &Path, configured: Option<&Path>) -> PathBuf {
+    if let Some(p) = configured {
+        return p.to_path_buf();
+    }
+    if has_rotated_spring_segments_in_dir(dir)
+        && !has_rotated_spring_segments_in_dir(&dir.join(DEFAULT_SPRING_RETAINED_DIR))
+    {
+        PathBuf::new()
+    } else {
+        PathBuf::from(DEFAULT_SPRING_RETAINED_DIR)
+    }
+}
+
+fn probe_zstd_frame_blocks(dir: &Path, retained_dir: &Path) -> Option<u32> {
+    let active_path = dir.join("ship_active.zseg");
+    if let Some(fb) = probe_zseg_header_frame_blocks(&active_path) {
+        return Some(fb);
+    }
+    let Ok(entries) = fs::read_dir(retained_dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if parse_segment_filename(SegmentKind::Ship.prefix(), name, "zseg").is_some()
+            && let Ok(summary) = verify_sealed_segment(&path)
+            && summary.kind == SegmentKind::Ship
+        {
+            return Some(summary.frame_blocks);
+        }
+    }
+    None
+}
+
+fn probe_zseg_header_frame_blocks(path: &Path) -> Option<u32> {
+    let mut f = File::open(path).ok()?;
+    let mut hdr = [0u8; ZSEG_FILE_HEADER_BYTES];
+    f.read_exact(&mut hdr).ok()?;
+    if hdr[0..8] != SHIP_ZSEG_MAGIC {
+        return None;
+    }
+    let stored_crc = u32::from_le_bytes(hdr[28..32].try_into().ok()?);
+    if crc32_ieee(&hdr[0..28]) != stored_crc {
+        return None;
+    }
+    let fb = u32::from_le_bytes(hdr[20..24].try_into().ok()?);
+    if fb > 0 && fb <= MAX_FRAME_BLOCKS && fb.is_power_of_two() {
+        Some(fb)
+    } else {
+        None
+    }
+}
+
+fn build_zstd_ship_config(options: &ShipDiskStoreOptions) -> ZstdSegmentConfig {
+    let mut cfg = ZstdSegmentConfig::ship_default();
+    cfg.retained_dir = options
+        .retained_dir
+        .clone()
+        .or_else(|| Some(PathBuf::from(DEFAULT_SPRING_RETAINED_DIR)));
+    cfg.archive_dir = options.archive_dir.clone();
+    cfg.stride = options.stride;
+    cfg.max_retained_files = options.max_retained_files.map(|n| n as usize);
+    cfg.retain_blocks = options.retain_blocks.filter(|&n| n > 0);
+    cfg.frame_blocks = options.frame_blocks;
+    cfg.compression_level = options.zstd_level;
+    cfg.enabled_streams = options.streams.to_zstd_mask();
+    // Always leave inner `sync_on_append = true` so the per-call `sync` argument controls
+    // durability faithfully for both `append_with_sync(..., true)` and `append_with_sync(..., false)`.
+    cfg.sync_on_append = true;
+    cfg
+}
+
+fn build_spring_ship_config(options: &ShipDiskStoreOptions) -> SpringShipStoreConfig {
+    let retained_dir = options
+        .retained_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SPRING_RETAINED_DIR));
+    SpringShipStoreConfig {
+        catalog: SpringShipCatalogConfig {
+            retained_dir,
+            archive_dir: options.archive_dir.clone(),
+            stride: options.stride,
+            max_retained_files: options.max_retained_files.map(|n| n as usize),
+            retain_blocks: options.retain_blocks.filter(|&n| n > 0),
+            compression_level: options.zlib_level as u8,
+            sync_on_append: options.sync_on_append,
+            ..SpringShipCatalogConfig::default()
+        },
+        store_traces: options.streams.traces,
+        store_deltas: options.streams.deltas,
+        store_finality_data: options.streams.finality_data,
+    }
+}
+
+fn scan_sealed_zidx_bytes(retained_dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(retained_dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if parse_segment_filename(SegmentKind::Ship.prefix(), name, "zidx").is_some()
+            && let Ok(meta) = entry.metadata()
+        {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn cleanup_stale_hybrid_tmp_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with(".tmp.hybrid_cutoff.")
+            && name.ends_with(".tmp")
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn write_hybrid_manifest_atomic(
+    dir: &Path,
+    manifest: &HybridCutoffManifest,
+) -> Result<(), ShipStoreError> {
+    let body = toml::to_string_pretty(manifest).map_err(|err| {
+        ShipStoreError::Corrupt(format!(
+            "failed serializing {HYBRID_CUTOFF_FILENAME}: {err}"
+        ))
+    })?;
+    let seq = HYBRID_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = dir.join(format!(".tmp.hybrid_cutoff.{pid}.{seq}.tmp"));
+    let dst_path = dir.join(HYBRID_CUTOFF_FILENAME);
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, &dst_path)?;
+    #[cfg(unix)]
+    sync_dir(dir)?;
+    Ok(())
+}
+
+const fn clamp_half_open_range(range: (u32, u32), min_begin: u32, max_end: u32) -> (u32, u32) {
+    let (b, e) = range;
+    if b == 0 || e <= b || max_end <= min_begin {
+        return (0, 0);
+    }
+    let nb = if b > min_begin { b } else { min_begin };
+    let ne = if e < max_end { e } else { max_end };
+    if ne <= nb { (0, 0) } else { (nb, ne) }
+}
+
+const fn merge_half_open_ranges(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
+    match (a.0 > 0 && a.1 > a.0, b.0 > 0 && b.1 > b.0) {
+        (false, false) => (0, 0),
+        (true, false) => a,
+        (false, true) => b,
+        (true, true) => {
+            let begin = if a.0 < b.0 { a.0 } else { b.0 };
+            let end = if a.1 > b.1 { a.1 } else { b.1 };
+            (begin, end)
+        }
     }
 }
 
@@ -2854,5 +5335,818 @@ mod tests {
                 Some(make_realistic_ship_record(bn, 0x61))
             );
         }
+    }
+
+    fn snapshot_dir_tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, u64> {
+        let mut out = std::collections::BTreeMap::new();
+        fn walk(root: &Path, cur: &Path, out: &mut std::collections::BTreeMap<PathBuf, u64>) {
+            let Ok(entries) = fs::read_dir(cur) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else if p.is_file() {
+                    let rel = p.strip_prefix(root).unwrap_or(&p).to_path_buf();
+                    let len = entry.metadata().map_or(0, |m| m.len());
+                    out.insert(rel, len);
+                }
+            }
+        }
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    #[test]
+    fn ship_store_facade_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ShipDiskStore>();
+    }
+
+    #[test]
+    fn auto_format_detection_empty_defaults_and_mismatch_rejection() {
+        // 1. Empty dir defaults: legacy `open` -> NativeV1, `open_with_options(Auto)` -> NativeV2.
+        let v1_dir = tempfile::tempdir().unwrap();
+        assert_eq!(detect_ship_storage_format(v1_dir.path()).unwrap(), None);
+        {
+            let mut s = ShipDiskStore::open(v1_dir.path()).unwrap();
+            assert_eq!(s.format(), ShipStorageFormat::NativeV1);
+            s.append(&make_record(1, 0x11)).unwrap();
+        }
+        assert_eq!(
+            detect_ship_storage_format(v1_dir.path()).unwrap(),
+            Some(ShipStorageFormat::NativeV1)
+        );
+
+        let v2_dir = tempfile::tempdir().unwrap();
+        assert_eq!(detect_ship_storage_format(v2_dir.path()).unwrap(), None);
+        {
+            let mut s =
+                ShipDiskStore::open_with_options(v2_dir.path(), ShipDiskStoreOptions::default())
+                    .unwrap();
+            assert_eq!(s.format(), ShipStorageFormat::NativeV2);
+            s.append(&make_record(1, 0x22)).unwrap();
+        }
+        assert_eq!(
+            detect_ship_storage_format(v2_dir.path()).unwrap(),
+            Some(ShipStorageFormat::NativeV2)
+        );
+
+        // 2. Explicit Spring dir.
+        let spring_dir = tempfile::tempdir().unwrap();
+        {
+            let mut s = ShipDiskStore::open_with_options(
+                spring_dir.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Spring,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(s.format(), ShipStorageFormat::Spring);
+            for bn in 1u32..=5 {
+                s.append(&make_record(bn, 0x33)).unwrap();
+            }
+        }
+        assert_eq!(
+            detect_ship_storage_format(spring_dir.path()).unwrap(),
+            Some(ShipStorageFormat::Spring)
+        );
+
+        // 3. Explicit Hybrid dir backed by the Spring dir.
+        let hybrid_dir = tempfile::tempdir().unwrap();
+        {
+            let mut s = ShipDiskStore::open_with_options(
+                hybrid_dir.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Hybrid,
+                    spring_dir: Some(spring_dir.path().to_path_buf()),
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(s.format(), ShipStorageFormat::Hybrid);
+            s.append(&make_record(6, 0x44)).unwrap();
+        }
+        assert_eq!(
+            detect_ship_storage_format(hybrid_dir.path()).unwrap(),
+            Some(ShipStorageFormat::Hybrid)
+        );
+
+        // 4. Auto reopen works via BOTH `open()` and `open_with_options(Auto)` for all 4 formats,
+        //    and EVERY contradicting explicit non-Auto format fails fast with `FormatMismatch`!
+        let cases = [
+            (v1_dir.path(), ShipStorageFormat::NativeV1),
+            (v2_dir.path(), ShipStorageFormat::NativeV2),
+            (spring_dir.path(), ShipStorageFormat::Spring),
+            (hybrid_dir.path(), ShipStorageFormat::Hybrid),
+        ];
+        let all_concrete = [
+            ShipStorageFormat::NativeV1,
+            ShipStorageFormat::NativeV2,
+            ShipStorageFormat::Spring,
+            ShipStorageFormat::Hybrid,
+        ];
+        for (path, expected_fmt) in cases {
+            {
+                let auto_legacy = ShipDiskStore::open(path).unwrap();
+                assert_eq!(auto_legacy.format(), expected_fmt);
+            }
+            {
+                let auto_opts =
+                    ShipDiskStore::open_with_options(path, ShipDiskStoreOptions::default())
+                        .unwrap();
+                assert_eq!(auto_opts.format(), expected_fmt);
+            }
+            for req_fmt in all_concrete {
+                if req_fmt == expected_fmt {
+                    continue;
+                }
+                let err = ShipDiskStore::open_with_options(
+                    path,
+                    ShipDiskStoreOptions {
+                        format: req_fmt,
+                        spring_dir: (req_fmt == ShipStorageFormat::Hybrid)
+                            .then(|| spring_dir.path().to_path_buf()),
+                        ..ShipDiskStoreOptions::default()
+                    },
+                );
+                assert!(
+                    matches!(
+                        err,
+                        Err(ShipStoreError::FormatMismatch {
+                            configured,
+                            detected
+                        }) if configured == req_fmt && detected == expected_fmt
+                    ),
+                    "opening {expected_fmt:?} dir as {req_fmt:?} must fail with FormatMismatch, got {err:?}"
+                );
+            }
+        }
+
+        // 5. Conflicting mixed format files in the same directory fail fast with `Corrupt`.
+        let mixed_dir = tempfile::tempdir().unwrap();
+        fs::write(mixed_dir.path().join(SHIP_LOG_FILENAME), SHIP_LOG_MAGIC).unwrap();
+        fs::write(mixed_dir.path().join("trace_history.log"), []).unwrap();
+        assert!(matches!(
+            ShipDiskStore::open(mixed_dir.path()),
+            Err(ShipStoreError::Corrupt(_))
+        ));
+
+        let mixed_hybrid = tempfile::tempdir().unwrap();
+        fs::write(
+            mixed_hybrid.path().join(HYBRID_CUTOFF_FILENAME),
+            "version = 1",
+        )
+        .unwrap();
+        fs::write(mixed_hybrid.path().join(SHIP_LOG_FILENAME), SHIP_LOG_MAGIC).unwrap();
+        assert!(matches!(
+            ShipDiskStore::open(mixed_hybrid.path()),
+            Err(ShipStoreError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn native_v2_columnar_zstd_stride_eviction_fork_and_selective_decompression() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive_dir = tmp.path().join("cold-archive");
+        let opts = ShipDiskStoreOptions {
+            format: ShipStorageFormat::NativeV2,
+            retain_blocks: Some(24),
+            sync_on_append: false,
+            stride: 16,
+            max_retained_files: None,
+            retained_dir: Some(PathBuf::from("retained")),
+            archive_dir: Some(archive_dir.clone()),
+            frame_blocks: 8,
+            zstd_level: 3,
+            streams: ShipStreamMask::ALL,
+            ..ShipDiskStoreOptions::default()
+        };
+
+        {
+            let mut store = ShipDiskStore::open_with_options(tmp.path(), opts).unwrap();
+            assert_eq!(store.format(), ShipStorageFormat::NativeV2);
+
+            for bn in 1u32..=64 {
+                let rec = make_realistic_ship_record(bn, 0x5A);
+                let lib_bn = bn.saturating_sub(2).max(1);
+                store
+                    .append_with_lib(
+                        &rec,
+                        BlockPosition {
+                            block_num: lib_bn,
+                            block_id: fake_id(lib_bn, 0x5A),
+                        },
+                    )
+                    .unwrap();
+            }
+            store.sync_all().unwrap();
+
+            // Retention window is [41, 65) = 24 blocks; earliest segments rotated & archived in O(1)!
+            assert_eq!(store.begin_block(), 41);
+            assert_eq!(store.end_block(), 65);
+            assert_eq!(store.retained_block_count(), 24);
+            assert!(store.get_block(40).unwrap().is_none());
+            // Boundary `have_positions` prev_block_id lookup for `begin - 1` (block 40) succeeds!
+            assert_eq!(store.get_block_id(40).unwrap(), Some(fake_id(40, 0x5A)));
+            assert!(
+                archive_dir.join("ship-1-16.zseg").is_file(),
+                "evicted segment 1..=16 must be archived to archive_dir"
+            );
+            assert!(
+                archive_dir.join("ship-17-32.zseg").is_file(),
+                "evicted segment 17..=32 must be archived to archive_dir"
+            );
+            assert!(
+                !tmp.path().join("retained").join("ship-1-16.zseg").exists(),
+                "evicted segment must no longer occupy retained_dir"
+            );
+
+            // Multi-segment `log_bytes` and `index_bytes` must match exact on-disk file sizes!
+            let stats = store.stats();
+            let mut disk_log_bytes = 0u64;
+            let mut disk_idx_bytes = 0u64;
+            for (rel, len) in snapshot_dir_tree(tmp.path()) {
+                if rel.starts_with("cold-archive") {
+                    continue;
+                }
+                let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.ends_with(".zseg") || name == "ship_tip.wal" {
+                    disk_log_bytes += len;
+                } else if name.ends_with(".zidx") {
+                    disk_idx_bytes += len;
+                }
+            }
+            assert_eq!(stats.log_bytes, disk_log_bytes);
+            assert_eq!(stats.index_bytes, disk_idx_bytes);
+            assert!(stats.index_bytes > 0);
+
+            // Selective-stream decompression proof on a finalized block inside a sealed chunk:
+            // Reading `TRACES_ONLY` MUST NOT decompress deltas, finality_data, or raw_block!
+            store.reset_zstd_read_metrics();
+            let filtered = store
+                .get_block_filtered(45, ShipStreamMask::TRACES_ONLY)
+                .unwrap()
+                .expect("block 45 present");
+            let full_expected = make_realistic_ship_record(45, 0x5A);
+            assert_eq!(filtered.block_num, 45);
+            assert_eq!(filtered.block_id, full_expected.block_id);
+            assert_eq!(filtered.traces, full_expected.traces);
+            assert!(filtered.raw_block.is_none());
+            assert!(filtered.deltas.is_none());
+            assert!(filtered.finality_data.is_none());
+
+            let m = store.zstd_read_metrics().expect("zstd metrics");
+            assert_eq!(m.trace_frames_decompressed, 1);
+            assert_eq!(m.delta_frames_decompressed, 0);
+            assert_eq!(m.finality_frames_decompressed, 0);
+            assert_eq!(m.raw_frames_decompressed, 0);
+
+            // Metadata-only read (`ShipStreamMask::NONE`) decompresses zero payload streams.
+            store.reset_zstd_read_metrics();
+            let meta_only = store
+                .get_block_filtered(52, ShipStreamMask::NONE)
+                .unwrap()
+                .expect("block 52 present");
+            assert_eq!(meta_only.block_id, fake_id(52, 0x5A));
+            assert!(meta_only.raw_block.is_none());
+            assert!(meta_only.traces.is_none());
+            assert!(meta_only.deltas.is_none());
+            assert!(meta_only.finality_data.is_none());
+            let m2 = store.zstd_read_metrics().expect("zstd metrics");
+            assert_eq!(m2.raw_frames_decompressed, 0);
+            assert_eq!(m2.trace_frames_decompressed, 0);
+            assert_eq!(m2.delta_frames_decompressed, 0);
+            assert_eq!(m2.finality_frames_decompressed, 0);
+
+            // Fork rewind on reversible tip + replacement via `replace_or_append_with_lib`.
+            let mut b63_fork = make_realistic_ship_record(63, 0x7E);
+            b63_fork.prev_block_id = Some(fake_id(62, 0x5A));
+            let rewound = store
+                .replace_or_append_with_lib(
+                    &b63_fork,
+                    BlockPosition {
+                        block_num: 62,
+                        block_id: fake_id(62, 0x5A),
+                    },
+                )
+                .unwrap();
+            assert!(rewound);
+            assert_eq!(store.last_block_num(), Some(63));
+            assert_eq!(store.head().block_id, fake_id(63, 0x7E));
+            assert_eq!(store.get_block(63).unwrap(), Some(b63_fork));
+            assert!(store.get_block(64).unwrap().is_none());
+            store.sync_all().unwrap();
+        }
+
+        // Reopen via legacy `ShipDiskStore::open` (`Auto` detects NativeV2 & adopts frame_blocks=8!).
+        let reopened = ShipDiskStore::open_with_retention(tmp.path(), Some(24)).unwrap();
+        assert_eq!(reopened.format(), ShipStorageFormat::NativeV2);
+        assert_eq!(reopened.begin_block(), 40);
+        assert_eq!(reopened.last_block_num(), Some(63));
+        assert_eq!(reopened.head().block_id, fake_id(63, 0x7E));
+        assert_eq!(reopened.last_irreversible().block_num, 62);
+        assert_eq!(
+            reopened.get_block(45).unwrap(),
+            Some(make_realistic_ship_record(45, 0x5A))
+        );
+        assert_eq!(reopened.get_block_id(63).unwrap(), Some(fake_id(63, 0x7E)));
+    }
+
+    #[test]
+    fn spring_format_three_catalogs_zlib_stride_rewind_and_selective_read() {
+        // Invalid zlib level (> 9) must fail fast with InvalidConfig.
+        let bad_dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            ShipDiskStore::open_with_options(
+                bad_dir.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Spring,
+                    zlib_level: 10,
+                    ..ShipDiskStoreOptions::default()
+                },
+            ),
+            Err(ShipStoreError::InvalidConfig(_))
+        ));
+
+        for zlib_level in [0u32, 6u32] {
+            let tmp = tempfile::tempdir().unwrap();
+            {
+                let mut store = ShipDiskStore::open_with_options(
+                    tmp.path(),
+                    ShipDiskStoreOptions {
+                        format: ShipStorageFormat::Spring,
+                        stride: 10,
+                        zlib_level,
+                        sync_on_append: false,
+                        streams: ShipStreamMask::ALL,
+                        ..ShipDiskStoreOptions::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(store.format(), ShipStorageFormat::Spring);
+
+                for bn in 1u32..=25 {
+                    let rec = make_realistic_ship_record(bn, 0x41);
+                    store
+                        .append_with_lib(
+                            &rec,
+                            BlockPosition {
+                                block_num: bn.saturating_sub(2).max(1),
+                                block_id: fake_id(bn.saturating_sub(2).max(1), 0x41),
+                            },
+                        )
+                        .unwrap();
+                }
+                store.sync_all().unwrap();
+
+                // Verify Spring files & rotated segments exist and multi-segment byte totals match.
+                assert!(tmp.path().join("trace_history.log").is_file());
+                assert!(tmp.path().join("chain_state_history.log").is_file());
+                assert!(tmp.path().join("finality_data_history.log").is_file());
+                assert!(
+                    tmp.path()
+                        .join("retained")
+                        .join("trace_history-1-10.log")
+                        .is_file()
+                );
+                assert!(
+                    tmp.path()
+                        .join("retained")
+                        .join("trace_history-11-20.log")
+                        .is_file()
+                );
+
+                let stats = store.stats();
+                let mut expected_log = 0u64;
+                let mut expected_idx = 0u64;
+                for (rel, len) in snapshot_dir_tree(tmp.path()) {
+                    let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.ends_with(".log") {
+                        expected_log += len;
+                    } else if name.ends_with(".index") {
+                        expected_idx += len;
+                    }
+                }
+                assert_eq!(stats.log_bytes, expected_log);
+                assert_eq!(stats.index_bytes, expected_idx);
+
+                // Spring never stores `raw_block`, while preserving traces/deltas/finality_data verbatim.
+                let got = store.get_block(15).unwrap().expect("block 15");
+                let exp = make_realistic_ship_record(15, 0x41);
+                assert!(got.raw_block.is_none());
+                assert_eq!(got.traces, exp.traces);
+                assert_eq!(got.deltas, exp.deltas);
+                assert_eq!(got.finality_data, exp.finality_data);
+
+                // Selective read fetches only requested Spring catalog.
+                let traces_only = store
+                    .get_block_filtered(15, ShipStreamMask::TRACES_ONLY)
+                    .unwrap()
+                    .expect("traces only");
+                assert!(traces_only.raw_block.is_none());
+                assert_eq!(traces_only.traces, exp.traces);
+                assert!(traces_only.deltas.is_none());
+                assert!(traces_only.finality_data.is_none());
+
+                // Cross-segment fork rewind (un-rotates 11..=20 and truncates 17..=25).
+                let removed = store.truncate_from(17).unwrap();
+                assert_eq!(removed, 9);
+                assert_eq!(store.last_block_num(), Some(16));
+                assert!(store.get_block(17).unwrap().is_none());
+
+                for bn in 17u32..=22 {
+                    let mut fork_rec = make_realistic_ship_record(bn, 0x42);
+                    if bn == 17 {
+                        fork_rec.prev_block_id = Some(fake_id(16, 0x41));
+                    }
+                    store
+                        .append_with_lib(
+                            &fork_rec,
+                            BlockPosition {
+                                block_num: 16,
+                                block_id: fake_id(16, 0x41),
+                            },
+                        )
+                        .unwrap();
+                }
+
+                // Dynamic `set_retain_blocks` tightens window while preserving in-memory LIB.
+                store.set_retain_blocks(Some(10)).unwrap();
+                assert_eq!(store.begin_block(), 13);
+                assert_eq!(store.end_block(), 23);
+                assert_eq!(store.last_irreversible().block_num, 16);
+                assert_eq!(store.get_block_id(12).unwrap(), Some(fake_id(12, 0x41)));
+            }
+
+            // Cold reopen via `Auto`.
+            let reopened = ShipDiskStore::open(tmp.path()).unwrap();
+            assert_eq!(reopened.format(), ShipStorageFormat::Spring);
+            assert_eq!(reopened.last_block_num(), Some(22));
+            assert_eq!(reopened.get_block_id(16).unwrap(), Some(fake_id(16, 0x41)));
+            assert_eq!(reopened.get_block_id(17).unwrap(), Some(fake_id(17, 0x42)));
+            assert_eq!(reopened.get_block_id(22).unwrap(), Some(fake_id(22, 0x42)));
+        }
+    }
+
+    #[test]
+    fn hybrid_cross_cutoff_reads_reopen_selective_mask_and_below_cutoff_rewind_guard() {
+        let spring_tmp = tempfile::tempdir().unwrap();
+        let hybrid_tmp = tempfile::tempdir().unwrap();
+        let chain_id = fake_id(0, 0xCC);
+
+        // 1. Seed a Spring archive with blocks 1..=40 (Savanna finality activates at block 25).
+        {
+            let mut spring = ShipDiskStore::open_with_options(
+                spring_tmp.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Spring,
+                    stride: 16,
+                    zlib_level: 1,
+                    sync_on_append: false,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .unwrap();
+            for bn in 1u32..=40 {
+                let mut rec = make_realistic_ship_record(bn, 0x21);
+                if bn < 25 {
+                    rec.finality_data = None;
+                }
+                spring.append(&rec).unwrap();
+            }
+            spring.sync_all().unwrap();
+        }
+        // Remove the Spring writer lock file so we can prove Hybrid NEVER touches `spring_dir`!
+        let _ = fs::remove_file(spring_tmp.path().join(".antelope.lock"));
+        let spring_snapshot_before = snapshot_dir_tree(spring_tmp.path());
+
+        // Reject mounting Hybrid directly in-place on `spring_dir`.
+        assert!(matches!(
+            ShipDiskStore::open_with_options(
+                spring_tmp.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Hybrid,
+                    spring_dir: Some(spring_tmp.path().to_path_buf()),
+                    ..ShipDiskStoreOptions::default()
+                },
+            ),
+            Err(ShipStoreError::FormatMismatch { .. } | ShipStoreError::InvalidConfig(_))
+        ));
+
+        // 2. Mount Hybrid with explicit cutoff = 30 (clamping out Spring's blocks 31..=40!).
+        {
+            let mut store = ShipDiskStore::open_with_options(
+                hybrid_tmp.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Hybrid,
+                    spring_dir: Some(spring_tmp.path().to_path_buf()),
+                    hybrid_cutoff_block: Some(30),
+                    chain_id: Some(chain_id),
+                    stride: 16,
+                    frame_blocks: 8,
+                    sync_on_append: false,
+                    ..ShipDiskStoreOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(store.format(), ShipStorageFormat::Hybrid);
+            assert!(hybrid_tmp.path().join(HYBRID_CUTOFF_FILENAME).is_file());
+            let manifest = store.hybrid_cutoff().expect("hybrid manifest");
+            assert_eq!(manifest.cutoff_block, 30);
+            assert_eq!(
+                manifest.cutoff_block_id,
+                hex::encode(fake_id(30, 0x21).as_bytes())
+            );
+
+            // Right after mount: head & LIB are pinned at cutoff 30; Spring blocks > 30 are invisible.
+            assert_eq!(store.first_block_num(), Some(1));
+            assert_eq!(store.last_block_num(), Some(30));
+            assert_eq!(store.head().block_num, 30);
+            assert_eq!(store.head().block_id, fake_id(30, 0x21));
+            assert_eq!(store.last_irreversible().block_num, 30);
+            assert_eq!(store.trace_block_range(), (1, 31));
+            assert_eq!(store.delta_block_range(), (1, 31));
+            assert_eq!(store.finality_data_block_range(), (25, 31));
+            assert!(store.get_block(31).unwrap().is_none());
+
+            // Non-contiguous append skipping cutoff + 1 (31) must be rejected cleanly.
+            assert!(matches!(
+                store.append(&make_realistic_ship_record(32, 0x22)),
+                Err(ShipStoreError::NonContiguous {
+                    expected: 31,
+                    actual: 32
+                })
+            ));
+
+            // Append blocks 31..=54 into NativeV2 Zstd stride segments (sealing chunks + rotating).
+            for bn in 31u32..=54 {
+                let mut rec = make_realistic_ship_record(bn, 0x22);
+                if bn == 31 {
+                    rec.prev_block_id = Some(fake_id(30, 0x21));
+                }
+                let lib_bn = (bn - 2).max(30);
+                let lib_salt = if lib_bn <= 30 { 0x21 } else { 0x22 };
+                store
+                    .append_with_lib(
+                        &rec,
+                        BlockPosition {
+                            block_num: lib_bn,
+                            block_id: fake_id(lib_bn, lib_salt),
+                        },
+                    )
+                    .unwrap();
+            }
+            store.sync_all().unwrap();
+
+            assert_eq!(store.first_block_num(), Some(1));
+            assert_eq!(store.last_block_num(), Some(54));
+            assert_eq!(store.block_count(), 54);
+            assert_eq!(store.trace_block_range(), (1, 55));
+            assert_eq!(store.delta_block_range(), (1, 55));
+            assert_eq!(store.finality_data_block_range(), (25, 55));
+
+            // Cross-cutoff seamless reads (`<= 30` from RO Spring, `> 30` from RW NativeV2).
+            let b15 = store.get_block(15).unwrap().expect("block 15");
+            assert!(b15.raw_block.is_none());
+            assert_eq!(b15.traces, make_realistic_ship_record(15, 0x21).traces);
+            assert!(b15.finality_data.is_none());
+
+            let b30 = store.get_block(30).unwrap().expect("block 30");
+            assert_eq!(b30.block_id, fake_id(30, 0x21));
+            assert_eq!(
+                b30.finality_data,
+                make_realistic_ship_record(30, 0x21).finality_data
+            );
+
+            let b31 = store.get_block(31).unwrap().expect("block 31");
+            assert_eq!(b31.block_id, fake_id(31, 0x22));
+            assert_eq!(b31.prev_block_id, Some(fake_id(30, 0x21)));
+            assert_eq!(
+                store.get_prev_block_id(31).unwrap(),
+                Some(fake_id(30, 0x21))
+            );
+            assert_eq!(
+                b31.raw_block,
+                make_realistic_ship_record(31, 0x22).raw_block
+            );
+
+            // Selective stream read on BOTH sides of cutoff (proving zero delta inflation in NativeV2).
+            let s_traces = store
+                .get_block_filtered(28, ShipStreamMask::TRACES_ONLY)
+                .unwrap()
+                .expect("spring traces 28");
+            assert_eq!(s_traces.traces, make_realistic_ship_record(28, 0x21).traces);
+            assert!(s_traces.deltas.is_none());
+            assert!(s_traces.finality_data.is_none());
+
+            store.reset_zstd_read_metrics();
+            let v2_traces = store
+                .get_block_filtered(35, ShipStreamMask::TRACES_ONLY)
+                .unwrap()
+                .expect("native v2 traces 35");
+            assert_eq!(
+                v2_traces.traces,
+                make_realistic_ship_record(35, 0x22).traces
+            );
+            assert!(v2_traces.deltas.is_none());
+            assert!(v2_traces.finality_data.is_none());
+            assert!(v2_traces.raw_block.is_none());
+            let zm = store.zstd_read_metrics().expect("hybrid zstd metrics");
+            assert_eq!(zm.trace_frames_decompressed, 1);
+            assert_eq!(zm.delta_frames_decompressed, 0);
+            assert_eq!(zm.finality_frames_decompressed, 0);
+            assert_eq!(zm.raw_frames_decompressed, 0);
+
+            // Combined multi-segment byte totals cover both Spring and NativeV2 files.
+            let stats = store.stats();
+            assert!(stats.log_bytes > 0);
+            assert!(stats.index_bytes > 0);
+
+            // CRITICAL: Fork rewind at or strictly below `cutoff` MUST be rejected cleanly
+            // without corrupting or mutating either Spring or NativeV2!
+            for bad_bn in [0u32, 1, 15, 29, 30] {
+                assert!(matches!(
+                    store.truncate_from(bad_bn),
+                    Err(ShipStoreError::RewindBelowCutoff {
+                        requested,
+                        cutoff: 30
+                    }) if requested == bad_bn
+                ));
+            }
+            for bad_bn in [15u32, 30] {
+                assert!(matches!(
+                    store.replace_or_append_with_lib(
+                        &make_realistic_ship_record(bad_bn, 0x99),
+                        BlockPosition {
+                            block_num: 30,
+                            block_id: fake_id(30, 0x21),
+                        },
+                    ),
+                    Err(ShipStoreError::RewindBelowCutoff {
+                        requested,
+                        cutoff: 30
+                    }) if requested == bad_bn
+                ));
+            }
+            // Verify zero corruption or partial truncation occurred on either side!
+            assert_eq!(store.last_block_num(), Some(54));
+            assert_eq!(store.head().block_id, fake_id(54, 0x22));
+            assert_eq!(store.get_block_id(30).unwrap(), Some(fake_id(30, 0x21)));
+            assert_eq!(store.get_block_id(54).unwrap(), Some(fake_id(54, 0x22)));
+
+            // Fork rewind strictly above cutoff (`> 30`) succeeds cleanly!
+            assert_eq!(store.truncate_from(50).unwrap(), 5);
+            assert_eq!(store.last_block_num(), Some(49));
+            assert_eq!(store.head().block_id, fake_id(49, 0x22));
+
+            // Rewind right to `cutoff + 1` (31) empties NativeV2 and restores head/LIB to cutoff 30!
+            assert_eq!(store.truncate_from(31).unwrap(), 19);
+            assert_eq!(store.last_block_num(), Some(30));
+            assert_eq!(store.head().block_num, 30);
+            assert_eq!(store.head().block_id, fake_id(30, 0x21));
+            assert_eq!(store.last_irreversible().block_num, 30);
+
+            // Append new winning fork 31..=36 above cutoff.
+            for bn in 31u32..=36 {
+                let mut rec = make_realistic_ship_record(bn, 0x23);
+                if bn == 31 {
+                    rec.prev_block_id = Some(fake_id(30, 0x21));
+                }
+                store
+                    .append_with_lib(
+                        &rec,
+                        BlockPosition {
+                            block_num: bn - 1,
+                            block_id: if bn == 31 {
+                                fake_id(30, 0x21)
+                            } else {
+                                fake_id(bn - 1, 0x23)
+                            },
+                        },
+                    )
+                    .unwrap();
+            }
+            store.sync_all().unwrap();
+        }
+
+        // Verify read-only `spring_dir` was NEVER mutated (zero new files, zero lock file!).
+        assert!(!spring_tmp.path().join(".antelope.lock").exists());
+        assert_eq!(snapshot_dir_tree(spring_tmp.path()), spring_snapshot_before);
+
+        // 3. Reopen via `Auto` (without passing `spring_dir`!) and test cross-cutoff retention!
+        {
+            let reopened = ShipDiskStore::open_with_retention(hybrid_tmp.path(), Some(15)).unwrap();
+            assert_eq!(reopened.format(), ShipStorageFormat::Hybrid);
+            assert_eq!(reopened.first_block_num(), Some(1));
+            assert_eq!(reopened.begin_block(), 22);
+            assert_eq!(reopened.end_block(), 37);
+            assert_eq!(reopened.retained_block_count(), 15);
+            assert!(reopened.get_block(21).unwrap().is_none());
+            assert_eq!(reopened.get_block_id(21).unwrap(), Some(fake_id(21, 0x21)));
+            assert_eq!(reopened.get_block_id(20).unwrap(), None);
+            assert_eq!(reopened.trace_block_range(), (22, 37));
+            assert_eq!(reopened.finality_data_block_range(), (25, 37));
+            assert_eq!(reopened.get_block_id(30).unwrap(), Some(fake_id(30, 0x21)));
+            assert_eq!(reopened.get_block_id(36).unwrap(), Some(fake_id(36, 0x23)));
+        }
+
+        // 4. Reopen with contradicting `spring_dir`, `cutoff`, or `chain_id` must fail fast!
+        let other_dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            ShipDiskStore::open_with_options(
+                hybrid_tmp.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Hybrid,
+                    spring_dir: Some(other_dir.path().to_path_buf()),
+                    ..ShipDiskStoreOptions::default()
+                },
+            ),
+            Err(ShipStoreError::Corrupt(_))
+        ));
+        assert!(matches!(
+            ShipDiskStore::open_with_options(
+                hybrid_tmp.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Hybrid,
+                    hybrid_cutoff_block: Some(29),
+                    ..ShipDiskStoreOptions::default()
+                },
+            ),
+            Err(ShipStoreError::Corrupt(_))
+        ));
+        assert!(matches!(
+            ShipDiskStore::open_with_options(
+                hybrid_tmp.path(),
+                ShipDiskStoreOptions {
+                    format: ShipStorageFormat::Hybrid,
+                    chain_id: Some(fake_id(0, 0xDD)),
+                    ..ShipDiskStoreOptions::default()
+                },
+            ),
+            Err(ShipStoreError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn native_v1_selective_get_block_filtered_and_stream_mask() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = ShipDiskStore::open_with_options(
+            tmp.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV1,
+                streams: ShipStreamMask {
+                    raw_block: true,
+                    traces: true,
+                    deltas: true,
+                    finality_data: false, // disable finality persistence on write
+                },
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(store.format(), ShipStorageFormat::NativeV1);
+
+        let rec = make_realistic_ship_record(10, 0x88);
+        store.append(&rec).unwrap();
+
+        // Finality data was stripped by `streams.finality_data = false`.
+        assert_eq!(store.finality_data_block_range(), (0, 0));
+        let full = store.get_block(10).unwrap().expect("block 10");
+        assert_eq!(full.raw_block, rec.raw_block);
+        assert_eq!(full.traces, rec.traces);
+        assert_eq!(full.deltas, rec.deltas);
+        assert!(full.finality_data.is_none());
+
+        // `TRACES_ONLY` returns only traces.
+        let t_only = store
+            .get_block_filtered(10, ShipStreamMask::TRACES_ONLY)
+            .unwrap()
+            .expect("traces only");
+        assert!(t_only.raw_block.is_none());
+        assert_eq!(t_only.traces, rec.traces);
+        assert!(t_only.deltas.is_none());
+        assert!(t_only.finality_data.is_none());
+
+        // Requesting only absent `finality_data` takes the zero-decompression index fast path.
+        let f_only = store
+            .get_block_filtered(
+                10,
+                ShipStreamMask {
+                    raw_block: false,
+                    traces: false,
+                    deltas: false,
+                    finality_data: true,
+                },
+            )
+            .unwrap()
+            .expect("metadata only");
+        assert_eq!(f_only.block_id, rec.block_id);
+        assert!(f_only.raw_block.is_none());
+        assert!(f_only.traces.is_none());
+        assert!(f_only.deltas.is_none());
+        assert!(f_only.finality_data.is_none());
     }
 }

@@ -21,9 +21,11 @@
 //!    corrupt-zlib / length-mismatch rejection) and crash-safe physical compaction when
 //!    `retain_blocks` is exceeded.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use antelope_finality::crc32_ieee;
@@ -32,8 +34,9 @@ use antelope_node::ship_server::{
     ShipBlockRecord, ShipRequest, ShipResult, ShipServer, ShipServerConfig, ShipWsClient,
 };
 use antelope_node::ship_store::{
-    SHIP_INDEX_FILENAME, SHIP_LOG_FILENAME, SHIP_LOG_MAGIC, SHIP_LOG_VERSION, ShipDiskStore,
-    ShipDiskStoreConfig, ShipStoreError,
+    HYBRID_CUTOFF_FILENAME, SHIP_INDEX_FILENAME, SHIP_LOG_FILENAME, SHIP_LOG_MAGIC,
+    SHIP_LOG_VERSION, ShipDiskStore, ShipDiskStoreConfig, ShipDiskStoreOptions, ShipStorageFormat,
+    ShipStoreError, ShipStreamMask, detect_ship_storage_format,
 };
 use antelope_primitives::Checksum256;
 use flate2::Compression;
@@ -1818,4 +1821,615 @@ async fn physical_compaction_with_retain_blocks_shrinks_disk_and_survives_ws_and
 
     client.close().await.unwrap();
     handle.wait_stopped().await;
+}
+
+fn snapshot_tree(dir: &Path) -> BTreeMap<PathBuf, u64> {
+    let mut out = BTreeMap::new();
+    fn walk(root: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, u64>) {
+        let Ok(entries) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else if p.is_file() {
+                let rel = p.strip_prefix(root).unwrap_or(&p).to_path_buf();
+                let len = entry.metadata().map_or(0, |m| m.len());
+                out.insert(rel, len);
+            }
+        }
+    }
+    walk(dir, dir, &mut out);
+    out
+}
+
+#[tokio::test]
+async fn native_v2_zstd_stride_ws_streaming_concurrent_readers_and_selective_mask() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let chain_id = block_id(0, 0xF1);
+
+    // Phase 1: Write 48 realistic blocks with NativeV2 (frame_blocks=8, stride=16, retain=32).
+    {
+        let disk = ShipDiskStore::open_with_options(
+            tmp.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV2,
+                retain_blocks: Some(32),
+                sync_on_append: false,
+                stride: 16,
+                frame_blocks: 8,
+                zstd_level: 3,
+                streams: ShipStreamMask::ALL,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("open NativeV2");
+        assert_eq!(disk.format(), ShipStorageFormat::NativeV2);
+        let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, true, disk);
+
+        for bn in 1u32..=48 {
+            let rec = make_realistic_record(bn, 0x51, true, true);
+            let lib_bn = bn.saturating_sub(2).max(1);
+            archive
+                .try_record_block(
+                    rec.clone(),
+                    BlockPosition {
+                        block_num: bn,
+                        block_id: rec.block_id,
+                    },
+                    BlockPosition {
+                        block_num: lib_bn,
+                        block_id: block_id(lib_bn, 0x51),
+                    },
+                )
+                .expect("record NativeV2 block");
+        }
+        archive.sync_disk().expect("sync NativeV2");
+
+        // Retained window is [17, 49) = 32 blocks; segment 1..=16 was evicted in O(1)!
+        let stats = archive.disk_stats().expect("stats");
+        assert_eq!(stats.begin_block_num, 17);
+        assert_eq!(stats.end_block_num, 49);
+        assert_eq!(stats.retained_block_count, 32);
+        assert!(stats.log_bytes > 0);
+        assert!(stats.index_bytes > 0);
+        assert!(
+            !tmp.path().join("retained").join("ship-1-16.zseg").exists(),
+            "expired NativeV2 segment 1..=16 must be evicted in O(1)"
+        );
+    }
+
+    // Phase 2: Cold reopen via Auto detection, prove selective decompression skips deltas,
+    // hammer 8 concurrent reader threads, and stream over live WebSocket with fork rewind.
+    {
+        let reopened =
+            ShipDiskStore::open_with_retention(tmp.path(), Some(32)).expect("auto reopen NativeV2");
+        assert_eq!(reopened.format(), ShipStorageFormat::NativeV2);
+
+        reopened.reset_zstd_read_metrics();
+        let filtered = reopened
+            .get_block_filtered(20, ShipStreamMask::TRACES_ONLY)
+            .expect("filtered read")
+            .expect("block 20 present");
+        let exp20 = make_realistic_record(20, 0x51, true, true);
+        assert_eq!(filtered.traces, exp20.traces);
+        assert!(filtered.raw_block.is_none());
+        assert!(filtered.deltas.is_none());
+        assert!(filtered.finality_data.is_none());
+        let metrics = reopened.zstd_read_metrics().expect("zstd metrics");
+        assert_eq!(metrics.trace_frames_decompressed, 1);
+        assert_eq!(metrics.delta_frames_decompressed, 0);
+        assert_eq!(metrics.finality_frames_decompressed, 0);
+        assert_eq!(metrics.raw_frames_decompressed, 0);
+
+        let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, true, reopened);
+
+        let mut threads = Vec::new();
+        for t in 0..8u32 {
+            let a = archive.clone();
+            threads.push(std::thread::spawn(move || {
+                for i in 0..32u32 {
+                    let bn = 17 + ((i + t * 5) % 32);
+                    assert_eq!(
+                        a.get_block(bn),
+                        Some(make_realistic_record(bn, 0x51, true, true))
+                    );
+                }
+                assert!(a.get_block(16).is_none());
+                assert_eq!(a.get_block_id(16), Some(block_id(16, 0x51)));
+            }));
+        }
+        for h in threads {
+            h.join().expect("reader thread clean");
+        }
+
+        let handle = ShipServer::bind(ShipServerConfig::new(loopback_ephemeral()), archive.clone())
+            .await
+            .expect("bind");
+        let (mut client, _) =
+            ShipWsClient::connect(handle.local_addr(), Duration::from_secs(5), 4 * 1024 * 1024)
+                .await
+                .expect("connect");
+
+        client
+            .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: 45,
+                    end_block_num: 50,
+                    max_messages_in_flight: 16,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: true,
+                },
+                fetch_finality_data: true,
+            }))
+            .await
+            .unwrap();
+
+        for bn in 45u32..=48 {
+            match client.recv_result().await.unwrap() {
+                ShipResult::GetBlocksV1(b) => {
+                    assert_eq!(b.base.this_block.unwrap().block_num, bn);
+                    assert_eq!(b.base.this_block.unwrap().block_id, block_id(bn, 0x51));
+                }
+                other => panic!("expected block {bn}, got {other:?}"),
+            }
+        }
+
+        // Live fork rewind at reversible block 47 -> 47_fork!
+        let mut b47_fork = make_realistic_record(47, 0x52, true, true);
+        b47_fork.prev_block_id = Some(block_id(46, 0x51));
+        archive
+            .try_record_block(
+                b47_fork.clone(),
+                BlockPosition {
+                    block_num: 47,
+                    block_id: b47_fork.block_id,
+                },
+                BlockPosition {
+                    block_num: 46,
+                    block_id: block_id(46, 0x51),
+                },
+            )
+            .expect("live NativeV2 fork rewind");
+        match client.recv_result().await.expect("rewound 47_fork") {
+            ShipResult::GetBlocksV1(b) => {
+                assert_eq!(b.base.this_block.unwrap().block_num, 47);
+                assert_eq!(b.base.this_block.unwrap().block_id, block_id(47, 0x52));
+                assert_eq!(b.base.traces, b47_fork.traces);
+            }
+            other => panic!("expected rewound 47_fork, got {other:?}"),
+        }
+
+        client.close().await.unwrap();
+        handle.wait_stopped().await;
+    }
+}
+
+#[tokio::test]
+async fn spring_format_ws_streaming_cross_stride_fork_rewind_and_reopen() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let chain_id = block_id(0, 0xF2);
+
+    {
+        let disk = ShipDiskStore::open_with_options(
+            tmp.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Spring,
+                stride: 12,
+                zlib_level: 1,
+                sync_on_append: false,
+                streams: ShipStreamMask::ALL,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("open Spring");
+        assert_eq!(disk.format(), ShipStorageFormat::Spring);
+        let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, true, disk);
+
+        for bn in 1u32..=30 {
+            let rec = make_realistic_record(bn, 0x61, true, true);
+            archive
+                .try_record_block(
+                    rec.clone(),
+                    BlockPosition {
+                        block_num: bn,
+                        block_id: rec.block_id,
+                    },
+                    BlockPosition {
+                        block_num: bn.saturating_sub(2).max(1),
+                        block_id: block_id(bn.saturating_sub(2).max(1), 0x61),
+                    },
+                )
+                .expect("record Spring block");
+        }
+
+        // Cross-stride fork rewind: 13..=24 was rotated; rewinding to 22 un-rotates cleanly!
+        let removed = archive.truncate_from(22).expect("cross-stride rewind");
+        assert_eq!(removed, 9);
+        for bn in 22u32..=26 {
+            let mut rec = make_realistic_record(bn, 0x62, true, true);
+            if bn == 22 {
+                rec.prev_block_id = Some(block_id(21, 0x61));
+            }
+            archive
+                .try_record_block(
+                    rec.clone(),
+                    BlockPosition {
+                        block_num: bn,
+                        block_id: rec.block_id,
+                    },
+                    BlockPosition {
+                        block_num: 21,
+                        block_id: block_id(21, 0x61),
+                    },
+                )
+                .expect("append winning fork");
+        }
+        archive.sync_disk().expect("sync Spring");
+    }
+
+    // Cold reopen via Auto and stream full 1..=26 range over WebSocket.
+    let reopened = ShipDiskStore::open(tmp.path()).expect("auto reopen Spring");
+    assert_eq!(reopened.format(), ShipStorageFormat::Spring);
+    let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, true, reopened);
+
+    let handle = ShipServer::bind(ShipServerConfig::new(loopback_ephemeral()), archive)
+        .await
+        .expect("bind");
+    let (mut client, _) =
+        ShipWsClient::connect(handle.local_addr(), Duration::from_secs(5), 4 * 1024 * 1024)
+            .await
+            .expect("connect");
+
+    client
+        .send_request(&ShipRequest::GetStatusV1)
+        .await
+        .unwrap();
+    match client.recv_result().await.unwrap() {
+        ShipResult::GetStatusV1(s) => {
+            assert_eq!(s.base.head.block_num, 26);
+            assert_eq!(s.base.head.block_id, block_id(26, 0x62));
+            assert_eq!(s.base.trace_begin_block, 1);
+            assert_eq!(s.base.trace_end_block, 27);
+            assert_eq!(s.base.chain_state_begin_block, 1);
+            assert_eq!(s.base.chain_state_end_block, 27);
+            assert_eq!(s.finality_data_begin_block, 1);
+            assert_eq!(s.finality_data_end_block, 27);
+        }
+        other => panic!("unexpected status: {other:?}"),
+    }
+
+    client
+        .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+            base: GetBlocksRequestV0 {
+                start_block_num: 1,
+                end_block_num: 27,
+                max_messages_in_flight: 32,
+                have_positions: vec![],
+                irreversible_only: false,
+                fetch_block: true,
+                fetch_traces: true,
+                fetch_deltas: true,
+            },
+            fetch_finality_data: true,
+        }))
+        .await
+        .unwrap();
+
+    for bn in 1u32..=26 {
+        let salt = if bn <= 21 { 0x61 } else { 0x62 };
+        let expected = make_realistic_record(bn, salt, true, true);
+        match client.recv_result().await.expect("recv Spring block") {
+            ShipResult::GetBlocksV1(b) => {
+                assert_eq!(b.base.this_block.unwrap().block_num, bn);
+                assert_eq!(b.base.this_block.unwrap().block_id, expected.block_id);
+                assert!(
+                    b.base.block.is_none(),
+                    "Spring state-history never stores raw signed_block"
+                );
+                assert_eq!(b.base.traces, expected.traces);
+                assert_eq!(b.base.deltas, expected.deltas);
+                assert_eq!(b.finality_data, expected.finality_data);
+            }
+            other => panic!("expected GetBlocksV1 {bn}, got {other:?}"),
+        }
+    }
+
+    client.close().await.unwrap();
+    handle.wait_stopped().await;
+}
+
+#[tokio::test]
+async fn hybrid_spring_to_native_v2_seamless_ws_streaming_and_below_cutoff_rewind_guard() {
+    let spring_tmp = tempfile::tempdir().expect("spring tempdir");
+    let hybrid_tmp = tempfile::tempdir().expect("hybrid tempdir");
+    let chain_id = block_id(0, 0xF3);
+
+    // 1. Seed a Spring archive with blocks 1..=30 (finality activates at block 20).
+    {
+        let mut spring = ShipDiskStore::open_with_options(
+            spring_tmp.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Spring,
+                stride: 12,
+                zlib_level: 1,
+                sync_on_append: false,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("seed Spring");
+        for bn in 1u32..=30 {
+            let rec = make_realistic_record(bn, 0x71, true, bn >= 20);
+            spring.append(&rec).expect("append Spring");
+        }
+        spring.sync_all().expect("sync Spring");
+    }
+    let _ = fs::remove_file(spring_tmp.path().join(".antelope.lock"));
+    let spring_before = snapshot_tree(spring_tmp.path());
+
+    // 2. Mount Hybrid at cutoff = 24 and append blocks 25..=44 into NativeV2 Zstd tail.
+    {
+        let disk = ShipDiskStore::open_with_options(
+            hybrid_tmp.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Hybrid,
+                spring_dir: Some(spring_tmp.path().to_path_buf()),
+                hybrid_cutoff_block: Some(24),
+                chain_id: Some(chain_id),
+                stride: 16,
+                frame_blocks: 8,
+                sync_on_append: false,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .expect("open Hybrid");
+        assert_eq!(disk.format(), ShipStorageFormat::Hybrid);
+        assert!(hybrid_tmp.path().join(HYBRID_CUTOFF_FILENAME).is_file());
+
+        let archive = ShipArchive::with_disk_store(chain_id, 0, true, true, true, disk);
+        for bn in 25u32..=44 {
+            let mut rec = make_realistic_record(bn, 0x72, true, true);
+            if bn == 25 {
+                rec.prev_block_id = Some(block_id(24, 0x71));
+            }
+            let lib_bn = (bn - 2).max(24);
+            let lib_salt = if lib_bn <= 24 { 0x71 } else { 0x72 };
+            archive
+                .try_record_block(
+                    rec.clone(),
+                    BlockPosition {
+                        block_num: bn,
+                        block_id: rec.block_id,
+                    },
+                    BlockPosition {
+                        block_num: lib_bn,
+                        block_id: block_id(lib_bn, lib_salt),
+                    },
+                )
+                .expect("record Hybrid tail block");
+        }
+
+        // Guard: attempting to rewind at or below cutoff (24) MUST fail cleanly without
+        // mutating either side!
+        assert!(matches!(
+            archive.truncate_from(24),
+            Err(ShipStoreError::RewindBelowCutoff {
+                requested: 24,
+                cutoff: 24
+            })
+        ));
+        assert!(matches!(
+            archive.truncate_from(10),
+            Err(ShipStoreError::RewindBelowCutoff {
+                requested: 10,
+                cutoff: 24
+            })
+        ));
+        let bad_replace = make_realistic_record(24, 0x99, true, true);
+        assert!(matches!(
+            archive.try_record_block(
+                bad_replace.clone(),
+                BlockPosition {
+                    block_num: 24,
+                    block_id: bad_replace.block_id,
+                },
+                BlockPosition {
+                    block_num: 24,
+                    block_id: bad_replace.block_id,
+                },
+            ),
+            Err(ShipStoreError::RewindBelowCutoff {
+                requested: 24,
+                cutoff: 24
+            })
+        ));
+
+        // Stream 1..=44 seamlessly across the Spring (<= 24) -> NativeV2 (> 24) boundary,
+        // then transition directly into live block 45!
+        let handle = ShipServer::bind(ShipServerConfig::new(loopback_ephemeral()), archive.clone())
+            .await
+            .expect("bind Hybrid WS");
+        let (mut client, _) =
+            ShipWsClient::connect(handle.local_addr(), Duration::from_secs(5), 4 * 1024 * 1024)
+                .await
+                .expect("connect");
+
+        client
+            .send_request(&ShipRequest::GetStatusV1)
+            .await
+            .unwrap();
+        match client.recv_result().await.unwrap() {
+            ShipResult::GetStatusV1(s) => {
+                assert_eq!(s.base.head.block_num, 44);
+                assert_eq!(s.base.head.block_id, block_id(44, 0x72));
+                assert_eq!(s.base.trace_begin_block, 1);
+                assert_eq!(s.base.trace_end_block, 45);
+                assert_eq!(s.base.chain_state_begin_block, 1);
+                assert_eq!(s.base.chain_state_end_block, 45);
+                assert_eq!(s.finality_data_begin_block, 20);
+                assert_eq!(s.finality_data_end_block, 45);
+            }
+            other => panic!("unexpected Hybrid status: {other:?}"),
+        }
+
+        client
+            .send_request(&ShipRequest::GetBlocksV1(GetBlocksRequestV1 {
+                base: GetBlocksRequestV0 {
+                    start_block_num: 1,
+                    end_block_num: 46,
+                    max_messages_in_flight: 64,
+                    have_positions: vec![],
+                    irreversible_only: false,
+                    fetch_block: true,
+                    fetch_traces: true,
+                    fetch_deltas: true,
+                },
+                fetch_finality_data: true,
+            }))
+            .await
+            .unwrap();
+
+        for bn in 1u32..=44 {
+            let expected = if bn <= 24 {
+                make_realistic_record(bn, 0x71, true, bn >= 20)
+            } else {
+                make_realistic_record(bn, 0x72, true, true)
+            };
+            match client.recv_result().await.expect("recv Hybrid block") {
+                ShipResult::GetBlocksV1(b) => {
+                    assert_eq!(b.base.this_block.unwrap().block_num, bn);
+                    assert_eq!(b.base.this_block.unwrap().block_id, expected.block_id);
+                    if bn <= 24 {
+                        assert!(b.base.block.is_none());
+                    } else {
+                        assert_eq!(b.base.block, expected.raw_block);
+                    }
+                    assert_eq!(b.base.traces, expected.traces);
+                    assert_eq!(b.base.deltas, expected.deltas);
+                    assert_eq!(b.finality_data, expected.finality_data);
+                }
+                other => panic!("expected GetBlocksV1 {bn}, got {other:?}"),
+            }
+        }
+
+        let b45 = make_realistic_record(45, 0x72, true, true);
+        archive
+            .try_record_block(
+                b45.clone(),
+                BlockPosition {
+                    block_num: 45,
+                    block_id: b45.block_id,
+                },
+                BlockPosition {
+                    block_num: 43,
+                    block_id: block_id(43, 0x72),
+                },
+            )
+            .expect("record live 45");
+        match client.recv_result().await.expect("recv live 45") {
+            ShipResult::GetBlocksV1(b) => {
+                assert_eq!(b.base.this_block.unwrap().block_num, 45);
+                assert_eq!(b.base.traces, b45.traces);
+            }
+            other => panic!("expected live 45, got {other:?}"),
+        }
+
+        // Above-cutoff rewind succeeds cleanly.
+        assert_eq!(archive.truncate_from(43).expect("rewind above cutoff"), 3);
+        archive.sync_disk().expect("sync Hybrid");
+
+        client.close().await.unwrap();
+        handle.wait_stopped().await;
+    }
+
+    // Read-only Spring directory must remain byte-for-byte untouched!
+    assert_eq!(snapshot_tree(spring_tmp.path()), spring_before);
+
+    // Cold Auto reopen works seamlessly without supplying `spring_dir` again!
+    let reopened = ShipDiskStore::open(hybrid_tmp.path()).expect("auto reopen Hybrid");
+    assert_eq!(reopened.format(), ShipStorageFormat::Hybrid);
+    assert_eq!(reopened.first_block_num(), Some(1));
+    assert_eq!(reopened.last_block_num(), Some(42));
+    assert_eq!(reopened.head().block_id, block_id(42, 0x72));
+    assert_eq!(reopened.get_block_id(24).unwrap(), Some(block_id(24, 0x71)));
+    assert_eq!(reopened.get_block_id(25).unwrap(), Some(block_id(25, 0x72)));
+}
+
+#[test]
+fn format_auto_detection_and_mismatch_fail_fast_across_all_formats() {
+    let v1_dir = tempfile::tempdir().unwrap();
+    let v2_dir = tempfile::tempdir().unwrap();
+    let sp_dir = tempfile::tempdir().unwrap();
+
+    ShipDiskStore::open(v1_dir.path()).unwrap();
+    ShipDiskStore::open_with_options(v2_dir.path(), ShipDiskStoreOptions::default()).unwrap();
+    {
+        let mut s = ShipDiskStore::open_with_options(
+            sp_dir.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Spring,
+                ..ShipDiskStoreOptions::default()
+            },
+        )
+        .unwrap();
+        s.append(&make_record(1, 0x11, 0x11, true)).unwrap();
+    }
+
+    assert_eq!(
+        detect_ship_storage_format(v1_dir.path()).unwrap(),
+        Some(ShipStorageFormat::NativeV1)
+    );
+    assert_eq!(
+        detect_ship_storage_format(v2_dir.path()).unwrap(),
+        Some(ShipStorageFormat::NativeV2)
+    );
+    assert_eq!(
+        detect_ship_storage_format(sp_dir.path()).unwrap(),
+        Some(ShipStorageFormat::Spring)
+    );
+
+    // Opening a NativeV1 directory as NativeV2 or Spring fails fast with FormatMismatch.
+    assert!(matches!(
+        ShipDiskStore::open_with_options(
+            v1_dir.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV2,
+                ..ShipDiskStoreOptions::default()
+            },
+        ),
+        Err(ShipStoreError::FormatMismatch {
+            configured: ShipStorageFormat::NativeV2,
+            detected: ShipStorageFormat::NativeV1,
+        })
+    ));
+    assert!(matches!(
+        ShipDiskStore::open_with_options(
+            v2_dir.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::Spring,
+                ..ShipDiskStoreOptions::default()
+            },
+        ),
+        Err(ShipStoreError::FormatMismatch {
+            configured: ShipStorageFormat::Spring,
+            detected: ShipStorageFormat::NativeV2,
+        })
+    ));
+    assert!(matches!(
+        ShipDiskStore::open_with_options(
+            sp_dir.path(),
+            ShipDiskStoreOptions {
+                format: ShipStorageFormat::NativeV1,
+                ..ShipDiskStoreOptions::default()
+            },
+        ),
+        Err(ShipStoreError::FormatMismatch {
+            configured: ShipStorageFormat::NativeV1,
+            detected: ShipStorageFormat::Spring,
+        })
+    ));
 }
