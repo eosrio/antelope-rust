@@ -5,6 +5,7 @@
 //! tip shadowing harness).
 
 pub mod block_log;
+pub mod block_log_spring;
 pub mod bootstrap;
 pub mod config;
 pub mod deep_api;
@@ -20,6 +21,7 @@ pub mod pq_tls;
 pub mod producer;
 pub mod replay;
 pub mod rpc;
+pub mod segment_catalog;
 pub mod shadow;
 pub mod ship_server;
 pub mod ship_store;
